@@ -1,0 +1,7 @@
+# Added entries are appended, never inserted, to this file
+2024-01-15 10:23:44|command|root@host|'zypper' '--non-interactive' 'install' 'vim'|
+2024-01-15 10:23:45|install|vim|8.2-1.1|x86_64|root@host|repo-oss|checksum1|
+2024-01-15 10:29:59|command|root@host|'zypper' '--non-interactive' 'install' 'curl'|
+2024-01-15 10:30:00|install|curl|8.4.0-2|x86_64|root@host|repo-oss|checksum2|
+2024-01-15 10:30:59|command|root@host|'zypper' '--non-interactive' 'remove' 'nano'|
+2024-01-15 10:31:00|remove |nano|7.2-1|x86_64|root@host|

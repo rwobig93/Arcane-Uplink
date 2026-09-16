@@ -1,0 +1,520 @@
+//! Persistence seam for alert lifecycle rows and the actions audit log.
+//!
+//! Kept as traits - not a direct call from [`crate::alerts::lifecycle`] into
+//! `uplink-store` - so the evaluation/lifecycle/dispatch logic in this module
+//! has unit tests that don't need a real SQLite file (see
+//! `crate::alerts::test_support::InMemoryPersistence`).
+//!
+//! [`StoreAlertsPersistence`] is the real implementation over
+//! `Store::alerts()`. Audit rows use the `actions_log` `rule_id`, `outcome`
+//! and `failure_reason` columns; `context_json` holds the serialised
+//! [`Action`]. Rows written before those columns existed packed rule id,
+//! action and outcome into `context_json`, and are decoded from there.
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uplink_core::action::{Action, ActionOutcome};
+use uplink_core::time::Timestamp;
+use uplink_proto::alerts::{ActionLogEntry, AlertContext, AlertRecord, AlertState, Severity};
+use uplink_proto::query::{EventQuery, UnixMs};
+use uplink_store::repos::alerts::{ActionLogRecord, ActionLogRow, Alert, AlertsRepo, NewAlert};
+
+use crate::runtime::persistence::StoreBridge;
+
+#[derive(Debug, Error)]
+pub enum PersistenceError {
+    #[error("store error: {0}")]
+    Store(#[from] uplink_store::StoreError),
+    #[error("serialisation error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("actions_log row {0} has no recorded action")]
+    MissingAction(i64),
+}
+
+/// Writes/updates `alerts` lifecycle rows. Implemented by
+/// [`StoreAlertsPersistence`] for real use and by an in-memory double for
+/// tests (`crate::alerts::test_support`).
+#[async_trait]
+pub trait AlertsPersistence: Send + Sync {
+    /// Records a new fired alert, returning the row id used to later resolve
+    /// it and to key `actions_log` entries dispatched for it.
+    async fn record_fired(
+        &self,
+        rule_id: &str,
+        severity: Severity,
+        context: &AlertContext,
+        fired_unix_ms: UnixMs,
+        notifications_suppressed: bool,
+    ) -> Result<i64, PersistenceError>;
+
+    async fn record_resolved(
+        &self,
+        alert_id: i64,
+        resolved_unix_ms: UnixMs,
+    ) -> Result<(), PersistenceError>;
+}
+
+/// One executed [`Action`], ready to audit to `actions_log`.
+#[derive(Debug, Clone)]
+pub struct AuditedAction {
+    pub rule_id: Option<String>,
+    pub app_identity_id: Option<String>,
+    pub action: Action,
+    pub outcome: ActionOutcome,
+    pub dispatched_unix_ms: UnixMs,
+}
+
+/// Audits every dispatched [`Action`] - see
+/// [`crate::alerts::notify::ActionDispatcher`], which calls this once per
+/// action regardless of the resulting [`ActionOutcome`].
+#[async_trait]
+pub trait ActionsAudit: Send + Sync {
+    async fn log_action(&self, entry: AuditedAction) -> Result<(), PersistenceError>;
+}
+
+/// `uplink-store`-backed implementation of both persistence traits, wrapping
+/// a single [`AlertsRepo`] (`Store::alerts()`).
+#[derive(Clone)]
+pub struct StoreAlertsPersistence {
+    repo: AlertsRepo,
+}
+
+impl StoreAlertsPersistence {
+    pub fn new(repo: AlertsRepo) -> Self {
+        Self { repo }
+    }
+
+    /// Rebuilds the wire record for one `alerts` row.
+    pub fn record(&self, alert_id: i64) -> Result<Option<AlertRecord>, PersistenceError> {
+        self.repo.get(alert_id)?.map(Self::alert_record).transpose()
+    }
+
+    /// Alerts fired in `query`'s range, newest first, optionally in one state.
+    pub fn alerts(
+        &self,
+        query: EventQuery,
+        state: Option<AlertState>,
+    ) -> Result<Vec<AlertRecord>, PersistenceError> {
+        let resolved = state.map(|state| state == AlertState::Resolved);
+        self.repo
+            .query_alerts(StoreBridge::rows(query), resolved)?
+            .into_iter()
+            .map(Self::alert_record)
+            .collect()
+    }
+
+    /// Notification audit rows in `query`'s range, newest first.
+    pub fn actions_log(&self, query: EventQuery) -> Result<Vec<ActionLogEntry>, PersistenceError> {
+        let notify = action_kind_label(&Action::Notify {
+            channel_id: String::new(),
+        });
+        self.repo
+            .query_actions(None, Some(notify), StoreBridge::rows(query))?
+            .into_iter()
+            .map(Self::action_entry)
+            .collect()
+    }
+
+    pub async fn acknowledge(
+        &self,
+        alert_id: i64,
+        at_unix_ms: UnixMs,
+        by: Option<String>,
+    ) -> Result<(), PersistenceError> {
+        Ok(self.repo.acknowledge(alert_id, at_unix_ms, by).await?)
+    }
+
+    /// Sets (`Some`) or clears (`None`) an alert's snooze deadline.
+    pub async fn snooze(
+        &self,
+        alert_id: i64,
+        until_unix_ms: Option<UnixMs>,
+    ) -> Result<(), PersistenceError> {
+        Ok(self.repo.set_snooze(alert_id, until_unix_ms).await?)
+    }
+
+    /// Alerts whose acknowledgement or snooze still applies at
+    /// `now_unix_ms`, oldest first.
+    pub fn suppressions(&self, now_unix_ms: UnixMs) -> Result<Vec<AlertRecord>, PersistenceError> {
+        self.repo
+            .query_suppressions(now_unix_ms)?
+            .into_iter()
+            .map(Self::alert_record)
+            .collect()
+    }
+
+    /// Audits an acknowledge/snooze/unsnooze of `record` in `actions_log`;
+    /// these rows stay out of [`Self::actions_log`].
+    pub async fn audit_suppression(
+        &self,
+        action_kind: &str,
+        record: &AlertRecord,
+        at_unix_ms: UnixMs,
+        context: serde_json::Value,
+    ) -> Result<(), PersistenceError> {
+        self.repo
+            .record_action(ActionLogRecord {
+                rule_id: Some(record.rule_id.clone()),
+                app_identity_id: None,
+                action_kind: action_kind.to_string(),
+                fired_at_unix_ms: at_unix_ms,
+                outcome: ActionOutcome::Succeeded,
+                context_json: Some(context.to_string()),
+            })
+            .await?;
+        Ok(())
+    }
+
+    fn alert_record(alert: Alert) -> Result<AlertRecord, PersistenceError> {
+        let stored: StoredContext = match alert.context_json.as_deref() {
+            Some(json) => serde_json::from_str(json)?,
+            None => StoredContext::default(),
+        };
+        Ok(AlertRecord {
+            id: alert.id,
+            rule_id: alert.rule_id,
+            severity: severity_from_label(&alert.severity),
+            state: if alert.resolved_at.is_some() {
+                AlertState::Resolved
+            } else {
+                AlertState::Firing
+            },
+            fired_unix_ms: to_unix_ms(alert.fired_at),
+            resolved_unix_ms: alert.resolved_at.map(to_unix_ms),
+            context: stored.context,
+            notifications_suppressed: stored.notifications_suppressed,
+            acknowledged_at_unix_ms: alert.acknowledged_at_unix_ms,
+            acknowledged_by: alert.acknowledged_by,
+            snoozed_until_unix_ms: alert.snoozed_until_unix_ms,
+        })
+    }
+
+    fn action_entry(row: ActionLogRow) -> Result<ActionLogEntry, PersistenceError> {
+        let json = row
+            .record
+            .context_json
+            .as_deref()
+            .ok_or(PersistenceError::MissingAction(row.id))?;
+        let (action, rule_id, outcome) = match serde_json::from_str(json)? {
+            StoredAction::Current(action) => (action, row.record.rule_id, row.record.outcome),
+            StoredAction::Packed {
+                rule_id,
+                action,
+                outcome,
+            } => (action, rule_id, outcome),
+        };
+        Ok(ActionLogEntry {
+            id: row.id,
+            rule_id,
+            app_identity_id: row.record.app_identity_id,
+            action,
+            outcome,
+            dispatched_unix_ms: row.record.fired_at_unix_ms,
+        })
+    }
+}
+
+#[async_trait]
+impl AlertsPersistence for StoreAlertsPersistence {
+    async fn record_fired(
+        &self,
+        rule_id: &str,
+        severity: Severity,
+        context: &AlertContext,
+        fired_unix_ms: UnixMs,
+        notifications_suppressed: bool,
+    ) -> Result<i64, PersistenceError> {
+        let context_json = serde_json::to_string(&PersistedContext {
+            context,
+            notifications_suppressed,
+        })?;
+        let id = self
+            .repo
+            .fire(NewAlert {
+                rule_id: rule_id.to_string(),
+                fired_at: from_unix_ms(fired_unix_ms),
+                severity: severity_label(severity).to_string(),
+                context_json: Some(context_json),
+            })
+            .await?;
+        Ok(id)
+    }
+
+    async fn record_resolved(
+        &self,
+        alert_id: i64,
+        resolved_unix_ms: UnixMs,
+    ) -> Result<(), PersistenceError> {
+        self.repo
+            .resolve(alert_id, from_unix_ms(resolved_unix_ms))
+            .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ActionsAudit for StoreAlertsPersistence {
+    async fn log_action(&self, entry: AuditedAction) -> Result<(), PersistenceError> {
+        self.repo
+            .record_action(ActionLogRecord {
+                context_json: Some(serde_json::to_string(&entry.action)?),
+                action_kind: action_kind_label(&entry.action).to_string(),
+                rule_id: entry.rule_id,
+                app_identity_id: entry.app_identity_id,
+                fired_at_unix_ms: entry.dispatched_unix_ms,
+                outcome: entry.outcome,
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+fn from_unix_ms(ms: UnixMs) -> Timestamp {
+    Timestamp::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
+fn to_unix_ms(ts: Timestamp) -> UnixMs {
+    (ts.unix_timestamp_nanos() / 1_000_000) as UnixMs
+}
+
+fn severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Info => "info",
+        Severity::Warning => "warning",
+        Severity::Critical => "critical",
+    }
+}
+
+fn severity_from_label(label: &str) -> Severity {
+    match label {
+        "critical" => Severity::Critical,
+        "warning" => Severity::Warning,
+        _ => Severity::Info,
+    }
+}
+
+fn action_kind_label(action: &Action) -> &'static str {
+    match action {
+        Action::Notify { .. } => "notify",
+    }
+}
+
+#[derive(Serialize)]
+struct PersistedContext<'a> {
+    context: &'a AlertContext,
+    notifications_suppressed: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StoredContext {
+    context: AlertContext,
+    notifications_suppressed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredAction {
+    Current(Action),
+    Packed {
+        rule_id: Option<String>,
+        action: Action,
+        outcome: ActionOutcome,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::test_support::TempStore;
+    use std::collections::BTreeMap;
+    use uplink_proto::query::TimeRange;
+
+    fn context() -> AlertContext {
+        AlertContext {
+            summary: "endpoint down".into(),
+            dedup_key: "r1|t1".into(),
+            details: BTreeMap::new(),
+        }
+    }
+
+    fn all() -> EventQuery {
+        EventQuery::new(TimeRange::new(0, i64::MAX), 100)
+    }
+
+    #[tokio::test]
+    async fn fires_resolves_and_lists_alerts_by_state() {
+        let temp = TempStore::open().await;
+        let persistence = StoreAlertsPersistence::new(temp.store.alerts());
+        let resolved = persistence
+            .record_fired("r1", Severity::Warning, &context(), 1_000, false)
+            .await
+            .expect("record fired");
+        persistence
+            .record_resolved(resolved, 2_000)
+            .await
+            .expect("record resolved");
+        let firing = persistence
+            .record_fired("r2", Severity::Critical, &context(), 3_000, true)
+            .await
+            .expect("record fired");
+
+        let record = persistence
+            .record(resolved)
+            .unwrap()
+            .expect("record exists");
+        assert_eq!(record.state, AlertState::Resolved);
+        assert_eq!(
+            (record.fired_unix_ms, record.resolved_unix_ms),
+            (1_000, Some(2_000))
+        );
+        assert_eq!(record.severity, Severity::Warning);
+        assert_eq!(record.context, context());
+
+        let ids = |state| -> Vec<i64> {
+            persistence
+                .alerts(all(), state)
+                .unwrap()
+                .into_iter()
+                .map(|alert| alert.id)
+                .collect()
+        };
+        assert_eq!(ids(None), vec![firing, resolved]);
+        assert_eq!(ids(Some(AlertState::Resolved)), vec![resolved]);
+        assert_eq!(ids(Some(AlertState::Firing)), vec![firing]);
+        assert_eq!(
+            persistence.alerts(all(), Some(AlertState::Firing)).unwrap()[0],
+            persistence.record(firing).unwrap().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn acknowledgement_and_snooze_read_back_and_their_audits_stay_out_of_the_actions_log() {
+        let temp = TempStore::open().await;
+        let persistence = StoreAlertsPersistence::new(temp.store.alerts());
+        let id = persistence
+            .record_fired("r1", Severity::Warning, &context(), 1_000, false)
+            .await
+            .unwrap();
+        persistence
+            .acknowledge(id, 1_500, Some("S-1-5-21-7".into()))
+            .await
+            .unwrap();
+        persistence.snooze(id, Some(9_000)).await.unwrap();
+
+        let record = persistence.record(id).unwrap().unwrap();
+        assert_eq!(
+            (
+                record.acknowledged_at_unix_ms,
+                record.acknowledged_by.as_deref(),
+                record.snoozed_until_unix_ms
+            ),
+            (Some(1_500), Some("S-1-5-21-7"), Some(9_000))
+        );
+        assert_eq!(
+            persistence.suppressions(10_000).unwrap(),
+            vec![record.clone()]
+        );
+
+        persistence
+            .audit_suppression(
+                "acknowledge",
+                &record,
+                1_500,
+                serde_json::json!({ "alert_id": id }),
+            )
+            .await
+            .unwrap();
+        assert!(persistence.actions_log(all()).unwrap().is_empty());
+        let audits = temp
+            .store
+            .alerts()
+            .query_actions(Some("r1"), Some("acknowledge"), StoreBridge::rows(all()))
+            .unwrap();
+        assert_eq!(audits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn audited_actions_read_back_with_rule_id_and_outcome() {
+        let temp = TempStore::open().await;
+        let persistence = StoreAlertsPersistence::new(temp.store.alerts());
+        let desktop = Action::Notify {
+            channel_id: "desktop".into(),
+        };
+        let failed = ActionOutcome::Failed {
+            reason: "webhook 500".into(),
+        };
+        for (rule_id, outcome, ms) in [
+            (Some("r1"), ActionOutcome::Succeeded, 1_000),
+            (None, failed.clone(), 2_000),
+        ] {
+            persistence
+                .log_action(AuditedAction {
+                    rule_id: rule_id.map(str::to_string),
+                    app_identity_id: None,
+                    action: desktop.clone(),
+                    outcome,
+                    dispatched_unix_ms: ms,
+                })
+                .await
+                .expect("log action");
+        }
+        temp.store
+            .writer()
+            .submit(|tx| {
+                tx.execute(
+                    "INSERT INTO actions_log (action_kind, fired_at_unix_ms, context_json) VALUES ('notify', 3000, ?1)",
+                    [r#"{"rule_id":"legacy","action":{"Notify":{"channel_id":"hook"}},"outcome":{"Failed":{"reason":"timeout"}}}"#],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("packed legacy row");
+
+        let entries: Vec<_> = persistence
+            .actions_log(all())
+            .unwrap()
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.rule_id,
+                    entry.action,
+                    entry.outcome,
+                    entry.dispatched_unix_ms,
+                )
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    Some("legacy".into()),
+                    Action::Notify {
+                        channel_id: "hook".into()
+                    },
+                    ActionOutcome::Failed {
+                        reason: "timeout".into()
+                    },
+                    3_000
+                ),
+                (None, desktop.clone(), failed, 2_000),
+                (Some("r1".into()), desktop, ActionOutcome::Succeeded, 1_000),
+            ]
+        );
+        let rule_ids: Vec<Option<String>> = temp
+            .store
+            .alerts()
+            .query_actions(Some("r1"), None, StoreBridge::rows(all()))
+            .unwrap()
+            .into_iter()
+            .map(|row| row.record.rule_id)
+            .collect();
+        assert_eq!(
+            rule_ids,
+            vec![Some("r1".into())],
+            "rule_id is a real column"
+        );
+    }
+}

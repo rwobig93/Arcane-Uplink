@@ -1,0 +1,752 @@
+//! [`WindowsNetworkMonitor`]: the network pillar's collector and backend on
+//! Windows. Picks a source (see [`super::select`]), folds its events into a
+//! [`FlowAggregator`], publishes a [`LiveView`] every `live_interval_ms`,
+//! persists 1-minute rollups every `rollup_interval_secs` and emits
+//! `AppIdentity` rows plus activity signals.
+
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
+use tokio::task::JoinHandle;
+use tokio::time::{Interval, MissedTickBehavior};
+use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
+use uplink_core::identity::{AppIdentity, ProcessKey};
+use uplink_proto::alerts::AlertInput;
+use uplink_proto::error::RemoteError;
+use uplink_proto::network::{
+    Command, ConfigureCommand, Event, FlowRollup, LiveView, NetworkCapabilities, NetworkSettings,
+    ReadCommand, Response, Topic, Transport, MIN_LIVE_INTERVAL_MS, PILLAR,
+};
+use uplink_proto::query::UnixMs;
+
+use super::super::common::{
+    DnsObservation, DnsObserver, FlowAggregator, FlowCounters, FlowEvent, FlowPersistence,
+    FlowSource,
+};
+use super::attribution::{unresolved_app_ref, AppAttributor};
+use super::etw::{EtwDnsObserver, EtwFlowSource, EtwSession, SESSION_NAME};
+use super::events::unix_now_ms;
+use super::hosts::HostResolver;
+use super::live::{ActivityDetector, LiveViewBuilder};
+use super::select::{SourceKind, SourceSelector};
+use super::table::TableFlowSource;
+use crate::error::PersistError;
+use crate::service::{
+    settings_key, AlertSink, BackendContext, Enricher, PillarBackend, PillarBuildContext,
+    SettingsStore,
+};
+
+pub const COLLECTOR_NAME: &str = "network.windows";
+
+const FLOW_CHANNEL_CAPACITY: usize = 65_536;
+const DNS_CHANNEL_CAPACITY: usize = 4_096;
+const EVENT_BURST: usize = 4_096;
+
+#[derive(Debug, Clone)]
+pub struct MonitorOptions {
+    pub session_name: String,
+    pub table_poll_interval: Duration,
+    /// Resolve Authenticode signers (cached, off the event path).
+    pub resolve_signers: bool,
+}
+
+impl Default for MonitorOptions {
+    fn default() -> Self {
+        Self {
+            session_name: SESSION_NAME.to_string(),
+            table_poll_interval: TableFlowSource::DEFAULT_POLL_INTERVAL,
+            resolve_signers: true,
+        }
+    }
+}
+
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn empty_live(capabilities: &NetworkCapabilities) -> LiveView {
+    LiveView {
+        ts_unix_ms: unix_now_ms(),
+        window_ms: 0,
+        apps: Vec::new(),
+        flows: Vec::new(),
+        capabilities: capabilities.clone(),
+    }
+}
+
+fn normalize_settings(mut settings: NetworkSettings) -> NetworkSettings {
+    settings.live_interval_ms = settings.live_interval_ms.max(MIN_LIVE_INTERVAL_MS);
+    settings.rollup_interval_secs = settings.rollup_interval_secs.max(1);
+    settings
+}
+
+/// Interval whose first tick is one period from now.
+fn delayed_interval(period: Duration) -> Interval {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    interval
+}
+
+struct State {
+    live: LiveView,
+    capabilities: NetworkCapabilities,
+    note: Option<String>,
+    last_health: Option<CollectorHealth>,
+}
+
+enum ActiveSource {
+    Etw {
+        flows: EtwFlowSource,
+        dns: EtwDnsObserver,
+    },
+    Table(TableFlowSource),
+}
+
+struct Running {
+    source: ActiveSource,
+    stop: watch::Sender<bool>,
+    pump: JoinHandle<()>,
+}
+
+struct Inner {
+    privilege_mode: PrivilegeMode,
+    options: MonitorOptions,
+    store: Arc<dyn FlowPersistence>,
+    settings_store: Arc<dyn SettingsStore>,
+    enricher: Arc<dyn Enricher>,
+    alerts: AlertSink,
+    selector: SourceSelector,
+    etw: Arc<EtwSession>,
+    settings: RwLock<NetworkSettings>,
+    state: RwLock<State>,
+    events: broadcast::Sender<Event>,
+    running: AsyncMutex<Option<Running>>,
+}
+
+impl Inner {
+    fn health(&self) -> CollectorHealth {
+        let state = read(&self.state);
+        self.selector
+            .health(&state.capabilities, state.note.as_deref())
+    }
+
+    /// Forwards health transitions to the alert engine.
+    fn emit_health(&self) {
+        let health = self.health();
+        let changed = {
+            let mut state = write(&self.state);
+            let changed = state.last_health.as_ref() != Some(&health);
+            state.last_health = Some(health.clone());
+            changed
+        };
+        if changed {
+            self.alerts.emit(AlertInput::CollectorHealth {
+                collector: COLLECTOR_NAME.to_string(),
+                health,
+                ts_unix_ms: unix_now_ms(),
+            });
+        }
+    }
+
+    fn set_capabilities(&self, capabilities: NetworkCapabilities, note: Option<String>) {
+        let changed = {
+            let mut state = write(&self.state);
+            let changed = state.capabilities != capabilities;
+            state.capabilities = capabilities.clone();
+            state.note = note;
+            changed
+        };
+        if changed {
+            let _ = self.events.send(Event::CapabilitiesChanged(capabilities));
+        }
+    }
+}
+
+/// Network collector + backend for Windows.
+#[derive(Clone)]
+pub struct WindowsNetworkMonitor {
+    inner: Arc<Inner>,
+}
+
+impl WindowsNetworkMonitor {
+    pub fn new(
+        ctx: &PillarBuildContext,
+        store: Arc<dyn FlowPersistence>,
+        options: MonitorOptions,
+    ) -> Self {
+        let (events, _) = broadcast::channel(1_024);
+        let capabilities = NetworkCapabilities::unavailable("not started");
+        Self {
+            inner: Arc::new(Inner {
+                privilege_mode: ctx.privilege_mode,
+                etw: EtwSession::new(options.session_name.clone()),
+                options,
+                store,
+                settings_store: Arc::clone(&ctx.settings),
+                enricher: Arc::clone(&ctx.enricher),
+                alerts: ctx.alerts.clone(),
+                selector: SourceSelector,
+                settings: RwLock::new(NetworkSettings::default()),
+                state: RwLock::new(State {
+                    live: empty_live(&capabilities),
+                    capabilities,
+                    note: None,
+                    last_health: None,
+                }),
+                events,
+                running: AsyncMutex::new(None),
+            }),
+        }
+    }
+
+    pub fn capabilities(&self) -> NetworkCapabilities {
+        read(&self.inner.state).capabilities.clone()
+    }
+
+    pub fn live_view(&self) -> LiveView {
+        read(&self.inner.state).live.clone()
+    }
+
+    pub fn etw_session(&self) -> &Arc<EtwSession> {
+        &self.inner.etw
+    }
+
+    async fn start_table(
+        &self,
+        reason: Option<String>,
+        events: mpsc::Sender<FlowEvent>,
+    ) -> Result<(ActiveSource, NetworkCapabilities), CollectorError> {
+        let reason = reason.unwrap_or_else(|| SourceSelector::UNPRIVILEGED_REASON.to_string());
+        let table = TableFlowSource::new(reason, self.inner.options.table_poll_interval);
+        table
+            .start(events)
+            .await
+            .map_err(|err| CollectorError::StartFailed {
+                name: COLLECTOR_NAME.to_string(),
+                reason: err.to_string(),
+            })?;
+        let capabilities = table.capabilities();
+        Ok((ActiveSource::Table(table), capabilities))
+    }
+}
+
+#[async_trait]
+impl Collector for WindowsNetworkMonitor {
+    fn name(&self) -> &str {
+        COLLECTOR_NAME
+    }
+
+    fn privilege_mode(&self) -> PrivilegeMode {
+        self.inner.privilege_mode
+    }
+
+    async fn start(&self) -> Result<(), CollectorError> {
+        let inner = &self.inner;
+        let mut running = inner.running.lock().await;
+        if running.is_some() {
+            return Err(CollectorError::StartFailed {
+                name: COLLECTOR_NAME.to_string(),
+                reason: "already running".to_string(),
+            });
+        }
+        let mut notes = Vec::new();
+        let settings = match inner
+            .settings_store
+            .load_or_default::<NetworkSettings>(&settings_key(PILLAR, "settings"))
+            .await
+        {
+            Ok(settings) => normalize_settings(settings),
+            Err(err) => {
+                notes.push(format!("settings unavailable, using defaults ({err})"));
+                NetworkSettings::default()
+            }
+        };
+        *write(&inner.settings) = settings;
+        let known = match inner.store.known_app_ids().await {
+            Ok(ids) => ids,
+            Err(err) => {
+                notes.push(format!("known apps unavailable ({err})"));
+                Vec::new()
+            }
+        };
+
+        let (flow_tx, flow_rx) = mpsc::channel(FLOW_CHANNEL_CAPACITY);
+        let (dns_tx, dns_rx) = mpsc::channel(DNS_CHANNEL_CAPACITY);
+        let selection = inner.selector.initial(inner.privilege_mode);
+        let (source, capabilities) = match selection.kind {
+            SourceKind::Etw => {
+                let flows = EtwFlowSource::new(Arc::clone(&inner.etw));
+                match flows.start(flow_tx.clone()).await {
+                    Ok(()) => {
+                        let dns = EtwDnsObserver::new(Arc::clone(&inner.etw));
+                        if let Err(err) = dns.start(dns_tx.clone()).await {
+                            notes.push(format!("DNS-Client observer unavailable ({err})"));
+                        }
+                        let capabilities = flows.capabilities();
+                        (ActiveSource::Etw { flows, dns }, capabilities)
+                    }
+                    Err(err) => {
+                        let fallback = inner.selector.after_etw_failure(&err);
+                        self.start_table(fallback.degraded_reason, flow_tx.clone())
+                            .await?
+                    }
+                }
+            }
+            SourceKind::ConnectionTable => {
+                self.start_table(selection.degraded_reason, flow_tx.clone())
+                    .await?
+            }
+        };
+        let uses_etw = matches!(source, ActiveSource::Etw { .. });
+        let note = (!notes.is_empty()).then(|| notes.join("; "));
+        write(&inner.state).live = empty_live(&capabilities);
+        inner.set_capabilities(capabilities, note);
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let pump = Pump {
+            inner: Arc::clone(inner),
+            aggregator: FlowAggregator::default(),
+            hosts: HostResolver::default(),
+            attributor: Some(AppAttributor::windows(inner.options.resolve_signers)),
+            detector: ActivityDetector::new(known),
+            static_notes: notes,
+            persist_errors: 0,
+            last_persist_error: None,
+            uses_etw,
+            _keepalive: (flow_tx, dns_tx),
+        };
+        let handle = tokio::spawn(pump.run(flow_rx, dns_rx, stop_rx));
+        *running = Some(Running {
+            source,
+            stop: stop_tx,
+            pump: handle,
+        });
+        drop(running);
+        inner.emit_health();
+        Ok(())
+    }
+
+    async fn stop(&self) -> Result<(), CollectorError> {
+        let Some(running) = self.inner.running.lock().await.take() else {
+            return Ok(());
+        };
+        let mut first_error = None;
+        match &running.source {
+            ActiveSource::Etw { flows, dns } => {
+                if let Err(err) = dns.stop().await {
+                    first_error.get_or_insert(err);
+                }
+                if let Err(err) = flows.stop().await {
+                    first_error.get_or_insert(err);
+                }
+            }
+            ActiveSource::Table(table) => {
+                if let Err(err) = table.stop().await {
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        let _ = running.stop.send(true);
+        let _ = running.pump.await;
+        let capabilities = NetworkCapabilities::unavailable("stopped");
+        write(&self.inner.state).live = empty_live(&capabilities);
+        self.inner.set_capabilities(capabilities, None);
+        self.inner.emit_health();
+        match first_error {
+            None => Ok(()),
+            Some(err) => Err(CollectorError::StopFailed {
+                name: COLLECTOR_NAME.to_string(),
+                reason: err.to_string(),
+            }),
+        }
+    }
+
+    fn health(&self) -> CollectorHealth {
+        self.inner.health()
+    }
+}
+
+#[async_trait]
+impl PillarBackend for WindowsNetworkMonitor {
+    type Command = Command;
+    type Topic = Topic;
+
+    async fn handle(
+        &self,
+        command: Command,
+        _ctx: &BackendContext,
+    ) -> Result<Response, RemoteError> {
+        let inner = &self.inner;
+        match command {
+            Command::Read(ReadCommand::Live) => Ok(Response::Live(self.live_view())),
+            Command::Read(ReadCommand::Flows {
+                query,
+                app_identity_id,
+            }) => Ok(Response::Flows(
+                inner.store.query_flows(query, app_identity_id).await?,
+            )),
+            Command::Read(ReadCommand::TrafficHistory {
+                app_identity_id,
+                query,
+            }) => Ok(Response::TrafficHistory(
+                inner.store.traffic_history(app_identity_id, query).await?,
+            )),
+            Command::Read(ReadCommand::Capabilities) => {
+                Ok(Response::Capabilities(self.capabilities()))
+            }
+            Command::Read(ReadCommand::Settings) => {
+                Ok(Response::Settings(read(&inner.settings).clone()))
+            }
+            Command::Configure(ConfigureCommand::SetSettings(settings)) => {
+                let settings = normalize_settings(settings);
+                inner
+                    .settings_store
+                    .save_typed(&settings_key(PILLAR, "settings"), &settings)
+                    .await?;
+                *write(&inner.settings) = settings;
+                Ok(Response::Ack)
+            }
+        }
+    }
+
+    async fn subscribe(
+        &self,
+        topic: Topic,
+        _ctx: &BackendContext,
+    ) -> Result<mpsc::Receiver<Event>, RemoteError> {
+        match topic {
+            Topic::Live { interval_ms } => {
+                let (tx, rx) = mpsc::channel(4);
+                let inner = Arc::clone(&self.inner);
+                let period =
+                    Duration::from_millis(u64::from(interval_ms.max(MIN_LIVE_INTERVAL_MS)));
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(period);
+                    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    loop {
+                        tokio::select! {
+                            _ = tx.closed() => break,
+                            _ = tick.tick() => {
+                                let view = read(&inner.state).live.clone();
+                                if tx.send(Event::Live(view)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                Ok(rx)
+            }
+            Topic::Activity => {
+                let (tx, rx) = mpsc::channel(256);
+                let mut events = self.inner.events.subscribe();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = tx.closed() => break,
+                            received = events.recv() => match received {
+                                Ok(event) => {
+                                    if tx.send(event).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            },
+                        }
+                    }
+                });
+                Ok(rx)
+            }
+        }
+    }
+}
+
+/// Single task owning aggregation state.
+struct Pump {
+    inner: Arc<Inner>,
+    aggregator: FlowAggregator,
+    hosts: HostResolver,
+    /// `None` only while moved into a blocking attribution call.
+    attributor: Option<AppAttributor>,
+    detector: ActivityDetector,
+    static_notes: Vec<String>,
+    persist_errors: u64,
+    last_persist_error: Option<String>,
+    uses_etw: bool,
+    /// Keeps both channels open for the pump's lifetime.
+    _keepalive: (mpsc::Sender<FlowEvent>, mpsc::Sender<DnsObservation>),
+}
+
+impl Pump {
+    fn intervals(&self) -> (u32, u32) {
+        let settings = read(&self.inner.settings);
+        (settings.live_interval_ms, settings.rollup_interval_secs)
+    }
+
+    async fn run(
+        mut self,
+        mut flows: mpsc::Receiver<FlowEvent>,
+        mut dns: mpsc::Receiver<DnsObservation>,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        let (mut live_ms, mut rollup_secs) = self.intervals();
+        let mut live_tick = delayed_interval(Duration::from_millis(u64::from(live_ms)));
+        let mut rollup_tick = delayed_interval(Duration::from_secs(u64::from(rollup_secs)));
+        let mut window_start = Instant::now();
+        loop {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        break;
+                    }
+                }
+                Some(event) = flows.recv() => {
+                    self.aggregator.record(event);
+                    for _ in 0..EVENT_BURST {
+                        match flows.try_recv() {
+                            Ok(event) => self.aggregator.record(event),
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Some(observation) = dns.recv() => self.hosts.observe_dns(&observation),
+                _ = live_tick.tick() => {
+                    let window_ms = u32::try_from(window_start.elapsed().as_millis())
+                        .unwrap_or(u32::MAX)
+                        .max(1);
+                    window_start = Instant::now();
+                    self.flush_live(window_ms).await;
+                    let (new_live, new_rollup) = self.intervals();
+                    if new_live != live_ms {
+                        live_ms = new_live;
+                        live_tick = delayed_interval(Duration::from_millis(u64::from(live_ms)));
+                    }
+                    if new_rollup != rollup_secs {
+                        rollup_secs = new_rollup;
+                        rollup_tick =
+                            delayed_interval(Duration::from_secs(u64::from(rollup_secs)));
+                    }
+                }
+                _ = rollup_tick.tick() => self.flush_rollups(false).await,
+            }
+        }
+        while let Ok(event) = flows.try_recv() {
+            self.aggregator.record(event);
+        }
+        self.flush_rollups(true).await;
+    }
+
+    fn app_ref(&self, key: &ProcessKey) -> uplink_proto::network::AppRef {
+        self.attributor
+            .as_ref()
+            .and_then(|attributor| attributor.get(key))
+            .map(|attribution| attribution.app.clone())
+            .unwrap_or_else(|| unresolved_app_ref(key))
+    }
+
+    /// Attributes unknown keys on a blocking thread and upserts new
+    /// identities.
+    async fn attribute(&mut self, keys: HashSet<ProcessKey>) {
+        let missing: Vec<ProcessKey> = keys
+            .into_iter()
+            .filter(|key| {
+                self.attributor
+                    .as_ref()
+                    .is_some_and(|attributor| attributor.get(key).is_none())
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let Some(mut attributor) = self.attributor.take() else {
+            return;
+        };
+        let joined = tokio::task::spawn_blocking(move || {
+            let created = attributor.resolve_all(missing, Instant::now());
+            (attributor, created)
+        })
+        .await;
+        let created = match joined {
+            Ok((attributor, created)) => {
+                self.attributor = Some(attributor);
+                created
+            }
+            Err(_) => {
+                self.attributor = Some(AppAttributor::windows(self.inner.options.resolve_signers));
+                Vec::new()
+            }
+        };
+        for identity in created {
+            self.persist_identity(identity).await;
+        }
+    }
+
+    async fn persist_identity(&mut self, identity: AppIdentity) {
+        if let Err(err) = self.inner.store.upsert_identity(identity).await {
+            self.note_persist_error(err);
+        }
+    }
+
+    fn note_persist_error(&mut self, err: PersistError) {
+        self.persist_errors += 1;
+        self.last_persist_error = Some(err.to_string());
+    }
+
+    fn refresh_capabilities(&mut self) -> NetworkCapabilities {
+        let mut notes = self.static_notes.clone();
+        let mut capabilities = read(&self.inner.state).capabilities.clone();
+        if self.uses_etw {
+            match self.inner.etw.refresh_stats() {
+                Ok(stats) => {
+                    capabilities.events_lost = u64::from(stats.events_lost);
+                    if stats.real_time_buffers_lost > 0 {
+                        notes.push(format!(
+                            "ETW real-time buffers lost: {}",
+                            stats.real_time_buffers_lost
+                        ));
+                    }
+                }
+                Err(err) => notes.push(format!("ETW session stats unavailable ({err})")),
+            }
+            let counters = self.inner.etw.counters();
+            if counters.decode_errors > 0 {
+                notes.push(format!("ETW decode errors: {}", counters.decode_errors));
+            }
+            if counters.channel_dropped > 0 {
+                notes.push(format!(
+                    "events dropped (queue full): {}",
+                    counters.channel_dropped
+                ));
+            }
+            capabilities.dns_names_available = self.inner.etw.dns_attached();
+        }
+        if self.aggregator.dropped_events() > 0 {
+            notes.push(format!(
+                "events dropped (flow cap): {}",
+                self.aggregator.dropped_events()
+            ));
+        }
+        if self.persist_errors > 0 {
+            notes.push(format!(
+                "persistence errors: {} (last: {})",
+                self.persist_errors,
+                self.last_persist_error.as_deref().unwrap_or("")
+            ));
+        }
+        if self.inner.alerts.dropped() > 0 {
+            notes.push(format!(
+                "alert inputs dropped: {}",
+                self.inner.alerts.dropped()
+            ));
+        }
+        let note = (!notes.is_empty()).then(|| notes.join("; "));
+        self.inner.set_capabilities(capabilities.clone(), note);
+        capabilities
+    }
+
+    async fn flush_live(&mut self, window_ms: u32) {
+        let now = unix_now_ms();
+        let flows = self.aggregator.drain_live();
+        self.attribute(flows.iter().map(|(key, _)| key.process).collect())
+            .await;
+        self.hosts.purge_expired(now);
+        let needs_enrichment = self
+            .hosts
+            .needs_enrichment(flows.iter().map(|(key, _)| key.remote_ip));
+        if !needs_enrichment.is_empty() {
+            let results = self.inner.enricher.enrich(&needs_enrichment).await;
+            for (ip, result) in needs_enrichment.iter().zip(results) {
+                self.hosts.record_enrichment(*ip, result);
+            }
+        }
+        let capabilities = self.refresh_capabilities();
+        let view = LiveViewBuilder.build(
+            &flows,
+            |key| self.app_ref(key),
+            &self.hosts,
+            &capabilities,
+            window_ms,
+            now,
+        );
+        let settings = read(&self.inner.settings).clone();
+        let activity = self.detector.detect(&view, &settings);
+        write(&self.inner.state).live = view;
+        for event in activity {
+            let _ = self.inner.events.send(Event::Activity(event.clone()));
+            self.inner.alerts.emit(AlertInput::Network(event));
+        }
+        self.inner.emit_health();
+    }
+
+    async fn flush_rollups(&mut self, all: bool) {
+        let now = unix_now_ms();
+        let buckets = if all {
+            self.aggregator.drain_all()
+        } else {
+            self.aggregator.drain_completed(now)
+        };
+        if buckets.is_empty() {
+            return;
+        }
+        self.attribute(buckets.iter().map(|bucket| bucket.key.process).collect())
+            .await;
+        let bytes = read(&self.inner.state).capabilities.byte_counts_available;
+        type RowKey = (UnixMs, String, Transport, IpAddr, u16);
+        let mut merged: HashMap<RowKey, FlowCounters> = HashMap::new();
+        let mut apps: HashMap<String, ProcessKey> = HashMap::new();
+        for bucket in &buckets {
+            let app_id = self.app_ref(&bucket.key.process).app_identity_id;
+            apps.entry(app_id.clone()).or_insert(bucket.key.process);
+            merged
+                .entry((
+                    bucket.bucket_start_unix_ms,
+                    app_id,
+                    bucket.key.transport,
+                    bucket.key.remote_ip,
+                    bucket.key.remote_port,
+                ))
+                .or_default()
+                .merge(&bucket.counters);
+        }
+        let rows: Vec<FlowRollup> = merged
+            .into_iter()
+            .map(
+                |((bucket_start_unix_ms, app_identity_id, transport, ip, port), counters)| {
+                    FlowRollup {
+                        bucket_start_unix_ms,
+                        app_identity_id,
+                        transport,
+                        remote: self.hosts.endpoint(ip, port, now),
+                        bytes_sent: bytes.then_some(counters.bytes_sent),
+                        bytes_recv: bytes.then_some(counters.bytes_recv),
+                        connection_count: counters.connections,
+                    }
+                },
+            )
+            .collect();
+        if let Err(err) = self.inner.store.record_rollups(rows).await {
+            self.note_persist_error(err);
+        }
+        let seen_at = uplink_core::time::now();
+        let identities: Vec<AppIdentity> = apps
+            .values()
+            .filter_map(|key| {
+                let mut identity = self.attributor.as_ref()?.get(key)?.identity.clone();
+                identity.last_seen = seen_at;
+                Some(identity)
+            })
+            .collect();
+        for identity in identities {
+            self.persist_identity(identity).await;
+        }
+    }
+}

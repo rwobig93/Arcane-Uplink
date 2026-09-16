@@ -1,0 +1,216 @@
+//! [`FlowPersistence`] over `AppIdentityRepo` and `NetworkRepo`: identity
+//! upserts, rollups and reads; unknown byte counts stay `None`.
+
+use async_trait::async_trait;
+use uplink_collectors::error::PersistError;
+use uplink_collectors::network::common::FlowPersistence;
+use uplink_core::identity::AppIdentity;
+use uplink_proto::network::{FlowRollup, RemoteEndpoint, TrafficHistory, Transport};
+use uplink_proto::query::{EventQuery, HistoryQuery};
+use uplink_store::repos::app_identity::AppIdentityRepo;
+use uplink_store::repos::network::{FlowKey, FlowRow, NetworkRepo};
+
+use super::labels::{HostSourceColumn, StoreLabel};
+use super::StoreBridge;
+
+pub struct StoreFlowPersistence {
+    identities: AppIdentityRepo,
+    network: NetworkRepo,
+}
+
+impl StoreFlowPersistence {
+    pub fn new(identities: AppIdentityRepo, network: NetworkRepo) -> Self {
+        Self {
+            identities,
+            network,
+        }
+    }
+
+    fn row(rollup: FlowRollup) -> FlowRow {
+        FlowRow {
+            key: FlowKey {
+                app_identity_id: rollup.app_identity_id,
+                bucket_start_unix_ms: rollup.bucket_start_unix_ms,
+                proto: rollup.transport.store_label().to_string(),
+                remote_ip: Some(rollup.remote.ip),
+                remote_port: Some(rollup.remote.port),
+            },
+            remote_host: rollup.remote.host,
+            remote_host_source: HostSourceColumn::write(rollup.remote.host_source),
+            bytes_sent: rollup.bytes_sent,
+            bytes_recv: rollup.bytes_recv,
+            connection_count: rollup.connection_count,
+        }
+    }
+
+    fn rollup(row: FlowRow) -> Result<FlowRollup, PersistError> {
+        let (Some(ip), Some(port)) = (row.key.remote_ip, row.key.remote_port) else {
+            return Err(PersistError(format!(
+                "flow row for app '{}' has no remote endpoint",
+                row.key.app_identity_id
+            )));
+        };
+        Ok(FlowRollup {
+            bucket_start_unix_ms: row.key.bucket_start_unix_ms,
+            transport: Transport::from_store_label(&row.key.proto)?,
+            // The store has no geo/ASN columns, so a rollup read back from
+            // disk reports them unknown rather than stale or zero-filled.
+            remote: RemoteEndpoint::new(
+                ip,
+                port,
+                row.remote_host,
+                HostSourceColumn::read(row.remote_host_source.as_deref())?,
+            ),
+            app_identity_id: row.key.app_identity_id,
+            bytes_sent: row.bytes_sent,
+            bytes_recv: row.bytes_recv,
+            connection_count: row.connection_count,
+        })
+    }
+}
+
+#[async_trait]
+impl FlowPersistence for StoreFlowPersistence {
+    async fn upsert_identity(&self, identity: AppIdentity) -> Result<(), PersistError> {
+        self.identities
+            .upsert(&identity)
+            .await
+            .map_err(StoreBridge::error)
+    }
+
+    async fn record_rollups(&self, rows: Vec<FlowRollup>) -> Result<(), PersistError> {
+        let rows = rows.into_iter().map(Self::row).collect();
+        self.network
+            .accumulate(rows)
+            .await
+            .map_err(StoreBridge::error)
+    }
+
+    async fn query_flows(
+        &self,
+        query: EventQuery,
+        app_identity_id: Option<String>,
+    ) -> Result<Vec<FlowRollup>, PersistError> {
+        self.network
+            .query_flows(StoreBridge::rows(query), app_identity_id.as_deref())
+            .map_err(StoreBridge::error)?
+            .into_iter()
+            .map(Self::rollup)
+            .collect()
+    }
+
+    async fn traffic_history(
+        &self,
+        app_identity_id: Option<String>,
+        query: HistoryQuery,
+    ) -> Result<TrafficHistory, PersistError> {
+        let series = self
+            .network
+            .traffic_history(
+                app_identity_id.as_deref(),
+                StoreBridge::range(query.range),
+                query.effective_max_points() as usize,
+            )
+            .map_err(StoreBridge::error)?;
+        Ok(TrafficHistory {
+            app_identity_id,
+            tx_bps: StoreBridge::points(series.tx_bps),
+            rx_bps: StoreBridge::points(series.rx_bps),
+        })
+    }
+
+    async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {
+        self.network.known_app_ids().map_err(StoreBridge::error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::test_support::TempStore;
+    use uplink_proto::network::HostSource;
+    use uplink_proto::query::{SeriesPoint, TimeRange};
+
+    fn rollup(identity: &AppIdentity, bucket: i64, bytes: Option<u64>) -> FlowRollup {
+        FlowRollup {
+            bucket_start_unix_ms: bucket,
+            app_identity_id: identity.id.clone(),
+            transport: Transport::Tcp,
+            remote: RemoteEndpoint::new([93, 184, 216, 34].into(), 443, None, HostSource::None),
+            bytes_sent: bytes,
+            bytes_recv: bytes,
+            connection_count: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn rollups_round_trip_and_unknown_bytes_are_never_zeroed() {
+        let temp = TempStore::open().await;
+        let flows = StoreFlowPersistence::new(temp.store.app_identities(), temp.store.network());
+        let a = AppIdentity::new("/usr/bin/a", None, None, uplink_core::time::now());
+        let b = AppIdentity::new("/usr/bin/b", None, None, uplink_core::time::now());
+        flows.upsert_identity(a.clone()).await.unwrap();
+        flows.upsert_identity(b.clone()).await.unwrap();
+
+        let known = FlowRollup {
+            remote: RemoteEndpoint::new(
+                "2606:4700::1111".parse().unwrap(),
+                853,
+                Some("one.one.one.one".into()),
+                HostSource::DnsObserved,
+            ),
+            ..rollup(&a, 0, Some(6_000))
+        };
+        let unknown = FlowRollup {
+            transport: Transport::Udp,
+            ..rollup(&a, 60_000, None)
+        };
+        let other_app = FlowRollup {
+            remote: RemoteEndpoint {
+                host: Some("rdns.example".into()),
+                host_source: HostSource::ReverseDns,
+                ..rollup(&b, 120_000, None).remote
+            },
+            ..rollup(&b, 120_000, Some(120))
+        };
+        flows
+            .record_rollups(vec![known.clone(), unknown.clone(), other_app.clone()])
+            .await
+            .unwrap();
+
+        let query = EventQuery::new(TimeRange::new(0, i64::MAX), 10);
+        assert_eq!(
+            flows.query_flows(query, None).await.unwrap(),
+            vec![other_app, unknown.clone(), known.clone()]
+        );
+        assert_eq!(
+            flows.query_flows(query, Some(a.id.clone())).await.unwrap(),
+            vec![unknown, known]
+        );
+
+        let history = flows
+            .traffic_history(
+                Some(a.id.clone()),
+                HistoryQuery::new(TimeRange::new(0, 180_000), 100),
+            )
+            .await
+            .unwrap();
+        let rate = SeriesPoint {
+            ts_unix_ms: 0,
+            value: 100.0,
+        };
+        assert_eq!(
+            history,
+            TrafficHistory {
+                app_identity_id: Some(a.id.clone()),
+                tx_bps: vec![rate],
+                rx_bps: vec![rate],
+            },
+            "the unknown-bytes bucket is omitted, not charted as 0"
+        );
+
+        let mut ids = vec![a.id, b.id];
+        ids.sort();
+        assert_eq!(flows.known_app_ids().await.unwrap(), ids);
+    }
+}

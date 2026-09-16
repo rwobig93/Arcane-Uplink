@@ -1,0 +1,920 @@
+//! `alerts` pillar: [`AlertsHub`] (engine, configuration persisted through the
+//! settings store, lifecycle and toast fan-out) and [`AlertsService`], its IPC
+//! service.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use parking_lot::RwLock;
+use serde::Serialize;
+use serde_json::json;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc, Mutex};
+use uplink_collectors::error::PersistError;
+use uplink_collectors::service::{settings_key, SettingsStore};
+use uplink_proto::alerts::{
+    AlertInput, AlertRecord, AlertState, ChannelConfig, ChannelView, Command, ConfigureCommand,
+    Event, QuietHours, ReadCommand, Response, Rule, Severity, ToastNotification, Topic, PILLAR,
+};
+use uplink_proto::error::{ErrorCode, RemoteError};
+use uplink_proto::transport::PeerCredentials;
+
+use super::lifecycle::AlertEvent;
+use super::local_clock::LocalClock;
+use super::notify::desktop::ToastSink;
+use super::notify::sender::HttpSender;
+use super::notify::{build_notifier, ChannelRegistry, Notifier, NotifierError};
+use super::persistence::{PersistenceError, StoreAlertsPersistence};
+use super::secrets::SecretStore;
+use super::AlertsPillar;
+use crate::authz::{AuthzDecision, ConsentGate};
+use crate::dispatch::{PillarService, RequestContext};
+use crate::runtime::persistence::StoreBridge;
+
+const RULES: &str = "rules";
+const CHANNELS: &str = "channels";
+const QUIET_HOURS: &str = "quiet_hours";
+const EVENT_BUFFER: usize = 64;
+
+/// Delivers toasts to UI sessions subscribed to `Topic::Toasts`.
+pub struct BroadcastToastSink {
+    tx: broadcast::Sender<ToastNotification>,
+}
+
+impl Default for BroadcastToastSink {
+    fn default() -> Self {
+        Self {
+            tx: broadcast::channel(EVENT_BUFFER).0,
+        }
+    }
+}
+
+impl ToastSink for BroadcastToastSink {
+    fn publish(&self, toast: ToastNotification) -> bool {
+        self.tx.send(toast).is_ok()
+    }
+}
+
+pub struct AlertsHubDeps {
+    pub persistence: StoreAlertsPersistence,
+    pub settings: Arc<dyn SettingsStore>,
+    pub secrets: Arc<dyn SecretStore>,
+    pub clock: Arc<LocalClock>,
+}
+
+pub struct AlertsHub {
+    pillar: AlertsPillar<StoreAlertsPersistence>,
+    persistence: Arc<StoreAlertsPersistence>,
+    settings: Arc<dyn SettingsStore>,
+    secrets: Arc<dyn SecretStore>,
+    channels: Arc<ChannelRegistry>,
+    channel_configs: RwLock<Vec<ChannelConfig>>,
+    sender: HttpSender,
+    toasts: Arc<BroadcastToastSink>,
+    lifecycle: broadcast::Sender<Event>,
+    config_lock: Mutex<()>,
+}
+
+impl AlertsHub {
+    /// Loads rules, channels and quiet hours from the settings store.
+    pub async fn load(deps: AlertsHubDeps) -> Result<Arc<Self>, PersistError> {
+        let rules: Vec<Rule> = deps.settings.load_or_default(&Self::key(RULES)).await?;
+        let configs: Vec<ChannelConfig> =
+            deps.settings.load_or_default(&Self::key(CHANNELS)).await?;
+        let quiet_hours: QuietHours = deps
+            .settings
+            .load_or_default(&Self::key(QUIET_HOURS))
+            .await?;
+        // Strict destination policy, bounded timeouts, no redirects (F2).
+        let sender = HttpSender::production()
+            .map_err(|err| PersistError(format!("building the notifier http client: {err}")))?;
+        let toasts = Arc::new(BroadcastToastSink::default());
+        let (channels, errors) = ChannelRegistry::from_configs(
+            &configs,
+            deps.secrets.as_ref(),
+            sender.clone(),
+            toasts.clone(),
+        )
+        .await;
+        for (channel_id, err) in errors {
+            tracing::warn!(%channel_id, %err, "alert channel unavailable");
+        }
+        let channels = Arc::new(channels);
+        let persistence = Arc::new(deps.persistence);
+        let hub = Self {
+            pillar: AlertsPillar::build(
+                rules,
+                quiet_hours,
+                persistence.clone(),
+                channels.clone(),
+                deps.clock,
+            ),
+            persistence,
+            settings: deps.settings,
+            secrets: deps.secrets,
+            channels,
+            channel_configs: RwLock::new(configs),
+            sender,
+            toasts,
+            lifecycle: broadcast::channel(EVENT_BUFFER).0,
+            config_lock: Mutex::new(()),
+        };
+        hub.restore_suppressions();
+        Ok(Arc::new(hub))
+    }
+
+    fn key(name: &str) -> String {
+        settings_key(PILLAR, name)
+    }
+
+    /// Re-applies acknowledgements and unexpired snoozes persisted before a
+    /// restart.
+    fn restore_suppressions(&self) {
+        let now = StoreBridge::now_unix_ms();
+        let records = match self.persistence.suppressions(now) {
+            Ok(records) => records,
+            Err(err) => {
+                tracing::warn!(%err, "alert acknowledgements and snoozes not restored");
+                return;
+            }
+        };
+        for record in records {
+            let key = &record.context.dedup_key;
+            if record.acknowledged_at_unix_ms.is_some() && record.state == AlertState::Firing {
+                self.pillar.acknowledge(key);
+            }
+            if let Some(until) = record.snoozed_until_unix_ms.filter(|until| *until > now) {
+                self.pillar.snooze(key, Some(until));
+            }
+        }
+    }
+
+    /// The alert an acknowledge/snooze command names.
+    fn suppression_target(&self, alert_id: i64) -> Result<AlertRecord, RemoteError> {
+        self.persistence
+            .record(alert_id)
+            .map_err(AlertsService::read_error)?
+            .ok_or_else(|| {
+                RemoteError::new(ErrorCode::BadRequest, format!("unknown alert {alert_id}"))
+            })
+    }
+
+    async fn audit_suppression(
+        &self,
+        action_kind: &str,
+        record: &AlertRecord,
+        at_unix_ms: i64,
+        context: serde_json::Value,
+    ) -> Result<(), RemoteError> {
+        self.persistence
+            .audit_suppression(action_kind, record, at_unix_ms, context)
+            .await
+            .map_err(AlertsService::read_error)
+    }
+
+    /// Evaluates one pillar input and publishes the resulting lifecycle events.
+    pub async fn handle_input(&self, input: &AlertInput) {
+        for event in self.pillar.handle_input(input).await {
+            match self.persistence.record(event.alert_id) {
+                Ok(Some(record)) => {
+                    let _ = self.lifecycle.send(if event.resolved {
+                        Event::Resolved(record)
+                    } else {
+                        Event::Fired(record)
+                    });
+                }
+                Ok(None) => tracing::warn!(alert_id = event.alert_id, "alert row missing"),
+                Err(err) => {
+                    tracing::warn!(alert_id = event.alert_id, %err, "failed to read alert row")
+                }
+            }
+        }
+    }
+
+    async fn save<T: Serialize + Sync>(&self, name: &str, value: &T) -> Result<(), RemoteError> {
+        Ok(self.settings.save_typed(&Self::key(name), value).await?)
+    }
+
+    fn channel_views(&self) -> Vec<ChannelView> {
+        self.channel_configs
+            .read()
+            .iter()
+            .map(|config| ChannelView {
+                config: config.clone(),
+                secret_set: self
+                    .secrets
+                    .get(&config.id)
+                    .is_ok_and(|secret| secret.is_some()),
+            })
+            .collect()
+    }
+
+    /// Re-creates one channel's notifier from its config and secret.
+    async fn rebuild_channel(&self, channel_id: &str) {
+        let config = self
+            .channel_configs
+            .read()
+            .iter()
+            .find(|config| config.id == channel_id && config.enabled)
+            .cloned();
+        let Some(config) = config else {
+            self.channels.remove(channel_id);
+            return;
+        };
+        match self.notifier_for(&config, None).await {
+            Ok(notifier) => self.channels.insert(channel_id, notifier),
+            Err(err) => {
+                tracing::warn!(%channel_id, %err, "alert channel unavailable");
+                self.channels.remove(channel_id);
+            }
+        }
+    }
+
+    /// The channel's stored configuration, if it has one.
+    fn channel_config(&self, channel_id: &str) -> Option<ChannelConfig> {
+        self.channel_configs
+            .read()
+            .iter()
+            .find(|config| config.id == channel_id)
+            .cloned()
+    }
+
+    /// Builds `config`'s notifier. `secret_override` is the secret being set
+    /// by the command in flight, so a new value is validated before it is
+    /// stored rather than after.
+    async fn notifier_for(
+        &self,
+        config: &ChannelConfig,
+        secret_override: Option<String>,
+    ) -> Result<Arc<dyn Notifier>, NotifierError> {
+        let secret = match secret_override {
+            Some(secret) => Some(secret),
+            None => self
+                .secrets
+                .get(&config.id)
+                .map_err(|err| NotifierError::Config(err.to_string()))?,
+        };
+        build_notifier(config, secret, self.sender.clone(), self.toasts.clone()).await
+    }
+
+    /// Save-time destination check (F2): refuses to persist a channel the
+    /// agent must not send to. Any other build failure - notably "no secret
+    /// set yet" - is not a reason to reject the configuration.
+    async fn check_destination(
+        &self,
+        config: &ChannelConfig,
+        secret_override: Option<String>,
+    ) -> Result<(), RemoteError> {
+        match self.notifier_for(config, secret_override).await {
+            Err(NotifierError::Destination(rejection)) => Err(RemoteError::new(
+                ErrorCode::BadRequest,
+                rejection.to_string(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    async fn test_channel(&self, channel_id: &str) -> Result<(), RemoteError> {
+        let notifier = self.channels.get(channel_id).ok_or_else(|| {
+            RemoteError::new(
+                ErrorCode::BadRequest,
+                format!("channel '{channel_id}' is not enabled or not ready"),
+            )
+        })?;
+        let now = uplink_core::time::now();
+        let event = AlertEvent {
+            alert_id: 0,
+            rule_id: "test".into(),
+            rule_name: "Test notification".into(),
+            severity: Severity::Info,
+            resolved: false,
+            summary: format!("Test notification for channel '{channel_id}'"),
+            details: BTreeMap::new(),
+            ts_unix_ms: (now.unix_timestamp_nanos() / 1_000_000) as i64,
+        };
+        notifier
+            .notify(&event)
+            .await
+            .map_err(|err| RemoteError::new(ErrorCode::Internal, err.to_string()))
+    }
+
+    /// `actor` identifies the requesting peer for acknowledgements and audits.
+    async fn configure(
+        &self,
+        command: ConfigureCommand,
+        actor: Option<String>,
+    ) -> Result<(), RemoteError> {
+        if let ConfigureCommand::TestChannel { channel_id } = &command {
+            return self.test_channel(channel_id).await;
+        }
+        let _guard = self.config_lock.lock().await;
+        match command {
+            ConfigureCommand::UpsertRule(rule) => {
+                let mut rules = self.pillar.rules();
+                match rules.iter_mut().find(|existing| existing.id == rule.id) {
+                    Some(existing) => *existing = rule,
+                    None => rules.push(rule),
+                }
+                self.save(RULES, &rules).await?;
+                self.pillar.set_rules(rules);
+            }
+            ConfigureCommand::DeleteRule { rule_id } => {
+                let mut rules = self.pillar.rules();
+                rules.retain(|rule| rule.id != rule_id);
+                self.save(RULES, &rules).await?;
+                self.pillar.set_rules(rules);
+            }
+            ConfigureCommand::UpsertChannel(config) => {
+                let channel_id = config.id.clone();
+                self.check_destination(&config, None).await?;
+                let mut configs = self.channel_configs.read().clone();
+                match configs
+                    .iter_mut()
+                    .find(|existing| existing.id == channel_id)
+                {
+                    Some(existing) => *existing = config,
+                    None => configs.push(config),
+                }
+                self.save(CHANNELS, &configs).await?;
+                *self.channel_configs.write() = configs;
+                self.rebuild_channel(&channel_id).await;
+            }
+            ConfigureCommand::DeleteChannel { channel_id } => {
+                let mut configs = self.channel_configs.read().clone();
+                configs.retain(|config| config.id != channel_id);
+                self.save(CHANNELS, &configs).await?;
+                *self.channel_configs.write() = configs;
+                self.channels.remove(&channel_id);
+                if let Err(err) = self.secrets.delete(&channel_id) {
+                    tracing::warn!(%channel_id, %err, "failed to delete channel secret");
+                }
+            }
+            ConfigureCommand::SetChannelSecret { channel_id, secret } => {
+                // For a webhook/Discord/Slack channel the secret *is* the
+                // destination, so it is validated before it is stored (F2).
+                if let Some(config) = self.channel_config(&channel_id) {
+                    self.check_destination(&config, Some(secret.0.clone()))
+                        .await?;
+                }
+                self.secrets.set(&channel_id, &secret.0).map_err(|err| {
+                    RemoteError::new(
+                        ErrorCode::Internal,
+                        format!("storing secret for channel '{channel_id}': {err}"),
+                    )
+                })?;
+                self.rebuild_channel(&channel_id).await;
+            }
+            ConfigureCommand::SetQuietHours(quiet_hours) => {
+                self.save(QUIET_HOURS, &quiet_hours).await?;
+                self.pillar.set_quiet_hours(quiet_hours);
+            }
+            ConfigureCommand::AcknowledgeAlert { alert_id } => {
+                let record = self.suppression_target(alert_id)?;
+                if record.state == AlertState::Resolved {
+                    return Err(RemoteError::new(
+                        ErrorCode::BadRequest,
+                        format!("alert {alert_id} is already resolved"),
+                    ));
+                }
+                let now = StoreBridge::now_unix_ms();
+                self.persistence
+                    .acknowledge(alert_id, now, actor.clone())
+                    .await
+                    .map_err(AlertsService::read_error)?;
+                self.pillar.acknowledge(&record.context.dedup_key);
+                let context = json!({ "alert_id": alert_id, "by": actor });
+                self.audit_suppression("acknowledge", &record, now, context)
+                    .await?;
+            }
+            ConfigureCommand::SnoozeAlert {
+                alert_id,
+                until_unix_ms,
+            } => {
+                let record = self.suppression_target(alert_id)?;
+                let now = StoreBridge::now_unix_ms();
+                if until_unix_ms <= now {
+                    return Err(RemoteError::new(
+                        ErrorCode::BadRequest,
+                        "a snooze must end in the future",
+                    ));
+                }
+                self.persistence
+                    .snooze(alert_id, Some(until_unix_ms))
+                    .await
+                    .map_err(AlertsService::read_error)?;
+                self.pillar
+                    .snooze(&record.context.dedup_key, Some(until_unix_ms));
+                let context =
+                    json!({ "alert_id": alert_id, "until_unix_ms": until_unix_ms, "by": actor });
+                self.audit_suppression("snooze", &record, now, context)
+                    .await?;
+            }
+            ConfigureCommand::UnsnoozeAlert { alert_id } => {
+                let record = self.suppression_target(alert_id)?;
+                let now = StoreBridge::now_unix_ms();
+                self.persistence
+                    .snooze(alert_id, None)
+                    .await
+                    .map_err(AlertsService::read_error)?;
+                self.pillar.snooze(&record.context.dedup_key, None);
+                let context = json!({ "alert_id": alert_id, "by": actor });
+                self.audit_suppression("unsnooze", &record, now, context)
+                    .await?;
+            }
+            // Handled above, outside the config lock.
+            ConfigureCommand::TestChannel { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+pub struct AlertsService {
+    hub: Arc<AlertsHub>,
+}
+
+impl AlertsService {
+    pub fn new(hub: Arc<AlertsHub>) -> Self {
+        Self { hub }
+    }
+
+    fn read_error(err: PersistenceError) -> RemoteError {
+        RemoteError::new(ErrorCode::Internal, err.to_string())
+    }
+
+    /// Windows user SID or Unix uid of the requesting peer.
+    fn actor(ctx: &RequestContext) -> String {
+        match &ctx.peer {
+            PeerCredentials::Windows(peer) => peer.user_sid.clone(),
+            PeerCredentials::Unix(peer) => format!("uid {}", peer.uid),
+        }
+    }
+
+    /// Forwards a broadcast into a subscription until the subscriber leaves.
+    fn forward<E: Clone + Send + 'static>(
+        mut source: broadcast::Receiver<E>,
+        map: fn(E) -> Event,
+    ) -> mpsc::Receiver<Event> {
+        let (tx, rx) = mpsc::channel(EVENT_BUFFER);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    item = source.recv() => match item {
+                        Ok(item) => {
+                            if tx.send(map(item)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Lagged(skipped)) => {
+                            tracing::debug!(skipped, "alerts subscriber lagged");
+                        }
+                        Err(RecvError::Closed) => break,
+                    },
+                }
+            }
+        });
+        rx
+    }
+}
+
+#[async_trait]
+impl PillarService for AlertsService {
+    type Command = Command;
+    type Topic = Topic;
+
+    async fn handle(
+        &self,
+        command: Command,
+        ctx: &RequestContext,
+    ) -> Result<Response, RemoteError> {
+        match command {
+            Command::Read(ReadCommand::Rules) => Ok(Response::Rules(self.hub.pillar.rules())),
+            Command::Read(ReadCommand::Channels) => {
+                Ok(Response::Channels(self.hub.channel_views()))
+            }
+            Command::Read(ReadCommand::QuietHours) => {
+                Ok(Response::QuietHours(self.hub.pillar.quiet_hours()))
+            }
+            Command::Read(ReadCommand::Alerts { query, state }) => self
+                .hub
+                .persistence
+                .alerts(query, state)
+                .map(Response::Alerts)
+                .map_err(Self::read_error),
+            Command::Read(ReadCommand::ActionsLog { query }) => self
+                .hub
+                .persistence
+                .actions_log(query)
+                .map(Response::ActionsLog)
+                .map_err(Self::read_error),
+            Command::Configure(command) => {
+                // Second, narrower gate than the tier check: on Windows the
+                // commands that make the LocalSystem agent send or probe need
+                // an elevated token (finding F4).
+                if let AuthzDecision::Deny { reason } =
+                    ConsentGate::check_command(&ctx.peer, &command)
+                {
+                    return Err(RemoteError::new(ErrorCode::PermissionDenied, reason));
+                }
+                self.hub.configure(command, Some(Self::actor(ctx))).await?;
+                Ok(Response::Ack)
+            }
+        }
+    }
+
+    async fn subscribe(
+        &self,
+        topic: Topic,
+        _ctx: &RequestContext,
+    ) -> Result<mpsc::Receiver<Event>, RemoteError> {
+        Ok(match topic {
+            Topic::Lifecycle => Self::forward(self.hub.lifecycle.subscribe(), |event| event),
+            Topic::Toasts => Self::forward(self.hub.toasts.tx.subscribe(), Event::Toast),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alerts::notify::webhook::WebhookNotifier;
+    use crate::alerts::secrets::FileSecretStore;
+    use crate::runtime::test_support::TempStore;
+    use uplink_collectors::service::MemorySettingsStore;
+    use uplink_core::action::ActionOutcome;
+    use uplink_proto::alerts::{ChannelKind, Comparison, RuleKind, Secret};
+    use uplink_proto::query::{EventQuery, TimeRange};
+    use uplink_proto::transport::WindowsPeer;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// An interactive Windows caller; `elevated` decides whether the consent
+    /// gate (finding F4) lets a sending command through.
+    fn ctx(elevated: bool) -> RequestContext {
+        RequestContext {
+            peer: PeerCredentials::Windows(WindowsPeer {
+                pid: 1,
+                user_sid: "S-1-5-21-1-2-3-1001".into(),
+                is_local_system: false,
+                is_elevated_admin: elevated,
+                is_interactive: true,
+            }),
+            protocol_version: 1,
+        }
+    }
+
+    fn all() -> EventQuery {
+        EventQuery::new(TimeRange::new(0, i64::MAX), 10)
+    }
+
+    async fn hub(temp: &TempStore, settings: Arc<dyn SettingsStore>) -> Arc<AlertsHub> {
+        AlertsHub::load(AlertsHubDeps {
+            persistence: StoreAlertsPersistence::new(temp.store.alerts()),
+            settings,
+            secrets: Arc::new(FileSecretStore::new(temp.path("secrets.json"))),
+            clock: Arc::new(LocalClock::utc()),
+        })
+        .await
+        .unwrap()
+    }
+
+    fn rule() -> Rule {
+        Rule {
+            id: "cpu".into(),
+            name: "CPU".into(),
+            enabled: true,
+            severity: Severity::Warning,
+            kind: RuleKind::MetricThreshold {
+                series: "resources.cpu.total_pct".into(),
+                comparison: Comparison::Above,
+                threshold: 90.0,
+                hysteresis: 5.0,
+                for_ms: 0,
+            },
+            channels: vec![],
+            cooldown_secs: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn configuration_persists_across_reloads() {
+        let temp = TempStore::open().await;
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let quiet_hours = QuietHours {
+            enabled: true,
+            start_minute_of_day: 60,
+            end_minute_of_day: 120,
+        };
+        let first = hub(&temp, settings.clone()).await;
+        first
+            .configure(ConfigureCommand::UpsertRule(rule()), None)
+            .await
+            .unwrap();
+        first
+            .configure(ConfigureCommand::SetQuietHours(quiet_hours), None)
+            .await
+            .unwrap();
+
+        let reloaded = hub(&temp, settings).await;
+        assert_eq!(reloaded.pillar.rules(), vec![rule()]);
+        assert_eq!(reloaded.pillar.quiet_hours(), quiet_hours);
+    }
+
+    #[tokio::test]
+    async fn fired_inputs_publish_lifecycle_records() {
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        hub.configure(ConfigureCommand::UpsertRule(rule()), None)
+            .await
+            .unwrap();
+        let mut lifecycle = hub.lifecycle.subscribe();
+        hub.handle_input(&cpu(95.0, 1_000)).await;
+        match lifecycle.try_recv().unwrap() {
+            Event::Fired(record) => {
+                assert_eq!(record.rule_id, "cpu");
+                assert_eq!(record.fired_unix_ms, 1_000);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn cpu(value: f64, ts_unix_ms: i64) -> AlertInput {
+        AlertInput::Metric {
+            series: "resources.cpu.total_pct".into(),
+            value,
+            ts_unix_ms,
+        }
+    }
+
+    fn fired(event: Event) -> AlertRecord {
+        match event {
+            Event::Fired(record) => record,
+            other => panic!("expected a fired record, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn acknowledgement_is_audited_and_survives_a_reload() {
+        let temp = TempStore::open().await;
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let first = hub(&temp, settings.clone()).await;
+        first
+            .configure(ConfigureCommand::UpsertRule(rule()), None)
+            .await
+            .unwrap();
+        let mut lifecycle = first.lifecycle.subscribe();
+        first.handle_input(&cpu(95.0, 1_000)).await;
+        let record = fired(lifecycle.try_recv().unwrap());
+        assert!(!record.notifications_suppressed);
+
+        first
+            .configure(
+                ConfigureCommand::AcknowledgeAlert {
+                    alert_id: record.id,
+                },
+                Some("S-1-5-21-7".into()),
+            )
+            .await
+            .unwrap();
+        let acknowledged = first.persistence.record(record.id).unwrap().unwrap();
+        assert_eq!(acknowledged.acknowledged_by.as_deref(), Some("S-1-5-21-7"));
+        assert!(acknowledged.acknowledged_at_unix_ms.is_some());
+        let all = StoreBridge::rows(uplink_proto::query::EventQuery::new(
+            uplink_proto::query::TimeRange::new(0, i64::MAX),
+            10,
+        ));
+        let audits = temp
+            .store
+            .alerts()
+            .query_actions(Some("cpu"), Some("acknowledge"), all)
+            .unwrap();
+        assert_eq!(audits.len(), 1);
+
+        let reloaded = hub(&temp, settings).await;
+        let mut lifecycle = reloaded.lifecycle.subscribe();
+        reloaded.handle_input(&cpu(95.0, 2_000)).await;
+        assert!(
+            fired(lifecycle.try_recv().unwrap()).notifications_suppressed,
+            "the acknowledgement is restored from the store"
+        );
+    }
+
+    #[tokio::test]
+    async fn snooze_suppresses_until_unsnoozed_and_rejects_past_deadlines() {
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        hub.configure(ConfigureCommand::UpsertRule(rule()), None)
+            .await
+            .unwrap();
+        let mut lifecycle = hub.lifecycle.subscribe();
+        hub.handle_input(&cpu(95.0, 1_000)).await;
+        let record = fired(lifecycle.try_recv().unwrap());
+
+        let past = ConfigureCommand::SnoozeAlert {
+            alert_id: record.id,
+            until_unix_ms: 1,
+        };
+        assert_eq!(
+            hub.configure(past, None).await.unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+        let until_unix_ms = StoreBridge::now_unix_ms() + 3_600_000;
+        hub.configure(
+            ConfigureCommand::SnoozeAlert {
+                alert_id: record.id,
+                until_unix_ms,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hub.persistence
+                .record(record.id)
+                .unwrap()
+                .unwrap()
+                .snoozed_until_unix_ms,
+            Some(until_unix_ms)
+        );
+
+        let refire = |resolve_ts: i64| {
+            let hub = hub.clone();
+            async move {
+                hub.handle_input(&cpu(10.0, resolve_ts)).await;
+                hub.handle_input(&cpu(95.0, resolve_ts + 1)).await;
+            }
+        };
+        refire(2_000).await;
+        assert!(matches!(lifecycle.try_recv().unwrap(), Event::Resolved(_)));
+        assert!(fired(lifecycle.try_recv().unwrap()).notifications_suppressed);
+
+        hub.configure(
+            ConfigureCommand::UnsnoozeAlert {
+                alert_id: record.id,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        refire(3_000).await;
+        assert!(matches!(lifecycle.try_recv().unwrap(), Event::Resolved(_)));
+        assert!(!fired(lifecycle.try_recv().unwrap()).notifications_suppressed);
+    }
+
+    /// F1: a failed delivery must not persist the channel secret - for a
+    /// webhook channel the URL itself - in `actions_log`, nor hand it back
+    /// through the `Read`-tier `ActionsLog` command, and must not echo the
+    /// remote response body either (F2's oracle).
+    #[tokio::test]
+    async fn a_failed_notification_stores_and_returns_no_url_token_or_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("denied token=XXXTOKENXXX"))
+            .mount(&server)
+            .await;
+        let secret_url = format!("{}/services/T000/B000/XXXXSECRETXXXX", server.uri());
+
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        // Registered directly rather than through UpsertChannel: the save path
+        // now (correctly, F2) refuses a loopback destination, and this test is
+        // about what a *failed send* records, not about the destination policy.
+        hub.channels.insert(
+            "hook",
+            Arc::new(WebhookNotifier::new(
+                HttpSender::for_tests(),
+                secret_url.clone(),
+            )),
+        );
+        let mut rule = rule();
+        rule.channels = vec!["hook".into()];
+        hub.configure(ConfigureCommand::UpsertRule(rule), None)
+            .await
+            .unwrap();
+
+        hub.handle_input(&cpu(95.0, 1_000)).await;
+
+        let service = AlertsService::new(hub.clone());
+        let response = service
+            .handle(
+                Command::Read(ReadCommand::ActionsLog { query: all() }),
+                &ctx(false),
+            )
+            .await
+            .expect("actions log");
+        let Response::ActionsLog(entries) = response else {
+            panic!("unexpected response {response:?}");
+        };
+        assert_eq!(entries.len(), 1, "the failed delivery is audited");
+        let ActionOutcome::Failed { reason } = &entries[0].outcome else {
+            panic!("expected a failed delivery, got {:?}", entries[0].outcome);
+        };
+
+        let stored = temp
+            .store
+            .alerts()
+            .query_actions(None, Some("notify"), StoreBridge::rows(all()))
+            .unwrap();
+        let stored_rows = format!("{stored:?}");
+        for haystack in [reason.as_str(), stored_rows.as_str()] {
+            for forbidden in [
+                "XXXXSECRETXXXX",
+                "XXXTOKENXXX",
+                "/services/",
+                "127.0.0.1",
+                "localhost",
+                server.uri().as_str(),
+            ] {
+                assert!(
+                    !haystack.contains(forbidden),
+                    "'{forbidden}' leaked into a failure reason: {haystack}"
+                );
+            }
+        }
+    }
+
+    /// F2: a channel whose destination the agent must not send to is refused
+    /// when it is saved, not merely when it first fires.
+    #[tokio::test]
+    async fn channels_pointing_at_internal_destinations_are_refused_on_save() {
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        let channel = ChannelConfig {
+            id: "metadata".into(),
+            name: "metadata".into(),
+            enabled: true,
+            kind: ChannelKind::Ntfy {
+                server_url: "http://169.254.169.254".into(),
+                topic: "t".into(),
+            },
+        };
+
+        let err = hub
+            .configure(ConfigureCommand::UpsertChannel(channel), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(hub.channel_views().is_empty(), "nothing was persisted");
+
+        // A webhook whose secret (the URL) points at loopback is refused when
+        // the secret is set, before it is stored.
+        let webhook = ChannelConfig {
+            id: "hook".into(),
+            name: "hook".into(),
+            enabled: true,
+            kind: ChannelKind::Webhook,
+        };
+        hub.configure(ConfigureCommand::UpsertChannel(webhook), None)
+            .await
+            .expect("a webhook with no secret yet is a valid configuration");
+        let err = hub
+            .configure(
+                ConfigureCommand::SetChannelSecret {
+                    channel_id: "hook".into(),
+                    secret: Secret("http://127.0.0.1:9000/admin".into()),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(
+            !hub.channel_views()[0].secret_set,
+            "the rejected secret was not stored"
+        );
+    }
+
+    /// F4: on Windows the commands that make the LocalSystem agent send need
+    /// an elevated token; ordinary settings changes stay unprompted.
+    #[tokio::test]
+    async fn sending_commands_require_elevation_but_settings_changes_do_not() {
+        let temp = TempStore::open().await;
+        let service =
+            AlertsService::new(hub(&temp, Arc::new(MemorySettingsStore::default())).await);
+        let test_channel = Command::Configure(ConfigureCommand::TestChannel {
+            channel_id: "c".into(),
+        });
+
+        let denied = service
+            .handle(test_channel.clone(), &ctx(false))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, ErrorCode::PermissionDenied);
+
+        let elevated = service.handle(test_channel, &ctx(true)).await.unwrap_err();
+        assert_eq!(
+            elevated.code,
+            ErrorCode::BadRequest,
+            "an elevated caller gets past consent and fails on the missing channel instead"
+        );
+
+        service
+            .handle(
+                Command::Configure(ConfigureCommand::SetQuietHours(QuietHours::default())),
+                &ctx(false),
+            )
+            .await
+            .expect("an ordinary settings change needs no elevation");
+    }
+}

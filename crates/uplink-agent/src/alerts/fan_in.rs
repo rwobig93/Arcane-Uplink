@@ -1,0 +1,108 @@
+//! [`AlertFanIn`]: drains every pillar's `AlertSink` into the [`AlertsHub`].
+//! Registered as a collector so it starts and stops with the host and queue
+//! drops show in `agent` status.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uplink_collectors::service::AlertSink;
+use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
+use uplink_proto::alerts::AlertInput;
+
+use super::service::AlertsHub;
+
+pub const COLLECTOR_NAME: &str = "alerts.fan_in";
+
+pub struct AlertFanIn {
+    hub: Arc<AlertsHub>,
+    sink: AlertSink,
+    privilege_mode: PrivilegeMode,
+    inputs: Arc<AsyncMutex<mpsc::Receiver<AlertInput>>>,
+    running: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
+}
+
+impl AlertFanIn {
+    /// Returns the fan-in and the sink pillars emit into.
+    pub fn new(
+        hub: Arc<AlertsHub>,
+        privilege_mode: PrivilegeMode,
+        capacity: usize,
+    ) -> (Self, AlertSink) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        let sink = AlertSink::new(tx);
+        let fan_in = Self {
+            hub,
+            sink: sink.clone(),
+            privilege_mode,
+            inputs: Arc::new(AsyncMutex::new(rx)),
+            running: Mutex::new(None),
+        };
+        (fan_in, sink)
+    }
+}
+
+#[async_trait]
+impl Collector for AlertFanIn {
+    fn name(&self) -> &str {
+        COLLECTOR_NAME
+    }
+
+    fn privilege_mode(&self) -> PrivilegeMode {
+        self.privilege_mode
+    }
+
+    async fn start(&self) -> Result<(), CollectorError> {
+        let mut running = self.running.lock();
+        if running.is_some() {
+            return Err(CollectorError::StartFailed {
+                name: COLLECTOR_NAME.into(),
+                reason: "already started".into(),
+            });
+        }
+        let token = CancellationToken::new();
+        let (hub, inputs, stop) = (self.hub.clone(), self.inputs.clone(), token.clone());
+        let task = tokio::spawn(async move {
+            let mut inputs = inputs.lock().await;
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    input = inputs.recv() => match input {
+                        Some(input) => hub.handle_input(&input).await,
+                        None => break,
+                    },
+                }
+            }
+        });
+        *running = Some((token, task));
+        Ok(())
+    }
+
+    async fn stop(&self) -> Result<(), CollectorError> {
+        let Some((token, task)) = self.running.lock().take() else {
+            return Ok(());
+        };
+        token.cancel();
+        task.await.map_err(|err| CollectorError::StopFailed {
+            name: COLLECTOR_NAME.into(),
+            reason: err.to_string(),
+        })
+    }
+
+    fn health(&self) -> CollectorHealth {
+        if self.running.lock().is_none() {
+            return CollectorHealth::Unavailable {
+                reason: "not started".into(),
+            };
+        }
+        match self.sink.dropped() {
+            0 => CollectorHealth::Healthy,
+            dropped => CollectorHealth::Degraded {
+                reason: format!("{dropped} alert inputs dropped because the queue was full"),
+            },
+        }
+    }
+}

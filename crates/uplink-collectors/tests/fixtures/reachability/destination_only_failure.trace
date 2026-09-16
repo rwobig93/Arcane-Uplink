@@ -1,0 +1,91 @@
+# Every transit hop keeps answering but the destination itself stops (host
+# firewall or host down). The destination is blamed, named from the baseline,
+# and no transit HopFailure is raised.
+target dst 203.0.113.10
+thresholds failures=3 latency=- loss=-
+enrich 203.0.113.10 64502 Example Edge
+
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect none
+expect state=Up
+
+run ping=0/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 * 0/3
+hop 7 * 0/3
+hop 8 * 0/3
+expect none
+expect state=Degraded
+
+run ping=0/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 * 0/3
+hop 7 * 0/3
+hop 8 * 0/3
+expect none
+
+run ping=0/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 * 0/3
+hop 7 * 0/3
+hop 8 * 0/3
+expect EndpointDown hop=6 addr=203.0.113.10
+expect summary loss begins at hop 6 (AS64502, Example Edge)
+expect state=Down
+
+# Still down: nothing new is emitted.
+run ping=0/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 * 0/3
+expect none
+expect state=Down
+
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect EndpointRecovered
+expect state=Up

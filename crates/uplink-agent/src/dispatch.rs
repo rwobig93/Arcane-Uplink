@@ -1,0 +1,507 @@
+//! Pillar service registry and the per-command authorisation middleware.
+//!
+//! Adding a pillar to the agent:
+//!
+//! ```ignore
+//! struct NetworkService { /* collectors, store handles */ }
+//!
+//! #[async_trait::async_trait]
+//! impl PillarService for NetworkService {
+//!     type Command = uplink_proto::network::Command;
+//!     type Topic = uplink_proto::network::Topic; // or uplink_proto::pillar::NoTopic
+//!     async fn handle(&self, command: Self::Command, ctx: &RequestContext)
+//!         -> Result<uplink_proto::network::Response, RemoteError> { /* ... */ }
+//!     async fn subscribe(&self, topic: Self::Topic, ctx: &RequestContext)
+//!         -> Result<mpsc::Receiver<uplink_proto::network::Event>, RemoteError> { /* ... */ }
+//! }
+//!
+//! AgentHost::builder().pillar(NetworkService { .. });
+//! ```
+//!
+//! Services never see a request that has not passed [`Dispatcher`]'s checks.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+use uplink_core::tier::PermissionTier;
+use uplink_proto::codec::FrameCodec;
+use uplink_proto::envelope::{Request, Response, Subscribe};
+use uplink_proto::error::{ErrorCode, RemoteError};
+use uplink_proto::pillar::{PillarCommand, PillarTopic, NO_TOPIC_PILLAR};
+use uplink_proto::transport::PeerCredentials;
+
+use crate::authz::{Authorizer, AuthzDecision};
+
+/// Per-connection context handed to services.
+#[derive(Debug, Clone)]
+pub struct RequestContext {
+    pub peer: PeerCredentials,
+    pub protocol_version: u16,
+}
+
+/// Typed implementation of one pillar inside the agent.
+#[async_trait]
+pub trait PillarService: Send + Sync + 'static {
+    type Command: PillarCommand;
+    type Topic: PillarTopic;
+
+    async fn handle(
+        &self,
+        command: Self::Command,
+        ctx: &RequestContext,
+    ) -> Result<<Self::Command as PillarCommand>::Response, RemoteError>;
+
+    /// Returns the event stream for `topic`. The stream ends when the
+    /// returned receiver is dropped (unsubscribe/disconnect), so producers
+    /// should stop when `send` fails.
+    async fn subscribe(
+        &self,
+        topic: Self::Topic,
+        ctx: &RequestContext,
+    ) -> Result<mpsc::Receiver<<Self::Topic as PillarTopic>::Event>, RemoteError>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RegistrationError {
+    #[error("pillar '{0}' is already registered")]
+    Duplicate(&'static str),
+    #[error("pillar '{command}' declares topic type of pillar '{topic}'")]
+    TopicPillarMismatch {
+        command: &'static str,
+        topic: &'static str,
+    },
+}
+
+#[async_trait]
+trait ErasedPillar: Send + Sync {
+    fn command_tier(&self, body: &[u8]) -> Result<PermissionTier, RemoteError>;
+    fn topic_tier(&self, topic: &[u8]) -> Result<PermissionTier, RemoteError>;
+    async fn handle(&self, body: &[u8], ctx: &RequestContext) -> Result<Vec<u8>, RemoteError>;
+    async fn subscribe(
+        &self,
+        topic: &[u8],
+        ctx: &RequestContext,
+    ) -> Result<mpsc::Receiver<Vec<u8>>, RemoteError>;
+}
+
+struct Erased<S>(S);
+
+fn bad_request(what: &str, err: impl std::fmt::Display) -> RemoteError {
+    RemoteError::new(ErrorCode::BadRequest, format!("invalid {what}: {err}"))
+}
+
+#[async_trait]
+impl<S: PillarService> ErasedPillar for Erased<S> {
+    fn command_tier(&self, body: &[u8]) -> Result<PermissionTier, RemoteError> {
+        FrameCodec::decode::<S::Command>(body)
+            .map(|command| command.tier())
+            .map_err(|err| bad_request("command", err))
+    }
+
+    fn topic_tier(&self, topic: &[u8]) -> Result<PermissionTier, RemoteError> {
+        FrameCodec::decode::<S::Topic>(topic)
+            .map(|topic| topic.tier())
+            .map_err(|err| bad_request("topic", err))
+    }
+
+    async fn handle(&self, body: &[u8], ctx: &RequestContext) -> Result<Vec<u8>, RemoteError> {
+        let command =
+            FrameCodec::decode::<S::Command>(body).map_err(|err| bad_request("command", err))?;
+        let response = self.0.handle(command, ctx).await?;
+        FrameCodec::encode(&response).map_err(|err| {
+            RemoteError::new(
+                ErrorCode::Internal,
+                format!("failed to encode response: {err}"),
+            )
+        })
+    }
+
+    async fn subscribe(
+        &self,
+        topic: &[u8],
+        ctx: &RequestContext,
+    ) -> Result<mpsc::Receiver<Vec<u8>>, RemoteError> {
+        let topic =
+            FrameCodec::decode::<S::Topic>(topic).map_err(|err| bad_request("topic", err))?;
+        let mut typed = self.0.subscribe(topic, ctx).await?;
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            while let Some(event) = typed.recv().await {
+                match FrameCodec::encode(&event) {
+                    Ok(bytes) => {
+                        if tx.send(bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => tracing::error!(%err, "failed to encode event; dropping it"),
+                }
+            }
+        });
+        Ok(rx)
+    }
+}
+
+/// Owns the registered pillars and applies authorisation before dispatch.
+pub struct Dispatcher {
+    pillars: HashMap<&'static str, Arc<dyn ErasedPillar>>,
+    authorizer: Arc<dyn Authorizer>,
+}
+
+enum BodyKind {
+    Command,
+    Topic,
+}
+
+impl Dispatcher {
+    pub fn new(authorizer: Arc<dyn Authorizer>) -> Self {
+        Self {
+            pillars: HashMap::new(),
+            authorizer,
+        }
+    }
+
+    pub fn register<S: PillarService>(&mut self, service: S) -> Result<(), RegistrationError> {
+        let pillar = <S::Command as PillarCommand>::PILLAR;
+        let topic_pillar = <S::Topic as PillarTopic>::PILLAR;
+        if topic_pillar != pillar && topic_pillar != NO_TOPIC_PILLAR {
+            return Err(RegistrationError::TopicPillarMismatch {
+                command: pillar,
+                topic: topic_pillar,
+            });
+        }
+        if self.pillars.contains_key(pillar) {
+            return Err(RegistrationError::Duplicate(pillar));
+        }
+        self.pillars.insert(pillar, Arc::new(Erased(service)));
+        Ok(())
+    }
+
+    pub fn authorizer(&self) -> &Arc<dyn Authorizer> {
+        &self.authorizer
+    }
+
+    pub fn pillar_names(&self) -> Vec<&'static str> {
+        let mut names: Vec<_> = self.pillars.keys().copied().collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Authorises and handles one request, always producing a response.
+    pub async fn handle_request(&self, request: &Request, ctx: &RequestContext) -> Response {
+        let result = async {
+            let pillar = self
+                .authorize(
+                    request.tier,
+                    &request.pillar,
+                    &request.body,
+                    BodyKind::Command,
+                    ctx,
+                )
+                .await?;
+            pillar.handle(&request.body, ctx).await
+        }
+        .await;
+        match result {
+            Ok(body) => Response::Ok { body },
+            Err(err) => Response::Error(err),
+        }
+    }
+
+    /// Authorises a subscription and returns its encoded event stream.
+    pub async fn open_subscription(
+        &self,
+        subscribe: &Subscribe,
+        ctx: &RequestContext,
+    ) -> Result<mpsc::Receiver<Vec<u8>>, RemoteError> {
+        let pillar = self
+            .authorize(
+                subscribe.tier,
+                &subscribe.pillar,
+                &subscribe.topic,
+                BodyKind::Topic,
+                ctx,
+            )
+            .await?;
+        pillar.subscribe(&subscribe.topic, ctx).await
+    }
+
+    /// The authorisation middleware. Order matters:
+    ///
+    /// 1. `Act` namespace: authorise the caller for `Act`, then refuse as
+    ///    `Unimplemented` (or `PermissionDenied` if not authorised) - before
+    ///    any pillar lookup or body decoding, so no default-allow path exists.
+    /// 2. Unknown pillar -> `UnknownPillar`.
+    /// 3. Derive the tier from the decoded body; it must equal the declared
+    ///    tier (`TierMismatch`), so a client cannot smuggle a `Configure`
+    ///    command under a `Read` label.
+    /// 4. Derived `Act` (only possible once `Act` commands exist) -> step 1.
+    /// 5. Authorizer check for the derived tier -> `PermissionDenied`.
+    async fn authorize(
+        &self,
+        declared: PermissionTier,
+        pillar_name: &str,
+        body: &[u8],
+        kind: BodyKind,
+        ctx: &RequestContext,
+    ) -> Result<Arc<dyn ErasedPillar>, RemoteError> {
+        if declared == PermissionTier::Act {
+            return Err(self.refuse_act(pillar_name, ctx).await);
+        }
+        let pillar = self.pillars.get(pillar_name).cloned().ok_or_else(|| {
+            RemoteError::new(
+                ErrorCode::UnknownPillar,
+                format!("no pillar named '{pillar_name}'"),
+            )
+        })?;
+        let derived = match kind {
+            BodyKind::Command => pillar.command_tier(body)?,
+            BodyKind::Topic => pillar.topic_tier(body)?,
+        };
+        if derived != declared {
+            tracing::warn!(peer = %ctx.peer, pillar = pillar_name, ?declared, ?derived, "tier mismatch");
+            return Err(RemoteError::new(
+                ErrorCode::TierMismatch,
+                format!("declared tier {declared:?} but the body belongs to {derived:?}"),
+            ));
+        }
+        if derived == PermissionTier::Act {
+            return Err(self.refuse_act(pillar_name, ctx).await);
+        }
+        match self.authorizer.authorize(&ctx.peer, derived).await {
+            AuthzDecision::Allow => Ok(pillar),
+            AuthzDecision::Deny { reason } => {
+                tracing::warn!(peer = %ctx.peer, pillar = pillar_name, tier = ?derived, %reason, "request denied");
+                Err(RemoteError::new(ErrorCode::PermissionDenied, reason))
+            }
+        }
+    }
+
+    async fn refuse_act(&self, pillar_name: &str, ctx: &RequestContext) -> RemoteError {
+        match self
+            .authorizer
+            .authorize(&ctx.peer, PermissionTier::Act)
+            .await
+        {
+            AuthzDecision::Deny { reason } => {
+                tracing::warn!(peer = %ctx.peer, pillar = pillar_name, %reason, "Act-tier request denied");
+                RemoteError::new(ErrorCode::PermissionDenied, reason)
+            }
+            AuthzDecision::Allow => {
+                tracing::info!(peer = %ctx.peer, pillar = pillar_name, "Act-tier request refused: not implemented");
+                RemoteError::new(
+                    ErrorCode::Unimplemented,
+                    "no Act-tier commands are implemented",
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uplink_proto::agent;
+    use uplink_proto::pillar::NoTopic;
+    use uplink_proto::transport::WindowsPeer;
+
+    struct FixedTier(PermissionTier);
+
+    #[async_trait]
+    impl Authorizer for FixedTier {
+        async fn admit(&self, _peer: &PeerCredentials) -> AuthzDecision {
+            AuthzDecision::Allow
+        }
+        async fn authorize(
+            &self,
+            _peer: &PeerCredentials,
+            required: PermissionTier,
+        ) -> AuthzDecision {
+            if self.0.satisfies(required) {
+                AuthzDecision::Allow
+            } else {
+                AuthzDecision::deny("insufficient tier")
+            }
+        }
+    }
+
+    struct EchoAgent;
+
+    #[async_trait]
+    impl PillarService for EchoAgent {
+        type Command = agent::Command;
+        type Topic = NoTopic;
+
+        async fn handle(
+            &self,
+            _command: agent::Command,
+            _ctx: &RequestContext,
+        ) -> Result<agent::Response, RemoteError> {
+            Ok(agent::Response::Ack)
+        }
+
+        async fn subscribe(
+            &self,
+            topic: NoTopic,
+            _ctx: &RequestContext,
+        ) -> Result<mpsc::Receiver<NoTopic>, RemoteError> {
+            match topic {}
+        }
+    }
+
+    fn ctx() -> RequestContext {
+        RequestContext {
+            peer: PeerCredentials::Windows(WindowsPeer {
+                pid: 1,
+                user_sid: "S-1-5-21-1".into(),
+                is_local_system: false,
+                is_elevated_admin: false,
+                is_interactive: true,
+            }),
+            protocol_version: 1,
+        }
+    }
+
+    fn dispatcher(tier: PermissionTier) -> Dispatcher {
+        let mut dispatcher = Dispatcher::new(Arc::new(FixedTier(tier)));
+        dispatcher.register(EchoAgent).unwrap();
+        dispatcher
+    }
+
+    fn read_request() -> Request {
+        Request::from_command(&agent::Command::Read(agent::ReadCommand::Status)).unwrap()
+    }
+
+    fn configure_request() -> Request {
+        Request::from_command(&agent::Command::Configure(
+            agent::ConfigureCommand::SetLogLevel {
+                level: agent::LogLevel::Info,
+            },
+        ))
+        .unwrap()
+    }
+
+    fn error_code(response: Response) -> Option<ErrorCode> {
+        match response {
+            Response::Error(err) => Some(err.code),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn allowed_requests_reach_the_service() {
+        let d = dispatcher(PermissionTier::Configure);
+        assert!(matches!(
+            d.handle_request(&read_request(), &ctx()).await,
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            d.handle_request(&configure_request(), &ctx()).await,
+            Response::Ok { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn insufficient_tier_is_denied() {
+        let d = dispatcher(PermissionTier::Read);
+        assert_eq!(
+            error_code(d.handle_request(&configure_request(), &ctx()).await),
+            Some(ErrorCode::PermissionDenied)
+        );
+    }
+
+    #[tokio::test]
+    async fn act_tier_is_denied_or_unimplemented_never_dispatched() {
+        let mut request = read_request();
+        request.tier = PermissionTier::Act;
+        for (tier, expected) in [
+            (PermissionTier::Read, ErrorCode::PermissionDenied),
+            (PermissionTier::Configure, ErrorCode::PermissionDenied),
+            (PermissionTier::Act, ErrorCode::Unimplemented),
+        ] {
+            let d = dispatcher(tier);
+            assert_eq!(
+                error_code(d.handle_request(&request, &ctx()).await),
+                Some(expected)
+            );
+        }
+
+        // Unknown pillar and garbage body under Act still end in the Act path.
+        let garbage = Request {
+            tier: PermissionTier::Act,
+            pillar: "does-not-exist".into(),
+            body: vec![0xC1],
+        };
+        assert_eq!(
+            error_code(
+                dispatcher(PermissionTier::Act)
+                    .handle_request(&garbage, &ctx())
+                    .await
+            ),
+            Some(ErrorCode::Unimplemented)
+        );
+
+        let subscribe = Subscribe {
+            tier: PermissionTier::Act,
+            pillar: "agent".into(),
+            topic: vec![],
+        };
+        let err = dispatcher(PermissionTier::Read)
+            .open_subscription(&subscribe, &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn declared_tier_must_match_the_body() {
+        let d = dispatcher(PermissionTier::Configure);
+        let mut smuggled = configure_request();
+        smuggled.tier = PermissionTier::Read;
+        assert_eq!(
+            error_code(d.handle_request(&smuggled, &ctx()).await),
+            Some(ErrorCode::TierMismatch)
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_pillars_and_bad_bodies_are_rejected() {
+        let d = dispatcher(PermissionTier::Configure);
+        let mut unknown = read_request();
+        unknown.pillar = "nope".into();
+        assert_eq!(
+            error_code(d.handle_request(&unknown, &ctx()).await),
+            Some(ErrorCode::UnknownPillar)
+        );
+
+        let mut bad = read_request();
+        bad.body = vec![0xC1];
+        assert_eq!(
+            error_code(d.handle_request(&bad, &ctx()).await),
+            Some(ErrorCode::BadRequest)
+        );
+
+        let no_topics = Subscribe {
+            tier: PermissionTier::Read,
+            pillar: "agent".into(),
+            topic: FrameCodec::encode(&agent::Topic::Status { interval_ms: 1000 }).unwrap(),
+        };
+        assert_eq!(
+            d.open_subscription(&no_topics, &ctx())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+    }
+
+    #[test]
+    fn duplicate_registration_is_refused() {
+        let mut d = dispatcher(PermissionTier::Read);
+        assert!(matches!(
+            d.register(EchoAgent),
+            Err(RegistrationError::Duplicate("agent"))
+        ));
+    }
+}

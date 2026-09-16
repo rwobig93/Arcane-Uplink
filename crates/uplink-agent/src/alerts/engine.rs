@@ -1,0 +1,655 @@
+//! Rule evaluation: turns raw `AlertInput`s into fire/resolve lifecycle
+//! [`Transition`]s, per `uplink_proto::alerts::RuleKind`.
+//!
+//! One [`AlertEngine`] per agent process, fed every `AlertInput` any
+//! pillar's `AlertSink` emits (see `crates/uplink-collectors/src/service.rs`
+//! and `docs/architecture/contracts.md`), wired by the later integration
+//! step. `evaluate` is pure - it owns per-rule debounce state but does no
+//! I/O; [`crate::alerts::lifecycle::LifecycleManager`] turns a `Transition`
+//! into a persisted alert row plus `Action`s to dispatch.
+//!
+//! ## Which `RuleKind`s pair a `Resolved` with their `Fired` (`pairs_with_resolve`)
+//!
+//! - [`RuleKind::MetricThreshold`] - always paired (duration + hysteresis
+//!   state machine below).
+//! - [`RuleKind::Reachability`] - only `EndpointDown`/`EndpointRecovered` are
+//!   paired; every other kind (`HighLatency`, `PacketLoss`, `PathChanged`,
+//!   `HopFailure`, `HopsSilentDestinationReachable`) is a discrete,
+//!   fire-only occurrence (there is no natural "resolved" counterpart in the
+//!   raw event stream for e.g. a single hop failure).
+//! - [`RuleKind::NetworkActivity`] - `NewAppConnection` is fire-only (a first
+//!   connection only ever happens once); `BandwidthThresholdCrossed` is
+//!   paired, using the event's own `above` flag as the open/closed state.
+//! - [`RuleKind::InstallChange`] - always fire-only (an install/update/
+//!   uninstall/failure is a point-in-time occurrence).
+//!
+//! `pairs_with_resolve` matters to
+//! [`crate::alerts::lifecycle::LifecycleManager`]'s dedup logic: only paired
+//! transitions block further fires while "open" (see its module docs).
+
+use std::collections::{BTreeMap, HashMap};
+
+use parking_lot::RwLock;
+use uplink_collectors::reachability::common::incident_summary;
+use uplink_proto::alerts::{AlertInput, Comparison, Rule, RuleKind, Severity};
+use uplink_proto::installs::{InstallChangeKind, InstallEvent, PackageSourceKind};
+use uplink_proto::network::ActivityEvent;
+use uplink_proto::query::UnixMs;
+use uplink_proto::reachability::ReachabilityEvent;
+
+/// One fire/resolve verdict from a single rule for a single dedup context.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transition {
+    pub rule_id: String,
+    pub severity: Severity,
+    pub kind: TransitionKind,
+    /// Whether this rule kind ever emits a matching `Resolved` for this
+    /// `dedup_key` (see module docs) - `false` means every `Fired` for this
+    /// key is its own occurrence, only cooldown-gated, never "still open".
+    pub pairs_with_resolve: bool,
+    /// Rule + context identity used for dedup/cooldown (becomes
+    /// `AlertContext::dedup_key`).
+    pub dedup_key: String,
+    pub summary: String,
+    pub details: BTreeMap<String, String>,
+    pub ts_unix_ms: UnixMs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionKind {
+    Fired,
+    Resolved,
+}
+
+/// Per-`MetricThreshold`-rule duration + hysteresis bookkeeping. Keyed by
+/// `rule.id` - this `RuleKind` has no extra dimension, so `dedup_key ==
+/// rule_id` for it.
+#[derive(Debug, Default, Clone, Copy)]
+struct ThresholdState {
+    /// Set the first time the raw value breaches `threshold`, cleared as
+    /// soon as it stops breaching before `for_ms` has elapsed - this is what
+    /// stops a single brief spike (or a `for_ms`-scale flap) from firing.
+    breached_since_unix_ms: Option<UnixMs>,
+    /// Once fired, only the hysteresis-adjusted resolve test is checked
+    /// (not the raw breach test) until it resolves - this is what stops
+    /// oscillation *around* the threshold from flapping fire/resolve.
+    firing: bool,
+}
+
+/// Evaluates `Rule`s against incoming `AlertInput`s. Cheap to share via
+/// `Arc` - all mutable state is behind `parking_lot::RwLock` (matching
+/// `uplink_core::collector::CollectorRegistry`'s pattern).
+pub struct AlertEngine {
+    rules: RwLock<Vec<Rule>>,
+    threshold_state: RwLock<HashMap<String, ThresholdState>>,
+    /// `BandwidthThresholdCrossed` dedup_key -> last observed `above`, so a
+    /// repeated crossing signal for an already-open/closed state doesn't
+    /// re-fire (the collector may emit this on every sample, not just on
+    /// the edge).
+    bandwidth_state: RwLock<HashMap<String, bool>>,
+}
+
+impl AlertEngine {
+    pub fn new(rules: Vec<Rule>) -> Self {
+        Self {
+            rules: RwLock::new(rules),
+            threshold_state: RwLock::new(HashMap::new()),
+            bandwidth_state: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Replaces the rule set (e.g. after `ConfigureCommand::UpsertRule` /
+    /// `DeleteRule` - IPC wiring is the later integration step's job).
+    /// Per-rule debounce state for rule ids that still exist is left as-is;
+    /// state for removed rule ids is simply never read again.
+    pub fn set_rules(&self, rules: Vec<Rule>) {
+        *self.rules.write() = rules;
+    }
+
+    pub fn rules(&self) -> Vec<Rule> {
+        self.rules.read().clone()
+    }
+
+    pub fn rule(&self, rule_id: &str) -> Option<Rule> {
+        self.rules.read().iter().find(|r| r.id == rule_id).cloned()
+    }
+
+    /// Evaluates every enabled rule against `input`, returning zero or more
+    /// transitions (a single input can match at most one rule kind, but
+    /// several rules of that kind).
+    pub fn evaluate(&self, input: &AlertInput) -> Vec<Transition> {
+        let rules = self.rules.read().clone();
+        let mut out = Vec::new();
+        for rule in rules.iter().filter(|r| r.enabled) {
+            let transition = match (&rule.kind, input) {
+                (
+                    RuleKind::MetricThreshold {
+                        series,
+                        comparison,
+                        threshold,
+                        hysteresis,
+                        for_ms,
+                    },
+                    AlertInput::Metric {
+                        series: sample_series,
+                        value,
+                        ts_unix_ms,
+                    },
+                ) if sample_series == series => self.evaluate_threshold(
+                    rule,
+                    *comparison,
+                    *threshold,
+                    *hysteresis,
+                    *for_ms,
+                    *value,
+                    *ts_unix_ms,
+                ),
+                (RuleKind::Reachability { target_id, kinds }, AlertInput::Reachability(event)) => {
+                    Self::evaluate_reachability(rule, target_id.as_deref(), kinds, event)
+                }
+                (
+                    RuleKind::NetworkActivity {
+                        app_identity_id,
+                        kinds,
+                    },
+                    AlertInput::Network(event),
+                ) => self.evaluate_network(rule, app_identity_id.as_deref(), kinds, event),
+                (RuleKind::InstallChange { kinds, source }, AlertInput::Install(event)) => {
+                    Self::evaluate_install(rule, kinds, source.as_ref(), event)
+                }
+                _ => None,
+            };
+            if let Some(transition) = transition {
+                out.push(transition);
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_threshold(
+        &self,
+        rule: &Rule,
+        comparison: Comparison,
+        threshold: f64,
+        hysteresis: f64,
+        for_ms: u64,
+        value: f64,
+        ts_unix_ms: UnixMs,
+    ) -> Option<Transition> {
+        let breached = match comparison {
+            Comparison::Above => value > threshold,
+            Comparison::Below => value < threshold,
+        };
+
+        let mut states = self.threshold_state.write();
+        let state = states.entry(rule.id.clone()).or_default();
+
+        if !state.firing {
+            if breached {
+                let started = *state.breached_since_unix_ms.get_or_insert(ts_unix_ms);
+                let elapsed_ms = ts_unix_ms.saturating_sub(started).max(0) as u64;
+                if elapsed_ms >= for_ms {
+                    state.firing = true;
+                    let mut details = BTreeMap::new();
+                    details.insert("value".to_string(), value.to_string());
+                    details.insert("threshold".to_string(), threshold.to_string());
+                    return Some(Transition {
+                        rule_id: rule.id.clone(),
+                        severity: rule.severity,
+                        kind: TransitionKind::Fired,
+                        pairs_with_resolve: true,
+                        dedup_key: rule.id.clone(),
+                        summary: format!(
+                            "{} {} {threshold} for at least {for_ms}ms (currently {value})",
+                            rule.name,
+                            comparison_verb(comparison),
+                        ),
+                        details,
+                        ts_unix_ms,
+                    });
+                }
+                None
+            } else {
+                state.breached_since_unix_ms = None;
+                None
+            }
+        } else {
+            let resolved = match comparison {
+                Comparison::Above => value <= threshold - hysteresis,
+                Comparison::Below => value >= threshold + hysteresis,
+            };
+            if resolved {
+                state.firing = false;
+                state.breached_since_unix_ms = None;
+                let mut details = BTreeMap::new();
+                details.insert("value".to_string(), value.to_string());
+                Some(Transition {
+                    rule_id: rule.id.clone(),
+                    severity: rule.severity,
+                    kind: TransitionKind::Resolved,
+                    pairs_with_resolve: true,
+                    dedup_key: rule.id.clone(),
+                    summary: format!("{} back to normal (currently {value})", rule.name),
+                    details,
+                    ts_unix_ms,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    fn evaluate_reachability(
+        rule: &Rule,
+        target_filter: Option<&str>,
+        kinds: &[uplink_proto::reachability::ReachabilityEventKind],
+        event: &ReachabilityEvent,
+    ) -> Option<Transition> {
+        let kind = event.kind();
+        if !kinds.contains(&kind) {
+            return None;
+        }
+        let target_id = event.target_id();
+        if let Some(filter) = target_filter {
+            if filter != target_id {
+                return None;
+            }
+        }
+        let ts_unix_ms = event.ts_unix_ms();
+        let dedup_key = format!("{}|{target_id}", rule.id);
+        let mut details = BTreeMap::new();
+        details.insert("target".to_string(), target_id.to_string());
+
+        let (transition_kind, pairs_with_resolve) = match event {
+            ReachabilityEvent::EndpointDown {
+                consecutive_failures,
+                ..
+            } => {
+                details.insert(
+                    "consecutive_failures".to_string(),
+                    consecutive_failures.to_string(),
+                );
+                (TransitionKind::Fired, true)
+            }
+            ReachabilityEvent::EndpointRecovered { down_for_ms, .. } => {
+                details.insert("down_for_ms".to_string(), down_for_ms.to_string());
+                (TransitionKind::Resolved, true)
+            }
+            ReachabilityEvent::HighLatency {
+                rtt_ms,
+                threshold_ms,
+                ..
+            } => {
+                details.insert("rtt_ms".to_string(), rtt_ms.to_string());
+                details.insert("threshold_ms".to_string(), threshold_ms.to_string());
+                (TransitionKind::Fired, false)
+            }
+            ReachabilityEvent::PacketLoss {
+                loss_pct,
+                threshold_pct,
+                ..
+            } => {
+                details.insert("loss_pct".to_string(), loss_pct.to_string());
+                details.insert("threshold_pct".to_string(), threshold_pct.to_string());
+                (TransitionKind::Fired, false)
+            }
+            ReachabilityEvent::HopFailure {
+                hop,
+                consecutive_failures,
+                ..
+            } => {
+                details.insert("hop_ttl".to_string(), hop.ttl.to_string());
+                details.insert(
+                    "consecutive_failures".to_string(),
+                    consecutive_failures.to_string(),
+                );
+                (TransitionKind::Fired, false)
+            }
+            ReachabilityEvent::PathChanged { .. }
+            | ReachabilityEvent::HopsSilentDestinationReachable { .. } => {
+                (TransitionKind::Fired, false)
+            }
+        };
+        let summary = incident_summary(event);
+
+        Some(Transition {
+            rule_id: rule.id.clone(),
+            severity: rule.severity,
+            kind: transition_kind,
+            pairs_with_resolve,
+            dedup_key,
+            summary,
+            details,
+            ts_unix_ms,
+        })
+    }
+
+    fn evaluate_network(
+        &self,
+        rule: &Rule,
+        app_filter: Option<&str>,
+        kinds: &[uplink_proto::network::ActivityKind],
+        event: &ActivityEvent,
+    ) -> Option<Transition> {
+        let kind = event.kind();
+        if !kinds.contains(&kind) {
+            return None;
+        }
+        match event {
+            ActivityEvent::NewAppConnection {
+                app, ts_unix_ms, ..
+            } => {
+                if let Some(filter) = app_filter {
+                    if filter != app.app_identity_id {
+                        return None;
+                    }
+                }
+                let dedup_key = format!("{}|{}", rule.id, app.app_identity_id);
+                let mut details = BTreeMap::new();
+                details.insert("app".to_string(), app.display_name.clone());
+                Some(Transition {
+                    rule_id: rule.id.clone(),
+                    severity: rule.severity,
+                    kind: TransitionKind::Fired,
+                    pairs_with_resolve: false,
+                    dedup_key,
+                    summary: format!(
+                        "{} made its first observed network connection",
+                        app.display_name
+                    ),
+                    details,
+                    ts_unix_ms: *ts_unix_ms,
+                })
+            }
+            ActivityEvent::BandwidthThresholdCrossed {
+                app,
+                direction,
+                observed_bps,
+                above,
+                ts_unix_ms,
+                ..
+            } => {
+                if let Some(filter) = app_filter {
+                    if filter != app.app_identity_id {
+                        return None;
+                    }
+                }
+                let dedup_key = format!("{}|{}|{direction:?}", rule.id, app.app_identity_id);
+                let mut states = self.bandwidth_state.write();
+                let was_above = states.get(&dedup_key).copied().unwrap_or(false);
+                states.insert(dedup_key.clone(), *above);
+                drop(states);
+                if *above == was_above {
+                    return None;
+                }
+                let mut details = BTreeMap::new();
+                details.insert("app".to_string(), app.display_name.clone());
+                details.insert("observed_bps".to_string(), observed_bps.to_string());
+                let transition_kind = if *above {
+                    TransitionKind::Fired
+                } else {
+                    TransitionKind::Resolved
+                };
+                Some(Transition {
+                    rule_id: rule.id.clone(),
+                    severity: rule.severity,
+                    kind: transition_kind,
+                    pairs_with_resolve: true,
+                    dedup_key,
+                    summary: format!(
+                        "{} bandwidth {} its configured threshold",
+                        app.display_name,
+                        if *above { "exceeded" } else { "back under" }
+                    ),
+                    details,
+                    ts_unix_ms: *ts_unix_ms,
+                })
+            }
+        }
+    }
+
+    fn evaluate_install(
+        rule: &Rule,
+        kinds: &[InstallChangeKind],
+        source_filter: Option<&PackageSourceKind>,
+        event: &InstallEvent,
+    ) -> Option<Transition> {
+        let change = event.kind.change();
+        if !kinds.contains(&change) {
+            return None;
+        }
+        // Filters on the package's authoritative source, not on whichever
+        // source *detected* the change (`event.detected_by`) - see
+        // `PackageRecord::source`'s doc comment.
+        if let Some(filter) = source_filter {
+            if &event.package.source != filter {
+                return None;
+            }
+        }
+        let dedup_key = format!("{}|{}", rule.id, event.package.key.0);
+        let mut details = BTreeMap::new();
+        details.insert("package".to_string(), event.package.name.clone());
+        details.insert("source".to_string(), format!("{:?}", event.package.source));
+        if let Some(version) = &event.package.version {
+            details.insert("version".to_string(), version.clone());
+        }
+        Some(Transition {
+            rule_id: rule.id.clone(),
+            severity: rule.severity,
+            kind: TransitionKind::Fired,
+            pairs_with_resolve: false,
+            dedup_key,
+            summary: format!("{} package {}", change_verb(change), event.package.name),
+            details,
+            ts_unix_ms: event.ts_unix_ms,
+        })
+    }
+}
+
+fn comparison_verb(comparison: Comparison) -> &'static str {
+    match comparison {
+        Comparison::Above => "above",
+        Comparison::Below => "below",
+    }
+}
+
+fn change_verb(kind: InstallChangeKind) -> &'static str {
+    match kind {
+        InstallChangeKind::Installed => "Installed",
+        InstallChangeKind::Updated => "Updated",
+        InstallChangeKind::Uninstalled => "Uninstalled",
+        InstallChangeKind::Failed => "Install failed for",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uplink_proto::alerts::{Comparison, RuleKind, Severity};
+
+    fn threshold_rule() -> Rule {
+        Rule {
+            id: "cpu-high".into(),
+            name: "CPU hot".into(),
+            enabled: true,
+            severity: Severity::Warning,
+            kind: RuleKind::MetricThreshold {
+                series: "resources.cpu.total_pct".into(),
+                comparison: Comparison::Above,
+                threshold: 90.0,
+                hysteresis: 5.0,
+                for_ms: 60_000,
+            },
+            channels: vec!["desktop".into()],
+            cooldown_secs: 300,
+        }
+    }
+
+    fn metric(value: f64, ts: i64) -> AlertInput {
+        AlertInput::Metric {
+            series: "resources.cpu.total_pct".into(),
+            value,
+            ts_unix_ms: ts,
+        }
+    }
+
+    #[test]
+    fn does_not_fire_before_the_duration_elapses() {
+        let engine = AlertEngine::new(vec![threshold_rule()]);
+        assert!(engine.evaluate(&metric(95.0, 0)).is_empty());
+        assert!(engine.evaluate(&metric(95.0, 59_000)).is_empty());
+    }
+
+    #[test]
+    fn fires_once_the_duration_elapses_and_resolves_past_the_hysteresis_margin() {
+        let engine = AlertEngine::new(vec![threshold_rule()]);
+        assert!(engine.evaluate(&metric(95.0, 0)).is_empty());
+        let fired = engine.evaluate(&metric(95.0, 60_000));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, TransitionKind::Fired);
+        assert!(fired[0].pairs_with_resolve);
+
+        // Still above the raw threshold but not past the hysteresis-adjusted
+        // floor (90 - 5 = 85) - must not resolve yet.
+        assert!(engine.evaluate(&metric(87.0, 65_000)).is_empty());
+
+        let resolved = engine.evaluate(&metric(84.0, 70_000));
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].kind, TransitionKind::Resolved);
+    }
+
+    #[test]
+    fn rapid_oscillation_around_the_threshold_does_not_flap() {
+        let engine = AlertEngine::new(vec![threshold_rule()]);
+        // Breach, then drop back below threshold before `for_ms` elapses,
+        // repeatedly - none of this should ever fire.
+        for tick in 0..20i64 {
+            let ts = tick * 1_000;
+            let value = if tick % 2 == 0 { 95.0 } else { 80.0 };
+            assert!(engine.evaluate(&metric(value, ts)).is_empty());
+        }
+
+        // Breach and hold for the full duration: exactly one fire.
+        let start = 20_000;
+        assert!(engine.evaluate(&metric(95.0, start)).is_empty());
+        let fired = engine.evaluate(&metric(95.0, start + 60_000));
+        assert_eq!(fired.len(), 1);
+
+        // Oscillating within the hysteresis band (threshold - hysteresis =
+        // 85) while firing must not produce repeated fire/resolve pairs.
+        for tick in 0..10i64 {
+            let ts = start + 60_000 + tick * 1_000;
+            let value = if tick % 2 == 0 { 92.0 } else { 89.0 };
+            assert!(engine.evaluate(&metric(value, ts)).is_empty());
+        }
+    }
+
+    #[test]
+    fn reachability_endpoint_down_and_recovered_are_paired() {
+        let rule = Rule {
+            id: "endpoint-down".into(),
+            name: "Endpoint down".into(),
+            enabled: true,
+            severity: Severity::Critical,
+            kind: RuleKind::Reachability {
+                target_id: None,
+                kinds: vec![
+                    uplink_proto::reachability::ReachabilityEventKind::EndpointDown,
+                    uplink_proto::reachability::ReachabilityEventKind::EndpointRecovered,
+                ],
+            },
+            channels: vec!["desktop".into()],
+            cooldown_secs: 60,
+        };
+        let engine = AlertEngine::new(vec![rule]);
+
+        let down = engine.evaluate(&AlertInput::Reachability(ReachabilityEvent::EndpointDown {
+            target_id: "t1".into(),
+            consecutive_failures: 3,
+            blamed_hop: None,
+            ts_unix_ms: 1_000,
+        }));
+        assert_eq!(down.len(), 1);
+        assert_eq!(down[0].kind, TransitionKind::Fired);
+        assert!(down[0].pairs_with_resolve);
+
+        let up = engine.evaluate(&AlertInput::Reachability(
+            ReachabilityEvent::EndpointRecovered {
+                target_id: "t1".into(),
+                down_for_ms: 5_000,
+                ts_unix_ms: 6_000,
+            },
+        ));
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].kind, TransitionKind::Resolved);
+        assert_eq!(up[0].dedup_key, down[0].dedup_key);
+    }
+
+    #[test]
+    fn install_change_fires_once_per_event_without_a_resolve() {
+        use uplink_proto::installs::{PackageKey, PackageRecord, TimestampPrecision};
+
+        let rule = Rule {
+            id: "new-install".into(),
+            name: "New install".into(),
+            enabled: true,
+            severity: Severity::Info,
+            kind: RuleKind::InstallChange {
+                kinds: vec![InstallChangeKind::Installed],
+                source: None,
+            },
+            channels: vec!["desktop".into()],
+            cooldown_secs: 0,
+        };
+        let engine = AlertEngine::new(vec![rule]);
+
+        let event = InstallEvent {
+            package: PackageRecord::new(
+                PackageKey::source_name(&PackageSourceKind::Winget, "some.app"),
+                "Some App",
+                PackageSourceKind::Winget,
+            ),
+            kind: uplink_proto::installs::InstallEventKind::Installed,
+            ts_unix_ms: 1_000,
+            precision: TimestampPrecision::Detected,
+            detected_by: PackageSourceKind::Winget,
+        };
+
+        let fired = engine.evaluate(&AlertInput::Install(Box::new(event)));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, TransitionKind::Fired);
+        assert!(!fired[0].pairs_with_resolve);
+    }
+
+    #[test]
+    fn reachability_summaries_use_the_incident_summary() {
+        use uplink_proto::reachability::{HopRef, ReachabilityEventKind};
+
+        let rule = Rule {
+            id: "down".into(),
+            name: "Down".into(),
+            enabled: true,
+            severity: Severity::Critical,
+            kind: RuleKind::Reachability {
+                target_id: None,
+                kinds: vec![ReachabilityEventKind::EndpointDown],
+            },
+            channels: vec![],
+            cooldown_secs: 0,
+        };
+        let event = ReachabilityEvent::EndpointDown {
+            target_id: "t1".into(),
+            consecutive_failures: 3,
+            blamed_hop: Some(HopRef {
+                ttl: 4,
+                address: Some([10, 0, 0, 4].into()),
+                enrichment: None,
+            }),
+            ts_unix_ms: 1,
+        };
+        let fired = AlertEngine::new(vec![rule]).evaluate(&AlertInput::Reachability(event.clone()));
+        assert_eq!(fired[0].summary, incident_summary(&event));
+        assert!(fired[0].summary.contains("loss begins at hop 4"));
+    }
+}

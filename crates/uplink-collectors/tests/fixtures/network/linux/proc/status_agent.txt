@@ -1,0 +1,14 @@
+Name:	uplink-agent
+Umask:	0022
+State:	S (sleeping)
+Tgid:	812
+Pid:	812
+PPid:	1
+Uid:	998	998	998	998
+Gid:	998	998	998	998
+CapInh:	0000000000000000
+CapPrm:	000000c000003000
+CapEff:	000000c000003000
+CapBnd:	000000c000003000
+CapAmb:	000000c000003000
+NoNewPrivs:	1

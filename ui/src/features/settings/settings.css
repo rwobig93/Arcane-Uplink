@@ -1,0 +1,71 @@
+.au-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: var(--au-color-text-primary);
+}
+
+.au-settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.au-settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.au-settings-field label {
+  color: var(--au-color-text-secondary);
+  font-size: 0.85rem;
+}
+
+.au-settings-field--row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.au-settings-hint {
+  color: var(--au-color-text-muted);
+  font-size: 0.78rem;
+  margin: 4px 0 0;
+}
+
+.au-settings-error {
+  color: var(--au-color-status-danger);
+  font-size: 0.8rem;
+}
+
+.au-settings-token {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Wide enough to show a 64-character token without horizontal scrolling. */
+.au-settings-token__value {
+  flex: 1;
+  font-family: var(--au-font-mono, monospace);
+  min-width: 0;
+}
+
+.au-settings-example {
+  flex: 1;
+  color: var(--au-color-text-secondary);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.au-settings-collector-list {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}

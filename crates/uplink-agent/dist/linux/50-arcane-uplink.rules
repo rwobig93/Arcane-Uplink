@@ -1,0 +1,9 @@
+// Install to /usr/share/polkit-1/rules.d/ (packaging: item 4-2).
+// The agent runs as the unprivileged `arcane-uplink` user, and polkit only
+// lets root or holders of org.freedesktop.policykit.check query
+// authorisations on behalf of *other* processes.
+polkit.addRule(function (action, subject) {
+  if (action.id == "org.freedesktop.policykit.check" && subject.user == "arcane-uplink") {
+    return polkit.Result.YES;
+  }
+});

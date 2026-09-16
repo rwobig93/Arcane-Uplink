@@ -1,0 +1,97 @@
+# systemd unit for the Arcane Uplink agent (packaging: item 4-2 owns/hardens
+# this file; installed to /usr/lib/systemd/system/arcane-uplink-agent.service
+# by the arcane-uplink-agent deb/rpm - see packaging/linux/agent/).
+# Requires: system user/group `arcane-uplink` created by sysusers.d (see
+# packaging/linux/agent/sysusers.d/arcane-uplink.conf); desktop users allowed
+# to use the UI are members of that group (postinstall prints/instructs
+# `usermod -aG arcane-uplink $USER`, re-login required).
+[Unit]
+Description=Arcane Uplink privileged monitoring agent
+Documentation=https://github.com/arcane-uplink/arcane-uplink
+After=network.target dbus.service polkit.service
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/uplink-agent service
+User=arcane-uplink
+Group=arcane-uplink
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=yes
+
+# /run/arcane-uplink (IPC socket), /var/lib/arcane-uplink (state/DB) and
+# /var/log/arcane-uplink (logs) are created by systemd with the right owner;
+# the agent never creates them itself. Also declared in tmpfiles.d for
+# `systemd-tmpfiles --create` so the paths exist before first start even if
+# a distro strips StateDirectory=/RuntimeDirectory= support.
+#
+# RuntimeDirectoryMode stays 0750 (group `arcane-uplink` needs traverse+read
+# to reach the 0660 IPC socket inside it - B2 in
+# docs/security/privilege-boundary-review.md). State and logs are 0700: the
+# monitoring database and log files must not be group-readable (review
+# finding M1/F5 - matches SECURE_DIRECTORY_SDDL in
+# crates/uplink-agent/src/secure_dir.rs, which drops the equivalent read ACE
+# on Windows). Do not widen State/LogsDirectoryMode back to 0750 to "match"
+# RuntimeDirectory - they protect different things.
+RuntimeDirectory=arcane-uplink
+RuntimeDirectoryMode=0750
+StateDirectory=arcane-uplink
+StateDirectoryMode=0700
+LogsDirectory=arcane-uplink
+LogsDirectoryMode=0700
+UMask=0077
+WatchdogSec=30
+Restart=on-failure
+RestartSec=2
+
+# --- Filesystem/namespace hardening ---
+ProtectSystem=strict
+# read-only (not "yes"/fully hidden): the install tracker (uplink-collectors
+# installs/linux/appimage.rs) reads per-user AppImage locations
+# ($HOME/Applications, ~/.local/bin, ~/Downloads,
+# ~/.local/share/applications) for every logged-in user, not just the
+# service account's own (nonexistent) home. `read-only` keeps /home, /root
+# and /run/user browsable (just non-writable) instead of replaced with an
+# empty tmpfs, which `yes` would do and which breaks that scan outright.
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+DeviceAllow=
+# Rust/aya prepare BPF bytecode and hand it to the kernel via the bpf(2)
+# syscall - they never JIT-compile machine code into user-space memory
+# themselves, so denying writable+executable mappings is safe here (checked
+# with `systemd-analyze security`; verify against the real collector binary
+# once item 2-5 lands per the caveat below on SystemCallFilter).
+MemoryDenyWriteExecute=yes
+
+# AF_NETLINK: NETLINK_SOCK_DIAG (uplink-collectors/network/linux/sockets) and
+# CheckAuthorization over the D-Bus system bus (zbus, AF_UNIX to the bus
+# socket, not a distinct family). AF_PACKET: the DNS fallback observer opens
+# a raw ETH_P_ALL AF_PACKET/SOCK_DGRAM socket when systemd-resolved's varlink
+# monitor is unavailable (uplink-collectors/network/linux/dns/capture.rs).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
+
+# @system-service is the systemd baseline allow-list; bpf/perf_event_open are
+# added explicitly for the aya loader (uplink-collectors/network/linux/ebpf)
+# loading/attaching crates/uplink-ebpf's fentry/fexit/kprobe/BTF-tracepoint
+# programs and reading the per-CPU flow map. Coordinate further additions
+# with item 2-5 if the loader needs syscalls outside this set - an overly
+# strict filter fails the eBPF collector silently (degraded mode) rather
+# than loudly, so always test with the real collector binary, not a stub.
+SystemCallFilter=@system-service bpf perf_event_open
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,114 @@
+.au-installs {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+}
+
+.au-installs__filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.au-installs__filter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.au-installs__source-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  border: 1px solid var(--au-color-border-default);
+}
+
+.au-installs__source-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.85em;
+}
+
+.au-installs__timeline-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.au-installs__range-picker {
+  display: flex;
+  gap: 4px;
+}
+
+.au-installs__range-button {
+  background: none;
+  border: 1px solid var(--au-color-border-default);
+  color: inherit;
+  cursor: pointer;
+  padding: 2px 8px;
+}
+
+.au-installs__range-button--active {
+  background: var(--au-color-background-panel);
+}
+
+.au-installs__reliability-note {
+  color: var(--au-color-text-muted);
+  font-size: 0.85em;
+  margin: 0;
+}
+
+.au-installs__timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.au-installs__timeline-day-label {
+  margin: 0 0 8px;
+}
+
+.au-installs__timeline-events,
+.au-installs__timeline-reliability {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.au-installs__timeline-reliability {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--au-color-border-default);
+}
+
+.au-installs__timeline-event-row,
+.au-installs__reliability-event-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.au-installs__timestamp {
+  color: var(--au-color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.au-installs__timestamp--muted {
+  font-style: italic;
+  opacity: 0.75;
+}
+
+.au-installs__version-diff {
+  font-family: var(--au-font-mono, monospace);
+  font-size: 0.9em;
+}

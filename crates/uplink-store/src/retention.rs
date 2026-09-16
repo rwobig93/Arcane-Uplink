@@ -1,0 +1,348 @@
+//! Retention job: deletes rows older than each table's retention window,
+//! reclaims space via incremental vacuum, then (if the database is still
+//! over its configured size cap) trims further, oldest-data-first.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+
+use rusqlite::params;
+use uplink_core::time::Timestamp;
+
+use crate::error::StoreError;
+use crate::timeutil::to_unix_ms;
+use crate::writer::StoreWriter;
+
+/// Table trimming order once the size cap is exceeded after normal
+/// time-based retention: `samples_raw` first (highest row count relative to
+/// information density), then `rollup_1m`, and `rollup_1h` last since it is
+/// the most compact representation of the oldest history.
+const SIZE_CAP_TRIM_ORDER: [(&str, &str, &str); 3] = [
+    ("samples_raw", "series_id", "ts_unix_ms"),
+    ("rollup_1m", "series_id", "bucket_start_unix_ms"),
+    ("rollup_1h", "series_id", "bucket_start_unix_ms"),
+];
+
+/// Rows deleted per table by one [`RetentionJob::run_once`] call, split
+/// between time-based retention and (if the size cap was still exceeded
+/// afterwards) size-cap trimming.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionStats {
+    pub raw_deleted: i64,
+    pub rollup_1m_deleted: i64,
+    pub rollup_1h_deleted: i64,
+    pub size_cap_samples_raw_trimmed: i64,
+    pub size_cap_rollup_1m_trimmed: i64,
+    pub size_cap_rollup_1h_trimmed: i64,
+}
+
+/// Configurable retention windows and size cap, mirroring
+/// [`crate::config::StoreConfig`]'s defaults so the two stay in sync unless
+/// a caller deliberately overrides one.
+#[derive(Debug, Clone, Copy)]
+pub struct RetentionJob {
+    pub raw_retention: time::Duration,
+    pub rollup_1m_retention: time::Duration,
+    pub rollup_1h_retention: time::Duration,
+    pub max_db_size_bytes: u64,
+}
+
+impl RetentionJob {
+    pub fn new(config: &crate::config::StoreConfig) -> Self {
+        Self {
+            raw_retention: std_to_time_duration(config.raw_retention),
+            rollup_1m_retention: std_to_time_duration(config.rollup_1m_retention),
+            rollup_1h_retention: std_to_time_duration(config.rollup_1h_retention),
+            max_db_size_bytes: config.max_db_size_bytes,
+        }
+    }
+
+    /// Runs time-based retention for all three windows, then enforces the
+    /// size cap if the database is still too large afterwards. `now` is
+    /// taken as a parameter (rather than read internally) so tests can
+    /// drive retention with synthetic timestamps.
+    pub async fn run_once(
+        &self,
+        writer: &StoreWriter,
+        db_path: &Path,
+        now: Timestamp,
+    ) -> Result<RetentionStats, StoreError> {
+        let raw_cutoff_ms = to_unix_ms(now - self.raw_retention);
+        let rollup_1m_cutoff_ms = to_unix_ms(now - self.rollup_1m_retention);
+        let rollup_1h_cutoff_ms = to_unix_ms(now - self.rollup_1h_retention);
+
+        let raw_deleted = Arc::new(AtomicI64::new(0));
+        let rollup_1m_deleted = Arc::new(AtomicI64::new(0));
+        let rollup_1h_deleted = Arc::new(AtomicI64::new(0));
+
+        {
+            let raw_deleted = raw_deleted.clone();
+            let rollup_1m_deleted = rollup_1m_deleted.clone();
+            let rollup_1h_deleted = rollup_1h_deleted.clone();
+            writer
+                .submit(move |tx| {
+                    let n = tx.execute(
+                        "DELETE FROM samples_raw WHERE ts_unix_ms < ?1",
+                        params![raw_cutoff_ms],
+                    )?;
+                    raw_deleted.store(n as i64, Ordering::Relaxed);
+
+                    let n = tx.execute(
+                        "DELETE FROM rollup_1m WHERE bucket_start_unix_ms < ?1",
+                        params![rollup_1m_cutoff_ms],
+                    )?;
+                    rollup_1m_deleted.store(n as i64, Ordering::Relaxed);
+
+                    let n = tx.execute(
+                        "DELETE FROM rollup_1h WHERE bucket_start_unix_ms < ?1",
+                        params![rollup_1h_cutoff_ms],
+                    )?;
+                    rollup_1h_deleted.store(n as i64, Ordering::Relaxed);
+
+                    // `auto_vacuum = INCREMENTAL` was set at db creation
+                    // (see migrations/0001_init.sql); this reclaims the
+                    // freelist pages the deletes above just produced.
+                    tx.execute("PRAGMA incremental_vacuum", [])?;
+                    Ok(())
+                })
+                .await?;
+        }
+        checkpoint(writer).await?;
+
+        let mut stats = RetentionStats {
+            raw_deleted: raw_deleted.load(Ordering::Relaxed),
+            rollup_1m_deleted: rollup_1m_deleted.load(Ordering::Relaxed),
+            rollup_1h_deleted: rollup_1h_deleted.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+
+        self.enforce_size_cap(writer, db_path, &mut stats).await?;
+        Ok(stats)
+    }
+
+    /// If `db_path`'s on-disk size is still over [`Self::max_db_size_bytes`]
+    /// after time-based retention, trims further in
+    /// [`SIZE_CAP_TRIM_ORDER`] - deleting the oldest rows of one table at a
+    /// time (in bounded chunks, re-checking size after each chunk) before
+    /// moving on to the next table.
+    ///
+    /// Size is measured as main db file + WAL sidecar file combined (WAL
+    /// mode defers writes to the main file until a checkpoint), and each
+    /// chunk delete is followed by a checkpoint so freed pages are both
+    /// reclaimed (via `incremental_vacuum`) and visible in that combined
+    /// on-disk size before the next iteration's check.
+    pub async fn enforce_size_cap(
+        &self,
+        writer: &StoreWriter,
+        db_path: &Path,
+        stats: &mut RetentionStats,
+    ) -> Result<(), StoreError> {
+        const CHUNK_ROWS: i64 = 1000;
+        checkpoint(writer).await?;
+
+        for (table, id_col, ts_col) in SIZE_CAP_TRIM_ORDER {
+            loop {
+                let size = total_db_size_on_disk(db_path)?;
+                if size <= self.max_db_size_bytes {
+                    return Ok(());
+                }
+
+                let deleted = Arc::new(AtomicI64::new(0));
+                {
+                    let deleted = deleted.clone();
+                    let sql = format!(
+                        "DELETE FROM {table} WHERE ({id_col}, {ts_col}) IN \
+                         (SELECT {id_col}, {ts_col} FROM {table} ORDER BY {ts_col} ASC LIMIT ?1)"
+                    );
+                    writer
+                        .submit(move |tx| {
+                            let n = tx.execute(&sql, params![CHUNK_ROWS])?;
+                            deleted.store(n as i64, Ordering::Relaxed);
+                            tx.execute("PRAGMA incremental_vacuum", [])?;
+                            Ok(())
+                        })
+                        .await?;
+                }
+                checkpoint(writer).await?;
+
+                let n = deleted.load(Ordering::Relaxed);
+                match table {
+                    "samples_raw" => stats.size_cap_samples_raw_trimmed += n,
+                    "rollup_1m" => stats.size_cap_rollup_1m_trimmed += n,
+                    "rollup_1h" => stats.size_cap_rollup_1h_trimmed += n,
+                    _ => unreachable!("SIZE_CAP_TRIM_ORDER only names the three tables above"),
+                }
+                if n == 0 {
+                    // This table is exhausted; move on to the next one in
+                    // the trim order.
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn std_to_time_duration(d: std::time::Duration) -> time::Duration {
+    time::Duration::try_from(d).unwrap_or(time::Duration::MAX)
+}
+
+/// Forces a WAL checkpoint via [`StoreWriter::checkpoint`], which runs it
+/// between batched transactions. Necessary so on-disk size checks are
+/// meaningful: in WAL mode, freshly written/deleted data lives in the `-wal`
+/// sidecar file until checkpointed, so the main file's size alone
+/// understates true usage until this runs.
+async fn checkpoint(writer: &StoreWriter) -> Result<(), StoreError> {
+    writer.checkpoint().await
+}
+
+/// Total on-disk footprint of the database: the main file plus its `-wal`
+/// sidecar (present only while there are unchecked pointed frames).
+fn total_db_size_on_disk(db_path: &Path) -> Result<u64, StoreError> {
+    let mut size = std::fs::metadata(db_path)?.len();
+    let wal_path = {
+        let mut p = db_path.as_os_str().to_owned();
+        p.push("-wal");
+        std::path::PathBuf::from(p)
+    };
+    if let Ok(meta) = std::fs::metadata(&wal_path) {
+        size += meta.len();
+    }
+    Ok(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::StoreConfig;
+    use crate::test_support::open_test_store_at;
+    use rusqlite::params;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn deletes_rows_older_than_each_retention_window_and_keeps_newer_rows() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        let store = open_test_store_at(&db_path).await;
+
+        let now = uplink_core::time::now();
+        let series_id = store
+            .metrics()
+            .upsert_series("resources", None, "cpu_percent", "gauge", None, now)
+            .await
+            .expect("upsert series");
+
+        let old_raw = now - time::Duration::hours(25);
+        let new_raw = now - time::Duration::hours(1);
+        store
+            .metrics()
+            .insert_sample(series_id, old_raw, 1.0)
+            .await
+            .expect("old raw");
+        store
+            .metrics()
+            .insert_sample(series_id, new_raw, 2.0)
+            .await
+            .expect("new raw");
+
+        // Insert rollup rows directly (bypassing the rollup job, which is
+        // tested separately) to exercise rollup retention windows.
+        let old_1m = now - time::Duration::days(31);
+        let new_1m = now - time::Duration::days(1);
+        let old_1h = now - time::Duration::days(366);
+        let new_1h = now - time::Duration::days(2);
+        for (table, ts) in [("rollup_1m", old_1m), ("rollup_1m", new_1m)] {
+            insert_rollup_row(&store, table, series_id, ts).await;
+        }
+        for (table, ts) in [("rollup_1h", old_1h), ("rollup_1h", new_1h)] {
+            insert_rollup_row(&store, table, series_id, ts).await;
+        }
+
+        let job = RetentionJob::new(&StoreConfig::at_path(&db_path));
+        let stats = job
+            .run_once(store.writer(), &db_path, now)
+            .await
+            .expect("run retention");
+
+        assert_eq!(stats.raw_deleted, 1);
+        assert_eq!(stats.rollup_1m_deleted, 1);
+        assert_eq!(stats.rollup_1h_deleted, 1);
+
+        let raw_count: i64 = store
+            .reader_for_test()
+            .query_row("SELECT COUNT(*) FROM samples_raw", [], |r| r.get(0))
+            .expect("count raw");
+        assert_eq!(raw_count, 1, "only the newer raw sample should survive");
+    }
+
+    async fn insert_rollup_row(
+        store: &crate::Store,
+        table: &str,
+        series_id: i64,
+        bucket_start: Timestamp,
+    ) {
+        let bucket_ms = crate::timeutil::to_unix_ms(bucket_start);
+        let sql = format!(
+            "INSERT INTO {table} (series_id, bucket_start_unix_ms, min_value, max_value, avg_value, last_value)
+             VALUES (?1, ?2, 0, 0, 0, 0)"
+        );
+        store
+            .writer()
+            .submit(move |tx| {
+                tx.execute(&sql, params![series_id, bucket_ms])?;
+                Ok(())
+            })
+            .await
+            .expect("insert rollup row");
+    }
+
+    #[tokio::test]
+    async fn size_cap_trims_samples_raw_before_rollups() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        let store = open_test_store_at(&db_path).await;
+
+        let now = uplink_core::time::now();
+        let series_id = store
+            .metrics()
+            .upsert_series("resources", None, "cpu_percent", "gauge", None, now)
+            .await
+            .expect("upsert series");
+
+        // Insert enough raw samples (well within the 24h retention window,
+        // so time-based retention won't remove them) that the size-cap
+        // trimming path - not the retention-window path - is what removes
+        // them. Inserted as one bulk write (rather than 2000 individually
+        // awaited `insert_sample` calls) so this only exercises one
+        // writer-batch flush instead of being throttled by the writer's
+        // flush interval.
+        let base_ms = crate::timeutil::to_unix_ms(now);
+        store
+            .writer()
+            .submit(move |tx| {
+                for i in 0..2000i64 {
+                    tx.execute(
+                        "INSERT INTO samples_raw (series_id, ts_unix_ms, value) VALUES (?1, ?2, ?3)",
+                        params![series_id, base_ms - i * 1000, i as f64],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("bulk insert samples");
+
+        let mut config = StoreConfig::at_path(&db_path);
+        // Cap far below the current on-disk size so the trim loop must run.
+        config.max_db_size_bytes = 4096;
+        let job = RetentionJob::new(&config);
+        let stats = job
+            .run_once(store.writer(), &db_path, now)
+            .await
+            .expect("run retention");
+
+        assert!(
+            stats.size_cap_samples_raw_trimmed > 0,
+            "expected samples_raw to be trimmed under a tight size cap, got {stats:?}"
+        );
+    }
+}

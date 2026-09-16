@@ -1,0 +1,43 @@
+.au-status-glyph {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  font-family: "Inter", sans-serif;
+  font-size: 0.8125rem;
+  color: var(--au-color-text-secondary);
+}
+
+.au-status-glyph__dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--au-color-text-muted);
+  flex-shrink: 0;
+}
+
+.au-status-glyph__dot--success {
+  background: var(--au-color-status-success);
+}
+.au-status-glyph__dot--warning {
+  background: var(--au-color-status-warning);
+}
+.au-status-glyph__dot--danger {
+  background: var(--au-color-status-danger);
+}
+.au-status-glyph__dot--info {
+  background: var(--au-color-status-info);
+}
+
+.au-status-glyph__dot--pulse {
+  animation: au-status-glyph-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes au-status-glyph-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}

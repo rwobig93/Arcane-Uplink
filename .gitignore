@@ -1,0 +1,37 @@
+# Agent temporary work
+temp/
+.claude/memories/*
+!.claude/memories/repo/
+
+# Rust
+/target/
+**/target/
+Cargo.lock.bak
+
+# Node / pnpm (ui/)
+node_modules/
+ui/dist/
+ui/dist-ssr/
+*.local
+npm-debug.log*
+pnpm-debug.log*
+
+# Tauri
+ui/src-tauri/gen/schemas
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+
+# cargo-deny / license check scratch output
+deny.log
+
+# Downloaded GeoIP databases (DB-IP Lite / GeoLite2, fetched at runtime by
+# uplink-enrich's updater) - never commit real .mmdb data. Test fixtures at
+# crates/uplink-enrich/tests/fixtures/*.mmdb are intentionally NOT covered by
+# this pattern (different path) and are checked in.
+assets/geoip/*.mmdb

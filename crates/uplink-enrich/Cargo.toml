@@ -1,0 +1,38 @@
+[package]
+name = "uplink-enrich"
+description = "Network enrichment service: GeoIP (DB-IP Lite), ASN and rDNS lookups for observed remote endpoints."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+uplink-core = { path = "../uplink-core" }
+tokio = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+time = { workspace = true, features = ["macros"] }
+uuid = { workspace = true }
+parking_lot = { workspace = true }
+async-trait = "0.1"
+# MaxMind DB reader; also reads DB-IP Lite's mmdb files (same on-disk format).
+maxminddb = "0.32"
+# rDNS (PTR) resolution.
+hickory-resolver = "0.26"
+# Bounded LRU cache backing store for ReverseDnsResolver.
+lru = "0.18"
+# HTTP client for the DB-IP Lite / GeoLite2 updaters. rustls (not native-tls/
+# OpenSSL) keeps the dependency tree MIT/Apache-2.0-only, matching this
+# workspace's licence policy (see root `deny.toml`).
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream"] }
+# gzip decompression for downloaded .mmdb.gz / .tar.gz database archives.
+flate2 = "1.1"
+# tar extraction for GeoLite2's .tar.gz archive layout.
+tar = "0.4"
+# SHA-256 checksum verification for downloaded database archives.
+sha2 = "0.11"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
+serde_json = { workspace = true }

@@ -1,0 +1,382 @@
+//! Pillar service integration seam.
+//!
+//! `uplink-collectors` cannot implement `uplink_agent::dispatch::PillarService`
+//! directly (the agent depends on this crate), so every pillar exposes:
+//!
+//! ```ignore
+//! // crates/uplink-collectors/src/<pillar>/service.rs
+//! pub fn build(
+//!     ctx: &PillarBuildContext,
+//!     store: Arc<dyn <PillarPersistence>>,
+//! ) -> Result<PillarParts<proto::<pillar>::Command, proto::<pillar>::Topic>, BuildError>;
+//! ```
+//!
+//! The single later integration step (in `uplink-agent`, not here) then:
+//! 1. implements each persistence trait over `uplink-store`, [`SettingsStore`]
+//!    over agent config and [`Enricher`] over `uplink-enrich`;
+//! 2. adds one generic adapter `impl<C, T> PillarService for
+//!    BackendService<C, T>` that forwards to [`PillarBackend`], converting
+//!    `RequestContext` into [`BackendContext`];
+//! 3. registers `parts.collectors` via `AgentHostBuilder::collector` and the
+//!    adapter via `AgentHostBuilder::pillar`, and drains the [`AlertSink`]
+//!    receiver into the alert engine.
+//!
+//! The UI's degraded (no agent) mode can call the same `build` functions and
+//! drive [`PillarBackend`] in-process with `BackendContext { peer: None }`.
+
+use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use thiserror::Error;
+use tokio::sync::mpsc;
+use uplink_core::collector::{Collector, PrivilegeMode};
+use uplink_proto::alerts::AlertInput;
+use uplink_proto::codec::FrameCodec;
+use uplink_proto::error::{ErrorCode, RemoteError};
+use uplink_proto::pillar::{PillarCommand, PillarTopic};
+use uplink_proto::reachability::HopEnrichment;
+use uplink_proto::transport::PeerCredentials;
+
+use crate::error::PersistError;
+
+/// Caller context handed to backends.
+#[derive(Debug, Clone)]
+pub struct BackendContext {
+    /// `None` when driven in-process (degraded UI mode, tests).
+    pub peer: Option<PeerCredentials>,
+    pub protocol_version: u16,
+}
+
+impl BackendContext {
+    pub fn in_process() -> Self {
+        Self {
+            peer: None,
+            protocol_version: uplink_proto::handshake::PROTOCOL_VERSION,
+        }
+    }
+}
+
+/// A pillar's command/subscription handler. Mirrors
+/// `uplink_agent::dispatch::PillarService`; authorisation has already
+/// happened before any call reaches it.
+#[async_trait]
+pub trait PillarBackend: Send + Sync + 'static {
+    type Command: PillarCommand;
+    type Topic: PillarTopic;
+
+    async fn handle(
+        &self,
+        command: Self::Command,
+        ctx: &BackendContext,
+    ) -> Result<<Self::Command as PillarCommand>::Response, RemoteError>;
+
+    /// Event stream for `topic`; producers stop when `send` fails.
+    async fn subscribe(
+        &self,
+        topic: Self::Topic,
+        ctx: &BackendContext,
+    ) -> Result<mpsc::Receiver<<Self::Topic as PillarTopic>::Event>, RemoteError>;
+}
+
+pub type SharedBackend<C, T> = Arc<dyn PillarBackend<Command = C, Topic = T>>;
+
+/// What a pillar `build` function returns.
+pub struct PillarParts<C: PillarCommand, T: PillarTopic> {
+    pub backend: SharedBackend<C, T>,
+    /// Collectors whose lifecycle/health the agent registry manages.
+    pub collectors: Vec<Arc<dyn Collector>>,
+}
+
+impl<C: PillarCommand, T: PillarTopic> PillarParts<C, T> {
+    pub fn new(backend: impl PillarBackend<Command = C, Topic = T>) -> Self {
+        Self {
+            backend: Arc::new(backend),
+            collectors: Vec::new(),
+        }
+    }
+
+    pub fn with_collector(mut self, collector: Arc<dyn Collector>) -> Self {
+        self.collectors.push(collector);
+        self
+    }
+
+    /// Placeholder used until the owning item implements the pillar.
+    pub fn unimplemented() -> Self {
+        Self::new(UnimplementedBackend::<C, T>::default())
+    }
+}
+
+/// Shared dependencies for every pillar `build` function.
+#[derive(Clone)]
+pub struct PillarBuildContext {
+    pub privilege_mode: PrivilegeMode,
+    pub alerts: AlertSink,
+    pub settings: Arc<dyn SettingsStore>,
+    pub enricher: Arc<dyn Enricher>,
+}
+
+impl PillarBuildContext {
+    /// Degraded, in-memory context (UI fallback without persistence, tests).
+    pub fn in_memory(privilege_mode: PrivilegeMode) -> Self {
+        Self {
+            privilege_mode,
+            alerts: AlertSink::disconnected(),
+            settings: Arc::new(MemorySettingsStore::default()),
+            enricher: Arc::new(NoEnrichment),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum BuildError {
+    #[error("pillar not supported on this platform")]
+    UnsupportedPlatform,
+    #[error("failed to build pillar: {0}")]
+    Failed(String),
+}
+
+/// Non-blocking producer handle into the alert engine. Never blocks a
+/// collection hot path: when the engine's queue is full the input is dropped
+/// and counted (report [`AlertSink::dropped`] in collector health).
+#[derive(Debug, Clone)]
+pub struct AlertSink {
+    tx: Option<mpsc::Sender<AlertInput>>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl AlertSink {
+    pub fn new(tx: mpsc::Sender<AlertInput>) -> Self {
+        Self {
+            tx: Some(tx),
+            dropped: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Sink with no engine attached (degraded UI mode, tests).
+    pub fn disconnected() -> Self {
+        Self {
+            tx: None,
+            dropped: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// `true` if the input was queued.
+    pub fn emit(&self, input: AlertInput) -> bool {
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        match tx.try_send(input) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Inputs dropped because the engine queue was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Opaque per-key settings storage (agent-protected config). Use
+/// [`settings_key`] for keys and the typed helpers on `dyn SettingsStore`.
+#[async_trait]
+pub trait SettingsStore: Send + Sync {
+    async fn load(&self, key: &str) -> Result<Option<Vec<u8>>, PersistError>;
+    async fn save(&self, key: &str, value: Vec<u8>) -> Result<(), PersistError>;
+}
+
+/// `"<pillar>.<name>"`, e.g. `settings_key("network", "settings")`.
+pub fn settings_key(pillar: &str, name: &str) -> String {
+    format!("{pillar}.{name}")
+}
+
+impl dyn SettingsStore {
+    /// Decodes the stored value, or `T::default()` when absent.
+    pub async fn load_or_default<T: DeserializeOwned + Default>(
+        &self,
+        key: &str,
+    ) -> Result<T, PersistError> {
+        match self.load(key).await? {
+            None => Ok(T::default()),
+            Some(bytes) => FrameCodec::decode(&bytes)
+                .map_err(|err| PersistError(format!("decoding settings '{key}': {err}"))),
+        }
+    }
+
+    pub async fn save_typed<T: Serialize + Sync>(
+        &self,
+        key: &str,
+        value: &T,
+    ) -> Result<(), PersistError> {
+        let bytes = FrameCodec::encode(value)
+            .map_err(|err| PersistError(format!("encoding settings '{key}': {err}")))?;
+        self.save(key, bytes).await
+    }
+}
+
+/// In-memory [`SettingsStore`].
+#[derive(Debug, Default)]
+pub struct MemorySettingsStore {
+    values: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+#[async_trait]
+impl SettingsStore for MemorySettingsStore {
+    async fn load(&self, key: &str) -> Result<Option<Vec<u8>>, PersistError> {
+        let values = self
+            .values
+            .lock()
+            .map_err(|_| PersistError("settings lock poisoned".into()))?;
+        Ok(values.get(key).cloned())
+    }
+
+    async fn save(&self, key: &str, value: Vec<u8>) -> Result<(), PersistError> {
+        self.values
+            .lock()
+            .map_err(|_| PersistError("settings lock poisoned".into()))?
+            .insert(key.to_string(), value);
+        Ok(())
+    }
+}
+
+/// ASN/GeoIP/rDNS lookups (implemented over `uplink_enrich::EnrichmentService`
+/// by the integration step). Batch per flush/trace, never per event.
+#[async_trait]
+pub trait Enricher: Send + Sync {
+    /// One result per input IP, in input order. Bogons return defaults.
+    async fn enrich(&self, ips: &[IpAddr]) -> Vec<HopEnrichment>;
+}
+
+/// [`Enricher`] that knows nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoEnrichment;
+
+#[async_trait]
+impl Enricher for NoEnrichment {
+    async fn enrich(&self, ips: &[IpAddr]) -> Vec<HopEnrichment> {
+        vec![HopEnrichment::default(); ips.len()]
+    }
+}
+
+/// Backend answering every command/subscription with `Unimplemented`.
+pub struct UnimplementedBackend<C, T> {
+    _types: PhantomData<fn() -> (C, T)>,
+}
+
+impl<C, T> Default for UnimplementedBackend<C, T> {
+    fn default() -> Self {
+        Self {
+            _types: PhantomData,
+        }
+    }
+}
+
+fn unimplemented_error(pillar: &str) -> RemoteError {
+    RemoteError::new(
+        ErrorCode::Unimplemented,
+        format!("pillar '{pillar}' is not implemented yet"),
+    )
+}
+
+#[async_trait]
+impl<C: PillarCommand, T: PillarTopic> PillarBackend for UnimplementedBackend<C, T> {
+    type Command = C;
+    type Topic = T;
+
+    async fn handle(&self, _command: C, _ctx: &BackendContext) -> Result<C::Response, RemoteError> {
+        Err(unimplemented_error(C::PILLAR))
+    }
+
+    async fn subscribe(
+        &self,
+        _topic: T,
+        _ctx: &BackendContext,
+    ) -> Result<mpsc::Receiver<T::Event>, RemoteError> {
+        Err(unimplemented_error(C::PILLAR))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uplink_proto::network;
+    use uplink_proto::resources::{self, ResourceSettings};
+
+    #[tokio::test]
+    async fn unimplemented_parts_refuse_everything() {
+        let parts = PillarParts::<network::Command, network::Topic>::unimplemented();
+        let ctx = BackendContext::in_process();
+        let err = parts
+            .backend
+            .handle(network::Command::Read(network::ReadCommand::Live), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unimplemented);
+        assert!(err.message.contains("network"));
+        let err = parts
+            .backend
+            .subscribe(network::Topic::Activity, &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unimplemented);
+        assert!(parts.collectors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn alert_sink_counts_drops_when_full() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let sink = AlertSink::new(tx);
+        let input = || AlertInput::Metric {
+            series: "resources.cpu.total_pct".into(),
+            value: 1.0,
+            ts_unix_ms: 0,
+        };
+        assert!(sink.emit(input()));
+        assert!(!sink.emit(input()));
+        assert_eq!(sink.clone().dropped(), 1);
+        assert!(rx.recv().await.is_some());
+        drop(rx);
+        assert!(!sink.emit(input()));
+        assert_eq!(sink.dropped(), 1);
+        assert!(!AlertSink::disconnected().emit(input()));
+    }
+
+    #[tokio::test]
+    async fn typed_settings_round_trip_with_defaults() {
+        let ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
+        let key = settings_key(resources::PILLAR, "settings");
+        let loaded: ResourceSettings = ctx.settings.load_or_default(&key).await.unwrap();
+        assert_eq!(loaded, ResourceSettings::default());
+
+        let custom = ResourceSettings {
+            sample_interval_ms: 5_000,
+            ..ResourceSettings::default()
+        };
+        ctx.settings.save_typed(&key, &custom).await.unwrap();
+        let loaded: ResourceSettings = ctx.settings.load_or_default(&key).await.unwrap();
+        assert_eq!(loaded, custom);
+
+        ctx.settings.save(&key, vec![0xC1]).await.unwrap();
+        assert!(ctx
+            .settings
+            .load_or_default::<ResourceSettings>(&key)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn no_enrichment_preserves_arity() {
+        let ips = [IpAddr::from([192, 0, 2, 1]), IpAddr::from([192, 0, 2, 2])];
+        assert_eq!(NoEnrichment.enrich(&ips).await.len(), 2);
+    }
+}

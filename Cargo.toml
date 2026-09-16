@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/uplink-core",
+  "crates/uplink-proto",
+  "crates/uplink-store",
+  "crates/uplink-collectors",
+  "crates/uplink-enrich",
+  "crates/uplink-agent",
+  "ui/src-tauri",
+  "xtask",
+]
+# `crates/uplink-ebpf` is intentionally NOT a workspace member: it only builds on
+# Linux (BPF bytecode targets), is dual licensed MIT OR GPL-2.0 to satisfy the
+# kernel's GPL-only BPF helper requirements, and would break `cargo check
+# --workspace` on Windows if it were a member. Build it explicitly via
+# `cargo xtask build-ebpf` (Linux/Docker only) - see CONTRIBUTING.md.
+# `spikes/*` directories are standalone workspaces (each spike owns its own
+# Cargo.toml) and must never become members of the root workspace.
+exclude = ["spikes/*", "crates/uplink-ebpf"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/rickwobig/arcane-uplink"
+publish = false
+
+# Shared dependency versions for all workspace members. Later agents working on
+# individual crates/items must NOT edit this table - see CONTRIBUTING.md
+# "Parallel work rules". Add crate-specific dependencies with explicit versions
+# in the crate's own Cargo.toml instead.
+[workspace.dependencies]
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+parking_lot = "0.12"
+
+# Shared release profile (also applies to the Tauri shell - see
+# https://tauri.app/concept/size/#cargo-configuration).
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

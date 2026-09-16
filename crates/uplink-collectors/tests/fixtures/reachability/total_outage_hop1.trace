@@ -1,0 +1,46 @@
+# Nothing answers - not even the first hop (local link or gateway down) - and
+# no baseline exists yet. Hop 1 is blamed after 3 consecutive failed runs.
+target lan 192.0.2.10
+thresholds failures=3 latency=- loss=-
+
+run ping=0/10
+hop 1 * 0/3
+hop 2 * 0/3
+hop 3 * 0/3
+hop 4 * 0/3
+expect none
+expect state=Degraded
+
+run ping=0/10
+hop 1 * 0/3
+hop 2 * 0/3
+hop 3 * 0/3
+hop 4 * 0/3
+expect none
+
+run ping=0/10
+hop 1 * 0/3
+hop 2 * 0/3
+hop 3 * 0/3
+hop 4 * 0/3
+expect EndpointDown hop=1 addr=-
+expect HopFailure hop=1
+expect summary loss begins at hop 1 (no reply)
+expect state=Down
+
+run ping=0/10
+hop 1 * 0/3
+hop 2 * 0/3
+hop 3 * 0/3
+hop 4 * 0/3
+expect none
+expect state=Down
+
+# A ping-only failed run (no trace) keeps the outage without new events.
+run ping=0/10
+expect none
+expect state=Down
+
+run ping=10/10
+expect EndpointRecovered
+expect state=Up

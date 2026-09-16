@@ -1,0 +1,6 @@
+# Scoped to this crate only: BPF bytecode target, not the host.
+[build]
+target = "bpfel-unknown-none"
+
+[unstable]
+build-std = ["core"]

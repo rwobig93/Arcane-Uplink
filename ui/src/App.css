@@ -1,0 +1,19 @@
+/* App-level reset. Theme colours/fonts come from the design system's
+   `ThemeProvider` (`ui/src/design/theme/ThemeProvider.tsx`), applied inside
+   `AppShell` - this file only resets browser defaults that would otherwise
+   show through before/around it. */
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+}
+
+body {
+  font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
+}

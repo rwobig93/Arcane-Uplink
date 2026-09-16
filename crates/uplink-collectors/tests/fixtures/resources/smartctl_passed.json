@@ -1,0 +1,5 @@
+{
+  "device": { "name": "/dev/sda", "type": "sat" },
+  "smart_status": { "passed": true },
+  "temperature": { "current": 34 }
+}

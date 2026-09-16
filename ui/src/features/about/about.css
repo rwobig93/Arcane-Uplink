@@ -1,0 +1,36 @@
+.au-about {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  color: var(--au-color-text-primary);
+}
+
+.au-about__title {
+  margin: 0;
+}
+
+.au-about__facts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+}
+
+.au-about__fact {
+  display: flex;
+  gap: 8px;
+}
+
+.au-about__fact dt {
+  min-width: 90px;
+  color: var(--au-color-text-secondary);
+  font-size: 0.85rem;
+}
+
+.au-about__fact dd {
+  margin: 0;
+}
+
+.au-about__attribution {
+  font-size: 0.9rem;
+}

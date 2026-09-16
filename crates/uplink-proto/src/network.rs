@@ -1,0 +1,687 @@
+//! `network` pillar: per-app traffic and endpoints on Windows (ETW privileged,
+//! TCP/UDP table degraded - item 2-4) and Linux (eBPF privileged, sock_diag
+//! degraded - item 2-5).
+//!
+//! Degraded paths cannot always count bytes: check
+//! [`NetworkCapabilities::byte_counts_available`] (byte fields are then
+//! `None`, never `0`). Shared by two OS items: append new fields with
+//! `#[serde(default)]` only - never reorder or remove existing items.
+
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "ts-export")]
+use ts_rs::TS;
+use uplink_core::tier::PermissionTier;
+
+use crate::pillar::{PillarCommand, PillarTopic};
+use crate::query::{EventQuery, HistoryQuery, SeriesPoint, UnixMs};
+use crate::reachability::HopEnrichment;
+
+pub const PILLAR: &str = "network";
+
+/// Smallest accepted live push interval; lower values are clamped.
+pub const MIN_LIVE_INTERVAL_MS: u32 = 500;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub enum Command {
+    Read(ReadCommand),
+    Configure(ConfigureCommand),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub enum ReadCommand {
+    /// Latest [`LiveView`].
+    Live,
+    /// Rolled-up flows (1-minute buckets), optionally for one app.
+    Flows {
+        query: EventQuery,
+        app_identity_id: Option<String>,
+    },
+    /// Downsampled send/receive rate history, total or for one app.
+    TrafficHistory {
+        app_identity_id: Option<String>,
+        query: HistoryQuery,
+    },
+    Capabilities,
+    Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub enum ConfigureCommand {
+    SetSettings(NetworkSettings),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub enum Response {
+    Live(LiveView),
+    Flows(Vec<FlowRollup>),
+    TrafficHistory(TrafficHistory),
+    Capabilities(NetworkCapabilities),
+    Settings(NetworkSettings),
+    Ack,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub enum Topic {
+    /// Periodic [`LiveView`] pushes.
+    Live { interval_ms: u32 },
+    /// [`ActivityEvent`]s (first connections, threshold crossings) and
+    /// capability changes.
+    Activity,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub enum Event {
+    Live(LiveView),
+    Activity(ActivityEvent),
+    CapabilitiesChanged(NetworkCapabilities),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
+
+impl Transport {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Transport::Tcp => "tcp",
+            Transport::Udp => "udp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub enum Direction {
+    Outbound,
+    Inbound,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub enum CollectionMode {
+    /// ETW (Windows) / eBPF (Linux): all processes, byte counts.
+    Full,
+    /// Windows `GetExtendedTcpTable`/`GetExtendedUdpTable`: endpoints only.
+    ConnectionsOnly,
+    /// Linux `sock_diag`: current user's sockets, acked/received bytes.
+    OwnUserSockets,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub struct NetworkCapabilities {
+    pub mode: CollectionMode,
+    pub byte_counts_available: bool,
+    pub all_processes_visible: bool,
+    pub dns_names_available: bool,
+    /// Windows svchost service / Linux systemd unit attribution.
+    pub service_attribution_available: bool,
+    /// ETW `EventsLost` / eBPF map overflow count since start.
+    pub events_lost: u64,
+    pub degraded_reason: Option<String>,
+}
+
+impl NetworkCapabilities {
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            mode: CollectionMode::Unavailable,
+            byte_counts_available: false,
+            all_processes_visible: false,
+            dns_names_available: false,
+            service_attribution_available: false,
+            events_lost: 0,
+            degraded_reason: Some(reason.into()),
+        }
+    }
+}
+
+/// App attribution carried on every flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub struct AppRef {
+    pub app_identity_id: String,
+    pub display_name: String,
+    pub exe_path: Option<String>,
+    pub pid: Option<u32>,
+    /// All services hosted by the process (a shared svchost group lists
+    /// several).
+    pub services: Vec<String>,
+    pub systemd_unit: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub enum HostSource {
+    /// Observed DNS answer (ETW DNS-Client / resolved varlink / port 53).
+    DnsObserved,
+    /// Reverse DNS via enrichment.
+    ReverseDns,
+    /// No DNS record observed (e.g. DoH/DoT) - never fabricated.
+    None,
+}
+
+/// Approximate geolocation of a remote endpoint, from the enrichment
+/// service's GeoIP database (item 2-7).
+///
+/// Every field is independently optional: a database may know an endpoint's
+/// country but neither its city nor its coordinates. An unknown position is
+/// `None`, never `0.0` - `(0, 0)` is a real place in the Gulf of Guinea, so
+/// zero-filling would draw a false arc on the map.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+#[serde(default)]
+pub struct EndpointGeo {
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    /// ISO 3166-1 alpha-2, e.g. `"SE"`.
+    pub country_code: Option<String>,
+    pub city: Option<String>,
+}
+
+impl EndpointGeo {
+    /// The map position, only when *both* coordinates are known.
+    pub fn coordinates(&self) -> Option<(f64, f64)> {
+        self.lat.zip(self.lon)
+    }
+
+    /// `None` when enrichment knew nothing about the address - the
+    /// private/bogon case (never looked up), the no-database case and the
+    /// no-agent case all land here - so an empty record is never stored as
+    /// a "known" geolocation.
+    pub fn from_enrichment(enrichment: &HopEnrichment) -> Option<Self> {
+        let geo = Self {
+            lat: enrichment.lat,
+            lon: enrichment.lon,
+            country_code: enrichment.country.clone(),
+            city: enrichment.city.clone(),
+        };
+        (geo != Self::default()).then_some(geo)
+    }
+}
+
+/// Autonomous system owning a remote endpoint's address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub struct EndpointAsn {
+    pub number: u32,
+    pub org: Option<String>,
+}
+
+impl EndpointAsn {
+    /// `None` unless the AS number itself is known; an organisation name
+    /// without a number is not enough to identify an AS.
+    pub fn from_enrichment(enrichment: &HopEnrichment) -> Option<Self> {
+        enrichment.asn.map(|number| Self {
+            number,
+            org: enrichment.as_name.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub struct RemoteEndpoint {
+    #[cfg_attr(feature = "ts-export", ts(type = "string"))]
+    pub ip: IpAddr,
+    pub port: u16,
+    pub host: Option<String>,
+    pub host_source: HostSource,
+    /// GeoIP position/country/city. `None` for private/bogon addresses
+    /// (never looked up), whenever no agent - and so no enrichment - is
+    /// available, and in rows persisted before this field existed.
+    #[serde(default)]
+    pub geo: Option<EndpointGeo>,
+    /// Owning autonomous system, on the same terms as [`Self::geo`].
+    #[serde(default)]
+    pub asn: Option<EndpointAsn>,
+}
+
+impl RemoteEndpoint {
+    /// Unenriched endpoint: `geo`/`asn` stay `None` until an
+    /// [`HopEnrichment`] is attached with [`Self::with_enrichment`].
+    pub fn new(ip: IpAddr, port: u16, host: Option<String>, host_source: HostSource) -> Self {
+        Self {
+            ip,
+            port,
+            host,
+            host_source,
+            geo: None,
+            asn: None,
+        }
+    }
+
+    /// Attaches geolocation/ASN from the enrichment service. Absent
+    /// enrichment, or enrichment that knows nothing (every private/bogon
+    /// address), leaves both fields `None` rather than storing an empty
+    /// record.
+    pub fn with_enrichment(mut self, enrichment: Option<&HopEnrichment>) -> Self {
+        if let Some(enrichment) = enrichment {
+            self.geo = EndpointGeo::from_enrichment(enrichment);
+            self.asn = EndpointAsn::from_enrichment(enrichment);
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub struct FlowStat {
+    pub app: AppRef,
+    pub transport: Transport,
+    pub direction: Direction,
+    pub remote: RemoteEndpoint,
+    /// `None` when [`NetworkCapabilities::byte_counts_available`] is false.
+    pub bytes_sent: Option<u64>,
+    pub bytes_recv: Option<u64>,
+    pub tx_bps: Option<f64>,
+    pub rx_bps: Option<f64>,
+    pub connection_count: u64,
+    pub first_seen_unix_ms: UnixMs,
+    pub last_seen_unix_ms: UnixMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub struct AppTraffic {
+    pub app: AppRef,
+    pub tx_bps: Option<f64>,
+    pub rx_bps: Option<f64>,
+    pub bytes_sent: Option<u64>,
+    pub bytes_recv: Option<u64>,
+    pub active_flows: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub struct LiveView {
+    pub ts_unix_ms: UnixMs,
+    pub window_ms: u32,
+    pub apps: Vec<AppTraffic>,
+    pub flows: Vec<FlowStat>,
+    pub capabilities: NetworkCapabilities,
+}
+
+/// One persisted 1-minute bucket row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub struct FlowRollup {
+    pub bucket_start_unix_ms: UnixMs,
+    pub app_identity_id: String,
+    pub transport: Transport,
+    pub remote: RemoteEndpoint,
+    pub bytes_sent: Option<u64>,
+    pub bytes_recv: Option<u64>,
+    pub connection_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub struct TrafficHistory {
+    pub app_identity_id: Option<String>,
+    pub tx_bps: Vec<SeriesPoint>,
+    pub rx_bps: Vec<SeriesPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub enum ActivityEvent {
+    /// First connection ever observed for this app identity.
+    NewAppConnection {
+        app: AppRef,
+        remote: RemoteEndpoint,
+        transport: Transport,
+        ts_unix_ms: UnixMs,
+    },
+    /// Raw threshold-crossing signal for a configured
+    /// [`BandwidthThreshold`]; alert rules live in the alerts engine.
+    BandwidthThresholdCrossed {
+        app: AppRef,
+        direction: Direction,
+        observed_bps: f64,
+        threshold_bps: u64,
+        above: bool,
+        ts_unix_ms: UnixMs,
+    },
+}
+
+impl ActivityEvent {
+    pub fn kind(&self) -> ActivityKind {
+        match self {
+            ActivityEvent::NewAppConnection { .. } => ActivityKind::NewAppConnection,
+            ActivityEvent::BandwidthThresholdCrossed { .. } => {
+                ActivityKind::BandwidthThresholdCrossed
+            }
+        }
+    }
+}
+
+/// Payload-free discriminant of [`ActivityEvent`], used by alert rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub enum ActivityKind {
+    NewAppConnection,
+    BandwidthThresholdCrossed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+pub struct BandwidthThreshold {
+    /// `None` applies to every app individually.
+    pub app_identity_id: Option<String>,
+    pub direction: Direction,
+    pub bps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
+#[serde(default)]
+pub struct NetworkSettings {
+    pub live_interval_ms: u32,
+    pub rollup_interval_secs: u32,
+    pub first_connection_events: bool,
+    pub bandwidth_thresholds: Vec<BandwidthThreshold>,
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            live_interval_ms: 1_000,
+            rollup_interval_secs: 60,
+            first_connection_events: true,
+            bandwidth_thresholds: Vec::new(),
+        }
+    }
+}
+
+impl PillarCommand for Command {
+    const PILLAR: &'static str = PILLAR;
+    type Response = Response;
+
+    fn tier(&self) -> PermissionTier {
+        match self {
+            Command::Read(_) => PermissionTier::Read,
+            Command::Configure(_) => PermissionTier::Configure,
+        }
+    }
+}
+
+impl PillarTopic for Topic {
+    const PILLAR: &'static str = PILLAR;
+    type Event = Event;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+    use crate::envelope::Request;
+    use crate::query::test_support::assert_round_trip;
+    use crate::query::TimeRange;
+
+    fn app() -> AppRef {
+        AppRef {
+            app_identity_id: "app-1".into(),
+            display_name: "svchost.exe".into(),
+            exe_path: Some(r"C:\Windows\System32\svchost.exe".into()),
+            pid: Some(2128),
+            services: vec!["RpcSs".into(), "RpcEptMapper".into()],
+            systemd_unit: None,
+        }
+    }
+
+    fn remote() -> RemoteEndpoint {
+        RemoteEndpoint::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443, None, HostSource::None)
+    }
+
+    fn public_enrichment() -> HopEnrichment {
+        HopEnrichment {
+            rdns: Some("edge.example".into()),
+            asn: Some(29518),
+            as_name: Some("Bredband2".into()),
+            country: Some("SE".into()),
+            lat: Some(59.3247),
+            lon: Some(18.056),
+            city: Some("Stockholm".into()),
+        }
+    }
+
+    fn degraded() -> NetworkCapabilities {
+        NetworkCapabilities {
+            mode: CollectionMode::ConnectionsOnly,
+            byte_counts_available: false,
+            all_processes_visible: true,
+            dns_names_available: false,
+            service_attribution_available: true,
+            events_lost: 0,
+            degraded_reason: Some("agent not running".into()),
+        }
+    }
+
+    #[test]
+    fn tier_is_derived_from_the_namespace() {
+        let read = Request::from_command(&Command::Read(ReadCommand::Live)).unwrap();
+        assert_eq!(read.tier, PermissionTier::Read);
+        assert_eq!(read.pillar, PILLAR);
+        let configure = Request::from_command(&Command::Configure(ConfigureCommand::SetSettings(
+            NetworkSettings::default(),
+        )))
+        .unwrap();
+        assert_eq!(configure.tier, PermissionTier::Configure);
+    }
+
+    #[test]
+    fn messages_round_trip() {
+        let range = TimeRange::new(0, 60_000);
+        let live = LiveView {
+            ts_unix_ms: 1,
+            window_ms: 1_000,
+            apps: vec![AppTraffic {
+                app: app(),
+                tx_bps: None,
+                rx_bps: None,
+                bytes_sent: None,
+                bytes_recv: None,
+                active_flows: 1,
+            }],
+            flows: vec![FlowStat {
+                app: app(),
+                transport: Transport::Udp,
+                direction: Direction::Outbound,
+                remote: remote(),
+                bytes_sent: None,
+                bytes_recv: None,
+                tx_bps: None,
+                rx_bps: None,
+                connection_count: 1,
+                first_seen_unix_ms: 0,
+                last_seen_unix_ms: 1,
+            }],
+            capabilities: degraded(),
+        };
+        let activity = ActivityEvent::BandwidthThresholdCrossed {
+            app: app(),
+            direction: Direction::Inbound,
+            observed_bps: 1e6,
+            threshold_bps: 500_000,
+            above: true,
+            ts_unix_ms: 2,
+        };
+        for command in [
+            Command::Read(ReadCommand::Live),
+            Command::Read(ReadCommand::Flows {
+                query: EventQuery::new(range, 100),
+                app_identity_id: Some("app-1".into()),
+            }),
+            Command::Read(ReadCommand::TrafficHistory {
+                app_identity_id: None,
+                query: HistoryQuery::new(range, 300),
+            }),
+            Command::Read(ReadCommand::Capabilities),
+            Command::Read(ReadCommand::Settings),
+            Command::Configure(ConfigureCommand::SetSettings(NetworkSettings {
+                bandwidth_thresholds: vec![BandwidthThreshold {
+                    app_identity_id: None,
+                    direction: Direction::Outbound,
+                    bps: 1_000,
+                }],
+                ..NetworkSettings::default()
+            })),
+        ] {
+            assert_round_trip(&command);
+        }
+        for response in [
+            Response::Live(live.clone()),
+            Response::Flows(vec![FlowRollup {
+                bucket_start_unix_ms: 0,
+                app_identity_id: "app-1".into(),
+                transport: Transport::Tcp,
+                remote: remote(),
+                bytes_sent: Some(10),
+                bytes_recv: Some(20),
+                connection_count: 2,
+            }]),
+            Response::TrafficHistory(TrafficHistory {
+                app_identity_id: None,
+                tx_bps: vec![SeriesPoint {
+                    ts_unix_ms: 0,
+                    value: 1.0,
+                }],
+                rx_bps: vec![],
+            }),
+            Response::Capabilities(NetworkCapabilities::unavailable("no BTF")),
+            Response::Settings(NetworkSettings::default()),
+            Response::Ack,
+        ] {
+            assert_round_trip(&response);
+        }
+        assert_round_trip(&Topic::Live { interval_ms: 1_000 });
+        assert_round_trip(&Topic::Activity);
+        assert_round_trip(&Event::Live(live));
+        assert_eq!(activity.kind(), ActivityKind::BandwidthThresholdCrossed);
+        assert_round_trip(&Event::Activity(activity));
+        assert_round_trip(&Event::CapabilitiesChanged(degraded()));
+        assert_round_trip(&remote().with_enrichment(Some(&public_enrichment())));
+    }
+
+    #[test]
+    fn enrichment_fills_geo_and_asn_for_a_public_address() {
+        let endpoint = RemoteEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(89, 160, 20, 112)),
+            443,
+            None,
+            HostSource::None,
+        )
+        .with_enrichment(Some(&public_enrichment()));
+
+        let geo = endpoint.geo.expect("public address has geo");
+        assert_eq!(geo.coordinates(), Some((59.3247, 18.056)));
+        assert_eq!(geo.country_code.as_deref(), Some("SE"));
+        assert_eq!(geo.city.as_deref(), Some("Stockholm"));
+        assert_eq!(
+            endpoint.asn,
+            Some(EndpointAsn {
+                number: 29518,
+                org: Some("Bredband2".into())
+            })
+        );
+    }
+
+    /// The enrichment service classifies private/bogon addresses without
+    /// looking them up, so their result is an empty [`HopEnrichment`]. That
+    /// must stay `None` here rather than becoming an empty-but-present
+    /// record (which the map would treat as a known endpoint).
+    #[test]
+    fn bogon_and_unenriched_endpoints_keep_geo_and_asn_none() {
+        let bogon = RemoteEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            443,
+            None,
+            HostSource::None,
+        )
+        .with_enrichment(Some(&HopEnrichment::default()));
+        assert_eq!((bogon.geo, bogon.asn), (None, None));
+
+        // No agent at all: nothing to attach.
+        let fallback = remote().with_enrichment(None);
+        assert_eq!((fallback.geo, fallback.asn), (None, None));
+    }
+
+    /// A partially-known record is kept, but an unknown coordinate pair
+    /// never becomes `0.0`.
+    #[test]
+    fn country_without_coordinates_yields_geo_without_a_position() {
+        let country_only = remote().with_enrichment(Some(&HopEnrichment {
+            country: Some("US".into()),
+            ..HopEnrichment::default()
+        }));
+        let geo = country_only.geo.expect("country alone is still geo data");
+        assert_eq!(geo.country_code.as_deref(), Some("US"));
+        assert_eq!(geo.coordinates(), None);
+        assert_eq!((geo.lat, geo.lon), (None, None));
+    }
+
+    /// The pre-2-14 [`RemoteEndpoint`], with no `geo`/`asn` fields at all.
+    #[derive(Serialize)]
+    struct LegacyRemoteEndpoint {
+        ip: IpAddr,
+        port: u16,
+        host: Option<String>,
+        host_source: HostSource,
+    }
+
+    /// Flow rollups persisted before item 2-14 must still load, so `geo`
+    /// and `asn` default rather than failing the whole row.
+    #[test]
+    fn endpoints_written_before_geo_and_asn_still_deserialise() {
+        let legacy = LegacyRemoteEndpoint {
+            ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            port: 853,
+            host: Some("one.one.one.one".into()),
+            host_source: HostSource::DnsObserved,
+        };
+        let encoded = crate::codec::FrameCodec::encode(&legacy).expect("legacy endpoint encodes");
+        let endpoint: RemoteEndpoint =
+            crate::codec::FrameCodec::decode(&encoded).expect("legacy endpoint decodes");
+        assert_eq!((endpoint.geo, endpoint.asn), (None, None));
+        assert_eq!(endpoint.host.as_deref(), Some("one.one.one.one"));
+        assert_eq!(endpoint.port, 853);
+    }
+}

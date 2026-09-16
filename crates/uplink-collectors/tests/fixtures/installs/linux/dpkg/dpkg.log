@@ -1,0 +1,12 @@
+2024-01-15 10:23:44 startup archives unpack
+2024-01-15 10:23:45 install vim:amd64 <none> 2:8.2.3995-1ubuntu2.15
+2024-01-15 10:23:46 status half-installed vim:amd64 2:8.2.3995-1ubuntu2.15
+2024-01-15 10:23:47 status unpacked vim:amd64 2:8.2.3995-1ubuntu2.15
+2024-01-15 10:23:48 configure vim:amd64 2:8.2.3995-1ubuntu2.15 <none>
+2024-01-15 10:23:49 status installed vim:amd64 2:8.2.3995-1ubuntu2.15
+2024-01-15 10:30:00 upgrade curl:amd64 7.88.1-1 7.88.1-2
+2024-01-15 10:30:05 status installed curl:amd64 7.88.1-2
+2024-01-15 10:31:00 remove nano:amd64 6.4-1 <none>
+2024-01-15 10:31:01 status not-installed nano:amd64 <none>
+2024-01-15 10:32:00 purge tree:amd64 2.1.0-1 <none>
+2024-01-15 10:32:02 status not-installed tree:amd64 <none>

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Debian postrm (packaging: item 4-2). Runs *after* dpkg has already deleted
+# this package's shipped files (except conffiles), so - unlike
+# postinst/prerm - this script must be fully self-contained: it does not
+# source agent/scripts/common.sh (that file no longer exists on disk by the
+# time this runs). Keep any future additions here dependency-free for the
+# same reason.
+set -e
+
+UNIT_NAME="arcane-uplink-agent.service"
+
+case "$1" in
+    purge)
+        # Full purge (`apt purge` / `dpkg --purge`, or `apt remove --purge`):
+        # remove state and logs. The `arcane-uplink` system user/group is
+        # deliberately left in place - Debian policy discourages deleting
+        # system accounts on purge, since leftover files elsewhere (e.g. a
+        # user's own backups of /var/lib/arcane-uplink) could still
+        # reference that UID/GID, and re-creating it on a later reinstall is
+        # cheap and safe (systemd-sysusers is idempotent).
+        rm -rf /var/lib/arcane-uplink
+        rm -rf /var/log/arcane-uplink
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+    remove | upgrade | failed-upgrade | abort-install | abort-upgrade | disappear)
+        # Simple removal (not purge): keep /var/lib and /var/log - the admin
+        # may reinstall later and expect their data/history back. Just make
+        # systemd forget the now-deleted unit file.
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+    *)
+        echo "postrm: unrecognised argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

@@ -1,0 +1,59 @@
+.au-toast-viewport {
+  position: fixed;
+  bottom: 1rem;
+  right: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  z-index: 200;
+  max-width: 320px;
+}
+
+.au-toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0.75rem 1rem;
+  border-radius: 0.5rem;
+  background: var(--au-color-background-raised);
+  border: 1px solid var(--au-color-border-default);
+  color: var(--au-color-text-primary);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+}
+
+.au-toast--success {
+  border-color: var(--au-color-status-success);
+}
+.au-toast--warning {
+  border-color: var(--au-color-status-warning);
+}
+.au-toast--danger {
+  border-color: var(--au-color-status-danger);
+}
+.au-toast--info {
+  border-color: var(--au-color-status-info);
+}
+
+.au-toast__body {
+  flex: 1;
+}
+
+.au-toast__title {
+  font-weight: 600;
+  font-size: 0.875rem;
+  margin-bottom: 0.125rem;
+}
+
+.au-toast__message {
+  font-size: 0.8125rem;
+  color: var(--au-color-text-secondary);
+}
+
+.au-toast__dismiss {
+  background: none;
+  border: none;
+  color: var(--au-color-text-secondary);
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+}

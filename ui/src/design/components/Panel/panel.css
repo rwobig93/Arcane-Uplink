@@ -1,0 +1,29 @@
+.au-panel {
+  --aug-border-all: 1px;
+  --aug-border-bg: var(--au-color-border-default);
+  --aug-tl: 0.75rem;
+  --aug-tr: 0.75rem;
+  --aug-br: 0.75rem;
+  --aug-bl: 0.75rem;
+  position: relative;
+  background: var(--au-color-background-panel);
+  color: var(--au-color-text-primary);
+  padding: 1rem;
+  font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+}
+
+.au-panel__header {
+  font-family: "Orbitron", "Segoe UI", system-ui, sans-serif;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-size: 0.875rem;
+  color: var(--au-color-text-secondary);
+  margin-bottom: 0.75rem;
+}
+
+.au-panel__footer {
+  margin-top: 0.75rem;
+  border-top: 1px solid var(--au-color-border-default);
+  padding-top: 0.5rem;
+}

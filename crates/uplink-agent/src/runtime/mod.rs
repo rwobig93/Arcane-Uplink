@@ -1,0 +1,223 @@
+//! Shared agent runtime for console mode and both service hosts: store,
+//! settings, enrichment, local clock, the alerts hub and every pillar, with
+//! background store maintenance bound to one shutdown token.
+
+pub mod backend_service;
+pub mod config;
+pub mod enrich;
+pub mod local_api;
+pub mod maintenance;
+pub mod persistence;
+pub mod pillars;
+pub mod read_source;
+pub mod reports;
+pub mod settings;
+#[cfg(test)]
+pub(crate) mod test_support;
+
+pub use config::{MaintenanceSettings, RuntimeConfig, RuntimeConfigError, DATA_DIR_ENV};
+pub use local_api::LocalApiService;
+pub use pillars::{PillarBackends, PillarFactories, PillarFactory};
+pub use read_source::PillarReadSource;
+pub use reports::IncidentReportBackend;
+
+use std::sync::Arc;
+
+use anyhow::Context;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use uplink_collectors::service::{settings_key, Enricher, PillarBuildContext, SettingsStore};
+use uplink_proto::transport::{Endpoint, Transport};
+use uplink_store::Store;
+
+use crate::agent_pillar::AgentState;
+use crate::alerts::fan_in::AlertFanIn;
+use crate::alerts::local_clock::LocalClock;
+use crate::alerts::persistence::StoreAlertsPersistence;
+use crate::alerts::secrets::SecretStore;
+use crate::alerts::service::{AlertsHub, AlertsHubDeps, AlertsService};
+use crate::host::{AgentHostBuilder, RunningAgent};
+use crate::local_api::control::LocalApiControl;
+use enrich::EnrichmentAdapter;
+use maintenance::StoreMaintenance;
+use persistence::{
+    StoreFlowPersistence, StoreInstallsPersistence, StoreMetricSink, StoreProbePersistence,
+};
+use pillars::{PillarRegistrar, PillarStores};
+use settings::StoreSettingsStore;
+
+pub struct Runtime {
+    config: RuntimeConfig,
+    store: Arc<Store>,
+    settings: Arc<dyn SettingsStore>,
+    enricher: Arc<dyn Enricher>,
+    secrets: Arc<dyn SecretStore>,
+    clock: Arc<LocalClock>,
+    shutdown: CancellationToken,
+}
+
+impl Runtime {
+    /// Opens the store, settings (importing legacy settings files once) and
+    /// enrichment. Call inside the tokio runtime.
+    pub async fn open(
+        config: RuntimeConfig,
+        secrets: Arc<dyn SecretStore>,
+    ) -> anyhow::Result<Self> {
+        let store = Store::open(config.store.clone())
+            .await
+            .with_context(|| format!("opening store at {}", config.store.db_path.display()))?;
+        let settings = StoreSettingsStore::new(store.settings());
+        match settings.import_files(&config.settings_dir).await {
+            Ok(0) => {}
+            Ok(imported) => tracing::info!(imported, "imported legacy settings files"),
+            Err(err) => tracing::warn!(%err, "legacy settings files not imported"),
+        }
+        Ok(Self {
+            store: Arc::new(store),
+            settings: Arc::new(settings),
+            enricher: Arc::new(EnrichmentAdapter::open(&config.geoip_dir)),
+            secrets,
+            clock: Arc::new(LocalClock::system()),
+            shutdown: CancellationToken::new(),
+            config,
+        })
+    }
+
+    /// Registers the alerts pillar and every pillar from `factories`, binds
+    /// `endpoint` and starts background jobs.
+    pub async fn start<T: Transport>(
+        self,
+        builder: AgentHostBuilder,
+        factories: PillarFactories,
+        transport: &T,
+        endpoint: &Endpoint,
+    ) -> anyhow::Result<RunningRuntime> {
+        let mode = self.config.privilege_mode;
+        let hub = AlertsHub::load(AlertsHubDeps {
+            persistence: StoreAlertsPersistence::new(self.store.alerts()),
+            settings: self.settings.clone(),
+            secrets: self.secrets.clone(),
+            clock: self.clock.clone(),
+        })
+        .await
+        .context("loading alert configuration")?;
+        let (fan_in, alerts) = AlertFanIn::new(hub.clone(), mode, self.config.alert_queue_capacity);
+        let builder = builder
+            .privilege_mode(mode)
+            .collector(Arc::new(fan_in))
+            .pillar(AlertsService::new(hub));
+        let ctx = PillarBuildContext {
+            privilege_mode: mode,
+            alerts,
+            settings: self.settings.clone(),
+            enricher: self.enricher.clone(),
+        };
+        let stores = PillarStores {
+            metrics: Arc::new(StoreMetricSink::new(self.store.metrics())),
+            installs: Arc::new(StoreInstallsPersistence::new(self.store.installs())),
+            flows: Arc::new(StoreFlowPersistence::new(
+                self.store.app_identities(),
+                self.store.network(),
+            )),
+            probes: Arc::new(StoreProbePersistence::new(self.store.probes())),
+        };
+        let (builder, backends) = PillarRegistrar::new(builder, ctx).register(factories, stores);
+        // The local REST API reads through the very backends the dispatcher
+        // serves - one read path, not two. It stays disabled unless the
+        // persisted settings enable it *and* a strong token exists; a refusal
+        // is reported through its view rather than starting the agent without
+        // a listener silently (see `runtime::local_api`).
+        let local_api = Arc::new(LocalApiService::new(
+            self.settings.clone(),
+            self.secrets.clone(),
+            Arc::new(PillarReadSource::new(
+                backends.resources,
+                backends.installs,
+                backends.network,
+                backends.reachability,
+            )),
+        ));
+        local_api.start_from_settings().await;
+        let host = builder
+            .local_api(Arc::clone(&local_api) as Arc<dyn LocalApiControl>)
+            .build()?;
+        let pillars = host.pillar_names();
+        let agent = host.start(transport, endpoint).await?;
+        tracing::info!(?pillars, "agent pillars registered");
+
+        let mut tasks = JoinSet::new();
+        StoreMaintenance::new(self.store.clone(), self.maintenance_settings().await)
+            .spawn(&mut tasks, self.shutdown.clone());
+        tasks.spawn(
+            self.clock
+                .clone()
+                .refresh_every(self.config.clock_refresh_interval, self.shutdown.clone()),
+        );
+        Ok(RunningRuntime {
+            agent,
+            tasks,
+            shutdown: self.shutdown,
+            store: self.store,
+            local_api,
+        })
+    }
+
+    async fn maintenance_settings(&self) -> MaintenanceSettings {
+        let key = settings_key(MaintenanceSettings::PILLAR, MaintenanceSettings::NAME);
+        self.settings
+            .load_or_default(&key)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, "maintenance settings unreadable; using defaults");
+                MaintenanceSettings::default()
+            })
+    }
+}
+
+pub struct RunningRuntime {
+    agent: RunningAgent,
+    tasks: JoinSet<()>,
+    shutdown: CancellationToken,
+    store: Arc<Store>,
+    local_api: Arc<LocalApiService>,
+}
+
+impl RunningRuntime {
+    pub fn state(&self) -> &Arc<AgentState> {
+        self.agent.state()
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// The local REST API service, for hosts and tests that need to observe
+    /// its state. Exposes no way to read the token back.
+    pub fn local_api(&self) -> &Arc<LocalApiService> {
+        &self.local_api
+    }
+
+    pub async fn pause(&self) {
+        self.agent.pause().await;
+    }
+
+    pub async fn resume(&self) {
+        self.agent.resume().await;
+    }
+
+    /// Closes the local API port, then stops IPC and collectors, then
+    /// background jobs.
+    pub async fn shutdown(mut self) -> anyhow::Result<()> {
+        // Deterministic ordering: the port is closed before IPC and the
+        // collectors go away. `Listener`'s `Drop` would also abort the accept
+        // task once the service is dropped, so this is defence in depth
+        // rather than the only thing closing the socket.
+        self.local_api.shutdown().await;
+        let stopped = self.agent.shutdown().await;
+        self.shutdown.cancel();
+        while let Some(joined) = self.tasks.join_next().await {
+            joined.context("runtime background task panicked")?;
+        }
+        stopped
+    }
+}

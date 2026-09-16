@@ -1,0 +1,5 @@
+# Nightly is required for `-Z build-std=core` on bpfel-unknown-none. Scoped to
+# this crate directory only; the workspace stays on the pinned stable channel.
+[toolchain]
+channel = "nightly"
+components = ["rust-src"]

@@ -1,0 +1,34 @@
+#!/bin/sh
+# Debian prerm (packaging: item 4-2). Runs before dpkg removes any of the
+# package's files, so it can still rely on this package's own scripts/units
+# being present (unlike postrm - see debian/postrm and
+# agent/scripts/common.sh's header comment).
+set -e
+
+. /usr/lib/arcane-uplink/packaging-common.sh
+
+case "$1" in
+    remove)
+        # Permanent removal (not an upgrade): stop and disable.
+        arcane_uplink_stop_service 1
+        ;;
+    upgrade | deconfigure)
+        # dpkg is about to unpack a new version's files over this one (or
+        # temporarily deconfigure for a conflicting package's install); only
+        # stop so the binary isn't in use during the file swap, keep it
+        # enabled so the new version's postinst starting it back up is a
+        # clean continuation, not a fresh opt-in.
+        arcane_uplink_stop_service 0
+        ;;
+    failed-upgrade)
+        # The *new* version's preinst failed and dpkg is re-invoking the old
+        # version's prerm as part of rollback; same as a plain upgrade stop.
+        arcane_uplink_stop_service 0
+        ;;
+    *)
+        echo "prerm: unrecognised argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

@@ -1,0 +1,313 @@
+//! Store label mapping for proto enums: one [`StoreLabel`] impl per enum, so
+//! every adapter writes and parses the same labels.
+//!
+//! Unknown labels are errors, except [`PackageSourceKind`], whose
+//! `Other(label)` is open-ended: a label read back is matched against the
+//! built-in sources first, so `Other("dpkg")` is stored as `dpkg` and reads
+//! back as `Dpkg` (the same source under its canonical variant).
+
+use uplink_collectors::error::PersistError;
+use uplink_proto::installs::{PackageSourceKind, ReliabilityKind};
+use uplink_proto::network::{HostSource, Transport};
+use uplink_proto::reachability::{
+    ProbeFailureKind, ProbeMode, ProbeProtocol, ReachabilityEventKind,
+};
+use uplink_proto::resources::ResourceMetric;
+
+pub(crate) trait StoreLabel: Sized + Clone + 'static {
+    const KIND: &'static str;
+    /// Every variant without a payload.
+    const ALL: &'static [Self];
+
+    fn store_label(&self) -> &str;
+
+    fn from_store_label(label: &str) -> Result<Self, PersistError> {
+        Self::ALL
+            .iter()
+            .find(|variant| variant.store_label() == label)
+            .cloned()
+            .ok_or_else(|| PersistError(format!("unknown {} label '{label}'", Self::KIND)))
+    }
+}
+
+impl StoreLabel for PackageSourceKind {
+    const KIND: &'static str = "package source";
+    const ALL: &'static [Self] = &[
+        PackageSourceKind::WindowsRegistry,
+        PackageSourceKind::Msi,
+        PackageSourceKind::Msix,
+        PackageSourceKind::Winget,
+        PackageSourceKind::Chocolatey,
+        PackageSourceKind::Scoop,
+        PackageSourceKind::Dpkg,
+        PackageSourceKind::Dnf,
+        PackageSourceKind::Pacman,
+        PackageSourceKind::Zypper,
+        PackageSourceKind::Snap,
+        PackageSourceKind::Flatpak,
+        PackageSourceKind::PackageKit,
+        PackageSourceKind::AppImage,
+        PackageSourceKind::RpmOstree,
+    ];
+
+    fn store_label(&self) -> &str {
+        self.label()
+    }
+
+    fn from_store_label(label: &str) -> Result<Self, PersistError> {
+        Ok(Self::ALL
+            .iter()
+            .find(|variant| variant.label() == label)
+            .cloned()
+            .unwrap_or_else(|| PackageSourceKind::Other(label.to_string())))
+    }
+}
+
+impl StoreLabel for Transport {
+    const KIND: &'static str = "transport";
+    const ALL: &'static [Self] = &[Transport::Tcp, Transport::Udp];
+
+    fn store_label(&self) -> &str {
+        self.label()
+    }
+}
+
+/// `HostSource::None` is stored as a NULL column (see [`HostSourceColumn`]).
+impl StoreLabel for HostSource {
+    const KIND: &'static str = "host source";
+    const ALL: &'static [Self] = &[
+        HostSource::DnsObserved,
+        HostSource::ReverseDns,
+        HostSource::None,
+    ];
+
+    fn store_label(&self) -> &str {
+        match self {
+            HostSource::DnsObserved => "dns_observed",
+            HostSource::ReverseDns => "reverse_dns",
+            HostSource::None => "none",
+        }
+    }
+}
+
+pub(crate) struct HostSourceColumn;
+
+impl HostSourceColumn {
+    pub(crate) fn write(source: HostSource) -> Option<String> {
+        (source != HostSource::None).then(|| source.store_label().to_string())
+    }
+
+    pub(crate) fn read(column: Option<&str>) -> Result<HostSource, PersistError> {
+        column.map_or(Ok(HostSource::None), HostSource::from_store_label)
+    }
+}
+
+impl StoreLabel for ProbeMode {
+    const KIND: &'static str = "probe mode";
+    const ALL: &'static [Self] = &[ProbeMode::Privileged, ProbeMode::Degraded];
+
+    fn store_label(&self) -> &str {
+        match self {
+            ProbeMode::Privileged => "privileged",
+            ProbeMode::Degraded => "degraded",
+        }
+    }
+}
+
+impl StoreLabel for ProbeFailureKind {
+    const KIND: &'static str = "probe failure kind";
+    const ALL: &'static [Self] = &[
+        ProbeFailureKind::ResolveFailed,
+        ProbeFailureKind::PermissionDenied,
+        ProbeFailureKind::UnsupportedProtocol,
+        ProbeFailureKind::Timeout,
+        ProbeFailureKind::Io,
+    ];
+
+    fn store_label(&self) -> &str {
+        match self {
+            ProbeFailureKind::ResolveFailed => "resolve_failed",
+            ProbeFailureKind::PermissionDenied => "permission_denied",
+            ProbeFailureKind::UnsupportedProtocol => "unsupported_protocol",
+            ProbeFailureKind::Timeout => "timeout",
+            ProbeFailureKind::Io => "io",
+        }
+    }
+}
+
+impl StoreLabel for ReachabilityEventKind {
+    const KIND: &'static str = "reachability event kind";
+    const ALL: &'static [Self] = &[
+        ReachabilityEventKind::EndpointDown,
+        ReachabilityEventKind::EndpointRecovered,
+        ReachabilityEventKind::HighLatency,
+        ReachabilityEventKind::PacketLoss,
+        ReachabilityEventKind::PathChanged,
+        ReachabilityEventKind::HopFailure,
+        ReachabilityEventKind::HopsSilentDestinationReachable,
+    ];
+
+    fn store_label(&self) -> &str {
+        match self {
+            ReachabilityEventKind::EndpointDown => "endpoint_down",
+            ReachabilityEventKind::EndpointRecovered => "endpoint_recovered",
+            ReachabilityEventKind::HighLatency => "high_latency",
+            ReachabilityEventKind::PacketLoss => "packet_loss",
+            ReachabilityEventKind::PathChanged => "path_changed",
+            ReachabilityEventKind::HopFailure => "hop_failure",
+            ReachabilityEventKind::HopsSilentDestinationReachable => {
+                "hops_silent_destination_reachable"
+            }
+        }
+    }
+}
+
+impl StoreLabel for ReliabilityKind {
+    const KIND: &'static str = "reliability kind";
+    const ALL: &'static [Self] = &[
+        ReliabilityKind::Crash,
+        ReliabilityKind::Hang,
+        ReliabilityKind::InstallFailure,
+    ];
+
+    fn store_label(&self) -> &str {
+        match self {
+            ReliabilityKind::Crash => "crash",
+            ReliabilityKind::Hang => "hang",
+            ReliabilityKind::InstallFailure => "install_failure",
+        }
+    }
+}
+
+impl StoreLabel for ResourceMetric {
+    const KIND: &'static str = "resource metric";
+    const ALL: &'static [Self] = &[
+        ResourceMetric::CpuTotalPct,
+        ResourceMetric::CpuCorePct,
+        ResourceMetric::CpuFrequencyMhz,
+        ResourceMetric::MemoryUsedBytes,
+        ResourceMetric::SwapUsedBytes,
+        ResourceMetric::DiskUsedBytes,
+        ResourceMetric::DiskReadBps,
+        ResourceMetric::DiskWriteBps,
+        ResourceMetric::NetRxBps,
+        ResourceMetric::NetTxBps,
+        ResourceMetric::GpuUtilPct,
+        ResourceMetric::GpuMemoryUsedBytes,
+        ResourceMetric::LoadAverage1m,
+        ResourceMetric::PressureCpuSomeAvg10,
+        ResourceMetric::PressureMemorySomeAvg10,
+        ResourceMetric::PressureIoSomeAvg10,
+        ResourceMetric::TemperatureCelsius,
+    ];
+
+    fn store_label(&self) -> &str {
+        self.name()
+    }
+}
+
+/// [`ProbeProtocol`] as a `(label, port)` column pair.
+pub(crate) struct ProtocolColumns;
+
+impl ProtocolColumns {
+    pub(crate) fn write(protocol: ProbeProtocol) -> (String, Option<u16>) {
+        let (label, port) = match protocol {
+            ProbeProtocol::Icmp => ("icmp", None),
+            ProbeProtocol::Tcp { port } => ("tcp", Some(port)),
+            ProbeProtocol::Udp { port } => ("udp", Some(port)),
+        };
+        (label.to_string(), port)
+    }
+
+    pub(crate) fn read(label: &str, port: Option<u16>) -> Result<ProbeProtocol, PersistError> {
+        match (label, port) {
+            ("icmp", None) => Ok(ProbeProtocol::Icmp),
+            ("tcp", Some(port)) => Ok(ProbeProtocol::Tcp { port }),
+            ("udp", Some(port)) => Ok(ProbeProtocol::Udp { port }),
+            _ => Err(PersistError(format!(
+                "invalid probe protocol '{label}' with port {port:?}"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_round_trips<T: StoreLabel + PartialEq + std::fmt::Debug>(variants: &[T]) {
+        let mut labels: Vec<_> = variants.iter().map(T::store_label).collect();
+        for variant in variants {
+            assert_eq!(
+                &T::from_store_label(variant.store_label()).unwrap(),
+                variant
+            );
+        }
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(
+            labels.len(),
+            variants.len(),
+            "{} labels are unique",
+            T::KIND
+        );
+    }
+
+    #[test]
+    fn every_listed_variant_round_trips_with_a_unique_label() {
+        assert_round_trips(PackageSourceKind::ALL);
+        assert_round_trips(Transport::ALL);
+        assert_round_trips(HostSource::ALL);
+        assert_round_trips(ProbeMode::ALL);
+        assert_round_trips(ProbeFailureKind::ALL);
+        assert_round_trips(ResourceMetric::ALL);
+        assert_round_trips(ReachabilityEventKind::ALL);
+        assert_round_trips(ReliabilityKind::ALL);
+    }
+
+    #[test]
+    fn other_package_sources_round_trip_unless_they_name_a_built_in() {
+        let custom = PackageSourceKind::Other("nix".into());
+        assert_eq!(
+            PackageSourceKind::from_store_label(custom.store_label()).unwrap(),
+            custom
+        );
+        let shadowed = PackageSourceKind::Other("dpkg".into());
+        assert_eq!(
+            PackageSourceKind::from_store_label(shadowed.store_label()).unwrap(),
+            PackageSourceKind::Dpkg
+        );
+    }
+
+    #[test]
+    fn unknown_labels_are_errors_not_defaults() {
+        assert!(Transport::from_store_label("sctp").is_err());
+        assert!(ProbeMode::from_store_label("").is_err());
+        assert!(ProbeFailureKind::from_store_label("Timeout").is_err());
+        assert!(ResourceMetric::from_store_label("cpu.bogus").is_err());
+        assert!(HostSourceColumn::read(Some("guessed")).is_err());
+    }
+
+    #[test]
+    fn host_source_none_is_a_null_column() {
+        for source in HostSource::ALL {
+            let column = HostSourceColumn::write(*source);
+            assert_eq!(column.is_none(), *source == HostSource::None);
+            assert_eq!(HostSourceColumn::read(column.as_deref()).unwrap(), *source);
+        }
+    }
+
+    #[test]
+    fn protocols_round_trip_and_reject_mismatched_ports() {
+        for protocol in [
+            ProbeProtocol::Icmp,
+            ProbeProtocol::Tcp { port: 443 },
+            ProbeProtocol::Udp { port: 53 },
+        ] {
+            let (label, port) = ProtocolColumns::write(protocol);
+            assert_eq!(ProtocolColumns::read(&label, port).unwrap(), protocol);
+        }
+        assert!(ProtocolColumns::read("tcp", None).is_err());
+        assert!(ProtocolColumns::read("icmp", Some(1)).is_err());
+    }
+}

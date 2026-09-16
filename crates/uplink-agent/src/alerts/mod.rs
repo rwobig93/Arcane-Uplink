@@ -1,0 +1,234 @@
+//! Alert engine home (item 1-3): rule evaluation, lifecycle management
+//! (dedup/cooldown/quiet hours), notifiers and the action dispatcher/audit
+//! log.
+//!
+//! Location decision: a module inside `uplink-agent`, not a new
+//! `crates/uplink-alerts` crate, because the root workspace lists members
+//! explicitly (no `crates/*` glob) and the root `Cargo.toml` must not be
+//! edited by parallel items - confirmed by `docs/architecture/contracts.md`
+//! ("engine lives in `crates/uplink-agent/src/alerts/`"). Notifier HTTP/SMTP
+//! code is further split into [`notify`]'s submodules.
+//!
+//! ## Module map
+//!
+//! - [`engine`] - [`engine::AlertEngine`]: turns `AlertInput` into
+//!   fire/resolve [`engine::Transition`]s, per `RuleKind` (threshold with
+//!   duration+hysteresis, endpoint reachability, new-app-connection,
+//!   install/uninstall, path/hop changes).
+//! - [`lifecycle`] - [`lifecycle::LifecycleManager`]: dedup, cooldown, quiet
+//!   hours, and turning a `Transition` into a persisted `alerts` row plus
+//!   `Action`s to dispatch.
+//! - [`persistence`] - the [`persistence::AlertsPersistence`] /
+//!   [`persistence::ActionsAudit`] traits, and
+//!   [`persistence::StoreAlertsPersistence`], the real `uplink-store`-backed
+//!   implementation of both (this crate already depends on `uplink-store`).
+//! - [`notify`] - the [`notify::Notifier`] trait, every channel
+//!   implementation (desktop toast, webhook, Discord, Slack, ntfy, Gotify,
+//!   SMTP), [`notify::NotifyActionHandler`] (adapts a notifier to
+//!   `uplink_core::action::ActionHandler`) and [`notify::ActionDispatcher`]
+//!   (routes `Vec<Action>` to handlers, audits every attempt).
+//! - [`secrets`] - [`secrets::SecretStore`] plus its OS-keyring and
+//!   protected-file-fallback implementations.
+//!
+//! Outbound destinations are validated by `uplink_core::net_guard`, the guard
+//! shared with the collectors' service checks (review finding F2).
+//!
+//! ## Contracts this item builds against (already defined, do not redefine)
+//!
+//! - Input: `uplink_proto::alerts::AlertInput`, received from the
+//!   `mpsc::Receiver` paired with every pillar's
+//!   `uplink_collectors::service::AlertSink`.
+//! - Configuration/IPC: `uplink_proto::alerts::{Command, Topic, Event}` -
+//!   rules, channels, quiet hours, lifecycle history, actions log and
+//!   `Event::Toast` for UI-delivered desktop notifications.
+//! - Output: `Vec<uplink_core::action::Action>` per lifecycle transition,
+//!   dispatched through `uplink_core::action::ActionHandler` and audited in
+//!   `actions_log` with its rule id and outcome.
+//!
+//! ## Runtime wiring
+//!
+//! - [`service`] - [`service::AlertsHub`] loads rules/channels/quiet hours
+//!   from the settings store and publishes lifecycle/toast events;
+//!   [`service::AlertsService`] serves the `alerts` pillar over IPC.
+//! - [`fan_in`] - [`fan_in::AlertFanIn`] drains every pillar's `AlertSink`
+//!   into the hub.
+//! - [`local_clock`] - agent-local time for quiet hours.
+
+pub mod engine;
+pub mod fan_in;
+pub mod lifecycle;
+pub mod local_clock;
+pub mod notify;
+pub mod persistence;
+pub mod secrets;
+pub mod service;
+#[cfg(test)]
+pub(crate) mod test_support;
+
+use std::sync::Arc;
+
+use uplink_proto::alerts::{AlertInput, QuietHours, Rule};
+use uplink_proto::query::UnixMs;
+
+use engine::AlertEngine;
+use lifecycle::{AlertEvent, LifecycleManager};
+use local_clock::LocalClock;
+use notify::{ActionDispatcher, ChannelRegistry};
+use persistence::{ActionsAudit, AlertsPersistence};
+
+/// Ties the rule engine, lifecycle manager and action dispatcher together
+/// behind one entry point: [`AlertsPillar::handle_input`].
+///
+/// `P` is the shared persistence implementation (both
+/// [`AlertsPersistence`] and [`ActionsAudit`]) - typically
+/// [`persistence::StoreAlertsPersistence`] in production,
+/// `test_support::InMemoryPersistence` in tests.
+pub struct AlertsPillar<P> {
+    engine: AlertEngine,
+    lifecycle: LifecycleManager<P>,
+    dispatcher: ActionDispatcher<P>,
+}
+
+impl<P: AlertsPersistence + ActionsAudit> AlertsPillar<P> {
+    /// Built once at agent startup by [`service::AlertsHub::load`].
+    pub fn build(
+        rules: Vec<Rule>,
+        quiet_hours: QuietHours,
+        persistence: Arc<P>,
+        channels: Arc<ChannelRegistry>,
+        clock: Arc<LocalClock>,
+    ) -> Self {
+        Self {
+            engine: AlertEngine::new(rules),
+            lifecycle: LifecycleManager::new(persistence.clone(), quiet_hours, clock),
+            dispatcher: ActionDispatcher::new(channels, persistence),
+        }
+    }
+
+    /// Replaces the active rule set (`ConfigureCommand::UpsertRule` /
+    /// `DeleteRule` - IPC wiring is the integration step's job).
+    pub fn set_rules(&self, rules: Vec<Rule>) {
+        self.engine.set_rules(rules);
+    }
+
+    pub fn rules(&self) -> Vec<Rule> {
+        self.engine.rules()
+    }
+
+    /// Replaces the quiet-hours window (`ConfigureCommand::SetQuietHours`).
+    pub fn set_quiet_hours(&self, quiet_hours: QuietHours) {
+        self.lifecycle.set_quiet_hours(quiet_hours);
+    }
+
+    pub fn quiet_hours(&self) -> QuietHours {
+        self.lifecycle.quiet_hours()
+    }
+
+    /// Stops notifications for `dedup_key` until it resolves
+    /// (`ConfigureCommand::AcknowledgeAlert`).
+    pub fn acknowledge(&self, dedup_key: &str) {
+        self.lifecycle.acknowledge(dedup_key);
+    }
+
+    /// Stops notifications for `dedup_key` before `until_unix_ms`; `None`
+    /// clears it (`SnoozeAlert` / `UnsnoozeAlert`).
+    pub fn snooze(&self, dedup_key: &str, until_unix_ms: Option<UnixMs>) {
+        self.lifecycle.snooze(dedup_key, until_unix_ms);
+    }
+
+    /// Feeds one `AlertInput`: evaluates every matching rule, persists
+    /// lifecycle rows (applying dedup/cooldown/quiet hours), dispatches
+    /// `Action`s to their notifiers, and audits every dispatch attempt.
+    ///
+    /// Returns every [`AlertEvent`] produced (fired or resolved) so the
+    /// caller can also publish `Topic::Lifecycle` events - that IPC
+    /// publishing is the later integration step's job, not this module's.
+    pub async fn handle_input(&self, input: &AlertInput) -> Vec<AlertEvent> {
+        let mut events = Vec::new();
+        for transition in self.engine.evaluate(input) {
+            let Some(rule) = self.engine.rule(&transition.rule_id) else {
+                continue;
+            };
+            match self.lifecycle.apply(&rule, transition).await {
+                Ok(Some(outcome)) => {
+                    self.dispatcher
+                        .dispatch(Some(&rule.id), None, &outcome.event, &outcome.actions)
+                        .await;
+                    events.push(outcome.event);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        rule_id = %rule.id,
+                        "failed to persist an alert lifecycle transition"
+                    );
+                }
+            }
+        }
+        events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alerts::notify::desktop::{DesktopToastNotifier, ToastSink};
+    use crate::alerts::test_support::InMemoryPersistence;
+    use uplink_proto::alerts::{Comparison, RuleKind, Severity};
+
+    struct NoopSink;
+    impl ToastSink for NoopSink {
+        fn publish(&self, _toast: uplink_proto::alerts::ToastNotification) -> bool {
+            true
+        }
+    }
+
+    fn threshold_rule() -> Rule {
+        Rule {
+            id: "cpu-high".into(),
+            name: "CPU hot".into(),
+            enabled: true,
+            severity: Severity::Warning,
+            kind: RuleKind::MetricThreshold {
+                series: "resources.cpu.total_pct".into(),
+                comparison: Comparison::Above,
+                threshold: 90.0,
+                hysteresis: 5.0,
+                for_ms: 0,
+            },
+            channels: vec!["desktop".into()],
+            cooldown_secs: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_fire_dispatches_a_notification_and_audits_it() {
+        let persistence = Arc::new(InMemoryPersistence::default());
+        let channels = Arc::new(ChannelRegistry::new());
+        channels.insert(
+            "desktop",
+            Arc::new(DesktopToastNotifier::new(Arc::new(NoopSink))),
+        );
+        let pillar = AlertsPillar::build(
+            vec![threshold_rule()],
+            QuietHours::default(),
+            persistence.clone(),
+            channels,
+            Arc::new(LocalClock::utc()),
+        );
+
+        let events = pillar
+            .handle_input(&AlertInput::Metric {
+                series: "resources.cpu.total_pct".into(),
+                value: 95.0,
+                ts_unix_ms: 0,
+            })
+            .await;
+
+        assert_eq!(events.len(), 1);
+        assert!(!events[0].resolved);
+        assert_eq!(persistence.alerts().len(), 1);
+        assert_eq!(persistence.audited_actions().len(), 1);
+    }
+}

@@ -1,0 +1,38 @@
+//! Privileged agent: hosts collectors and serves the IPC protocol
+//! (`uplink-proto`) to the unprivileged UI.
+//!
+//! - [`host::AgentHost`] - builder wiring collectors (`uplink_core`
+//!   `Collector`/`CollectorRegistry`), pillar services and authorisation.
+//! - [`dispatch`] - [`dispatch::PillarService`] trait and the per-command
+//!   authorisation middleware.
+//! - [`authz`] - peer identity -> permission tier (Windows token groups,
+//!   Linux socket group + polkit).
+//! - [`session`] / [`server`] - handshake and envelope loop per connection.
+//! - [`runtime::Runtime`] - store, settings, enrichment, alerts and every
+//!   pillar, shared by all hosts.
+//! - [`local_api`] - optional loopback-only, token-authenticated, read-only
+//!   REST API, off by default (item 5-2; see
+//!   `docs/security/local-api-threat-model.md`).
+//! - Hosts: console mode ([`run::console`]), Windows service
+//!   (`service_windows`), systemd daemon (`systemd`).
+
+pub mod agent_pillar;
+pub mod alerts;
+pub mod authz;
+pub mod cli;
+pub mod dispatch;
+pub mod host;
+pub mod local_api;
+pub mod logging;
+#[cfg(target_os = "linux")]
+pub mod polkit;
+pub mod run;
+pub mod runtime;
+#[cfg(windows)]
+pub mod secure_dir;
+pub mod server;
+#[cfg(windows)]
+pub mod service_windows;
+pub mod session;
+#[cfg(target_os = "linux")]
+mod systemd;

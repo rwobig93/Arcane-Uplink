@@ -1,0 +1,485 @@
+//! Embedded migrations and connection-setup pragmas shared by the writer
+//! connection (which applies migrations) and every reader-pool connection.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use rusqlite::Connection;
+use rusqlite_migration::{Migrations, M};
+
+use crate::error::StoreError;
+
+/// All schema migrations, embedded at compile time from `migrations/*.sql`
+/// and tracked via SQLite's `user_version` (see the doc comment on
+/// [`crate::Store`] for why `rusqlite_migration` was chosen over
+/// `refinery`). Append new `M::up(include_str!(...))` entries here as later
+/// items evolve the schema - never edit `0001_init.sql` once released.
+fn migrations() -> &'static Migrations<'static> {
+    static MIGRATIONS: OnceLock<Migrations<'static>> = OnceLock::new();
+    MIGRATIONS.get_or_init(|| {
+        Migrations::new(vec![
+            M::up(include_str!("../migrations/0001_init.sql")),
+            M::up(include_str!(
+                "../migrations/0002_actions_log_rule_outcome.sql"
+            )),
+            M::up(include_str!("../migrations/0003_pillar_repositories.sql")),
+            M::up(include_str!(
+                "../migrations/0004_series_metadata_null_identity.sql"
+            )),
+            M::up(include_str!("../migrations/0005_phase3_backend_gaps.sql")),
+        ])
+    })
+}
+
+/// Applies pragmas that are safe (and desirable) on *every* connection,
+/// reader or writer: a busy timeout so lock contention backs off instead of
+/// erroring immediately, and foreign key enforcement.
+pub(crate) fn apply_common_pragmas(conn: &Connection) -> Result<(), StoreError> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(())
+}
+
+/// Opens the single writer connection: sets WAL mode (persisted in the db
+/// file, so reader connections opened afterwards pick it up automatically),
+/// `synchronous = NORMAL` (the recommended pairing with WAL - full durability
+/// on power loss is traded for throughput, acceptable for telemetry data),
+/// then applies all migrations.
+///
+/// WAL mode requires the database file to live on a filesystem with normal
+/// POSIX/Win32 locking semantics; avoid network-mounted paths (SMB/NFS) for
+/// `db_path` - the documented `ProgramData`/`/var/lib` locations are always
+/// local disk, so this is a non-issue in practice.
+pub(crate) fn open_writer_connection(db_path: &std::path::Path) -> Result<Connection, StoreError> {
+    let mut conn = Connection::open(db_path)?;
+    apply_common_pragmas(&conn)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    migrations().to_latest(&mut conn)?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXPECTED_TABLES: &[&str] = &[
+        "app_identity",
+        "series_metadata",
+        "samples_raw",
+        "rollup_1m",
+        "rollup_1h",
+        "installs_events",
+        "network_flows_1m",
+        "probe_runs",
+        "hops",
+        "alerts",
+        "actions_log",
+        "settings",
+        "install_inventory",
+        "install_cursors",
+        "reachability_events",
+        "reliability_events",
+    ];
+
+    #[test]
+    fn migrating_a_brand_new_empty_database_creates_every_table() {
+        let conn =
+            open_writer_connection(std::path::Path::new(":memory:")).expect("migrate empty db");
+
+        for table in EXPECTED_TABLES {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("query sqlite_master");
+            assert!(exists, "expected migrations to create table `{table}`");
+        }
+    }
+
+    #[test]
+    fn migrating_twice_is_a_no_op_not_an_error() {
+        // Simulates a process restart against an already-migrated db: the
+        // migrations table (`user_version`) should report nothing left to
+        // apply, not fail or duplicate schema objects.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+
+        {
+            let _conn = open_writer_connection(&db_path).expect("first open + migrate");
+        }
+        let conn =
+            open_writer_connection(&db_path).expect("second open + migrate should be a no-op");
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'app_identity'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count tables");
+        assert_eq!(
+            table_count, 1,
+            "re-migrating must not duplicate schema objects"
+        );
+    }
+
+    /// Simulates an agent that was installed before 0002 existed: builds a
+    /// database on 0001 alone, writes rows into every table 0002 touches
+    /// using 0001's pre-migration names, then reopens it through the real
+    /// migration runner (which applies every migration up to latest,
+    /// including 0002) and asserts both that the rows survived and that
+    /// 0002's renames/new columns took effect on top of them.
+    ///
+    /// This is also what makes the upgrade path fail loudly if 0002 is ever
+    /// removed from [`migrations`]: `probe_runs`/`rule_id`/`outcome` would
+    /// not exist, and the `SELECT`s below would error instead of asserting.
+    #[test]
+    fn upgrading_a_0001_database_with_existing_rows_preserves_them_and_applies_0002() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+
+        {
+            let mut conn = Connection::open(&db_path).expect("open fresh db");
+            apply_common_pragmas(&conn).expect("pragmas");
+            let only_0001 =
+                Migrations::new(vec![M::up(include_str!("../migrations/0001_init.sql"))]);
+            only_0001.to_latest(&mut conn).expect("apply 0001 only");
+
+            conn.execute(
+                "INSERT INTO actions_log (app_identity_id, action_kind, fired_at_unix_ms, context_json) \
+                 VALUES (NULL, 'notify', 1000, '{}')",
+                [],
+            )
+            .expect("insert pre-0002 actions_log row");
+
+            conn.execute(
+                "INSERT INTO probe_results (target, ts_unix_ms, latency_ms, success, error_kind) \
+                 VALUES ('example.com', 2000, 12.5, 1, NULL)",
+                [],
+            )
+            .expect("insert pre-0002 probe_results row");
+            let probe_result_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO hops (probe_result_id, hop_index, address, rtt_ms, reachability) \
+                 VALUES (?1, 1, '10.0.0.1', 1.0, 'reachable')",
+                [probe_result_id],
+            )
+            .expect("insert pre-0002 hops row");
+        }
+
+        // Reopening through the real writer-connection path applies every
+        // pending migration (just 0002, here) to the existing file.
+        let conn = open_writer_connection(&db_path).expect("upgrade an existing 0001 database");
+
+        let (action_kind, fired_at, context_json, rule_id, outcome): (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT action_kind, fired_at_unix_ms, context_json, rule_id, outcome FROM actions_log",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .expect("read upgraded actions_log row");
+        assert_eq!(
+            action_kind, "notify",
+            "pre-existing column data must survive"
+        );
+        assert_eq!(fired_at, 1000, "pre-existing column data must survive");
+        assert_eq!(
+            context_json.as_deref(),
+            Some("{}"),
+            "pre-existing column data must survive"
+        );
+        assert_eq!(
+            rule_id, None,
+            "0002's new rule_id column has nothing to backfill for pre-existing rows"
+        );
+        assert_eq!(
+            outcome, "succeeded",
+            "0002's new outcome column defaults pre-existing rows to succeeded"
+        );
+
+        let (target_id, started_unix_ms, finished_unix_ms, latency_ms, success): (
+            String,
+            i64,
+            Option<i64>,
+            Option<f64>,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT target_id, started_unix_ms, finished_unix_ms, latency_ms, success FROM probe_runs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .expect("read upgraded probe_runs row (renamed from probe_results)");
+        assert_eq!(
+            target_id, "example.com",
+            "probe_results.target's data must survive its rename to target_id"
+        );
+        assert_eq!(
+            started_unix_ms, 2000,
+            "probe_results.ts_unix_ms's data must survive its rename to started_unix_ms"
+        );
+        assert_eq!(
+            finished_unix_ms, None,
+            "0002's new finished_unix_ms column has nothing to backfill for pre-existing rows"
+        );
+        assert_eq!(latency_ms, Some(12.5));
+        assert_eq!(success, 1);
+
+        let probe_run_id: i64 = conn
+            .query_row("SELECT id FROM probe_runs", [], |row| row.get(0))
+            .expect("probe_runs id");
+        let (hop_probe_run_id, hop_index, address): (i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT probe_run_id, hop_index, address FROM hops",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read upgraded hops row (probe_result_id renamed to probe_run_id)");
+        assert_eq!(
+            hop_probe_run_id, probe_run_id,
+            "hops.probe_result_id's data must survive its rename to probe_run_id, still pointing \
+             at the same (renamed) probe_runs row"
+        );
+        assert_eq!(hop_index, 1);
+        assert_eq!(address.as_deref(), Some("10.0.0.1"));
+    }
+
+    /// A database at 0002 holding rows in every table 0003 rebuilds or
+    /// alters upgrades without losing them, and the repositories read the
+    /// upgraded rows back. Fails if 0003 is removed from [`migrations`].
+    #[tokio::test]
+    async fn upgrading_a_0002_database_with_existing_rows_preserves_them_and_applies_0003() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use uplink_core::action::ActionOutcome;
+
+        use crate::query::{Point, RowQuery, TimeRange};
+        use crate::repos::installs::{InstallChange, PackageScope, TimePrecision};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        {
+            let mut conn = Connection::open(&db_path).expect("open fresh db");
+            apply_common_pragmas(&conn).expect("pragmas");
+            Migrations::new(vec![
+                M::up(include_str!("../migrations/0001_init.sql")),
+                M::up(include_str!(
+                    "../migrations/0002_actions_log_rule_outcome.sql"
+                )),
+            ])
+            .to_latest(&mut conn)
+            .expect("apply 0001 + 0002 only");
+            conn.execute_batch(
+                "INSERT INTO app_identity (id, exe_path, first_seen_unix_ms, last_seen_unix_ms)
+                     VALUES ('app-1', '/usr/bin/app', 1, 2);
+                 INSERT INTO installs_events (app_identity_id, event_type, version, ts_unix_ms, source)
+                     VALUES ('app-1', 'update', '1.0', 1000, 'msi');
+                 INSERT INTO network_flows_1m
+                     (app_identity_id, bucket_start_unix_ms, remote_ip, remote_host, remote_port, proto, bytes_sent, bytes_recv, connection_count)
+                     VALUES ('app-1', 60000, '93.184.216.34', 'example.com', 443, 'tcp', 100, 200, 3);
+                 INSERT INTO probe_runs (target_id, started_unix_ms, finished_unix_ms, latency_ms, success, error_kind, details_json)
+                     VALUES ('t1', 2000, 2050, 12.5, 1, NULL, '{\"protocol\":\"icmp\"}');
+                 INSERT INTO hops (probe_run_id, hop_index, address, rtt_ms, reachability, details_json)
+                     VALUES (last_insert_rowid(), 1, '10.0.0.1', 1.5, 'reachable', NULL);
+                 INSERT INTO actions_log (app_identity_id, action_kind, fired_at_unix_ms, context_json, rule_id, outcome)
+                     VALUES ('app-1', 'notify', 3000, '{}', 'r1', 'failed');",
+            )
+            .expect("insert 0002-shaped rows");
+        }
+
+        let store = crate::test_support::open_test_store_at(&db_path).await;
+        let all = RowQuery::new(TimeRange::from_unix_ms(0, 10_000), 100);
+
+        let events = store.installs().query_events(all, None).expect("events");
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.change, InstallChange::Updated { from_version: None });
+        assert_eq!(event.ts_unix_ms, 1_000);
+        assert_eq!(event.precision, TimePrecision::Detected);
+        assert_eq!(event.detected_by, "msi");
+        assert_eq!(event.package.source, "msi");
+        assert_eq!(event.package.version.as_deref(), Some("1.0"));
+        assert_eq!(event.package.app_identity_id.as_deref(), Some("app-1"));
+        assert_eq!(event.package.key, "app:app-1");
+        assert_eq!(event.package.scope, PackageScope::System);
+
+        let flows = store
+            .network()
+            .query_flows(
+                RowQuery::new(TimeRange::from_unix_ms(0, 120_000), 100),
+                None,
+            )
+            .expect("flows");
+        assert_eq!(flows.len(), 1);
+        assert_eq!(
+            flows[0].key.remote_ip,
+            Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)))
+        );
+        assert_eq!(flows[0].key.remote_port, Some(443));
+        assert_eq!(flows[0].remote_host.as_deref(), Some("example.com"));
+        assert_eq!(flows[0].remote_host_source, None);
+        assert_eq!(
+            (
+                flows[0].bytes_sent,
+                flows[0].bytes_recv,
+                flows[0].connection_count
+            ),
+            (Some(100), Some(200), 3)
+        );
+
+        assert_eq!(
+            store
+                .probes()
+                .latency_history("t1", TimeRange::from_unix_ms(0, 10_000), 100)
+                .expect("latency"),
+            vec![Point {
+                ts_unix_ms: 2_000,
+                value: 12.5
+            }]
+        );
+        let conn = store.reader_for_test();
+        let run: (i64, bool, Option<String>, Option<f64>) = conn
+            .query_row(
+                "SELECT finished_unix_ms, success, details_json, loss_pct FROM probe_runs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("upgraded run");
+        assert_eq!(
+            run,
+            (2_050, true, Some(r#"{"protocol":"icmp"}"#.into()), None)
+        );
+        let hop: (i64, String, f64, Option<i64>) = conn
+            .query_row(
+                "SELECT hop_index, address, rtt_ms, asn FROM hops",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("upgraded hop");
+        assert_eq!(hop, (1, "10.0.0.1".into(), 1.5, None));
+
+        let actions = store
+            .alerts()
+            .query_actions(Some("r1"), None, all)
+            .expect("actions");
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].record.app_identity_id.as_deref(), Some("app-1"));
+        assert_eq!(actions[0].record.context_json.as_deref(), Some("{}"));
+        assert_eq!(
+            actions[0].record.outcome,
+            ActionOutcome::Failed {
+                reason: String::new()
+            },
+            "0002 rows have no failure reason to carry"
+        );
+    }
+
+    /// A 0003 database holding duplicate NULL-identity series (the pre-0004
+    /// upsert bug) collapses to one row per series with samples and rollups
+    /// remapped; the kept series wins timestamp collisions. Fails if 0004 is
+    /// removed from [`migrations`].
+    #[tokio::test]
+    async fn upgrading_a_0003_database_deduplicates_series_and_remaps_samples() {
+        use crate::query::{Point, TimeRange};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        {
+            let mut conn = Connection::open(&db_path).expect("open fresh db");
+            apply_common_pragmas(&conn).expect("pragmas");
+            Migrations::new(vec![
+                M::up(include_str!("../migrations/0001_init.sql")),
+                M::up(include_str!(
+                    "../migrations/0002_actions_log_rule_outcome.sql"
+                )),
+                M::up(include_str!("../migrations/0003_pillar_repositories.sql")),
+            ])
+            .to_latest(&mut conn)
+            .expect("apply 0001..0003 only");
+            conn.execute_batch(
+                "INSERT INTO series_metadata (id, pillar, app_identity_id, series_name, series_kind, unit, created_at_unix_ms)
+                     VALUES (1, 'resources', NULL, 'cpu', 'gauge', 'percent', 1),
+                            (2, 'resources', NULL, 'cpu', 'gauge', 'percent', 2),
+                            (3, 'resources', NULL, 'cpu', 'gauge', 'percent', 3),
+                            (4, 'resources', NULL, 'mem', 'gauge', 'bytes', 4);
+                 INSERT INTO samples_raw (series_id, ts_unix_ms, value)
+                     VALUES (1, 1000, 1.0), (2, 1000, 99.0), (2, 2000, 2.0), (3, 3000, 3.0), (4, 1000, 7.0);
+                 INSERT INTO rollup_1m (series_id, bucket_start_unix_ms, min_value, max_value, avg_value, last_value)
+                     VALUES (3, 60000, 1.0, 2.0, 1.5, 2.0);
+                 INSERT INTO rollup_1h (series_id, bucket_start_unix_ms, min_value, max_value, avg_value, last_value)
+                     VALUES (2, 3600000, 1.0, 2.0, 1.5, 2.0);",
+            )
+            .expect("insert duplicate series");
+        }
+
+        let store = crate::test_support::open_test_store_at(&db_path).await;
+        let repo = store.metrics();
+        let series: Vec<_> = repo
+            .list_series("resources")
+            .expect("list")
+            .into_iter()
+            .map(|row| (row.id, row.series_name))
+            .collect();
+        assert_eq!(series, vec![(1, "cpu".into()), (4, "mem".into())]);
+        let point = |ts_unix_ms, value| Point { ts_unix_ms, value };
+        assert_eq!(
+            repo.query_series(1, TimeRange::from_unix_ms(0, 10_000), 100)
+                .expect("cpu"),
+            vec![point(1_000, 1.0), point(2_000, 2.0), point(3_000, 3.0)]
+        );
+        assert_eq!(
+            repo.rollup_row("rollup_1m", 1, 60_000).expect("1m"),
+            Some((1.0, 2.0, 1.5, 2.0))
+        );
+        assert_eq!(
+            repo.rollup_row("rollup_1h", 1, 3_600_000).expect("1h"),
+            Some((1.0, 2.0, 1.5, 2.0))
+        );
+        let orphans: i64 = store
+            .reader_for_test()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM samples_raw WHERE series_id IN (2, 3))
+                      + (SELECT COUNT(*) FROM rollup_1m WHERE series_id IN (2, 3))
+                      + (SELECT COUNT(*) FROM rollup_1h WHERE series_id IN (2, 3))",
+                [],
+                |row| row.get(0),
+            )
+            .expect("orphans");
+        assert_eq!(orphans, 0);
+        assert_eq!(
+            repo.upsert_series(
+                "resources",
+                None,
+                "cpu",
+                "gauge",
+                None,
+                uplink_core::time::now()
+            )
+            .await
+            .expect("upsert after upgrade"),
+            1
+        );
+    }
+
+    #[test]
+    fn actions_log_rejects_an_outcome_outside_the_fixed_set() {
+        let conn =
+            open_writer_connection(std::path::Path::new(":memory:")).expect("migrate empty db");
+        let result = conn.execute(
+            "INSERT INTO actions_log (action_kind, fired_at_unix_ms, outcome) VALUES ('notify', 1000, 'maybe')",
+            [],
+        );
+        assert!(
+            result.is_err(),
+            "the outcome CHECK constraint should reject values outside ('succeeded', 'failed')"
+        );
+    }
+}

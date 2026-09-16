@@ -1,0 +1,42 @@
+{
+  "type": "sync",
+  "status-code": 200,
+  "status": "OK",
+  "result": [
+    {
+      "id": "70",
+      "kind": "install-snap",
+      "summary": "Install \"vlc\" snap",
+      "status": "Done",
+      "ready": true,
+      "ready-time": "2024-01-15T10:23:45Z",
+      "data": { "snap-names": ["vlc"] }
+    },
+    {
+      "id": "71",
+      "kind": "refresh-snap",
+      "summary": "Refresh \"core22\" snap",
+      "status": "Done",
+      "ready": true,
+      "ready-time": "2024-01-15T10:30:00Z",
+      "data": { "snap-names": ["core22"] }
+    },
+    {
+      "id": "72",
+      "kind": "remove-snap",
+      "summary": "Remove \"htop\" snap",
+      "status": "Done",
+      "ready": true,
+      "ready-time": "2024-01-15T10:31:00Z",
+      "data": { "snap-names": ["htop"] }
+    },
+    {
+      "id": "73",
+      "kind": "install-snap",
+      "summary": "Install \"in-progress\" snap",
+      "status": "Doing",
+      "ready": false,
+      "data": { "snap-names": ["still-installing"] }
+    }
+  ]
+}

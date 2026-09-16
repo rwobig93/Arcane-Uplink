@@ -1,0 +1,478 @@
+//! `alerts` / `actions_log` repository. This crate only stores alert
+//! lifecycle rows and action-audit rows - rule evaluation (deciding when an
+//! alert should fire) is out of scope here (see item 1-3).
+
+use rusqlite::{params, OptionalExtension};
+use uplink_core::action::ActionOutcome;
+use uplink_core::time::Timestamp;
+
+use crate::error::StoreError;
+use crate::pool::ReaderPool;
+use crate::query::RowQuery;
+use crate::timeutil::{from_unix_ms, to_unix_ms};
+use crate::writer::StoreWriter;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewAlert {
+    pub rule_id: String,
+    pub fired_at: Timestamp,
+    pub severity: String,
+    pub context_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alert {
+    pub id: i64,
+    pub rule_id: String,
+    pub fired_at: Timestamp,
+    pub resolved_at: Option<Timestamp>,
+    pub severity: String,
+    pub context_json: Option<String>,
+    pub acknowledged_at_unix_ms: Option<i64>,
+    pub acknowledged_by: Option<String>,
+    pub snoozed_until_unix_ms: Option<i64>,
+}
+
+const ALERT_COLUMNS: &str =
+    "id, rule_id, fired_at_unix_ms, resolved_at_unix_ms, severity, context_json,
+     acknowledged_at_unix_ms, acknowledged_by, snoozed_until_unix_ms";
+
+/// An `actions_log` row including the alert rule and outcome columns. Only
+/// notify-style actions (alert notifications) write here today.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionLogRecord {
+    pub rule_id: Option<String>,
+    pub app_identity_id: Option<String>,
+    pub action_kind: String,
+    pub fired_at_unix_ms: i64,
+    pub outcome: ActionOutcome,
+    pub context_json: Option<String>,
+}
+
+/// A stored [`ActionLogRecord`] with its row id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionLogRow {
+    pub id: i64,
+    pub record: ActionLogRecord,
+}
+
+#[derive(Clone)]
+pub struct AlertsRepo {
+    pub(crate) writer: StoreWriter,
+    pub(crate) pool: ReaderPool,
+}
+
+impl AlertsRepo {
+    pub async fn fire(&self, alert: NewAlert) -> Result<i64, StoreError> {
+        let fired_at_ms = to_unix_ms(alert.fired_at);
+        let rule_id = alert.rule_id.clone();
+        self.writer
+            .submit(move |tx| {
+                tx.execute(
+                    "INSERT INTO alerts (rule_id, fired_at_unix_ms, severity, context_json) VALUES (?1, ?2, ?3, ?4)",
+                    params![alert.rule_id, fired_at_ms, alert.severity, alert.context_json],
+                )?;
+                Ok(())
+            })
+            .await?;
+
+        let conn = self.pool.get()?;
+        let id = conn.query_row(
+            "SELECT id FROM alerts WHERE rule_id = ?1 AND fired_at_unix_ms = ?2 ORDER BY id DESC LIMIT 1",
+            params![rule_id, fired_at_ms],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub async fn resolve(&self, alert_id: i64, resolved_at: Timestamp) -> Result<(), StoreError> {
+        let resolved_at_ms = to_unix_ms(resolved_at);
+        self.writer
+            .submit(move |tx| {
+                tx.execute(
+                    "UPDATE alerts SET resolved_at_unix_ms = ?1 WHERE id = ?2",
+                    params![resolved_at_ms, alert_id],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub fn get(&self, alert_id: i64) -> Result<Option<Alert>, StoreError> {
+        let conn = self.pool.get()?;
+        conn.query_row(
+            &format!("SELECT {ALERT_COLUMNS} FROM alerts WHERE id = ?1"),
+            params![alert_id],
+            Self::alert_from_row,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Marks an alert acknowledged; `by` identifies the acknowledging peer.
+    pub async fn acknowledge(
+        &self,
+        alert_id: i64,
+        at_unix_ms: i64,
+        by: Option<String>,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .submit(move |tx| {
+                tx.execute(
+                    "UPDATE alerts SET acknowledged_at_unix_ms = ?1, acknowledged_by = ?2 WHERE id = ?3",
+                    params![at_unix_ms, by, alert_id],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Sets (`Some`) or clears (`None`) an alert's snooze deadline.
+    pub async fn set_snooze(
+        &self,
+        alert_id: i64,
+        until_unix_ms: Option<i64>,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .submit(move |tx| {
+                tx.execute(
+                    "UPDATE alerts SET snoozed_until_unix_ms = ?1 WHERE id = ?2",
+                    params![until_unix_ms, alert_id],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Alerts still suppressing notifications at `now_unix_ms`: acknowledged
+    /// and unresolved, or snoozed past `now_unix_ms`. Oldest first.
+    pub fn query_suppressions(&self, now_unix_ms: i64) -> Result<Vec<Alert>, StoreError> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ALERT_COLUMNS} FROM alerts
+             WHERE (acknowledged_at_unix_ms IS NOT NULL AND resolved_at_unix_ms IS NULL)
+                OR snoozed_until_unix_ms > ?1
+             ORDER BY id"
+        ))?;
+        let rows = stmt
+            .query_map(params![now_unix_ms], Self::alert_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Lists alerts fired in `query`'s range newest first; `resolved` filters by state.
+    pub fn query_alerts(
+        &self,
+        query: RowQuery,
+        resolved: Option<bool>,
+    ) -> Result<Vec<Alert>, StoreError> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ALERT_COLUMNS} FROM alerts
+             WHERE fired_at_unix_ms >= ?1 AND fired_at_unix_ms < ?2
+               AND (?3 IS NULL OR (resolved_at_unix_ms IS NOT NULL) = ?3)
+             ORDER BY fired_at_unix_ms DESC, id DESC LIMIT ?4"
+        ))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    query.range.start_unix_ms(),
+                    query.range.end_unix_ms(),
+                    resolved,
+                    query.limit
+                ],
+                Self::alert_from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn alert_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Alert> {
+        Ok(Alert {
+            id: row.get(0)?,
+            rule_id: row.get(1)?,
+            fired_at: from_unix_ms(row.get(2)?),
+            resolved_at: row.get::<_, Option<i64>>(3)?.map(from_unix_ms),
+            severity: row.get(4)?,
+            context_json: row.get(5)?,
+            acknowledged_at_unix_ms: row.get(6)?,
+            acknowledged_by: row.get(7)?,
+            snoozed_until_unix_ms: row.get(8)?,
+        })
+    }
+
+    /// Appends an audit row with its rule id and outcome (including a failure reason).
+    pub async fn record_action(&self, record: ActionLogRecord) -> Result<(), StoreError> {
+        self.writer
+            .submit(move |tx| {
+                let (outcome, failure_reason) = match &record.outcome {
+                    ActionOutcome::Succeeded => ("succeeded", None),
+                    ActionOutcome::Failed { reason } => ("failed", Some(reason.as_str())),
+                };
+                tx.execute(
+                    "INSERT INTO actions_log
+                        (rule_id, app_identity_id, action_kind, fired_at_unix_ms, outcome, failure_reason, context_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        record.rule_id,
+                        record.app_identity_id,
+                        record.action_kind,
+                        record.fired_at_unix_ms,
+                        outcome,
+                        failure_reason,
+                        record.context_json
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Lists audit rows in `query`'s range newest first, optionally for one
+    /// rule and one action kind.
+    pub fn query_actions(
+        &self,
+        rule_id: Option<&str>,
+        action_kind: Option<&str>,
+        query: RowQuery,
+    ) -> Result<Vec<ActionLogRow>, StoreError> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, rule_id, app_identity_id, action_kind, fired_at_unix_ms, outcome, failure_reason, context_json
+             FROM actions_log
+             WHERE fired_at_unix_ms >= ?1 AND fired_at_unix_ms < ?2 AND (?3 IS NULL OR rule_id = ?3)
+               AND (?5 IS NULL OR action_kind = ?5)
+             ORDER BY fired_at_unix_ms DESC, id DESC LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    query.range.start_unix_ms(),
+                    query.range.end_unix_ms(),
+                    rule_id,
+                    query.limit,
+                    action_kind
+                ],
+                |row| {
+                    let outcome = match row.get::<_, String>(5)?.as_str() {
+                        "failed" => ActionOutcome::Failed {
+                            reason: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                        },
+                        _ => ActionOutcome::Succeeded,
+                    };
+                    Ok(ActionLogRow {
+                        id: row.get(0)?,
+                        record: ActionLogRecord {
+                            rule_id: row.get(1)?,
+                            app_identity_id: row.get(2)?,
+                            action_kind: row.get(3)?,
+                            fired_at_unix_ms: row.get(4)?,
+                            outcome,
+                            context_json: row.get(7)?,
+                        },
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::TimeRange;
+    use crate::test_support::open_test_store;
+
+    #[tokio::test]
+    async fn action_log_round_trips_rule_and_outcome_with_filters() {
+        let store = open_test_store().await;
+        let identity = uplink_core::identity::AppIdentity::new(
+            "/usr/bin/app",
+            None,
+            None,
+            uplink_core::time::now(),
+        );
+        store
+            .app_identities()
+            .upsert(&identity)
+            .await
+            .expect("identity");
+
+        let full = ActionLogRecord {
+            rule_id: Some("r1".into()),
+            app_identity_id: Some(identity.id.clone()),
+            action_kind: "notify".into(),
+            fired_at_unix_ms: 2_000,
+            outcome: ActionOutcome::Failed {
+                reason: "webhook 500".into(),
+            },
+            context_json: Some(r#"{"channel_id":"hook"}"#.into()),
+        };
+        let sparse = ActionLogRecord {
+            rule_id: None,
+            app_identity_id: None,
+            action_kind: "notify".into(),
+            fired_at_unix_ms: 1_000,
+            outcome: ActionOutcome::Succeeded,
+            context_json: None,
+        };
+        let repo = store.alerts();
+        repo.record_action(sparse.clone()).await.expect("sparse");
+        repo.record_action(full.clone()).await.expect("full");
+
+        let all = RowQuery::new(TimeRange::from_unix_ms(0, 10_000), 100);
+        let acknowledge = ActionLogRecord {
+            action_kind: "acknowledge".into(),
+            fired_at_unix_ms: 500,
+            ..sparse.clone()
+        };
+        repo.record_action(acknowledge.clone()).await.expect("ack");
+
+        let records: Vec<_> = repo
+            .query_actions(None, None, all)
+            .expect("all")
+            .into_iter()
+            .map(|row| row.record)
+            .collect();
+        assert_eq!(records, vec![full.clone(), sparse.clone(), acknowledge]);
+
+        let notify_only = repo
+            .query_actions(None, Some("notify"), all)
+            .expect("by kind");
+        assert_eq!(notify_only.len(), 2);
+
+        let by_rule = repo.query_actions(Some("r1"), None, all).expect("by rule");
+        assert_eq!(by_rule.len(), 1);
+        assert_eq!(by_rule[0].record, full);
+
+        let window = RowQuery::new(TimeRange::from_unix_ms(1_000, 3_000), 1);
+        let limited = repo.query_actions(None, None, window).expect("window");
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].record.fired_at_unix_ms, 2_000);
+    }
+
+    #[tokio::test]
+    async fn query_alerts_filters_by_range_state_and_limit_newest_first() {
+        let store = open_test_store().await;
+        let repo = store.alerts();
+        let fire = |rule: &str, ms: i64| NewAlert {
+            rule_id: rule.into(),
+            fired_at: crate::timeutil::from_unix_ms(ms),
+            severity: "warning".into(),
+            context_json: None,
+        };
+        let old = repo.fire(fire("a", 1_000)).await.expect("old");
+        let resolved = repo.fire(fire("b", 2_000)).await.expect("resolved");
+        let firing = repo.fire(fire("c", 3_000)).await.expect("firing");
+        repo.resolve(resolved, crate::timeutil::from_unix_ms(2_500))
+            .await
+            .expect("resolve");
+
+        let ids = |query, state| -> Vec<i64> {
+            repo.query_alerts(query, state)
+                .expect("query")
+                .into_iter()
+                .map(|alert| alert.id)
+                .collect()
+        };
+        let all = RowQuery::new(TimeRange::from_unix_ms(0, 10_000), 100);
+        assert_eq!(ids(all, None), vec![firing, resolved, old]);
+        assert_eq!(ids(all, Some(true)), vec![resolved]);
+        assert_eq!(ids(all, Some(false)), vec![firing, old]);
+        let window = RowQuery::new(TimeRange::from_unix_ms(1_000, 3_000), 1);
+        assert_eq!(ids(window, None), vec![resolved]);
+        assert_eq!(
+            repo.query_alerts(all, Some(true)).expect("row")[0],
+            repo.get(resolved).expect("get").expect("exists")
+        );
+    }
+
+    #[tokio::test]
+    async fn acknowledgement_and_snooze_round_trip_and_select_suppressions() {
+        let store = open_test_store().await;
+        let repo = store.alerts();
+        let fire = |ms: i64| NewAlert {
+            rule_id: "r".into(),
+            fired_at: crate::timeutil::from_unix_ms(ms),
+            severity: "warning".into(),
+            context_json: None,
+        };
+        let acked = repo.fire(fire(1_000)).await.expect("acked");
+        let acked_resolved = repo.fire(fire(2_000)).await.expect("acked resolved");
+        let snoozed = repo.fire(fire(3_000)).await.expect("snoozed");
+        let expired = repo.fire(fire(4_000)).await.expect("expired");
+        let plain = repo.fire(fire(5_000)).await.expect("plain");
+
+        repo.acknowledge(acked, 1_100, Some("S-1-5-21-1".into()))
+            .await
+            .expect("ack");
+        repo.acknowledge(acked_resolved, 2_100, None)
+            .await
+            .expect("ack");
+        repo.resolve(acked_resolved, crate::timeutil::from_unix_ms(2_200))
+            .await
+            .expect("resolve");
+        repo.set_snooze(snoozed, Some(10_000))
+            .await
+            .expect("snooze");
+        repo.set_snooze(expired, Some(9_000)).await.expect("snooze");
+
+        let row = repo.get(acked).expect("get").expect("exists");
+        assert_eq!(row.acknowledged_at_unix_ms, Some(1_100));
+        assert_eq!(row.acknowledged_by.as_deref(), Some("S-1-5-21-1"));
+        assert_eq!(row.snoozed_until_unix_ms, None);
+        let plain_row = repo.get(plain).expect("get").expect("exists");
+        assert_eq!(
+            (
+                plain_row.acknowledged_at_unix_ms,
+                plain_row.snoozed_until_unix_ms
+            ),
+            (None, None)
+        );
+
+        let ids = |now| -> Vec<i64> {
+            repo.query_suppressions(now)
+                .expect("suppressions")
+                .into_iter()
+                .map(|alert| alert.id)
+                .collect()
+        };
+        assert_eq!(ids(9_500), vec![acked, snoozed]);
+        repo.set_snooze(snoozed, None).await.expect("unsnooze");
+        assert_eq!(ids(0), vec![acked, expired]);
+    }
+
+    #[tokio::test]
+    async fn fire_then_resolve_updates_resolved_at() {
+        let store = open_test_store().await;
+        let fired_at = uplink_core::time::now();
+        let id = store
+            .alerts()
+            .fire(NewAlert {
+                rule_id: "cpu-high".to_string(),
+                fired_at,
+                severity: "warning".to_string(),
+                context_json: Some("{}".to_string()),
+            })
+            .await
+            .expect("fire alert");
+
+        let alert = store.alerts().get(id).expect("get").expect("alert exists");
+        assert!(alert.resolved_at.is_none());
+
+        // Storage is millisecond-precision (see `crate::timeutil`); compare
+        // via an ms round trip so sub-ms noise on `resolved_at` (e.g. from
+        // `Timestamp::now_utc()`-derived offsets) doesn't fail equality.
+        let resolved_at = crate::timeutil::from_unix_ms(crate::timeutil::to_unix_ms(
+            fired_at + time::Duration::seconds(30),
+        ));
+        store
+            .alerts()
+            .resolve(id, resolved_at)
+            .await
+            .expect("resolve");
+        let resolved = store.alerts().get(id).expect("get").expect("alert exists");
+        assert_eq!(resolved.resolved_at, Some(resolved_at));
+    }
+}

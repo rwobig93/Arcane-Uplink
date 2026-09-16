@@ -1,0 +1,22 @@
+Windows Registry Editor Version 5.00
+
+; Baseline snapshot before any change: "Kept App" is unchanged across the
+; scenario, "Old Version App" is about to be upgraded, "Removed App" is about
+; to be uninstalled.
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\KeptApp_is1]
+"DisplayName"="Kept App"
+"DisplayVersion"="3.0.0"
+"Publisher"="Acme Corp"
+"InstallLocation"="C:\\Program Files\\Kept App"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{6C6E6F7A-0000-4C4C-9E9E-1234567890AB}]
+"DisplayName"="Old Version App"
+"DisplayVersion"="1.0.0"
+"Publisher"="Contoso"
+"WindowsInstaller"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RemovedApp_is1]
+"DisplayName"="Removed App"
+"DisplayVersion"="9.9.9"
+"Publisher"="Fabrikam"

@@ -1,0 +1,11 @@
+Windows Registry Editor Version 5.00
+
+; A registry entry for an app also installed via Chocolatey (see
+; chocolatey_lib.txt) and winget (see winget_list_sample.txt) - used to check
+; that attribution labels merge into one record instead of producing
+; duplicate package identities.
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\7zip_is1]
+"DisplayName"="7-Zip 23.01"
+"DisplayVersion"="23.01"
+"Publisher"="Igor Pavlov"

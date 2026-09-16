@@ -1,0 +1,358 @@
+//! Source-agnostic attribution engine: folds [`FlowEvent`]s and
+//! [`DnsObservation`]s into live views, 1-minute rollups, identity upserts
+//! and activity signals. Pure state machine (no I/O), unit-testable.
+//!
+//! Nothing here is Linux-specific; it is a candidate for hoisting into
+//! `network/common` (kept private to `linux/` per the ownership rules).
+
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+use std::net::IpAddr;
+
+use uplink_core::identity::{AppIdentity, ProcessKey};
+use uplink_core::time::Timestamp;
+use uplink_proto::network::{
+    ActivityEvent, AppRef, AppTraffic, CollectionMode, Direction, FlowRollup, FlowStat, HostSource,
+    LiveView, NetworkCapabilities, NetworkSettings, RemoteEndpoint, Transport,
+};
+use uplink_proto::query::UnixMs;
+use uplink_proto::reachability::HopEnrichment;
+
+use super::identity::ResolvedApp;
+use crate::network::common::{
+    DnsCache, DnsObservation, FirstSeenTracker, FlowAggregator, FlowCounters, FlowEvent,
+};
+
+/// Process attributions unused for this long are forgotten.
+const APP_IDLE_MS: i64 = 10 * 60_000;
+const ENRICH_BATCH: usize = 64;
+const ENRICH_CAPACITY: usize = 16_384;
+
+pub struct LiveTick {
+    pub view: LiveView,
+    pub activities: Vec<ActivityEvent>,
+    /// Remote IPs not yet sent to enrichment.
+    pub enrich: Vec<IpAddr>,
+}
+
+type RollupKey = (UnixMs, String, Transport, IpAddr, u16);
+
+pub struct NetworkEngine {
+    aggregator: FlowAggregator,
+    dns: DnsCache,
+    /// One entry per IP already sent to enrichment; an entry whose `rdns`
+    /// is `None` means it answered without a name (do not ask again).
+    enrichment: HashMap<IpAddr, HopEnrichment>,
+    apps: HashMap<ProcessKey, (ResolvedApp, UnixMs)>,
+    announced: FirstSeenTracker<String>,
+    active_identities: HashMap<String, AppIdentity>,
+    capabilities: NetworkCapabilities,
+    settings: NetworkSettings,
+    thresholds: HashMap<(usize, String), (bool, AppRef)>,
+}
+
+impl NetworkEngine {
+    pub fn new(
+        settings: NetworkSettings,
+        known_app_ids: impl IntoIterator<Item = String>,
+        capabilities: NetworkCapabilities,
+    ) -> Self {
+        Self {
+            aggregator: FlowAggregator::default(),
+            dns: DnsCache::default(),
+            enrichment: HashMap::new(),
+            apps: HashMap::new(),
+            announced: FirstSeenTracker::new(known_app_ids),
+            active_identities: HashMap::new(),
+            capabilities,
+            settings,
+            thresholds: HashMap::new(),
+        }
+    }
+
+    pub fn settings(&self) -> &NetworkSettings {
+        &self.settings
+    }
+
+    pub fn set_settings(&mut self, settings: NetworkSettings) {
+        if settings.bandwidth_thresholds != self.settings.bandwidth_thresholds {
+            self.thresholds.clear();
+        }
+        self.settings = settings;
+    }
+
+    pub fn capabilities(&self) -> &NetworkCapabilities {
+        &self.capabilities
+    }
+
+    /// `true` when anything changed.
+    pub fn set_capabilities(&mut self, capabilities: NetworkCapabilities) -> bool {
+        let changed = capabilities != self.capabilities;
+        self.capabilities = capabilities;
+        changed
+    }
+
+    pub fn dropped_events(&self) -> u64 {
+        self.aggregator.dropped_events()
+    }
+
+    /// Byte fields are `None` (never `0`) when the source cannot count them.
+    fn bytes_visible(&self, transport: Transport) -> bool {
+        self.capabilities.byte_counts_available
+            && !(self.capabilities.mode == CollectionMode::OwnUserSockets
+                && transport == Transport::Udp)
+    }
+
+    pub fn record_flow(&mut self, event: FlowEvent, app: &ResolvedApp) -> Option<ActivityEvent> {
+        match self.apps.entry(event.key.process) {
+            Entry::Occupied(mut e) => e.get_mut().1 = event.ts_unix_ms,
+            Entry::Vacant(v) => {
+                v.insert((app.clone(), event.ts_unix_ms));
+            }
+        }
+        let app_id = app.identity.id.clone();
+        if !self.active_identities.contains_key(&app_id) {
+            self.active_identities
+                .insert(app_id.clone(), app.identity.clone());
+        }
+        self.aggregator.record(event);
+        let first = self.announced.observe(app_id);
+        (first && self.settings.first_connection_events).then(|| ActivityEvent::NewAppConnection {
+            app: app.app.clone(),
+            remote: self.remote(event.key.remote_ip, event.key.remote_port, event.ts_unix_ms),
+            transport: event.key.transport,
+            ts_unix_ms: event.ts_unix_ms,
+        })
+    }
+
+    pub fn record_dns(&mut self, observation: &DnsObservation) {
+        self.dns.observe(observation);
+    }
+
+    /// The endpoint for `ip`, named from the observed DNS answer when there
+    /// is one and from reverse DNS otherwise, carrying whatever
+    /// geolocation/ASN enrichment supplied (all `None` for private/bogon
+    /// addresses, which are never looked up).
+    pub fn remote(&self, ip: IpAddr, port: u16, now: UnixMs) -> RemoteEndpoint {
+        let enrichment = self.enrichment.get(&ip);
+        let (host, host_source) = match self.dns.lookup(&ip, now) {
+            Some(name) => (Some(name.to_string()), HostSource::DnsObserved),
+            None => match enrichment.and_then(|entry| entry.rdns.clone()) {
+                Some(name) => (Some(name), HostSource::ReverseDns),
+                None => (None, HostSource::None),
+            },
+        };
+        RemoteEndpoint::new(ip, port, host, host_source).with_enrichment(enrichment)
+    }
+
+    pub fn tick_live(&mut self, now: UnixMs, window_ms: u32) -> LiveTick {
+        let window = u64::from(window_ms);
+        let mut flows = Vec::new();
+        let mut apps: HashMap<String, AppTraffic> = HashMap::new();
+        let mut enrich = Vec::new();
+        for (key, counters) in self.aggregator.drain_live() {
+            let Some((resolved, _)) = self.apps.get(&key.process) else {
+                continue;
+            };
+            let visible = self.bytes_visible(key.transport);
+            let remote = self.remote(key.remote_ip, key.remote_port, now);
+            // A DNS name says nothing about geolocation or ASN, so every
+            // not-yet-enriched remote is queued, named or not.
+            if enrich.len() < ENRICH_BATCH
+                && !self.enrichment.contains_key(&key.remote_ip)
+                && !key.remote_ip.is_loopback()
+                && !enrich.contains(&key.remote_ip)
+            {
+                enrich.push(key.remote_ip);
+            }
+            let stat = FlowStat {
+                app: resolved.app.clone(),
+                transport: key.transport,
+                direction: key.direction,
+                remote,
+                bytes_sent: visible.then_some(counters.bytes_sent),
+                bytes_recv: visible.then_some(counters.bytes_recv),
+                tx_bps: visible.then(|| counters.tx_bps(window)),
+                rx_bps: visible.then(|| counters.rx_bps(window)),
+                connection_count: counters.connections,
+                first_seen_unix_ms: counters.first_seen_unix_ms,
+                last_seen_unix_ms: counters.last_seen_unix_ms,
+            };
+            let entry = apps
+                .entry(resolved.identity.id.clone())
+                .or_insert_with(|| AppTraffic {
+                    app: resolved.app.clone(),
+                    tx_bps: None,
+                    rx_bps: None,
+                    bytes_sent: None,
+                    bytes_recv: None,
+                    active_flows: 0,
+                });
+            entry.active_flows += 1;
+            add_opt(&mut entry.tx_bps, stat.tx_bps);
+            add_opt(&mut entry.rx_bps, stat.rx_bps);
+            add_opt(&mut entry.bytes_sent, stat.bytes_sent);
+            add_opt(&mut entry.bytes_recv, stat.bytes_recv);
+            flows.push(stat);
+        }
+        for ip in &enrich {
+            if self.enrichment.len() >= ENRICH_CAPACITY {
+                self.enrichment.clear();
+            }
+            self.enrichment.insert(*ip, HopEnrichment::default());
+        }
+        let activities = self.evaluate_thresholds(&apps, now);
+        let mut apps: Vec<AppTraffic> = apps.into_values().collect();
+        apps.sort_by(|a, b| a.app.app_identity_id.cmp(&b.app.app_identity_id));
+        LiveTick {
+            view: LiveView {
+                ts_unix_ms: now,
+                window_ms,
+                apps,
+                flows,
+                capabilities: self.capabilities.clone(),
+            },
+            activities,
+            enrich,
+        }
+    }
+
+    fn evaluate_thresholds(
+        &mut self,
+        apps: &HashMap<String, AppTraffic>,
+        now: UnixMs,
+    ) -> Vec<ActivityEvent> {
+        let mut events = Vec::new();
+        if !self.capabilities.byte_counts_available {
+            return events;
+        }
+        for (index, threshold) in self.settings.bandwidth_thresholds.iter().enumerate() {
+            for (app_id, traffic) in apps {
+                if threshold
+                    .app_identity_id
+                    .as_ref()
+                    .is_some_and(|id| id != app_id)
+                {
+                    continue;
+                }
+                let tx = traffic.tx_bps.unwrap_or(0.0);
+                let rx = traffic.rx_bps.unwrap_or(0.0);
+                let observed = match threshold.direction {
+                    Direction::Outbound => tx,
+                    Direction::Inbound => rx,
+                    Direction::Unknown => tx + rx,
+                };
+                let above = observed > threshold.bps as f64;
+                let previous = self
+                    .thresholds
+                    .insert((index, app_id.clone()), (above, traffic.app.clone()))
+                    .map(|(was, _)| was)
+                    .unwrap_or(false);
+                if above != previous {
+                    events.push(ActivityEvent::BandwidthThresholdCrossed {
+                        app: traffic.app.clone(),
+                        direction: threshold.direction,
+                        observed_bps: observed,
+                        threshold_bps: threshold.bps,
+                        above,
+                        ts_unix_ms: now,
+                    });
+                }
+            }
+            for ((i, app_id), (above, app)) in self.thresholds.iter_mut() {
+                if *i == index && *above && !apps.contains_key(app_id) {
+                    *above = false;
+                    events.push(ActivityEvent::BandwidthThresholdCrossed {
+                        app: app.clone(),
+                        direction: threshold.direction,
+                        observed_bps: 0.0,
+                        threshold_bps: threshold.bps,
+                        above: false,
+                        ts_unix_ms: now,
+                    });
+                }
+            }
+        }
+        events
+    }
+
+    pub fn apply_enrichment(&mut self, ips: &[IpAddr], results: Vec<HopEnrichment>) {
+        for (ip, mut result) in ips.iter().zip(results) {
+            result.rdns = result.rdns.filter(|name| !name.is_empty());
+            self.enrichment.insert(*ip, result);
+        }
+    }
+
+    /// Completed (or, with `flush_all`, every) bucket merged per
+    /// `(bucket, app, transport, remote)`.
+    pub fn drain_rollups(&mut self, now: UnixMs, flush_all: bool) -> Vec<FlowRollup> {
+        let buckets = if flush_all {
+            self.aggregator.drain_all()
+        } else {
+            self.aggregator.drain_completed(now)
+        };
+        let mut merged: HashMap<RollupKey, FlowCounters> = HashMap::new();
+        for bucket in buckets {
+            let Some((resolved, _)) = self.apps.get(&bucket.key.process) else {
+                continue;
+            };
+            let key = (
+                bucket.bucket_start_unix_ms,
+                resolved.identity.id.clone(),
+                bucket.key.transport,
+                bucket.key.remote_ip,
+                bucket.key.remote_port,
+            );
+            match merged.entry(key) {
+                Entry::Occupied(mut e) => e.get_mut().merge(&bucket.counters),
+                Entry::Vacant(v) => {
+                    v.insert(bucket.counters);
+                }
+            }
+        }
+        let mut rows: Vec<FlowRollup> = merged
+            .into_iter()
+            .map(|((start, app_identity_id, transport, ip, port), c)| {
+                let visible = self.bytes_visible(transport);
+                FlowRollup {
+                    bucket_start_unix_ms: start,
+                    app_identity_id,
+                    transport,
+                    remote: self.remote(ip, port, now),
+                    bytes_sent: visible.then_some(c.bytes_sent),
+                    bytes_recv: visible.then_some(c.bytes_recv),
+                    connection_count: c.connections,
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            (a.bucket_start_unix_ms, &a.app_identity_id)
+                .cmp(&(b.bucket_start_unix_ms, &b.app_identity_id))
+        });
+        if !flush_all {
+            self.apps
+                .retain(|_, (_, last)| now.saturating_sub(*last) < APP_IDLE_MS);
+        }
+        rows
+    }
+
+    /// Identities active since the last call, with `last_seen = now`.
+    pub fn take_identities(&mut self, now: Timestamp) -> Vec<AppIdentity> {
+        self.active_identities
+            .drain()
+            .map(|(_, mut identity)| {
+                identity.last_seen = now;
+                identity
+            })
+            .collect()
+    }
+}
+
+fn add_opt<T: std::ops::Add<Output = T> + Copy>(total: &mut Option<T>, value: Option<T>) {
+    if let Some(value) = value {
+        *total = Some(match *total {
+            Some(t) => t + value,
+            None => value,
+        });
+    }
+}

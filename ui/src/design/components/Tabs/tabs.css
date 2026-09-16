@@ -1,0 +1,45 @@
+.au-tabs__list {
+  display: flex;
+  gap: 0.25rem;
+  border-bottom: 1px solid var(--au-color-border-default);
+}
+
+.au-tabs__tab {
+  font-family: "Orbitron", sans-serif;
+  font-size: 0.75rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 0.5rem 0.875rem;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--au-color-text-secondary);
+  cursor: pointer;
+  transition:
+    color 150ms ease,
+    border-color 150ms ease;
+}
+
+.au-tabs__tab:hover:not(:disabled) {
+  color: var(--au-color-text-primary);
+}
+
+.au-tabs__tab:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.au-tabs__tab--active {
+  color: var(--au-color-accent-primary);
+  border-bottom-color: var(--au-color-accent-primary);
+}
+
+.au-tabs__tab:focus-visible {
+  outline: 2px solid var(--au-color-focus-ring);
+  outline-offset: 2px;
+}
+
+.au-tabs__panel {
+  padding: 1rem 0;
+  color: var(--au-color-text-primary);
+}

@@ -1,0 +1,4 @@
+\GPU Engine(pid_4820_luid_0x00000000_0x0000c6c7_phys_0_eng_0_engtype_3D)\Utilization Percentage
+\GPU Engine(pid_4820_luid_0x00000000_0x0000c6c7_phys_0_eng_1_engtype_VideoDecode)\Utilization Percentage
+\GPU Engine(pid_9100_luid_0x00000000_0x0000c6c7_phys_0_eng_0_engtype_3D)\Utilization Percentage
+\GPU Engine(pid_9100_luid_0x00000000_0x0000c6c7_phys_0_eng_2_engtype_Copy)\Utilization Percentage

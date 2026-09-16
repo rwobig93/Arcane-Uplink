@@ -1,0 +1,131 @@
+//! The [`Store`] struct: the single entry point consumers use to open the
+//! database and reach every typed repository.
+
+use crate::config::StoreConfig;
+use crate::error::StoreError;
+use crate::pool::ReaderPool;
+use crate::repos::alerts::AlertsRepo;
+use crate::repos::app_identity::AppIdentityRepo;
+use crate::repos::installs::InstallsRepo;
+use crate::repos::metrics::MetricsRepo;
+use crate::repos::network::NetworkRepo;
+use crate::repos::probes::ProbesRepo;
+use crate::repos::settings::SettingsRepo;
+use crate::schema::open_writer_connection;
+use crate::writer::StoreWriter;
+
+/// SQLite-backed (WAL mode) storage for every pillar's collector data.
+///
+/// ## Migration tool choice: `rusqlite_migration` over `refinery`
+///
+/// This crate uses `rusqlite_migration` rather than `refinery` for schema
+/// migrations:
+///
+/// - **Sync fits the single-writer design.** `Store::open` applies
+///   migrations once, synchronously, against the same connection the
+///   [`crate::writer::StoreWriter`] then takes ownership of; `refinery`'s
+///   API is built around its async runners (or a sync API that still pulls
+///   in the multi-backend abstraction), which is unneeded surface here.
+/// - **`user_version`-based tracking, no extra table/macros.**
+///   `rusqlite_migration` tracks applied migrations via SQLite's built-in
+///   `user_version` pragma instead of a migrations table, and takes plain
+///   `&str` SQL (loaded via `include_str!`) rather than requiring macros or
+///   a `barrel`-style schema DSL - simpler to read and faster to compile.
+/// - **Single backend.** `refinery` supports postgres/mysql/tiberius in
+///   addition to `rusqlite`; this crate only ever targets SQLite, so that
+///   flexibility is pure unused weight.
+///
+/// ## Single-writer invariant
+///
+/// Exactly one connection in the process ever opens the database for
+/// writing - see the doc comment on [`crate::writer::StoreWriter`]. Reads go
+/// through a pooled set of read-only connections (WAL mode allows any
+/// number of concurrent readers alongside the writer).
+pub struct Store {
+    config: StoreConfig,
+    writer: StoreWriter,
+    pool: ReaderPool,
+}
+
+impl Store {
+    /// Opens (creating if necessary) the database at `config.db_path`,
+    /// applies all pending migrations, and spawns the writer task.
+    pub async fn open(config: StoreConfig) -> Result<Self, StoreError> {
+        if let Some(parent) = config.db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = open_writer_connection(&config.db_path)?;
+        let pool = ReaderPool::open(&config.db_path, config.reader_pool_size)?;
+        let writer = StoreWriter::spawn(conn, config.writer_batch);
+        Ok(Self {
+            config,
+            writer,
+            pool,
+        })
+    }
+
+    pub fn config(&self) -> &StoreConfig {
+        &self.config
+    }
+
+    /// The write handle. Repositories hold their own clone; exposed here
+    /// too for background jobs ([`crate::rollup::RollupJob`],
+    /// [`crate::retention::RetentionJob`]) that aren't domain repositories.
+    pub fn writer(&self) -> &StoreWriter {
+        &self.writer
+    }
+
+    pub fn app_identities(&self) -> AppIdentityRepo {
+        AppIdentityRepo {
+            writer: self.writer.clone(),
+            pool: self.pool.clone(),
+        }
+    }
+
+    pub fn metrics(&self) -> MetricsRepo {
+        MetricsRepo {
+            writer: self.writer.clone(),
+            pool: self.pool.clone(),
+        }
+    }
+
+    pub fn installs(&self) -> InstallsRepo {
+        InstallsRepo {
+            writer: self.writer.clone(),
+            pool: self.pool.clone(),
+        }
+    }
+
+    pub fn network(&self) -> NetworkRepo {
+        NetworkRepo {
+            writer: self.writer.clone(),
+            pool: self.pool.clone(),
+        }
+    }
+
+    pub fn probes(&self) -> ProbesRepo {
+        ProbesRepo {
+            writer: self.writer.clone(),
+            pool: self.pool.clone(),
+        }
+    }
+
+    pub fn alerts(&self) -> AlertsRepo {
+        AlertsRepo {
+            writer: self.writer.clone(),
+            pool: self.pool.clone(),
+        }
+    }
+
+    pub fn settings(&self) -> SettingsRepo {
+        SettingsRepo {
+            writer: self.writer.clone(),
+            pool: self.pool.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reader_for_test(&self) -> crate::pool::PooledConn {
+        self.pool.get().expect("reader pool checkout")
+    }
+}

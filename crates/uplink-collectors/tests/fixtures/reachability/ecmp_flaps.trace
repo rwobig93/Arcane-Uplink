@@ -1,0 +1,132 @@
+# ECMP: equal-cost branches vary per flow, unequal-length branches shift hops
+# by one TTL, and whole routes may flap. Only a route change that persists for
+# the failure threshold (3 runs) emits PathChanged.
+target ecmp 203.0.113.10
+thresholds failures=3 latency=- loss=-
+
+# Baseline learning, including a second equal-cost branch at TTL 3.
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.2 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+# A new equal-cost branch at TTL 4: 1 of 5 hops differs, within tolerance.
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.2 3/3
+hop 4 198.51.100.66 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+# An unequal-length branch: one extra hop shifts the rest by one TTL.
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.9 3/3
+hop 5 198.51.100.65 3/3
+hop 6 203.0.113.1 3/3
+hop 7 203.0.113.10 3/3
+expect none
+
+# Whole-route flaps between A and B never persist for 3 consecutive runs.
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 192.0.2.1 3/3
+hop 4 192.0.2.33 3/3
+hop 5 192.0.2.65 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 192.0.2.1 3/3
+hop 4 192.0.2.33 3/3
+hop 5 192.0.2.65 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.2 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+# Route B persists: PathChanged on the third consecutive divergent run.
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 192.0.2.1 3/3
+hop 4 192.0.2.33 3/3
+hop 5 192.0.2.65 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 192.0.2.1 3/3
+hop 4 192.0.2.33 3/3
+hop 5 192.0.2.65 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 192.0.2.1 3/3
+hop 4 * 0/3
+hop 5 192.0.2.65 3/3
+hop 6 203.0.113.10 3/3
+expect PathChanged
+expect summary path changed
+expect summary first at hop 3
+
+# Route B is the new baseline; its own ECMP variance is tolerated.
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 192.0.2.1 3/3
+hop 4 192.0.2.34 3/3
+hop 5 192.0.2.65 3/3
+hop 6 203.0.113.10 3/3
+expect none
+expect state=Up

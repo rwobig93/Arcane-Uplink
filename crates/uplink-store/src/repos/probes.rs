@@ -1,0 +1,591 @@
+//! `probe_runs` / `hops` repository: scheduled reachability runs with their
+//! ping summary and per-hop path statistics.
+//!
+//! Column vs JSON split (see migration 0003): time range, target, reached
+//! flag, failure kind, loss, every RTT/jitter float and hop ttl/address/ASN
+//! are columns; protocol, port, mode, resolved address, sent/received
+//! counts, failure message and hop rDNS/AS name/country are `details_json`.
+//! Protocol, mode and failure kind are caller-chosen labels.
+
+use std::net::IpAddr;
+
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+
+use crate::error::StoreError;
+use crate::lttb::lttb;
+use crate::pool::ReaderPool;
+use crate::query::{Point, RowQuery, TimeRange};
+use crate::repos::ColumnCodec;
+use crate::writer::StoreWriter;
+
+/// Ping series summary for one run.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PingSummaryRow {
+    pub sent: u32,
+    pub received: u32,
+    pub loss_pct: f64,
+    pub rtt_min_ms: Option<f64>,
+    pub rtt_avg_ms: Option<f64>,
+    pub rtt_max_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+}
+
+/// ASN/GeoIP/rDNS context for a hop.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HopEnrichmentRow {
+    pub rdns: Option<String>,
+    pub asn: Option<u32>,
+    pub as_name: Option<String>,
+    pub country: Option<String>,
+}
+
+/// Statistics for one TTL of a path trace.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HopRow {
+    pub ttl: u8,
+    pub address: Option<IpAddr>,
+    pub sent: u32,
+    pub received: u32,
+    pub loss_pct: f64,
+    pub rtt_min_ms: Option<f64>,
+    pub rtt_avg_ms: Option<f64>,
+    pub rtt_max_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub enrichment: Option<HopEnrichmentRow>,
+}
+
+/// Why a run failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeFailureRow {
+    pub kind: String,
+    pub message: String,
+}
+
+/// One completed probe run with its hops.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeRunRow {
+    pub target_id: String,
+    pub started_unix_ms: i64,
+    pub finished_unix_ms: i64,
+    pub resolved_address: Option<IpAddr>,
+    /// Protocol label, e.g. `icmp`/`tcp`/`udp`.
+    pub protocol: String,
+    /// Destination port for port-based protocols.
+    pub port: Option<u16>,
+    /// Probe mode label, e.g. `privileged`/`degraded`.
+    pub mode: String,
+    pub ping: PingSummaryRow,
+    /// Empty when no trace ran this cycle.
+    pub hops: Vec<HopRow>,
+    pub destination_reached: bool,
+    pub failure: Option<ProbeFailureRow>,
+}
+
+/// One emitted reachability event. `kind` is a caller-chosen label and
+/// `event_json` the caller-encoded event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReachabilityEventRow {
+    pub target_id: String,
+    pub ts_unix_ms: i64,
+    pub kind: String,
+    pub summary: String,
+    pub event_json: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RunDetails {
+    resolved_address: Option<IpAddr>,
+    protocol: String,
+    port: Option<u16>,
+    mode: String,
+    sent: u32,
+    received: u32,
+    failure_message: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HopDetails {
+    sent: u32,
+    received: u32,
+    enrichment: Option<EnrichmentDetails>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EnrichmentDetails {
+    rdns: Option<String>,
+    as_name: Option<String>,
+    country: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ProbesRepo {
+    pub(crate) writer: StoreWriter,
+    pub(crate) pool: ReaderPool,
+}
+
+impl ProbesRepo {
+    /// Records a run and its hops atomically, returning the new `probe_runs.id`.
+    pub async fn record_run(&self, run: ProbeRunRow) -> Result<i64, StoreError> {
+        let run_json = serde_json::to_string(&RunDetails {
+            resolved_address: run.resolved_address,
+            protocol: run.protocol.clone(),
+            port: run.port,
+            mode: run.mode.clone(),
+            sent: run.ping.sent,
+            received: run.ping.received,
+            failure_message: run.failure.as_ref().map(|f| f.message.clone()),
+        })?;
+        let hop_json = run
+            .hops
+            .iter()
+            .map(|hop| {
+                serde_json::to_string(&HopDetails {
+                    sent: hop.sent,
+                    received: hop.received,
+                    enrichment: hop.enrichment.as_ref().map(|e| EnrichmentDetails {
+                        rdns: e.rdns.clone(),
+                        as_name: e.as_name.clone(),
+                        country: e.country.clone(),
+                    }),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let target_id = run.target_id.clone();
+        let started_ms = run.started_unix_ms;
+
+        self.writer
+            .submit(move |tx| {
+                tx.execute(
+                    "INSERT INTO probe_runs
+                        (target_id, started_unix_ms, finished_unix_ms, latency_ms, success, error_kind, details_json,
+                         loss_pct, rtt_min_ms, rtt_max_ms, jitter_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        run.target_id,
+                        run.started_unix_ms,
+                        run.finished_unix_ms,
+                        run.ping.rtt_avg_ms,
+                        run.destination_reached,
+                        run.failure.as_ref().map(|f| f.kind.as_str()),
+                        run_json,
+                        run.ping.loss_pct,
+                        run.ping.rtt_min_ms,
+                        run.ping.rtt_max_ms,
+                        run.ping.jitter_ms,
+                    ],
+                )?;
+                let probe_run_id = tx.last_insert_rowid();
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO hops
+                        (probe_run_id, hop_index, address, rtt_ms, reachability, details_json,
+                         loss_pct, rtt_min_ms, rtt_max_ms, jitter_ms, asn)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )?;
+                for (hop, details_json) in run.hops.iter().zip(&hop_json) {
+                    stmt.execute(params![
+                        probe_run_id,
+                        hop.ttl,
+                        hop.address.map(|ip| ip.to_string()),
+                        hop.rtt_avg_ms,
+                        if hop.received > 0 { "reachable" } else { "timeout" },
+                        details_json,
+                        hop.loss_pct,
+                        hop.rtt_min_ms,
+                        hop.rtt_max_ms,
+                        hop.jitter_ms,
+                        hop.enrichment.as_ref().and_then(|e| e.asn),
+                    ])?;
+                }
+                Ok(())
+            })
+            .await?;
+
+        // `last_insert_rowid()` is connection-local, so re-derive the id
+        // via a read instead of trying to smuggle it out of the write
+        // closure (which only reports success/failure, see `StoreWriter`).
+        let conn = self.pool.get()?;
+        let id = conn.query_row(
+            "SELECT id FROM probe_runs WHERE target_id = ?1 AND started_unix_ms = ?2 ORDER BY id DESC LIMIT 1",
+            params![target_id, started_ms],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    /// Lists runs (with hops) for `target_id` in `query`'s range newest first; runs written before migration 0003 are skipped.
+    pub fn query_runs(
+        &self,
+        target_id: &str,
+        query: RowQuery,
+    ) -> Result<Vec<ProbeRunRow>, StoreError> {
+        let conn = self.pool.get()?;
+        let mut run_stmt = conn.prepare(
+            "SELECT id, target_id, started_unix_ms, finished_unix_ms, latency_ms, success, error_kind, details_json,
+                    loss_pct, rtt_min_ms, rtt_max_ms, jitter_ms
+             FROM probe_runs
+             WHERE target_id = ?1 AND started_unix_ms >= ?2 AND started_unix_ms < ?3
+               AND loss_pct IS NOT NULL AND details_json IS NOT NULL
+             ORDER BY started_unix_ms DESC, id DESC LIMIT ?4",
+        )?;
+        let mut hop_stmt = conn.prepare(
+            "SELECT hop_index, address, rtt_ms, loss_pct, rtt_min_ms, rtt_max_ms, jitter_ms, asn, details_json
+             FROM hops WHERE probe_run_id = ?1 ORDER BY hop_index, id",
+        )?;
+
+        let runs = run_stmt
+            .query_map(
+                params![
+                    target_id,
+                    query.range.start_unix_ms(),
+                    query.range.end_unix_ms(),
+                    query.limit
+                ],
+                |row| {
+                    let details: RunDetails = ColumnCodec::json(7, &row.get::<_, String>(7)?)?;
+                    let failure = row
+                        .get::<_, Option<String>>(6)?
+                        .map(|kind| ProbeFailureRow {
+                            kind,
+                            message: details.failure_message.clone().unwrap_or_default(),
+                        });
+                    let run = ProbeRunRow {
+                        target_id: row.get(1)?,
+                        started_unix_ms: row.get(2)?,
+                        finished_unix_ms: row.get(3)?,
+                        resolved_address: details.resolved_address,
+                        protocol: details.protocol,
+                        port: details.port,
+                        mode: details.mode,
+                        ping: PingSummaryRow {
+                            sent: details.sent,
+                            received: details.received,
+                            loss_pct: row.get(8)?,
+                            rtt_min_ms: row.get(9)?,
+                            rtt_avg_ms: row.get(4)?,
+                            rtt_max_ms: row.get(10)?,
+                            jitter_ms: row.get(11)?,
+                        },
+                        hops: Vec::new(),
+                        destination_reached: row.get(5)?,
+                        failure,
+                    };
+                    Ok((row.get::<_, i64>(0)?, run))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        runs.into_iter()
+            .map(|(id, mut run)| {
+                run.hops = hop_stmt
+                    .query_map(params![id], Self::hop_from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(run)
+            })
+            .collect()
+    }
+
+    /// Destination average RTT (ms) for `target_id` over `range`, LTTB-downsampled; runs without an RTT are omitted.
+    pub fn latency_history(
+        &self,
+        target_id: &str,
+        range: TimeRange,
+        max_points: usize,
+    ) -> Result<Vec<Point>, StoreError> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT started_unix_ms, latency_ms FROM probe_runs
+             WHERE target_id = ?1 AND started_unix_ms >= ?2 AND started_unix_ms < ?3 AND latency_ms IS NOT NULL
+             ORDER BY started_unix_ms ASC, id ASC",
+        )?;
+        let points = stmt
+            .query_map(
+                params![target_id, range.start_unix_ms(), range.end_unix_ms()],
+                |row| {
+                    Ok(Point {
+                        ts_unix_ms: row.get(0)?,
+                        value: row.get(1)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(lttb(&points, max_points))
+    }
+
+    pub async fn record_event(&self, event: ReachabilityEventRow) -> Result<(), StoreError> {
+        self.writer
+            .submit(move |tx| {
+                tx.execute(
+                    "INSERT INTO reachability_events (target_id, ts_unix_ms, kind, summary, event_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        event.target_id,
+                        event.ts_unix_ms,
+                        event.kind,
+                        event.summary,
+                        event.event_json
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Lists events in `query`'s range newest first, optionally for one target.
+    pub fn query_events(
+        &self,
+        target_id: Option<&str>,
+        query: RowQuery,
+    ) -> Result<Vec<ReachabilityEventRow>, StoreError> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT target_id, ts_unix_ms, kind, summary, event_json FROM reachability_events
+             WHERE ts_unix_ms >= ?1 AND ts_unix_ms < ?2 AND (?3 IS NULL OR target_id = ?3)
+             ORDER BY ts_unix_ms DESC, id DESC LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    query.range.start_unix_ms(),
+                    query.range.end_unix_ms(),
+                    target_id,
+                    query.limit
+                ],
+                |row| {
+                    Ok(ReachabilityEventRow {
+                        target_id: row.get(0)?,
+                        ts_unix_ms: row.get(1)?,
+                        kind: row.get(2)?,
+                        summary: row.get(3)?,
+                        event_json: row.get(4)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn hop_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HopRow> {
+        let details: HopDetails = ColumnCodec::json(8, &row.get::<_, String>(8)?)?;
+        let asn: Option<u32> = row.get(7)?;
+        Ok(HopRow {
+            ttl: row.get(0)?,
+            address: ColumnCodec::ip(1, row.get(1)?)?,
+            sent: details.sent,
+            received: details.received,
+            loss_pct: row.get(3)?,
+            rtt_min_ms: row.get(4)?,
+            rtt_avg_ms: row.get(2)?,
+            rtt_max_ms: row.get(5)?,
+            jitter_ms: row.get(6)?,
+            enrichment: details.enrichment.map(|e| HopEnrichmentRow {
+                rdns: e.rdns,
+                asn,
+                as_name: e.as_name,
+                country: e.country,
+            }),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+    use crate::test_support::open_test_store;
+
+    fn full_run(started: i64) -> ProbeRunRow {
+        ProbeRunRow {
+            target_id: "t1".into(),
+            started_unix_ms: started,
+            finished_unix_ms: started + 1_234,
+            resolved_address: Some(IpAddr::V6(Ipv6Addr::new(
+                0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111,
+            ))),
+            protocol: "tcp".into(),
+            port: Some(443),
+            mode: "privileged".into(),
+            ping: PingSummaryRow {
+                sent: 10,
+                received: 9,
+                loss_pct: 10.000_000_000_000_002,
+                rtt_min_ms: Some(0.1),
+                rtt_avg_ms: Some(12.345_678_901_234_567),
+                rtt_max_ms: Some(1e-300),
+                jitter_ms: Some(0.333_333_333_333_333_3),
+            },
+            hops: vec![
+                HopRow {
+                    ttl: 1,
+                    address: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+                    sent: 3,
+                    received: 3,
+                    loss_pct: 0.0,
+                    rtt_min_ms: Some(0.5),
+                    rtt_avg_ms: Some(0.7),
+                    rtt_max_ms: Some(0.9),
+                    jitter_ms: Some(0.1),
+                    enrichment: Some(HopEnrichmentRow {
+                        rdns: Some("gw.lan".into()),
+                        asn: Some(4_200_000_000),
+                        as_name: Some("Comcast".into()),
+                        country: Some("US".into()),
+                    }),
+                },
+                HopRow {
+                    ttl: 2,
+                    address: Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))),
+                    sent: 3,
+                    received: 1,
+                    loss_pct: 66.666_666_666_666_67,
+                    rtt_min_ms: Some(5.0),
+                    rtt_avg_ms: Some(5.0),
+                    rtt_max_ms: Some(5.0),
+                    jitter_ms: None,
+                    enrichment: Some(HopEnrichmentRow::default()),
+                },
+                HopRow {
+                    ttl: 255,
+                    address: None,
+                    sent: 3,
+                    received: 0,
+                    loss_pct: 100.0,
+                    rtt_min_ms: None,
+                    rtt_avg_ms: None,
+                    rtt_max_ms: None,
+                    jitter_ms: None,
+                    enrichment: None,
+                },
+            ],
+            destination_reached: true,
+            failure: Some(ProbeFailureRow {
+                kind: "timeout".into(),
+                message: "partial loss".into(),
+            }),
+        }
+    }
+
+    fn sparse_run(started: i64) -> ProbeRunRow {
+        ProbeRunRow {
+            target_id: "t1".into(),
+            started_unix_ms: started,
+            finished_unix_ms: started,
+            resolved_address: None,
+            protocol: "icmp".into(),
+            port: None,
+            mode: "degraded".into(),
+            ping: PingSummaryRow::default(),
+            hops: Vec::new(),
+            destination_reached: false,
+            failure: None,
+        }
+    }
+
+    fn all() -> RowQuery {
+        RowQuery::new(TimeRange::from_unix_ms(i64::MIN, i64::MAX), 100)
+    }
+
+    #[tokio::test]
+    async fn runs_round_trip_full_and_sparse_newest_first() {
+        let store = open_test_store().await;
+        let repo = store.probes();
+        let full = full_run(2_000);
+        let sparse = sparse_run(1_000);
+        let other_target = ProbeRunRow {
+            target_id: "t2".into(),
+            ..full_run(3_000)
+        };
+        repo.record_run(sparse.clone()).await.expect("sparse");
+        repo.record_run(full.clone()).await.expect("full");
+        repo.record_run(other_target).await.expect("other");
+
+        assert_eq!(
+            repo.query_runs("t1", all()).expect("query"),
+            vec![full.clone(), sparse]
+        );
+        let limited = RowQuery::new(TimeRange::from_unix_ms(0, 2_001), 1);
+        assert_eq!(repo.query_runs("t1", limited).expect("limited"), vec![full]);
+    }
+
+    #[tokio::test]
+    async fn events_survive_a_restart_newest_first_by_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        let event = |target: &str, ts: i64| ReachabilityEventRow {
+            target_id: target.into(),
+            ts_unix_ms: ts,
+            kind: "endpoint_down".into(),
+            summary: format!("{target} down at {ts}"),
+            event_json: format!(r#"{{"ts":{ts}}}"#),
+        };
+        {
+            let store = crate::test_support::open_test_store_at(&db_path).await;
+            for row in [event("t1", 1_000), event("t2", 2_000), event("t1", 3_000)] {
+                store.probes().record_event(row).await.expect("record");
+            }
+        }
+        let store = crate::test_support::open_test_store_at(&db_path).await;
+        let repo = store.probes();
+        assert_eq!(
+            repo.query_events(None, all()).expect("all"),
+            vec![event("t1", 3_000), event("t2", 2_000), event("t1", 1_000)]
+        );
+        assert_eq!(
+            repo.query_events(
+                Some("t1"),
+                RowQuery::new(TimeRange::from_unix_ms(0, 3_000), 10)
+            )
+            .expect("t1 window"),
+            vec![event("t1", 1_000)]
+        );
+    }
+
+    #[tokio::test]
+    async fn latency_history_uses_destination_rtt_and_skips_unknown_and_legacy_runs() {
+        let store = open_test_store().await;
+        let repo = store.probes();
+        repo.record_run(full_run(1_000)).await.expect("run 1");
+        repo.record_run(sparse_run(2_000)).await.expect("no rtt");
+        let mut later = full_run(3_000);
+        later.ping.rtt_avg_ms = Some(20.5);
+        repo.record_run(later).await.expect("run 3");
+        store
+            .writer()
+            .submit(|tx| {
+                tx.execute(
+                    "INSERT INTO probe_runs (target_id, started_unix_ms, latency_ms, success) VALUES ('t1', 4000, 7.5, 1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("legacy-shaped row");
+
+        let points = repo
+            .latency_history("t1", TimeRange::from_unix_ms(0, 10_000), 100)
+            .expect("history");
+        assert_eq!(
+            points,
+            vec![
+                Point {
+                    ts_unix_ms: 1_000,
+                    value: 12.345_678_901_234_567
+                },
+                Point {
+                    ts_unix_ms: 3_000,
+                    value: 20.5
+                },
+                Point {
+                    ts_unix_ms: 4_000,
+                    value: 7.5
+                },
+            ]
+        );
+        assert_eq!(
+            repo.query_runs("t1", all()).expect("runs").len(),
+            3,
+            "legacy rows lack details and are skipped by query_runs"
+        );
+    }
+}

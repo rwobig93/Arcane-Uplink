@@ -1,0 +1,58 @@
+.au-stat-card__label {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--au-color-text-secondary);
+}
+
+.au-stat-card__value {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 2rem;
+  font-weight: 500;
+  line-height: 1.2;
+  margin-top: 0.25rem;
+}
+
+.au-stat-card__unit {
+  font-size: 1rem;
+  margin-left: 0.25rem;
+  color: var(--au-color-text-secondary);
+}
+
+.au-stat-card__trend {
+  margin-top: 0.5rem;
+  font-size: 0.8125rem;
+}
+.au-stat-card__trend--up {
+  color: var(--au-color-status-success);
+}
+.au-stat-card__trend--down {
+  color: var(--au-color-status-danger);
+}
+.au-stat-card__trend--flat {
+  color: var(--au-color-text-muted);
+}
+
+.au-stat-card__skeleton {
+  height: 2rem;
+  width: 60%;
+  margin-top: 0.25rem;
+  border-radius: var(--radius-sm, 4px);
+  background: linear-gradient(
+    90deg,
+    var(--au-color-border-default) 25%,
+    var(--au-color-border-strong) 50%,
+    var(--au-color-border-default) 75%
+  );
+  background-size: 200% 100%;
+  animation: au-stat-card-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes au-stat-card-pulse {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}

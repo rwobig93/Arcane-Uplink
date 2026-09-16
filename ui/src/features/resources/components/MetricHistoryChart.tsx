@@ -1,0 +1,61 @@
+import type uPlot from "uplot";
+
+import { Panel, TimeSeries } from "../../../design";
+import { useChartPointCount } from "../hooks/useChartPointCount";
+import { useSeriesHistory } from "../hooks/useSeriesHistory";
+import type { generated } from "../../../app/ipc/pillars";
+import type { HistoryRangeId } from "../lib/timeRanges";
+
+type SeriesKey = generated.resources.SeriesKey;
+
+export interface MetricHistoryChartProps {
+  title: string;
+  seriesKey: SeriesKey;
+  unit?: string;
+  range: HistoryRangeId;
+}
+
+/**
+ * One metric's `TimeSeries` history (plan step 5), sized to its own
+ * rendered pixel width via `useChartPointCount` - `range` is shared/driven
+ * by the parent's single range picker per the plan ("a time range picker...
+ * driving which rollup tier is queried"). Degraded/loading/error states
+ * render as the chart's empty message instead of a blank or fabricated
+ * chart, per the plan's Corrections (2026-09-15): "range picker and history
+ * charts show the reason, not empty charts."
+ */
+export function MetricHistoryChart({ title, seriesKey, unit, range }: MetricHistoryChartProps) {
+  const { containerRef, pointCount } = useChartPointCount(range);
+  const { data, loading, degraded, error } = useSeriesHistory(
+    seriesKey.metric,
+    seriesKey.instance,
+    range,
+    pointCount,
+  );
+
+  const chartData: uPlot.AlignedData = data
+    ? [data.points.map((p) => p.ts_unix_ms / 1000), data.points.map((p) => p.value)]
+    : [[], []];
+
+  const empty = !data || loading || degraded !== null || error !== null;
+  const emptyMessage = degraded
+    ? degraded.reason
+    : error
+      ? "History unavailable"
+      : loading
+        ? "Loading..."
+        : "No data";
+
+  return (
+    <Panel title={unit ? `${title} (${unit})` : title}>
+      <div ref={containerRef}>
+        <TimeSeries
+          data={chartData}
+          series={[{ label: title }]}
+          empty={empty}
+          emptyMessage={emptyMessage}
+        />
+      </div>
+    </Panel>
+  );
+}

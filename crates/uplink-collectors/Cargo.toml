@@ -1,0 +1,69 @@
+[package]
+name = "uplink-collectors"
+description = "Per-pillar, per-OS collectors (resources, installs, network, reachability) implementing uplink_core::collector::Collector."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Deliberately no `uplink-store` / `uplink-enrich` dependency: persistence and
+# enrichment are reached through traits in `<pillar>/common` and
+# `service.rs`, implemented by the agent integration step. This keeps the
+# crate free of C build scripts (bundled SQLite) so
+# `cargo check --target x86_64-unknown-linux-gnu -p uplink-collectors` works
+# from Windows.
+[dependencies]
+uplink-core = { path = "../uplink-core" }
+uplink-proto = { path = "../uplink-proto" }
+tokio = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+async-trait = "0.1"
+sysinfo = "0.39"
+parking_lot.workspace = true
+tracing.workspace = true
+hickory-resolver = { version = "0.26.3", default-features = false, features = ["system-config", "tokio"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"], optional = true }
+tokio-rustls = { version = "0.26.5", optional = true }
+rustls = { version = "0.23.45", optional = true }
+webpki-roots = { version = "1.0.9", optional = true }
+x509-parser = { version = "0.18.1", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = "0.14.0"
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+libc = "0.2"
+notify = { version = "8.2.0", default-features = false }
+nvml-wrapper = "0.12"
+rusqlite = { version = "0.40", default-features = false, features = ["bundled"], optional = true }
+serde_json.workspace = true
+socket2 = "0.6"
+surge-ping = "0.9"
+time = { workspace = true, features = ["macros", "parsing"] }
+trippy-core = "0.13"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[target."cfg(windows)".dependencies]
+ferrisetw = "1.2"
+nvml-wrapper = "0.12"
+time.workspace = true
+trippy-core = "0.13"
+windows = { version = "0.62", features = ["Win32_System_Performance", "Win32_Foundation", "Win32_System_SystemInformation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_System_Diagnostics_Etw", "Win32_System_Services", "Win32_System_Threading", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_System_EventLog", "Win32_System_Com", "Management_Deployment", "Foundation_Collections", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "ApplicationModel"] }
+windows-registry = "0.100.0"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_IO"] }
+
+[features]
+rusqlite = ["dep:rusqlite"]
+# HTTP(S) and TLS-expiry service checks (item 5-2). Off by default: the
+# rustls backend pulls `aws-lc-sys`, whose C/cmake build script breaks
+# `cargo check --target x86_64-unknown-linux-gnu -p uplink-collectors` from a
+# Windows host - the cross-compile invariant this crate is required to keep.
+# The agent's build enables it; TCP and DNS checks need no extra feature.
+https-checks = [
+  "dep:reqwest",
+  "dep:tokio-rustls",
+  "dep:rustls",
+  "dep:webpki-roots",
+  "dep:x509-parser",
+]

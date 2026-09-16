@@ -1,0 +1,152 @@
+.au-reachability {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+}
+
+.au-reachability__capability-banner {
+  display: flex;
+  gap: 8px;
+}
+
+.au-reachability__status-board {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.au-reachability__status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  background: none;
+  border: 1px solid transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 6px 8px;
+  text-align: left;
+}
+
+.au-reachability__status-row--active {
+  border-color: var(--au-color-border-default);
+  background: var(--au-color-background-panel);
+}
+
+.au-reachability__status-name {
+  font-weight: 600;
+}
+
+.au-reachability__status-host,
+.au-reachability__status-loss {
+  color: var(--au-color-text-muted);
+}
+
+.au-reachability__status-empty {
+  color: var(--au-color-text-muted);
+  padding: 8px;
+}
+
+.au-reachability__target-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.au-reachability__confirm-delete {
+  margin-top: 12px;
+  border: 1px solid var(--au-color-status-danger);
+  padding: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.au-reachability__target-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.au-reachability__target-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.au-reachability__field-error {
+  color: var(--au-color-status-danger);
+  font-size: 0.85em;
+  margin: 0;
+}
+
+.au-reachability__form-note {
+  color: var(--au-color-status-warning);
+  font-size: 0.85em;
+}
+
+.au-reachability__form-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+
+.au-reachability__hop-blamed {
+  color: var(--au-color-status-danger);
+  font-weight: 600;
+}
+
+.au-reachability__incident-log {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.au-reachability__incident-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.au-reachability__incident-summary {
+  flex: 1;
+}
+
+.au-reachability__incidents-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.au-reachability__hop-select {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.au-reachability__range-picker {
+  display: flex;
+  gap: 4px;
+}
+
+.au-reachability__range-button {
+  background: none;
+  border: 1px solid var(--au-color-border-default);
+  color: inherit;
+  cursor: pointer;
+  padding: 2px 8px;
+}
+
+.au-reachability__range-button--active {
+  background: var(--au-color-background-panel);
+}

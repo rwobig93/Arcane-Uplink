@@ -1,0 +1,29 @@
+{
+  "deployments": [
+    {
+      "osname": "fedora",
+      "pinned": false,
+      "checksum": "aaaa1111bbbb2222",
+      "version": "39.20240115.0",
+      "timestamp": 1705316625,
+      "booted": true,
+      "staged": false,
+      "origin": "fedora:fedora/39/x86_64/silverblue",
+      "packages": ["vim-enhanced", "htop"],
+      "requested-packages": ["vim-enhanced"]
+    },
+    {
+      "osname": "fedora",
+      "pinned": false,
+      "checksum": "cccc3333dddd4444",
+      "version": "39.20240110.0",
+      "timestamp": 1704711825,
+      "booted": false,
+      "staged": false,
+      "origin": "fedora:fedora/39/x86_64/silverblue",
+      "packages": ["htop"],
+      "requested-packages": []
+    }
+  ],
+  "transactions": []
+}

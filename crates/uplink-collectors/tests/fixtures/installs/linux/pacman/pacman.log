@@ -1,0 +1,10 @@
+[2024-01-15T10:23:45+0000] [PACMAN] Running 'pacman -S vim'
+[2024-01-15T10:23:45+0000] [ALPM] transaction started
+[2024-01-15T10:23:45+0000] [ALPM] installed vim (2:9.0.1000-1)
+[2024-01-15T10:23:46+0000] [ALPM] transaction completed
+[2024-01-15T10:24:00+0000] [ALPM] transaction started
+[2024-01-15T10:24:00+0000] [ALPM] upgraded curl (8.4.0-1 -> 8.4.0-2)
+[2024-01-15T10:24:01+0000] [ALPM] transaction completed
+[2024-01-15T10:25:00+0000] [ALPM] transaction started
+[2024-01-15T10:25:00+0000] [ALPM] removed nano (7.2-1)
+[2024-01-15T10:25:01+0000] [ALPM] transaction completed

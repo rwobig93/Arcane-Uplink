@@ -1,0 +1,32 @@
+.au-degraded-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+  background: var(--au-color-background-panel);
+  border-bottom: 1px solid var(--au-color-border-default);
+}
+
+.au-degraded-banner__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.8rem;
+  color: var(--au-color-text-secondary);
+}
+
+.au-degraded-banner__text strong {
+  color: var(--au-color-text-primary);
+  font-size: 0.85rem;
+}
+
+.au-degraded-banner__error {
+  color: var(--au-color-status-warning);
+}
+
+.au-degraded-banner__action {
+  margin-left: auto;
+  color: var(--au-color-accent-primary);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["deb", "rpm", "appimage"],
+    "license": "MIT AND (MIT OR GPL-2.0-only)",
+    "linux": {
+      "deb": {
+        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libayatana-appindicator3-1"],
+        "files": {
+          "/usr/lib/systemd/system/arcane-uplink-agent.service": "../../crates/uplink-agent/dist/linux/arcane-uplink-agent.service",
+          "/usr/lib/sysusers.d/arcane-uplink.conf": "../../packaging/linux/agent/sysusers.d/arcane-uplink.conf",
+          "/usr/lib/tmpfiles.d/arcane-uplink.conf": "../../packaging/linux/agent/tmpfiles.d/arcane-uplink.conf",
+          "/usr/share/polkit-1/actions/dev.arcaneuplink.policy": "../../crates/uplink-agent/dist/linux/dev.arcaneuplink.policy",
+          "/usr/share/polkit-1/rules.d/50-arcane-uplink.rules": "../../crates/uplink-agent/dist/linux/50-arcane-uplink.rules",
+          "/usr/lib/arcane-uplink/packaging-common.sh": "../../packaging/linux/agent/scripts/common.sh",
+          "/usr/bin/uplink-agent": "../../target/release/uplink-agent",
+          "/usr/share/doc/arcane-uplink/copyright": "../../packaging/linux/agent/debian/copyright"
+        },
+        "postInstallScript": "../../packaging/linux/agent/debian/postinst",
+        "preRemoveScript": "../../packaging/linux/agent/debian/prerm",
+        "postRemoveScript": "../../packaging/linux/agent/debian/postrm"
+      },
+      "rpm": {
+        "depends": ["webkit2gtk4.1", "gtk3", "libappindicator-gtk3"],
+        "files": {
+          "/usr/lib/systemd/system/arcane-uplink-agent.service": "../../crates/uplink-agent/dist/linux/arcane-uplink-agent.service",
+          "/usr/lib/sysusers.d/arcane-uplink.conf": "../../packaging/linux/agent/sysusers.d/arcane-uplink.conf",
+          "/usr/lib/tmpfiles.d/arcane-uplink.conf": "../../packaging/linux/agent/tmpfiles.d/arcane-uplink.conf",
+          "/usr/share/polkit-1/actions/dev.arcaneuplink.policy": "../../crates/uplink-agent/dist/linux/dev.arcaneuplink.policy",
+          "/usr/share/polkit-1/rules.d/50-arcane-uplink.rules": "../../crates/uplink-agent/dist/linux/50-arcane-uplink.rules",
+          "/usr/bin/uplink-agent": "../../target/release/uplink-agent"
+        },
+        "postInstallScript": "../../packaging/linux/agent/rpm/post_install.sh",
+        "preRemoveScript": "../../packaging/linux/agent/rpm/pre_remove.sh",
+        "postRemoveScript": "../../packaging/linux/agent/rpm/post_remove.sh"
+      },
+      "appimage": {
+        "files": {
+          "/usr/share/doc/arcane-uplink/AGENT-README.md": "../../packaging/linux/appimage/AGENT-README.md"
+        }
+      }
+    }
+  }
+}

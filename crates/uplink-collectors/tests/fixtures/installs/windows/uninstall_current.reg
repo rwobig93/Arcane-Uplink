@@ -1,0 +1,25 @@
+Windows Registry Editor Version 5.00
+
+; Same three keys as uninstall_previous.reg, one cycle later:
+; - "Kept App" unchanged -> no event
+; - "Old Version App" (MSI ProductCode key) upgraded 1.0.0 -> 2.0.0 -> Updated
+; - "Removed App" is gone entirely -> Uninstalled
+; - "New App" appears for the first time -> Installed
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\KeptApp_is1]
+"DisplayName"="Kept App"
+"DisplayVersion"="3.0.0"
+"Publisher"="Acme Corp"
+"InstallLocation"="C:\\Program Files\\Kept App"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{6C6E6F7A-0000-4C4C-9E9E-1234567890AB}]
+"DisplayName"="Old Version App"
+"DisplayVersion"="2.0.0"
+"Publisher"="Contoso"
+"WindowsInstaller"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NewApp_is1]
+"DisplayName"="New App"
+"DisplayVersion"="1.0.0"
+"Publisher"="Initech"
+"EstimatedSize"=dword:00001000

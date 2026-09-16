@@ -1,0 +1,85 @@
+name: Release (Linux packaging)
+
+# Linux-specific packaging leg (item 4-2): deb/rpm/AppImage via Tauri's
+# bundler (ui/src-tauri/tauri.linux.conf.json) plus the standalone
+# arcane-uplink-agent tarball for AppImage users. Packages
+# are unsigned for now (see packaging/linux/README.md "Signing") - this
+# publishes SHA-256 checksums and build provenance attestations instead.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  package-linux:
+    name: package (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      # --release also builds uplink-agent with its https-checks feature on
+      # (user decision 2026-09-15, item 5-4 step 1: HTTP(S)/TLS service
+      # checks ship enabled) - see xtask/src/main.rs `build`/`stage_sidecar`.
+      - name: Build release artifacts
+        run: cargo xtask build --release
+
+      - name: Build Tauri bundles (deb, rpm, AppImage)
+        working-directory: ui
+        run: pnpm tauri build
+
+      - name: Build standalone agent tarball
+        run: bash packaging/linux/tarball/build-agent-tarball.sh
+
+      - name: Generate SHA-256 checksums
+        run: cargo xtask checksums target/release/bundle
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: arcane-uplink-linux
+          path: |
+            target/release/bundle/**
+            !target/release/bundle/**/*.sha256
+          if-no-files-found: error
+
+      - name: Upload checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: arcane-uplink-linux-checksums
+          path: target/release/bundle/**/*.sha256
+          if-no-files-found: error
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: target/release/bundle/**

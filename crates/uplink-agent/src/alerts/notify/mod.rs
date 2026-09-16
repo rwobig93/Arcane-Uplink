@@ -1,0 +1,445 @@
+//! Shared [`Notifier`] interface, per-channel implementations, and the
+//! generic action dispatcher (item 1-3 steps 5-13a).
+//!
+//! Every delivery channel (webhook, Discord, Slack, ntfy, Gotify, SMTP,
+//! desktop toast) implements [`Notifier`]. [`NotifyActionHandler`] adapts a
+//! `(notifier, event)` pair bound at dispatch time to
+//! `uplink_core::action::ActionHandler`, whose `handle` signature only
+//! receives the bare `Action` (`{ channel_id }`) - see that trait's doc
+//! comment. [`ActionDispatcher`] stays generic over `Action`'s variants
+//! (today only `Notify`) rather than hardcoding notification delivery, so a
+//! future enforcement variant plugs in as its own match arm without
+//! touching the audit plumbing (per item 1-3's step 13a brief).
+
+pub mod desktop;
+pub mod discord;
+pub mod gotify;
+pub mod ntfy;
+pub mod sender;
+pub mod slack;
+pub mod smtp;
+pub mod webhook;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use parking_lot::RwLock;
+use thiserror::Error;
+use uplink_core::action::{Action, ActionHandler, ActionOutcome};
+use uplink_core::net_guard::GuardError;
+use uplink_proto::alerts::{ChannelConfig, ChannelKind};
+
+use crate::alerts::lifecycle::AlertEvent;
+use crate::alerts::notify::sender::HttpSender;
+use crate::alerts::persistence::{ActionsAudit, AuditedAction};
+use crate::alerts::secrets::SecretStore;
+
+/// Delivery failure. Every variant is deliberately URL-, host- and
+/// token-free: these strings are persisted to `actions_log.failure_reason`
+/// and handed back by the `Read`-tier `ActionsLog` command, and for
+/// Webhook/Discord/Slack channels the URL *is* the secret (review finding F1).
+#[derive(Debug, Error)]
+pub enum NotifierError {
+    #[error("http error: {0}")]
+    Http(String),
+    #[error("smtp error: {0}")]
+    Smtp(String),
+    #[error("channel configuration error: {0}")]
+    Config(String),
+    /// Status only - the remote body is never echoed back, or this becomes an
+    /// SSRF oracle (finding F2).
+    #[error("remote endpoint returned HTTP {status}")]
+    RemoteRejected { status: u16 },
+    #[error("refused to send: {0}")]
+    Destination(#[from] GuardError),
+}
+
+impl NotifierError {
+    /// Maps a transport failure, dropping the URL first.
+    ///
+    /// `reqwest::Error`'s `Display` appends `" for url ({url})"`, which for a
+    /// webhook channel is the whole secret and for Gotify used to carry the
+    /// application token in the query string. `without_url` removes it; the
+    /// remaining text is a fixed kind string ("error sending request",
+    /// "request or response body error", ...) with no attacker- or
+    /// user-supplied content.
+    pub fn http(err: reqwest::Error) -> Self {
+        Self::Http(err.without_url().to_string())
+    }
+}
+
+/// Shared delivery interface for every channel kind. Implementations must
+/// not block the caller's task (network I/O only, always `async`).
+#[async_trait]
+pub trait Notifier: Send + Sync {
+    async fn notify(&self, event: &AlertEvent) -> Result<(), NotifierError>;
+}
+
+/// Adapts a bound `(Arc<dyn Notifier>, AlertEvent)` pair to `ActionHandler`.
+/// Constructed fresh per dispatch (not shared/long-lived) because
+/// `ActionHandler::handle` only receives the `Action` itself, not the alert
+/// payload that produced it - see module docs.
+pub struct NotifyActionHandler {
+    notifier: Arc<dyn Notifier>,
+    event: AlertEvent,
+}
+
+impl NotifyActionHandler {
+    pub fn new(notifier: Arc<dyn Notifier>, event: AlertEvent) -> Self {
+        Self { notifier, event }
+    }
+}
+
+#[async_trait]
+impl ActionHandler for NotifyActionHandler {
+    async fn handle(&self, _action: &Action) -> ActionOutcome {
+        match self.notifier.notify(&self.event).await {
+            Ok(()) => ActionOutcome::Succeeded,
+            Err(err) => ActionOutcome::Failed {
+                reason: err.to_string(),
+            },
+        }
+    }
+}
+
+struct UnknownChannelHandler;
+
+#[async_trait]
+impl ActionHandler for UnknownChannelHandler {
+    async fn handle(&self, _action: &Action) -> ActionOutcome {
+        ActionOutcome::Failed {
+            reason: "no notifier registered for this channel".to_string(),
+        }
+    }
+}
+
+/// `channel_id -> Notifier`, built once from `ChannelConfig`s + secrets
+/// (typically at startup and after `ConfigureCommand::UpsertChannel` /
+/// `SetChannelSecret` - IPC wiring is the later integration step's job),
+/// then handed to [`ActionDispatcher`].
+#[derive(Default)]
+pub struct ChannelRegistry {
+    channels: RwLock<HashMap<String, Arc<dyn Notifier>>>,
+}
+
+impl ChannelRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, channel_id: impl Into<String>, notifier: Arc<dyn Notifier>) {
+        self.channels.write().insert(channel_id.into(), notifier);
+    }
+
+    pub fn remove(&self, channel_id: &str) {
+        self.channels.write().remove(channel_id);
+    }
+
+    pub fn contains(&self, channel_id: &str) -> bool {
+        self.channels.read().contains_key(channel_id)
+    }
+
+    pub fn get(&self, channel_id: &str) -> Option<Arc<dyn Notifier>> {
+        self.channels.read().get(channel_id).cloned()
+    }
+
+    /// Builds every enabled channel's `Notifier`, resolving secrets via
+    /// `secrets`. Returns the registry plus any per-channel build errors
+    /// (e.g. a webhook channel with no secret set yet) so the caller can
+    /// surface them without one bad channel blocking every other one.
+    pub async fn from_configs(
+        configs: &[ChannelConfig],
+        secrets: &dyn SecretStore,
+        sender: HttpSender,
+        toast_sink: Arc<dyn desktop::ToastSink>,
+    ) -> (Self, Vec<(String, NotifierError)>) {
+        let registry = Self::new();
+        let mut errors = Vec::new();
+        for config in configs.iter().filter(|c| c.enabled) {
+            let secret = match secrets.get(&config.id) {
+                Ok(secret) => secret,
+                Err(err) => {
+                    errors.push((config.id.clone(), NotifierError::Config(err.to_string())));
+                    continue;
+                }
+            };
+            match build_notifier(config, secret, sender.clone(), toast_sink.clone()).await {
+                Ok(notifier) => registry.insert(config.id.clone(), notifier),
+                Err(err) => errors.push((config.id.clone(), err)),
+            }
+        }
+        (registry, errors)
+    }
+}
+
+/// Builds the concrete [`Notifier`] for one [`ChannelConfig`], given its
+/// already-resolved secret (`None` for `DesktopToast`, which has none).
+///
+/// This is also the save-time destination check (finding F2): every channel
+/// kind that names a remote endpoint is validated against the sender's
+/// `uplink_core::net_guard::NetGuard` here, so an unacceptable destination is
+/// refused when the channel is configured rather than only when it first
+/// fires. The send path re-checks (`HttpSender::post_json`,
+/// `SmtpNotifier::notify`).
+pub async fn build_notifier(
+    config: &ChannelConfig,
+    secret: Option<String>,
+    sender: HttpSender,
+    toast_sink: Arc<dyn desktop::ToastSink>,
+) -> Result<Arc<dyn Notifier>, NotifierError> {
+    let missing_secret =
+        || NotifierError::Config(format!("channel '{}' has no secret set", config.id));
+    match &config.kind {
+        ChannelKind::DesktopToast => Ok(Arc::new(desktop::DesktopToastNotifier::new(toast_sink))),
+        ChannelKind::Webhook => {
+            let url = secret.ok_or_else(missing_secret)?;
+            sender.guard().check_url(&url).await?;
+            Ok(Arc::new(webhook::WebhookNotifier::new(sender, url)))
+        }
+        ChannelKind::Discord => {
+            let url = secret.ok_or_else(missing_secret)?;
+            sender.guard().check_url(&url).await?;
+            Ok(Arc::new(discord::DiscordNotifier::new(sender, url)))
+        }
+        ChannelKind::Slack => {
+            let url = secret.ok_or_else(missing_secret)?;
+            sender.guard().check_url(&url).await?;
+            Ok(Arc::new(slack::SlackNotifier::new(sender, url)))
+        }
+        ChannelKind::Ntfy { server_url, topic } => {
+            sender
+                .guard()
+                .check_url(&ntfy::NtfyNotifier::endpoint(server_url, topic))
+                .await?;
+            Ok(Arc::new(ntfy::NtfyNotifier::new(
+                sender,
+                server_url.clone(),
+                topic.clone(),
+                secret,
+            )))
+        }
+        ChannelKind::Gotify { server_url } => {
+            let token = secret.ok_or_else(missing_secret)?;
+            sender
+                .guard()
+                .check_url(&gotify::GotifyNotifier::endpoint(server_url))
+                .await?;
+            Ok(Arc::new(gotify::GotifyNotifier::new(
+                sender,
+                server_url.clone(),
+                token,
+            )))
+        }
+        ChannelKind::Smtp {
+            host,
+            port,
+            tls,
+            username,
+            from,
+            to,
+        } => {
+            sender.guard().check_host(host, *port).await?;
+            Ok(Arc::new(smtp::SmtpNotifier::new(
+                sender.guard().clone(),
+                host,
+                *port,
+                *tls,
+                username.clone(),
+                secret,
+                from.clone(),
+                to.clone(),
+            )?))
+        }
+    }
+}
+
+/// Routes `Vec<Action>` (produced by one lifecycle transition) to registered
+/// `ActionHandler`s and audits every attempt to `actions_log`, regardless of
+/// outcome (step 13a's "every dispatched action produces an audit row").
+pub struct ActionDispatcher<A> {
+    channels: Arc<ChannelRegistry>,
+    audit: Arc<A>,
+}
+
+impl<A: ActionsAudit> ActionDispatcher<A> {
+    pub fn new(channels: Arc<ChannelRegistry>, audit: Arc<A>) -> Self {
+        Self { channels, audit }
+    }
+
+    pub async fn dispatch(
+        &self,
+        rule_id: Option<&str>,
+        app_identity_id: Option<&str>,
+        event: &AlertEvent,
+        actions: &[Action],
+    ) -> Vec<ActionOutcome> {
+        let mut outcomes = Vec::with_capacity(actions.len());
+        for action in actions {
+            let handler: Arc<dyn ActionHandler> = match action {
+                Action::Notify { channel_id } => match self.channels.get(channel_id) {
+                    Some(notifier) => Arc::new(NotifyActionHandler::new(notifier, event.clone())),
+                    None => Arc::new(UnknownChannelHandler),
+                },
+            };
+            let outcome = handler.handle(action).await;
+            if let Err(err) = self
+                .audit
+                .log_action(AuditedAction {
+                    rule_id: rule_id.map(str::to_string),
+                    app_identity_id: app_identity_id.map(str::to_string),
+                    action: action.clone(),
+                    outcome: outcome.clone(),
+                    dispatched_unix_ms: event.ts_unix_ms,
+                })
+                .await
+            {
+                tracing::warn!(error = %err, "failed to write actions_log audit row");
+            }
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+}
+
+pub(crate) fn severity_label(severity: uplink_proto::alerts::Severity) -> &'static str {
+    use uplink_proto::alerts::Severity;
+    match severity {
+        Severity::Info => "info",
+        Severity::Warning => "warning",
+        Severity::Critical => "critical",
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::collections::BTreeMap;
+
+    use crate::alerts::lifecycle::AlertEvent;
+    use uplink_proto::alerts::Severity;
+
+    pub(crate) fn sample_event() -> AlertEvent {
+        AlertEvent {
+            alert_id: 1,
+            rule_id: "r1".into(),
+            rule_name: "Endpoint down".into(),
+            severity: Severity::Critical,
+            resolved: false,
+            summary: "t1 is unreachable".into(),
+            details: BTreeMap::new(),
+            ts_unix_ms: 1_000,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::sample_event;
+    use super::*;
+    use crate::alerts::test_support::InMemoryPersistence;
+
+    struct AlwaysOk;
+
+    #[async_trait]
+    impl Notifier for AlwaysOk {
+        async fn notify(&self, _event: &AlertEvent) -> Result<(), NotifierError> {
+            Ok(())
+        }
+    }
+
+    struct AlwaysFails;
+
+    #[async_trait]
+    impl Notifier for AlwaysFails {
+        async fn notify(&self, _event: &AlertEvent) -> Result<(), NotifierError> {
+            Err(NotifierError::Http("boom".into()))
+        }
+    }
+
+    struct NoopSink;
+
+    impl desktop::ToastSink for NoopSink {
+        fn publish(&self, _toast: uplink_proto::alerts::ToastNotification) -> bool {
+            true
+        }
+    }
+
+    /// F2: SMTP names no URL, so its host/port pair is what gets validated,
+    /// and it is validated on save - before the channel is usable at all.
+    #[tokio::test]
+    async fn smtp_channels_pointing_at_an_internal_host_are_refused_on_save() {
+        use uplink_core::net_guard::AddressClass;
+
+        let config = ChannelConfig {
+            id: "mail".into(),
+            name: "mail".into(),
+            enabled: true,
+            kind: ChannelKind::Smtp {
+                host: "127.0.0.1".into(),
+                port: 25,
+                tls: uplink_proto::alerts::SmtpTls::None,
+                username: None,
+                from: "uplink@example.com".into(),
+                to: vec!["me@example.com".into()],
+            },
+        };
+
+        // `let ... else` rather than `expect_err`: the success type is
+        // `Arc<dyn Notifier>`, which is deliberately not `Debug`.
+        let Err(err) = build_notifier(
+            &config,
+            Some("password".into()),
+            HttpSender::production().expect("build production sender"),
+            Arc::new(NoopSink),
+        )
+        .await
+        else {
+            panic!("an internal SMTP host must be refused on save");
+        };
+
+        assert!(
+            matches!(
+                err,
+                NotifierError::Destination(GuardError::BlockedAddress {
+                    class: AddressClass::Loopback
+                })
+            ),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("127.0.0.1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn every_dispatched_action_is_audited_regardless_of_outcome() {
+        let registry = Arc::new(ChannelRegistry::new());
+        registry.insert("ok", Arc::new(AlwaysOk));
+        registry.insert("bad", Arc::new(AlwaysFails));
+        let audit = Arc::new(InMemoryPersistence::default());
+        let dispatcher = ActionDispatcher::new(registry, audit.clone());
+
+        let actions = vec![
+            Action::Notify {
+                channel_id: "ok".into(),
+            },
+            Action::Notify {
+                channel_id: "bad".into(),
+            },
+            Action::Notify {
+                channel_id: "missing".into(),
+            },
+        ];
+        let outcomes = dispatcher
+            .dispatch(Some("r1"), None, &sample_event(), &actions)
+            .await;
+
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(outcomes[0], ActionOutcome::Succeeded);
+        assert!(matches!(outcomes[1], ActionOutcome::Failed { .. }));
+        assert!(matches!(outcomes[2], ActionOutcome::Failed { .. }));
+        assert_eq!(
+            audit.audited_actions().len(),
+            3,
+            "every dispatched action must produce an actions_log row"
+        );
+    }
+}

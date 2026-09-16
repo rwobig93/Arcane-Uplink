@@ -1,0 +1,354 @@
+//! ETW event decoding for `Microsoft-Windows-Kernel-Network` and
+//! `Microsoft-Windows-DNS-Client`, independent of ferrisetw so it can be
+//! tested against synthetic TDH property fixtures.
+//!
+//! Kernel-Network templates (manifest message order): `%1 PID, %2 size,
+//! %3 daddr, %4 saddr, %5 dport, %6 sport`. Per spike 0-3, `saddr:sport` is
+//! the local endpoint and `daddr:dport` the remote endpoint for both send and
+//! receive (UNVERIFIED until an elevated run). Addresses are raw 4/16 byte
+//! network-order buffers; ports are `win:Port` (network byte order).
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use uplink_core::identity::ProcessKey;
+use uplink_proto::network::{Direction, Transport};
+use uplink_proto::query::UnixMs;
+
+use super::super::common::{DnsObservation, FlowActivity, FlowEvent, FlowKey};
+
+pub const KERNEL_NETWORK_PROVIDER: u128 = 0x7dd42a49_5329_4832_8dfd_43d979153a88;
+pub const DNS_CLIENT_PROVIDER: u128 = 0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d;
+
+/// DNS-Client: query completed (3008), cache lookup result (3018), wire
+/// query response (3020). All carry `QueryName` and `QueryResults`.
+pub const DNS_RESULT_EVENT_IDS: [u16; 3] = [3008, 3018, 3020];
+
+/// 100ns ticks between 1601-01-01 and 1970-01-01.
+const FILETIME_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+
+/// Converts an ETW header / `FILETIME` timestamp to Unix milliseconds.
+pub fn filetime_to_unix_ms(filetime: i64) -> UnixMs {
+    (filetime - FILETIME_UNIX_EPOCH).div_euclid(10_000)
+}
+
+/// Current wall-clock time in Unix milliseconds.
+pub fn unix_now_ms() -> UnixMs {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Raw TDH property access for one event. Implemented over ferrisetw's
+/// parser at runtime and over fixture maps in tests.
+pub trait EventProperties {
+    /// Raw property bytes as laid out in the event payload.
+    fn raw(&self, name: &str) -> Option<Vec<u8>>;
+    /// Decoded string property (UTF-16/ANSI).
+    fn string(&self, name: &str) -> Option<String>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NetOp {
+    Send,
+    Recv,
+    Connect,
+    Accept,
+    Disconnect,
+}
+
+/// Maps a Kernel-Network event id to its transport and operation. Ids not
+/// listed are ignored on purpose: 14/30 retransmit (not application bytes),
+/// 16/32 reconnect, 17/49 failures, 18/34 protocol copy (would double count
+/// received bytes).
+pub fn classify(event_id: u16) -> Option<(Transport, NetOp)> {
+    let op = match event_id {
+        10 | 26 => (Transport::Tcp, NetOp::Send),
+        11 | 27 => (Transport::Tcp, NetOp::Recv),
+        12 | 28 => (Transport::Tcp, NetOp::Connect),
+        13 | 29 => (Transport::Tcp, NetOp::Disconnect),
+        15 | 31 => (Transport::Tcp, NetOp::Accept),
+        42 | 58 => (Transport::Udp, NetOp::Send),
+        43 | 59 => (Transport::Udp, NetOp::Recv),
+        _ => return None,
+    };
+    Some(op)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodeError {
+    MissingProperty(&'static str),
+    BadLength { property: &'static str, len: usize },
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecodeError::MissingProperty(name) => write!(f, "missing property '{name}'"),
+            DecodeError::BadLength { property, len } => {
+                write!(f, "property '{property}' has unexpected length {len}")
+            }
+        }
+    }
+}
+
+/// One decoded Kernel-Network event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelNetEvent {
+    /// From the event header, never from a `PID` property (spike 0-3).
+    pub pid: u32,
+    pub transport: Transport,
+    pub op: NetOp,
+    pub size: u64,
+    pub local_ip: IpAddr,
+    pub local_port: u16,
+    pub remote_ip: IpAddr,
+    pub remote_port: u16,
+}
+
+/// Decodes a Kernel-Network event. `Ok(None)` for ignored event ids.
+pub fn decode_kernel_network(
+    event_id: u16,
+    header_pid: u32,
+    props: &impl EventProperties,
+) -> Result<Option<KernelNetEvent>, DecodeError> {
+    let Some((transport, op)) = classify(event_id) else {
+        return Ok(None);
+    };
+    let size = match op {
+        NetOp::Send | NetOp::Recv => decode_size(props)?,
+        _ => props
+            .raw("size")
+            .and_then(|raw| size_from_bytes(&raw))
+            .unwrap_or(0),
+    };
+    Ok(Some(KernelNetEvent {
+        pid: header_pid,
+        transport,
+        op,
+        size,
+        local_ip: decode_addr(props, "saddr")?,
+        local_port: decode_port(props, "sport")?,
+        remote_ip: decode_addr(props, "daddr")?,
+        remote_port: decode_port(props, "dport")?,
+    }))
+}
+
+fn required(props: &impl EventProperties, name: &'static str) -> Result<Vec<u8>, DecodeError> {
+    props.raw(name).ok_or(DecodeError::MissingProperty(name))
+}
+
+fn size_from_bytes(raw: &[u8]) -> Option<u64> {
+    match raw.len() {
+        4 => Some(u64::from(u32::from_le_bytes(raw.try_into().ok()?))),
+        8 => Some(u64::from_le_bytes(raw.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+fn decode_size(props: &impl EventProperties) -> Result<u64, DecodeError> {
+    let raw = required(props, "size")?;
+    size_from_bytes(&raw).ok_or(DecodeError::BadLength {
+        property: "size",
+        len: raw.len(),
+    })
+}
+
+/// IPv4 (4 bytes) or IPv6 (16 bytes), network order; v4-mapped IPv6 is
+/// canonicalised to IPv4 so both paths produce the same key.
+fn decode_addr(props: &impl EventProperties, name: &'static str) -> Result<IpAddr, DecodeError> {
+    let raw = required(props, name)?;
+    let ip = match raw.len() {
+        4 => IpAddr::V4(Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3])),
+        16 => {
+            let bytes: [u8; 16] = raw.as_slice().try_into().expect("length checked");
+            IpAddr::V6(Ipv6Addr::from(bytes))
+        }
+        len => {
+            return Err(DecodeError::BadLength {
+                property: name,
+                len,
+            })
+        }
+    };
+    Ok(ip.to_canonical())
+}
+
+/// `win:Port` is a network-order u16. A 4-byte variant carries the same
+/// network-order port in its first two bytes (same layout as the
+/// `MIB_*ROW_OWNER_PID` port fields).
+fn decode_port(props: &impl EventProperties, name: &'static str) -> Result<u16, DecodeError> {
+    let raw = required(props, name)?;
+    match raw.len() {
+        2 | 4 => Ok(u16::from_be_bytes([raw[0], raw[1]])),
+        len => Err(DecodeError::BadLength {
+            property: name,
+            len,
+        }),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ConnTuple {
+    pid: u32,
+    local_port: u16,
+    remote_ip: IpAddr,
+    remote_port: u16,
+}
+
+/// Remembers which side opened each TCP connection (connect = outbound,
+/// accept = inbound) so later send/receive events carry the connection's
+/// direction. Bounded: cleared when `capacity` is reached.
+#[derive(Debug)]
+pub struct ConnectionDirections {
+    map: HashMap<ConnTuple, Direction>,
+    capacity: usize,
+}
+
+impl Default for ConnectionDirections {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_CAPACITY)
+    }
+}
+
+impl ConnectionDirections {
+    pub const DEFAULT_CAPACITY: usize = 65_536;
+
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Direction of the connection `event` belongs to, updating state.
+    pub fn observe(&mut self, event: &KernelNetEvent) -> Direction {
+        if event.transport == Transport::Udp {
+            return Direction::Unknown;
+        }
+        let tuple = ConnTuple {
+            pid: event.pid,
+            local_port: event.local_port,
+            remote_ip: event.remote_ip,
+            remote_port: event.remote_port,
+        };
+        match event.op {
+            NetOp::Connect | NetOp::Accept => {
+                let direction = if event.op == NetOp::Connect {
+                    Direction::Outbound
+                } else {
+                    Direction::Inbound
+                };
+                if self.map.len() >= self.capacity && !self.map.contains_key(&tuple) {
+                    self.map.clear();
+                }
+                self.map.insert(tuple, direction);
+                direction
+            }
+            NetOp::Disconnect => self.map.remove(&tuple).unwrap_or(Direction::Unknown),
+            NetOp::Send | NetOp::Recv => {
+                self.map.get(&tuple).copied().unwrap_or(Direction::Unknown)
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+/// Turns a decoded event into a [`FlowEvent`]. Disconnects produce none.
+pub fn to_flow_event(
+    event: &KernelNetEvent,
+    process: ProcessKey,
+    direction: Direction,
+    ts_unix_ms: UnixMs,
+) -> Option<FlowEvent> {
+    let activity = match event.op {
+        NetOp::Send => FlowActivity::Sent { bytes: event.size },
+        NetOp::Recv => FlowActivity::Received { bytes: event.size },
+        NetOp::Connect | NetOp::Accept => FlowActivity::Connected,
+        NetOp::Disconnect => return None,
+    };
+    Some(FlowEvent {
+        key: FlowKey {
+            process,
+            transport: event.transport,
+            direction,
+            remote_ip: event.remote_ip,
+            remote_port: event.remote_port,
+        },
+        activity,
+        ts_unix_ms,
+    })
+}
+
+/// Decodes a DNS-Client result event. `None` for other ids, failed queries
+/// or answers without addresses. The event carries no TTL, so `ttl_secs` is
+/// 0 and `DnsCache` clamps it to its minimum.
+pub fn decode_dns(
+    event_id: u16,
+    header_pid: u32,
+    ts_unix_ms: UnixMs,
+    props: &impl EventProperties,
+) -> Option<DnsObservation> {
+    if !DNS_RESULT_EVENT_IDS.contains(&event_id) {
+        return None;
+    }
+    let status = props
+        .raw("QueryStatus")
+        .or_else(|| props.raw("Status"))
+        .and_then(|raw| size_from_bytes(&raw));
+    if status.is_some_and(|status| status != 0) {
+        return None;
+    }
+    let query = props.string("QueryName")?;
+    let query = query.trim().trim_end_matches('.');
+    if query.is_empty() {
+        return None;
+    }
+    let answers = parse_query_results(&props.string("QueryResults")?);
+    if answers.is_empty() {
+        return None;
+    }
+    // Newer event versions name the real client in `ClientPID`; the header
+    // PID can be the DNS cache service.
+    let pid = props
+        .raw("ClientPID")
+        .and_then(|raw| size_from_bytes(&raw))
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid != 0)
+        .unwrap_or(header_pid);
+    Some(DnsObservation {
+        pid: Some(pid),
+        query: query.to_string(),
+        answers,
+        ttl_secs: 0,
+        ts_unix_ms,
+    })
+}
+
+/// Parses DNS-Client `QueryResults`, e.g.
+/// `"type:  5 edge.example.net;::ffff:93.184.216.34;2606:2800::1;"`.
+/// CNAME (`type: N name`) entries are skipped; v4-mapped addresses become
+/// IPv4.
+pub fn parse_query_results(results: &str) -> Vec<IpAddr> {
+    let mut answers = Vec::new();
+    for token in results.split(';').map(str::trim) {
+        if token.is_empty() || token.starts_with("type:") {
+            continue;
+        }
+        if let Ok(ip) = token.parse::<IpAddr>() {
+            let ip = ip.to_canonical();
+            if !answers.contains(&ip) {
+                answers.push(ip);
+            }
+        }
+    }
+    answers
+}

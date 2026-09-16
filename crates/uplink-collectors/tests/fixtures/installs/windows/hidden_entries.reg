@@ -1,0 +1,16 @@
+Windows Registry Editor Version 5.00
+
+; Entries that must never surface as visible install/uninstall events:
+; - "SystemComponent"=1 (OS/runtime plumbing, e.g. a VC++ redistributable)
+; - a `ParentKeyName` present (an update sub-entry of another product, the
+;   pattern Windows Update / Office click-to-run use for patches)
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{AAAAAAAA-0000-4C4C-9E9E-000000000001}]
+"DisplayName"="Microsoft Visual C++ Redistributable"
+"DisplayVersion"="14.38.0"
+"SystemComponent"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\KB5001234]
+"DisplayName"="Update for Kept App (KB5001234)"
+"DisplayVersion"="1.0.0"
+"ParentKeyName"="KeptApp_is1"

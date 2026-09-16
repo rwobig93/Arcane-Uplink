@@ -1,0 +1,38 @@
+#!/bin/sh
+# Standalone arcane-uplink-agent uninstaller (packaging: item 4-2), the
+# counterpart to install.sh for tarball (non-deb/rpm) installs. Run as root.
+# Usage: sudo ./uninstall.sh [--purge]
+#   --purge also removes /var/lib/arcane-uplink and /var/log/arcane-uplink
+#   (see debian/postrm's comment on why the arcane-uplink system user/group
+#   itself is left in place either way).
+set -e
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "uninstall.sh: must be run as root (try: sudo ./uninstall.sh)" >&2
+    exit 1
+fi
+
+prefix="${PREFIX:-/usr/local}"
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl stop arcane-uplink-agent.service >/dev/null 2>&1 || true
+    systemctl disable arcane-uplink-agent.service >/dev/null 2>&1 || true
+fi
+
+rm -f /etc/systemd/system/arcane-uplink-agent.service
+rm -f /usr/lib/sysusers.d/arcane-uplink.conf
+rm -f /usr/lib/tmpfiles.d/arcane-uplink.conf
+rm -f /usr/share/polkit-1/actions/dev.arcaneuplink.policy
+rm -f /usr/share/polkit-1/rules.d/50-arcane-uplink.rules
+rm -f "$prefix/bin/uplink-agent"
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+
+if [ "${1:-}" = "--purge" ]; then
+    rm -rf /var/lib/arcane-uplink
+    rm -rf /var/log/arcane-uplink
+fi
+
+echo "Arcane Uplink agent uninstalled."

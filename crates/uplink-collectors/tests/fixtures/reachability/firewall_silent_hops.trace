@@ -1,0 +1,78 @@
+# A local firewall (e.g. Windows Firewall before the installer rule) drops
+# inbound ICMP time-exceeded: every transit hop is silent but the destination
+# answers. Reported once as HopsSilentDestinationReachable - never as an
+# outage, hop failure or path change.
+target fw 203.0.113.10
+thresholds failures=3 latency=- loss=-
+
+run ping=10/10
+hop 1 * 0/3
+hop 2 * 0/3
+hop 3 * 0/3
+hop 4 * 0/3
+hop 5 * 0/3
+hop 6 203.0.113.10 3/3
+expect HopsSilentDestinationReachable
+expect summary firewall
+expect state=Up
+
+run ping=10/10
+hop 1 * 0/3
+hop 2 * 0/3
+hop 3 * 0/3
+hop 4 * 0/3
+hop 5 * 0/3
+hop 6 203.0.113.10 3/3
+expect none
+
+run ping=10/10
+hop 1 * 0/3
+hop 2 * 0/3
+hop 3 * 0/3
+hop 4 * 0/3
+hop 5 * 0/3
+hop 6 203.0.113.10 3/3
+expect none
+
+run ping=10/10
+hop 1 * 0/3
+hop 2 * 0/3
+hop 3 * 0/3
+hop 4 * 0/3
+hop 5 * 0/3
+hop 6 203.0.113.10 3/3
+expect none
+expect state=Up
+
+# The firewall rule is installed: transit hops answer again.
+run ping=10/10
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect none
+
+# The rule is removed again and the sweep never saw the destination: the
+# pattern is re-reported once.
+run ping=10/10
+hop 1 * 0/3
+hop 2 * 0/3
+hop 3 * 0/3
+hop 4 * 0/3
+hop 5 * 0/3
+hop 6 * 0/3
+hop 7 * 0/3
+hop 8 * 0/3
+expect HopsSilentDestinationReachable
+
+run ping=10/10
+hop 1 * 0/3
+hop 2 * 0/3
+hop 3 * 0/3
+hop 4 * 0/3
+hop 5 * 0/3
+hop 6 203.0.113.10 3/3
+expect none
+expect state=Up

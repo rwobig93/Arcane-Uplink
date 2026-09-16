@@ -1,0 +1,28 @@
+[package]
+name = "netspike"
+description = "Spike 0-4 throwaway userspace loader: attaches netspike-ebpf, polls the per-CPU byte-count map every 1s, and runs the sock_diag comparison fallback."
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+# Standalone single-crate workspace - see `../netspike-ebpf/Cargo.toml` for
+# why (mirrors production `crates/uplink-ebpf` / CONTRIBUTING.md pattern).
+[workspace]
+
+[dependencies]
+aya = "0.14"
+aya-log = "0.3"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal"] }
+netlink-packet-core = "0.9"
+netlink-packet-sock-diag = { version = "0.5", features = ["rich_nlas"] }
+netlink-sys = { version = "0.9", features = ["tokio_socket"] }
+
+[[bin]]
+name = "netspike"
+path = "src/main.rs"

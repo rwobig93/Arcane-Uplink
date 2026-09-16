@@ -1,0 +1,48 @@
+.au-reachability__path-graph {
+  width: 100%;
+}
+
+.au-reachability__rune-node {
+  background: var(--au-color-background-panel);
+  border: 1px solid var(--au-color-border-default);
+  color: inherit;
+  min-width: 160px;
+  padding: 8px 10px;
+  font-size: 0.85em;
+}
+
+.au-reachability__rune-node--danger {
+  border-color: var(--au-color-status-danger);
+}
+
+.au-reachability__rune-node--warning {
+  border-color: var(--au-color-status-warning);
+}
+
+.au-reachability__rune-node--blamed {
+  border-width: 2px;
+  box-shadow: 0 0 0 1px var(--au-color-status-danger);
+}
+
+.au-reachability__rune-node-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.au-reachability__rune-node-address {
+  color: var(--au-color-text-muted);
+  word-break: break-all;
+}
+
+.au-reachability__rune-node-asn {
+  color: var(--au-color-text-muted);
+  font-size: 0.9em;
+}
+
+.au-reachability__rune-node-badges {
+  display: flex;
+  gap: 4px;
+  margin-top: 4px;
+}

@@ -1,0 +1,50 @@
+# Latency and loss threshold breaches while the destination stays reachable.
+# Persistent loss is localised to where it begins.
+target lat 203.0.113.10
+thresholds failures=3 latency=100 loss=10
+enrich 198.51.100.1 64500 Example Transit
+
+run ping=10/10 rtt=150
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect HighLatency
+expect summary latency 150.0 ms exceeds 100.0 ms
+expect state=Degraded
+
+# 30% loss that begins at hop 3 and persists to the destination.
+run ping=7/10 rtt=30
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 2/3
+hop 4 198.51.100.65 2/3
+hop 5 203.0.113.1 2/3
+hop 6 203.0.113.10 2/3
+expect PacketLoss from=3
+expect summary loss begins at hop 3 (AS64500, Example Transit)
+expect state=Degraded
+
+# Both at once; transit hops lose nothing, so loss begins at the destination.
+run ping=8/10 rtt=150
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect HighLatency
+expect PacketLoss from=6
+
+# Below both thresholds.
+run ping=10/10 rtt=30
+hop 1 192.168.1.1 3/3
+hop 2 100.64.0.1 3/3
+hop 3 198.51.100.1 3/3
+hop 4 198.51.100.65 3/3
+hop 5 203.0.113.1 3/3
+hop 6 203.0.113.10 3/3
+expect none
+expect state=Up

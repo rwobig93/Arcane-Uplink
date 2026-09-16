@@ -1,0 +1,27 @@
+%NAME%
+git
+
+%VERSION%
+2.43.0-1
+
+%DESC%
+the fast distributed version control system
+
+%ARCH%
+x86_64
+
+%BUILDDATE%
+1701806745
+
+%INSTALLDATE%
+1705314225
+
+%SIZE%
+29471342
+
+%REASON%
+1
+
+%LICENSE%
+GPL2
+

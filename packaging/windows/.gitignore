@@ -1,0 +1,5 @@
+# Throwaway dev-only minisign keypair for local updater testing. Never a
+# real release key - CI provides TAURI_SIGNING_PRIVATE_KEY from a secret and
+# never reads this directory. See README.md "Updater signing (minisign)".
+dev-keys/*
+!dev-keys/.gitkeep

@@ -1,0 +1,67 @@
+.au-sidebar {
+  display: flex;
+  flex-direction: column;
+  width: 220px;
+  flex: 0 0 auto;
+  background: var(--au-color-background-raised);
+  border-right: 1px solid var(--au-color-border-default);
+  padding: 8px 0;
+  transition: width 150ms ease;
+}
+
+.au-sidebar--collapsed {
+  width: 56px;
+}
+
+.au-sidebar__toggle {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--au-color-text-secondary);
+  align-self: flex-end;
+  margin: 0 8px 8px;
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+.au-sidebar__toggle:hover {
+  color: var(--au-color-text-primary);
+}
+
+.au-sidebar__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.au-sidebar__link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  color: var(--au-color-text-secondary);
+  text-decoration: none;
+  font-size: 0.85rem;
+  letter-spacing: 0.03em;
+  border-left: 2px solid transparent;
+}
+
+.au-sidebar__link:hover {
+  color: var(--au-color-text-primary);
+  background: var(--au-color-background-panel);
+}
+
+.au-sidebar__link--active {
+  color: var(--au-color-accent-primary);
+  border-left-color: var(--au-color-accent-primary);
+  background: var(--au-color-background-panel);
+}
+
+.au-sidebar__glyph {
+  width: 1.25em;
+  text-align: center;
+  color: var(--au-color-accent-secondary);
+}

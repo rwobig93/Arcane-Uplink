@@ -1,0 +1,30 @@
+//! Cross-platform network contracts shared by `network::windows` (item 2-4,
+//! ETW / TCP-UDP tables) and `network::linux` (item 2-5, eBPF / sock_diag).
+//! Frozen for OS items: implement these traits in your OS module; do not
+//! edit files in `common/`.
+//!
+//! - [`flow::FlowAggregator`] - OS-agnostic per-flow counters with a live
+//!   (1s) drain and 1-minute rollup buckets.
+//! - [`flow::FirstSeenTracker`] - "new app first connection" detection.
+//! - [`dns::DnsCache`] - IP -> observed DNS name with TTL.
+//! - [`source::FlowSource`] / [`source::DnsObserver`] - OS collection
+//!   backends feeding the aggregator and cache.
+//! - [`persist::FlowPersistence`] - identity, rollup and history storage.
+//!
+//! Wire types are defined once in `uplink_proto::network` and re-exported.
+
+pub mod dns;
+pub mod flow;
+pub mod persist;
+pub mod source;
+
+pub use dns::{DnsCache, DnsObservation};
+pub use flow::{
+    FirstSeenTracker, FlowActivity, FlowAggregator, FlowBucket, FlowCounters, FlowEvent, FlowKey,
+};
+pub use persist::FlowPersistence;
+pub use source::{DnsObserver, FlowSource};
+pub use uplink_proto::network::{
+    ActivityEvent, AppRef, CollectionMode, Direction, FlowRollup, FlowStat, HostSource, LiveView,
+    NetworkCapabilities, NetworkSettings, RemoteEndpoint, Transport,
+};

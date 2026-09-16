@@ -1,0 +1,26 @@
+{
+  "type": "sync",
+  "status-code": 200,
+  "status": "OK",
+  "result": [
+    {
+      "id": "abc123",
+      "name": "vlc",
+      "version": "3.0.18",
+      "revision": "3078",
+      "channel": "stable",
+      "installed-size": 339791872,
+      "confinement": "strict",
+      "status": "active"
+    },
+    {
+      "id": "def456",
+      "name": "core22",
+      "version": "20240111",
+      "revision": "1122",
+      "channel": "stable",
+      "confinement": "strict",
+      "status": "active"
+    }
+  ]
+}

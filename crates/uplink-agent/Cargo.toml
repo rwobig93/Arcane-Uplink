@@ -1,0 +1,68 @@
+[package]
+name = "uplink-agent"
+description = "Privileged agent binary (Windows Service / systemd daemon): runs collectors, owns storage, serves the IPC protocol to the UI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "uplink_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uplink-agent"
+path = "src/main.rs"
+
+[dependencies]
+uplink-core = { path = "../uplink-core" }
+uplink-proto = { path = "../uplink-proto" }
+uplink-store = { path = "../uplink-store" }
+uplink-collectors = { path = "../uplink-collectors" }
+uplink-enrich = { path = "../uplink-enrich" }
+tokio = { workspace = true, features = ["signal"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+async-trait = "0.1"
+tracing-appender = "0.2"
+time.workspace = true
+serde_json.workspace = true
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+keyring = "4.2.0"
+lettre = { version = "0.11.23", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder"] }
+parking_lot.workspace = true
+jiff = "0.2.37"
+tokio-util = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sd-notify = "0.5"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+nix = { version = "0.31", features = ["user"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.40", features = ["bundled"] }
+tempfile = "3.27.0"
+tokio = { workspace = true, features = ["rt", "macros", "test-util", "process"] }
+wiremock = "0.6.5"
+
+[features]
+# Forwards to uplink-collectors' HTTP(S)/TLS service checks (item 5-2), off
+# by default so a plain `cargo build -p uplink-agent` still works without a
+# C toolchain (rustls' `aws-lc-sys` backend needs cmake) - see
+# `crates/uplink-collectors/Cargo.toml`. User decision 2026-09-15: release
+# builds enable this explicitly (`.github/workflows/release-*.yml`,
+# `cargo xtask build --release`) rather than flipping the default, so local
+# dev and CI's plain `cargo build`/`cargo test` are unaffected.
+https-checks = ["uplink-collectors/https-checks"]

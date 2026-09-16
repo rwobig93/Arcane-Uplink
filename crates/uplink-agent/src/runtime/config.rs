@@ -1,0 +1,268 @@
+//! [`RuntimeConfig`] (resolved before the runtime starts) and
+//! [`MaintenanceSettings`] (persisted agent settings).
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use uplink_core::collector::PrivilegeMode;
+use uplink_store::{StoreConfig, StoreError, StoreMode};
+
+/// `--data-dir` env var fallback, checked when no CLI value is given.
+pub const DATA_DIR_ENV: &str = "ARCANE_UPLINK_DATA_DIR";
+
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeConfigError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// A custom data directory was requested for the systemd host
+    /// (privileged mode). The packaged default (`/var/lib/arcane-uplink`)
+    /// gets its ownership and mode from `sysusers.d`/`tmpfiles.d` at package
+    /// install time; the agent has no runtime equivalent for an arbitrary
+    /// path on Linux, so - per the same rule `secure_dir.rs` enforces on
+    /// Windows - it refuses rather than silently running unsecured.
+    #[error(
+        "--data-dir/{DATA_DIR_ENV} is not supported for the systemd service (privileged mode): \
+         no runtime directory-securing equivalent to secure_dir.rs exists on Linux, and the \
+         packaged /var/lib/arcane-uplink permissions come from sysusers.d/tmpfiles.d at install \
+         time, not from the agent; use `console` mode against a temp directory instead"
+    )]
+    UnsecurableOnLinux,
+    #[error("securing custom data directory '{path}': {source}")]
+    Securing {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    pub privilege_mode: PrivilegeMode,
+    pub store: StoreConfig,
+    /// Legacy `<key>.msgpack` settings files, imported into the store once
+    /// and left in place.
+    pub settings_dir: PathBuf,
+    /// `dbip-city-lite.mmdb` / `dbip-asn-lite.mmdb`.
+    pub geoip_dir: PathBuf,
+    pub alert_queue_capacity: usize,
+    pub clock_refresh_interval: Duration,
+}
+
+impl RuntimeConfig {
+    /// Privileged agents use the machine-wide data root; degraded (console)
+    /// agents use the per-user one. No `--data-dir`/env override.
+    pub fn resolve(privilege_mode: PrivilegeMode) -> Result<Self, RuntimeConfigError> {
+        Self::resolve_with_override(privilege_mode, None)
+    }
+
+    /// Same as [`Self::resolve`], but `cli_data_dir` (if any) or the
+    /// `ARCANE_UPLINK_DATA_DIR` env var - CLI wins - overrides the data
+    /// directory. This is the one place the precedence is resolved; callers
+    /// (console, Windows service, systemd) pass their parsed
+    /// `--data-dir` straight through.
+    ///
+    /// In privileged mode, a custom directory is secured the same way the
+    /// packaged default is (see [`RuntimeConfigError::UnsecurableOnLinux`]
+    /// for the Linux exception).
+    pub fn resolve_with_override(
+        privilege_mode: PrivilegeMode,
+        cli_data_dir: Option<PathBuf>,
+    ) -> Result<Self, RuntimeConfigError> {
+        let override_dir =
+            cli_data_dir.or_else(|| std::env::var_os(DATA_DIR_ENV).map(PathBuf::from));
+        let store = match override_dir {
+            Some(dir) => {
+                if privilege_mode == PrivilegeMode::Privileged {
+                    secure_custom_data_dir(&dir)?;
+                }
+                StoreConfig::at_path(dir.join("store.db"))
+            }
+            None => {
+                let mode = match privilege_mode {
+                    PrivilegeMode::Privileged => StoreMode::Agent,
+                    PrivilegeMode::Degraded => StoreMode::Degraded,
+                };
+                StoreConfig::resolve(mode)?
+            }
+        };
+        Ok(Self::at_store(privilege_mode, store))
+    }
+
+    /// Settings and GeoIP directories live beside the database.
+    pub fn at_store(privilege_mode: PrivilegeMode, store: StoreConfig) -> Self {
+        let root = store
+            .db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        Self {
+            privilege_mode,
+            settings_dir: root.join("settings"),
+            geoip_dir: root.join("geoip"),
+            store,
+            alert_queue_capacity: 1024,
+            clock_refresh_interval: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Windows: secures a custom `--data-dir`/env-supplied directory exactly as
+/// `service_windows::secure_log_dir` secures a custom `--log-dir` - via
+/// `secure_dir::ensure_secure_directory` (SYSTEM/Administrators only),
+/// refusing to start rather than opening the store in an unsecured location.
+#[cfg(windows)]
+fn secure_custom_data_dir(dir: &Path) -> Result<(), RuntimeConfigError> {
+    crate::secure_dir::ensure_secure_directory(dir).map_err(|source| RuntimeConfigError::Securing {
+        path: dir.to_path_buf(),
+        source,
+    })
+}
+
+/// Non-Windows (systemd/Linux is the only other privileged host): no runtime
+/// directory-securing equivalent exists (see
+/// [`RuntimeConfigError::UnsecurableOnLinux`]), so a custom directory for a
+/// privileged host is refused rather than opened unsecured.
+#[cfg(not(windows))]
+fn secure_custom_data_dir(_dir: &Path) -> Result<(), RuntimeConfigError> {
+    Err(RuntimeConfigError::UnsecurableOnLinux)
+}
+
+/// Store job cadence, persisted under `settings_key("agent", "maintenance")`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaintenanceSettings {
+    pub rollup_interval_secs: u64,
+    pub retention_interval_secs: u64,
+}
+
+impl Default for MaintenanceSettings {
+    fn default() -> Self {
+        Self {
+            rollup_interval_secs: 60,
+            retention_interval_secs: 3_600,
+        }
+    }
+}
+
+impl MaintenanceSettings {
+    pub const PILLAR: &'static str = "agent";
+    pub const NAME: &'static str = "maintenance";
+
+    /// At most one minute so no minute bucket is skipped.
+    pub fn rollup_interval(&self) -> Duration {
+        Duration::from_secs(self.rollup_interval_secs.clamp(1, 60))
+    }
+
+    pub fn retention_interval(&self) -> Duration {
+        Duration::from_secs(self.retention_interval_secs.max(60))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directories_sit_beside_the_database() {
+        let config = RuntimeConfig::at_store(
+            PrivilegeMode::Degraded,
+            StoreConfig::at_path(Path::new("root").join("store.db")),
+        );
+        assert_eq!(config.settings_dir, Path::new("root").join("settings"));
+        assert_eq!(config.geoip_dir, Path::new("root").join("geoip"));
+    }
+
+    #[test]
+    fn maintenance_intervals_are_clamped() {
+        let settings = MaintenanceSettings {
+            rollup_interval_secs: 3_600,
+            retention_interval_secs: 0,
+        };
+        assert_eq!(settings.rollup_interval(), Duration::from_secs(60));
+        assert_eq!(settings.retention_interval(), Duration::from_secs(60));
+    }
+
+    /// Serializes the tests below: `ARCANE_UPLINK_DATA_DIR` is process-global
+    /// and cargo runs tests in the same module on separate threads by
+    /// default.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Unsets `DATA_DIR_ENV` on drop, even if an assertion inside the guarded
+    /// region panics.
+    struct ClearDataDirEnvOnDrop;
+    impl Drop for ClearDataDirEnvOnDrop {
+        fn drop(&mut self) {
+            std::env::remove_var(DATA_DIR_ENV);
+        }
+    }
+
+    #[test]
+    fn cli_data_dir_wins_over_env_and_default() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _clear = ClearDataDirEnvOnDrop;
+        std::env::set_var(DATA_DIR_ENV, "env-dir");
+
+        let config = RuntimeConfig::resolve_with_override(
+            PrivilegeMode::Degraded,
+            Some(PathBuf::from("cli-dir")),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.store.db_path,
+            PathBuf::from("cli-dir").join("store.db")
+        );
+    }
+
+    #[test]
+    fn env_var_wins_over_the_default_when_no_cli_value_is_given() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _clear = ClearDataDirEnvOnDrop;
+        std::env::set_var(DATA_DIR_ENV, "env-dir");
+
+        let config = RuntimeConfig::resolve_with_override(PrivilegeMode::Degraded, None).unwrap();
+
+        assert_eq!(
+            config.store.db_path,
+            PathBuf::from("env-dir").join("store.db")
+        );
+    }
+
+    #[test]
+    fn no_override_falls_back_to_the_documented_default() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        std::env::remove_var(DATA_DIR_ENV);
+
+        let config = RuntimeConfig::resolve_with_override(PrivilegeMode::Degraded, None).unwrap();
+
+        assert_ne!(
+            config.store.db_path,
+            PathBuf::from("cli-dir").join("store.db")
+        );
+        assert_ne!(
+            config.store.db_path,
+            PathBuf::from("env-dir").join("store.db")
+        );
+    }
+
+    #[test]
+    fn privileged_mode_on_linux_refuses_a_custom_data_dir() {
+        // `secure_custom_data_dir` is the Windows-only branch on Windows
+        // hosts (exercised through `secure_dir.rs`'s own tests instead,
+        // since it touches the filesystem/ACLs); every other target refuses.
+        #[cfg(not(windows))]
+        {
+            let _lock = ENV_LOCK.lock().unwrap();
+            let result = RuntimeConfig::resolve_with_override(
+                PrivilegeMode::Privileged,
+                Some(PathBuf::from("custom-dir")),
+            );
+            assert!(matches!(
+                result,
+                Err(RuntimeConfigError::UnsecurableOnLinux)
+            ));
+        }
+    }
+}

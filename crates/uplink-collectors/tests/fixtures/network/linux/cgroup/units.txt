@@ -1,0 +1,14 @@
+# cgroup v2 path | unit | containerized | identity unit ("-" = none)
+/system.slice/nginx.service|nginx.service|false|nginx.service
+/system.slice/getty@tty1.service|getty@tty1.service|false|getty@tty1.service
+/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-firefox-4242.scope|app-gnome-firefox-4242.scope|false|app-gnome-firefox.scope
+/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-12345.scope|app-flatpak-org.mozilla.firefox-12345.scope|false|app-flatpak-org.mozilla.firefox.scope
+/user.slice/user-1000.slice/user@1000.service/app.slice/syncthing.service|syncthing.service|false|syncthing.service
+/user.slice/user-1000.slice/user@1000.service/init.scope|init.scope|false|-
+/user.slice/user-1000.slice/session-3.scope|session-3.scope|false|-
+/system.slice/run-r3b1f2c4d5e6f7.scope|run-r3b1f2c4d5e6f7.scope|false|-
+/system.slice/docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.scope|docker-abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.scope|true|docker.scope
+/system.slice/docker.service/payload|docker.service|false|docker.service
+/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1234.slice/cri-containerd-0123abcd.scope|cri-containerd-0123abcd.scope|true|cri-containerd.scope
+/docker/0123456789abcdef|-|true|-
+/|-|false|-

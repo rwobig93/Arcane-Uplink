@@ -1,0 +1,5 @@
+{"parameters":{"ready":true},"continues":true}
+{"parameters":{"state":"success","result":"success","rcode":0,"question":[{"class":1,"type":1,"name":"example.com"}],"collectedQuestions":[{"class":1,"type":1,"name":"example.com"}],"answer":[{"rr":{"key":{"class":1,"type":1,"name":"example.com"},"address":[93,184,215,14]},"raw":"B2V4YW1wbGUDY29tAAABAAEAAAEsAARduNcO","ifindex":2}]},"continues":true}
+{"parameters":{"state":"errno","errno":110,"question":[{"class":1,"type":1,"name":"timeout.example"}]},"continues":true}
+{"parameters":{"state":"success","question":[{"class":1,"type":28,"name":"ipv6.example"}],"answer":[{"rr":{"key":{"class":1,"type":28,"name":"ipv6.example"},"address":[32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1]},"raw":"BGlwdjYHZXhhbXBsZQAAHAABAAAAeAAQIAENuAAAAAAAAAAAAAAAAQ=="}]},"continues":true}
+{"error":"io.systemd.System","parameters":{"errno":1}}

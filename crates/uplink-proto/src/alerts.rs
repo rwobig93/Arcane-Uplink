@@ -1,0 +1,605 @@
+//! `alerts` pillar: rules, notification channels, quiet hours, alert
+//! lifecycle history, the actions audit log and desktop toast delivery to the
+//! UI (item 1-3).
+//!
+//! Also defines [`AlertInput`], the single input contract every pillar feeds
+//! into the agent's alert engine (`uplink_agent::alerts`). It lives here
+//! rather than in `uplink-core` because it carries pillar payload types that
+//! only exist in this crate.
+//!
+//! Secrets (webhook URLs, tokens, SMTP passwords) are write-only over IPC:
+//! set via [`ConfigureCommand::SetChannelSecret`], stored in the OS keyring,
+//! and reported back only as [`ChannelView::secret_set`].
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "ts-export")]
+use ts_rs::TS;
+use uplink_core::action::{Action, ActionOutcome};
+use uplink_core::collector::CollectorHealth;
+use uplink_core::tier::PermissionTier;
+
+use crate::installs::{InstallChangeKind, InstallEvent, PackageSourceKind};
+use crate::network::{ActivityEvent, ActivityKind};
+use crate::pillar::{PillarCommand, PillarTopic};
+use crate::query::{EventQuery, UnixMs};
+use crate::reachability::{ReachabilityEvent, ReachabilityEventKind};
+
+pub const PILLAR: &str = "alerts";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum Command {
+    Read(ReadCommand),
+    Configure(ConfigureCommand),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum ReadCommand {
+    Rules,
+    Channels,
+    QuietHours,
+    /// Alert lifecycle rows, newest first, optionally by state.
+    Alerts {
+        query: EventQuery,
+        state: Option<AlertState>,
+    },
+    ActionsLog {
+        query: EventQuery,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum ConfigureCommand {
+    UpsertRule(Rule),
+    DeleteRule {
+        rule_id: String,
+    },
+    UpsertChannel(ChannelConfig),
+    DeleteChannel {
+        channel_id: String,
+    },
+    /// Stores the channel's secret in the OS keyring.
+    SetChannelSecret {
+        channel_id: String,
+        secret: Secret,
+    },
+    /// Sends a test notification through the channel.
+    TestChannel {
+        channel_id: String,
+    },
+    SetQuietHours(QuietHours),
+    /// Stops repeat notifications for the alert's context until it resolves.
+    AcknowledgeAlert {
+        alert_id: i64,
+    },
+    /// Suppresses notifications for the alert's context until `until_unix_ms`.
+    SnoozeAlert {
+        alert_id: i64,
+        until_unix_ms: UnixMs,
+    },
+    UnsnoozeAlert {
+        alert_id: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum Response {
+    Rules(Vec<Rule>),
+    Channels(Vec<ChannelView>),
+    QuietHours(QuietHours),
+    Alerts(Vec<AlertRecord>),
+    ActionsLog(Vec<ActionLogEntry>),
+    Ack,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum Topic {
+    /// Alert fired/resolved lifecycle transitions.
+    Lifecycle,
+    /// Desktop toast requests; the UI shows them via
+    /// `tauri-plugin-notification` (services cannot show toasts).
+    Toasts,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum Event {
+    Fired(AlertRecord),
+    Resolved(AlertRecord),
+    Toast(ToastNotification),
+}
+
+/// Everything the alert engine consumes, fed by every pillar through a
+/// bounded channel (`uplink_collectors::service::AlertSink`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum AlertInput {
+    /// A metric sample; `series` is the store series name (e.g.
+    /// `resources.cpu.total_pct`, see `resources::SeriesKey::series_name`).
+    Metric {
+        series: String,
+        value: f64,
+        ts_unix_ms: UnixMs,
+    },
+    Install(Box<InstallEvent>),
+    Network(ActivityEvent),
+    Reachability(ReachabilityEvent),
+    /// Collector health transitions, so data gaps can be explained.
+    CollectorHealth {
+        collector: String,
+        #[cfg_attr(feature = "ts-export", ts(as = "crate::ts_shapes::TsCollectorHealth"))]
+        health: CollectorHealth,
+        ts_unix_ms: UnixMs,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum Severity {
+    Info,
+    Warning,
+    Critical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum Comparison {
+    Above,
+    Below,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum RuleKind {
+    /// Fires after `series` stays past `threshold` for `for_ms`; resolves
+    /// once it crosses back past `threshold -/+ hysteresis`.
+    MetricThreshold {
+        series: String,
+        comparison: Comparison,
+        threshold: f64,
+        hysteresis: f64,
+        for_ms: u64,
+    },
+    /// Reachability events of the listed kinds, for one target or all.
+    Reachability {
+        target_id: Option<String>,
+        kinds: Vec<ReachabilityEventKind>,
+    },
+    /// Network activity events, for one app or all.
+    NetworkActivity {
+        app_identity_id: Option<String>,
+        kinds: Vec<ActivityKind>,
+    },
+    InstallChange {
+        kinds: Vec<InstallChangeKind>,
+        source: Option<PackageSourceKind>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub struct Rule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub severity: Severity,
+    pub kind: RuleKind,
+    /// Channel ids; each yields one `Action::Notify`.
+    pub channels: Vec<String>,
+    /// Minimum time between re-fires of the same rule + context.
+    pub cooldown_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum SmtpTls {
+    None,
+    StartTls,
+    Implicit,
+}
+
+/// Non-secret channel configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum ChannelKind {
+    DesktopToast,
+    /// URL is the secret.
+    Webhook,
+    /// Webhook URL is the secret.
+    Discord,
+    /// Webhook URL is the secret.
+    Slack,
+    /// Access token (optional) is the secret.
+    Ntfy {
+        server_url: String,
+        topic: String,
+    },
+    /// Application token is the secret.
+    Gotify {
+        server_url: String,
+    },
+    /// Password is the secret.
+    Smtp {
+        host: String,
+        port: u16,
+        tls: SmtpTls,
+        username: Option<String>,
+        from: String,
+        to: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub struct ChannelConfig {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub kind: ChannelKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub struct ChannelView {
+    pub config: ChannelConfig,
+    pub secret_set: bool,
+}
+
+/// Write-only secret value; `Debug` is redacted so it never reaches logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+/// Notification suppression window in agent-local time. `start == end`
+/// disables the window; `start > end` wraps past midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+#[serde(default)]
+pub struct QuietHours {
+    pub enabled: bool,
+    pub start_minute_of_day: u16,
+    pub end_minute_of_day: u16,
+}
+
+impl QuietHours {
+    /// Whether `minute_of_day` (0..1440) falls inside the window.
+    pub fn contains(&self, minute_of_day: u16) -> bool {
+        let (start, end) = (self.start_minute_of_day, self.end_minute_of_day);
+        if !self.enabled || start == end {
+            false
+        } else if start < end {
+            minute_of_day >= start && minute_of_day < end
+        } else {
+            minute_of_day >= start || minute_of_day < end
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum AlertState {
+    Firing,
+    Resolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub struct AlertContext {
+    pub summary: String,
+    /// Rule + context identity used for dedup/cooldown.
+    pub dedup_key: String,
+    pub details: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub struct AlertRecord {
+    pub id: i64,
+    pub rule_id: String,
+    pub severity: Severity,
+    pub state: AlertState,
+    pub fired_unix_ms: UnixMs,
+    pub resolved_unix_ms: Option<UnixMs>,
+    pub context: AlertContext,
+    /// Recorded during quiet hours, while acknowledged or while snoozed;
+    /// notifications were not dispatched.
+    pub notifications_suppressed: bool,
+    /// Acknowledgement and snooze are orthogonal to [`AlertState`].
+    #[serde(default)]
+    pub acknowledged_at_unix_ms: Option<UnixMs>,
+    /// Peer that acknowledged the alert (e.g. Windows user SID).
+    #[serde(default)]
+    pub acknowledged_by: Option<String>,
+    #[serde(default)]
+    pub snoozed_until_unix_ms: Option<UnixMs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub struct ActionLogEntry {
+    pub id: i64,
+    pub rule_id: Option<String>,
+    pub app_identity_id: Option<String>,
+    #[cfg_attr(feature = "ts-export", ts(as = "crate::ts_shapes::TsAction"))]
+    pub action: Action,
+    #[cfg_attr(feature = "ts-export", ts(as = "crate::ts_shapes::TsActionOutcome"))]
+    pub outcome: ActionOutcome,
+    pub dispatched_unix_ms: UnixMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub struct ToastNotification {
+    pub alert_id: i64,
+    pub title: String,
+    pub body: String,
+    pub severity: Severity,
+    pub resolved: bool,
+}
+
+impl PillarCommand for Command {
+    const PILLAR: &'static str = PILLAR;
+    type Response = Response;
+
+    fn tier(&self) -> PermissionTier {
+        match self {
+            Command::Read(_) => PermissionTier::Read,
+            Command::Configure(_) => PermissionTier::Configure,
+        }
+    }
+}
+
+impl PillarTopic for Topic {
+    const PILLAR: &'static str = PILLAR;
+    type Event = Event;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::envelope::Request;
+    use crate::installs::{InstallEventKind, PackageKey, PackageRecord, TimestampPrecision};
+    use crate::query::test_support::assert_round_trip;
+    use crate::query::TimeRange;
+
+    fn record() -> AlertRecord {
+        AlertRecord {
+            id: 1,
+            rule_id: "r1".into(),
+            severity: Severity::Critical,
+            state: AlertState::Firing,
+            fired_unix_ms: 10,
+            resolved_unix_ms: None,
+            context: AlertContext {
+                summary: "endpoint down".into(),
+                dedup_key: "r1|t1".into(),
+                details: BTreeMap::from([("hop".into(), "5".into())]),
+            },
+            notifications_suppressed: true,
+            acknowledged_at_unix_ms: Some(11),
+            acknowledged_by: Some("S-1-5-21-1".into()),
+            snoozed_until_unix_ms: None,
+        }
+    }
+
+    #[test]
+    fn tier_is_derived_from_the_namespace() {
+        let read = Request::from_command(&Command::Read(ReadCommand::Rules)).unwrap();
+        assert_eq!(read.tier, PermissionTier::Read);
+        assert_eq!(read.pillar, PILLAR);
+        let configure =
+            Request::from_command(&Command::Configure(ConfigureCommand::SetChannelSecret {
+                channel_id: "c1".into(),
+                secret: Secret("hunter2".into()),
+            }))
+            .unwrap();
+        assert_eq!(configure.tier, PermissionTier::Configure);
+    }
+
+    #[test]
+    fn messages_round_trip() {
+        let query = EventQuery::new(TimeRange::new(0, 1), 10);
+        let rule = Rule {
+            id: "r1".into(),
+            name: "CPU hot".into(),
+            enabled: true,
+            severity: Severity::Warning,
+            kind: RuleKind::MetricThreshold {
+                series: "resources.cpu.total_pct".into(),
+                comparison: Comparison::Above,
+                threshold: 90.0,
+                hysteresis: 5.0,
+                for_ms: 60_000,
+            },
+            channels: vec!["desktop".into()],
+            cooldown_secs: 300,
+        };
+        let channel = ChannelConfig {
+            id: "mail".into(),
+            name: "Mail".into(),
+            enabled: true,
+            kind: ChannelKind::Smtp {
+                host: "smtp.example.com".into(),
+                port: 587,
+                tls: SmtpTls::StartTls,
+                username: Some("me".into()),
+                from: "uplink@example.com".into(),
+                to: vec!["me@example.com".into()],
+            },
+        };
+        for command in [
+            Command::Read(ReadCommand::Rules),
+            Command::Read(ReadCommand::Channels),
+            Command::Read(ReadCommand::QuietHours),
+            Command::Read(ReadCommand::Alerts {
+                query,
+                state: Some(AlertState::Firing),
+            }),
+            Command::Read(ReadCommand::ActionsLog { query }),
+            Command::Configure(ConfigureCommand::UpsertRule(rule.clone())),
+            Command::Configure(ConfigureCommand::DeleteRule {
+                rule_id: "r1".into(),
+            }),
+            Command::Configure(ConfigureCommand::UpsertChannel(channel.clone())),
+            Command::Configure(ConfigureCommand::DeleteChannel {
+                channel_id: "mail".into(),
+            }),
+            Command::Configure(ConfigureCommand::SetChannelSecret {
+                channel_id: "mail".into(),
+                secret: Secret("pw".into()),
+            }),
+            Command::Configure(ConfigureCommand::TestChannel {
+                channel_id: "mail".into(),
+            }),
+            Command::Configure(ConfigureCommand::SetQuietHours(QuietHours::default())),
+            Command::Configure(ConfigureCommand::AcknowledgeAlert { alert_id: 1 }),
+            Command::Configure(ConfigureCommand::SnoozeAlert {
+                alert_id: 1,
+                until_unix_ms: 99,
+            }),
+            Command::Configure(ConfigureCommand::UnsnoozeAlert { alert_id: 1 }),
+        ] {
+            assert_round_trip(&command);
+        }
+        for response in [
+            Response::Rules(vec![rule]),
+            Response::Channels(vec![ChannelView {
+                config: channel,
+                secret_set: true,
+            }]),
+            Response::QuietHours(QuietHours {
+                enabled: true,
+                start_minute_of_day: 1320,
+                end_minute_of_day: 420,
+            }),
+            Response::Alerts(vec![record()]),
+            Response::ActionsLog(vec![ActionLogEntry {
+                id: 1,
+                rule_id: Some("r1".into()),
+                app_identity_id: None,
+                action: Action::Notify {
+                    channel_id: "desktop".into(),
+                },
+                outcome: ActionOutcome::Failed {
+                    reason: "no ui".into(),
+                },
+                dispatched_unix_ms: 11,
+            }]),
+            Response::Ack,
+        ] {
+            assert_round_trip(&response);
+        }
+        assert_round_trip(&Topic::Lifecycle);
+        assert_round_trip(&Topic::Toasts);
+        assert_round_trip(&Event::Fired(record()));
+        assert_round_trip(&Event::Toast(ToastNotification {
+            alert_id: 1,
+            title: "Down".into(),
+            body: "t1".into(),
+            severity: Severity::Critical,
+            resolved: false,
+        }));
+    }
+
+    #[test]
+    fn alert_inputs_round_trip() {
+        let install = InstallEvent {
+            package: PackageRecord::new(
+                PackageKey::source_name(&PackageSourceKind::Pacman, "git"),
+                "git",
+                PackageSourceKind::Pacman,
+            ),
+            kind: InstallEventKind::Installed,
+            ts_unix_ms: 1,
+            precision: TimestampPrecision::Exact,
+            detected_by: PackageSourceKind::Pacman,
+        };
+        for input in [
+            AlertInput::Metric {
+                series: "resources.cpu.total_pct".into(),
+                value: 95.0,
+                ts_unix_ms: 1,
+            },
+            AlertInput::Install(Box::new(install)),
+            AlertInput::Reachability(ReachabilityEvent::EndpointRecovered {
+                target_id: "t1".into(),
+                down_for_ms: 5_000,
+                ts_unix_ms: 2,
+            }),
+            AlertInput::CollectorHealth {
+                collector: "network.linux".into(),
+                health: CollectorHealth::Degraded {
+                    reason: "no BTF".into(),
+                },
+                ts_unix_ms: 3,
+            },
+        ] {
+            assert_round_trip(&input);
+        }
+    }
+
+    #[test]
+    fn secrets_are_redacted_in_debug() {
+        let command = ConfigureCommand::SetChannelSecret {
+            channel_id: "c".into(),
+            secret: Secret("hunter2".into()),
+        };
+        assert!(!format!("{command:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn quiet_hours_wrap_midnight() {
+        let overnight = QuietHours {
+            enabled: true,
+            start_minute_of_day: 22 * 60,
+            end_minute_of_day: 7 * 60,
+        };
+        assert!(overnight.contains(23 * 60));
+        assert!(overnight.contains(60));
+        assert!(!overnight.contains(12 * 60));
+        let daytime = QuietHours {
+            start_minute_of_day: 9 * 60,
+            end_minute_of_day: 17 * 60,
+            ..overnight
+        };
+        assert!(daytime.contains(9 * 60));
+        assert!(!daytime.contains(17 * 60));
+        assert!(!QuietHours::default().contains(0));
+    }
+}

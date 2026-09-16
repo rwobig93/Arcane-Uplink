@@ -1,0 +1,28 @@
+[workspace]
+# Standalone workspace root - deliberately NOT a member of the root repo
+# workspace (see root Cargo.toml `exclude = ["spikes/*", ...]` and
+# CONTRIBUTING.md). Keeps its own Cargo.lock/target dir so it can be
+# deleted wholesale without touching the real app or its build graph.
+
+[package]
+name = "webview-render-spike"
+description = "Throwaway Tauri 2 shell for spike 0-2 (WebView2/WebKitGTK rendering-performance measurement). Disposable."
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "webview_render_spike_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting"] }
+
+[profile.release]
+opt-level = 3

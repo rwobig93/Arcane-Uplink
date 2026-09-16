@@ -1,0 +1,28 @@
+#!/bin/sh
+# Debian postinst (packaging: item 4-2). Copied verbatim into the .deb by
+# Tauri's bundler (bundle.linux.deb.postInstallScript) and run by dpkg after
+# the package's files are unpacked. See debian-policy 6.5 for the standard
+# `configure <most-recently-configured-version>` argument convention this
+# follows.
+set -e
+
+. /usr/lib/arcane-uplink/packaging-common.sh
+
+case "$1" in
+    configure)
+        arcane_uplink_provision_system_identity
+        arcane_uplink_enable_service
+        arcane_uplink_print_group_hint
+        ;;
+    abort-upgrade | abort-remove | abort-deconfigure)
+        # dpkg is rolling back a failed upgrade/removal; nothing to do, the
+        # unit/system identity from the previous (still-installed) version
+        # remain valid.
+        ;;
+    *)
+        echo "postinst: unrecognised argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

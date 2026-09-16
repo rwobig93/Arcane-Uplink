@@ -1,0 +1,46 @@
+[package]
+name = "uplink-ebpf"
+description = "Linux-only eBPF programs for per-app network traffic attribution (kernel 5.8+ with BTF, 5.15+ tested)."
+version = "0.1.0"
+edition = "2021"
+# Dual licensed to satisfy the Linux kernel's GPL-only BPF helper requirement
+# (bpf_get_current_cgroup_id, BTF tracepoints) while keeping the rest of the
+# workspace MIT. The ELF `license` section says "Dual MIT/GPL" (src/main.rs).
+# This is why this crate is NOT a member of the root workspace - see root
+# Cargo.toml `exclude` and CONTRIBUTING.md.
+license = "MIT OR GPL-2.0-only"
+publish = false
+
+# Standalone single-crate workspace: builds for `bpfel-unknown-none` with
+# nightly `-Z build-std=core` (see .cargo/config.toml and
+# rust-toolchain.toml in this directory), which would break
+# `cargo check --workspace` on the host. Build (Linux or Docker only):
+#
+#   cd crates/uplink-ebpf && cargo build --release
+#
+# or `docker/ebpf-build/run.sh build-ebpf` from Windows. The output object
+# `target/bpfel-unknown-none/release/uplink-ebpf` is consumed by
+# `uplink-collectors` (network/linux/ebpf) at runtime via
+# `UPLINK_EBPF_OBJECT=<path>` or embedded at compile time with
+# `RUSTFLAGS="--cfg uplink_ebpf_embed"` + `UPLINK_EBPF_OBJECT=<path>`.
+[workspace]
+
+[dependencies]
+aya-ebpf = "0.2.1"
+
+[[bin]]
+name = "uplink-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+opt-level = 3
+debug = false
+overflow-checks = false
+lto = true
+panic = "abort"
+codegen-units = 1
+
+[profile.release]
+lto = true
+panic = "abort"
+codegen-units = 1

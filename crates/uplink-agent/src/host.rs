@@ -1,0 +1,202 @@
+//! [`AgentHost`]: wires collectors, pillar services, authorisation and the
+//! IPC server together. Used identically by console mode, the Windows
+//! service, the systemd daemon and integration tests.
+//!
+//! ```ignore
+//! let host = AgentHost::builder()
+//!     .collector(Arc::new(CpuCollector::new()))      // uplink_core::collector::Collector
+//!     .pillar(ResourcesService::new(..))             // dispatch::PillarService
+//!     .build()?;
+//! let running = host.start(&PlatformTransport::default(), &Endpoint::platform_default()).await?;
+//! // ...
+//! running.shutdown().await?;
+//! ```
+
+use std::sync::Arc;
+
+use anyhow::Context;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use uplink_core::collector::{Collector, CollectorRegistry, PrivilegeMode};
+use uplink_proto::transport::{Endpoint, Transport};
+
+use crate::agent_pillar::{AgentPillarService, AgentState, LogControl, NoLogControl};
+use crate::authz::{platform_authorizer, Authorizer};
+use crate::dispatch::{Dispatcher, PillarService, RegistrationError};
+use crate::local_api::control::{LocalApiControl, UnavailableLocalApi};
+use crate::server::AgentServer;
+use crate::session::SessionConfig;
+
+type PillarRegistration = Box<dyn FnOnce(&mut Dispatcher) -> Result<(), RegistrationError> + Send>;
+
+pub struct AgentHostBuilder {
+    registry: Arc<CollectorRegistry>,
+    privilege_mode: PrivilegeMode,
+    authorizer: Option<Arc<dyn Authorizer>>,
+    log_control: Arc<dyn LogControl>,
+    local_api: Arc<dyn LocalApiControl>,
+    session: SessionConfig,
+    pillars: Vec<PillarRegistration>,
+}
+
+impl AgentHostBuilder {
+    /// Registers a collector with the shared [`CollectorRegistry`]; its
+    /// health is reported by the `agent` pillar.
+    pub fn collector(self, collector: Arc<dyn Collector>) -> Self {
+        self.registry.register(collector);
+        self
+    }
+
+    /// Registers a pillar service behind the authorisation middleware.
+    pub fn pillar<S: PillarService>(mut self, service: S) -> Self {
+        self.pillars
+            .push(Box::new(move |dispatcher| dispatcher.register(service)));
+        self
+    }
+
+    /// Overrides the platform authorizer (tests, embedders).
+    pub fn authorizer(mut self, authorizer: Arc<dyn Authorizer>) -> Self {
+        self.authorizer = Some(authorizer);
+        self
+    }
+
+    pub fn log_control(mut self, log_control: Arc<dyn LogControl>) -> Self {
+        self.log_control = log_control;
+        self
+    }
+
+    /// Wires the optional local REST API's control surface into the `agent`
+    /// pillar. Left unset, the pillar reports it as unavailable and refuses
+    /// every change (item 5-4).
+    pub fn local_api(mut self, local_api: Arc<dyn LocalApiControl>) -> Self {
+        self.local_api = local_api;
+        self
+    }
+
+    pub fn privilege_mode(mut self, mode: PrivilegeMode) -> Self {
+        self.privilege_mode = mode;
+        self
+    }
+
+    pub fn session_config(mut self, config: SessionConfig) -> Self {
+        self.session = config;
+        self
+    }
+
+    pub fn build(self) -> Result<AgentHost, RegistrationError> {
+        let state = Arc::new(AgentState::new(
+            Arc::clone(&self.registry),
+            self.privilege_mode,
+        ));
+        let authorizer = self.authorizer.unwrap_or_else(|| platform_authorizer(None));
+        let mut dispatcher = Dispatcher::new(authorizer);
+        dispatcher.register(
+            AgentPillarService::new(Arc::clone(&state), self.log_control)
+                .with_local_api(self.local_api),
+        )?;
+        for register in self.pillars {
+            register(&mut dispatcher)?;
+        }
+        Ok(AgentHost {
+            state,
+            server: AgentServer::new(dispatcher, self.session),
+        })
+    }
+}
+
+pub struct AgentHost {
+    state: Arc<AgentState>,
+    server: AgentServer,
+}
+
+impl AgentHost {
+    pub fn builder() -> AgentHostBuilder {
+        AgentHostBuilder {
+            registry: Arc::new(CollectorRegistry::new()),
+            privilege_mode: PrivilegeMode::Degraded,
+            authorizer: None,
+            log_control: Arc::new(NoLogControl),
+            local_api: Arc::new(UnavailableLocalApi),
+            session: SessionConfig::default(),
+            pillars: Vec::new(),
+        }
+    }
+
+    pub fn state(&self) -> &Arc<AgentState> {
+        &self.state
+    }
+
+    /// Registered pillar names, sorted.
+    pub fn pillar_names(&self) -> Vec<&'static str> {
+        self.server.dispatcher().pillar_names()
+    }
+
+    /// Binds the endpoint, starts all collectors and begins serving. A
+    /// collector that fails to start is logged and reported via its health;
+    /// it does not stop the agent.
+    pub async fn start<T: Transport>(
+        self,
+        transport: &T,
+        endpoint: &Endpoint,
+    ) -> anyhow::Result<RunningAgent> {
+        let listener = transport
+            .bind(endpoint)
+            .with_context(|| format!("binding ipc endpoint {endpoint}"))?;
+        if let Err(err) = self.state.registry().start_all().await {
+            tracing::warn!(%err, "a collector failed to start");
+        }
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server = self.server;
+        let task = tokio::spawn(async move {
+            server
+                .serve(listener, async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+        tracing::info!(%endpoint, "agent ipc server listening");
+        Ok(RunningAgent {
+            state: self.state,
+            shutdown: shutdown_tx,
+            task,
+        })
+    }
+}
+
+pub struct RunningAgent {
+    state: Arc<AgentState>,
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl RunningAgent {
+    pub fn state(&self) -> &Arc<AgentState> {
+        &self.state
+    }
+
+    /// Service-manager pause: stops collectors, keeps IPC up.
+    pub async fn pause(&self) {
+        if let Err(err) = self.state.registry().stop_all().await {
+            tracing::warn!(%err, "a collector failed to stop on pause");
+        }
+        self.state.set_paused(true);
+    }
+
+    pub async fn resume(&self) {
+        if let Err(err) = self.state.registry().start_all().await {
+            tracing::warn!(%err, "a collector failed to restart on resume");
+        }
+        self.state.set_paused(false);
+    }
+
+    /// Stops accepting, closes connections and stops collectors.
+    pub async fn shutdown(self) -> anyhow::Result<()> {
+        let _ = self.shutdown.send(());
+        self.task.await.context("ipc server task panicked")?;
+        if let Err(err) = self.state.registry().stop_all().await {
+            tracing::warn!(%err, "a collector failed to stop");
+        }
+        tracing::info!("agent stopped");
+        Ok(())
+    }
+}

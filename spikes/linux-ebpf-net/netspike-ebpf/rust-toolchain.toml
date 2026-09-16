@@ -1,0 +1,6 @@
+# The eBPF crate needs nightly for `-Z build-std` (no prebuilt `core` for the
+# bpfel-unknown-none target) plus the `rust-src` component that build-std
+# compiles from. Scoped to this crate directory only.
+[toolchain]
+channel = "nightly"
+components = ["rust-src"]

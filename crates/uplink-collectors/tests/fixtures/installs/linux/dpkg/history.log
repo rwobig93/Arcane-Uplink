@@ -1,0 +1,17 @@
+Start-Date: 2024-01-15  10:23:40
+Commandline: apt install vim
+Requested-By: alice (1000)
+Install: vim:amd64 (2:8.2.3995-1ubuntu2.15)
+End-Date: 2024-01-15  10:23:50
+
+Start-Date: 2024-01-15  10:29:55
+Commandline: apt upgrade curl
+Requested-By: alice (1000)
+Upgrade: curl:amd64 (7.88.1-1, 7.88.1-2)
+End-Date: 2024-01-15  10:30:06
+
+Start-Date: 2024-01-15  10:30:58
+Commandline: apt remove nano
+Requested-By: bob (1001)
+Remove: nano:amd64 (6.4-1)
+End-Date: 2024-01-15  10:31:02

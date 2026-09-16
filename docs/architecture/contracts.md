@@ -1,0 +1,75 @@
+# Pillar contracts and file ownership
+
+Audience: agents implementing phase 1-2 items in parallel. The contracts below are frozen. Implement against them without editing shared files, except where an append-only rule says so.
+
+## Layers
+
+- `crates/uplink-proto/src/<pillar>.rs` - wire types. `Command { Read(..), Configure(..) }` implementing `PillarCommand`, plus `Topic`/`Event` implementing `PillarTopic`. There is no `Act` namespace.
+- `crates/uplink-proto/src/query.rs` - shared `UnixMs`, `TimeRange`, `HistoryQuery` (range + max points), `EventQuery` (range + limit), `SeriesPoint`.
+- `crates/uplink-collectors/src/<pillar>/common/` - OS-agnostic traits, shared logic and re-exports of the proto wire types.
+- `crates/uplink-collectors/src/<pillar>/{windows,linux}/` - OS implementations.
+- `crates/uplink-collectors/src/<pillar>/service.rs` - `pub fn build(ctx: &PillarBuildContext, store: Arc<dyn <Persistence>>) -> Result<PillarParts<Command, Topic>, BuildError>`.
+- `crates/uplink-collectors/src/service.rs` - the seam: `PillarBackend` (mirrors `uplink_agent::dispatch::PillarService`), `PillarParts { backend, collectors }`, `PillarBuildContext { privilege_mode, alerts: AlertSink, settings: Arc<dyn SettingsStore>, enricher: Arc<dyn Enricher> }`, `UnimplementedBackend`.
+- `crates/uplink-collectors/src/error.rs` - `SourceError`, `PersistError`, both convertible to `RemoteError`.
+
+`uplink-collectors` must not depend on `uplink-store` or `uplink-enrich`. Bundled SQLite breaks `cargo check --target x86_64-unknown-linux-gnu` from Windows. Persistence and enrichment are traits implemented later in the agent.
+
+## Per-pillar contracts
+
+| Pillar | Proto | Common traits/structs | Persistence trait |
+|---|---|---|---|
+| resources | `resources.rs` (`ResourceSnapshot`, `SeriesKey`, `ResourceCapabilities`) | `ResourceSampler`, `CounterRates`, `metric_samples`, `MetricSample` | `MetricSink` |
+| installs | `installs.rs` (`PackageRecord`, `PackageKey`, `InstallEvent`, `InstallsCapabilities`) | `PackageSource`, `ChangeStrategy`, `JournalBatch`, `InventoryDiff` | `InstallsPersistence` |
+| network | `network.rs` (`FlowStat`, `LiveView`, `ActivityEvent`, `NetworkCapabilities.byte_counts_available`) | `FlowKey`, `FlowCounters`, `FlowAggregator`, `FirstSeenTracker`, `DnsCache`, `FlowSource`, `DnsObserver` | `FlowPersistence` |
+| reachability | `reachability.rs` (`Target`, `ProbeRun`, `HopStat`, `ReachabilityEvent`, `ReachabilityCapabilities.probe_modes_available`) | `Prober`, `resolve_target`, `stats::{summarise, hop_stat}`, `PathAnalyzer` (signature only) | `ProbePersistence` |
+| alerts | `alerts.rs` (`AlertInput`, `Rule`, `ChannelConfig`, `Secret`, `AlertRecord`, `ToastNotification`) | engine lives in `crates/uplink-agent/src/alerts/` | `uplink-store` alerts repo |
+
+`AlertInput` is the single alert engine input. Pillars emit it through `ctx.alerts.emit(..)`, which never blocks and counts drops. Emit raw signals only. Rule logic belongs to 1-3.
+
+## File ownership
+
+| Item | Owns (exclusive) |
+|---|---|
+| 1-3 alerts and notifiers | `crates/uplink-agent/src/alerts/**`, notifier code, `actions_log` store addition. `crates/uplink-proto/src/alerts.rs` is append-only |
+| 1-5 UI shell | `ui/src/app/**` (routes append-only), `ui/src-tauri` shell/tray/settings |
+| 2-1 resources | `crates/uplink-collectors/src/resources/{windows,linux}/**`, `resources/service.rs`, `tests/fixtures/resources/**` |
+| 2-2 installs Windows | `crates/uplink-collectors/src/installs/windows/**`, `tests/fixtures/installs/windows/**` |
+| 2-3 installs Linux | `crates/uplink-collectors/src/installs/linux/**`, `tests/fixtures/installs/linux/**`, `scripts/test-installs-linux-containers.sh` |
+| 2-4 network Windows | `crates/uplink-collectors/src/network/windows/**`, `tests/fixtures/network/windows/**`, `scripts/test-network-windows.ps1` |
+| 2-5 network Linux | `crates/uplink-collectors/src/network/linux/**`, `crates/uplink-ebpf/**`, `tests/fixtures/network/linux/**`, `scripts/test-network-linux.sh` |
+| 2-6 reachability | `crates/uplink-collectors/src/reachability/common/analysis.rs` (new), `reachability/{windows,linux}/**`, `reachability/service.rs`, `tests/fixtures/reachability/**`, additive `probe_runs`/`hops` migration |
+| Integration step (later) | `crates/uplink-agent/src/run.rs`, `host.rs` wiring, the `PillarBackend -> PillarService` adapter, store/enrich/settings trait impls |
+
+Frozen after this step (no item edits them): `<pillar>/common/**` (except 2-6 adding `analysis.rs`), `crates/uplink-collectors/src/{service.rs,error.rs,lib.rs}`, `<pillar>/mod.rs`, `installs/service.rs`, `network/service.rs`, `crates/uplink-proto/src/query.rs`.
+
+### Sign-off: `reachability/common/scheduler.rs` (2-8)
+
+2-6 added `reachability/common/scheduler.rs` to the frozen `common` directory, but only `analysis.rs` was allowed. The integration step signs off this addition, and the file is now frozen like the rest of `common`:
+
+- Public surface: `Jitter`, `SchedulerConfig`, `DueRun`, `ProbeScheduler` (`upsert`, `remove`, `request_now`, `take_due`, `complete`, `next_wakeup`), `EchoOutcome` and `TtlSweep`.
+- Consumers: `reachability/service.rs` and the Windows and Linux ICMP and trippy probe modules.
+- The scheduler is OS-agnostic, so it belongs in `common`. Change it only through a contracts update.
+
+## Shared pillars with two OS items (installs, network)
+
+- `installs/service.rs` and `network/service.rs` are cfg-dispatch files written by the contracts step. They call `platform::build(ctx, store)`, where `platform` is `windows` or `linux`.
+- Each OS item implements `pub fn build(ctx: &PillarBuildContext, store: Arc<dyn InstallsPersistence | FlowPersistence>) -> Result<PillarParts<Command, Topic>, BuildError>` in its own `<os>/mod.rs`, replacing the placeholder body. Do not change the signature.
+- Each OS item implements the full `PillarBackend` for its OS inside its own directory. Reuse `common` logic, do not fork it. If OS-agnostic logic is missing from `common`, write it privately in your OS directory and report it for later hoisting. Do not edit `common`.
+
+## Append-only rules
+
+- `crates/uplink-proto/src/lib.rs` - add one `pub mod <name>;` line only. `cargo fmt` sorts these lines, so do not hand-order them.
+- `crates/uplink-proto/src/{installs,network}.rs` - shared by two OS items. Prefer `PackageRecord::extra` (installs) and optional fields that already exist. When a new field is unavoidable, append it at the end of its struct with `#[serde(default)]`, or append a new enum variant at the end. Never reorder, rename or remove anything.
+- Other proto pillar files - the owning item may append in the same way. Existing names are a contract for UI items (phase 3).
+- `crates/uplink-collectors/src/reachability/common/mod.rs` - 2-6 appends `pub mod analysis;` and a re-export line only.
+- `ui/src/app/routes.tsx` - one route entry per UI item.
+- Crate `Cargo.toml` files - OS items add dependencies only under `[target.'cfg(windows)'.dependencies]` or `[target.'cfg(target_os = "linux")'.dependencies]` in `crates/uplink-collectors/Cargo.toml`, appending lines only. Never edit the root `Cargo.toml`.
+
+## Conventions every implementer must follow
+
+- Time on the wire is `UnixMs` (i64 epoch ms). Use `uplink_core::time::Timestamp` internally only.
+- Degraded mode is data, not an error. Report it through capability flags (`byte_counts_available`, `probe_modes_available`, `SourceAvailability::Degraded`, `ResourceCapabilities`) and `CollectorHealth::Degraded`. Degraded byte counts are `None`, never `0`.
+- Process identity is `ProcessKey { pid, start_time_ticks }`. Apps are keyed by `AppIdentity::id`.
+- Settings persist via `ctx.settings.load_or_default(&settings_key(PILLAR, "settings"))` and `save_typed`. Reachability targets use `settings_key("reachability", "targets")`.
+- Enrichment is batched per flush or trace via `ctx.enricher.enrich(&ips)`, never on an event hot path.
+- Tests for common logic run on both OSes. OS code is cfg-gated by its parent `mod.rs`, so check the other target with `cargo check --target x86_64-unknown-linux-gnu -p uplink-collectors`.

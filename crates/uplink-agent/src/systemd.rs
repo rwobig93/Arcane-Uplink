@@ -1,0 +1,90 @@
+//! systemd daemon host (`Type=notify`): READY after the socket is bound,
+//! watchdog pings when `WatchdogSec=` is set, STOPPING on SIGTERM.
+
+use std::sync::Arc;
+
+use sd_notify::NotifyState;
+use uplink_core::collector::PrivilegeMode;
+use uplink_proto::agent::LogLevel;
+use uplink_proto::transport::policy::AGENT_SERVICE_ACCOUNT;
+use uplink_proto::transport::{PlatformTransport, TransportOptions};
+
+use crate::alerts::secrets::default_secret_store;
+use crate::authz::platform_authorizer;
+use crate::cli::RunOptions;
+use crate::host::AgentHost;
+use crate::logging::{self, LoggingConfig};
+use crate::run::{endpoint, runtime, wait_for_termination};
+use crate::runtime::{PillarFactories, Runtime, RuntimeConfig};
+
+fn notify(states: &[NotifyState<'_>]) {
+    if let Err(err) = sd_notify::notify(states) {
+        tracing::warn!(%err, "sd_notify failed");
+    }
+}
+
+pub fn run(options: RunOptions) -> anyhow::Result<()> {
+    let log_dir = options
+        .log_dir
+        .clone()
+        .unwrap_or_else(logging::service_log_dir);
+    // stdout goes to the journal; files give rotation/retention independent
+    // of journald configuration.
+    let (_guard, log_control) = logging::init(&LoggingConfig {
+        stdout: true,
+        log_dir: Some(log_dir),
+        level: options.log_level.unwrap_or(LogLevel::Info),
+    })?;
+
+    runtime()?.block_on(async {
+        let socket_group = options
+            .socket_group
+            .clone()
+            .unwrap_or_else(|| AGENT_SERVICE_ACCOUNT.to_string());
+        let endpoint = endpoint(&options);
+        let transport = PlatformTransport::new(TransportOptions {
+            unix_socket_group: Some(socket_group.clone()),
+            ..TransportOptions::default()
+        });
+        let builder = AgentHost::builder()
+            .authorizer(platform_authorizer(Some(&socket_group)))
+            .log_control(Arc::clone(&log_control));
+        let started = async {
+            Runtime::open(
+                RuntimeConfig::resolve_with_override(
+                    PrivilegeMode::Privileged,
+                    options.data_dir.clone(),
+                )?,
+                default_secret_store()?,
+            )
+            .await?
+            .start(builder, PillarFactories::platform(), &transport, &endpoint)
+            .await
+        };
+        let running = match started.await {
+            Ok(running) => running,
+            Err(err) => {
+                notify(&[NotifyState::Status(&format!("failed to start: {err:#}"))]);
+                return Err(err);
+            }
+        };
+        notify(&[NotifyState::Ready, NotifyState::Status("serving ipc")]);
+
+        let watchdog = sd_notify::watchdog_enabled().map(|timeout| {
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(timeout / 2);
+                loop {
+                    ticker.tick().await;
+                    notify(&[NotifyState::Watchdog]);
+                }
+            })
+        });
+
+        wait_for_termination().await?;
+        notify(&[NotifyState::Stopping]);
+        if let Some(watchdog) = watchdog {
+            watchdog.abort();
+        }
+        running.shutdown().await
+    })
+}
