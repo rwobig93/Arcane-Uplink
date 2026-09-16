@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use uplink_core::collector::CollectorHealth;
 use uplink_proto::agent;
 use uplink_proto::client::{Connection, ConnectionConfig};
 use uplink_proto::installs;
@@ -670,13 +671,6 @@ impl Xtask {
         result
     }
 
-    /// Marker a collector uses in its health reason while it has started but
-    /// has not completed its first sample (`STARTING_REASON` in
-    /// `crates/uplink-collectors/src/resources/service.rs`). Matched on the
-    /// rendered health because xtask depends only on `uplink-proto`, not on
-    /// `uplink-core` where `CollectorHealth` lives.
-    const STARTING_MARKER: &str = "starting:";
-
     async fn smoke_status(connection: &Connection) -> Result<agent::AgentStatus> {
         let response = connection
             .request(&agent::Command::Read(agent::ReadCommand::Status))
@@ -689,11 +683,17 @@ impl Xtask {
     }
 
     /// Names of the collectors that have started but have no first sample yet.
+    ///
+    /// Matches the real `CollectorHealth::Starting` variant (item 4-10) -
+    /// `uplink-proto`'s `agent::CollectorStatus::health` field is the actual
+    /// `uplink_core::collector::CollectorHealth` type, so this is a
+    /// compile-time-checked variant match, not a string comparison against a
+    /// rendered reason.
     fn smoke_pending(status: &agent::AgentStatus) -> Vec<String> {
         status
             .collectors
             .iter()
-            .filter(|collector| format!("{:?}", collector.health).contains(Self::STARTING_MARKER))
+            .filter(|collector| matches!(collector.health, CollectorHealth::Starting))
             .map(|collector| collector.name.clone())
             .collect()
     }

@@ -6,6 +6,11 @@
 //! are columns; protocol, port, mode, resolved address, sent/received
 //! counts, failure message and hop rDNS/AS name/country are `details_json`.
 //! Protocol, mode and failure kind are caller-chosen labels.
+//!
+//! Migration 0006 adds `hops.last_rtt_ms` as a column (same tier as the
+//! other RTT/jitter columns) and hop enrichment's lat/lon/city into the
+//! existing `details_json` blob alongside rDNS/AS name/country - no new
+//! column, since they are rendered, not filtered/sorted/charted.
 
 use std::net::IpAddr;
 
@@ -31,13 +36,18 @@ pub struct PingSummaryRow {
     pub jitter_ms: Option<f64>,
 }
 
-/// ASN/GeoIP/rDNS context for a hop.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// ASN/GeoIP/rDNS context for a hop. `lat`/`lon`/`city` are `None` for the
+/// same addresses `asn`/`country` are: never looked up (private/bogon) or
+/// no database - never `0.0`.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct HopEnrichmentRow {
     pub rdns: Option<String>,
     pub asn: Option<u32>,
     pub as_name: Option<String>,
     pub country: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub city: Option<String>,
 }
 
 /// Statistics for one TTL of a path trace.
@@ -52,6 +62,9 @@ pub struct HopRow {
     pub rtt_avg_ms: Option<f64>,
     pub rtt_max_ms: Option<f64>,
     pub jitter_ms: Option<f64>,
+    /// The mtr-style "Last" RTT - the most recent answered probe at this
+    /// TTL, distinct from the rolling min/avg/max. `None` when unanswered.
+    pub last_rtt_ms: Option<f64>,
     pub enrichment: Option<HopEnrichmentRow>,
 }
 
@@ -116,6 +129,12 @@ struct EnrichmentDetails {
     rdns: Option<String>,
     as_name: Option<String>,
     country: Option<String>,
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lon: Option<f64>,
+    #[serde(default)]
+    city: Option<String>,
 }
 
 #[derive(Clone)]
@@ -147,6 +166,9 @@ impl ProbesRepo {
                         rdns: e.rdns.clone(),
                         as_name: e.as_name.clone(),
                         country: e.country.clone(),
+                        lat: e.lat,
+                        lon: e.lon,
+                        city: e.city.clone(),
                     }),
                 })
             })
@@ -179,8 +201,8 @@ impl ProbesRepo {
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO hops
                         (probe_run_id, hop_index, address, rtt_ms, reachability, details_json,
-                         loss_pct, rtt_min_ms, rtt_max_ms, jitter_ms, asn)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                         loss_pct, rtt_min_ms, rtt_max_ms, jitter_ms, asn, last_rtt_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )?;
                 for (hop, details_json) in run.hops.iter().zip(&hop_json) {
                     stmt.execute(params![
@@ -195,6 +217,7 @@ impl ProbesRepo {
                         hop.rtt_max_ms,
                         hop.jitter_ms,
                         hop.enrichment.as_ref().and_then(|e| e.asn),
+                        hop.last_rtt_ms,
                     ])?;
                 }
                 Ok(())
@@ -229,7 +252,7 @@ impl ProbesRepo {
              ORDER BY started_unix_ms DESC, id DESC LIMIT ?4",
         )?;
         let mut hop_stmt = conn.prepare(
-            "SELECT hop_index, address, rtt_ms, loss_pct, rtt_min_ms, rtt_max_ms, jitter_ms, asn, details_json
+            "SELECT hop_index, address, rtt_ms, loss_pct, rtt_min_ms, rtt_max_ms, jitter_ms, asn, details_json, last_rtt_ms
              FROM hops WHERE probe_run_id = ?1 ORDER BY hop_index, id",
         )?;
 
@@ -378,11 +401,15 @@ impl ProbesRepo {
             rtt_avg_ms: row.get(2)?,
             rtt_max_ms: row.get(5)?,
             jitter_ms: row.get(6)?,
+            last_rtt_ms: row.get(9)?,
             enrichment: details.enrichment.map(|e| HopEnrichmentRow {
                 rdns: e.rdns,
                 asn,
                 as_name: e.as_name,
                 country: e.country,
+                lat: e.lat,
+                lon: e.lon,
+                city: e.city,
             }),
         })
     }
@@ -426,11 +453,15 @@ mod tests {
                     rtt_avg_ms: Some(0.7),
                     rtt_max_ms: Some(0.9),
                     jitter_ms: Some(0.1),
+                    last_rtt_ms: Some(0.6),
                     enrichment: Some(HopEnrichmentRow {
                         rdns: Some("gw.lan".into()),
                         asn: Some(4_200_000_000),
                         as_name: Some("Comcast".into()),
                         country: Some("US".into()),
+                        lat: Some(37.7749),
+                        lon: Some(-122.4194),
+                        city: Some("San Francisco".into()),
                     }),
                 },
                 HopRow {
@@ -443,6 +474,7 @@ mod tests {
                     rtt_avg_ms: Some(5.0),
                     rtt_max_ms: Some(5.0),
                     jitter_ms: None,
+                    last_rtt_ms: Some(5.0),
                     enrichment: Some(HopEnrichmentRow::default()),
                 },
                 HopRow {
@@ -455,6 +487,7 @@ mod tests {
                     rtt_avg_ms: None,
                     rtt_max_ms: None,
                     jitter_ms: None,
+                    last_rtt_ms: None,
                     enrichment: None,
                 },
             ],

@@ -26,4 +26,20 @@ export type ServiceCheck = {
    * Opt in to plaintext `http://` for an HTTP check.
    */
   allow_plaintext_http: boolean;
+  /**
+   * The write-only URL contract of an HTTP check (item 4-6), the same shape
+   * as `alerts::ChannelView::secret_set`.
+   *
+   * - **Read tier:** `true` on every HTTP check. `CheckKind::Http::url` then
+   *   holds only the redacted display form - scheme, host, port and path,
+   *   never userinfo or the query string, and empty when the stored URL
+   *   cannot be redacted - while the agent keeps the full URL to itself.
+   * - **`UpsertTarget`:** `true` keeps the URL already stored for this
+   *   target and ignores the `url` sent, so re-saving an edited target
+   *   without touching its URL preserves it exactly. Send `false` with a new
+   *   `url` to replace it. Refused when there is no stored HTTP URL to keep.
+   *
+   * Always `false` for a non-HTTP check.
+   */
+  url_set: boolean;
 };

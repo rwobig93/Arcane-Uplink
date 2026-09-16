@@ -32,15 +32,6 @@ use crate::service::{
     PillarParts, SettingsStore,
 };
 
-/// Health reason used between `start` and the first completed sample.
-///
-/// Reported as `Degraded`, never `Unavailable`: the sampling loop exists and
-/// its samples are already on their way to the sink, so the collector is
-/// running - it simply has no reading yet. `cargo xtask smoke` matches the
-/// `"starting:"` prefix to tell this startup state apart from steady-state
-/// health, so keep the prefix if the wording changes.
-pub const STARTING_REASON: &str = "starting: no sample recorded yet";
-
 fn now_unix_ms() -> UnixMs {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -188,6 +179,9 @@ impl ResourceRuntime {
             CollectorHealth::Healthy => {
                 tracing::info!(collector = self.name, "resources collector healthy")
             }
+            CollectorHealth::Starting => {
+                tracing::info!(collector = self.name, "resources collector starting")
+            }
             CollectorHealth::Degraded { reason } => {
                 tracing::warn!(collector = self.name, %reason, "resources collector degraded")
             }
@@ -219,13 +213,13 @@ impl ResourceRuntime {
         // from here on the loop exists and its samples are on their way to
         // the sink, so the initial "not started" would be a lie - it was
         // read as one by `cargo xtask smoke` for the whole ~2s first tick of
-        // the Windows sampler (item 4-9). `Degraded` rather than
+        // the Windows sampler (item 4-9). `Starting` rather than
         // `Unavailable` because the collector *is* running and will produce
-        // data; it just has no reading yet. The first completed tick
-        // replaces this with that tick's own outcome.
-        self.set_health(CollectorHealth::Degraded {
-            reason: STARTING_REASON.to_string(),
-        });
+        // data; it just has no reading yet, and rather than `Degraded`
+        // because that transient state is not itself a limitation to
+        // recognise by matching a reason string (item 4-10). The first
+        // completed tick replaces this with that tick's own outcome.
+        self.set_health(CollectorHealth::Starting);
         *task = Some(tokio::spawn(async move {
             loop {
                 let settings = runtime.load_settings().await;

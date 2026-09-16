@@ -30,8 +30,8 @@ agent-load windows (the latter is the harness's own load generator).
 
 | Metric | Budget | Measured (median) | Spread | Machine state | Pass/fail |
 |---|---|---|---|---|---|
-| Store writer, 2000 series/s (debug) | <=2% | **8.60%** | 8.18-8.64% | idle, NVMe | **FAIL** (4.3x) |
-| Store writer, 2000 series/s (release) | <=2% | **6.77%** | 6.71-6.85% | idle, NVMe | **FAIL** (3.4x) |
+| Store writer, 2000 series/s (debug) | <=2% | **8.60%** (4-4, before item 4-7; not re-measured) | 8.18-8.64% | idle, NVMe | **FAIL** (4.3x) |
+| Store writer, 2000 series/s (release) | <=2% | **3.03%** after item 4-7 (batched `insert_samples` + `wal_autocheckpoint` 10,000 pages); was **6.77%** at 4-4 | 3.02-3.04% (4-4: 6.71-6.85%) | no cargo/rustc running (checked before, during and after each run), VS Code using ~1.3 cores, machine-wide CPU median ~7%, NVMe; the pre-4-7 build (`0a5168b`) re-run interleaved under the same conditions gave 7.23% (7.19-7.76%) | **FAIL** (1.5x; was 3.4x) - 4-4's per-row diagnosis corrected to WAL checkpoint frequency, see [`temp/finished/4-7-store-writer-batched-samples.md`](../../temp/finished/4-7-store-writer-batched-samples.md) |
 | Agent idle CPU | <=1% | **2.395% of one core** (0.075% of 32 cores) | 2.289-2.472% | idle, unelevated | **FAIL** vs one core / pass vs whole machine - see note |
 | Agent idle RSS | <=80 MB | **74.5 MB** | 74.3-74.9 MB | idle, unelevated | **PASS** (7% headroom) |
 | Agent under local load, CPU | (no budget; 1 Gbps budget is <=3%) | **2.744% of one core** | 2.672-2.916% | 40 churn processes + loopback TCP | not the budget scenario |
@@ -68,31 +68,44 @@ inflated by the concurrent build load (as 2-12 suspected), and on an idle machin
 debug figure settles at 8.60% - still above the 1-2 baseline's claimed ~6-7.5% and
 4.3x over budget. The budget is missed regardless of build profile.
 
-### Diagnosis: per-row overhead, not disk and not codegen
+### Diagnosis: corrected by item 4-7 - WAL checkpoint frequency dominated, not per-row overhead
 
-The previous conclusion (item 1-2) was "disk-commit-latency bound". The evidence does
-not support that on this hardware:
+**4-4's original claim below - "per-row overhead (boxed closure, oneshot ack, uncached
+`execute`), not disk and not codegen" - is superseded.** Targeted timing in item 4-7
+(raw rusqlite on the real schema/pragmas, timing `execute` and `commit` separately)
+found the per-row machinery cost ~0.15us/row, the uncached statement ~3us/row, and the
+SQL itself ~1us/row - all minor. Full harness and numbers in
+[`temp/finished/4-7-store-writer-batched-samples.md`](../../temp/finished/4-7-store-writer-batched-samples.md).
 
-- **Not codegen-bound.** Release is only 1.27x faster than debug (6.77% vs 8.60%).
-  Optimizing all Rust away leaves the miss essentially intact.
-- **Not commit/fsync-bound.** At `BatchConfig::max_rows` = 500, 7.2M rows commit in
-  14,400 transactions. The release run takes 242s, i.e. ~16.8 ms per transaction -
-  orders of magnitude slower than an NVMe fsync, so commits are not where the time
-  goes.
-- **Per-row cost dominates.** 29,787 rows/s is ~33.6 us per row. Each row currently
-  costs one boxed closure, one `oneshot` ack channel, one mpsc send, and one
-  `tx.execute(sql)` - and `rusqlite`'s `execute` re-prepares the SQL statement every
-  call rather than using a cached prepared statement.
-
-This is a real product path, not a benchmark artifact: `StoreMetricSink::record`
-(`crates/uplink-agent/src/runtime/persistence/metrics.rs:92`) also spawns one
-`insert_sample` per sample.
-
-**The one change most likely to fix it:** batch rows inside a single write op using a
-cached prepared statement - route `StoreMetricSink::record` through the existing
-batched `MetricsRepo::insert_samples(Vec<Sample>)` (one closure and one
-`prepare_cached` statement for N samples) instead of one closure/ack/`execute` per
-sample. Raising `max_rows` alone will not help, because commits are not the limiter.
+- **Commit was dominated by SQLite's default WAL checkpoint, not fsync.** `samples_raw`
+  is `WITHOUT ROWID` clustered by `(series_id, ts)`, so a 500-row commit dirties ~500
+  leaf pages and appends ~500 WAL frames - enough that the default 1,000-page
+  `wal_autocheckpoint` fired almost every other commit, copying and syncing ~1,000
+  pages each time. 4-4 was right that the 16.8 ms/transaction figure was too slow for a
+  bare NVMe fsync, but wrong about the cause: each transaction was carrying a
+  checkpoint's worth of page copies plus two syncs, not per-row Rust overhead.
+- **4-4's proposed fix (batching alone, no checkpoint change) measured 4.92% of one
+  core** at full scale (7.2M rows, `prepare_cached`, 2000 rows/tx) - a real
+  improvement, but 2.4x over the 2% budget, so batching was necessary but not
+  sufficient.
+- **The shipped fix** - batch per tick with rows counted toward
+  `BatchConfig::max_rows`, plus raising `wal_autocheckpoint` to 10,000 pages -
+  measured **3.03% median (3.02-3.04%)** against a re-measured 7.23% (7.19-7.76%)
+  baseline, a 2.4x reduction. Still **FAILS** the 2% budget (1.5x).
+- **Trade-off taken:** under `synchronous = NORMAL`, a power loss or OS crash can lose
+  more uncheckpointed commits - the window grew from ~1,000 to ~10,000 pages,
+  estimated (not measured) at ~3 minutes of telemetry instead of ~20s at the agent's
+  sampling rate. The `-wal` file also grows to ~40 MB before it recycles.
+- **Remaining levers, pending a decision** (each spends more of the budget; none of
+  these is shipped):
+  1. 8 MB writer cache - measured 2.30% (with the 10,000-page checkpoint), adds up to
+     ~6 MB of agent RSS.
+  2. 20,000-page checkpoint - measured 2.19%, doubles the WAL (~80 MB) and the
+     power-loss window.
+  3. Both combined - not measured, probably lands just under 2%.
+  4. A time-bucketed schema migration clustering `samples_raw` by time instead of
+     `(series_id, ts)` - the only lever that removes the one-page-per-row write, but it
+     changes `query_series`'s query plan.
 
 ## Correction (2026-09-16): "the agent persisted zero rows" was a harness artifact, not a defect
 
@@ -223,7 +236,7 @@ Note for whoever runs these: no UI binary is currently built (`cargo xtask build
 
 | Item | File | Approach |
 |---|---|---|
-| Store writer throughput | `temp/todo/4-7-store-writer-batched-samples.md` | Route `StoreMetricSink::record` through batched `MetricsRepo::insert_samples` with a `prepare_cached` statement; re-run `bench_writer` against the 2% budget |
+| Store writer throughput | `temp/finished/4-7-store-writer-batched-samples.md` | **Partially done** - batched `insert_samples` (row-weighted `max_rows`) plus `wal_autocheckpoint` 10,000 pages shipped, 3.03% median, down from 7.23%; still fails the 2% budget (1.5x). Pending decision on the remaining levers: 8 MB writer cache (2.30%), 20,000-page checkpoint (2.19%), both combined (not measured), or a time-bucketed schema migration |
 | ~~Agent persists no samples~~ | `temp/finished/4-8-agent-sampler-health-visibility.md` | **Done** - was a harness measurement artifact, not a product defect; see the correction above. 4-8 also fixed a real (different) silent-degraded-health bug it found along the way |
 | Agent idle CPU budget basis | (decision, no file) | Define whether "<=1% CPU" means one core or the whole machine, then re-judge the 2.395% reading |
 | Database growth steady-state | (this doc, no file yet) | Raw growth rate is now measured (3.48 MB/h median, see above); a valid <=500MB verdict still needs a run long enough for `uplink-store`'s retention/size-cap job to engage |

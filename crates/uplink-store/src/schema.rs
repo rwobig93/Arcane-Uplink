@@ -27,6 +27,7 @@ fn migrations() -> &'static Migrations<'static> {
                 "../migrations/0004_series_metadata_null_identity.sql"
             )),
             M::up(include_str!("../migrations/0005_phase3_backend_gaps.sql")),
+            M::up(include_str!("../migrations/0006_geo_asn_last_rtt.sql")),
         ])
     })
 }
@@ -40,11 +41,30 @@ pub(crate) fn apply_common_pragmas(conn: &Connection) -> Result<(), StoreError> 
     Ok(())
 }
 
+/// WAL pages the writer lets accumulate before SQLite checkpoints them back
+/// into the main file (SQLite's default is 1000).
+///
+/// `samples_raw` is clustered by `(series_id, ts)`, so every sample dirties
+/// its own series' leaf page: a commit of N samples across N series appends
+/// ~N pages to the WAL. At the default threshold nearly every commit of a
+/// busy writer also ran a checkpoint that copied and synced ~1000 pages,
+/// which was most of the store writer's cost (item 4-7). A larger threshold
+/// checkpoints less often, and each checkpoint copies a hot page once however
+/// many commits rewrote it.
+///
+/// Costs, both bounded by this value: the `-wal` file grows to ~40 MB before
+/// it is recycled (the retention job's TRUNCATE checkpoint still shrinks it),
+/// and under `synchronous = NORMAL` the commits a power loss or OS crash can
+/// roll back span up to this many pages instead of ~1000. Commits remain
+/// durable across an agent crash, and the database stays consistent.
+pub(crate) const WAL_AUTOCHECKPOINT_PAGES: u32 = 10_000;
+
 /// Opens the single writer connection: sets WAL mode (persisted in the db
 /// file, so reader connections opened afterwards pick it up automatically),
 /// `synchronous = NORMAL` (the recommended pairing with WAL - full durability
 /// on power loss is traded for throughput, acceptable for telemetry data),
-/// then applies all migrations.
+/// the checkpoint threshold [`WAL_AUTOCHECKPOINT_PAGES`], then applies all
+/// migrations.
 ///
 /// WAL mode requires the database file to live on a filesystem with normal
 /// POSIX/Win32 locking semantics; avoid network-mounted paths (SMB/NFS) for
@@ -55,6 +75,7 @@ pub(crate) fn open_writer_connection(db_path: &std::path::Path) -> Result<Connec
     apply_common_pragmas(&conn)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)?;
     migrations().to_latest(&mut conn)?;
     Ok(conn)
 }
@@ -97,6 +118,16 @@ mod tests {
                 .expect("query sqlite_master");
             assert!(exists, "expected migrations to create table `{table}`");
         }
+    }
+
+    #[test]
+    fn the_writer_checkpoints_at_the_configured_wal_threshold() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = open_writer_connection(&dir.path().join("store.db")).expect("open writer");
+        let pages: u32 = conn
+            .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+            .expect("read wal_autocheckpoint");
+        assert_eq!(pages, WAL_AUTOCHECKPOINT_PAGES);
     }
 
     #[test]
@@ -466,6 +497,116 @@ mod tests {
             .await
             .expect("upsert after upgrade"),
             1
+        );
+    }
+
+    /// A database at 0005 holding pre-existing `network_flows_1m` and
+    /// `hops` rows (no geo/ASN/last_rtt columns yet) upgrades without
+    /// losing them: the new columns read back `None`, never `0`/`0.0`, and
+    /// both repos accept a fresh enriched write afterwards. Fails if 0006
+    /// is removed from [`migrations`].
+    #[tokio::test]
+    async fn upgrading_a_0005_database_with_existing_rows_preserves_them_and_applies_0006() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use crate::query::{RowQuery, TimeRange};
+        use crate::repos::network::{EndpointEnrichmentRow, FlowKey, FlowRow};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        {
+            let mut conn = Connection::open(&db_path).expect("open fresh db");
+            apply_common_pragmas(&conn).expect("pragmas");
+            Migrations::new(vec![
+                M::up(include_str!("../migrations/0001_init.sql")),
+                M::up(include_str!(
+                    "../migrations/0002_actions_log_rule_outcome.sql"
+                )),
+                M::up(include_str!("../migrations/0003_pillar_repositories.sql")),
+                M::up(include_str!(
+                    "../migrations/0004_series_metadata_null_identity.sql"
+                )),
+                M::up(include_str!("../migrations/0005_phase3_backend_gaps.sql")),
+            ])
+            .to_latest(&mut conn)
+            .expect("apply 0001..0005 only");
+            conn.execute_batch(
+                "INSERT INTO app_identity (id, exe_path, first_seen_unix_ms, last_seen_unix_ms)
+                     VALUES ('app-1', '/usr/bin/app', 1, 2);
+                 INSERT INTO network_flows_1m
+                     (app_identity_id, bucket_start_unix_ms, remote_ip, remote_host, remote_port, proto, bytes_sent, bytes_recv, connection_count)
+                     VALUES ('app-1', 60000, '93.184.216.34', 'example.com', 443, 'tcp', 100, 200, 3);
+                 INSERT INTO probe_runs
+                     (target_id, started_unix_ms, finished_unix_ms, latency_ms, success, error_kind, details_json, loss_pct, rtt_min_ms, rtt_max_ms, jitter_ms)
+                     VALUES ('t1', 2000, 2050, 12.5, 1, NULL,
+                             '{\"resolved_address\":null,\"protocol\":\"icmp\",\"port\":null,\"mode\":\"privileged\",\"sent\":1,\"received\":1,\"failure_message\":null}',
+                             0.0, 12.5, 12.5, NULL);
+                 INSERT INTO hops
+                     (probe_run_id, hop_index, address, rtt_ms, reachability, details_json, loss_pct, rtt_min_ms, rtt_max_ms, jitter_ms, asn)
+                     VALUES (last_insert_rowid(), 1, '10.0.0.1', 1.5, 'reachable', '{\"sent\":1,\"received\":1,\"enrichment\":null}', 0.0, 1.5, 1.5, NULL, NULL);",
+            )
+            .expect("insert 0005-shaped rows");
+        }
+
+        let store = crate::test_support::open_test_store_at(&db_path).await;
+        let all = RowQuery::new(TimeRange::from_unix_ms(0, 200_000), 100);
+
+        let flows = store.network().query_flows(all, None).expect("flows");
+        assert_eq!(flows.len(), 1);
+        assert_eq!(
+            flows[0].enrichment, None,
+            "a pre-0006 row has no enrichment to report, not an empty-but-present record"
+        );
+
+        let runs = store.probes().query_runs("t1", all).expect("runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].hops[0].last_rtt_ms, None,
+            "a pre-0006 hop has no last_rtt_ms to report"
+        );
+
+        // A fresh, fully enriched write after the upgrade exercises the new
+        // columns end-to-end on the migrated database.
+        store
+            .network()
+            .accumulate(vec![FlowRow {
+                key: FlowKey {
+                    app_identity_id: "app-1".into(),
+                    bucket_start_unix_ms: 120_000,
+                    proto: "tcp".into(),
+                    remote_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+                    remote_port: Some(443),
+                },
+                remote_host: None,
+                remote_host_source: None,
+                bytes_sent: Some(10),
+                bytes_recv: Some(20),
+                connection_count: 1,
+                enrichment: Some(EndpointEnrichmentRow {
+                    country_code: Some("AU".into()),
+                    asn: Some(13_335),
+                    asn_org: Some("Cloudflare".into()),
+                    city: Some("Sydney".into()),
+                    lat: Some(-33.8688),
+                    lon: Some(151.2093),
+                }),
+            }])
+            .await
+            .expect("post-upgrade accumulate");
+        let flows = store
+            .network()
+            .query_flows(all, None)
+            .expect("flows after upgrade");
+        let new_row = flows
+            .iter()
+            .find(|r| r.key.bucket_start_unix_ms == 120_000)
+            .expect("newly written bucket");
+        assert_eq!(
+            new_row
+                .enrichment
+                .as_ref()
+                .and_then(|e| e.country_code.as_deref()),
+            Some("AU")
         );
     }
 

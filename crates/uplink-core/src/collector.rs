@@ -22,9 +22,21 @@ pub enum PrivilegeMode {
 
 /// Health of a single collector, reported to the UI and used by the alert
 /// rules engine (item 1-3) to decide whether a data gap is expected.
+///
+/// Additive, serde-compatible with the pre-4-10 three-variant shape: adding a
+/// new unit variant to an externally-tagged enum does not change how the
+/// existing variants serialise, so older `Healthy`/`Degraded`/`Unavailable`
+/// payloads still deserialise unchanged (see `legacy_payloads_still_deserialise`
+/// below).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CollectorHealth {
     Healthy,
+    /// Running (`start()` has returned and the sampling loop exists), but no
+    /// tick has completed yet. Distinct from `Degraded` so nothing has to
+    /// recognise this transient state by matching a reason string; distinct
+    /// from `Unavailable` because the collector *is* running and will
+    /// produce data.
+    Starting,
     /// Running, but with reduced fidelity or a known limitation.
     Degraded {
         reason: String,
@@ -213,5 +225,117 @@ mod tests {
         assert!(snapshot
             .iter()
             .all(|(_, health)| matches!(health, CollectorHealth::Unavailable { .. })));
+    }
+
+    /// Adding `Starting` (item 4-10) must not change how the three original
+    /// variants serialise: an externally tagged enum's existing variants are
+    /// unaffected by a new unit variant, so payloads written before this
+    /// variant existed still deserialise. `Starting` itself round-trips too.
+    #[test]
+    fn legacy_payloads_still_deserialise() {
+        assert_eq!(
+            serde_json::from_str::<CollectorHealth>("\"Healthy\"").unwrap(),
+            CollectorHealth::Healthy
+        );
+        assert_eq!(
+            serde_json::from_str::<CollectorHealth>(
+                r#"{"Degraded":{"reason":"connections only"}}"#
+            )
+            .unwrap(),
+            CollectorHealth::Degraded {
+                reason: "connections only".to_string()
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<CollectorHealth>(r#"{"Unavailable":{"reason":"not started"}}"#)
+                .unwrap(),
+            CollectorHealth::Unavailable {
+                reason: "not started".to_string()
+            }
+        );
+
+        let starting = serde_json::to_string(&CollectorHealth::Starting).unwrap();
+        assert_eq!(starting, "\"Starting\"");
+        assert_eq!(
+            serde_json::from_str::<CollectorHealth>(&starting).unwrap(),
+            CollectorHealth::Starting
+        );
+    }
+
+    /// Repo-wide belt-and-braces guard alongside the compile-time one: every
+    /// `match`/`matches!` on `CollectorHealth` in this codebase is exhaustive
+    /// or lists variants explicitly, so a forgotten arm fails the build
+    /// (see `resources/service.rs::set_health` and `xtask`'s
+    /// `smoke_pending`). This test additionally proves nothing in the repo
+    /// went back to recognising collector startup by matching a reason
+    /// string - the old `STARTING_REASON` constant/value this variant
+    /// replaced (item 4-10).
+    #[test]
+    fn nothing_in_the_repo_matches_startup_by_reason_string() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("uplink-core lives at <repo>/crates/uplink-core");
+
+        // `old_reason_text` is this needle itself, so this test's own file
+        // (which legitimately contains it, right here) is excluded below by
+        // path rather than by obscuring the literal.
+        let old_constant_name = "STARTING_REASON";
+        let old_reason_text = "starting: no sample recorded yet";
+        let this_file = std::path::Path::new(file!());
+
+        let mut offenders = Vec::new();
+        scan_for_needles(
+            repo_root,
+            &[old_constant_name, old_reason_text],
+            this_file,
+            &mut offenders,
+        );
+        assert!(
+            offenders.is_empty(),
+            "found the old startup reason-string marker in: {offenders:?}"
+        );
+    }
+
+    fn scan_for_needles(
+        dir: &std::path::Path,
+        needles: &[&str],
+        this_file: &std::path::Path,
+        offenders: &mut Vec<String>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            if path.is_dir() {
+                if matches!(
+                    file_name.as_ref(),
+                    "target" | "node_modules" | ".git" | "dist" | "build"
+                ) {
+                    continue;
+                }
+                scan_for_needles(&path, needles, this_file, offenders);
+                continue;
+            }
+            if path.ends_with(this_file) {
+                continue;
+            }
+            let is_source = matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("rs") | Some("ts") | Some("tsx")
+            );
+            if !is_source {
+                continue;
+            }
+            if let Ok(contents) = std::fs::read_to_string(&path) {
+                if needles.iter().any(|needle| contents.contains(needle)) {
+                    offenders.push(path.display().to_string());
+                }
+            }
+        }
     }
 }

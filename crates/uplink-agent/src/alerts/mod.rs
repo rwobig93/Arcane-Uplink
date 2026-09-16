@@ -29,6 +29,9 @@
 //!   (routes `Vec<Action>` to handlers, audits every attempt).
 //! - [`secrets`] - [`secrets::SecretStore`] plus its OS-keyring and
 //!   protected-file-fallback implementations.
+//! - [`channel_contract`] - [`channel_contract::WriteOnlyChannelFields`]:
+//!   channel fields that grant access (ntfy topic, server URL path, SMTP
+//!   username) are withheld at `Read` tier and kept on re-save.
 //!
 //! Outbound destinations are validated by `uplink_core::net_guard`, the guard
 //! shared with the collectors' service checks (review finding F2).
@@ -54,6 +57,7 @@
 //!   into the hub.
 //! - [`local_clock`] - agent-local time for quiet hours.
 
+pub mod channel_contract;
 pub mod engine;
 pub mod fan_in;
 pub mod lifecycle;

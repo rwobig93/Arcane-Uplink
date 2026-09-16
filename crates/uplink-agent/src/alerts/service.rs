@@ -20,6 +20,7 @@ use uplink_proto::alerts::{
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::transport::PeerCredentials;
 
+use super::channel_contract::WriteOnlyChannelFields;
 use super::lifecycle::AlertEvent;
 use super::local_clock::LocalClock;
 use super::notify::desktop::ToastSink;
@@ -79,6 +80,18 @@ pub struct AlertsHub {
 impl AlertsHub {
     /// Loads rules, channels and quiet hours from the settings store.
     pub async fn load(deps: AlertsHubDeps) -> Result<Arc<Self>, PersistError> {
+        // Strict destination policy, bounded timeouts, no redirects (F2).
+        let sender = HttpSender::production()
+            .map_err(|err| PersistError(format!("building the notifier http client: {err}")))?;
+        Self::load_with_sender(deps, sender).await
+    }
+
+    /// [`Self::load`] with the notifier sender chosen by the caller; tests use
+    /// one that may reach an in-process mock server.
+    async fn load_with_sender(
+        deps: AlertsHubDeps,
+        sender: HttpSender,
+    ) -> Result<Arc<Self>, PersistError> {
         let rules: Vec<Rule> = deps.settings.load_or_default(&Self::key(RULES)).await?;
         let configs: Vec<ChannelConfig> =
             deps.settings.load_or_default(&Self::key(CHANNELS)).await?;
@@ -86,9 +99,6 @@ impl AlertsHub {
             .settings
             .load_or_default(&Self::key(QUIET_HOURS))
             .await?;
-        // Strict destination policy, bounded timeouts, no redirects (F2).
-        let sender = HttpSender::production()
-            .map_err(|err| PersistError(format!("building the notifier http client: {err}")))?;
         let toasts = Arc::new(BroadcastToastSink::default());
         let (channels, errors) = ChannelRegistry::from_configs(
             &configs,
@@ -196,16 +206,20 @@ impl AlertsHub {
         Ok(self.settings.save_typed(&Self::key(name), value).await?)
     }
 
+    /// The `Read`-tier form of every channel: fields that grant access are
+    /// withheld (item 4-11); notifiers keep using `channel_configs`.
     fn channel_views(&self) -> Vec<ChannelView> {
         self.channel_configs
             .read()
             .iter()
-            .map(|config| ChannelView {
-                config: config.clone(),
-                secret_set: self
+            .map(|config| {
+                let secret_set = self
                     .secrets
                     .get(&config.id)
-                    .is_ok_and(|secret| secret.is_some()),
+                    .is_ok_and(|secret| secret.is_some());
+                let mut config = config.clone();
+                config.kind.redact_for_read(self.sender.guard());
+                ChannelView { config, secret_set }
             })
             .collect()
     }
@@ -325,8 +339,13 @@ impl AlertsHub {
                 self.save(RULES, &rules).await?;
                 self.pillar.set_rules(rules);
             }
-            ConfigureCommand::UpsertChannel(config) => {
+            ConfigureCommand::UpsertChannel(mut config) => {
                 let channel_id = config.id.clone();
+                let stored = self.channel_config(&channel_id);
+                config
+                    .kind
+                    .keep_stored_fields(stored.as_ref().map(|stored| &stored.kind))
+                    .map_err(|err| RemoteError::new(ErrorCode::BadRequest, err.to_string()))?;
                 self.check_destination(&config, None).await?;
                 let mut configs = self.channel_configs.read().clone();
                 match configs
@@ -538,15 +557,16 @@ impl PillarService for AlertsService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alerts::notify::gotify::TOKEN_HEADER;
     use crate::alerts::notify::webhook::WebhookNotifier;
     use crate::alerts::secrets::FileSecretStore;
     use crate::runtime::test_support::TempStore;
     use uplink_collectors::service::MemorySettingsStore;
     use uplink_core::action::ActionOutcome;
-    use uplink_proto::alerts::{ChannelKind, Comparison, RuleKind, Secret};
+    use uplink_proto::alerts::{ChannelKind, Comparison, RuleKind, Secret, SmtpTls};
     use uplink_proto::query::{EventQuery, TimeRange};
     use uplink_proto::transport::WindowsPeer;
-    use wiremock::matchers::method;
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// An interactive Windows caller; `elevated` decides whether the consent
@@ -568,15 +588,17 @@ mod tests {
         EventQuery::new(TimeRange::new(0, i64::MAX), 10)
     }
 
-    async fn hub(temp: &TempStore, settings: Arc<dyn SettingsStore>) -> Arc<AlertsHub> {
-        AlertsHub::load(AlertsHubDeps {
+    fn deps(temp: &TempStore, settings: Arc<dyn SettingsStore>) -> AlertsHubDeps {
+        AlertsHubDeps {
             persistence: StoreAlertsPersistence::new(temp.store.alerts()),
             settings,
             secrets: Arc::new(FileSecretStore::new(temp.path("secrets.json"))),
             clock: Arc::new(LocalClock::utc()),
-        })
-        .await
-        .unwrap()
+        }
+    }
+
+    async fn hub(temp: &TempStore, settings: Arc<dyn SettingsStore>) -> Arc<AlertsHub> {
+        AlertsHub::load(deps(temp, settings)).await.unwrap()
     }
 
     fn rule() -> Rule {
@@ -834,6 +856,219 @@ mod tests {
         }
     }
 
+    const TOPIC: &str = "XXTOPICXX";
+    const PATH_TOKEN: &str = "XXPATHTOKENXX";
+    const USERNAME: &str = "XXUSERNAMEXX";
+
+    /// A hub whose notifiers may reach an in-process mock server.
+    async fn sending_hub(temp: &TempStore, settings: Arc<dyn SettingsStore>) -> Arc<AlertsHub> {
+        AlertsHub::load_with_sender(deps(temp, settings), HttpSender::for_tests())
+            .await
+            .unwrap()
+    }
+
+    /// `ReadCommand::Channels`, failing if any withheld value is in it.
+    async fn read_channels(hub: &Arc<AlertsHub>) -> Vec<ChannelView> {
+        let response = AlertsService::new(hub.clone())
+            .handle(Command::Read(ReadCommand::Channels), &ctx(false))
+            .await
+            .expect("channels read");
+        let rendered = format!("{response:?}");
+        for secret in [TOPIC, PATH_TOKEN, USERNAME] {
+            assert!(
+                !rendered.contains(secret),
+                "Read tier leaked `{secret}`: {rendered}"
+            );
+        }
+        let Response::Channels(views) = response else {
+            panic!("unexpected response {response:?}");
+        };
+        views
+    }
+
+    async fn persisted_channels(settings: &Arc<dyn SettingsStore>) -> Vec<ChannelConfig> {
+        settings
+            .load_or_default(&AlertsHub::key(CHANNELS))
+            .await
+            .expect("channels decode")
+    }
+
+    async fn upsert(hub: &AlertsHub, config: ChannelConfig) -> Result<(), ErrorCode> {
+        hub.configure(ConfigureCommand::UpsertChannel(config), None)
+            .await
+            .map_err(|err| err.code)
+    }
+
+    async fn send_test(hub: &AlertsHub, channel_id: &str) {
+        hub.configure(
+            ConfigureCommand::TestChannel {
+                channel_id: channel_id.into(),
+            },
+            None,
+        )
+        .await
+        .expect("the test notification reaches the mock at the real path");
+    }
+
+    /// Item 4-11: an ntfy channel's topic and server URL path never leave at
+    /// `Read` tier, re-saving the read form keeps them exactly, replacing
+    /// works, and the notifier keeps sending to the real topic.
+    #[tokio::test]
+    async fn ntfy_topic_and_server_path_survive_a_resave_and_still_receive_notifications() {
+        let server = MockServer::start().await;
+        let temp = TempStore::open().await;
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let hub = sending_hub(&temp, settings.clone()).await;
+        let original = ChannelConfig {
+            id: "push".into(),
+            name: "Push".into(),
+            enabled: true,
+            kind: ChannelKind::Ntfy {
+                server_url: format!("{}/{PATH_TOKEN}", server.uri()),
+                server_url_set: false,
+                topic: TOPIC.into(),
+                topic_set: false,
+            },
+        };
+        assert_eq!(upsert(&hub, original.clone()).await, Ok(()));
+
+        // The read form identifies the server by its origin only.
+        let read = read_channels(&hub).await.remove(0).config;
+        assert_eq!(
+            read.kind,
+            ChannelKind::Ntfy {
+                server_url: server.uri(),
+                server_url_set: true,
+                topic: String::new(),
+                topic_set: true,
+            }
+        );
+
+        // Edit something else and re-save exactly what was read.
+        let mut edited = read.clone();
+        edited.name = "Renamed".into();
+        assert_eq!(upsert(&hub, edited).await, Ok(()));
+        let expected = ChannelConfig {
+            name: "Renamed".into(),
+            ..original.clone()
+        };
+        assert_eq!(persisted_channels(&settings).await, vec![expected.clone()]);
+        assert_eq!(hub.channel_config("push"), Some(expected));
+        Mock::given(method("POST"))
+            .and(path(format!("/{PATH_TOKEN}/{TOPIC}")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        send_test(&hub, "push").await;
+
+        // Replace the topic, keep the server URL.
+        let mut replaced = read_channels(&hub).await.remove(0).config;
+        if let ChannelKind::Ntfy {
+            topic, topic_set, ..
+        } = &mut replaced.kind
+        {
+            *topic = "rotated-topic".into();
+            *topic_set = false;
+        }
+        assert_eq!(upsert(&hub, replaced).await, Ok(()));
+        Mock::given(method("POST"))
+            .and(path(format!("/{PATH_TOKEN}/rotated-topic")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        send_test(&hub, "push").await;
+
+        // Keeping values a channel never had is refused, and nothing is saved.
+        let mut orphan = read;
+        orphan.id = "orphan".into();
+        assert_eq!(upsert(&hub, orphan).await, Err(ErrorCode::BadRequest));
+        assert_eq!(read_channels(&hub).await.len(), 1);
+    }
+
+    /// Item 4-11: the Gotify server URL path and the SMTP username are
+    /// withheld the same way; the username can be kept, replaced or cleared.
+    #[tokio::test]
+    async fn gotify_server_path_and_smtp_username_are_withheld_and_kept() {
+        let server = MockServer::start().await;
+        let temp = TempStore::open().await;
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let hub = sending_hub(&temp, settings.clone()).await;
+        let gotify = ChannelConfig {
+            id: "gotify".into(),
+            name: "Gotify".into(),
+            enabled: true,
+            kind: ChannelKind::Gotify {
+                server_url: format!("{}/{PATH_TOKEN}", server.uri()),
+                server_url_set: false,
+            },
+        };
+        let smtp_kind = |username: Option<&str>| ChannelKind::Smtp {
+            host: "127.0.0.1".into(),
+            port: 25,
+            tls: SmtpTls::None,
+            username: username.map(Into::into),
+            username_set: false,
+            from: "uplink@example.com".into(),
+            to: vec!["me@example.com".into()],
+        };
+        let mail = ChannelConfig {
+            id: "mail".into(),
+            name: "Mail".into(),
+            enabled: true,
+            kind: smtp_kind(Some(USERNAME)),
+        };
+        assert_eq!(upsert(&hub, gotify.clone()).await, Ok(()));
+        assert_eq!(upsert(&hub, mail.clone()).await, Ok(()));
+        hub.configure(
+            ConfigureCommand::SetChannelSecret {
+                channel_id: "gotify".into(),
+                secret: Secret("app-token".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let read = read_channels(&hub).await;
+        assert_eq!(
+            read[0].config.kind,
+            ChannelKind::Gotify {
+                server_url: server.uri(),
+                server_url_set: true,
+            }
+        );
+        let mut withheld = smtp_kind(None);
+        if let ChannelKind::Smtp { username_set, .. } = &mut withheld {
+            *username_set = true;
+        }
+        assert_eq!(read[1].config.kind, withheld);
+
+        // Re-saving both read forms changes nothing stored.
+        for view in &read {
+            assert_eq!(upsert(&hub, view.config.clone()).await, Ok(()));
+        }
+        assert_eq!(persisted_channels(&settings).await, vec![gotify, mail]);
+        Mock::given(method("POST"))
+            .and(path(format!("/{PATH_TOKEN}/message")))
+            .and(header(TOKEN_HEADER, "app-token"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        send_test(&hub, "gotify").await;
+
+        // Replace, then deliberately clear, the username.
+        for username in [Some("rotated-user"), None] {
+            let mut edited = read[1].config.clone();
+            edited.kind = smtp_kind(username);
+            assert_eq!(upsert(&hub, edited.clone()).await, Ok(()));
+            assert_eq!(persisted_channels(&settings).await[1], edited);
+            assert_eq!(hub.channel_config("mail"), Some(edited));
+        }
+    }
+
     /// F2: a channel whose destination the agent must not send to is refused
     /// when it is saved, not merely when it first fires.
     #[tokio::test]
@@ -846,7 +1081,9 @@ mod tests {
             enabled: true,
             kind: ChannelKind::Ntfy {
                 server_url: "http://169.254.169.254".into(),
+                server_url_set: false,
                 topic: "t".into(),
+                topic_set: false,
             },
         };
 

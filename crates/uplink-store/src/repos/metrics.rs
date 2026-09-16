@@ -106,13 +106,16 @@ impl MetricsRepo {
             .await
     }
 
-    /// Writes many samples in one batched write (last value wins per timestamp).
+    /// Writes many samples as one write with one cached statement: every
+    /// sample commits or none do, and the call resolves once they have.
+    /// Samples are applied in `samples` order, so for a repeated
+    /// `(series_id, ts)` the later sample's value is the one stored.
     pub async fn insert_samples(&self, samples: Vec<Sample>) -> Result<(), StoreError> {
         if samples.is_empty() {
             return Ok(());
         }
         self.writer
-            .submit(move |tx| {
+            .submit_rows(samples.len(), move |tx| {
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO samples_raw (series_id, ts_unix_ms, value) VALUES (?1, ?2, ?3)
                      ON CONFLICT(series_id, ts_unix_ms) DO UPDATE SET value = excluded.value",
@@ -372,5 +375,56 @@ mod tests {
             })
             .collect();
         assert_eq!(points, expected);
+    }
+
+    /// Count in equals rows out for a write larger than one writer batch,
+    /// spread over many series, and a repeated `(series_id, ts)` keeps the
+    /// value that came later in the input.
+    #[tokio::test]
+    async fn insert_samples_persists_every_sample_and_later_duplicates_win() {
+        let store = open_test_store().await;
+        let repo = store.metrics();
+        let base = from_unix_ms(1_700_000_000_000);
+        let mut ids = Vec::new();
+        for i in 0..40 {
+            ids.push(
+                repo.upsert_series("resources", None, format!("s{i}"), "gauge", None, base)
+                    .await
+                    .expect("series"),
+            );
+        }
+        let rows_per_series = 30;
+        let mut samples: Vec<Sample> = ids
+            .iter()
+            .flat_map(|&series_id| {
+                (0..rows_per_series).map(move |s| Sample {
+                    series_id,
+                    ts: base + time::Duration::seconds(s),
+                    value: s as f64,
+                })
+            })
+            .collect();
+        let distinct = samples.len();
+        assert!(distinct > crate::writer::BatchConfig::default().max_rows);
+        samples.push(Sample {
+            series_id: ids[0],
+            ts: base,
+            value: -1.0,
+        });
+        repo.insert_samples(samples).await.expect("insert");
+
+        let conn = store.reader_for_test();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM samples_raw", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(count, distinct as i64, "every distinct sample persists");
+        let first: f64 = conn
+            .query_row(
+                "SELECT value FROM samples_raw WHERE series_id = ?1 AND ts_unix_ms = ?2",
+                params![ids[0], to_unix_ms(base)],
+                |row| row.get(0),
+            )
+            .expect("duplicate row");
+        assert_eq!(first, -1.0, "the later duplicate wins");
     }
 }

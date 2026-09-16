@@ -33,7 +33,7 @@ use uplink_proto::reachability::{
     Target, TargetStatus, Topic, TraceStrategy, PILLAR,
 };
 
-use super::checks::CheckPlan;
+use super::checks::{CheckPlan, WriteOnlyUrl};
 use super::common::analysis::{destination_reached, incident_summary};
 use super::common::limits::{self, ProbeLimits};
 use super::common::scheduler::{Jitter, ProbeScheduler, SchedulerConfig};
@@ -227,12 +227,19 @@ impl ReachabilityEngine {
             .map_err(RemoteError::from)
     }
 
-    pub async fn upsert_target(&self, target: Target) -> Result<(), RemoteError> {
+    pub async fn upsert_target(&self, mut target: Target) -> Result<(), RemoteError> {
         if target.id.trim().is_empty() || target.host.trim().is_empty() {
             return Err(RemoteError::new(
                 ErrorCode::BadRequest,
                 "reachability targets need a non-empty id and host",
             ));
+        }
+        // Read responses never carry a check's full URL (item 4-6), so an
+        // edit that left it untouched says so with `url_set`, and the stored
+        // URL is restored before anything validates or persists the target.
+        if let Some(check) = &mut target.check {
+            let stored = self.target(&target.id).and_then(|stored| stored.check);
+            check.keep_stored_url(stored.as_ref())?;
         }
         // Probe volume is bounded here, at the configure boundary, for *every*
         // target - a plain ping/trace target was previously validated nowhere
@@ -284,13 +291,21 @@ impl ReachabilityEngine {
         self.lock().targets.get(target_id).cloned()
     }
 
+    /// A target's `Read`-tier status. Its service check URL is redacted here,
+    /// at the only place a status is built, so no reader - IPC, the local REST
+    /// API or an in-process consumer - can receive it in full (item 4-6).
+    /// Execution reads the unredacted target through [`Self::target`].
     fn status_of(state: &EngineState, target: &Target) -> TargetStatus {
-        TargetStatus {
+        let mut status = TargetStatus {
             target: target.clone(),
             state: state.analyzer.state(&target.id),
             consecutive_failures: state.analyzer.consecutive_failures(&target.id),
             last_run: state.last_runs.get(&target.id).cloned(),
+        };
+        if let Some(check) = &mut status.target.check {
+            check.redact_for_read();
         }
+        status
     }
 
     pub fn statuses(&self) -> Vec<TargetStatus> {

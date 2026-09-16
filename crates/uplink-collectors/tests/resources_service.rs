@@ -168,14 +168,14 @@ async fn a_running_collector_never_reports_not_started_while_its_samples_persist
 
     collector.start().await.expect("the collector starts");
     // `start()` has returned, so the sampling loop exists and its samples are
-    // on their way to the sink. Nothing may claim it has not started.
-    match collector.health() {
-        CollectorHealth::Unavailable { reason } => panic!(
-            "a started collector reported Unavailable {{ reason: {reason:?} }} - \
-             it is running and about to sample"
-        ),
-        health => assert_ne!(health, CollectorHealth::Healthy, "no tick has happened yet"),
-    }
+    // on their way to the sink. Nothing may claim it has not started, and
+    // (item 4-10) this is the real `Starting` variant, not a `Degraded`
+    // reason string a caller has to recognise by matching text.
+    assert_eq!(
+        collector.health(),
+        CollectorHealth::Starting,
+        "a started collector before its first tick reports Starting"
+    );
 
     let health = wait_for(&collector, CollectorHealth::Healthy).await;
     assert_eq!(

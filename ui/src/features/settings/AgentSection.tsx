@@ -10,14 +10,16 @@ import { useConnectionStatus } from "../../app/store/connectionStatus";
 
 const LOG_LEVELS: LogLevel[] = ["Error", "Warn", "Info", "Debug", "Trace"];
 
-function healthTone(health: CollectorHealth): "success" | "warning" | "danger" {
+function healthTone(health: CollectorHealth): "success" | "warning" | "danger" | "info" {
   if (health === "Healthy") return "success";
+  if (health === "Starting") return "info";
   if (typeof health === "object" && "Degraded" in health) return "warning";
   return "danger";
 }
 
 function healthLabel(health: CollectorHealth): string {
   if (health === "Healthy") return "Healthy";
+  if (health === "Starting") return "Starting...";
   if (typeof health === "object" && "Degraded" in health)
     return `Degraded: ${health.Degraded.reason}`;
   if (typeof health === "object" && "Unavailable" in health)
@@ -68,6 +70,7 @@ export function AgentSection() {
                   <StatusGlyph
                     tone={healthTone(c.health)}
                     label={`${c.name}: ${healthLabel(c.health)}`}
+                    pulse={c.health === "Starting"}
                   />
                 </li>
               ))}

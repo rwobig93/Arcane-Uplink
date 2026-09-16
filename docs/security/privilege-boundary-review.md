@@ -214,6 +214,122 @@ What this does *not* claim: the elevation requirement is a Windows-only second g
 not by adding a second Linux prompt. A caller with no peer credentials (`peer: None`, i.e. an
 in-process backend) is refused for `Egress`.
 
+### F5 (high, unelevated) Service check URLs are returned in full to any `Read`-tier caller
+
+Found 2026-09-15 (item 5-4), tracked as item 4-6. `ReadCommand::Targets` and `ReadCommand::Target`
+returned each `TargetStatus` with the stored `Target` cloned verbatim
+(`crates/uplink-collectors/src/reachability/service.rs:287`, `:595` at `0a5168b`), so
+`ServiceCheck.kind` `CheckKind::Http { url }` (`crates/uplink-proto/src/reachability.rs:217`) left
+the agent exactly as saved - query-string tokens included - to every admitted IPC client and to
+the local REST API's `/v1/reachability` resource, which issues the same `Targets` command
+(`crates/uplink-agent/src/runtime/read_source.rs`). The egress guard already refuses
+`user:password@` on save, but a URL persisted by an older build or written straight into the
+settings store was returned with its credentials too. Same class as F1: a secret readable back
+through a `Read`-tier response. The incident report model already excluded `ServiceCheck` for this
+reason (`crates/uplink-agent/src/runtime/reports.rs`); the read commands did not.
+
+Status: **resolved 2026-09-16** (item 4-6). Decision: the check URL is treated like a channel
+secret, because the edit form does not need the full URL to be usable - it needs to identify the
+target and to not lose the URL on re-save. Read-tier responses carry `SafeUrl::redacted` (scheme,
+host, port, path) plus a new additive `ServiceCheck::url_set` flag
+(`crates/uplink-proto/src/reachability.rs:264`, `#[serde(default)]`, legacy round-trip test
+`service_checks_written_before_url_set_still_deserialise`). The `WriteOnlyUrl` trait
+(`crates/uplink-collectors/src/reachability/checks/url_contract.rs`) holds both directions:
+
+- `redact_for_read` runs where every `TargetStatus` is built (`ReachabilityEngine::status_of`,
+  `service.rs:298`), so IPC, the local REST API and any in-process reader get the same redacted
+  form. It mints the `SafeUrl` through the check's own guard policy
+  (`CheckPlan::destination_policy`); a stored URL the guard refuses - embedded credentials -
+  fails closed to an empty string rather than being rendered another way. Execution and the
+  condition DSL still read the unredacted target (`ReachabilityEngine::target`, `CheckPlan::compile`).
+- `keep_stored_url` runs first in `upsert_target` (`service.rs:242`): `url_set: true` restores the
+  stored URL byte for byte and ignores the `url` sent, `false` replaces it, and keeping a URL that
+  is not stored is `BadRequest`. The flag never persists. Clearing is explicit - changing the
+  check kind or removing the check.
+
+The UI form (`ui/src/features/reachability/lib/checkForm.ts`, `components/CheckFields.tsx`) shows
+the redacted form with "Replace URL", mirroring the channel secret form, and never echoes the
+display form back. Regression tests: `crates/uplink-agent/tests/read_tier_url_redaction.rs`
+(IPC `Targets`/`Target` and the live local REST API body carry no userinfo or query; edit-and-resave
+preserves the persisted URL exactly; replace and explicit clear), the `url_contract` unit tests,
+and the `checkForm`/`CheckFields` Vitest cases. Each was revert-checked.
+
+Residual: the path is kept by design, so a secret embedded in a URL *path* (for example
+`/hooks/<token>`) is still visible at `Read` tier. Neighbour audit, not changed here:
+`Target.host` and a check's `conditions` are returned verbatim as the target's identity and its
+user-authored rules, and `host` is not refused when it is URL-shaped; the `alerts` pillar's
+`ChannelView` returns ntfy `server_url`/`topic`, Gotify `server_url` and SMTP `username` verbatim
+(`crates/uplink-proto/src/alerts.rs:234`), where a public ntfy topic acts as a bearer capability and
+a server URL may carry a query token - that pillar is not on the local REST API. Tracked and
+resolved as F6.
+
+### F6 (high, unelevated) Alert channel fields that grant access are returned to any `Read`-tier caller
+
+Found 2026-09-16 by the F5 neighbour audit, tracked as item 4-11. `ReadCommand::Channels` built each
+`ChannelView` from the stored `ChannelConfig` cloned verbatim (`crates/uplink-agent/src/alerts/service.rs:199`
+at `0a5168b`), so every admitted IPC client received the ntfy `topic`, the full ntfy and Gotify
+`server_url` and the SMTP `username`. On a public ntfy server the topic name is the only access
+control: anyone who learns it can subscribe to or publish on the channel. A server URL can carry a
+reverse-proxy capability in its path or credentials in its userinfo, and an SMTP username is half of
+the credential pair (an API key id on several providers). Same class as F1 and F5. The keyring
+secrets themselves (webhook/Discord/Slack URL, ntfy/Gotify token, SMTP password) were already
+write-only. The `alerts` pillar is not a local REST API resource
+(`crates/uplink-agent/src/runtime/read_source.rs`), so exposure was IPC `Read` tier only.
+
+Status: **resolved 2026-09-16** (item 4-11). Classification, conservative where a field could grant
+access:
+
+| Kind | Field | `Read` tier | Reason |
+|---|---|---|---|
+| Webhook, Discord, Slack | URL | `secret_set` only (unchanged) | the URL is the credential |
+| ntfy | `topic` | withheld, `topic_set` | bearer capability on public servers |
+| ntfy, Gotify | `server_url` | origin only (scheme, host, port), `server_url_set` | path may be a capability, userinfo a credential, query a token |
+| ntfy, Gotify | token | `secret_set` only (unchanged) | credential |
+| SMTP | `username` | withheld, `username_set` | half of the credential pair |
+| SMTP | password | `secret_set` only (unchanged) | credential |
+| SMTP | `host`, `port`, `tls`, `from`, `to` | shown | locate the relay and recipients, grant no access |
+| Desktop toast | - | - | no configuration |
+
+The fields stay in the settings store rather than moving to the keyring, which holds one secret per
+channel; they are redacted at `Read` tier with additive `#[serde(default)]` `*_set` flags on
+`ChannelKind` (`crates/uplink-proto/src/alerts.rs:240`, legacy round-trip test
+`channel_kinds_written_before_the_set_flags_still_deserialise`). The `WriteOnlyChannelFields` trait
+(`crates/uplink-agent/src/alerts/channel_contract.rs`) holds both directions, mirroring F5's
+`WriteOnlyUrl`:
+
+- `redact_for_read` runs where every `ChannelView` is built (`AlertsHub::channel_views`,
+  `service.rs:211`). The server URL origin is rendered from a `SafeUrl` minted by the notifier
+  sender's own guard, so a stored URL the guard refuses - embedded credentials - fails closed to an
+  empty string. Notifiers are still built from the unredacted `channel_configs`.
+- `keep_stored_fields` runs first in `UpsertChannel` (`service.rs:342`): a set flag restores the
+  stored value byte for byte and ignores the one sent, a cleared flag replaces it, and keeping a
+  value the channel does not have (other kind, none or empty) is `BadRequest`. The flags never
+  persist. Clearing is explicit - replacing with an empty value, or for the username, no value.
+
+The UI form (`ui/src/features/alerts/components/{ChannelForm,WriteOnlyField}.tsx`,
+`lib/channelKinds.ts`) shows the origin or "set" with a Replace action, mirroring the channel
+secret, starts from `channelForEdit` so the redacted text is never an input value and never sent
+back. Regression tests: `crates/uplink-agent/tests/alert_channel_redaction.rs` (the wired agent's
+IPC `Channels` response as a `Read`-tier caller carries no topic, path, userinfo, query or username;
+`/v1/alerts` is `404` and no local REST API resource carries them), `alerts::service::tests`
+(`ntfy_topic_and_server_path_survive_a_resave_and_still_receive_notifications` and
+`gotify_server_path_and_smtp_username_are_withheld_and_kept`: edit-and-resave keeps the persisted
+values exactly, replace and clear work, and `TestChannel` delivers to the real topic and server path
+through a mock), the `channel_contract` unit tests and the `ChannelForm` Vitest cases. Each was
+revert-checked. The local REST API assertion guards against a future exposure of `alerts`; it cannot
+fail today because that pillar is not routed.
+
+Rest of the alerts `Read` surface, audited clean: `Rules` (`RuleKind` carries series names, target
+and app identity ids, event kinds), `Alerts`/`Topic::Lifecycle` (`AlertContext` summaries and
+details come from rule names, target ids, hop addresses, app display names and package names;
+`acknowledged_by` is the acting SID or uid), `ActionsLog` (channel id plus the URL-free F1 failure
+reason; acknowledge/snooze audit rows with the actor are excluded) and `Topic::Toasts` (rule name and
+summary). Residual, not changed: Gotify skips the save-time destination check while no token is set
+(`build_notifier` requires the token before `check_url`, `crates/uplink-agent/src/alerts/notify/mod.rs:225`),
+so an unacceptable Gotify URL can be stored - it is still refused on send and when the token is set,
+and its `Read` form fails closed. The withheld values remain readable to anyone who can read the
+settings table directly (M1).
+
 ### M1 (medium, unelevated) Monitoring database and logs are readable by every local user
 
 `SECURE_DIRECTORY_SDDL` grants Built-in Users `0x1200a9` (read + execute), inherited by children
@@ -423,7 +539,8 @@ Each item below was reviewed and holds as designed.
 - **Secrets over IPC.** `Secret`'s `Debug` is redacted (`crates/uplink-proto/src/alerts.rs:270`),
   `ChannelView` reports only `secret_set` (`alerts.rs:262`, `alerts/service.rs:194`), `ChannelConfig`
   has no secret-carrying field, and the single secret-adjacent log site logs the channel id and the
-  error, not the value (`alerts/service.rs:304`). The only leak path is F1's error strings.
+  error, not the value (`alerts/service.rs:304`). The only leak path is F1's error strings. (Later
+  superseded: `ChannelConfig` did carry access-granting fields, see F6.)
 - **PawnIO IOCTL path.** Register addresses are fixed constants on the upstream module's read
   allow-list (`crates/uplink-collectors/src/resources/windows/pawnio/intel.rs:14`, `amd.rs:14`); the
   function name is length/ASCII/NUL validated and the module blob size-bounded before any

@@ -25,6 +25,7 @@ pub enum TsPrivilegeMode {
 #[ts(export, export_to = "core/")]
 pub enum TsCollectorHealth {
     Healthy,
+    Starting,
     Degraded { reason: String },
     Unavailable { reason: String },
 }

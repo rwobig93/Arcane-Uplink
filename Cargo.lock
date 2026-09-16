@@ -7449,6 +7449,7 @@ dependencies = [
  "anyhow",
  "rusqlite",
  "tokio",
+ "uplink-core",
  "uplink-proto",
 ]
 

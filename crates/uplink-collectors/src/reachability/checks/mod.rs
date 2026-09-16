@@ -29,6 +29,7 @@ pub mod http;
 pub mod tcp;
 #[cfg(feature = "https-checks")]
 pub mod tls;
+pub mod url_contract;
 
 use std::time::Duration;
 
@@ -40,7 +41,9 @@ use uplink_core::net_guard::{
     NetGuard, SafeUrl,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
-use uplink_proto::reachability::{CheckKind, ProbeFailure, ProbeFailureKind, Target};
+use uplink_proto::reachability::{CheckKind, ProbeFailure, ProbeFailureKind, ServiceCheck, Target};
+
+pub use url_contract::WriteOnlyUrl;
 
 use super::common::ProbeError;
 
@@ -55,6 +58,9 @@ pub enum CheckConfigError {
     },
     #[error(transparent)]
     Guard(#[from] GuardError),
+    /// `url_set` asked to keep a stored URL that does not exist (item 4-6).
+    #[error("there is no stored URL to keep for this check; enter the URL")]
+    NoStoredUrl,
 }
 
 impl From<CheckConfigError> for RemoteError {
@@ -82,16 +88,8 @@ impl CheckPlan {
         };
         validate_interval_secs(target.ping_interval_secs)?;
         validate_condition_count(check.conditions.len())?;
-        // The per-target opt-ins are the only way this differs from the
-        // strict policy, and neither of them reaches reserved space.
-        let mut policy = GuardPolicy::service_check().with_timeout_ms(target.timeout_ms)?;
-        if check.allow_private_networks {
-            policy = policy.with_private_networks();
-        }
-        if check.allow_plaintext_http {
-            policy = policy.with_plaintext_http();
-        }
-        let guard = NetGuard::new(policy);
+        let guard =
+            NetGuard::new(Self::destination_policy(check).with_timeout_ms(target.timeout_ms)?);
 
         let mut conditions = Vec::with_capacity(check.conditions.len());
         for (index, source) in check.conditions.iter().enumerate() {
@@ -118,6 +116,20 @@ impl CheckPlan {
             guard,
             url,
         }))
+    }
+
+    /// Which destinations `check` may reach. The per-target opt-ins are the
+    /// only way this differs from the service-check policy, and neither of
+    /// them reaches reserved space.
+    pub fn destination_policy(check: &ServiceCheck) -> GuardPolicy {
+        let mut policy = GuardPolicy::service_check();
+        if check.allow_private_networks {
+            policy = policy.with_private_networks();
+        }
+        if check.allow_plaintext_http {
+            policy = policy.with_plaintext_http();
+        }
+        policy
     }
 
     pub fn conditions(&self) -> &[Condition] {

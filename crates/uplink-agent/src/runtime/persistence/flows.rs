@@ -1,14 +1,17 @@
 //! [`FlowPersistence`] over `AppIdentityRepo` and `NetworkRepo`: identity
-//! upserts, rollups and reads; unknown byte counts stay `None`.
+//! upserts, rollups and reads; unknown byte counts, geo and ASN stay
+//! `None`.
 
 use async_trait::async_trait;
 use uplink_collectors::error::PersistError;
 use uplink_collectors::network::common::FlowPersistence;
 use uplink_core::identity::AppIdentity;
-use uplink_proto::network::{FlowRollup, RemoteEndpoint, TrafficHistory, Transport};
+use uplink_proto::network::{
+    EndpointAsn, EndpointGeo, FlowRollup, RemoteEndpoint, TrafficHistory, Transport,
+};
 use uplink_proto::query::{EventQuery, HistoryQuery};
 use uplink_store::repos::app_identity::AppIdentityRepo;
-use uplink_store::repos::network::{FlowKey, FlowRow, NetworkRepo};
+use uplink_store::repos::network::{EndpointEnrichmentRow, FlowKey, FlowRow, NetworkRepo};
 
 use super::labels::{HostSourceColumn, StoreLabel};
 use super::StoreBridge;
@@ -35,12 +38,58 @@ impl StoreFlowPersistence {
                 remote_ip: Some(rollup.remote.ip),
                 remote_port: Some(rollup.remote.port),
             },
+            enrichment: Self::enrichment_row(rollup.remote.geo, rollup.remote.asn),
             remote_host: rollup.remote.host,
             remote_host_source: HostSourceColumn::write(rollup.remote.host_source),
             bytes_sent: rollup.bytes_sent,
             bytes_recv: rollup.bytes_recv,
             connection_count: rollup.connection_count,
         }
+    }
+
+    /// `None` unless at least one of geo/ASN is known - an empty-but-present
+    /// row must never be stored as "known" enrichment.
+    fn enrichment_row(
+        geo: Option<EndpointGeo>,
+        asn: Option<EndpointAsn>,
+    ) -> Option<EndpointEnrichmentRow> {
+        if geo.is_none() && asn.is_none() {
+            return None;
+        }
+        let geo = geo.unwrap_or_default();
+        Some(EndpointEnrichmentRow {
+            country_code: geo.country_code,
+            asn: asn.as_ref().map(|a| a.number),
+            asn_org: asn.and_then(|a| a.org),
+            city: geo.city,
+            lat: geo.lat,
+            lon: geo.lon,
+        })
+    }
+
+    /// Rebuilds `RemoteEndpoint::geo`/`asn` from a stored row. `None` for
+    /// both when the row carries no enrichment at all.
+    fn geo_and_asn(
+        row: Option<EndpointEnrichmentRow>,
+    ) -> (Option<EndpointGeo>, Option<EndpointAsn>) {
+        let Some(row) = row else {
+            return (None, None);
+        };
+        let geo = (row.country_code.is_some()
+            || row.city.is_some()
+            || row.lat.is_some()
+            || row.lon.is_some())
+        .then_some(EndpointGeo {
+            lat: row.lat,
+            lon: row.lon,
+            country_code: row.country_code,
+            city: row.city,
+        });
+        let asn = row.asn.map(|number| EndpointAsn {
+            number,
+            org: row.asn_org,
+        });
+        (geo, asn)
     }
 
     fn rollup(row: FlowRow) -> Result<FlowRollup, PersistError> {
@@ -50,17 +99,19 @@ impl StoreFlowPersistence {
                 row.key.app_identity_id
             )));
         };
+        let (geo, asn) = Self::geo_and_asn(row.enrichment);
+        let mut remote = RemoteEndpoint::new(
+            ip,
+            port,
+            row.remote_host,
+            HostSourceColumn::read(row.remote_host_source.as_deref())?,
+        );
+        remote.geo = geo;
+        remote.asn = asn;
         Ok(FlowRollup {
             bucket_start_unix_ms: row.key.bucket_start_unix_ms,
             transport: Transport::from_store_label(&row.key.proto)?,
-            // The store has no geo/ASN columns, so a rollup read back from
-            // disk reports them unknown rather than stale or zero-filled.
-            remote: RemoteEndpoint::new(
-                ip,
-                port,
-                row.remote_host,
-                HostSourceColumn::read(row.remote_host_source.as_deref())?,
-            ),
+            remote,
             app_identity_id: row.key.app_identity_id,
             bytes_sent: row.bytes_sent,
             bytes_recv: row.bytes_recv,
@@ -212,5 +263,55 @@ mod tests {
         let mut ids = vec![a.id, b.id];
         ids.sort();
         assert_eq!(flows.known_app_ids().await.unwrap(), ids);
+    }
+
+    /// A flow rollup persisted with full geo/ASN enrichment reads back
+    /// identically - the same detail live data carries (item 2-14) must not
+    /// be lost by a round trip through the store (item 2-15). A sibling
+    /// endpoint with no enrichment at all reads back `None`, never an
+    /// empty-but-present record.
+    #[tokio::test]
+    async fn a_persisted_flow_reads_back_with_its_geo_and_asn() {
+        let temp = TempStore::open().await;
+        let flows = StoreFlowPersistence::new(temp.store.app_identities(), temp.store.network());
+        let a = AppIdentity::new("/usr/bin/a", None, None, uplink_core::time::now());
+        flows.upsert_identity(a.clone()).await.unwrap();
+
+        let enriched_remote = RemoteEndpoint {
+            geo: Some(uplink_proto::network::EndpointGeo {
+                lat: Some(59.3247),
+                lon: Some(18.056),
+                country_code: Some("SE".into()),
+                city: Some("Stockholm".into()),
+            }),
+            asn: Some(uplink_proto::network::EndpointAsn {
+                number: 29_518,
+                org: Some("Bredband2".into()),
+            }),
+            ..RemoteEndpoint::new([93, 184, 216, 34].into(), 443, None, HostSource::None)
+        };
+        let enriched = FlowRollup {
+            remote: enriched_remote,
+            ..rollup(&a, 0, Some(100))
+        };
+        let unenriched = FlowRollup {
+            remote: RemoteEndpoint::new([1, 1, 1, 1].into(), 53, None, HostSource::None),
+            ..rollup(&a, 60_000, Some(50))
+        };
+        flows
+            .record_rollups(vec![enriched.clone(), unenriched.clone()])
+            .await
+            .unwrap();
+
+        let query = EventQuery::new(TimeRange::new(0, i64::MAX), 10);
+        let read_back = flows.query_flows(query, None).await.unwrap();
+        assert_eq!(read_back, vec![unenriched.clone(), enriched.clone()]);
+        assert_eq!(
+            read_back[0].remote.geo, None,
+            "unenriched stays None, not empty"
+        );
+        assert_eq!(read_back[0].remote.asn, None);
+        assert_eq!(read_back[1].remote.geo, enriched.remote.geo);
+        assert_eq!(read_back[1].remote.asn, enriched.remote.asn);
     }
 }

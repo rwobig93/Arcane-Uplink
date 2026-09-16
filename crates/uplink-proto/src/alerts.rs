@@ -9,7 +9,10 @@
 //!
 //! Secrets (webhook URLs, tokens, SMTP passwords) are write-only over IPC:
 //! set via [`ConfigureCommand::SetChannelSecret`], stored in the OS keyring,
-//! and reported back only as [`ChannelView::secret_set`].
+//! and reported back only as [`ChannelView::secret_set`]. Configuration
+//! fields that also grant access to a channel (ntfy topic, server URL path,
+//! SMTP username) are withheld from `Read`-tier responses and reported by
+//! their own `*_set` flag on [`ChannelKind`] (item 4-11).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -217,7 +220,20 @@ pub enum SmtpTls {
     Implicit,
 }
 
-/// Non-secret channel configuration.
+/// Channel configuration outside the keyring secret.
+///
+/// Each `*_set` flag is the write-only contract of the field before it (item
+/// 4-11), the same shape as [`ChannelView::secret_set`] and
+/// `reachability::ServiceCheck::url_set`:
+///
+/// - **Read tier:** `true` when a value is stored. The field then holds only
+///   what is safe to show - a server URL's origin (scheme, host, port; empty
+///   when it cannot be redacted safely), an empty topic, no username - while
+///   the agent keeps the full value to itself.
+/// - **`UpsertChannel`:** `true` keeps the value already stored for this
+///   channel and ignores the one sent, so re-saving an unchanged field
+///   preserves it exactly. Send `false` with a new value to replace it.
+///   Refused when nothing is stored to keep.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
@@ -232,11 +248,18 @@ pub enum ChannelKind {
     /// Access token (optional) is the secret.
     Ntfy {
         server_url: String,
+        #[serde(default)]
+        server_url_set: bool,
+        /// On a public ntfy server the topic name is the only access control.
         topic: String,
+        #[serde(default)]
+        topic_set: bool,
     },
     /// Application token is the secret.
     Gotify {
         server_url: String,
+        #[serde(default)]
+        server_url_set: bool,
     },
     /// Password is the secret.
     Smtp {
@@ -244,6 +267,8 @@ pub enum ChannelKind {
         port: u16,
         tls: SmtpTls,
         username: Option<String>,
+        #[serde(default)]
+        username_set: bool,
         from: String,
         to: Vec<String>,
     },
@@ -459,6 +484,7 @@ mod tests {
                 port: 587,
                 tls: SmtpTls::StartTls,
                 username: Some("me".into()),
+                username_set: false,
                 from: "uplink@example.com".into(),
                 to: vec!["me@example.com".into()],
             },
@@ -572,6 +598,95 @@ mod tests {
         ] {
             assert_round_trip(&input);
         }
+    }
+
+    /// The pre-4-11 [`ChannelKind`], which had no `*_set` flags.
+    #[derive(Serialize)]
+    enum LegacyChannelKind {
+        Ntfy {
+            server_url: String,
+            topic: String,
+        },
+        Gotify {
+            server_url: String,
+        },
+        Smtp {
+            host: String,
+            port: u16,
+            tls: SmtpTls,
+            username: Option<String>,
+            from: String,
+            to: Vec<String>,
+        },
+    }
+
+    /// Channels persisted or sent before item 4-11 must still decode, and
+    /// must decode as "use these values", never as "keep a stored one".
+    #[test]
+    fn channel_kinds_written_before_the_set_flags_still_deserialise() {
+        let legacy = [
+            (
+                LegacyChannelKind::Ntfy {
+                    server_url: "https://ntfy.example.com/relay".into(),
+                    topic: "private-topic".into(),
+                },
+                ChannelKind::Ntfy {
+                    server_url: "https://ntfy.example.com/relay".into(),
+                    server_url_set: false,
+                    topic: "private-topic".into(),
+                    topic_set: false,
+                },
+            ),
+            (
+                LegacyChannelKind::Gotify {
+                    server_url: "https://gotify.example.com".into(),
+                },
+                ChannelKind::Gotify {
+                    server_url: "https://gotify.example.com".into(),
+                    server_url_set: false,
+                },
+            ),
+            (
+                LegacyChannelKind::Smtp {
+                    host: "smtp.example.com".into(),
+                    port: 587,
+                    tls: SmtpTls::StartTls,
+                    username: Some("me".into()),
+                    from: "uplink@example.com".into(),
+                    to: vec!["me@example.com".into()],
+                },
+                ChannelKind::Smtp {
+                    host: "smtp.example.com".into(),
+                    port: 587,
+                    tls: SmtpTls::StartTls,
+                    username: Some("me".into()),
+                    username_set: false,
+                    from: "uplink@example.com".into(),
+                    to: vec!["me@example.com".into()],
+                },
+            ),
+        ];
+        for (legacy, expected) in legacy {
+            let encoded = crate::codec::FrameCodec::encode(&legacy).expect("legacy kind encodes");
+            let decoded: ChannelKind =
+                crate::codec::FrameCodec::decode(&encoded).expect("legacy kind decodes");
+            assert_eq!(decoded, expected);
+        }
+
+        assert_round_trip(&ChannelView {
+            config: ChannelConfig {
+                id: "push".into(),
+                name: "Push".into(),
+                enabled: true,
+                kind: ChannelKind::Ntfy {
+                    server_url: "https://ntfy.example.com".into(),
+                    server_url_set: true,
+                    topic: String::new(),
+                    topic_set: true,
+                },
+            },
+            secret_set: false,
+        });
     }
 
     #[test]

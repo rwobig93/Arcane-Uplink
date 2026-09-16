@@ -19,7 +19,20 @@ export type CheckKindId = "None" | "Http" | "Tls" | "Dns" | "TcpPort";
  */
 export interface CheckFormValues {
   kind: CheckKindId;
+  /** A new HTTP URL to save. Ignored while `urlSet` keeps the stored one. */
   url: string;
+  /**
+   * Keep the URL the agent already holds (item 4-6). The agent never returns
+   * a check URL in full, so this is the form's default for an existing HTTP
+   * check, exactly like a channel's `secret_set`; replacing it is deliberate.
+   */
+  urlSet: boolean;
+  /**
+   * The stored URL's redacted display form (scheme, host, port, path - never
+   * credentials or the query string), or `null` when nothing is stored.
+   * Empty when the agent could not redact it safely.
+   */
+  storedUrl: string | null;
   method: HttpMethod;
   port: string;
   record: DnsRecordType;
@@ -61,6 +74,8 @@ export function emptyCheckForm(): CheckFormValues {
   return {
     kind: "None",
     url: "",
+    urlSet: false,
+    storedUrl: null,
     method: "Get",
     port: "",
     record: "A",
@@ -84,7 +99,10 @@ export function checkFormFromTarget(check: ServiceCheck | null): CheckFormValues
     allowPlaintextHttp: check.allow_plaintext_http,
   };
   if ("Http" in check.kind) {
-    return { ...base, kind: "Http", url: check.kind.Http.url, method: check.kind.Http.method };
+    const { url, method } = check.kind.Http;
+    return check.url_set
+      ? { ...base, kind: "Http", method, urlSet: true, storedUrl: url }
+      : { ...base, kind: "Http", method, url };
   }
   if ("Tls" in check.kind) {
     return { ...base, kind: "Tls", port: String(check.kind.Tls.port) };
@@ -107,7 +125,8 @@ function toCheckKind(values: CheckFormValues): CheckKind | null {
   const port = Number(values.port);
   switch (values.kind) {
     case "Http":
-      return { Http: { url: values.url.trim(), method: values.method } };
+      // A kept URL is never echoed back, not even in its redacted form.
+      return { Http: { url: values.urlSet ? "" : values.url.trim(), method: values.method } };
     case "Tls":
       return { Tls: { port } };
     case "Dns":
@@ -128,6 +147,7 @@ export function toServiceCheck(values: CheckFormValues): ServiceCheck | null {
     conditions: parseConditions(values.conditions),
     allow_private_networks: values.allowPrivateNetworks,
     allow_plaintext_http: values.allowPlaintextHttp,
+    url_set: values.kind === "Http" && values.urlSet,
   };
 }
 
@@ -161,7 +181,7 @@ export function validateCheckForm(values: CheckFormValues): CheckFormErrors {
     }
   }
 
-  if (values.kind === "Http") {
+  if (values.kind === "Http" && !values.urlSet) {
     const url = values.url.trim();
     if (url.length === 0) {
       errors.url = "URL is required";

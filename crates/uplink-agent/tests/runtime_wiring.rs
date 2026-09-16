@@ -19,7 +19,7 @@ use uplink_collectors::reachability::service::{
     EngineConfig, EngineDeps, ReachabilityBackend, ReachabilityCollector, ReachabilityEngine,
 };
 use uplink_collectors::resources::common::{MetricSample, MetricSink, ResourceSampler};
-use uplink_collectors::resources::service::{build_parts, STARTING_REASON};
+use uplink_collectors::resources::service::build_parts;
 use uplink_collectors::service::{BuildError, PillarBuildContext, PillarParts};
 use uplink_core::action::{Action, ActionOutcome};
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
@@ -631,15 +631,14 @@ async fn a_failing_sampler_is_degraded_in_collector_health_and_persists_nothing(
     let reason = tokio::time::timeout(TIMEOUT, async {
         loop {
             // A collector that has started but not yet finished a tick is
-            // legitimately `Degraded { reason: STARTING_REASON }` (item 4-9).
-            // Skipping that state keeps this waiting for the tick's *own*
-            // outcome rather than letting the startup state satisfy it.
+            // legitimately `CollectorHealth::Starting` (item 4-9, given a
+            // real variant in item 4-10) - a distinct variant, not a
+            // `Degraded` reason to filter out, so this loop simply never
+            // matches it and keeps waiting for the tick's *own* outcome.
             if let CollectorHealth::Degraded { reason } =
                 agent.collector_health("resources.fake").await
             {
-                if reason != STARTING_REASON {
-                    break reason;
-                }
+                break reason;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -675,14 +674,13 @@ async fn a_sampler_whose_samples_never_persist_is_degraded_not_healthy() {
 
     let reason = tokio::time::timeout(TIMEOUT, async {
         loop {
-            // As above: the startup state must not be mistaken for the
+            // As above: `Starting` is a distinct variant, not a `Degraded`
+            // reason to filter out, so it cannot be mistaken for the
             // persistence failure this test is about.
             if let CollectorHealth::Degraded { reason } =
                 agent.collector_health("resources.fake").await
             {
-                if reason != STARTING_REASON {
-                    break reason;
-                }
+                break reason;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

@@ -207,7 +207,9 @@ pub async fn build_notifier(
             sender.guard().check_url(&url).await?;
             Ok(Arc::new(slack::SlackNotifier::new(sender, url)))
         }
-        ChannelKind::Ntfy { server_url, topic } => {
+        ChannelKind::Ntfy {
+            server_url, topic, ..
+        } => {
             sender
                 .guard()
                 .check_url(&ntfy::NtfyNotifier::endpoint(server_url, topic))
@@ -219,7 +221,7 @@ pub async fn build_notifier(
                 secret,
             )))
         }
-        ChannelKind::Gotify { server_url } => {
+        ChannelKind::Gotify { server_url, .. } => {
             let token = secret.ok_or_else(missing_secret)?;
             sender
                 .guard()
@@ -238,6 +240,7 @@ pub async fn build_notifier(
             username,
             from,
             to,
+            ..
         } => {
             sender.guard().check_host(host, *port).await?;
             Ok(Arc::new(smtp::SmtpNotifier::new(
@@ -379,6 +382,7 @@ mod tests {
                 port: 25,
                 tls: uplink_proto::alerts::SmtpTls::None,
                 username: None,
+                username_set: false,
                 from: "uplink@example.com".into(),
                 to: vec!["me@example.com".into()],
             },

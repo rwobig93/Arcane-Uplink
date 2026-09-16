@@ -84,6 +84,27 @@ describe("CheckFields", () => {
     );
   });
 
+  it("shows a stored URL only in redacted form until the user replaces it", () => {
+    const stored = "https://api.example.com:8443/v1/health";
+    render(<Harness initial={{ kind: "Http", urlSet: true, storedUrl: stored }} />);
+    expect(screen.getByText(`URL: ${stored}`)).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText("https://example.com/health")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Replace URL" }));
+    const input = screen.getByPlaceholderText("https://example.com/health");
+    expect(input).toHaveValue("");
+
+    fireEvent.change(input, { target: { value: "https://status.example.org/ping" } });
+    fireEvent.click(screen.getByRole("button", { name: "Keep stored URL" }));
+    expect(screen.getByText(`URL: ${stored}`)).toBeInTheDocument();
+  });
+
+  it("offers no keep option for a URL that was never stored", () => {
+    render(<Harness initial={{ kind: "Http" }} />);
+    expect(screen.getByPlaceholderText("https://example.com/health")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Keep stored URL" })).not.toBeInTheDocument();
+  });
+
   it("renders the validation error it is given", () => {
     render(
       <CheckFields

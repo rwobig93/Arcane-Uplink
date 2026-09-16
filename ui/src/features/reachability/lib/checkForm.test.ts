@@ -46,6 +46,53 @@ describe("checkForm", () => {
     expect(checkFormFromTarget(null)).toEqual(emptyCheckForm());
   });
 
+  describe("write-only URL (item 4-6)", () => {
+    /** An HTTP check as a `Read`-tier response carries it: redacted, `url_set`. */
+    const readCheck = {
+      kind: { Http: { url: "https://api.example.com:8443/v1/health", method: "Get" as const } },
+      conditions: ["[STATUS] == 200"],
+      allow_private_networks: false,
+      allow_plaintext_http: false,
+      url_set: true,
+    };
+
+    it("keeps the stored URL on an unchanged re-save and never echoes the display form", () => {
+      const values = checkFormFromTarget(readCheck);
+      expect(values).toMatchObject({
+        kind: "Http",
+        url: "",
+        urlSet: true,
+        storedUrl: "https://api.example.com:8443/v1/health",
+      });
+      expect(validateCheckForm(values)).toEqual({});
+
+      const saved = toServiceCheck(values);
+      expect(saved?.url_set).toBe(true);
+      expect(saved?.kind).toEqual({ Http: { url: "", method: "Get" } });
+    });
+
+    it("sends a replacement URL only when the user deliberately enters one", () => {
+      const replacing = {
+        ...checkFormFromTarget(readCheck),
+        urlSet: false,
+        url: " https://status.example.org/ping?key=new ",
+      };
+      const saved = toServiceCheck(replacing);
+      expect(saved?.url_set).toBe(false);
+      expect(saved?.kind).toEqual({
+        Http: { url: "https://status.example.org/ping?key=new", method: "Get" },
+      });
+      // A replacement is validated like any new URL.
+      expect(validateCheckForm({ ...replacing, url: "" }).url).toBe("URL is required");
+    });
+
+    it("never claims a stored URL for a non-HTTP check", () => {
+      const switched = { ...checkFormFromTarget(readCheck), kind: "TcpPort" as const, port: "443" };
+      expect(toServiceCheck(switched)?.url_set).toBe(false);
+      expect(emptyCheckForm()).toMatchObject({ urlSet: false, storedUrl: null });
+    });
+  });
+
   it("splits conditions per line, dropping blanks and whitespace", () => {
     expect(parseConditions("  [STATUS] == 200 \n\n [BODY].ok == true  \n")).toEqual([
       "[STATUS] == 200",

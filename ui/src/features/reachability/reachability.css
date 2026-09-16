@@ -72,7 +72,8 @@
   gap: 8px;
 }
 
-.au-reachability__target-form label {
+.au-reachability__target-form label,
+.au-reachability__stored-url {
   display: flex;
   flex-direction: column;
   gap: 2px;

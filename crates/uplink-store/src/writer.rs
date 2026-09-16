@@ -10,7 +10,10 @@
 //! Writes are batched into a single transaction, flushed whenever the batch
 //! reaches [`BatchConfig::max_rows`] rows or [`BatchConfig::flush_interval`]
 //! elapses since the oldest unflushed write in the batch - whichever comes
-//! first.
+//! first. A write counts as one row unless it declares more (see
+//! `StoreWriter::submit_rows`), so one multi-row write such as
+//! `MetricsRepo::insert_samples` fills the batch by the rows it carries
+//! rather than hiding them behind a single queue entry.
 
 use std::time::Duration;
 
@@ -25,8 +28,9 @@ use crate::error::StoreError;
 /// trade-off (e.g. tests wanting fast flushes for sparse, one-off writes).
 #[derive(Debug, Clone, Copy)]
 pub struct BatchConfig {
-    /// Flush a batch once it reaches this many queued writes, even if the
-    /// interval hasn't elapsed yet.
+    /// Flush a batch once the writes queued in it declare this many rows in
+    /// total (a plain write declares one), even if the interval hasn't
+    /// elapsed yet.
     pub max_rows: usize,
     /// Flush any non-empty batch at least this often, even if it hasn't
     /// reached `max_rows` yet.
@@ -57,6 +61,8 @@ enum Op {
 
 struct WriteJob {
     op: Op,
+    /// Rows this job contributes towards [`BatchConfig::max_rows`].
+    rows: usize,
     ack: oneshot::Sender<Result<(), StoreError>>,
 }
 
@@ -103,13 +109,21 @@ impl StoreWriter {
     where
         F: FnOnce(&Transaction<'_>) -> rusqlite::Result<()> + Send + 'static,
     {
-        self.send(Op::Write(Box::new(op))).await
+        self.send(Op::Write(Box::new(op)), 1).await
     }
 
-    async fn send(&self, op: Op) -> Result<oneshot::Receiver<Result<(), StoreError>>, StoreError> {
+    async fn send(
+        &self,
+        op: Op,
+        rows: usize,
+    ) -> Result<oneshot::Receiver<Result<(), StoreError>>, StoreError> {
         let (ack_tx, ack_rx) = oneshot::channel();
         self.sender
-            .send(WriteJob { op, ack: ack_tx })
+            .send(WriteJob {
+                op,
+                rows,
+                ack: ack_tx,
+            })
             .await
             .map_err(|_| StoreError::WriterClosed)?;
         Ok(ack_rx)
@@ -118,7 +132,7 @@ impl StoreWriter {
     /// Writes committed WAL frames back into the main file and truncates the
     /// WAL. Writes queued before it commit first.
     pub async fn checkpoint(&self) -> Result<(), StoreError> {
-        self.send(Op::Checkpoint)
+        self.send(Op::Checkpoint, 1)
             .await?
             .await
             .map_err(|_| StoreError::WriterClosed)?
@@ -126,14 +140,25 @@ impl StoreWriter {
 
     /// Enqueues a write and awaits its batch's commit (or the error that
     /// aborted it). Returning a future lets callers await durability when
-    /// they need it (most repository methods do exactly this). Built on
-    /// [`Self::enqueue`]; callers that want to pipeline many writes without
+    /// they need it (most repository methods do exactly this). Shares
+    /// [`Self::enqueue`]'s queue and ordering; callers that want to pipeline many writes without
     /// waiting on each one's commit should use `enqueue` directly instead.
     pub async fn submit<F>(&self, op: F) -> Result<(), StoreError>
     where
         F: FnOnce(&Transaction<'_>) -> rusqlite::Result<()> + Send + 'static,
     {
-        self.enqueue(op)
+        self.submit_rows(1, op).await
+    }
+
+    /// [`Self::submit`] for one write that inserts `rows` rows, so the batch
+    /// it joins reaches [`BatchConfig::max_rows`] by the rows actually
+    /// written. A write declaring at least `max_rows` rows flushes as soon as
+    /// it is queued instead of waiting out the flush interval.
+    pub(crate) async fn submit_rows<F>(&self, rows: usize, op: F) -> Result<(), StoreError>
+    where
+        F: FnOnce(&Transaction<'_>) -> rusqlite::Result<()> + Send + 'static,
+    {
+        self.send(Op::Write(Box::new(op)), rows.max(1))
             .await?
             .await
             .map_err(|_| StoreError::WriterClosed)?
@@ -149,6 +174,7 @@ struct WriterLoop {
 impl WriterLoop {
     async fn run(mut self) {
         let mut batch: Vec<WriteJob> = Vec::with_capacity(self.batch_config.max_rows);
+        let mut batch_rows = 0usize;
         // Set the moment the first job lands in an otherwise-empty batch,
         // and cleared on every flush - so the interval is measured from
         // "how long has the oldest queued write been waiting", not reset by
@@ -164,6 +190,7 @@ impl WriterLoop {
                         maybe_job = self.receiver.recv() => maybe_job,
                         () = tokio::time::sleep_until(when) => {
                             Self::flush(&mut self.conn, &mut batch);
+                            batch_rows = 0;
                             deadline = None;
                             continue;
                         }
@@ -178,9 +205,11 @@ impl WriterLoop {
                         deadline =
                             Some(tokio::time::Instant::now() + self.batch_config.flush_interval);
                     }
+                    batch_rows += job.rows;
                     batch.push(job);
-                    if batch.len() >= self.batch_config.max_rows {
+                    if batch_rows >= self.batch_config.max_rows {
                         Self::flush(&mut self.conn, &mut batch);
+                        batch_rows = 0;
                         deadline = None;
                     }
                 }
@@ -314,6 +343,7 @@ mod tests {
                 tx.execute("INSERT INTO t (v) VALUES (?1)", params![v])?;
                 Ok(())
             })),
+            rows: 1,
             ack,
         }
     }
@@ -330,7 +360,11 @@ mod tests {
             let (ack_tx, ack_rx) = oneshot::channel();
             acks.push(ack_rx);
             batch.push(match op {
-                Some(op) => WriteJob { op, ack: ack_tx },
+                Some(op) => WriteJob {
+                    op,
+                    rows: 1,
+                    ack: ack_tx,
+                },
                 None => insert_job(acks.len() as i64, ack_tx),
             });
         }
@@ -370,6 +404,37 @@ mod tests {
         for handle in handles {
             handle.await.expect("task join").expect("write ack");
         }
+    }
+
+    /// One write carrying a full batch's worth of rows must commit as soon as
+    /// it is queued. Counting it as a single queue entry instead left a
+    /// multi-row `insert_samples` waiting out the flush interval (and let
+    /// hundreds of such writes pile into one oversized transaction). The
+    /// paused clock auto-advances while the writer idles, so the check is
+    /// that no virtual time passed, not merely that the ack arrived.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_declaring_max_rows_flushes_without_waiting_for_interval() {
+        let conn = test_conn();
+        let config = BatchConfig::default();
+        let writer = StoreWriter::spawn(conn, config);
+
+        let queued_at = tokio::time::Instant::now();
+        let rows = config.max_rows;
+        writer
+            .submit_rows(rows, move |tx| {
+                let mut stmt = tx.prepare_cached("INSERT INTO t (v) VALUES (?1)")?;
+                for i in 0..rows {
+                    stmt.execute(params![i as i64])?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("write ack");
+        assert!(
+            queued_at.elapsed() < config.flush_interval,
+            "a write declaring max_rows waited {:?} for the flush interval",
+            queued_at.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]

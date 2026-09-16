@@ -14,6 +14,9 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 tokio = { workspace = true }
 uplink-proto = { path = "../crates/uplink-proto" }
+# Only for `CollectorHealth::Starting` in `smoke` (item 4-10): matching the
+# real variant instead of a rendered reason-string prefix.
+uplink-core = { path = "../crates/uplink-core" }
 # Only for `checkpoint-db` (scripts/perf DB-growth measurement); "bundled"
 # matches uplink-store's rusqlite so no external sqlite3 install is needed.
 rusqlite = { version = "0.40", features = ["bundled"] }

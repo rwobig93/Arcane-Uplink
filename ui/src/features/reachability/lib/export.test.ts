@@ -83,6 +83,7 @@ describe("export round-trip", () => {
         conditions: ["[STATUS] == 200", "[RESPONSE_TIME] < 500ms"],
         allow_private_networks: false,
         allow_plaintext_http: false,
+        url_set: false,
       },
     });
     const table = targetsTable([status(), withCheck]);

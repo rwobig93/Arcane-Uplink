@@ -78,9 +78,7 @@ impl ProbeRows {
             rtt_avg_ms,
             rtt_max_ms,
             jitter_ms,
-            // No column for the discrete last-sample RTT, so it is not
-            // persisted; a hop read back from the store reports it unknown.
-            last_rtt_ms: _,
+            last_rtt_ms,
             enrichment,
         } = hop;
         HopRow {
@@ -93,11 +91,15 @@ impl ProbeRows {
             rtt_avg_ms,
             rtt_max_ms,
             jitter_ms,
+            last_rtt_ms,
             enrichment: enrichment.map(|e| HopEnrichmentRow {
                 rdns: e.rdns,
                 asn: e.asn,
                 as_name: e.as_name,
                 country: e.country,
+                lat: e.lat,
+                lon: e.lon,
+                city: e.city,
             }),
         }
     }
@@ -172,15 +174,15 @@ impl ProbeRows {
             rtt_avg_ms: row.rtt_avg_ms,
             rtt_max_ms: row.rtt_max_ms,
             jitter_ms: row.jitter_ms,
-            // Not persisted (no column); unknown, never `0.0`.
-            last_rtt_ms: None,
+            last_rtt_ms: row.last_rtt_ms,
             enrichment: row.enrichment.map(|e| HopEnrichment {
                 rdns: e.rdns,
                 asn: e.asn,
                 as_name: e.as_name,
                 country: e.country,
-                // The store has no coordinate/city columns either.
-                ..HopEnrichment::default()
+                lat: e.lat,
+                lon: e.lon,
+                city: e.city,
             }),
         }
     }
@@ -281,15 +283,15 @@ mod tests {
                     rtt_avg_ms: Some(0.7),
                     rtt_max_ms: Some(0.9),
                     jitter_ms: Some(0.1),
-                    // Not a persisted column, so a round-tripped hop is
-                    // expected to report it unknown.
-                    last_rtt_ms: None,
+                    last_rtt_ms: Some(0.6),
                     enrichment: Some(HopEnrichment {
                         rdns: Some("gw.lan".into()),
                         asn: Some(4_200_000_000),
                         as_name: Some("Comcast".into()),
                         country: Some("US".into()),
-                        ..HopEnrichment::default()
+                        lat: Some(37.7749),
+                        lon: Some(-122.4194),
+                        city: Some("San Francisco".into()),
                     }),
                 },
                 HopStat {
@@ -315,7 +317,7 @@ mod tests {
                     rtt_avg_ms: Some(10.0),
                     rtt_max_ms: Some(11.0),
                     jitter_ms: None,
-                    last_rtt_ms: None,
+                    last_rtt_ms: Some(10.5),
                     enrichment: None,
                 },
             ],

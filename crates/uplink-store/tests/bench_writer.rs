@@ -34,30 +34,35 @@
 //! therefore a stronger guarantee than the brief's literal ask, not a
 //! weaker one.
 //!
-//! ## Result is disk-commit-latency bound, not writer-overhead bound
+//! ## What is written, and why
 //!
-//! Measured on the machine this was developed on: ~230-270s wall-clock for
-//! the full 7.2M writes (~27,000-31,000 rows/s), i.e. a ~6-7% CPU-time
-//! proxy - over the 2% budget. A standalone, no-`StoreWriter`,
-//! no-`tokio`, direct `rusqlite` bulk-insert benchmark of the same
-//! shape/batch-size against the same schema on the same machine measured
-//! ~36,000 rows/s (~5.5% proxy) - i.e. even a bare `rusqlite` transaction
-//! loop with zero abstraction overhead cannot hit the 2% target on this
-//! machine's disk subsystem. This means the ~27,000-31,000 rows/s this
-//! writer achieves is within ~15-25% of that machine's raw-SQLite ceiling
-//! (reasonable overhead for the channel/batching/ack-fanout it adds), and
-//! that missing the 2% budget here is a property of this particular
-//! sandboxed disk's WAL-commit latency, not of `StoreWriter`'s design.
-//! Typical bare-metal SSDs have substantially lower commit latency and
-//! should clear the 2% budget comfortably at the same 500-row/1s batching
-//! defaults; if a target deployment's disk cannot, `StoreConfig::writer_batch`
-//! (`BatchConfig::max_rows`) is the tuning knob - larger batches amortize
-//! each transaction's commit cost over more rows.
+//! Each simulated second is one `MetricsRepo::insert_samples` call carrying
+//! that second's 2000 samples, awaited to its commit - the same shape the
+//! agent's `StoreMetricSink::record` uses for one sampling tick. Earlier
+//! revisions enqueued one closure per row instead; item 4-7 moved both the
+//! agent and this benchmark to the batched path.
+//!
+//! ## Where the time goes (item 4-7, measured)
+//!
+//! Neither the writer's per-write machinery nor fsync latency alone is the
+//! cost. Timed separately on the 4-4 reference machine: the boxed closure,
+//! mpsc send and oneshot ack cost ~0.15us per write; re-preparing the insert
+//! per row (`execute` vs `prepare_cached`) ~3us; the same inserts against an
+//! in-memory database ~1us in total. The rest was disk: with SQLite's default
+//! `wal_autocheckpoint` of 1000 pages, every commit of a few hundred rows -
+//! each touching its own series' leaf page, since `samples_raw` is clustered
+//! by `(series_id, ts)` - pushed the WAL past the threshold, so nearly every
+//! commit also ran a checkpoint that copied and synced ~1000 pages. See
+//! `schema::WAL_AUTOCHECKPOINT_PAGES` for the setting now used. Most of what
+//! remains is reading those 2000 hot leaf pages back through SQLite's default
+//! ~2 MB page cache, which holds only ~500 of them. Numbers are in
+//! `docs/performance/budget-verification.md`.
 
 use std::time::Instant;
 
 use rusqlite::params;
 use uplink_core::time::{now, Timestamp};
+use uplink_store::repos::metrics::Sample;
 use uplink_store::{Store, StoreConfig};
 
 const SERIES_COUNT: i64 = 2000;
@@ -113,35 +118,25 @@ fn writer_sustains_2000_series_per_second_under_two_percent_cpu_budget() {
         let series_ids: Vec<i64> = (1..=SERIES_COUNT).collect();
 
         let total_writes = SERIES_COUNT * SIMULATED_SECONDS;
+        let metrics = store.metrics();
         let started = Instant::now();
 
-        let mut last_ack = None;
         for second in 0..SIMULATED_SECONDS {
-            let ts_ms = to_unix_ms(base) + second * 1000;
-            for &series_id in &series_ids {
-                let value = (second % 100) as f64;
-                let ack = store
-                    .writer()
-                    .enqueue(move |tx| {
-                        tx.execute(
-                            "INSERT INTO samples_raw (series_id, ts_unix_ms, value) VALUES (?1, ?2, ?3)",
-                            params![series_id, ts_ms, value],
-                        )?;
-                        Ok(())
-                    })
-                    .await
-                    .expect("enqueue write");
-                last_ack = Some(ack);
-            }
+            let ts = base + time::Duration::seconds(second);
+            let value = (second % 100) as f64;
+            let samples: Vec<Sample> = series_ids
+                .iter()
+                .map(|&series_id| Sample {
+                    series_id,
+                    ts,
+                    value,
+                })
+                .collect();
+            metrics
+                .insert_samples(samples)
+                .await
+                .expect("the second's batch commits");
         }
-        // Awaiting only the last enqueued write's ack is a valid completion
-        // barrier for everything enqueued before it - see the doc comment
-        // on `StoreWriter::enqueue`.
-        last_ack
-            .expect("at least one write enqueued")
-            .await
-            .expect("writer task did not drop the ack channel")
-            .expect("final batch commit succeeded");
 
         let elapsed = started.elapsed();
         let cpu_percent_proxy = (elapsed.as_secs_f64() / SIMULATED_SECONDS as f64) * 100.0;

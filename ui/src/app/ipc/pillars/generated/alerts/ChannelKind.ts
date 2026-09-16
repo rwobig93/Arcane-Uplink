@@ -2,21 +2,45 @@
 import type { SmtpTls } from "./SmtpTls";
 
 /**
- * Non-secret channel configuration.
+ * Channel configuration outside the keyring secret.
+ *
+ * Each `*_set` flag is the write-only contract of the field before it (item
+ * 4-11), the same shape as [`ChannelView::secret_set`] and
+ * `reachability::ServiceCheck::url_set`:
+ *
+ * - **Read tier:** `true` when a value is stored. The field then holds only
+ *   what is safe to show - a server URL's origin (scheme, host, port; empty
+ *   when it cannot be redacted safely), an empty topic, no username - while
+ *   the agent keeps the full value to itself.
+ * - **`UpsertChannel`:** `true` keeps the value already stored for this
+ *   channel and ignores the one sent, so re-saving an unchanged field
+ *   preserves it exactly. Send `false` with a new value to replace it.
+ *   Refused when nothing is stored to keep.
  */
 export type ChannelKind =
   | "DesktopToast"
   | "Webhook"
   | "Discord"
   | "Slack"
-  | { Ntfy: { server_url: string; topic: string } }
-  | { Gotify: { server_url: string } }
+  | {
+      Ntfy: {
+        server_url: string;
+        server_url_set: boolean;
+        /**
+         * On a public ntfy server the topic name is the only access control.
+         */
+        topic: string;
+        topic_set: boolean;
+      };
+    }
+  | { Gotify: { server_url: string; server_url_set: boolean } }
   | {
       Smtp: {
         host: string;
         port: number;
         tls: SmtpTls;
         username: string | null;
+        username_set: boolean;
         from: string;
         to: Array<string>;
       };

@@ -213,10 +213,18 @@ fn register_status_listeners(app: &tauri::App) {
             return;
         };
         let total = status.collectors.len();
+        // `Starting` (item 4-10) is a collector warming up, not a failure -
+        // counting it here would flash the tray "degraded" for every
+        // collector's first sampling interval on every agent start.
         let degraded = status
             .collectors
             .iter()
-            .filter(|c| !matches!(c.health, CollectorHealth::Healthy))
+            .filter(|c| {
+                !matches!(
+                    c.health,
+                    CollectorHealth::Healthy | CollectorHealth::Starting
+                )
+            })
             .count();
         update_quick_stats(&agent_handle, |d| {
             d.collectors_total = total;

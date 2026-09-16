@@ -21,7 +21,7 @@ export type PrivilegeMode = "Privileged" | "Degraded";
 
 /** Mirrors `uplink_core::collector::CollectorHealth` (externally tagged, no rename). */
 export type CollectorHealth =
-  "Healthy" | { Degraded: { reason: string } } | { Unavailable: { reason: string } };
+  "Healthy" | "Starting" | { Degraded: { reason: string } } | { Unavailable: { reason: string } };
 
 export function collectorHealthIsHealthy(health: CollectorHealth): boolean {
   return health === "Healthy";

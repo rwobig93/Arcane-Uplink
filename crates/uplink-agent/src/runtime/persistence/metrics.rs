@@ -9,7 +9,7 @@ use uplink_collectors::error::PersistError;
 use uplink_collectors::resources::common::{MetricSample, MetricSink};
 use uplink_proto::query::{HistoryQuery, SeriesPoint};
 use uplink_proto::resources::{ResourceMetric, SeriesDescriptor, SeriesKey, PILLAR};
-use uplink_store::repos::metrics::MetricsRepo;
+use uplink_store::repos::metrics::{MetricsRepo, Sample};
 
 use super::labels::StoreLabel;
 use super::{ConcurrentWrites, StoreBridge};
@@ -90,22 +90,34 @@ impl SeriesName {
 
 #[async_trait]
 impl MetricSink for StoreMetricSink {
+    /// Persists the whole tick as one store write: every sample commits or
+    /// none do, the call returns once they have (or with the failure), and
+    /// samples keep their input order, so a later sample for the same series
+    /// and timestamp wins. Every sample is resolved before anything is
+    /// written, so a bad sample fails the tick without a partial write.
     async fn record(&self, samples: Vec<MetricSample>) -> Result<(), PersistError> {
         self.ensure_series(&samples).await?;
-        let mut inserts = ConcurrentWrites::default();
-        {
+        let rows = {
             let ids = self.series_ids.lock();
-            for sample in samples {
-                let name = sample.key.series_name();
-                let id = *ids
-                    .get(&name)
-                    .ok_or_else(|| PersistError(format!("series '{name}' has no id")))?;
-                let ts = StoreBridge::timestamp(sample.ts_unix_ms)?;
-                let repo = self.repo.clone();
-                inserts.spawn(async move { repo.insert_sample(id, ts, sample.value).await });
-            }
-        }
-        inserts.finish().await.map(drop)
+            samples
+                .into_iter()
+                .map(|sample| {
+                    let name = sample.key.series_name();
+                    let series_id = *ids
+                        .get(&name)
+                        .ok_or_else(|| PersistError(format!("series '{name}' has no id")))?;
+                    Ok(Sample {
+                        series_id,
+                        ts: StoreBridge::timestamp(sample.ts_unix_ms)?,
+                        value: sample.value,
+                    })
+                })
+                .collect::<Result<Vec<_>, PersistError>>()?
+        };
+        self.repo
+            .insert_samples(rows)
+            .await
+            .map_err(StoreBridge::error)
     }
 
     async fn list_series(&self) -> Result<Vec<SeriesDescriptor>, PersistError> {

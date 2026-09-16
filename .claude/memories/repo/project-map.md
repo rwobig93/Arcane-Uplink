@@ -46,7 +46,7 @@ Format: `path - what lives here / when to look here`.
   - `ui/src/features/resources/` - overview HUD, CPU heatmap (2D canvas), history charts with range picker, process table/tree, temps and PSI panels.
   - `ui/src/features/reachability/` - target manager, status board, hop table, lazy `PathGraph` (xyflow), latency history, incident log; `lib/pathLayout.ts` is the pure ECMP layout; 5-2 extension points: `TargetFormModal.extraFields`, `IncidentLog.rowActions`.
   - `ui/src/features/reachability/lib/incidentReport.ts` + `components/IncidentReportActions.tsx` - incident report export (HTML/PDF) via the agent, replacing the old JSON stop-gap.
-  - `ui/src/features/alerts/` - active/history alert lists with ack/snooze, rule editor, action registry (Notify only), channel config with test-send, global quiet hours.
+  - `ui/src/features/alerts/` - active/history alert lists with ack/snooze, rule editor, action registry (Notify only), channel config with test-send, global quiet hours. `components/WriteOnlyField.tsx` keeps stored write-only values unless replaced.
   - `ui/src/features/settings/HomeLocationSection.tsx` - home location setting (current location via WebView geolocation).
   - `ui/src/features/settings/LocalApiSection.tsx` + `localApiClient.ts` - local API enable/port/token rotate; token shown once, never re-displayed.
   - `ui/src/features/about/` - About screen (app name/version via Tauri's `plugin:app` bridge, MIT licence, third-party notices pointer, DB-IP Lite CC BY 4.0 attribution); `attribution.ts` mirrors `crates/uplink-enrich`'s `DBIP_ATTRIBUTION_TEXT`/`_HTML`, `attribution.sync.test.ts` reads that Rust source directly to catch drift.
@@ -59,11 +59,12 @@ Format: `path - what lives here / when to look here`.
 - `CONTRIBUTING.md` - parallel work rules, tooling choices.
 - `temp/handoff.md` - resume point for paused implementation; read first when continuing.
 - `crates/uplink-collectors/src/<pillar>/common/` - OS-agnostic contracts and logic per pillar; do not edit from OS items.
-- `crates/uplink-agent/src/alerts/` - alert rules engine, lifecycle, actions dispatcher, notifiers, secrets, pillar event fan-in, local-clock quiet hours (jiff).
+- `crates/uplink-agent/src/alerts/` - alert rules engine, lifecycle, actions dispatcher, notifiers, secrets, pillar event fan-in, local-clock quiet hours (jiff). `channel_contract.rs` holds `WriteOnlyChannelFields` (Read-tier redaction of ntfy topic, SMTP username, server URL paths via `*_set` flags); test in `crates/uplink-agent/tests/alert_channel_redaction.rs`.
 - `crates/uplink-agent/src/runtime/` - shared agent Runtime (console/systemd/Windows service), per-OS pillar registration, PillarBackend adapter, store persistence adapters, settings, rollup/retention scheduling.
 - `crates/uplink-agent/src/runtime/{local_api.rs,read_source.rs}` - local REST API lifecycle (listener stop awaits abort) and the read-tier pillar read source; `alerts` deliberately not exposed.
 - `crates/uplink-agent/src/runtime/reports.rs` - renders incident reports (HTML + PDF) from the store record; excludes service check URLs by design.
 - `crates/uplink-agent/tests/runtime_wiring.rs` - end-to-end runtime integration test (pillars registered, persistence, alert fan-in, shutdown).
+- `crates/uplink-agent/tests/metric_sink_batching.rs` - per-tick batched sample writes: count, order, same-key last-wins, failed-batch health.
 - `ui/.ladle/` - component catalogue config.
 - `ui/src/app/` - app shell, IPC client, state stores, degraded-mode logic.
 - `ui/src/features/` - per-feature screens; settings and overview implemented, pillar screens pending phase 3.
@@ -85,3 +86,5 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-agent/tests/fatal_startup_error_logging.rs` - proves fatal startup errors reach `uplink-agent-fatal.log` (tracing guard is already dropped by then, so stderr alone vanishes when launched hidden).
 - `cargo xtask checkpoint-db <path>` - WAL checkpoint helper used by the perf harness so row counts and file growth are readable.
 - `crates/uplink-collectors/tests/resources_service.rs` - collector health accuracy: health must not claim "not started" while writes succeed, nor "healthy" after stop.
+- `crates/uplink-collectors/src/reachability/checks/url_contract.rs` - `WriteOnlyUrl`: check URLs redacted at Read tier, `url_set` keeps the stored value on edit.
+- `crates/uplink-agent/tests/read_tier_url_redaction.rs` - proves check URLs never leave in full over IPC or the local REST API.

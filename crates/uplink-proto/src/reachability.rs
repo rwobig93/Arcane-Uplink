@@ -247,6 +247,21 @@ pub struct ServiceCheck {
     /// Opt in to plaintext `http://` for an HTTP check.
     #[serde(default)]
     pub allow_plaintext_http: bool,
+    /// The write-only URL contract of an HTTP check (item 4-6), the same shape
+    /// as `alerts::ChannelView::secret_set`.
+    ///
+    /// - **Read tier:** `true` on every HTTP check. `CheckKind::Http::url` then
+    ///   holds only the redacted display form - scheme, host, port and path,
+    ///   never userinfo or the query string, and empty when the stored URL
+    ///   cannot be redacted - while the agent keeps the full URL to itself.
+    /// - **`UpsertTarget`:** `true` keeps the URL already stored for this
+    ///   target and ignores the `url` sent, so re-saving an edited target
+    ///   without touching its URL preserves it exactly. Send `false` with a new
+    ///   `url` to replace it. Refused when there is no stored HTTP URL to keep.
+    ///
+    /// Always `false` for a non-HTTP check.
+    #[serde(default)]
+    pub url_set: bool,
 }
 
 impl ServiceCheck {
@@ -256,6 +271,7 @@ impl ServiceCheck {
             conditions: conditions.into_iter().map(Into::into).collect(),
             allow_private_networks: false,
             allow_plaintext_http: false,
+            url_set: false,
         }
     }
 }
@@ -1006,6 +1022,46 @@ mod tests {
             assert!(!check.allow_plaintext_http, "plaintext http is opt-in");
             assert_round_trip(&Target::new("t", "example.com").with_check(check));
         }
+    }
+
+    /// The pre-4-6 [`ServiceCheck`], which had no `url_set` field.
+    #[derive(Serialize)]
+    struct LegacyServiceCheck {
+        kind: CheckKind,
+        conditions: Vec<String>,
+        allow_private_networks: bool,
+        allow_plaintext_http: bool,
+    }
+
+    /// Checks persisted or sent before item 4-6 must still decode, and must
+    /// decode as "replace with this URL", never as "keep a stored one".
+    #[test]
+    fn service_checks_written_before_url_set_still_deserialise() {
+        let url = "https://api.example.com/v1/health?token=abc";
+        let legacy = LegacyServiceCheck {
+            kind: CheckKind::Http {
+                url: url.into(),
+                method: HttpMethod::Get,
+            },
+            conditions: vec!["[STATUS] == 200".into()],
+            allow_private_networks: false,
+            allow_plaintext_http: false,
+        };
+        let encoded = crate::codec::FrameCodec::encode(&legacy).expect("legacy check encodes");
+        let check: ServiceCheck =
+            crate::codec::FrameCodec::decode(&encoded).expect("legacy check decodes");
+        assert!(!check.url_set, "a legacy check carries its own URL");
+        assert_eq!(
+            check.kind,
+            CheckKind::Http {
+                url: url.into(),
+                method: HttpMethod::Get,
+            }
+        );
+
+        let mut current = ServiceCheck::new(check.kind, ["[STATUS] == 200"]);
+        current.url_set = true;
+        assert_round_trip(&Target::new("t", "api.example.com").with_check(current));
     }
 
     /// The pre-5-4 [`ReadCommand`], which had no `IncidentReport`.

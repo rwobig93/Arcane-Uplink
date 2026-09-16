@@ -6,12 +6,15 @@ import {
   CHANNEL_KIND_LABELS,
   CHANNEL_KIND_TAGS,
   SMTP_TLS_OPTIONS,
+  channelForEdit,
   channelKindHasSecret,
   channelKindTag,
   defaultChannelKind,
   secretFieldLabel,
+  storedChannelFields,
   type ChannelKindTag,
 } from "../lib/channelKinds";
+import { WriteOnlyField } from "./WriteOnlyField";
 
 type ChannelConfig = generated.alerts.ChannelConfig;
 type ChannelView = generated.alerts.ChannelView;
@@ -42,7 +45,9 @@ function blankChannel(): ChannelConfig {
  * password) are write-only: the input starts empty, is never pre-filled
  * from `ChannelView.secret_set`, and is cleared immediately after a
  * successful save (plan steps 7-8) - only a masked "set"/"not set" badge and
- * a "Replace" action ever reflect prior state.
+ * a "Replace" action ever reflect prior state. The fields the agent withholds
+ * at Read tier (ntfy topic, server URL path, SMTP username - item 4-11) follow
+ * the same rule through `WriteOnlyField`.
  */
 export function ChannelForm({
   initialChannel,
@@ -54,7 +59,10 @@ export function ChannelForm({
   onTest,
   onCancel,
 }: ChannelFormProps) {
-  const [channel, setChannel] = useState<ChannelConfig>(initialChannel?.config ?? blankChannel());
+  const [channel, setChannel] = useState<ChannelConfig>(() =>
+    initialChannel ? channelForEdit(initialChannel.config) : blankChannel(),
+  );
+  const stored = storedChannelFields(initialChannel?.config.kind);
   const [secretInput, setSecretInput] = useState("");
   const [replacingSecret, setReplacingSecret] = useState(!initialChannel);
   const isNew = !initialChannel;
@@ -121,56 +129,57 @@ export function ChannelForm({
         typeof channel.kind === "object" &&
         "Ntfy" in channel.kind &&
         (() => {
-          const ntfy = channel.kind as Extract<typeof channel.kind, { Ntfy: unknown }>;
+          const ntfy = channel.kind.Ntfy;
+          const setNtfy = (patch: Partial<typeof ntfy>) =>
+            setChannel({ ...channel, kind: { Ntfy: { ...ntfy, ...patch } } });
           return (
             <div className="au-alerts__kind-fields">
-              <div className="au-alerts__field">
-                <label htmlFor="channel-ntfy-server">Server URL</label>
-                <input
-                  id="channel-ntfy-server"
-                  type="text"
-                  value={ntfy.Ntfy.server_url}
-                  onChange={(e) =>
-                    setChannel({
-                      ...channel,
-                      kind: { Ntfy: { ...ntfy.Ntfy, server_url: e.target.value } },
-                    })
-                  }
-                />
-              </div>
-              <div className="au-alerts__field">
-                <label htmlFor="channel-ntfy-topic">Topic</label>
-                <input
-                  id="channel-ntfy-topic"
-                  type="text"
-                  value={ntfy.Ntfy.topic}
-                  onChange={(e) =>
-                    setChannel({
-                      ...channel,
-                      kind: { Ntfy: { ...ntfy.Ntfy, topic: e.target.value } },
-                    })
-                  }
-                />
-              </div>
+              <WriteOnlyField
+                id="channel-ntfy-server"
+                label="Server URL"
+                name="server URL"
+                kept={ntfy.server_url_set}
+                stored={stored.serverUrl}
+                value={ntfy.server_url}
+                onChange={(server_url) => setNtfy({ server_url })}
+                onKeptChange={(server_url_set) => setNtfy({ server_url_set, server_url: "" })}
+              />
+              <WriteOnlyField
+                id="channel-ntfy-topic"
+                label="Topic"
+                name="topic"
+                kept={ntfy.topic_set}
+                stored={stored.topic}
+                value={ntfy.topic}
+                onChange={(topic) => setNtfy({ topic })}
+                onKeptChange={(topic_set) => setNtfy({ topic_set, topic: "" })}
+              />
             </div>
           );
         })()}
 
-      {kindTag === "Gotify" && typeof channel.kind === "object" && "Gotify" in channel.kind && (
-        <div className="au-alerts__kind-fields">
-          <div className="au-alerts__field">
-            <label htmlFor="channel-gotify-server">Server URL</label>
-            <input
-              id="channel-gotify-server"
-              type="text"
-              value={channel.kind.Gotify.server_url}
-              onChange={(e) =>
-                setChannel({ ...channel, kind: { Gotify: { server_url: e.target.value } } })
-              }
-            />
-          </div>
-        </div>
-      )}
+      {kindTag === "Gotify" &&
+        typeof channel.kind === "object" &&
+        "Gotify" in channel.kind &&
+        (() => {
+          const gotify = channel.kind.Gotify;
+          const setGotify = (patch: Partial<typeof gotify>) =>
+            setChannel({ ...channel, kind: { Gotify: { ...gotify, ...patch } } });
+          return (
+            <div className="au-alerts__kind-fields">
+              <WriteOnlyField
+                id="channel-gotify-server"
+                label="Server URL"
+                name="server URL"
+                kept={gotify.server_url_set}
+                stored={stored.serverUrl}
+                value={gotify.server_url}
+                onChange={(server_url) => setGotify({ server_url })}
+                onKeptChange={(server_url_set) => setGotify({ server_url_set, server_url: "" })}
+              />
+            </div>
+          );
+        })()}
 
       {kindTag === "Smtp" &&
         typeof channel.kind === "object" &&
@@ -222,20 +231,26 @@ export function ChannelForm({
                   ))}
                 </select>
               </div>
-              <div className="au-alerts__field">
-                <label htmlFor="channel-smtp-username">Username (optional)</label>
-                <input
-                  id="channel-smtp-username"
-                  type="text"
-                  value={smtp.username ?? ""}
-                  onChange={(e) =>
-                    setChannel({
-                      ...channel,
-                      kind: { Smtp: { ...smtp, username: e.target.value.trim() || null } },
-                    })
-                  }
-                />
-              </div>
+              <WriteOnlyField
+                id="channel-smtp-username"
+                label="Username (optional)"
+                name="username"
+                kept={smtp.username_set}
+                stored={stored.username}
+                value={smtp.username ?? ""}
+                onChange={(username) =>
+                  setChannel({
+                    ...channel,
+                    kind: { Smtp: { ...smtp, username: username.trim() || null } },
+                  })
+                }
+                onKeptChange={(username_set) =>
+                  setChannel({
+                    ...channel,
+                    kind: { Smtp: { ...smtp, username_set, username: null } },
+                  })
+                }
+              />
               <div className="au-alerts__field">
                 <label htmlFor="channel-smtp-from">From address</label>
                 <input

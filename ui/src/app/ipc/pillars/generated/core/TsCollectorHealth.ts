@@ -4,4 +4,4 @@
  * Mirrors [`uplink_core::collector::CollectorHealth`].
  */
 export type TsCollectorHealth =
-  "Healthy" | { Degraded: { reason: string } } | { Unavailable: { reason: string } };
+  "Healthy" | "Starting" | { Degraded: { reason: string } } | { Unavailable: { reason: string } };

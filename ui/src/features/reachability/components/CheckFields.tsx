@@ -65,14 +65,39 @@ export function CheckFields({ values, onChange, error }: CheckFieldsProps) {
         <>
           {values.kind === "Http" && (
             <>
-              <label>
-                URL
-                <input
-                  value={values.url}
-                  onChange={(e) => set("url", e.target.value)}
-                  placeholder="https://example.com/health"
-                />
-              </label>
+              {values.urlSet ? (
+                <div className="au-reachability__stored-url">
+                  <span>URL: {values.storedUrl || "set"}</span>
+                  <p className="au-reachability__form-note">
+                    Credentials and query string are stored by the agent and never shown
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => onChange({ ...values, urlSet: false, url: "" })}
+                  >
+                    Replace URL
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <label>
+                    URL
+                    <input
+                      value={values.url}
+                      onChange={(e) => set("url", e.target.value)}
+                      placeholder="https://example.com/health"
+                    />
+                  </label>
+                  {values.storedUrl !== null && (
+                    <button
+                      type="button"
+                      onClick={() => onChange({ ...values, urlSet: true, url: "" })}
+                    >
+                      Keep stored URL
+                    </button>
+                  )}
+                </>
+              )}
               <label>
                 Method
                 <select
