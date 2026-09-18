@@ -144,7 +144,7 @@ impl Withheld {
         let stored = std::mem::take(value);
         *value = guard
             .validate_url(&stored)
-            .map(|safe| safe.as_request_url().origin().ascii_serialization())
+            .map(|safe| safe.origin())
             .unwrap_or_default();
         !stored.is_empty()
     }

@@ -59,6 +59,14 @@ impl SafeUrl {
         rendered.push_str(self.url.path());
         rendered
     }
+
+    /// Scheme, host and port only - no path, no userinfo, no query string.
+    /// The default port for the scheme is elided; an IPv6 host keeps its
+    /// brackets (the `url` crate's own [`url::Origin`] serialization does
+    /// both correctly), so no caller needs to hand-roll this.
+    pub fn origin(&self) -> String {
+        self.url.origin().ascii_serialization()
+    }
 }
 
 impl fmt::Display for SafeUrl {
@@ -70,5 +78,50 @@ impl fmt::Display for SafeUrl {
 impl fmt::Debug for SafeUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SafeUrl({})", self.redacted())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::net_guard::NetGuard;
+
+    fn origin_of(raw: &str) -> String {
+        NetGuard::strict()
+            .validate_url(raw)
+            .unwrap_or_else(|err| panic!("{raw} should validate: {err}"))
+            .origin()
+    }
+
+    #[test]
+    fn the_default_port_is_elided() {
+        assert_eq!(origin_of("https://example.com/path"), "https://example.com");
+    }
+
+    #[test]
+    fn a_non_default_port_is_kept() {
+        assert_eq!(
+            origin_of("https://example.com:8443/path"),
+            "https://example.com:8443"
+        );
+    }
+
+    #[test]
+    fn an_ipv6_host_keeps_its_brackets() {
+        // A real global IPv6 literal: the guard refuses documentation ranges
+        // (`2001:db8::/32`) outright, opted in or not.
+        assert_eq!(
+            origin_of("https://[2606:4700:4700::1111]:8443/path"),
+            "https://[2606:4700:4700::1111]:8443"
+        );
+    }
+
+    #[test]
+    fn credentials_are_never_included() {
+        // `validate_url` already refuses embedded userinfo, so the only way
+        // to prove `origin()` cannot leak it is to confirm the string it
+        // renders has no room for one: no `@`, no `:` before the host.
+        let origin = origin_of("https://example.com/path?token=secret");
+        assert!(!origin.contains('@'));
+        assert_eq!(origin, "https://example.com");
     }
 }

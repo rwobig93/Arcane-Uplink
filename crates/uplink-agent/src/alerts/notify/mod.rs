@@ -222,11 +222,11 @@ pub async fn build_notifier(
             )))
         }
         ChannelKind::Gotify { server_url, .. } => {
-            let token = secret.ok_or_else(missing_secret)?;
             sender
                 .guard()
                 .check_url(&gotify::GotifyNotifier::endpoint(server_url))
                 .await?;
+            let token = secret.ok_or_else(missing_secret)?;
             Ok(Arc::new(gotify::GotifyNotifier::new(
                 sender,
                 server_url.clone(),
@@ -399,6 +399,46 @@ mod tests {
         .await
         else {
             panic!("an internal SMTP host must be refused on save");
+        };
+
+        assert!(
+            matches!(
+                err,
+                NotifierError::Destination(GuardError::BlockedAddress {
+                    class: AddressClass::Loopback
+                })
+            ),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("127.0.0.1"), "{err}");
+    }
+
+    /// F2 gap (4-14): the Gotify server URL must be refused on save even
+    /// before a token is set, through the same guard the send path uses -
+    /// not just once a token makes the channel "complete".
+    #[tokio::test]
+    async fn gotify_channels_pointing_at_an_internal_host_are_refused_on_save_without_a_token() {
+        use uplink_core::net_guard::AddressClass;
+
+        let config = ChannelConfig {
+            id: "gotify".into(),
+            name: "gotify".into(),
+            enabled: true,
+            kind: ChannelKind::Gotify {
+                server_url: "https://127.0.0.1".into(),
+                server_url_set: false,
+            },
+        };
+
+        let Err(err) = build_notifier(
+            &config,
+            None,
+            HttpSender::production().expect("build production sender"),
+            Arc::new(NoopSink),
+        )
+        .await
+        else {
+            panic!("an internal Gotify server URL must be refused on save, token or not");
         };
 
         assert!(

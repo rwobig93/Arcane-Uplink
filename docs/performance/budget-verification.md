@@ -31,7 +31,7 @@ agent-load windows (the latter is the harness's own load generator).
 | Metric | Budget | Measured (median) | Spread | Machine state | Pass/fail |
 |---|---|---|---|---|---|
 | Store writer, 2000 series/s (debug) | <=2% | **8.60%** (4-4, before item 4-7; not re-measured) | 8.18-8.64% | idle, NVMe | **FAIL** (4.3x) |
-| Store writer, 2000 series/s (release) | <=2% | **3.03%** after item 4-7 (batched `insert_samples` + `wal_autocheckpoint` 10,000 pages); was **6.77%** at 4-4 | 3.02-3.04% (4-4: 6.71-6.85%) | no cargo/rustc running (checked before, during and after each run), VS Code using ~1.3 cores, machine-wide CPU median ~7%, NVMe; the pre-4-7 build (`0a5168b`) re-run interleaved under the same conditions gave 7.23% (7.19-7.76%) | **FAIL** (1.5x; was 3.4x) - 4-4's per-row diagnosis corrected to WAL checkpoint frequency, see [`temp/finished/4-7-store-writer-batched-samples.md`](../../temp/finished/4-7-store-writer-batched-samples.md) |
+| Store writer, 2000 series/s (release) | <=2% | **5.43%** after item 4-12 restored the SQLite-default 1,000-page `wal_autocheckpoint` (durability) and added an 8 MB writer `cache_size`; was **3.03%** with the 10,000-page checkpoint (item 4-7), **6.77%** at 4-4 | 5.12-5.90% | no cargo, rustc or rustc-driven process running for the whole window (a 5s watcher confirmed this for each accepted run; two earlier attempts overlapped a concurrent agent's build and were discarded), machine-wide CPU ~4.1-6.4% (median ~5.6%, sampled immediately after the accepted runs), Ryzen 9 9950X3D, NVMe | **FAIL** (2.7x) - user-chosen durability trade-off (item 4-12), see [`temp/finished/4-12-writer-durability-and-cache.md`](../../temp/finished/4-12-writer-durability-and-cache.md) |
 | Agent idle CPU | <=1% | **2.395% of one core** (0.075% of 32 cores) | 2.289-2.472% | idle, unelevated | **FAIL** vs one core / pass vs whole machine - see note |
 | Agent idle RSS | <=80 MB | **74.5 MB** | 74.3-74.9 MB | idle, unelevated | **PASS** (7% headroom) |
 | Agent under local load, CPU | (no budget; 1 Gbps budget is <=3%) | **2.744% of one core** | 2.672-2.916% | 40 churn processes + loopback TCP | not the budget scenario |
@@ -88,24 +88,37 @@ SQL itself ~1us/row - all minor. Full harness and numbers in
   core** at full scale (7.2M rows, `prepare_cached`, 2000 rows/tx) - a real
   improvement, but 2.4x over the 2% budget, so batching was necessary but not
   sufficient.
-- **The shipped fix** - batch per tick with rows counted toward
+- **Item 4-7's shipped fix** - batch per tick with rows counted toward
   `BatchConfig::max_rows`, plus raising `wal_autocheckpoint` to 10,000 pages -
   measured **3.03% median (3.02-3.04%)** against a re-measured 7.23% (7.19-7.76%)
-  baseline, a 2.4x reduction. Still **FAILS** the 2% budget (1.5x).
-- **Trade-off taken:** under `synchronous = NORMAL`, a power loss or OS crash can lose
-  more uncheckpointed commits - the window grew from ~1,000 to ~10,000 pages,
-  estimated (not measured) at ~3 minutes of telemetry instead of ~20s at the agent's
-  sampling rate. The `-wal` file also grows to ~40 MB before it recycles.
-- **Remaining levers, pending a decision** (each spends more of the budget; none of
-  these is shipped):
-  1. 8 MB writer cache - measured 2.30% (with the 10,000-page checkpoint), adds up to
-     ~6 MB of agent RSS.
-  2. 20,000-page checkpoint - measured 2.19%, doubles the WAL (~80 MB) and the
-     power-loss window.
-  3. Both combined - not measured, probably lands just under 2%.
-  4. A time-bucketed schema migration clustering `samples_raw` by time instead of
-     `(series_id, ts)` - the only lever that removes the one-page-per-row write, but it
-     changes `query_series`'s query plan.
+  baseline, a 2.4x reduction. Still **FAILED** the 2% budget (1.5x), and widened the
+  power-loss window (see below).
+- **Item 4-12 (2026-09-17): the user chose durability over the extra throughput.**
+  `wal_autocheckpoint` was restored to SQLite's own default of 1,000 pages
+  (`uplink_store::schema::WAL_AUTOCHECKPOINT_PAGES`), returning the power-loss window
+  to its pre-4-7 size: under `synchronous = NORMAL`, a power loss or OS crash can now
+  roll back at most ~1,000 pages (~20s of telemetry at the agent's sampling rate)
+  instead of 4-7's ~10,000 pages (~3 minutes, estimated). An 8 MB writer `cache_size`
+  (`WRITER_CACHE_SIZE_KIB`, writer connection only) was added alongside it to recover
+  some of the throughput this costs, since `samples_raw`'s ~2000 hot leaf pages don't
+  fit SQLite's ~2 MB default cache. Re-measured (release `bench_writer`, product path,
+  the compiled test binary run directly - not through `cargo test` - so no parent
+  `cargo` process could contaminate the "no build running" check): **5.1242%, 5.4261%,
+  5.9006% -> median 5.43% (5.12-5.90%)**, still **FAILS** the 2% budget (2.7x), worse
+  than 4-7's 3.03% because checkpointing is now four times as frequent and the cache
+  only reduces read-side misses, not the checkpoint's own page-copy-and-sync cost.
+  Agent idle RSS re-measured under the new settings: **73.8 MB median (73.8-73.9 MB)**,
+  no measurable change from the pre-4-12 74.5 MB baseline over a ~78s idle window -
+  consistent with the plan's own caveat that the writer cache fills (and so costs RSS)
+  over a day of retention `DELETE` scans, not within a short-lived measurement.
+- **Remaining levers, not taken here** (each spends more of the budget than 4-12's
+  durability-first choice):
+  1. A larger checkpoint threshold (10,000+ pages, item 4-7's number) - measured
+     2.19-3.03% but widens the power-loss window the user explicitly rejected.
+  2. A time-bucketed schema migration clustering `samples_raw` by time instead of
+     `(series_id, ts)` - the only lever that removes the one-page-per-row write without
+     touching the power-loss window, but it changes `query_series`'s query plan and
+     needs a migration (not attempted here).
 
 ## Correction (2026-09-16): "the agent persisted zero rows" was a harness artifact, not a defect
 
@@ -232,11 +245,167 @@ Note for whoever runs these: no UI binary is currently built (`cargo xtask build
 `cargo xtask dev` first), and the effects tier must be pinned in
 **Settings -> Theme -> effects tier** because the harness cannot set it.
 
+## Agent idle CPU (item 4-13)
+
+Item 4-13 re-measured the agent-idle CPU budget on the current tree (after item
+4-12, including the alert-channel-encryption changes in flight ahead of this
+item's own commit) and attributed it by OS thread, since no product code
+instrumentation was permitted. Method: release build
+(`cargo build --release -p uplink-agent`), a PowerShell watcher polling
+`Get-Process` every 5s for `cargo|cargo-*|rustc|link|cc1|clippy-driver|xtask`
+for the whole duration of every accepted run (an exact-name match this time -
+an earlier attempt's regex false-matched `uplink-agent` itself on the
+substring `link` and was corrected before any run was accepted), unelevated,
+idle scenario (no IPC client attached), scratch data dir. The watcher log was
+`idle` for all 115 samples across every run in this section - nothing
+discarded. Machine-wide CPU sampled immediately after: 3.46-6.29% (5 samples,
+median ~5.5%), consistent with the ~5-6% background this machine runs at.
+
+### Baseline (this item, current tree)
+
+`scripts/perf/Measure-AgentPerf.ps1 -Scenario idle -Repeats 3 -AgentExe target/release/uplink-agent.exe`:
+
+| Run | CPU (% of one core) | Peak RSS |
+|---|---|---|
+| 1 | 1.907% | 64.2 MB |
+| 2 | 1.868% | 62.7 MB |
+| 3 | 1.744% | 62.9 MB |
+| **Median** | **1.868%** (1.744-1.907%) | **62.9 MB** (62.7-64.2 MB) |
+
+Lower than 4-12's 2.233%/73.8 MB reading, on the same durability settings -
+within run-to-run spread for CPU (4-12's own three runs spanned 2.19-2.316%)
+but the RSS drop (73.8 -> 62.9 MB median) is outside 4-12's spread and not
+explained by anything this item changed; most likely cause is normal
+run-to-run variance in how much of the writer's 8 MB cache and OS heap had
+filled by the time each run's window started, not a regression - flagged
+here rather than silently accepted, since neither this item nor 4-12 ran
+enough repeats to bound that spread tightly.
+
+### Per-thread attribution (this item's own harness, `scripts/perf/Measure-AgentThreadCpu.ps1`)
+
+ETW/WPR CPU sampling (`wpr -start CPU -filemode`) was tried first and failed
+outright unelevated (`0xc5585011`, "Failed to enable the policy to profile
+system performance") - it needs `SeSystemProfilePrivilege`, which this
+investigation did not have and was not authorised to acquire. Per-thread wall
+CPU-time via `System.Diagnostics.Process.Threads[].TotalProcessorTime` (the
+other Windows-perf-counter option named in the item brief) needs no
+elevation and was used instead: snapshot every thread's cumulative CPU time
+before and after the sampling window, diff by thread ID.
+
+This cannot name a thread after the async task it happened to run - the
+agent's tokio runtime is `Builder::new_multi_thread()` with a single shared
+`thread_name("uplink-agent")` for every worker and `spawn_blocking` thread
+(`crates/uplink-agent/src/run.rs:26`), and the scheduler work-steals across
+all of them. What it measures honestly is the *shape* of where CPU-seconds
+land - and that shape was extremely consistent and informative:
+
+| Run (60s window) | Threads seen | Threads with any measurable CPU | Top 3 threads (% of process total) | Top-3 sum |
+|---|---|---|---|---|
+| 1 | 49 | 6 | 33.34%, 29.76%, 29.76% | 92.9% |
+| 2 | 49 | 4 | 37.34%, 33.33%, 28.00% | 98.7% |
+| 3 | 50 | 6 | 30.56%, 27.78%, 23.61% | 82.0% (4th thread added 15.28% -> 97.2%) |
+| 180s confirmation run | 48 | 6 | 32.72%, 30.88%, 30.41% | 93.9% |
+
+In every run, of ~48-50 live threads, exactly **3 (occasionally 4) threads
+carry 92-99% of all agent CPU**, in roughly equal thirds, and the remaining
+44-47 threads combined for at or near 0%. Re-running at 180s instead of 60s
+(so a 60s-interval job like rollup fires ~3x instead of ~1x) reproduced the
+same 3-way, roughly-equal-thirds shape at the same %-of-one-core rate
+(1.884%) rather than showing a new thread or a disproportionate jump - which
+is itself evidence against rollup (or anything else on a longer cycle) being
+a hidden dominant cost inside the "everything else" residual.
+
+### Ranked causes
+
+Cross-referencing the 3-way, roughly-equal-thirds, window-length-independent
+shape against the source found exactly three (and only three) unconditional,
+every-second, real-work call sites in the whole agent - which the shape and
+count both point to, though the harness cannot prove the ID-to-code mapping
+directly:
+
+1. **Resources sampler tick, ~1/3 of idle CPU.** `ResourceRuntime::ensure_running`'s
+   loop (`crates/uplink-collectors/src/resources/service.rs:223-232`) runs
+   unconditionally from agent start, forever, at `sample_interval_ms` (default
+   1,000ms, `crates/uplink-proto/src/resources.rs:389`), each tick doing a real
+   OS read (PDH counters / process enumeration) inside `spawn_blocking`.
+2. **Network connection-table scan tick, ~1/3 of idle CPU.** Unelevated, the
+   Windows network collector runs in its documented "connections only"
+   fallback (`network/windows/select.rs`), whose `spawn_blocking` scan
+   (`crates/uplink-collectors/src/network/windows/table.rs:274,310`) is driven
+   by `monitor.rs`'s `live_tick` at `live_interval_ms` (default 1,000ms,
+   `crates/uplink-proto/src/network.rs:425`).
+3. **Store writer commit tick, ~1/3 of idle CPU.** `WriterLoop` flushes at
+   least once per `BatchConfig::flush_interval` (default 1s,
+   `crates/uplink-store/src/writer.rs:44`). Unlike the two collectors above,
+   this task is spawned with plain `tokio::spawn`
+   (`crates/uplink-store/src/writer.rs:79-91`), not `spawn_blocking` - its
+   synchronous `rusqlite` commit runs inline on whatever tokio worker thread
+   happens to poll it, which is a pre-existing architectural point worth
+   fixing on its own merits (a slow commit can delay other ready tasks on
+   that worker) independent of its CPU share.
+4. **Rollup (60s tick), a small, non-dominant, measured contributor.**
+   Tripling the window (60s -> 180s, ~1 rollup tick -> ~3) did not produce a
+   proportional jump in the residual outside the top 3 threads (stayed
+   single-digit percent of process total in both cases) - rollup is real but
+   small at this data volume, not a leading cause.
+5. **Retention (3,600s tick), local-clock refresh (300s), installs' 300s
+   safety-net reconcile: NOT MEASURED, zero by construction here.** None of
+   these fired inside a 60-180s window, so this investigation cannot and does
+   not claim a number for them - a run of an hour or more would be needed for
+   retention specifically, matching this doc's existing "not estimated"
+   convention.
+6. **IPC/subscription fan-out and the alerts engine: not separable from the
+   above with this method, but bounded small.** No IPC client was attached
+   (idle scenario), so fan-out work is plausibly near zero; the alerts engine
+   still evaluates each metric `AlertInput::Metric` emitted per resources tick
+   (`crates/uplink-collectors/src/resources/service.rs:141-147`), but with zero
+   rules configured (default state) this is included in whichever of the three
+   dominant threads happens to run the resources tick's continuation, not a
+   separate leading cost.
+7. **Tokio runtime/thread-pool overhead: measured to be negligible in CPU
+   terms.** The runtime defaults to one worker thread per logical core (32 on
+   this machine, `crates/uplink-agent/src/run.rs:26-30`), and 44-47 of the
+   ~48-50 live threads combined for ~0% CPU across every run - parked worker
+   threads cost effectively nothing in CPU-seconds at this tick rate. This
+   thread count is a plausible RSS/handle-count concern, not a CPU one, per
+   what was actually measured here.
+
+**Attribution total:** items 1-3 (~90-99% measured, median top-3 sum ~93%) +
+item 4 (rollup, single-digit %) + item 6 (folded into 1-3, not separable) +
+item 7 (~0%) accounts for the full measured baseline within the run-to-run
+spread already reported above (82-99% in the top 3 alone, before rollup and
+scheduling noise) - i.e., attribution closes to within the same spread as the
+baseline measurement itself, not a separate looser margin.
+
+### Proposed fixes (not implemented - for user review)
+
+| Fix | Targets | Estimated saving | Risk | Effort |
+|---|---|---|---|---|
+| Increase default `sample_interval_ms` (resources) and `live_interval_ms` (network) from 1,000ms to e.g. 2,000ms | causes 1 and 2 (~2/3 of idle CPU combined) | Up to ~1/3 of current idle CPU (halving two of the three roughly-equal thirds) - a real number needs a re-measurement at the new interval, not assumed | Low - purely a default-value change with existing clamps (`MIN_SAMPLE_INTERVAL_MS`); halves history freshness for resources/network live views, a product trade-off the user should see, not just performance | Low |
+| Raise the store writer's idle-time flush cadence (e.g. only flush early when the batch is non-trivial, otherwise wait longer than 1s when idle) | cause 3 (~1/3 of idle CPU) | Comparable order to the above, ~1/6-1/3 of current idle CPU | Medium - interacts with the same durability trade-off the user already decided deliberately in item 4-12 (`WAL_AUTOCHECKPOINT_PAGES`/cache); needs the same explicit sign-off, not a unilateral change | Low-medium |
+| Move the writer's per-tick commit into `spawn_blocking` | cause 3 (architecture, not CPU total) | ~0% CPU saving (same work, same cost) - saving is removing worker-thread-blocking risk, not shrinking the budget number | Low | Low |
+| Tick-coalesce the resources and network samplers into one shared 1Hz `spawn_blocking` call | scheduling-overhead sliver only (the near-0% "everything else" bucket) | Small, likely sub-1% of current idle CPU | Medium - couples two pillars whose OS-specific code is deliberately kept apart (`crates/uplink-collectors/src/<pillar>/common/` "do not edit from OS items" boundary) for a small win | Medium |
+| Lazy-start collectors with no subscribers | none with real headroom here | ~0% - resources/network already run unconditionally by design (to populate history/alerts even with 0 UI subscribers), and reachability/installs are already near-zero idle at default (0 targets / event-driven) | - | - |
+
+### Is hitting the 1% budget feasible?
+
+Directionally yes, but only by trading freshness/durability, not for free.
+The two interval-based fixes above target ~2/3 of the measured 1.868%
+baseline; if both landed at roughly their estimated halving, the total would
+move from ~1.868% toward roughly 0.9-1.2% of one core - close to or under
+the 1% budget, but this is an estimate from the measured shares, **not** a
+re-measured number, and both levers spend budget the user has already spent
+deliberately once before (4-12's durability choice covers the same writer
+cache/checkpoint settings the flush-cadence fix would sit next to). No
+change is implemented here; this section is for the user to decide which
+trade-offs (if any) to accept before item 4-13's proposed fixes are turned
+into a follow-up implementation item.
+
 ## Follow-ups proposed
 
 | Item | File | Approach |
 |---|---|---|
-| Store writer throughput | `temp/finished/4-7-store-writer-batched-samples.md` | **Partially done** - batched `insert_samples` (row-weighted `max_rows`) plus `wal_autocheckpoint` 10,000 pages shipped, 3.03% median, down from 7.23%; still fails the 2% budget (1.5x). Pending decision on the remaining levers: 8 MB writer cache (2.30%), 20,000-page checkpoint (2.19%), both combined (not measured), or a time-bucketed schema migration |
+| Store writer throughput | `temp/finished/4-7-store-writer-batched-samples.md`, `temp/finished/4-12-writer-durability-and-cache.md` | **Decision made, budget still failed.** Item 4-7 shipped batched `insert_samples` plus a 10,000-page checkpoint (3.03% median) but widened the power-loss window to ~3 minutes; item 4-12 restored the user-required ~20s window (1,000-page default) and added an 8 MB writer cache, re-measuring at 5.43% median (2.7x over the 2% budget). Remaining lever (not taken, trades the power-loss window again): a larger checkpoint threshold. The only lever that doesn't: a time-bucketed schema migration (not attempted) |
 | ~~Agent persists no samples~~ | `temp/finished/4-8-agent-sampler-health-visibility.md` | **Done** - was a harness measurement artifact, not a product defect; see the correction above. 4-8 also fixed a real (different) silent-degraded-health bug it found along the way |
 | Agent idle CPU budget basis | (decision, no file) | Define whether "<=1% CPU" means one core or the whole machine, then re-judge the 2.395% reading |
 | Database growth steady-state | (this doc, no file yet) | Raw growth rate is now measured (3.48 MB/h median, see above); a valid <=500MB verdict still needs a run long enough for `uplink-store`'s retention/size-cap job to engage |

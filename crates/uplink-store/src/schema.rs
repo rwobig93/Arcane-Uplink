@@ -42,29 +42,41 @@ pub(crate) fn apply_common_pragmas(conn: &Connection) -> Result<(), StoreError> 
 }
 
 /// WAL pages the writer lets accumulate before SQLite checkpoints them back
-/// into the main file (SQLite's default is 1000).
+/// into the main file. This is SQLite's own default; it is set explicitly
+/// (rather than left unset) so the value is named, tested and documented
+/// here instead of relying on a driver default someone could change
+/// upstream without this crate noticing.
 ///
 /// `samples_raw` is clustered by `(series_id, ts)`, so every sample dirties
 /// its own series' leaf page: a commit of N samples across N series appends
-/// ~N pages to the WAL. At the default threshold nearly every commit of a
-/// busy writer also ran a checkpoint that copied and synced ~1000 pages,
-/// which was most of the store writer's cost (item 4-7). A larger threshold
-/// checkpoints less often, and each checkpoint copies a hot page once however
-/// many commits rewrote it.
-///
-/// Costs, both bounded by this value: the `-wal` file grows to ~40 MB before
-/// it is recycled (the retention job's TRUNCATE checkpoint still shrinks it),
-/// and under `synchronous = NORMAL` the commits a power loss or OS crash can
-/// roll back span up to this many pages instead of ~1000. Commits remain
-/// durable across an agent crash, and the database stays consistent.
-pub(crate) const WAL_AUTOCHECKPOINT_PAGES: u32 = 10_000;
+/// ~N pages to the WAL. Item 4-7 measured raising this threshold to 10,000
+/// pages, which cut writer CPU from ~7.2% to ~3.0% of one core by
+/// checkpointing less often - but it also widened the window of commits a
+/// power loss or OS crash can roll back (under `synchronous = NORMAL`) from
+/// ~20s to an estimated ~3 minutes of telemetry, and grew the `-wal` file to
+/// ~40 MB before it recycled. Item 4-12 restored the 1,000-page default: the
+/// user chose the ~20s power-loss window over the throughput gain, taking an
+/// 8 MB writer `cache_size` (see [`open_writer_connection`]) instead to claw
+/// back some of the CPU cost via fewer page-cache misses.
+pub(crate) const WAL_AUTOCHECKPOINT_PAGES: u32 = 1_000;
+
+/// Writer page cache size, in KiB (negative `cache_size` values are KiB, not
+/// pages - see the SQLite `PRAGMA cache_size` docs). Applied only to the
+/// writer connection: `samples_raw` has ~2000 hot leaf pages under the
+/// product's default series count, more than fit in SQLite's ~2 MB default
+/// cache, so every commit re-reads pages evicted by the previous one. 8 MB
+/// holds all of them with headroom; item 4-7 measured this at 2.30% of one
+/// core (paired with a 10,000-page checkpoint). Costs up to ~6 MB of agent
+/// RSS, accepted by the user against the 80 MB budget (item 4-12).
+pub(crate) const WRITER_CACHE_SIZE_KIB: i64 = -8 * 1024;
 
 /// Opens the single writer connection: sets WAL mode (persisted in the db
 /// file, so reader connections opened afterwards pick it up automatically),
 /// `synchronous = NORMAL` (the recommended pairing with WAL - full durability
 /// on power loss is traded for throughput, acceptable for telemetry data),
-/// the checkpoint threshold [`WAL_AUTOCHECKPOINT_PAGES`], then applies all
-/// migrations.
+/// the checkpoint threshold [`WAL_AUTOCHECKPOINT_PAGES`] and page cache
+/// [`WRITER_CACHE_SIZE_KIB`] (writer-only; reader connections use SQLite's
+/// default), then applies all migrations.
 ///
 /// WAL mode requires the database file to live on a filesystem with normal
 /// POSIX/Win32 locking semantics; avoid network-mounted paths (SMB/NFS) for
@@ -76,6 +88,7 @@ pub(crate) fn open_writer_connection(db_path: &std::path::Path) -> Result<Connec
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)?;
+    conn.pragma_update(None, "cache_size", WRITER_CACHE_SIZE_KIB)?;
     migrations().to_latest(&mut conn)?;
     Ok(conn)
 }
@@ -128,6 +141,16 @@ mod tests {
             .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
             .expect("read wal_autocheckpoint");
         assert_eq!(pages, WAL_AUTOCHECKPOINT_PAGES);
+    }
+
+    #[test]
+    fn the_writer_uses_the_configured_cache_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = open_writer_connection(&dir.path().join("store.db")).expect("open writer");
+        let cache_size: i64 = conn
+            .query_row("PRAGMA cache_size", [], |row| row.get(0))
+            .expect("read cache_size");
+        assert_eq!(cache_size, WRITER_CACHE_SIZE_KIB);
     }
 
     #[test]

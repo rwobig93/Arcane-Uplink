@@ -1,6 +1,6 @@
 //! [`AlertFanIn`]: drains every pillar's `AlertSink` into the [`AlertsHub`].
-//! Registered as a collector so it starts and stops with the host and queue
-//! drops show in `agent` status.
+//! Registered as a collector so it starts and stops with the host, and queue
+//! drops and unusable encrypted channels show in `agent` status.
 
 use std::sync::Arc;
 
@@ -98,10 +98,17 @@ impl Collector for AlertFanIn {
                 reason: "not started".into(),
             };
         }
+        let mut faults = self.hub.channel_faults();
         match self.sink.dropped() {
-            0 => CollectorHealth::Healthy,
-            dropped => CollectorHealth::Degraded {
-                reason: format!("{dropped} alert inputs dropped because the queue was full"),
+            0 => {}
+            dropped => faults.push(format!(
+                "{dropped} alert inputs dropped because the queue was full"
+            )),
+        }
+        match faults.is_empty() {
+            true => CollectorHealth::Healthy,
+            false => CollectorHealth::Degraded {
+                reason: faults.join("; "),
             },
         }
     }

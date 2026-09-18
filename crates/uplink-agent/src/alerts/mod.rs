@@ -32,6 +32,8 @@
 //! - [`channel_contract`] - [`channel_contract::WriteOnlyChannelFields`]:
 //!   channel fields that grant access (ntfy topic, server URL path, SMTP
 //!   username) are withheld at `Read` tier and kept on re-save.
+//! - [`channel_cipher`] - [`channel_cipher::ChannelFieldCipher`]: those same
+//!   fields are encrypted at rest in the settings store (item 4-15).
 //!
 //! Outbound destinations are validated by `uplink_core::net_guard`, the guard
 //! shared with the collectors' service checks (review finding F2).
@@ -57,6 +59,7 @@
 //!   into the hub.
 //! - [`local_clock`] - agent-local time for quiet hours.
 
+pub mod channel_cipher;
 pub mod channel_contract;
 pub mod engine;
 pub mod fan_in;

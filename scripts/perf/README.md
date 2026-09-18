@@ -20,6 +20,7 @@ Budgets under test:
 | Script | Measures | Needs a human? |
 |---|---|---|
 | `Measure-AgentPerf.ps1` / `measure-agent.sh` | Agent CPU, RSS and store growth, idle and under generated load | No |
+| `Measure-AgentThreadCpu.ps1` | Idle agent CPU decomposed by OS thread (item 4-13) - no elevation needed, unlike ETW/WPR CPU sampling, which failed unelevated when tried for this item | No |
 | `Measure-UiPerf.ps1` / `measure-ui.sh` | UI process-family CPU and RSS, per effects tier and visibility state | Yes - see below |
 | `../bench-resources.ps1` / `.sh` | Resources sampler CPU only (item 2-1) | No |
 

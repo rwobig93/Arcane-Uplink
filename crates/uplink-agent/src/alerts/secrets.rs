@@ -32,6 +32,8 @@
 //! Non-secret channel configuration (URLs where not secret, recipient
 //! addresses, quiet-hours schedule) is never stored here - see
 //! `uplink_proto::alerts::ChannelConfig` / `Command::Configure` instead.
+//! The one non-channel entry is the data key that encrypts the sensitive
+//! `ChannelConfig` fields at rest - see [`super::channel_cipher`].
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

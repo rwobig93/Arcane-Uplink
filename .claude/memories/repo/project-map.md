@@ -59,7 +59,7 @@ Format: `path - what lives here / when to look here`.
 - `CONTRIBUTING.md` - parallel work rules, tooling choices.
 - `temp/handoff.md` - resume point for paused implementation; read first when continuing.
 - `crates/uplink-collectors/src/<pillar>/common/` - OS-agnostic contracts and logic per pillar; do not edit from OS items.
-- `crates/uplink-agent/src/alerts/` - alert rules engine, lifecycle, actions dispatcher, notifiers, secrets, pillar event fan-in, local-clock quiet hours (jiff). `channel_contract.rs` holds `WriteOnlyChannelFields` (Read-tier redaction of ntfy topic, SMTP username, server URL paths via `*_set` flags); test in `crates/uplink-agent/tests/alert_channel_redaction.rs`.
+- `crates/uplink-agent/src/alerts/` - alert rules engine, lifecycle, actions dispatcher, notifiers, secrets, pillar event fan-in, local-clock quiet hours (jiff). `channel_contract.rs` holds `WriteOnlyChannelFields` (Read-tier redaction of ntfy topic, SMTP username, server URL paths via `*_set` flags); test in `crates/uplink-agent/tests/alert_channel_redaction.rs`. `channel_cipher.rs` encrypts those fields at rest (XChaCha20-Poly1305, `enc:v1:` envelope, key in SecretStore); test `crates/uplink-agent/tests/alert_channel_encryption.rs`.
 - `crates/uplink-agent/src/runtime/` - shared agent Runtime (console/systemd/Windows service), per-OS pillar registration, PillarBackend adapter, store persistence adapters, settings, rollup/retention scheduling.
 - `crates/uplink-agent/src/runtime/{local_api.rs,read_source.rs}` - local REST API lifecycle (listener stop awaits abort) and the read-tier pillar read source; `alerts` deliberately not exposed.
 - `crates/uplink-agent/src/runtime/reports.rs` - renders incident reports (HTML + PDF) from the store record; excludes service check URLs by design.
@@ -81,7 +81,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0005 phase 3 backend gaps); never edit applied migrations.
 - `crates/uplink-collectors/tests/fixtures/installs/` - install tracker fixtures (Windows reliability event XML, Linux package DB samples).
 - `docs/security/privilege-boundary-review.md` - privilege boundary review findings (severity, file:line, fix), item 4-3.
-- `scripts/perf/` - performance harnesses (`Measure-AgentPerf.ps1`, `Measure-UiPerf.ps1`, `.sh` equivalents); JSON results land in gitignored `target/perf/results/`.
+- `scripts/perf/` - performance harnesses (`Measure-AgentPerf.ps1`, `Measure-UiPerf.ps1`, `.sh` equivalents); JSON results land in gitignored `target/perf/results/`. `Measure-AgentThreadCpu.ps1` gives per-thread agent CPU (4-13).
 - `docs/performance/budget-verification.md` - 4-4 results table, machine state, diagnoses.
 - `crates/uplink-agent/tests/fatal_startup_error_logging.rs` - proves fatal startup errors reach `uplink-agent-fatal.log` (tracing guard is already dropped by then, so stderr alone vanishes when launched hidden).
 - `cargo xtask checkpoint-db <path>` - WAL checkpoint helper used by the perf harness so row counts and file growth are readable.

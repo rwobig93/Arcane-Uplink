@@ -328,7 +328,8 @@ summary). Residual, not changed: Gotify skips the save-time destination check wh
 (`build_notifier` requires the token before `check_url`, `crates/uplink-agent/src/alerts/notify/mod.rs:225`),
 so an unacceptable Gotify URL can be stored - it is still refused on send and when the token is set,
 and its `Read` form fails closed. The withheld values remain readable to anyone who can read the
-settings table directly (M1).
+settings table directly (M1). Both residuals are now closed: the Gotify save-time check by item 4-14,
+and the settings-table exposure by item 4-15, which encrypts these fields at rest (see M1).
 
 ### M1 (medium, unelevated) Monitoring database and logs are readable by every local user
 
@@ -360,6 +361,48 @@ including `(A;OICI;0x1200a9;;;BU)` (`packaging/windows/scripts/common.ps1:28`), 
 unit still sets `UMask=0007` with `StateDirectoryMode=0750`/`LogsDirectoryMode=0750`
 (`crates/uplink-agent/dist/linux/arcane-uplink-agent.service:29`), which must become `0077`/`0700`
 for the mode fix to survive a package install.
+
+**Alert channel fields encrypted at rest (2026-09-17, item 4-15).** The fields F6 withholds at
+`Read` tier - ntfy topic, ntfy and Gotify server URL, SMTP username - are no longer stored in
+plaintext in the `settings` table (`alerts.channels`).
+`ChannelFieldCipher` (`crates/uplink-agent/src/alerts/channel_cipher.rs`) encrypts them at the
+settings-store boundary only (`AlertsHub::save_channels` and `AlertsHub::load_with_sender` in
+`alerts/service.rs`); notifiers and the F6 `Read`-tier contract are unchanged.
+
+- Cipher: XChaCha20-Poly1305 (RustCrypto `chacha20poly1305` 0.11.0, `Apache-2.0 OR MIT`) with a
+  random 192-bit nonce per write. The associated data is a domain tag, the length-prefixed channel
+  id and the field name, so ciphertext moved to another channel or field fails authentication.
+- Envelope: `enc:v1:<base64(nonce || ciphertext || tag)>` in place of each value, so the stored
+  `ChannelConfig` keeps its shape. A non-empty value without the prefix was written by an older
+  build; it is opened once and the whole list is re-encrypted on the same load. A legacy value
+  that happens to begin with `enc:v1:` fails closed.
+- Data key: 256 random bits, generated on first use and stored in `SecretStore` under the reserved
+  entry `arcane-uplink.channel-fields.key` - Windows Credential Manager and macOS Keychain through
+  `KeyringSecretStore`, and on Linux the `0600` `alerts-secrets.json` file under
+  `/var/lib/arcane-uplink`. It is never logged or sent over IPC, and the cipher zeroises it on drop.
+  `UpsertChannel`, `DeleteChannel` and `SetChannelSecret` refuse the reserved id, so no IPC caller
+  can overwrite or delete the key.
+- Fail closed: a missing, corrupt or unreadable key, a malformed envelope or an authentication
+  failure makes the affected channel unusable. No notifier is built, `TestChannel` returns the
+  reason, and the `alerts.fan_in` collector reports `Degraded` with the channel id and reason. The
+  `Read` form of such a channel still withholds its fields. Plaintext is never substituted. The
+  stored ciphertext is kept verbatim on every later save, and no new key is generated while any
+  unreadable ciphertext exists: saving a channel that needs a key fails instead. Recovery is to
+  delete or fully replace the broken channels.
+- Linux limit: the key file shares the database's trust boundary (same directory, same service
+  account). This protects a copied database or backup, not a compromised service account or root.
+  A Windows service and an interactive console agent use different keyring scopes, so ciphertext
+  written by one reads as "key missing" in the other and fails closed. Follow-up to evaluate only:
+  binding the Linux key to `systemd-creds` (host key or TPM2) instead of a plain file.
+- Tests: `alerts::channel_cipher::tests` (the sealed form holds no plaintext and opens back exactly
+  with a fresh nonce per write, a swap between channels or fields fails, legacy plaintext opens and
+  asks for a reseal, a missing key fails closed and is not regenerated over ciphertext, a wrong or
+  corrupt key fails closed and is never replaced).
+  `alerts::service::tests::a_lost_field_key_leaves_encrypted_channels_unusable_and_degraded`, and
+  the 4-11 hub tests now assert that the raw stored bytes carry no sensitive value and deliver after
+  a reload from ciphertext. `crates/uplink-agent/tests/alert_channel_encryption.rs` runs the wired
+  agent over a legacy plaintext channel list and asserts on the raw SQLite `settings` row. Each
+  test was revert-checked.
 
 **Linux verification (2026-09-15).** `#[cfg(unix)]` test
 `config::tests::the_data_directory_is_created_owner_only_and_a_loose_one_is_tightened`

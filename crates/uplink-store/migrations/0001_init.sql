@@ -42,9 +42,10 @@ CREATE INDEX idx_series_metadata_app ON series_metadata(app_identity_id);
 -- range scan with no extra rowid indirection. (A plain rowid table plus a
 -- separate covering index was measured as an alternative - see the
 -- `bench_writer` benchmark's doc comment - and did not improve sustained
--- write throughput enough to justify the extra b-tree, since it was tested
--- against the true bottleneck: this benchmark is disk-commit-latency bound,
--- not b-tree-shape bound.)
+-- write throughput enough to justify the extra b-tree: the true bottleneck
+-- was WAL checkpoint frequency and page-cache misses from this clustering,
+-- not b-tree shape - see `uplink_store::schema::WAL_AUTOCHECKPOINT_PAGES`
+-- and `WRITER_CACHE_SIZE_KIB`.)
 CREATE TABLE samples_raw (
     series_id INTEGER NOT NULL REFERENCES series_metadata(id),
     ts_unix_ms INTEGER NOT NULL,

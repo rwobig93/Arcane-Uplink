@@ -20,6 +20,7 @@ use uplink_proto::alerts::{
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::transport::PeerCredentials;
 
+use super::channel_cipher::{ChannelFieldCipher, UnreadableChannel};
 use super::channel_contract::WriteOnlyChannelFields;
 use super::lifecycle::AlertEvent;
 use super::local_clock::LocalClock;
@@ -71,6 +72,9 @@ pub struct AlertsHub {
     secrets: Arc<dyn SecretStore>,
     channels: Arc<ChannelRegistry>,
     channel_configs: RwLock<Vec<ChannelConfig>>,
+    /// Stored channels whose encrypted fields cannot be read (item 4-15).
+    unreadable: RwLock<Vec<UnreadableChannel>>,
+    cipher: ChannelFieldCipher,
     sender: HttpSender,
     toasts: Arc<BroadcastToastSink>,
     lifecycle: broadcast::Sender<Event>,
@@ -93,8 +97,29 @@ impl AlertsHub {
         sender: HttpSender,
     ) -> Result<Arc<Self>, PersistError> {
         let rules: Vec<Rule> = deps.settings.load_or_default(&Self::key(RULES)).await?;
-        let configs: Vec<ChannelConfig> =
+        let stored: Vec<ChannelConfig> =
             deps.settings.load_or_default(&Self::key(CHANNELS)).await?;
+        let cipher = ChannelFieldCipher::load(deps.secrets.clone());
+        let opened = cipher.open_all(stored);
+        for channel in &opened.unreadable {
+            let (channel_id, err) = (&channel.sealed.id, &channel.error);
+            tracing::error!(%channel_id, %err, "alert channel unusable");
+        }
+        if opened.needs_reseal {
+            // Plaintext written by an older build is re-encrypted now.
+            let resealed = match cipher.seal_all(&opened.open, &opened.unreadable) {
+                Ok(sealed) => deps
+                    .settings
+                    .save_typed(&Self::key(CHANNELS), &sealed)
+                    .await
+                    .map_err(|err| err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            if let Err(err) = resealed {
+                tracing::warn!(%err, "alert channel fields not re-encrypted");
+            }
+        }
+        let configs = opened.open;
         let quiet_hours: QuietHours = deps
             .settings
             .load_or_default(&Self::key(QUIET_HOURS))
@@ -125,6 +150,8 @@ impl AlertsHub {
             secrets: deps.secrets,
             channels,
             channel_configs: RwLock::new(configs),
+            unreadable: RwLock::new(opened.unreadable),
+            cipher,
             sender,
             toasts,
             lifecycle: broadcast::channel(EVENT_BUFFER).0,
@@ -206,12 +233,55 @@ impl AlertsHub {
         Ok(self.settings.save_typed(&Self::key(name), value).await?)
     }
 
+    /// Persists `configs` with their sensitive fields encrypted, plus the
+    /// unreadable channels other than `changed`, and commits both on success.
+    async fn save_channels(
+        &self,
+        configs: Vec<ChannelConfig>,
+        changed: &str,
+    ) -> Result<(), RemoteError> {
+        let mut unreadable = self.unreadable.read().clone();
+        unreadable.retain(|channel| channel.sealed.id != changed);
+        let sealed = self.cipher.seal_all(&configs, &unreadable).map_err(|err| {
+            RemoteError::new(
+                ErrorCode::Internal,
+                format!("encrypting alert channel fields: {err}"),
+            )
+        })?;
+        self.save(CHANNELS, &sealed).await?;
+        *self.channel_configs.write() = configs;
+        *self.unreadable.write() = unreadable;
+        Ok(())
+    }
+
+    /// `channel_id` names the data key's secret entry, not a channel.
+    fn refuse_reserved(channel_id: &str) -> Result<(), RemoteError> {
+        match ChannelFieldCipher::is_reserved(channel_id) {
+            true => Err(RemoteError::new(
+                ErrorCode::BadRequest,
+                format!("'{channel_id}' is a reserved channel id"),
+            )),
+            false => Ok(()),
+        }
+    }
+
+    /// One line per stored channel whose encrypted fields cannot be read.
+    pub fn channel_faults(&self) -> Vec<String> {
+        self.unreadable
+            .read()
+            .iter()
+            .map(|channel| format!("channel '{}': {}", channel.sealed.id, channel.error))
+            .collect()
+    }
+
     /// The `Read`-tier form of every channel: fields that grant access are
     /// withheld (item 4-11); notifiers keep using `channel_configs`.
     fn channel_views(&self) -> Vec<ChannelView> {
+        let unreadable = self.unreadable.read();
         self.channel_configs
             .read()
             .iter()
+            .chain(unreadable.iter().map(|channel| &channel.sealed))
             .map(|config| {
                 let secret_set = self
                     .secrets
@@ -290,6 +360,17 @@ impl AlertsHub {
     }
 
     async fn test_channel(&self, channel_id: &str) -> Result<(), RemoteError> {
+        if let Some(fault) = self
+            .unreadable
+            .read()
+            .iter()
+            .find(|channel| channel.sealed.id == channel_id)
+        {
+            return Err(RemoteError::new(
+                ErrorCode::Internal,
+                format!("channel '{channel_id}' is unusable: {}", fault.error),
+            ));
+        }
         let notifier = self.channels.get(channel_id).ok_or_else(|| {
             RemoteError::new(
                 ErrorCode::BadRequest,
@@ -341,6 +422,7 @@ impl AlertsHub {
             }
             ConfigureCommand::UpsertChannel(mut config) => {
                 let channel_id = config.id.clone();
+                Self::refuse_reserved(&channel_id)?;
                 let stored = self.channel_config(&channel_id);
                 config
                     .kind
@@ -355,21 +437,21 @@ impl AlertsHub {
                     Some(existing) => *existing = config,
                     None => configs.push(config),
                 }
-                self.save(CHANNELS, &configs).await?;
-                *self.channel_configs.write() = configs;
+                self.save_channels(configs, &channel_id).await?;
                 self.rebuild_channel(&channel_id).await;
             }
             ConfigureCommand::DeleteChannel { channel_id } => {
+                Self::refuse_reserved(&channel_id)?;
                 let mut configs = self.channel_configs.read().clone();
                 configs.retain(|config| config.id != channel_id);
-                self.save(CHANNELS, &configs).await?;
-                *self.channel_configs.write() = configs;
+                self.save_channels(configs, &channel_id).await?;
                 self.channels.remove(&channel_id);
                 if let Err(err) = self.secrets.delete(&channel_id) {
                     tracing::warn!(%channel_id, %err, "failed to delete channel secret");
                 }
             }
             ConfigureCommand::SetChannelSecret { channel_id, secret } => {
+                Self::refuse_reserved(&channel_id)?;
                 // For a webhook/Discord/Slack channel the secret *is* the
                 // destination, so it is validated before it is stored (F2).
                 if let Some(config) = self.channel_config(&channel_id) {
@@ -886,11 +968,26 @@ mod tests {
         views
     }
 
-    async fn persisted_channels(settings: &Arc<dyn SettingsStore>) -> Vec<ChannelConfig> {
-        settings
-            .load_or_default(&AlertsHub::key(CHANNELS))
+    /// The stored channels, decrypted, after checking the raw stored bytes
+    /// hold none of the sensitive values (item 4-15).
+    async fn persisted_channels(
+        temp: &TempStore,
+        settings: &Arc<dyn SettingsStore>,
+    ) -> Vec<ChannelConfig> {
+        let key = AlertsHub::key(CHANNELS);
+        let raw = settings.load(&key).await.unwrap().expect("channels stored");
+        let raw = String::from_utf8_lossy(&raw);
+        for secret in [TOPIC, PATH_TOKEN, USERNAME] {
+            assert!(!raw.contains(secret), "`{secret}` stored in plaintext");
+        }
+        let stored = settings
+            .load_or_default(&key)
             .await
-            .expect("channels decode")
+            .expect("channels decode");
+        let secrets = deps(temp, settings.clone()).secrets;
+        let opened = ChannelFieldCipher::load(secrets).open_all(stored);
+        assert!(opened.unreadable.is_empty() && !opened.needs_reseal);
+        opened.open
     }
 
     async fn upsert(hub: &AlertsHub, config: ChannelConfig) -> Result<(), ErrorCode> {
@@ -952,7 +1049,10 @@ mod tests {
             name: "Renamed".into(),
             ..original.clone()
         };
-        assert_eq!(persisted_channels(&settings).await, vec![expected.clone()]);
+        assert_eq!(
+            persisted_channels(&temp, &settings).await,
+            vec![expected.clone()]
+        );
         assert_eq!(hub.channel_config("push"), Some(expected));
         Mock::given(method("POST"))
             .and(path(format!("/{PATH_TOKEN}/{TOPIC}")))
@@ -972,6 +1072,8 @@ mod tests {
             *topic_set = false;
         }
         assert_eq!(upsert(&hub, replaced).await, Ok(()));
+        // Reloaded, so the notifier is built from the decrypted stored fields.
+        let hub = sending_hub(&temp, settings.clone()).await;
         Mock::given(method("POST"))
             .and(path(format!("/{PATH_TOKEN}/rotated-topic")))
             .respond_with(ResponseTemplate::new(200))
@@ -1049,7 +1151,10 @@ mod tests {
         for view in &read {
             assert_eq!(upsert(&hub, view.config.clone()).await, Ok(()));
         }
-        assert_eq!(persisted_channels(&settings).await, vec![gotify, mail]);
+        assert_eq!(
+            persisted_channels(&temp, &settings).await,
+            vec![gotify, mail]
+        );
         Mock::given(method("POST"))
             .and(path(format!("/{PATH_TOKEN}/message")))
             .and(header(TOKEN_HEADER, "app-token"))
@@ -1064,9 +1169,100 @@ mod tests {
             let mut edited = read[1].config.clone();
             edited.kind = smtp_kind(username);
             assert_eq!(upsert(&hub, edited.clone()).await, Ok(()));
-            assert_eq!(persisted_channels(&settings).await[1], edited);
+            assert_eq!(persisted_channels(&temp, &settings).await[1], edited);
             assert_eq!(hub.channel_config("mail"), Some(edited));
         }
+    }
+
+    /// Item 4-15: with the data key gone, an encrypted channel is unusable
+    /// with a clear reason and degraded health, is still listed in its
+    /// withheld form, and no new key is generated over its ciphertext.
+    #[tokio::test]
+    async fn a_lost_field_key_leaves_encrypted_channels_unusable_and_degraded() {
+        use crate::alerts::channel_cipher::DATA_KEY_ENTRY;
+        use crate::alerts::fan_in::AlertFanIn;
+        use uplink_core::collector::{Collector, CollectorHealth, PrivilegeMode};
+
+        let temp = TempStore::open().await;
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let hub = sending_hub(&temp, settings.clone()).await;
+        let mail = ChannelConfig {
+            id: "mail".into(),
+            name: "Mail".into(),
+            enabled: true,
+            kind: ChannelKind::Smtp {
+                host: "127.0.0.1".into(),
+                port: 25,
+                tls: SmtpTls::None,
+                username: Some(USERNAME.into()),
+                username_set: false,
+                from: "uplink@example.com".into(),
+                to: vec!["me@example.com".into()],
+            },
+        };
+        assert_eq!(upsert(&hub, mail.clone()).await, Ok(()));
+        let key = AlertsHub::key(CHANNELS);
+        let stored = settings.load(&key).await.unwrap();
+        let secrets = deps(&temp, settings.clone()).secrets;
+        secrets.delete(DATA_KEY_ENTRY).unwrap();
+
+        let hub = sending_hub(&temp, settings.clone()).await;
+        assert!(hub.channels.get("mail").is_none(), "no notifier is built");
+        let views = read_channels(&hub).await;
+        assert_eq!(views.len(), 1);
+        assert!(matches!(
+            views[0].config.kind,
+            ChannelKind::Smtp {
+                username: None,
+                username_set: true,
+                ..
+            }
+        ));
+        let err = hub
+            .configure(
+                ConfigureCommand::TestChannel {
+                    channel_id: "mail".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("key is missing"), "{}", err.message);
+
+        let (fan_in, _sink) = AlertFanIn::new(hub.clone(), PrivilegeMode::Degraded, 1);
+        fan_in.start().await.unwrap();
+        let health = fan_in.health();
+        fan_in.stop().await.unwrap();
+        let CollectorHealth::Degraded { reason } = health else {
+            panic!("expected degraded health, got {health:?}");
+        };
+        assert!(reason.contains("channel 'mail'"), "{reason}");
+
+        let mut other = mail.clone();
+        other.id = "other".into();
+        assert_eq!(upsert(&hub, other).await, Err(ErrorCode::Internal));
+        assert_eq!(
+            secrets.get(DATA_KEY_ENTRY).unwrap(),
+            None,
+            "no key generated"
+        );
+        assert_eq!(
+            settings.load(&key).await.unwrap(),
+            stored,
+            "ciphertext kept"
+        );
+        assert_eq!(
+            upsert(
+                &hub,
+                ChannelConfig {
+                    id: DATA_KEY_ENTRY.into(),
+                    ..mail
+                }
+            )
+            .await,
+            Err(ErrorCode::BadRequest),
+            "the key entry is not a channel id"
+        );
     }
 
     /// F2: a channel whose destination the agent must not send to is refused
