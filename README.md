@@ -39,8 +39,10 @@ Add `--release` to also build with the agent's `https-checks` feature (HTTP/TLS 
 Start the agent in console mode - foreground, no elevation, data in a per-user directory:
 
 ```powershell
-cargo run -p uplink-agent -- console
+cargo xtask agent
 ```
+
+On Windows a running process locks its own exe, so `cargo xtask agent` builds `uplink-agent` and runs it from `target/dev-agent/` instead of `target/debug/`, keeping `target/debug/` free for `cargo build`/`cargo xtask` commands to keep overwriting while the agent runs
 
 Then, in another terminal, run the UI:
 

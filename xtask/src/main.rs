@@ -543,13 +543,103 @@ impl Xtask {
                 "agent-install/agent-uninstall are Windows-only; on Linux use the systemd unit in crates/uplink-agent/dist/linux"
             );
         }
-        self.cargo(&["build", "-p", "uplink-agent"])?;
-        let exe = self
-            .repo_root
-            .join("target")
-            .join("debug")
-            .join("uplink-agent.exe");
+        let exe = self.build_agent_debug()?;
         self.run(&exe.to_string_lossy(), args, &self.repo_root)
+    }
+
+    /// Builds `uplink-agent` (debug profile) and returns the path to the
+    /// resulting binary under `target/debug/` - the one build path every
+    /// debug-agent consumer below (`agent`, `agent-install`/`-uninstall`)
+    /// shares, so none of them duplicates the `cargo build -p uplink-agent`
+    /// invocation or the profile-dir/exe-name logic.
+    fn build_agent_debug(&self) -> Result<PathBuf> {
+        self.cargo(&["build", "-p", "uplink-agent"])?;
+        let exe_name = if cfg!(target_os = "windows") {
+            "uplink-agent.exe"
+        } else {
+            "uplink-agent"
+        };
+        let exe = self.repo_root.join("target").join("debug").join(exe_name);
+        if !exe.is_file() {
+            bail!(
+                "build-agent-debug: built agent binary not found at '{}'",
+                exe.display()
+            );
+        }
+        Ok(exe)
+    }
+
+    /// `agent [args...]`: builds `uplink-agent` (debug, via
+    /// [`Self::build_agent_debug`]) and runs it from a separate location -
+    /// `target/dev-agent/uplink-agent[.exe]` - instead of `target/debug/`.
+    ///
+    /// On Windows a running process locks its own exe, so an agent left
+    /// running from `target/debug/uplink-agent.exe` (e.g. via `cargo run -p
+    /// uplink-agent -- console`) blocks every later `cargo build -p
+    /// uplink-agent` - which `stage_sidecar` runs, and therefore so does
+    /// every xtask command that stages the sidecar (`dev`, `lint`, `test`,
+    /// `build`) - with "Access is denied (os error 5)" while removing the
+    /// old exe. Copying the freshly built binary to its own `dev-agent`
+    /// directory and running *that* copy leaves `target/debug/` free for
+    /// those builds to keep overwriting.
+    ///
+    /// `args` defaults to `["console"]` (foreground, no elevation - the
+    /// common dev flow) with any extra args (e.g. `--data-dir <path>`)
+    /// appended after it. Runs with inherited stdio and returns the agent
+    /// process's own exit code, so callers/CI observe exactly what the agent
+    /// reported.
+    fn agent(&self, extra_args: &[String]) -> Result<i32> {
+        let built_exe = self.build_agent_debug()?;
+
+        let run_dir = self.repo_root.join("target").join("dev-agent");
+        std::fs::create_dir_all(&run_dir)
+            .with_context(|| format!("creating '{}'", run_dir.display()))?;
+        let exe_name = if cfg!(target_os = "windows") {
+            "uplink-agent.exe"
+        } else {
+            "uplink-agent"
+        };
+        let run_exe = run_dir.join(exe_name);
+
+        match std::fs::copy(&built_exe, &run_exe) {
+            Ok(_) => {}
+            // Windows reports a locked destination file as either
+            // ERROR_ACCESS_DENIED (5, `ErrorKind::PermissionDenied`) or
+            // ERROR_SHARING_VIOLATION (32, an unstable `ErrorKind` that
+            // `.kind()` cannot match on stable Rust) depending on exactly
+            // how the running agent holds the file open - check the raw
+            // code for both rather than relying on `.kind()` alone.
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5) | Some(32)) =>
+            {
+                bail!("an agent started by `cargo xtask agent` is already running - stop it first");
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "copying '{}' to '{}'",
+                        built_exe.display(),
+                        run_exe.display()
+                    )
+                })
+            }
+        }
+
+        let mut args: Vec<&str> = vec!["console"];
+        args.extend(extra_args.iter().map(String::as_str));
+        eprintln!(
+            "+ (cwd={}) {} {}",
+            self.repo_root.display(),
+            run_exe.display(),
+            args.join(" ")
+        );
+        let status = Command::new(&run_exe)
+            .args(&args)
+            .current_dir(&self.repo_root)
+            .status()
+            .with_context(|| format!("failed to spawn '{}'", run_exe.display()))?;
+        Ok(status.code().unwrap_or(1))
     }
 
     /// Builds the agent, starts it in console mode against a fresh
@@ -1073,6 +1163,7 @@ fn print_usage() {
          dev          pnpm --dir ui tauri dev\n  \
          license      cargo deny check licenses only\n  \
          checksums [dir]   SHA-256 checksum files for release artifacts (default target/release)\n  \
+         agent [args...]   build uplink-agent (debug) and run it from target/dev-agent/ (not target/debug/, which a running agent would lock) - defaults to `console`, passes any extra args (e.g. --data-dir) through\n  \
          agent-install     Windows dev (elevated): build + install + start the agent service\n  \
          agent-uninstall   Windows dev (elevated): stop + remove the agent service\n  \
          docker-cargo <args>  run `cargo <args>` in a Linux rust container (e.g. test -p uplink-agent)\n  \
@@ -1100,6 +1191,11 @@ fn main() -> Result<()> {
         Some("dev") => xtask.dev(),
         Some("license") => xtask.license(),
         Some("checksums") => xtask.checksums(args.next().as_deref()),
+        Some("agent") => {
+            let rest: Vec<String> = args.collect();
+            let code = xtask.agent(&rest)?;
+            std::process::exit(code);
+        }
         Some("agent-install") => xtask.agent_install(),
         Some("agent-uninstall") => xtask.agent_uninstall(),
         Some("docker-cargo") => xtask.docker_cargo(&args.collect::<Vec<_>>()),
