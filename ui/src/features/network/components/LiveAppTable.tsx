@@ -2,7 +2,8 @@ import { useMemo, useState } from "react";
 
 import { createDataTableColumnHelper, DataTable, Panel } from "../../../design";
 import type { generated } from "../../../app/ipc/pillars";
-import { formatByteRateValue, type NetworkDataAvailability } from "../lib/degradedLabels";
+import type { NetworkDataAvailability } from "../lib/degradedLabels";
+import { appIdleSecs, formatRateOrIdle } from "../lib/liveActivity";
 import { EndpointsTable } from "./EndpointsTable";
 
 type AppTraffic = generated.network.AppTraffic;
@@ -14,11 +15,6 @@ export interface LiveAppTableProps {
   availability: NetworkDataAvailability;
 }
 
-function formatRate(value: number): string {
-  if (value < 1024) return `${value.toFixed(0)} B/s`;
-  return `${(value / 1024).toFixed(1)} KB/s`;
-}
-
 function formatBytes(value: number): string {
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
   return `${(value / 1024 / 1024).toFixed(1)} MB`;
@@ -28,7 +24,9 @@ const columnHelper = createDataTableColumnHelper<AppTraffic>();
 
 /**
  * Live per-app bandwidth table (plan step 3): app, service/unit, up/down
- * rate, total, connection count. Selecting a row's expand toggle reveals its
+ * rate (or "idle Ns" once every flow of the app is idle, item 6-1), total,
+ * connection count. Rows are keyed by app identity so they keep their DOM
+ * node across the 1s pushes. Selecting a row's expand toggle reveals its
  * endpoints below the table via the shared `EndpointsTable` (plan step 4:
  * "reusing the endpoint sub-table component"), sourced from the same 1s
  * live snapshot (`flows`) rather than a separate query - that's the one
@@ -51,6 +49,7 @@ export function LiveAppTable({ apps, flows, availability }: LiveAppTableProps) {
   }, [flows]);
 
   const expandedApp = apps.find((a) => a.app.app_identity_id === expandedAppId) ?? null;
+  const idleOf = (row: AppTraffic) => appIdleSecs(flowsByApp.get(row.app.app_identity_id) ?? []);
 
   const columns = [
     columnHelper.accessor((row) => row.app.display_name, {
@@ -79,15 +78,21 @@ export function LiveAppTable({ apps, flows, availability }: LiveAppTableProps) {
         header: "Service / unit",
       },
     ),
-    columnHelper.accessor((row) => row.tx_bps, {
+    columnHelper.accessor((row) => row, {
       id: "up",
       header: "Up",
-      cell: (info) => formatByteRateValue(info.getValue(), availability, formatRate),
+      cell: (info) => {
+        const row = info.getValue();
+        return formatRateOrIdle(row.tx_bps, idleOf(row), availability);
+      },
     }),
-    columnHelper.accessor((row) => row.rx_bps, {
+    columnHelper.accessor((row) => row, {
       id: "down",
       header: "Down",
-      cell: (info) => formatByteRateValue(info.getValue(), availability, formatRate),
+      cell: (info) => {
+        const row = info.getValue();
+        return formatRateOrIdle(row.rx_bps, idleOf(row), availability);
+      },
     }),
     columnHelper.accessor((row) => row, {
       id: "total",

@@ -66,6 +66,9 @@ Format: `path - what lives here / when to look here`.
 - `ui/src-tauri/src/` - Tauri host: IPC client, tray, notifications.
 - `ui/src-tauri/src/ipc/` - UI-side IPC client and Tauri commands/events.
 - `ui/src-tauri/src/ipc/pillars/` - `PillarRouter`: pillar_request/subscribe/unsubscribe/mode commands, tier checks, agent vs in-process degraded fallback (`fallback.rs`).
+- `ui/src-tauri/src/geolocation/` - native `current_location` command (WinRT Geolocator on Windows, GeoClue2 on Linux, typed errors, no IP fallback).
+- `ui/src-tauri/src/widgets/` - `WidgetManager`, widget config JSON, window host, single `widgets://feed` broadcast, caller scope checks, on-desktop `DesktopLayer` (`desktop_windows.rs` HWND_BOTTOM subclass, `desktop_linux.rs` X11 keep-below).
+- `ui/src-tauri/capabilities/widgets.json` - least-privilege capability for `widget-*` windows.
 - `ui/src-tauri/tauri.linux.conf.json` - Linux bundler config (deb/rpm/AppImage targets, runtime deps, maintainer scripts, RPM license tag).
 - `ui/src-tauri/tauri.windows.conf.json` - Windows NSIS bundler config; agent embedded as `externalBin` sidecar.
 - `ui/src/app/` - app shell, IPC client, state stores, degraded-mode logic.
@@ -74,17 +77,26 @@ Format: `path - what lives here / when to look here`.
 - `ui/src/app/routes.tsx` - route table, append-only.
 - `ui/src/design/` - built design system (Panel, Gauge, TimeSeries, DataTable, StatusGlyph, EffectsLayer, Toast, Modal, Badge, Tabs, EmptyState + stories); read-only for phase 3 features.
 - `ui/src/design/components/ExportButtons/csvExport.ts` - shared `ExportTable`/`triggerDownload` CSV+JSON dialect (CRLF, quote-on-demand, unknown as empty/`null` never `0`, formula-injection guard) used by both installs and reachability's feature-owned row-shaping (`installs/lib/{inventory,timeline}Export.ts`, `reachability/lib/export.ts`); paired with `ExportButtons`.
+- `ui/src/design/components/Disclosure/` - accessible expand/collapse section (aria-expanded, reduced-motion aware).
+- `ui/src/design/effects/scenes/` - theme-driven ambient scenes (`AmbientScene` interface, `sceneFactory`, Sigil/Hologram/Runes/None); themes pick one via the `effects` field in `tokens/themes.ts`.
+- `ui/src/design/theme/controls.css` - global themed buttons, inputs, selects, scrollbars and links.
 - `ui/src/features/` - per-feature screens; settings and overview implemented, pillar screens pending phase 3.
 - `ui/src/features/<feature>/` - one dir per pillar (overview, resources, installs, network, reachability, alerts, settings), each with a placeholder `index.tsx`; owned exclusively by that feature's phase-3 item once implemented.
 - `ui/src/features/about/` - About screen (app name/version via Tauri's `plugin:app` bridge, MIT licence, third-party notices pointer, DB-IP Lite CC BY 4.0 attribution); `attribution.ts` mirrors `crates/uplink-enrich`'s `DBIP_ATTRIBUTION_TEXT`/`_HTML`, `attribution.sync.test.ts` reads that Rust source directly to catch drift.
 - `ui/src/features/alerts/` - active/history alert lists with ack/snooze, rule editor, action registry (Notify only), channel config with test-send, global quiet hours. `components/WriteOnlyField.tsx` keeps stored write-only values unless replaced.
-- `ui/src/features/installs/` - inventory (virtualised) and timeline tabs, reliability overlay, CSV/JSON export via the design-system `ExportButtons`.
+- `ui/src/features/installs/` - inventory (virtualised) and timeline tabs, uPlot stacked-bar timeline chart with brush filter (`lib/buckets.ts`), reliability overlay, CSV/JSON export via the design-system `ExportButtons`.
 - `ui/src/features/network/` - live per-app table, per-host view, history, first-seen feed, home-location store/banner, lazy `NetworkMap` (MapLibre + deck.gl interleaved, offline Natural Earth basemap).
 - `ui/src/features/network/lib/mapEndpoints.ts` - live flows to geolocated map points (drops endpoints missing coordinates, never plots 0,0).
+- `ui/src/features/network/lib/liveActivity.ts` - live-view idle labels, idle-threshold validation, stable row keys.
+- `ui/src/features/network/components/mapSupport.ts` - WebGL2 detection and map error reasons for `NetworkMap`'s empty state.
+- `ui/src/features/resources/lib/seriesGroups.ts` - groups history series (CPU/Memory/Disk/Network/GPU/Pressure/Sensors) for the grouped History view.
+- `ui/src/features/resources/hooks/useSeededSparkline.ts` - 5-minute gauge sparklines seeded from history, live-only fallback.
+- `ui/src/features/widgets/` - `/widgets` management page, `host/` widget window content, `registry/` type registry, `bodies/<kind>/` widget types (full, compact-horizontal, compact-vertical), `lib/tiles.ts` tile catalog, `lib/budget.ts`.
 - `ui/src/features/reachability/` - target manager, status board, hop table, lazy `PathGraph` (xyflow), latency history, incident log; `lib/pathLayout.ts` is the pure ECMP layout; 5-2 extension points: `TargetFormModal.extraFields`, `IncidentLog.rowActions`.
 - `ui/src/features/reachability/lib/incidentReport.ts` + `components/IncidentReportActions.tsx` - incident report export (HTML/PDF) via the agent, replacing the old JSON stop-gap.
 - `ui/src/features/resources/` - overview HUD, CPU heatmap (2D canvas), history charts with range picker, process table/tree, temps and PSI panels.
-- `ui/src/features/settings/HomeLocationSection.tsx` - home location setting (current location via WebView geolocation).
+- `ui/src/features/settings/HomeLocationSection.tsx` - home location setting (native OS location plus manual lat/lon entry).
+- `ui/src/features/settings/NetworkLiveSection.tsx` - network live-view idle prune threshold (`live_idle_prune_secs`).
 - `ui/src/features/settings/LocalApiSection.tsx` + `localApiClient.ts` - local API enable/port/token rotate; token shown once, never re-displayed.
 - `ui/src/test/` - shared Vitest helpers (e.g. `mockOffsetDimensions` for jsdom layout stubs).
 - `xtask/` - `cargo xtask` entry for build/test/lint/typecheck/dev/license/checksums/agent-install/docker-cargo/gen-ts/stage-sidecar/smoke/test-network-linux/test-installs-linux/test-reachability-netns/build-ebpf; `gen-ts` sets `TS_RS_LARGE_INT=number` and fails if `bigint` leaks into output; `stage-sidecar` builds+copies the `uplink-agent` externalBin sidecar, called by lint/test/dev/build.

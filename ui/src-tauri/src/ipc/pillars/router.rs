@@ -128,6 +128,20 @@ impl PillarRouter {
         RouteMode::from_connected(*self.connected.borrow())
     }
 
+    /// Tier of `command` for `pillar` (validates its shape).
+    pub fn command_tier(
+        &self,
+        pillar: &str,
+        command: &Value,
+    ) -> Result<PermissionTier, PillarError> {
+        self.catalog.get(pillar)?.command_tier(command)
+    }
+
+    /// Tier of `topic` for `pillar` (validates its shape).
+    pub fn topic_tier(&self, pillar: &str, topic: &Value) -> Result<PermissionTier, PillarError> {
+        self.catalog.get(pillar)?.topic_tier(topic)
+    }
+
     /// Validates `command` against the pillar, then serves it on the active
     /// route. A read the agent drops mid-flight is retried on the fallback.
     pub async fn request(&self, pillar: &str, command: Value) -> Result<PillarReply, PillarError> {

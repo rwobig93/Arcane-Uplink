@@ -21,6 +21,7 @@ vi.mock("./EffectsScene", () => ({
     Object.assign(this, {
       resize,
       setConfig: vi.fn(),
+      setTheme: vi.fn(),
       dispose: vi.fn(),
       render: vi.fn(),
     });

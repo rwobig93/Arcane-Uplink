@@ -14,6 +14,7 @@ Budgets under test:
 | UI hidden / tray | <=1% CPU |
 | Store writer, 2000 series/s | <=2% CPU |
 | Database growth at default retention | <=500MB |
+| Widget, per open widget (item 6-17) | <=80MB RSS, <=1% of one core at a 1s update |
 
 ## Scripts
 
@@ -22,7 +23,13 @@ Budgets under test:
 | `Measure-AgentPerf.ps1` / `measure-agent.sh` | Agent CPU, RSS and store growth, idle and under generated load | No |
 | `Measure-AgentThreadCpu.ps1` | Idle agent CPU decomposed by OS thread (item 4-13) - no elevation needed, unlike ETW/WPR CPU sampling, which failed unelevated when tried for this item | No |
 | `Measure-UiPerf.ps1` / `measure-ui.sh` | UI process-family CPU and RSS, per effects tier and visibility state | Yes - see below |
+| `Measure-WidgetPerf.ps1` | Per-widget CPU/RSS cost by difference, per kind and mode, at N=0/1/2/4 widgets (item 6-17) | No - it seeds the widget config and restarts the UI itself; see below |
 | `../bench-resources.ps1` / `.sh` | Resources sampler CPU only (item 2-1) | No |
+
+`PerfCommon.psm1` holds `Logger`/`ScriptControl`/`MachineState`/`UiProcessSampler`,
+shared by `Measure-UiPerf.ps1` and `Measure-WidgetPerf.ps1` via `using module` (not
+dot-sourcing - see that file's own doc comment for why PowerShell classes need it). It
+is not a script to run on its own.
 
 The store writer budget is a Rust integration test, not a script here:
 
@@ -95,6 +102,38 @@ smoothness and legibility are not**. The app samples FPS internally
 native caller. For FPS and dropped frames, use the WebView devtools
 performance panel during the same window, and record the reading next to the
 script's JSON.
+
+## Measure widgets (item 6-17)
+
+Unlike the UI-wide budgets above, this one **can** be driven end to end - the
+input is a config file, not clicking through the app:
+
+```powershell
+cargo xtask build
+cargo xtask agent   # or let the script start its own scratch one automatically
+powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind full -Mode window -Counts 0,1,2,4 -Repeats 3"
+```
+
+Pass `-Counts` as a real PowerShell array (inside a `-Command` script block, as above,
+or typed directly at a PowerShell prompt) - `-File scripts/perf/Measure-WidgetPerf.ps1
+-Counts 0,1,2,4` from an external shell hands PowerShell the literal string `"0,1,2,4"`,
+which its numeric coercion reads as one thousands-grouped number (`124`), not a
+four-element array.
+
+For each widget count N it backs up the real `<app config dir>/widgets.json`
+(`ui/src-tauri/src/widgets/config.rs`), writes N widgets of `-Kind`/`-Mode`, restarts
+`uplink-ui`, hides the main window (`ShowWindow(SW_HIDE)` on its native handle, not the
+app's own close-to-tray feature - equivalent for this measurement, see the script's
+`.NOTES`), samples the whole process tree's total CPU/RSS, and reports
+`(total(N) - total(0)) / N` as the per-widget cost against the 80 MB/1%-of-one-core
+budget (`docs/performance/budget-verification.md`'s "Widget budget" section). The
+operator's original `widgets.json` is always restored afterwards, and every process this
+script starts (`uplink-ui`, its WebView2 children, and a scratch agent if it started one)
+is stopped before it exits, including on failure.
+
+`-Kind` is `full`, `compact-horizontal` or `compact-vertical`
+(`ui/src/features/widgets/registry/`); `-Mode` is `window`, `always-on-top` or
+`on-desktop`. Repeat per kind/mode combination of interest.
 
 ## Output
 

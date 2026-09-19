@@ -28,10 +28,10 @@ use uplink_proto::error::RemoteError;
 
 use self::catalog::PillarCatalog;
 use self::fallback::FallbackRoute;
-use self::router::{
-    PillarRoute, PillarRouter, RouteMode, RouteOutcome, RouteSubscription, SubscriptionSink,
-};
+pub use self::router::RouteMode;
+use self::router::{PillarRoute, PillarRouter, RouteOutcome, RouteSubscription, SubscriptionSink};
 use super::IpcState;
+use crate::widgets::scope::caller_tier_allowed;
 
 pub const EVENT_PILLAR_MODE: &str = "pillar://mode";
 
@@ -155,6 +155,35 @@ impl SubscriptionSink for ChannelSink {
     }
 }
 
+/// Sink for host-side (Rust) consumers; `false` from the closure ends the
+/// subscription.
+struct FnSink<F>(F);
+
+impl<F: Fn(PillarMessage) -> bool + Send + Sync + 'static> SubscriptionSink for FnSink<F> {
+    fn send(&self, message: PillarMessage) -> bool {
+        (self.0)(message)
+    }
+}
+
+/// Refuses `Configure`/`Act` from widget windows (see `widgets/scope.rs`) -
+/// app commands are not covered by capabilities, so the caller is checked
+/// here. Only widget callers pay for the extra decode.
+fn guard_caller(
+    window: &Window,
+    mode: RouteMode,
+    tier: impl FnOnce() -> Result<PermissionTier, PillarError>,
+) -> Result<(), PillarError> {
+    if !crate::widgets::scope::is_widget_label(window.label()) {
+        return Ok(());
+    }
+    let tier = tier()?;
+    if caller_tier_allowed(window.label(), tier) {
+        Ok(())
+    } else {
+        Err(PillarError::TierNotAllowed { tier, mode })
+    }
+}
+
 /// Managed Tauri state for the pillar bridge.
 pub struct PillarState {
     router: Arc<PillarRouter>,
@@ -162,6 +191,24 @@ pub struct PillarState {
 }
 
 impl PillarState {
+    /// Subscribes a host-side consumer (no webview channel), e.g. the widget
+    /// snapshot broadcast. Must be called inside the async runtime. `owner`
+    /// must not be a window label, or that window's close would end it.
+    pub fn subscribe_host(
+        &self,
+        owner: &str,
+        pillar: &str,
+        topic: Value,
+        sink: impl Fn(PillarMessage) -> bool + Send + Sync + 'static,
+    ) -> Result<u64, PillarError> {
+        self.router.subscribe(owner, pillar, topic, FnSink(sink))
+    }
+
+    /// Ends a [`Self::subscribe_host`] subscription; `false` when not active.
+    pub fn unsubscribe_host(&self, id: u64) -> bool {
+        self.router.unsubscribe(id)
+    }
+
     /// Drops a window's subscriptions once it is destroyed (hooked once per label).
     fn watch_window(&self, window: &Window) {
         let label = window.label().to_string();
@@ -219,10 +266,14 @@ pub fn setup(app: &mut tauri::App, mut status: watch::Receiver<ConnectionStatus>
 /// Sends one command (`command` is the pillar's generated `Command` JSON).
 #[tauri::command]
 pub async fn pillar_request(
+    window: Window,
     state: State<'_, PillarState>,
     pillar: String,
     command: Value,
 ) -> Result<PillarReply, PillarError> {
+    guard_caller(&window, state.router.mode(), || {
+        state.router.command_tier(&pillar, &command)
+    })?;
     state.router.request(&pillar, command).await
 }
 
@@ -236,6 +287,9 @@ pub async fn pillar_subscribe(
     topic: Value,
     on_event: Channel<PillarMessage>,
 ) -> Result<u64, PillarError> {
+    guard_caller(&window, state.router.mode(), || {
+        state.router.topic_tier(&pillar, &topic)
+    })?;
     let id = state
         .router
         .subscribe(window.label(), &pillar, topic, ChannelSink(on_event))?;

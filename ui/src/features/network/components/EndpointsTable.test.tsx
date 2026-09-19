@@ -51,6 +51,7 @@ function flow(endpoint: RemoteEndpoint): FlowStat {
     connection_count: 1,
     first_seen_unix_ms: 0,
     last_seen_unix_ms: 1,
+    idle_secs: null,
   };
 }
 

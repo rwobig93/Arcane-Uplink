@@ -6363,6 +6363,7 @@ name = "uplink-ui"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "gtk",
  "serde",
  "serde_json",
  "tauri",
@@ -6375,6 +6376,9 @@ dependencies = [
  "uplink-collectors",
  "uplink-core",
  "uplink-proto",
+ "windows 0.62.2",
+ "windows-registry 0.100.0",
+ "zbus",
 ]
 
 [[package]]

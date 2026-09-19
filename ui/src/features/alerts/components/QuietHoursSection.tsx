@@ -31,7 +31,7 @@ export function QuietHoursSection({ quietHours }: { quietHours: QuietHours }) {
           void save(form);
         }}
       >
-        <div className="au-alerts__field au-alerts__field-row">
+        <div className="au-alerts__field-row">
           <label htmlFor="quiet-hours-enabled">
             <input
               id="quiet-hours-enabled"

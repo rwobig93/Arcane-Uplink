@@ -212,6 +212,11 @@ pub struct PackageRecord {
     /// Installed size, when the source reports one.
     #[serde(default)]
     pub size_bytes: Option<u64>,
+    /// Most recent install/update event timestamp for this package, or
+    /// `None` when only the initial install is known (falls back to
+    /// `installed_at_unix_ms` in the UI's default sort - item 6-11).
+    #[serde(default)]
+    pub last_updated_unix_ms: Option<UnixMs>,
 }
 
 impl PackageRecord {
@@ -232,6 +237,7 @@ impl PackageRecord {
             app_identity_id: None,
             extra: BTreeMap::new(),
             size_bytes: None,
+            last_updated_unix_ms: None,
         }
     }
 }
@@ -501,6 +507,54 @@ mod tests {
         assert_round_trip(&Topic::Events);
         assert_round_trip(&Event::Install(Box::new(event)));
         assert_round_trip(&Event::CapabilitiesChanged(capabilities));
+    }
+
+    /// The pre-6-11 [`PackageRecord`], which had no `last_updated_unix_ms`.
+    #[derive(Serialize)]
+    struct LegacyPackageRecord {
+        key: PackageKey,
+        name: String,
+        version: Option<String>,
+        publisher: Option<String>,
+        source: PackageSourceKind,
+        attributions: Vec<PackageSourceKind>,
+        scope: InstallScope,
+        install_location: Option<String>,
+        installed_at_unix_ms: Option<UnixMs>,
+        managed: bool,
+        hidden: bool,
+        app_identity_id: Option<String>,
+        extra: BTreeMap<String, String>,
+        size_bytes: Option<u64>,
+    }
+
+    /// Inventory rows saved before item 6-11 must still load, with the new
+    /// field defaulting to "unknown" rather than failing the whole record.
+    #[test]
+    fn packages_saved_before_last_updated_existed_still_deserialise() {
+        let legacy = LegacyPackageRecord {
+            key: PackageKey::product_code("{ABC-123}"),
+            name: "Test App".into(),
+            version: Some("1.2.3".into()),
+            publisher: Some("ACME".into()),
+            source: PackageSourceKind::Msi,
+            attributions: vec![PackageSourceKind::Winget],
+            scope: InstallScope::System,
+            install_location: None,
+            installed_at_unix_ms: Some(1_700_000_000_000),
+            managed: true,
+            hidden: false,
+            app_identity_id: None,
+            extra: BTreeMap::new(),
+            size_bytes: Some(4_096),
+        };
+        let encoded = crate::codec::FrameCodec::encode(&legacy).expect("legacy record encodes");
+        let record: PackageRecord =
+            crate::codec::FrameCodec::decode(&encoded).expect("legacy record decodes");
+
+        assert_eq!(record.last_updated_unix_ms, None);
+        assert_eq!(record.installed_at_unix_ms, Some(1_700_000_000_000));
+        assert_eq!(record.name, "Test App");
     }
 
     #[test]

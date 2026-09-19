@@ -19,4 +19,12 @@ export type FlowStat = {
   connection_count: number;
   first_seen_unix_ms: number;
   last_seen_unix_ms: number;
+  /**
+   * Whole seconds since this still-listed flow last moved bytes (or
+   * connected). `None` when it was active in this window, and also when
+   * activity cannot be measured (byte counts unavailable) - never `0` as
+   * a stand-in for "unknown". Absent in views produced before this field
+   * existed.
+   */
+  idle_secs: number | null;
 };

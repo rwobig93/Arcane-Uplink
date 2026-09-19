@@ -4,6 +4,8 @@
  * from the `--au-color-*` custom properties `ThemeProvider` sets per theme,
  * never a hardcoded value, so component CSS and this file stay theme-agnostic.
  */
+@import "./controls.css";
+
 .au-theme-root {
   background: var(--au-color-background-base);
   color: var(--au-color-text-primary);

@@ -24,6 +24,7 @@ function records(count: number): PackageRecord[] {
     app_identity_id: null,
     extra: {},
     size_bytes: null,
+    last_updated_unix_ms: null,
   }));
 }
 
@@ -62,5 +63,76 @@ describe("InventoryTable virtualisation", () => {
       </ThemeProvider>,
     );
     expect(screen.getAllByText(/^Package \d+$/)).toHaveLength(5);
+  });
+});
+
+describe("InventoryTable default sort", () => {
+  beforeEach(() => {
+    mockOffsetDimensions(480, 800);
+  });
+
+  afterEach(() => {
+    restoreOffsetDimensions();
+  });
+
+  function record(
+    overrides: Partial<PackageRecord> & { key: string; name: string },
+  ): PackageRecord {
+    return {
+      version: "1.0.0",
+      publisher: "Acme",
+      source: "Dpkg",
+      attributions: [],
+      scope: "System",
+      install_location: null,
+      installed_at_unix_ms: null,
+      managed: true,
+      hidden: false,
+      app_identity_id: null,
+      extra: {},
+      size_bytes: null,
+      last_updated_unix_ms: null,
+      ...overrides,
+    };
+  }
+
+  it("sorts newest last-updated first, falling back to the install date when unknown", () => {
+    const oldestUpdate = record({
+      key: "oldest-update",
+      name: "Oldest update",
+      last_updated_unix_ms: 1_000,
+    });
+    const newestUpdate = record({
+      key: "newest-update",
+      name: "Newest update",
+      last_updated_unix_ms: 3_000,
+    });
+    // No update events at all - falls back to its install date, which
+    // would sort it first if the fallback didn't apply.
+    const noUpdateRecentInstall = record({
+      key: "no-update-recent-install",
+      name: "No update recent install",
+      installed_at_unix_ms: 5_000,
+    });
+    const noUpdateOrInstall = record({
+      key: "no-update-or-install",
+      name: "No update or install",
+    });
+
+    render(
+      <ThemeProvider>
+        <InventoryTable
+          records={[oldestUpdate, noUpdateOrInstall, newestUpdate, noUpdateRecentInstall]}
+        />
+      </ThemeProvider>,
+    );
+
+    const names = screen.getAllByText(/^(Oldest update|Newest update|No update)/);
+    expect(names.map((el) => el.textContent)).toEqual([
+      "No update recent install",
+      "Newest update",
+      "Oldest update",
+      "No update or install",
+    ]);
   });
 });

@@ -41,3 +41,20 @@ export function heatmapColor(pct: number, stops: HeatmapColorStops): string {
   const b = Math.round(lerp(b1, b2, t));
   return `rgb(${r}, ${g}, ${b})`;
 }
+
+/**
+ * Picks black or white text so labels stay readable against a `heatmapColor`
+ * fill (plan step 6-8: per-core grid cells need contrasting text, not just a
+ * coloured tint). Uses the perceptual-luminance heuristic (ITU-R BT.601
+ * weights) rather than full WCAG contrast maths - good enough for a two-way
+ * light/dark choice and avoids pulling in a colour-contrast library.
+ */
+export function heatmapTextColor(rgb: string): string {
+  const match = /rgb\((\d+),\s*(\d+),\s*(\d+)\)/.exec(rgb);
+  if (!match) return "#ffffff";
+  const r = Number(match[1]);
+  const g = Number(match[2]);
+  const b = Number(match[3]);
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance > 0.6 ? "#000000" : "#ffffff";
+}

@@ -1,8 +1,10 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+mod geolocation;
 mod ipc;
 mod notifications;
 mod platform;
 mod tray;
+mod widgets;
 
 use tauri::Manager;
 
@@ -20,6 +22,7 @@ pub fn run() {
                 let _ = window.show();
                 let _ = window.set_focus();
             }
+            widgets::on_main_shown(app);
         }));
     }
 
@@ -33,6 +36,7 @@ pub fn run() {
                 None,
             ))?;
             ipc::setup(app)?;
+            widgets::setup(app)?;
             tray::setup(app)?;
             notifications::setup(app);
             Ok(())
@@ -48,6 +52,16 @@ pub fn run() {
             tray::tray_status,
             tray::set_close_to_tray_enabled,
             platform::current_platform,
+            geolocation::current_location,
+            widgets::widgets_list,
+            widgets::widget_get,
+            widgets::widgets_feed_latest,
+            widgets::widgets_add,
+            widgets::widgets_remove,
+            widgets::widgets_set_open,
+            widgets::widgets_set_mode,
+            widgets::widgets_set_settings,
+            widgets::widgets_set_keep_open,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

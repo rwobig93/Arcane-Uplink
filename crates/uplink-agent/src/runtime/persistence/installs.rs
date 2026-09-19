@@ -55,6 +55,10 @@ impl InstallRows {
             app_identity_id: record.app_identity_id,
             extra: record.extra,
             size_bytes: record.size_bytes,
+            // Store-computed at read time (`InstallsRepo::load_inventory`'s
+            // per-package `MAX(ts_unix_ms)`) - never persisted from the
+            // caller's value, so a stale/forged one can't stick around.
+            last_updated_unix_ms: None,
         }
     }
 
@@ -81,6 +85,7 @@ impl InstallRows {
             app_identity_id: row.app_identity_id,
             extra: row.extra,
             size_bytes: row.size_bytes,
+            last_updated_unix_ms: row.last_updated_unix_ms,
         })
     }
 
@@ -281,6 +286,7 @@ mod tests {
             app_identity_id: Some("app-1".into()),
             extra: BTreeMap::from([("arch".into(), "x64".into())]),
             size_bytes: Some(52_428_800),
+            last_updated_unix_ms: None,
         }
     }
 
@@ -364,7 +370,19 @@ mod tests {
         let msi = PackageSourceKind::Msi;
         assert!(store.load_inventory(&msi).await.unwrap().is_empty());
         store.save_inventory(&msi, inventory.clone()).await.unwrap();
-        assert_eq!(store.load_inventory(&msi).await.unwrap(), inventory);
+
+        // `load_inventory` fills `last_updated_unix_ms` from the events
+        // recorded above (`MAX(ts_unix_ms)` per `package_key`), even though
+        // neither `full_record()` nor `sparse_record()` set it - full_record's
+        // "msi:abc-123" key last moved at ts 3_000, sparse_record("openssl")'s
+        // "dpkg:openssl" key only ever fired the ts 1_000 install.
+        let mut expected_inventory = inventory;
+        expected_inventory[0].last_updated_unix_ms = Some(3_000);
+        expected_inventory[1].last_updated_unix_ms = Some(1_000);
+        assert_eq!(
+            store.load_inventory(&msi).await.unwrap(),
+            expected_inventory
+        );
 
         assert_eq!(store.load_cursor(&msi).await.unwrap(), None);
         store.save_cursor(&msi, "record-9".into()).await.unwrap();

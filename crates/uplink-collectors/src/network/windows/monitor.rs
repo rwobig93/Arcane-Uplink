@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -25,7 +25,7 @@ use uplink_proto::query::UnixMs;
 
 use super::super::common::{
     DnsObservation, DnsObserver, FlowAggregator, FlowCounters, FlowEvent, FlowPersistence,
-    FlowSource,
+    FlowSource, OpenFlows,
 };
 use super::attribution::{unresolved_app_ref, AppAttributor};
 use super::etw::{EtwDnsObserver, EtwFlowSource, EtwSession, SESSION_NAME};
@@ -85,12 +85,21 @@ fn empty_live(capabilities: &NetworkCapabilities) -> LiveView {
 fn normalize_settings(mut settings: NetworkSettings) -> NetworkSettings {
     settings.live_interval_ms = settings.live_interval_ms.max(MIN_LIVE_INTERVAL_MS);
     settings.rollup_interval_secs = settings.rollup_interval_secs.max(1);
+    settings.live_idle_prune_secs = settings.clamped_live_idle_prune_secs();
     settings
 }
 
 /// Interval whose first tick is one period from now.
 fn delayed_interval(period: Duration) -> Interval {
     let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    interval
+}
+
+/// Interval whose first tick is immediate (the first live flush after a
+/// start must not leave the view on its previous contents for a period).
+fn immediate_interval(period: Duration) -> Interval {
+    let mut interval = tokio::time::interval(period);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     interval
 }
@@ -129,9 +138,18 @@ struct Inner {
     state: RwLock<State>,
     events: broadcast::Sender<Event>,
     running: AsyncMutex<Option<Running>>,
+    /// Open-connection set handed from a stopped pump to the next one.
+    carried_open: Mutex<Option<OpenFlows>>,
 }
 
 impl Inner {
+    /// Replaces the live view's capabilities but keeps its flows and
+    /// timestamp (the age of the data): a start/stop must not blank the
+    /// view, the next flush replaces it.
+    fn restamp_live(&self, capabilities: &NetworkCapabilities) {
+        write(&self.state).live.capabilities = capabilities.clone();
+    }
+
     fn health(&self) -> CollectorHealth {
         let state = read(&self.state);
         self.selector
@@ -203,6 +221,7 @@ impl WindowsNetworkMonitor {
                 }),
                 events,
                 running: AsyncMutex::new(None),
+                carried_open: Mutex::new(None),
             }),
         }
     }
@@ -307,13 +326,19 @@ impl Collector for WindowsNetworkMonitor {
         };
         let uses_etw = matches!(source, ActiveSource::Etw { .. });
         let note = (!notes.is_empty()).then(|| notes.join("; "));
-        write(&inner.state).live = empty_live(&capabilities);
+        inner.restamp_live(&capabilities);
         inner.set_capabilities(capabilities, note);
+        let carried = inner
+            .carried_open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let pump = Pump {
             inner: Arc::clone(inner),
-            aggregator: FlowAggregator::default(),
+            aggregator: FlowAggregator::default().with_open(carried),
             hosts: HostResolver::default(),
             attributor: Some(AppAttributor::windows(inner.options.resolve_signers)),
             detector: ActivityDetector::new(known),
@@ -357,7 +382,7 @@ impl Collector for WindowsNetworkMonitor {
         let _ = running.stop.send(true);
         let _ = running.pump.await;
         let capabilities = NetworkCapabilities::unavailable("stopped");
-        write(&self.inner.state).live = empty_live(&capabilities);
+        self.inner.restamp_live(&capabilities);
         self.inner.set_capabilities(capabilities, None);
         self.inner.emit_health();
         match first_error {
@@ -487,6 +512,10 @@ struct Pump {
 }
 
 impl Pump {
+    fn idle_prune_ms(&self) -> i64 {
+        read(&self.inner.settings).live_idle_prune_ms()
+    }
+
     fn intervals(&self) -> (u32, u32) {
         let settings = read(&self.inner.settings);
         (settings.live_interval_ms, settings.rollup_interval_secs)
@@ -499,7 +528,12 @@ impl Pump {
         mut stop: watch::Receiver<bool>,
     ) {
         let (mut live_ms, mut rollup_secs) = self.intervals();
-        let mut live_tick = delayed_interval(Duration::from_millis(u64::from(live_ms)));
+        // Whatever the source delivered while starting goes into the first,
+        // immediate flush.
+        while let Ok(event) = flows.try_recv() {
+            self.aggregator.record(event);
+        }
+        let mut live_tick = immediate_interval(Duration::from_millis(u64::from(live_ms)));
         let mut rollup_tick = delayed_interval(Duration::from_secs(u64::from(rollup_secs)));
         let mut window_start = Instant::now();
         loop {
@@ -543,6 +577,11 @@ impl Pump {
             self.aggregator.record(event);
         }
         self.flush_rollups(true).await;
+        *self
+            .inner
+            .carried_open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(self.aggregator.take_open());
     }
 
     fn app_ref(&self, key: &ProcessKey) -> uplink_proto::network::AppRef {
@@ -655,21 +694,24 @@ impl Pump {
 
     async fn flush_live(&mut self, window_ms: u32) {
         let now = unix_now_ms();
-        let flows = self.aggregator.drain_live();
-        self.attribute(flows.iter().map(|(key, _)| key.process).collect())
+        let capabilities = self.refresh_capabilities();
+        let measurable = capabilities.byte_counts_available;
+        let flows = self
+            .aggregator
+            .live_snapshot(now, self.idle_prune_ms(), |_| measurable);
+        self.attribute(flows.iter().map(|flow| flow.key.process).collect())
             .await;
         self.hosts.purge_expired(now);
         let needs_enrichment = self
             .hosts
-            .needs_enrichment(flows.iter().map(|(key, _)| key.remote_ip));
+            .needs_enrichment(flows.iter().map(|flow| flow.key.remote_ip));
         if !needs_enrichment.is_empty() {
             let results = self.inner.enricher.enrich(&needs_enrichment).await;
             for (ip, result) in needs_enrichment.iter().zip(results) {
                 self.hosts.record_enrichment(*ip, result);
             }
         }
-        let capabilities = self.refresh_capabilities();
-        let view = LiveViewBuilder.build(
+        let view = LiveViewBuilder.build_live(
             &flows,
             |key| self.app_ref(key),
             &self.hosts,

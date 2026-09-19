@@ -23,6 +23,7 @@ function pkg(overrides: Partial<PackageRecord> = {}): PackageRecord {
     app_identity_id: null,
     extra: {},
     size_bytes: null,
+    last_updated_unix_ms: null,
     ...overrides,
   };
 }

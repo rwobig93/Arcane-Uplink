@@ -1,6 +1,8 @@
+import { PillarRequestError, pillarClient } from "../../../app/ipc/pillars";
 import type { generated } from "../../../app/ipc/pillars";
 
 type Command = generated.network.Command;
+type NetworkSettings = generated.network.NetworkSettings;
 type Topic = generated.network.Topic;
 type TimeRange = generated.query.TimeRange;
 
@@ -9,13 +11,14 @@ type TimeRange = generated.query.TimeRange;
  * the hooks that call them (`hooks/`) so the wire shape is defined once and
  * is trivially unit-testable. Mirrors `ui/src-tauri/src/ipc/pillars/mod.rs`
  * via `ui/src/app/ipc/pillars/generated/network`. Every command is
- * `Read`-tier (this feature is monitoring-only, per the plan's out-of-scope
- * note - no `Configure`/`Act` commands are issued).
+ * `Read`-tier except `setSettings` (Configure), used only by the Settings
+ * page's live idle-threshold control (item 6-1).
  */
 export const networkCommands = {
   live: (): Command => ({ Read: "Live" }),
   capabilities: (): Command => ({ Read: "Capabilities" }),
   settings: (): Command => ({ Read: "Settings" }),
+  setSettings: (settings: NetworkSettings): Command => ({ Configure: { SetSettings: settings } }),
   flows: (appIdentityId: string | null, range: TimeRange, limit: number): Command => ({
     Read: { Flows: { query: { range, limit }, app_identity_id: appIdentityId } },
   }),
@@ -47,3 +50,27 @@ export function pickResponse<V>(data: Response | null, key: ResponseKey): V | nu
   if (!data || typeof data !== "object" || !(key in data)) return null;
   return (data as Record<ResponseKey, V>)[key];
 }
+
+/**
+ * The network pillar's settings surface. `SetSettings` replaces the whole
+ * settings object, so callers change one field on the agent's current value
+ * rather than sending a partial one. Rejections are rethrown in the tagged
+ * shape `useConfigureCommand` turns into elevation guidance.
+ */
+export class NetworkSettingsClient {
+  async save(settings: NetworkSettings): Promise<void> {
+    let reply;
+    try {
+      reply = await pillarClient.request("network", networkCommands.setSettings(settings));
+    } catch (error) {
+      if (error instanceof PillarRequestError) throw error.error;
+      throw error;
+    }
+    if (reply.status === "degraded") throw { kind: "failed", message: reply.reason };
+    if (reply.data !== "Ack") {
+      throw { kind: "failed", message: "The agent did not confirm the network settings." };
+    }
+  }
+}
+
+export const networkSettingsClient = new NetworkSettingsClient();

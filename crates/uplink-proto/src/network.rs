@@ -23,6 +23,13 @@ pub const PILLAR: &str = "network";
 /// Smallest accepted live push interval; lower values are clamped.
 pub const MIN_LIVE_INTERVAL_MS: u32 = 500;
 
+/// Default for [`NetworkSettings::live_idle_prune_secs`].
+pub const DEFAULT_LIVE_IDLE_PRUNE_SECS: u32 = 15;
+/// Smallest accepted idle prune threshold; lower values are clamped.
+pub const MIN_LIVE_IDLE_PRUNE_SECS: u32 = 5;
+/// Largest accepted idle prune threshold; higher values are clamped.
+pub const MAX_LIVE_IDLE_PRUNE_SECS: u32 = 300;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
@@ -307,6 +314,13 @@ pub struct FlowStat {
     pub connection_count: u64,
     pub first_seen_unix_ms: UnixMs,
     pub last_seen_unix_ms: UnixMs,
+    /// Whole seconds since this still-listed flow last moved bytes (or
+    /// connected). `None` when it was active in this window, and also when
+    /// activity cannot be measured (byte counts unavailable) - never `0` as
+    /// a stand-in for "unknown". Absent in views produced before this field
+    /// existed.
+    #[serde(default)]
+    pub idle_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -417,6 +431,11 @@ pub struct NetworkSettings {
     pub rollup_interval_secs: u32,
     pub first_connection_events: bool,
     pub bandwidth_thresholds: Vec<BandwidthThreshold>,
+    /// A live flow idle (no bytes moved) for longer than this is dropped from
+    /// the live view; until then it stays listed with its idle time. Bounds
+    /// [`MIN_LIVE_IDLE_PRUNE_SECS`]..=[`MAX_LIVE_IDLE_PRUNE_SECS`], clamped.
+    /// Settings saved before this field existed load the default.
+    pub live_idle_prune_secs: u32,
 }
 
 impl Default for NetworkSettings {
@@ -426,7 +445,21 @@ impl Default for NetworkSettings {
             rollup_interval_secs: 60,
             first_connection_events: true,
             bandwidth_thresholds: Vec::new(),
+            live_idle_prune_secs: DEFAULT_LIVE_IDLE_PRUNE_SECS,
         }
+    }
+}
+
+impl NetworkSettings {
+    /// [`Self::live_idle_prune_secs`] clamped to its accepted bounds.
+    pub fn clamped_live_idle_prune_secs(&self) -> u32 {
+        self.live_idle_prune_secs
+            .clamp(MIN_LIVE_IDLE_PRUNE_SECS, MAX_LIVE_IDLE_PRUNE_SECS)
+    }
+
+    /// The clamped idle prune threshold in milliseconds.
+    pub fn live_idle_prune_ms(&self) -> i64 {
+        i64::from(self.clamped_live_idle_prune_secs()) * 1_000
     }
 }
 
@@ -533,6 +566,7 @@ mod tests {
                 connection_count: 1,
                 first_seen_unix_ms: 0,
                 last_seen_unix_ms: 1,
+                idle_secs: Some(7),
             }],
             capabilities: degraded(),
         };
@@ -683,5 +717,94 @@ mod tests {
         assert_eq!((endpoint.geo, endpoint.asn), (None, None));
         assert_eq!(endpoint.host.as_deref(), Some("one.one.one.one"));
         assert_eq!(endpoint.port, 853);
+    }
+
+    /// The pre-6-1 [`NetworkSettings`], with no `live_idle_prune_secs`.
+    #[derive(Serialize)]
+    struct LegacyNetworkSettings {
+        live_interval_ms: u32,
+        rollup_interval_secs: u32,
+        first_connection_events: bool,
+        bandwidth_thresholds: Vec<BandwidthThreshold>,
+    }
+
+    /// Settings persisted before item 6-1 load with the default idle prune
+    /// threshold, and keep every value they did carry.
+    #[test]
+    fn settings_saved_before_idle_prune_still_deserialise() {
+        let legacy = LegacyNetworkSettings {
+            live_interval_ms: 2_000,
+            rollup_interval_secs: 30,
+            first_connection_events: false,
+            bandwidth_thresholds: Vec::new(),
+        };
+        let encoded = crate::codec::FrameCodec::encode(&legacy).expect("legacy settings encode");
+        let settings: NetworkSettings =
+            crate::codec::FrameCodec::decode(&encoded).expect("legacy settings decode");
+        assert_eq!(settings.live_idle_prune_secs, DEFAULT_LIVE_IDLE_PRUNE_SECS);
+        assert_eq!(settings.live_interval_ms, 2_000);
+        assert_eq!(settings.rollup_interval_secs, 30);
+        assert!(!settings.first_connection_events);
+        assert_round_trip(&NetworkSettings {
+            live_idle_prune_secs: 42,
+            ..NetworkSettings::default()
+        });
+    }
+
+    #[test]
+    fn idle_prune_threshold_is_clamped_to_its_bounds() {
+        let with = |secs| NetworkSettings {
+            live_idle_prune_secs: secs,
+            ..NetworkSettings::default()
+        };
+        assert_eq!(
+            with(0).clamped_live_idle_prune_secs(),
+            MIN_LIVE_IDLE_PRUNE_SECS
+        );
+        assert_eq!(with(20).live_idle_prune_ms(), 20_000);
+        assert_eq!(
+            with(u32::MAX).clamped_live_idle_prune_secs(),
+            MAX_LIVE_IDLE_PRUNE_SECS
+        );
+    }
+
+    /// The pre-6-1 [`FlowStat`], with no `idle_secs`.
+    #[derive(Serialize)]
+    struct LegacyFlowStat {
+        app: AppRef,
+        transport: Transport,
+        direction: Direction,
+        remote: RemoteEndpoint,
+        bytes_sent: Option<u64>,
+        bytes_recv: Option<u64>,
+        tx_bps: Option<f64>,
+        rx_bps: Option<f64>,
+        connection_count: u64,
+        first_seen_unix_ms: UnixMs,
+        last_seen_unix_ms: UnixMs,
+    }
+
+    /// A live flow from an older agent decodes with `idle_secs` unknown
+    /// (`None`), never a fabricated `0`.
+    #[test]
+    fn flow_stats_without_idle_secs_still_deserialise() {
+        let legacy = LegacyFlowStat {
+            app: app(),
+            transport: Transport::Tcp,
+            direction: Direction::Outbound,
+            remote: remote(),
+            bytes_sent: Some(1),
+            bytes_recv: Some(2),
+            tx_bps: Some(1.0),
+            rx_bps: Some(2.0),
+            connection_count: 1,
+            first_seen_unix_ms: 3,
+            last_seen_unix_ms: 4,
+        };
+        let encoded = crate::codec::FrameCodec::encode(&legacy).expect("legacy flow encodes");
+        let flow: FlowStat =
+            crate::codec::FrameCodec::decode(&encoded).expect("legacy flow decodes");
+        assert_eq!(flow.idle_secs, None);
+        assert_eq!(flow.last_seen_unix_ms, 4);
     }
 }

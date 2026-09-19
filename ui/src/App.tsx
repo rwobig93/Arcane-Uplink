@@ -1,7 +1,7 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createBrowserRouter, RouterProvider } from "react-router";
 
-import { routes } from "./app/routes";
+import { routes, standaloneRoutes } from "./app/routes";
 import { queryClient } from "./app/store/queryClient";
 import { AppShell } from "./app/shell/AppShell";
 import "./App.css";
@@ -11,7 +11,11 @@ import "./App.css";
 // phase-3 items can keep appending one entry each; the persistent
 // titlebar/sidebar/degraded-mode shell is applied here via a pathless
 // layout route instead of restructuring that file.
-const router = createBrowserRouter([{ element: <AppShell />, children: routes }]);
+// `standaloneRoutes` (widget windows) sit beside the shell, not inside it.
+const router = createBrowserRouter([
+  { element: <AppShell />, children: routes },
+  ...standaloneRoutes,
+]);
 
 function App() {
   return (

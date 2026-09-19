@@ -1,0 +1,55 @@
+.au-disclosure {
+  --aug-border-all: 1px;
+  --aug-border-bg: var(--au-color-border-default);
+  background: var(--au-color-background-panel);
+  color: var(--au-color-text-primary);
+}
+
+.au-disclosure__trigger {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 1rem;
+  background: none;
+  border: none;
+  color: inherit;
+  font-family: "Orbitron", "Segoe UI", system-ui, sans-serif;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-size: 0.875rem;
+  cursor: pointer;
+  text-align: left;
+}
+
+.au-disclosure__chevron {
+  width: 0.5rem;
+  height: 0.5rem;
+  flex-shrink: 0;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 150ms ease;
+}
+
+.au-disclosure[data-open="true"] .au-disclosure__chevron {
+  transform: rotate(45deg);
+}
+
+.au-disclosure__content {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition-property: grid-template-rows;
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+.au-disclosure[data-open="true"] .au-disclosure__content {
+  grid-template-rows: 1fr;
+}
+
+.au-disclosure__body {
+  overflow: hidden;
+  min-height: 0;
+  padding: 0 1rem 1rem;
+}

@@ -36,14 +36,16 @@ use uplink_collectors::network::windows::table::{
     ConnectionTracker, Endpoint, TableFlowSource, TableSnapshot, TcpRow, UdpRow,
     MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_LISTEN, MIB_TCP_STATE_TIME_WAIT,
 };
-use uplink_collectors::network::windows::{build, COLLECTOR_NAME};
-use uplink_collectors::service::{BackendContext, PillarBuildContext};
-use uplink_core::collector::{CollectorHealth, PrivilegeMode};
+use uplink_collectors::network::windows::{
+    build, MonitorOptions, WindowsNetworkMonitor, COLLECTOR_NAME,
+};
+use uplink_collectors::service::{BackendContext, PillarBuildContext, SharedBackend};
+use uplink_core::collector::{Collector, CollectorHealth, PrivilegeMode};
 use uplink_core::identity::{AppIdentity, ProcessKey};
 use uplink_proto::network::{
-    ActivityEvent, AppRef, BandwidthThreshold, CollectionMode, Command, Direction, FlowRollup,
-    HostSource, NetworkCapabilities, NetworkSettings, ReadCommand, Response, TrafficHistory,
-    Transport,
+    ActivityEvent, AppRef, BandwidthThreshold, CollectionMode, Command, ConfigureCommand,
+    Direction, FlowRollup, HostSource, LiveView, NetworkCapabilities, NetworkSettings, ReadCommand,
+    Response, Topic, TrafficHistory, Transport,
 };
 use uplink_proto::query::{EventQuery, HistoryQuery};
 
@@ -712,10 +714,14 @@ fn snapshot_diffs_become_connection_open_and_close() {
     assert_eq!(diff.still_open.len(), 1);
     assert_eq!(diff.still_open[0].pid, 20);
     let events = diff.flow_events(resolve, 3_000);
-    assert_eq!(events.len(), 2, "closed endpoints emit nothing");
-    assert!(events
+    assert_eq!(events.len(), 3);
+    let closed: Vec<&FlowEvent> = events
         .iter()
-        .all(|event| event.key.remote_ip != v4(REMOTE_V4)));
+        .filter(|event| event.key.remote_ip == v4(REMOTE_V4))
+        .collect();
+    assert_eq!(closed.len(), 1, "a closed endpoint only closes its key");
+    assert_eq!(closed[0].activity, FlowActivity::Closed);
+    assert_eq!(closed[0].key.process, resolve(10));
     events
         .into_iter()
         .for_each(|event| aggregator.record(event));
@@ -735,6 +741,74 @@ fn snapshot_diffs_become_connection_open_and_close() {
             (20, v4([0, 0, 0, 0]), 0, 0),
         ]
     );
+}
+
+/// The flow key has no local port, so one of two parallel connections to
+/// the same remote closing must not close the key; the last one does.
+#[test]
+fn closed_is_emitted_only_when_no_parallel_endpoint_keeps_the_key_open() {
+    let both = TableSnapshot {
+        tcp: vec![
+            tcp(10, 50_000, REMOTE_V4, 443, MIB_TCP_STATE_ESTAB),
+            tcp(10, 50_001, REMOTE_V4, 443, MIB_TCP_STATE_ESTAB),
+        ],
+        udp: vec![],
+    };
+    let one = TableSnapshot {
+        tcp: vec![tcp(10, 50_001, REMOTE_V4, 443, MIB_TCP_STATE_ESTAB)],
+        udp: vec![],
+    };
+    let resolve = |pid: u32| pkey(pid, 1);
+    let closed = |events: Vec<FlowEvent>| {
+        events
+            .into_iter()
+            .filter(|event| event.activity == FlowActivity::Closed)
+            .count()
+    };
+    let mut tracker = ConnectionTracker::default();
+    tracker.apply(both.endpoints());
+    assert_eq!(
+        closed(tracker.apply(one.endpoints()).flow_events(resolve, 1)),
+        0
+    );
+    assert_eq!(
+        closed(tracker.apply(HashSet::new()).flow_events(resolve, 2)),
+        1
+    );
+}
+
+/// End to end over the degraded path: an open but silent table connection
+/// stays in consecutive live views (it is only re-`Seen` every other 1s
+/// window), and a closed one leaves the view on the next flush.
+#[test]
+fn table_connection_stays_listed_while_open_and_leaves_when_closed() {
+    let open = TableSnapshot {
+        tcp: vec![tcp(10, 50_000, REMOTE_V4, 443, MIB_TCP_STATE_ESTAB)],
+        udp: vec![],
+    };
+    let resolve = |pid: u32| pkey(pid, 1);
+    let mut tracker = ConnectionTracker::default();
+    let mut aggregator = FlowAggregator::default();
+    let prune_ms = NetworkSettings::default().live_idle_prune_ms();
+    let mut poll = |snapshot: &TableSnapshot, ts: i64, aggregator: &mut FlowAggregator| {
+        for event in tracker.apply(snapshot.endpoints()).flow_events(resolve, ts) {
+            aggregator.record(event);
+        }
+    };
+    poll(&open, 0, &mut aggregator);
+    for second in 1..=30 {
+        let now = second * 1_000;
+        if second % 2 == 0 {
+            poll(&open, now, &mut aggregator);
+        }
+        let live = aggregator.live_snapshot(now, prune_ms, |_| false);
+        assert_eq!(live.len(), 1, "open connection listed at {now}ms");
+        assert_eq!(live[0].idle_ms, None, "no byte counts: idle is unknown");
+    }
+    poll(&TableSnapshot::default(), 31_000, &mut aggregator);
+    assert!(aggregator
+        .live_snapshot(31_500, prune_ms, |_| false)
+        .is_empty());
 }
 
 #[test]
@@ -1131,4 +1205,102 @@ async fn degraded_monitor_attributes_a_live_curl_connection_end_to_end() {
         (None, None)
     );
     assert_eq!(curl_rollup.connection_count, 1);
+}
+
+async fn live_view(backend: &SharedBackend<Command, Topic>, bctx: &BackendContext) -> LiveView {
+    match backend
+        .handle(Command::Read(ReadCommand::Live), bctx)
+        .await
+        .unwrap()
+    {
+        Response::Live(view) => view,
+        other => panic!("expected live view, got {other:?}"),
+    }
+}
+
+/// A collector restart must not blank the live view: stopping keeps the
+/// last flows (with "unavailable" capabilities) and the restarted collector
+/// flushes at once from the carried open set. Also proves the idle prune
+/// threshold goes through Configure, clamped to its bounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn degraded_monitor_restart_keeps_the_live_view_and_takes_the_idle_threshold() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let own = |view: &LiveView| {
+        view.flows.iter().any(|flow| {
+            flow.app.pid == Some(std::process::id())
+                && flow.remote.ip.is_unspecified()
+                && flow.remote.port == port
+        })
+    };
+
+    let ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
+    // Signer lookups make attribution (and so each flush) slow and are not
+    // what this test is about.
+    let monitor = Arc::new(WindowsNetworkMonitor::new(
+        &ctx,
+        Arc::new(MemoryStore::default()),
+        MonitorOptions {
+            resolve_signers: false,
+            ..MonitorOptions::default()
+        },
+    ));
+    let collector: Arc<dyn Collector> = monitor.clone();
+    let backend: SharedBackend<Command, Topic> = monitor;
+    let bctx = BackendContext::in_process();
+
+    let ack = backend
+        .handle(
+            Command::Configure(ConfigureCommand::SetSettings(NetworkSettings {
+                live_idle_prune_secs: 1,
+                ..NetworkSettings::default()
+            })),
+            &bctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ack, Response::Ack);
+    let Response::Settings(saved) = backend
+        .handle(Command::Read(ReadCommand::Settings), &bctx)
+        .await
+        .unwrap()
+    else {
+        panic!("expected settings");
+    };
+    assert_eq!(saved.live_idle_prune_secs, 5, "clamped to the minimum");
+
+    collector.start().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut view = live_view(&backend, &bctx).await;
+    while !own(&view) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        view = live_view(&backend, &bctx).await;
+    }
+    assert!(own(&view), "own listener visible after start");
+
+    collector.stop().await.unwrap();
+    let stopped = live_view(&backend, &bctx).await;
+    assert!(own(&stopped), "stop keeps the last flows");
+    assert_eq!(stopped.capabilities.mode, CollectionMode::Unavailable);
+
+    collector.start().await.unwrap();
+    let restarted = live_view(&backend, &bctx).await;
+    assert!(own(&restarted), "restart does not blank the view");
+    // The live period is 1s: a flush well inside it can only be the
+    // immediate first one.
+    let started = Instant::now();
+    let mut flushed = restarted;
+    while flushed.ts_unix_ms == stopped.ts_unix_ms && started.elapsed() < Duration::from_millis(700)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        flushed = live_view(&backend, &bctx).await;
+    }
+    assert!(
+        flushed.ts_unix_ms > stopped.ts_unix_ms,
+        "first flush after a start is immediate, not one period later"
+    );
+    assert_eq!(flushed.capabilities.mode, CollectionMode::ConnectionsOnly);
+    assert!(own(&flushed), "first flush lists the carried open set");
+    collector.stop().await.unwrap();
+    drop(listener);
 }

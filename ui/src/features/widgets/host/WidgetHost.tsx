@@ -1,0 +1,65 @@
+import { useEffect } from "react";
+import { useParams } from "react-router";
+
+import { ThemeProvider } from "../../../design";
+import { useUiStore } from "../../../app/store/uiStore";
+import { useSharedUiStore } from "../hooks/useSharedUiStore";
+import { useWidgetConfig } from "../hooks/useWidgetConfig";
+import { useWidgetFeed } from "../hooks/useWidgetFeed";
+import { widgetTypes } from "../registry";
+import { WidgetFrame } from "./WidgetFrame";
+import "../widgets.css";
+
+const DOCUMENT_CLASS = "au-widget-document";
+
+/**
+ * `/widget/:id` - the content of one `widget-<id>` window. Mounted outside
+ * the app shell (no titlebar, sidebar or ambient effects layer) to keep each
+ * widget within its own budget; data comes only from the shared broadcast.
+ */
+export default function WidgetHost() {
+  const { id } = useParams();
+  const themeId = useUiStore((s) => s.themeId);
+  const config = useWidgetConfig(id);
+  const feed = useWidgetFeed();
+  useSharedUiStore();
+
+  // Lets the transparent window show through the page background.
+  useEffect(() => {
+    document.documentElement.classList.add(DOCUMENT_CLASS);
+    return () => document.documentElement.classList.remove(DOCUMENT_CLASS);
+  }, []);
+
+  let title = "Widget";
+  let content;
+  if (config.status === "loading") {
+    content = <p className="au-widget-host__message">Loading...</p>;
+  } else if (config.status === "error") {
+    content = <p className="au-widget-host__message">{config.message}</p>;
+  } else {
+    const type = widgetTypes.get(config.widget.kind);
+    if (type) {
+      title = type.label;
+      content = <type.Body widget={config.widget} feed={feed} />;
+    } else {
+      content = (
+        <p className="au-widget-host__message">Unknown widget type "{config.widget.kind}"</p>
+      );
+    }
+  }
+
+  return (
+    <ThemeProvider themeId={themeId}>
+      <div className="au-widget-host">
+        <WidgetFrame title={title}>
+          {feed.problem && (
+            <p className="au-widget-host__problem" role="status">
+              {feed.problem}
+            </p>
+          )}
+          {content}
+        </WidgetFrame>
+      </div>
+    </ThemeProvider>
+  );
+}

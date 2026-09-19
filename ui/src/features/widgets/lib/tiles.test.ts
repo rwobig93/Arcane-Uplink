@@ -1,0 +1,234 @@
+import { describe, expect, it } from "vitest";
+
+import type { generated } from "../../../app/ipc/pillars";
+import {
+  availableTileIds,
+  buildTiles,
+  COMPACT_DEFAULT_TILE_IDS,
+  diskTileId,
+  FULL_DEFAULT_TILE_IDS,
+  resolveTileIds,
+  tileLabel,
+} from "./tiles";
+
+type ResourceSnapshot = generated.resources.ResourceSnapshot;
+
+function snapshot(overrides: Partial<ResourceSnapshot> = {}): ResourceSnapshot {
+  return {
+    ts_unix_ms: 1,
+    cpu: { total_pct: 42.4, per_core_pct: [1, 2, 3, 4], frequency_mhz: null },
+    memory: {
+      total_bytes: 16 * 1024 ** 3,
+      used_bytes: 4 * 1024 ** 3,
+      available_bytes: 0,
+      swap_total_bytes: 0,
+      swap_used_bytes: 0,
+    },
+    disks: [],
+    interfaces: [],
+    gpus: [],
+    top_processes: [],
+    system: { uptime_secs: 0, load_average: null },
+    pressure: null,
+    temperatures: [],
+    capabilities: {
+      cpu_frequency_available: false,
+      disk_io_available: false,
+      gpu_available: false,
+      per_process_gpu_available: false,
+      pressure_available: false,
+      load_average_available: false,
+      temperatures_available: false,
+      smart_available: false,
+      cpu_temps_requires: null,
+      cpu_temps_action_url: null,
+    },
+    ...overrides,
+  } as ResourceSnapshot;
+}
+
+describe("buildTiles", () => {
+  it("maps CPU, memory, GPU and network fields to tile values", () => {
+    const snap = snapshot({
+      gpus: [
+        {
+          index: 0,
+          name: "GPU 0",
+          util_pct: 55,
+          memory_used_bytes: 2 * 1024 ** 3,
+          memory_total_bytes: 8 * 1024 ** 3,
+          temperature_c: 61,
+        },
+      ],
+      interfaces: [
+        { name: "eth0", rx_bps: 1024, tx_bps: 512, rx_total_bytes: 0, tx_total_bytes: 0 },
+      ],
+      temperatures: [{ label: "cpu/Package 0", celsius: 55 }],
+    });
+    const tiles = buildTiles(snap, [
+      "cpu-load",
+      "cpu-temp",
+      "memory",
+      "gpu-load",
+      "gpu-vram",
+      "gpu-temp",
+      "network-in",
+      "network-out",
+    ]);
+    expect(tiles.map((t) => t.id)).toEqual([
+      "cpu-load",
+      "cpu-temp",
+      "memory",
+      "gpu-load",
+      "gpu-vram",
+      "gpu-temp",
+      "network-in",
+      "network-out",
+    ]);
+    expect(tiles.find((t) => t.id === "cpu-load")).toMatchObject({
+      label: "CPU (4c)",
+      value: "42%",
+    });
+    expect(tiles.find((t) => t.id === "cpu-temp")?.value).toBe("55°C");
+    expect(tiles.find((t) => t.id === "memory")?.value).toBe("4.0 / 16.0 GiB");
+    expect(tiles.find((t) => t.id === "gpu-load")?.value).toBe("55%");
+    expect(tiles.find((t) => t.id === "gpu-vram")?.value).toBe("2.0 / 8.0 GiB");
+    expect(tiles.find((t) => t.id === "gpu-temp")?.value).toBe("61°C");
+    expect(tiles.find((t) => t.id === "network-in")?.value).toBe("1.0 KB/s");
+    expect(tiles.find((t) => t.id === "network-out")?.value).toBe("512 B/s");
+  });
+
+  it("hides GPU and drive tiles when the hardware isn't reported", () => {
+    const snap = snapshot({ gpus: [], disks: [] });
+    const tiles = buildTiles(snap, [
+      "cpu-load",
+      "gpu-load",
+      "gpu-vram",
+      "gpu-temp",
+      diskTileId("C:"),
+    ]);
+    expect(tiles.map((t) => t.id)).toEqual(["cpu-load"]);
+  });
+
+  it("renders one tile per drive", () => {
+    const snap = snapshot({
+      disks: [
+        {
+          name: "C:",
+          mount_point: "C:\\",
+          total_bytes: 100,
+          used_bytes: 25,
+          read_bps: null,
+          write_bps: null,
+          smart: null,
+        },
+        {
+          name: "D:",
+          mount_point: "D:\\",
+          total_bytes: 200,
+          used_bytes: 150,
+          read_bps: null,
+          write_bps: null,
+          smart: null,
+        },
+      ],
+    });
+    const tiles = buildTiles(snap, [diskTileId("C:"), diskTileId("D:")]);
+    expect(tiles.map((t) => ({ id: t.id, label: t.label, value: t.value }))).toEqual([
+      { id: "disk:C:", label: "C:\\", value: "25%" },
+      { id: "disk:D:", label: "D:\\", value: "75%" },
+    ]);
+  });
+
+  it("shows a dash, never 0, for unknown values", () => {
+    const tiles = buildTiles(null, ["cpu-load", "cpu-temp", "memory", "network-in", "network-out"]);
+    for (const tile of tiles) {
+      expect(tile.value).toBe("—");
+      expect(tile.raw).toBeNull();
+    }
+  });
+
+  it("drops unknown tile ids rather than rendering them", () => {
+    expect(buildTiles(snapshot(), ["not-a-real-tile"])).toEqual([]);
+  });
+});
+
+describe("resolveTileIds", () => {
+  it("falls back to the default set plus every current drive when settings has no explicit tiles", () => {
+    const snap = snapshot({
+      disks: [
+        {
+          name: "C:",
+          mount_point: null,
+          total_bytes: 1,
+          used_bytes: 1,
+          read_bps: null,
+          write_bps: null,
+          smart: null,
+        },
+      ],
+    });
+    expect(resolveTileIds(FULL_DEFAULT_TILE_IDS, null, snap, true)).toEqual([
+      ...FULL_DEFAULT_TILE_IDS,
+      "disk:C:",
+    ]);
+    expect(resolveTileIds(COMPACT_DEFAULT_TILE_IDS, { tiles: null }, snap, false)).toEqual([
+      ...COMPACT_DEFAULT_TILE_IDS,
+    ]);
+  });
+
+  it("uses the widget's own explicit tile order, including an empty selection", () => {
+    expect(
+      resolveTileIds(FULL_DEFAULT_TILE_IDS, { tiles: ["memory", "cpu-load"] }, null, true),
+    ).toEqual(["memory", "cpu-load"]);
+    expect(resolveTileIds(FULL_DEFAULT_TILE_IDS, { tiles: [] }, null, true)).toEqual([]);
+  });
+
+  it("ignores malformed settings", () => {
+    expect(resolveTileIds(FULL_DEFAULT_TILE_IDS, { tiles: "cpu-load" }, null, false)).toEqual([
+      ...FULL_DEFAULT_TILE_IDS,
+    ]);
+    expect(resolveTileIds(FULL_DEFAULT_TILE_IDS, "nonsense", null, false)).toEqual([
+      ...FULL_DEFAULT_TILE_IDS,
+    ]);
+  });
+});
+
+describe("availableTileIds / tileLabel", () => {
+  it("lists every static tile plus one per current drive", () => {
+    const snap = snapshot({
+      disks: [
+        {
+          name: "C:",
+          mount_point: "C:\\",
+          total_bytes: 1,
+          used_bytes: 1,
+          read_bps: null,
+          write_bps: null,
+          smart: null,
+        },
+      ],
+    });
+    expect(availableTileIds(snap)).toContain("disk:C:");
+    expect(availableTileIds(null)).not.toContain("disk:C:");
+  });
+
+  it("labels a drive tile from the current snapshot, falling back to the raw id once it's gone", () => {
+    const snap = snapshot({
+      disks: [
+        {
+          name: "C:",
+          mount_point: "C:\\",
+          total_bytes: 1,
+          used_bytes: 1,
+          read_bps: null,
+          write_bps: null,
+          smart: null,
+        },
+      ],
+    });
+    expect(tileLabel("disk:C:", snap)).toBe("C:\\");
+    expect(tileLabel("disk:C:", null)).toBe("C:");
+    expect(tileLabel("cpu-load", null)).toBe("CPU");
+  });
+});

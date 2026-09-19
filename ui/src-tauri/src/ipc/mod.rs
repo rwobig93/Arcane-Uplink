@@ -190,9 +190,20 @@ pub async fn agent_status(
 /// prompt on Linux).
 #[tauri::command]
 pub async fn agent_set_log_level(
+    window: tauri::Window,
     state: State<'_, IpcState>,
     level: agent::LogLevel,
 ) -> Result<(), IpcCommandError> {
+    // Widget windows are read-only (see `widgets/scope.rs`).
+    if !crate::widgets::scope::caller_tier_allowed(
+        window.label(),
+        uplink_core::tier::PermissionTier::Configure,
+    ) {
+        return Err(IpcCommandError::Rejected {
+            code: "PermissionDenied".to_string(),
+            message: "widget windows cannot change agent settings".to_string(),
+        });
+    }
     state
         .connection()?
         .request(&agent::Command::Configure(

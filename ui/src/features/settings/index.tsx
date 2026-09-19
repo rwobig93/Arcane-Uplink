@@ -4,6 +4,7 @@ import { AutostartSection } from "./AutostartSection";
 import { CloseToTraySection } from "./CloseToTraySection";
 import { HomeLocationSection } from "./HomeLocationSection";
 import { LocalApiSection } from "./LocalApiSection";
+import { NetworkLiveSection } from "./NetworkLiveSection";
 import { NotificationChannelsSection } from "./NotificationChannelsSection";
 import { RetentionSamplingSection } from "./RetentionSamplingSection";
 import { ThemeSection } from "./ThemeSection";
@@ -24,6 +25,7 @@ export default function SettingsPage() {
           { id: "general", label: "General", content: <ThemeSection /> },
           { id: "data", label: "Data", content: <RetentionSamplingSection /> },
           { id: "location", label: "Location", content: <HomeLocationSection /> },
+          { id: "network", label: "Network", content: <NetworkLiveSection /> },
           { id: "notifications", label: "Notifications", content: <NotificationChannelsSection /> },
           {
             id: "agent",

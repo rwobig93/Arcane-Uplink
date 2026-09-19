@@ -4,6 +4,7 @@ import { Badge, EmptyState, Panel, Tabs } from "../../design";
 import { useLiveNetworkView } from "./hooks/useLiveNetworkView";
 import { useNetworkCapabilities } from "./hooks/useNetworkCapabilities";
 import { deriveNetworkDataAvailability } from "./lib/degradedLabels";
+import { staleLabel } from "./lib/liveActivity";
 import { mapEndpointsFromFlows } from "./lib/mapEndpoints";
 import { AppHistoryChart } from "./components/AppHistoryChart";
 import { HomeLocationBanner } from "./components/HomeLocationBanner";
@@ -43,6 +44,12 @@ export default function NetworkPage() {
     <section className="au-network">
       <h1>Network</h1>
       <HomeLocationBanner />
+
+      {live.stale && (
+        <div className="au-network__capability-banner" role="status">
+          <Badge tone="warning">{staleLabel(live.degraded?.reason ?? live.error?.kind)}</Badge>
+        </div>
+      )}
 
       {(availability.byteCountsLabel || availability.visibilityLabel) && (
         <div className="au-network__capability-banner">

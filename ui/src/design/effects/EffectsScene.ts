@@ -1,45 +1,17 @@
-import {
-  Camera,
-  Geometry,
-  Mesh,
-  Post,
-  Program,
-  RenderTarget,
-  Renderer,
-  Torus,
-  Transform,
-} from "ogl";
+import { Camera, Geometry, Mesh, Post, Program, RenderTarget, Renderer, Transform } from "ogl";
 import type { OGLRenderingContext } from "ogl";
 
 import { hexToRgb01 } from "./colorUtils";
 import type { GlowRegistry } from "./GlowRegistry";
+import { createAmbientScene, type AmbientScene, type ThemeEffectsConfig } from "./scenes";
 import {
   blurFragment,
   brightPassFragment,
   compositeFragment,
   glowQuadFragment,
   glowQuadVertex,
-  particleFragment,
-  particleVertex,
-  sigilFragment,
-  sigilVertex,
 } from "./shaders";
 import type { TierConfig } from "./tier/types";
-
-function buildParticles(count: number): { positions: Float32Array; seeds: Float32Array } {
-  const positions = new Float32Array(count * 3);
-  const seeds = new Float32Array(count);
-  for (let i = 0; i < count; i++) {
-    const r = 1.5 + Math.random() * 2.2;
-    const theta = Math.random() * Math.PI * 2;
-    const y = (Math.random() - 0.5) * 2.5;
-    positions[i * 3] = Math.cos(theta) * r;
-    positions[i * 3 + 1] = y;
-    positions[i * 3 + 2] = Math.sin(theta) * r;
-    seeds[i] = Math.random();
-  }
-  return { positions, seeds };
-}
 
 interface GlowMeshEntry {
   geometry: Geometry;
@@ -47,17 +19,17 @@ interface GlowMeshEntry {
 }
 
 /**
- * OGL orchestrator for the single shared `EffectsLayer` canvas: rotating
- * sigil + drifting particles (adapted from `spikes/webview-render`'s
- * validated version), a real downscale-blur-upscale bloom pipeline (never
- * stacked CSS `filter: blur()`), and screen-space "glow quads" rendered for
- * every region in a `GlowRegistry` (the `registerGlow` scene API). All
- * three scale with the active `TierConfig` (particle count, bloom
- * downsample/on-off, DPR cap) - see `tier/types.ts`.
+ * OGL orchestrator for the single shared `EffectsLayer` canvas: an ambient
+ * background scene that follows the active theme (`AmbientScene` - sigil,
+ * hologram, ... - see `scenes/`), a real downscale-blur-upscale bloom
+ * pipeline (never stacked CSS `filter: blur()`), and screen-space "glow
+ * quads" rendered for every region in a `GlowRegistry` (the `registerGlow`
+ * scene API). All three scale with the active `TierConfig` (particle
+ * count, bloom downsample/on-off, DPR cap) - see `tier/types.ts`.
  *
  * A plain class (not a component) so lifecycle - creation, resize, tier
- * changes, disposal - is explicit and independent of React's render cycle;
- * `EffectsLayer.tsx` owns exactly one instance.
+ * changes, theme/scene swaps, disposal - is explicit and independent of
+ * React's render cycle; `EffectsLayer.tsx` owns exactly one instance.
  */
 export class EffectsScene {
   private renderer: Renderer;
@@ -66,11 +38,8 @@ export class EffectsScene {
   private scene = new Transform();
   private glowScene = new Transform();
 
-  private sigil: Mesh;
-  private sigilProgram: Program;
-  private particles: Mesh | null = null;
-  private particleProgram: Program | null = null;
-  private particleCount = -1;
+  private ambientScene: AmbientScene;
+  private effects: ThemeEffectsConfig;
 
   private sceneTarget: RenderTarget | null = null;
   private bloomOutput: RenderTarget | null = null;
@@ -82,8 +51,13 @@ export class EffectsScene {
   private height = 1;
   private config: TierConfig;
 
-  constructor(canvas: HTMLCanvasElement, initialConfig: TierConfig) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    initialConfig: TierConfig,
+    initialEffects: ThemeEffectsConfig,
+  ) {
     this.config = initialConfig;
+    this.effects = initialEffects;
     this.renderer = new Renderer({
       canvas,
       dpr: Math.min(window.devicePixelRatio || 1, initialConfig.dprCap),
@@ -97,23 +71,12 @@ export class EffectsScene {
     this.camera = new Camera(this.gl, { fov: 45 });
     this.camera.position.set(0, 0, 6);
 
-    this.sigilProgram = new Program(this.gl, {
-      vertex: sigilVertex,
-      fragment: sigilFragment,
-      uniforms: { uTime: { value: 0 } },
+    this.ambientScene = createAmbientScene(initialEffects.scene, {
+      gl: this.gl,
+      root: this.scene,
+      particleCount: initialConfig.particleCount,
+      config: { palette: initialEffects.palette, speed: initialEffects.speed },
     });
-    this.sigil = new Mesh(this.gl, {
-      geometry: new Torus(this.gl, {
-        radius: 1.4,
-        tube: 0.12,
-        radialSegments: 48,
-        tubularSegments: 12,
-      }),
-      program: this.sigilProgram,
-    });
-    this.sigil.setParent(this.scene);
-
-    this.setParticleCount(initialConfig.particleCount);
     // Sizing is intentionally NOT read from `canvas` here - see
     // `EffectsLayer.tsx`'s mount effect, which calls `resize()` immediately
     // after construction using the same viewport-measuring function the
@@ -129,7 +92,7 @@ export class EffectsScene {
   setConfig(config: TierConfig): void {
     const dprChanged = config.dprCap !== this.config.dprCap;
     this.config = config;
-    this.setParticleCount(config.particleCount);
+    this.ambientScene.setParticleCount(config.particleCount);
     if (dprChanged) {
       this.renderer.dpr = Math.min(window.devicePixelRatio || 1, config.dprCap);
       this.renderer.setSize(this.width, this.height);
@@ -137,41 +100,37 @@ export class EffectsScene {
     this.rebuildTargets();
   }
 
+  /**
+   * Applies a new theme's effects descriptor. Swaps to a different
+   * `AmbientScene` implementation when `scene` kind changes (disposing the
+   * previous one first - its meshes detach from `this.scene`); otherwise
+   * just pushes the new palette/speed into the still-running scene. Either
+   * way the WebGL context/canvas/bloom pipeline are untouched.
+   */
+  setTheme(effects: ThemeEffectsConfig): void {
+    const kindChanged = effects.scene !== this.effects.scene;
+    this.effects = effects;
+
+    if (kindChanged) {
+      this.ambientScene.dispose();
+      this.ambientScene = createAmbientScene(effects.scene, {
+        gl: this.gl,
+        root: this.scene,
+        particleCount: this.config.particleCount,
+        config: { palette: effects.palette, speed: effects.speed },
+      });
+    } else {
+      this.ambientScene.setPalette({ palette: effects.palette, speed: effects.speed });
+    }
+  }
+
   resize(width: number, height: number): void {
     this.width = Math.max(1, width);
     this.height = Math.max(1, height);
     this.renderer.setSize(this.width, this.height);
     this.camera.perspective({ aspect: this.width / this.height });
+    this.ambientScene.resize(this.width, this.height);
     this.rebuildTargets();
-  }
-
-  private setParticleCount(count: number): void {
-    if (count === this.particleCount) return;
-    this.particleCount = count;
-    if (this.particles) {
-      this.particles.setParent(null);
-      this.particles = null;
-      this.particleProgram = null;
-    }
-    if (count <= 0) return;
-
-    const { positions, seeds } = buildParticles(count);
-    this.particleProgram = new Program(this.gl, {
-      vertex: particleVertex,
-      fragment: particleFragment,
-      uniforms: { uTime: { value: 0 } },
-      transparent: true,
-      depthWrite: false,
-    });
-    this.particles = new Mesh(this.gl, {
-      geometry: new Geometry(this.gl, {
-        position: { size: 3, data: positions },
-        aSeed: { size: 1, data: seeds },
-      }),
-      program: this.particleProgram,
-      mode: this.gl.POINTS,
-    });
-    this.particles.setParent(this.scene);
   }
 
   private rebuildTargets(): void {
@@ -272,21 +231,12 @@ export class EffectsScene {
 
   /**
    * Renders one frame. `tSec` is a monotonically increasing seconds
-   * timestamp; `active` gates the ambient sigil/particle animation (false
+   * timestamp; `active` gates the active ambient scene's animation (false
    * while `prefers-reduced-motion` is set - glow regions still render
    * since they reflect real, non-ambient UI state, not decoration).
    */
   render(tSec: number, registry: GlowRegistry, glowIntensity: number, active: boolean): void {
-    if (active) {
-      this.sigil.rotation.y = tSec * 0.4;
-      this.sigil.rotation.x = Math.sin(tSec * 0.3) * 0.3;
-      const pulse = 1 + 0.08 * Math.sin(tSec * 2.2);
-      this.sigil.scale.set(pulse, pulse, pulse);
-      this.sigilProgram.uniforms.uTime.value = tSec;
-      if (this.particleProgram) this.particleProgram.uniforms.uTime.value = tSec;
-    }
-    this.sigil.visible = active;
-    if (this.particles) this.particles.visible = active;
+    this.ambientScene.update(tSec, active);
 
     this.syncGlowMeshes(registry, glowIntensity);
 
@@ -312,7 +262,6 @@ export class EffectsScene {
   dispose(): void {
     for (const entry of this.glowMeshes.values()) entry.mesh.setParent(null);
     this.glowMeshes.clear();
-    this.sigil.setParent(null);
-    if (this.particles) this.particles.setParent(null);
+    this.ambientScene.dispose();
   }
 }

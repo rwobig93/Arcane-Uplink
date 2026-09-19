@@ -1,0 +1,187 @@
+/*
+ * Themed native form controls, scrollbars and links (plan 6-4). Everything
+ * here targets bare HTML elements - `button`, `input`, `select`, `textarea`,
+ * `a` - because the design system has no Button/Select/Input components yet
+ * and about 137 raw controls across the features rely on browser defaults.
+ * Scoped under `.au-theme-root` (mirroring `base.css`) and read only from
+ * `--au-color-*` custom properties, never a hardcoded colour, so this file
+ * stays theme-agnostic and themes.ts stays the single source of truth.
+ */
+
+/* ---------- Buttons ---------- */
+/* `type="submit"` is the existing repo-wide convention for a form's primary
+ * action (Save/Apply), with `type="button"` used for Cancel/secondary
+ * actions - see TargetFormModal, ChannelForm, QuietHoursSection, RuleEditor.
+ * `.au-btn--primary`/`.au-btn--danger` are opt-in classes new call sites (or
+ * a future Button component) can add for the same treatment outside a form. */
+.au-theme-root button,
+.au-theme-root .au-btn {
+  font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+  font-size: 0.875rem;
+  font-weight: 600;
+  padding: 0.5rem 1rem;
+  border-radius: 0.375rem;
+  border: 1px solid var(--au-color-border-default);
+  background: var(--au-color-background-raised);
+  color: var(--au-color-text-primary);
+  cursor: pointer;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    filter 150ms ease;
+}
+
+.au-theme-root button:hover:not(:disabled),
+.au-theme-root .au-btn:hover:not([aria-disabled="true"]) {
+  border-color: var(--au-color-border-strong);
+  background: var(--au-color-background-panel);
+}
+
+.au-theme-root button:disabled,
+.au-theme-root .au-btn[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.au-theme-root button[type="submit"]:not(:disabled),
+.au-theme-root .au-btn--primary:not([aria-disabled="true"]) {
+  background: var(--au-color-accent-primary);
+  border-color: var(--au-color-accent-primary);
+  color: var(--au-color-text-inverse);
+}
+
+.au-theme-root button[type="submit"]:hover:not(:disabled),
+.au-theme-root .au-btn--primary:hover:not([aria-disabled="true"]) {
+  background: var(--au-color-accent-secondary);
+  border-color: var(--au-color-accent-secondary);
+}
+
+.au-theme-root .au-btn--danger:not([aria-disabled="true"]) {
+  background: var(--au-color-status-danger);
+  border-color: var(--au-color-status-danger);
+  color: var(--au-color-text-inverse);
+}
+
+.au-theme-root .au-btn--danger:hover:not([aria-disabled="true"]) {
+  filter: brightness(1.15);
+}
+
+/* ---------- Text-like inputs, search, number, time, url, email, password, textarea ---------- */
+.au-theme-root input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+.au-theme-root select,
+.au-theme-root textarea {
+  font-family: inherit;
+  font-size: 0.875rem;
+  padding: 0.4rem 0.6rem;
+  border-radius: 0.375rem;
+  border: 1px solid var(--au-color-border-default);
+  background: var(--au-color-background-base);
+  color: var(--au-color-text-primary);
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.au-theme-root input::placeholder,
+.au-theme-root textarea::placeholder {
+  color: var(--au-color-text-muted);
+  opacity: 1;
+}
+
+.au-theme-root select {
+  cursor: pointer;
+}
+
+.au-theme-root select option {
+  background: var(--au-color-background-raised);
+  color: var(--au-color-text-primary);
+}
+
+.au-theme-root input:hover:not(:disabled):not(:focus-visible),
+.au-theme-root select:hover:not(:disabled):not(:focus-visible),
+.au-theme-root textarea:hover:not(:disabled):not(:focus-visible) {
+  border-color: var(--au-color-border-strong);
+}
+
+.au-theme-root input:disabled,
+.au-theme-root select:disabled,
+.au-theme-root textarea:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.au-theme-root input:invalid,
+.au-theme-root input[aria-invalid="true"],
+.au-theme-root select:invalid,
+.au-theme-root select[aria-invalid="true"],
+.au-theme-root textarea:invalid,
+.au-theme-root textarea[aria-invalid="true"] {
+  border-color: var(--au-color-status-danger);
+}
+
+/* ---------- Checkboxes / radios ---------- */
+.au-theme-root input[type="checkbox"],
+.au-theme-root input[type="radio"] {
+  accent-color: var(--au-color-accent-primary);
+  width: 1rem;
+  height: 1rem;
+}
+
+/* ---------- Focus ---------- */
+.au-theme-root button:focus-visible,
+.au-theme-root .au-btn:focus-visible,
+.au-theme-root input:focus-visible,
+.au-theme-root select:focus-visible,
+.au-theme-root textarea:focus-visible,
+.au-theme-root a:focus-visible {
+  outline: 2px solid var(--au-color-focus-ring);
+  outline-offset: 2px;
+}
+
+/* ---------- Scrollbars ---------- */
+/* Firefox and other Gecko/WebKitGTK builds that honour the standard
+ * properties (WebKitGTK - the engine behind Tauri's Linux webview - does). */
+.au-theme-root {
+  scrollbar-color: var(--au-color-border-strong) var(--au-color-background-base);
+  scrollbar-width: thin;
+}
+
+/* Chromium/WebKit (Tauri's Windows/macOS webview, plus WebKitGTK, which
+ * also implements the `-webkit-scrollbar*` pseudo-elements). */
+.au-theme-root ::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.au-theme-root ::-webkit-scrollbar-track {
+  background: var(--au-color-background-base);
+}
+
+.au-theme-root ::-webkit-scrollbar-thumb {
+  background-color: var(--au-color-border-strong);
+  border-radius: 9999px;
+  border: 2px solid var(--au-color-background-base);
+}
+
+.au-theme-root ::-webkit-scrollbar-thumb:hover {
+  background-color: var(--au-color-accent-primary);
+}
+
+/* ---------- Links ---------- */
+/* `accent.primary` is verified >= 4.5:1 against every theme's base/raised/
+ * panel background (see theme-contrast.test.tsx), so it doubles as the link
+ * colour without needing a new token. */
+.au-theme-root a {
+  color: var(--au-color-accent-primary);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+.au-theme-root a:visited {
+  color: var(--au-color-accent-primary);
+}
+
+.au-theme-root a:hover {
+  color: var(--au-color-accent-secondary);
+}

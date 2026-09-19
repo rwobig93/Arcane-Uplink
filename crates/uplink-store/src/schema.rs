@@ -28,6 +28,9 @@ fn migrations() -> &'static Migrations<'static> {
             )),
             M::up(include_str!("../migrations/0005_phase3_backend_gaps.sql")),
             M::up(include_str!("../migrations/0006_geo_asn_last_rtt.sql")),
+            M::up(include_str!(
+                "../migrations/0007_installs_last_updated_index.sql"
+            )),
         ])
     })
 }

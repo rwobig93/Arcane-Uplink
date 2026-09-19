@@ -22,6 +22,7 @@ function record(overrides: Partial<PackageRecord> = {}): PackageRecord {
     app_identity_id: null,
     extra: {},
     size_bytes: 2048,
+    last_updated_unix_ms: null,
     ...overrides,
   };
 }

@@ -1022,6 +1022,51 @@ fn socket_tracker_baselines_then_diffs() {
     assert_eq!(inbound.key.remote_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
     assert_eq!(find(99), vec![]);
     assert_eq!(find(4), vec![FlowActivity::Seen]);
+
+    // Every socket gone: each flow key closes once (the unowned one never
+    // had a key).
+    let gone = tracker.update(&[], owner, 3);
+    let mut closed: Vec<u32> = gone
+        .iter()
+        .inspect(|e| assert_eq!(e.activity, FlowActivity::Closed))
+        .map(|e| e.key.process.pid)
+        .collect();
+    closed.sort_unstable();
+    assert_eq!(closed, vec![2, 3, 4]);
+}
+
+/// The flow key has no local port: one of two parallel sockets to the same
+/// remote closing must not close the key; the last one does.
+#[test]
+fn socket_tracker_closes_a_key_only_when_its_last_socket_goes() {
+    let owner = |_inode: u64| {
+        Some(ProcessKey {
+            pid: 7,
+            start_time_ticks: 1,
+        })
+    };
+    let socket = |local: &str, inode: u64| {
+        record(
+            Transport::Tcp,
+            1,
+            local,
+            "93.184.215.14:443",
+            inode,
+            Some(1),
+            Some(1),
+        )
+    };
+    let (a, b) = (socket("10.0.0.2:40000", 1), socket("10.0.0.2:40001", 2));
+    let mut tracker = SocketTracker::default();
+    tracker.update(&[a.clone(), b.clone()], owner, 1);
+    let closed = |events: Vec<FlowEvent>| {
+        events
+            .iter()
+            .filter(|e| e.activity == FlowActivity::Closed)
+            .count()
+    };
+    assert_eq!(closed(tracker.update(&[b], owner, 2)), 0);
+    assert_eq!(closed(tracker.update(&[], owner, 3)), 1);
 }
 
 // ---- engine -------------------------------------------------------------------
@@ -1214,6 +1259,7 @@ fn engine_reports_none_not_zero_without_byte_counts() {
         (view.flows[0].bytes_sent, view.flows[0].tx_bps),
         (None, None)
     );
+    assert_eq!(view.flows[0].idle_secs, None, "idle unknown without bytes");
     assert_eq!(view.apps[0].bytes_recv, None);
     assert_eq!(view.flows[0].remote.host_source, HostSource::None);
     assert_eq!(conns.drain_rollups(0, true)[0].bytes_sent, None);
@@ -1309,4 +1355,55 @@ fn capture_live_fixtures() {
     )
     .unwrap();
     drop((loopback6, udp));
+}
+
+/// Linux applies the same live rule as Windows: an open idle flow stays
+/// listed with its idle time, is pruned past the configured threshold, and
+/// a threshold change takes effect on the next tick.
+#[test]
+fn engine_keeps_idle_flows_and_prunes_them_past_the_threshold() {
+    let a = app(10, "/usr/bin/ssh");
+    let mut engine = NetworkEngine::new(
+        NetworkSettings::default(),
+        [],
+        caps(CollectionMode::Full, true),
+    );
+    engine.record_flow(
+        flow_event(
+            10,
+            Transport::Tcp,
+            22,
+            FlowActivity::Sent { bytes: 3 },
+            1_000,
+        ),
+        &a,
+    );
+    assert_eq!(engine.tick_live(2_000, 1_000).view.flows[0].idle_secs, None);
+    for (now, idle) in [(3_000, 2), (8_000, 7), (16_000, 15)] {
+        let view = engine.tick_live(now, 1_000).view;
+        assert_eq!(view.flows.len(), 1, "idle flow listed at {now}");
+        assert_eq!(view.flows[0].idle_secs, Some(idle));
+        assert_eq!(view.flows[0].tx_bps, Some(0.0));
+    }
+    assert!(engine.tick_live(16_001, 1_000).view.flows.is_empty());
+
+    engine.record_flow(
+        flow_event(
+            10,
+            Transport::Tcp,
+            22,
+            FlowActivity::Sent { bytes: 3 },
+            20_000,
+        ),
+        &a,
+    );
+    assert_eq!(engine.tick_live(24_000, 1_000).view.flows.len(), 1);
+    engine.set_settings(NetworkSettings {
+        live_idle_prune_secs: 3,
+        ..NetworkSettings::default()
+    });
+    assert!(
+        engine.tick_live(24_000, 1_000).view.flows.is_empty(),
+        "a lower threshold prunes on the next tick"
+    );
 }

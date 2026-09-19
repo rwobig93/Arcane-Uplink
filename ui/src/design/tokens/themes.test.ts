@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import { cssVarName, resolveThemeCssVars, resolveThemeToken, themeIds, themes } from "./themes";
 
 describe("theme token resolution", () => {
-  it("exposes exactly the three planned theme variants", () => {
-    expect(themeIds.sort()).toEqual(["arcane", "high-contrast", "hologram"]);
+  it("exposes exactly the four planned theme variants", () => {
+    expect(themeIds.sort()).toEqual(["arcane", "high-contrast", "hologram", "runes"]);
   });
 
   it("resolveThemeToken looks up a dot-path colour token from a theme", () => {

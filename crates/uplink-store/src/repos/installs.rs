@@ -42,6 +42,11 @@ pub struct PackageRow {
     pub app_identity_id: Option<String>,
     pub extra: BTreeMap<String, String>,
     pub size_bytes: Option<u64>,
+    /// `MAX(ts_unix_ms)` across this package's `installs_events`, computed
+    /// at read time (never persisted in `package_json`) - `None` when the
+    /// row was populated by `from_row` callers that don't compute it (only
+    /// `load_inventory` does, item 6-11).
+    pub last_updated_unix_ms: Option<i64>,
 }
 
 /// One application reliability record (crash, hang, installer failure).
@@ -226,6 +231,7 @@ impl PackageRow {
             hidden: details.hidden,
             extra: details.extra,
             size_bytes: details.size_bytes,
+            last_updated_unix_ms: None,
         })
     }
 }
@@ -317,15 +323,24 @@ impl InstallsRepo {
         Ok(rows)
     }
 
-    /// Returns the last saved inventory for `scan_source` in saved order (empty on first run).
+    /// Returns the last saved inventory for `scan_source` in saved order
+    /// (empty on first run). Each row's `last_updated_unix_ms` is the
+    /// `MAX(ts_unix_ms)` across that package's `installs_events` - `None`
+    /// when the package has no recorded event (e.g. reconciled at startup
+    /// before item 6-11, or the install itself predates event tracking).
     pub fn load_inventory(&self, scan_source: &str) -> Result<Vec<PackageRow>, StoreError> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(
-            "SELECT package_key, name, version, source, app_identity_id, package_json
-             FROM install_inventory WHERE scan_source = ?1 ORDER BY ordinal",
+            "SELECT ii.package_key, ii.name, ii.version, ii.source, ii.app_identity_id, ii.package_json,
+                    (SELECT MAX(ie.ts_unix_ms) FROM installs_events ie WHERE ie.package_key = ii.package_key)
+             FROM install_inventory ii WHERE ii.scan_source = ?1 ORDER BY ii.ordinal",
         )?;
         let rows = stmt
-            .query_map(params![scan_source], |row| PackageRow::from_row(row, 0))?
+            .query_map(params![scan_source], |row| {
+                let mut package = PackageRow::from_row(row, 0)?;
+                package.last_updated_unix_ms = row.get(6)?;
+                Ok(package)
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -511,6 +526,7 @@ mod tests {
                 ("uninstall_string".into(), "msiexec /x".into()),
             ]),
             size_bytes: Some(u64::MAX),
+            last_updated_unix_ms: None,
         }
     }
 
@@ -530,6 +546,7 @@ mod tests {
             app_identity_id: None,
             extra: BTreeMap::new(),
             size_bytes: None,
+            last_updated_unix_ms: None,
         }
     }
 
@@ -718,6 +735,66 @@ mod tests {
         assert_eq!(
             repo.load_cursor("msi").expect("cursor"),
             Some("record-2".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn load_inventory_reports_the_latest_event_per_package() {
+        let store = open_test_store().await;
+        let repo = store.installs();
+
+        // `full_package()`'s key gets two events plus a third, unrelated
+        // key's event with a later timestamp - the query must key strictly
+        // off `package_key`, not table order or row count, and take the max
+        // rather than the latest-inserted row. `sparse_package()` gets no
+        // events at all, so it must stay `None`.
+        let updated_key = full_package().key;
+        let mut other_key_package = sparse_package();
+        other_key_package.key = "dpkg:unrelated".into();
+        let events = vec![
+            InstallEventRow {
+                package: full_package(),
+                change: InstallChange::Installed,
+                ts_unix_ms: 1_000,
+                precision: TimePrecision::Exact,
+                detected_by: "msi".into(),
+            },
+            InstallEventRow {
+                package: full_package(),
+                change: InstallChange::Updated { from_version: None },
+                ts_unix_ms: 3_000,
+                precision: TimePrecision::Detected,
+                detected_by: "msi".into(),
+            },
+            // A different package's later event must not leak into
+            // `updated_key`'s max.
+            InstallEventRow {
+                package: other_key_package,
+                change: InstallChange::Installed,
+                ts_unix_ms: 9_000,
+                precision: TimePrecision::Exact,
+                detected_by: "dpkg".into(),
+            },
+        ];
+        repo.record_events(events).await.expect("record events");
+        repo.save_inventory("msi", vec![full_package(), sparse_package()])
+            .await
+            .expect("save inventory");
+
+        let inventory = repo.load_inventory("msi").expect("load");
+        let updated = inventory
+            .iter()
+            .find(|row| row.key == updated_key)
+            .expect("updated package present");
+        assert_eq!(updated.last_updated_unix_ms, Some(3_000));
+
+        let unchanged = inventory
+            .iter()
+            .find(|row| row.key == sparse_package().key)
+            .expect("unchanged package present");
+        assert_eq!(
+            unchanged.last_updated_unix_ms, None,
+            "sparse_package has no recorded events"
         );
     }
 }

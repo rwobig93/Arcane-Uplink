@@ -1,6 +1,7 @@
 import { createDataTableColumnHelper, DataTable } from "../../../design";
 import type { generated } from "../../../app/ipc/pillars";
 import { formatByteRateValue, type NetworkDataAvailability } from "../lib/degradedLabels";
+import { flowIdleSecs, flowRowId, formatRateOrIdle } from "../lib/liveActivity";
 import { HostCell } from "./EncryptedDnsBadge";
 
 type FlowStat = generated.network.FlowStat;
@@ -42,7 +43,8 @@ const columnHelper = createDataTableColumnHelper<FlowStat>();
 
 /**
  * Endpoint detail sub-table (plan step 3): remote IP, domain/host (encrypted
- * DNS badge per step 10), ASN, country, port, protocol, bytes. Reused by
+ * DNS badge per step 10), ASN, country, port, protocol, rate (or "idle Ns"
+ * for an open flow that moved nothing this window, item 6-1), bytes. Reused by
  * both the per-app expandable rows and the per-host aggregate view (plan
  * step 4).
  */
@@ -80,6 +82,22 @@ export function EndpointsTable({ flows, availability }: EndpointsTableProps) {
       id: "transport",
       header: "Protocol",
     }),
+    columnHelper.accessor((row) => row, {
+      id: "up",
+      header: "Up",
+      cell: (info) => {
+        const row = info.getValue();
+        return formatRateOrIdle(row.tx_bps, flowIdleSecs(row), availability);
+      },
+    }),
+    columnHelper.accessor((row) => row, {
+      id: "down",
+      header: "Down",
+      cell: (info) => {
+        const row = info.getValue();
+        return formatRateOrIdle(row.rx_bps, flowIdleSecs(row), availability);
+      },
+    }),
     columnHelper.accessor((row) => row.bytes_sent, {
       id: "bytes_sent",
       header: "Sent",
@@ -100,7 +118,7 @@ export function EndpointsTable({ flows, availability }: EndpointsTableProps) {
     <DataTable
       data={flows}
       columns={columns}
-      getRowId={(row) => `${row.remote.ip}:${row.remote.port}:${row.transport}`}
+      getRowId={flowRowId}
       height={240}
       emptyMessage="No endpoints"
     />

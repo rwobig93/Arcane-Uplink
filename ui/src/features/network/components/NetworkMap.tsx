@@ -1,14 +1,15 @@
 import { ArcLayer } from "@deck.gl/layers";
 import { MapLibreOverlay } from "@deck.gl/maplibre";
-import { Map as MapLibreMap } from "maplibre-gl";
+import { Map as MapLibreMap, type ErrorEvent as MapLibreErrorEvent } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import { useEffectsTier, useTheme } from "../../../design";
+import { EmptyState, useEffectsTier, useTheme } from "../../../design";
 import { useHomeLocationStore } from "../store/homeLocationStore";
 import { capEndpointsForMap, type MapEndpointPoint } from "../lib/endpointAggregation";
 import { computeArcData } from "../lib/mapArcs";
 import { countryOutlinesGeoJson } from "./basemap";
+import { MapSupport } from "./mapSupport";
 import "./networkMap.css";
 
 export interface NetworkMapProps {
@@ -38,30 +39,62 @@ export function NetworkMap({ endpoints }: NetworkMapProps) {
   const homeLocation = useHomeLocationStore((s) => s.homeLocation);
   const { config } = useEffectsTier();
   const { theme } = useTheme();
+  // Set instead of a black box (plan 6-2) when WebGL2 is unavailable or
+  // MapLibre's constructor/runtime throws - see `mapSupport.ts` for why
+  // this can happen even though the app's other WebGL effects work. The
+  // WebGL2 check itself runs as a lazy initial-state computation (not in
+  // the mount effect below, which only ever runs when the container is
+  // rendered - i.e. once this is already `null`) so it's never a
+  // synchronous `setState` inside an effect body.
+  const [mapError, setMapError] = useState<string | null>(() =>
+    MapSupport.hasWebgl2() ? null : MapSupport.webgl2UnsupportedReason(),
+  );
+
+  // Centralised dev-console diagnostic (plan step 3): fires once per
+  // distinct failure, from whichever source set `mapError` (the WebGL2
+  // check above, the constructor's `catch`, or the runtime `error` event
+  // below), instead of scattering `logDiagnostic` calls through each path.
+  useEffect(() => {
+    if (mapError) MapSupport.logDiagnostic(mapError);
+  }, [mapError]);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
-    const map = new MapLibreMap({
-      container,
-      style: {
-        version: 8,
-        sources: {},
-        layers: [
-          {
-            id: "background",
-            type: "background",
-            paint: { "background-color": theme.colors.background.base },
-          },
-        ],
-      },
-      center: [0, 20],
-      zoom: 1,
-      pixelRatio: Math.min(window.devicePixelRatio || 1, config.dprCap),
-      attributionControl: false,
-    });
+    let map: MapLibreMap;
+    try {
+      map = new MapLibreMap({
+        container,
+        style: {
+          version: 8,
+          sources: {},
+          layers: [
+            {
+              id: "background",
+              type: "background",
+              paint: { "background-color": theme.colors.background.base },
+            },
+          ],
+        },
+        center: [0, 20],
+        zoom: 1,
+        pixelRatio: Math.min(window.devicePixelRatio || 1, config.dprCap),
+        attributionControl: false,
+      });
+    } catch (error) {
+      // Deferred a tick (not a synchronous `setState` in the effect body)
+      // per `react-hooks/set-state-in-effect` - same as the subscription-style
+      // `map.on("error", ...)` handler below, just for a failure that's
+      // already known by the time the constructor returns.
+      queueMicrotask(() => setMapError(MapSupport.describeError(error)));
+      return;
+    }
     mapRef.current = map;
+
+    map.on("error", (e: MapLibreErrorEvent) => {
+      setMapError(MapSupport.describeError(e.error));
+    });
 
     map.on("load", () => {
       map.addSource(COUNTRIES_SOURCE_ID, { type: "geojson", data: countryOutlinesGeoJson() });
@@ -83,7 +116,19 @@ export function NetworkMap({ endpoints }: NetworkMapProps) {
       overlayRef.current = overlay;
     });
 
+    // The container is 0px high on some mounts (e.g. still inside a layout
+    // pass, or a parent transitioning from `display: none`), which leaves
+    // MapLibre's internal canvas at 0x0 and the map visibly blank with no
+    // error at all. `map.resize()` re-reads the container's current size,
+    // so re-running it on every observed size change - not just once - keeps
+    // the map correctly sized through later layout changes too.
+    const resizeObserver = new ResizeObserver(() => {
+      map.resize();
+    });
+    resizeObserver.observe(container);
+
     return () => {
+      resizeObserver.disconnect();
       overlayRef.current = null;
       map.remove();
       mapRef.current = null;
@@ -130,6 +175,10 @@ export function NetworkMap({ endpoints }: NetworkMapProps) {
     theme.colors.accent.primary,
     theme.colors.accent.secondary,
   ]);
+
+  if (mapError) {
+    return <EmptyState title="Map unavailable" description={mapError} />;
+  }
 
   return (
     <div

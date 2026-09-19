@@ -52,6 +52,7 @@ fn join_reasons(parts: impl IntoIterator<Item = String>) -> Option<String> {
 fn normalize(mut settings: NetworkSettings) -> NetworkSettings {
     settings.live_interval_ms = settings.live_interval_ms.max(MIN_LIVE_INTERVAL_MS);
     settings.rollup_interval_secs = settings.rollup_interval_secs.max(1);
+    settings.live_idle_prune_secs = settings.clamped_live_idle_prune_secs();
     settings
 }
 

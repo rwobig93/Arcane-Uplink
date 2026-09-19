@@ -39,4 +39,10 @@ export type PackageRecord = {
    * Installed size, when the source reports one.
    */
   size_bytes: number | null;
+  /**
+   * Most recent install/update event timestamp for this package, or
+   * `None` when only the initial install is known (falls back to
+   * `installed_at_unix_ms` in the UI's default sort - item 6-11).
+   */
+  last_updated_unix_ms: number | null;
 };

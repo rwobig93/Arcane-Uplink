@@ -1,0 +1,12 @@
+-- Migration 0007: index installs_events by package for last-updated lookups
+-- (item 6-11).
+--
+-- The inventory's default sort is "last updated, newest first" (falling
+-- back to the install date when a package has no update event). Computing
+-- that means, for every row in `install_inventory`, finding
+-- `MAX(ts_unix_ms)` across `installs_events` for the same `package_key`.
+-- 0003 already indexed `installs_events` by `(ts_unix_ms)`, `(source,
+-- ts_unix_ms)` and `(app_identity_id, ts_unix_ms)`, but none of those let
+-- SQLite satisfy a per-`package_key` `MAX(ts_unix_ms)` without a full table
+-- scan. This index does.
+CREATE INDEX idx_installs_events_package ON installs_events(package_key, ts_unix_ms);

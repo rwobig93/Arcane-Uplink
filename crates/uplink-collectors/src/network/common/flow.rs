@@ -34,6 +34,23 @@ pub enum FlowActivity {
     Connected,
     /// Endpoint seen without byte counts (degraded table polls).
     Seen,
+    /// No connection for this key remains open. Only sources that see the
+    /// whole connection set (table/socket polls) emit it, and only once no
+    /// endpoint maps to the key any more: the key excludes the local port,
+    /// so one closed socket does not close a key with parallel sockets.
+    /// Drops the flow from the live open set; counts nothing.
+    Closed,
+}
+
+impl FlowActivity {
+    /// Moved bytes or opened a connection (as opposed to merely being
+    /// present). Idle time is measured from the last such event.
+    pub const fn is_activity(self) -> bool {
+        matches!(
+            self,
+            FlowActivity::Sent { .. } | FlowActivity::Received { .. } | FlowActivity::Connected
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,10 +91,15 @@ impl FlowCounters {
                 self.packets_recv = self.packets_recv.saturating_add(1);
             }
             FlowActivity::Connected => self.connections = self.connections.saturating_add(1),
-            FlowActivity::Seen => {}
+            FlowActivity::Seen | FlowActivity::Closed => {}
         }
         self.first_seen_unix_ms = self.first_seen_unix_ms.min(ts_unix_ms);
         self.last_seen_unix_ms = self.last_seen_unix_ms.max(ts_unix_ms);
+    }
+
+    /// Any byte/connect event counted (a `Seen`-only span has none).
+    pub fn had_activity(&self) -> bool {
+        self.packets_sent > 0 || self.packets_recv > 0 || self.connections > 0
     }
 
     /// Adds `other` into `self` (e.g. summing flows per app).
@@ -110,6 +132,84 @@ fn rate(bytes: u64, window_ms: u64) -> f64 {
     }
 }
 
+/// Lifetime state of a flow in the live open set (survives window drains).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenFlow {
+    first_seen_unix_ms: UnixMs,
+    /// Last event of any kind, including `Seen`.
+    last_seen_unix_ms: UnixMs,
+    /// Last byte/connect event; `None` while only ever `Seen`.
+    last_active_unix_ms: Option<UnixMs>,
+}
+
+impl OpenFlow {
+    fn start(ts_unix_ms: UnixMs) -> Self {
+        Self {
+            first_seen_unix_ms: ts_unix_ms,
+            last_seen_unix_ms: ts_unix_ms,
+            last_active_unix_ms: None,
+        }
+    }
+
+    fn observe(&mut self, activity: FlowActivity, ts_unix_ms: UnixMs) {
+        self.first_seen_unix_ms = self.first_seen_unix_ms.min(ts_unix_ms);
+        self.last_seen_unix_ms = self.last_seen_unix_ms.max(ts_unix_ms);
+        if activity.is_activity() {
+            self.last_active_unix_ms = Some(
+                self.last_active_unix_ms
+                    .map_or(ts_unix_ms, |last| last.max(ts_unix_ms)),
+            );
+        }
+    }
+
+    /// When the flow went idle. With measurable activity (byte counts) that
+    /// is its last byte/connect event, or when tracking began if it has only
+    /// ever been seen; otherwise it is the last sighting of any kind.
+    fn idle_from(&self, activity_measurable: bool) -> UnixMs {
+        if activity_measurable {
+            self.last_active_unix_ms.unwrap_or(self.first_seen_unix_ms)
+        } else {
+            self.last_seen_unix_ms
+        }
+    }
+}
+
+/// The live open-connection set, carried across a collector restart so the
+/// first view after it is not blank (see [`FlowAggregator::take_open`]).
+#[derive(Debug, Clone, Default)]
+pub struct OpenFlows(HashMap<FlowKey, OpenFlow>);
+
+impl OpenFlows {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// One row of a live snapshot: a currently open flow and its traffic in the
+/// window just ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveFlow {
+    pub key: FlowKey,
+    /// Bytes/packets/connections in this window only (zero when idle);
+    /// `first_seen`/`last_seen` span the flow's whole open lifetime.
+    pub counters: FlowCounters,
+    /// Milliseconds since the flow last moved bytes or connected. `None`
+    /// when it was active in this window or activity is not measurable.
+    pub idle_ms: Option<u64>,
+}
+
+impl LiveFlow {
+    /// [`Self::idle_ms`] in whole seconds (floored, saturating).
+    pub fn idle_secs(&self) -> Option<u32> {
+        self.idle_ms
+            .map(|ms| u32::try_from(ms / 1_000).unwrap_or(u32::MAX))
+    }
+}
+
 /// One completed rollup bucket row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlowBucket {
@@ -118,10 +218,14 @@ pub struct FlowBucket {
     pub counters: FlowCounters,
 }
 
-/// Aggregates [`FlowEvent`]s into two views:
+/// Aggregates [`FlowEvent`]s into three views:
 ///
-/// - **live**: counters since the last [`Self::drain_live`] (pushed to
-///   subscribers every ~1s);
+/// - **live window**: counters since the last [`Self::drain_live`] or
+///   [`Self::live_snapshot`] (pushed to subscribers every ~1s);
+/// - **open set**: every flow still considered open, kept across windows
+///   until a `Closed` event or until it has been idle past the prune
+///   threshold - so an idle but open connection stays in consecutive live
+///   snapshots instead of only in windows where it happened to have events;
 /// - **buckets**: counters per `bucket_ms` window keyed by event time,
 ///   drained once complete with [`Self::drain_completed`] (persisted every
 ///   ~60s).
@@ -134,6 +238,7 @@ pub struct FlowAggregator {
     bucket_ms: i64,
     max_flows: usize,
     live: HashMap<FlowKey, FlowCounters>,
+    open: HashMap<FlowKey, OpenFlow>,
     buckets: BTreeMap<UnixMs, HashMap<FlowKey, FlowCounters>>,
     dropped_events: u64,
 }
@@ -157,6 +262,7 @@ impl FlowAggregator {
             bucket_ms,
             max_flows,
             live: HashMap::new(),
+            open: HashMap::new(),
             buckets: BTreeMap::new(),
             dropped_events: 0,
         }
@@ -171,10 +277,31 @@ impl FlowAggregator {
         ts_unix_ms - ts_unix_ms.rem_euclid(self.bucket_ms)
     }
 
+    /// Seeds the open set carried over from a previous run (see
+    /// [`Self::take_open`]). Flows the new source never refreshes age out
+    /// through the normal idle prune.
+    pub fn with_open(mut self, open: OpenFlows) -> Self {
+        // Same `max_flows` on both sides, so the carried set fits the cap.
+        self.open = open.0;
+        self
+    }
+
+    /// Moves the open set out, for [`Self::with_open`] on restart.
+    pub fn take_open(&mut self) -> OpenFlows {
+        OpenFlows(std::mem::take(&mut self.open))
+    }
+
     pub fn record(&mut self, event: FlowEvent) {
+        if event.activity == FlowActivity::Closed {
+            // The window counters stay, so this window still reports what
+            // the flow moved before it closed; the next one drops it.
+            self.open.remove(&event.key);
+            return;
+        }
         let bucket_start = self.bucket_start(event.ts_unix_ms);
         let max_flows = self.max_flows;
-        let live_full = self.live.len() >= max_flows && !self.live.contains_key(&event.key);
+        let live_full = (self.live.len() >= max_flows && !self.live.contains_key(&event.key))
+            || (self.open.len() >= max_flows && !self.open.contains_key(&event.key));
         let bucket = self.buckets.entry(bucket_start).or_default();
         let bucket_full = bucket.len() >= max_flows && !bucket.contains_key(&event.key);
         if live_full || bucket_full {
@@ -192,11 +319,73 @@ impl FlowAggregator {
             .entry(event.key)
             .or_insert_with(|| FlowCounters::start(event.ts_unix_ms))
             .apply(event.activity, event.ts_unix_ms);
+        self.open
+            .entry(event.key)
+            .or_insert_with(|| OpenFlow::start(event.ts_unix_ms))
+            .observe(event.activity, event.ts_unix_ms);
     }
 
-    /// Counters accumulated since the previous call; resets the live view.
+    /// Counters accumulated since the previous call; resets the live window
+    /// (the open set is untouched).
     pub fn drain_live(&mut self) -> Vec<(FlowKey, FlowCounters)> {
         self.live.drain().collect()
+    }
+
+    /// Every currently open flow with its traffic in the window just ended,
+    /// then resets the window.
+    ///
+    /// First, open flows idle for longer than `idle_prune_ms` are pruned.
+    /// `activity_measurable` says whether a flow's bytes are counted (per
+    /// key: Linux socket polls count TCP bytes but not UDP). When they are,
+    /// idle time runs from the last byte/connect event and is reported in
+    /// [`LiveFlow::idle_ms`]; when they are not, it runs from the last
+    /// sighting of any kind (a table poll re-sees every open endpoint) and
+    /// `idle_ms` is `None` - unknown, never `0`.
+    ///
+    /// A flow closed during the window but active in it is still reported
+    /// once, so its final bytes are not lost.
+    pub fn live_snapshot(
+        &mut self,
+        now_unix_ms: UnixMs,
+        idle_prune_ms: i64,
+        activity_measurable: impl Fn(&FlowKey) -> bool,
+    ) -> Vec<LiveFlow> {
+        self.open.retain(|key, flow| {
+            now_unix_ms.saturating_sub(flow.idle_from(activity_measurable(key))) <= idle_prune_ms
+        });
+        let mut window = std::mem::take(&mut self.live);
+        let mut rows = Vec::with_capacity(self.open.len().max(window.len()));
+        for (key, open) in &self.open {
+            let mut counters = window.remove(key).unwrap_or_default();
+            counters.first_seen_unix_ms = open.first_seen_unix_ms;
+            counters.last_seen_unix_ms = open.last_seen_unix_ms;
+            let idle_ms = (activity_measurable(key) && !counters.had_activity()).then(|| {
+                u64::try_from(now_unix_ms.saturating_sub(open.idle_from(true))).unwrap_or(0)
+            });
+            rows.push(LiveFlow {
+                key: *key,
+                counters,
+                idle_ms,
+            });
+        }
+        // Closed during the window: report its traffic this once. A closed
+        // flow that was merely seen has nothing to report and goes now.
+        rows.extend(
+            window
+                .into_iter()
+                .filter(|(_, counters)| counters.had_activity())
+                .map(|(key, counters)| LiveFlow {
+                    key,
+                    counters,
+                    idle_ms: None,
+                }),
+        );
+        rows
+    }
+
+    /// Flows currently in the open set.
+    pub fn open_count(&self) -> usize {
+        self.open.len()
     }
 
     /// Removes and returns every bucket that ended at or before `now_unix_ms`.
@@ -384,6 +573,114 @@ mod tests {
         total.merge(&other);
         assert_eq!((total.bytes_sent, total.bytes_recv), (5, 7));
         assert_eq!((total.first_seen_unix_ms, total.last_seen_unix_ms), (3, 20));
+    }
+
+    const PRUNE_MS: i64 = 15_000;
+
+    fn measurable(_: &FlowKey) -> bool {
+        true
+    }
+
+    fn unmeasurable(_: &FlowKey) -> bool {
+        false
+    }
+
+    /// An open connection with no traffic stays in every snapshot (not only
+    /// the ones where it happened to have events) and reports how long it
+    /// has been idle.
+    #[test]
+    fn open_idle_flow_stays_in_consecutive_snapshots_with_its_idle_time() {
+        let mut agg = FlowAggregator::default();
+        let k = key(1, 443);
+        agg.record(event(k, FlowActivity::Connected, 1_000));
+        agg.record(event(k, FlowActivity::Sent { bytes: 10 }, 1_500));
+
+        let first = agg.live_snapshot(2_000, PRUNE_MS, measurable);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].counters.bytes_sent, 10);
+        assert_eq!(first[0].idle_ms, None, "active this window");
+
+        for (now, idle_secs) in [(3_000, 1), (4_000, 2), (8_600, 7)] {
+            let snapshot = agg.live_snapshot(now, PRUNE_MS, measurable);
+            assert_eq!(snapshot.len(), 1, "idle flow listed at {now}");
+            let row = snapshot[0];
+            assert_eq!(row.key, k);
+            assert_eq!((row.counters.bytes_sent, row.counters.bytes_recv), (0, 0));
+            assert_eq!(row.idle_secs(), Some(idle_secs));
+            assert_eq!(row.counters.first_seen_unix_ms, 1_000);
+        }
+
+        agg.record(event(k, FlowActivity::Received { bytes: 5 }, 9_000));
+        let active = agg.live_snapshot(9_500, PRUNE_MS, measurable);
+        assert_eq!(active[0].idle_ms, None, "activity resets idle");
+        assert_eq!(active[0].counters.bytes_recv, 5);
+    }
+
+    #[test]
+    fn flow_idle_past_the_threshold_is_pruned_and_the_threshold_is_honoured() {
+        let mut agg = FlowAggregator::default();
+        agg.record(event(key(1, 443), FlowActivity::Sent { bytes: 1 }, 0));
+        agg.record(event(key(2, 443), FlowActivity::Sent { bytes: 1 }, 0));
+
+        assert_eq!(agg.live_snapshot(15_000, 15_000, measurable).len(), 2);
+        assert!(agg.live_snapshot(15_001, 15_000, measurable).is_empty());
+
+        // A shorter threshold takes effect on the very next snapshot.
+        let mut agg = FlowAggregator::default();
+        agg.record(event(key(1, 443), FlowActivity::Sent { bytes: 1 }, 0));
+        assert_eq!(agg.live_snapshot(6_000, 15_000, measurable).len(), 1);
+        assert!(agg.live_snapshot(6_000, 5_000, measurable).is_empty());
+    }
+
+    /// Without byte counts (table polls) idle time is unknown: re-sightings
+    /// keep the flow listed and `idle_ms` stays `None`, never `0`.
+    #[test]
+    fn unmeasurable_flows_are_kept_alive_by_sightings_and_report_no_idle_time() {
+        let mut agg = FlowAggregator::default();
+        let k = key(1, 443);
+        agg.record(event(k, FlowActivity::Connected, 0));
+        for poll in 1..=20 {
+            agg.record(event(k, FlowActivity::Seen, poll * 2_000));
+            let snapshot = agg.live_snapshot(poll * 2_000 + 1_000, PRUNE_MS, unmeasurable);
+            assert_eq!(snapshot.len(), 1, "open endpoint listed at poll {poll}");
+            assert_eq!(snapshot[0].idle_ms, None);
+        }
+        // No longer seen: pruned once the threshold passes.
+        assert!(agg
+            .live_snapshot(40_000 + 15_001, PRUNE_MS, unmeasurable)
+            .is_empty());
+    }
+
+    #[test]
+    fn closed_flow_disappears() {
+        let mut agg = FlowAggregator::default();
+        let idle = key(1, 443);
+        let busy = key(2, 443);
+        agg.record(event(idle, FlowActivity::Connected, 0));
+        agg.record(event(busy, FlowActivity::Connected, 0));
+        assert_eq!(agg.live_snapshot(1_000, PRUNE_MS, measurable).len(), 2);
+
+        agg.record(event(idle, FlowActivity::Closed, 1_500));
+        agg.record(event(busy, FlowActivity::Sent { bytes: 9 }, 1_600));
+        agg.record(event(busy, FlowActivity::Closed, 1_700));
+        let closing = agg.live_snapshot(2_000, PRUNE_MS, measurable);
+        assert_eq!(closing.len(), 1, "idle closed flow is gone at once");
+        assert_eq!(closing[0].key, busy, "final bytes still reported once");
+        assert_eq!(closing[0].counters.bytes_sent, 9);
+        assert!(agg.live_snapshot(3_000, PRUNE_MS, measurable).is_empty());
+        assert_eq!(agg.open_count(), 0);
+    }
+
+    #[test]
+    fn open_set_survives_a_restart_hand_over() {
+        let mut agg = FlowAggregator::default();
+        agg.record(event(key(1, 443), FlowActivity::Sent { bytes: 1 }, 0));
+        let carried = agg.take_open();
+        assert_eq!(carried.len(), 1);
+        let mut restarted = FlowAggregator::default().with_open(carried);
+        let snapshot = restarted.live_snapshot(1_000, PRUNE_MS, measurable);
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].idle_secs(), Some(1));
     }
 
     #[test]

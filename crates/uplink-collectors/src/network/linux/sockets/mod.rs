@@ -62,12 +62,15 @@ pub trait SocketTable: Send {
 #[derive(Debug, Default)]
 pub struct SocketTracker {
     primed: bool,
-    known: HashMap<(Transport, u64), (u64, u64)>,
+    /// Per socket: last acked/received counters and the flow key it maps to.
+    known: HashMap<(Transport, u64), (u64, u64, FlowKey)>,
 }
 
 impl SocketTracker {
     /// Sockets already open at the first update are baselined (their
     /// history predates the collector); later new sockets count from zero.
+    /// A socket that disappears emits `Closed` for its flow key once no
+    /// other present socket maps to that key.
     pub fn update(
         &mut self,
         records: &[SocketRecord],
@@ -80,6 +83,7 @@ impl SocketTracker {
             .map(|r| r.local.port())
             .collect();
         let mut present = HashSet::new();
+        let mut present_keys = HashSet::new();
         let mut events = Vec::new();
         for record in records.iter().filter(|r| r.is_flow()) {
             let Some(process) = owner(record.inode) else {
@@ -99,10 +103,15 @@ impl SocketTracker {
                 remote_ip: canonical_ip(record.remote.ip()),
                 remote_port: record.remote.port(),
             };
+            present_keys.insert(key);
             let acked = record.bytes_acked.unwrap_or(0);
             let received = record.bytes_received.unwrap_or(0);
             let mut activities = Vec::new();
-            match self.known.insert(id, (acked, received)) {
+            match self
+                .known
+                .insert(id, (acked, received, key))
+                .map(|(acked, received, _)| (acked, received))
+            {
                 None if self.primed => {
                     if record.transport == Transport::Tcp {
                         activities.push(FlowActivity::Connected);
@@ -125,7 +134,19 @@ impl SocketTracker {
                 ts_unix_ms,
             }));
         }
-        self.known.retain(|id, _| present.contains(id));
+        let mut closed: Vec<FlowKey> = Vec::new();
+        self.known.retain(|id, (_, _, key)| {
+            let keep = present.contains(id);
+            if !keep && !present_keys.contains(key) && !closed.contains(key) {
+                closed.push(*key);
+            }
+            keep
+        });
+        events.extend(closed.into_iter().map(|key| FlowEvent {
+            key,
+            activity: FlowActivity::Closed,
+            ts_unix_ms,
+        }));
         self.primed = true;
         events
     }

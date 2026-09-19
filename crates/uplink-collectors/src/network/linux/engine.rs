@@ -98,9 +98,7 @@ impl NetworkEngine {
 
     /// Byte fields are `None` (never `0`) when the source cannot count them.
     fn bytes_visible(&self, transport: Transport) -> bool {
-        self.capabilities.byte_counts_available
-            && !(self.capabilities.mode == CollectionMode::OwnUserSockets
-                && transport == Transport::Udp)
+        bytes_visible(&self.capabilities, transport)
     }
 
     pub fn record_flow(&mut self, event: FlowEvent, app: &ResolvedApp) -> Option<ActivityEvent> {
@@ -145,12 +143,21 @@ impl NetworkEngine {
         RemoteEndpoint::new(ip, port, host, host_source).with_enrichment(enrichment)
     }
 
+    /// Every open flow (idle ones included, with their idle time) and the
+    /// traffic of the window just ended; flows idle past
+    /// `live_idle_prune_secs` are pruned first.
     pub fn tick_live(&mut self, now: UnixMs, window_ms: u32) -> LiveTick {
         let window = u64::from(window_ms);
         let mut flows = Vec::new();
         let mut apps: HashMap<String, AppTraffic> = HashMap::new();
         let mut enrich = Vec::new();
-        for (key, counters) in self.aggregator.drain_live() {
+        let prune_ms = self.settings.live_idle_prune_ms();
+        let capabilities = self.capabilities.clone();
+        let live = self.aggregator.live_snapshot(now, prune_ms, |key| {
+            bytes_visible(&capabilities, key.transport)
+        });
+        for live_flow in live {
+            let (key, counters) = (live_flow.key, live_flow.counters);
             let Some((resolved, _)) = self.apps.get(&key.process) else {
                 continue;
             };
@@ -177,6 +184,7 @@ impl NetworkEngine {
                 connection_count: counters.connections,
                 first_seen_unix_ms: counters.first_seen_unix_ms,
                 last_seen_unix_ms: counters.last_seen_unix_ms,
+                idle_secs: if visible { live_flow.idle_secs() } else { None },
             };
             let entry = apps
                 .entry(resolved.identity.id.clone())
@@ -346,6 +354,11 @@ impl NetworkEngine {
             })
             .collect()
     }
+}
+
+fn bytes_visible(capabilities: &NetworkCapabilities, transport: Transport) -> bool {
+    capabilities.byte_counts_available
+        && !(capabilities.mode == CollectionMode::OwnUserSockets && transport == Transport::Udp)
 }
 
 fn add_opt<T: std::ops::Add<Output = T> + Copy>(total: &mut Option<T>, value: Option<T>) {

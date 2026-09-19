@@ -8,11 +8,15 @@ export interface UseHomeLocationResult {
   bannerIgnored: boolean;
   ignoreBanner: () => void;
   clearHomeLocation: () => void;
-  /** Resolves the current position and, on success, sets it as the home
+  /** Resolves the current position via the native OS location service
+   * (`current_location` command) and, on success, sets it as the home
    * location. Named without a `use` prefix (despite calling
    * `resolveCurrentLocation`) so `react-hooks/rules-of-hooks` doesn't treat
    * it as a hook when consumers call it from a click handler. */
   setCurrentLocationFromDevice: () => Promise<void>;
+  /** Sets an already-validated, manually entered location (see
+   * `parseCoordinates`) and clears any previous resolution error. */
+  setManualLocation: (location: HomeLocation) => void;
   resolving: boolean;
   /** Set only after a failed/unavailable resolution; cleared on the next attempt or a successful set. */
   error: string | null;
@@ -48,12 +52,21 @@ export function useHomeLocation(): UseHomeLocationResult {
     }
   }, [setHomeLocation]);
 
+  const setManualLocation = useCallback(
+    (location: HomeLocation) => {
+      setError(null);
+      setHomeLocation(location);
+    },
+    [setHomeLocation],
+  );
+
   return {
     homeLocation,
     bannerIgnored,
     ignoreBanner,
     clearHomeLocation,
     setCurrentLocationFromDevice,
+    setManualLocation,
     resolving,
     error,
   };

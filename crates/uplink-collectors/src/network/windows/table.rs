@@ -77,6 +77,17 @@ impl Endpoint {
         self.remote_ip.is_unspecified()
     }
 
+    /// The [`FlowKey`] fields this endpoint maps to, before PID resolution.
+    fn key_parts(&self) -> (u32, Transport, Direction, IpAddr, u16) {
+        (
+            self.pid,
+            self.transport,
+            self.direction,
+            self.remote_ip,
+            self.remote_port,
+        )
+    }
+
     pub fn flow_key(&self, process: ProcessKey) -> FlowKey {
         FlowKey {
             process,
@@ -176,13 +187,45 @@ pub struct SnapshotDiff {
 
 impl SnapshotDiff {
     /// Newly opened connections count one connection (`Connected`); endpoints
-    /// that stay open and listeners are `Seen` (present, no bytes). Closed
-    /// endpoints emit nothing and drop out of the next live view.
+    /// that stay open and listeners are `Seen` (present, no bytes). A closed
+    /// endpoint emits `Closed` only when no remaining endpoint maps to the
+    /// same flow key (the key has no local port, so parallel connections to
+    /// one remote share it); the live view then drops it at once.
     pub fn flow_events(
         &self,
         mut process_key: impl FnMut(u32) -> ProcessKey,
         ts_unix_ms: UnixMs,
     ) -> Vec<FlowEvent> {
+        let still_keyed: HashSet<(u32, Transport, Direction, IpAddr, u16)> = self
+            .opened
+            .iter()
+            .chain(&self.still_open)
+            .map(Endpoint::key_parts)
+            .collect();
+        let mut closed_keys: Vec<(u32, Transport, Direction, IpAddr, u16)> = self
+            .closed
+            .iter()
+            .map(Endpoint::key_parts)
+            .filter(|parts| !still_keyed.contains(parts))
+            .collect();
+        closed_keys.sort_unstable();
+        closed_keys.dedup();
+        let closed: Vec<FlowEvent> = closed_keys
+            .into_iter()
+            .map(
+                |(pid, transport, direction, remote_ip, remote_port)| FlowEvent {
+                    key: FlowKey {
+                        process: process_key(pid),
+                        transport,
+                        direction,
+                        remote_ip,
+                        remote_port,
+                    },
+                    activity: FlowActivity::Closed,
+                    ts_unix_ms,
+                },
+            )
+            .collect();
         let opened = self.opened.iter().map(|endpoint| {
             let activity = if endpoint.is_listener() {
                 FlowActivity::Seen
@@ -202,6 +245,7 @@ impl SnapshotDiff {
                 activity,
                 ts_unix_ms,
             })
+            .chain(closed)
             .collect()
     }
 }

@@ -23,6 +23,7 @@ const NAV_ENTRIES: NavEntry[] = [
   { to: "/network", label: "Network", glyph: "⬡" },
   { to: "/reachability", label: "Reachability", glyph: "◉" },
   { to: "/alerts", label: "Alerts", glyph: "⚠" },
+  { to: "/widgets", label: "Widgets", glyph: "◫" },
   { to: "/settings", label: "Settings", glyph: "⚙" },
   { to: "/about", label: "About", glyph: "ℹ" },
 ];

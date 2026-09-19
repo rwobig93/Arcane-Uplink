@@ -8,6 +8,7 @@ import {
   sortFn_datetime,
   sortFn_text,
   useTable,
+  type SortingState,
 } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
@@ -47,6 +48,8 @@ export interface DataTableProps<TData extends AnyRowData> {
   data: TData[];
   columns: DataTableColumn<TData>[];
   getRowId?: (row: TData) => string;
+  /** Sort applied before the user interacts with a column header. */
+  initialSorting?: SortingState;
   /** Fixed row height in px - required for virtualization's size estimate. */
   rowHeight?: number;
   /** Visible viewport height in px; the table scrolls internally beyond this. */
@@ -66,6 +69,7 @@ export function DataTable<TData extends AnyRowData>({
   data,
   columns,
   getRowId,
+  initialSorting,
   rowHeight = 36,
   height = 420,
   emptyMessage = "No rows",
@@ -78,6 +82,7 @@ export function DataTable<TData extends AnyRowData>({
       columns,
       data,
       getRowId: getRowId as ((row: TData) => string) | undefined,
+      initialState: initialSorting ? { sorting: initialSorting } : undefined,
     },
     (state) => state,
   );

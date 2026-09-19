@@ -17,6 +17,7 @@ export * from "./components/Gauge";
 export * from "./components/TimeSeries";
 export * from "./components/DataTable";
 export * from "./components/Badge";
+export * from "./components/Disclosure";
 export * from "./components/Tabs";
 export * from "./components/Modal";
 export * from "./components/Toast";

@@ -67,6 +67,15 @@ fn effective_close_to_tray(user_enabled: bool, tray_created: bool) -> bool {
     user_enabled && tray_created
 }
 
+/// Tray entry that hides or shows every widget window (item 6-13).
+fn widgets_toggle_text(hidden: bool) -> &'static str {
+    if hidden {
+        "Show widgets"
+    } else {
+        "Hide widgets"
+    }
+}
+
 fn format_quick_stats(
     conn: ConnState,
     collectors_total: usize,
@@ -94,6 +103,13 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
     let show_i = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
     let hide_i = MenuItem::with_id(app, "hide", "Hide", true, None::<&str>)?;
     let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let widgets_i = MenuItem::with_id(
+        app,
+        "widgets-toggle",
+        widgets_toggle_text(false),
+        true,
+        None::<&str>,
+    )?;
     let quick_stats_i = MenuItem::with_id(
         app,
         "quick-stats",
@@ -107,7 +123,15 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
     // visibility on GNOME (see module doc).
     let menu = Menu::with_items(
         app,
-        &[&quick_stats_i, &sep1, &show_i, &hide_i, &sep2, &quit_i],
+        &[
+            &quick_stats_i,
+            &sep1,
+            &show_i,
+            &hide_i,
+            &widgets_i,
+            &sep2,
+            &quit_i,
+        ],
     )?;
 
     let created = match app.default_window_icon().cloned() {
@@ -121,19 +145,28 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
                 .tooltip("Arcane Uplink")
                 .menu(&menu)
                 .show_menu_on_left_click(true)
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(window) = app.get_webview_window("main") {
                             let _ = window.show();
                             let _ = window.set_focus();
                         }
+                        crate::widgets::on_main_shown(app);
                     }
                     "hide" => {
                         if let Some(window) = app.get_webview_window("main") {
                             let _ = window.hide();
                         }
+                        crate::widgets::on_main_hidden(app);
                     }
-                    "quit" => app.exit(0),
+                    "widgets-toggle" => {
+                        let hidden = crate::widgets::toggle_hidden(app);
+                        let _ = widgets_i.set_text(widgets_toggle_text(hidden));
+                    }
+                    "quit" => {
+                        crate::widgets::on_quit(app);
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .build(app);
@@ -184,6 +217,7 @@ fn register_window_close_guard(app: &tauri::App) {
             if state.close_to_tray_enabled.load(Ordering::Relaxed) {
                 api.prevent_close();
                 let _ = window_for_hide.hide();
+                crate::widgets::on_main_hidden(&app_handle);
             }
         }
     });
@@ -298,6 +332,12 @@ mod tests {
         assert!(effective_close_to_tray(true, true));
         assert!(!effective_close_to_tray(false, true));
         assert!(!effective_close_to_tray(false, false));
+    }
+
+    #[test]
+    fn widgets_toggle_offers_the_opposite_of_the_current_state() {
+        assert_eq!(widgets_toggle_text(false), "Hide widgets");
+        assert_eq!(widgets_toggle_text(true), "Show widgets");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import type { ThemeEffectsConfig } from "../effects/scenes/types";
 import { palette } from "./colors";
 
 /** Semantic colour roles every component reads - never a raw palette value. */
@@ -12,18 +13,28 @@ export interface ThemeColors {
 }
 
 export interface Theme {
-  id: "arcane" | "hologram" | "high-contrast";
+  id: "arcane" | "hologram" | "runes" | "high-contrast";
   label: string;
   colors: ThemeColors;
   /** Ambient glow/bloom opacity multiplier; high-contrast keeps this at 0
    * so accessible text is never softened by a bloom pass (see EffectsLayer). */
   glowIntensity: number;
+  /** `EffectsLayer`'s ambient background scene for this theme (kind, palette, pace) - see `effects/scenes/`. */
+  effects?: ThemeEffectsConfig;
 }
 
 const arcane: Theme = {
   id: "arcane",
   label: "Arcane",
   glowIntensity: 1,
+  // Matches the sigil/particle blend this theme has always used, now
+  // driven through `SigilScene`'s palette uniforms instead of hard-coded
+  // GLSL constants.
+  effects: {
+    scene: "sigil",
+    palette: { primary: palette.cyan[500], secondary: palette.violet[500] },
+    speed: 1,
+  },
   colors: {
     background: { base: palette.void[950], raised: palette.void[900], panel: palette.void[800] },
     border: { default: "rgba(157, 92, 255, 0.35)", strong: "rgba(157, 92, 255, 0.6)" },
@@ -49,6 +60,13 @@ const hologram: Theme = {
   id: "hologram",
   label: "Hologram",
   glowIntensity: 1,
+  // Cyan scanlines + grid floor + flickering glyph field (`HologramScene`);
+  // a touch slower than Arcane's sigil for a calmer, more "projected" feel.
+  effects: {
+    scene: "hologram",
+    palette: { primary: palette.cyan[500], secondary: "#7fffd4" },
+    speed: 0.6,
+  },
   colors: {
     background: { base: "#030b12", raised: "#06141f", panel: "#0a1c2b" },
     border: { default: "rgba(63, 208, 255, 0.35)", strong: "rgba(63, 208, 255, 0.6)" },
@@ -66,6 +84,47 @@ const hologram: Theme = {
 };
 
 /**
+ * Runes: a stone-and-ember theme built around `RunesScene`'s procedural
+ * rock background (noise-based stone with cracks, a sparse grid of glowing
+ * rune glyphs). Warm stone greys for the base UI, an ember glow (matching
+ * `effects.palette`/`glow`) for accents - see `theme-contrast.test.tsx`
+ * for the numeric WCAG contrast proof (accent.primary >= 4.5:1 against
+ * every background) alongside the axe check every theme gets.
+ */
+const runes: Theme = {
+  id: "runes",
+  label: "Runes",
+  glowIntensity: 1,
+  effects: {
+    scene: "runes",
+    palette: { primary: "#ff9d52", secondary: "#ff5233" },
+    // Slower than Arcane/Hologram - a calm, staggered rune-glow pace rather
+    // than continuous motion (plan: "each rune fades its glow in and out
+    // on its own staggered timer").
+    speed: 0.5,
+  },
+  colors: {
+    background: { base: "#161310", raised: "#1e1a16", panel: "#26211b" },
+    border: { default: "rgba(255, 157, 82, 0.3)", strong: "rgba(255, 157, 82, 0.55)" },
+    text: {
+      primary: "#f2ece2",
+      secondary: "#c9bfae",
+      muted: "#a89a86",
+      inverse: "#161310",
+    },
+    accent: { primary: "#ff9d52", secondary: "#ffcf8a" },
+    status: {
+      success: palette.green[500],
+      warning: palette.amber[500],
+      danger: palette.crimson[500],
+      info: palette.cyan[400],
+    },
+    glow: { primary: "#ff9d52", secondary: "#ff5233" },
+    focusRing: "#ffcf8a",
+  },
+};
+
+/**
  * High-contrast: pure black/white base pair (21:1) plus accent colours each
  * individually verified >= 4.5:1 against `background.base` - see the
  * contrast-ratio unit test in `theme-contrast.test.ts`, which asserts this
@@ -77,6 +136,12 @@ const highContrast: Theme = {
   id: "high-contrast",
   label: "High Contrast",
   glowIntensity: 0,
+  // No ambient scene, for the same reason `glowIntensity` is 0 above.
+  effects: {
+    scene: "none",
+    palette: { primary: "#ffffff", secondary: "#ffffff" },
+    speed: 0,
+  },
   colors: {
     background: { base: "#000000", raised: "#000000", panel: "#050505" },
     border: { default: "#ffffff", strong: "#ffffff" },
@@ -98,7 +163,7 @@ const highContrast: Theme = {
   },
 };
 
-export const themes = { arcane, hologram, "high-contrast": highContrast } as const;
+export const themes = { arcane, hologram, runes, "high-contrast": highContrast } as const;
 export type ThemeId = keyof typeof themes;
 export const themeIds = Object.keys(themes) as ThemeId[];
 

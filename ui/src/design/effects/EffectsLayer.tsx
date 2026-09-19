@@ -5,12 +5,20 @@ import { RafThrottle } from "./rafThrottle";
 import { EffectsScene } from "./EffectsScene";
 import { GlowRegistry, type GlowOptions } from "./GlowRegistry";
 import { EffectsLayerContext, type EffectsLayerApi } from "./EffectsLayerContext";
+import type { ThemeEffectsConfig } from "./scenes";
 import { useEffectsTier } from "./tier/EffectsTierContext";
 import "./effectsLayer.css";
 
 export interface EffectsLayerProps {
   children?: ReactNode;
 }
+
+/** Falls back to a decoration-free "none" scene if a theme doesn't (yet) declare an `effects` descriptor. */
+const DEFAULT_THEME_EFFECTS: ThemeEffectsConfig = {
+  scene: "none",
+  palette: { primary: "#ffffff", secondary: "#ffffff" },
+  speed: 1,
+};
 
 /**
  * The single shared full-window WebGL effects canvas (plan step 5 - "Keep
@@ -41,6 +49,7 @@ export function EffectsLayer({ children }: EffectsLayerProps) {
   const configRef = useRef(config);
   const glowIntensityRef = useRef(theme.glowIntensity);
   const activeRef = useRef(!prefersReducedMotion);
+  const effectsConfigRef = useRef(theme.effects ?? DEFAULT_THEME_EFFECTS);
 
   useEffect(() => {
     configRef.current = config;
@@ -51,6 +60,9 @@ export function EffectsLayer({ children }: EffectsLayerProps) {
   useEffect(() => {
     activeRef.current = !prefersReducedMotion;
   }, [prefersReducedMotion]);
+  useEffect(() => {
+    effectsConfigRef.current = theme.effects ?? DEFAULT_THEME_EFFECTS;
+  }, [theme.effects]);
 
   // Mount once: WebGL context creation is comparatively expensive, so the
   // scene/canvas lifecycle is independent of tier/theme/visibility changes,
@@ -59,7 +71,7 @@ export function EffectsLayer({ children }: EffectsLayerProps) {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const scene = new EffectsScene(canvas, configRef.current);
+    const scene = new EffectsScene(canvas, configRef.current, effectsConfigRef.current);
     sceneRef.current = scene;
 
     // Single resize path, used both for the initial size (the canvas's own
@@ -106,6 +118,13 @@ export function EffectsLayer({ children }: EffectsLayerProps) {
   useEffect(() => {
     sceneRef.current?.setConfig(config);
   }, [config]);
+
+  // Swaps the ambient scene (sigil/hologram/none/...) when the theme
+  // changes, without recreating the WebGL context - see
+  // `EffectsScene.setTheme`.
+  useEffect(() => {
+    sceneRef.current?.setTheme(theme.effects ?? DEFAULT_THEME_EFFECTS);
+  }, [theme.effects]);
 
   const api: EffectsLayerApi = {
     registerGlow: (getRect: () => DOMRect | null, options: GlowOptions) =>

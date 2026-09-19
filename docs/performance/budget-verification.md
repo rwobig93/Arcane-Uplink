@@ -42,6 +42,8 @@ agent-load windows (the latter is the harness's own load generator).
 | UI visible dashboard RSS | <=400 MB | NOT MEASURED | - | - | needs a GUI session |
 | UI hidden / tray CPU | <=1% | NOT MEASURED | - | - | needs a GUI session |
 | WebView per effects tier (Full/Reduced/Minimal) | 0-2 thresholds | NOT MEASURED | - | - | needs a GUI session |
+| Widget RSS, per widget (item 6-17) | <=80 MB/widget | NOT MEASURED (blocked) | - | - | widget windows did not open in this run - see "Widget budget" below |
+| Widget CPU, per widget at 1s update (item 6-17) | <=1% of one core/widget | NOT MEASURED (blocked) | - | - | widget windows did not open in this run - see "Widget budget" below |
 
 ### Note on the agent idle CPU budget
 
@@ -244,6 +246,141 @@ the tier is pinned - see `scripts/perf/README.md` for the procedure.
 Note for whoever runs these: no UI binary is currently built (`cargo xtask build` or
 `cargo xtask dev` first), and the effects tier must be pinned in
 **Settings -> Theme -> effects tier** because the harness cannot set it.
+
+## Widget budget (item 6-17)
+
+### Decision (user, 2026-09-18)
+
+Widgets (item 6-13/6-14, small always-on-top/on-desktop windows showing live resource
+tiles) get their own budget, separate from the main UI's, because they are optional and
+off by default: **<=80 MB RSS and <=1% of one core per widget at a 1s update**, with no
+hard cap on the number of open widgets. This is the same number already hard-coded on
+the frontend (`ui/src/features/widgets/lib/budget.ts`'s `WidgetBudget` class, which the
+Widgets page's "Resource budget" panel estimates against) - this item is the
+measurement, not the decision.
+
+### Method
+
+Widget windows add `msedgewebview2.exe` subprocesses that share the app's identifier
+with the main window's own subprocesses, so `Measure-UiPerf.ps1`'s per-process discovery
+cannot attribute one window's subprocess to one widget. `scripts/perf/Measure-WidgetPerf.ps1`
+therefore measures by difference, per the 6-13 framework author's design for this item:
+seed `<app config dir>/widgets.json` with exactly N widgets of one kind/mode, restart the
+UI, sample the **whole** `uplink-ui` + WebView2 process tree's total CPU and RSS with the
+main window hidden to the tray, repeat for N = 0, 1, 2 and 4, and report
+`(total(N) - total(0)) / N` as the per-widget cost (WebView2 shares its browser/GPU
+processes across every window in one app, so this amortised number - not a lone window's
+own RSS - is what the budget is measured against). The script pre-seeds the config and
+restarts the UI itself (backing up and restoring the operator's real `widgets.json`
+around the run), so no manual widget setup or clicking is needed; "hidden to tray" is
+reached with a direct `ShowWindow(SW_HIDE)` on the main window's native handle rather
+than the app's own close-to-tray feature - see the script's own `.NOTES` for why the two
+are equivalent for this specific measurement.
+
+### Attempted (this item) and blocked
+
+Run: `powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind full -Mode window -Counts 0,1,2,4 -Repeats 1 -WindowSeconds 30"`,
+against `target/release/uplink-ui.exe` (built earlier the same day) and a scratch
+`target/dev-agent/uplink-agent.exe` the script started itself against a scratch data
+directory (matching `cargo xtask agent`'s own binary location).
+
+The harness itself ran end to end without error - it launched the UI fresh for each N,
+hid the main window, sampled, and cleaned up every process afterward (verified: no
+`uplink-ui.exe`, `uplink-agent.exe` or app-tagged `msedgewebview2.exe` process survived
+any run) - but the **numbers it produced are not a valid measurement** and are not
+reported as a pass/fail: total WebView2 subprocess count and total RSS stayed flat
+(6 processes, ~367-377 MB) across every N from 0 to 4, which would mean either an
+implausibly-cheap widget or, far more likely, that the widget windows never actually
+opened. This was confirmed directly, not inferred from the flat numbers alone:
+
+- `widgets.json` was written to the correct, verified location
+  (`dirs::config_dir().join(identifier)` per `tauri` 2.11.5's own
+  `app_config_dir()` source, i.e. `%APPDATA%\dev.arcaneuplink.app\widgets.json` on
+  Windows - confirmed by reading `tauri-2.11.5/src/path/desktop.rs` directly) with
+  valid, schema-matching content (`version`, `keepOpenWhenMainClosed`, `id`/`kind`/
+  `mode`/`open`/`geometry` per `ui/src-tauri/src/widgets/config.rs`), and was never
+  moved aside to `widgets.json.bad` (which `ConfigStore::load` would do on a parse
+  failure) - so the file was read successfully.
+- The main window opens correctly every time (real `HWND`, title "Arcane Uplink", six
+  `msedgewebview2.exe` subprocesses tagged with the app's identifier) in both debug and
+  release builds, with and without an agent running.
+- Enumerating every top-level window owned by the host process (`EnumWindows` +
+  `GetWindowThreadProcessId`, both visible and hidden) after a 15s settle, with 1-2
+  widgets configured `open: true`, found no window titled "Arcane Uplink widget" (the
+  fixed title every widget window is created with, `ui/src-tauri/src/widgets/host.rs`) -
+  only the main window, the single-instance plugin's internal message window, and
+  unrelated system windows (IME).
+- `eprintln!` diagnostics that `WidgetManager::restore()` would emit on a window-creation
+  failure (`ui/src-tauri/src/widgets/mod.rs`'s `setup`) never appeared under any stdio
+  capture method tried (`Start-Process -RedirectStandardError`, and a separate run
+  through Git Bash's own redirection) - either restore() is not reporting an error
+  because none occurs and the window genuinely never gets created for a reason outside
+  that code path, or output capture itself is not reliable for this GUI process in this
+  environment; this could not be disambiguated further without instrumenting the
+  product code, which is out of this item's scope.
+- A screen capture taken during a run (main window not hidden) did not show the app
+  window on the interactive desktop at all, despite `query session` reporting the
+  console session as `Active` - consistent with this automated shell's processes landing
+  on a different window station than the human-visible desktop. This is the most likely
+  root cause of the missing widget windows (WebView2's compositor/GPU path for a
+  *second* top-level window may be more sensitive to a non-interactive window station
+  than the first, which Tauri creates through a different, declaration-driven path
+  before `setup()` runs), but it was not proven further.
+
+**Conclusion: not measured, blocked by a GUI/session limitation of the environment this
+item ran in, not by a script or product defect found here.** The one number this run did
+produce honestly is the N=0 (no widgets) baseline itself: **0.23% of one core, 374 MB
+peak RSS**, main window hidden, no widgets - both comfortably inside the existing UI
+hidden-state budget (<=1% CPU) despite this being the same "GUI session issues"
+environment, so the harness and the main window's own behaviour are not in question,
+only whether additional widget windows render here.
+
+### What whoever has a normal interactive desktop session should run
+
+```powershell
+cargo xtask build
+cargo xtask agent    # separate window/background, or let the script start its own scratch one
+powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind full -Mode window -Counts 0,1,2,4 -Repeats 3"
+powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind compact-horizontal -Mode window -Counts 0,1,2,4 -Repeats 3"
+powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind compact-vertical -Mode window -Counts 0,1,2,4 -Repeats 3"
+```
+
+Repeat with `-Mode always-on-top` and `-Mode on-desktop` if the window/main-thread cost
+of layering itself is a concern - it is not expected to change the per-widget WebView2
+cost this budget is about, since layering is a native z-order/style change on the same
+window, not a different render surface. Note the `-Counts` array must be passed through
+a real PowerShell array literal (`0,1,2,4` inside a `-Command` script block or entered
+directly at a PowerShell prompt), not as a bare external-process argument - PowerShell's
+own numeric-string coercion otherwise reads comma-separated digits as one
+thousands-grouped number (e.g. `0,1,2,4` becomes `124`), which `Measure-WidgetPerf.ps1`
+cannot distinguish from a real one-element count.
+
+### If a widget type turns out to be over budget
+
+Not applicable yet (nothing was validly measured), but proposed in advance per this
+item's brief, ranked by expected effect for the least product risk:
+
+1. **Lower the widget update rate.** `WidgetBudget.UPDATE_INTERVAL_MS` (currently 1000ms,
+   `ui/src/features/widgets/lib/budget.ts`) drives both the budget's own definition and
+   (via the shared snapshot broadcast, `ui/src-tauri/src/widgets/broadcast.rs`) how often
+   every open widget repaints its sparklines - raising it directly cuts CPU with no
+   architecture change, at the cost of less-live widgets.
+2. **No animations in widget windows.** Widgets already render through the same design
+   system as the main dashboard; if any charts/effects layer CSS transitions or the
+   `EffectsLayer` WebGL canvas leak into widget bodies (`ui/src/features/widgets/bodies/**`),
+   turning them off for the `/widget/:id` route removes compositor/GPU work that a small
+   tile strip does not need.
+3. **Share one window across same-kind compact widgets.** `compact-horizontal`/
+   `compact-vertical` are narrow enough that several could be tiles inside one
+   `WebviewWindow` instead of one process-attributed window each, trading layout
+   flexibility (independent position/z-order per tile) for a fixed WebView2 baseline
+   paid once instead of N times - the highest-effort option, since it changes
+   `WidgetManager`'s one-window-per-`WidgetConfig` model (`ui/src-tauri/src/widgets/manager.rs`).
+4. **A lightweight widget entry page instead of the full app bundle.** `/widget/:id`
+   already renders through `WidgetHost` (`ui/src/features/widgets/host/WidgetHost.tsx`),
+   not the full app shell/router, so this is likely already partly true; confirm with a
+   bundle-size/import check before spending effort here - it may already be the cheapest
+   lever left once 1-2 are exhausted.
 
 ## Agent idle CPU (item 4-13)
 

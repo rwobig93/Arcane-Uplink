@@ -4,7 +4,8 @@
 //! edit files in `common/`.
 //!
 //! - [`flow::FlowAggregator`] - OS-agnostic per-flow counters with a live
-//!   (1s) drain and 1-minute rollup buckets.
+//!   (1s) window, an open-connection set with idle pruning (the live view is
+//!   built from both, item 6-1) and 1-minute rollup buckets.
 //! - [`flow::FirstSeenTracker`] - "new app first connection" detection.
 //! - [`dns::DnsCache`] - IP -> observed DNS name with TTL.
 //! - [`source::FlowSource`] / [`source::DnsObserver`] - OS collection
@@ -21,6 +22,7 @@ pub mod source;
 pub use dns::{DnsCache, DnsObservation};
 pub use flow::{
     FirstSeenTracker, FlowActivity, FlowAggregator, FlowBucket, FlowCounters, FlowEvent, FlowKey,
+    LiveFlow, OpenFlows,
 };
 pub use persist::FlowPersistence;
 pub use source::{DnsObserver, FlowSource};

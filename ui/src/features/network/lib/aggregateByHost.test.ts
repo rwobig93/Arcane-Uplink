@@ -32,6 +32,7 @@ function flow(overrides: Partial<FlowStat> = {}): FlowStat {
     connection_count: 1,
     first_seen_unix_ms: 0,
     last_seen_unix_ms: 0,
+    idle_secs: null,
     ...overrides,
   };
 }

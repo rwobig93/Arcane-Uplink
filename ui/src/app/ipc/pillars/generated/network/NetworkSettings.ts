@@ -6,4 +6,11 @@ export type NetworkSettings = {
   rollup_interval_secs: number;
   first_connection_events: boolean;
   bandwidth_thresholds: Array<BandwidthThreshold>;
+  /**
+   * A live flow idle (no bytes moved) for longer than this is dropped from
+   * the live view; until then it stays listed with its idle time. Bounds
+   * [`MIN_LIVE_IDLE_PRUNE_SECS`]..=[`MAX_LIVE_IDLE_PRUNE_SECS`], clamped.
+   * Settings saved before this field existed load the default.
+   */
+  live_idle_prune_secs: number;
 };

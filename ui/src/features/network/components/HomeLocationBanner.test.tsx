@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { beforeEach, describe, expect, it } from "vitest";
 
 import { ThemeProvider } from "../../../design";
 import { useHomeLocationStore } from "../store/homeLocationStore";
@@ -13,41 +14,21 @@ function renderBanner() {
   );
 }
 
-function mockGeolocationSuccess(lat: number, lon: number) {
-  Object.defineProperty(navigator, "geolocation", {
-    configurable: true,
-    value: {
-      getCurrentPosition: vi.fn((success: PositionCallback) => {
-        success({ coords: { latitude: lat, longitude: lon } } as GeolocationPosition);
-      }),
-    },
-  });
+function mockCurrentLocationSuccess(lat: number, lon: number) {
+  mockIPC((cmd) => (cmd === "current_location" ? { lat, lon, accuracyM: null } : undefined));
 }
 
-function mockGeolocationDenied() {
-  Object.defineProperty(navigator, "geolocation", {
-    configurable: true,
-    value: {
-      getCurrentPosition: vi.fn((_success: PositionCallback, error?: PositionErrorCallback) => {
-        error?.({
-          code: 1,
-          PERMISSION_DENIED: 1,
-          POSITION_UNAVAILABLE: 2,
-          TIMEOUT: 3,
-        } as GeolocationPositionError);
-      }),
-    },
-  });
+function mockCurrentLocationDenied() {
+  mockIPC((cmd) =>
+    cmd === "current_location"
+      ? Promise.reject({ kind: "permissionDenied", platform: "windows" })
+      : undefined,
+  );
 }
 
 beforeEach(() => {
   useHomeLocationStore.setState({ homeLocation: null, bannerIgnored: false });
   window.localStorage.clear();
-});
-
-afterEach(() => {
-  // @ts-expect-error - clean up the per-test geolocation stub
-  delete navigator.geolocation;
 });
 
 describe("HomeLocationBanner", () => {
@@ -57,7 +38,7 @@ describe("HomeLocationBanner", () => {
   });
 
   it("is hidden once a home location is set (current-location success path)", async () => {
-    mockGeolocationSuccess(1, 2);
+    mockCurrentLocationSuccess(1, 2);
     renderBanner();
     fireEvent.click(screen.getByRole("button", { name: "Set current location" }));
     await waitFor(() => expect(screen.queryByText("No home location set")).not.toBeInTheDocument());
@@ -77,7 +58,7 @@ describe("HomeLocationBanner", () => {
   });
 
   it("shows a clear error message on the current-location error path (denied)", async () => {
-    mockGeolocationDenied();
+    mockCurrentLocationDenied();
     renderBanner();
     fireEvent.click(screen.getByRole("button", { name: "Set current location" }));
     await waitFor(() => expect(screen.getByText(/denied/i)).toBeInTheDocument());
