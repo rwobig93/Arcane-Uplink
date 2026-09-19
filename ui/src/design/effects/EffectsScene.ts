@@ -114,7 +114,15 @@ export class EffectsScene {
     this.sigil.setParent(this.scene);
 
     this.setParticleCount(initialConfig.particleCount);
-    this.resize(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight);
+    // Sizing is intentionally NOT read from `canvas` here - see
+    // `EffectsLayer.tsx`'s mount effect, which calls `resize()` immediately
+    // after construction using the same viewport-measuring function the
+    // window `resize` listener uses. Measuring the canvas itself (e.g.
+    // `canvas.clientWidth`) is unsafe: OGL's `Renderer.setSize` pins inline
+    // `width`/`height` px styles on the canvas, so a later read of
+    // `clientWidth` just echoes back whatever size was last set instead of
+    // the real viewport - which pins the canvas at its pre-layout intrinsic
+    // 300x150 forever if that's what the first measurement sees.
   }
 
   /** Applies a new tier's config: DPR cap, particle count, bloom on/off + downsample. */

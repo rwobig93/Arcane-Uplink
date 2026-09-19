@@ -62,11 +62,14 @@ export function EffectsLayer({ children }: EffectsLayerProps) {
     const scene = new EffectsScene(canvas, configRef.current);
     sceneRef.current = scene;
 
-    const resize = () =>
-      scene.resize(
-        canvas.clientWidth || window.innerWidth,
-        canvas.clientHeight || window.innerHeight,
-      );
+    // Single resize path, used both for the initial size (the canvas's own
+    // `clientWidth`/`clientHeight` are never a safe source - see
+    // `EffectsScene`'s constructor comment) and every subsequent window
+    // resize. The canvas is a `position: fixed; inset: 0` full-window
+    // layer (`effectsLayer.css`), so the viewport's own size is exactly
+    // what it should render at.
+    const resize = () => scene.resize(window.innerWidth, window.innerHeight);
+    resize();
     window.addEventListener("resize", resize);
 
     const start = performance.now();
