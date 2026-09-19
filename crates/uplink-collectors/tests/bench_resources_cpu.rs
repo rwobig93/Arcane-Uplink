@@ -45,7 +45,7 @@ fn run(sampler: &mut dyn ResourceSampler) {
     let mut ticks = 0u32;
     while Instant::now() < deadline {
         let tick_start = Instant::now();
-        if let Err(err) = sampler.sample(&settings) {
+        if let Err(err) = sampler.sample(&settings, true) {
             eprintln!("sample error (ignored for CPU measurement): {err}");
         }
         ticks += 1;

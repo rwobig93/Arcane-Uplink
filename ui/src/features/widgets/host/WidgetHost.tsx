@@ -1,7 +1,10 @@
 import { useEffect } from "react";
 import { useParams } from "react-router";
 
-import { ThemeProvider } from "../../../design";
+// Imported by path (not the `../../../design` barrel) so this window's
+// script never statically pulls in the design system's effects layer
+// (OGL) - see item 7-5.
+import { ThemeProvider } from "../../../design/theme/ThemeProvider";
 import { useUiStore } from "../../../app/store/uiStore";
 import { useSharedUiStore } from "../hooks/useSharedUiStore";
 import { useWidgetConfig } from "../hooks/useWidgetConfig";

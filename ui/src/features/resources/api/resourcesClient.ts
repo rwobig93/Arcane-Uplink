@@ -29,7 +29,12 @@ export const resourcesCommands = {
 };
 
 export const resourcesTopics = {
-  snapshot: (intervalMs: number): Topic => ({ Snapshot: { interval_ms: intervalMs } }),
+  // `include_processes: true` - this feature's process table view relies on
+  // `Topic::Snapshot` carrying `top_processes` (unlike the widget feed,
+  // which opts out; see `ui/src-tauri/src/widgets/broadcast.rs`, item 7-3).
+  snapshot: (intervalMs: number): Topic => ({
+    Snapshot: { interval_ms: intervalMs, include_processes: true },
+  }),
 };
 
 /** Default 1s live cadence per the plan step 4 (overview HUD) / step 6 (heatmap). */

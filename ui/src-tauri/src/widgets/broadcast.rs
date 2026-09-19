@@ -97,7 +97,16 @@ impl SnapshotBroadcaster {
             };
             let emitter = app.clone();
             let latest = Arc::clone(&state);
-            let topic = json!({ "Snapshot": { "interval_ms": SNAPSHOT_INTERVAL_MS } });
+            // `include_processes: false` - no widget shows the process list
+            // (see `WidgetFeed::from_message`), so neither the agent's
+            // sampler nor the in-process fallback collector should enumerate
+            // it just to have this subscription discard it (item 7-3).
+            let topic = json!({
+                "Snapshot": {
+                    "interval_ms": SNAPSHOT_INTERVAL_MS,
+                    "include_processes": false,
+                }
+            });
             let subscribed =
                 pillars.subscribe_host(BROADCAST_OWNER, RESOURCES_PILLAR, topic, move |message| {
                     if let Some(feed) = WidgetFeed::from_message(message) {

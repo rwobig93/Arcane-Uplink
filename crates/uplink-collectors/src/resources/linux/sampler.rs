@@ -114,17 +114,23 @@ impl ResourceSampler for LinuxResourceSampler {
         LinuxResourceSampler::capabilities(self)
     }
 
-    fn sample(&mut self, settings: &ResourceSettings) -> Result<ResourceSnapshot, SourceError> {
+    fn sample(
+        &mut self,
+        settings: &ResourceSettings,
+        gather_processes: bool,
+    ) -> Result<ResourceSnapshot, SourceError> {
         self.system.refresh_cpu_all();
         self.system.refresh_memory();
         self.disks
             .refresh_specifics(true, DiskRefreshKind::everything());
         self.networks.refresh(true);
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::everything(),
-        );
+        if gather_processes {
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::everything(),
+            );
+        }
 
         let ts = now_unix_ms();
 
@@ -209,20 +215,25 @@ impl ResourceSampler for LinuxResourceSampler {
             }
         }
 
-        let top_n = settings.top_n_processes.max(1) as usize;
-        let mut processes: Vec<ProcessStats> = self
-            .system
-            .processes()
-            .values()
-            .map(to_process_stats)
-            .collect();
-        sort_processes(&mut processes, ProcessSort::Cpu);
-        processes.truncate(top_n);
-        // Per-process reads (fdinfo) only for the processes we're actually
-        // returning, not the full table.
-        for process in &mut processes {
-            process.gpu_pct = self.process_gpu_pct(process.pid, ts);
-        }
+        let processes = if gather_processes {
+            let top_n = settings.top_n_processes.max(1) as usize;
+            let mut processes: Vec<ProcessStats> = self
+                .system
+                .processes()
+                .values()
+                .map(to_process_stats)
+                .collect();
+            sort_processes(&mut processes, ProcessSort::Cpu);
+            processes.truncate(top_n);
+            // Per-process reads (fdinfo) only for the processes we're actually
+            // returning, not the full table.
+            for process in &mut processes {
+                process.gpu_pct = self.process_gpu_pct(process.pid, ts);
+            }
+            processes
+        } else {
+            Vec::new()
+        };
 
         Ok(ResourceSnapshot {
             ts_unix_ms: ts,

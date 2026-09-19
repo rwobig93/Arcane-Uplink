@@ -83,17 +83,23 @@ impl ResourceSampler for WindowsResourceSampler {
         WindowsResourceSampler::capabilities(self)
     }
 
-    fn sample(&mut self, settings: &ResourceSettings) -> Result<ResourceSnapshot, SourceError> {
+    fn sample(
+        &mut self,
+        settings: &ResourceSettings,
+        gather_processes: bool,
+    ) -> Result<ResourceSnapshot, SourceError> {
         self.system.refresh_cpu_all();
         self.system.refresh_memory();
         self.disks
             .refresh_specifics(true, DiskRefreshKind::everything());
         self.networks.refresh(true);
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::everything(),
-        );
+        if gather_processes {
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::everything(),
+            );
+        }
 
         let ts = now_unix_ms();
 
@@ -172,15 +178,20 @@ impl ResourceSampler for WindowsResourceSampler {
         let temperatures = self.temps.sample();
         let capabilities = self.capabilities();
 
-        let top_n = settings.top_n_processes.max(1) as usize;
-        let mut processes: Vec<ProcessStats> = self
-            .system
-            .processes()
-            .values()
-            .map(|p| to_process_stats(p, &per_process_gpu))
-            .collect();
-        sort_processes(&mut processes, ProcessSort::Cpu);
-        processes.truncate(top_n);
+        let processes = if gather_processes {
+            let top_n = settings.top_n_processes.max(1) as usize;
+            let mut processes: Vec<ProcessStats> = self
+                .system
+                .processes()
+                .values()
+                .map(|p| to_process_stats(p, &per_process_gpu))
+                .collect();
+            sort_processes(&mut processes, ProcessSort::Cpu);
+            processes.truncate(top_n);
+            processes
+        } else {
+            Vec::new()
+        };
 
         Ok(ResourceSnapshot {
             ts_unix_ms: ts,

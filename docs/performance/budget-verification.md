@@ -42,8 +42,8 @@ agent-load windows (the latter is the harness's own load generator).
 | UI visible dashboard RSS | <=400 MB | NOT MEASURED | - | - | needs a GUI session |
 | UI hidden / tray CPU | <=1% | NOT MEASURED | - | - | needs a GUI session |
 | WebView per effects tier (Full/Reduced/Minimal) | 0-2 thresholds | NOT MEASURED | - | - | needs a GUI session |
-| Widget RSS, per widget (item 6-17) | <=80 MB/widget | NOT MEASURED (blocked) | - | - | widget windows did not open in this run - see "Widget budget" below |
-| Widget CPU, per widget at 1s update (item 6-17) | <=1% of one core/widget | NOT MEASURED (blocked) | - | - | widget windows did not open in this run - see "Widget budget" below |
+| Widget private bytes, per widget (item 6-17/7-7) | <=80 MB/widget (private bytes delta, N=1 minus N=0) | **115.6 MB** (full, N=1; falls to 65.6 MB by N=4) | 65.1-118.4 MB across kinds/N | fallback feed, unelevated | **FAIL** at low N (1.04-1.5x); PASS only once N amortises shared overhead (full, N=4) - see "Widget budget" below |
+| Widget CPU, per widget at 1s update (item 6-17/7-7) | <=1% of one core/widget | **2.69%** (full, N=1; best case 1.222% at N=4) | 1.222-3.65% across kinds/N | fallback feed, unelevated | **FAIL** at every kind/N measured (1.2x-3.7x) - see "Widget budget" below |
 
 ### Note on the agent idle CPU budget
 
@@ -249,15 +249,26 @@ Note for whoever runs these: no UI binary is currently built (`cargo xtask build
 
 ## Widget budget (item 6-17)
 
-### Decision (user, 2026-09-18)
+### Decision (user, 2026-09-18; metric refined 2026-09-19)
 
 Widgets (item 6-13/6-14, small always-on-top/on-desktop windows showing live resource
 tiles) get their own budget, separate from the main UI's, because they are optional and
-off by default: **<=80 MB RSS and <=1% of one core per widget at a 1s update**, with no
-hard cap on the number of open widgets. This is the same number already hard-coded on
-the frontend (`ui/src/features/widgets/lib/budget.ts`'s `WidgetBudget` class, which the
-Widgets page's "Resource budget" panel estimates against) - this item is the
+off by default: **<=80 MB and <=1% of one core per widget at a 1s update**, with no hard
+cap on the number of open widgets - most users run at most one widget, and those running
+several accept the shared WebView2 overhead. This is the same number already hard-coded
+on the frontend (`ui/src/features/widgets/lib/budget.ts`'s `WidgetBudget` class, which
+the Widgets page's "Resource budget" panel estimates against) - this item is the
 measurement, not the decision.
+
+**Memory metric (2026-09-19):** the 80 MB budget is measured on **private bytes**, not
+working-set RSS - a widget's own memory, not memory shared with any other process. It is
+computed as the private-bytes delta across the whole `uplink-ui` + WebView2 process tree
+(host, browser, GPU and renderer processes together) between N=1 and N=0 widgets; for
+N>1, `(total(N) - total(0)) / N` is reported per widget the same way. Working-set RSS is
+still sampled and reported alongside for information, since WebView2 shares its
+browser/GPU processes' working set across every window in the same app - an amortised
+RSS number is not attributable to one widget the way private bytes is - but it is not
+part of the pass/fail. CPU stays budgeted at <=1% of one core per widget, unchanged.
 
 ### Method
 
@@ -266,18 +277,35 @@ with the main window's own subprocesses, so `Measure-UiPerf.ps1`'s per-process d
 cannot attribute one window's subprocess to one widget. `scripts/perf/Measure-WidgetPerf.ps1`
 therefore measures by difference, per the 6-13 framework author's design for this item:
 seed `<app config dir>/widgets.json` with exactly N widgets of one kind/mode, restart the
-UI, sample the **whole** `uplink-ui` + WebView2 process tree's total CPU and RSS with the
-main window hidden to the tray, repeat for N = 0, 1, 2 and 4, and report
-`(total(N) - total(0)) / N` as the per-widget cost (WebView2 shares its browser/GPU
-processes across every window in one app, so this amortised number - not a lone window's
-own RSS - is what the budget is measured against). The script pre-seeds the config and
-restarts the UI itself (backing up and restoring the operator's real `widgets.json`
-around the run), so no manual widget setup or clicking is needed; "hidden to tray" is
-reached with a direct `ShowWindow(SW_HIDE)` on the main window's native handle rather
-than the app's own close-to-tray feature - see the script's own `.NOTES` for why the two
-are equivalent for this specific measurement.
+UI, sample the **whole** `uplink-ui` + WebView2 process tree's total CPU, private bytes
+and working set with the main window hidden to the tray, repeat for N = 0, 1, 2 and 4,
+and report `(total(N) - total(0)) / N` as the per-widget cost. Private bytes is the
+pass/fail metric against the 80 MB budget; working-set RSS is reported alongside as
+information only (see "Memory metric" above). The script also records a per-process
+breakdown (`ProcessBreakdown` in `PerfCommon.psm1`: host exe plus every WebView2
+process by Chromium role, each with its own CPU, working set and private bytes), so a
+cost can be attributed to the host, the renderer or the GPU process rather than only to
+the process tree as a whole. The script pre-seeds the config and restarts the UI itself
+(backing up and restoring the operator's real `widgets.json` around the run), so no
+manual widget setup or clicking is needed. **"Hidden to tray" (revised item 7-7,
+2026-09-19)** is reached through the app's own close-to-tray path, not a raw window
+call: item 7-1 wired WebView2's `SetIsVisible(false)` (the fix for a hidden main window
+still compositing/painting) into the app's own hide/show paths only - the tray menu, the
+close-to-tray guard, single-instance, and the widget host - so a script-level
+`ShowWindow(SW_HIDE)` on the window handle, as this harness used before 7-7, bypasses the
+fix entirely and would still measure the pre-fix cost. Since close-to-tray's
+enabled/confirmed state is a frontend `localStorage` preference
+(`ui/src/app/store/uiStore.ts`) the script cannot set without driving the UI, it instead
+enables `close-to-tray` over WebView2's Chrome DevTools Protocol (`WEBVIEW2_ADDITIONAL_
+BROWSER_ARGUMENTS=--remote-debugging-port=...`, a documented WebView2/CDP automation
+technique) by calling the exact Tauri command the Settings toggle calls
+(`set_close_to_tray_enabled`, via `window.__TAURI_INTERNALS__.invoke(...)` in the main
+window's own page), then posts `WM_CLOSE` to the window so
+`ui/src-tauri/src/tray.rs`'s `register_window_close_guard` itself decides to hide rather
+than exit - failing the whole script loudly if the process exits instead (see
+`Close-ArcaneUplinkWindowToTray` in the script).
 
-### Attempted (this item) and blocked
+### Attempted (item 6-17, 2026-09-16) and blocked
 
 Run: `powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind full -Mode window -Counts 0,1,2,4 -Repeats 1 -WindowSeconds 30"`,
 against `target/release/uplink-ui.exe` (built earlier the same day) and a scratch
@@ -335,15 +363,81 @@ hidden-state budget (<=1% CPU) despite this being the same "GUI session issues"
 environment, so the harness and the main window's own behaviour are not in question,
 only whether additional widget windows render here.
 
-### What whoever has a normal interactive desktop session should run
+### Re-measured (item 7-7, 2026-09-19) - widgets render, real numbers
+
+The 6-17 blocker above did not recur in this environment: every widget window opened
+(confirmed per-window in each run's output, `window 'Arcane Uplink widget' visible=True`)
+and the main window was confirmed hidden to the tray via the real close-to-tray path on
+every sample (`window 'Arcane Uplink' visible=False`) - see "Method" above for how 7-7
+changed the hide mechanism. Build: `pnpm --dir ui tauri build --no-bundle`
+(`target/release/uplink-ui.exe`, embedded frontend confirmed by the script's own
+preflight check). Agent: unelevated shell, no `ArcaneUplinkAgent` service installed, so
+every run logged `expectedFeedRoute: fallback` - the widget feed runs the in-process
+fallback collectors inside `uplink-ui` (host CPU/RSS), not a trusted agent connection;
+this is the same "untrusted agent" caveat noted for the UI budgets elsewhere in this doc,
+not a widget-specific limitation. Every process this script started was confirmed gone
+afterward (no leftover `uplink-ui.exe`, `uplink-agent.exe`, or app-tagged
+`msedgewebview2.exe`).
+
+Commands run:
 
 ```powershell
-cargo xtask build
-cargo xtask agent    # separate window/background, or let the script start its own scratch one
 powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind full -Mode window -Counts 0,1,2,4 -Repeats 3"
-powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind compact-horizontal -Mode window -Counts 0,1,2,4 -Repeats 3"
-powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind compact-vertical -Mode window -Counts 0,1,2,4 -Repeats 3"
+powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind compact-horizontal -Mode window -Counts 0,1 -Repeats 3"
+powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind compact-vertical -Mode window -Counts 0,1 -Repeats 3"
 ```
+
+| Kind | N | Per-widget CPU (of one core) | CPU pass/fail (<=1%) | Per-widget private bytes | Private bytes pass/fail (<=80 MB) | Per-widget working set (info) |
+|---|---|---|---|---|---|---|
+| full | 1 | 2.69% | **FAIL** (2.7x) | 115.6 MB | **FAIL** (1.4x) | 133.3 MB |
+| full | 2 | 1.525% | **FAIL** (1.5x) | 83.2 MB | **FAIL** (1.04x) | 117.5 MB |
+| full | 4 | 1.222% | **FAIL** (1.2x) | 65.6 MB | PASS | 101.9 MB |
+| compact-horizontal | 1 | 3.65% | **FAIL** (3.7x) | 65.1 MB | PASS | 111.4 MB |
+| compact-vertical | 1 | 3.11% | **FAIL** (3.1x) | 118.4 MB | **FAIL** (1.5x) | 160.3 MB |
+
+N=0 baselines (main window hidden to tray, in-process fallback feed running, no
+widgets): full 1.16% CPU / 280.5 MB private / 403.2 MB working set; compact-horizontal
+0.98% CPU / 282.6 MB private / 409.1 MB working set; compact-vertical 1.34% CPU / 271.4
+MB private / 382.7 MB working set (median of 3 repeats each). Per-widget private bytes
+falls as N rises within `full` (115.6 -> 83.2 -> 65.6 MB), as expected: WebView2's
+browser/GPU processes' private growth is amortised across more windows rather than
+scaling per-window - consistent with the "Memory metric" note above and the reason
+working-set RSS is not the budgeted number.
+
+**CPU is over budget at every N measured** (1.2x-3.7x the 1%-of-one-core/widget budget);
+private bytes is over budget at low N and only clears the 80 MB budget once N is large
+enough to amortise the shared WebView2 overhead (full, N=4). See "If a widget type turns
+out to be over budget" below - option 1 (lower `WidgetBudget.UPDATE_INTERVAL_MS`) is the
+most directly applicable given every kind is over the CPU budget, not just one.
+
+**Hidden main-window CPU vs. pre-item-7-1:** item 7-1's own measurement of a hidden main
+window (no widgets, no fallback collector) was **18-24% of one core** (GPU 8-12% +
+renderer 6-8%) before WebView2's `SetIsVisible` was wired into the close-to-tray path.
+The N=0 baselines here - now reached through that same close-to-tray path instead of a
+raw `ShowWindow(SW_HIDE)` - are **0.98-1.34% of one core**, a ~15-20x reduction. These
+numbers are not directly comparable 1:1 (they include the in-process fallback feed's own
+host CPU on top of the idle hidden-webview cost 7-1 measured in isolation), but they
+confirm the fix is active on this path and land in the same ballpark as the UI's own
+<=1% hidden/tray CPU budget, which still needs its own from-scratch measurement
+(`Measure-UiPerf.ps1`, not this script) to be marked PASS in the Results table above.
+
+### What's still outstanding after item 7-7
+
+Item 7-7 (above) covered `full` at N=0,1,2,4 and `compact-horizontal`/`compact-vertical`
+at N=0,1 only, all in `-Mode window`, from an unelevated shell (fallback feed, not the
+trusted-agent route). Still open for whoever picks this up next:
+
+```powershell
+cargo xtask build --release   # or: pnpm --dir ui tauri build --no-bundle
+cargo xtask agent    # separate window/background, or let the script start its own scratch one
+powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind compact-horizontal -Mode window -Counts 2,4 -Repeats 3"
+powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind compact-vertical -Mode window -Counts 2,4 -Repeats 3"
+```
+
+- N=2/4 for both compact kinds, to see whether their per-widget cost amortises with N the
+  way `full` did.
+- An elevated run (or one with the `ArcaneUplinkAgent` service installed) to measure the
+  trusted-agent feed route instead of the in-process fallback collectors.
 
 Repeat with `-Mode always-on-top` and `-Mode on-desktop` if the window/main-thread cost
 of layering itself is a concern - it is not expected to change the per-widget WebView2
@@ -357,8 +451,9 @@ cannot distinguish from a real one-element count.
 
 ### If a widget type turns out to be over budget
 
-Not applicable yet (nothing was validly measured), but proposed in advance per this
-item's brief, ranked by expected effect for the least product risk:
+**Now applicable (item 7-7):** every kind/N measured is over the CPU budget (1.2x-3.7x),
+and private bytes is over budget at low N. Ranked by expected effect for the least
+product risk:
 
 1. **Lower the widget update rate.** `WidgetBudget.UPDATE_INTERVAL_MS` (currently 1000ms,
    `ui/src/features/widgets/lib/budget.ts`) drives both the budget's own definition and

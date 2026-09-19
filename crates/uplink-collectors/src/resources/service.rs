@@ -10,7 +10,7 @@
 //! pillar - avoiding forking backend logic per OS while `resources/common`
 //! stays frozen.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -63,6 +63,7 @@ pub fn build_parts(
         }),
         running: AtomicBool::new(false),
         task: Mutex::new(None),
+        process_subscribers: AtomicUsize::new(0),
     });
     Ok(PillarParts::new(RuntimeBackend(runtime.clone())).with_collector(runtime))
 }
@@ -85,6 +86,24 @@ struct ResourceRuntime {
     health: RwLock<CollectorHealth>,
     running: AtomicBool,
     task: Mutex<Option<JoinHandle<()>>>,
+    /// Count of active [`Topic::Snapshot`] subscriptions with
+    /// `include_processes: true`. The background sampling loop gathers
+    /// `top_processes` only while this is non-zero, so a subscriber that
+    /// opts out (e.g. the widget feed) does not pay for process enumeration
+    /// it discards - unless another subscriber still wants it, since the
+    /// loop and its cached [`Self::latest`] snapshot are shared.
+    process_subscribers: AtomicUsize,
+}
+
+/// Registers demand for `top_processes` in the shared sampling loop for as
+/// long as it is alive; releases it on drop (subscription end, however that
+/// happens).
+struct ProcessDemandGuard(Arc<ResourceRuntime>);
+
+impl Drop for ProcessDemandGuard {
+    fn drop(&mut self) {
+        self.0.process_subscribers.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl ResourceRuntime {
@@ -102,6 +121,12 @@ impl ResourceRuntime {
         settings
     }
 
+    /// Whether the background sampling loop should gather `top_processes` on
+    /// its next tick: at least one active subscription still wants it.
+    fn wants_processes(&self) -> bool {
+        self.process_subscribers.load(Ordering::Relaxed) > 0
+    }
+
     /// Runs one blocking sample on the sampler's owning thread, records it,
     /// feeds the alert engine and updates health/latest.
     ///
@@ -113,11 +138,12 @@ impl ResourceRuntime {
     async fn sample_once(
         self: &Arc<Self>,
         settings: ResourceSettings,
+        gather_processes: bool,
     ) -> Option<Arc<ResourceSnapshot>> {
         let this = self.clone();
         let result = tokio::task::spawn_blocking(move || {
             let mut sampler = this.sampler.lock();
-            sampler.sample(&settings)
+            sampler.sample(&settings, gather_processes)
         })
         .await;
 
@@ -223,7 +249,8 @@ impl ResourceRuntime {
         *task = Some(tokio::spawn(async move {
             loop {
                 let settings = runtime.load_settings().await;
-                runtime.sample_once(settings).await;
+                let gather_processes = runtime.wants_processes();
+                runtime.sample_once(settings, gather_processes).await;
                 tokio::time::sleep(std::time::Duration::from_millis(
                     settings.sample_interval_ms as u64,
                 ))
@@ -296,8 +323,11 @@ impl PillarBackend for RuntimeBackend {
                 let cached = runtime.latest.borrow().clone();
                 let snapshot = match cached {
                     Some(snapshot) => snapshot,
+                    // An explicit one-off read always gets the full snapshot -
+                    // only the background loop feeding subscribers is demand
+                    // gated (see `wants_processes`).
                     None => runtime
-                        .sample_once(runtime.load_settings().await)
+                        .sample_once(runtime.load_settings().await, true)
                         .await
                         .ok_or_else(|| {
                             RemoteError::new(
@@ -349,10 +379,21 @@ impl PillarBackend for RuntimeBackend {
         _ctx: &BackendContext,
     ) -> Result<mpsc::Receiver<Event>, RemoteError> {
         self.0.ensure_running();
-        let Topic::Snapshot { interval_ms } = topic;
+        let Topic::Snapshot {
+            interval_ms,
+            include_processes,
+        } = topic;
         let interval_ms = interval_ms.max(MIN_SAMPLE_INTERVAL_MS) as u64;
         let mut latest_rx = self.0.latest.subscribe();
         let (tx, rx) = mpsc::channel(4);
+
+        // Registers this subscription's demand for `top_processes` for as
+        // long as its forwarding task below is alive; `None` when it opted
+        // out, so it never keeps the shared loop gathering processes alone.
+        let process_demand = include_processes.then(|| {
+            self.0.process_subscribers.fetch_add(1, Ordering::Relaxed);
+            ProcessDemandGuard(self.0.clone())
+        });
 
         // Immediate first push if a snapshot already exists, then one push
         // per `interval_ms` tick for as long as the receiver stays open.
@@ -360,6 +401,7 @@ impl PillarBackend for RuntimeBackend {
             let _ = tx.try_send(Event::Snapshot(Box::new((*snapshot).clone())));
         }
         tokio::spawn(async move {
+            let _process_demand = process_demand;
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
             loop {
                 ticker.tick().await;

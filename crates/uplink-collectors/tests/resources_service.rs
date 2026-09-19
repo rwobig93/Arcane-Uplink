@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use uplink_collectors::error::{PersistError, SourceError};
 use uplink_collectors::resources::common::{MetricSample, MetricSink, ResourceSampler};
 use uplink_collectors::resources::service::build_parts;
-use uplink_collectors::service::{PillarBuildContext, PillarParts};
+use uplink_collectors::service::{BackendContext, PillarBuildContext, PillarParts};
 use uplink_core::collector::{Collector, CollectorHealth, PrivilegeMode};
 use uplink_proto::query::{HistoryQuery, SeriesPoint};
 use uplink_proto::resources::{
@@ -38,7 +38,11 @@ impl ResourceSampler for FastSampler {
         ResourceCapabilities::default()
     }
 
-    fn sample(&mut self, _settings: &ResourceSettings) -> Result<ResourceSnapshot, SourceError> {
+    fn sample(
+        &mut self,
+        _settings: &ResourceSettings,
+        _gather_processes: bool,
+    ) -> Result<ResourceSnapshot, SourceError> {
         Ok(ResourceSnapshot {
             ts_unix_ms: (uplink_core::time::now().unix_timestamp_nanos() / 1_000_000) as i64,
             cpu: CpuStats {
@@ -51,6 +55,79 @@ impl ResourceSampler for FastSampler {
             interfaces: vec![],
             gpus: vec![],
             top_processes: vec![],
+            system: SystemStats {
+                uptime_secs: 1,
+                load_average: None,
+            },
+            pressure: None,
+            temperatures: vec![],
+            capabilities: ResourceCapabilities::default(),
+        })
+    }
+
+    fn processes(
+        &mut self,
+        _sort: ProcessSort,
+        _limit: u32,
+    ) -> Result<Vec<ProcessStats>, SourceError> {
+        Ok(vec![])
+    }
+}
+
+/// Records whether each sample was asked to gather processes, and only puts
+/// a process in `top_processes` when it was - so a test can tell demand
+/// gating (item 7-3) actually reached the sampler, not just a flag nobody
+/// reads.
+struct RecordingSampler {
+    gathered: Arc<Mutex<Vec<bool>>>,
+}
+
+impl RecordingSampler {
+    fn new(gathered: Arc<Mutex<Vec<bool>>>) -> Self {
+        Self { gathered }
+    }
+}
+
+impl ResourceSampler for RecordingSampler {
+    fn capabilities(&self) -> ResourceCapabilities {
+        ResourceCapabilities::default()
+    }
+
+    fn sample(
+        &mut self,
+        _settings: &ResourceSettings,
+        gather_processes: bool,
+    ) -> Result<ResourceSnapshot, SourceError> {
+        self.gathered.lock().unwrap().push(gather_processes);
+        let top_processes = if gather_processes {
+            vec![ProcessStats {
+                pid: 1,
+                start_time_ticks: 0,
+                name: "proc".into(),
+                exe_path: None,
+                app_identity_id: None,
+                cpu_pct: 0.0,
+                memory_bytes: 0,
+                disk_read_bps: None,
+                disk_write_bps: None,
+                gpu_pct: None,
+                ppid: None,
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok(ResourceSnapshot {
+            ts_unix_ms: (uplink_core::time::now().unix_timestamp_nanos() / 1_000_000) as i64,
+            cpu: CpuStats {
+                total_pct: 1.0,
+                per_core_pct: vec![],
+                frequency_mhz: None,
+            },
+            memory: MemoryStats::default(),
+            disks: vec![],
+            interfaces: vec![],
+            gpus: vec![],
+            top_processes,
             system: SystemStats {
                 uptime_secs: 1,
                 load_average: None,
@@ -233,4 +310,85 @@ async fn a_stopped_collector_stops_reporting_healthy() {
         matches!(collector.health(), CollectorHealth::Unavailable { .. }),
         "a stopped collector keeps reporting unavailable"
     );
+}
+
+/// Item 7-3: the widget feed (and any other subscriber that only wants a
+/// subset of a `ResourceSnapshot`) must not cause `top_processes` to be
+/// enumerated when it opts out via `Topic::Snapshot::include_processes`. The
+/// sampling loop is shared by every subscriber of a pillar instance, so
+/// demand is tracked collectively: it gathers processes only while at least
+/// one active subscription still wants them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_subscriptions_only_gather_processes_while_wanted() {
+    let gathered = Arc::new(Mutex::new(Vec::new()));
+    let ctx = PillarBuildContext::in_memory(PrivilegeMode::Privileged);
+    let sink = Arc::new(WitnessSink::default()) as Arc<dyn MetricSink>;
+    let parts = build_parts(
+        &ctx,
+        sink,
+        Box::new(RecordingSampler::new(Arc::clone(&gathered))),
+        "resources.test.demand",
+    )
+    .expect("the shared sampler runtime builds");
+
+    // Subscribing (rather than `collector.start()`) is what a real
+    // subscriber does, and it alone must start the shared loop.
+    let opted_out = parts
+        .backend
+        .subscribe(
+            Topic::Snapshot {
+                interval_ms: 250,
+                include_processes: false,
+            },
+            &BackendContext::in_process(),
+        )
+        .await
+        .expect("an opted-out subscription is accepted");
+
+    tokio::time::sleep(INTERVAL + Duration::from_millis(200)).await;
+    {
+        let log = gathered.lock().unwrap();
+        assert!(
+            !log.is_empty(),
+            "the loop should have sampled at least once"
+        );
+        assert!(
+            log.iter().all(|&g| !g),
+            "sampled processes with only an opted-out subscriber: {log:?}"
+        );
+    }
+
+    // A second subscriber that wants processes flips demand for the whole
+    // shared loop - the opted-out subscriber above keeps running unaffected.
+    let wants_processes = parts
+        .backend
+        .subscribe(
+            Topic::Snapshot {
+                interval_ms: 250,
+                include_processes: true,
+            },
+            &BackendContext::in_process(),
+        )
+        .await
+        .expect("a process-wanting subscription is accepted");
+    gathered.lock().unwrap().clear();
+    tokio::time::sleep(INTERVAL + Duration::from_millis(200)).await;
+    assert!(
+        gathered.lock().unwrap().iter().any(|&g| g),
+        "an active subscriber wanted processes, but the loop never gathered them: {:?}",
+        gathered.lock().unwrap()
+    );
+
+    // Dropping the only subscriber that wanted processes releases demand;
+    // the loop goes back to skipping enumeration for the opted-out one.
+    drop(wants_processes);
+    gathered.lock().unwrap().clear();
+    tokio::time::sleep(INTERVAL + Duration::from_millis(500)).await;
+    assert!(
+        gathered.lock().unwrap().iter().all(|&g| !g),
+        "demand was released, but the loop kept gathering processes: {:?}",
+        gathered.lock().unwrap()
+    );
+
+    drop(opted_out);
 }

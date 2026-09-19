@@ -2,9 +2,11 @@ using module '.\PerfCommon.psm1'
 
 <#
 .SYNOPSIS
-	Measures the CPU and RSS a desktop widget window family (item 6-13/6-14)
+	Measures the CPU and memory a desktop widget window family (item 6-13/6-14)
 	adds to the Arcane Uplink UI process tree, against item 6-17's per-widget
-	budget (<=80MB RSS, <=1% of one core at a 1s update).
+	budget (<=80MB private bytes delta, <=1% of one core at a 1s update - see
+	docs/performance/budget-verification.md's "Widget budget" section for the
+	private-bytes-vs-working-set reasoning).
 
 .DESCRIPTION
 	Widget windows are extra `msedgewebview2.exe` processes that
@@ -13,13 +15,17 @@ using module '.\PerfCommon.psm1'
 	another's. So this script measures by difference instead of by process:
 	it seeds `<app config dir>/widgets.json` (ui/src-tauri/src/widgets/config.rs)
 	with exactly N widgets of one kind/mode, restarts the UI, samples the
-	*whole* process tree's total CPU and RSS with the main window hidden to
-	the tray (as Measure-UiPerf.ps1's own hidden-state budget does), repeats
-	for N = 0, 1, 2 and 4, and reports (total(N) - total(0)) / N as the
-	per-widget cost. WebView2 shares its browser/GPU processes across every
-	window in the same app, so this amortised number - not a single window's
-	own RSS - is what the budget is measured against; it also means the
-	per-widget cost is expected to fall as N rises, not stay constant.
+	*whole* process tree's total CPU, private bytes and working set with the
+	main window hidden to the tray (as Measure-UiPerf.ps1's own hidden-state
+	budget does), repeats for N = 0, 1, 2 and 4, and reports
+	(total(N) - total(0)) / N as the per-widget cost - separately for private
+	bytes (each process's own memory, not shared with any other process) and
+	for working-set RSS. Private bytes is the pass/fail metric against the
+	80MB budget; RSS is reported alongside as information only, because
+	WebView2 shares its browser/GPU processes' working set across every
+	window in the same app, so an amortised RSS number is not attributable to
+	one widget the way private bytes is. It also means the per-widget private
+	bytes cost is expected to fall as N rises, not stay constant.
 
 	The user's real widgets.json is backed up before the first write and
 	restored afterwards (even on failure), so running this never loses a
@@ -28,9 +34,14 @@ using module '.\PerfCommon.psm1'
 	clean, cold process tree - never left running when the script exits.
 
 	Needs a UI exe with an embedded frontend (`pnpm --dir ui tauri build
-	--no-bundle`; a plain `cargo xtask build` exe loads the Vite dev URL and
-	is refused unless a dev server is listening - see [WidgetRunPreflight])
-	and a running agent. Each window also records a per-process breakdown
+	--no-bundle`, or `cargo xtask build --release` - both produce
+	`target/release/uplink-ui.exe` with `tauri/custom-protocol` on). A plain
+	`cargo xtask build` also embeds the frontend now (item 7-6) but into
+	`target/debug/uplink-ui.exe` - this script prefers `target/release` and
+	only falls back to `target/debug` if no release exe exists (see -UiExe).
+	Only a bare `cargo build -p uplink-ui` (no `tauri/custom-protocol`
+	feature) still loads the Vite dev URL and is refused unless a dev server
+	is listening - see [WidgetRunPreflight] - and a running agent. Each window also records a per-process breakdown
 	([ProcessBreakdown] in PerfCommon.psm1) and the visible app windows. Unless
 	-SkipAgent is passed, this script starts `target/dev-agent/uplink-agent.exe`
 	itself (the same location `cargo xtask agent` runs from, so a
@@ -93,16 +104,29 @@ using module '.\PerfCommon.psm1'
 	comment for why it is a `.psm1` imported with `using module` and not a
 	dot-sourced `.ps1`.
 
-	"Hidden to tray" here means the main window is not visible - achieved
-	with a direct ShowWindow(SW_HIDE) call on its native handle, not by
-	driving the app's own close-to-tray feature (Settings -> tray). The two
-	are not the same code path (see ui/src-tauri/src/widgets/manager.rs's
-	`main_hidden`), but with the shipped default
-	`keepOpenWhenMainClosed: true`, `main_hidden` is a no-op for widget
-	visibility either way, and the per-widget number this script reports is
-	a *difference* between two runs that both hide the main window the same
-	way - the main window's own hidden-state cost is common to every N and
-	cancels out.
+	"Hidden to tray" here means the main window is closed via WM_CLOSE with
+	close-to-tray enabled - the same code path Settings -> tray drives
+	(`ui/src-tauri/src/tray.rs`'s `register_window_close_guard`). This
+	matters since item 7-1: WebView2's `SetIsVisible` fix (18-24% of one
+	core saved while hidden) is only wired into the app's own hide/show
+	paths - the tray menu, this close guard, single-instance, and the
+	widget host - not a raw `ShowWindow(SW_HIDE)` on the window handle,
+	which bypasses it entirely and would still measure the pre-fix cost.
+	Close-to-tray's enabled/confirmed state is a frontend `localStorage`
+	preference (`ui/src/app/store/uiStore.ts`) this script cannot set
+	without driving the UI, so [WebViewDevTools] instead calls the same
+	Tauri command the Settings toggle calls (`set_close_to_tray_enabled`)
+	directly over WebView2's Chrome DevTools Protocol, then posts WM_CLOSE
+	to the main window so the close guard itself decides to hide rather
+	than exit. If the process exits instead (no tray icon on this machine,
+	or the guard did not fire), the script fails loudly rather than
+	silently measuring a window the fix never applied to. Widget windows
+	are unaffected either way: with the shipped default
+	`keepOpenWhenMainClosed: true`, `ui/src-tauri/src/widgets/manager.rs`'s
+	`main_hidden` is a no-op for widget visibility, and the per-widget
+	number this script reports is a *difference* between two runs that both
+	hide the main window the same way - the main window's own hidden-state
+	cost is common to every N and cancels out.
 #>
 [CmdletBinding()]
 param(
@@ -289,13 +313,21 @@ class WidgetProcessController {
 	}
 
 	[void] StartUi() {
+		# Read by WebView2 on process start (Start-Process's child inherits
+		# the calling process's environment block) - opens the CDP port
+		# [WebViewDevTools] uses to enable close-to-tray on the main window
+		# before it is closed to the tray.
+		$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = [WebViewDevTools]::BrowserArguments()
 		Start-Process -FilePath $this.UiExe | Out-Null
 	}
 }
 
-# One (cpu%, rssMb) reading for one N, plus the N=0 baseline it was measured
-# against - kept together so the delta-per-widget math has both numbers at
-# hand without re-deriving which entry is the baseline.
+# One (cpu%, privateMb, rssMb) reading for one N, plus the N=0 baseline it was
+# measured against - kept together so the delta-per-widget math has both
+# numbers at hand without re-deriving which entry is the baseline. privateMb
+# (sum of every process's own private bytes, from ProcessBreakdown.Diff) is
+# the pass/fail metric; rssMb (total working-set RSS) is carried alongside as
+# information only - see PrintAndBudgetCheck.
 class WidgetBudgetReport {
 	[string]$RepoRoot
 	[hashtable]$Machine
@@ -319,14 +351,35 @@ class WidgetBudgetReport {
 		return ($sorted[$mid - 1] + $sorted[$mid]) / 2
 	}
 
+	# Sum of privateMb across one sampling window's process breakdown (host
+	# plus every WebView2 process) - the window's total private-bytes
+	# footprint at the end of that window. A pure function of one $result's
+	# `.processes` array, so it is testable without a live process tree.
+	# Returns $null (never 0) when no process carries a privateMb value -
+	# older result JSON predating that field, or an empty breakdown - because
+	# an unknown private-bytes figure must never read as a passing 0 MB.
+	static [System.Nullable[double]] TotalPrivateMb([array]$processes) {
+		if (-not $processes) { return $null }
+		$values = @($processes | ForEach-Object { $_.privateMb } | Where-Object { $null -ne $_ })
+		if ($values.Count -eq 0) { return $null }
+		return ($values | Measure-Object -Sum).Sum
+	}
+
 	[void] AddCount([int]$count, [System.Collections.Generic.List[psobject]]$results) {
 		$cpu = [WidgetBudgetReport]::Median([double[]]($results | ForEach-Object { $_.cpuPercentOfOneCore }))
+		# Not a plain [double[]] cast: $null (unknown private bytes) silently
+		# converts to 0 under that cast, which is exactly the "unknown reads
+		# as a pass" bug this guards against - so unknown windows are dropped
+		# before Median runs, and $private stays $null when none remain.
+		$privateValues = @($results | ForEach-Object { [WidgetBudgetReport]::TotalPrivateMb($_.processes) } | Where-Object { $null -ne $_ })
+		$private = if ($privateValues.Count -gt 0) { [WidgetBudgetReport]::Median([double[]]$privateValues) } else { $null }
 		$rss = [WidgetBudgetReport]::Median([double[]]($results | ForEach-Object { $_.peakTotalRssMb }))
 		$this.PerCount.Add([pscustomobject]@{
-				count    = $count
-				cpuMedian = $cpu
-				rssMedian = $rss
-				results  = $results
+				count         = $count
+				cpuMedian     = $cpu
+				privateMedian = $private
+				rssMedian     = $rss
+				results       = $results
 			})
 	}
 
@@ -341,15 +394,30 @@ class WidgetBudgetReport {
 			[Logger]::Logger.Log("no N=0 baseline was measured - cannot compute a per-widget delta", "Yellow")
 			return
 		}
-		[Logger]::Logger.Log("N=0 baseline: $($baseline.cpuMedian)% of one core, $($baseline.rssMedian) MB peak RSS", "DarkGray")
+		$baselinePrivateText = if ($null -eq $baseline.privateMedian) { "unknown (no private-bytes data)" } else { "$($baseline.privateMedian) MB" }
+		[Logger]::Logger.Log(
+			"N=0 baseline: $($baseline.cpuMedian)% of one core, $baselinePrivateText private bytes, $($baseline.rssMedian) MB working set (info)",
+			"DarkGray")
 		foreach ($entry in ($this.PerCount | Where-Object { $_.count -gt 0 } | Sort-Object count)) {
 			$cpuPerWidget = [math]::Round(($entry.cpuMedian - $baseline.cpuMedian) / $entry.count, 3)
 			$rssPerWidget = [math]::Round(($entry.rssMedian - $baseline.rssMedian) / $entry.count, 1)
 			$cpuPass = if ($cpuPerWidget -le 1) { "PASS" } else { "FAIL" }
-			$rssPass = if ($rssPerWidget -le 80) { "PASS" } else { "FAIL" }
+			# Unknown private bytes (either side of the delta missing) must
+			# never resolve to a PASS or a FAIL - only "unknown" is printed.
+			$privateDataKnown = ($null -ne $entry.privateMedian) -and ($null -ne $baseline.privateMedian)
+			if ($privateDataKnown) {
+				$privatePerWidget = [math]::Round(($entry.privateMedian - $baseline.privateMedian) / $entry.count, 1)
+				$privatePass = if ($privatePerWidget -le 80) { "PASS" } else { "FAIL" }
+				$totalPrivateText = "$($entry.privateMedian) MB private"
+				$privateSummary = "$privatePerWidget MB private bytes ($privatePass, budget <=80MB)"
+			}
+			else {
+				$totalPrivateText = "unknown MB private"
+				$privateSummary = "unknown (no private-bytes data)"
+			}
 			[Logger]::Logger.Log(
-				("N={0}: total {1}% CPU / {2} MB -> per-widget {3}% CPU ({4}, budget <=1%), {5} MB RSS ({6}, budget <=80MB)" -f `
-						$entry.count, $entry.cpuMedian, $entry.rssMedian, $cpuPerWidget, $cpuPass, $rssPerWidget, $rssPass),
+				("N={0}: total {1}% CPU / {2} / {3} MB working set -> per-widget {4}% CPU ({5}, budget <=1%), {6}, {7} MB working set (info only, not budgeted)" -f `
+						$entry.count, $entry.cpuMedian, $totalPrivateText, $entry.rssMedian, $cpuPerWidget, $cpuPass, $privateSummary, $rssPerWidget),
 				"Green")
 		}
 	}
@@ -380,10 +448,11 @@ class WidgetRunPreflight {
 	static [int]$DevServerPort = 1420
 	static [string]$AgentServiceName = "ArcaneUplinkAgent"
 
-	# A `cargo build` of uplink-ui (which `cargo xtask build` is) has no
-	# `tauri/custom-protocol` feature, so it loads `devUrl` instead of
-	# embedded assets. Embedded builds carry Vite's hashed entry chunk path
-	# as an asset key.
+	# Only a bare `cargo build -p uplink-ui` (no `tauri/custom-protocol`
+	# feature) has no embedded frontend and loads `devUrl` instead - both
+	# `cargo xtask build` and `cargo xtask build --release` (item 7-6) pass
+	# that feature and embed the frontend. Embedded builds carry Vite's
+	# hashed entry chunk path as an asset key.
 	static [bool] HasEmbeddedFrontend([string]$uiExe) {
 		try {
 			$bytes = [System.IO.File]::ReadAllBytes($uiExe)
@@ -425,6 +494,122 @@ class WidgetRunPreflight {
 	}
 }
 
+# Enables close-to-tray on a freshly-launched host process via WebView2's
+# Chrome DevTools Protocol (CDP), so the script's own "hide the main window"
+# step (Close-ArcaneUplinkWindowToTray, below) exercises the app's real
+# close-to-tray guard (`ui/src-tauri/src/tray.rs`
+# `register_window_close_guard`) instead of bypassing item 7-1's WebView2
+# `SetIsVisible` fix with a raw window call. Close-to-tray's
+# enabled/confirmed state normally lives in the frontend's persisted
+# `localStorage` (`ui/src/app/store/uiStore.ts`), which this script has no
+# way to seed without driving the UI - so instead it calls the exact Tauri
+# command the Settings toggle calls
+# (`ui/src/app/ipc/client.ts` `setCloseToTrayEnabled` ->
+# `set_close_to_tray_enabled`) directly, via
+# `window.__TAURI_INTERNALS__.invoke(...)` in the main window's own page
+# context (`@tauri-apps/api`'s `invoke()` is a thin wrapper over that global -
+# see `ui/node_modules/@tauri-apps/api/core.js`). WebView2 is told to open
+# the CDP port via the `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` environment
+# variable, set before every host process launch
+# (WidgetProcessController.StartUi) - a documented WebView2/CDP automation
+# technique (used by Playwright's WebView2 support and the `tauri-cdp`
+# template), not a private API.
+class WebViewDevTools {
+	# Arbitrary fixed port: only one uplink-ui host process runs at a time
+	# (WidgetProcessController serialises StopUi/StartUi per N), so nothing
+	# else contends for it.
+	static [int]$Port = 17845
+
+	# Passed via WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS before every host
+	# process launch.
+	static [string] BrowserArguments() {
+		return "--remote-debugging-port=$([WebViewDevTools]::Port)"
+	}
+
+	# The main window's CDP page target - identified by not being a widget
+	# window (`ui/src/app/routes.tsx`: widget windows navigate to
+	# `/widget/:id`, the main window stays at `/`) - or $null if the CDP
+	# port isn't listening yet, or no matching target exists yet (WebView2
+	# subprocess/document creation both take a moment after the host process
+	# starts).
+	static [string] FindMainWindowWebSocketUrl() {
+		try {
+			$targets = Invoke-RestMethod -Uri "http://127.0.0.1:$([WebViewDevTools]::Port)/json" -TimeoutSec 3 -ErrorAction Stop
+			$main = $targets | Where-Object { $_.type -eq "page" -and $_.url -notlike "*/widget/*" } | Select-Object -First 1
+			if ($main) { return $main.webSocketDebuggerUrl }
+			return $null
+		}
+		catch {
+			return $null
+		}
+	}
+
+	# Runs `expression` in the page behind `webSocketUrl` via CDP
+	# `Runtime.evaluate` (awaiting its promise, returned by value) and
+	# returns the decoded response object, or $null on any failure (socket
+	# error, timeout). A 10s deadline covers connect+send+receive together -
+	# the expression itself is a single fast IPC round-trip, never a long
+	# task.
+	static [psobject] Evaluate([string]$webSocketUrl, [string]$expression) {
+		$socket = [System.Net.WebSockets.ClientWebSocket]::new()
+		$cts = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(10))
+		try {
+			$socket.ConnectAsync([uri]$webSocketUrl, $cts.Token).GetAwaiter().GetResult()
+			$request = @{
+				id     = 1
+				method = "Runtime.evaluate"
+				params = @{ expression = $expression; awaitPromise = $true; returnByValue = $true }
+			} | ConvertTo-Json -Depth 6 -Compress
+			$sendBytes = [System.Text.Encoding]::UTF8.GetBytes($request)
+			$socket.SendAsync([ArraySegment[byte]]::new($sendBytes), [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $cts.Token).GetAwaiter().GetResult() | Out-Null
+
+			$buffer = New-Object byte[] 16384
+			$received = New-Object System.Text.StringBuilder
+			do {
+				$result = $socket.ReceiveAsync([ArraySegment[byte]]::new($buffer), $cts.Token).GetAwaiter().GetResult()
+				$received.Append([System.Text.Encoding]::UTF8.GetString($buffer, 0, $result.Count)) | Out-Null
+			} while (-not $result.EndOfMessage)
+
+			return ($received.ToString() | ConvertFrom-Json)
+		}
+		catch {
+			[Logger]::Logger.Log("CDP evaluate against $webSocketUrl failed: $($PSItem.ToString())", "DarkGray")
+			return $null
+		}
+		finally {
+			$cts.Dispose()
+			$socket.Dispose()
+		}
+	}
+
+	# Polls for the CDP port and main-window target, then calls the same
+	# Tauri command the Settings page's close-to-tray toggle calls. Returns
+	# $true only once the Rust side confirms `applied: true`
+	# (`ui/src-tauri/src/tray.rs` `set_close_to_tray_enabled` - `applied` is
+	# false whenever tray icon creation itself failed, in which case no
+	# amount of retrying changes the answer, so this returns $false as soon
+	# as that response is seen rather than retrying out the full timeout).
+	static [bool] EnableCloseToTray([int]$timeoutSeconds) {
+		$expression = "window.__TAURI_INTERNALS__.invoke('set_close_to_tray_enabled', { enabled: true }).then(function(r) { return JSON.stringify(r); })"
+		$deadline = (Get-Date).AddSeconds($timeoutSeconds)
+		while ((Get-Date) -lt $deadline) {
+			$wsUrl = [WebViewDevTools]::FindMainWindowWebSocketUrl()
+			if ($wsUrl) {
+				$response = [WebViewDevTools]::Evaluate($wsUrl, $expression)
+				if ($response -and $response.result -and -not $response.result.exceptionDetails -and $response.result.result.type -eq "string") {
+					$applied = ($response.result.result.value | ConvertFrom-Json).applied
+					if ($applied) { return $true }
+					[Logger]::Logger.Log("set_close_to_tray_enabled returned applied=false - no tray icon was created on this machine, so the close guard can never activate (see ui/src-tauri/src/tray.rs module doc)", "Yellow")
+					return $false
+				}
+			}
+			Start-Sleep -Milliseconds 500
+		}
+		[Logger]::Logger.Log("could not reach the app's IPC bridge over CDP (port $([WebViewDevTools]::Port)) within ${timeoutSeconds}s", "Yellow")
+		return $false
+	}
+}
+
 #endregion Classes
 
 #region Native window hiding
@@ -459,7 +644,7 @@ namespace ArcaneUplinkPerf {
 		[DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
 		[DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
 		[DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
-		[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+		[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
 		// Unowned, titled top-level windows of one process (GW_OWNER = 4).
 		public static List<TopLevelWindow> ForProcess(uint processId) {
@@ -487,21 +672,59 @@ namespace ArcaneUplinkPerf {
 # match must be exact.
 $script:MainWindowTitle = "Arcane Uplink"
 
-# ShowWindow(SW_HIDE) on the host's main window - see the script's own
-# .NOTES for why this, not the app's close-to-tray feature, is used to reach
-# the "hidden to tray" state this measures. Found by exact title, not by
-# Process.MainWindowHandle: that returns the first visible unowned window in
-# Z-order, which is a widget window as soon as one is open, so hiding it
-# left the main window visible (and a widget hidden) for every N > 0.
-function Hide-ArcaneUplinkWindow([int]$ProcessId) {
+# WM_CLOSE, per this script's own .NOTES on why - not a raw
+# ShowWindow(SW_HIDE), which bypasses item 7-1's WebView2 SetIsVisible fix
+# entirely (that fix is only wired into the app's own hide/show paths, one
+# of which is the close-to-tray guard this drives). Found by exact title,
+# not by Process.MainWindowHandle: that returns the first visible unowned
+# window in Z-order, which is a widget window as soon as one is open, so
+# targeting it left the main window untouched (and a widget hidden) for
+# every N > 0.
+$script:WM_CLOSE = 0x0010
+
+# Enables close-to-tray over CDP ([WebViewDevTools]) and posts WM_CLOSE to
+# the main window so `ui/src-tauri/src/tray.rs`'s close guard hides it
+# instead of quitting the app. Returns $true once the window is confirmed
+# hidden (still present, IsWindowVisible false); $false if the main window
+# was never found or close-to-tray could not be enabled within
+# $TimeoutSeconds (the caller measures with the window as-is in that case).
+# Fails the whole script loudly - not just this function - if the process
+# exits after WM_CLOSE instead of hiding: that means close-to-tray reported
+# enabled but the guard did not actually fire, which would otherwise make
+# every subsequent N in this run silently measure a freshly relaunched
+# (never-hidden) window.
+function Close-ArcaneUplinkWindowToTray([int]$ProcessId, [int]$TimeoutSeconds) {
 	Register-ArcaneUplinkPerfNative
-	$main = [ArcaneUplinkPerf.TopLevelWindows]::ForProcess([uint32]$ProcessId) |
-		Where-Object { $_.Title -ceq $script:MainWindowTitle } |
-		Select-Object -First 1
+	$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+
+	$main = $null
+	while (-not $main -and (Get-Date) -lt $deadline) {
+		$main = [ArcaneUplinkPerf.TopLevelWindows]::ForProcess([uint32]$ProcessId) |
+			Where-Object { $_.Title -ceq $script:MainWindowTitle } |
+			Select-Object -First 1
+		if (-not $main) { Start-Sleep -Milliseconds 500 }
+	}
 	if (-not $main) { return $false }
-	# SW_HIDE = 0
-	[ArcaneUplinkPerf.TopLevelWindows]::ShowWindow($main.Handle, 0) | Out-Null
-	return $true
+
+	$remaining = [math]::Max(1, [int](($deadline - (Get-Date)).TotalSeconds))
+	if (-not [WebViewDevTools]::EnableCloseToTray($remaining)) {
+		[Logger]::Logger.Log("close-to-tray could not be enabled via CDP - skipping WM_CLOSE (it would quit the app instead of hiding it) and measuring with the main window as-is", "Yellow")
+		return $false
+	}
+
+	[ArcaneUplinkPerf.TopLevelWindows]::PostMessage($main.Handle, $script:WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+
+	while ((Get-Date) -lt $deadline) {
+		if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
+			[ScriptControl]::StopOnFailure("uplink-ui (PID $ProcessId) exited after WM_CLOSE instead of hiding to the tray - close-to-tray reported enabled but the close guard did not fire (see ui/src-tauri/src/tray.rs register_window_close_guard)")
+		}
+		$stillMain = [ArcaneUplinkPerf.TopLevelWindows]::ForProcess([uint32]$ProcessId) |
+			Where-Object { $_.Title -ceq $script:MainWindowTitle } |
+			Select-Object -First 1
+		if ($stillMain -and -not $stillMain.Visible) { return $true }
+		Start-Sleep -Milliseconds 300
+	}
+	return $false
 }
 
 # Titles and visibility of the host's top-level windows, recorded with each
@@ -593,14 +816,9 @@ try {
 				[ScriptControl]::StopOnFailure("uplink-ui did not appear within 30s after launch (N=$count)")
 			}
 
-			$hidden = $false
-			$hideDeadline = (Get-Date).AddSeconds(15)
-			while (-not $hidden -and (Get-Date) -lt $hideDeadline) {
-				$hidden = Hide-ArcaneUplinkWindow $sampler.HostProcessId
-				if (-not $hidden) { Start-Sleep -Milliseconds 500 }
-			}
+			$hidden = Close-ArcaneUplinkWindowToTray $sampler.HostProcessId 30
 			if (-not $hidden) {
-				[Logger]::Logger.Log("could not find the main window to hide within 15s - measuring with it as-is", "Yellow")
+				[Logger]::Logger.Log("could not hide the main window via close-to-tray within 30s - measuring with it as-is", "Yellow")
 			}
 
 			Start-Sleep -Seconds $SettleSeconds

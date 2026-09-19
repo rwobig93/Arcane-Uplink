@@ -219,7 +219,11 @@ impl ResourceSampler for FastSampler {
         ResourceCapabilities::default()
     }
 
-    fn sample(&mut self, _settings: &ResourceSettings) -> Result<ResourceSnapshot, SourceError> {
+    fn sample(
+        &mut self,
+        _settings: &ResourceSettings,
+        _gather_processes: bool,
+    ) -> Result<ResourceSnapshot, SourceError> {
         Ok(ResourceSnapshot {
             ts_unix_ms: (uplink_core::time::now().unix_timestamp_nanos() / 1_000_000) as i64,
             cpu: CpuStats {

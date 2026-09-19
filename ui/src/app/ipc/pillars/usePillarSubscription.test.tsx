@@ -9,7 +9,9 @@ import { usePillarSubscription } from "./usePillarSubscription";
 type ResourcesEvent = PillarTypes["resources"]["event"];
 type ResourcesMessage = PillarMessage<ResourcesEvent>;
 
-const TOPIC: PillarTypes["resources"]["topic"] = { Snapshot: { interval_ms: 1000 } };
+const TOPIC: PillarTypes["resources"]["topic"] = {
+  Snapshot: { interval_ms: 1000, include_processes: true },
+};
 
 // Hooks never inspect event payloads, so a partial snapshot is enough.
 function snapshot(totalPct: number): ResourcesEvent {
@@ -94,7 +96,10 @@ describe("usePillarSubscription", () => {
   it("resubscribes when the topic changes", async () => {
     const bridge = mockBridge();
     const { rerender } = renderHook(
-      ({ interval }) => usePillarSubscription("resources", { Snapshot: { interval_ms: interval } }),
+      ({ interval }) =>
+        usePillarSubscription("resources", {
+          Snapshot: { interval_ms: interval, include_processes: true },
+        }),
       { initialProps: { interval: 1000 } },
     );
     await waitFor(() => expect(bridge.channels).toHaveLength(1));

@@ -30,7 +30,7 @@ pnpm -C ui install --frozen-lockfile
 cargo xtask build
 ```
 
-Runs `cargo build --workspace` then `pnpm -C ui build`
+Runs `cargo build --workspace`, then `pnpm -C ui build`, then `cargo build -p uplink-ui --features tauri/custom-protocol`, so the resulting `uplink-ui` exe embeds the frontend instead of loading the Vite dev server URL
 
 Add `--release` to also build with the agent's `https-checks` feature (HTTP/TLS service checks), which release builds always enable; a plain build stays default-featured so it needs no C toolchain
 

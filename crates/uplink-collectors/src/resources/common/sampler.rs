@@ -19,7 +19,15 @@ pub trait ResourceSampler: Send {
 
     /// One snapshot. Must only refresh what `settings` asks for (top-N
     /// processes, GPU/SMART toggles) - never the full process table.
-    fn sample(&mut self, settings: &ResourceSettings) -> Result<ResourceSnapshot, SourceError>;
+    /// `gather_processes` is `false` when no current subscriber wants
+    /// `top_processes` (item 7-3); implementations must skip process
+    /// enumeration entirely in that case rather than gather and discard it,
+    /// and return an empty `top_processes`.
+    fn sample(
+        &mut self,
+        settings: &ResourceSettings,
+        gather_processes: bool,
+    ) -> Result<ResourceSnapshot, SourceError>;
 
     /// On-demand process table, refreshing only the returned rows' details.
     fn processes(

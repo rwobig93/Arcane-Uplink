@@ -75,7 +75,22 @@ pub enum Response {
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub enum Topic {
     /// Periodic snapshot pushes (first push is immediate).
-    Snapshot { interval_ms: u32 },
+    Snapshot {
+        interval_ms: u32,
+        /// Whether pushed snapshots should include `top_processes`. Enumerating
+        /// processes is the most expensive part of a sample, so a subscriber
+        /// that only reads other fields (e.g. the widget feed, item 7-3) can
+        /// opt out; the runtime skips the process table while every active
+        /// subscription has this `false`. `#[serde(default)]` keeps legacy
+        /// subscribers (no field on the wire) getting the process table they
+        /// always got.
+        #[serde(default = "default_include_processes")]
+        include_processes: bool,
+    },
+}
+
+const fn default_include_processes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -531,8 +546,31 @@ mod tests {
         ] {
             assert_round_trip(&response);
         }
-        assert_round_trip(&Topic::Snapshot { interval_ms: 1_000 });
+        assert_round_trip(&Topic::Snapshot {
+            interval_ms: 1_000,
+            include_processes: true,
+        });
+        assert_round_trip(&Topic::Snapshot {
+            interval_ms: 1_000,
+            include_processes: false,
+        });
         assert_round_trip(&Event::Snapshot(Box::new(snapshot())));
+    }
+
+    /// A subscriber that predates `include_processes` (or any caller that
+    /// just omits it) must still get the process table it always got -
+    /// `#[serde(default)]` keeps that JSON shape decodable.
+    #[test]
+    fn legacy_snapshot_topic_without_include_processes_defaults_to_true() {
+        let legacy = serde_json::json!({ "Snapshot": { "interval_ms": 1_000 } });
+        let topic: Topic = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            topic,
+            Topic::Snapshot {
+                interval_ms: 1_000,
+                include_processes: true,
+            }
+        );
     }
 
     #[test]

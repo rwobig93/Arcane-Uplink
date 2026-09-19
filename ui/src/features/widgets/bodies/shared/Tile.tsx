@@ -1,7 +1,10 @@
 import { useMemo } from "react";
 import type uPlot from "uplot";
 
-import { TimeSeries } from "../../../../design";
+// Imported by path (not the `../../../../design` barrel) so this widget
+// window's script never statically pulls in the design system's effects
+// layer (OGL) - see item 7-5.
+import { TimeSeries, type TimeSeriesSeries } from "../../../../design/components/TimeSeries";
 import {
   useSparklineBuffer,
   type SparklinePoint,
@@ -39,13 +42,19 @@ export function Tile({ tile, ts, size }: TileProps) {
   );
   const buffer = useSparklineBuffer(point, SPARKLINE_WINDOW_MS);
   const color = tileGroupColor(tile.group);
+  // Stable identity across data updates - see TimeSeries.tsx, which rebuilds its uPlot chart
+  // whenever `series` changes; only `data` should change on every tick.
+  const series = useMemo<TimeSeriesSeries[]>(
+    () => [{ label: tile.label, color }],
+    [tile.label, color],
+  );
 
   return (
     <div className={`au-widget-tile au-widget-tile--${size}`} style={{ borderColor: color }}>
       <span className="au-widget-tile__label">{tile.label}</span>
       <TimeSeries
         data={sparklineData(buffer)}
-        series={[{ label: tile.label, color }]}
+        series={series}
         height={size === "full" ? 32 : 18}
         empty={buffer.length < 2}
         emptyMessage=""

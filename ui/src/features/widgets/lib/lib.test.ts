@@ -6,9 +6,9 @@ import type { WidgetFeedMessage } from "./types";
 
 describe("WidgetBudget", () => {
   it("scales the per-widget budget with the number of open widgets", () => {
-    expect(WidgetBudget.estimate(0)).toEqual({ rssMb: 0, cpuPct: 0 });
-    expect(WidgetBudget.estimate(3)).toEqual({ rssMb: 240, cpuPct: 3 });
-    expect(WidgetBudget.estimate(-1)).toEqual({ rssMb: 0, cpuPct: 0 });
+    expect(WidgetBudget.estimate(0)).toEqual({ memoryMb: 0, cpuPct: 0 });
+    expect(WidgetBudget.estimate(3)).toEqual({ memoryMb: 240, cpuPct: 3 });
+    expect(WidgetBudget.estimate(-1)).toEqual({ memoryMb: 0, cpuPct: 0 });
   });
 });
 

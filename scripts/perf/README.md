@@ -14,7 +14,7 @@ Budgets under test:
 | UI hidden / tray | <=1% CPU |
 | Store writer, 2000 series/s | <=2% CPU |
 | Database growth at default retention | <=500MB |
-| Widget, per open widget (item 6-17) | <=80MB RSS, <=1% of one core at a 1s update |
+| Widget, per open widget (item 6-17) | <=80MB private bytes delta, <=1% of one core at a 1s update |
 
 ## Scripts
 
@@ -109,23 +109,27 @@ Unlike the UI-wide budgets above, this one **can** be driven end to end - the
 input is a config file, not clicking through the app:
 
 ```powershell
-pnpm --dir ui tauri build --no-bundle   # embeds the frontend; cargo xtask build does not
+pnpm --dir ui tauri build --no-bundle   # or `cargo xtask build --release` - both embed the
+                                         # frontend into target/release/uplink-ui.exe
 cargo xtask agent   # or let the script start its own scratch one automatically
 powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind full -Mode window -Counts 0,1,2,4 -Repeats 3"
 ```
 
-The UI exe must embed its frontend: a plain `cargo build` of `uplink-ui` (which is what
-`cargo xtask build` runs) has no `tauri/custom-protocol` feature and loads
-`http://localhost:1420`, so without a running dev server every window is an error page
-and no widget is rendered. The script refuses to run in that state. A release UI also
-only trusts a SYSTEM/Administrators agent, so from a non-elevated shell with no
+The UI exe must embed its frontend: only a bare `cargo build -p uplink-ui` (no
+`tauri/custom-protocol` feature) loads `http://localhost:1420`, so without a running dev
+server every window is an error page and no widget is rendered - `cargo xtask build`
+(item 7-6) embeds the frontend too, but into `target/debug/uplink-ui.exe`; this script
+prefers `target/release`. The script refuses to run against a non-embedded exe. A release
+UI also only trusts a SYSTEM/Administrators agent, so from a non-elevated shell with no
 `ArcaneUplinkAgent` service the widget feed runs the in-process fallback collectors
 inside `uplink-ui` - the script warns and records `expectedFeedRoute` in the JSON.
 
 Each sampling window also records a per-process breakdown (`processes`: host exe plus
 every WebView2 process by `--type=` role - browser, gpu-process, renderer, utility
-sub-type) and which app windows were visible (`windows`), so a cost can be attributed
-to the host, the renderer or the GPU process.
+sub-type - with its CPU, working-set RSS and private bytes) and which app windows were
+visible (`windows`), so a cost can be attributed to the host, the renderer or the GPU
+process. Private bytes is what the memory budget is measured against (see below), not
+working-set RSS.
 
 Pass `-Counts` as a real PowerShell array (inside a `-Command` script block, as above,
 or typed directly at a PowerShell prompt) - `-File scripts/perf/Measure-WidgetPerf.ps1
@@ -135,14 +139,22 @@ four-element array.
 
 For each widget count N it backs up the real `<app config dir>/widgets.json`
 (`ui/src-tauri/src/widgets/config.rs`), writes N widgets of `-Kind`/`-Mode`, restarts
-`uplink-ui`, hides the main window (`ShowWindow(SW_HIDE)` on its native handle, not the
-app's own close-to-tray feature - equivalent for this measurement, see the script's
-`.NOTES`), samples the whole process tree's total CPU/RSS, and reports
-`(total(N) - total(0)) / N` as the per-widget cost against the 80 MB/1%-of-one-core
-budget (`docs/performance/budget-verification.md`'s "Widget budget" section). The
-operator's original `widgets.json` is always restored afterwards, and every process this
-script starts (`uplink-ui`, its WebView2 children, and a scratch agent if it started one)
-is stopped before it exits, including on failure.
+`uplink-ui`, hides the main window via the app's own close-to-tray path (item 7-1's
+WebView2 `SetIsVisible` fix only applies there - a raw `ShowWindow(SW_HIDE)` would bypass
+it): it enables close-to-tray over WebView2's CDP debugging port, then posts `WM_CLOSE`
+to the window so `ui/src-tauri/src/tray.rs`'s close guard hides it, failing loudly if the
+app exits instead (see the script's `.NOTES`). It then samples the whole process tree's
+total CPU, private bytes and working set,
+and reports `(total(N) - total(0)) / N` as the per-widget cost against the
+80MB/1%-of-one-core budget (`docs/performance/budget-verification.md`'s "Widget budget"
+section). Private bytes (each process's own memory, summed across the host and every
+WebView2 process) is the pass/fail metric; working-set RSS is printed alongside as
+information only, because WebView2 shares its browser/GPU processes' working set across
+every window in the same app, so an amortised RSS number is not attributable to one
+widget the way private bytes is. The operator's original `widgets.json` is always
+restored afterwards, and every process this script starts (`uplink-ui`, its WebView2
+children, and a scratch agent if it started one) is stopped before it exits, including
+on failure.
 
 `-Kind` is `full`, `compact-horizontal` or `compact-vertical`
 (`ui/src/features/widgets/registry/`); `-Mode` is `window`, `always-on-top` or

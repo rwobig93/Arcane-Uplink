@@ -178,11 +178,11 @@ impl WidgetWindowHost for TauriWindowHost {
 
     fn set_visible(&self, id: &str, visible: bool) {
         if let Some(window) = self.window(id) {
-            let _ = if visible {
-                window.show()
+            if visible {
+                crate::webview_visibility::WindowVisibility::show(&window);
             } else {
-                window.hide()
-            };
+                crate::webview_visibility::WindowVisibility::hide(&window);
+            }
         }
     }
 

@@ -4,6 +4,7 @@ mod ipc;
 mod notifications;
 mod platform;
 mod tray;
+mod webview_visibility;
 mod widgets;
 
 use tauri::Manager;
@@ -19,7 +20,7 @@ pub fn run() {
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
+                webview_visibility::WindowVisibility::show(&window);
                 let _ = window.set_focus();
             }
             widgets::on_main_shown(app);

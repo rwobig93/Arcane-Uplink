@@ -148,14 +148,14 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
+                            crate::webview_visibility::WindowVisibility::show(&window);
                             let _ = window.set_focus();
                         }
                         crate::widgets::on_main_shown(app);
                     }
                     "hide" => {
                         if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.hide();
+                            crate::webview_visibility::WindowVisibility::hide(&window);
                         }
                         crate::widgets::on_main_hidden(app);
                     }
@@ -216,7 +216,7 @@ fn register_window_close_guard(app: &tauri::App) {
             let state = app_handle.state::<TrayState>();
             if state.close_to_tray_enabled.load(Ordering::Relaxed) {
                 api.prevent_close();
-                let _ = window_for_hide.hide();
+                crate::webview_visibility::WindowVisibility::hide(&window_for_hide);
                 crate::widgets::on_main_hidden(&app_handle);
             }
         }

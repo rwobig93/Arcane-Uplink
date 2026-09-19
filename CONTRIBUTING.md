@@ -67,7 +67,7 @@ same result:
 
 | Script | xtask command | What it runs |
 |---|---|---|
-| `scripts/build.{ps1,sh}` | `cargo xtask build` | `cargo build --workspace` + `pnpm --dir ui build` |
+| `scripts/build.{ps1,sh}` | `cargo xtask build` | `cargo build --workspace` + `pnpm --dir ui build` + `cargo build -p uplink-ui --features tauri/custom-protocol` (embeds the frontend, so the `uplink-ui` exe never loads the Vite dev server URL) |
 | `scripts/test.{ps1,sh}` | `cargo xtask test` | `cargo test --workspace` + `pnpm --dir ui test` |
 | `scripts/lint.{ps1,sh}` | `cargo xtask lint` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo deny check licenses`, `pnpm --dir ui lint`, `pnpm --dir ui format:check`, `pnpm --dir ui license:check` |
 | `scripts/typecheck.{ps1,sh}` | `cargo xtask typecheck` | `pnpm --dir ui typecheck` (`tsc --noEmit`) |

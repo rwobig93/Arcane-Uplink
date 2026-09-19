@@ -1,6 +1,22 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, vi } from "vitest";
+import { cleanup, configure } from "@testing-library/react";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+
+/**
+ * `App.tsx`'s `AppShell` and every route in `ui/src/app/routes.tsx` are
+ * `React.lazy`-loaded (item 7-5), so the first render of `<App>` in a given
+ * test file has to wait on a real dynamic `import()` (module transform +
+ * evaluation) before its content replaces `RouteFallback`. Testing
+ * Library's default `findBy*`/`waitFor` timeout (1000ms) is tuned for
+ * synchronous-ish UI updates, not cold module loads - under `vitest run`'s
+ * full-suite worker parallelism that cold load can occasionally exceed
+ * 1000ms even though it always resolves well within a few seconds. Raise
+ * the default so those awaits wait for the real work instead of racing it;
+ * this doesn't weaken any assertion, it just gives legitimate async work
+ * enough time to finish.
+ */
+configure({ asyncUtilTimeout: 5000 });
 
 /**
  * jsdom has no WebGL, so the design system's `EffectsLayer` (real OGL/WebGL
@@ -78,6 +94,26 @@ beforeEach(() => {
   mockIPC((cmd) => defaultIpcHandler(cmd));
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // Testing Library auto-registers its own `afterEach(cleanup)` the moment a
+  // test file imports `@testing-library/react`, but hooks registered from
+  // `setupFiles` (this file) turn out to run *before* a test file's own
+  // per-file hooks regardless of relative registration order (verified
+  // empirically - it's not a plain LIFO stack across the two scopes). Left
+  // implicit, that means `clearMocks()` below would already have deleted
+  // `window.__TAURI_EVENT_PLUGIN_INTERNALS__`/`window.__TAURI_INTERNALS__
+  // .invoke` by the time components actually unmount, so any hook that
+  // calls the real Tauri `unlisten()` from its effect cleanup (e.g.
+  // `onConnectionStatus`, `useWidgetFeed`) throws "... is not a function" as
+  // an unhandled rejection. Call `cleanup()` explicitly first so unmounts -
+  // and their effect cleanups - always run while the mocks are still live;
+  // Testing Library's own auto-cleanup then simply finds nothing left to
+  // unmount.
+  cleanup();
+  // A `listen()` call that was still in flight at unmount time resolves its
+  // promise a tick or two later and calls the real `unlisten()` then (see
+  // each hook's `cancelled` guard) - flush the microtask queue so that
+  // still lands against live mocks before `clearMocks()` runs.
+  await new Promise((resolve) => setTimeout(resolve, 0));
   clearMocks();
 });

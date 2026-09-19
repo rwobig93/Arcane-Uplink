@@ -78,15 +78,58 @@ impl Xtask {
     /// `cargo xtask build`/`cargo build` stays default-featured, so local
     /// dev and CI keep working without a C toolchain (see
     /// `crates/uplink-collectors/Cargo.toml`'s doc comment on the feature).
+    ///
+    /// After the usual `--workspace` compile check and frontend build, also
+    /// rebuilds `uplink-ui` alone with `tauri/custom-protocol` on, so
+    /// `cargo xtask build` never produces the "every window is an error
+    /// page" exe a plain `cargo build -p uplink-ui` does: without
+    /// `custom-protocol`, `tauri::generate_context!()` treats the build as
+    /// dev and the exe loads `build.devUrl` (`http://localhost:1420`,
+    /// `ui/src-tauri/tauri.conf.json`) instead of the embedded frontend - see
+    /// `tauri` 2.11.5's `build.rs` (`dev = !custom_protocol`) and
+    /// `tauri-build` 2.6.3's `is_dev()`. `ui/src-tauri/Cargo.toml` has no
+    /// project-level `custom-protocol = ["tauri/custom-protocol"]`
+    /// passthrough feature (the usual `create-tauri-app` scaffold's `DO NOT
+    /// REMOVE!!` feature), so the dependency's feature is named directly via
+    /// cargo's `<dep>/<feature>` command-line syntax instead. `pnpm build`
+    /// (into `ui/dist`) runs before this step because
+    /// `generate_context!()` embeds `frontendDist` into the binary at
+    /// compile time - building the frontend after would embed whatever
+    /// `ui/dist` happened to already contain, stale or missing, rather than
+    /// what was just built.
+    ///
+    /// This final step is a separate `-p uplink-ui` build - not folded into
+    /// the `--workspace` one above by just always passing
+    /// `--features tauri/custom-protocol` - because `xtask` is itself a
+    /// workspace member: `cargo xtask build` runs as `cargo run --package
+    /// xtask`, and a `--workspace` build with a feature set that differs
+    /// from the one `cargo run` just built `xtask`'s own exe with makes
+    /// cargo try to relink `target/{debug,release}/xtask.exe` while this
+    /// process is still running it, which fails on Windows with "Access is
+    /// denied" (the same reason `agent` runs its copy from
+    /// `target/dev-agent/`, not `target/debug/`, above). `-p uplink-ui`
+    /// excludes `xtask` from its unit graph entirely, so no such conflict is
+    /// possible regardless of which features differ.
     fn build(&self, release: bool) -> Result<()> {
         self.stage_sidecar(release, None)?;
-        let mut args: Vec<&str> = vec!["build", "--workspace"];
+        let mut workspace_args: Vec<&str> = vec!["build", "--workspace"];
         if release {
-            args.extend(["--release", "--features", "uplink-agent/https-checks"]);
+            workspace_args.extend(["--release", "--features", "uplink-agent/https-checks"]);
         }
-        self.cargo(&args)?;
+        self.cargo(&workspace_args)?;
         self.pnpm(&["install", "--frozen-lockfile"])?;
-        self.pnpm(&["build"])
+        self.pnpm(&["build"])?;
+        let mut ui_args: Vec<&str> = vec![
+            "build",
+            "-p",
+            "uplink-ui",
+            "--features",
+            "tauri/custom-protocol",
+        ];
+        if release {
+            ui_args.push("--release");
+        }
+        self.cargo(&ui_args)
     }
 
     /// `all_features`: additionally runs `cargo test --workspace
@@ -1196,7 +1239,7 @@ fn print_usage() {
     eprintln!(
         "cargo xtask <command>\n\n\
          Commands:\n  \
-         build [--release]    cargo build --workspace + pnpm --dir ui build; --release also builds uplink-agent with its https-checks feature on\n  \
+         build [--release]    cargo build --workspace + pnpm --dir ui build + cargo build -p uplink-ui --features tauri/custom-protocol (embeds the frontend, so the exe never loads the dev server URL); --release also builds uplink-agent with its https-checks feature on\n  \
          test [--all-features]   cargo test --workspace + pnpm --dir ui test; --all-features additionally runs `cargo test --workspace --all-features` (needs a C toolchain - see CONTRIBUTING.md)\n  \
          lint         fmt --check, clippy -D warnings, cargo deny check (advisories/bans/licenses/sources), eslint, prettier --check, JS license check\n  \
          typecheck    pnpm --dir ui typecheck (tsc --noEmit)\n  \

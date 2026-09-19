@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import App from "../App";
 
 describe("App", () => {
-  it("renders the Overview placeholder without throwing", async () => {
+  it("renders the Overview dashboard without throwing", async () => {
     render(<App />);
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
   });
