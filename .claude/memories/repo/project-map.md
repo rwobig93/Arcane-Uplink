@@ -4,87 +4,87 @@ Format: `path - what lives here / when to look here`.
 
 ## Areas
 - `README.md` - project readme.
-- `temp/research/` - research findings backing the plan (features, platform mechanisms, caveats, UI stack).
-- `temp/todo/` - active plan items; start at `00-overview.md`.
-- `temp/finished/` - completed plan items.
-- `docs/architecture/contracts.md` - authoritative file ownership, frozen shared contracts, append-only rules for parallel work.
-- `Cargo.toml` - workspace root; `[workspace.dependencies]` shared versions. Never edit for a single item's own dep needs - see `CONTRIBUTING.md` "Parallel work rules".
 - `.cargo/config.toml` - `cargo xtask` alias.
-- `rust-toolchain.toml`, `.rustfmt.toml`, `.clippy.toml`, `deny.toml` - shared Rust toolchain/lint/licence config.
-- `xtask/` - `cargo xtask` entry for build/test/lint/typecheck/dev/license/checksums/agent-install/docker-cargo/gen-ts/stage-sidecar/smoke/test-network-linux/test-installs-linux/test-reachability-netns/build-ebpf; `gen-ts` sets `TS_RS_LARGE_INT=number` and fails if `bigint` leaks into output; `stage-sidecar` builds+copies the `uplink-agent` externalBin sidecar, called by lint/test/dev/build.
-- `scripts/` - thin ps1/sh wrappers over xtask plus geoip update scripts.
+- `.github/workflows/` - CI matrix plus per-OS release workflows (`release-windows.yml`, `release-linux.yml`); old `release.yml` retired.
+- `.github/workflows/release-linux.yml` - Linux release: deb/rpm/AppImage, agent tarball, checksums, provenance attestation.
+- `.github/workflows/release-windows.yml` - Windows release: NSIS bundle, checksums, provenance attestation.
+- `assets/geoip/` - runtime location for downloaded mmdb files (never committed).
+- `cargo xtask checkpoint-db <path>` - WAL checkpoint helper used by the perf harness so row counts and file growth are readable.
+- `Cargo.toml` - workspace root; `[workspace.dependencies]` shared versions. Never edit for a single item's own dep needs - see `CONTRIBUTING.md` "Parallel work rules".
+- `CONTRIBUTING.md` - parallel work rules, tooling choices.
+- `crates/uplink-agent/` - privileged agent binary: authz tiers, polkit, dispatch/PillarService, Windows service + systemd host, logging.
+- `crates/uplink-agent/dist/linux/` - systemd unit, polkit policy and rules.
+- `crates/uplink-agent/src/alerts/` - alert rules engine, lifecycle, actions dispatcher, notifiers, secrets, pillar event fan-in, local-clock quiet hours (jiff). `channel_contract.rs` holds `WriteOnlyChannelFields` (Read-tier redaction of ntfy topic, SMTP username, server URL paths via `*_set` flags); test in `crates/uplink-agent/tests/alert_channel_redaction.rs`. `channel_cipher.rs` encrypts those fields at rest (XChaCha20-Poly1305, `enc:v1:` envelope, key in SecretStore); test `crates/uplink-agent/tests/alert_channel_encryption.rs`.
+- `crates/uplink-agent/src/local_api/` - loopback-only read-tier REST API, bearer token, disabled by default; threat model in `docs/security/local-api-threat-model.md`.
+- `crates/uplink-agent/src/runtime/{local_api.rs,read_source.rs}` - local REST API lifecycle (listener stop awaits abort) and the read-tier pillar read source; `alerts` deliberately not exposed.
+- `crates/uplink-agent/src/runtime/` - shared agent Runtime (console/systemd/Windows service), per-OS pillar registration, PillarBackend adapter, store persistence adapters, settings, rollup/retention scheduling.
+- `crates/uplink-agent/src/runtime/reports.rs` - renders incident reports (HTML + PDF) from the store record; excludes service check URLs by design.
+- `crates/uplink-agent/tests/fatal_startup_error_logging.rs` - proves fatal startup errors reach `uplink-agent-fatal.log` (tracing guard is already dropped by then, so stderr alone vanishes when launched hidden).
+- `crates/uplink-agent/tests/metric_sink_batching.rs` - per-tick batched sample writes: count, order, same-key last-wins, failed-batch health.
+- `crates/uplink-agent/tests/read_tier_url_redaction.rs` - proves check URLs never leave in full over IPC or the local REST API.
+- `crates/uplink-agent/tests/runtime_wiring.rs` - end-to-end runtime integration test (pillars registered, persistence, alert fan-in, shutdown).
+- `crates/uplink-collectors/` - per-pillar collectors in `<pillar>/{common,windows,linux}`; `src/service.rs` is the pillar service seam (PillarBackend, PillarParts, PillarBuildContext).
+- `crates/uplink-collectors/src/<pillar>/common/` - OS-agnostic contracts and logic per pillar; do not edit from OS items.
+- `crates/uplink-collectors/src/reachability/checks/` - HTTP/TLS/DNS/TCP check execution (HTTP+TLS behind the default-off `https-checks` feature).
+- `crates/uplink-collectors/src/reachability/checks/url_contract.rs` - `WriteOnlyUrl`: check URLs redacted at Read tier, `url_set` keeps the stored value on edit.
+- `crates/uplink-collectors/src/reachability/common/analysis.rs` - path analysis, drop localisation, incident summaries.
+- `crates/uplink-collectors/src/reachability/common/limits.rs` - `ProbeLimits`: target count, ping count, hop count, interval and timeout bounds; refused with BadRequest, never clamped.
+- `crates/uplink-collectors/src/reachability/consent.rs` - single source of truth for reachability Configure consent classification (agent `authz.rs` delegates here).
+- `crates/uplink-collectors/src/resources/windows/pawnio/` - PawnIO detection, IOCTL transport, Intel MSR / AMD SMN CPU temperature readers; wired into `resources/windows/sampler.rs`.
+- `crates/uplink-collectors/tests/fixtures/installs/` - install tracker fixtures (Windows reliability event XML, Linux package DB samples).
+- `crates/uplink-collectors/tests/resources_service.rs` - collector health accuracy: health must not claim "not started" while writes succeed, nor "healthy" after stop.
 - `crates/uplink-core/` - cross-cutting domain types: Collector trait/registry, AppIdentity, Action/ActionHandler, PermissionTier.
 - `crates/uplink-core/src/checks/` - service check condition DSL: lexer, recursive-descent parser, typed AST, evaluator.
 - `crates/uplink-core/src/export/` + `reports/` - CSV/JSON export and deterministic HTML and PDF incident reports (`reports/pdf.rs`, pdf-writer, base-14 fonts, byte-identical output).
-- `crates/uplink-collectors/src/reachability/checks/` - HTTP/TLS/DNS/TCP check execution (HTTP+TLS behind the default-off `https-checks` feature).
-- `crates/uplink-agent/src/local_api/` - loopback-only read-tier REST API, bearer token, disabled by default; threat model in `docs/security/local-api-threat-model.md`.
+- `crates/uplink-core/src/net_guard/` - shared SSRF/URL guard (address classification, policy, URL validation) used by alert notifiers and service checks.
+- `crates/uplink-ebpf/` - Linux eBPF programs, dual MIT OR GPL-2.0, excluded from workspace.
+- `crates/uplink-enrich/` - GeoIP (DB-IP Lite/GeoLite2 mmdb), rDNS cache, bogon classification, DB updater.
 - `crates/uplink-proto/` - IPC envelope, MessagePack framing, handshake, tier-namespaced pillar commands; `src/transport/` named pipe + Unix socket with DACL/peer-cred checks.
 - `crates/uplink-store/` - SQLite store: migrations, batched single writer, rollup/retention jobs, LTTB queries, per-pillar repos in `src/repos/` (settings, metrics, installs, network, probes, alerts); API table in `temp/finished/2-12-store-pillar-repositories.md`.
-- `crates/uplink-collectors/` - per-pillar collectors in `<pillar>/{common,windows,linux}`; `src/service.rs` is the pillar service seam (PillarBackend, PillarParts, PillarBuildContext).
-- `crates/uplink-collectors/src/reachability/common/analysis.rs` - path analysis, drop localisation, incident summaries.
-- `crates/uplink-collectors/src/reachability/consent.rs` - single source of truth for reachability Configure consent classification (agent `authz.rs` delegates here).
-- `crates/uplink-collectors/src/reachability/common/limits.rs` - `ProbeLimits`: target count, ping count, hop count, interval and timeout bounds; refused with BadRequest, never clamped.
-- `crates/uplink-core/src/net_guard/` - shared SSRF/URL guard (address classification, policy, URL validation) used by alert notifiers and service checks.
-- `crates/uplink-collectors/src/resources/windows/pawnio/` - PawnIO detection, IOCTL transport, Intel MSR / AMD SMN CPU temperature readers; wired into `resources/windows/sampler.rs`.
-- `docs/pawnio-licensing.md` - PawnIO licensing boundary (separate driver, user-downloaded LGPL modules, IOCTL-only).
-- `crates/uplink-enrich/` - GeoIP (DB-IP Lite/GeoLite2 mmdb), rDNS cache, bogon classification, DB updater.
-- `crates/uplink-agent/` - privileged agent binary: authz tiers, polkit, dispatch/PillarService, Windows service + systemd host, logging.
-- `crates/uplink-agent/dist/linux/` - systemd unit, polkit policy and rules.
-- `crates/uplink-ebpf/` - Linux eBPF programs, dual MIT OR GPL-2.0, excluded from workspace.
-- `ui/` - Tauri 2 + React 19 + TypeScript + Vite app (pnpm-managed), scaffolded via `create-tauri-app`.
-  - `ui/src-tauri/` - Tauri Rust shell crate, package name `uplink-ui`, IS a root workspace member.
-  - `ui/src-tauri/src/ipc/` - UI-side IPC client and Tauri commands/events.
-  - `ui/src-tauri/src/ipc/pillars/` - `PillarRouter`: pillar_request/subscribe/unsubscribe/mode commands, tier checks, agent vs in-process degraded fallback (`fallback.rs`).
-  - `ui/src/app/ipc/pillars/` - typed `PillarClient` plus `usePillarQuery`/`usePillarSubscription` hooks for phase 3 features; API summary in `temp/finished/2-11-ui-pillar-bridge.md`.
-  - `ui/src/app/ipc/pillars/generated/` - TypeScript bindings generated from `uplink-proto` by `cargo xtask gen-ts` (one `.ts` per type, one dir per proto module, namespaced `index.ts` barrels); do not hand-edit, regenerate instead.
-  - `ui/src/app/routes.tsx` - route table, append-only.
-  - `ui/src/features/<feature>/` - one dir per pillar (overview, resources, installs, network, reachability, alerts, settings), each with a placeholder `index.tsx`; owned exclusively by that feature's phase-3 item once implemented.
-  - `ui/src/features/network/` - live per-app table, per-host view, history, first-seen feed, home-location store/banner, lazy `NetworkMap` (MapLibre + deck.gl interleaved, offline Natural Earth basemap).
-  - `ui/src/features/network/lib/mapEndpoints.ts` - live flows to geolocated map points (drops endpoints missing coordinates, never plots 0,0).
-  - `ui/src/features/installs/` - inventory (virtualised) and timeline tabs, reliability overlay, CSV/JSON export via the design-system `ExportButtons`.
-  - `ui/src/design/components/ExportButtons/csvExport.ts` - shared `ExportTable`/`triggerDownload` CSV+JSON dialect (CRLF, quote-on-demand, unknown as empty/`null` never `0`, formula-injection guard) used by both installs and reachability's feature-owned row-shaping (`installs/lib/{inventory,timeline}Export.ts`, `reachability/lib/export.ts`); paired with `ExportButtons`.
-  - `ui/src/features/resources/` - overview HUD, CPU heatmap (2D canvas), history charts with range picker, process table/tree, temps and PSI panels.
-  - `ui/src/features/reachability/` - target manager, status board, hop table, lazy `PathGraph` (xyflow), latency history, incident log; `lib/pathLayout.ts` is the pure ECMP layout; 5-2 extension points: `TargetFormModal.extraFields`, `IncidentLog.rowActions`.
-  - `ui/src/features/reachability/lib/incidentReport.ts` + `components/IncidentReportActions.tsx` - incident report export (HTML/PDF) via the agent, replacing the old JSON stop-gap.
-  - `ui/src/features/alerts/` - active/history alert lists with ack/snooze, rule editor, action registry (Notify only), channel config with test-send, global quiet hours. `components/WriteOnlyField.tsx` keeps stored write-only values unless replaced.
-  - `ui/src/features/settings/HomeLocationSection.tsx` - home location setting (current location via WebView geolocation).
-  - `ui/src/features/settings/LocalApiSection.tsx` + `localApiClient.ts` - local API enable/port/token rotate; token shown once, never re-displayed.
-  - `ui/src/features/about/` - About screen (app name/version via Tauri's `plugin:app` bridge, MIT licence, third-party notices pointer, DB-IP Lite CC BY 4.0 attribution); `attribution.ts` mirrors `crates/uplink-enrich`'s `DBIP_ATTRIBUTION_TEXT`/`_HTML`, `attribution.sync.test.ts` reads that Rust source directly to catch drift.
-  - `ui/src/design/` - built design system (Panel, Gauge, TimeSeries, DataTable, StatusGlyph, EffectsLayer, Toast, Modal, Badge, Tabs, EmptyState + stories); read-only for phase 3 features.
-  - `ui/src/test/` - shared Vitest helpers (e.g. `mockOffsetDimensions` for jsdom layout stubs).
-  - `ui/eslint.config.js`, `ui/.prettierrc.json`, `ui/vitest.config.ts` - lint/format/test config.
-- `.github/workflows/` - CI matrix plus per-OS release workflows (`release-windows.yml`, `release-linux.yml`); old `release.yml` retired.
-- `assets/geoip/` - runtime location for downloaded mmdb files (never committed).
-- `spikes/` - standalone throwaway spikes (webview-render, win-etw-net, linux-ebpf-net), not workspace members.
-- `CONTRIBUTING.md` - parallel work rules, tooling choices.
-- `temp/handoff.md` - resume point for paused implementation; read first when continuing.
-- `crates/uplink-collectors/src/<pillar>/common/` - OS-agnostic contracts and logic per pillar; do not edit from OS items.
-- `crates/uplink-agent/src/alerts/` - alert rules engine, lifecycle, actions dispatcher, notifiers, secrets, pillar event fan-in, local-clock quiet hours (jiff). `channel_contract.rs` holds `WriteOnlyChannelFields` (Read-tier redaction of ntfy topic, SMTP username, server URL paths via `*_set` flags); test in `crates/uplink-agent/tests/alert_channel_redaction.rs`. `channel_cipher.rs` encrypts those fields at rest (XChaCha20-Poly1305, `enc:v1:` envelope, key in SecretStore); test `crates/uplink-agent/tests/alert_channel_encryption.rs`.
-- `crates/uplink-agent/src/runtime/` - shared agent Runtime (console/systemd/Windows service), per-OS pillar registration, PillarBackend adapter, store persistence adapters, settings, rollup/retention scheduling.
-- `crates/uplink-agent/src/runtime/{local_api.rs,read_source.rs}` - local REST API lifecycle (listener stop awaits abort) and the read-tier pillar read source; `alerts` deliberately not exposed.
-- `crates/uplink-agent/src/runtime/reports.rs` - renders incident reports (HTML + PDF) from the store record; excludes service check URLs by design.
-- `crates/uplink-agent/tests/runtime_wiring.rs` - end-to-end runtime integration test (pillars registered, persistence, alert fan-in, shutdown).
-- `crates/uplink-agent/tests/metric_sink_batching.rs` - per-tick batched sample writes: count, order, same-key last-wins, failed-batch health.
-- `ui/.ladle/` - component catalogue config.
-- `ui/src/app/` - app shell, IPC client, state stores, degraded-mode logic.
-- `ui/src/features/` - per-feature screens; settings and overview implemented, pillar screens pending phase 3.
-- `ui/src-tauri/src/` - Tauri host: IPC client, tray, notifications.
+- `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0005 phase 3 backend gaps); never edit applied migrations.
 - `docker/ebpf-build/` - eBPF build and Linux network test harness.
 - `docker/reachability-lab/` - netns lab for reachability hop-blame tests.
+- `docs/architecture/contracts.md` - authoritative file ownership, frozen shared contracts, append-only rules for parallel work.
+- `docs/pawnio-licensing.md` - PawnIO licensing boundary (separate driver, user-downloaded LGPL modules, IOCTL-only).
+- `docs/performance/budget-verification.md` - 4-4 results table, machine state, diagnoses.
+- `docs/security/privilege-boundary-review.md` - privilege boundary review findings (severity, file:line, fix), item 4-3.
 - `packaging/` - Windows and Linux packaging; 4-1 (Windows) in progress, 4-2 (Linux) done.
 - `packaging/linux/` - deb/rpm maintainer scripts (`agent/debian/`, `agent/rpm/`), shared postinst/prerm helper (`agent/scripts/common.sh`), `agent/sysusers.d/`, `agent/tmpfiles.d/`, standalone agent tarball build+install (`tarball/`), AppImage degraded-mode doc (`appimage/`), `test-matrix.sh` (Docker install/upgrade/remove matrix), `README.md`.
 - `packaging/windows/` - NSIS hooks (`hooks.nsh`), install/uninstall PowerShell (`scripts/`), `README.md` with known follow-ups.
-- `ui/src-tauri/tauri.windows.conf.json` - Windows NSIS bundler config; agent embedded as `externalBin` sidecar.
-- `.github/workflows/release-windows.yml` - Windows release: NSIS bundle, checksums, provenance attestation.
-- `ui/src-tauri/tauri.linux.conf.json` - Linux bundler config (deb/rpm/AppImage targets, runtime deps, maintainer scripts, RPM license tag).
-- `.github/workflows/release-linux.yml` - Linux release: deb/rpm/AppImage, agent tarball, checksums, provenance attestation.
-- `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0005 phase 3 backend gaps); never edit applied migrations.
-- `crates/uplink-collectors/tests/fixtures/installs/` - install tracker fixtures (Windows reliability event XML, Linux package DB samples).
-- `docs/security/privilege-boundary-review.md` - privilege boundary review findings (severity, file:line, fix), item 4-3.
+- `rust-toolchain.toml`, `.rustfmt.toml`, `.clippy.toml`, `deny.toml` - shared Rust toolchain/lint/licence config.
+- `scripts/` - thin ps1/sh wrappers over xtask plus geoip update scripts.
 - `scripts/perf/` - performance harnesses (`Measure-AgentPerf.ps1`, `Measure-UiPerf.ps1`, `.sh` equivalents); JSON results land in gitignored `target/perf/results/`. `Measure-AgentThreadCpu.ps1` gives per-thread agent CPU (4-13).
-- `docs/performance/budget-verification.md` - 4-4 results table, machine state, diagnoses.
-- `crates/uplink-agent/tests/fatal_startup_error_logging.rs` - proves fatal startup errors reach `uplink-agent-fatal.log` (tracing guard is already dropped by then, so stderr alone vanishes when launched hidden).
-- `cargo xtask checkpoint-db <path>` - WAL checkpoint helper used by the perf harness so row counts and file growth are readable.
-- `crates/uplink-collectors/tests/resources_service.rs` - collector health accuracy: health must not claim "not started" while writes succeed, nor "healthy" after stop.
-- `crates/uplink-collectors/src/reachability/checks/url_contract.rs` - `WriteOnlyUrl`: check URLs redacted at Read tier, `url_set` keeps the stored value on edit.
-- `crates/uplink-agent/tests/read_tier_url_redaction.rs` - proves check URLs never leave in full over IPC or the local REST API.
+- `spikes/` - standalone throwaway spikes (webview-render, win-etw-net, linux-ebpf-net), not workspace members.
+- `temp/finished/` - completed plan items.
+- `temp/handoff.md` - resume point for paused implementation; read first when continuing.
+- `temp/research/` - research findings backing the plan (features, platform mechanisms, caveats, UI stack).
+- `temp/todo/` - active plan items; start at `00-overview.md`.
+- `ui/.ladle/` - component catalogue config.
+- `ui/` - Tauri 2 + React 19 + TypeScript + Vite app (pnpm-managed), scaffolded via `create-tauri-app`.
+- `ui/eslint.config.js`, `ui/.prettierrc.json`, `ui/vitest.config.ts` - lint/format/test config.
+- `ui/src-tauri/` - Tauri Rust shell crate, package name `uplink-ui`, IS a root workspace member.
+- `ui/src-tauri/src/` - Tauri host: IPC client, tray, notifications.
+- `ui/src-tauri/src/ipc/` - UI-side IPC client and Tauri commands/events.
+- `ui/src-tauri/src/ipc/pillars/` - `PillarRouter`: pillar_request/subscribe/unsubscribe/mode commands, tier checks, agent vs in-process degraded fallback (`fallback.rs`).
+- `ui/src-tauri/tauri.linux.conf.json` - Linux bundler config (deb/rpm/AppImage targets, runtime deps, maintainer scripts, RPM license tag).
+- `ui/src-tauri/tauri.windows.conf.json` - Windows NSIS bundler config; agent embedded as `externalBin` sidecar.
+- `ui/src/app/` - app shell, IPC client, state stores, degraded-mode logic.
+- `ui/src/app/ipc/pillars/` - typed `PillarClient` plus `usePillarQuery`/`usePillarSubscription` hooks for phase 3 features; API summary in `temp/finished/2-11-ui-pillar-bridge.md`.
+- `ui/src/app/ipc/pillars/generated/` - TypeScript bindings generated from `uplink-proto` by `cargo xtask gen-ts` (one `.ts` per type, one dir per proto module, namespaced `index.ts` barrels); do not hand-edit, regenerate instead.
+- `ui/src/app/routes.tsx` - route table, append-only.
+- `ui/src/design/` - built design system (Panel, Gauge, TimeSeries, DataTable, StatusGlyph, EffectsLayer, Toast, Modal, Badge, Tabs, EmptyState + stories); read-only for phase 3 features.
+- `ui/src/design/components/ExportButtons/csvExport.ts` - shared `ExportTable`/`triggerDownload` CSV+JSON dialect (CRLF, quote-on-demand, unknown as empty/`null` never `0`, formula-injection guard) used by both installs and reachability's feature-owned row-shaping (`installs/lib/{inventory,timeline}Export.ts`, `reachability/lib/export.ts`); paired with `ExportButtons`.
+- `ui/src/features/` - per-feature screens; settings and overview implemented, pillar screens pending phase 3.
+- `ui/src/features/<feature>/` - one dir per pillar (overview, resources, installs, network, reachability, alerts, settings), each with a placeholder `index.tsx`; owned exclusively by that feature's phase-3 item once implemented.
+- `ui/src/features/about/` - About screen (app name/version via Tauri's `plugin:app` bridge, MIT licence, third-party notices pointer, DB-IP Lite CC BY 4.0 attribution); `attribution.ts` mirrors `crates/uplink-enrich`'s `DBIP_ATTRIBUTION_TEXT`/`_HTML`, `attribution.sync.test.ts` reads that Rust source directly to catch drift.
+- `ui/src/features/alerts/` - active/history alert lists with ack/snooze, rule editor, action registry (Notify only), channel config with test-send, global quiet hours. `components/WriteOnlyField.tsx` keeps stored write-only values unless replaced.
+- `ui/src/features/installs/` - inventory (virtualised) and timeline tabs, reliability overlay, CSV/JSON export via the design-system `ExportButtons`.
+- `ui/src/features/network/` - live per-app table, per-host view, history, first-seen feed, home-location store/banner, lazy `NetworkMap` (MapLibre + deck.gl interleaved, offline Natural Earth basemap).
+- `ui/src/features/network/lib/mapEndpoints.ts` - live flows to geolocated map points (drops endpoints missing coordinates, never plots 0,0).
+- `ui/src/features/reachability/` - target manager, status board, hop table, lazy `PathGraph` (xyflow), latency history, incident log; `lib/pathLayout.ts` is the pure ECMP layout; 5-2 extension points: `TargetFormModal.extraFields`, `IncidentLog.rowActions`.
+- `ui/src/features/reachability/lib/incidentReport.ts` + `components/IncidentReportActions.tsx` - incident report export (HTML/PDF) via the agent, replacing the old JSON stop-gap.
+- `ui/src/features/resources/` - overview HUD, CPU heatmap (2D canvas), history charts with range picker, process table/tree, temps and PSI panels.
+- `ui/src/features/settings/HomeLocationSection.tsx` - home location setting (current location via WebView geolocation).
+- `ui/src/features/settings/LocalApiSection.tsx` + `localApiClient.ts` - local API enable/port/token rotate; token shown once, never re-displayed.
+- `ui/src/test/` - shared Vitest helpers (e.g. `mockOffsetDimensions` for jsdom layout stubs).
+- `xtask/` - `cargo xtask` entry for build/test/lint/typecheck/dev/license/checksums/agent-install/docker-cargo/gen-ts/stage-sidecar/smoke/test-network-linux/test-installs-linux/test-reachability-netns/build-ebpf; `gen-ts` sets `TS_RS_LARGE_INT=number` and fails if `bigint` leaks into output; `stage-sidecar` builds+copies the `uplink-agent` externalBin sidecar, called by lint/test/dev/build.

@@ -1,35 +1,34 @@
-import { EmptyState, Panel, StatCard } from "../../design";
+import { useLiveNetworkView } from "../network/hooks/useLiveNetworkView";
+import { useTargets } from "../reachability/hooks/useTargets";
+import { useResourceSnapshot } from "../resources/hooks/useResourceSnapshot";
+import { OverviewTile } from "./components/OverviewTile";
+import { RecentAlertsPanel } from "./components/RecentAlertsPanel";
+import { RecentInstallsPanel } from "./components/RecentInstallsPanel";
+import { cpuTile, memoryTile, networkTile, reachabilityTile } from "./lib/tiles";
 import "./overview.css";
 
 /**
- * Placeholder overview dashboard shell (item 1-5's scope for this
- * directory is "placeholder overview dashboard shell only" - the real
- * per-pillar summary tiles land with each pillar's own phase-3 item).
- * Every tile is an honest "no data yet" `StatCard`/`EmptyState`, never
- * fabricated numbers, per the plan's caveat about placeholder content.
+ * Overview dashboard: live summary tiles (CPU, memory, network throughput,
+ * reachability) and recent-activity panels (alerts, installs), all fed by
+ * the same pillar hooks and lib modules the pillar pages themselves use -
+ * this feature never forks a hook or query, only reads and renders them.
  */
 export default function OverviewPage() {
+  const resources = useResourceSnapshot();
+  const network = useLiveNetworkView();
+  const targets = useTargets();
+
   return (
     <section className="au-overview">
       <h1 className="au-overview__title">Overview</h1>
       <div className="au-overview__grid">
-        <StatCard label="CPU" value="—" status="neutral" />
-        <StatCard label="Memory" value="—" status="neutral" />
-        <StatCard label="Network" value="—" status="neutral" />
-        <StatCard label="Reachability" value="—" status="neutral" />
+        <OverviewTile label="CPU" to="/resources" tile={cpuTile(resources)} />
+        <OverviewTile label="Memory" to="/resources" tile={memoryTile(resources)} />
+        <OverviewTile label="Network" to="/network" tile={networkTile(network)} />
+        <OverviewTile label="Reachability" to="/reachability" tile={reachabilityTile(targets)} />
       </div>
-      <Panel title="Recent alerts">
-        <EmptyState
-          title="No alert data yet"
-          description="Alert history appears here once the alerts pillar (item 1-3) and rule engine are wired up."
-        />
-      </Panel>
-      <Panel title="Recent installs">
-        <EmptyState
-          title="No install data yet"
-          description="Package install/update/remove events appear here once the installs pillar collectors land."
-        />
-      </Panel>
+      <RecentAlertsPanel />
+      <RecentInstallsPanel />
     </section>
   );
 }
