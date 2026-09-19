@@ -51,10 +51,39 @@ license-files = []
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# All workspace-member crates inherit `publish = false` from
+# `[workspace.package]` (see root Cargo.toml), so they are all "private" in
+# cargo-deny's sense. This lets internal `path = "../..."` dependencies
+# between workspace crates (uplink-core, uplink-proto, etc.) keep their
+# version-free path-only requirement without being flagged as a wildcard -
+# no crate needs a redundant `version = "..."` pin on its siblings just to
+# satisfy this check.
+allow-wildcard-paths = true
 
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+  # All rust-unic crates (https://github.com/open-i18n/rust-unic) are
+  # unmaintained; no safe upgrade exists. Pulled in transitively via
+  # urlpattern -> tauri-utils -> tauri (Tauri 2's own dependency tree), not
+  # something this workspace can swap out without forking Tauri.
+  { id = "RUSTSEC-2025-0098", reason = "unmaintained, no known vulnerability - unic-ucd-version via urlpattern -> tauri-utils -> tauri" },
+  { id = "RUSTSEC-2025-0081", reason = "unmaintained, no known vulnerability - unic-char-property via urlpattern -> tauri-utils -> tauri" },
+  { id = "RUSTSEC-2025-0075", reason = "unmaintained, no known vulnerability - unic-char-range via urlpattern -> tauri-utils -> tauri" },
+  { id = "RUSTSEC-2025-0080", reason = "unmaintained, no known vulnerability - unic-common via urlpattern -> tauri-utils -> tauri" },
+  { id = "RUSTSEC-2025-0100", reason = "unmaintained, no known vulnerability - unic-ucd-ident via urlpattern -> tauri-utils -> tauri" },
+  # paste is unmaintained (archived upstream); no safe upgrade exists.
+  # Pulled in via trippy-core/trippy-privilege (uplink-collectors'
+  # reachability traceroute backend), which is already pinned to its latest
+  # published version (0.13.0).
+  { id = "RUSTSEC-2024-0436", reason = "unmaintained, no known vulnerability - paste via trippy-core/trippy-privilege (already on latest 0.13.0)" },
+  # proc-macro-error is unmaintained; no safe upgrade exists. Pulled in on
+  # Linux only via glib-macros/gtk3-macros -> gtk -> tray-icon -> tauri
+  # (Tauri 2's Linux tray icon backend), not something this workspace can
+  # swap out without forking Tauri.
+  { id = "RUSTSEC-2024-0370", reason = "unmaintained, no known vulnerability - proc-macro-error via glib/gtk3-macros -> gtk -> tray-icon -> tauri (Linux tray backend)" },
+]
 
 [sources]
 unknown-registry = "deny"

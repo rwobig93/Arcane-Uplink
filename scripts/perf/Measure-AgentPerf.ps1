@@ -18,7 +18,7 @@
 	Scenarios:
 	  idle  - agent running, no IPC client attached, collectors sampling at
 	          their defaults (resources 1s, process table 2s, network rollup
-	          60s). This is the "agent idle" budget: <=1% CPU, <=80MB RSS.
+	          60s). This is the "agent idle" budget: <=2% CPU, <=80MB RSS.
 	  load  - same agent plus generated local load: synthetic process churn
 	          (exercises the resources/process-table collector) and loopback
 	          TCP traffic. Achieved traffic rate is measured and reported; it
@@ -529,7 +529,7 @@ class BudgetReport {
 	}
 
 	[void] Print() {
-		[Logger]::Logger.LogDisplay("Results (budget: idle <=1% CPU of one core, <=80MB RSS)", "Cyan")
+		[Logger]::Logger.LogDisplay("Results (budget: idle <=2% CPU of one core, <=80MB RSS)", "Cyan")
 		foreach ($scenario in $this.Runs.Keys) {
 			$scenarioRuns = $this.Runs[$scenario]
 			$cpu = [BudgetReport]::Median([double[]]($scenarioRuns | ForEach-Object { $_.cpuPercentOfOneCore }))

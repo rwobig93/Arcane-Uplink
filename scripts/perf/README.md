@@ -8,7 +8,7 @@ Budgets under test:
 
 | Scenario | Budget |
 |---|---|
-| Agent idle | <=1% CPU, <=80MB RSS |
+| Agent idle | <=2% CPU, <=80MB RSS |
 | Agent under ~1 Gbps attributed traffic | <=3% CPU |
 | UI visible dashboard | <=15% of one core, <=400MB RSS |
 | UI hidden / tray | <=1% CPU |

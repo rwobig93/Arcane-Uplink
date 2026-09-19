@@ -122,7 +122,9 @@ impl Xtask {
             "-D",
             "warnings",
         ])?;
-        self.license()?;
+        // Full `cargo deny check` (advisories, bans, licenses, sources) -
+        // not just `license()`'s license-only check - see `deny.toml`.
+        self.cargo(&["deny", "check"])?;
         self.pnpm(&["install", "--frozen-lockfile"])?;
         self.pnpm(&["lint"])?;
         self.pnpm(&["format:check"])?;
@@ -1066,7 +1068,7 @@ fn print_usage() {
          Commands:\n  \
          build [--release]    cargo build --workspace + pnpm --dir ui build; --release also builds uplink-agent with its https-checks feature on\n  \
          test [--all-features]   cargo test --workspace + pnpm --dir ui test; --all-features additionally runs `cargo test --workspace --all-features` (needs a C toolchain - see CONTRIBUTING.md)\n  \
-         lint         fmt --check, clippy -D warnings, cargo-deny licenses, eslint, prettier --check, JS license check\n  \
+         lint         fmt --check, clippy -D warnings, cargo deny check (advisories/bans/licenses/sources), eslint, prettier --check, JS license check\n  \
          typecheck    pnpm --dir ui typecheck (tsc --noEmit)\n  \
          dev          pnpm --dir ui tauri dev\n  \
          license      cargo deny check licenses only\n  \
