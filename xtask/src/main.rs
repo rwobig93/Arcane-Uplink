@@ -1013,17 +1013,11 @@ impl Xtask {
         )
     }
 
-    /// Runs `cargo <args>` inside a Linux `rust:<pinned channel>` container
-    /// with the repo bind-mounted, for Linux-only code paths (Unix socket,
-    /// SO_PEERCRED, polkit/zbus) when developing on Windows. Target dir,
-    /// registry and rustup live in named volumes so the host tree is untouched.
-    fn docker_cargo(&self, args: &[String]) -> Result<()> {
-        if args.is_empty() {
-            bail!("usage: cargo xtask docker-cargo <cargo args...>");
-        }
+    /// The `[toolchain] channel` pinned in `rust-toolchain.toml`, e.g. `1.97.1`.
+    fn toolchain_channel(&self) -> Result<String> {
         let toolchain = std::fs::read_to_string(self.repo_root.join("rust-toolchain.toml"))
             .context("reading rust-toolchain.toml")?;
-        let channel = toolchain
+        toolchain
             .lines()
             .find_map(|line| {
                 let value = line
@@ -1033,9 +1027,18 @@ impl Xtask {
                     .strip_prefix('=')?;
                 Some(value.trim().trim_matches('"').to_string())
             })
-            .context("rust-toolchain.toml has no channel")?;
+            .context("rust-toolchain.toml has no channel")
+    }
+
+    /// Runs `cargo <args>` inside `image` with the repo bind-mounted. Target
+    /// dir, registry and rustup live in named volumes so the host tree is
+    /// untouched; shared across every image built from the same pinned
+    /// Debian base so those volumes stay compatible between them.
+    fn docker_cargo_in(&self, image: &str, args: &[String]) -> Result<()> {
+        if args.is_empty() {
+            bail!("usage: cargo xtask docker-cargo <cargo args...>");
+        }
         let mount = format!("type=bind,source={},target=/work", self.repo_root.display());
-        let image = format!("rust:{channel}");
         let mut docker_args: Vec<&str> = vec![
             "run",
             "--rm",
@@ -1051,11 +1054,48 @@ impl Xtask {
             "arcane-uplink-rustup:/usr/local/rustup",
             "-e",
             "CARGO_TARGET_DIR=/target",
-            &image,
+            image,
             "cargo",
         ];
         docker_args.extend(args.iter().map(String::as_str));
         self.run("docker", &docker_args, &self.repo_root)
+    }
+
+    /// Runs `cargo <args>` inside a Linux `rust:<pinned channel>` container
+    /// with the repo bind-mounted, for Linux-only code paths (Unix socket,
+    /// SO_PEERCRED, polkit/zbus) when developing on Windows. Target dir,
+    /// registry and rustup live in named volumes so the host tree is untouched.
+    fn docker_cargo(&self, args: &[String]) -> Result<()> {
+        let channel = self.toolchain_channel()?;
+        let image = format!("rust:{channel}");
+        self.docker_cargo_in(&image, args)
+    }
+
+    /// Same as `docker_cargo`, but in the `arcane-uplink-ui-linux` image
+    /// (`docker/ui-build/Dockerfile`), which layers the Tauri 2 Linux system
+    /// packages (webkit2gtk, gtk3, dbus, appindicator, rsvg) that
+    /// `uplink-ui` needs - `geolocation/geoclue*.rs` and
+    /// `widgets/desktop_linux.rs` - on top of the plain `docker-cargo` image.
+    /// Rebuilds the image first (cheap: cached unless the Dockerfile
+    /// changed).
+    fn docker_cargo_ui(&self, args: &[String]) -> Result<()> {
+        let channel = self.toolchain_channel()?;
+        let build_arg = format!("RUST_VERSION={channel}");
+        let image = "arcane-uplink-ui-linux:latest";
+        self.run(
+            "docker",
+            &[
+                "build",
+                "-q",
+                "--build-arg",
+                &build_arg,
+                "-t",
+                image,
+                "docker/ui-build",
+            ],
+            &self.repo_root,
+        )?;
+        self.docker_cargo_in(image, args)
     }
 
     /// `cargo deny check licenses` - Rust dependency license allowlist,
@@ -1167,6 +1207,7 @@ fn print_usage() {
          agent-install     Windows dev (elevated): build + install + start the agent service\n  \
          agent-uninstall   Windows dev (elevated): stop + remove the agent service\n  \
          docker-cargo <args>  run `cargo <args>` in a Linux rust container (e.g. test -p uplink-agent)\n  \
+         docker-cargo-ui <args>  same, in a Linux container with Tauri's webkit2gtk/gtk3/dbus dev packages (uplink-ui, e.g. clippy -p uplink-ui --all-targets -- -D warnings)\n  \
          gen-ts [--check]     generate ui/src/app/ipc/pillars/generated/ TS bindings from uplink-proto\n  \
          stage-sidecar [--release] [--target <triple>]   build uplink-agent and copy it into ui/src-tauri/binaries/ as the Tauri externalBin sidecar\n  \
          smoke                build + start the agent against a scratch data dir, assert every pillar over real IPC, then stop it\n  \
@@ -1199,6 +1240,7 @@ fn main() -> Result<()> {
         Some("agent-install") => xtask.agent_install(),
         Some("agent-uninstall") => xtask.agent_uninstall(),
         Some("docker-cargo") => xtask.docker_cargo(&args.collect::<Vec<_>>()),
+        Some("docker-cargo-ui") => xtask.docker_cargo_ui(&args.collect::<Vec<_>>()),
         Some("gen-ts") => xtask.gen_ts(args.next().as_deref() == Some("--check")),
         Some("stage-sidecar") => {
             let rest: Vec<String> = args.collect();

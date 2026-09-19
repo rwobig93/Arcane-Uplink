@@ -11,7 +11,7 @@
 //!   this on KDE and wlroots compositors (Sway, Hyprland) via
 //!   `gtk-layer-shell`, but GNOME/Mutter does not support layer-shell at all
 //!   - this is left as a documented possible follow-up, not implemented
-//!   here.
+//!     here.
 //!
 //! The session type (X11 vs Wayland, including XWayland) is detected once,
 //! on the main thread, when [`layer`] is built during app setup: preferring

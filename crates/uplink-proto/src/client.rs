@@ -594,7 +594,6 @@ impl ReconnectingClient {
                     });
                     connection_tx.send_replace(Some(connection.clone()));
                     connection.closed().await;
-                    connection_tx.send_replace(None);
                     tracing::warn!(%endpoint, "agent connection closed");
                     Some("connection closed".to_string())
                 }
@@ -605,10 +604,15 @@ impl ReconnectingClient {
             };
 
             let delay = backoff.next_delay();
+            // Publish `Disconnected` before clearing the connection:
+            // `wait_disconnected()` only unblocks once `connection_tx` changes,
+            // so publishing status first means nobody woken by that can ever
+            // observe a stale `Connected` status right after.
             status_tx.send_replace(ConnectionStatus::Disconnected {
                 last_error,
                 retry_in_ms: delay.as_millis() as u64,
             });
+            connection_tx.send_replace(None);
             tokio::time::sleep(delay).await;
         }
     }
@@ -650,12 +654,20 @@ impl ReconnectingClient {
     }
 
     /// Waits until the published connection is gone (disconnect detected).
+    ///
+    /// Only `run()`'s own `connection_tx.send_replace(None)` satisfies this -
+    /// not `Connection::is_closed()` on the still-published connection.
+    /// `Shared::mark_closed()` (in the reader/writer I/O tasks) can flip that
+    /// flag before `run()`'s own `connection.closed().await` (on the same
+    /// signal) gets polled again, which raced this against `status()` still
+    /// reporting `Connected` right after: `run()` always publishes
+    /// `Disconnected` before clearing `connection_tx` (see `run()`), so
+    /// gating on the latter alone guarantees `status()` is already caught up
+    /// once this returns.
     pub async fn wait_disconnected(&self, timeout: Duration) -> Result<(), ClientError> {
         let mut rx = self.connection.clone();
         tokio::time::timeout(timeout, async {
-            let _ = rx
-                .wait_for(|c| c.as_ref().is_none_or(Connection::is_closed))
-                .await;
+            let _ = rx.wait_for(Option::is_none).await;
         })
         .await
         .map_err(|_| ClientError::Timeout)

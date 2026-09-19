@@ -78,6 +78,87 @@ class MachineState {
 	}
 }
 
+# Per-process CPU/RSS attribution for one UI process tree: the host exe plus
+# each msedgewebview2.exe child, labelled with its Chromium role from the
+# `--type=` command-line argument (none = browser, renderer, gpu-process,
+# utility + its `--utility-sub-type=`). Used around a sampling window as two
+# snapshots (Capture before, Capture after, then Diff) so it never changes
+# how UiProcessSampler.SampleWindow measures the totals.
+class ProcessBreakdown {
+	static [string] RoleFromCommandLine([string]$commandLine) {
+		if (-not $commandLine) { return "unknown" }
+		$type = [regex]::Match($commandLine, "--type=([^\s""]+)")
+		if (-not $type.Success) { return "browser" }
+		$role = $type.Groups[1].Value
+		if ($role -eq "utility") {
+			$sub = [regex]::Match($commandLine, "--utility-sub-type=([^\s""]+)")
+			if ($sub.Success) { return "utility:$($sub.Groups[1].Value)" }
+		}
+		return $role
+	}
+
+	# pid -> @{ pid; name; role; cpuSeconds; rssMb; privateMb } - rssMb is the
+	# working set (includes pages shared with other WebView2 processes, so a
+	# sum over-counts); privateMb is private bytes, not shared with any.
+	static [hashtable] Capture([int]$hostProcessId, [string]$identifier) {
+		$snapshot = @{}
+		try {
+			$hostProc = Get-Process -Id $hostProcessId -ErrorAction SilentlyContinue
+			if ($hostProc) {
+				$snapshot[$hostProcessId] = @{
+					pid        = $hostProcessId
+					name       = $hostProc.ProcessName
+					role       = "host"
+					cpuSeconds = $hostProc.CPU
+					rssMb      = $hostProc.WorkingSet64 / 1MB
+					privateMb  = $hostProc.PrivateMemorySize64 / 1MB
+				}
+			}
+			$webviews = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+				Where-Object { $_.CommandLine -like "*$identifier*" })
+			foreach ($w in $webviews) {
+				$p = Get-Process -Id $w.ProcessId -ErrorAction SilentlyContinue
+				if (-not $p) { continue }
+				$snapshot[[int]$w.ProcessId] = @{
+					pid        = [int]$w.ProcessId
+					name       = $p.ProcessName
+					role       = [ProcessBreakdown]::RoleFromCommandLine($w.CommandLine)
+					cpuSeconds = $p.CPU
+					rssMb      = $p.WorkingSet64 / 1MB
+					privateMb  = $p.PrivateMemorySize64 / 1MB
+				}
+			}
+		}
+		catch {
+			[Logger]::Logger.LogDisplay("FAILURE: $($PSItem.ToString())", "Red")
+		}
+		return $snapshot
+	}
+
+	# One row per process seen at the end of the window. CPU is the delta
+	# since `start` (a process born mid-window counts from zero); memory is
+	# as of the end of the window.
+	static [array] Diff([hashtable]$start, [hashtable]$end, [double]$wallSeconds) {
+		$rows = @()
+		foreach ($processId in $end.Keys) {
+			$e = $end[$processId]
+			$startCpu = if ($start.ContainsKey($processId)) { $start[$processId].cpuSeconds } else { 0.0 }
+			$cpuSeconds = $e.cpuSeconds - $startCpu
+			$rows += [pscustomobject]@{
+				pid                 = $e.pid
+				role                = $e.role
+				bornDuringWindow    = -not $start.ContainsKey($processId)
+				cpuSeconds          = [math]::Round($cpuSeconds, 3)
+				cpuPercentOfOneCore = if ($wallSeconds -gt 0) { [math]::Round(($cpuSeconds / $wallSeconds) * 100, 2) } else { 0 }
+				rssMb               = [math]::Round($e.rssMb, 1)
+				privateMb           = [math]::Round($e.privateMb, 1)
+			}
+		}
+		$order = @{ "host" = 0; "browser" = 1; "gpu-process" = 2; "renderer" = 3 }
+		return @($rows | Sort-Object @{ Expression = { if ($order.ContainsKey($_.role)) { $order[$_.role] } else { 4 } } }, role, pid)
+	}
+}
+
 class UiProcessSampler {
 	# Bundle identifier from ui/src-tauri/tauri.conf.json - WebView2 puts it
 	# on each subprocess command line, which is how they are attributed to

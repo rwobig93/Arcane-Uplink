@@ -44,6 +44,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0005 phase 3 backend gaps); never edit applied migrations.
 - `docker/ebpf-build/` - eBPF build and Linux network test harness.
 - `docker/reachability-lab/` - netns lab for reachability hop-blame tests.
+- `docker/ui-build/` - Linux image with Tauri system deps for `cargo xtask docker-cargo-ui` (uplink-ui and full-workspace Linux clippy/test).
 - `docs/architecture/contracts.md` - authoritative file ownership, frozen shared contracts, append-only rules for parallel work.
 - `docs/pawnio-licensing.md` - PawnIO licensing boundary (separate driver, user-downloaded LGPL modules, IOCTL-only).
 - `docs/performance/budget-verification.md` - 4-4 results table, machine state, diagnoses.
@@ -99,4 +100,4 @@ Format: `path - what lives here / when to look here`.
 - `ui/src/features/settings/NetworkLiveSection.tsx` - network live-view idle prune threshold (`live_idle_prune_secs`).
 - `ui/src/features/settings/LocalApiSection.tsx` + `localApiClient.ts` - local API enable/port/token rotate; token shown once, never re-displayed.
 - `ui/src/test/` - shared Vitest helpers (e.g. `mockOffsetDimensions` for jsdom layout stubs).
-- `xtask/` - `cargo xtask` entry for build/test/lint/typecheck/dev/license/checksums/agent-install/docker-cargo/gen-ts/stage-sidecar/smoke/test-network-linux/test-installs-linux/test-reachability-netns/build-ebpf; `gen-ts` sets `TS_RS_LARGE_INT=number` and fails if `bigint` leaks into output; `stage-sidecar` builds+copies the `uplink-agent` externalBin sidecar, called by lint/test/dev/build.
+- `xtask/` - `cargo xtask` entry for build/test/lint/typecheck/dev/license/checksums/agent-install/docker-cargo/docker-cargo-ui/gen-ts/stage-sidecar/smoke/test-network-linux/test-installs-linux/test-reachability-netns/build-ebpf; `gen-ts` sets `TS_RS_LARGE_INT=number` and fails if `bigint` leaks into output; `stage-sidecar` builds+copies the `uplink-agent` externalBin sidecar, called by lint/test/dev/build.

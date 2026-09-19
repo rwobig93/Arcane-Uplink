@@ -109,10 +109,23 @@ Unlike the UI-wide budgets above, this one **can** be driven end to end - the
 input is a config file, not clicking through the app:
 
 ```powershell
-cargo xtask build
+pnpm --dir ui tauri build --no-bundle   # embeds the frontend; cargo xtask build does not
 cargo xtask agent   # or let the script start its own scratch one automatically
 powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind full -Mode window -Counts 0,1,2,4 -Repeats 3"
 ```
+
+The UI exe must embed its frontend: a plain `cargo build` of `uplink-ui` (which is what
+`cargo xtask build` runs) has no `tauri/custom-protocol` feature and loads
+`http://localhost:1420`, so without a running dev server every window is an error page
+and no widget is rendered. The script refuses to run in that state. A release UI also
+only trusts a SYSTEM/Administrators agent, so from a non-elevated shell with no
+`ArcaneUplinkAgent` service the widget feed runs the in-process fallback collectors
+inside `uplink-ui` - the script warns and records `expectedFeedRoute` in the JSON.
+
+Each sampling window also records a per-process breakdown (`processes`: host exe plus
+every WebView2 process by `--type=` role - browser, gpu-process, renderer, utility
+sub-type) and which app windows were visible (`windows`), so a cost can be attributed
+to the host, the renderer or the GPU process.
 
 Pass `-Counts` as a real PowerShell array (inside a `-Command` script block, as above,
 or typed directly at a PowerShell prompt) - `-File scripts/perf/Measure-WidgetPerf.ps1

@@ -56,12 +56,12 @@ pub trait DesktopLayer: Send + Sync {
 }
 
 /// Placeholder until the platform implementation lands.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
 pub struct UnavailableDesktopLayer {
     reason: &'static str,
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
 impl UnavailableDesktopLayer {
     pub const NOT_YET: &'static str = "On desktop mode is not available on this platform yet";
 

@@ -27,8 +27,11 @@ using module '.\PerfCommon.psm1'
 	stopped and restarted once per N so each measurement starts from a
 	clean, cold process tree - never left running when the script exits.
 
-	Needs a built UI (`cargo xtask build`, or `target/debug/uplink-ui.exe`
-	via `cargo xtask dev`'s build step) and a running agent. Unless
+	Needs a UI exe with an embedded frontend (`pnpm --dir ui tauri build
+	--no-bundle`; a plain `cargo xtask build` exe loads the Vite dev URL and
+	is refused unless a dev server is listening - see [WidgetRunPreflight])
+	and a running agent. Each window also records a per-process breakdown
+	([ProcessBreakdown] in PerfCommon.psm1) and the visible app windows. Unless
 	-SkipAgent is passed, this script starts `target/dev-agent/uplink-agent.exe`
 	itself (the same location `cargo xtask agent` runs from, so a
 	developer's own foreground agent is never fought over the same exe path)
@@ -366,6 +369,62 @@ class WidgetBudgetReport {
 	}
 }
 
+# Pre-flight checks for conditions that silently invalidate a run rather
+# than failing it: a UI exe that cannot load its frontend (every window is an
+# Edge error page, so the widget body is never rendered or measured), and an
+# agent the UI will not trust (the widget feed then runs the in-process
+# fallback collectors inside uplink-ui, see ui/src-tauri/src/ipc/pillars/
+# fallback.rs, which dominates the widget's measured cost).
+class WidgetRunPreflight {
+	# ui/src-tauri/tauri.conf.json `build.devUrl`.
+	static [int]$DevServerPort = 1420
+	static [string]$AgentServiceName = "ArcaneUplinkAgent"
+
+	# A `cargo build` of uplink-ui (which `cargo xtask build` is) has no
+	# `tauri/custom-protocol` feature, so it loads `devUrl` instead of
+	# embedded assets. Embedded builds carry Vite's hashed entry chunk path
+	# as an asset key.
+	static [bool] HasEmbeddedFrontend([string]$uiExe) {
+		try {
+			$bytes = [System.IO.File]::ReadAllBytes($uiExe)
+			$text = [System.Text.Encoding]::ASCII.GetString($bytes)
+			return [regex]::IsMatch($text, "/assets/index-[A-Za-z0-9_-]{6,}\.js")
+		}
+		catch {
+			[Logger]::Logger.LogDisplay("FAILURE: $($PSItem.ToString())", "Red")
+			return $false
+		}
+	}
+
+	static [bool] DevServerListening() {
+		$listener = Get-NetTCPConnection -State Listen -LocalPort ([WidgetRunPreflight]::DevServerPort) -ErrorAction SilentlyContinue
+		return $null -ne $listener
+	}
+
+	static [bool] IsElevated() {
+		$principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
+		return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+	}
+
+	# Returns "embedded", "dev-server" or $null (no frontend reachable).
+	static [string] FrontendSource([string]$uiExe) {
+		if ([WidgetRunPreflight]::HasEmbeddedFrontend($uiExe)) { return "embedded" }
+		if ([WidgetRunPreflight]::DevServerListening()) { return "dev-server" }
+		return $null
+	}
+
+	# Release builds only trust a SYSTEM/Administrators-owned agent pipe
+	# (ui/src-tauri/src/ipc/mod.rs `server_trust`); debug builds also trust
+	# a console agent running as the current user.
+	static [string] ExpectedFeedRoute([string]$uiExe, [bool]$skipAgent) {
+		$service = Get-Service -Name ([WidgetRunPreflight]::AgentServiceName) -ErrorAction SilentlyContinue
+		if ($service -and $service.Status -eq "Running") { return "agent" }
+		if ($uiExe -match "\\debug\\") { return "agent" }
+		if (-not $skipAgent -and [WidgetRunPreflight]::IsElevated()) { return "agent" }
+		return "fallback"
+	}
+}
+
 #endregion Classes
 
 #region Native window hiding
@@ -379,23 +438,79 @@ class WidgetBudgetReport {
 # when they run, not when the script is parsed, so this works.
 
 function Register-ArcaneUplinkPerfNative {
-	if (-not ("ArcaneUplinkPerf.User32" -as [type])) {
-		Add-Type -Namespace ArcaneUplinkPerf -Name User32 -MemberDefinition @'
-[DllImport("user32.dll")]
-public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+	if (-not ("ArcaneUplinkPerf.TopLevelWindows" -as [type])) {
+		Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace ArcaneUplinkPerf {
+	public class TopLevelWindow {
+		public IntPtr Handle;
+		public string Title;
+		public bool Visible;
+	}
+
+	public static class TopLevelWindows {
+		private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+		[DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+		[DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+		[DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+		[DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+		[DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
+		[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+		// Unowned, titled top-level windows of one process (GW_OWNER = 4).
+		public static List<TopLevelWindow> ForProcess(uint processId) {
+			var found = new List<TopLevelWindow>();
+			EnumWindows((hWnd, lParam) => {
+				uint owner;
+				GetWindowThreadProcessId(hWnd, out owner);
+				if (owner != processId || GetWindow(hWnd, 4) != IntPtr.Zero) return true;
+				var title = new StringBuilder(256);
+				GetWindowText(hWnd, title, title.Capacity);
+				if (title.Length == 0) return true;
+				found.Add(new TopLevelWindow { Handle = hWnd, Title = title.ToString(), Visible = IsWindowVisible(hWnd) });
+				return true;
+			}, IntPtr.Zero);
+			return found;
+		}
+	}
+}
 '@
 	}
 }
 
-# ShowWindow(SW_HIDE) on the host process's main window - see the script's
-# own .NOTES for why this, not the app's close-to-tray feature, is used to
-# reach the "hidden to tray" state this measures.
+# Title of the main window (ui/src-tauri/tauri.conf.json, label "main").
+# Widget windows are titled "Arcane Uplink widget" (widgets/host.rs), so the
+# match must be exact.
+$script:MainWindowTitle = "Arcane Uplink"
+
+# ShowWindow(SW_HIDE) on the host's main window - see the script's own
+# .NOTES for why this, not the app's close-to-tray feature, is used to reach
+# the "hidden to tray" state this measures. Found by exact title, not by
+# Process.MainWindowHandle: that returns the first visible unowned window in
+# Z-order, which is a widget window as soon as one is open, so hiding it
+# left the main window visible (and a widget hidden) for every N > 0.
 function Hide-ArcaneUplinkWindow([int]$ProcessId) {
 	Register-ArcaneUplinkPerfNative
-	$proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
-	if (-not $proc -or $proc.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
+	$main = [ArcaneUplinkPerf.TopLevelWindows]::ForProcess([uint32]$ProcessId) |
+		Where-Object { $_.Title -ceq $script:MainWindowTitle } |
+		Select-Object -First 1
+	if (-not $main) { return $false }
 	# SW_HIDE = 0
-	return [ArcaneUplinkPerf.User32]::ShowWindow($proc.MainWindowHandle, 0)
+	[ArcaneUplinkPerf.TopLevelWindows]::ShowWindow($main.Handle, 0) | Out-Null
+	return $true
+}
+
+# Titles and visibility of the host's top-level windows, recorded with each
+# result so a run shows which windows were actually on screen.
+function Get-ArcaneUplinkWindows([int]$ProcessId) {
+	Register-ArcaneUplinkPerfNative
+	return @([ArcaneUplinkPerf.TopLevelWindows]::ForProcess([uint32]$ProcessId) |
+		Where-Object { $_.Title -like "$($script:MainWindowTitle)*" } |
+		ForEach-Object { [pscustomobject]@{ title = $_.Title; visible = $_.Visible } })
 }
 
 #endregion Native window hiding
@@ -427,7 +542,21 @@ try {
 		[ScriptControl]::StopOnFailure("uplink-agent not found and none is running. Build it first (cargo xtask agent, or cargo build -p uplink-agent), or pass -SkipAgent to measure widgets against a disconnected feed")
 	}
 
+	$frontendSource = [WidgetRunPreflight]::FrontendSource($UiExe)
+	if (-not $frontendSource) {
+		[ScriptControl]::StopOnFailure("$UiExe has no embedded frontend and nothing listens on localhost:$([WidgetRunPreflight]::DevServerPort) - every window would be an error page. Build an embedded one: pnpm --dir ui tauri build --no-bundle")
+	}
+	if ($frontendSource -eq "dev-server") {
+		[Logger]::Logger.Log("frontend comes from the Vite dev server (unminified, StrictMode dev build) - not representative of a release build", "Yellow")
+	}
+	$feedRoute = [WidgetRunPreflight]::ExpectedFeedRoute($UiExe, [bool]$SkipAgent)
+	if ($feedRoute -eq "fallback") {
+		[Logger]::Logger.Log("a release UI only trusts a SYSTEM/Administrators agent: with no running $([WidgetRunPreflight]::AgentServiceName) service and a non-elevated shell, the widget feed runs the in-process fallback collectors inside uplink-ui (host CPU/RSS). Run elevated or install the service to measure the agent route", "Yellow")
+	}
+
 	$machine = [MachineState]::Capture()
+	$machine.frontendSource = $frontendSource
+	$machine.expectedFeedRoute = $feedRoute
 	[Logger]::Logger.Log("Machine: $($machine.cpuModel), $($machine.logicalCores) logical cores", "DarkGray")
 	[Logger]::Logger.Log("kind=$Kind mode=$Mode counts=$($Counts -join ',') UiExe=$UiExe", "DarkGray")
 
@@ -464,11 +593,14 @@ try {
 				[ScriptControl]::StopOnFailure("uplink-ui did not appear within 30s after launch (N=$count)")
 			}
 
-			$hidden = Hide-ArcaneUplinkWindow $sampler.HostProcessId
+			$hidden = $false
+			$hideDeadline = (Get-Date).AddSeconds(15)
+			while (-not $hidden -and (Get-Date) -lt $hideDeadline) {
+				$hidden = Hide-ArcaneUplinkWindow $sampler.HostProcessId
+				if (-not $hidden) { Start-Sleep -Milliseconds 500 }
+			}
 			if (-not $hidden) {
-				[Logger]::Logger.Log("could not hide the main window (no window handle yet) - retrying once", "Yellow")
-				Start-Sleep -Seconds 2
-				Hide-ArcaneUplinkWindow $sampler.HostProcessId | Out-Null
+				[Logger]::Logger.Log("could not find the main window to hide within 15s - measuring with it as-is", "Yellow")
 			}
 
 			Start-Sleep -Seconds $SettleSeconds
@@ -476,9 +608,20 @@ try {
 			$results = New-Object System.Collections.Generic.List[psobject]
 			for ($i = 1; $i -le $Repeats; $i++) {
 				[Logger]::Logger.Log("N=$count window $i/$Repeats (${WindowSeconds}s)", "DarkGray")
+				$breakdownStart = [ProcessBreakdown]::Capture($sampler.HostProcessId, $identifier)
 				$result = $sampler.SampleWindow($WindowSeconds)
 				if ($null -eq $result) {
 					[ScriptControl]::StopOnFailure("sampling window $i failed for N=$count (did the app exit?)")
+				}
+				$breakdownEnd = [ProcessBreakdown]::Capture($sampler.HostProcessId, $identifier)
+				$processes = [ProcessBreakdown]::Diff($breakdownStart, $breakdownEnd, $result.wallSeconds)
+				$result | Add-Member -NotePropertyName processes -NotePropertyValue $processes
+				$result | Add-Member -NotePropertyName windows -NotePropertyValue (Get-ArcaneUplinkWindows $sampler.HostProcessId)
+				foreach ($row in $processes) {
+					[Logger]::Logger.Log(("  {0,-40} pid {1,-6} {2,6}% CPU {3,7} MB RSS {4,7} MB private" -f $row.role, $row.pid, $row.cpuPercentOfOneCore, $row.rssMb, $row.privateMb), "DarkGray")
+				}
+				foreach ($window in $result.windows) {
+					[Logger]::Logger.Log(("  window '{0}' visible={1}" -f $window.title, $window.visible), "DarkGray")
 				}
 				$results.Add($result)
 				[Logger]::Logger.Log(("N={0} window {1}: {2}% of one core, total RSS peak {3} MB, {4} webview process(es)" -f `

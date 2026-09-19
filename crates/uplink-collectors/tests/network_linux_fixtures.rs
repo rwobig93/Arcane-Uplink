@@ -1215,7 +1215,13 @@ fn engine_live_view_rollups_and_activity() {
     assert!(
         matches!(tick.activities.as_slice(), [ActivityEvent::BandwidthThresholdCrossed { above: true, observed_bps, .. }] if *observed_bps == 5_000.0)
     );
-    assert!(tick.enrich.is_empty(), "named endpoints need no rDNS");
+    // A DNS name says nothing about geolocation/ASN: the named remote is
+    // still queued for enrichment (see `NetworkEngine::tick_live`).
+    assert_eq!(
+        tick.enrich,
+        vec![IpAddr::from([93, 184, 215, 14])],
+        "named endpoints still need enrichment for geolocation/ASN"
+    );
     // Quiet window: crossing back below.
     let quiet = engine.tick_live(62_000, 1_000);
     assert!(matches!(
@@ -1398,12 +1404,19 @@ fn engine_keeps_idle_flows_and_prunes_them_past_the_threshold() {
         &a,
     );
     assert_eq!(engine.tick_live(24_000, 1_000).view.flows.len(), 1);
+    // `live_idle_prune_secs` is clamped to `MIN_LIVE_IDLE_PRUNE_SECS` (5); use
+    // that floor rather than an unclamped value below it.
     engine.set_settings(NetworkSettings {
-        live_idle_prune_secs: 3,
+        live_idle_prune_secs: 5,
         ..NetworkSettings::default()
     });
+    assert_eq!(
+        engine.tick_live(24_000, 1_000).view.flows.len(),
+        1,
+        "still within the new (lower) threshold"
+    );
     assert!(
-        engine.tick_live(24_000, 1_000).view.flows.is_empty(),
-        "a lower threshold prunes on the next tick"
+        engine.tick_live(26_000, 1_000).view.flows.is_empty(),
+        "a lower threshold prunes once idle time exceeds it"
     );
 }
