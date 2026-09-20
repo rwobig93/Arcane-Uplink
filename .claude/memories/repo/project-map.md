@@ -4,7 +4,10 @@ Format: `path - what lives here / when to look here`.
 
 ## Areas
 - `README.md` - project readme.
+- `BACKLOG.md` - open, unscheduled items (checkbox list); deferred-by-decision items point at `temp/deferred/` instead of duplicating them.
 - `.cargo/config.toml` - `cargo xtask` alias.
+- `.claude/memories/repo/library-gotchas.md` - hard-won third-party library traps (TanStack Table, uPlot, MapLibre, Tauri, Windows GPU/PDH APIs), each confirmed against the installed version.
+- `.claude/memories/repo/driving-the-app.md` - ordered steps to observe the running app over WebView2 CDP (non-elevated shell required, build flags, log/config locations).
 - `.github/workflows/` - CI matrix plus per-OS release workflows (`release-windows.yml`, `release-linux.yml`); old `release.yml` retired.
 - `.github/workflows/release-linux.yml` - Linux release: deb/rpm/AppImage, agent tarball, checksums, provenance attestation.
 - `.github/workflows/release-windows.yml` - Windows release: NSIS bundle, checksums, provenance attestation.
