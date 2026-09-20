@@ -33,7 +33,7 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Listener, Manager, State};
 use uplink_core::collector::CollectorHealth;
 use uplink_proto::agent::AgentStatus;
@@ -87,6 +87,53 @@ fn effective_close_to_tray(user_enabled: bool, tray_created: bool) -> bool {
 /// function of its inputs so it stays provable without a Tauri runtime.
 fn startup_close_to_tray(saved_preference: bool, tray_created: bool) -> bool {
     effective_close_to_tray(saved_preference, tray_created)
+}
+
+/// What a tray icon click should do, decided by [`dispatch_tray_click`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayClickAction {
+    /// Show (or re-focus) and focus the main window.
+    ShowAndFocus,
+    /// Take no action from `on_tray_icon_event` - either this button/state
+    /// pair is one we never act on, or (right-click) the underlying
+    /// `tray-icon` crate already shows its context menu itself without
+    /// routing through this callback at all.
+    Delegate,
+}
+
+/// Decides the action for one tray icon click, given the raw button, its
+/// state, and whether the main window is currently visible.
+/// `TrayIconEvent` cannot be constructed in a unit test, so - like
+/// [`startup_close_to_tray`] above - this stays a plain function of its
+/// inputs to keep it provable without a Tauri runtime.
+///
+/// Matches on button-**up**, not button-down, so a click that starts on
+/// the icon and is dragged off before release never shows the window.
+///
+/// Left-click always shows and focuses, even when the main window is
+/// already visible - `main_window_visible` does not change the result.
+/// This mirrors the "Show" menu item's unconditional behaviour exactly
+/// (see the `on_menu_event` "show" arm below) and deliberately does
+/// **not** toggle back to hidden on a second click: the "Hide" menu item
+/// and close-to-tray already own hiding the window, so keeping a
+/// left-click on the icon idempotent avoids surprising a user who
+/// double-clicks out of habit.
+///
+/// Right-click (either button state) and every other button delegate:
+/// with `show_menu_on_left_click(false)` set on the builder, the
+/// `tray-icon` crate still shows its context menu on right-click by
+/// default on every platform that emits `TrayIconEvent::Click` at all, so
+/// handling it here would be redundant. A future mouse with extra buttons
+/// also falls through to `Delegate`, never triggers a show.
+fn dispatch_tray_click(
+    button: MouseButton,
+    button_state: MouseButtonState,
+    _main_window_visible: bool,
+) -> TrayClickAction {
+    match (button, button_state) {
+        (MouseButton::Left, MouseButtonState::Up) => TrayClickAction::ShowAndFocus,
+        _ => TrayClickAction::Delegate,
+    }
 }
 
 /// Tray entry that hides or shows every widget window (item 6-13).
@@ -167,7 +214,34 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
                 .icon(icon)
                 .tooltip("Arcane Uplink")
                 .menu(&menu)
-                .show_menu_on_left_click(true)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(move |tray, event| {
+                    let TrayIconEvent::Click {
+                        button,
+                        button_state,
+                        ..
+                    } = event
+                    else {
+                        return;
+                    };
+                    let app = tray.app_handle();
+                    let window = app.get_webview_window("main");
+                    let main_window_visible = window
+                        .as_ref()
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if dispatch_tray_click(button, button_state, main_window_visible)
+                        != TrayClickAction::ShowAndFocus
+                    {
+                        return;
+                    }
+                    host_log!("tray: left-click - showing and focusing main window");
+                    if let Some(window) = window {
+                        crate::webview_visibility::WindowVisibility::show(&window);
+                        let _ = window.set_focus();
+                    }
+                    crate::widgets::on_main_shown(app);
+                })
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(window) = app.get_webview_window("main") {
@@ -462,6 +536,57 @@ mod tests {
         assert_eq!(
             format_quick_stats(ConnState::Connected, 0, 0),
             "Agent: connected"
+        );
+    }
+
+    #[test]
+    fn left_click_up_shows_and_focuses() {
+        assert_eq!(
+            dispatch_tray_click(MouseButton::Left, MouseButtonState::Up, false),
+            TrayClickAction::ShowAndFocus
+        );
+    }
+
+    #[test]
+    fn left_click_down_does_nothing() {
+        assert_eq!(
+            dispatch_tray_click(MouseButton::Left, MouseButtonState::Down, false),
+            TrayClickAction::Delegate
+        );
+    }
+
+    #[test]
+    fn right_click_delegates_to_the_platform_default_menu_regardless_of_button_state() {
+        assert_eq!(
+            dispatch_tray_click(MouseButton::Right, MouseButtonState::Up, false),
+            TrayClickAction::Delegate
+        );
+        assert_eq!(
+            dispatch_tray_click(MouseButton::Right, MouseButtonState::Down, false),
+            TrayClickAction::Delegate
+        );
+    }
+
+    /// Documents the already-visible decision from `dispatch_tray_click`'s
+    /// doc comment: a left-click while the main window is already shown
+    /// still shows and focuses - it never toggles back to hidden.
+    #[test]
+    fn left_click_up_is_idempotent_when_the_window_is_already_visible() {
+        assert_eq!(
+            dispatch_tray_click(MouseButton::Left, MouseButtonState::Up, true),
+            TrayClickAction::ShowAndFocus
+        );
+    }
+
+    #[test]
+    fn middle_click_does_nothing() {
+        assert_eq!(
+            dispatch_tray_click(MouseButton::Middle, MouseButtonState::Up, false),
+            TrayClickAction::Delegate
+        );
+        assert_eq!(
+            dispatch_tray_click(MouseButton::Middle, MouseButtonState::Down, false),
+            TrayClickAction::Delegate
         );
     }
 

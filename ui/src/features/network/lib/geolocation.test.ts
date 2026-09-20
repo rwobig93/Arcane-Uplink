@@ -120,13 +120,136 @@ describe("parseCoordinates", () => {
   it("rejects empty and non-decimal input for each axis independently", () => {
     expect(parseCoordinates("", "abc")).toEqual({
       ok: false,
-      errors: { lat: "Latitude is required.", lon: "Longitude must be a decimal number." },
+      errors: {
+        lat: "Latitude is required.",
+        lon: "Longitude could not be parsed. Use decimal degrees, degrees and decimal minutes, or degrees-minutes-seconds.",
+      },
     });
     for (const bad of ["1e2", "0x10", "Infinity", "NaN", "1,5", "--1"]) {
       expect(parseCoordinates(bad, "0")).toEqual({
         ok: false,
-        errors: { lat: "Latitude must be a decimal number." },
+        errors: {
+          lat: "Latitude could not be parsed. Use decimal degrees, degrees and decimal minutes, or degrees-minutes-seconds.",
+        },
       });
     }
+  });
+
+  it("rejects a bare word the same way as other unparseable input", () => {
+    expect(parseCoordinates("banana", "47")).toEqual({
+      ok: false,
+      errors: {
+        lat: "Latitude could not be parsed. Use decimal degrees, degrees and decimal minutes, or degrees-minutes-seconds.",
+      },
+    });
+  });
+
+  it("parses degrees-decimal-minutes, including a southern and a western coordinate", () => {
+    expect(parseCoordinates("47° 36.372' N", "122° 19.926' W")).toEqual({
+      ok: true,
+      location: { lat: expect.closeTo(47.6062, 3), lon: expect.closeTo(-122.3321, 3) },
+    });
+    expect(parseCoordinates("47° 36.372' S", "122° 19.926' E")).toEqual({
+      ok: true,
+      location: { lat: expect.closeTo(-47.6062, 3), lon: expect.closeTo(122.3321, 3) },
+    });
+  });
+
+  it("parses degrees-minutes-seconds, including a southern and a western coordinate", () => {
+    expect(parseCoordinates(`47°36'22.3"N`, `122°19'55.6"W`)).toEqual({
+      ok: true,
+      location: { lat: expect.closeTo(47.6062, 3), lon: expect.closeTo(-122.3321, 3) },
+    });
+    expect(parseCoordinates(`47°36'22.3"S`, `122°19'55.6"E`)).toEqual({
+      ok: true,
+      location: { lat: expect.closeTo(-47.6062, 3), lon: expect.closeTo(122.3321, 3) },
+    });
+  });
+
+  it("treats symbol and spacing variants of the same coordinate as equal", () => {
+    const variants = [
+      `47°36'22.3"N`,
+      "47° 36' 22.3\" N",
+      "47d36m22.3sN",
+      "47°36′22.3″N",
+      "47°36' 22.3''N",
+      "N47°36'22.3\"",
+    ];
+    const values = variants.map((text) => {
+      const result = parseCoordinates(text, "0");
+      if (!result.ok)
+        throw new Error(`expected ${text} to parse, got ${JSON.stringify(result.errors)}`);
+      return result.location.lat;
+    });
+    for (const value of values) {
+      expect(value).toBeCloseTo(values[0], 3);
+    }
+  });
+
+  it("accepts the hemisphere letter before or after the number", () => {
+    expect(parseCoordinates("N47.6062", "W122.3321")).toEqual({
+      ok: true,
+      location: { lat: expect.closeTo(47.6062, 3), lon: expect.closeTo(-122.3321, 3) },
+    });
+    expect(parseCoordinates("47.6062N", "122.3321W")).toEqual({
+      ok: true,
+      location: { lat: expect.closeTo(47.6062, 3), lon: expect.closeTo(-122.3321, 3) },
+    });
+  });
+
+  it("splits a full pair pasted into the latitude field when longitude is empty", () => {
+    expect(parseCoordinates("47.6062, -122.3321", "")).toEqual({
+      ok: true,
+      location: { lat: 47.6062, lon: -122.3321 },
+    });
+    expect(parseCoordinates(`47° 36.372' N, 122° 19.926' W`, "")).toEqual({
+      ok: true,
+      location: { lat: expect.closeTo(47.6062, 3), lon: expect.closeTo(-122.3321, 3) },
+    });
+    expect(parseCoordinates(`47°36'22.3"N 122°19'55.6"W`, "")).toEqual({
+      ok: true,
+      location: { lat: expect.closeTo(47.6062, 3), lon: expect.closeTo(-122.3321, 3) },
+    });
+  });
+
+  it("does not split a pasted pair when the longitude field already has a value", () => {
+    const result = parseCoordinates("47.6062, -122.3321", "5");
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects a sign and a hemisphere letter together", () => {
+    expect(parseCoordinates("-47° N", "0")).toEqual({
+      ok: false,
+      errors: { lat: "Latitude cannot have both a sign and a hemisphere letter." },
+    });
+  });
+
+  it("rejects N/S on a longitude and E/W on a latitude", () => {
+    expect(parseCoordinates("0", "122° 19.926' N")).toEqual({
+      ok: false,
+      errors: { lon: "Longitude's hemisphere letter must be E or W." },
+    });
+    expect(parseCoordinates("47° 36.372' E", "0")).toEqual({
+      ok: false,
+      errors: { lat: "Latitude's hemisphere letter must be N or S." },
+    });
+  });
+
+  it("rejects minutes or seconds of 60", () => {
+    expect(parseCoordinates("47° 60.0' N", "0")).toEqual({
+      ok: false,
+      errors: { lat: "Latitude minutes must be at least 0 and under 60." },
+    });
+    expect(parseCoordinates(`47°36'60"N`, "0")).toEqual({
+      ok: false,
+      errors: { lat: "Latitude seconds must be at least 0 and under 60." },
+    });
+  });
+
+  it("rejects out-of-range DMS the same as out-of-range decimal", () => {
+    expect(parseCoordinates(`90°6'0"N`, "0")).toEqual({
+      ok: false,
+      errors: { lat: "Latitude must be between -90 and 90." },
+    });
   });
 });

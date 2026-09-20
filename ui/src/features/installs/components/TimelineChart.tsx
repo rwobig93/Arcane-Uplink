@@ -104,6 +104,15 @@ export function TimelineChart({
   const uplotRef = useRef<uPlot | null>(null);
   const { theme } = useTheme();
   const [selection, setSelection] = useState<TimeRangeSelection | null>(null);
+  /**
+   * Index into `buckets`/`xValues` of the bucket currently under the
+   * pointer, or `null` when the pointer is outside the plot area (uPlot's
+   * own `cursor.idx`/`legend.idx` convention - see the `setLegend` hook
+   * below). Deliberately not read from `u.data[i][idx]`, which holds
+   * `stackBuckets`' cumulative stacked values, not the raw per-bucket
+   * counts the footer needs to show.
+   */
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const onSelectionChangeRef = useRef(onSelectionChange);
   useEffect(() => {
@@ -162,7 +171,37 @@ export function TimelineChart({
       height,
       pxAlign: false,
       scales: { x: { time: true } },
-      axes: [{ show: true }, { show: true }],
+      // uPlot draws axes to canvas and never resolves `var(...)`, so a caller
+      // that turns axes on needs the theme's concrete colour here or it
+      // silently falls back to uPlot's hardcoded black default (mirrors
+      // `TimeSeries.tsx`'s axis stroke, though the two are fixed
+      // independently - see item 9-7).
+      axes: [
+        {
+          show: true,
+          stroke: theme.colors.text.secondary,
+          grid: { stroke: theme.colors.border.default, width: 1 },
+          ticks: { stroke: theme.colors.border.default, width: 1 },
+        },
+        {
+          show: true,
+          stroke: theme.colors.text.secondary,
+          grid: { stroke: theme.colors.border.default, width: 1 },
+          ticks: { stroke: theme.colors.border.default, width: 1 },
+        },
+      ],
+      // The app renders its own legend in the footer below the chart
+      // (SERIES_DEFS list further down) - uPlot's built-in legend is a
+      // single native `<table>` that is simultaneously the series-toggle
+      // row, the "Time: ..." hover readout and the per-series value
+      // readout. Left on, it renders in normal flow inside the fixed-height
+      // host and overflows onto that React footer. Turning it off drops all
+      // three of those built-in behaviours; the hover readout is restored
+      // below via the `setLegend` hook, which drives the React footer's own
+      // `au-timeline-chart__hover` block instead (reserved layout space, so
+      // it can't overflow onto anything). Series toggling is not restored -
+      // nothing else in this chart relied on it.
+      legend: { show: false },
       cursor: {
         y: false,
         drag: { x: true, y: false, setScale: false },
@@ -180,6 +219,18 @@ export function TimelineChart({
       ],
       hooks: {
         draw: [drawMarkers],
+        // Fires only when uPlot's resolved data index actually changes (not
+        // on every mousemove - see the `shouldSetLegend` gating in
+        // `uPlot.esm.js`'s `updateCursor()`), and that gating is independent
+        // of `legend.show`, so this stays cheap even with the built-in
+        // legend turned off above. `idx` is `null` whenever the pointer is
+        // outside the plot area or there's no data in range - never a
+        // fabricated bucket - so a single `setState` call is all this needs.
+        setLegend: [
+          (u) => {
+            setHoverIdx(u.legend.idx ?? null);
+          },
+        ],
         setSelect: [
           (u) => {
             const { left, width } = u.select;
@@ -205,6 +256,10 @@ export function TimelineChart({
     const u = new uPlot(opts, data, host);
     uplotRef.current = u;
     setSelection(null);
+    // A rebuild means a new x-domain/bucket set, so any previously hovered
+    // index no longer necessarily names the same bucket - drop it rather
+    // than risk showing a stale readout against the new data.
+    setHoverIdx(null);
 
     const ro = new ResizeObserver(() => {
       const rect = host.getBoundingClientRect();
@@ -232,8 +287,24 @@ export function TimelineChart({
     uplotRef.current?.setData(data);
   }, [buckets, xValues]);
 
+  // Repaints the marker overlay (drawn imperatively in the `draw` hook from
+  // `markersRef`, not as a uPlot series - see `MARKER_ROW_PX` above) when the
+  // reliability toggle or its data changes, without rebuilding the chart or
+  // losing the current brush selection.
+  //
+  // `redraw(true)` (the no-args default) calls uPlot's internal
+  // `_setScale(xScaleKey, scaleX.min, scaleX.max)`, which re-applies
+  // whatever is *currently* in `scaleX.min`/`max`. On the very first commit
+  // - construction, `setData` and this effect all run in the same React
+  // commit, before uPlot's own microtask-deferred `_commit()` has applied
+  // its pending, correctly-ranged scale - `scaleX.min`/`max` are still
+  // `null`, so that call clobbers the pending range with `null..null`
+  // permanently (uPlot's `setScales()` only re-ranges when `psc.min` is
+  // non-null, so it never recovers). `redraw(false)` instead just re-queues
+  // uPlot's own commit/paint pass (repainting from cached series paths) and
+  // never touches the scale, so it's safe to call on every mount.
   useEffect(() => {
-    uplotRef.current?.redraw();
+    uplotRef.current?.redraw(false);
   }, [showReliability, reliabilityEvents]);
 
   const reliabilityEmpty = showReliability && reliabilityEvents.length === 0;
@@ -241,6 +312,14 @@ export function TimelineChart({
   const clearSelection = () => {
     uplotRef.current?.setSelect({ left: 0, top: 0, width: 0, height: 0 });
   };
+
+  // `hoverIdx` is only ever set from a real uPlot data index (see the
+  // `setLegend` hook above), but guard against it outliving a `buckets`
+  // array that shrank out from under it (e.g. a range change lands between
+  // the hook firing and this render) - fall back to no readout rather than
+  // reading a stale/out-of-bounds bucket.
+  const hoveredBucket =
+    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < buckets.length ? buckets[hoverIdx] : null;
 
   if (buckets.length === 0) {
     return (
@@ -255,37 +334,58 @@ export function TimelineChart({
       <div className="au-timeline-chart__host" ref={hostRef} style={{ height }} />
 
       <div className="au-timeline-chart__footer">
-        <ul className="au-timeline-chart__legend" aria-label="Timeline chart legend">
-          {SERIES_DEFS.map((def) => (
-            <li key={def.key} className="au-timeline-chart__legend-item">
-              <span
-                className="au-timeline-chart__legend-swatch"
-                style={{ backgroundColor: paletteFromTheme(theme)[def.colorKey] }}
-              />
-              {def.label}
-            </li>
-          ))}
-          {showReliability && (
-            <li className="au-timeline-chart__legend-item">
-              <span
-                className="au-timeline-chart__legend-swatch au-timeline-chart__legend-swatch--marker"
-                style={{ backgroundColor: paletteFromTheme(theme).marker }}
-              />
-              Reliability event
-            </li>
-          )}
-        </ul>
-
-        {selection && (
-          <div className="au-timeline-chart__selection">
-            <span>
-              {formatSelectionBound(selection.start_unix_ms)} -{" "}
-              {formatSelectionBound(selection.end_unix_ms)}
+        {hoveredBucket ? (
+          <div className="au-timeline-chart__hover" aria-label="Hovered bucket">
+            <span className="au-timeline-chart__hover-time">
+              {formatSelectionBound(hoveredBucket.start_unix_ms)}
             </span>
-            <button type="button" onClick={clearSelection}>
-              Clear selection
-            </button>
+            <ul className="au-timeline-chart__hover-values">
+              {SERIES_DEFS.map((def) => (
+                <li key={def.key} className="au-timeline-chart__legend-item">
+                  <span
+                    className="au-timeline-chart__legend-swatch"
+                    style={{ backgroundColor: paletteFromTheme(theme)[def.colorKey] }}
+                  />
+                  {def.label}: {hoveredBucket[def.key]}
+                </li>
+              ))}
+            </ul>
           </div>
+        ) : (
+          <>
+            <ul className="au-timeline-chart__legend" aria-label="Timeline chart legend">
+              {SERIES_DEFS.map((def) => (
+                <li key={def.key} className="au-timeline-chart__legend-item">
+                  <span
+                    className="au-timeline-chart__legend-swatch"
+                    style={{ backgroundColor: paletteFromTheme(theme)[def.colorKey] }}
+                  />
+                  {def.label}
+                </li>
+              ))}
+              {showReliability && (
+                <li className="au-timeline-chart__legend-item">
+                  <span
+                    className="au-timeline-chart__legend-swatch au-timeline-chart__legend-swatch--marker"
+                    style={{ backgroundColor: paletteFromTheme(theme).marker }}
+                  />
+                  Reliability event
+                </li>
+              )}
+            </ul>
+
+            {selection && (
+              <div className="au-timeline-chart__selection">
+                <span>
+                  {formatSelectionBound(selection.start_unix_ms)} -{" "}
+                  {formatSelectionBound(selection.end_unix_ms)}
+                </span>
+                <button type="button" onClick={clearSelection}>
+                  Clear selection
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
 

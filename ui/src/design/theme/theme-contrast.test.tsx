@@ -198,11 +198,24 @@ describe("controls.css covers every raw control (plan 6-4)", () => {
 
   it("themes links (and :visited) with the accent-primary token, not the browser default blue", () => {
     expect(controlsCss).toMatch(
-      /\.au-theme-root a \{[^}]*color:\s*var\(--au-color-accent-primary\)/,
+      /:where\(\.au-theme-root\) a \{[^}]*color:\s*var\(--au-color-accent-primary\)/,
     );
     expect(controlsCss).toMatch(
-      /\.au-theme-root a:visited \{[^}]*color:\s*var\(--au-color-accent-primary\)/,
+      /:where\(\.au-theme-root\) a:visited \{[^}]*color:\s*var\(--au-color-accent-primary\)/,
     );
-    expect(controlsCss).not.toMatch(/\.au-theme-root a \{[^}]*color:\s*(blue|#00f|#0000ff)/i);
+    expect(controlsCss).not.toMatch(
+      /:where\(\.au-theme-root\) a \{[^}]*color:\s*(blue|#00f|#0000ff)/i,
+    );
+  });
+
+  it("scopes the prose-link underline reset at zero specificity so nav/icon links can opt out with a single class", () => {
+    // `:where()` contributes no specificity, so `:where(.au-theme-root) a`
+    // stays at plain-element specificity - any single class on the anchor
+    // (e.g. `.au-sidebar__link { text-decoration: none }`) wins without a
+    // specificity fight. A plain `.au-theme-root a` selector would beat
+    // those single-class overrides and silently underline every nav/icon
+    // link added afterwards (regression covered here: it did, for the
+    // sidebar nav and the overview stat-card tiles).
+    expect(controlsCss).toMatch(/:where\(\.au-theme-root\) a \{[^}]*text-decoration:\s*underline/);
   });
 });

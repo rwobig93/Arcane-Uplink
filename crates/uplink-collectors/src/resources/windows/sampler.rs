@@ -1,6 +1,6 @@
 //! [`WindowsResourceSampler`]: sysinfo covers CPU/memory/disk/network/
-//! process/uptime; PDH (via [`super::gpu::PdhGpuSource`]) covers
-//! `\GPU Engine(*)` / `\GPU Process Memory(*)`, which sysinfo cannot see.
+//! process/uptime; PDH plus DXGI (via [`super::gpu::GpuSource`]) cover the
+//! GPU, which sysinfo cannot see at all.
 //! CPU temperatures come from [`super::pawnio::PawnIoTemperatureSource`],
 //! probed once at construction; `System::load_average` is a Unix concept and
 //! is always `None` on Windows (see [`ResourceCapabilities::load_average_available`]).
@@ -18,7 +18,7 @@ use uplink_proto::resources::{
     ResourceCapabilities, ResourceSettings, ResourceSnapshot, SystemStats,
 };
 
-use super::gpu::PdhGpuSource;
+use super::gpu::{GpuSource, PdhGpuSource};
 use super::pawnio::{PawnIoConfig, PawnIoTemperatureSource};
 use crate::error::SourceError;
 use crate::resources::common::{CounterRates, ResourceSampler};
@@ -33,7 +33,7 @@ pub struct WindowsResourceSampler {
     networks: Networks,
     disk_rates: CounterRates<CounterKey>,
     net_rates: CounterRates<CounterKey>,
-    gpu: Option<PdhGpuSource>,
+    gpu: Option<Box<dyn GpuSource>>,
     temps: PawnIoTemperatureSource,
 }
 
@@ -45,7 +45,9 @@ impl WindowsResourceSampler {
         // PDH is optional: no GPU counters registered (older Windows,
         // policy-restricted) just means `gpu_available: false`, never a
         // hard build failure.
-        let gpu = PdhGpuSource::open().ok();
+        let gpu = PdhGpuSource::open()
+            .ok()
+            .map(|source| Box::new(source) as Box<dyn GpuSource>);
         // Probed once: PawnIO absence/unsupported-CPU is a capability flag,
         // never a build failure, and re-probing every sample would be
         // wasted device/registry IO on every tick.
@@ -63,11 +65,21 @@ impl WindowsResourceSampler {
 
     fn capabilities(&self) -> ResourceCapabilities {
         let status = self.temps.status();
+        // `gpu_available` answers "does this machine have an adapter?", not
+        // "did this tick read cleanly?". It is keyed on the remembered
+        // adapter list, which survives a failed tick, so it stays truthful
+        // alongside the unknown-valued `gpus` entries that failed tick emits.
+        // A PDH session with no adapter behind it reports `false` and an
+        // empty list - the two agree in both directions.
+        let gpu_adapters = self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.has_known_adapters());
         ResourceCapabilities {
             cpu_frequency_available: true,
             disk_io_available: true,
-            gpu_available: self.gpu.is_some(),
-            per_process_gpu_available: self.gpu.is_some(),
+            gpu_available: gpu_adapters,
+            per_process_gpu_available: gpu_adapters,
             pressure_available: false,
             load_average_available: false,
             temperatures_available: self.temps.temperatures_available(),
@@ -169,8 +181,20 @@ impl ResourceSampler for WindowsResourceSampler {
             self.net_rates.retain(|(name, _)| live.contains(name));
         }
 
+        // A failed GPU read is unknown, not "no GPU". `unwrap_or_default()`
+        // here used to substitute an empty `Vec<GpuStats>` for the tick while
+        // `capabilities.gpu_available` still said `true`, so the widget -
+        // which reads `gpus[0]` - lost its tile for that tick and the metric
+        // looked like it reset. Every known adapter stays listed with `None`
+        // metrics instead, which the UI already renders as "-".
         let (gpus, per_process_gpu) = match &mut self.gpu {
-            Some(gpu) => gpu.sample().unwrap_or_default(),
+            Some(gpu) => match gpu.sample() {
+                Ok(sampled) => sampled,
+                Err(err) => {
+                    tracing::debug!(error = %err, "GPU sample failed; reporting unknown");
+                    (gpu.unknown_snapshot(), HashMap::new())
+                }
+            },
             None => (Vec::new(), HashMap::new()),
         };
 
@@ -280,6 +304,9 @@ fn now_unix_ms() -> UnixMs {
 
 #[cfg(test)]
 mod tests {
+    use uplink_proto::resources::GpuStats;
+
+    use super::super::gpu::ProcessGpuUsage;
     use super::super::pawnio::{PawnIoStatus, PAWNIO_INSTALLER_URL};
     use super::*;
 
@@ -289,15 +316,163 @@ mod tests {
     /// fails instead of a real machine silently losing the "requires
     /// PawnIO" CTA.
     fn sampler() -> WindowsResourceSampler {
+        sampler_with_gpu(None)
+    }
+
+    fn sampler_with_gpu(gpu: Option<Box<dyn GpuSource>>) -> WindowsResourceSampler {
         WindowsResourceSampler {
             system: System::new(),
             disks: Disks::new(),
             networks: Networks::new(),
             disk_rates: CounterRates::new(),
             net_rates: CounterRates::new(),
-            gpu: None,
+            gpu,
             temps: PawnIoTemperatureSource::from_status(PawnIoStatus::NotInstalled),
         }
+    }
+
+    /// A scripted GPU source. `result` is what [`GpuSource::sample`] returns,
+    /// so a test can drive the failure path - the transient PDH errors (a
+    /// counter with no data yet, an instance vanishing between the wildcard
+    /// resync and the read) that used to blank the widget tile - without a
+    /// live PDH session or a GPU.
+    struct FakeGpuSource {
+        adapters: Vec<GpuStats>,
+        result: Result<(Vec<GpuStats>, HashMap<u32, ProcessGpuUsage>), SourceError>,
+    }
+
+    fn adapter(name: &str) -> GpuStats {
+        GpuStats {
+            index: 0,
+            name: name.to_string(),
+            util_pct: None,
+            memory_used_bytes: None,
+            memory_total_bytes: None,
+            temperature_c: None,
+        }
+    }
+
+    impl FakeGpuSource {
+        fn failing_with_one_adapter() -> Self {
+            Self {
+                adapters: vec![adapter("NVIDIA GeForce RTX 5090")],
+                result: Err(pdh_error()),
+            }
+        }
+
+        fn failing_with_no_adapters() -> Self {
+            Self {
+                adapters: Vec::new(),
+                result: Err(pdh_error()),
+            }
+        }
+
+        fn reporting(gpus: Vec<GpuStats>, per_process: HashMap<u32, ProcessGpuUsage>) -> Self {
+            Self {
+                adapters: gpus.clone(),
+                result: Ok((gpus, per_process)),
+            }
+        }
+    }
+
+    fn pdh_error() -> SourceError {
+        SourceError::Unavailable("PDH call failed: 0xC0000BC6".into())
+    }
+
+    impl GpuSource for FakeGpuSource {
+        fn sample(
+            &mut self,
+        ) -> Result<(Vec<GpuStats>, HashMap<u32, ProcessGpuUsage>), SourceError> {
+            match &self.result {
+                Ok(sampled) => Ok(sampled.clone()),
+                Err(_) => Err(pdh_error()),
+            }
+        }
+
+        fn unknown_snapshot(&self) -> Vec<GpuStats> {
+            self.adapters.clone()
+        }
+
+        fn has_known_adapters(&self) -> bool {
+            !self.adapters.is_empty()
+        }
+    }
+
+    /// Test 7. Per-process GPU usage still reaches the process table, so the
+    /// system-total change did not regress the column it feeds.
+    #[test]
+    fn per_process_gpu_usage_reaches_the_process_table() {
+        let me = std::process::id();
+        let mut sampler = sampler_with_gpu(Some(Box::new(FakeGpuSource::reporting(
+            vec![adapter("NVIDIA GeForce RTX 5090")],
+            HashMap::from([(
+                me,
+                ProcessGpuUsage {
+                    gpu_pct: Some(37.5),
+                    memory_bytes: Some(1_339_195_392),
+                },
+            )]),
+        ))));
+
+        // The default top-10-by-CPU cut would drop an idle test process.
+        let settings = ResourceSettings {
+            top_n_processes: u32::MAX,
+            ..ResourceSettings::default()
+        };
+
+        let snapshot = sampler.sample(&settings, true).expect("snapshot");
+
+        let mine = snapshot
+            .top_processes
+            .iter()
+            .find(|process| process.pid == me)
+            .expect("this process listed");
+        assert_eq!(mine.gpu_pct, Some(37.5));
+    }
+
+    /// Test 3. A failed GPU read for one tick must stay distinguishable from
+    /// "this machine has no GPU". The widget reads `gpus[0]`, so an empty
+    /// list makes its tile disappear - the reported "reset".
+    #[test]
+    fn a_failed_gpu_tick_reports_an_unknown_adapter_not_an_empty_list() {
+        let mut sampler =
+            sampler_with_gpu(Some(Box::new(FakeGpuSource::failing_with_one_adapter())));
+
+        let snapshot = sampler
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot");
+
+        assert_eq!(snapshot.gpus.len(), 1);
+        assert_eq!(snapshot.gpus[0].name, "NVIDIA GeForce RTX 5090");
+        assert_eq!(snapshot.gpus[0].util_pct, None);
+        assert_eq!(snapshot.gpus[0].memory_used_bytes, None);
+        assert_eq!(snapshot.gpus[0].memory_total_bytes, None);
+    }
+
+    /// Test 4. `gpu_available` must not claim `true` next to silently empty
+    /// data, nor flip to `false` just because one tick failed to read.
+    #[test]
+    fn gpu_available_stays_truthful_across_a_failed_tick() {
+        let mut present =
+            sampler_with_gpu(Some(Box::new(FakeGpuSource::failing_with_one_adapter())));
+        let mut absent =
+            sampler_with_gpu(Some(Box::new(FakeGpuSource::failing_with_no_adapters())));
+
+        let with_adapter = present
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot");
+        let without_adapter = absent
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot");
+
+        // An adapter exists and the tick could not be read: still available,
+        // values explicitly unknown.
+        assert!(with_adapter.capabilities.gpu_available);
+        assert!(!with_adapter.gpus.is_empty());
+        // No adapter at all: unavailable, and the empty list now means what
+        // it says.
+        assert!(!without_adapter.capabilities.gpu_available);
+        assert!(without_adapter.gpus.is_empty());
     }
 
     #[test]

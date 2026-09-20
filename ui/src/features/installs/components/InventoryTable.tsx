@@ -26,6 +26,17 @@ function formatLastUpdated(value: number | null): string {
   return new Date(value).toLocaleDateString();
 }
 
+/**
+ * A dash, never `0`, when `size_bytes` is unknown; otherwise
+ * `formatSizeWithApproximation`'s formatted size (with its `~` prefix for
+ * approximate sources) - matches `formatLastUpdated`'s dash convention for
+ * this table rather than `formatSize`'s standalone "unknown" label.
+ */
+function formatSizeCell(record: PackageRecord): string {
+  if (record.size_bytes === null) return "-";
+  return formatSizeWithApproximation(record);
+}
+
 const columnHelper = createDataTableColumnHelper<PackageRecord>();
 
 /** Newest first by effective last-updated time (6-11's default sort). */
@@ -70,10 +81,21 @@ export function InventoryTable({ records }: InventoryTableProps) {
       header: "Last updated",
       cell: (info) => formatLastUpdated(info.getValue()),
     }),
-    columnHelper.accessor((row) => row, {
+    columnHelper.accessor((row) => row.size_bytes, {
       id: "size",
       header: "Size",
-      cell: (info) => formatSizeWithApproximation(info.getValue()),
+      // Numeric column ("auto" sort falls back to a plain `>`/`<` compare
+      // for numbers), so unlike the previous whole-record accessor this
+      // actually orders by byte count. `size_bytes === null` compares as
+      // the lowest value under that compare, landing consistently at one
+      // end - first ascending, last descending - never at an arbitrary
+      // position, and the cell below still reads "-", never "0".
+      // `sortDescFirst: false` overrides `@tanstack/react-table`'s
+      // auto-direction (which defaults numeric columns to descending-first)
+      // so the first click is ascending - smallest size first, matching
+      // conventional size-column UX.
+      sortDescFirst: false,
+      cell: (info) => formatSizeCell(info.row.original),
     }),
   ];
 

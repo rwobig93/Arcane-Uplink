@@ -1,12 +1,19 @@
 import type { generated } from "../../../app/ipc/pillars";
 import { EMPTY_INVENTORY_FILTERS, type InventoryFilters } from "../lib/inventoryFilter";
-import { KNOWN_SOURCE_KINDS, sourceKey, sourceLabel } from "../lib/sourceLabels";
+import { sourceKey, sourceLabel } from "../lib/sourceLabels";
 
 type PackageSourceKind = generated.installs.PackageSourceKind;
 
 export interface InventoryFilterBarProps {
   filters: InventoryFilters;
   onChange: (filters: InventoryFilters) => void;
+  /**
+   * Source kinds to offer as checkboxes - the distinct set actually present
+   * in the current inventory (see `lib/distinctSources.ts`), not every
+   * `PackageSourceKind` the app knows about. Empty when the inventory itself
+   * is empty.
+   */
+  sourceOptions: PackageSourceKind[];
 }
 
 function dateInputValue(ms: number): string {
@@ -18,7 +25,17 @@ function parseDateInput(value: string): number | null {
 }
 
 /** Filter bar for the inventory table (plan step 3): text search, source multi-select, date range. */
-export function InventoryFilterBar({ filters, onChange }: InventoryFilterBarProps) {
+export function InventoryFilterBar({ filters, onChange, sourceOptions }: InventoryFilterBarProps) {
+  // A source the user has selected can drop out of `sourceOptions` after a
+  // refresh (the machine no longer has any package from it right now) - keep
+  // its checkbox rendered, still checked, so the active filter stays visible
+  // instead of silently vanishing; the user can still uncheck it to clear it.
+  const optionKeys = new Set(sourceOptions.map(sourceKey));
+  const missingSelectedSources = filters.sources.filter(
+    (source) => !optionKeys.has(sourceKey(source)),
+  );
+  const renderedSources = [...sourceOptions, ...missingSelectedSources];
+
   const toggleSource = (source: PackageSourceKind) => {
     const key = sourceKey(source);
     const active = filters.sources.some((s) => sourceKey(s) === key);
@@ -45,7 +62,7 @@ export function InventoryFilterBar({ filters, onChange }: InventoryFilterBarProp
 
       <fieldset className="au-installs__source-filter">
         <legend>Source</legend>
-        {KNOWN_SOURCE_KINDS.map((source) => {
+        {renderedSources.map((source) => {
           const key = sourceKey(source);
           return (
             <label key={key} className="au-installs__source-checkbox">

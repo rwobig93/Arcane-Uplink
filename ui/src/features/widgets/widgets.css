@@ -27,9 +27,9 @@ html.au-widget-document .au-theme-root {
   cursor: grab;
 }
 
-/* Title + close button, shown as an overlay on hover/focus rather than an always-on row, so tiles
- * get almost the entire window height. The close button stays in the tab order (not display:none)
- * so it's reachable with the keyboard even while visually hidden. */
+/* Close button, shown as an overlay on hover/focus rather than an always-on row, so tiles get
+ * almost the entire window height. It stays in the tab order (not display:none) so it's reachable
+ * with the keyboard even while visually hidden. */
 .au-widget-frame__overlay {
   position: absolute;
   top: 0;
@@ -38,8 +38,7 @@ html.au-widget-document .au-theme-root {
   z-index: 2;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  justify-content: flex-end;
   padding: 1px 4px;
   background: linear-gradient(
     to bottom,
@@ -58,12 +57,6 @@ html.au-widget-document .au-theme-root {
 .au-widget-frame:hover .au-widget-frame__overlay,
 .au-widget-frame:focus-within .au-widget-frame__overlay {
   opacity: 1;
-}
-
-.au-widget-frame__title {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
 }
 
 .au-widget-frame__close {

@@ -24,3 +24,4 @@ export * from "./components/Toast";
 export * from "./components/EmptyState";
 export * from "./components/StatusGlyph";
 export * from "./components/ExportButtons";
+export * from "./components/Tooltip";

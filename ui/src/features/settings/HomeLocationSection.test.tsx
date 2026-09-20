@@ -58,6 +58,22 @@ describe("HomeLocationSection", () => {
     expect(useHomeLocationStore.getState().homeLocation).toEqual({ lat: 48.8566, lon: 2.3522 });
   });
 
+  it("stores a DMS entry as the converted decimal and shows it back", () => {
+    renderSection();
+    enter(`47°36'22.3"N`, `122°19'55.6"W`);
+    const stored = useHomeLocationStore.getState().homeLocation;
+    expect(stored?.lat).toBeCloseTo(47.6062, 3);
+    expect(stored?.lon).toBeCloseTo(-122.3321, 3);
+    expect(screen.getByLabelText("Latitude")).toHaveValue(stored?.lat.toFixed(6));
+    expect(screen.getByLabelText("Longitude")).toHaveValue(stored?.lon.toFixed(6));
+  });
+
+  it("splits a full pair pasted into the latitude field and fills the longitude", () => {
+    renderSection();
+    enter("47.6062, -122.3321", "");
+    expect(useHomeLocationStore.getState().homeLocation).toEqual({ lat: 47.6062, lon: -122.3321 });
+  });
+
   it("refuses out-of-range manual entry and says why", () => {
     renderSection();
     enter("95", "-200");

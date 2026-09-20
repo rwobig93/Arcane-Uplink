@@ -6,6 +6,7 @@
 //! `nvml` adds optional NVIDIA detail (name/temperature/total memory) when
 //! `nvml.dll` is present. CPU temperatures come from `pawnio` (item 5-1).
 
+mod dxgi;
 mod gpu;
 mod nvml;
 pub mod pawnio;

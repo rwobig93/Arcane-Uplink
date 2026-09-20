@@ -5,6 +5,7 @@ import { ThemeProvider } from "../../../../design";
 import { themes } from "../../../../design/tokens/themes";
 import { tileGroupChartColor, type TileValue } from "../../lib/tiles";
 import { Tile } from "./Tile";
+import tilesCss from "./tiles.css?raw";
 
 /**
  * jsdom has no `ResizeObserver` - stubbed the same way as the design system's other uPlot-backed
@@ -26,7 +27,10 @@ vi.stubGlobal("ResizeObserver", FakeResizeObserver);
  */
 let constructCount = 0;
 let setDataCount = 0;
-type CapturedUPlotOpts = { series: Array<{ stroke?: string }> };
+type CapturedUPlotOpts = {
+  series: Array<{ stroke?: string }>;
+  scales?: Record<string, { range?: [number, number] }>;
+};
 let lastOpts: CapturedUPlotOpts | null = null;
 
 vi.mock("uplot", () => {
@@ -138,6 +142,45 @@ describe("Tile", () => {
     expect(chart?.contains(value)).toBe(false);
   });
 
+  it("pins the sparkline's y range to 0-100 for a percentage tile, and leaves it unset otherwise", () => {
+    lastOpts = null;
+    const { rerender } = render(
+      <ThemeProvider>
+        <Tile tile={tile({ id: "cpu-load", value: "10%", raw: 10 })} ts={1_000} size="full" />
+      </ThemeProvider>,
+    );
+    // The chart only mounts once the sparkline has >= 2 points - see the first test above.
+    rerender(
+      <ThemeProvider>
+        <Tile tile={tile({ id: "cpu-load", value: "20%", raw: 20 })} ts={2_000} size="full" />
+      </ThemeProvider>,
+    );
+    expect(currentOpts()?.scales?.y?.range).toEqual([0, 100]);
+
+    lastOpts = null;
+    const { rerender: rerenderTemp } = render(
+      <ThemeProvider>
+        <Tile
+          tile={tile({ id: "cpu-temp", label: "CPU Temp", value: "40°C", raw: 40 })}
+          ts={1_000}
+          size="full"
+        />
+      </ThemeProvider>,
+    );
+    rerenderTemp(
+      <ThemeProvider>
+        <Tile
+          tile={tile({ id: "cpu-temp", label: "CPU Temp", value: "45°C", raw: 45 })}
+          ts={2_000}
+          size="full"
+        />
+      </ThemeProvider>,
+    );
+    // A non-percentage tile (temperature here) must keep uPlot's own auto-scale - a hard 0-100
+    // range would wreck a series whose real values never reach that range.
+    expect(currentOpts()?.scales?.y).toBeUndefined();
+  });
+
   it.each(Object.keys(themes) as Array<keyof typeof themes>)(
     "gives the chart a resolved theme colour, not the border's CSS var, in the %s theme",
     (themeId) => {
@@ -161,4 +204,91 @@ describe("Tile", () => {
       expect(stroke).toBe(tileGroupChartColor("cpu", themes[themeId]));
     },
   );
+});
+
+/** Extracts the body of a top-level `@` rule (e.g. `@container name (...)  { ... }`) by counting
+ * braces from its opening `{` to the matching `}` - a naive `[^}]*` regex stops at the first
+ * nested rule's closing brace instead of the block's own, since the block contains nested
+ * selectors with their own `{}` pairs. */
+function extractAtRuleBody(css: string, atRulePrelude: string): string {
+  const start = css.indexOf(atRulePrelude);
+  if (start === -1) throw new Error(`"${atRulePrelude}" not found in stylesheet`);
+  const openBrace = css.indexOf("{", start);
+  let depth = 0;
+  for (let i = openBrace; i < css.length; i += 1) {
+    if (css[i] === "{") depth += 1;
+    else if (css[i] === "}") {
+      depth -= 1;
+      if (depth === 0) return css.slice(openBrace + 1, i);
+    }
+  }
+  throw new Error(`unbalanced braces after "${atRulePrelude}"`);
+}
+
+describe("Tile height-responsive layout", () => {
+  // jsdom does not implement `@container` (size) evaluation - see
+  // https://github.com/jsdom/jsdom/issues/3410 - so there is no way to render at a given
+  // container height in this test environment and assert the computed layout. These tests
+  // instead assert the two things jsdom *can* prove: that `.au-widget-tile` is wired up as a
+  // size query container at all, and that the specific stylesheet rule that would move the
+  // chart next to the measurement is present with the geometry the plan calls for (chart on the
+  // right, title above the measurement on the left). The actual visual switch at real window
+  // heights (full strip, compact horizontal, compact vertical, both tile sizes, dragged down to
+  // the minimum height) was checked manually - see the completion report.
+
+  it("wires .au-widget-tile up as a size query container", () => {
+    const rule = tilesCss.match(/\.au-widget-tile\s*\{[^}]*\}/);
+    expect(rule).not.toBeNull();
+    expect(rule?.[0]).toMatch(/container-type:\s*size/);
+    expect(rule?.[0]).toMatch(/container-name:\s*au-tile/);
+  });
+
+  it("moves the chart to the right of the label/value column below the height threshold", () => {
+    const body = extractAtRuleBody(tilesCss, "@container au-tile");
+
+    // Threshold: the exact measured natural (no-clip) stacked height of a `--full` tile - see
+    // the comment above this rule in tiles.css for how that number (68px) was measured.
+    expect(tilesCss).toMatch(/@container au-tile \(max-height: 68px\)/);
+
+    // `.au-widget-tile__label`/`__value`/`__chart` each appear twice in this block: once in the
+    // combined `position: absolute` selector list, once in their own rule with the actual inset
+    // geometry - pick the one that carries a `:` declaration beyond `position` so both halves of
+    // the switch are genuinely exercised.
+    function standaloneRule(className: string): string {
+      const matches = [...body.matchAll(new RegExp(`\\.${className}\\s*\\{([^}]*)\\}`, "g"))];
+      const geometryMatch = matches.find((m) => /top|right|bottom|left/.test(m[1]));
+      return geometryMatch?.[0] ?? "";
+    }
+
+    const labelRule = standaloneRule("au-widget-tile__label");
+    const valueRule = standaloneRule("au-widget-tile__value");
+    const chartRule = standaloneRule("au-widget-tile__chart");
+
+    // Label and value stay in a left column (constrained by a `right` inset); the chart is
+    // pushed past that same boundary via a matching `left` inset - i.e. the chart genuinely sits
+    // to the right of the measurement, not just "somewhere else".
+    expect(labelRule).toMatch(/right:\s*calc\(50% \+ 2px\)/);
+    expect(valueRule).toMatch(/right:\s*calc\(50% \+ 2px\)/);
+    expect(chartRule).toMatch(/left:\s*calc\(50% \+ 2px\)/);
+
+    // Title (label) stays above the measurement (value): `top: 0` vs `bottom: 0`.
+    expect(labelRule).toMatch(/top:\s*0/);
+    expect(valueRule).toMatch(/bottom:\s*0/);
+
+    // All three are pulled out of normal flow into that arrangement.
+    expect(body).toMatch(
+      /\.au-widget-tile__label,\s*\.au-widget-tile__value,\s*\.au-widget-tile__chart\s*\{\s*position:\s*absolute;/,
+    );
+  });
+
+  it("renders title, value and chart as siblings in one DOM tree - the CSS switch never adds or removes any of them", () => {
+    const { container } = render(
+      <ThemeProvider>
+        <Tile tile={tile({ raw: 10 })} ts={1_000} size="full" />
+      </ThemeProvider>,
+    );
+    expect(container.querySelector(".au-widget-tile__label")).not.toBeNull();
+    expect(container.querySelector(".au-widget-tile__chart")).not.toBeNull();
+    expect(container.querySelector(".au-widget-tile__value")).not.toBeNull();
+  });
 });

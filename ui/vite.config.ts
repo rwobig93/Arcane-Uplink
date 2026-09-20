@@ -8,6 +8,14 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig(() => ({
   plugins: [react()],
 
+  // MapLibre v6 starts its worker with `new Worker(url, { type: "module" })`
+  // (see `ui/src/features/network/components/mapSupport.ts`), so the chunk
+  // Vite emits for `?worker&url` has to be an ES module rather than the
+  // default IIFE.
+  worker: {
+    format: "es",
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors

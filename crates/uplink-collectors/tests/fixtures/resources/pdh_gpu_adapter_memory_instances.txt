@@ -1,0 +1,2 @@
+\GPU Adapter Memory(luid_0x00000000_0x00010ca6_phys_0)\Dedicated Usage
+\GPU Adapter Memory(luid_0x00000000_0x0001479c_phys_0)\Dedicated Usage

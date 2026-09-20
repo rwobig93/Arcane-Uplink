@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { generated } from "../../../app/ipc/pillars";
@@ -134,5 +134,121 @@ describe("InventoryTable default sort", () => {
       "Oldest update",
       "No update or install",
     ]);
+  });
+});
+
+describe("InventoryTable size sort", () => {
+  beforeEach(() => {
+    mockOffsetDimensions(480, 800);
+  });
+
+  afterEach(() => {
+    restoreOffsetDimensions();
+  });
+
+  function record(
+    overrides: Partial<PackageRecord> & { key: string; name: string },
+  ): PackageRecord {
+    return {
+      version: "1.0.0",
+      publisher: "Acme",
+      source: "Dpkg",
+      attributions: [],
+      scope: "System",
+      install_location: null,
+      installed_at_unix_ms: null,
+      managed: true,
+      hidden: false,
+      app_identity_id: null,
+      extra: {},
+      size_bytes: null,
+      last_updated_unix_ms: null,
+      ...overrides,
+    };
+  }
+
+  // Byte counts chosen so the numeric order differs from the formatted
+  // labels' lexicographic order ("1.0 KB" < "1000.0 KB" < "999 B" as
+  // strings) - a string sort of the display label would pass this test by
+  // accident otherwise, which is exactly the bug the fix has to avoid.
+  const smallest = record({ key: "smallest", name: "Smallest package", size_bytes: 999 });
+  const middle = record({ key: "middle", name: "Middle package", size_bytes: 1024 });
+  const largest = record({ key: "largest", name: "Largest package", size_bytes: 1_024_000 });
+  const unknownSize = record({ key: "unknown-size", name: "Unknown size package" });
+
+  function nameOrder(): string[] {
+    return screen
+      .getAllByText(/^(Smallest|Middle|Largest|Unknown size) package$/)
+      .map((el) => el.textContent ?? "");
+  }
+
+  function clickSizeHeader() {
+    // Click the header's own text, not the far right edge of the `<th>` -
+    // once a sort is active the header also renders an arrow glyph
+    // (" ▲"/" ▼"), so match on a leading "Size" rather than the
+    // exact string.
+    fireEvent.click(screen.getByText(/^Size/));
+  }
+
+  it("sorts ascending by byte count on the first click, unknown size first - never 0", () => {
+    render(
+      <ThemeProvider>
+        <InventoryTable records={[middle, unknownSize, largest, smallest]} />
+      </ThemeProvider>,
+    );
+
+    clickSizeHeader();
+
+    expect(nameOrder()).toEqual([
+      "Unknown size package",
+      "Smallest package",
+      "Middle package",
+      "Largest package",
+    ]);
+  });
+
+  it("sorts descending by byte count on the second click, unknown size last", () => {
+    render(
+      <ThemeProvider>
+        <InventoryTable records={[middle, unknownSize, largest, smallest]} />
+      </ThemeProvider>,
+    );
+
+    clickSizeHeader();
+    clickSizeHeader();
+
+    expect(nameOrder()).toEqual([
+      "Largest package",
+      "Middle package",
+      "Smallest package",
+      "Unknown size package",
+    ]);
+  });
+
+  it("renders a dash for unknown size and keeps the ~ approximation prefix", () => {
+    // `last_updated_unix_ms` set on both records so neither also renders a
+    // dash in the "Last updated" column - keeps this test's dash assertion
+    // scoped to the Size column alone.
+    const unknownSizeOnly = record({
+      key: "unknown-size-only",
+      name: "Unknown size only package",
+      last_updated_unix_ms: 1_000,
+    });
+    const approximate = record({
+      key: "approx",
+      name: "Approx package",
+      source: "Flatpak",
+      size_bytes: 2048,
+      last_updated_unix_ms: 1_000,
+    });
+
+    render(
+      <ThemeProvider>
+        <InventoryTable records={[unknownSizeOnly, approximate]} />
+      </ThemeProvider>,
+    );
+
+    expect(screen.getByText("-")).toBeInTheDocument();
+    expect(screen.getByText("~2.0 KB")).toBeInTheDocument();
   });
 });

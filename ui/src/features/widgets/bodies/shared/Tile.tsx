@@ -25,6 +25,17 @@ export interface TileProps {
 /** Matches 6-9's `OverviewHud` ring window, and the window the host seeds (`seed.rs`). */
 const SPARKLINE_WINDOW_MS = 5 * 60_000;
 
+/** Pins the sparkline's y-axis to 0-100 for percentage tiles (cpu/memory/gpu load, GPU VRAM,
+ * disk usage) - see `TimeSeries`'s `yRange` doc comment for why. `TileValue` carries no `unit`
+ * field to key off of, so this reads the one signal `tiles.ts` already guarantees is unique to
+ * its `percent()` formatter: the `%` suffix on `value`. That's narrower than mirroring `tiles.ts`'s
+ * id list here, and it never drifts out of sync with it. */
+const PERCENT_Y_RANGE: [number, number] = [0, 100];
+
+function percentYRange(tile: TileValue): [number, number] | undefined {
+  return tile.value.endsWith("%") ? PERCENT_Y_RANGE : undefined;
+}
+
 /**
  * One metric tile (plan 6-14): a coloured border keyed by the tile's group, a mini sparkline and
  * the current value below. Reused by every layout (full strip, compact horizontal/vertical)
@@ -56,6 +67,7 @@ export function Tile({ tile, ts, size, seed = null }: TileProps) {
           data={sparkline.data}
           series={series}
           height={size === "full" ? 32 : 18}
+          yRange={percentYRange(tile)}
           empty={sparkline.length < 2}
           emptyMessage=""
         />

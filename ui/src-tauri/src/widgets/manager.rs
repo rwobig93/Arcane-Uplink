@@ -16,7 +16,9 @@ use serde_json::Value;
 use tokio::sync::Notify;
 
 use super::broadcast::{SnapshotFeed, WidgetFeed};
-use super::config::{ConfigStore, WidgetConfig, WidgetGeometry, WidgetMode, WidgetsFile};
+use super::config::{
+    ConfigStore, WidgetConfig, WidgetGeometry, WidgetMinSize, WidgetMode, WidgetsFile,
+};
 use super::desktop::ModeAvailability;
 use super::host::WidgetWindowHost;
 
@@ -92,6 +94,11 @@ pub struct NewWidget {
     pub mode: WidgetMode,
     pub width: f64,
     pub height: f64,
+    /// The kind's minimum size (`WidgetTypeDefinition.minSize` on the
+    /// frontend). Stored on the created widget so `host.rs` can enforce it
+    /// per widget without knowing what `kind` means. `None` when the caller
+    /// doesn't supply one - the widget then only gets the flat floor.
+    pub min_size: Option<WidgetMinSize>,
     pub settings: Value,
 }
 
@@ -354,7 +361,8 @@ impl WidgetManager {
                 kind: new.kind,
                 mode: new.mode,
                 open: true,
-                geometry: WidgetGeometry::sized(new.width, new.height),
+                geometry: WidgetGeometry::sized(new.width, new.height, new.min_size),
+                min_size: new.min_size,
                 settings: new.settings,
             };
             state.file.widgets.push(widget.clone());
@@ -524,7 +532,7 @@ impl WidgetManager {
         };
         let before = widget.geometry;
         update(&mut widget.geometry);
-        widget.geometry = widget.geometry.clamped();
+        widget.geometry = widget.geometry.clamped(widget.min_size);
         if widget.geometry != before {
             state.dirty = true;
             self.save_requested.notify_one();
@@ -710,6 +718,7 @@ mod tests {
             mode,
             width: 300.0,
             height: 120.0,
+            min_size: None,
             settings: json!({}),
         }
     }
@@ -766,6 +775,44 @@ mod tests {
             restarted.view(&view.id).unwrap().effective_mode,
             Some(WidgetMode::AlwaysOnTop)
         );
+    }
+
+    #[test]
+    fn a_widgets_own_minimum_is_persisted_and_resists_shrinking_below_it() {
+        let h = harness("min-size", FakeHost::default(), None);
+        let request = NewWidget {
+            min_size: Some(WidgetMinSize {
+                width: 780.0,
+                height: 110.0,
+            }),
+            ..new_widget(WidgetMode::Window)
+        };
+        let view = h.manager.add(request).unwrap();
+
+        let saved = h.store.load();
+        assert_eq!(
+            saved.get(&view.id).unwrap().min_size,
+            Some(WidgetMinSize {
+                width: 780.0,
+                height: 110.0
+            })
+        );
+
+        // A resize below the kind's own minimum is clamped back up, not down
+        // to the flat `MIN_WIDTH`/`MIN_HEIGHT`. Checked against the manager's
+        // own in-memory view (not a `store.load()` round trip) - `load()`
+        // re-applies `min_size` independently, which would mask a broken
+        // clamp inside `record()` itself.
+        h.manager.record_size(&view.id, 100.0, 50.0);
+        let geometry = h.manager.view(&view.id).unwrap().geometry;
+        assert_eq!(geometry.width, 780.0);
+        assert_eq!(geometry.height, 110.0);
+
+        h.manager.flush();
+        let resized = h.store.load();
+        let geometry = resized.get(&view.id).unwrap().geometry;
+        assert_eq!(geometry.width, 780.0);
+        assert_eq!(geometry.height, 110.0);
     }
 
     #[test]

@@ -35,8 +35,11 @@ export function HomeLocationSection() {
     }
     setManualErrors({});
     setManualLocation(parsed.location);
-    setLatText("");
-    setLonText("");
+    // Show the converted decimal value back in place (rather than clearing
+    // the inputs) so a user who typed degrees-minutes or DMS - or pasted a
+    // whole pair into the Latitude field - can confirm where it landed.
+    setLatText(parsed.location.lat.toFixed(6));
+    setLonText(parsed.location.lon.toFixed(6));
   };
 
   return (
@@ -74,13 +77,14 @@ export function HomeLocationSection() {
       )}
 
       <form className="au-settings-field" onSubmit={submitManual} noValidate>
-        <label htmlFor="home-location-lat">Enter coordinates manually (decimal degrees)</label>
+        <label htmlFor="home-location-lat">
+          Enter coordinates manually (decimal degrees, degrees-minutes, or degrees-minutes-seconds)
+        </label>
         <div className="au-settings-field--row">
           <input
             id="home-location-lat"
             aria-label="Latitude"
-            inputMode="decimal"
-            placeholder="Latitude (-90 to 90)"
+            placeholder={`Latitude, e.g. 47.6062 or 47°36′22.3″N`}
             value={latText}
             aria-invalid={manualErrors.lat ? true : undefined}
             onChange={(e) => setLatText(e.target.value)}
@@ -88,8 +92,7 @@ export function HomeLocationSection() {
           <input
             id="home-location-lon"
             aria-label="Longitude"
-            inputMode="decimal"
-            placeholder="Longitude (-180 to 180)"
+            placeholder={`Longitude, e.g. -122.3321 or 122°19′55.6″W`}
             value={lonText}
             aria-invalid={manualErrors.lon ? true : undefined}
             onChange={(e) => setLonText(e.target.value)}

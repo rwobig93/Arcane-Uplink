@@ -30,6 +30,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-collectors/src/reachability/common/analysis.rs` - path analysis, drop localisation, incident summaries.
 - `crates/uplink-collectors/src/reachability/common/limits.rs` - `ProbeLimits`: target count, ping count, hop count, interval and timeout bounds; refused with BadRequest, never clamped.
 - `crates/uplink-collectors/src/reachability/consent.rs` - single source of truth for reachability Configure consent classification (agent `authz.rs` delegates here).
+- `crates/uplink-collectors/src/resources/windows/` - Windows resources sampler. GPU: `gpu.rs` (`AdapterTable`, adapter identity by LUID, adapter-wide VRAM), `dxgi.rs` (adapter name/capacity/software flag; `QueryVideoMemoryInfo` is deliberately unused - it is per-process), `pdh.rs` (`\GPU Adapter Memory(*)` for system VRAM, `\GPU Process Memory(*)` for the process table only).
 - `crates/uplink-collectors/src/resources/windows/pawnio/` - PawnIO detection, IOCTL transport, Intel MSR / AMD SMN CPU temperature readers; wired into `resources/windows/sampler.rs`.
 - `crates/uplink-collectors/tests/fixtures/installs/` - install tracker fixtures (Windows reliability event XML, Linux package DB samples).
 - `crates/uplink-collectors/tests/resources_service.rs` - collector health accuracy: health must not claim "not started" while writes succeed, nor "healthy" after stop.
@@ -54,7 +55,7 @@ Format: `path - what lives here / when to look here`.
 - `packaging/windows/` - NSIS hooks (`hooks.nsh`), install/uninstall PowerShell (`scripts/`), `README.md` with known follow-ups.
 - `rust-toolchain.toml`, `.rustfmt.toml`, `.clippy.toml`, `deny.toml` - shared Rust toolchain/lint/licence config.
 - `scripts/` - thin ps1/sh wrappers over xtask plus geoip update scripts.
-- `scripts/perf/` - performance harnesses (`Measure-AgentPerf.ps1`, `Measure-UiPerf.ps1`, `.sh` equivalents); JSON results land in gitignored `target/perf/results/`. `Measure-AgentThreadCpu.ps1` gives per-thread agent CPU (4-13).
+- `scripts/perf/` - performance harnesses (`Measure-AgentPerf.ps1`, `Measure-UiPerf.ps1`, `.sh` equivalents); JSON results land in gitignored `target/perf/results/`. `Measure-AgentThreadCpu.ps1` gives per-thread agent CPU (4-13). `Measure-EffectsFramePacing.ps1` reads the ambient scene's real frame pacing over CDP - the FPS gap `Measure-UiPerf.ps1` documents it cannot cover (9-16).
 - `spikes/` - standalone throwaway spikes (webview-render, win-etw-net, linux-ebpf-net), not workspace members.
 - `temp/finished/` - completed plan items.
 - `temp/handoff.md` - resume point for paused implementation; read first when continuing.
@@ -81,10 +82,11 @@ Format: `path - what lives here / when to look here`.
 - `ui/src/app/ipc/pillars/` - typed `PillarClient` plus `usePillarQuery`/`usePillarSubscription` hooks for phase 3 features; API summary in `temp/finished/2-11-ui-pillar-bridge.md`.
 - `ui/src/app/ipc/pillars/generated/` - TypeScript bindings generated from `uplink-proto` by `cargo xtask gen-ts` (one `.ts` per type, one dir per proto module, namespaced `index.ts` barrels); do not hand-edit, regenerate instead.
 - `ui/src/app/routes.tsx` - route table, append-only.
-- `ui/src/design/` - built design system (Panel, Gauge, TimeSeries, DataTable, StatusGlyph, EffectsLayer, Toast, Modal, Badge, Tabs, EmptyState + stories); read-only for phase 3 features.
+- `ui/src/design/` - built design system (Panel, Gauge, TimeSeries, DataTable, Tooltip, StatusGlyph, EffectsLayer, Toast, Modal, Badge, Tabs, EmptyState + stories); read-only for phase 3 features.
 - `ui/src/design/components/ExportButtons/csvExport.ts` - shared `ExportTable`/`triggerDownload` CSV+JSON dialect (CRLF, quote-on-demand, unknown as empty/`null` never `0`, formula-injection guard) used by both installs and reachability's feature-owned row-shaping (`installs/lib/{inventory,timeline}Export.ts`, `reachability/lib/export.ts`); paired with `ExportButtons`.
 - `ui/src/design/components/Disclosure/` - accessible expand/collapse section (aria-expanded, reduced-motion aware).
 - `ui/src/design/effects/scenes/` - theme-driven ambient scenes (`AmbientScene` interface, `sceneFactory`, Sigil/Hologram/Runes/None); themes pick one via the `effects` field in `tokens/themes.ts`.
+- `ui/src/design/effects/rafThrottle.ts` - fps-capped rAF gate for the ambient scene; `SCHEDULING_TOLERANCE_MS` absorbs vsync timestamp jitter so the cap can't quantise into a slower actual rate (9-16 - was silently halving to 30fps on some 60Hz displays).
 - `ui/src/design/theme/controls.css` - global themed buttons, inputs, selects, scrollbars and links.
 - `ui/src/features/` - per-feature screens; settings and overview implemented, pillar screens pending phase 3.
 - `ui/src/features/<feature>/` - one dir per pillar (overview, resources, installs, network, reachability, alerts, settings), each with a placeholder `index.tsx`; owned exclusively by that feature's phase-3 item once implemented.
@@ -94,7 +96,7 @@ Format: `path - what lives here / when to look here`.
 - `ui/src/features/network/` - live per-app table, per-host view, history, first-seen feed, home-location store/banner, lazy `NetworkMap` (MapLibre + deck.gl interleaved, offline Natural Earth basemap).
 - `ui/src/features/network/lib/mapEndpoints.ts` - live flows to geolocated map points (drops endpoints missing coordinates, never plots 0,0).
 - `ui/src/features/network/lib/liveActivity.ts` - live-view idle labels, idle-threshold validation, stable row keys.
-- `ui/src/features/network/components/mapSupport.ts` - WebGL2 detection and map error reasons for `NetworkMap`'s empty state.
+- `ui/src/features/network/components/mapSupport.ts` - `MapSupport`: WebGL2 detection, MapLibre v6 worker-URL wiring (`?worker&url` + `setWorkerUrl`, item 9-6) and the map error/stall reasons behind `NetworkMap`'s empty state.
 - `ui/src/features/resources/lib/seriesGroups.ts` - groups history series (CPU/Memory/Disk/Network/GPU/Pressure/Sensors) for the grouped History view.
 - `ui/src/features/resources/hooks/useSeededSparkline.ts` - 5-minute gauge sparklines seeded from history, live-only fallback.
 - `ui/src/features/widgets/` - `/widgets` management page, `host/` widget window content, `registry/` type registry, `bodies/<kind>/` widget types (full, compact-horizontal, compact-vertical), `lib/tiles.ts` tile catalog, `lib/tileSeed.ts` (broadcast seed -> per-tile history), `hooks/useTileSparkline.ts` (fixed 5-minute window, gaps never 0), `lib/budget.ts`.

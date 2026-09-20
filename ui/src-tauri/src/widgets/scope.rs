@@ -2,13 +2,14 @@
 //!
 //! Two layers keep `widget-*` windows at least privilege:
 //!
-//! 1. `capabilities/widgets.json` grants only drag, resize-drag, close and
-//!    event listen of the core permissions - never `core:default` (checked by
-//!    the tests below) - plus a four-command app surface. App commands are
-//!    ACL-checked because `build.rs` declares an app manifest from
-//!    [`crate::commands::APP_COMMANDS`]; anything not listed in the capability
-//!    is refused by Tauri before the command body runs
-//!    (`tests/command_acl.rs`).
+//! 1. `capabilities/widgets.json` grants only drag, resize-drag, close, the
+//!    monitor/geometry read+write pair the double-click full-width toggle
+//!    needs (item 9-8), and event listen of the core permissions - never
+//!    `core:default` (checked by the tests below) - plus a four-command app
+//!    surface. App commands are ACL-checked because `build.rs` declares an
+//!    app manifest from [`crate::commands::APP_COMMANDS`]; anything not
+//!    listed in the capability is refused by Tauri before the command body
+//!    runs (`tests/command_acl.rs`).
 //! 2. Defence in depth, because the ACL is a static allow-list and cannot see
 //!    arguments: every command that can change state also checks its caller
 //!    here, so widget windows only ever get `Read` tier
@@ -54,14 +55,42 @@ mod tests {
     const WIDGETS_CAPABILITY: &str = include_str!("../../capabilities/widgets.json");
     const DEFAULT_CAPABILITY: &str = include_str!("../../capabilities/default.json");
 
-    /// Exactly the core (non-app) permissions a widget window needs: move,
-    /// resize, close itself, and receive the snapshot broadcast. The app
-    /// command half of `widgets.json` is asserted against the resolved ACL in
-    /// `tests/command_acl.rs`.
+    /// Exactly the core (non-app) permissions a widget window needs. Every
+    /// entry below must earn its place with a specific caller - this is the
+    /// list a future PR has to edit (and justify) to widen the surface, not
+    /// just paste into:
+    /// - `allow-start-dragging` / `allow-start-resize-dragging`: the frame's
+    ///   own drag handle and eight resize edges (`WidgetFrame.tsx`).
+    /// - `allow-close`: the frame's close button.
+    /// - `allow-current-monitor`: the full-strip double-click "expand to
+    ///   work-area width" toggle (item 9-8) reads the current monitor so it
+    ///   expands to *that* monitor's work area, not the primary one, and
+    ///   never under the taskbar.
+    /// - `allow-outer-position` / `allow-outer-size`: same toggle reads its
+    ///   own pre-expand geometry before changing anything, so a second
+    ///   double-click can restore it exactly.
+    /// - `allow-set-position`: same toggle moves the window's left edge to
+    ///   the work area's left edge, and restores it afterward. Tauri's
+    ///   `setPosition` only takes a whole `Position` (x and y together, see
+    ///   `window.d.ts`) - there is no set-x-only command - so this permission
+    ///   is required even though the feature only ever intends to change x
+    ///   and always passes the window's existing y straight through.
+    /// - `allow-set-size`: same toggle sets the window's width to the work
+    ///   area's width, and restores the original size afterward.
+    /// - `core:event:allow-listen` / `allow-unlisten`: receiving the
+    ///   `widgets://feed` snapshot broadcast.
+    ///
+    /// The app command half of `widgets.json` is asserted against the
+    /// resolved ACL in `tests/command_acl.rs`.
     const ALLOWED_WIDGET_CORE_PERMISSIONS: &[&str] = &[
         "core:window:allow-start-dragging",
         "core:window:allow-start-resize-dragging",
         "core:window:allow-close",
+        "core:window:allow-current-monitor",
+        "core:window:allow-outer-position",
+        "core:window:allow-outer-size",
+        "core:window:allow-set-position",
+        "core:window:allow-set-size",
         "core:event:allow-listen",
         "core:event:allow-unlisten",
     ];
@@ -113,13 +142,19 @@ mod tests {
         for permission in &core {
             assert!(
                 ALLOWED_WIDGET_CORE_PERMISSIONS.contains(&permission.as_str()),
-                "widgets.json grants unexpected permission '{permission}'"
+                "widgets.json grants unexpected permission '{permission}' - widget windows are \
+                 the least-trusted surface in the app, so every core:window/core:event \
+                 permission must be justified by a specific caller and added to \
+                 ALLOWED_WIDGET_CORE_PERMISSIONS's doc comment before it can be granted here"
             );
         }
         for required in ALLOWED_WIDGET_CORE_PERMISSIONS {
             assert!(
                 core.iter().any(|p| p == required),
-                "widgets.json is missing '{required}'"
+                "widgets.json is missing '{required}', which ALLOWED_WIDGET_CORE_PERMISSIONS \
+                 documents as required for a specific widget feature - either restore the grant \
+                 or, if that feature no longer needs it, remove it from \
+                 ALLOWED_WIDGET_CORE_PERMISSIONS too"
             );
         }
     }

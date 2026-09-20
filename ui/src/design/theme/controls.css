@@ -171,17 +171,26 @@
 /* ---------- Links ---------- */
 /* `accent.primary` is verified >= 4.5:1 against every theme's base/raised/
  * panel background (see theme-contrast.test.tsx), so it doubles as the link
- * colour without needing a new token. */
-.au-theme-root a {
+ * colour without needing a new token. This is a reset for genuine prose/
+ * inline links, not for anchors reused as navigation, cards or icon buttons
+ * (sidebar nav, overview tiles, etc) - those need their own underline-free
+ * treatment. `:where(.au-theme-root)` carries zero specificity itself, so
+ * this rule stays at plain-element specificity (0,0,1): any single class on
+ * the anchor (e.g. `.au-sidebar__link { text-decoration: none }`) wins
+ * without a specificity fight, so the next icon/nav link added anywhere in
+ * the app is opted out by its own class instead of needing `!important` or
+ * a matching exclusion added here (found underlined via this bug: sidebar
+ * nav links and `.au-overview__tile` stat-card links). */
+:where(.au-theme-root) a {
   color: var(--au-color-accent-primary);
   text-decoration: underline;
   text-underline-offset: 0.15em;
 }
 
-.au-theme-root a:visited {
+:where(.au-theme-root) a:visited {
   color: var(--au-color-accent-primary);
 }
 
-.au-theme-root a:hover {
+:where(.au-theme-root) a:hover {
   color: var(--au-color-accent-secondary);
 }

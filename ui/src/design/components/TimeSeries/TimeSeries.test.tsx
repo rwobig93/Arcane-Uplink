@@ -2,6 +2,7 @@ import { render } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { ThemeProvider } from "../../theme/ThemeProvider";
+import { themes } from "../../tokens/themes";
 import { TimeSeries } from "./TimeSeries";
 
 /**
@@ -23,11 +24,24 @@ vi.stubGlobal("ResizeObserver", FakeResizeObserver);
 
 let setSizeCalls: Array<{ width: number; height: number }> = [];
 
+/** Captures the `opts` handed to `uPlot`'s constructor so a test can assert on `scales`/`axes`
+ * without a real canvas 2D context - jsdom has none, the same constraint `Tile.test.tsx` works
+ * around for its own uPlot-backed assertions. */
+type CapturedUPlotOpts = {
+  scales?: Record<string, { range?: [number, number]; time?: boolean }>;
+  axes?: Array<{ show?: boolean; stroke?: string }>;
+};
+let lastOpts: CapturedUPlotOpts | null = null;
+let constructCount = 0;
+
 vi.mock("uplot", () => {
   class MockUPlot {
     static paths = { bars: () => () => {} };
     static pxRatio = 1;
-    constructor() {}
+    constructor(opts: CapturedUPlotOpts) {
+      lastOpts = opts;
+      constructCount++;
+    }
     setData(): void {}
     setSize(size: { width: number; height: number }): void {
       setSizeCalls.push(size);
@@ -36,6 +50,12 @@ vi.mock("uplot", () => {
   }
   return { default: MockUPlot };
 });
+
+/** A function call's return type is never narrowed by the caller, unlike a bare variable read -
+ * avoids TS incorrectly treating `lastOpts` as permanently `null` after a reset. */
+function currentOpts(): CapturedUPlotOpts | null {
+  return lastOpts;
+}
 
 function stubRect(host: HTMLElement, width: number, height: number): void {
   vi.spyOn(host, "getBoundingClientRect").mockReturnValue({
@@ -80,5 +100,102 @@ describe("TimeSeries", () => {
     triggerResize?.();
 
     expect(setSizeCalls[setSizeCalls.length - 1]?.height).toBe(50);
+  });
+
+  it("pins the y scale when `yRange` is set, and leaves it to uPlot's auto-scale otherwise", () => {
+    lastOpts = null;
+    render(
+      <ThemeProvider>
+        <TimeSeries data={[[], []]} series={[{ label: "Disk" }]} yRange={[0, 100]} />
+      </ThemeProvider>,
+    );
+    expect(currentOpts()?.scales?.y?.range).toEqual([0, 100]);
+
+    lastOpts = null;
+    render(
+      <ThemeProvider>
+        <TimeSeries data={[[], []]} series={[{ label: "Network" }]} />
+      </ThemeProvider>,
+    );
+    // Guards every non-percentage caller (bytes/sec, temperatures): omitting `yRange` must not
+    // leave a stray `y` scale behind for uPlot to auto-scale strangely.
+    expect(currentOpts()?.scales?.y).toBeUndefined();
+  });
+
+  it("reuses the chart when a re-render only brings new data and a structurally identical series", () => {
+    // The resources overview HUD re-renders on every 1s snapshot and passes a fresh `series`
+    // literal each time (item 9-16). Rebuilding uPlot - canvas, ResizeObserver and all - five
+    // times a second is what pushed the ambient scene's frame off its budget.
+    constructCount = 0;
+    const { rerender } = render(
+      <ThemeProvider defaultThemeId="arcane">
+        <TimeSeries data={[[1], [10]]} series={[{ label: "CPU" }]} height={40} />
+      </ThemeProvider>,
+    );
+    expect(constructCount).toBe(1);
+
+    rerender(
+      <ThemeProvider defaultThemeId="arcane">
+        <TimeSeries
+          data={[
+            [1, 2],
+            [10, 11],
+          ]}
+          series={[{ label: "CPU" }]}
+          height={40}
+        />
+      </ThemeProvider>,
+    );
+
+    expect(constructCount).toBe(1);
+  });
+
+  it("rebuilds the chart when the series or the y range genuinely changes", () => {
+    constructCount = 0;
+    const { rerender } = render(
+      <ThemeProvider defaultThemeId="arcane">
+        <TimeSeries data={[[1], [10]]} series={[{ label: "CPU" }]} height={40} />
+      </ThemeProvider>,
+    );
+
+    rerender(
+      <ThemeProvider defaultThemeId="arcane">
+        <TimeSeries data={[[1], [10]]} series={[{ label: "GPU" }]} height={40} />
+      </ThemeProvider>,
+    );
+    expect(constructCount).toBe(2);
+
+    rerender(
+      <ThemeProvider defaultThemeId="arcane">
+        <TimeSeries data={[[1], [10]]} series={[{ label: "GPU", color: "#ff0000" }]} height={40} />
+      </ThemeProvider>,
+    );
+    expect(constructCount).toBe(3);
+
+    rerender(
+      <ThemeProvider defaultThemeId="arcane">
+        <TimeSeries
+          data={[[1], [10]]}
+          series={[{ label: "GPU", color: "#ff0000" }]}
+          height={40}
+          yRange={[0, 100]}
+        />
+      </ThemeProvider>,
+    );
+    expect(constructCount).toBe(4);
+  });
+
+  it("draws axes with a theme-derived stroke, not uPlot's default black", () => {
+    lastOpts = null;
+    render(
+      <ThemeProvider defaultThemeId="arcane">
+        <TimeSeries data={[[], []]} series={[{ label: "CPU" }]} showAxes />
+      </ThemeProvider>,
+    );
+    const strokes = currentOpts()?.axes?.map((axis) => axis.stroke);
+    expect(strokes).toEqual([
+      themes.arcane.colors.text.secondary,
+      themes.arcane.colors.text.secondary,
+    ]);
   });
 });

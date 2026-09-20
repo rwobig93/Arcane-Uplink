@@ -38,7 +38,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, WebviewWindow, WindowEvent};
 
 pub use self::broadcast::WidgetFeed;
-pub use self::config::WidgetMode;
+pub use self::config::{WidgetMinSize, WidgetMode};
 pub use self::manager::{NewWidget, WidgetManager, WidgetView, WidgetsOverview};
 
 use self::broadcast::SnapshotBroadcaster;
@@ -159,6 +159,11 @@ pub async fn widgets_feed_latest(
     Ok(state.feed_replay())
 }
 
+/// A new widget is created at exactly its kind's minimum size (the frontend
+/// registry sets `defaultSize == minSize` for this reason, see
+/// `ui/src/features/widgets/bodies/*/index.ts`), so the create-time
+/// `width`/`height` already carry the value to persist as [`WidgetMinSize`] -
+/// no separate `minWidth`/`minHeight` parameter is needed on this command.
 #[tauri::command]
 pub async fn widgets_add(
     window: tauri::Window,
@@ -175,6 +180,7 @@ pub async fn widgets_add(
         mode,
         width,
         height,
+        min_size: Some(WidgetMinSize { width, height }),
         settings: settings.unwrap_or(Value::Null),
     })
 }

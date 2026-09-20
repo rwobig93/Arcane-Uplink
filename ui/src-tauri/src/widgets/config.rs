@@ -37,6 +37,17 @@ impl WidgetMode {
     ];
 }
 
+/// A per-widget minimum size, chosen by the frontend widget type (it knows
+/// how many tiles a kind renders) and carried across the Rust/TypeScript
+/// boundary as plain numbers on [`WidgetConfig`] - `kind` and `settings` stay
+/// opaque to Rust, which never has to know *why* this widget needs 780px.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetMinSize {
+    pub width: f64,
+    pub height: f64,
+}
+
 /// Logical (DPI-independent) window geometry. `x`/`y` are `None` until the
 /// window has been placed once, letting the OS choose the first position.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -51,26 +62,48 @@ pub struct WidgetGeometry {
 }
 
 impl WidgetGeometry {
+    /// Absolute floor for every widget, regardless of kind - guards corrupt
+    /// or hand-edited values. A per-widget minimum ([`WidgetMinSize`]) can
+    /// only raise this floor, never lower it.
     pub const MIN_WIDTH: f64 = 80.0;
     pub const MIN_HEIGHT: f64 = 40.0;
 
-    pub fn sized(width: f64, height: f64) -> Self {
+    /// The floor actually enforced for one widget: the flat constants above,
+    /// raised by its own per-kind minimum when it has one. `min_size` is
+    /// `None` for widgets saved before this field existed, so legacy configs
+    /// keep the flat floor rather than being silently bumped to a kind's
+    /// current minimum (see `loaded_geometry_below_a_new_minimum_keeps_the_flat_floor`).
+    pub fn effective_min(min_size: Option<WidgetMinSize>) -> (f64, f64) {
+        let width = min_size
+            .map(|m| m.width)
+            .unwrap_or(Self::MIN_WIDTH)
+            .max(Self::MIN_WIDTH);
+        let height = min_size
+            .map(|m| m.height)
+            .unwrap_or(Self::MIN_HEIGHT)
+            .max(Self::MIN_HEIGHT);
+        (width, height)
+    }
+
+    pub fn sized(width: f64, height: f64, min_size: Option<WidgetMinSize>) -> Self {
         Self {
             x: None,
             y: None,
             width,
             height,
         }
-        .clamped()
+        .clamped(min_size)
     }
 
-    /// Never lets a corrupt or hand-edited size produce an invisible window.
-    pub fn clamped(mut self) -> Self {
-        if !self.width.is_finite() || self.width < Self::MIN_WIDTH {
-            self.width = Self::MIN_WIDTH;
+    /// Never lets a corrupt or hand-edited size produce an invisible window,
+    /// or one too small for its kind's tiles once `min_size` is set.
+    pub fn clamped(mut self, min_size: Option<WidgetMinSize>) -> Self {
+        let (min_width, min_height) = Self::effective_min(min_size);
+        if !self.width.is_finite() || self.width < min_width {
+            self.width = min_width;
         }
-        if !self.height.is_finite() || self.height < Self::MIN_HEIGHT {
-            self.height = Self::MIN_HEIGHT;
+        if !self.height.is_finite() || self.height < min_height {
+            self.height = min_height;
         }
         self.x = self.x.filter(|v| v.is_finite());
         self.y = self.y.filter(|v| v.is_finite());
@@ -91,6 +124,11 @@ pub struct WidgetConfig {
     #[serde(default = "default_true")]
     pub open: bool,
     pub geometry: WidgetGeometry,
+    /// The kind's own minimum size, set once at creation from the frontend
+    /// registry's `minSize` (see [`WidgetMinSize`]). `None` for widgets
+    /// saved before this field existed - they fall back to the flat floor.
+    #[serde(default)]
+    pub min_size: Option<WidgetMinSize>,
     #[serde(default)]
     pub settings: Value,
 }
@@ -171,7 +209,7 @@ impl ConfigStore {
         match serde_json::from_str::<WidgetsFile>(&text) {
             Ok(mut file) => {
                 for widget in &mut file.widgets {
-                    widget.geometry = widget.geometry.clamped();
+                    widget.geometry = widget.geometry.clamped(widget.min_size);
                 }
                 file
             }
@@ -229,6 +267,7 @@ pub(crate) mod tests {
                 width: 320.0,
                 height: 120.0,
             },
+            min_size: None,
             settings: json!({ "tiles": ["cpu", "memory"] }),
         }
     }
@@ -274,6 +313,9 @@ pub(crate) mod tests {
         assert!(file.widgets[0].open);
         assert_eq!(file.widgets[0].geometry.x, None);
         assert_eq!(file.widgets[0].settings, Value::Null);
+        // A config entry written before `minSize` existed loads with `None` -
+        // never a fabricated `0`, which would wrongly become a floor.
+        assert_eq!(file.widgets[0].min_size, None);
     }
 
     #[test]
@@ -298,6 +340,67 @@ pub(crate) mod tests {
             })
             .unwrap();
         let geometry = store.load().widgets[0].geometry;
+        assert_eq!(geometry.width, WidgetGeometry::MIN_WIDTH);
+        assert_eq!(geometry.height, WidgetGeometry::MIN_HEIGHT);
+    }
+
+    #[test]
+    fn clamped_honours_a_per_widget_minimum_above_the_flat_constants() {
+        let min_size = Some(WidgetMinSize {
+            width: 780.0,
+            height: 110.0,
+        });
+        // Below the per-widget minimum but above the flat constants - the
+        // per-widget minimum wins.
+        let geometry = WidgetGeometry {
+            x: None,
+            y: None,
+            width: 200.0,
+            height: 60.0,
+        }
+        .clamped(min_size);
+        assert_eq!(geometry.width, 780.0);
+        assert_eq!(geometry.height, 110.0);
+
+        // Above the per-widget minimum stays untouched.
+        let geometry = WidgetGeometry {
+            x: None,
+            y: None,
+            width: 900.0,
+            height: 200.0,
+        }
+        .clamped(min_size);
+        assert_eq!(geometry.width, 900.0);
+        assert_eq!(geometry.height, 200.0);
+    }
+
+    #[test]
+    fn clamped_falls_back_to_the_flat_constants_without_a_per_widget_minimum() {
+        let geometry = WidgetGeometry {
+            x: None,
+            y: None,
+            width: 10.0,
+            height: 5.0,
+        }
+        .clamped(None);
+        assert_eq!(geometry.width, WidgetGeometry::MIN_WIDTH);
+        assert_eq!(geometry.height, WidgetGeometry::MIN_HEIGHT);
+    }
+
+    #[test]
+    fn a_per_widget_minimum_can_never_undercut_the_flat_floor() {
+        // A corrupt or hand-edited `minSize` smaller than the flat constants
+        // must not lower the absolute floor.
+        let geometry = WidgetGeometry {
+            x: None,
+            y: None,
+            width: 1.0,
+            height: 1.0,
+        }
+        .clamped(Some(WidgetMinSize {
+            width: 1.0,
+            height: 1.0,
+        }));
         assert_eq!(geometry.width, WidgetGeometry::MIN_WIDTH);
         assert_eq!(geometry.height, WidgetGeometry::MIN_HEIGHT);
     }

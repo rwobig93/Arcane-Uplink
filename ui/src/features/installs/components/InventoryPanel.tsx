@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 
 import { EmptyState, ExportButtons, Panel } from "../../../design";
 import { useInventory } from "../hooks/useInventory";
+import { distinctSourceKinds } from "../lib/distinctSources";
 import { EMPTY_INVENTORY_FILTERS, filterInventory } from "../lib/inventoryFilter";
 import { inventoryExportTable } from "../lib/inventoryExport";
 import { InventoryFilterBar } from "./InventoryFilterBar";
@@ -22,6 +23,10 @@ export function InventoryPanel() {
     [inventory.data, filters],
   );
 
+  // Derived from the full fetched inventory, not `filtered` - so picking one
+  // source doesn't shrink the option list to just that source.
+  const sourceOptions = useMemo(() => distinctSourceKinds(inventory.data ?? []), [inventory.data]);
+
   const exportTable = useMemo(() => inventoryExportTable(filtered), [filtered]);
 
   if (!inventory.data) {
@@ -37,7 +42,7 @@ export function InventoryPanel() {
 
   return (
     <Panel title="Package inventory">
-      <InventoryFilterBar filters={filters} onChange={setFilters} />
+      <InventoryFilterBar filters={filters} onChange={setFilters} sourceOptions={sourceOptions} />
       <InventoryTable records={filtered} />
       <ExportButtons
         label="inventory"

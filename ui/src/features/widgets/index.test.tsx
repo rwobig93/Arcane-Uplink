@@ -68,7 +68,10 @@ describe("WidgetsPage", () => {
     fireEvent.click(button);
     await waitFor(() => expect(calls.some(([cmd]) => cmd === "widgets_add")).toBe(true));
     const [, args] = calls.find(([cmd]) => cmd === "widgets_add")!;
-    expect(args).toMatchObject({ kind: "full", mode: "window", width: 720, height: 110 });
+    // 780, not 720: the full strip's `defaultSize` was raised to its
+    // tile-count-derived `minSize` (9-9) so a new widget never starts below
+    // it.
+    expect(args).toMatchObject({ kind: "full", mode: "window", width: 780, height: 110 });
   });
 
   it("lists widgets with the fallback note and offers on-desktop only as unavailable", async () => {

@@ -50,6 +50,28 @@
   gap: 4px;
 }
 
+.au-timeline-chart__hover {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font-size: 0.8em;
+  color: var(--au-color-text-secondary);
+}
+
+.au-timeline-chart__hover-time {
+  font-weight: 600;
+}
+
+.au-timeline-chart__hover-values {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+}
+
 .au-timeline-chart__legend-swatch {
   display: inline-block;
   width: 10px;

@@ -12,6 +12,12 @@ import { countryOutlinesGeoJson } from "./basemap";
 import { MapSupport } from "./mapSupport";
 import "./networkMap.css";
 
+// MapLibre v6 will not start its worker unless the bundler hands over the
+// worker URL (see `mapSupport.ts`); without this the map paints its
+// background layer, reports no error at all, and looks like a black box.
+// Module scope so it runs once, before any `new MapLibreMap()` below.
+MapSupport.configureWorker();
+
 export interface NetworkMapProps {
   /** Geolocated active/recent endpoints, from `mapEndpointsFromFlows` -
    * only endpoints whose enrichment supplied both coordinates. */
@@ -96,24 +102,49 @@ export function NetworkMap({ endpoints }: NetworkMapProps) {
       setMapError(MapSupport.describeError(e.error));
     });
 
-    map.on("load", () => {
-      map.addSource(COUNTRIES_SOURCE_ID, { type: "geojson", data: countryOutlinesGeoJson() });
-      map.addLayer({
-        id: `${COUNTRIES_SOURCE_ID}-fill`,
-        type: "fill",
-        source: COUNTRIES_SOURCE_ID,
-        paint: { "fill-color": theme.colors.background.panel, "fill-opacity": 0.6 },
+    // A map that never finishes loading is the failure this component used
+    // to render as a featureless black rectangle: MapLibre fired `load`,
+    // kept `mapError` at `null`, and painted only the background layer
+    // because its worker was never served (see `mapSupport.ts`). `idle`
+    // means "everything the style asked for is loaded and drawn", so
+    // anything that leaves the map short of that now surfaces a reason
+    // through the same `EmptyState` as every other map failure.
+    let disposed = false;
+    const loadTimeout = window.setTimeout(() => {
+      void MapSupport.describeLoadFailure().then((reason) => {
+        if (!disposed) setMapError(reason);
       });
-      map.addLayer({
-        id: `${COUNTRIES_SOURCE_ID}-line`,
-        type: "line",
-        source: COUNTRIES_SOURCE_ID,
-        paint: { "line-color": theme.colors.border.default, "line-width": 0.5 },
-      });
+    }, MapSupport.LOAD_TIMEOUT_MS);
+    map.on("idle", () => {
+      window.clearTimeout(loadTimeout);
+    });
 
-      const overlay = new MapLibreOverlay({ interleaved: true, layers: [] });
-      map.addControl(overlay);
-      overlayRef.current = overlay;
+    map.on("load", () => {
+      // MapLibre's `Evented` dispatcher swallows a throw out of a listener:
+      // no `error` event, no unhandled rejection, just a half-built map. So
+      // route it into `mapError` explicitly rather than letting it vanish.
+      try {
+        map.addSource(COUNTRIES_SOURCE_ID, { type: "geojson", data: countryOutlinesGeoJson() });
+        map.addLayer({
+          id: `${COUNTRIES_SOURCE_ID}-fill`,
+          type: "fill",
+          source: COUNTRIES_SOURCE_ID,
+          paint: { "fill-color": theme.colors.background.panel, "fill-opacity": 0.6 },
+        });
+        map.addLayer({
+          id: `${COUNTRIES_SOURCE_ID}-line`,
+          type: "line",
+          source: COUNTRIES_SOURCE_ID,
+          paint: { "line-color": theme.colors.border.default, "line-width": 0.5 },
+        });
+
+        const overlay = new MapLibreOverlay({ interleaved: true, layers: [] });
+        map.addControl(overlay);
+        overlayRef.current = overlay;
+      } catch (error) {
+        window.clearTimeout(loadTimeout);
+        setMapError(MapSupport.describeError(error));
+      }
     });
 
     // The container is 0px high on some mounts (e.g. still inside a layout
@@ -128,6 +159,8 @@ export function NetworkMap({ endpoints }: NetworkMapProps) {
     resizeObserver.observe(container);
 
     return () => {
+      disposed = true;
+      window.clearTimeout(loadTimeout);
       resizeObserver.disconnect();
       overlayRef.current = null;
       map.remove();

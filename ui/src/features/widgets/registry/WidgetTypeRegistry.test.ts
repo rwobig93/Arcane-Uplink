@@ -9,6 +9,7 @@ function definition(kind: string, order: number, label = kind): WidgetTypeDefini
     label,
     description: "",
     defaultSize: { width: 100, height: 50 },
+    minSize: { width: 100, height: 50 },
     defaultSettings: null,
     order,
     Body: () => null,
@@ -20,6 +21,22 @@ describe("WidgetTypeRegistry", () => {
     expect(widgetTypes.get("full")?.label).toBe("Full strip");
     expect(widgetTypes.get("compact-horizontal")?.label).toBe("Compact (horizontal)");
     expect(widgetTypes.get("compact-vertical")?.label).toBe("Compact (vertical)");
+  });
+
+  it("declares a minSize for every bundled type, wide enough on the full strip for a two-drive machine", () => {
+    for (const kind of ["full", "compact-horizontal", "compact-vertical"]) {
+      const type = widgetTypes.get(kind);
+      expect(type?.minSize.width).toBeGreaterThan(0);
+      expect(type?.minSize.height).toBeGreaterThan(0);
+    }
+    // 8 static tiles (FULL_DEFAULT_TILE_IDS) plus one per drive - two drives
+    // is a realistic maximum - at the full tile's 72px min-width in a 4px-gap
+    // row (see the derivation comment in bodies/full/index.ts).
+    const tileCount = 10;
+    const tileMinWidth = 72;
+    const gap = 4;
+    const tilesWidth = tileCount * tileMinWidth + (tileCount - 1) * gap;
+    expect(widgetTypes.get("full")?.minSize.width).toBeGreaterThanOrEqual(tilesWidth);
   });
 
   it("sorts by order, then label", () => {

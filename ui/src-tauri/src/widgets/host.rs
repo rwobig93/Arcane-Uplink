@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use tauri::{
-    AppHandle, Emitter, EventTarget, LogicalPosition, LogicalSize, Manager, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, EventTarget, LogicalPosition, LogicalSize, Manager, PhysicalPosition,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
 use super::config::{WidgetConfig, WidgetGeometry, WidgetMode};
@@ -61,6 +61,102 @@ pub fn position_on_screen(geometry: &WidgetGeometry, screens: &[ScreenRect]) -> 
         .any(|s| x + grab_w > s.x && x < s.x + s.width && y + grab_h > s.y && y < s.y + s.height)
 }
 
+/// A monitor's work area in physical pixels, as reported by
+/// `Monitor::work_area()`. Kept distinct from [`ScreenRect`] (logical,
+/// derived from `Monitor::size()`/`position()` and used only at restore
+/// time) so a drag clamp can never accidentally compare logical and
+/// physical numbers - see [`clamp_to_monitor`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Squared distance (physical pixels) from point `(x, y)` to `area` - `0`
+/// when the point is inside it. Squared (not the real distance) because we
+/// only ever compare distances to rank monitors, and that avoids a sqrt.
+fn distance_sq(x: i32, y: i32, area: &WorkArea) -> i64 {
+    let right = area.x + area.width as i32;
+    let bottom = area.y + area.height as i32;
+    let dx = if x < area.x {
+        area.x - x
+    } else if x > right {
+        x - right
+    } else {
+        0
+    };
+    let dy = if y < area.y {
+        area.y - y
+    } else if y > bottom {
+        y - bottom
+    } else {
+        0
+    };
+    i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy)
+}
+
+/// Clamps a dragged window so its top-left corner (`x`, `y`, physical pixels)
+/// stays fully inside the monitor work area nearest that point (`0` distance
+/// when the point is already inside one - see [`distance_sq`]).
+///
+/// Nearest, not "the one containing the point": mid-drag, the corner is
+/// routinely a little past every monitor's edge (that is the defect this
+/// clamp fixes), and on a real multi-monitor desktop the nearest area is
+/// always the intended one - the monitor the user is dragging toward, never
+/// forced back onto the primary just because the corner briefly left every
+/// monitor's exact bounds. This also means a monitor with negative
+/// coordinates (left of or above the primary) is picked correctly once the
+/// point is nearer to it than to the primary.
+///
+/// Two more deliberate choices:
+/// - A window wider or taller than its monitor's work area is pinned to the
+///   area's top-left corner rather than clamped past its far edge (which
+///   would need `min > max` and panic on `i32::clamp`).
+/// - `areas` empty (every monitor gone, or the query failed) has no monitor
+///   to measure a distance to at all - the position is returned unchanged
+///   rather than snapped to `(0, 0)`.
+pub fn clamp_to_monitor(x: i32, y: i32, size: (u32, u32), areas: &[WorkArea]) -> (i32, i32) {
+    let Some(area) = areas.iter().min_by_key(|a| distance_sq(x, y, a)) else {
+        return (x, y);
+    };
+    let (width, height) = size;
+    let max_x = area.x + area.width as i32 - width as i32;
+    let max_y = area.y + area.height as i32 - height as i32;
+    let clamped_x = if max_x >= area.x {
+        x.clamp(area.x, max_x)
+    } else {
+        area.x
+    };
+    let clamped_y = if max_y >= area.y {
+        y.clamp(area.y, max_y)
+    } else {
+        area.y
+    };
+    (clamped_x, clamped_y)
+}
+
+/// Every available monitor's work area, in physical pixels. Gathering this
+/// (impure - it calls into the runtime) is kept separate from
+/// [`clamp_to_monitor`] (pure) the same way `screens()` is kept separate
+/// from `position_on_screen`, so the clamp decision stays unit-testable.
+fn monitor_work_areas(app: &AppHandle) -> Vec<WorkArea> {
+    app.available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            let area = m.work_area();
+            WorkArea {
+                x: area.position.x,
+                y: area.position.y,
+                width: area.size.width,
+                height: area.size.height,
+            }
+        })
+        .collect()
+}
+
 pub struct TauriWindowHost {
     app: AppHandle,
     desktop: Arc<dyn DesktopLayer>,
@@ -111,12 +207,31 @@ impl TauriWindowHost {
                 }
                 WindowEvent::Moved(position) => {
                     // Minimised windows report a parking position (-32000 on
-                    // Windows); never persist it.
+                    // Windows); never persist it. Checked before any
+                    // clamping, or a parked window would be "corrected" onto
+                    // a real screen position and that would get persisted.
                     if observed.is_minimized().unwrap_or(false) {
                         return;
                     }
+                    // Comparison happens entirely in physical pixels here
+                    // (the raw event position, the window's physical outer
+                    // size, and `Monitor::work_area()`), then converted to
+                    // logical once at the end for `record_position` - never
+                    // mixed mid-comparison (see `clamp_to_monitor`).
+                    let outer = observed.outer_size().unwrap_or_default();
+                    let areas = monitor_work_areas(&app);
+                    let (x, y) = clamp_to_monitor(
+                        position.x,
+                        position.y,
+                        (outer.width, outer.height),
+                        &areas,
+                    );
+                    if (x, y) != (position.x, position.y) {
+                        let _ = observed.set_position(PhysicalPosition::new(x, y));
+                    }
                     let scale = observed.scale_factor().unwrap_or(1.0);
-                    let logical: LogicalPosition<f64> = position.to_logical(scale);
+                    let logical: LogicalPosition<f64> =
+                        PhysicalPosition::new(x, y).to_logical(scale);
                     manager.record_position(&id, logical.x, logical.y);
                 }
                 WindowEvent::Resized(size) => {
@@ -147,6 +262,7 @@ impl WidgetWindowHost for TauriWindowHost {
         }
         let label = label_for(&widget.id);
         let geometry = widget.geometry;
+        let (min_width, min_height) = WidgetGeometry::effective_min(widget.min_size);
         let url = WebviewUrl::App(format!("widget/{}", widget.id).into());
         let mut builder = WebviewWindowBuilder::new(&self.app, &label, url)
             .title("Arcane Uplink widget")
@@ -159,7 +275,7 @@ impl WidgetWindowHost for TauriWindowHost {
             .focused(false)
             .visible(false)
             .inner_size(geometry.width, geometry.height)
-            .min_inner_size(WidgetGeometry::MIN_WIDTH, WidgetGeometry::MIN_HEIGHT);
+            .min_inner_size(min_width, min_height);
         if position_on_screen(&geometry, &self.screens()) {
             if let (Some(x), Some(y)) = (geometry.x, geometry.y) {
                 builder = builder.position(x, y);
@@ -261,7 +377,7 @@ mod tests {
         assert!(!position_on_screen(&at(-400.0, 100.0), &[SCREEN]));
         assert!(!position_on_screen(&at(100.0, 100.0), &[]));
         assert!(!position_on_screen(
-            &WidgetGeometry::sized(300.0, 100.0),
+            &WidgetGeometry::sized(300.0, 100.0, None),
             &[SCREEN]
         ));
     }
@@ -275,5 +391,76 @@ mod tests {
             height: 1024.0,
         };
         assert!(position_on_screen(&at(-600.0, 200.0), &[left, SCREEN]));
+    }
+
+    const WORK_AREA: WorkArea = WorkArea {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1040,
+    };
+
+    #[test]
+    fn clamp_to_monitor_corrects_each_edge_and_leaves_an_inside_position_alone() {
+        let size = (300, 100);
+        // Already inside - the identity case matters: a clamp that always
+        // moves the window is also a bug.
+        assert_eq!(clamp_to_monitor(500, 300, size, &[WORK_AREA]), (500, 300));
+        // Past each of the four edges.
+        assert_eq!(clamp_to_monitor(-50, 300, size, &[WORK_AREA]), (0, 300));
+        assert_eq!(clamp_to_monitor(500, -50, size, &[WORK_AREA]), (500, 0));
+        assert_eq!(clamp_to_monitor(1900, 300, size, &[WORK_AREA]), (1620, 300));
+        assert_eq!(clamp_to_monitor(500, 1030, size, &[WORK_AREA]), (500, 940));
+    }
+
+    #[test]
+    fn clamp_to_monitor_uses_the_secondary_monitors_area_not_the_primarys() {
+        let primary = WorkArea {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        // A secondary display to the left, at negative coordinates - a real
+        // multi-monitor arrangement, not a corrupt value.
+        let secondary = WorkArea {
+            x: -1280,
+            y: 0,
+            width: 1280,
+            height: 1024,
+        };
+        // Already inside the secondary: it must be picked and left alone,
+        // never pulled across onto the primary.
+        assert_eq!(
+            clamp_to_monitor(-600, 200, (300, 100), &[primary, secondary]),
+            (-600, 200)
+        );
+        // Dragged a little past the secondary's own left edge: still
+        // clamps against the secondary (nearest), not the primary.
+        assert_eq!(
+            clamp_to_monitor(-1300, 200, (300, 100), &[primary, secondary]),
+            (-1280, 200)
+        );
+    }
+
+    #[test]
+    fn clamp_to_monitor_with_no_monitors_returns_the_position_unchanged() {
+        // No monitor to measure a distance to at all (every monitor gone,
+        // or the query failed) - the documented fallback is the raw
+        // position, never a fabricated `(0, 0)`.
+        assert_eq!(clamp_to_monitor(5000, 5000, (300, 100), &[]), (5000, 5000));
+    }
+
+    #[test]
+    fn clamp_to_monitor_pins_an_oversized_window_to_the_corner() {
+        let small = WorkArea {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 200,
+        };
+        // The window (300x100) is wider than the work area - pin to the
+        // top-left corner rather than clamp past the far edge.
+        assert_eq!(clamp_to_monitor(50, 50, (300, 100), &[small]), (0, 50));
     }
 }

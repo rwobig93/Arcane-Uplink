@@ -26,6 +26,14 @@
   border: 1px solid var(--au-color-border-default);
   border-radius: 4px;
   background: color-mix(in srgb, var(--au-color-background-raised) 60%, transparent);
+  /* `position: relative` is a no-op in the default stacked layout below - it only matters once
+   * the @container rule further down switches the three children to `position: absolute`. Kept
+   * unconditional (rather than only applying inside the query) because a size container cannot
+   * restyle itself from its own @container rule - only its descendants - so the container needs
+   * to already be a positioning context before the query fires. */
+  position: relative;
+  container-type: size;
+  container-name: au-tile;
 }
 
 .au-widget-tile--full {
@@ -57,6 +65,64 @@
   color: var(--au-color-text-primary);
   font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
+}
+
+/*
+ * Height-responsive layout: below the threshold, a stacked tile (label, then chart, then value)
+ * no longer fits all three without clipping. Move the chart to the right of the label/value
+ * instead, title still above the measurement (same relative label/value font sizes as the
+ * stacked layout - only the arrangement changes).
+ *
+ * `.au-widget-tile` establishes the size container above; a container cannot restyle itself from
+ * its own @container rule (only descendants), so the switch happens by absolutely positioning
+ * the three existing children - no DOM change, no restructuring of `Tile.tsx`.
+ *
+ * Threshold (68px): the exact natural (content-driven, no clipping) height of a stacked
+ * `--full` tile, measured by rendering the real markup/CSS below with the actual Inter-400
+ * webfont in headless Chrome via `getBoundingClientRect()` (border-box, width 72px = the
+ * `--full` min-width, chart placeholder 32px tall = the height `Tile.tsx` passes `TimeSeries`
+ * for `size="full"`): padding 2px top/bottom + label line box + gap 1px + chart 32px + gap 1px +
+ * value line box = 68px. A `--compact` tile's equivalent stacked height measures 52px (18px
+ * chart, 1px/3px padding), so it switches to the side-by-side layout somewhat before it strictly
+ * needs to under this shared threshold - a deliberate simplification (one threshold, not two) in
+ * favour of never clipping the larger `--full` tile, which is the binding constraint.
+ */
+@container au-tile (max-height: 68px) {
+  .au-widget-tile__label,
+  .au-widget-tile__value,
+  .au-widget-tile__chart {
+    position: absolute;
+  }
+
+  .au-widget-tile__label {
+    top: 0;
+    left: 0;
+    right: calc(50% + 2px);
+  }
+
+  .au-widget-tile__value {
+    bottom: 0;
+    left: 0;
+    right: calc(50% + 2px);
+  }
+
+  .au-widget-tile__chart {
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: calc(50% + 2px);
+  }
+
+  /* `TimeSeries` sets an explicit inline `height` on `.au-time-series` (honoured exactly - see
+   * its own comment) so the chart never grows past the space a caller asked for. Here the caller
+   * (this tile) has more space than that explicit height once the chart owns the tile's full
+   * right-hand column, so the inline style needs overriding - `!important` is the only thing
+   * that can beat an inline style from an external stylesheet. `TimeSeries`'s own ResizeObserver
+   * already measures the host's real rect and grows `uPlot`'s canvas to match on the next
+   * resize, so this alone is enough to make the chart fill the column - no JS change needed. */
+  .au-widget-tile__chart .au-time-series {
+    height: 100% !important;
+  }
 }
 
 .au-widget-tile-editor {

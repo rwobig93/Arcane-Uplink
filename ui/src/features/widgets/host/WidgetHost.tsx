@@ -35,6 +35,8 @@ export default function WidgetHost() {
   }, []);
 
   let title = "Widget";
+  // Only the full-strip kind is wide enough for the double-click width toggle to make sense.
+  let expandable = false;
   let content;
   if (config.status === "loading") {
     content = <p className="au-widget-host__message">Loading...</p>;
@@ -44,6 +46,7 @@ export default function WidgetHost() {
     const type = widgetTypes.get(config.widget.kind);
     if (type) {
       title = type.label;
+      expandable = type.kind === "full";
       content = <WidgetFeedBody widget={config.widget} Body={type.Body} />;
     } else {
       content = (
@@ -55,7 +58,9 @@ export default function WidgetHost() {
   return (
     <ThemeProvider themeId={themeId}>
       <div className="au-widget-host">
-        <WidgetFrame title={title}>{content}</WidgetFrame>
+        <WidgetFrame title={title} expandable={expandable}>
+          {content}
+        </WidgetFrame>
       </div>
     </ThemeProvider>
   );

@@ -1,5 +1,6 @@
 import { NavLink } from "react-router";
 
+import { Tooltip } from "../../design";
 import { useUiStore } from "../store/uiStore";
 import "./sidebar.css";
 
@@ -43,11 +44,12 @@ export function Sidebar() {
         {collapsed ? "»" : "«"}
       </button>
       <ul className="au-sidebar__list">
-        {NAV_ENTRIES.map((entry) => (
-          <li key={entry.to}>
+        {NAV_ENTRIES.map((entry) => {
+          const link = (
             <NavLink
               to={entry.to}
               end={entry.to === "/"}
+              aria-label={collapsed ? entry.label : undefined}
               className={({ isActive }) =>
                 `au-sidebar__link ${isActive ? "au-sidebar__link--active" : ""}`
               }
@@ -57,8 +59,13 @@ export function Sidebar() {
               </span>
               {!collapsed && <span className="au-sidebar__label">{entry.label}</span>}
             </NavLink>
-          </li>
-        ))}
+          );
+          return (
+            <li key={entry.to}>
+              {collapsed ? <Tooltip label={entry.label}>{link}</Tooltip> : link}
+            </li>
+          );
+        })}
       </ul>
     </nav>
   );

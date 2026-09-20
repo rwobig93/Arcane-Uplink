@@ -17,17 +17,32 @@ use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Performance::{
     PdhAddCounterW, PdhCloseQuery, PdhCollectQueryData, PdhExpandWildCardPathW,
-    PdhGetFormattedCounterValue, PdhOpenQueryW, PdhRemoveCounter, PDH_FMT_COUNTERVALUE,
-    PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+    PdhGetFormattedCounterValue, PdhOpenQueryW, PdhRemoveCounter, PDH_CALC_NEGATIVE_DENOMINATOR,
+    PDH_CALC_NEGATIVE_TIMEBASE, PDH_CALC_NEGATIVE_VALUE, PDH_CSTATUS_INVALID_DATA,
+    PDH_CSTATUS_NO_COUNTER, PDH_CSTATUS_NO_INSTANCE, PDH_CSTATUS_NO_OBJECT, PDH_FMT_COUNTERVALUE,
+    PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_INVALID_DATA, PDH_NO_DATA,
 };
 
+use super::dxgi::AdapterLuid;
 use crate::error::SourceError;
 
 /// GPU Engine utilization, one instance per (pid, luid, phys adapter, engine
 /// type) - expanded via [`PdhQuery::expand_wildcard_path`].
 pub const GPU_ENGINE_UTIL_PATH: &str = r"\GPU Engine(*)\Utilization Percentage";
-/// Per-process dedicated GPU memory usage.
+/// Per-process dedicated GPU memory usage. One instance per (pid, luid,
+/// phys adapter). This is the counter the process table wants; it is NOT a
+/// system total - see [`GPU_ADAPTER_MEMORY_PATH`].
 pub const GPU_PROCESS_MEMORY_PATH: &str = r"\GPU Process Memory(*)\Dedicated Usage";
+/// Adapter-wide dedicated VRAM in use, one instance per
+/// (luid, phys adapter) - what Task Manager shows as "Dedicated GPU memory".
+///
+/// This is deliberately a different counter set from
+/// [`GPU_PROCESS_MEMORY_PATH`], not a different formatting of it. Summing the
+/// per-process counter across processes double-counts shared allocations and
+/// inherits its documented failure to settle back down after a process frees
+/// GPU resources (KB4490156). Measured on an RTX 5090 in the same tick: the
+/// per-process sum read 4954 MB against this counter's 3489 MB.
+pub const GPU_ADAPTER_MEMORY_PATH: &str = r"\GPU Adapter Memory(*)\Dedicated Usage";
 
 // `sampler::WindowsResourceSampler` sources disk/network rates from sysinfo
 // (`Disk::usage()`/`NetworkData` cumulative counters through
@@ -57,6 +72,32 @@ fn check(status: u32) -> Result<(), SourceError> {
             "PDH call failed: 0x{status:08X}"
         )))
     }
+}
+
+/// PDH statuses that mean "this counter has nothing to report right now",
+/// not "the query is broken".
+///
+/// These are per-counter conditions and routine on the GPU counter sets: a
+/// difference counter such as `Utilization Percentage` has no value until its
+/// second collect, and an instance can vanish between the wildcard resync and
+/// the read when a GPU process exits. Treating any of them as a hard error
+/// fails the whole tick over one counter - which is exactly how the GPU
+/// widget came to blank intermittently. Measured on a live machine: the very
+/// first `sample()` returned `PDH_INVALID_DATA` every time.
+const NO_DATA_YET: [u32; 9] = [
+    PDH_INVALID_DATA,
+    PDH_CSTATUS_INVALID_DATA,
+    PDH_CSTATUS_NO_INSTANCE,
+    PDH_CSTATUS_NO_OBJECT,
+    PDH_CSTATUS_NO_COUNTER,
+    PDH_NO_DATA,
+    PDH_CALC_NEGATIVE_DENOMINATOR,
+    PDH_CALC_NEGATIVE_TIMEBASE,
+    PDH_CALC_NEGATIVE_VALUE,
+];
+
+fn is_no_data_yet(status: u32) -> bool {
+    NO_DATA_YET.contains(&status)
 }
 
 /// One open PDH query. Never call into this from anywhere but the sampler's
@@ -92,17 +133,30 @@ impl PdhQuery {
         check(unsafe { PdhRemoveCounter(counter) })
     }
 
+    /// A query with no counters yet (GPU counter sets absent or disabled)
+    /// reports `PDH_NO_DATA`; that is an empty tick, not a broken session.
     pub fn collect(&self) -> Result<(), SourceError> {
-        check(unsafe { PdhCollectQueryData(self.handle) })
+        let status = unsafe { PdhCollectQueryData(self.handle) };
+        if is_no_data_yet(status) {
+            return Ok(());
+        }
+        check(status)
     }
 
     /// `Ok(None)` means the counter has no valid data yet (e.g. it was just
     /// added and difference-style counters such as `Utilization Percentage`
-    /// need a second [`Self::collect`] before they report a real value) -
-    /// this is expected, not an error.
+    /// need a second [`Self::collect`] before they report a real value, or
+    /// the instance went away mid-tick) - this is expected, not an error, and
+    /// must not take the rest of the tick's counters down with it. See
+    /// [`NO_DATA_YET`].
     pub fn formatted_value(counter: PDH_HCOUNTER) -> Result<Option<f64>, SourceError> {
         let mut value = PDH_FMT_COUNTERVALUE::default();
-        check(unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value) })?;
+        let status =
+            unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value) };
+        if is_no_data_yet(status) {
+            return Ok(None);
+        }
+        check(status)?;
         if value.CStatus != 0 {
             return Ok(None);
         }
@@ -206,11 +260,21 @@ pub fn sync_wildcard_counters(
     Ok(())
 }
 
-/// Extracts the physical adapter index, e.g. `..._phys_0_eng_1_...` -> `0`.
-pub fn parse_gpu_phys_index(instance: &str) -> Option<u32> {
-    let (_, after) = instance.split_once("_phys_")?;
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+/// Extracts the adapter LUID from a GPU counter instance name, e.g.
+/// `pid_4820_luid_0x00000000_0x0000c6c7_phys_0_eng_0_engtype_3d` or
+/// `luid_0x00000000_0x00010ca6_phys_0` -> `AdapterLuid { high: 0, low: 0xc6c7 }`.
+///
+/// The LUID, not the `phys_N` suffix, is the adapter's identity: every
+/// adapter on a typical machine reports `phys_0`, so keying on `phys` alone
+/// silently merges distinct adapters (observed: an RTX 5090 and the Microsoft
+/// Basic Render Driver both landing in slot 0).
+pub fn parse_gpu_luid(instance: &str) -> Option<AdapterLuid> {
+    let (_, after) = instance.split_once("luid_0x")?;
+    let (high, rest) = after.split_once("_0x")?;
+    let low: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
+    let high = u32::from_str_radix(high, 16).ok()? as i32;
+    let low = u32::from_str_radix(&low, 16).ok()?;
+    Some(AdapterLuid::new(high, low))
 }
 
 #[cfg(test)]
@@ -260,13 +324,45 @@ mod tests {
     }
 
     #[test]
-    fn extracts_physical_adapter_index() {
-        assert_eq!(parse_gpu_phys_index(SAMPLE_INSTANCE), Some(0));
+    fn extracts_adapter_luid_from_engine_and_adapter_memory_instances() {
         assert_eq!(
-            parse_gpu_phys_index("pid_1_luid_0x0_0x0_phys_2_eng_1_engtype_VideoDecode"),
-            Some(2)
+            parse_gpu_luid(SAMPLE_INSTANCE),
+            Some(AdapterLuid::new(0, 0xc6c7))
         );
-        assert_eq!(parse_gpu_phys_index("_Total"), None);
+        assert_eq!(
+            parse_gpu_luid("luid_0x00000000_0x00010ca6_phys_0"),
+            Some(AdapterLuid::new(0, 0x0001_0ca6))
+        );
+        assert_eq!(
+            parse_gpu_luid("luid_0x00000001_0x0001479c_phys_0_part_0"),
+            Some(AdapterLuid::new(1, 0x0001_479c))
+        );
+        assert_eq!(parse_gpu_luid("_Total"), None);
+        assert_eq!(parse_gpu_luid("pid_1_luid_0xzz_0x1_phys_0"), None);
+    }
+
+    /// The regression that made `gpus[0]` ambiguous: every adapter on a
+    /// typical machine reports `phys_0`, so two distinct adapters must be
+    /// told apart by LUID alone.
+    #[test]
+    fn two_adapters_sharing_phys_0_parse_to_distinct_luids() {
+        let fixture =
+            include_str!("../../../tests/fixtures/resources/pdh_gpu_adapter_memory_instances.txt");
+        let luids: Vec<AdapterLuid> = fixture
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|line| {
+                let instance = parse_instance_name(line).expect("instance name present");
+                parse_gpu_luid(instance).expect("luid present")
+            })
+            .collect();
+        assert_eq!(
+            luids,
+            vec![
+                AdapterLuid::new(0, 0x0001_0ca6),
+                AdapterLuid::new(0, 0x0001_479c),
+            ]
+        );
     }
 
     #[test]

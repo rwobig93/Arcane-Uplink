@@ -23,6 +23,7 @@ Budgets under test:
 | `Measure-AgentPerf.ps1` / `measure-agent.sh` | Agent CPU, RSS and store growth, idle and under generated load | No |
 | `Measure-AgentThreadCpu.ps1` | Idle agent CPU decomposed by OS thread (item 4-13) - no elevation needed, unlike ETW/WPR CPU sampling, which failed unelevated when tried for this item | No |
 | `Measure-UiPerf.ps1` / `measure-ui.sh` | UI process-family CPU and RSS, per effects tier and visibility state | Yes - see below |
+| `Measure-EffectsFramePacing.ps1` | Ambient effects scene frame pacing, the display's vsync cadence, and whether the 1s pillar commit disturbs either (item 9-16) | No - it attaches to a window you already launched with the CDP port |
 | `Measure-WidgetPerf.ps1` | Per-widget CPU/RSS cost by difference, per kind and mode, at N=0/1/2/4 widgets (item 6-17) | No - it seeds the widget config and restarts the UI itself; see below |
 | `../bench-resources.ps1` / `.sh` | Resources sampler CPU only (item 2-1) | No |
 
@@ -96,12 +97,28 @@ WebView's `localStorage` (`ui/src/app/store/uiStore.ts`).
 
 ### What these scripts cannot tell you
 
-CPU and RSS are observable from outside the process; **frame rate, scroll
-smoothness and legibility are not**. The app samples FPS internally
-(`ui/src/design/effects/tier/FpsSampler.ts`) but does not expose it to a
-native caller. For FPS and dropped frames, use the WebView devtools
+CPU and RSS are observable from outside the process; **scroll smoothness and
+legibility are not**, and neither is the internal FPS the app samples for its
+own tier switching (`ui/src/design/effects/tier/FpsSampler.ts`), which it
+never exposes to a native caller. Judge those from the WebView devtools
 performance panel during the same window, and record the reading next to the
 script's JSON.
+
+Frame pacing itself is covered, by `Measure-EffectsFramePacing.ps1` (item
+9-16). Launch the app with the CDP port open, from a **non-elevated** shell:
+
+```powershell
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=17845"
+Start-Process target\debug\uplink-ui.exe
+powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-EffectsFramePacing.ps1 -Route /resources -Label before
+```
+
+It reports the scene's frame interval percentiles, the same percentiles split
+by whether the interval contained a React commit, and the number of uPlot
+chart rebuilds (`<canvas>` constructions), which should be 0 in steady state.
+A debug `uplink-ui` needs `--features tauri/custom-protocol` to serve the
+production bundle instead of the dev server; a release build refuses a
+console-mode agent, so use the debug build when live data matters.
 
 ## Measure widgets (item 6-17)
 

@@ -102,22 +102,112 @@ export async function resolveCurrentLocation(): Promise<GeolocationResolution> {
 export type CoordinateParseResult =
   { ok: true; location: HomeLocation } | { ok: false; errors: { lat?: string; lon?: string } };
 
-const DECIMAL = /^[+-]?(\d+(\.\d*)?|\.\d+)$/;
+type AxisKind = "lat" | "lon";
 
-function parseAxis(text: string, label: string, limit: number): number | string {
+/** Same numeric grammar the old decimal-only parser used - kept so plain
+ * decimal input (including "+.5", "7.") still parses byte-for-byte the same. */
+const NUM = "(?:\\d+(?:\\.\\d*)?|\\.\\d+)";
+const HEMI = "[NSEW]";
+const DEGREE_SYM = "(?:°|D)";
+const MINUTE_SYM = "(?:'|′|M)";
+const SECOND_SYM = "(?:\"|″|''|S)";
+
+/** One coordinate axis: optional hemisphere letter before or after, optional
+ * sign, degrees, optional degrees-decimal-minutes, optional
+ * degrees-minutes-seconds. Symbol variants and interior whitespace are all
+ * tolerated per-group so `47°36'22.3"N`, `47d36m22.3sN` and
+ * `47° 36' 22.3" N` all match the same shape. */
+const AXIS_SOURCE =
+  `\\s*(${HEMI})?\\s*([+-])?\\s*(${NUM})\\s*${DEGREE_SYM}?` +
+  `(?:\\s*(${NUM})\\s*${MINUTE_SYM}` +
+  `(?:\\s*(${NUM})\\s*${SECOND_SYM})?)?` +
+  `\\s*(${HEMI})?\\s*`;
+
+/** Anchored at the start only - used to find where a pasted pair's first
+ * coordinate ends, so its remainder can be treated as the second value. */
+const AXIS_PREFIX = new RegExp(`^${AXIS_SOURCE}`, "i");
+/** Anchored at both ends - used to validate a single axis in full. */
+const AXIS_FULL = new RegExp(`^${AXIS_SOURCE}$`, "i");
+
+const UNPARSEABLE =
+  "could not be parsed. Use decimal degrees, degrees and decimal minutes, or degrees-minutes-seconds.";
+
+/** DMS strings are usually copied as one string holding both axes. With two
+ * separate inputs, a user pasting that string will drop it into the
+ * Latitude box. If the Longitude box is still empty, detect a second value
+ * trailing the first (after a comma or whitespace) and use it as the
+ * longitude, rather than requiring the user to split the pair by hand. */
+function trySplitPair(latText: string): [string, string] | null {
+  const trimmed = latText.trim();
+  const match = AXIS_PREFIX.exec(trimmed);
+  if (!match) return null;
+  const first = trimmed.slice(0, match[0].length).trim();
+  const rest = trimmed.slice(match[0].length).replace(/^[,\s]+/, "");
+  if (rest.trim() === "") return null;
+  return [first, rest.trim()];
+}
+
+function parseAxisValue(
+  text: string,
+  kind: AxisKind,
+  label: string,
+  limit: number,
+): number | string {
   const trimmed = text.trim();
   if (trimmed === "") return `${label} is required.`;
-  if (!DECIMAL.test(trimmed)) return `${label} must be a decimal number.`;
-  const value = Number(trimmed);
+
+  const match = AXIS_FULL.exec(trimmed);
+  if (!match) return `${label} ${UNPARSEABLE}`;
+
+  const [, hemARaw, sign, degRaw, minRaw, secRaw, hemBRaw] = match;
+  const hemA = hemARaw?.toUpperCase();
+  const hemB = hemBRaw?.toUpperCase();
+  if (hemA && hemB) return `${label} ${UNPARSEABLE}`;
+  const hemisphere = hemA ?? hemB;
+
+  if (hemisphere && sign) {
+    return `${label} cannot have both a sign and a hemisphere letter.`;
+  }
+  if (hemisphere) {
+    const allowed = kind === "lat" ? "NS" : "EW";
+    if (!allowed.includes(hemisphere)) {
+      return kind === "lat"
+        ? `${label}'s hemisphere letter must be N or S.`
+        : `${label}'s hemisphere letter must be E or W.`;
+    }
+  }
+
+  const min = minRaw !== undefined ? Number(minRaw) : 0;
+  if (minRaw !== undefined && (min < 0 || min >= 60)) {
+    return `${label} minutes must be at least 0 and under 60.`;
+  }
+  const sec = secRaw !== undefined ? Number(secRaw) : 0;
+  if (secRaw !== undefined && (sec < 0 || sec >= 60)) {
+    return `${label} seconds must be at least 0 and under 60.`;
+  }
+
+  const magnitude = Number(degRaw) + min / 60 + sec / 3600;
+  const negative = sign === "-" || hemisphere === "S" || hemisphere === "W";
+  const value = negative ? -magnitude : magnitude;
   if (value < -limit || value > limit) return `${label} must be between -${limit} and ${limit}.`;
   return value;
 }
 
-/** Validates manual entry: decimal degrees, latitude -90..90, longitude
- * -180..180 (bounds inclusive). */
+/** Validates manual entry against one grammar covering decimal degrees
+ * (`47.6062`), degrees and decimal minutes (`47° 36.372' N`) and
+ * degrees-minutes-seconds (`47°36'22.3"N`), latitude -90..90, longitude
+ * -180..180 (bounds inclusive). A hemisphere letter and a sign are mutually
+ * exclusive; N/S is only valid on latitude, E/W only on longitude. */
 export function parseCoordinates(latText: string, lonText: string): CoordinateParseResult {
-  const lat = parseAxis(latText, "Latitude", 90);
-  const lon = parseAxis(lonText, "Longitude", 180);
+  let latSource = latText;
+  let lonSource = lonText;
+  if (lonText.trim() === "") {
+    const pair = trySplitPair(latText);
+    if (pair) [latSource, lonSource] = pair;
+  }
+
+  const lat = parseAxisValue(latSource, "lat", "Latitude", 90);
+  const lon = parseAxisValue(lonSource, "lon", "Longitude", 180);
   if (typeof lat === "number" && typeof lon === "number") {
     return { ok: true, location: { lat, lon } };
   }

@@ -23,6 +23,15 @@ export interface WidgetTypeDefinition {
   label: string;
   description: string;
   defaultSize: { width: number; height: number };
+  /**
+   * The smallest usable size for this kind - below it, tiles get clipped
+   * (a row layout with `overflow: hidden`) rather than shrunk. A new widget
+   * is created at exactly this size (`defaultSize` must be `>= minSize`),
+   * and the host enforces it live via `min_inner_size` plus a resize clamp.
+   * Rust never inspects `kind` to derive this - it is threaded across as
+   * plain numbers on the widget's stored config, set once at creation.
+   */
+  minSize: { width: number; height: number };
   /** Initial `settings` for a new widget of this type. */
   defaultSettings: unknown;
   /** Lower sorts first in pickers. */

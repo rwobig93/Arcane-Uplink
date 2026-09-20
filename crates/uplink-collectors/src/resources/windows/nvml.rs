@@ -13,6 +13,19 @@ use uplink_proto::resources::GpuStats;
 
 use crate::error::SourceError;
 
+/// One NVML device plus the PCI id that ties it back to a DXGI adapter.
+///
+/// NVML has no notion of an adapter LUID and its own device indices are in
+/// PCI-bus order, which is not DXGI's enumeration order. The PCI
+/// `(device_id << 16) | vendor_id` pair is the one identifier both APIs
+/// report, so [`super::gpu::AdapterTable`] matches on it rather than assuming
+/// NVML index N is adapter N.
+#[derive(Debug, Clone)]
+pub struct NvmlDevice {
+    pub pci_device_id: Option<u32>,
+    pub stats: GpuStats,
+}
+
 /// `nvml.dll` ships alongside the NVIDIA display driver in `System32`.
 fn nvml_dll_path() -> PathBuf {
     let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
@@ -39,7 +52,7 @@ impl NvmlSource {
         Nvml::init().ok().map(|nvml| Self { nvml })
     }
 
-    pub fn sample(&self) -> Result<Vec<GpuStats>, SourceError> {
+    pub fn sample(&self) -> Result<Vec<NvmlDevice>, SourceError> {
         let count = self
             .nvml
             .device_count()
@@ -54,13 +67,16 @@ impl NvmlSource {
             let utilization = device.utilization_rates().ok();
             let memory = device.memory_info().ok();
             let temperature = device.temperature(TemperatureSensor::Gpu).ok();
-            out.push(GpuStats {
-                index,
-                name,
-                util_pct: utilization.map(|u| u.gpu as f64),
-                memory_used_bytes: memory.as_ref().map(|m| m.used),
-                memory_total_bytes: memory.as_ref().map(|m| m.total),
-                temperature_c: temperature.map(f64::from),
+            out.push(NvmlDevice {
+                pci_device_id: device.pci_info().ok().map(|pci| pci.pci_device_id),
+                stats: GpuStats {
+                    index,
+                    name,
+                    util_pct: utilization.map(|u| u.gpu as f64),
+                    memory_used_bytes: memory.as_ref().map(|m| m.used),
+                    memory_total_bytes: memory.as_ref().map(|m| m.total),
+                    temperature_c: temperature.map(f64::from),
+                },
             });
         }
         Ok(out)

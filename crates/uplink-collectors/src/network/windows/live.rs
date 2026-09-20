@@ -121,13 +121,18 @@ impl LiveViewBuilder {
                 active_flows,
             })
             .collect();
-        apps.sort_by(|a, b| {
-            let total = |t: &AppTraffic| t.bytes_sent.unwrap_or(0) + t.bytes_recv.unwrap_or(0);
-            total(b)
-                .cmp(&total(a))
-                .then_with(|| a.app.display_name.cmp(&b.app.display_name))
-                .then_with(|| a.app.app_identity_id.cmp(&b.app.app_identity_id))
-        });
+        // Sort by stable app identity, not by byte totals: totals change
+        // every tick, so a bytes-first sort is a total order in theory (the
+        // old tiebreak did cover exact ties) but its primary key itself
+        // moves every push, so apps swap rows constantly. That fights the
+        // virtualised Live table, which unmounts and remounts any row whose
+        // index shifts out of the rendered window - the reported "flash".
+        // Matches `linux/engine.rs`'s `apps.sort_by(|a, b|
+        // a.app.app_identity_id.cmp(&b.app.app_identity_id))` so both
+        // platforms agree, and mirrors the flow-key fix above: rows keep
+        // their place between pushes. Busiest-first is still available to
+        // the user via the Live table's own "Total" column sort.
+        apps.sort_by(|a, b| a.app.app_identity_id.cmp(&b.app.app_identity_id));
         LiveView {
             ts_unix_ms,
             window_ms,
@@ -249,5 +254,179 @@ fn crossing(
         threshold_bps: threshold.bps,
         above,
         ts_unix_ms: view.ts_unix_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Guards the `apps` ordering fix: a stable identity sort so rows in the
+    //! Live table keep their place between pushes, matching
+    //! `linux/engine.rs`. Revert the sort in `build_live` back to a
+    //! bytes-first comparator to watch these fail.
+
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use uplink_proto::network::{CollectionMode, Direction, NetworkCapabilities, Transport};
+
+    use super::*;
+
+    fn capabilities() -> NetworkCapabilities {
+        NetworkCapabilities {
+            mode: CollectionMode::Full,
+            byte_counts_available: true,
+            all_processes_visible: true,
+            dns_names_available: false,
+            service_attribution_available: false,
+            events_lost: 0,
+            degraded_reason: None,
+        }
+    }
+
+    /// One flow per `pid`, each attributed to app `app-{pid}` with
+    /// `bytes_sent + bytes_recv == total_bytes`.
+    fn flow(pid: u32, total_bytes: u64) -> (FlowKey, FlowCounters) {
+        let key = FlowKey {
+            process: ProcessKey {
+                pid,
+                start_time_ticks: 0,
+            },
+            transport: Transport::Tcp,
+            direction: Direction::Outbound,
+            remote_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            remote_port: 443,
+        };
+        let counters = FlowCounters {
+            bytes_sent: total_bytes / 2,
+            bytes_recv: total_bytes - total_bytes / 2,
+            packets_sent: 0,
+            packets_recv: 0,
+            connections: 1,
+            first_seen_unix_ms: 0,
+            last_seen_unix_ms: 0,
+        };
+        (key, counters)
+    }
+
+    /// `app_identity_id` is `app-{pid}`, so alphabetical order over the id
+    /// and numeric order over the pid agree only for single-digit pids -
+    /// tests below stay in that range so the expected order is legible.
+    fn app_for(key: &ProcessKey) -> AppRef {
+        AppRef {
+            app_identity_id: format!("app-{}", key.pid),
+            display_name: format!("proc{}", key.pid),
+            exe_path: None,
+            pid: Some(key.pid),
+            services: Vec::new(),
+            systemd_unit: None,
+        }
+    }
+
+    fn app_ids(view: &LiveView) -> Vec<String> {
+        view.apps
+            .iter()
+            .map(|a| a.app.app_identity_id.clone())
+            .collect()
+    }
+
+    /// Total order: apps with identical byte totals still sort into one
+    /// deterministic sequence, regardless of the order flows are supplied
+    /// in. Reverting to the old bytes-first comparator keeps this passing
+    /// too (equal totals hit its tiebreak) - this test alone does not
+    /// distinguish the two sorts; `stable_order_survives_changing_totals`
+    /// below is the one that catches the regression.
+    #[test]
+    fn identical_totals_sort_into_one_deterministic_order() {
+        let flows = [flow(1, 100), flow(2, 100), flow(3, 100)];
+        let hosts = HostResolver::default();
+        let expected = vec![
+            "app-1".to_string(),
+            "app-2".to_string(),
+            "app-3".to_string(),
+        ];
+
+        // Same three flows, four different input orderings.
+        let orderings: [[usize; 3]; 4] = [[0, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]];
+        for ordering in orderings {
+            let input: Vec<_> = ordering.iter().map(|&i| flows[i]).collect();
+            let view = LiveViewBuilder.build(&input, app_for, &hosts, &capabilities(), 1_000, 1);
+            assert_eq!(
+                app_ids(&view),
+                expected,
+                "ordering {ordering:?} produced a different sequence"
+            );
+        }
+    }
+
+    /// Stability across ticks: the same set of apps, with byte totals that
+    /// change between ticks (as they do every second in production), must
+    /// still emit the same row order both times. This is the case a
+    /// bytes-first primary sort fails: swapping which app leads in bytes
+    /// swaps their rows.
+    #[test]
+    fn stable_order_survives_changing_totals() {
+        let hosts = HostResolver::default();
+
+        let tick_a = [flow(1, 10), flow(2, 500), flow(3, 50)];
+        let view_a = LiveViewBuilder.build(&tick_a, app_for, &hosts, &capabilities(), 1_000, 1);
+
+        // Same three apps next tick, totals now favour a different app.
+        let tick_b = [flow(1, 900), flow(2, 20), flow(3, 60)];
+        let view_b = LiveViewBuilder.build(&tick_b, app_for, &hosts, &capabilities(), 1_000, 2);
+
+        assert_eq!(
+            app_ids(&view_a),
+            app_ids(&view_b),
+            "row order changed between ticks even though the app set did not"
+        );
+        assert_eq!(app_ids(&view_a), vec!["app-1", "app-2", "app-3"]);
+    }
+
+    /// Guard the tiebreak: two apps equal on every field but their identity
+    /// id (same display name, same byte total) still sort deterministically
+    /// by that id.
+    #[test]
+    fn equal_apps_break_ties_on_identity_id() {
+        let key_a = FlowKey {
+            process: ProcessKey {
+                pid: 9,
+                start_time_ticks: 0,
+            },
+            transport: Transport::Tcp,
+            direction: Direction::Outbound,
+            remote_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            remote_port: 443,
+        };
+        let key_b = FlowKey {
+            process: ProcessKey {
+                pid: 5,
+                start_time_ticks: 0,
+            },
+            transport: Transport::Tcp,
+            direction: Direction::Outbound,
+            remote_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            remote_port: 443,
+        };
+        let counters = |t: u64| FlowCounters {
+            bytes_sent: t / 2,
+            bytes_recv: t - t / 2,
+            packets_sent: 0,
+            packets_recv: 0,
+            connections: 1,
+            first_seen_unix_ms: 0,
+            last_seen_unix_ms: 0,
+        };
+        // Same display name for both pids, so only the identity id differs.
+        let same_name = |key: &ProcessKey| AppRef {
+            app_identity_id: format!("app-{}", key.pid),
+            display_name: "shared-name".to_string(),
+            exe_path: None,
+            pid: Some(key.pid),
+            services: Vec::new(),
+            systemd_unit: None,
+        };
+        let hosts = HostResolver::default();
+        let input = [(key_a, counters(100)), (key_b, counters(100))];
+        let view = LiveViewBuilder.build(&input, same_name, &hosts, &capabilities(), 1_000, 1);
+        assert_eq!(app_ids(&view), vec!["app-5", "app-9"]);
     }
 }

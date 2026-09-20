@@ -1,5 +1,6 @@
 import { useRef } from "react";
 import {
+  columnResizingFeature,
   columnSizingFeature,
   createColumnHelper,
   createSortedRowModel,
@@ -17,14 +18,17 @@ import "./dataTable.css";
 
 /**
  * Fixed feature set shared by every `DataTable` instance (row sorting +
- * column sizing, for now - extend here if a future consumer needs
- * filtering/grouping/selection; every `DataTable` column helper must be
- * created via `createDataTableColumnHelper` so column types line up with
- * this set).
+ * column sizing + drag-to-resize, for now - extend here if a future
+ * consumer needs filtering/grouping/selection; every `DataTable` column
+ * helper must be created via `createDataTableColumnHelper` so column types
+ * line up with this set). `columnResizingFeature` is the feature that
+ * actually supplies `header.getResizeHandler()`/`column.getIsResizing()` -
+ * `columnSizingFeature` alone only resolves static `size`/`minSize`/`maxSize`.
  */
 export const dataTableFeatures = {
   rowSortingFeature,
   columnSizingFeature,
+  columnResizingFeature,
   sortedRowModel: createSortedRowModel(),
   sortFns: { alphanumeric: sortFn_alphanumeric, datetime: sortFn_datetime, text: sortFn_text },
 };
@@ -83,6 +87,10 @@ export function DataTable<TData extends AnyRowData>({
       data,
       getRowId: getRowId as ((row: TData) => string) | undefined,
       initialState: initialSorting ? { sorting: initialSorting } : undefined,
+      // Commit resized widths on pointer release, not per pixel of drag -
+      // avoids re-rendering (and re-measuring) every virtualised row on
+      // every mousemove while a column is being dragged.
+      columnResizeMode: "onEnd",
     },
     (state) => state,
   );
@@ -106,13 +114,16 @@ export function DataTable<TData extends AnyRowData>({
 
   return (
     <div className="au-data-table" ref={containerRef} style={{ height, overflow: "auto" }}>
-      <table className="au-data-table__table" style={{ display: "grid" }}>
+      <table
+        className="au-data-table__table"
+        style={{ display: "grid", width: table.getTotalSize() }}
+      >
         <thead
           className="au-data-table__head"
           style={{ display: "grid", position: "sticky", top: 0, zIndex: 1 }}
         >
           {table.getHeaderGroups().map((headerGroup) => (
-            <tr key={headerGroup.id} style={{ display: "flex", width: "100%" }}>
+            <tr key={headerGroup.id} style={{ display: "flex", width: table.getTotalSize() }}>
               {headerGroup.headers.map((header) => (
                 <th
                   key={header.id}
@@ -126,6 +137,26 @@ export function DataTable<TData extends AnyRowData>({
                 >
                   {header.isPlaceholder ? null : <table.FlexRender header={header} />}
                   {{ asc: " ▲", desc: " ▼" }[header.column.getIsSorted() as string] ?? null}
+                  {header.column.getCanResize() ? (
+                    <div
+                      className={
+                        header.column.getIsResizing()
+                          ? "au-data-table__resizer au-data-table__resizer--resizing"
+                          : "au-data-table__resizer"
+                      }
+                      onMouseDown={(event) => {
+                        // Without this, a resize drag also toggles sort via
+                        // the <th>'s onClick handler above.
+                        event.stopPropagation();
+                        header.getResizeHandler()(event);
+                      }}
+                      onTouchStart={(event) => {
+                        event.stopPropagation();
+                        header.getResizeHandler()(event);
+                      }}
+                      onClick={(event) => event.stopPropagation()}
+                    />
+                  ) : null}
                 </th>
               ))}
             </tr>
@@ -143,7 +174,7 @@ export function DataTable<TData extends AnyRowData>({
                 style={{
                   display: "flex",
                   position: "absolute",
-                  width: "100%",
+                  width: table.getTotalSize(),
                   transform: `translateY(${virtualRow.start}px)`,
                   height: rowHeight,
                 }}
