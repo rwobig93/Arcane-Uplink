@@ -1,13 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "widgets",
-  "description": "Least-privilege capability for desktop widget windows (move, resize, close, receive the snapshot broadcast). Never core:default; Configure/Act are refused at the command layer (src/widgets/scope.rs).",
+  "description": "Least-privilege capability for desktop widget windows (move, resize, close, receive the snapshot broadcast and its history seed, read their own config). No pillar access at all: a widget never talks to the agent, it only listens to widgets://feed, which the host owns (src/widgets/broadcast.rs, seed.rs). Never core:default; every other app command - pillar_request, pillar_subscribe, current_location, set_close_to_tray_enabled, agent settings, widget management - is unlisted and therefore refused by the ACL, with src/widgets/scope.rs refusing Configure/Act again at runtime.",
   "windows": ["widget-*"],
   "permissions": [
     "core:window:allow-start-dragging",
     "core:window:allow-start-resize-dragging",
     "core:window:allow-close",
     "core:event:allow-listen",
-    "core:event:allow-unlisten"
+    "core:event:allow-unlisten",
+    "allow-widget-get",
+    "allow-widgets-feed-latest"
   ]
 }

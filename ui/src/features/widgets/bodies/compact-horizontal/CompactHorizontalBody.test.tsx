@@ -64,7 +64,12 @@ function snapshot(): ResourceSnapshot {
 
 describe("CompactHorizontalBody", () => {
   it("renders the plan's default compact tiles as a row, without a per-drive tile", () => {
-    const feed: WidgetFeedState = { snapshot: snapshot(), source: "agent", problem: null };
+    const feed: WidgetFeedState = {
+      snapshot: snapshot(),
+      source: "agent",
+      problem: null,
+      seed: null,
+    };
     const { container } = render(
       <ThemeProvider>
         <CompactHorizontalBody widget={WIDGET} feed={feed} />

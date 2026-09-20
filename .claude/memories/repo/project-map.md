@@ -68,8 +68,11 @@ Format: `path - what lives here / when to look here`.
 - `ui/src-tauri/src/ipc/` - UI-side IPC client and Tauri commands/events.
 - `ui/src-tauri/src/ipc/pillars/` - `PillarRouter`: pillar_request/subscribe/unsubscribe/mode commands, tier checks, agent vs in-process degraded fallback (`fallback.rs`).
 - `ui/src-tauri/src/geolocation/` - native `current_location` command (WinRT Geolocator on Windows, GeoClue2 on Linux, typed errors, no IP fallback).
-- `ui/src-tauri/src/widgets/` - `WidgetManager`, widget config JSON, window host, single `widgets://feed` broadcast, caller scope checks, on-desktop `DesktopLayer` (`desktop_windows.rs` HWND_BOTTOM subclass, `desktop_linux.rs` X11 keep-below).
-- `ui/src-tauri/capabilities/widgets.json` - least-privilege capability for `widget-*` windows.
+- `ui/src-tauri/src/widgets/` - `WidgetManager`, widget config JSON, window host, single `widgets://feed` broadcast plus its one-shot 5-minute sparkline history seed (`seed.rs`, replayed by `widgets_feed_latest`), caller scope checks, on-desktop `DesktopLayer` (`desktop_windows.rs` HWND_BOTTOM subclass, `desktop_linux.rs` X11 keep-below).
+- `ui/src-tauri/capabilities/widgets.json` - least-privilege capability for `widget-*` windows; no pillar access at all (they only listen to the host's broadcast). Proven by `ui/src-tauri/tests/command_acl.rs` and `scripts/Test-UiCommandAcl.ps1`.
+- `ui/src-tauri/src/commands.rs` - the single list of app commands, included by `build.rs` so Tauri's ACL gates our own commands per capability.
+- `ui/src-tauri/tests/command_acl.rs` - resolves the generated ACL schemas and asserts what each window label may invoke.
+- `scripts/Test-UiCommandAcl.ps1` - drives the running app over WebView2 CDP to prove the ACL holds end to end.
 - `ui/src-tauri/tauri.linux.conf.json` - Linux bundler config (deb/rpm/AppImage targets, runtime deps, maintainer scripts, RPM license tag).
 - `ui/src-tauri/tauri.windows.conf.json` - Windows NSIS bundler config; agent embedded as `externalBin` sidecar.
 - `ui/src/app/` - app shell, IPC client, state stores, degraded-mode logic.
@@ -92,7 +95,7 @@ Format: `path - what lives here / when to look here`.
 - `ui/src/features/network/components/mapSupport.ts` - WebGL2 detection and map error reasons for `NetworkMap`'s empty state.
 - `ui/src/features/resources/lib/seriesGroups.ts` - groups history series (CPU/Memory/Disk/Network/GPU/Pressure/Sensors) for the grouped History view.
 - `ui/src/features/resources/hooks/useSeededSparkline.ts` - 5-minute gauge sparklines seeded from history, live-only fallback.
-- `ui/src/features/widgets/` - `/widgets` management page, `host/` widget window content, `registry/` type registry, `bodies/<kind>/` widget types (full, compact-horizontal, compact-vertical), `lib/tiles.ts` tile catalog, `lib/budget.ts`.
+- `ui/src/features/widgets/` - `/widgets` management page, `host/` widget window content, `registry/` type registry, `bodies/<kind>/` widget types (full, compact-horizontal, compact-vertical), `lib/tiles.ts` tile catalog, `lib/tileSeed.ts` (broadcast seed -> per-tile history), `hooks/useTileSparkline.ts` (fixed 5-minute window, gaps never 0), `lib/budget.ts`.
 - `ui/src/features/reachability/` - target manager, status board, hop table, lazy `PathGraph` (xyflow), latency history, incident log; `lib/pathLayout.ts` is the pure ECMP layout; 5-2 extension points: `TargetFormModal.extraFields`, `IncidentLog.rowActions`.
 - `ui/src/features/reachability/lib/incidentReport.ts` + `components/IncidentReportActions.tsx` - incident report export (HTML/PDF) via the agent, replacing the old JSON stop-gap.
 - `ui/src/features/resources/` - overview HUD, CPU heatmap (2D canvas), history charts with range picker, process table/tree, temps and PSI panels.

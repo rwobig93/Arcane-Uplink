@@ -1,3 +1,4 @@
+import { useTileSeeds } from "../../hooks/useTileSeeds";
 import { buildTiles, resolveTileIds } from "../../lib/tiles";
 import type { WidgetBodyProps } from "../../registry/types";
 import { Tile } from "./Tile";
@@ -27,11 +28,12 @@ export function TileStrip({
   const tileIds = resolveTileIds(defaultTileIds, widget.settings, feed.snapshot, includeDisks);
   const tiles = buildTiles(feed.snapshot, tileIds);
   const ts = feed.snapshot?.ts_unix_ms ?? null;
+  const seeds = useTileSeeds(feed.seed, feed.snapshot, tileIds);
 
   return (
     <div className={`au-widget-tiles au-widget-tiles--${direction}`}>
       {tiles.map((tile) => (
-        <Tile key={tile.id} tile={tile} ts={ts} size={tileSize} />
+        <Tile key={tile.id} tile={tile} ts={ts} size={tileSize} seed={seeds.pointsFor(tile.id)} />
       ))}
     </div>
   );

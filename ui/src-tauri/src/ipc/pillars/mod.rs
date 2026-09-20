@@ -209,6 +209,17 @@ impl PillarState {
         self.router.unsubscribe(id)
     }
 
+    /// Sends one command on behalf of the host itself (no webview), e.g. the
+    /// widget sparkline seed's history reads. Tier rules are the router's, the
+    /// same as for [`pillar_request`]; there is no caller window to check.
+    pub async fn request_host(
+        &self,
+        pillar: &str,
+        command: Value,
+    ) -> Result<PillarReply, PillarError> {
+        self.router.request(pillar, command).await
+    }
+
     /// Drops a window's subscriptions once it is destroyed (hooked once per label).
     fn watch_window(&self, window: &Window) {
         let label = window.label().to_string();

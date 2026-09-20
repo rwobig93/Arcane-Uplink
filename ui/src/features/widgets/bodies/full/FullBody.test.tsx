@@ -65,7 +65,12 @@ function snapshot(overrides: Partial<ResourceSnapshot> = {}): ResourceSnapshot {
 
 describe("FullBody", () => {
   it("renders the plan's default full-strip tiles, plus one per drive, as a row", () => {
-    const feed: WidgetFeedState = { snapshot: snapshot(), source: "agent", problem: null };
+    const feed: WidgetFeedState = {
+      snapshot: snapshot(),
+      source: "agent",
+      problem: null,
+      seed: null,
+    };
     const { container } = render(
       <ThemeProvider>
         <FullBody widget={WIDGET} feed={feed} />

@@ -8,7 +8,8 @@
 //! - Config: `<app config dir>/widgets.json` (`config.rs`), including the
 //!   "Keep widgets open when the main window is closed" setting (default on).
 //! - Data: one host-side resources subscription re-emitted to every widget as
-//!   [`broadcast::EVENT_WIDGET_FEED`] (`broadcast.rs`).
+//!   [`broadcast::EVENT_WIDGET_FEED`] (`broadcast.rs`), plus a one-shot
+//!   five-minute history seed for the tile sparklines (`seed.rs`).
 //! - Modes: `window` and `alwaysOnTop` here; `onDesktop` is the
 //!   [`desktop::DesktopLayer`] hook filled by 6-15 (Windows) and 6-16 (Linux).
 //! - Scoping: `capabilities/widgets.json` plus the command-level caller checks
@@ -28,6 +29,7 @@ mod desktop_windows;
 mod host;
 mod manager;
 pub mod scope;
+mod seed;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -143,12 +145,13 @@ pub async fn widget_get(
     state.view(&id)
 }
 
-/// Last broadcast message, so a just-opened widget renders immediately.
+/// What a widget window that just opened missed - the history seed and the
+/// last broadcast snapshot - so its tiles render a full window immediately.
 #[tauri::command]
 pub async fn widgets_feed_latest(
     state: tauri::State<'_, WidgetManager>,
-) -> Result<Option<WidgetFeed>, String> {
-    Ok(state.latest_feed())
+) -> Result<Vec<WidgetFeed>, String> {
+    Ok(state.feed_replay())
 }
 
 #[tauri::command]

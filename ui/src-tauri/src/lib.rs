@@ -1,4 +1,13 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+//
+// Every command in the `generate_handler!` list below must also be named in
+// `commands::APP_COMMANDS` (which `build.rs` turns into ACL permissions) and
+// granted to a window in `capabilities/` - otherwise it is refused for every
+// window. `tests/command_acl.rs` enforces both halves.
+/// The app's IPC command surface as names - the list `build.rs` turns into
+/// ACL permissions. See the file's own comments before adding a command.
+pub mod commands;
+
 mod geolocation;
 mod ipc;
 mod notifications;

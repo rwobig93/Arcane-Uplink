@@ -22,6 +22,11 @@ pub struct ModeAvailability {
     pub available: bool,
     /// User-facing reason when unavailable (shown next to the mode picker).
     pub reason: Option<String>,
+    /// User-facing informational caveat shown next to the mode picker even
+    /// when the mode is available (for example, "on desktop" working like a
+    /// normal window on Wayland). Distinct from `reason`: this is never an
+    /// error and never causes a fallback to another mode.
+    pub note: Option<String>,
 }
 
 impl ModeAvailability {
@@ -31,15 +36,31 @@ impl ModeAvailability {
         Self {
             available: true,
             reason: None,
+            note: None,
         }
     }
 
-    // Windows (6-15) is always available; only other platforms report no.
-    #[cfg_attr(windows, allow(dead_code))]
+    /// Available, but with an informational caveat (8-8): the mode still
+    /// works and is not shown as an error, it just cannot do everything it
+    /// does elsewhere.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn available_with_note(note: impl Into<String>) -> Self {
+        Self {
+            available: true,
+            reason: None,
+            note: Some(note.into()),
+        }
+    }
+
+    // Windows (6-15) is always available; Linux (6-16/8-8) never reports
+    // unavailable either (X11 works, Wayland gets a note instead) - only the
+    // as-yet-unimplemented platforms fall back to this.
+    #[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
     pub fn unavailable(reason: impl Into<String>) -> Self {
         Self {
             available: false,
             reason: Some(reason.into()),
+            note: None,
         }
     }
 }

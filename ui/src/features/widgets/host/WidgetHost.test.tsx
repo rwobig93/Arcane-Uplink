@@ -19,6 +19,29 @@ type ResourceSnapshot = generated.resources.ResourceSnapshot;
  */
 let frameRenders = 0;
 
+/**
+ * jsdom has no `ResizeObserver` and no real `<canvas>` 2D context, so a tile whose sparkline has
+ * enough points to draw needs both stubbed - same approach as `bodies/shared/Tile.test.tsx`.
+ */
+class FakeResizeObserver {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+
+vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+vi.mock("uplot", () => {
+  class MockUPlot {
+    static paths = { bars: () => () => {} };
+    static pxRatio = 1;
+    setData(): void {}
+    setSize(): void {}
+    destroy(): void {}
+  }
+  return { default: MockUPlot };
+});
+
 vi.mock("./WidgetFrame", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./WidgetFrame")>();
   return {
@@ -75,15 +98,18 @@ function snapshot(overrides: Partial<ResourceSnapshot> = {}): ResourceSnapshot {
   } as ResourceSnapshot;
 }
 
-function snapshotMessage(cpu: number): WidgetFeedMessage {
+function snapshotMessage(cpu: number, ts = 1): WidgetFeedMessage {
   return {
     kind: "snapshot",
     source: "agent",
-    snapshot: snapshot({ cpu: { total_pct: cpu, per_core_pct: [], frequency_mhz: null } }),
+    snapshot: snapshot({
+      ts_unix_ms: ts,
+      cpu: { total_pct: cpu, per_core_pct: [], frequency_mhz: null },
+    }),
   };
 }
 
-function mockHost(options: { widget?: WidgetView; latest?: WidgetFeedMessage | null } = {}) {
+function mockHost(options: { widget?: WidgetView; replay?: WidgetFeedMessage[] } = {}) {
   const commands: string[] = [];
   mockIPC(
     (cmd) => {
@@ -92,7 +118,7 @@ function mockHost(options: { widget?: WidgetView; latest?: WidgetFeedMessage | n
         if (!options.widget) throw "unknown widget 'w1'";
         return options.widget;
       }
-      if (cmd === "widgets_feed_latest") return options.latest ?? null;
+      if (cmd === "widgets_feed_latest") return options.replay ?? [];
       return null;
     },
     { shouldMockEvents: true },
@@ -103,6 +129,11 @@ function mockHost(options: { widget?: WidgetView; latest?: WidgetFeedMessage | n
 function renderHost(path = "/widget/w1") {
   const router = createMemoryRouter(standaloneRoutes, { initialEntries: [path] });
   return render(<RouterProvider router={router} />);
+}
+
+/** The tile's chart; `au-time-series--empty` means it has too few readings to draw a line. */
+function tileChart(label: string): Element | null | undefined {
+  return screen.getByText(label).closest(".au-widget-tile")?.querySelector(".au-time-series");
 }
 
 /** The tile's value text, found from its label - see `bodies/shared/Tile.tsx`'s markup. */
@@ -117,7 +148,7 @@ describe("WidgetHost", () => {
   });
 
   it("renders the widget body from the latest broadcast, then live updates", async () => {
-    mockHost({ widget: WIDGET, latest: snapshotMessage(12) });
+    mockHost({ widget: WIDGET, replay: [snapshotMessage(12)] });
     renderHost();
     expect(await screen.findByText("12%")).toBeInTheDocument();
     await act(() => emit(EVENT_WIDGET_FEED, snapshotMessage(55)));
@@ -135,7 +166,7 @@ describe("WidgetHost", () => {
   });
 
   it("keeps the last snapshot and shows the problem when the feed degrades", async () => {
-    mockHost({ widget: WIDGET, latest: snapshotMessage(30) });
+    mockHost({ widget: WIDGET, replay: [snapshotMessage(30)] });
     renderHost();
     await screen.findByText("30%");
     await act(() => emit(EVENT_WIDGET_FEED, { kind: "degraded", reason: "Agent offline" }));
@@ -152,7 +183,7 @@ describe("WidgetHost", () => {
   });
 
   it("re-renders only the body on a feed tick, not the window chrome", async () => {
-    mockHost({ widget: WIDGET, latest: snapshotMessage(12) });
+    mockHost({ widget: WIDGET, replay: [snapshotMessage(12)] });
     renderHost();
     await screen.findByText("12%");
     const before = frameRenders;
@@ -163,6 +194,36 @@ describe("WidgetHost", () => {
     await screen.findByText("56%");
 
     expect(frameRenders).toBe(before);
+  });
+
+  it("draws the seeded history a widget opened into, without asking the agent for it", async () => {
+    const ts = 600_000;
+    // What the host replays to a window that opened mid-broadcast: the
+    // five-minute history seed and the last snapshot (`widgets_feed_latest`).
+    const commands = mockHost({
+      widget: WIDGET,
+      replay: [
+        {
+          kind: "seed",
+          series: [
+            {
+              key: { metric: "CpuTotalPct", instance: null },
+              ts: [ts - 2_000, ts - 1_000],
+              values: [40, 41],
+            },
+          ],
+        },
+        snapshotMessage(42, ts),
+      ],
+    });
+    renderHost();
+    expect(await screen.findByText("42%")).toBeInTheDocument();
+    // Seeded readings plus the live one: the line is there on the first frame
+    // instead of appearing minutes later.
+    expect(tileChart("CPU")).not.toHaveClass("au-time-series--empty");
+    // Memory has no seeded series and one live reading, so it stays a gap.
+    expect(tileChart("Memory")).toHaveClass("au-time-series--empty");
+    expect(commands.filter((cmd) => cmd.startsWith("pillar_"))).toEqual([]);
   });
 
   it("reports unknown widgets and unknown types", async () => {

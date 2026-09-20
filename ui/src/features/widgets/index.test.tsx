@@ -25,9 +25,9 @@ function overview(partial: Partial<WidgetsOverview> = {}): WidgetsOverview {
     hidden: false,
     widgets: [WIDGET],
     modes: [
-      { mode: "window", available: true, reason: null },
-      { mode: "alwaysOnTop", available: true, reason: null },
-      { mode: "onDesktop", available: false, reason: "Not available yet" },
+      { mode: "window", available: true, reason: null, note: null },
+      { mode: "alwaysOnTop", available: true, reason: null, note: null },
+      { mode: "onDesktop", available: false, reason: "Not available yet", note: null },
     ],
     ...partial,
   };
@@ -39,6 +39,9 @@ function mockWidgets(state: WidgetsOverview) {
     calls.push([cmd, args]);
     if (cmd === "widgets_list") return state;
     if (cmd === "widgets_add") return { ...WIDGET, id: "w2", mode: "alwaysOnTop" };
+    // The tile picker previews a widget from the shared feed, which replays as
+    // a list of messages (`widgets_feed_latest`).
+    if (cmd === "widgets_feed_latest") return [];
     return null;
   });
   return calls;
@@ -114,6 +117,7 @@ describe("WidgetsPage", () => {
     mockIPC((cmd) => {
       if (cmd === "widgets_list") return overview();
       if (cmd === "widgets_set_keep_open") throw "window 'widget-x' may not manage widgets";
+      if (cmd === "widgets_feed_latest") return [];
       return null;
     });
     renderPage();

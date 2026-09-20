@@ -29,6 +29,8 @@ describe("widget routes in the app", () => {
           settings: null,
         };
       }
+      // The feed replay (`widgets_feed_latest`) is a list of messages.
+      if (cmd === "widgets_feed_latest") return [];
       return null;
     });
     await renderAppAt("/widget/w1");

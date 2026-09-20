@@ -5,7 +5,11 @@ import { useMemo } from "react";
 // layer (OGL) - see item 7-5.
 import { TimeSeries, type TimeSeriesSeries } from "../../../../design/components/TimeSeries";
 import { useTheme } from "../../../../design/theme/ThemeContext";
-import { useTileSparkline, type SparklineSample } from "../../hooks/useTileSparkline";
+import {
+  useTileSparkline,
+  type SparklineSample,
+  type SparklineSeed,
+} from "../../hooks/useTileSparkline";
 import { tileGroupChartColor, tileGroupColor, type TileValue } from "../../lib/tiles";
 
 export interface TileProps {
@@ -14,9 +18,11 @@ export interface TileProps {
    * `useTileSparkline`'s docs on timestamping from source data, not the wall clock. */
   ts: number | null;
   size: "full" | "compact";
+  /** This tile's share of the host's history seed, or `null` when none was seeded. */
+  seed?: SparklineSeed | null;
 }
 
-/** Matches 6-9's `OverviewHud` ring window - see `useTileSparkline` for why this one is live-only. */
+/** Matches 6-9's `OverviewHud` ring window, and the window the host seeds (`seed.rs`). */
 const SPARKLINE_WINDOW_MS = 5 * 60_000;
 
 /**
@@ -24,12 +30,12 @@ const SPARKLINE_WINDOW_MS = 5 * 60_000;
  * the current value below. Reused by every layout (full strip, compact horizontal/vertical)
  * rather than copied per type - see `TileStrip`.
  */
-export function Tile({ tile, ts, size }: TileProps) {
+export function Tile({ tile, ts, size, seed = null }: TileProps) {
   const sample = useMemo<SparklineSample | null>(
     () => (tile.raw === null || ts === null ? null : { ts, value: tile.raw }),
     [tile.raw, ts],
   );
-  const sparkline = useTileSparkline(sample, SPARKLINE_WINDOW_MS);
+  const sparkline = useTileSparkline(sample, SPARKLINE_WINDOW_MS, seed);
   const { theme } = useTheme();
   const color = tileGroupColor(tile.group);
   // uPlot's `stroke` is a canvas drawing property - it never resolves `var(...)`, so the chart

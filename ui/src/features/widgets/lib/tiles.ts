@@ -120,7 +120,8 @@ export function diskTileId(diskName: string): string {
   return `${DISK_PREFIX}${diskName}`;
 }
 
-function diskNameFromTileId(id: string): string | null {
+/** The drive a `disk:<name>` tile id names, or `null` for any other id. */
+export function diskNameFromTileId(id: string): string | null {
   return id.startsWith(DISK_PREFIX) ? id.slice(DISK_PREFIX.length) : null;
 }
 
@@ -195,10 +196,17 @@ function cpuLoadTile(snapshot: ResourceSnapshot | null): TileValue {
 
 /** `snapshot.temperatures` only ever reports CPU/motherboard sensors (see
  * `TemperaturesPanel`'s "CPU / motherboard" panel) - preferring a reading whose label mentions
- * "cpu" picks the right one when a chip reports several (e.g. per-core readings). */
-function cpuTempTile(snapshot: ResourceSnapshot | null): TileValue {
+ * "cpu" picks the right one when a chip reports several (e.g. per-core readings). Exported so
+ * the sparkline seed (`tileSeed.ts`) reads history for exactly the sensor this tile shows. */
+export function cpuTempReading(
+  snapshot: ResourceSnapshot | null,
+): generated.resources.TemperatureReading | null {
   const readings = snapshot?.temperatures ?? [];
-  const reading = readings.find((t) => /cpu/i.test(t.label)) ?? readings[0] ?? null;
+  return readings.find((t) => /cpu/i.test(t.label)) ?? readings[0] ?? null;
+}
+
+function cpuTempTile(snapshot: ResourceSnapshot | null): TileValue {
+  const reading = cpuTempReading(snapshot);
   return {
     id: "cpu-temp",
     group: "cpu",

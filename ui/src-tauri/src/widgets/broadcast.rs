@@ -15,6 +15,9 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 
+use uplink_proto::resources::ResourceSnapshot;
+
+use super::seed::{fetch_seed, SeedSeries};
 use crate::ipc::pillars::{PillarMessage, PillarState, RouteMode};
 
 pub const EVENT_WIDGET_FEED: &str = "widgets://feed";
@@ -34,6 +37,13 @@ pub enum WidgetFeed {
     Snapshot {
         source: RouteMode,
         snapshot: Value,
+    },
+    /// Stored history for the series the tiles plot, sent once per broadcast
+    /// so a tile's chart shows the last five minutes the moment it opens
+    /// instead of filling up over the next five (item 8-7). Built by
+    /// [`super::seed`]; absent entirely when history is unavailable.
+    Seed {
+        series: Vec<SeedSeries>,
     },
     Degraded {
         reason: String,
@@ -65,14 +75,20 @@ impl WidgetFeed {
 /// without a Tauri runtime.
 pub trait SnapshotFeed: Send + Sync {
     fn set_active(&self, active: bool);
-    /// Last message sent while active, for widget windows that just opened.
-    fn latest(&self) -> Option<WidgetFeed>;
+    /// What a widget window that just opened missed, oldest first: the
+    /// history seed (when one was fetched) and the last message sent while
+    /// active. Empty before the first message.
+    fn replay(&self) -> Vec<WidgetFeed>;
 }
 
 #[derive(Default)]
 struct BroadcastState {
     stop: Option<oneshot::Sender<()>>,
     latest: Option<WidgetFeed>,
+    /// [`WidgetFeed::Seed`], kept for widgets that open after it was sent.
+    seed: Option<WidgetFeed>,
+    /// Whether the one-shot seed fetch for the current broadcast has started.
+    seeding: bool,
 }
 
 pub struct SnapshotBroadcaster {
@@ -96,7 +112,7 @@ impl SnapshotBroadcaster {
                 return;
             };
             let emitter = app.clone();
-            let latest = Arc::clone(&state);
+            let broadcast = Arc::clone(&state);
             // `include_processes: false` - no widget shows the process list
             // (see `WidgetFeed::from_message`), so neither the agent's
             // sampler nor the in-process fallback collector should enumerate
@@ -111,7 +127,17 @@ impl SnapshotBroadcaster {
                 pillars.subscribe_host(BROADCAST_OWNER, RESOURCES_PILLAR, topic, move |message| {
                     if let Some(feed) = WidgetFeed::from_message(message) {
                         let _ = emitter.emit(EVENT_WIDGET_FEED, &feed);
-                        latest.lock().unwrap_or_else(PoisonError::into_inner).latest = Some(feed);
+                        if let WidgetFeed::Snapshot { snapshot, .. } = &feed {
+                            // The first snapshot names the hardware this
+                            // machine reports, which is what decides the seed's
+                            // series - so the seed is fetched from here rather
+                            // than when the subscription opens.
+                            start_seed(&emitter, &broadcast, snapshot);
+                        }
+                        broadcast
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .latest = Some(feed);
                     }
                     true
                 });
@@ -133,6 +159,50 @@ impl SnapshotBroadcaster {
     }
 }
 
+/// Fetches and broadcasts the history seed once per broadcast. Runs off the
+/// subscription callback (several history round trips), and stays silent when
+/// there is nothing to seed: no seed means tiles fill live on the same fixed
+/// five-minute axis, never a fabricated zero line.
+fn start_seed(app: &AppHandle, state: &Arc<Mutex<BroadcastState>>, snapshot: &Value) {
+    {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.seeding {
+            return;
+        }
+        guard.seeding = true;
+    }
+    let app = app.clone();
+    let state = Arc::clone(state);
+    let snapshot = snapshot.clone();
+    tauri::async_runtime::spawn(async move {
+        let parsed = match serde_json::from_value::<ResourceSnapshot>(snapshot) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                eprintln!(
+                    "uplink-ui widgets: snapshot did not parse ({error}); \
+                     sparklines start from live data"
+                );
+                return;
+            }
+        };
+        let Some(pillars) = app.try_state::<PillarState>() else {
+            return;
+        };
+        let series = fetch_seed(&pillars, &parsed).await;
+        if series.is_empty() {
+            return;
+        }
+        let feed = WidgetFeed::Seed { series };
+        let _ = app.emit(EVENT_WIDGET_FEED, &feed);
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        // The broadcast may have stopped while this ran; a stopped broadcast
+        // must not keep a seed to replay.
+        if guard.seeding {
+            guard.seed = Some(feed);
+        }
+    });
+}
+
 impl SnapshotFeed for SnapshotBroadcaster {
     fn set_active(&self, active: bool) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -148,17 +218,21 @@ impl SnapshotFeed for SnapshotBroadcaster {
                     let _ = stop.send(());
                 }
                 state.latest = None;
+                state.seed = None;
+                state.seeding = false;
             }
             _ => {}
         }
     }
 
-    fn latest(&self) -> Option<WidgetFeed> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .latest
-            .clone()
+    fn replay(&self) -> Vec<WidgetFeed> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .seed
+            .iter()
+            .chain(state.latest.iter())
+            .cloned()
+            .collect()
     }
 }
 
@@ -226,6 +300,29 @@ mod tests {
         assert_eq!(
             value,
             json!({ "kind": "snapshot", "source": "fallback", "snapshot": {} })
+        );
+    }
+
+    #[test]
+    fn seed_wire_shape_matches_the_frontend_mirror() {
+        let value = serde_json::to_value(WidgetFeed::Seed {
+            series: vec![SeedSeries {
+                key: uplink_proto::resources::SeriesKey::new(
+                    uplink_proto::resources::ResourceMetric::CpuTotalPct,
+                    None,
+                ),
+                ts: vec![1, 2],
+                values: vec![3.0, 4.0],
+            }],
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            json!({ "kind": "seed", "series": [{
+                "key": { "metric": "CpuTotalPct", "instance": null },
+                "ts": [1, 2],
+                "values": [3.0, 4.0]
+            }] })
         );
     }
 }

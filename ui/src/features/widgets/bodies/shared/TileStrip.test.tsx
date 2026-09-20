@@ -54,7 +54,7 @@ function snapshot(overrides: Partial<ResourceSnapshot> = {}): ResourceSnapshot {
 }
 
 function feed(snap: ResourceSnapshot | null): WidgetFeedState {
-  return { snapshot: snap, source: snap ? "agent" : null, problem: null };
+  return { snapshot: snap, source: snap ? "agent" : null, problem: null, seed: null };
 }
 
 function renderStrip(

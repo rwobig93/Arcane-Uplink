@@ -54,7 +54,12 @@ function snapshot(): ResourceSnapshot {
 
 describe("CompactVerticalBody", () => {
   it("renders the same default tiles as compact horizontal, stacked as a column", () => {
-    const feed: WidgetFeedState = { snapshot: snapshot(), source: "agent", problem: null };
+    const feed: WidgetFeedState = {
+      snapshot: snapshot(),
+      source: "agent",
+      problem: null,
+      seed: null,
+    };
     const { container } = render(
       <ThemeProvider>
         <CompactVerticalBody widget={WIDGET} feed={feed} />

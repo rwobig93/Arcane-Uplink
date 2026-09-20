@@ -1,4 +1,4 @@
-//! "On desktop" widget layer for Linux (item 6-16).
+//! "On desktop" widget layer for Linux (item 6-16, Wayland behaviour 8-8).
 //!
 //! - **X11:** keeps the widget below every application window with
 //!   `_NET_WM_STATE_BELOW` (GTK's `set_keep_below`), and also sets
@@ -6,12 +6,20 @@
 //!   rather than a normal window. All GTK calls run on the main thread via
 //!   [`WebviewWindow::run_on_main_thread`], per GTK's single-threaded rule.
 //! - **Wayland:** the core protocol gives clients no way to control stacking
-//!   order, so the mode reports as unavailable with a reason shown next to
-//!   the mode picker. The wlr layer-shell protocol's "bottom" layer can do
-//!   this on KDE and wlroots compositors (Sway, Hyprland) via
-//!   `gtk-layer-shell`, but GNOME/Mutter does not support layer-shell at all
-//!   - this is left as a documented possible follow-up, not implemented
-//!     here.
+//!   order at all, so "below every application window" cannot be done here.
+//!   Rather than reporting the mode unavailable (a widget shown as a normal
+//!   window is still perfectly usable), it reports available with an
+//!   informational note shown next to the mode picker, and `attach` is a
+//!   no-op that succeeds: the widget simply stays a normal application
+//!   window, exactly as `Window` mode. The user must not be misled into
+//!   thinking below-all is active, so nothing here pretends to apply it
+//!   (skip-taskbar/skip-pager are X11-only hints and are deliberately not
+//!   set on Wayland, since that would make the window behave differently
+//!   from a normal window without actually achieving below-all). The wlr
+//!   layer-shell protocol's "bottom" layer can do real below-all stacking on
+//!   KDE and wlroots compositors (Sway, Hyprland) via `gtk-layer-shell`, but
+//!   GNOME/Mutter does not support layer-shell at all - this is left as a
+//!   documented possible follow-up, not implemented here.
 //!
 //! The session type (X11 vs Wayland, including XWayland) is detected once,
 //! on the main thread, when [`layer`] is built during app setup: preferring
@@ -26,9 +34,10 @@ use tauri::WebviewWindow;
 
 use super::desktop::{DesktopLayer, ModeAvailability};
 
-/// Shown in the UI when the session cannot support "on desktop" mode.
-const WAYLAND_REASON: &str =
-    "On desktop mode needs X11 window stacking, which the Wayland session does not expose to apps";
+/// Shown next to the mode picker on Wayland: not an error, since the mode is
+/// still available and usable - it just cannot do everything it does on X11.
+const WAYLAND_NOTE: &str = "Wayland does not let apps place a window below every application, \
+so on this session \"on desktop\" behaves like a normal window instead of staying below everything";
 
 /// How the current graphical session talks to the compositor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,9 +84,10 @@ impl SessionType {
     }
 }
 
-/// X11 keep-below implementation of [`DesktopLayer`]; reports unavailable on
-/// Wayland. The session type is detected once, on the main thread, when this
-/// is constructed (see [`layer`]).
+/// Keep-below implementation of [`DesktopLayer`] on X11; on Wayland it
+/// reports available with [`WAYLAND_NOTE`] and `attach` is a no-op (see the
+/// module docs). The session type is detected once, on the main thread, when
+/// this is constructed (see [`layer`]).
 pub struct X11DesktopLayer {
     session: SessionType,
 }
@@ -86,13 +96,16 @@ impl DesktopLayer for X11DesktopLayer {
     fn availability(&self) -> ModeAvailability {
         match self.session {
             SessionType::X11 => ModeAvailability::available(),
-            SessionType::Wayland => ModeAvailability::unavailable(WAYLAND_REASON),
+            SessionType::Wayland => ModeAvailability::available_with_note(WAYLAND_NOTE),
         }
     }
 
     fn attach(&self, window: &WebviewWindow) -> Result<(), String> {
         if self.session == SessionType::Wayland {
-            return Err(WAYLAND_REASON.to_string());
+            // No stacking control on Wayland: leave the window exactly as a
+            // normal application window rather than applying hints that
+            // would not actually put it below everything.
+            return Ok(());
         }
         run_on_gtk_window(window, |gtk_window| {
             gtk_window.set_keep_below(true);
@@ -138,7 +151,29 @@ pub fn layer() -> Arc<dyn DesktopLayer> {
 
 #[cfg(test)]
 mod tests {
-    use super::SessionType;
+    use super::{DesktopLayer, SessionType, X11DesktopLayer, WAYLAND_NOTE};
+
+    #[test]
+    fn wayland_reports_available_with_a_note_not_unavailable() {
+        let layer = X11DesktopLayer {
+            session: SessionType::Wayland,
+        };
+        let availability = layer.availability();
+        assert!(availability.available);
+        assert!(availability.reason.is_none());
+        assert_eq!(availability.note.as_deref(), Some(WAYLAND_NOTE));
+    }
+
+    #[test]
+    fn x11_reports_available_with_no_note() {
+        let layer = X11DesktopLayer {
+            session: SessionType::X11,
+        };
+        let availability = layer.availability();
+        assert!(availability.available);
+        assert!(availability.reason.is_none());
+        assert!(availability.note.is_none());
+    }
 
     #[test]
     fn wayland_display_wins_over_session_type() {

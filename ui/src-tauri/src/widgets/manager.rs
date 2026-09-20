@@ -70,6 +70,9 @@ pub struct ModeInfo {
     pub mode: WidgetMode,
     pub available: bool,
     pub reason: Option<String>,
+    /// Informational caveat shown even when `available` is `true` (8-8), e.g.
+    /// "on desktop" behaving like a normal window on Wayland. Never an error.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -313,11 +316,13 @@ impl WidgetManager {
                         mode,
                         available: desktop.available,
                         reason: desktop.reason.clone(),
+                        note: desktop.note.clone(),
                     },
                     _ => ModeInfo {
                         mode,
                         available: true,
                         reason: None,
+                        note: None,
                     },
                 })
                 .collect(),
@@ -328,8 +333,8 @@ impl WidgetManager {
         self.lock().view_of(id)
     }
 
-    pub fn latest_feed(&self) -> Option<WidgetFeed> {
-        self.feed.latest()
+    pub fn feed_replay(&self) -> Vec<WidgetFeed> {
+        self.feed.replay()
     }
 
     pub fn add(&self, new: NewWidget) -> Result<WidgetView, String> {
@@ -594,6 +599,10 @@ mod tests {
     #[derive(Default)]
     struct FakeHost {
         desktop_available: bool,
+        /// When set, `desktop_availability` reports available-with-note
+        /// (Wayland-style, see `desktop_linux.rs` `WAYLAND_NOTE`) instead of
+        /// plain available/unavailable.
+        desktop_note: Option<&'static str>,
         fail_attach: bool,
         fail_open: bool,
         log: Mutex<Vec<String>>,
@@ -611,7 +620,9 @@ mod tests {
 
     impl WidgetWindowHost for FakeHost {
         fn desktop_availability(&self) -> ModeAvailability {
-            if self.desktop_available {
+            if let Some(note) = self.desktop_note {
+                ModeAvailability::available_with_note(note)
+            } else if self.desktop_available {
                 ModeAvailability::available()
             } else {
                 ModeAvailability::unavailable("not here")
@@ -659,8 +670,8 @@ mod tests {
             self.active.store(active, Ordering::Relaxed);
         }
 
-        fn latest(&self) -> Option<WidgetFeed> {
-            None
+        fn replay(&self) -> Vec<WidgetFeed> {
+            Vec::new()
         }
     }
 
@@ -769,6 +780,30 @@ mod tests {
         assert_eq!(view.effective_mode, Some(WidgetMode::Window));
         assert_eq!(view.mode_note.as_deref(), Some("not here"));
         assert!(!h.host.log().iter().any(|e| e.starts_with("layer:")));
+    }
+
+    #[test]
+    fn overview_carries_the_wayland_style_note_for_an_available_mode() {
+        let host = FakeHost {
+            desktop_note: Some("On desktop behaves like a normal window on Wayland"),
+            ..FakeHost::default()
+        };
+        let h = harness("desktop-note", host, None);
+        let overview = h.manager.overview();
+        let on_desktop = overview
+            .modes
+            .iter()
+            .find(|m| m.mode == WidgetMode::OnDesktop)
+            .unwrap();
+        assert!(
+            on_desktop.available,
+            "a note must not mark the mode unavailable"
+        );
+        assert!(on_desktop.reason.is_none(), "a note is not an error reason");
+        assert_eq!(
+            on_desktop.note.as_deref(),
+            Some("On desktop behaves like a normal window on Wayland")
+        );
     }
 
     #[test]

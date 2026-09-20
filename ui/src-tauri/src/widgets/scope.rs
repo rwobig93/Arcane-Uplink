@@ -3,12 +3,17 @@
 //! Two layers keep `widget-*` windows at least privilege:
 //!
 //! 1. `capabilities/widgets.json` grants only drag, resize-drag, close and
-//!    event listen - never `core:default` (checked by the tests below).
-//! 2. App commands are not covered by capabilities (this crate defines no
-//!    app ACL manifest, so Tauri lets any local window call them), so every
-//!    command that can change state checks its caller here: widget windows
-//!    only ever get `Read` tier ([`caller_tier_allowed`]) and cannot call the
-//!    widget management commands ([`require_main`]).
+//!    event listen of the core permissions - never `core:default` (checked by
+//!    the tests below) - plus a four-command app surface. App commands are
+//!    ACL-checked because `build.rs` declares an app manifest from
+//!    [`crate::commands::APP_COMMANDS`]; anything not listed in the capability
+//!    is refused by Tauri before the command body runs
+//!    (`tests/command_acl.rs`).
+//! 2. Defence in depth, because the ACL is a static allow-list and cannot see
+//!    arguments: every command that can change state also checks its caller
+//!    here, so widget windows only ever get `Read` tier
+//!    ([`caller_tier_allowed`]) and cannot call the widget management commands
+//!    ([`require_main`]).
 
 use uplink_core::tier::PermissionTier;
 
@@ -49,9 +54,11 @@ mod tests {
     const WIDGETS_CAPABILITY: &str = include_str!("../../capabilities/widgets.json");
     const DEFAULT_CAPABILITY: &str = include_str!("../../capabilities/default.json");
 
-    /// Exactly what a widget window needs: move, resize, close itself, and
-    /// receive the snapshot broadcast.
-    const ALLOWED_WIDGET_PERMISSIONS: &[&str] = &[
+    /// Exactly the core (non-app) permissions a widget window needs: move,
+    /// resize, close itself, and receive the snapshot broadcast. The app
+    /// command half of `widgets.json` is asserted against the resolved ACL in
+    /// `tests/command_acl.rs`.
+    const ALLOWED_WIDGET_CORE_PERMISSIONS: &[&str] = &[
         "core:window:allow-start-dragging",
         "core:window:allow-start-resize-dragging",
         "core:window:allow-close",
@@ -97,16 +104,21 @@ mod tests {
     fn widget_capability_is_least_privilege() {
         let capability: Value = serde_json::from_str(WIDGETS_CAPABILITY).unwrap();
         assert_eq!(string_list(&capability, "windows"), vec!["widget-*"]);
-        let permissions = string_list(&capability, "permissions");
-        for permission in &permissions {
+        // Plugin/core permissions carry a `<plugin>:` prefix; app command
+        // permissions (`allow-…`) do not.
+        let core: Vec<String> = string_list(&capability, "permissions")
+            .into_iter()
+            .filter(|p| p.contains(':'))
+            .collect();
+        for permission in &core {
             assert!(
-                ALLOWED_WIDGET_PERMISSIONS.contains(&permission.as_str()),
+                ALLOWED_WIDGET_CORE_PERMISSIONS.contains(&permission.as_str()),
                 "widgets.json grants unexpected permission '{permission}'"
             );
         }
-        for required in ALLOWED_WIDGET_PERMISSIONS {
+        for required in ALLOWED_WIDGET_CORE_PERMISSIONS {
             assert!(
-                permissions.iter().any(|p| p == required),
+                core.iter().any(|p| p == required),
                 "widgets.json is missing '{required}'"
             );
         }

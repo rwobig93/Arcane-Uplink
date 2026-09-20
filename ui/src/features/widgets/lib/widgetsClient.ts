@@ -30,7 +30,8 @@ export class WidgetsClient {
     return invoke("widget_get", { id });
   }
 
-  public static latestFeed(): Promise<WidgetFeedMessage | null> {
+  /** What a widget that just opened missed: the history seed and the last snapshot, oldest first. */
+  public static replayFeed(): Promise<WidgetFeedMessage[]> {
     return invoke("widgets_feed_latest");
   }
 
