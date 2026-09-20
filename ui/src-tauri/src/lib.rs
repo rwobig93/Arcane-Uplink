@@ -9,17 +9,22 @@
 pub mod commands;
 
 mod geolocation;
+pub mod hostlog;
 mod ipc;
 mod notifications;
 mod platform;
 mod tray;
+mod tray_settings;
 mod webview_visibility;
 mod widgets;
 
-use tauri::Manager;
+use tauri::{Manager, RunEvent, WindowEvent};
+
+use crate::hostlog::{host_log, HostLog};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    HostLog::install("run");
     let mut builder = tauri::Builder::default();
 
     // Single-instance must be registered before other plugins (per
@@ -28,6 +33,7 @@ pub fn run() {
     #[cfg(desktop)]
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            host_log!("single-instance: second launch handed to this process, showing main");
             if let Some(window) = app.get_webview_window("main") {
                 webview_visibility::WindowVisibility::show(&window);
                 let _ = window.set_focus();
@@ -49,6 +55,9 @@ pub fn run() {
             widgets::setup(app)?;
             tray::setup(app)?;
             notifications::setup(app);
+            let mut labels: Vec<String> = app.webview_windows().into_keys().collect();
+            labels.sort();
+            host_log!("host: setup complete, windows=[{}]", labels.join(", "));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -73,6 +82,42 @@ pub fn run() {
             widgets::widgets_set_settings,
             widgets::widgets_set_keep_open,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(log_run_event);
+}
+
+/// Records the event-loop lifecycle so a shutdown is always attributable
+/// (see `hostlog.rs`). `ExitRequested` with no code is Tauri's own
+/// "every window is gone" exit - distinct from our `AppHandle::exit(0)`
+/// call sites, which carry `Some(0)` - so the surviving-window list is
+/// logged alongside it.
+///
+/// Deliberately silent for the high-frequency variants
+/// (`MainEventsCleared`, `Moved`, `Resized`, drag/drop): those fire in the
+/// measured idle path, which must stay free of log I/O.
+fn log_run_event(app: &tauri::AppHandle, event: RunEvent) {
+    match event {
+        RunEvent::Ready => host_log!("run-event: ready"),
+        RunEvent::ExitRequested { code, .. } => {
+            let mut labels: Vec<String> = app.webview_windows().into_keys().collect();
+            labels.sort();
+            host_log!(
+                "run-event: exit-requested code={code:?} surviving-windows=[{}]",
+                labels.join(", ")
+            );
+        }
+        RunEvent::Exit => host_log!("run-event: exit - event loop finished"),
+        RunEvent::WindowEvent { label, event, .. } => match event {
+            WindowEvent::CloseRequested { .. } => {
+                host_log!("run-event: window '{label}' close-requested")
+            }
+            WindowEvent::Destroyed => host_log!("run-event: window '{label}' destroyed"),
+            WindowEvent::Focused(focused) => {
+                host_log!("run-event: window '{label}' focused={focused}")
+            }
+            _ => {}
+        },
+        _ => {}
+    }
 }

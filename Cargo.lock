@@ -6373,6 +6373,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "time",
  "tokio",
  "uplink-collectors",
  "uplink-core",

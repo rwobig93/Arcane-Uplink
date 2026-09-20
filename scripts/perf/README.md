@@ -115,6 +115,19 @@ cargo xtask agent   # or let the script start its own scratch one automatically
 powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind full -Mode window -Counts 0,1,2,4 -Repeats 3"
 ```
 
+**Close your own running `uplink-ui` first.** The script checks for an already-running
+uplink-ui/Arcane Uplink process before it launches anything and aborts immediately if it
+finds one, rather than measure the wrong process or fight it for the same WebView2
+user-data directory (a diagnostic defect found by a 2026-09-19 investigation: the script
+used to bind to whichever uplink-ui process it found by name anywhere on the machine, and
+force-kill every one of them between measurements, regardless of who started it - a
+developer's own running app, a leftover from a previous run, or another agent's own launch
+could be killed out from under them, or silently measured instead of this run's own
+process). The script now only ever binds to, and only ever stops, the exact process it
+itself launched (via `Start-Process -PassThru`), plus that process's own WebView2
+descendants - never anything else with a matching name. If you get the "already running"
+error, close your own uplink-ui (or its tray icon) and re-run.
+
 The UI exe must embed its frontend: only a bare `cargo build -p uplink-ui` (no
 `tauri/custom-protocol` feature) loads `http://localhost:1420`, so without a running dev
 server every window is an error page and no widget is rendered - `cargo xtask build`
@@ -176,31 +189,176 @@ misparse above meant N=0 was never one of the 124 windows it opened). Pass
 aborting - every N's numbers (including the N=0 baseline) will then include the
 visible-window cost, not the hidden-tray cost this harness otherwise measures.
 
-It then samples the whole process tree's total CPU, private bytes and working set per N,
-and reports two separate numbers per the widget budget's shared-feed-vs-per-widget split
-(user decision, 2026-09-19; see `docs/performance/budget-verification.md`'s "Widget
-budget" section):
+**Enabling close-to-tray this way now persists a setting, not just a webview preference**
+(2026-09-20 defect). `set_close_to_tray_enabled` used to only ever touch the webview's own
+`localStorage`, so a run that called it left nothing behind once the process exited. It now
+writes through to the host-owned `<app config dir>/tray.json`
+(`ui/src-tauri/src/tray_settings.rs`), so without a fix every run of this script would
+silently leave the operator with close-to-tray enabled, whether or not that was their own
+preference. `tray.json` gets the identical backup/restore guarantee `widgets.json` already
+had - backed up before this script's own first write, restored byte-identically on success
+and on failure, and (if it did not exist before this run) removed again rather than left
+behind as an empty or default file - through the same `[FileBackup]` class both files now
+share (`scripts/perf/Measure-WidgetPerf.ps1`).
 
-- **Marginal per-widget cost** - `(total(N) - total(prevN)) / (N - prevN)` against the
-  previous *measured*, already-nonzero N (e.g. N=2 against N=1, N=4 against N=2) - this is
-  the budgeted per-widget number (<=80MB private bytes, <=1% of one core), because both
-  totals in the subtraction already include one running copy of the widgets' shared
-  once-per-second feed.
-- **One-time shared-feed startup cost** - the first non-baseline N's raw delta from N=0,
-  minus what the marginal above says that many widgets should have cost on their own. Not
-  charged to any single widget's budget, reported separately. Needs at least two
-  non-baseline counts (so a marginal exists to subtract) - with only one, the script says
-  so rather than guessing.
+Confirming the hide itself is also more careful than a single check. The old confirmation
+treated "window handle still exists and `IsWindowVisible` is false" as proof the window had
+been hidden to the tray - but Win32's `DestroyWindow` hides a window before destroying it,
+so a window on its way out during a real app quit satisfies that exact condition for an
+instant too. `[HideToTrayConfirmation]` now requires that observation to still hold after a
+short settle delay - same window handle, process still alive, Win32 `IsWindow` still valid,
+still not visible - before trusting it; a window merely hidden to the tray stays that way
+indefinitely, while a window on its way out fails at least one of those checks within the
+delay. A failed confirmation aborts loudly at the hide step itself, not 30+ seconds later as
+a misleading "exited during the sampling window" failure.
 
-The old `(total(N) - total(0)) / N` division is still printed alongside, labelled info
-only - it over-states the per-widget cost at low N because it still carries the one-time
-feed startup (which is also why it visibly falls as N rises in every real measurement
-taken so far). Private bytes is the pass/fail metric; working-set RSS is printed alongside
-as information only, because WebView2 shares its browser/GPU processes' working set across
-every window in the same app, so an amortised RSS number is not attributable to one widget
-the way private bytes is. The operator's original `widgets.json` is always restored
-afterwards, and every process this script starts (`uplink-ui`, its WebView2 children, and
-a scratch agent if it started one) is stopped before it exits, including on failure.
+It samples the whole process tree's total CPU, private bytes and working set per N, plus a
+per-process breakdown of every WebView2 process by Chromium role. Two methodology defects
+found by a read-only analysis of a completed run's result JSONs (2026-09-20) changed how
+the per-widget number is computed and which windows count towards it - see below.
+
+### Primary metric: direct per-renderer measurement
+
+The **budgeted per-widget number is now a direct measurement**, not a division. WebView2
+gives every open window (the hidden main window, plus each open widget) its own renderer
+process, so a clean window's renderer count is exactly N+1, and each renderer's own private
+bytes/CPU is directly attributable to the window that owns it - no shared-process division,
+no noise from `gpu-process`/`browser`/`utility` movement.
+
+This replaces the old `(total(N) - total(prevN)) / (N - prevN)` tree-difference marginal as
+the primary number, because that division put 100% of any *independent* movement in the
+shared processes into the "per-widget" figure at the N1->N2 step (divisor 1) and only half
+of it at N2->N4 (divisor 2) - noise, not a real difference in cost. A single real run
+measured the same `full` N1-vs-N2 marginal at 0.36% CPU/widget on 2026-09-19 and 1.35% on
+2026-09-20 with unchanged code, and separately reported `full` N=2 at 1.35% CPU/widget
+(FAIL) but N=4 at 0.415% (PASS), and `compact-vertical` N=2 at 89.3 MB/widget (FAIL) but N=4
+at 24.8 MB (PASS) - all from the same low-divisor effect, not a genuine improvement at
+higher N.
+
+`[RendererCostAnalyzer]` (in `Measure-WidgetPerf.ps1`) computes, per window: the
+renderer-role rows from the process breakdown, asserting the count is exactly N+1 (a
+mismatch is logged loudly and that window's renderer readings are excluded, never silently
+misattributed - see its own doc comment on why this is load-bearing); each renderer's
+private bytes and CPU; and, per N, the median and min-max spread. The **pooled** figure
+across every measured N is what gets checked against the budget (<=80MB private, <=1% of
+one core) and is the PASS/FAIL verdict a reader should trust.
+
+**Caveat**: a renderer's private bytes exclude its window's share of the shared
+browser/GPU/utility processes, so this is the per-widget *marginal* cost of one more
+widget, not the whole app's cost - which is exactly what the <=80MB per-widget budget means
+(user decision, 2026-09-19; see `docs/performance/budget-verification.md`'s "Widget budget"
+section for that wording).
+
+The old tree-difference marginal is still computed and printed, labelled a **cross-check**
+that carries shared-process noise - not the number to act on. When the pooled per-renderer
+verdict and a tree-difference marginal disagree about PASS/FAIL, the script says so
+explicitly (`DISAGREEMENT: ...`) rather than only reporting one. The one-time shared-feed
+startup cost (not charged to any single widget) is still derived from the tree-difference
+numbers as before, since it needs the whole-tree total to isolate.
+
+Working-set RSS is still printed alongside as information only, because WebView2 shares its
+browser/GPU processes' working set across every window in the same app, so an amortised RSS
+number is not attributable to one widget the way private bytes is.
+
+### Contaminated windows
+
+A sampling window can be contaminated by unrelated system load: in one real run, two of
+three `full` N=4 windows had `brave` (10-12% of one core) and `claude` (19-23%) active, and
+that is exactly where app CPU spiked from ~5.2% to 15.0% and `gpu-process` private bytes
+jumped 198.6 -> 274.0 MB. The median-of-3 silently picked the contaminated window.
+
+`[ExternalLoadAnalyzer]` diffs a start/end snapshot of every process on the machine around
+each window (excluding the app's own tree and the script's own PowerShell process). Its
+first version flagged a window whenever that external load exceeded a fixed absolute
+percentage, which turned out to be the wrong design: a live probe on this codebase's own
+measuring machine, a normal developer desktop at rest, found ordinary always-on background
+apps (a tray widget engine, a chat client, a game launcher, an editor) summing to a *steady*
+15-16% of one core continuously - every window on that machine got flagged, and no N could
+ever be measured, while the app itself measured a consistent 0.6-0.8% of one core across
+those same windows. Steady background load never corrupted anything; what corrupted the
+`brave`/`claude` run above was a *change in conditions between windows of the same N* - so
+the rule now targets variance against **this run's own baseline**, not an absolute number:
+
+- **`-ExternalLoadDeviationThresholdPercent`** (default **10.0** points of one logical
+  core): a window is excluded when its external load departs from the median external load
+  across every window in the run by more than this many points. The live probe above found
+  ~1 point of window-to-window jitter around a steady 15-16% baseline, while the
+  `brave`/`claude` episode added roughly an extra 35 points on top of whatever the baseline
+  was - 10 points sits well above ordinary jitter and well below a genuine excursion, with
+  margin either way. **Honest limitation**: if the whole run is uniformly busy from start to
+  end, no window departs from the run's own baseline, so this check alone reports the run as
+  clean-looking even though it is degraded throughout.
+- **`-ExternalLoadAbsoluteCeilingPercent`** (default **50.0**% of one logical core): an
+  absolute safety net alongside the deviation check, for the pathological case the relative
+  rule above cannot see - the whole machine loaded throughout the run (e.g. pinned by a
+  build), where every window looks alike and there is no internal outlier. 50% is more than
+  3x the steady 15-16% baseline above (so it will not fire on a normal desktop's idle hum)
+  while still comfortably under what an actively-compiling core commonly shows (100%+).
+
+Because a relative rule needs every window in the run before it can judge any one of them,
+the exclusion decision is made once, at the very end of the run, over every window's raw
+external-load reading (`[WidgetBudgetReport]::FinalizeExternalLoadExclusions`). Each window
+is judged *provisionally* against the absolute ceiling alone as it is captured (the run's own
+baseline does not exist until every N has been sampled), and that provisional decision is
+kept in the JSON as `provisionalIsContaminated` even after the final decision overwrites
+`isContaminated` - so the JSON always says which judgment is which, never a stale field. The
+top-level `externalLoadFinalized` flag says whether that final judgment has run yet; it is
+still `false` in a partial (mid-run-failure) result, in which case `isContaminated` equals
+`provisionalIsContaminated` for every window. Each window's JSON also carries
+`baselineExternalCpuPercentOfOneCore` and `deviationFromBaselinePercent`, so a saved run can
+be re-judged later without re-measuring anything live. A flagged window is excluded from
+**every** median - both the direct per-renderer figure and the tree-difference cross-check -
+and logged by name with the offending processes, e.g.:
+
+```
+N=4: excluding a contaminated window (51% external CPU of one core, 35 point(s) above this run's 16% baseline (> 10pt deviation threshold, or > 50% absolute ceiling)) - offending process(es): claude (19.4%), brave (11.1%)
+```
+
+If fewer than 2 clean windows remain for an N (after the final judgment), that N is reported
+as **NOT MEASURED** - never as 0, never as a pass (this codebase's rule: unknown is never 0
+and never a pass) - along with what was excluded and why. Re-run that N, ideally with less
+background load. The script also prints a short warning at the very start of a run, but only
+when something already exceeds the absolute ceiling - a normal desktop's idle background
+apps will not trigger it; only something genuinely heavy (e.g. an active build) will. That
+warning cannot see a heavy load that starts only after its 2-second probe, and if the machine
+stays uniformly loaded for the whole run afterwards, the run's own relative check cannot see
+it either - a quiet-looking probe does not guarantee a clean run.
+
+### Agent start failures
+
+Unless `-SkipAgent` is passed, this script starts its own scratch `uplink-agent.exe`
+against a data directory that is now freshly stamped per run (`target/perf/widget-agent-data-<random>`,
+deleted again once the run finishes) rather than a fixed, reused one. The fixed path used
+to let a differently-versioned build reopen another build's database and fail with
+`rusqlite_migration`'s own "migration number too high" (visible in
+`uplink-agent-fatal.log`) - a stamped-per-run directory means that can no longer happen.
+
+Separately, `EnsureAgent` now actually checks that the agent it started stayed running,
+instead of sleeping 3 seconds and assuming success. If it did not, the run continues on the
+in-process fallback route (a legitimate thing to measure, already reported via
+`expectedFeedRoute` - see `WidgetRunPreflight`), but the failed start is reported loudly:
+printed to the console and recorded as `agentStartFailed`/`agentStartFailureReason` on the
+saved JSON's `machine` object, along with whatever `uplink-agent-fatal.log` said. This
+codebase's rule is that a silent fallback which changes what is being measured must be
+reported, never assumed - a run that silently measured the fallback route because its own
+agent failed to start used to be indistinguishable from a run that never intended to start
+one at all.
+
+### Partial results
+
+Each N's results are flushed to the output JSON as soon as that N finishes (`partial: true`
+in the JSON until the whole run completes, then `false`), not only at the very end - so if a
+later N fails mid-run, every N measured so far is still on disk and usable instead of lost
+with the run. The operator's original `widgets.json` and `tray.json` are always restored
+afterwards, and every process this script itself starts (`uplink-ui`, its WebView2 children,
+and a scratch agent if it started one) is stopped before it exits, including on failure -
+never any other uplink-ui process on the machine, per the precondition check above.
+
+If a sampling window fails mid-run, the error now says which of two things happened instead
+of guessing "did the app exit?": either `uplink-ui`'s host process actually exited (with its
+exit code, if one could be obtained) or something else threw while sampling (with that
+exception's own message). An exit code that cannot be read is reported as unknown, never as
+a made-up number.
 
 `-Kind` is `full`, `compact-horizontal` or `compact-vertical`
 (`ui/src/features/widgets/registry/`); `-Mode` is `window`, `always-on-top` or

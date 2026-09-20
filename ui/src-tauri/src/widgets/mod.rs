@@ -45,6 +45,7 @@ use self::broadcast::SnapshotBroadcaster;
 use self::config::ConfigStore;
 use self::host::TauriWindowHost;
 use self::scope::{require_main, MAIN_LABEL};
+use crate::hostlog::host_log;
 
 /// Sent to one widget window when its config (mode, settings) changes.
 pub const EVENT_WIDGET_CONFIG: &str = "widgets://config";
@@ -90,6 +91,10 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
 fn watch_main_window(main: &WebviewWindow, app: AppHandle) {
     main.on_window_event(move |event| {
         if matches!(event, WindowEvent::Destroyed) {
+            host_log!(
+                "exit: main window destroyed (close-to-tray did not intercept its close) - \
+                 calling app.exit(0)"
+            );
             on_quit(&app);
             app.exit(0);
         }

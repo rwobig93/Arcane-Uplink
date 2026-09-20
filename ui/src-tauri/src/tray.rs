@@ -21,6 +21,12 @@
 //! The menu is always attached to the tray icon (never a bare icon with no
 //! menu), since GNOME's AppIndicator extension requires a menu to be
 //! present for the icon to render at all.
+//!
+//! **The preference is host state, not webview state.** [`TrayState`]'s
+//! close-to-tray flag is seeded from [`TraySettingsStore`] during
+//! [`setup`], which runs before the event loop can deliver the first
+//! `CloseRequested`. The frontend never pushes a startup value at it - see
+//! `tray_settings.rs`'s module doc for the defect that behaviour caused.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -32,6 +38,9 @@ use tauri::{AppHandle, Listener, Manager, State};
 use uplink_core::collector::CollectorHealth;
 use uplink_proto::agent::AgentStatus;
 use uplink_proto::client::ConnectionStatus;
+
+use crate::hostlog::host_log;
+use crate::tray_settings::TraySettingsStore;
 
 /// Connection state as tracked for the tray's quick-stats line - a reduced
 /// projection of [`ConnectionStatus`] since the tray only needs
@@ -50,12 +59,14 @@ struct TrayDynamic {
     quick_stats_item: Option<MenuItem<tauri::Wry>>,
 }
 
-/// Managed Tauri state: whether tray creation succeeded, and the
+/// Managed Tauri state: whether tray creation succeeded, the
 /// currently-effective close-to-tray setting (already ANDed with
-/// `created` - see [`effective_close_to_tray`]).
+/// `created` - see [`effective_close_to_tray`]), and the store that
+/// preference is loaded from and saved to.
 pub struct TrayState {
     created: AtomicBool,
     close_to_tray_enabled: AtomicBool,
+    settings: TraySettingsStore,
     dynamic: Mutex<TrayDynamic>,
 }
 
@@ -65,6 +76,17 @@ pub struct TrayState {
 /// requires the user to confirm visibility before enabling this at all.
 fn effective_close_to_tray(user_enabled: bool, tray_created: bool) -> bool {
     user_enabled && tray_created
+}
+
+/// The value the close guard must already hold when the event loop starts:
+/// the *saved* preference vetoed against tray availability, never a
+/// hard-coded default waiting to be corrected over IPC.
+///
+/// This is the whole fix for the 2026-09-20 "the app quit itself with exit
+/// code 0" defect - see `tray_settings.rs`'s module doc. Keep it a plain
+/// function of its inputs so it stays provable without a Tauri runtime.
+fn startup_close_to_tray(saved_preference: bool, tray_created: bool) -> bool {
+    effective_close_to_tray(saved_preference, tray_created)
 }
 
 /// Tray entry that hides or shows every widget window (item 6-13).
@@ -137,6 +159,7 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
     let created = match app.default_window_icon().cloned() {
         None => {
             eprintln!("uplink-ui tray: no bundled default window icon available, skipping tray");
+            host_log!("tray: no bundled default window icon, tray not created");
             false
         }
         Some(icon) => {
@@ -164,6 +187,7 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
                         let _ = widgets_i.set_text(widgets_toggle_text(hidden));
                     }
                     "quit" => {
+                        host_log!("exit: tray menu 'Quit' - calling app.exit(0)");
                         crate::widgets::on_quit(app);
                         app.exit(0);
                     }
@@ -172,8 +196,12 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
                 .build(app);
 
             match tray_result {
-                Ok(_) => true,
+                Ok(_) => {
+                    host_log!("tray: icon created");
+                    true
+                }
                 Err(err) => {
+                    host_log!("tray: icon creation failed ({err}) - close-to-tray stays disabled");
                     eprintln!(
                         "uplink-ui tray: tray icon creation failed (expected on some Linux \
                          desktops without a StatusNotifierItem/AppIndicator host, e.g. GNOME \
@@ -186,9 +214,21 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
         }
     };
 
+    // Loaded here, not pushed by the frontend later: the close guard
+    // registered below must already know the answer the first time a close
+    // arrives (see the module doc and `tray_settings.rs`).
+    let settings = TraySettingsStore::in_dir(&app.path().app_config_dir()?);
+    let close_to_tray_enabled = startup_close_to_tray(settings.requested(), created);
+    host_log!(
+        "close-to-tray: loaded saved preference={} tray_created={created} -> in effect={close_to_tray_enabled} (from {})",
+        settings.requested(),
+        settings.path().display()
+    );
+
     app.manage(TrayState {
         created: AtomicBool::new(created),
-        close_to_tray_enabled: AtomicBool::new(false),
+        close_to_tray_enabled: AtomicBool::new(close_to_tray_enabled),
+        settings,
         dynamic: Mutex::new(TrayDynamic {
             conn: ConnState::Connecting,
             collectors_total: 0,
@@ -214,7 +254,16 @@ fn register_window_close_guard(app: &tauri::App) {
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             let state = app_handle.state::<TrayState>();
-            if state.close_to_tray_enabled.load(Ordering::Relaxed) {
+            let enabled = state.close_to_tray_enabled.load(Ordering::Relaxed);
+            host_log!(
+                "close-guard: main close-requested, close_to_tray_enabled={enabled} -> {}",
+                if enabled {
+                    "intercepted, hiding to tray"
+                } else {
+                    "not intercepted, the window will be destroyed and the app will quit"
+                }
+            );
+            if enabled {
                 api.prevent_close();
                 crate::webview_visibility::WindowVisibility::hide(&window_for_hide);
                 crate::widgets::on_main_hidden(&app_handle);
@@ -287,14 +336,20 @@ pub struct TrayStatus {
     /// Whether `TrayIconBuilder::build` succeeded - **not** a guarantee the
     /// icon is visually visible (see module doc).
     pub created: bool,
+    /// The close-to-tray preference currently in effect, loaded from
+    /// `tray.json` at startup. The host owns this value; the Settings page
+    /// renders what it reports here instead of keeping a second copy (see
+    /// `tray_settings.rs`).
+    pub close_to_tray_enabled: bool,
 }
 
-/// Whether tray icon creation succeeded, for the Settings page's
-/// close-to-tray gate.
+/// Whether tray icon creation succeeded and what close-to-tray is set to,
+/// for the Settings page's close-to-tray gate.
 #[tauri::command]
 pub fn tray_status(state: State<'_, TrayState>) -> TrayStatus {
     TrayStatus {
         created: state.created.load(Ordering::Relaxed),
+        close_to_tray_enabled: state.close_to_tray_enabled.load(Ordering::Relaxed),
     }
 }
 
@@ -309,6 +364,11 @@ pub struct SetCloseToTrayResult {
 /// Sets the user's close-to-tray preference. Always vetoed (never applied)
 /// when no tray was created, regardless of what the frontend requests -
 /// see [`effective_close_to_tray`].
+///
+/// Only ever called for an explicit user gesture (the Settings toggles).
+/// The requested value is persisted so the next launch starts from it;
+/// the *vetoed* value never reaches the file, so running on a machine
+/// where tray creation fails cannot erase the preference.
 #[tauri::command]
 pub fn set_close_to_tray_enabled(
     enabled: bool,
@@ -316,15 +376,64 @@ pub fn set_close_to_tray_enabled(
 ) -> SetCloseToTrayResult {
     let created = state.created.load(Ordering::Relaxed);
     let applied = effective_close_to_tray(enabled, created);
-    state
-        .close_to_tray_enabled
-        .store(applied, Ordering::Relaxed);
+    state.settings.set_requested(enabled);
+    let previous = state.close_to_tray_enabled.swap(applied, Ordering::Relaxed);
+    host_log!(
+        "close-to-tray: requested={enabled} tray_created={created} applied={applied} \
+         (was {previous}), saved"
+    );
     SetCloseToTrayResult { applied }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tray_settings::tests::scratch_dir;
+
+    /// Regression test for the 2026-09-20 "`uplink-ui` quit itself with
+    /// exit code 0 while hidden to the tray" defect.
+    ///
+    /// The guard used to start from a hard-coded `false` and wait for the
+    /// main window's React app to push the real value over IPC. A close
+    /// arriving before that push was not intercepted, so the main window
+    /// was destroyed and `widgets::watch_main_window` quit the app. What
+    /// makes the guard reliable is that the value it starts with comes
+    /// from the *saved* preference - which is exactly what this asserts.
+    #[test]
+    fn the_close_guard_starts_from_the_saved_preference_not_a_default() {
+        let dir = scratch_dir("startup-preference");
+
+        // The user turns close-to-tray on in Settings; this launch saves it.
+        TraySettingsStore::in_dir(&dir).set_requested(true);
+
+        // The next launch, at the point `setup` seeds `TrayState` - before
+        // any window exists and with nothing said by the frontend yet.
+        let next_launch = TraySettingsStore::in_dir(&dir);
+        assert!(
+            startup_close_to_tray(next_launch.requested(), true),
+            "close-to-tray was saved as on, so the guard must already be armed \
+             at startup - starting from a default and waiting for the frontend \
+             is the stale-value race that quit the whole app"
+        );
+
+        // And the converse still holds: nothing saved means nothing armed,
+        // so closing the window with the preference off still quits, which
+        // is the intended behaviour (2026-09-19 decision).
+        let never_enabled = TraySettingsStore::in_dir(&scratch_dir("startup-default"));
+        assert!(!startup_close_to_tray(never_enabled.requested(), true));
+    }
+
+    #[test]
+    fn a_saved_preference_is_still_vetoed_when_no_tray_was_created() {
+        let dir = scratch_dir("startup-no-tray");
+        TraySettingsStore::in_dir(&dir).set_requested(true);
+        let store = TraySettingsStore::in_dir(&dir);
+
+        assert!(!startup_close_to_tray(store.requested(), false));
+        // The veto must not be written back - the preference survives a
+        // launch on a machine where tray creation failed.
+        assert!(TraySettingsStore::in_dir(&dir).requested());
+    }
 
     #[test]
     fn close_to_tray_is_vetoed_without_a_created_tray() {

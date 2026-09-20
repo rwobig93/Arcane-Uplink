@@ -42,8 +42,8 @@ agent-load windows (the latter is the harness's own load generator).
 | UI visible dashboard RSS | <=400 MB | NOT MEASURED | - | - | needs a GUI session |
 | UI hidden / tray CPU | <=1% | NOT MEASURED | - | - | needs a GUI session |
 | WebView per effects tier (Full/Reduced/Minimal) | 0-2 thresholds | NOT MEASURED | - | - | needs a GUI session |
-| Widget private bytes, per widget (item 6-17/7-7) | <=80 MB/widget (private bytes delta, N=1 minus N=0) | **115.6 MB** (full, N=1; falls to 65.6 MB by N=4) | 65.1-118.4 MB across kinds/N | fallback feed, unelevated | **FAIL** at low N (1.04-1.5x); PASS only once N amortises shared overhead (full, N=4) - superseded by the marginal-vs-feed split (item 8-1); see "Widget budget" below |
-| Widget CPU, per widget at 1s update (item 6-17/7-7) | <=1% of one core/widget | **2.69%** (full, N=1; best case 1.222% at N=4) | 1.222-3.65% across kinds/N | fallback feed, unelevated | **FAIL** at every kind/N measured (1.2x-3.7x) - superseded by the marginal-vs-feed split (item 8-1); see "Widget budget" below |
+| Widget private bytes, per widget (item 6-17/7-7/8-3) | <=80 MB/widget (item 8-3 changed the metric to direct per-renderer private bytes, see below) | **34.8-38.4 MB** pooled median across the three kinds (item 8-3, 2026-09-20) | 33.2-48.1 MB across kinds/N | fallback feed, unelevated | **PASS** all three kinds - supersedes the 2026-09-19 tree-difference reading (115.6 MB at N=1, FAIL), which used a since-superseded division method and hit a since-fixed harness/UI defect that aborted two of three kinds at N=1; see "Widget budget" below |
+| Widget CPU, per widget at 1s update (item 6-17/7-7/8-3) | <=1% of one core/widget | **0.18-0.335%** pooled median across the three kinds (item 8-3, 2026-09-20) | 0.04-1.41% across kinds/N | fallback feed, unelevated | **PASS** all three kinds - supersedes the 2026-09-19 tree-difference reading (2.69% at N=1, FAIL); see "Widget budget" below |
 
 ### Note on the agent idle CPU budget
 
@@ -247,7 +247,7 @@ Note for whoever runs these: no UI binary is currently built (`cargo xtask build
 `cargo xtask dev` first), and the effects tier must be pinned in
 **Settings -> Theme -> effects tier** because the harness cannot set it.
 
-## Widget budget (item 6-17)
+## Widget budget (item 6-17/7-7/8-1/8-3) - PASS on all three kinds, fallback feed only
 
 ### Decision (user, 2026-09-18; metric refined 2026-09-19; shared-feed split 2026-09-19)
 
@@ -283,6 +283,14 @@ nonzero N - and the feed's one-time startup is reported separately, not charged 
 first widget. `scripts/perf/Measure-WidgetPerf.ps1` computes and prints both this marginal
 number (budget-checked) and the old division (kept as info) - see "Method" below and
 `scripts/perf/README.md`'s "Measure widgets" section for the exact formulas.
+
+**Primary metric refined again (item 8-3, 2026-09-20):** the marginal tree-difference
+division above was itself found to carry shared-process noise undiluted at low N (see
+"Re-measured (item 8-3, 2026-09-20)" below for the exact mechanism). The budgeted number
+is now a **direct per-renderer measurement** - each open window's own WebView2 renderer
+process is directly attributable to that window, no division needed - with the
+tree-difference marginal kept only as an info-level cross-check. This is the metric that
+produced the first PASS verdicts for this budget; see below.
 
 ### Method
 
@@ -434,6 +442,38 @@ only whether additional widget windows render here.
 
 ### Re-measured (item 7-7, 2026-09-19) - widgets render, real numbers
 
+**Superseded by item 8-3 (2026-09-20) - do not quote the per-widget CPU/private bytes
+figures in this section.** Kept below for the record, not deleted, per this doc's own
+convention (see the store-writer and DB-growth sections above). Two things were wrong
+with this run, both fixed before 8-3 re-measured:
+
+1. **Methodology.** This run only had the tree-difference division (either
+   `(total(N) - total(0)) / N`, shown in the first table below, or the item 8-1
+   marginal-vs-feed recomputation in the second table) - both carry shared-process noise,
+   as the recomputation's own text below already flags. Item 8-3 replaced this with a
+   direct per-renderer measurement (see "Method" above and `scripts/perf/README.md`'s
+   "Measure widgets" section) that does not divide shared-process movement across
+   widgets at all, plus per-window external-load contamination exclusion that did not
+   exist yet when this run was taken.
+2. **A real UI defect aborted two of three kinds at N=1.** The close-to-tray preference
+   lived only in the main window's own `localStorage`
+   (`ui/src/app/shell/useSyncCloseToTray.ts`, now removed), so the Rust host always
+   started believing it was `false` and only learned the operator's real setting after
+   React mounted and pushed it over IPC. Restarting `uplink-ui` for the next N and
+   closing the main window inside that same restarted window - exactly what this
+   harness does between samples - hit that window before React re-pushed the setting,
+   so close-to-tray read `false` and the whole app (and every open widget) quit instead
+   of hiding to the tray. Reproduced 20/20 before the fix, 0/20 after
+   (`ui/src-tauri/src/tray_settings.rs`, `ui/src/app/shell/useTraySettings.ts`: the
+   preference now round-trips through a host-owned `tray.json` instead of
+   webview-only `localStorage`). This is why `compact-horizontal`/`compact-vertical`
+   below stopped at N=1 - not, as "What's still outstanding" originally guessed, simply
+   a case of needing more runs.
+
+Do not quote this section's **2.69% CPU** / **115.6 MB private** (or any other N/kind
+here) as the current widget budget result - see "Re-measured (item 8-3, 2026-09-20)"
+below for the superseding numbers.
+
 The 6-17 blocker above did not recur in this environment: every widget window opened
 (confirmed per-window in each run's output, `window 'Arcane Uplink widget' visible=True`)
 and the main window was confirmed hidden to the tray via the real close-to-tray path on
@@ -473,6 +513,11 @@ browser/GPU processes' private growth is amortised across more windows rather th
 scaling per-window - consistent with the "Memory metric" note above and the reason
 working-set RSS is not the budgeted number.
 
+**This recomputation is itself superseded by item 8-3's direct per-renderer measurement
+below** - it still divides shared-process movement across widgets (see point 1 in the
+supersession note above), just at a different pair of Ns than the raw division. Kept for
+the record only.
+
 **Recomputed under the item 8-1 marginal-vs-feed split (2026-09-19), from the same data
 above - not a new measurement:**
 
@@ -511,49 +556,163 @@ confirm the fix is active on this path and land in the same ballpark as the UI's
 <=1% hidden/tray CPU budget, which still needs its own from-scratch measurement
 (`Measure-UiPerf.ps1`, not this script) to be marked PASS in the Results table above.
 
-### What's still outstanding after item 7-7
+### Re-measured (item 8-3, 2026-09-20) - pooled per-renderer, all three kinds, PASS
 
-Item 7-7 (above) covered `full` at N=0,1,2,4 and `compact-horizontal`/`compact-vertical`
-at N=0,1 only, all in `-Mode window`, from an unelevated shell (fallback feed, not the
-trusted-agent route). Still open for whoever picks this up next:
+Machine: the same AMD Ryzen 9 9950X3D (32 logical cores), Windows 11 reference machine
+as the rest of this doc. Unelevated shell, no `ArcaneUplinkAgent` service installed, so
+every run recorded `expectedFeedRoute: "fallback"` in its JSON - **the widget feed used
+the in-process fallback collectors inside `uplink-ui`, not the trusted agent route, for
+this entire sweep.** The agent route for widgets remains unmeasured (see "What's still
+outstanding" below). A scratch `uplink-agent` was running during this sweep (started by
+the harness itself, per "Agent start failures" in `scripts/perf/README.md`), but since no
+service is installed the release UI still does not trust it and the fallback route ran
+regardless.
+
+Commands run (`-Mode window`, N = 0,1,2,4, 3 repeats each):
 
 ```powershell
-cargo xtask build --release   # or: pnpm --dir ui tauri build --no-bundle
-cargo xtask agent    # separate window/background, or let the script start its own scratch one
-powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind compact-horizontal -Mode window -Counts 2,4 -Repeats 3"
-powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind compact-vertical -Mode window -Counts 2,4 -Repeats 3"
+powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind full -Mode window -Counts 0,1,2,4 -Repeats 3"
+powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind compact-horizontal -Mode window -Counts 0,1,2,4 -Repeats 3"
+powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind compact-vertical -Mode window -Counts 0,1,2,4 -Repeats 3"
 ```
 
-- N=2/4 for both compact kinds, to see whether their per-widget marginal cost stays flat
-  with N the way `full`'s did once the 8-1 split isolated it from the one-time feed
-  startup (see "Shared-feed vs marginal per-widget split" above).
-- Installing the `ArcaneUplinkAgent` service, to measure the trusted-agent feed route
-  instead of the in-process fallback collectors. **Not an elevated run of this script** -
-  since item 8-1, an elevated shell aborts before launching anything, because WebView2
-  ignores this script's CDP hide mechanism when elevated (see "Harness robustness" above);
-  pass `-AllowVisibleMainWindow` to override that and measure with the main window visible
-  instead (not the hidden-tray state this budget is otherwise measured against).
+Raw JSON (kept for the filenames only - `target/` is disposable, so the numbers below are
+the durable record):
 
-Repeat with `-Mode always-on-top` and `-Mode on-desktop` if the window/main-thread cost
-of layering itself is a concern - it is not expected to change the per-widget WebView2
-cost this budget is about, since layering is a native z-order/style change on the same
-window, not a different render surface. `-Counts` accepts either a real PowerShell array
-literal or a plain comma-separated string, including as a bare `-File` argument - see
-"Harness robustness" above and `scripts/perf/README.md`'s "Measure widgets" section for
-both invocation shapes (the older `-File`-misparses-as-one-number caveat that used to be
-here is fixed, not merely worked around).
+- `target/perf/results/widget-perf-full-window-2026-09-20T06-21-46Z.json`
+- `target/perf/results/widget-perf-compact-horizontal-window-2026-09-20T06-29-46Z.json`
+- `target/perf/results/widget-perf-compact-vertical-window-2026-09-20T06-37-45Z.json`
+
+This is the first widget sweep to use item 8-3's fixed harness end to end (see "Harness
+changes that produced this measurement" below): direct per-renderer private
+bytes/CPU as the primary metric instead of a tree-difference division, and per-window
+external-load contamination exclusion. It is also the first sweep where the
+close-to-tray fix (see the supersession note on the 7-7 section above) let
+`compact-horizontal` and `compact-vertical` reach N=2 and N=4 at all - the 2026-09-19 run
+aborted both at N=1.
+
+#### Primary metric - pooled per-renderer (the direct per-widget cost)
+
+WebView2 gives every window its own renderer process, so a widget's own renderer is
+directly attributable to that widget, and renderer count is N+1 at every N (the +1 is the
+hidden main window). Budgets: <=80 MB private bytes, <=1% of one core.
+
+| kind | pooled n | private median (range) | CPU median (range) | verdict |
+|---|---|---|---|---|
+| full | 30 | 38.4 MB (36.1-48.1) | 0.335% (0.04-1.41) | PASS / PASS |
+| compact-horizontal | 31 | 34.8 MB (33.2-44.6) | 0.18% (0.04-0.75) | PASS / PASS |
+| compact-vertical | 33 | 35.2 MB (33.4-47.2) | 0.31% (0.04-0.76) | PASS / PASS |
+
+Per-N breakdown, private median / CPU median:
+
+- full - N=0 37 MB / 0.32%; N=1 40.45 MB / 0.25%; N=2 38.1 MB / 0.4%; N=4 38.7 MB / 0.35%
+- compact-horizontal - N=0 40.9 MB / 0.18%; N=1 35.7 MB / 0.265%; N=2 34.5 MB / 0.18%;
+  N=4 34.8 MB / 0.18%
+- compact-vertical - N=0 37.3 MB / 0.18%; N=1 38.55 MB / 0.16%; N=2 35.1 MB / 0.36%;
+  N=4 34.7 MB / 0.35%
+
+The per-widget figure is flat across N, which is what a genuine per-widget cost should
+look like - unlike the old `(total(N) - total(0)) / N` division in the 7-7 section above,
+which visibly fell as N rose because it was amortising a one-time shared-feed cost, not
+measuring a flat per-widget one.
+
+#### Cross-check - tree-difference marginal (carries shared-process noise)
+
+`(total(N) - total(prevN)) / (N - prevN)`:
+
+- full - N=2 vs N=1: 1.36% CPU/widget (FAIL), 34.5 MB private/widget (PASS); N=4 vs N=2:
+  0.275% CPU/widget (PASS), 43.3 MB/widget (PASS)
+- compact-horizontal - N=2 vs N=1: -0.295% CPU/widget (PASS), 54.9 MB (PASS); N=4 vs N=2:
+  0.65% CPU/widget (PASS), 46.2 MB (PASS)
+- compact-vertical - N=2 vs N=1: 1.12% CPU/widget (FAIL), 39.8 MB (PASS); N=4 vs N=2:
+  0.34% CPU/widget (PASS), 37.4 MB (PASS)
+
+The harness printed an explicit `DISAGREEMENT` line for `full` and `compact-vertical`,
+where the pooled per-renderer CPU verdict is PASS but this cross-check says FAIL. **The
+pooled figure is the one to trust.** At the N=1->N=2 step the divisor is exactly 1
+widget, so 100% of any movement in the *shared* WebView2 processes (`gpu-process`,
+`browser`, host) lands undiluted in the "per-widget" number, while at the N=2->N=4 step
+the same noise is divided by 2 - so the same underlying shared-process jitter produces a
+much larger swing at the first step than the second, which is exactly what both FAILs
+above are. This is not a one-off: a prior analysis of an earlier sweep measured the same
+`full` N=2-vs-N=1 CPU marginal at 0.36% on 2026-09-19 and 1.35% on 2026-09-20 on
+unchanged code - a ~4x swing that demonstrates this step is noise-dominated, not a real
+cost change. A negative value (-0.295%) in the compact-horizontal row is further evidence
+the step measures noise, since a widget cannot cost negative CPU. The FAILs are recorded
+here honestly as what the cross-check reported; the conclusion is that **the per-widget
+CPU budget is met**, on the direct (pooled per-renderer) measurement.
+
+#### One-time shared-feed startup cost (reported separately, not charged to any widget)
+
+Per the user's 2026-09-19 decision the shared feed is budgeted separately from the
+per-widget number:
+
+- full - 1.18% CPU, 103 MB private
+- compact-horizontal - 2.82% CPU, 22.3 MB private
+- compact-vertical - 1.57% CPU, 56.6 MB private
+
+These are derived from the same noisy N=1 raw delta, so they spread widely (22-103 MB)
+across three runs that should be measuring the same shared feed - that spread is not
+three different real costs, it is the same noise problem described in the cross-check
+above, applied to the N=0-vs-N=1 step instead of N=1-vs-N=2. The honest statement is that
+the one-time feed cost is somewhere in the tens of MB and roughly 1-3% of one core
+transiently at startup, and the current method cannot pin it more precisely than that.
+
+#### Contaminated windows
+
+The harness now measures external CPU load per window and excludes windows that deviate
+more than 10 points from the run's own baseline (see "Contaminated windows" in
+`scripts/perf/README.md`). This sweep excluded one window in the `full` run (37.23%
+external vs a 22.31% baseline; `lghub_agent`, Rainmeter, steam, `EpicGamesLauncher`) and
+one in the `compact-horizontal` run (33.34% vs a 23.09% baseline; Rainmeter, brave,
+jetbrains-toolbox). Every N still had enough clean windows left to report a median. This
+means the measurement was taken on a normal working desktop, not a quiet lab machine, and
+the numbers above already have that contamination removed rather than averaged in.
+
+#### Harness changes that produced this measurement
+
+Two product/harness changes landed to get this valid measurement:
+
+1. **A real UI defect was found and fixed** - see the supersession note on the item 7-7
+   section above for the close-to-tray/`localStorage` defect and its fix
+   (`ui/src-tauri/src/tray_settings.rs`, `ui/src/app/shell/useTraySettings.ts`). Kept
+   brief here; that note is the performance-relevant detail (it aborted 2 of 3 kinds at
+   N=1), the fix itself is not a performance result.
+2. **The harness gained the per-renderer primary metric, per-window external-load
+   exclusion, PID-binding to the process it launched, and `tray.json` backup/restore.**
+   See `scripts/perf/README.md`'s "Measure widgets" section, "Primary metric: direct
+   per-renderer measurement" and "Contaminated windows" subsections, for the detail.
+
+### What's still outstanding after item 8-3
+
+Item 8-3 (above) covered all three kinds at N=0,1,2,4, in `-Mode window`, from an
+unelevated shell (fallback feed, not the trusted-agent route). Still open for whoever
+picks this up next:
+
+- **Installing the `ArcaneUplinkAgent` service**, to measure the trusted-agent feed
+  route instead of the in-process fallback collectors - unmeasured for widgets at every
+  item so far (6-17, 7-7, 8-3). **Not an elevated run of this script** - an elevated
+  shell aborts before launching anything, because WebView2 ignores this script's CDP hide
+  mechanism when elevated (see "Harness robustness" above); pass
+  `-AllowVisibleMainWindow` to override that and measure with the main window visible
+  instead (not the hidden-tray state this budget is otherwise measured against).
+- `-Mode always-on-top` and `-Mode on-desktop`, if the window/main-thread cost of
+  layering itself is a concern - it is not expected to change the per-widget WebView2
+  cost this budget is about, since layering is a native z-order/style change on the same
+  window, not a different render surface.
+- The Linux equivalent of this harness remains unrun (see "Reproducing" at the end of
+  this doc) - no Linux desktop or VM was available for this sweep either.
 
 ### If a widget type turns out to be over budget
 
-**Item 7-7's verdicts (old division method), now superseded for `full` by the item 8-1
-marginal recomputation above, which passes both budgets at every N pair measured for
-`full`.** `compact-horizontal`/`compact-vertical` still only have one non-baseline N each,
-so whether their marginal cost also passes remains open (see "What's still outstanding")
-- their N=1 raw numbers below still show every kind/N measured over the CPU budget
-(1.2x-3.7x) and private bytes over budget at low N, by the old (now-superseded-for-`full`)
-division method. Ranked by expected effect for the least product risk, kept here in case a
-future marginal measurement of the compact kinds (or a product change elsewhere) puts any
-kind back over budget:
+**Item 8-3's pooled per-renderer measurement passes both budgets, for all three kinds, at
+every N measured** (0.18-0.335% CPU pooled median, well under 1%; 34.8-38.4 MB private
+pooled median, well under 80 MB) - see "Re-measured (item 8-3, 2026-09-20)" above. The
+7-7/8-1 verdicts below predate that measurement and are superseded; they show every
+kind/N over the CPU budget (1.2x-3.7x) and private bytes over budget at low N, by the old
+(now-superseded) division method. Ranked by expected effect for the least product risk,
+kept here in case a future measurement (or a product change elsewhere) puts any kind back
+over budget:
 
 1. **Lower the widget update rate.** `WidgetBudget.UPDATE_INTERVAL_MS` (currently 1000ms,
    `ui/src/features/widgets/lib/budget.ts`) drives both the budget's own definition and

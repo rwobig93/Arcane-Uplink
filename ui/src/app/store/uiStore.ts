@@ -16,15 +16,13 @@ export interface UiState {
   sidebarCollapsed: boolean;
   toggleSidebar: () => void;
 
-  /** User's stated preference; only effective once the Rust side confirms a
-   * tray was created AND the user has confirmed they can see it - see
-   * `trayVisibleConfirmed` and `ui/src-tauri/src/tray.rs`. */
-  closeToTrayEnabled: boolean;
-  setCloseToTrayEnabled: (enabled: boolean) => void;
-
   /** Set only after the user ticks "I can see the tray icon" in Settings -
    * required because tray creation succeeding doesn't mean the icon is
-   * visually visible (e.g. GNOME without the AppIndicator extension). */
+   * visually visible (e.g. GNOME without the AppIndicator extension).
+   *
+   * The close-to-tray preference itself deliberately does NOT live here:
+   * the host owns and persists it (`ui/src-tauri/src/tray_settings.rs`), so
+   * the close guard cannot be left holding a stale webview default. */
   trayVisibleConfirmed: boolean;
   setTrayVisibleConfirmed: (confirmed: boolean) => void;
 }
@@ -45,9 +43,6 @@ export const useUiStore = create<UiState>()(
 
       sidebarCollapsed: false,
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
-
-      closeToTrayEnabled: false,
-      setCloseToTrayEnabled: (enabled) => set({ closeToTrayEnabled: enabled }),
 
       trayVisibleConfirmed: false,
       setTrayVisibleConfirmed: (confirmed) => set({ trayVisibleConfirmed: confirmed }),

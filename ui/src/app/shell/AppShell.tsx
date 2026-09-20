@@ -6,7 +6,6 @@ import { DegradedModeBanner } from "./DegradedModeBanner";
 import { Sidebar } from "./Sidebar";
 import { Titlebar } from "./Titlebar";
 import { useRequestNotificationPermission } from "./useRequestNotificationPermission";
-import { useSyncCloseToTray } from "./useSyncCloseToTray";
 import "./appShell.css";
 
 /**
@@ -21,7 +20,6 @@ export function AppShell() {
   const setThemeId = useUiStore((s) => s.setThemeId);
   const effectsTierOverride = useUiStore((s) => s.effectsTierOverride);
 
-  useSyncCloseToTray();
   useRequestNotificationPermission();
 
   return (

@@ -1,6 +1,5 @@
 import { Badge, Panel } from "../../design";
-import { useSyncCloseToTray } from "../../app/shell/useSyncCloseToTray";
-import { useUiStore } from "../../app/store/uiStore";
+import { useTraySettings } from "../../app/shell/useTraySettings";
 
 /**
  * Close-to-tray preference, gated on tray availability per plan step 7:
@@ -11,11 +10,13 @@ import { useUiStore } from "../../app/store/uiStore";
  * caveat).
  */
 export function CloseToTraySection() {
-  const { trayCreated } = useSyncCloseToTray();
-  const closeToTrayEnabled = useUiStore((s) => s.closeToTrayEnabled);
-  const setCloseToTrayEnabled = useUiStore((s) => s.setCloseToTrayEnabled);
-  const trayVisibleConfirmed = useUiStore((s) => s.trayVisibleConfirmed);
-  const setTrayVisibleConfirmed = useUiStore((s) => s.setTrayVisibleConfirmed);
+  const {
+    trayCreated,
+    closeToTrayEnabled,
+    setCloseToTrayEnabled,
+    trayVisibleConfirmed,
+    setTrayVisibleConfirmed,
+  } = useTraySettings();
 
   if (trayCreated === false) {
     return (

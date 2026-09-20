@@ -14,6 +14,7 @@ use super::desktop::{DesktopLayer, ModeAvailability};
 use super::manager::WidgetView;
 use super::scope::{label_for, MAIN_LABEL};
 use super::{WidgetManager, EVENT_WIDGETS_CHANGED, EVENT_WIDGET_CONFIG};
+use crate::hostlog::host_log;
 
 /// Everything the manager needs from the windowing system. Implementations
 /// must not call back into the manager synchronously.
@@ -104,7 +105,10 @@ impl TauriWindowHost {
                 return;
             };
             match event {
-                WindowEvent::CloseRequested { .. } => manager.on_user_closed(&id),
+                WindowEvent::CloseRequested { .. } => {
+                    host_log!("widget: window 'widget-{id}' closed by the user");
+                    manager.on_user_closed(&id);
+                }
                 WindowEvent::Moved(position) => {
                     // Minimised windows report a parking position (-32000 on
                     // Windows); never persist it.
@@ -161,7 +165,11 @@ impl WidgetWindowHost for TauriWindowHost {
                 builder = builder.position(x, y);
             }
         }
-        let window = builder.build().map_err(|err| err.to_string())?;
+        let window = builder.build().map_err(|err| {
+            host_log!("widget: creating window '{label}' failed: {err}");
+            err.to_string()
+        })?;
+        host_log!("widget: window '{label}' created");
         self.watch(&window, &widget.id);
         Ok(())
     }
@@ -172,6 +180,7 @@ impl WidgetWindowHost for TauriWindowHost {
                 let _ = self.desktop.detach(&window);
             }
             // `destroy` skips `CloseRequested`, so this is not seen as a user close.
+            host_log!("widget: destroying window 'widget-{id}' programmatically");
             let _ = window.destroy();
         }
     }

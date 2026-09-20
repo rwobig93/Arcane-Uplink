@@ -159,15 +159,112 @@ class ProcessBreakdown {
 	}
 }
 
+# Finds every process reachable from one root PID by following
+# ParentProcessId chains at any depth - i.e. true tree descendants, not a
+# global process-name or command-line match. Fixes the diagnostic defect
+# (2026-09-19 investigation) in UiProcessSampler's old
+# `FindWebViewProcessIds`: WebView2's bundle identifier
+# (`dev.arcaneuplink.app`) is identical on every launch of this app, so a
+# command-line substring match could not tell this run's own WebView2
+# subprocesses apart from a leftover instance elsewhere on the machine, or
+# another agent's own concurrent launch. A root's own browser process is a
+# direct child of the host exe; renderer/gpu-process/utility subprocesses are
+# children of the browser process (or of each other via a broker), not of the
+# host directly - so this walks the whole reachable tree, not just direct
+# children. Pure function of a snapshot the caller captures (an array of
+# `@{ pid; parentPid }` - a live `Get-CimInstance Win32_Process` projection,
+# or synthetic rows in a test), so it is unit-testable without a live process
+# tree - see scripts/perf/tests/PerfCommon.Tests.ps1.
+class ProcessTreeWalker {
+	# $snapshot: every candidate descendant process (already filtered by the
+	# caller to whatever kind it cares about, e.g. msedgewebview2.exe), each
+	# row exposing `.pid` and `.parentPid`. A defensive `$visited` set stops a
+	# cyclic or self-referential snapshot (which should never occur in a real
+	# process tree, but a synthetic/corrupted one must not hang this) from
+	# looping forever.
+	static [int[]] DescendantPids([array]$snapshot, [int]$rootPid) {
+		$byParent = @{}
+		foreach ($row in $snapshot) {
+			$parentPid = [int]$row.parentPid
+			if (-not $byParent.ContainsKey($parentPid)) {
+				$byParent[$parentPid] = New-Object System.Collections.Generic.List[object]
+			}
+			$byParent[$parentPid].Add($row)
+		}
+
+		$found = New-Object System.Collections.Generic.List[int]
+		$visited = New-Object System.Collections.Generic.HashSet[int]
+		$queue = New-Object System.Collections.Generic.Queue[int]
+		$queue.Enqueue($rootPid)
+		while ($queue.Count -gt 0) {
+			$current = $queue.Dequeue()
+			if (-not $visited.Add($current)) { continue }
+			if (-not $byParent.ContainsKey($current)) { continue }
+			foreach ($child in $byParent[$current]) {
+				$childPid = [int]$child.pid
+				$found.Add($childPid)
+				$queue.Enqueue($childPid)
+			}
+		}
+		return @($found | Select-Object -Unique)
+	}
+}
+
+# Builds the human-readable cause behind UiProcessSampler.SampleWindow
+# returning $null - replacing the single "did the app exit?" message that
+# previously collapsed every cause into one guess (2026-09-19 diagnostic
+# investigation: that guess was wrong at least once - a real run's failure
+# was suspected of being a product crash, and was not; the same command
+# passed on retry). Pure function of what the caller already observed, so it
+# is unit-testable without a live process - see
+# scripts/perf/tests/PerfCommon.Tests.ps1. This codebase's rule: unknown is
+# reported as unknown, never guessed and never reported as a number - so
+# `$exitCodeKnown = $false` always renders as the word "unknown", never a 0
+# or any other invented exit code.
+class SampleFailureClassifier {
+	static [string] Describe(
+		[bool]$hostExited,
+		[int]$hostProcessId,
+		[bool]$exitCodeKnown,
+		[System.Nullable[int]]$exitCode,
+		[string]$exceptionMessage
+	) {
+		if ($exceptionMessage) {
+			return "sampling threw for a reason other than the host process exiting (PID $hostProcessId still running) - $exceptionMessage"
+		}
+		if ($hostExited) {
+			$exitText = if ($exitCodeKnown) { "exit code $exitCode" } else { "exit code unknown (no owned process handle, or it could not be read - never guessed)" }
+			return "uplink-ui (PID $hostProcessId) exited during the sampling window - $exitText"
+		}
+		return "SampleWindow returned `$null without recording why (host PID $hostProcessId still running, no exception caught) - this is a bug in SampleWindow's own classification, please report it"
+	}
+}
+
 class UiProcessSampler {
 	# Bundle identifier from ui/src-tauri/tauri.conf.json - WebView2 puts it
-	# on each subprocess command line, which is how they are attributed to
-	# this app rather than to any other WebView2 host on the machine.
+	# on each subprocess command line. Still used by ProcessBreakdown.Capture
+	# (PerfCommon.psm1) for the per-process breakdown/CPU accounting; no
+	# longer used here to *discover* this sampler's own WebView2 processes
+	# (see FindWebViewProcessIds's own doc comment) - the identifier is
+	# identical for every launch of this app, so on its own it cannot tell
+	# this run's subprocesses apart from an unrelated one elsewhere.
 	static [string]$Identifier = "dev.arcaneuplink.app"
 	static [string[]]$HostNames = @("Arcane Uplink", "uplink-ui")
 
 	[int]$HostProcessId
+	# The live Process handle for the host, when the caller has one -
+	# BindToProcess always sets it (its whole point is binding to a caller-
+	# owned launched process); Discover() also keeps the Process object its
+	# own by-name search found, since a .NET Process instance can still be
+	# queried for .HasExited/.ExitCode after the process exits as long as
+	# that same object was never re-fetched (Get-Process again after exit
+	# would just fail to find it). $null only if neither has run yet.
+	[System.Diagnostics.Process]$HostProcess
 	[int[]]$WebViewProcessIds
+	# Set by SampleWindow just before it returns $null; $null again at the
+	# start of every SampleWindow call and whenever a call succeeds - never
+	# stale from a previous failed window.
+	[psobject]$LastFailure
 
 	[bool] Discover() {
 		try {
@@ -175,6 +272,7 @@ class UiProcessSampler {
 				Sort-Object StartTime |
 				Select-Object -First 1
 			if (-not $hostProc) { return $false }
+			$this.HostProcess = $hostProc
 			$this.HostProcessId = $hostProc.Id
 			$this.WebViewProcessIds = $this.FindWebViewProcessIds()
 			return $true
@@ -185,11 +283,88 @@ class UiProcessSampler {
 		}
 	}
 
+	# Binds to a process the caller itself launched (e.g. via
+	# `Start-Process -PassThru`) instead of Discover()'s by-name search across
+	# the whole machine - the fix for the diagnostic defect this sampler was
+	# built around (2026-09-19 investigation): Discover() binds to the
+	# *oldest* uplink-ui/Arcane Uplink process found anywhere, which could be
+	# a developer's own running app, a leftover from a previous run, or
+	# another agent's own launch, not the one this run just started.
+	# Measure-WidgetPerf.ps1 (which launches and owns its own uplink-ui
+	# process) uses this; Measure-UiPerf.ps1 (which samples an app a human
+	# already started and left running - it cannot launch one of its own,
+	# see scripts/perf/README.md) keeps using Discover(). Returns $false,
+	# without throwing, the instant the process is confirmed not running -
+	# a launch failure or an immediate single-instance-plugin exit (see
+	# ui/src-tauri/src/lib.rs's tauri_plugin_single_instance: a second
+	# launch's process exits almost immediately instead of becoming a host)
+	# is not distinguished here; the caller's own retry loop plus
+	# [SampleFailureClassifier]/[InstancePrecondition] cover that.
+	[bool] BindToProcess([System.Diagnostics.Process]$launchedProcess) {
+		try {
+			if (-not $launchedProcess) { return $false }
+			$launchedProcess.Refresh()
+			if ($launchedProcess.HasExited) { return $false }
+			$this.HostProcess = $launchedProcess
+			$this.HostProcessId = $launchedProcess.Id
+			$this.WebViewProcessIds = $this.FindWebViewProcessIds()
+			return $true
+		}
+		catch {
+			[Logger]::Logger.LogDisplay("FAILURE: $($PSItem.ToString())", "Red")
+			return $false
+		}
+	}
+
+	# Rooted at $this.HostProcessId - see DescendantWebViewProcessIds's own
+	# doc comment for why this replaced a global identifier/command-line
+	# match.
 	[int[]] FindWebViewProcessIds() {
-		$idFilter = [UiProcessSampler]::Identifier
-		return @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-			Where-Object { $_.CommandLine -like "*$idFilter*" } |
-			ForEach-Object { $_.ProcessId })
+		return [UiProcessSampler]::DescendantWebViewProcessIds($this.HostProcessId)
+	}
+
+	# Every msedgewebview2.exe process that is a real tree descendant of
+	# $rootPid (see [ProcessTreeWalker]::DescendantPids for the pure logic
+	# this wraps), not every WebView2 process on the machine whose command
+	# line happens to contain this app's bundle identifier. Static so
+	# [WidgetProcessController]::StopUi (Measure-WidgetPerf.ps1) can reuse
+	# the exact same scoping when it stops the WebView2 children of the one
+	# process it itself started, without needing a live [UiProcessSampler]
+	# instance.
+	static [int[]] DescendantWebViewProcessIds([int]$rootPid) {
+		$snapshot = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+			ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; parentPid = [int]$_.ParentProcessId } })
+		return [ProcessTreeWalker]::DescendantPids($snapshot, $rootPid)
+	}
+
+	# Builds the $LastFailure descriptor for "the host process is gone" -
+	# tries to read a real exit code from an owned Process handle, reporting
+	# "unknown" (never a guessed number) when none is available or reading it
+	# fails. See [UiProcessSampler]::HostProcess's own doc comment for when an
+	# owned handle exists.
+	static [psobject] ClassifyHostExit([System.Diagnostics.Process]$hostProcess, [int]$hostProcessId) {
+		$exitCodeKnown = $false
+		$exitCode = $null
+		if ($hostProcess) {
+			try {
+				$hostProcess.Refresh()
+				if ($hostProcess.HasExited) {
+					$exitCode = $hostProcess.ExitCode
+					$exitCodeKnown = $true
+				}
+			}
+			catch {
+				# Handle could not be queried - exitCodeKnown stays $false;
+				# never guess a number here.
+			}
+		}
+		return [pscustomobject]@{
+			hostExited       = $true
+			exitCodeKnown    = $exitCodeKnown
+			exitCode         = $exitCode
+			exceptionMessage = $null
+			message          = [SampleFailureClassifier]::Describe($true, $hostProcessId, $exitCodeKnown, $exitCode, $null)
+		}
 	}
 
 	[double] TotalCpuSeconds() {
@@ -213,6 +388,7 @@ class UiProcessSampler {
 	}
 
 	[psobject] SampleWindow([int]$seconds) {
+		$this.LastFailure = $null
 		try {
 			# Re-discover: WebView2 spawns/retires subprocesses over time, so
 			# a PID list captured once would drift out of date mid-run.
@@ -228,7 +404,14 @@ class UiProcessSampler {
 				$this.WebViewProcessIds = $this.FindWebViewProcessIds()
 				$rssSamples.Add($this.TotalRssMb())
 				$hostProc = Get-Process -Id $this.HostProcessId -ErrorAction SilentlyContinue
-				if (-not $hostProc) { return $null }
+				if (-not $hostProc) {
+					# Distinguishes "the host exited" from a sampling
+					# exception (the catch below) - see
+					# [SampleFailureClassifier]'s own doc comment for why the
+					# old single "did the app exit?" message was replaced.
+					$this.LastFailure = [UiProcessSampler]::ClassifyHostExit($this.HostProcess, $this.HostProcessId)
+					return $null
+				}
 				$hostRssSamples.Add($hostProc.WorkingSet64 / 1MB)
 			}
 
@@ -250,6 +433,13 @@ class UiProcessSampler {
 			}
 		}
 		catch {
+			$this.LastFailure = [pscustomobject]@{
+				hostExited       = $false
+				exitCodeKnown    = $false
+				exitCode         = $null
+				exceptionMessage = $PSItem.ToString()
+				message          = [SampleFailureClassifier]::Describe($false, $this.HostProcessId, $false, $null, $PSItem.ToString())
+			}
 			[Logger]::Logger.LogDisplay("FAILURE: $($PSItem.ToString())", "Red")
 			return $null
 		}

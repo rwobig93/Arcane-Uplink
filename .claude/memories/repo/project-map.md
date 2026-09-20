@@ -66,6 +66,8 @@ Format: `path - what lives here / when to look here`.
 - `ui/src-tauri/` - Tauri Rust shell crate, package name `uplink-ui`, IS a root workspace member.
 - `ui/src-tauri/src/` - Tauri host: IPC client, tray, notifications.
 - `ui/src-tauri/src/ipc/` - UI-side IPC client and Tauri commands/events.
+- `ui/src-tauri/src/hostlog.rs` - `HostLog`: bounded lifecycle log at the agent's log dir (`uplink-ui.log`); records startup, window create/close/destroy, close-to-tray decisions and every exit path. Lifecycle only - never per-frame or per-tick.
+- `ui/src-tauri/src/tray_settings.rs` - `TraySettingsStore`: host-owned close-to-tray preference (`<app config dir>/tray.json`), loaded in `tray::setup` before the event loop so the close guard can never read a stale webview default (2026-09-20 exit-code-0 defect).
 - `ui/src-tauri/src/ipc/pillars/` - `PillarRouter`: pillar_request/subscribe/unsubscribe/mode commands, tier checks, agent vs in-process degraded fallback (`fallback.rs`).
 - `ui/src-tauri/src/geolocation/` - native `current_location` command (WinRT Geolocator on Windows, GeoClue2 on Linux, typed errors, no IP fallback).
 - `ui/src-tauri/src/widgets/` - `WidgetManager`, widget config JSON, window host, single `widgets://feed` broadcast plus its one-shot 5-minute sparkline history seed (`seed.rs`, replayed by `widgets_feed_latest`), caller scope checks, on-desktop `DesktopLayer` (`desktop_windows.rs` HWND_BOTTOM subclass, `desktop_linux.rs` X11 keep-below).

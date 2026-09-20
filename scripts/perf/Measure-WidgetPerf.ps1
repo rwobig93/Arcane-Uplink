@@ -29,9 +29,110 @@ using module '.\PerfCommon.psm1'
 
 	The user's real widgets.json is backed up before the first write and
 	restored afterwards (even on failure), so running this never loses a
-	real widget layout. The UI process (and its WebView2 children) is
-	stopped and restarted once per N so each measurement starts from a
-	clean, cold process tree - never left running when the script exits.
+	real widget layout. The same now applies to `<app config dir>/tray.json`
+	(`ui/src-tauri/src/tray_settings.rs`): the hide-to-tray step below
+	persists close-to-tray there (it used to be a webview-only `localStorage`
+	preference this script's own change never touched), so without this the
+	operator's real close-to-tray preference was silently left enabled after
+	every run - see [FileBackup]'s own doc comment. The UI process (and its
+	WebView2 children) is stopped and restarted once per N so each
+	measurement starts from a clean, cold process tree - never left running
+	when the script exits.
+
+	Three operational defects were found while diagnosing an unrelated
+	product bug (2026-09-20) and are fixed here:
+
+	- The side-effect above (persisted close-to-tray) - see [FileBackup].
+	- The hide-to-tray confirmation could false-positive: Win32's
+	  `DestroyWindow` hides a window (`ShowWindow(SW_HIDE)`) *before*
+	  destroying it, so a window on its way out during a real app quit
+	  transiently satisfies the exact "handle still exists, `IsWindowVisible`
+	  false" condition the old check treated as proof of a successful hide to
+	  the tray - which is why a real app-quit bug surfaced 30+ seconds later
+	  as a misleading "exited during the sampling window" instead of being
+	  caught immediately here. [HideToTrayConfirmation] (used by
+	  `Close-ArcaneUplinkWindowToTray` below) now requires a candidate
+	  observation to still hold - same window handle, still alive, still a
+	  valid window per Win32 `IsWindow`, still invisible - after a short
+	  settle delay before trusting it; a window that is merely hidden to the
+	  tray stays exactly that way indefinitely, while a window on its way out
+	  fails at least one of these within the delay.
+	- `EnsureAgent` did not notice when the scratch agent it tried to start
+	  failed to come up (observed cause: `target\dev-agent\uplink-agent.exe`
+	  against a stale `target\perf\widget-agent-data` left behind by a
+	  differently-versioned build, failing with rusqlite_migration's
+	  "migration number too high" - the scratch dir is now freshly stamped
+	  per run instead of fixed and reused, mirroring
+	  `Measure-AgentPerf.ps1`'s own `AgentHarness`), so the run proceeded
+	  with no agent at all and reported numbers as if the agent route were
+	  simply unavailable by configuration. `EnsureAgent` now verifies the
+	  process stayed up (see [AgentStartupCheck]) and, when it did not, logs
+	  why loudly and records `agentStartFailed`/`agentStartFailureReason` on
+	  the saved JSON's `machine` object - the run still continues on the
+	  in-process fallback route (a legitimate thing to measure, already
+	  reported via `expectedFeedRoute`), but the failed start itself is never
+	  silent.
+
+	Two methodology defects were found by read-only analysis of a completed
+	run's result JSONs (2026-09-20) and are fixed here rather than worked
+	around by hand:
+
+	- The tree-difference marginal above divides shared-process (browser,
+	  gpu-process, utility) movement by however many widgets separate the two
+	  totals, so at the N1->N2 step (divisor 1) 100% of any independent
+	  movement in those shared processes lands in the "per-widget" number,
+	  while at N2->N4 (divisor 2) the same movement is halved - noise, not a
+	  real difference in cost, and it produced a same-code CPU/widget swing
+	  from 0.36% to 1.35% between two runs a day apart. [RendererCostAnalyzer]
+	  adds a **direct** measurement instead: WebView2 gives every open window
+	  its own renderer process, so the renderer count is exactly N+1 (the
+	  hidden main window plus each open widget), and each renderer's own
+	  private bytes/CPU is directly attributable to the window that owns it -
+	  no shared-process noise, no division. The pooled per-renderer figure
+	  across every N is the primary number checked against the budget; the
+	  tree-difference marginal is kept and printed as a cross-check. Caveat: a
+	  renderer's private bytes exclude its window's share of the shared
+	  browser/GPU/utility processes, so this is the per-widget *marginal* cost
+	  of one more widget, not the whole app's cost - which is exactly what the
+	  <=80MB per-widget budget means (see docs/performance/budget-
+	  verification.md's "Widget budget" section for the user's 2026-09-19
+	  wording accepting shared overhead outside the per-widget number).
+	- `topProcesses` was recorded but never used to detect a window
+	  contaminated by unrelated system load. [ExternalLoadAnalyzer] diffs a
+	  start/end snapshot of every other process (excluding this app's own
+	  tree and this script's own PowerShell process) around each window and
+	  logs the offending processes by name. Its first version (2026-09-20)
+	  flagged a window whenever that external load exceeded a fixed absolute
+	  percentage - which turned out to be the wrong design: a live probe on
+	  this codebase's own measuring machine, a normal developer desktop at
+	  rest, found ordinary always-on background apps (a tray widget engine, a
+	  chat client, a game launcher, an editor) summing to a *steady* 15-16% of
+	  one core continuously, so every window was flagged and no N could ever
+	  be measured - while the app itself measured a consistent 0.6-0.8% of one
+	  core across those same windows. Steady background load never corrupted
+	  the measurement; what corrupted an earlier run was a *change in
+	  conditions between windows* of the same N (one window had roughly an
+	  extra 35% of one core of GPU-using foreground activity, and in that
+	  window the app's own CPU jumped from ~5.2% to 15.0% and its gpu-process
+	  private bytes jumped 198.6 -> 274.0 MB) - so a window is now judged
+	  against **this run's own baseline**, not an absolute number: it is
+	  excluded when its external load departs from the run's median external
+	  load by more than -ExternalLoadDeviationThresholdPercent points of one
+	  core, or (an absolute safety net for a machine pinned end to end, e.g.
+	  by a build, which a purely relative rule cannot see) its external load
+	  exceeds -ExternalLoadAbsoluteCeilingPercent outright - see
+	  [ExternalLoadAnalyzer]'s own doc comment for both constants' exact
+	  justification and honest false-negative behavior. Because a relative
+	  rule needs every window in the run before it can judge any one of them,
+	  the exclusion decision is made once, at the end of the run
+	  ([WidgetBudgetReport]::FinalizeExternalLoadExclusions), over windows
+	  that were provisionally judged only against the absolute safety net as
+	  they were captured (see `provisionalIsContaminated` vs `isContaminated`
+	  in the JSON) - the incremental flush after each N still lands on disk
+	  as the run progresses, it just reflects that provisional judgment until
+	  the final flush recomputes it. An N with fewer than two clean windows
+	  (after the final judgment) is reported as **not measured** - never
+	  silently reported as 0 or a pass - alongside what was excluded and why.
 
 	Needs a UI exe with an embedded frontend (`pnpm --dir ui tauri build
 	--no-bundle`, or `cargo xtask build --release` - both produce
@@ -46,9 +147,14 @@ using module '.\PerfCommon.psm1'
 	-SkipAgent is passed, this script starts `target/dev-agent/uplink-agent.exe`
 	itself (the same location `cargo xtask agent` runs from, so a
 	developer's own foreground agent is never fought over the same exe path)
-	against a scratch data directory, and stops it afterwards - unless an
-	agent process is already running, in which case it is left alone
-	(assumed to be the developer's own).
+	against a freshly-stamped scratch data directory (deleted afterwards -
+	never the same directory reused run to run, so a differently-versioned
+	build never reopens another build's database - see [AgentStartupCheck]),
+	and stops it afterwards - unless an agent process is already running, in
+	which case it is left alone (assumed to be the developer's own). If the
+	agent this script tried to start does not stay running, that failure is
+	reported loudly (console and JSON), never silently treated as "no agent
+	configured".
 
 .PARAMETER Kind
 	Widget type kind from ui/src/features/widgets/registry (full,
@@ -104,6 +210,40 @@ using module '.\PerfCommon.psm1'
 	close-to-tray fails for any other reason) rather than silently measuring
 	a visible window and reporting numbers that do not match the hidden-tray
 	state this harness is meant to measure.
+
+.PARAMETER ExternalLoadDeviationThresholdPercent
+	A sampling window is excluded from every median (both the per-renderer
+	direct measurement and the tree-difference cross-check) when other
+	processes' CPU - excluding this app's own tree and this script's own
+	PowerShell process - departs from this run's own baseline (the median
+	external load across every window in the run) by more than this many
+	percentage points of one logical core (see [ExternalLoadAnalyzer]).
+	Default 10.0: a live probe on a normal, busy developer desktop measured a
+	steady 15-16% of one core of ordinary background load with only ~1 point
+	of window-to-window jitter, while the contamination episode that
+	motivated this check added roughly an extra 35 points on top of whatever
+	the baseline was - so 10 points sits well above ordinary jitter and well
+	below a genuine contamination episode, with margin either way. Honest
+	limitation: if the whole run is uniformly busy from start to end, this
+	relative check sees no outlier and reports the run as clean-looking even
+	though it is degraded throughout - see -ExternalLoadAbsoluteCeilingPercent
+	for the (partial) safety net against that case. Lower it if a machine's
+	own window-to-window jitter is unusually high and clean windows keep
+	getting flagged as dirty by accident; raise it only if it is rejecting
+	windows that are demonstrably clean.
+
+.PARAMETER ExternalLoadAbsoluteCeilingPercent
+	Absolute safety net alongside -ExternalLoadDeviationThresholdPercent: a
+	sampling window is also excluded outright when other processes' CPU
+	exceeds this percent of one logical core, regardless of this run's own
+	baseline - for the pathological case a purely relative rule cannot catch,
+	where the whole machine is heavily loaded for the entire run (e.g. pinned
+	by a build) and so has no internal outlier to flag. Default 50.0: more
+	than 3x the steady 15-16% of one core a normal, busy developer desktop
+	measured at rest (so it will not fire on ordinary background load), while
+	still comfortably under what an actively-compiling core commonly shows
+	(100%+ of one core). Also used, before any window has been sampled, to
+	decide whether the pre-run warning below fires.
 
 .EXAMPLE
 	powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-WidgetPerf.ps1 -Kind full -Mode window
@@ -205,7 +345,15 @@ param(
 	[int]$SettleSeconds = 8,
 
 	[Parameter(Mandatory = $false)]
-	[switch]$AllowVisibleMainWindow
+	[switch]$AllowVisibleMainWindow,
+
+	[Parameter(Mandatory = $false)]
+	[ValidateRange(0.1, 1000)]
+	[double]$ExternalLoadDeviationThresholdPercent = 10.0,
+
+	[Parameter(Mandatory = $false)]
+	[ValidateRange(0.1, 1000)]
+	[double]$ExternalLoadAbsoluteCeilingPercent = 50.0
 )
 
 #region Classes
@@ -285,19 +433,106 @@ class WidgetKindSizes {
 	}
 }
 
-# Writes N widgets.json entries of one kind/mode and restores the operator's
-# real file afterwards. `WidgetConfig`/`WidgetsFile` shapes match
+# Decides what [FileBackup]::Restore() must do with one backed-up file,
+# given whether the file existed before this run started (`$hadOriginal` -
+# recorded once, by Backup(), at its own start) and whether a file happens to
+# be sitting at the target path right now (`$pathExistsNow`). Pure decision,
+# no I/O, so it is unit-testable without a real filesystem - see
+# scripts/perf/tests/FileBackup.Tests.ps1. Three outcomes:
+#   - "restore": a real original existed - copy the backup back over the
+#     path, regardless of what is there now (even if this run's own write
+#     never happened, e.g. it failed before writing, the backup is still the
+#     correct thing to have in place).
+#   - "remove": no original existed, but something is at the path now (this
+#     run's own write) - delete it so the file goes back to not existing,
+#     never left behind as an empty or default file.
+#   - "noop": no original existed and nothing is there now - nothing to do.
+class FileBackupPlan {
+	static [string] RestoreAction([bool]$hadOriginal, [bool]$pathExistsNow) {
+		if ($hadOriginal) { return "restore" }
+		if ($pathExistsNow) { return "remove" }
+		return "noop"
+	}
+}
+
+# Backs up one file at its current path before this run overwrites it, and
+# restores it afterwards - byte-identically on success and on failure alike
+# (the caller's own try/finally calls Restore() unconditionally regardless of
+# how the run ended), including the case the file did not exist before this
+# run started (removed again on Restore(), never left behind as an empty or
+# default file - see [FileBackupPlan]'s "remove" action).
+#
+# Originally hand-written only for widgets.json; generalised here (defect,
+# 2026-09-20 investigation) so `<app config dir>/tray.json`
+# (`ui/src-tauri/src/tray_settings.rs`) gets the identical guarantee through
+# the same class, rather than a second hand-written copy of the same
+# mechanics: this script's hide-to-tray step now persists a change to that
+# file via `set_close_to_tray_enabled` (it used to be a webview-only
+# `localStorage` preference this script's own change never touched), so
+# every run was silently leaving the operator with close-to-tray enabled
+# whether or not that was their own preference.
+#
+# Known sharp edge, inherited unchanged from the original widgets.json-only
+# version and not fixed here (out of scope for this defect): Backup()
+# captures whatever it finds at its own start, so a nested or concurrent run
+# of this script backs up whatever an *outer*, still-running instance has
+# already written, not the operator's true original - Restore() then puts
+# back the outer run's in-progress state, not the operator's file.
+# [InstancePrecondition] refuses to start a second run once uplink-ui itself
+# is already up, which covers the common case, but not two script processes
+# racing before either has launched uplink-ui.
+class FileBackup {
+	[string]$Path
+	[string]$BackupPath
+	[string]$Label
+	[bool]$HadOriginal
+
+	FileBackup([string]$path, [string]$label) {
+		$this.Path = $path
+		$this.BackupPath = "$path.perf-backup"
+		$this.Label = $label
+		$this.HadOriginal = $false
+	}
+
+	[void] Backup() {
+		if (Test-Path $this.Path) {
+			$this.HadOriginal = $true
+			Copy-Item -Path $this.Path -Destination $this.BackupPath -Force
+			[Logger]::Logger.Log("backed up existing $($this.Label) to $($this.BackupPath)", "DarkGray")
+		}
+		else {
+			$this.HadOriginal = $false
+		}
+	}
+
+	[void] Restore() {
+		$action = [FileBackupPlan]::RestoreAction($this.HadOriginal, (Test-Path $this.Path))
+		if ($action -eq "restore") {
+			Copy-Item -Path $this.BackupPath -Destination $this.Path -Force
+			[Logger]::Logger.Log("restored the original $($this.Label)", "DarkGray")
+		}
+		elseif ($action -eq "remove") {
+			Remove-Item -Path $this.Path -Force -ErrorAction SilentlyContinue
+			[Logger]::Logger.Log("removed the $($this.Label) this run created (none existed before)", "DarkGray")
+		}
+		if ((Test-Path $this.BackupPath)) {
+			Remove-Item -Path $this.BackupPath -Force -ErrorAction SilentlyContinue
+		}
+	}
+}
+
+# Writes N widgets.json entries of one kind/mode; backup/restore of the
+# operator's real file is delegated to [FileBackup] (see its own doc
+# comment). `WidgetConfig`/`WidgetsFile` shapes match
 # ui/src-tauri/src/widgets/config.rs exactly (camelCase, x/y omitted so they
 # default to `None` and the OS picks the first position).
 class WidgetConfigWriter {
 	[string]$Path
-	[string]$BackupPath
-	[bool]$HadOriginal
+	[FileBackup]$FileBackup
 
 	WidgetConfigWriter([string]$path) {
 		$this.Path = $path
-		$this.BackupPath = "$path.perf-backup"
-		$this.HadOriginal = $false
+		$this.FileBackup = [FileBackup]::new($path, "widgets.json")
 	}
 
 	static [string] ModeJson([string]$mode) {
@@ -308,30 +543,11 @@ class WidgetConfigWriter {
 	}
 
 	[void] Backup() {
-		if (Test-Path $this.Path) {
-			$this.HadOriginal = $true
-			Copy-Item -Path $this.Path -Destination $this.BackupPath -Force
-			[Logger]::Logger.Log("backed up existing widgets.json to $($this.BackupPath)", "DarkGray")
-		}
-		else {
-			$this.HadOriginal = $false
-		}
+		$this.FileBackup.Backup()
 	}
 
 	[void] Restore() {
-		$dir = Split-Path -Parent $this.Path
-		if ($this.HadOriginal) {
-			Copy-Item -Path $this.BackupPath -Destination $this.Path -Force
-			Remove-Item -Path $this.BackupPath -Force -ErrorAction SilentlyContinue
-			[Logger]::Logger.Log("restored the original widgets.json", "DarkGray")
-		}
-		elseif (Test-Path $this.Path) {
-			Remove-Item -Path $this.Path -Force -ErrorAction SilentlyContinue
-			[Logger]::Logger.Log("removed the widgets.json this run created (none existed before)", "DarkGray")
-		}
-		if ((Test-Path $this.BackupPath)) {
-			Remove-Item -Path $this.BackupPath -Force -ErrorAction SilentlyContinue
-		}
+		$this.FileBackup.Restore()
 	}
 
 	[void] WriteWidgets([string]$kind, [string]$mode, [int]$count) {
@@ -363,6 +579,80 @@ class WidgetConfigWriter {
 	}
 }
 
+# Decides whether this run must refuse to start at all because an
+# uplink-ui/Arcane Uplink process is already running (diagnostic defect,
+# 2026-09-19 investigation): [WidgetProcessController]::StopUi force-killed
+# every such process on the machine regardless of who started it, and
+# [UiProcessSampler]::Discover bound to the *oldest* one found globally - so
+# a developer's own running app, a leftover from a previous run, or another
+# agent's own launch was either killed out from under them or silently
+# measured instead of this run's own process. Now StopUi only ever stops the
+# one process this controller itself started (see its own doc comment), which
+# makes an already-running instance merely *wrong* instead of *destructive* -
+# but it is still not safe to proceed: the harness cannot produce a valid
+# measurement while another instance is up anyway, since both would fight
+# over the same WebView2 user-data directory
+# (`<app config dir>/EBWebView`) uplink-ui uses. Pure decision over an
+# already-fetched process list, so it is unit-testable without a live
+# process - see scripts/perf/tests/InstancePrecondition.Tests.ps1.
+class InstancePrecondition {
+	# $existingProcesses: whatever `Get-Process -Name
+	# ([UiProcessSampler]::HostNames)` already returned (live I/O stays in
+	# the caller) - any objects exposing `.Id`. Never $false just because the
+	# list is empty vs $null; both mean "nothing already running".
+	static [psobject] Evaluate([array]$existingProcesses) {
+		$existing = @($existingProcesses | Where-Object { $_ })
+		if ($existing.Count -eq 0) {
+			return [pscustomobject]@{ mustAbort = $false; message = $null }
+		}
+		$ids = ($existing | ForEach-Object { $_.Id }) -join ", "
+		$message = "an uplink-ui / Arcane Uplink process is already running (PID(s): $ids) - close it first. " + `
+			"This harness only ever stops the uplink-ui process it itself starts (never an unrelated one), and " + `
+			"it cannot share uplink-ui's WebView2 user-data directory with another running instance anyway, so " + `
+			"it refuses to start rather than produce an invalid measurement or contend with your own running app."
+		return [pscustomobject]@{ mustAbort = $true; message = $message }
+	}
+}
+
+# Decides whether one EnsureAgent start attempt actually stayed up, from
+# already-captured facts (process exit state, exit code, the tail of
+# uplink-agent-fatal.log if any) - pure, no I/O, so it is unit-testable
+# without a live process; see scripts/perf/tests/AgentStartupCheck.Tests.ps1.
+# Defect 3, 2026-09-20 investigation: EnsureAgent used to just sleep 3s and
+# assume success - `target\dev-agent\uplink-agent.exe` failed to start
+# against a stale scratch data dir with rusqlite_migration's own "migration
+# number too high" (visible in uplink-agent-fatal.log), and the run silently
+# proceeded with no agent at all, reporting numbers as if the agent route
+# were simply unavailable by configuration rather than a failed start
+# attempt. This codebase's rule: a silent fallback that changes what is being
+# measured must be reported, never assumed - it is fine for the harness to
+# continue on the in-process fallback route (a legitimate thing to measure,
+# already reported via `expectedFeedRoute`), but the failed start itself must
+# say so, loudly, with why.
+class AgentStartupCheck {
+	# $hasExited: whether the process EnsureAgent started is no longer
+	# running a few seconds after launch (the same "did it stay up" signal
+	# Measure-AgentPerf.ps1's own AgentHarness::Start already uses).
+	# $exitCode may be $null when it could not be read. $fatalLogTail is
+	# whatever uplink-agent-fatal.log's last line said (see
+	# crates/uplink-agent/src/main.rs's write_fatal_log), or $null when that
+	# file has no entry - a crash that never reached fatal-log logging (e.g.
+	# killed by the OS) honestly has no tail to report.
+	static [psobject] Evaluate([bool]$hasExited, [System.Nullable[int]]$exitCode, [string]$fatalLogTail) {
+		if (-not $hasExited) {
+			return [pscustomobject]@{ started = $true; reason = $null }
+		}
+		$codeText = if ($null -ne $exitCode) { "exit code $exitCode" } else { "an unknown exit code" }
+		$reason = if ($fatalLogTail) {
+			"it exited immediately after launch ($codeText) - $fatalLogTail"
+		}
+		else {
+			"it exited immediately after launch ($codeText) - no uplink-agent-fatal.log entry was found to explain why"
+		}
+		return [pscustomobject]@{ started = $false; reason = $reason }
+	}
+}
+
 # Starts/stops the UI process tree and (unless -SkipAgent) a scratch agent,
 # so every N in -Counts measures a fresh, cold process tree.
 class WidgetProcessController {
@@ -372,13 +662,31 @@ class WidgetProcessController {
 	[bool]$StartedAgent
 	[System.Diagnostics.Process]$AgentProcess
 	[string]$AgentDataDir
+	[string]$AgentLogDir
+	# Set by EnsureAgent when the scratch agent it tried to start did not
+	# stay running (see [AgentStartupCheck]) - kept distinct from
+	# `StartedAgent` staying $false, which also (and ambiguously) covers
+	# -SkipAgent and "one was already running": this codebase's rule is that
+	# a start failure must always be reported, never left indistinguishable
+	# from a deliberate choice not to start one at all.
+	[bool]$AgentStartFailed
+	[string]$AgentStartFailureReason
+	# The uplink-ui process this controller itself started and currently
+	# considers "ours to stop" - $null whenever none is running under this
+	# controller's management (before the first StartUi, or after StopUi has
+	# run). Never any other uplink-ui process on the machine - see StopUi's
+	# own doc comment and [InstancePrecondition] for why that distinction is
+	# the actual fix, not merely a refactor.
+	[System.Diagnostics.Process]$UiProcess
 
 	WidgetProcessController([string]$uiExe, [string]$agentExe, [bool]$skipAgent, [string]$agentDataDir) {
 		$this.UiExe = $uiExe
 		$this.AgentExe = $agentExe
 		$this.SkipAgent = $skipAgent
 		$this.AgentDataDir = $agentDataDir
+		$this.AgentLogDir = Join-Path $agentDataDir "logs"
 		$this.StartedAgent = $false
+		$this.AgentStartFailed = $false
 	}
 
 	[void] EnsureAgent() {
@@ -388,13 +696,55 @@ class WidgetProcessController {
 			[Logger]::Logger.Log("an uplink-agent is already running (PID $($existing[0].Id)) - leaving it alone", "DarkGray")
 			return
 		}
+		# A freshly-stamped scratch data dir every run - never a fixed,
+		# reused path (defect 3, 2026-09-20 investigation): a
+		# differently-versioned uplink-agent build (fewer migrations than
+		# whatever build last opened this exact dir) refuses to open a
+		# database whose user_version a newer/dev build already advanced past
+		# what it knows how to migrate (rusqlite_migration's own "migration
+		# number too high"). Mirrors Measure-AgentPerf.ps1's own AgentHarness,
+		# which already stamps its data dir per run for the same reason.
+		# CleanupAgentData() removes it again once this run is done.
 		New-Item -ItemType Directory -Force -Path $this.AgentDataDir | Out-Null
-		[Logger]::Logger.Log("starting scratch agent: $($this.AgentExe) console --data-dir $($this.AgentDataDir)", "DarkGray")
+		New-Item -ItemType Directory -Force -Path $this.AgentLogDir | Out-Null
+		[Logger]::Logger.Log("starting scratch agent: $($this.AgentExe) console --data-dir $($this.AgentDataDir) --log-dir $($this.AgentLogDir)", "DarkGray")
 		$this.AgentProcess = Start-Process -FilePath $this.AgentExe `
-			-ArgumentList @("console", "--data-dir", $this.AgentDataDir) `
+			-ArgumentList @("console", "--data-dir", $this.AgentDataDir, "--log-dir", $this.AgentLogDir) `
 			-WindowStyle Hidden -PassThru
 		$this.StartedAgent = $true
 		Start-Sleep -Seconds 3
+		$this.AgentProcess.Refresh()
+		$hasExited = $this.AgentProcess.HasExited
+		$exitCode = $null
+		if ($hasExited) {
+			try { $exitCode = $this.AgentProcess.ExitCode } catch { $exitCode = $null }
+		}
+		$fatalTail = [WidgetProcessController]::ReadFatalLogTail($this.AgentLogDir)
+		$check = [AgentStartupCheck]::Evaluate($hasExited, $exitCode, $fatalTail)
+		if (-not $check.started) {
+			$this.StartedAgent = $false
+			$this.AgentStartFailed = $true
+			$this.AgentStartFailureReason = $check.reason
+			[Logger]::Logger.LogDisplay(
+				"WARNING: the scratch agent this harness tried to start did not stay running - $($check.reason). Continuing without an agent: the widget feed will run the in-process fallback route instead of the agent route this run intended to measure - reported here and as agentStartFailed/agentStartFailureReason in the JSON, never assumed silently.",
+				"Red")
+		}
+	}
+
+	# Last line of uplink-agent-fatal.log in $logDir
+	# (crates/uplink-agent/src/main.rs's write_fatal_log), or $null when the
+	# file does not exist or is empty.
+	static [string] ReadFatalLogTail([string]$logDir) {
+		try {
+			$path = Join-Path $logDir "uplink-agent-fatal.log"
+			if (-not (Test-Path $path)) { return $null }
+			$lastLine = Get-Content -Path $path -Tail 1 -ErrorAction Stop
+			if (-not $lastLine) { return $null }
+			return $lastLine
+		}
+		catch {
+			return $null
+		}
 	}
 
 	[void] StopAgent() {
@@ -403,29 +753,279 @@ class WidgetProcessController {
 		$this.AgentProcess.WaitForExit(5000) | Out-Null
 	}
 
-	[void] StopUi() {
-		$targets = @(Get-Process -Name ([UiProcessSampler]::HostNames) -ErrorAction SilentlyContinue)
-		$idFilter = [UiProcessSampler]::Identifier
-		$webviews = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-			Where-Object { $_.CommandLine -like "*$idFilter*" })
-		foreach ($p in $targets) {
-			Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-		}
-		foreach ($p in $webviews) {
-			Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
-		}
-		if ($targets.Count -gt 0 -or $webviews.Count -gt 0) {
-			Start-Sleep -Seconds 2
+	# Deletes the scratch agent data dir this run's own EnsureAgent created
+	# (see its own doc comment on why it is freshly stamped, never reused).
+	# Test-Path makes this a no-op when EnsureAgent never created it
+	# (-SkipAgent, or an already-running agent was left alone).
+	[void] CleanupAgentData() {
+		if (Test-Path $this.AgentDataDir) {
+			Remove-Item -Path $this.AgentDataDir -Recurse -Force -ErrorAction SilentlyContinue
 		}
 	}
 
-	[void] StartUi() {
+	# Stops only $this.UiProcess (the one uplink-ui process this controller
+	# itself started) and that process's own WebView2 descendants, rooted at
+	# its PID via [UiProcessSampler]::DescendantWebViewProcessIds - never
+	# every uplink-ui/Arcane Uplink process on the machine by name, which is
+	# what force-killed an unrelated running instance before this fix (see
+	# the module doc's "Two methodology defects" note is about the marginal
+	# math; this one - a diagnostic defect, not a methodology one - was found
+	# by a 2026-09-19 investigation into a run that was initially suspected
+	# of being a product crash and was not). Safe to call when nothing is
+	# tracked (e.g. before the first StartUi, or if StopUi already ran) -
+	# a no-op in that case.
+	[void] StopUi() {
+		if (-not $this.UiProcess) { return }
+		$rootId = $this.UiProcess.Id
+		$webviewIds = [UiProcessSampler]::DescendantWebViewProcessIds($rootId)
+		Stop-Process -Id $rootId -Force -ErrorAction SilentlyContinue
+		foreach ($id in $webviewIds) {
+			Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+		}
+		if ($webviewIds.Count -gt 0 -or (Get-Process -Id $rootId -ErrorAction SilentlyContinue)) {
+			Start-Sleep -Seconds 2
+		}
+		$this.UiProcess = $null
+	}
+
+	# Returns the launched Process (from `-PassThru`) so the caller can bind
+	# [UiProcessSampler] to this exact PID instead of discovering by name -
+	# see [UiProcessSampler]::BindToProcess's own doc comment. Also tracked
+	# on $this.UiProcess so StopUi knows what it owns.
+	[System.Diagnostics.Process] StartUi() {
 		# Read by WebView2 on process start (Start-Process's child inherits
 		# the calling process's environment block) - opens the CDP port
 		# [WebViewDevTools] uses to enable close-to-tray on the main window
 		# before it is closed to the tray.
 		$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = [WebViewDevTools]::BrowserArguments()
-		Start-Process -FilePath $this.UiExe | Out-Null
+		$this.UiProcess = Start-Process -FilePath $this.UiExe -PassThru
+		return $this.UiProcess
+	}
+}
+
+# Whole-machine cumulative CPU-seconds per process, for [ExternalLoadAnalyzer]
+# to diff around a sampling window - deliberately every process, not just the
+# top few (unlike [MachineState]::TopProcesses), so a start/end diff attempts
+# to catch anything, not just whatever happened to be in the top 5 at one
+# instant. Thin I/O wrapper; the testable logic is [ExternalLoadAnalyzer]'s
+# own Diff/Evaluate, which take plain hashtables so synthetic data needs no
+# live process tree.
+class ExternalProcessSampler {
+	# pid -> @{ name; cpuSeconds } for every process visible to this user at
+	# the moment of capture.
+	static [hashtable] CaptureAll() {
+		$snapshot = @{}
+		try {
+			foreach ($p in (Get-Process -ErrorAction SilentlyContinue)) {
+				$snapshot[[int]$p.Id] = @{ name = $p.ProcessName; cpuSeconds = $p.CPU }
+			}
+		}
+		catch {
+			[Logger]::Logger.LogDisplay("FAILURE: $($PSItem.ToString())", "Red")
+		}
+		return $snapshot
+	}
+}
+
+# Detects a sampling window contaminated by unrelated system load (defect 2,
+# 2026-09-20 analysis, reworked 2026-09-19 follow-up investigation): a run's
+# `full` N=4 windows swung from ~5.2% to 15.0% app CPU and 198.6 -> 274.0 MB
+# gpu-process private bytes exactly when `brave` (10-12% of one core) and
+# `claude` (19-23%) were also active, and the median-of-3 silently picked the
+# contaminated window. The first version of this fix flagged a window whenever
+# its external load exceeded a fixed absolute percentage - wrong, because a
+# normal developer desktop's ordinary background apps (a tray widget engine,
+# a chat client, a game launcher, an editor, all merely idling) were found by
+# a live probe to sum to a *steady* 15-16% of one core continuously, which
+# flagged every window on that machine and made the harness unusable there.
+# What actually invalidates a window is not steady load, it is a *change in
+# conditions relative to the run's own other windows* - so the rule here
+# targets variance against this run's own baseline, with an absolute ceiling
+# kept only as a safety net for a uniformly pathological machine (see each
+# constant's own comment for the exact numbers and their honest
+# false-negative behavior). Pure functions of two [ExternalProcessSampler]
+# snapshots (or synthetic equivalents) plus the window's wall-clock length -
+# and, for Baseline/Judge, of plain percentages a caller has already computed
+# - so this is unit-testable without a live process tree, see
+# scripts/perf/README.md's "Contaminated windows" note.
+class ExternalLoadAnalyzer {
+	# Percentage points of one logical core a window's external load may
+	# exceed this run's own baseline (the median external load across every
+	# window in the run - see Baseline) by, before it is judged contaminated.
+	# Default 10.0: a live probe on a normal, busy developer desktop measured
+	# a steady 15-16% of one core of background load with only ~1 point of
+	# window-to-window jitter (16.52% vs 15.56%, ~30s apart), while the
+	# contamination episode above added roughly an extra 35 points on top of
+	# whatever the baseline was - 10 points sits well above the observed
+	# jitter and well below the observed excursion, with margin either way.
+	# Honest limitation: if the whole run is uniformly busy from start to
+	# end, no window departs from the run's own baseline, so this check alone
+	# reports the run as clean-looking even though it is degraded throughout.
+	static [double]$DefaultDeviationThresholdPercent = 10.0
+
+	# Absolute safety net alongside DeviationThresholdPercent: a window is
+	# also contaminated when its external load exceeds this percent of one
+	# logical core outright, regardless of the run's own baseline - for the
+	# pathological case the relative check above cannot see (the whole run
+	# pinned by, say, a build, so every window looks alike and there is no
+	# internal outlier). Default 50.0: more than 3x the steady 15-16% of one
+	# core the live probe above measured at rest (so it will not fire on a
+	# normal desktop's idle hum), while still comfortably under what an
+	# actively-compiling core commonly shows (100%+ of one core).
+	static [double]$DefaultAbsoluteCeilingPercent = 50.0
+
+	# CPU-seconds burned during the window by every process in `$end` except
+	# `$excludePids` (this app's own tree, discovered from the same window's
+	# [ProcessBreakdown] snapshots, plus this script's own PowerShell
+	# process). A process born mid-window (absent from `$start`) is charged
+	# its full end-of-window CPU-seconds, the same "delta from zero"
+	# convention [ProcessBreakdown]::Diff uses for the app's own processes. A
+	# process that exited mid-window is invisible to `$end` and so cannot be
+	# counted - a known, accepted gap (its CPU usage before exiting was real,
+	# but there is no post-exit snapshot to diff against).
+	static [array] Diff([hashtable]$start, [hashtable]$end, [int[]]$excludePids) {
+		$rows = @()
+		foreach ($processId in $end.Keys) {
+			if ($excludePids -contains $processId) { continue }
+			$e = $end[$processId]
+			$startCpu = if ($start.ContainsKey($processId)) { $start[$processId].cpuSeconds } else { 0.0 }
+			$cpuSeconds = $e.cpuSeconds - $startCpu
+			if ($cpuSeconds -le 0) { continue }
+			$rows += [pscustomobject]@{
+				pid        = $processId
+				name       = $e.name
+				cpuSeconds = [math]::Round($cpuSeconds, 3)
+			}
+		}
+		return @($rows | Sort-Object cpuSeconds -Descending)
+	}
+
+	# Raw measurement only - deliberately no exclusion decision here, because
+	# that decision needs every window in the run to know the run's own
+	# baseline (see Baseline/Judge below), not just this one window. Total
+	# external load for one window, as percent of one logical core - the same
+	# unit the app's own cpuPercentOfOneCore uses, so the two are directly
+	# comparable when judging whether an app-CPU spike in this window is real
+	# or is contamination - plus `offendingProcesses` (top 5 by CPU), which
+	# gets logged so the operator sees why, by name.
+	static [psobject] Evaluate([array]$diffRows, [double]$wallSeconds) {
+		$total = 0.0
+		foreach ($row in $diffRows) { $total += $row.cpuSeconds }
+		$percent = if ($wallSeconds -gt 0) { [math]::Round(($total / $wallSeconds) * 100, 2) } else { 0.0 }
+		$offenders = @($diffRows | Select-Object -First 5 | ForEach-Object {
+				[pscustomobject]@{
+					name                = $_.name
+					pid                 = $_.pid
+					cpuPercentOfOneCore = if ($wallSeconds -gt 0) { [math]::Round(($_.cpuSeconds / $wallSeconds) * 100, 2) } else { 0.0 }
+				}
+			})
+		return [pscustomobject]@{
+			externalCpuPercentOfOneCore = $percent
+			offendingProcesses          = $offenders
+		}
+	}
+
+	# This run's own baseline external load: the median of every window's
+	# `externalCpuPercentOfOneCore` in the run (median, not mean, so a
+	# handful of high windows do not drag the baseline itself upward the way
+	# a mean would). Empty input returns 0.0 - Judge then falls back entirely
+	# on the absolute ceiling, which is the correct behavior when there is no
+	# baseline data to compare against.
+	static [double] Baseline([double[]]$percents) {
+		if ($percents.Count -eq 0) { return 0.0 }
+		$sorted = $percents | Sort-Object
+		$mid = [math]::Floor($sorted.Count / 2)
+		if ($sorted.Count % 2 -eq 1) { return $sorted[$mid] }
+		return ($sorted[$mid - 1] + $sorted[$mid]) / 2
+	}
+
+	# The actual exclusion decision: contaminated when this window's external
+	# load departs from `$baselinePercent` by more than
+	# `$deviationThresholdPercent` points of one core, or when it exceeds
+	# `$absoluteCeilingPercent` outright regardless of baseline (see the
+	# class's two Default* constants for the numbers and their justification).
+	# `deviationFromBaselinePercent` is always returned, even when not
+	# contaminated, so a saved result can be re-judged later from the JSON
+	# alone without re-measuring anything live.
+	static [psobject] Judge([double]$percent, [double]$baselinePercent, [double]$deviationThresholdPercent, [double]$absoluteCeilingPercent) {
+		$deviation = [math]::Round($percent - $baselinePercent, 2)
+		$isContaminated = ($deviation -gt $deviationThresholdPercent) -or ($percent -gt $absoluteCeilingPercent)
+		return [pscustomobject]@{
+			isContaminated               = $isContaminated
+			deviationFromBaselinePercent = $deviation
+		}
+	}
+}
+
+# Direct per-widget cost measurement (defect 1, 2026-09-20 analysis),
+# replacing the noise-dominated tree-difference marginal as the budgeted
+# number: WebView2 gives every open window (the hidden main window, plus each
+# open widget) its own renderer process, so a clean window's renderer count
+# is exactly N+1, and each renderer's own private bytes/CPU is directly
+# attributable to the window that owns it - no shared-process division, no
+# noise from gpu-process/browser/utility movement. Pure functions of one
+# window's `processes` breakdown ([ProcessBreakdown]::Diff's output), so this
+# is unit-testable with synthetic process rows - no live process tree needed.
+class RendererCostAnalyzer {
+	# Renderer-role rows from one window's process breakdown.
+	static [array] RendererRows([array]$processes) {
+		if (-not $processes) { return @() }
+		return @($processes | Where-Object { $_.role -eq "renderer" })
+	}
+
+	# The N+1 renderer-count assumption is load-bearing (see the script's own
+	# module doc): a silent change in WebView2's process-per-window model
+	# must never pass unnoticed, so a mismatch logs loudly and this window's
+	# renderer readings are excluded from every median rather than
+	# misattributed. Returns $true only when the count matches exactly.
+	static [bool] AssertExpectedRendererCount([array]$rendererRows, [int]$count, [int]$windowIndex) {
+		$expected = $count + 1
+		$actual = $rendererRows.Count
+		if ($actual -eq $expected) { return $true }
+		$message = ("N={0} window {1}: expected {2} renderer process(es) (N+1: hidden main window plus {3} widget(s)) but found {4} - " + `
+				"WebView2's process-per-window model may have changed; this window's per-renderer readings are excluded rather than misattributed") `
+			-f $count, $windowIndex, $expected, $count, $actual
+		[Logger]::Logger.Log($message, "Red")
+		return $false
+	}
+
+	# One reading per renderer process, tagged with the N it came from so a
+	# figure pooled across every N can still be broken down by N afterwards.
+	static [array] PerRendererReadings([array]$rendererRows, [int]$count) {
+		return @($rendererRows | ForEach-Object {
+				[pscustomobject]@{
+					count               = $count
+					pid                 = $_.pid
+					privateMb           = $_.privateMb
+					cpuPercentOfOneCore = $_.cpuPercentOfOneCore
+				}
+			})
+	}
+
+	static [double] Median([double[]]$values) {
+		if ($values.Count -eq 0) { return 0 }
+		$sorted = $values | Sort-Object
+		$mid = [math]::Floor($sorted.Count / 2)
+		if ($sorted.Count % 2 -eq 1) { return $sorted[$mid] }
+		return ($sorted[$mid - 1] + $sorted[$mid]) / 2
+	}
+
+	# Median and min-max spread of one numeric property (`privateMb` or
+	# `cpuPercentOfOneCore`) across a list of per-renderer readings - used
+	# both per-N and pooled across every N. `count` is 0 (median/min/max
+	# $null, never 0) when there is nothing to summarize - an empty pool must
+	# never read as a passing figure.
+	static [psobject] Summarize([array]$readings, [string]$property) {
+		$values = @($readings | ForEach-Object { $_.$property } | Where-Object { $null -ne $_ } | Sort-Object)
+		if ($values.Count -eq 0) {
+			return [pscustomobject]@{ median = $null; min = $null; max = $null; count = 0 }
+		}
+		return [pscustomobject]@{
+			median = [RendererCostAnalyzer]::Median([double[]]$values)
+			min    = $values[0]
+			max    = $values[$values.Count - 1]
+			count  = $values.Count
+		}
 	}
 }
 
@@ -440,14 +1040,37 @@ class WidgetBudgetReport {
 	[hashtable]$Machine
 	[string]$Kind
 	[string]$Mode
+	[double]$ExternalLoadDeviationThresholdPercent
+	[double]$ExternalLoadAbsoluteCeilingPercent
 	[System.Collections.Generic.List[psobject]]$PerCount
+	# Set once, on first Save(), so every subsequent incremental flush
+	# overwrites the same file instead of scattering one per AddCount call -
+	# see Save()'s own doc comment.
+	[string]$SavedPath
+	# Flipped to $true by the caller only once the whole run finishes
+	# successfully - Save() records this as `partial` in the JSON so a run
+	# that failed mid-way is visibly incomplete rather than looking like a
+	# normal, finished result.
+	[bool]$Complete
+	# Flipped to $true by FinalizeExternalLoadExclusions once every window's
+	# contamination flag has been re-judged against the run's own baseline -
+	# Save() records this in the JSON so a reader can tell whether `PerCount`
+	# (and each window's `isContaminated`) reflects the run's final,
+	# baseline-relative decision or only the provisional, absolute-ceiling-
+	# only decision made as each window was captured (see
+	# FinalizeExternalLoadExclusions's own doc comment).
+	[bool]$ExternalLoadFinalized
 
-	WidgetBudgetReport([string]$repoRoot, [hashtable]$machine, [string]$kind, [string]$mode) {
+	WidgetBudgetReport([string]$repoRoot, [hashtable]$machine, [string]$kind, [string]$mode, [double]$externalLoadDeviationThresholdPercent, [double]$externalLoadAbsoluteCeilingPercent) {
 		$this.RepoRoot = $repoRoot
 		$this.Machine = $machine
 		$this.Kind = $kind
 		$this.Mode = $mode
+		$this.ExternalLoadDeviationThresholdPercent = $externalLoadDeviationThresholdPercent
+		$this.ExternalLoadAbsoluteCeilingPercent = $externalLoadAbsoluteCeilingPercent
 		$this.PerCount = New-Object System.Collections.Generic.List[psobject]
+		$this.Complete = $false
+		$this.ExternalLoadFinalized = $false
 	}
 
 	static [double] Median([double[]]$values) {
@@ -472,26 +1095,148 @@ class WidgetBudgetReport {
 		return ($values | Measure-Object -Sum).Sum
 	}
 
+	# Defect 2 (2026-09-20 analysis, reworked 2026-09-19 follow-up): a window
+	# whose `externalLoad.isContaminated` flag is set (see
+	# [ExternalLoadAnalyzer]) had unrelated system load during it - real
+	# contamination of the app's own CPU/private-bytes numbers, not just of
+	# the tree-difference marginal - so it is dropped from every median
+	# computed here, not only the old division. `isContaminated` reflects
+	# whichever judgment has run on this result so far: the provisional,
+	# absolute-ceiling-only decision made as the window was captured (before
+	# this run's own baseline was known), or - once
+	# FinalizeExternalLoadExclusions has run - the final, baseline-relative
+	# decision. AddCount itself is called both times, over the same
+	# `$results` objects, so this method does not need to know which; it
+	# always reflects the current flag (see the script's own call sites and
+	# module doc for when each judgment applies). With fewer than 2 clean
+	# windows left, this N is recorded as **not measured**: `measured =
+	# $false` and every median `$null` - never a number, never a pass, per
+	# this codebase's "unknown is never 0" rule - and the caller is told what
+	# was excluded and why.
 	[void] AddCount([int]$count, [System.Collections.Generic.List[psobject]]$results) {
-		$cpu = [WidgetBudgetReport]::Median([double[]]($results | ForEach-Object { $_.cpuPercentOfOneCore }))
+		$dirty = @($results | Where-Object { $_.externalLoad -and $_.externalLoad.isContaminated })
+		foreach ($d in $dirty) {
+			$offenders = ($d.externalLoad.offendingProcesses | ForEach-Object { "$($_.name) ($($_.cpuPercentOfOneCore)%)" }) -join ", "
+			$reason = if ($null -ne $d.externalLoad.deviationFromBaselinePercent) {
+				"$($d.externalLoad.externalCpuPercentOfOneCore)% external CPU of one core, $($d.externalLoad.deviationFromBaselinePercent) point(s) above this run's $($d.externalLoad.baselineExternalCpuPercentOfOneCore)% baseline (> $($this.ExternalLoadDeviationThresholdPercent)pt deviation threshold, or > $($this.ExternalLoadAbsoluteCeilingPercent)% absolute ceiling)"
+			}
+			else {
+				"$($d.externalLoad.externalCpuPercentOfOneCore)% external CPU of one core (provisional - above the $($this.ExternalLoadAbsoluteCeilingPercent)% absolute ceiling; this run's own baseline is not known until every N has been sampled)"
+			}
+			[Logger]::Logger.Log(
+				"N=${count}: excluding a contaminated window ($reason) - offending process(es): $offenders",
+				"Yellow")
+		}
+		$clean = @($results | Where-Object { -not ($_.externalLoad -and $_.externalLoad.isContaminated) })
+
+		if ($clean.Count -lt 2) {
+			[Logger]::Logger.Log(
+				"N=${count}: NOT MEASURED - only $($clean.Count) clean window(s) of $($results.Count) remain after excluding $($dirty.Count) contaminated window(s) (need >=2 for a median). Reported as unknown, not a pass - re-run this N, ideally with less background load",
+				"Red")
+			$this.PerCount.Add([pscustomobject]@{
+					count            = $count
+					measured         = $false
+					cpuMedian        = $null
+					privateMedian    = $null
+					rssMedian        = $null
+					rendererStats    = $null
+					cleanWindowCount = $clean.Count
+					dirtyWindowCount = $dirty.Count
+					results          = $results
+				})
+			return
+		}
+
+		$cpu = [WidgetBudgetReport]::Median([double[]]($clean | ForEach-Object { $_.cpuPercentOfOneCore }))
 		# Not a plain [double[]] cast: $null (unknown private bytes) silently
 		# converts to 0 under that cast, which is exactly the "unknown reads
 		# as a pass" bug this guards against - so unknown windows are dropped
 		# before Median runs, and $private stays $null when none remain.
-		$privateValues = @($results | ForEach-Object { [WidgetBudgetReport]::TotalPrivateMb($_.processes) } | Where-Object { $null -ne $_ })
+		$privateValues = @($clean | ForEach-Object { [WidgetBudgetReport]::TotalPrivateMb($_.processes) } | Where-Object { $null -ne $_ })
 		$private = if ($privateValues.Count -gt 0) { [WidgetBudgetReport]::Median([double[]]$privateValues) } else { $null }
-		$rss = [WidgetBudgetReport]::Median([double[]]($results | ForEach-Object { $_.peakTotalRssMb }))
+		$rss = [WidgetBudgetReport]::Median([double[]]($clean | ForEach-Object { $_.peakTotalRssMb }))
+
+		# Direct per-renderer readings (defect 1) - only from clean windows
+		# whose renderer count was verified as N+1 (a mismatched window's
+		# readings were already logged loudly and excluded when captured -
+		# see [RendererCostAnalyzer]::AssertExpectedRendererCount).
+		$rendererReadings = @($clean | Where-Object { $_.rendererCountOk } | ForEach-Object { $_.rendererReadings } | Where-Object { $_ })
+		$rendererStats = [pscustomobject]@{
+			private  = [RendererCostAnalyzer]::Summarize($rendererReadings, "privateMb")
+			cpu      = [RendererCostAnalyzer]::Summarize($rendererReadings, "cpuPercentOfOneCore")
+			readings = $rendererReadings
+		}
+
 		$this.PerCount.Add([pscustomobject]@{
-				count         = $count
-				cpuMedian     = $cpu
-				privateMedian = $private
-				rssMedian     = $rss
-				results       = $results
+				count            = $count
+				measured         = $true
+				cpuMedian        = $cpu
+				privateMedian    = $private
+				rssMedian        = $rss
+				rendererStats    = $rendererStats
+				cleanWindowCount = $clean.Count
+				dirtyWindowCount = $dirty.Count
+				results          = $results
 			})
 	}
 
+	# Re-judges every captured window's contamination flag against this run's
+	# own baseline, once every N has been sampled and every window's raw
+	# external load is known - a relative rule cannot judge any one window
+	# before it has seen them all. Each window's `externalLoad.isContaminated`
+	# was set provisionally as it was captured (absolute-ceiling-only, since
+	# the run's baseline did not exist yet - see [ExternalLoadAnalyzer]'s own
+	# doc comment); that provisional value is preserved in
+	# `provisionalIsContaminated` (untouched from here on) so the JSON always
+	# says which judgment is which, rather than leaving a stale field once
+	# `isContaminated` is overwritten with the final decision below. After
+	# updating every window, every count's summary (medians, measured/not
+	# measured, renderer stats) is rebuilt from scratch via AddCount, since
+	# those were previously computed from the provisional flags.
+	[void] FinalizeExternalLoadExclusions() {
+		$countsAndResults = @($this.PerCount | ForEach-Object { [pscustomobject]@{ count = $_.count; results = $_.results } })
+		$allResults = @($countsAndResults | ForEach-Object { $_.results } | Where-Object { $_ -and $_.externalLoad })
+
+		$percents = @($allResults | ForEach-Object { $_.externalLoad.externalCpuPercentOfOneCore })
+		$externalBaselinePercent = [ExternalLoadAnalyzer]::Baseline([double[]]$percents)
+
+		foreach ($result in $allResults) {
+			$judged = [ExternalLoadAnalyzer]::Judge(
+				$result.externalLoad.externalCpuPercentOfOneCore,
+				$externalBaselinePercent,
+				$this.ExternalLoadDeviationThresholdPercent,
+				$this.ExternalLoadAbsoluteCeilingPercent)
+			# provisionalIsContaminated already holds whatever isContaminated
+			# was at capture time - set once, in the script's sampling loop,
+			# and never touched again, so it stays the honest record of the
+			# in-run decision even after isContaminated below is overwritten.
+			$result.externalLoad.baselineExternalCpuPercentOfOneCore = $externalBaselinePercent
+			$result.externalLoad.deviationFromBaselinePercent = $judged.deviationFromBaselinePercent
+			$result.externalLoad.isContaminated = $judged.isContaminated
+		}
+
+		$this.PerCount.Clear()
+		foreach ($cr in $countsAndResults) {
+			$this.AddCount($cr.count, $cr.results)
+		}
+		$this.ExternalLoadFinalized = $true
+	}
+
+	# Pools every verified renderer reading across every measured N into one
+	# figure - the primary per-widget number this harness checks against the
+	# budget (see the script's module doc for the caveat that this excludes a
+	# window's share of the shared browser/GPU/utility processes).
+	[psobject] PooledRendererStats() {
+		$readings = @($this.PerCount | Where-Object { $_.rendererStats } | ForEach-Object { $_.rendererStats.readings } | Where-Object { $_ })
+		return [pscustomobject]@{
+			private  = [RendererCostAnalyzer]::Summarize($readings, "privateMb")
+			cpu      = [RendererCostAnalyzer]::Summarize($readings, "cpuPercentOfOneCore")
+			readings = $readings
+		}
+	}
+
 	[psobject] Baseline() {
-		return $this.PerCount | Where-Object { $_.count -eq 0 } | Select-Object -First 1
+		return $this.PerCount | Where-Object { $_.count -eq 0 -and $_.measured -ne $false } | Select-Object -First 1
 	}
 
 	# The marginal (steady, per-added-widget) cost between each pair of
@@ -510,9 +1255,10 @@ class WidgetBudgetReport {
 	# per added widget; privateMarginal is $null, never 0, when private
 	# bytes is unknown on either side).
 	static [array] MarginalEntries([array]$perCount) {
-		$baseline = @($perCount | Where-Object { $_.count -eq 0 }) | Select-Object -First 1
+		$measured = @($perCount | Where-Object { $_.measured -ne $false })
+		$baseline = @($measured | Where-Object { $_.count -eq 0 }) | Select-Object -First 1
 		if (-not $baseline) { return @() }
-		$sorted = @($perCount | Where-Object { $_.count -gt 0 } | Sort-Object count)
+		$sorted = @($measured | Where-Object { $_.count -gt 0 } | Sort-Object count)
 		$entries = @()
 		$prev = $baseline
 		foreach ($entry in $sorted) {
@@ -538,8 +1284,15 @@ class WidgetBudgetReport {
 	[void] PrintAndBudgetCheck() {
 		$baseline = $this.Baseline()
 		[Logger]::Logger.LogDisplay("Results - kind=$($this.Kind) mode=$($this.Mode)", "Cyan")
+
+		foreach ($entry in ($this.PerCount | Where-Object { $_.measured -eq $false } | Sort-Object count)) {
+			[Logger]::Logger.Log(
+				"N=$($entry.count): NOT MEASURED - $($entry.cleanWindowCount) clean window(s) of $($entry.cleanWindowCount + $entry.dirtyWindowCount) after excluding $($entry.dirtyWindowCount) contaminated window(s)",
+				"Red")
+		}
+
 		if (-not $baseline) {
-			[Logger]::Logger.Log("no N=0 baseline was measured - cannot compute a per-widget delta", "Yellow")
+			[Logger]::Logger.Log("no N=0 baseline was measured (or it was excluded as not-measured) - cannot compute a per-widget delta", "Yellow")
 			return
 		}
 		$baselinePrivateText = if ($null -eq $baseline.privateMedian) { "unknown (no private-bytes data)" } else { "$($baseline.privateMedian) MB" }
@@ -547,9 +1300,46 @@ class WidgetBudgetReport {
 			"N=0 baseline: $($baseline.cpuMedian)% of one core, $baselinePrivateText private bytes, $($baseline.rssMedian) MB working set (info)",
 			"DarkGray")
 
+		# --- Primary metric: direct per-renderer measurement (defect 1) ---
+		[Logger]::Logger.LogDisplay("Per-renderer direct measurement (PRIMARY per-widget metric)", "Cyan")
+		[Logger]::Logger.Log(
+			"Caveat: a renderer's private bytes/CPU exclude its window's share of the shared browser/gpu-process/utility processes - this is the per-widget MARGINAL cost of one more widget (exactly what the <=80MB, <=1% budget means), not the whole app's cost.",
+			"DarkGray")
+		foreach ($entry in ($this.PerCount | Where-Object { $_.measured -ne $false } | Sort-Object count)) {
+			$rs = $entry.rendererStats
+			if (-not $rs -or $rs.private.count -eq 0) {
+				[Logger]::Logger.Log("N=$($entry.count): no verified renderer readings (see any renderer-count mismatch warnings above)", "Yellow")
+				continue
+			}
+			[Logger]::Logger.Log(
+				("N={0}: {1} renderer reading(s) - private {2} MB median ({3}-{4} MB range); CPU {5}% median ({6}-{7}% range)" -f `
+						$entry.count, $rs.private.count, $rs.private.median, $rs.private.min, $rs.private.max, `
+						$rs.cpu.median, $rs.cpu.min, $rs.cpu.max),
+				"DarkGray")
+		}
+
+		$pooled = $this.PooledRendererStats()
+		$pooledPrivatePass = $null
+		$pooledCpuPass = $null
+		if ($pooled.private.count -eq 0) {
+			[Logger]::Logger.Log("POOLED per-renderer figure: unknown - no verified renderer readings across any N. Never treat this as a pass.", "Red")
+		}
+		else {
+			$pooledPrivatePass = if ($pooled.private.median -le 80) { "PASS" } else { "FAIL" }
+			$pooledCpuPass = if ($pooled.cpu.median -le 1) { "PASS" } else { "FAIL" }
+			[Logger]::Logger.Log(
+				("POOLED per-renderer (n={0}): {1} MB private median ({2}-{3} MB range, budget <=80MB) -> {4}; {5}% CPU median ({6}-{7}% range, budget <=1%) -> {8}" -f `
+						$pooled.private.count, $pooled.private.median, $pooled.private.min, $pooled.private.max, $pooledPrivatePass, `
+						$pooled.cpu.median, $pooled.cpu.min, $pooled.cpu.max, $pooledCpuPass),
+				"Cyan")
+		}
+
+		# --- Cross-check: tree-difference marginal (carries shared-process noise) ---
+		[Logger]::Logger.LogDisplay("Tree-difference marginal (CROSS-CHECK only - carries shared-process noise, see the script's module doc)", "Cyan")
 		$marginals = [WidgetBudgetReport]::MarginalEntries($this.PerCount)
-		foreach ($entry in ($this.PerCount | Where-Object { $_.count -gt 0 } | Sort-Object count)) {
+		foreach ($entry in ($this.PerCount | Where-Object { $_.count -gt 0 -and $_.measured -ne $false } | Sort-Object count)) {
 			$marginal = $marginals | Where-Object { $_.count -eq $entry.count } | Select-Object -First 1
+			if (-not $marginal) { continue }
 
 			# Old (total(N)-total(0))/N division - kept as info only (it
 			# over-states the per-widget cost at low N because it still
@@ -566,16 +1356,20 @@ class WidgetBudgetReport {
 			}
 
 			if ($marginal.isSteady) {
-				# A clean per-widget number: both totals in the subtraction
-				# already include one full copy of the shared feed, so this
-				# is the marginal cost of one more widget - the budgeted
-				# metric per the user's decision - checked directly.
+				# Both totals in the subtraction already include one full
+				# copy of the shared feed, so this is a cross-check candidate
+				# for the marginal cost of one more widget - but see the
+				# module doc: at a low addedWidgets divisor this is noise-
+				# dominated by shared-process (browser/gpu-process/utility)
+				# movement, which is why the direct per-renderer figure above
+				# is now the primary number, not this one.
 				$cpuPass = if ($marginal.cpuMarginal -le 1) { "PASS" } else { "FAIL" }
 				if ($null -ne $marginal.privateMarginal) {
 					$privatePass = if ($marginal.privateMarginal -le 80) { "PASS" } else { "FAIL" }
 					$privateSummary = "$($marginal.privateMarginal) MB private/widget ($privatePass, budget <=80MB)"
 				}
 				else {
+					$privatePass = $null
 					$privateSummary = "unknown (no private-bytes data)"
 				}
 				[Logger]::Logger.Log(
@@ -583,6 +1377,17 @@ class WidgetBudgetReport {
 							$entry.count, $marginal.prevCount, $marginal.addedWidgets, $marginal.cpuMarginal, $cpuPass, $privateSummary, $marginal.rssMarginal, `
 							$cpuDivision, $privateDivisionText, $rssDivision),
 					"Green")
+
+				if ($null -ne $pooledCpuPass -and $cpuPass -ne $pooledCpuPass) {
+					[Logger]::Logger.Log(
+						"DISAGREEMENT: the pooled per-renderer CPU verdict is $pooledCpuPass but the N=$($marginal.prevCount)->N=$($marginal.count) tree-difference cross-check says $cpuPass ($($marginal.cpuMarginal)%/widget) - trust the pooled per-renderer figure, this cross-check carries shared-process noise",
+						"Yellow")
+				}
+				if ($null -ne $pooledPrivatePass -and $null -ne $privatePass -and $privatePass -ne $pooledPrivatePass) {
+					[Logger]::Logger.Log(
+						"DISAGREEMENT: the pooled per-renderer private-bytes verdict is $pooledPrivatePass but the N=$($marginal.prevCount)->N=$($marginal.count) tree-difference cross-check says $privatePass ($($marginal.privateMarginal) MB/widget) - trust the pooled per-renderer figure, this cross-check carries shared-process noise",
+						"Yellow")
+				}
 			}
 			else {
 				# First non-zero N: this delta from the baseline still
@@ -629,18 +1434,39 @@ class WidgetBudgetReport {
 		}
 	}
 
+	# Writes (or overwrites) one JSON file for this run. The path is chosen
+	# once, on the first call, and cached in $this.SavedPath so every later
+	# call - including the incremental flush after each N's AddCount and any
+	# on-failure flush from the script's top-level catch - lands on the same
+	# file instead of one timestamped file per N. `partial: true` unless the
+	# caller has set `$this.Complete = $true` (only once the whole run
+	# finishes successfully), so a run that failed mid-way is visibly
+	# incomplete rather than indistinguishable from a normal finished result.
 	[string] Save() {
-		$outDir = Join-Path $this.RepoRoot "target\perf\results"
-		New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-		$stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH-mm-ssZ")
-		$path = Join-Path $outDir "widget-perf-$($this.Kind)-$($this.Mode)-$stamp.json"
+		if (-not $this.SavedPath) {
+			$outDir = Join-Path $this.RepoRoot "target\perf\results"
+			New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+			$stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH-mm-ssZ")
+			$this.SavedPath = Join-Path $outDir "widget-perf-$($this.Kind)-$($this.Mode)-$stamp.json"
+		}
 		@{
-			machine  = $this.Machine
-			kind     = $this.Kind
-			mode     = $this.Mode
-			perCount = $this.PerCount
-		} | ConvertTo-Json -Depth 10 | Set-Content -Path $path -Encoding UTF8
-		return $path
+			machine                               = $this.Machine
+			kind                                  = $this.Kind
+			mode                                  = $this.Mode
+			externalLoadDeviationThresholdPercent = $this.ExternalLoadDeviationThresholdPercent
+			externalLoadAbsoluteCeilingPercent    = $this.ExternalLoadAbsoluteCeilingPercent
+			# Whether every window's externalLoad.isContaminated below is the
+			# run's final, baseline-relative decision (see
+			# FinalizeExternalLoadExclusions) or still the provisional,
+			# absolute-ceiling-only decision made as each window was captured
+			# - true only once the whole run has been sampled; a mid-run
+			# failure's flush leaves this false, and provisionalIsContaminated
+			# on each window equals isContaminated in that case.
+			externalLoadFinalized                 = $this.ExternalLoadFinalized
+			partial                               = (-not $this.Complete)
+			perCount                              = $this.PerCount
+		} | ConvertTo-Json -Depth 12 | Set-Content -Path $this.SavedPath -Encoding UTF8
+		return $this.SavedPath
 	}
 }
 
@@ -817,6 +1643,51 @@ class WebViewDevTools {
 	}
 }
 
+# Decides whether one "window found, IsWindowVisible false" observation is
+# confirmed proof the main window was hidden to the tray (WM_CLOSE handled by
+# `ui/src-tauri/src/tray.rs`'s close guard), or is instead the same transient
+# state Win32's own `DestroyWindow` produces on a real app quit: MSDN
+# documents that `DestroyWindow` hides a window (`ShowWindow(SW_HIDE)`)
+# *before* destroying it, so a window on its way out satisfies "handle still
+# exists, `IsWindowVisible` false" for a brief instant too. The old check
+# treated that single instant as proof, which is why a real app-quit bug
+# (2026-09-20) surfaced 30+ seconds later as a misleading "exited during the
+# sampling window" instead of being caught immediately at the hide step.
+#
+# Confirmed only when, after a short settle delay, the process is still
+# alive, the SAME window handle is still found for it, Win32 `IsWindow`
+# still reports that handle a valid (not-yet-destroyed) window, and it is
+# still not visible. A window merely hidden to the tray stays exactly that
+# way indefinitely; a window on its way out fails at least one of these
+# within the delay - most decisively `IsWindow`, since `DestroyWindow`
+# invalidates the handle the moment destruction actually completes, which a
+# hidden-but-alive window's handle never does. Pure decision over
+# already-captured booleans, so it is unit-testable without a live window -
+# see scripts/perf/tests/HideToTrayConfirmation.Tests.ps1.
+class HideToTrayConfirmation {
+	static [psobject] Evaluate(
+		[bool]$processAlive,
+		[bool]$windowFoundAgain,
+		[bool]$sameHandle,
+		[bool]$stillInvisible,
+		[bool]$isWindowValid
+	) {
+		if (-not $processAlive) {
+			return [pscustomobject]@{ confirmed = $false; reason = "the process exited during the settle delay - a real quit, not a hide to tray" }
+		}
+		if (-not $isWindowValid) {
+			return [pscustomobject]@{ confirmed = $false; reason = "Win32 IsWindow reports the handle is no longer a valid window - it was destroyed, not merely hidden to the tray (DestroyWindow hides a window before destroying it, which is exactly what this check exists to catch)" }
+		}
+		if (-not $windowFoundAgain -or -not $sameHandle) {
+			return [pscustomobject]@{ confirmed = $false; reason = "the main window could no longer be found by the same handle on re-check" }
+		}
+		if (-not $stillInvisible) {
+			return [pscustomobject]@{ confirmed = $false; reason = "the window became visible again on re-check" }
+		}
+		return [pscustomobject]@{ confirmed = $true; reason = $null }
+	}
+}
+
 #endregion Classes
 
 #region Native window hiding
@@ -852,6 +1723,11 @@ namespace ArcaneUplinkPerf {
 		[DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
 		[DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
 		[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+		// Whether hWnd is still a valid (not-yet-destroyed) window - the
+		// decisive signal [HideToTrayConfirmation] uses to tell "hidden to
+		// the tray" apart from "on its way out via DestroyWindow", which
+		// hides a window before invalidating its handle.
+		[DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
 
 		// Unowned, titled top-level windows of one process (GW_OWNER = 4).
 		public static List<TopLevelWindow> ForProcess(uint processId) {
@@ -889,17 +1765,27 @@ $script:MainWindowTitle = "Arcane Uplink"
 # every N > 0.
 $script:WM_CLOSE = 0x0010
 
+# How long a "window found, not visible" candidate must keep holding after
+# it is first observed before [HideToTrayConfirmation] trusts it (see that
+# class's own doc comment for why the raw observation alone is not proof).
+# 750ms is comfortably longer than DestroyWindow's own hide-then-destroy
+# sequence (which completes on the UI thread with no I/O in between) while
+# adding only one extra beat to the existing 300ms poll cadence below.
+$script:HideConfirmationSettleMs = 750
+
 # Enables close-to-tray over CDP ([WebViewDevTools]) and posts WM_CLOSE to
 # the main window so `ui/src-tauri/src/tray.rs`'s close guard hides it
 # instead of quitting the app. Returns $true once the window is confirmed
-# hidden (still present, IsWindowVisible false); $false if the main window
-# was never found or close-to-tray could not be enabled within
-# $TimeoutSeconds (the caller measures with the window as-is in that case).
-# Fails the whole script loudly - not just this function - if the process
-# exits after WM_CLOSE instead of hiding: that means close-to-tray reported
-# enabled but the guard did not actually fire, which would otherwise make
-# every subsequent N in this run silently measure a freshly relaunched
-# (never-hidden) window.
+# hidden - see [HideToTrayConfirmation] for what "confirmed" requires beyond
+# the raw "still present, IsWindowVisible false" observation; $false if the
+# main window was never found, close-to-tray could not be enabled, or no
+# candidate observation was ever confirmed within $TimeoutSeconds (the
+# caller measures with the window as-is in that case). Fails the whole
+# script loudly - not just this function - if the process exits (whether
+# right after WM_CLOSE or during a confirmation settle delay) instead of
+# staying hidden: that means close-to-tray reported enabled but the guard did
+# not actually fire, which would otherwise make every subsequent N in this
+# run silently measure a freshly relaunched (never-hidden) window.
 function Close-ArcaneUplinkWindowToTray([int]$ProcessId, [int]$TimeoutSeconds) {
 	Register-ArcaneUplinkPerfNative
 	$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -928,7 +1814,34 @@ function Close-ArcaneUplinkWindowToTray([int]$ProcessId, [int]$TimeoutSeconds) {
 		$stillMain = [ArcaneUplinkPerf.TopLevelWindows]::ForProcess([uint32]$ProcessId) |
 			Where-Object { $_.Title -ceq $script:MainWindowTitle } |
 			Select-Object -First 1
-		if ($stillMain -and -not $stillMain.Visible) { return $true }
+		if ($stillMain -and -not $stillMain.Visible) {
+			# Candidate observation only - see [HideToTrayConfirmation]'s own
+			# doc comment for why this exact condition is also satisfied for
+			# an instant by a window on its way out via DestroyWindow. Settle
+			# briefly, then require it to still hold before trusting it.
+			Start-Sleep -Milliseconds $script:HideConfirmationSettleMs
+			$processAlive = [bool](Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)
+			$isWindowValid = $processAlive -and [ArcaneUplinkPerf.TopLevelWindows]::IsWindow($stillMain.Handle)
+			$confirmMain = if ($processAlive) {
+				[ArcaneUplinkPerf.TopLevelWindows]::ForProcess([uint32]$ProcessId) |
+					Where-Object { $_.Title -ceq $script:MainWindowTitle } |
+					Select-Object -First 1
+			}
+			else {
+				$null
+			}
+			$windowFoundAgain = [bool]$confirmMain
+			$sameHandle = $windowFoundAgain -and ($confirmMain.Handle -eq $stillMain.Handle)
+			$stillInvisible = $windowFoundAgain -and -not $confirmMain.Visible
+
+			$confirmation = [HideToTrayConfirmation]::Evaluate($processAlive, $windowFoundAgain, $sameHandle, $stillInvisible, $isWindowValid)
+			if ($confirmation.confirmed) { return $true }
+
+			if (-not $processAlive) {
+				[ScriptControl]::StopOnFailure("uplink-ui (PID $ProcessId) exited while this script was confirming it had hidden to the tray - close-to-tray reported enabled but the close guard did not fire (see ui/src-tauri/src/tray.rs register_window_close_guard); this is exactly the DestroyWindow-hides-before-destroying race this confirmation step exists to catch, caught now instead of surfacing later as a misleading sampling-window failure")
+			}
+			[Logger]::Logger.Log("hide-to-tray candidate not confirmed ($($confirmation.reason)) - continuing to poll rather than trust a single observation", "Yellow")
+		}
 		Start-Sleep -Milliseconds 300
 	}
 	return $false
@@ -952,6 +1865,34 @@ try {
 	$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 	[Logger]::Logger.Log("Arcane Uplink - widget performance budget harness", "Cyan")
 
+	# Printed before anything else runs, so the operator can notice something
+	# genuinely heavy before waiting 8 minutes to find out it cost a window.
+	# A short two-second start/end diff of every process, reusing the same
+	# [ExternalLoadAnalyzer] the real sampling windows use. Deliberately
+	# checked only against -ExternalLoadAbsoluteCeilingPercent, not a
+	# baseline (there is no run yet to have one): a normal desktop's idle
+	# background apps (a tray widget engine, a chat client, a game launcher,
+	# an editor) commonly sum to a steady 10-20% of one core and are not
+	# something the operator needs to close - only something well past that,
+	# e.g. an active build or a large file operation, is worth flagging here.
+	# Honest limitation: this cannot see a heavy load that starts only after
+	# this 2-second probe, and if the machine stays uniformly loaded for the
+	# whole run afterwards, the run's own relative check cannot see it either
+	# (see [ExternalLoadAnalyzer]'s own doc comment) - a quiet-looking probe
+	# does not guarantee a clean run.
+	[Logger]::Logger.Log("checking for processes already burning CPU before this run starts...", "DarkGray")
+	$preflightStart = [ExternalProcessSampler]::CaptureAll()
+	Start-Sleep -Seconds 2
+	$preflightEnd = [ExternalProcessSampler]::CaptureAll()
+	$preflightRows = [ExternalLoadAnalyzer]::Diff($preflightStart, $preflightEnd, @($PID))
+	$preflightEval = [ExternalLoadAnalyzer]::Evaluate($preflightRows, 2.0)
+	if ($preflightEval.externalCpuPercentOfOneCore -gt $ExternalLoadAbsoluteCeilingPercent) {
+		$preflightOffenders = ($preflightEval.offendingProcesses | ForEach-Object { "$($_.name) ($($_.cpuPercentOfOneCore)%)" }) -join ", "
+		[Logger]::Logger.LogDisplay(
+			"WARNING: something is burning a lot of CPU right now - $($preflightEval.externalCpuPercentOfOneCore)% of one core ($preflightOffenders), above the $($ExternalLoadAbsoluteCeilingPercent)% absolute ceiling. A normal desktop's idle background apps are fine and will not invalidate a run - this only fires on genuinely heavy load (e.g. a build compiling). If it is transient, consider waiting for it to finish before starting an ~8-minute run; if it stays this heavy for the whole run, the run's own relative outlier check cannot see it either (a uniformly busy machine looks unremarkable compared to itself) - see scripts/perf/README.md's Contaminated windows section.",
+			"Yellow")
+	}
+
 	# Validated first, before touching a single process: a bad -Counts value
 	# (out of range, non-numeric, no 0 baseline) must never launch anything -
 	# see [WidgetCountsParser]'s own doc comment for the -File/-Command shapes
@@ -970,6 +1911,18 @@ try {
 				"pass -AllowVisibleMainWindow to measure with the main window visible anyway, understanding " + `
 				"every N's total (including the N=0 baseline) will include the visible-window cost instead " + `
 				"of the hidden-tray cost this harness otherwise measures")
+	}
+
+	# Refuse to start at all while an uplink-ui/Arcane Uplink process is
+	# already running - checked before touching a single process, same as
+	# the elevation check above. See [InstancePrecondition]'s own doc
+	# comment for why: this used to be the moment
+	# [WidgetProcessController]::StopUi force-killed that process without
+	# knowing whether it was this run's own.
+	$existingUi = @(Get-Process -Name ([UiProcessSampler]::HostNames) -ErrorAction SilentlyContinue)
+	$instanceCheck = [InstancePrecondition]::Evaluate($existingUi)
+	if ($instanceCheck.mustAbort) {
+		[ScriptControl]::StopOnFailure($instanceCheck.message)
 	}
 
 	if (-not $UiExe) {
@@ -1009,40 +1962,66 @@ try {
 	$machine.expectedFeedRoute = $feedRoute
 	$machine.elevated = [WidgetRunPreflight]::IsElevated()
 	$machine.allowVisibleMainWindow = [bool]$AllowVisibleMainWindow
+	$machine.agentStartFailed = $false
+	$machine.agentStartFailureReason = $null
 	[Logger]::Logger.Log("Machine: $($machine.cpuModel), $($machine.logicalCores) logical cores", "DarkGray")
 	[Logger]::Logger.Log("kind=$Kind mode=$Mode counts=$($parsedCounts -join ',') UiExe=$UiExe", "DarkGray")
 
 	$identifier = [UiProcessSampler]::Identifier
 	$appConfigDir = Join-Path $env:APPDATA $identifier
 	$widgetsJsonPath = Join-Path $appConfigDir "widgets.json"
+	$trayJsonPath = Join-Path $appConfigDir "tray.json"
 	[Logger]::Logger.Log("widgets config: $widgetsJsonPath", "DarkGray")
+	[Logger]::Logger.Log("tray settings: $trayJsonPath", "DarkGray")
 
 	$configWriter = [WidgetConfigWriter]::new($widgetsJsonPath)
 	$configWriter.Backup()
 
-	$agentDataDir = Join-Path $repoRoot "target\perf\widget-agent-data"
+	# The hide-to-tray step below persists close-to-tray to this file (see
+	# ui/src-tauri/src/tray_settings.rs and this script's own module doc,
+	# "Three operational defects") - backed up/restored with the identical
+	# guarantee widgets.json already gets, via the same [FileBackup] class.
+	$trayBackup = [FileBackup]::new($trayJsonPath, "tray.json")
+	$trayBackup.Backup()
+
+	# Freshly stamped every run - never a fixed, reused path - so a
+	# differently-versioned uplink-agent build never reopens another build's
+	# database (see [WidgetProcessController]::EnsureAgent's own doc
+	# comment). Deleted again by CleanupAgentData() once this run is done.
+	$agentDataDir = Join-Path $repoRoot "target\perf\widget-agent-data-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
 	$controller = [WidgetProcessController]::new($UiExe, $AgentExe, [bool]$SkipAgent, $agentDataDir)
 
-	$report = [WidgetBudgetReport]::new($repoRoot, $machine, $Kind, $Mode)
+	$report = [WidgetBudgetReport]::new($repoRoot, $machine, $Kind, $Mode, $ExternalLoadDeviationThresholdPercent, $ExternalLoadAbsoluteCeilingPercent)
 
 	try {
 		$controller.EnsureAgent()
+		$machine.agentStartFailed = $controller.AgentStartFailed
+		$machine.agentStartFailureReason = $controller.AgentStartFailureReason
 
 		foreach ($count in $parsedCounts) {
 			[Logger]::Logger.Log("--- N=$count ---", "Cyan")
 			$controller.StopUi()
 			$configWriter.WriteWidgets($Kind, $Mode, $count)
-			$controller.StartUi()
+			$launchedProcess = $controller.StartUi()
 
+			# Bind to the exact process this script just launched - never
+			# discover by name (see [UiProcessSampler]::BindToProcess's own
+			# doc comment for the defect this replaces). The 30s window here
+			# is not "wait for it to appear" (StartUi's -PassThru already
+			# gives the PID immediately) but "give a launch failure or an
+			# immediate single-instance-plugin exit time to show up" - see
+			# ui/src-tauri/src/lib.rs's tauri_plugin_single_instance.
 			$sampler = [UiProcessSampler]::new()
 			$discovered = $false
 			$deadline = (Get-Date).AddSeconds(30)
 			while ((Get-Date) -lt $deadline) {
-				if ($sampler.Discover()) { $discovered = $true; break }
+				if ($sampler.BindToProcess($launchedProcess)) { $discovered = $true; break }
 				Start-Sleep -Milliseconds 500
 			}
 			if (-not $discovered) {
-				[ScriptControl]::StopOnFailure("uplink-ui did not appear within 30s after launch (N=$count)")
+				$launchedProcess.Refresh()
+				$exitDetail = if ($launchedProcess.HasExited) { "exited with code $($launchedProcess.ExitCode)" } else { "is still running but never came up cleanly" }
+				[ScriptControl]::StopOnFailure("uplink-ui (PID $($launchedProcess.Id)) $exitDetail within 30s of launch (N=$count) - the up-front check above already ruled out another instance already running, so check for a launch failure (bad -UiExe, missing dependency) instead")
 			}
 
 			$hidden = Close-ArcaneUplinkWindowToTray $sampler.HostProcessId 30
@@ -1059,32 +2038,92 @@ try {
 			for ($i = 1; $i -le $Repeats; $i++) {
 				[Logger]::Logger.Log("N=$count window $i/$Repeats (${WindowSeconds}s)", "DarkGray")
 				$breakdownStart = [ProcessBreakdown]::Capture($sampler.HostProcessId, $identifier)
+				$externalStart = [ExternalProcessSampler]::CaptureAll()
 				$result = $sampler.SampleWindow($WindowSeconds)
 				if ($null -eq $result) {
-					[ScriptControl]::StopOnFailure("sampling window $i failed for N=$count (did the app exit?)")
+					# Distinguishes "the host exited" (with its exit code, if
+					# obtainable) from "sampling itself threw" - never the
+					# single guessed "did the app exit?" this replaced. See
+					# [SampleFailureClassifier]'s own doc comment.
+					$cause = if ($sampler.LastFailure) { $sampler.LastFailure.message } else { "unknown - SampleWindow returned `$null without recording why (this is a bug in SampleWindow itself, please report it)" }
+					[ScriptControl]::StopOnFailure("sampling window $i failed for N=$count - $cause")
 				}
 				$breakdownEnd = [ProcessBreakdown]::Capture($sampler.HostProcessId, $identifier)
+				$externalEnd = [ExternalProcessSampler]::CaptureAll()
 				$processes = [ProcessBreakdown]::Diff($breakdownStart, $breakdownEnd, $result.wallSeconds)
+
+				# Defect 2: this app's own tree (both ends, in case a
+				# renderer was born or exited mid-window) plus this script's
+				# own PowerShell process never count as "external" load.
+				$excludePids = @(@($breakdownStart.Keys) + @($breakdownEnd.Keys) + $PID | Select-Object -Unique)
+				$externalDiffRows = [ExternalLoadAnalyzer]::Diff($externalStart, $externalEnd, $excludePids)
+				$externalLoad = [ExternalLoadAnalyzer]::Evaluate($externalDiffRows, $result.wallSeconds)
+				# Provisional contamination decision only: this run's own
+				# baseline does not exist yet (it needs every window in the
+				# run - see [WidgetBudgetReport]::FinalizeExternalLoadExclusions,
+				# called once every N has been sampled), so only the absolute
+				# safety net applies here. `provisionalIsContaminated` is set
+				# once, here, and never touched again - the final judgment
+				# overwrites `isContaminated` below in place, leaving this
+				# field as the honest record of what was decided in-run (see
+				# the JSON's `externalLoadFinalized` flag for whether that
+				# overwrite has happened yet).
+				$provisionalIsContaminated = ($externalLoad.externalCpuPercentOfOneCore -gt $ExternalLoadAbsoluteCeilingPercent)
+				$externalLoad | Add-Member -NotePropertyName provisionalIsContaminated -NotePropertyValue $provisionalIsContaminated
+				$externalLoad | Add-Member -NotePropertyName isContaminated -NotePropertyValue $provisionalIsContaminated
+				$externalLoad | Add-Member -NotePropertyName baselineExternalCpuPercentOfOneCore -NotePropertyValue $null
+				$externalLoad | Add-Member -NotePropertyName deviationFromBaselinePercent -NotePropertyValue $null
+
+				# Defect 1: renderer-role rows are the direct per-widget
+				# measurement - see [RendererCostAnalyzer]'s own doc comment.
+				$rendererRows = [RendererCostAnalyzer]::RendererRows($processes)
+				$rendererCountOk = [RendererCostAnalyzer]::AssertExpectedRendererCount($rendererRows, $count, $i)
+				$rendererReadings = if ($rendererCountOk) { [RendererCostAnalyzer]::PerRendererReadings($rendererRows, $count) } else { @() }
+
 				$result | Add-Member -NotePropertyName processes -NotePropertyValue $processes
 				$result | Add-Member -NotePropertyName windows -NotePropertyValue (Get-ArcaneUplinkWindows $sampler.HostProcessId)
+				$result | Add-Member -NotePropertyName externalLoad -NotePropertyValue $externalLoad
+				$result | Add-Member -NotePropertyName rendererCountOk -NotePropertyValue $rendererCountOk
+				$result | Add-Member -NotePropertyName rendererReadings -NotePropertyValue $rendererReadings
 				foreach ($row in $processes) {
 					[Logger]::Logger.Log(("  {0,-40} pid {1,-6} {2,6}% CPU {3,7} MB RSS {4,7} MB private" -f $row.role, $row.pid, $row.cpuPercentOfOneCore, $row.rssMb, $row.privateMb), "DarkGray")
 				}
 				foreach ($window in $result.windows) {
 					[Logger]::Logger.Log(("  window '{0}' visible={1}" -f $window.title, $window.visible), "DarkGray")
 				}
+				if ($externalLoad.isContaminated) {
+					$offenderText = ($externalLoad.offendingProcesses | ForEach-Object { "$($_.name) ($($_.cpuPercentOfOneCore)%)" }) -join ", "
+					[Logger]::Logger.Log("  external load: $($externalLoad.externalCpuPercentOfOneCore)% of one core - ABOVE THE $($ExternalLoadAbsoluteCeilingPercent)% ABSOLUTE CEILING ($offenderText) - excluded regardless of this run's own baseline", "Red")
+				}
+				else {
+					[Logger]::Logger.Log("  external load: $($externalLoad.externalCpuPercentOfOneCore)% of one core (provisional - final exclusion is decided once every N in this run has been sampled, against this run's own baseline)", "DarkGray")
+				}
 				$results.Add($result)
 				[Logger]::Logger.Log(("N={0} window {1}: {2}% of one core, total RSS peak {3} MB, {4} webview process(es)" -f `
 							$count, $i, $result.cpuPercentOfOneCore, $result.peakTotalRssMb, $result.webviewProcessCount), "Green")
 			}
 			$report.AddCount($count, $results)
+			# Incremental flush: if a later N fails, everything measured so
+			# far is still on disk instead of lost with the run.
+			$report.Save() | Out-Null
 		}
 	}
 	finally {
 		$controller.StopUi()
 		$controller.StopAgent()
+		$controller.CleanupAgentData()
 	}
 
+	# Every N has now been sampled, so this run's own baseline external load
+	# exists and every window's provisional (absolute-ceiling-only)
+	# contamination flag can be re-judged against it - see
+	# [WidgetBudgetReport]::FinalizeExternalLoadExclusions's own doc comment.
+	# The medians/measured-status PrintAndBudgetCheck and the final Save()
+	# below report are this final decision, not the provisional one the
+	# incremental per-N flushes above carried.
+	$report.FinalizeExternalLoadExclusions()
+
+	$report.Complete = $true
 	$report.PrintAndBudgetCheck()
 	$jsonPath = $report.Save()
 	[Logger]::Logger.Log("JSON written to $jsonPath", "Green")
@@ -1092,10 +2131,17 @@ try {
 }
 catch {
 	[Logger]::Logger.LogDisplay("FAILURE: $($PSItem.ToString())", "Red")
+	# Flush whatever was measured before the failure - a partial run is
+	# still usable instead of losing every completed N.
+	if ($report) {
+		$partialPath = $report.Save()
+		[Logger]::Logger.Log("partial results (up to the failure) written to $partialPath", "Yellow")
+	}
 	Exit 1
 }
 finally {
 	if ($configWriter) { $configWriter.Restore() }
+	if ($trayBackup) { $trayBackup.Restore() }
 }
 
 #endregion Script Execution

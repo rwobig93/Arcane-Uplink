@@ -27,6 +27,9 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Timestamps for the host lifecycle log (`src/hostlog.rs`) - the same
+# workspace version the agent's logging already uses.
+time = { workspace = true }
 uplink-proto = { path = "../../crates/uplink-proto" }
 uplink-core = { path = "../../crates/uplink-core" }
 tokio = { workspace = true }

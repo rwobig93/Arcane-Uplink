@@ -63,6 +63,11 @@ export function isIpcCommandError(value: unknown): value is IpcCommandError {
 /** Mirrors `ui/src-tauri/src/tray.rs::TrayStatus`. */
 export interface TrayStatus {
   created: boolean;
+  /** The host's saved close-to-tray preference, loaded from `tray.json`
+   * before the first window can be closed. The host owns this value - the
+   * UI renders it rather than keeping a second copy (see
+   * `ui/src-tauri/src/tray_settings.rs`). */
+  closeToTrayEnabled: boolean;
 }
 
 /** Mirrors `ui/src-tauri/src/tray.rs::SetCloseToTrayResult`. */

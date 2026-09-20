@@ -47,7 +47,7 @@ function defaultIpcHandler(cmd: string): unknown {
     case "ipc_connection_status":
       return { state: "disconnected", lastError: null, retryInMs: 1000 };
     case "tray_status":
-      return { created: false };
+      return { created: false, closeToTrayEnabled: false };
     case "set_close_to_tray_enabled":
       return { applied: false };
     case "current_platform":

@@ -151,7 +151,72 @@ impl Xtask {
             self.cargo(&["test", "--workspace", "--all-features"])?;
         }
         self.pnpm(&["install", "--frozen-lockfile"])?;
-        self.pnpm(&["test", "--", "--run"])
+        self.pnpm(&["test", "--", "--run"])?;
+        self.test_perf_pester()
+    }
+
+    /// Runs scripts/perf/tests' Pester suite - the widget perf harness's pure
+    /// logic ([WidgetCountsParser], [RendererCostAnalyzer],
+    /// [ExternalLoadAnalyzer], [InstancePrecondition], [ProcessTreeWalker],
+    /// [SampleFailureClassifier], ...) unit-tested with no live process tree,
+    /// per scripts/perf/tests/PerfScriptClassLoader.psm1's own doc comment.
+    /// These specs previously ran only by hand - not from `cargo xtask test`
+    /// or CI - so a regression there could sit unnoticed; this wires them
+    /// into the same command everything else here runs from.
+    ///
+    /// Skips - prints why, returns `Ok(())`, never fails the suite - when no
+    /// PowerShell interpreter is found on PATH at all (`find_powershell`
+    /// tries `pwsh`, then Windows' built-in `powershell.exe`), which is the
+    /// normal case on Linux: this workspace also builds and tests in a Linux
+    /// Docker container (see `docker/**`) that has no PowerShell and has no
+    /// business treating that absence as a failure of Windows-only perf
+    /// scripts it was never going to run anyway.
+    /// `scripts/perf/tests/Run-PesterTests.ps1` itself additionally skips
+    /// (also exit 0) the one Windows-has-PowerShell-but-not-Pester case; see
+    /// that script's own doc comment. A genuine test failure inside the
+    /// suite still fails `cargo xtask test`, the same as any other step here.
+    fn test_perf_pester(&self) -> Result<()> {
+        let Some(powershell) = self.find_powershell() else {
+            eprintln!(
+                "xtask test: no PowerShell (pwsh or powershell.exe) found on PATH - skipping scripts/perf/tests (Windows-only perf harness specs)"
+            );
+            return Ok(());
+        };
+        let script = self
+            .repo_root
+            .join("scripts/perf/tests/Run-PesterTests.ps1")
+            .to_string_lossy()
+            .to_string();
+        self.run(
+            &powershell,
+            &["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &script],
+            &self.repo_root,
+        )
+    }
+
+    /// Finds a working PowerShell executable for `test_perf_pester` - `pwsh`
+    /// (PowerShell 7, cross-platform) first, then Windows' built-in
+    /// `powershell.exe` (Windows PowerShell 5.1, which is what
+    /// scripts/perf/tests' Pester specs are actually written against and run
+    /// under today - see Run-PesterTests.ps1's own doc comment). Spawns each
+    /// candidate with a trivial no-op command rather than just checking PATH
+    /// membership, so this also returns `None` if a `pwsh`/`powershell.exe`
+    /// name exists on PATH but cannot actually execute. Returns `None`
+    /// (never errors) when neither works, so the caller can skip gracefully
+    /// instead of failing the whole `cargo xtask test` run - expected on
+    /// Linux, which has neither.
+    fn find_powershell(&self) -> Option<String> {
+        for candidate in ["pwsh", "powershell.exe"] {
+            let spawned = Command::new(candidate)
+                .args(["-NoProfile", "-Command", "exit 0"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if spawned.is_ok() {
+                return Some(candidate.to_string());
+            }
+        }
+        None
     }
 
     fn lint(&self) -> Result<()> {

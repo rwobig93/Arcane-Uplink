@@ -293,10 +293,16 @@ impl WidgetManager {
                 Ok(effective) => {
                     self.lock().effective.insert(widget.id.clone(), effective);
                 }
-                Err(err) => eprintln!(
-                    "uplink-ui widgets: restoring widget '{}' failed: {err}",
-                    widget.id
-                ),
+                Err(err) => {
+                    crate::hostlog::host_log!(
+                        "widget: restoring widget '{}' failed: {err}",
+                        widget.id
+                    );
+                    eprintln!(
+                        "uplink-ui widgets: restoring widget '{}' failed: {err}",
+                        widget.id
+                    );
+                }
             }
         }
         self.changed();
