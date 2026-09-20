@@ -24,19 +24,40 @@ html.au-widget-document .au-theme-root {
   color: var(--au-color-text-primary);
   font-size: 0.8rem;
   user-select: none;
+  cursor: grab;
 }
 
-.au-widget-frame__handle {
+/* Title + close button, shown as an overlay on hover/focus rather than an always-on row, so tiles
+ * get almost the entire window height. The close button stays in the tab order (not display:none)
+ * so it's reachable with the keyboard even while visually hidden. */
+.au-widget-frame__overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 2px 6px;
-  cursor: grab;
+  padding: 1px 4px;
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--au-color-background-panel) 90%, transparent),
+    transparent
+  );
   color: var(--au-color-text-muted);
-  font-size: 0.7rem;
+  font-size: 0.65rem;
   letter-spacing: 0.04em;
   text-transform: uppercase;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.1s ease;
+}
+
+.au-widget-frame:hover .au-widget-frame__overlay,
+.au-widget-frame:focus-within .au-widget-frame__overlay {
+  opacity: 1;
 }
 
 .au-widget-frame__title {
@@ -46,6 +67,7 @@ html.au-widget-document .au-theme-root {
 }
 
 .au-widget-frame__close {
+  pointer-events: auto;
   border: none;
   background: none;
   color: inherit;
@@ -53,19 +75,13 @@ html.au-widget-document .au-theme-root {
   font-size: 0.9rem;
   line-height: 1;
   padding: 0 2px;
-  opacity: 0;
-}
-
-.au-widget-frame:hover .au-widget-frame__close,
-.au-widget-frame__close:focus-visible {
-  opacity: 1;
 }
 
 .au-widget-frame__body {
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  padding: 2px 8px 6px;
+  padding: 3px 5px;
 }
 
 .au-widget-frame__edge {

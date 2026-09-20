@@ -24,9 +24,13 @@ export interface WidgetFrameProps {
 }
 
 /**
- * Chrome for a frameless widget window: a drag handle, eight resize edges
- * and a close button. Closing only closes the window - the widget stays on
- * the Widgets page and can be reopened there.
+ * Chrome for a frameless widget window: the whole background is the drag
+ * handle (so tiles fill almost the entire window instead of a title bar),
+ * eight resize edges, and a close button (with the title) shown as a
+ * hover/focus overlay rather than an always-on row. The close button stays
+ * in the tab order so it's reachable without a mouse even though it's only
+ * visible on hover/focus. Closing only closes the window - the widget stays
+ * on the Widgets page and can be reopened there.
  */
 export function WidgetFrame({ title, children }: WidgetFrameProps) {
   const startDrag = (event: MouseEvent) => {
@@ -39,8 +43,8 @@ export function WidgetFrame({ title, children }: WidgetFrameProps) {
   };
 
   return (
-    <div className="au-widget-frame">
-      <div className="au-widget-frame__handle" onMouseDown={startDrag} aria-label={`Move ${title}`}>
+    <div className="au-widget-frame" onMouseDown={startDrag}>
+      <div className="au-widget-frame__overlay">
         <span className="au-widget-frame__title">{title}</span>
         <button
           type="button"

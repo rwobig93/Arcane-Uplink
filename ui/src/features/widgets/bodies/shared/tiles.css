@@ -1,6 +1,6 @@
 .au-widget-tiles {
   display: flex;
-  gap: 6px;
+  gap: 4px;
   height: 100%;
   min-height: 0;
   overflow: hidden;
@@ -19,9 +19,10 @@
   display: flex;
   flex: 1 1 0;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   min-width: 0;
-  padding: 4px 6px;
+  min-height: 0;
+  padding: 2px 4px;
   border: 1px solid var(--au-color-border-default);
   border-radius: 4px;
   background: color-mix(in srgb, var(--au-color-background-raised) 60%, transparent);
@@ -33,7 +34,7 @@
 
 .au-widget-tile--compact {
   min-width: 52px;
-  padding: 2px 4px;
+  padding: 1px 3px;
 }
 
 .au-widget-tile__label {
@@ -42,6 +43,14 @@
   font-size: 0.65rem;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+/* Clips the sparkline to the space between the label and value rows so it can never grow into
+ * either, regardless of the exact pixel height uPlot's ResizeObserver settles on - see
+ * `design/components/TimeSeries`'s auto-size floor. */
+.au-widget-tile__chart {
+  min-height: 0;
+  overflow: hidden;
 }
 
 .au-widget-tile__value {

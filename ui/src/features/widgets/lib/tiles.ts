@@ -1,4 +1,5 @@
 import type { generated } from "../../../app/ipc/pillars";
+import type { Theme } from "../../../design/tokens/themes";
 
 type ResourceSnapshot = generated.resources.ResourceSnapshot;
 
@@ -25,7 +26,11 @@ export interface TileWidgetSettings {
   tiles: string[] | null;
 }
 
-/** Theme CSS var per group, resolved by `ThemeProvider` - see `design/tokens/themes.ts`. */
+/** Theme CSS var per group, resolved by `ThemeProvider` - see `design/tokens/themes.ts`. Fine for
+ * DOM styles (e.g. the tile border), which the browser resolves against the element's computed
+ * style, but NOT for canvas drawing - `CanvasRenderingContext2D`/uPlot's `stroke` option never
+ * resolves `var(...)`, so an unresolved reference silently falls back to black. Use
+ * `tileGroupChartColor` for the sparkline's stroke instead. */
 const GROUP_COLOR_VARS: Record<TileGroup, string> = {
   cpu: "var(--au-color-accent-primary)",
   memory: "var(--au-color-accent-secondary)",
@@ -36,6 +41,24 @@ const GROUP_COLOR_VARS: Record<TileGroup, string> = {
 
 export function tileGroupColor(group: TileGroup): string {
   return GROUP_COLOR_VARS[group];
+}
+
+/** Same per-group colour as `tileGroupColor`, resolved to a concrete value from the active theme
+ * rather than a `var(...)` reference - required for the sparkline's canvas stroke (see the note
+ * above). Mirrors `GROUP_COLOR_VARS`' mapping 1:1. */
+export function tileGroupChartColor(group: TileGroup, theme: Theme): string {
+  switch (group) {
+    case "cpu":
+      return theme.colors.accent.primary;
+    case "memory":
+      return theme.colors.accent.secondary;
+    case "gpu":
+      return theme.colors.status.success;
+    case "network":
+      return theme.colors.status.info;
+    case "disk":
+      return theme.colors.status.warning;
+  }
 }
 
 function percent(value: number | null | undefined): string {

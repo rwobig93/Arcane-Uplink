@@ -15,10 +15,16 @@ export function BudgetSection({ openWidgets }: BudgetSectionProps) {
         {`${openWidgets} open ${noun}: estimated up to ${memoryMb} MB memory and ${cpuPct}% of one CPU core`}
       </p>
       <p className="au-widgets__hint">
-        {`Each widget is its own window, budgeted at ${WidgetBudget.MEMORY_MB_PER_WIDGET} MB and ` +
+        {`Each additional widget is its own window, budgeted at ${WidgetBudget.MEMORY_MB_PER_WIDGET} MB and ` +
           `${WidgetBudget.CPU_PCT_OF_ONE_CORE_PER_WIDGET}% of one core at a ` +
           `${WidgetBudget.UPDATE_INTERVAL_MS / 1000}s update, separate from the main window`}
       </p>
+      {openWidgets > 0 && (
+        <p className="au-widgets__hint">
+          {"Opening the first widget also starts a shared live-data feed - a one-time cost, " +
+            "not repeated per widget and not included in the estimate above"}
+        </p>
+      )}
     </Panel>
   );
 }

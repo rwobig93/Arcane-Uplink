@@ -60,7 +60,15 @@ using module '.\PerfCommon.psm1'
 
 .PARAMETER Counts
 	Widget counts to measure. Default 0, 1, 2, 4 (0 is the required
-	baseline the per-widget cost is measured against).
+	baseline the per-widget cost is measured against - every count must be
+	0-16, this is a budget harness, not a stress test). Accepts either a real
+	PowerShell array (`-Counts 0,1,2,4`, only from `-Command`/a PowerShell
+	prompt - see the EXAMPLE below) or the single comma-separated string
+	`-File` hands it (`-Counts 0,1,2,4` from an external shell); both are
+	parsed the same way by [WidgetCountsParser]::Parse. Do not pass a bare
+	comma list to `-File` expecting PowerShell's own array binding - that is
+	exactly the bug this parser exists to catch instead of silently
+	misreading as one number (see [WidgetCountsParser]'s own doc comment).
 
 .PARAMETER WindowSeconds
 	Length of each sampling window, once per N. Default 30 (shorter than
@@ -88,11 +96,23 @@ using module '.\PerfCommon.psm1'
 	Wait after launch/hide before sampling starts, so first-paint and
 	WebView2 subprocess spin-up are excluded from the window. Default 8.
 
+.PARAMETER AllowVisibleMainWindow
+	Measure with the main window visible instead of aborting when it cannot
+	be hidden to the tray. Off by default: without it, the script fails
+	loudly (before launching anything, if the shell is elevated - see the
+	.NOTES on why CDP cannot hide the window there; or mid-run, if
+	close-to-tray fails for any other reason) rather than silently measuring
+	a visible window and reporting numbers that do not match the hidden-tray
+	state this harness is meant to measure.
+
 .EXAMPLE
 	powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-WidgetPerf.ps1 -Kind full -Mode window
 
 .EXAMPLE
 	powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-WidgetPerf.ps1 -Kind compact-horizontal -Mode always-on-top -Counts 0,1,4 -Repeats 3
+
+.EXAMPLE
+	powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind full -Mode window -Counts 0,1,2,4 -Repeats 3"
 
 .NOTES
 	Author: Arcane Uplink contributors
@@ -120,7 +140,28 @@ using module '.\PerfCommon.psm1'
 	to the main window so the close guard itself decides to hide rather
 	than exit. If the process exits instead (no tray icon on this machine,
 	or the guard did not fire), the script fails loudly rather than
-	silently measuring a window the fix never applied to. Widget windows
+	silently measuring a window the fix never applied to.
+
+	**Elevated shells cannot use CDP this way - confirmed as WebView2's own
+	behavior, not a bug in this script.** The Chromium/WebView2 Runtime
+	(observed from Runtime 150 onward) deliberately ignores user-scoped CDP
+	overrides - including the WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+	environment variable this script sets - when the host process is
+	elevated (High Integrity Level): only an HKLM policy or the WebView2 API
+	itself are honored for an elevated host, as a hardening measure against
+	a lower-privileged env var reconfiguring a higher-privileged browser
+	process (see MicrosoftEdge/WebView2Feedback#5640 and #5718). So in an
+	elevated shell, [WebViewDevTools]::FindMainWindowWebSocketUrl never finds
+	a target - the port never opens - no matter how long the script waits;
+	a real run's "could not reach the app's IPC bridge over CDP within 30s"
+	failure in an elevated shell is this, not a slow race. Because this is a
+	knowable-in-advance condition, the script now checks
+	[WidgetRunPreflight]::IsElevated() before launching anything and aborts
+	immediately with this explanation unless -AllowVisibleMainWindow is
+	passed, instead of discovering it 30s into each of several measurement
+	windows the way the bad run did. Any other close-to-tray failure (e.g.
+	no tray icon on this machine) is still caught by the in-loop check and
+	aborts the same way - see the main script body. Widget windows
 	are unaffected either way: with the shipped default
 	`keepOpenWhenMainClosed: true`, `ui/src-tauri/src/widgets/manager.rs`'s
 	`main_hidden` is a no-op for widget visibility, and the per-widget
@@ -140,7 +181,7 @@ param(
 
 	[Parameter(Mandatory = $false)]
 	[ValidateNotNullOrEmpty()]
-	[int[]]$Counts = @(0, 1, 2, 4),
+	[string[]]$Counts = @("0,1,2,4"),
 
 	[Parameter(Mandatory = $false)]
 	[ValidateRange(5, 3600)]
@@ -161,10 +202,76 @@ param(
 
 	[Parameter(Mandatory = $false)]
 	[ValidateRange(0, 120)]
-	[int]$SettleSeconds = 8
+	[int]$SettleSeconds = 8,
+
+	[Parameter(Mandatory = $false)]
+	[switch]$AllowVisibleMainWindow
 )
 
 #region Classes
+
+# Parses -Counts into a sorted, deduped, validated [int[]] - pure and
+# argument-shape-agnostic, so it is unit-testable on its own (see
+# scripts/perf/README.md's "Counts parsing" note) and handles both ways
+# -Counts can arrive:
+#   - `-Command "& '...' -Counts 0,1,2,4"` (or typed at a PowerShell prompt):
+#     a real PowerShell array literal, bound to $Counts as several string
+#     elements ("0","1","2","4").
+#   - `-File Measure-WidgetPerf.ps1 -Counts 0,1,2,4` from an external shell:
+#     commas are not argument separators on a command line, so this arrives
+#     as one element, the literal string "0,1,2,4".
+# The bug this fixes: with $Counts typed [int[]], PowerShell's own numeric
+# coercion of that single "0,1,2,4" string read it as one thousands-grouped
+# number (124), not a four-element array - which is how a real run silently
+# opened 124 widget windows. Typing the parameter [string[]] instead (see
+# the param block) avoids that misparse for both call shapes, and this class
+# does the actual splitting/validation explicitly rather than leaving it to
+# implicit numeric coercion.
+class WidgetCountsParser {
+	static [int]$MinCount = 0
+	static [int]$MaxCount = 16
+
+	# $raw is whatever PowerShell bound -Counts to: one or more strings, each
+	# possibly itself comma-separated (the -File shape above). Every element
+	# is re-split on comma before validation, so both shapes normalise to the
+	# same flat token list.
+	static [int[]] Parse([string[]]$raw) {
+		$tokens = New-Object System.Collections.Generic.List[string]
+		foreach ($item in @($raw)) {
+			if ($null -eq $item) { continue }
+			foreach ($piece in ($item -split ",")) {
+				$trimmed = $piece.Trim()
+				if ($trimmed.Length -gt 0) { $tokens.Add($trimmed) }
+			}
+		}
+		if ($tokens.Count -eq 0) {
+			throw "-Counts gave no widget counts to measure"
+		}
+
+		$parsed = New-Object System.Collections.Generic.List[int]
+		foreach ($token in $tokens) {
+			$value = 0
+			$isInteger = [int]::TryParse(
+				$token,
+				[System.Globalization.NumberStyles]::None,
+				[System.Globalization.CultureInfo]::InvariantCulture,
+				[ref]$value)
+			if (-not $isInteger) {
+				throw "-Counts value '$token' is not a whole number - pass widget counts like 0,1,2,4"
+			}
+			if ($value -lt [WidgetCountsParser]::MinCount -or $value -gt [WidgetCountsParser]::MaxCount) {
+				throw "-Counts value $value is out of range - widget counts must be $([WidgetCountsParser]::MinCount)-$([WidgetCountsParser]::MaxCount) (this is a budget harness, not a stress test)"
+			}
+			$parsed.Add($value)
+		}
+
+		$unique = @($parsed | Sort-Object -Unique)
+		if ($unique -notcontains 0) {
+			throw "-Counts must include 0 (the required baseline every per-widget delta is measured against) - got $($unique -join ',')"
+		}
+		return $unique
+	}
+}
 
 # Default window sizes match each kind's `defaultSize` in
 # ui/src/features/widgets/registry/**/index.ts - not readable from Rust or
@@ -387,6 +494,47 @@ class WidgetBudgetReport {
 		return $this.PerCount | Where-Object { $_.count -eq 0 } | Select-Object -First 1
 	}
 
+	# The marginal (steady, per-added-widget) cost between each pair of
+	# consecutive *measured* counts, sorted ascending from the N=0 baseline -
+	# not the old (total(N)-total(0))/N division, which conflates the
+	# one-time shared-feed startup cost with the first widget's own cost
+	# (user decision, 2026-09-19: the feed is a one-time cost, reported
+	# separately, not charged to the first widget). A pure function of the
+	# `$perCount` list `AddCount` builds, so it is testable without a live
+	# process tree. Returns `@()` if there is no N=0 baseline.
+	#
+	# Each entry: count, prevCount, addedWidgets (count - prevCount),
+	# isSteady (prevCount -gt 0 - $false only for the first non-zero N, whose
+	# delta from the baseline still carries the feed startup and so is never
+	# budget-checked directly), cpuMarginal/rssMarginal/privateMarginal (all
+	# per added widget; privateMarginal is $null, never 0, when private
+	# bytes is unknown on either side).
+	static [array] MarginalEntries([array]$perCount) {
+		$baseline = @($perCount | Where-Object { $_.count -eq 0 }) | Select-Object -First 1
+		if (-not $baseline) { return @() }
+		$sorted = @($perCount | Where-Object { $_.count -gt 0 } | Sort-Object count)
+		$entries = @()
+		$prev = $baseline
+		foreach ($entry in $sorted) {
+			$addedWidgets = $entry.count - $prev.count
+			$privateMarginal = $null
+			if ($null -ne $entry.privateMedian -and $null -ne $prev.privateMedian) {
+				$privateMarginal = [math]::Round(($entry.privateMedian - $prev.privateMedian) / $addedWidgets, 1)
+			}
+			$entries += [pscustomobject]@{
+				count           = $entry.count
+				prevCount       = $prev.count
+				addedWidgets    = $addedWidgets
+				isSteady        = ($prev.count -gt 0)
+				cpuMarginal     = [math]::Round(($entry.cpuMedian - $prev.cpuMedian) / $addedWidgets, 3)
+				rssMarginal     = [math]::Round(($entry.rssMedian - $prev.rssMedian) / $addedWidgets, 1)
+				privateMarginal = $privateMarginal
+			}
+			$prev = $entry
+		}
+		return $entries
+	}
+
 	[void] PrintAndBudgetCheck() {
 		$baseline = $this.Baseline()
 		[Logger]::Logger.LogDisplay("Results - kind=$($this.Kind) mode=$($this.Mode)", "Cyan")
@@ -398,27 +546,86 @@ class WidgetBudgetReport {
 		[Logger]::Logger.Log(
 			"N=0 baseline: $($baseline.cpuMedian)% of one core, $baselinePrivateText private bytes, $($baseline.rssMedian) MB working set (info)",
 			"DarkGray")
+
+		$marginals = [WidgetBudgetReport]::MarginalEntries($this.PerCount)
 		foreach ($entry in ($this.PerCount | Where-Object { $_.count -gt 0 } | Sort-Object count)) {
-			$cpuPerWidget = [math]::Round(($entry.cpuMedian - $baseline.cpuMedian) / $entry.count, 3)
-			$rssPerWidget = [math]::Round(($entry.rssMedian - $baseline.rssMedian) / $entry.count, 1)
-			$cpuPass = if ($cpuPerWidget -le 1) { "PASS" } else { "FAIL" }
-			# Unknown private bytes (either side of the delta missing) must
-			# never resolve to a PASS or a FAIL - only "unknown" is printed.
+			$marginal = $marginals | Where-Object { $_.count -eq $entry.count } | Select-Object -First 1
+
+			# Old (total(N)-total(0))/N division - kept as info only (it
+			# over-states the per-widget cost at low N because it still
+			# carries the one-time feed startup, which is why it falls as N
+			# rises - see docs/performance/budget-verification.md).
+			$cpuDivision = [math]::Round(($entry.cpuMedian - $baseline.cpuMedian) / $entry.count, 3)
+			$rssDivision = [math]::Round(($entry.rssMedian - $baseline.rssMedian) / $entry.count, 1)
 			$privateDataKnown = ($null -ne $entry.privateMedian) -and ($null -ne $baseline.privateMedian)
-			if ($privateDataKnown) {
-				$privatePerWidget = [math]::Round(($entry.privateMedian - $baseline.privateMedian) / $entry.count, 1)
-				$privatePass = if ($privatePerWidget -le 80) { "PASS" } else { "FAIL" }
-				$totalPrivateText = "$($entry.privateMedian) MB private"
-				$privateSummary = "$privatePerWidget MB private bytes ($privatePass, budget <=80MB)"
+			$privateDivisionText = if ($privateDataKnown) {
+				"$([math]::Round(($entry.privateMedian - $baseline.privateMedian) / $entry.count, 1)) MB"
 			}
 			else {
-				$totalPrivateText = "unknown MB private"
-				$privateSummary = "unknown (no private-bytes data)"
+				"unknown"
 			}
-			[Logger]::Logger.Log(
-				("N={0}: total {1}% CPU / {2} / {3} MB working set -> per-widget {4}% CPU ({5}, budget <=1%), {6}, {7} MB working set (info only, not budgeted)" -f `
-						$entry.count, $entry.cpuMedian, $totalPrivateText, $entry.rssMedian, $cpuPerWidget, $cpuPass, $privateSummary, $rssPerWidget),
-				"Green")
+
+			if ($marginal.isSteady) {
+				# A clean per-widget number: both totals in the subtraction
+				# already include one full copy of the shared feed, so this
+				# is the marginal cost of one more widget - the budgeted
+				# metric per the user's decision - checked directly.
+				$cpuPass = if ($marginal.cpuMarginal -le 1) { "PASS" } else { "FAIL" }
+				if ($null -ne $marginal.privateMarginal) {
+					$privatePass = if ($marginal.privateMarginal -le 80) { "PASS" } else { "FAIL" }
+					$privateSummary = "$($marginal.privateMarginal) MB private/widget ($privatePass, budget <=80MB)"
+				}
+				else {
+					$privateSummary = "unknown (no private-bytes data)"
+				}
+				[Logger]::Logger.Log(
+					("N={0}: marginal vs N={1} (+{2} widget(s)) -> {3}% CPU/widget ({4}, budget <=1%), {5}, {6} MB working set/widget (info); old division (info only): {7}% CPU, {8} private, {9} MB working set" -f `
+							$entry.count, $marginal.prevCount, $marginal.addedWidgets, $marginal.cpuMarginal, $cpuPass, $privateSummary, $marginal.rssMarginal, `
+							$cpuDivision, $privateDivisionText, $rssDivision),
+					"Green")
+			}
+			else {
+				# First non-zero N: this delta from the baseline still
+				# carries the one-time feed startup cost, so it is not
+				# budget-checked as a per-widget number here - see the
+				# feed-startup line below, which isolates it using a later
+				# steady marginal when one is available.
+				$marginalPrivateText = if ($null -ne $marginal.privateMarginal) { "$($marginal.privateMarginal) MB" } else { "unknown" }
+				[Logger]::Logger.Log(
+					("N={0}: raw delta from baseline (+{1} widget(s), includes one-time feed startup - not budget-checked) -> {2}% CPU, {3} private, {4} MB working set; old division (info only): {5}% CPU, {6} private, {7} MB working set" -f `
+							$entry.count, $marginal.addedWidgets, $marginal.cpuMarginal, $marginalPrivateText, $marginal.rssMarginal, `
+							$cpuDivision, $privateDivisionText, $rssDivision),
+					"Yellow")
+			}
+		}
+
+		# One-time shared-feed startup cost (not charged to any single
+		# widget): the first non-zero N's raw delta from the baseline, minus
+		# what a steady per-widget marginal (from a later, already-widget-
+		# carrying pair) says that many widgets should have cost on their
+		# own - the remainder is the feed's once-per-run startup.
+		$firstNonZero = $marginals | Select-Object -First 1
+		$steadyReference = $marginals | Where-Object { $_.isSteady } | Select-Object -First 1
+		if ($firstNonZero) {
+			if ($steadyReference) {
+				$feedCpu = [math]::Round(($firstNonZero.cpuMarginal - $steadyReference.cpuMarginal) * $firstNonZero.addedWidgets, 3)
+				$feedRss = [math]::Round(($firstNonZero.rssMarginal - $steadyReference.rssMarginal) * $firstNonZero.addedWidgets, 1)
+				$feedPrivateText = if (($null -ne $firstNonZero.privateMarginal) -and ($null -ne $steadyReference.privateMarginal)) {
+					"$([math]::Round(($firstNonZero.privateMarginal - $steadyReference.privateMarginal) * $firstNonZero.addedWidgets, 1)) MB"
+				}
+				else {
+					"unknown (no private-bytes data)"
+				}
+				[Logger]::Logger.Log(
+					("One-time shared-feed startup (not charged to any single widget): {0}% CPU, {1} private, {2} MB working set - N={3}'s raw delta from baseline minus the N={4}-vs-N={5} steady per-widget marginal x {6} widget(s)" -f `
+							$feedCpu, $feedPrivateText, $feedRss, $firstNonZero.count, $steadyReference.count, $steadyReference.prevCount, $firstNonZero.addedWidgets),
+					"Cyan")
+			}
+			else {
+				[Logger]::Logger.Log(
+					"one-time shared-feed startup cost: not computable - only one non-baseline count (N=$($firstNonZero.count)) was measured, so there is no steady per-widget marginal to subtract from it. Add at least one more non-baseline -Counts value (e.g. 0,1,2) to separate it from the per-widget cost",
+					"Yellow")
+			}
 		}
 	}
 
@@ -708,7 +915,7 @@ function Close-ArcaneUplinkWindowToTray([int]$ProcessId, [int]$TimeoutSeconds) {
 
 	$remaining = [math]::Max(1, [int](($deadline - (Get-Date)).TotalSeconds))
 	if (-not [WebViewDevTools]::EnableCloseToTray($remaining)) {
-		[Logger]::Logger.Log("close-to-tray could not be enabled via CDP - skipping WM_CLOSE (it would quit the app instead of hiding it) and measuring with the main window as-is", "Yellow")
+		[Logger]::Logger.Log("close-to-tray could not be enabled via CDP - skipping WM_CLOSE (it would quit the app instead of hiding it)", "Yellow")
 		return $false
 	}
 
@@ -745,6 +952,26 @@ try {
 	$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 	[Logger]::Logger.Log("Arcane Uplink - widget performance budget harness", "Cyan")
 
+	# Validated first, before touching a single process: a bad -Counts value
+	# (out of range, non-numeric, no 0 baseline) must never launch anything -
+	# see [WidgetCountsParser]'s own doc comment for the -File/-Command shapes
+	# this handles and the misparse it replaces.
+	$parsedCounts = [WidgetCountsParser]::Parse($Counts)
+
+	if ([WidgetRunPreflight]::IsElevated() -and -not $AllowVisibleMainWindow) {
+		[ScriptControl]::StopOnFailure(
+			"this shell is elevated (Administrator) - the WebView2 Runtime ignores the " + `
+				"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS environment variable (and other user-scoped CDP " + `
+				"overrides) for an elevated host process, by design (MicrosoftEdge/WebView2Feedback#5640, " + `
+				"#5718) - only an HKLM policy or the WebView2 API are honored elevated, so this script's " + `
+				"close-to-tray step can never reach the app over CDP here and every N would silently " + `
+				"measure the main window visible instead of hidden. Run from a non-elevated shell (the " + `
+				"agent route trusts a non-elevated console agent in a debug build - see -SkipAgent), or " + `
+				"pass -AllowVisibleMainWindow to measure with the main window visible anyway, understanding " + `
+				"every N's total (including the N=0 baseline) will include the visible-window cost instead " + `
+				"of the hidden-tray cost this harness otherwise measures")
+	}
+
 	if (-not $UiExe) {
 		$release = Join-Path $repoRoot "target\release\uplink-ui.exe"
 		$debug = Join-Path $repoRoot "target\debug\uplink-ui.exe"
@@ -780,8 +1007,10 @@ try {
 	$machine = [MachineState]::Capture()
 	$machine.frontendSource = $frontendSource
 	$machine.expectedFeedRoute = $feedRoute
+	$machine.elevated = [WidgetRunPreflight]::IsElevated()
+	$machine.allowVisibleMainWindow = [bool]$AllowVisibleMainWindow
 	[Logger]::Logger.Log("Machine: $($machine.cpuModel), $($machine.logicalCores) logical cores", "DarkGray")
-	[Logger]::Logger.Log("kind=$Kind mode=$Mode counts=$($Counts -join ',') UiExe=$UiExe", "DarkGray")
+	[Logger]::Logger.Log("kind=$Kind mode=$Mode counts=$($parsedCounts -join ',') UiExe=$UiExe", "DarkGray")
 
 	$identifier = [UiProcessSampler]::Identifier
 	$appConfigDir = Join-Path $env:APPDATA $identifier
@@ -799,7 +1028,7 @@ try {
 	try {
 		$controller.EnsureAgent()
 
-		foreach ($count in ($Counts | Sort-Object)) {
+		foreach ($count in $parsedCounts) {
 			[Logger]::Logger.Log("--- N=$count ---", "Cyan")
 			$controller.StopUi()
 			$configWriter.WriteWidgets($Kind, $Mode, $count)
@@ -818,7 +1047,10 @@ try {
 
 			$hidden = Close-ArcaneUplinkWindowToTray $sampler.HostProcessId 30
 			if (-not $hidden) {
-				[Logger]::Logger.Log("could not hide the main window via close-to-tray within 30s - measuring with it as-is", "Yellow")
+				if (-not $AllowVisibleMainWindow) {
+					[ScriptControl]::StopOnFailure("could not hide the main window via close-to-tray within 30s (N=$count) - aborting instead of silently measuring it visible (see the .NOTES on WebView2/CDP and elevation for the likely cause). Pass -AllowVisibleMainWindow to measure with it visible anyway")
+				}
+				[Logger]::Logger.Log("could not hide the main window via close-to-tray within 30s (N=$count) - -AllowVisibleMainWindow was passed, so measuring with it visible as requested", "Yellow")
 			}
 
 			Start-Sleep -Seconds $SettleSeconds

@@ -2,7 +2,7 @@ import { act, render, screen } from "@testing-library/react";
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { generated } from "../../../app/ipc/pillars";
 import { standaloneRoutes } from "../../../app/routes";
@@ -10,6 +10,24 @@ import type { WidgetFeedMessage, WidgetView } from "../lib/types";
 import { EVENT_WIDGET_FEED } from "../lib/widgetsClient";
 
 type ResourceSnapshot = generated.resources.ResourceSnapshot;
+
+/**
+ * Counts renders of the window chrome (drag handle, close button, eight
+ * resize edges) so a test can prove a feed tick no longer reconciles it -
+ * item 8-2's `WidgetFeedBody` split. The real component is still rendered,
+ * so the rest of this file's assertions keep working.
+ */
+let frameRenders = 0;
+
+vi.mock("./WidgetFrame", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./WidgetFrame")>();
+  return {
+    WidgetFrame: (props: Parameters<typeof actual.WidgetFrame>[0]) => {
+      frameRenders += 1;
+      return actual.WidgetFrame(props);
+    },
+  };
+});
 
 const WIDGET: WidgetView = {
   id: "w1",
@@ -131,6 +149,20 @@ describe("WidgetHost", () => {
     await screen.findByText("CPU");
     expect(screen.queryByRole("navigation", { name: "Primary" })).toBeNull();
     expect(screen.getByRole("button", { name: "Close widget" })).toBeInTheDocument();
+  });
+
+  it("re-renders only the body on a feed tick, not the window chrome", async () => {
+    mockHost({ widget: WIDGET, latest: snapshotMessage(12) });
+    renderHost();
+    await screen.findByText("12%");
+    const before = frameRenders;
+
+    await act(() => emit(EVENT_WIDGET_FEED, snapshotMessage(55)));
+    await screen.findByText("55%");
+    await act(() => emit(EVENT_WIDGET_FEED, snapshotMessage(56)));
+    await screen.findByText("56%");
+
+    expect(frameRenders).toBe(before);
   });
 
   it("reports unknown widgets and unknown types", async () => {

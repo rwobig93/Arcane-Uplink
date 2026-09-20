@@ -8,8 +8,8 @@ import { ThemeProvider } from "../../../design/theme/ThemeProvider";
 import { useUiStore } from "../../../app/store/uiStore";
 import { useSharedUiStore } from "../hooks/useSharedUiStore";
 import { useWidgetConfig } from "../hooks/useWidgetConfig";
-import { useWidgetFeed } from "../hooks/useWidgetFeed";
 import { widgetTypes } from "../registry";
+import { WidgetFeedBody } from "./WidgetFeedBody";
 import { WidgetFrame } from "./WidgetFrame";
 import "../widgets.css";
 
@@ -18,13 +18,14 @@ const DOCUMENT_CLASS = "au-widget-document";
 /**
  * `/widget/:id` - the content of one `widget-<id>` window. Mounted outside
  * the app shell (no titlebar, sidebar or ambient effects layer) to keep each
- * widget within its own budget; data comes only from the shared broadcast.
+ * widget within its own budget; data comes only from the shared broadcast,
+ * which `WidgetFeedBody` subscribes to below the frame so a tick never
+ * re-renders this component or the frame chrome.
  */
 export default function WidgetHost() {
   const { id } = useParams();
   const themeId = useUiStore((s) => s.themeId);
   const config = useWidgetConfig(id);
-  const feed = useWidgetFeed();
   useSharedUiStore();
 
   // Lets the transparent window show through the page background.
@@ -43,7 +44,7 @@ export default function WidgetHost() {
     const type = widgetTypes.get(config.widget.kind);
     if (type) {
       title = type.label;
-      content = <type.Body widget={config.widget} feed={feed} />;
+      content = <WidgetFeedBody widget={config.widget} Body={type.Body} />;
     } else {
       content = (
         <p className="au-widget-host__message">Unknown widget type "{config.widget.kind}"</p>
@@ -54,14 +55,7 @@ export default function WidgetHost() {
   return (
     <ThemeProvider themeId={themeId}>
       <div className="au-widget-host">
-        <WidgetFrame title={title}>
-          {feed.problem && (
-            <p className="au-widget-host__problem" role="status">
-              {feed.problem}
-            </p>
-          )}
-          {content}
-        </WidgetFrame>
+        <WidgetFrame title={title}>{content}</WidgetFrame>
       </div>
     </ThemeProvider>
   );

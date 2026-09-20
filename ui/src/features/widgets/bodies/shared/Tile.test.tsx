@@ -2,7 +2,8 @@ import { render } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { ThemeProvider } from "../../../../design";
-import type { TileValue } from "../../lib/tiles";
+import { themes } from "../../../../design/tokens/themes";
+import { tileGroupChartColor, type TileValue } from "../../lib/tiles";
 import { Tile } from "./Tile";
 
 /**
@@ -24,20 +25,32 @@ vi.stubGlobal("ResizeObserver", FakeResizeObserver);
  * uPlot the same way `TimelineChart.test.tsx` does.
  */
 let constructCount = 0;
+let setDataCount = 0;
+type CapturedUPlotOpts = { series: Array<{ stroke?: string }> };
+let lastOpts: CapturedUPlotOpts | null = null;
 
 vi.mock("uplot", () => {
   class MockUPlot {
     static paths = { bars: () => () => {} };
     static pxRatio = 1;
-    constructor() {
+    constructor(opts: CapturedUPlotOpts) {
       constructCount += 1;
+      lastOpts = opts;
     }
-    setData(): void {}
+    setData(): void {
+      setDataCount += 1;
+    }
     setSize(): void {}
     destroy(): void {}
   }
   return { default: MockUPlot };
 });
+
+/** A function call's return type is never narrowed by the caller, unlike a bare variable read -
+ * avoids TS incorrectly treating `lastOpts` as permanently `null` after the reset below. */
+function currentOpts(): CapturedUPlotOpts | null {
+  return lastOpts;
+}
 
 function tile(overrides: Partial<TileValue> = {}): TileValue {
   return {
@@ -80,4 +93,72 @@ describe("Tile", () => {
 
     expect(constructCount).toBe(1);
   });
+
+  it("does not redraw the chart when a render brings no new reading", () => {
+    const { rerender } = render(
+      <ThemeProvider>
+        <Tile tile={tile({ raw: 10 })} ts={1_000} size="full" />
+      </ThemeProvider>,
+    );
+    rerender(
+      <ThemeProvider>
+        <Tile tile={tile({ raw: 20 })} ts={2_000} size="full" />
+      </ThemeProvider>,
+    );
+    setDataCount = 0;
+
+    // Same snapshot timestamp and reading, re-rendered for some other reason
+    // (a config push, the problem banner appearing): the sparkline window has
+    // not moved, so uPlot must not be handed new data - item 8-2.
+    rerender(
+      <ThemeProvider>
+        <Tile tile={tile({ raw: 20 })} ts={2_000} size="full" />
+      </ThemeProvider>,
+    );
+    expect(setDataCount).toBe(0);
+
+    rerender(
+      <ThemeProvider>
+        <Tile tile={tile({ raw: 30 })} ts={3_000} size="full" />
+      </ThemeProvider>,
+    );
+    expect(setDataCount).toBe(1);
+  });
+
+  it("keeps the value outside the chart element so the two can never overlap", () => {
+    const { container } = render(
+      <ThemeProvider>
+        <Tile tile={tile()} ts={1_000} size="full" />
+      </ThemeProvider>,
+    );
+    const chart = container.querySelector(".au-widget-tile__chart");
+    const value = container.querySelector(".au-widget-tile__value");
+    expect(chart).not.toBeNull();
+    expect(value).not.toBeNull();
+    expect(chart?.contains(value)).toBe(false);
+  });
+
+  it.each(Object.keys(themes) as Array<keyof typeof themes>)(
+    "gives the chart a resolved theme colour, not the border's CSS var, in the %s theme",
+    (themeId) => {
+      lastOpts = null;
+      const { rerender } = render(
+        <ThemeProvider themeId={themeId}>
+          <Tile tile={tile({ raw: 10 })} ts={1_000} size="full" />
+        </ThemeProvider>,
+      );
+      // The chart only mounts once the sparkline has >= 2 points - see the first test above.
+      rerender(
+        <ThemeProvider themeId={themeId}>
+          <Tile tile={tile({ raw: 20 })} ts={2_000} size="full" />
+        </ThemeProvider>,
+      );
+
+      const stroke = currentOpts()?.series[1]?.stroke;
+      // `CanvasRenderingContext2D`/uPlot's `stroke` never resolves `var(...)` - passing one
+      // through silently draws in black, which was the user-reported bug.
+      expect(stroke).not.toMatch(/^var\(/);
+      expect(stroke).toBe(tileGroupChartColor("cpu", themes[themeId]));
+    },
+  );
 });

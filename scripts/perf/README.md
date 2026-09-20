@@ -131,11 +131,30 @@ visible (`windows`), so a cost can be attributed to the host, the renderer or th
 process. Private bytes is what the memory budget is measured against (see below), not
 working-set RSS.
 
-Pass `-Counts` as a real PowerShell array (inside a `-Command` script block, as above,
-or typed directly at a PowerShell prompt) - `-File scripts/perf/Measure-WidgetPerf.ps1
--Counts 0,1,2,4` from an external shell hands PowerShell the literal string `"0,1,2,4"`,
-which its numeric coercion reads as one thousands-grouped number (`124`), not a
-four-element array.
+`-Counts` accepts either invocation shape and is parsed the same way for both by
+`[WidgetCountsParser]::Parse` (`scripts/perf/Measure-WidgetPerf.ps1`):
+
+```powershell
+# -Command (or typed directly at a PowerShell prompt): a real array literal
+powershell -ExecutionPolicy Bypass -Command "& 'scripts/perf/Measure-WidgetPerf.ps1' -Kind full -Mode window -Counts 0,1,2,4 -Repeats 3"
+
+# -File (an external shell invocation): the same 0,1,2,4 works too now - it
+# is parsed as a comma-separated string, not left to PowerShell's own array
+# binding for an [int[]] parameter
+powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-WidgetPerf.ps1 -Kind full -Mode window -Counts 0,1,2,4 -Repeats 3
+```
+
+Historically, `-File`'s shape (`-Counts 0,1,2,4` arrives as the single literal string
+`"0,1,2,4"`, since commas are not argument separators on a command line) broke a
+`[int[]]$Counts` parameter: PowerShell's own numeric coercion read that string as one
+thousands-grouped number (`124`), not a four-element array, and a real run silently
+opened 124 widget windows (130 WebView2 processes, ~12 GB RSS) before failing later for
+an unrelated reason. `-Counts` is now typed `[string[]]`, and `[WidgetCountsParser]::Parse`
+explicitly re-splits every element on comma, trims, validates each is a whole number
+**0-16** (this is a budget harness, not a stress test - a bad value is rejected before
+anything launches), dedupes and sorts, and requires a `0` baseline to be present (every
+per-widget number is measured against it) - both shapes above land on the same validated
+`[int[]]`.
 
 For each widget count N it backs up the real `<app config dir>/widgets.json`
 (`ui/src-tauri/src/widgets/config.rs`), writes N widgets of `-Kind`/`-Mode`, restarts
@@ -143,18 +162,45 @@ For each widget count N it backs up the real `<app config dir>/widgets.json`
 WebView2 `SetIsVisible` fix only applies there - a raw `ShowWindow(SW_HIDE)` would bypass
 it): it enables close-to-tray over WebView2's CDP debugging port, then posts `WM_CLOSE`
 to the window so `ui/src-tauri/src/tray.rs`'s close guard hides it, failing loudly if the
-app exits instead (see the script's `.NOTES`). It then samples the whole process tree's
-total CPU, private bytes and working set,
-and reports `(total(N) - total(0)) / N` as the per-widget cost against the
-80MB/1%-of-one-core budget (`docs/performance/budget-verification.md`'s "Widget budget"
-section). Private bytes (each process's own memory, summed across the host and every
-WebView2 process) is the pass/fail metric; working-set RSS is printed alongside as
-information only, because WebView2 shares its browser/GPU processes' working set across
-every window in the same app, so an amortised RSS number is not attributable to one
-widget the way private bytes is. The operator's original `widgets.json` is always
-restored afterwards, and every process this script starts (`uplink-ui`, its WebView2
-children, and a scratch agent if it started one) is stopped before it exits, including
-on failure.
+app exits instead (see the script's `.NOTES`). **An elevated (Administrator) shell cannot
+use this path at all** - the WebView2 Runtime (observed from Runtime 150 onward)
+deliberately ignores the `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` environment variable this
+script sets (and other user-scoped CDP overrides) for an elevated host process, by design
+(MicrosoftEdge/WebView2Feedback#5640, #5718) - not a bug in this script. The script checks
+for elevation before launching anything and aborts immediately with that explanation, and
+also aborts if close-to-tray fails for any other reason mid-run, rather than silently
+falling back to measuring with the main window visible the way a real run once did (it
+also printed "no N=0 baseline was measured" at the end of that run, because the count
+misparse above meant N=0 was never one of the 124 windows it opened). Pass
+`-AllowVisibleMainWindow` to measure with the main window visible on purpose instead of
+aborting - every N's numbers (including the N=0 baseline) will then include the
+visible-window cost, not the hidden-tray cost this harness otherwise measures.
+
+It then samples the whole process tree's total CPU, private bytes and working set per N,
+and reports two separate numbers per the widget budget's shared-feed-vs-per-widget split
+(user decision, 2026-09-19; see `docs/performance/budget-verification.md`'s "Widget
+budget" section):
+
+- **Marginal per-widget cost** - `(total(N) - total(prevN)) / (N - prevN)` against the
+  previous *measured*, already-nonzero N (e.g. N=2 against N=1, N=4 against N=2) - this is
+  the budgeted per-widget number (<=80MB private bytes, <=1% of one core), because both
+  totals in the subtraction already include one running copy of the widgets' shared
+  once-per-second feed.
+- **One-time shared-feed startup cost** - the first non-baseline N's raw delta from N=0,
+  minus what the marginal above says that many widgets should have cost on their own. Not
+  charged to any single widget's budget, reported separately. Needs at least two
+  non-baseline counts (so a marginal exists to subtract) - with only one, the script says
+  so rather than guessing.
+
+The old `(total(N) - total(0)) / N` division is still printed alongside, labelled info
+only - it over-states the per-widget cost at low N because it still carries the one-time
+feed startup (which is also why it visibly falls as N rises in every real measurement
+taken so far). Private bytes is the pass/fail metric; working-set RSS is printed alongside
+as information only, because WebView2 shares its browser/GPU processes' working set across
+every window in the same app, so an amortised RSS number is not attributable to one widget
+the way private bytes is. The operator's original `widgets.json` is always restored
+afterwards, and every process this script starts (`uplink-ui`, its WebView2 children, and
+a scratch agent if it started one) is stopped before it exits, including on failure.
 
 `-Kind` is `full`, `compact-horizontal` or `compact-vertical`
 (`ui/src/features/widgets/registry/`); `-Mode` is `window`, `always-on-top` or

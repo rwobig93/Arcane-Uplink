@@ -48,10 +48,12 @@ function paletteFromTheme(theme: ReturnType<typeof useTheme>["theme"]) {
  * see `pointCountFromPixelWidth` for sizing a data source to the chart's
  * actual rendered width.
  */
+const DEFAULT_HEIGHT = 160;
+
 export function TimeSeries({
   data,
   series,
-  height = 160,
+  height,
   showLegend = false,
   showAxes = false,
   empty,
@@ -60,6 +62,7 @@ export function TimeSeries({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const uplotRef = useRef<uPlot | null>(null);
   const { theme } = useTheme();
+  const chartHeight = height ?? DEFAULT_HEIGHT;
 
   useEffect(() => {
     const host = hostRef.current;
@@ -70,7 +73,7 @@ export function TimeSeries({
 
     const opts: uPlot.Options = {
       width: host.clientWidth || 300,
-      height,
+      height: chartHeight,
       pxAlign: false,
       cursor: { show: !showLegend ? false : true },
       legend: { show: showLegend },
@@ -90,9 +93,16 @@ export function TimeSeries({
     const u = new uPlot(opts, data, host);
     uplotRef.current = u;
 
+    // Callers that omit `height` render into a container that grows to fill
+    // available space, so a transient near-zero measurement during layout
+    // gets a sane floor. Callers with an explicit height below that floor
+    // (e.g. widget tiles at 18/32px) are honoured exactly - forcing the
+    // canvas taller than the space they asked for would draw past it and
+    // overlap whatever sits below.
+    const minHeight = height ?? 50;
     const ro = new ResizeObserver(() => {
       const rect = host.getBoundingClientRect();
-      u.setSize({ width: Math.max(50, rect.width), height: Math.max(50, rect.height) });
+      u.setSize({ width: Math.max(50, rect.width), height: Math.max(minHeight, rect.height) });
     });
     ro.observe(host);
 
@@ -104,7 +114,7 @@ export function TimeSeries({
     // Series definitions (labels/colours/theme) determine chart chrome and
     // require a full rebuild; `data` updates are pushed via the effect below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [theme.id, series, height, showLegend, showAxes, empty]);
+  }, [theme.id, series, height, chartHeight, showLegend, showAxes, empty]);
 
   useEffect(() => {
     uplotRef.current?.setData(data);
@@ -112,11 +122,11 @@ export function TimeSeries({
 
   if (empty) {
     return (
-      <div className="au-time-series au-time-series--empty" style={{ height }}>
+      <div className="au-time-series au-time-series--empty" style={{ height: chartHeight }}>
         {emptyMessage}
       </div>
     );
   }
 
-  return <div className="au-time-series" ref={hostRef} style={{ height }} />;
+  return <div className="au-time-series" ref={hostRef} style={{ height: chartHeight }} />;
 }
