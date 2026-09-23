@@ -15,6 +15,8 @@ mod notifications;
 mod platform;
 mod tray;
 mod tray_settings;
+#[cfg(windows)]
+mod update_exit;
 mod webview_visibility;
 mod widgets;
 
@@ -55,6 +57,7 @@ pub fn run() {
             widgets::setup(app)?;
             tray::setup(app)?;
             notifications::setup(app);
+            reveal_main_window_unless_staying_hidden(app);
             let mut labels: Vec<String> = app.webview_windows().into_keys().collect();
             labels.sort();
             host_log!("host: setup complete, windows=[{}]", labels.join(", "));
@@ -85,6 +88,32 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(log_run_event);
+}
+
+/// The `main` window starts `visible: false` (see `tauri.conf.json`) so it
+/// never paints before this decides whether to show it - item 13-4. Runs
+/// after [`tray::setup`], which is where the "stay hidden across this
+/// relaunch" flag `update_exit` wrote is consumed and where tray-icon
+/// availability is known.
+fn reveal_main_window_unless_staying_hidden(app: &mut tauri::App) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let (stay_hidden, tray_created) = {
+        let state = app.state::<tray::TrayState>();
+        (
+            state.settings().take_hidden_at_update_exit(),
+            state.created(),
+        )
+    };
+
+    if tray::should_show_main_window_at_startup(stay_hidden, tray_created) {
+        webview_visibility::WindowVisibility::show(&window);
+        widgets::on_main_shown(app.handle());
+    } else {
+        host_log!("startup: staying hidden to tray after an update relaunch");
+        widgets::on_main_hidden(app.handle());
+    }
 }
 
 /// Records the event-loop lifecycle so a shutdown is always attributable

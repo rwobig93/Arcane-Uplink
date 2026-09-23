@@ -12,6 +12,8 @@ Commands:
   service      Run under the service manager (Windows SCM / systemd Type=notify)
   install      Windows: install the agent as a LocalSystem service (elevated)
   uninstall    Windows: stop and remove the agent service (elevated)
+  update-helper  Linux: install the staged, verified update (root; run only by
+               arcane-uplink-update.service)
   help         Show this help
 
 Options (console/service):
@@ -38,8 +40,12 @@ pub struct RunOptions {
 pub enum CliCommand {
     Console(RunOptions),
     Service(RunOptions),
-    Install { start: bool },
+    Install {
+        start: bool,
+    },
     Uninstall,
+    /// Linux root helper (`arcane-uplink-update.service`, item 12-4).
+    UpdateHelper,
     Help,
 }
 
@@ -96,6 +102,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Stri
         }
         Some("uninstall") => match args.next() {
             None => Ok(CliCommand::Uninstall),
+            Some(other) => Err(format!("unknown option '{other}'")),
+        },
+        Some("update-helper") => match args.next() {
+            None => Ok(CliCommand::UpdateHelper),
             Some(other) => Err(format!("unknown option '{other}'")),
         },
         Some("help") | Some("-h") => Ok(CliCommand::Help),
@@ -165,6 +175,11 @@ mod tests {
         assert!(parse(args(&["console", "--nope"])).is_err());
         assert!(parse(args(&["console", "--endpoint"])).is_err());
         assert!(parse(args(&["install", "--now"])).is_err());
+        assert_eq!(
+            parse(args(&["update-helper"])).unwrap(),
+            CliCommand::UpdateHelper
+        );
+        assert!(parse(args(&["update-helper", "--request", "/tmp/x"])).is_err());
         assert_eq!(
             parse(args(&["install", "--start"])).unwrap(),
             CliCommand::Install { start: true }

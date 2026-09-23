@@ -125,10 +125,9 @@ workflow:
   install guidance, to use "More info -> Run anyway" and to verify the
   checksum/attestation first if they want assurance beyond SmartScreen.
 - SHA-256 checksums are published alongside every release artifact
-  (`cargo xtask checksums`, `.github/workflows/release-windows.yml`).
-- GitHub build-provenance attestations are generated for every artifact
-  (`actions/attest-build-provenance`); verify with
-  `gh attestation verify <file> -R <owner>/<repo>`.
+  (`cargo xtask checksums`, `.gitlab/ci/release-pipeline.yml`).
+- GitLab SLSA artifact metadata is generated for every artifact
+  (`RUNNER_GENERATE_ARTIFACTS_METADATA`); verify through the GitLab UI or API.
 - Unsigned executables with ETW/raw-network behavior carry a higher Defender
   false-positive risk. If Defender flags a release, submit it via the
   [Microsoft Defender Security Intelligence (WDSI) file-submission
@@ -139,9 +138,9 @@ workflow:
   `publisher` bundle config defaults to the second segment of the app
   `identifier`, `dev.arcaneuplink.app` -> `arcaneuplink`; do not change the
   identifier casually) so reputation, once it starts accruing, isn't reset.
-- The `sign` job in `release-windows.yml` is a disabled, documented stub
-  (`if: false`) - do not enable it or wire real credentials until a signing
-  option below is actually adopted.
+- Code signing remains deferred - no signing job exists yet in the GitLab CI
+  pipeline. Do not wire real credentials until a signing option below is
+  actually adopted.
 
 ### Future signing options (revisit post-release)
 
@@ -161,8 +160,8 @@ nice-to-have, not a blocker.
 ## Updater signing (minisign)
 
 Independent of code signing: Tauri's updater signs its own update manifest
-with a free minisign keypair, unrelated to Authenticode. `release-windows.yml`
-passes `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+with a free minisign keypair, unrelated to Authenticode. The GitLab CI release
+pipeline passes `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
 (from repo secrets) to `pnpm tauri build`. `packaging/windows/dev-keys/` holds
 a throwaway keypair for local updater testing only - CI never reads it and it
 is never a real release key (see its `.gitignore` comment).
@@ -177,6 +176,34 @@ whichever item owns the app shell (`ui/src-tauri` per
 real keypair (`pnpm tauri signer generate`), store the private key/password
 as the two secrets above, and put the printed public key in
 `plugins.updater.pubkey`.
+
+## In-app update (item 12-3)
+
+The agent service installs verified updates itself
+(`crates/uplink-agent/src/updates/install_windows.rs`):
+
+- Packages are staged in `%ProgramData%\ArcaneUplink\updates\` (SYSTEM +
+  Administrators only), re-hashed through a deny-write handle and launched
+  while that handle is held, as `<setup>.exe /S /UPDATE`, detached from the
+  service (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
+  CREATE_BREAKAWAY_FROM_JOB`)
+- `/S` skips every page, so the old uninstaller never runs and files are
+  overwritten in place; `/UPDATE` skips the WebView2 bootstrapper and the
+  desktop/start-menu shortcut re-creation. `/R` is not used - the agent
+  relaunches the UI into the right user sessions itself
+- PREINSTALL stops the service (this ends the old agent), the template then
+  kills any `uplink-ui.exe` still running (the UI normally exits on its own
+  when the agent announces `Installing`), POSTINSTALL restarts the service
+- Every hook `MessageBox` carries `/SD`: without it NSIS shows the dialog
+  even in a silent run, which as SYSTEM in session 0 blocks the installer
+  forever
+- A detached PowerShell watchdog waits for the installer and starts the
+  service again if the installer ended with it stopped (aborted after
+  PREINSTALL)
+- Before announcing `Installing` the agent writes `relaunch.json` (session
+  ids + user SIDs, never a path) to the staging directory; the new agent
+  relaunches the installed `uplink-ui.exe` into those sessions for the same
+  user and deletes the marker. Markers older than 1 hour are ignored
 
 ## Local development
 

@@ -3,6 +3,10 @@
 //! refused by the authorisation middleware *before* any pillar lookup or body
 //! decode - for every pillar name and every caller tier.
 //!
+//! `updates` is covered like every other pillar: its Install command is
+//! `Configure`-tier (item 12-7, see `updates_pillar.rs`), not an `Act`
+//! exception.
+//!
 //! Complements `ipc_transport.rs`, which proves the same over a live transport
 //! for the `agent` pillar only.
 
@@ -18,7 +22,7 @@ use uplink_proto::envelope::{Request, Response, Subscribe};
 use uplink_proto::error::ErrorCode;
 use uplink_proto::pillar::PillarCommand;
 use uplink_proto::transport::{PeerCredentials, WindowsPeer};
-use uplink_proto::{agent, alerts, installs, network, reachability, resources};
+use uplink_proto::{agent, alerts, installs, network, reachability, resources, updates};
 
 /// Every pillar the agent can register (see `runtime::pillars` plus the
 /// built-in `agent` and `alerts` pillars), and one name that is not a pillar.
@@ -29,6 +33,7 @@ const PILLAR_NAMES: &[&str] = &[
     network::PILLAR,
     reachability::PILLAR,
     alerts::PILLAR,
+    updates::PILLAR,
     "not-a-pillar",
 ];
 
@@ -84,7 +89,20 @@ fn no_pillar_exposes_an_act_namespace() {
             }
         )+};
     }
-    assert_no_act_namespace!(agent, resources, installs, network, reachability, alerts);
+    assert_no_act_namespace!(
+        agent,
+        resources,
+        installs,
+        network,
+        reachability,
+        alerts,
+        updates
+    );
+    // The 12-1 wire shape of the update install is gone, not re-tiered.
+    assert!(serde_json::from_value::<updates::Command>(
+        json!({ "Act": { "Install": { "version": "1.0.0" } } })
+    )
+    .is_err());
 }
 
 /// Tiers are derived from the namespace variant, so no real command claims
@@ -129,6 +147,13 @@ fn no_real_command_derives_the_act_tier() {
             })
             .tier(),
         ),
+        (
+            updates::PILLAR,
+            updates::Command::Configure(updates::ConfigureCommand::Install {
+                version: "1.0.0".into(),
+            })
+            .tier(),
+        ),
     ];
     for (pillar, tier) in commands {
         assert_ne!(tier, PermissionTier::Act, "{pillar} derived the Act tier");
@@ -146,6 +171,12 @@ async fn act_tier_requests_are_refused_for_every_pillar_and_caller() {
         vec![0xC1], // never a valid MessagePack value
         FrameCodec::encode(&agent::Command::Read(agent::ReadCommand::Status)).unwrap(),
         FrameCodec::encode(&resources::Command::Read(resources::ReadCommand::Snapshot)).unwrap(),
+        FrameCodec::encode(&updates::Command::Configure(
+            updates::ConfigureCommand::Install {
+                version: "1.0.0".into(),
+            },
+        ))
+        .unwrap(),
     ];
 
     for (caller, expected) in [

@@ -8,7 +8,7 @@ import {
   minuteOfDayFromDate,
   minutesToTimeInput,
   timeInputToMinutes,
-} from "../lib/quietHours";
+} from "../../../lib/quietHours";
 
 type QuietHours = generated.alerts.QuietHours;
 

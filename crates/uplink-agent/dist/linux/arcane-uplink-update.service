@@ -1,0 +1,56 @@
+# Root update helper for Arcane Uplink (item 12-4). Installed to
+# /usr/lib/systemd/system/arcane-uplink-update.service by the deb/rpm (see
+# ui/src-tauri/tauri.linux.conf.json). Static: never enabled, only started -
+# by the unprivileged agent over the systemd D-Bus API, which polkit allows
+# for user `arcane-uplink` for exactly this unit and the `start` verb
+# (50-arcane-uplink.rules), or by an administrator.
+#
+# The helper trusts nothing the agent staged: it opens
+# /var/lib/arcane-uplink/updates/install-request.json and the package with
+# O_NOFOLLOW, checks owner/type/links/size on the opened descriptors,
+# validates the request strictly, requires a version newer than its own,
+# copies the package into CacheDirectory= (root-owned) and re-verifies the
+# copy's sha256 + minisign signature against the embedded release key before
+# `apt-get install` / `dnf install` (`rpm -U` without dnf). It then starts
+# arcane-uplink-agent.service again (deb prerm / rpm %preun stop it on
+# upgrade) and deletes the request, the staged package and the copy.
+# See crates/uplink-agent/src/updates/install_linux.rs.
+[Unit]
+Description=Arcane Uplink update installer (root helper)
+Documentation=https://gitlab.wobig.tech/applications/arcane-uplink
+# apt/dnf may need to fetch changed dependencies.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/uplink-agent update-helper
+# Runs as root (no User=): installing packages is the whole point.
+#
+# Hardening trade-offs - a package transaction runs arbitrary maintainer
+# scripts of this package *and* of any dependency apt/dnf pulls in, so only
+# settings that cannot break a normal install are used:
+# - NoNewPrivileges= stays off: it blocks SELinux domain transitions on
+#   Fedora (rpm scriptlets run in rpm_script_t) and setuid helpers some
+#   maintainer scripts call.
+# - No ProtectSystem=/ProtectHome=/ReadWritePaths=: installs write /usr,
+#   /etc, /var and possibly /boot; scripts may touch /home (icon caches).
+# - No RestrictSUIDSGID=: packages legitimately install setuid binaries.
+# - No MemoryDenyWriteExecute=/SystemCallFilter=/RestrictNamespaces=/
+#   SystemCallArchitectures=: arbitrary scripts (JIT runtimes, multiarch
+#   binaries, `systemctl daemon-reexec` on systemd upgrades).
+# What remains is safe for any package install:
+PrivateTmp=yes
+KeyringMode=private
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectKernelLogs=yes
+UMask=0022
+# /var/cache/arcane-uplink-update, root:root 0755 (0755 so apt's `_apt`
+# sandbox user can read the copy; only root can write it).
+CacheDirectory=arcane-uplink-update
+CacheDirectoryMode=0755
+Environment=DEBIAN_FRONTEND=noninteractive LC_ALL=C
+# oneshot has no start timeout by default; bound a hung package manager.
+# The agent waits up to 20 min (HELPER_WAIT) for this job.
+TimeoutStartSec=15min

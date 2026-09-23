@@ -47,7 +47,8 @@ pub enum PillarError {
     BadRequest {
         message: String,
     },
-    /// Client-side tier guard: `Configure` needs the agent, `Act` is never sent.
+    /// Client-side tier guard: `Configure` and `Act` need the agent (widgets
+    /// may only `Read`).
     TierNotAllowed {
         tier: PermissionTier,
         mode: RouteMode,

@@ -1,0 +1,27 @@
+# Release on every merge to main (item 11-7), tag-only.
+#
+# The whole sequence (version -> builds -> manifest -> publish -> create) runs
+# as ONE child pipeline behind this trigger job's `resource_group: release`.
+# A per-job resource_group would only serialise individual jobs: a second
+# merge could compute the same next version while the first release is still
+# building (its tag does not exist yet). With `strategy: depend` the lock is
+# held until the child pipeline finishes. Child jobs must not use the same
+# resource_group (deadlock).
+#
+# A resource group starts `unordered`: queued releases may run newest first.
+# release-version.sh skips a pipeline whose HEAD is already in a v* tag or
+# whose next version is not above the highest v* tag, which makes unordered
+# safe (worst case is a skipped release, never a wrong latest.json). Switching
+# to oldest_first is optional and documented in packaging/updater/README.md.
+#
+# The trigger waits for every check-stage job of this pipeline (stage order).
+
+release:
+  stage: release
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline"
+  resource_group: release
+  trigger:
+    include:
+      - local: .gitlab/ci/release-pipeline.yml
+    strategy: depend

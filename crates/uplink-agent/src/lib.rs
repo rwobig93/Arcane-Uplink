@@ -13,6 +13,8 @@
 //! - [`local_api`] - optional loopback-only, token-authenticated, read-only
 //!   REST API, off by default (item 5-2; see
 //!   `docs/security/local-api-threat-model.md`).
+//! - [`updates`] - release checks, update settings and verified install
+//!   (items 12-1/12-2).
 //! - Hosts: console mode ([`run::console`]), Windows service
 //!   (`service_windows`), systemd daemon (`systemd`).
 
@@ -23,6 +25,7 @@ pub mod cli;
 pub mod dispatch;
 pub mod host;
 pub mod local_api;
+pub mod local_clock;
 pub mod logging;
 #[cfg(target_os = "linux")]
 pub mod polkit;
@@ -36,3 +39,4 @@ pub mod service_windows;
 pub mod session;
 #[cfg(target_os = "linux")]
 mod systemd;
+pub mod updates;

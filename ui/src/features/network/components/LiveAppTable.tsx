@@ -20,6 +20,40 @@ function formatBytes(value: number): string {
   return `${(value / 1024 / 1024).toFixed(1)} MB`;
 }
 
+/**
+ * Sort value for the Up/Down rate columns: `undefined` in exactly the cases
+ * `formatRateOrIdle` renders non-numeric text ("idle Ns" or "unknown") -
+ * byte counts unavailable, an idle app, or the rate itself unknown - so
+ * `sortUndefined` can place those rows consistently instead of the "auto"
+ * sortFn's whole-row-object no-op (silently unsortable) or treating an
+ * unknown/idle rate as a literal `0` (sorts as if it were the quietest app).
+ */
+function rateSortValue(
+  value: number | null,
+  idleSecs: number | null,
+  availability: NetworkDataAvailability,
+): number | undefined {
+  if (!availability.byteCountsAvailable) return undefined;
+  if (idleSecs !== null) return undefined;
+  if (value === null) return undefined;
+  return value;
+}
+
+/**
+ * Sort value for the Total column, mirroring its cell's own "unknown"
+ * condition - `undefined` (never a fabricated `0`) whenever either byte
+ * count is unknown or byte counts aren't available at all.
+ */
+function totalSortValue(
+  row: AppTraffic,
+  availability: NetworkDataAvailability,
+): number | undefined {
+  if (row.bytes_sent === null || row.bytes_recv === null || !availability.byteCountsAvailable) {
+    return undefined;
+  }
+  return row.bytes_sent + row.bytes_recv;
+}
+
 const columnHelper = createDataTableColumnHelper<AppTraffic>();
 
 /**
@@ -78,27 +112,30 @@ export function LiveAppTable({ apps, flows, availability }: LiveAppTableProps) {
         header: "Service / unit",
       },
     ),
-    columnHelper.accessor((row) => row, {
+    columnHelper.accessor((row) => rateSortValue(row.tx_bps, idleOf(row), availability), {
       id: "up",
       header: "Up",
+      sortUndefined: "last",
       cell: (info) => {
-        const row = info.getValue();
+        const row = info.row.original;
         return formatRateOrIdle(row.tx_bps, idleOf(row), availability);
       },
     }),
-    columnHelper.accessor((row) => row, {
+    columnHelper.accessor((row) => rateSortValue(row.rx_bps, idleOf(row), availability), {
       id: "down",
       header: "Down",
+      sortUndefined: "last",
       cell: (info) => {
-        const row = info.getValue();
+        const row = info.row.original;
         return formatRateOrIdle(row.rx_bps, idleOf(row), availability);
       },
     }),
-    columnHelper.accessor((row) => row, {
+    columnHelper.accessor((row) => totalSortValue(row, availability), {
       id: "total",
       header: "Total",
+      sortUndefined: "last",
       cell: (info) => {
-        const row = info.getValue();
+        const row = info.row.original;
         if (
           row.bytes_sent === null ||
           row.bytes_recv === null ||

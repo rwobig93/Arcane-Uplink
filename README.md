@@ -8,12 +8,12 @@
 - Rust `1.97.1` with the `x86_64-pc-windows-msvc` target (pinned in `rust-toolchain.toml`; `rustup` installs it automatically from that file)
 - Microsoft C++ Build Tools, "Desktop development with C++" workload (MSVC linker, needed by Tauri 2)
 - WebView2 Runtime - preinstalled on Windows 10 1803+ and Windows 11; otherwise install the Evergreen Bootstrapper
-- Node.js 24 and pnpm 10 (matches `.github/workflows/ci.yml`)
+- Node.js 24 and pnpm 10 (matches `.gitlab-ci.yml`)
 
 **Linux:**
 - Rust `1.97.1` with the `x86_64-unknown-linux-gnu` target
 - Node.js 24 and pnpm 10
-- Tauri 2 build dependencies: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf` (from `.github/workflows/ci.yml`)
+- Tauri 2 build dependencies: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf` (from `.gitlab-ci.yml`)
 - Docker, only if you need `cargo xtask test-network-linux`, `test-installs-linux`, `test-reachability-netns` or `build-ebpf`
 
 ### Clone and install

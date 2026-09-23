@@ -28,6 +28,37 @@ that promise:
 - **`ui/src/design/`** is owned exclusively by item 1-4 (design system) until
   that item lands.
 
+## Conventional Commits
+
+Every commit subject on an MR, and the MR title (it becomes the squash commit
+on `main`), must follow [Conventional Commits 1.0](https://www.conventionalcommits.org/en/v1.0.0/):
+
+```
+<type>[(<scope>)][!]: <description>
+```
+
+e.g. `feat(network): add per-host history view`, `fix!: drop the v1 IPC
+handshake`. The MR pipeline's `commits:conventional` job enforces it with
+`cargo xtask version lint <MR base>..<MR head> --title "<MR title>"`
+(`scripts/ci/lint-commits.sh`). Merge commits are ignored; history before
+the MR base is exempt. A leading `Draft:` marker on the title is stripped
+before linting. Renaming the MR does not re-run the pipeline - re-run the
+job after fixing the title.
+
+Every merge to `main` releases when something release-worthy landed since
+the latest `v*` tag (`cargo xtask version next`):
+
+| Commit | Release |
+|---|---|
+| `!` after the type/scope, or a `BREAKING CHANGE:` footer | major (minor while the version is `0.x`) |
+| `feat` | minor |
+| `fix`, `perf`, `refactor` | patch |
+| `docs`, `ci`, `chore`, `test`, `style`, `build` only | none - the release pipeline skips cleanly |
+
+The first release is the declared `0.1.0`. Releases are tag-only: CI stamps
+the version into the job workspace (`cargo xtask version write`) and creates
+tag `v<version>` on the merge commit - nothing is committed back.
+
 ## eBPF crate (Linux-only)
 
 `crates/uplink-ebpf` is **not** a member of the root Cargo workspace (see the
@@ -50,7 +81,7 @@ HTTP(S)/TLS service checks' `https-checks` feature off (needs a C toolchain
 for rustls' `aws-lc-sys`), so local dev works without one. Build or test with
 it on via `cargo build -p uplink-agent --features https-checks` / `cargo
 xtask test --all-features` (the latter needs that toolchain). Release builds
-(`cargo xtask build --release`, both `.github/workflows/release-*.yml`)
+(`cargo xtask build --release`, the GitLab `build:*` jobs in `.gitlab/ci/build.yml`)
 always enable it explicitly - see 2026-09-15 decision, item 5-4 step 1.
 
 ## Scripts

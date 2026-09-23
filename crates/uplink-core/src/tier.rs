@@ -5,10 +5,13 @@
 ///
 /// - [`PermissionTier::Read`]: subscribe to / read collector data and alerts.
 /// - [`PermissionTier::Configure`]: change settings, thresholds, notification
-///   channels, retention policy.
+///   channels, retention policy, and request an install of the latest signed
+///   release (`updates` `Install`, item 12-7 - the agent pins what it installs,
+///   so the caller only chooses *when*).
 /// - [`PermissionTier::Act`]: reserved for future enforcement actions (see
 ///   [`crate::action::Action`]); requires elevated authorisation (polkit
-///   action / Windows admin SID check) even once implemented.
+///   action / Windows admin SID check) even once implemented. No command
+///   derives it today, and the agent refuses every `Act` request.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]

@@ -144,6 +144,22 @@ impl ConsentPolicy {
         ("reachability", "UpsertTarget", ConsentClass::Egress),
         ("reachability", "RemoveTarget", ConsentClass::LocalSetting),
         ("reachability", "RunNow", ConsentClass::Egress),
+        // updates (item 12-1/12-2): CheckNow fetches a compile-time constant
+        // URL with no caller data - the request the agent makes every 6 h
+        // anyway - so it is not a caller-steered egress. SetSettings is
+        // refined by payload - see `update_settings_class`.
+        ("updates", "CheckNow", ConsentClass::LocalSetting),
+        ("updates", "SetSettings", ConsentClass::Egress),
+        // Install (item 12-7) runs a SYSTEM installer, so it is not "local"
+        // in effect - but nothing about it is caller-steered: the request is
+        // a version string that must equal the latest release from the fixed
+        // manifest URL, be strictly newer than the running agent, and pass
+        // sha256 + minisign against the embedded key before anything runs.
+        // The caller chooses only *when* an already-authentic upgrade
+        // happens, so the one-click side-panel update works unelevated.
+        // Enabling unattended installs (`SetSettings` with auto_update) is
+        // the policy change and keeps its elevation.
+        ("updates", "Install", ConsentClass::LocalSetting),
     ];
 
     /// Fails closed: an unlisted command requires consent.
@@ -180,6 +196,19 @@ impl ConsentPolicy {
             | K::Ntfy { .. }
             | K::Gotify { .. }
             | K::Smtp { .. } => ConsentClass::Egress,
+        }
+    }
+}
+
+impl ConsentPolicy {
+    /// Refines `SetSettings`: turning on (or keeping on) `auto_update` lets the
+    /// LocalSystem agent run signed installers unattended, so it needs the
+    /// same consent as egress; any payload with it off is a local setting.
+    pub fn update_settings_class(settings: &uplink_proto::updates::UpdateSettings) -> ConsentClass {
+        if settings.auto_update {
+            ConsentClass::Egress
+        } else {
+            ConsentClass::LocalSetting
         }
     }
 }
@@ -256,6 +285,58 @@ impl ConsentClassified for uplink_proto::reachability::ConfigureCommand {
     /// say something different (`reachability_classification_has_one_source`).
     fn consent_class(&self) -> ConsentClass {
         ConsentClass::of_reachability(self)
+    }
+}
+
+impl ConsentClassified for uplink_proto::updates::ConfigureCommand {
+    const PILLAR: &'static str = uplink_proto::updates::PILLAR;
+
+    fn command_name(&self) -> &'static str {
+        use uplink_proto::updates::ConfigureCommand as C;
+        match self {
+            C::CheckNow => "CheckNow",
+            C::SetSettings(_) => "SetSettings",
+            C::Install { .. } => "Install",
+        }
+    }
+
+    fn consent_class(&self) -> ConsentClass {
+        match self {
+            uplink_proto::updates::ConfigureCommand::SetSettings(settings) => {
+                ConsentPolicy::update_settings_class(settings)
+            }
+            _ => ConsentPolicy::class_for(Self::PILLAR, self.command_name()),
+        }
+    }
+}
+
+/// Re-checks a tier at the point of a privileged call (defence in depth
+/// behind the dispatcher), from the peer's own credentials rather than the
+/// injected [`Authorizer`].
+///
+/// Windows: [`WindowsAuthorizer::granted_tier`] must satisfy `required`, so
+/// a non-interactive token the pipe DACL let through (`Read`) is refused
+/// even if the dispatcher's authorizer were misconfigured. Linux: allowed
+/// here, because the dispatcher already evaluated the tier's polkit action
+/// for this request against the pinned (pid, start-time) subject, and asking
+/// again would be a second interactive prompt.
+pub struct TierGate;
+
+impl TierGate {
+    pub fn check(peer: &PeerCredentials, required: PermissionTier) -> AuthzDecision {
+        match peer {
+            PeerCredentials::Windows(peer) => {
+                let granted = WindowsAuthorizer::granted_tier(peer);
+                if granted.satisfies(required) {
+                    AuthzDecision::Allow
+                } else {
+                    AuthzDecision::deny(format!(
+                        "caller is authorised for {granted:?}, operation requires {required:?}"
+                    ))
+                }
+            }
+            PeerCredentials::Unix(_) => AuthzDecision::Allow,
+        }
     }
 }
 
@@ -623,7 +704,41 @@ mod tests {
             ),
         ];
 
+        use uplink_proto::updates as u;
+        let updates: Vec<(u::ConfigureCommand, ConsentClass)> = vec![
+            (u::ConfigureCommand::CheckNow, ConsentClass::LocalSetting),
+            (
+                // Version-only request for the pinned, verified release.
+                u::ConfigureCommand::Install {
+                    version: "1.0.0".into(),
+                },
+                ConsentClass::LocalSetting,
+            ),
+            (
+                // Refined by payload: auto_update on needs consent.
+                u::ConfigureCommand::SetSettings(u::UpdateSettings {
+                    auto_update: true,
+                    ..u::UpdateSettings::default()
+                }),
+                ConsentClass::Egress,
+            ),
+        ];
+        assert_eq!(
+            u::ConfigureCommand::SetSettings(u::UpdateSettings::default()).consent_class(),
+            ConsentClass::LocalSetting,
+            "settings with auto_update off stay unprompted"
+        );
+
         let mut classified = 0;
+        for (command, expected) in &updates {
+            let name = command.command_name();
+            assert!(
+                ConsentPolicy::is_classified(u::PILLAR, name),
+                "updates command '{name}' has no ConsentPolicy::TABLE row"
+            );
+            assert_eq!(command.consent_class(), *expected, "updates '{name}'");
+            classified += 1;
+        }
         for (command, expected) in &agent_commands {
             let name = command.command_name();
             assert!(
@@ -750,6 +865,55 @@ mod tests {
                 _ => unreachable!(),
             }),
             PermissionTier::Configure
+        );
+    }
+
+    #[test]
+    fn the_tier_gate_follows_the_windows_token_and_defers_to_polkit_on_linux() {
+        let configure = PermissionTier::Configure;
+        let act = PermissionTier::Act;
+        assert!(TierGate::check(&windows_peer(true, false, false), configure).is_allowed());
+        assert!(TierGate::check(&windows_peer(false, true, true), configure).is_allowed());
+        assert!(
+            TierGate::check(&windows_peer(false, false, true), configure).is_allowed(),
+            "an unelevated interactive user holds Configure"
+        );
+        assert!(
+            !TierGate::check(&windows_peer(false, false, false), configure).is_allowed(),
+            "a non-interactive (Read) token must not pass"
+        );
+        assert!(!TierGate::check(&windows_peer(false, false, true), act).is_allowed());
+        assert!(TierGate::check(&windows_peer(false, true, true), act).is_allowed());
+        // Linux: the dispatcher's polkit check for the tier already ran.
+        assert!(TierGate::check(&unix_peer(1000, 1000), configure).is_allowed());
+    }
+
+    #[test]
+    fn enabling_auto_update_needs_consent_on_windows() {
+        use uplink_proto::updates::{ConfigureCommand, UpdateSettings};
+        let standard = windows_peer(false, false, true);
+        let elevated = windows_peer(false, true, true);
+        let enable = ConfigureCommand::SetSettings(UpdateSettings {
+            auto_update: true,
+            ..UpdateSettings::default()
+        });
+        assert!(!ConsentGate::check_command(&standard, &enable).is_allowed());
+        assert!(ConsentGate::check_command(&elevated, &enable).is_allowed());
+        assert!(ConsentGate::check_command(
+            &standard,
+            &ConfigureCommand::SetSettings(UpdateSettings::default())
+        )
+        .is_allowed());
+        assert!(ConsentGate::check_command(&standard, &ConfigureCommand::CheckNow).is_allowed());
+        assert!(
+            ConsentGate::check_command(
+                &standard,
+                &ConfigureCommand::Install {
+                    version: "1.0.0".into()
+                }
+            )
+            .is_allowed(),
+            "a manual install of the pinned release needs no elevation"
         );
     }
 

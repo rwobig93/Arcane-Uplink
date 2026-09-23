@@ -1,0 +1,33 @@
+# Arcane Uplink GitLab CI (phase 11). Jobs live in .gitlab/ci/*.yml; the
+# main-branch release runs as a child pipeline (.gitlab/ci/release-pipeline.yml)
+# locked by `resource_group: release` - see .gitlab/ci/release.yml.
+# Offline structure check before pushing: python scripts/ci/check-gitlab-ci.py
+
+workflow:
+  # MR pipelines plus the default branch only. No tag pipelines (the release
+  # job creates the v<V> tag itself) and no branch pipelines for feature
+  # branches (would duplicate the MR pipeline).
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - when: never
+  auto_cancel:
+    on_new_commit: interruptible
+
+stages:
+  - check
+  - build
+  - release
+
+variables:
+  CARGO_TERM_COLOR: always
+
+include:
+  - local: .gitlab/ci/templates.yml
+  - local: .gitlab/ci/image.yml
+  - local: .gitlab/ci/checks.yml
+  - local: .gitlab/ci/commits.yml
+  - local: .gitlab/ci/build.yml
+  - local: .gitlab/ci/release.yml

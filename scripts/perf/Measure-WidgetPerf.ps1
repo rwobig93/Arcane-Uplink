@@ -1,4 +1,5 @@
 using module '.\PerfCommon.psm1'
+using module '.\CdpDriver.psm1'
 
 <#
 .SYNOPSIS
@@ -274,13 +275,16 @@ using module '.\PerfCommon.psm1'
 	which bypasses it entirely and would still measure the pre-fix cost.
 	Close-to-tray's enabled/confirmed state is a frontend `localStorage`
 	preference (`ui/src/app/store/uiStore.ts`) this script cannot set
-	without driving the UI, so [WebViewDevTools] instead calls the same
-	Tauri command the Settings toggle calls (`set_close_to_tray_enabled`)
-	directly over WebView2's Chrome DevTools Protocol, then posts WM_CLOSE
-	to the main window so the close guard itself decides to hide rather
-	than exit. If the process exits instead (no tray icon on this machine,
-	or the guard did not fire), the script fails loudly rather than
-	silently measuring a window the fix never applied to.
+	without driving the UI, so [WidgetCloseToTrayCommand] instead calls the
+	same Tauri command the Settings toggle calls
+	(`set_close_to_tray_enabled`) directly over WebView2's Chrome DevTools
+	Protocol - via [WebViewDevTools] (scripts/perf/CdpDriver.psm1, item
+	10-4, `using module`d above), the reusable CDP driver this script no
+	longer keeps its own private copy of - then posts WM_CLOSE to the main
+	window so the close guard itself decides to hide rather than exit. If
+	the process exits instead (no tray icon on this machine, or the guard
+	did not fire), the script fails loudly rather than silently measuring a
+	window the fix never applied to.
 
 	**Elevated shells cannot use CDP this way - confirmed as WebView2's own
 	behavior, not a bug in this script.** The Chromium/WebView2 Runtime
@@ -795,9 +799,9 @@ class WidgetProcessController {
 	[System.Diagnostics.Process] StartUi() {
 		# Read by WebView2 on process start (Start-Process's child inherits
 		# the calling process's environment block) - opens the CDP port
-		# [WebViewDevTools] uses to enable close-to-tray on the main window
-		# before it is closed to the tray.
-		$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = [WebViewDevTools]::BrowserArguments()
+		# [WebViewDevTools] (scripts/perf/CdpDriver.psm1) uses to enable
+		# close-to-tray on the main window before it is closed to the tray.
+		$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = [WebViewDevTools]::BrowserArguments([WebViewDevTools]::DefaultPort)
 		$this.UiProcess = Start-Process -FilePath $this.UiExe -PassThru
 		return $this.UiProcess
 	}
@@ -1503,9 +1507,12 @@ class WidgetRunPreflight {
 		return $null -ne $listener
 	}
 
+	# Delegates to [WebViewDevTools]::IsElevated() (scripts/perf/CdpDriver.psm1)
+	# rather than duplicating the WindowsPrincipal check - this script's own
+	# preflight uses the same elevation fact the CDP driver itself checks
+	# before opening a port, so one definition, not two, decides it.
 	static [bool] IsElevated() {
-		$principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
-		return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+		return [WebViewDevTools]::IsElevated()
 	}
 
 	# Returns "embedded", "dev-server" or $null (no frontend reachable).
@@ -1547,74 +1554,14 @@ class WidgetRunPreflight {
 # (WidgetProcessController.StartUi) - a documented WebView2/CDP automation
 # technique (used by Playwright's WebView2 support and the `tauri-cdp`
 # template), not a private API.
-class WebViewDevTools {
-	# Arbitrary fixed port: only one uplink-ui host process runs at a time
-	# (WidgetProcessController serialises StopUi/StartUi per N), so nothing
-	# else contends for it.
-	static [int]$Port = 17845
-
-	# Passed via WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS before every host
-	# process launch.
-	static [string] BrowserArguments() {
-		return "--remote-debugging-port=$([WebViewDevTools]::Port)"
-	}
-
-	# The main window's CDP page target - identified by not being a widget
-	# window (`ui/src/app/routes.tsx`: widget windows navigate to
-	# `/widget/:id`, the main window stays at `/`) - or $null if the CDP
-	# port isn't listening yet, or no matching target exists yet (WebView2
-	# subprocess/document creation both take a moment after the host process
-	# starts).
-	static [string] FindMainWindowWebSocketUrl() {
-		try {
-			$targets = Invoke-RestMethod -Uri "http://127.0.0.1:$([WebViewDevTools]::Port)/json" -TimeoutSec 3 -ErrorAction Stop
-			$main = $targets | Where-Object { $_.type -eq "page" -and $_.url -notlike "*/widget/*" } | Select-Object -First 1
-			if ($main) { return $main.webSocketDebuggerUrl }
-			return $null
-		}
-		catch {
-			return $null
-		}
-	}
-
-	# Runs `expression` in the page behind `webSocketUrl` via CDP
-	# `Runtime.evaluate` (awaiting its promise, returned by value) and
-	# returns the decoded response object, or $null on any failure (socket
-	# error, timeout). A 10s deadline covers connect+send+receive together -
-	# the expression itself is a single fast IPC round-trip, never a long
-	# task.
-	static [psobject] Evaluate([string]$webSocketUrl, [string]$expression) {
-		$socket = [System.Net.WebSockets.ClientWebSocket]::new()
-		$cts = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(10))
-		try {
-			$socket.ConnectAsync([uri]$webSocketUrl, $cts.Token).GetAwaiter().GetResult()
-			$request = @{
-				id     = 1
-				method = "Runtime.evaluate"
-				params = @{ expression = $expression; awaitPromise = $true; returnByValue = $true }
-			} | ConvertTo-Json -Depth 6 -Compress
-			$sendBytes = [System.Text.Encoding]::UTF8.GetBytes($request)
-			$socket.SendAsync([ArraySegment[byte]]::new($sendBytes), [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $cts.Token).GetAwaiter().GetResult() | Out-Null
-
-			$buffer = New-Object byte[] 16384
-			$received = New-Object System.Text.StringBuilder
-			do {
-				$result = $socket.ReceiveAsync([ArraySegment[byte]]::new($buffer), $cts.Token).GetAwaiter().GetResult()
-				$received.Append([System.Text.Encoding]::UTF8.GetString($buffer, 0, $result.Count)) | Out-Null
-			} while (-not $result.EndOfMessage)
-
-			return ($received.ToString() | ConvertFrom-Json)
-		}
-		catch {
-			[Logger]::Logger.Log("CDP evaluate against $webSocketUrl failed: $($PSItem.ToString())", "DarkGray")
-			return $null
-		}
-		finally {
-			$cts.Dispose()
-			$socket.Dispose()
-		}
-	}
-
+#
+# This is the one widget-perf-specific piece that stayed here rather than
+# moving into the reusable scripts/perf/CdpDriver.psm1 driver (item 10-4):
+# it calls this app's own `set_close_to_tray_enabled` Tauri command, not
+# generic CDP evaluation - the generic connect/find-target/evaluate plumbing
+# it builds on ([WebViewDevTools]) now lives in that module instead, `using
+# module`d at this script's own top.
+class WidgetCloseToTrayCommand {
 	# Polls for the CDP port and main-window target, then calls the same
 	# Tauri command the Settings page's close-to-tray toggle calls. Returns
 	# $true only once the Rust side confirms `applied: true`
@@ -1622,11 +1569,11 @@ class WebViewDevTools {
 	# false whenever tray icon creation itself failed, in which case no
 	# amount of retrying changes the answer, so this returns $false as soon
 	# as that response is seen rather than retrying out the full timeout).
-	static [bool] EnableCloseToTray([int]$timeoutSeconds) {
+	static [bool] Enable([int]$port, [int]$timeoutSeconds) {
 		$expression = "window.__TAURI_INTERNALS__.invoke('set_close_to_tray_enabled', { enabled: true }).then(function(r) { return JSON.stringify(r); })"
 		$deadline = (Get-Date).AddSeconds($timeoutSeconds)
 		while ((Get-Date) -lt $deadline) {
-			$wsUrl = [WebViewDevTools]::FindMainWindowWebSocketUrl()
+			$wsUrl = [WebViewDevTools]::FindMainWindowWebSocketUrl($port)
 			if ($wsUrl) {
 				$response = [WebViewDevTools]::Evaluate($wsUrl, $expression)
 				if ($response -and $response.result -and -not $response.result.exceptionDetails -and $response.result.result.type -eq "string") {
@@ -1638,7 +1585,7 @@ class WebViewDevTools {
 			}
 			Start-Sleep -Milliseconds 500
 		}
-		[Logger]::Logger.Log("could not reach the app's IPC bridge over CDP (port $([WebViewDevTools]::Port)) within ${timeoutSeconds}s", "Yellow")
+		[Logger]::Logger.Log("could not reach the app's IPC bridge over CDP (port $port) within ${timeoutSeconds}s", "Yellow")
 		return $false
 	}
 }
@@ -1773,7 +1720,7 @@ $script:WM_CLOSE = 0x0010
 # adding only one extra beat to the existing 300ms poll cadence below.
 $script:HideConfirmationSettleMs = 750
 
-# Enables close-to-tray over CDP ([WebViewDevTools]) and posts WM_CLOSE to
+# Enables close-to-tray over CDP ([WidgetCloseToTrayCommand]) and posts WM_CLOSE to
 # the main window so `ui/src-tauri/src/tray.rs`'s close guard hides it
 # instead of quitting the app. Returns $true once the window is confirmed
 # hidden - see [HideToTrayConfirmation] for what "confirmed" requires beyond
@@ -1800,7 +1747,7 @@ function Close-ArcaneUplinkWindowToTray([int]$ProcessId, [int]$TimeoutSeconds) {
 	if (-not $main) { return $false }
 
 	$remaining = [math]::Max(1, [int](($deadline - (Get-Date)).TotalSeconds))
-	if (-not [WebViewDevTools]::EnableCloseToTray($remaining)) {
+	if (-not [WidgetCloseToTrayCommand]::Enable([WebViewDevTools]::DefaultPort, $remaining)) {
 		[Logger]::Logger.Log("close-to-tray could not be enabled via CDP - skipping WM_CLOSE (it would quit the app instead of hiding it)", "Yellow")
 		return $false
 	}

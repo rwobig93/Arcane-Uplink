@@ -64,7 +64,8 @@ pub mod channel_contract;
 pub mod engine;
 pub mod fan_in;
 pub mod lifecycle;
-pub mod local_clock;
+/// Shared with updates since item 12-2; re-exported so alerts paths are unchanged.
+pub use crate::local_clock;
 pub mod notify;
 pub mod persistence;
 pub mod secrets;

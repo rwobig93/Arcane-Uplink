@@ -262,7 +262,7 @@ async fn the_wired_runtime_serves_read_tier_data_and_keeps_the_threat_model_rule
     let dir = tempfile::tempdir().unwrap();
     let mut store = StoreConfig::at_path(dir.path().join("store.db"));
     store.writer_batch.flush_interval = Duration::from_millis(20);
-    let config = RuntimeConfig::at_store(PrivilegeMode::Degraded, store);
+    let config = RuntimeConfig::at_store(PrivilegeMode::Degraded, store).without_update_checks();
     let secrets = Arc::new(FileSecretStore::new(dir.path().join("secrets.json")));
     let runtime = Runtime::open(config, secrets).await.unwrap();
     let endpoint = Endpoint::unique("local-api-wiring");

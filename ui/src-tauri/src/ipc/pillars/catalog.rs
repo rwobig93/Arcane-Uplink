@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use uplink_core::tier::PermissionTier;
 use uplink_proto::client::Connection;
 use uplink_proto::pillar::{PillarCommand, PillarTopic};
-use uplink_proto::{agent, alerts, installs, network, reachability, resources};
+use uplink_proto::{agent, alerts, installs, network, reachability, resources, updates};
 
 use super::PillarError;
 
@@ -121,6 +121,7 @@ impl Default for PillarCatalog {
                 entry::<network::Command, network::Topic>(),
                 entry::<reachability::Command, reachability::Topic>(),
                 entry::<resources::Command, resources::Topic>(),
+                entry::<updates::Command, updates::Topic>(),
             ])),
         }
     }

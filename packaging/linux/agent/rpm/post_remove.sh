@@ -6,9 +6,16 @@
 # here, since rpm (unlike dpkg) has no separate remove-vs-purge distinction:
 # a plain `dnf remove`/`rpm -e` IS the final word on this package's data.
 # $1: 1+ on an upgrade (this is the *old* package's %postun, run after the
-# new version's files have already replaced it) - do nothing, the new
-# version owns the directories now.
+# new version's files have already replaced it).
+#
+# This is the LAST scriptlet of an rpm upgrade transaction:
+#     new %pre -> unpack new files -> new %post -> old %preun ->
+#     remove orphaned old files -> old %postun
+# which is why the upgrade restart belongs here and not in %post - see
+# pre_remove.sh/post_install.sh (item 13-3).
 set -e
+
+UNIT_NAME="arcane-uplink-agent.service"
 
 if [ "$1" = "0" ]; then
     rm -rf /var/lib/arcane-uplink
@@ -16,7 +23,22 @@ if [ "$1" = "0" ]; then
 fi
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    # Must precede the try-restart below so systemd is already holding the
+    # NEW version's unit file when it restarts the service.
     systemctl daemon-reload || true
+
+    if [ "$1" -ge 1 ]; then
+        # Upgrade, not uninstall - the same guard %systemd_postun_with_restart
+        # uses (systemd's macros.systemd.in). try-restart restarts the unit
+        # only if it is still running, and the old %preun deliberately left
+        # it alone on upgrade, so:
+        #   running before the upgrade -> restarted onto the new binary,
+        #   deliberately stopped       -> stays stopped.
+        # A fresh install never reaches this scriptlet at all (there is no
+        # old package to run %postun), so the "admins control the first
+        # start" behaviour in post_install.sh is untouched.
+        systemctl try-restart "$UNIT_NAME" >/dev/null 2>&1 || true
+    fi
 fi
 
 exit 0

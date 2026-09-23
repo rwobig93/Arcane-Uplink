@@ -13,3 +13,4 @@ export * as pillar from "./pillar/index";
 export * as query from "./query/index";
 export * as reachability from "./reachability/index";
 export * as resources from "./resources/index";
+export * as updates from "./updates/index";

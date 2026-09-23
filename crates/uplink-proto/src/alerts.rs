@@ -305,31 +305,9 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// Notification suppression window in agent-local time. `start == end`
-/// disables the window; `start > end` wraps past midnight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
-#[serde(default)]
-pub struct QuietHours {
-    pub enabled: bool,
-    pub start_minute_of_day: u16,
-    pub end_minute_of_day: u16,
-}
-
-impl QuietHours {
-    /// Whether `minute_of_day` (0..1440) falls inside the window.
-    pub fn contains(&self, minute_of_day: u16) -> bool {
-        let (start, end) = (self.start_minute_of_day, self.end_minute_of_day);
-        if !self.enabled || start == end {
-            false
-        } else if start < end {
-            minute_of_day >= start && minute_of_day < end
-        } else {
-            minute_of_day >= start || minute_of_day < end
-        }
-    }
-}
+/// Notification suppression window; shared with updates since item 12-2 (see
+/// [`crate::schedule`]), re-exported so the alerts IPC shape is unchanged.
+pub use crate::schedule::QuietHours;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]

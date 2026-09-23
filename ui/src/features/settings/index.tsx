@@ -8,6 +8,7 @@ import { NetworkLiveSection } from "./NetworkLiveSection";
 import { NotificationChannelsSection } from "./NotificationChannelsSection";
 import { RetentionSamplingSection } from "./RetentionSamplingSection";
 import { ThemeSection } from "./ThemeSection";
+import { UpdatesSection } from "./UpdatesSection";
 import "./settings.css";
 
 /**
@@ -47,6 +48,7 @@ export default function SettingsPage() {
               </div>
             ),
           },
+          { id: "updates", label: "Updates", content: <UpdatesSection /> },
         ]}
       />
     </section>

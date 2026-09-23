@@ -23,6 +23,7 @@ Audience: agents implementing phase 1-2 items in parallel. The contracts below a
 | network | `network.rs` (`FlowStat`, `LiveView`, `ActivityEvent`, `NetworkCapabilities.byte_counts_available`) | `FlowKey`, `FlowCounters`, `FlowAggregator`, `FirstSeenTracker`, `DnsCache`, `FlowSource`, `DnsObserver` | `FlowPersistence` |
 | reachability | `reachability.rs` (`Target`, `ProbeRun`, `HopStat`, `ReachabilityEvent`, `ReachabilityCapabilities.probe_modes_available`) | `Prober`, `resolve_target`, `stats::{summarise, hop_stat}`, `PathAnalyzer` (signature only) | `ProbePersistence` |
 | alerts | `alerts.rs` (`AlertInput`, `Rule`, `ChannelConfig`, `Secret`, `AlertRecord`, `ToastNotification`) | engine lives in `crates/uplink-agent/src/alerts/` | `uplink-store` alerts repo |
+| updates | `updates.rs` (`UpdateStatus`, `ReleaseInfo`, `ReleaseAsset`, `InstallState`, `UpdateSettings`), `schedule.rs` (`QuietHours`, shared with alerts) | agent-only, no collectors: `crates/uplink-agent/src/updates/` (`UpdatesHub`, `ReleaseChecker`, `UpdateVerifier`, `PackageDownloader`, `PlatformInstaller`) | `SettingsStore` keys `updates.settings`, `updates.auto_update_attempt` |
 
 `AlertInput` is the single alert engine input. Pillars emit it through `ctx.alerts.emit(..)`, which never blocks and counts drops. Emit raw signals only. Rule logic belongs to 1-3.
 
@@ -73,3 +74,11 @@ Frozen after this step (no item edits them): `<pillar>/common/**` (except 2-6 ad
 - Settings persist via `ctx.settings.load_or_default(&settings_key(PILLAR, "settings"))` and `save_typed`. Reachability targets use `settings_key("reachability", "targets")`.
 - Enrichment is batched per flush or trace via `ctx.enricher.enrich(&ips)`, never on an event hot path.
 - Tests for common logic run on both OSes. OS code is cfg-gated by its parent `mod.rs`, so check the other target with `cargo check --target x86_64-unknown-linux-gnu -p uplink-collectors`.
+
+## Sign-off: `updates` pillar (12-7)
+
+Items 12-1 to 12-6 added `crates/uplink-proto/src/updates.rs` and `schedule.rs`. Item 12-7 froze their shape:
+
+- `Command { Read(ReadCommand), Configure(ConfigureCommand) }` like every other pillar, still with no `Act` namespace. `ReadCommand { Status, Settings }`, `ConfigureCommand { CheckNow, SetSettings(UpdateSettings), Install { version } }`, `Topic::Status` -> `Event::Status(UpdateStatus)`.
+- `Install` is `Configure`-tier by decision (see `docs/security/privilege-boundary-review.md`, "In-app updates"). Its only input is a version. Never add a URL, path or package field to it.
+- `updates.rs` and `schedule.rs` are now append-only like the other proto pillar files. `QuietHours` keeps `export_to = "alerts/"`, so `alerts/QuietHours.ts` does not move.

@@ -1,0 +1,454 @@
+"""Offline structural check of the GitLab CI configuration (no GitLab token or lint API needed).
+
+Checks every pipeline config reachable from `.gitlab-ci.yml` (the root plus any `trigger:include:local`
+child pipeline): included files exist and parse, every `extends` / `needs` / `dependencies` / `!reference`
+target exists, every job's stage is declared, every `tags` entry is a known runner tag, every script file
+named in a job exists, `UI_BUILD_TAG` matches `docker/ui-build/` + `rust-toolchain.toml`, and every
+`scripts/ci/*.sh|*.ps1` parses (`bash -n` / Windows PowerShell's parser).
+
+Signing key isolation (review fix, items 11-6/11-7): `release:sign` must be the only job that references
+`TAURI_SIGNING_PRIVATE_KEY*` or declares the `release-signing` environment; it must use
+`environment: {name: release-signing, action: prepare}`, the `general` runner, a digest-pinned image and no
+cache/before_script/services, and live in a child pipeline. Every literal image in a child pipeline is
+digest-pinned. Only the allow-listed `scripts/ci` files may name the key.
+
+Usage: python scripts/ci/check-gitlab-ci.py [--repo <dir>] [--skip-parse]
+Exit 0 when clean, 1 listing every problem otherwise.
+"""
+
+# region Imports
+
+# Python native packages
+import argparse
+import copy
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+# Non-native packages
+import yaml
+
+# endregion
+
+# region Globals
+
+RUNNER_TAGS: set[str] = {"windows", "general"}
+RESERVED_KEYS: set[str] = {"default", "include", "stages", "variables", "workflow", "image", "services", "cache", "before_script", "after_script", "spec"}
+DEFAULT_STAGES: list[str] = [".pre", "build", "test", "deploy", ".post"]
+RULE_WHEN: set[str] = {"on_success", "on_failure", "always", "never", "manual", "delayed"}
+SIGNING_JOB = "release:sign"
+SIGNING_ENVIRONMENT = "release-signing"
+SIGNING_KEY_PATTERN = re.compile(r"TAURI_SIGNING_PRIVATE_KEY")
+# scripts/ci files allowed to name the signing key, and why.
+SIGNING_KEY_SCRIPTS: dict[str, str] = {
+	"scripts/ci/release-sign.sh": "signs (run only by release:sign)",
+	"scripts/ci/lib.sh": "ci_assert_no_signing_key tripwire (fails if the key is visible)",
+	"scripts/ci/check-gitlab-ci.py": "this checker",
+}
+IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
+SCRIPT_PATH = re.compile(r"scripts[\\/][\w.\\/-]+\.(?:sh|ps1|py)")
+
+# endregion
+
+# region Classes
+
+
+@dataclass
+class Reference:
+	"""A `!reference [job, key, ...]` tag, resolved after all includes are merged."""
+
+	path: list[str]
+
+
+class CiLoader(yaml.SafeLoader):
+	"""SafeLoader that understands GitLab's `!reference` tag."""
+
+
+def _construct_reference(loader: yaml.SafeLoader, node: yaml.Node) -> Reference:
+	return Reference([str(item) for item in loader.construct_sequence(node)])
+
+
+CiLoader.add_constructor("!reference", _construct_reference)
+
+
+@dataclass
+class Pipeline:
+	"""One pipeline configuration: its entry file, merged top-level keys and jobs."""
+
+	entry: str
+	files: list[str] = field(default_factory=list)
+	config: dict[str, Any] = field(default_factory=dict)
+	stages: list[str] = field(default_factory=list)
+	resolved: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+class CiConfigChecker:
+	"""Collects problems across every pipeline reachable from the root `.gitlab-ci.yml`."""
+
+	def __init__(self, repo: Path) -> None:
+		self.repo = repo
+		self.errors: list[str] = []
+		self.pipelines: list[Pipeline] = []
+
+	def error(self, message: str) -> None:
+		self.errors.append(message)
+
+	def load_yaml(self, relative: str) -> dict[str, Any] | None:
+		path = self.repo / relative
+		if not path.is_file():
+			self.error(f"{relative}: file not found")
+			return None
+		try:
+			with path.open(encoding="utf-8") as handle:
+				data = yaml.load(handle, Loader=CiLoader)
+		except yaml.YAMLError as ex:
+			self.error(f"{relative}: YAML parse error: {ex}")
+			return None
+		if data is None:
+			return {}
+		if not isinstance(data, dict):
+			self.error(f"{relative}: top level is not a mapping")
+			return None
+		return data
+
+	def local_includes(self, relative: str, data: dict[str, Any]) -> list[str]:
+		include = data.get("include")
+		if include is None:
+			return []
+		entries = include if isinstance(include, list) else [include]
+		result: list[str] = []
+		for entry in entries:
+			if isinstance(entry, str):
+				result.append(entry.lstrip("/"))
+			elif isinstance(entry, dict) and "local" in entry:
+				result.append(str(entry["local"]).lstrip("/"))
+			else:
+				self.error(f"{relative}: unsupported include entry {entry!r} (only include:local is used here)")
+		return result
+
+	def load_pipeline(self, entry: str) -> Pipeline:
+		pipeline = Pipeline(entry=entry)
+		pending = [entry]
+		while pending:
+			relative = pending.pop(0)
+			if relative in pipeline.files:
+				self.error(f"{entry}: {relative} included more than once")
+				continue
+			pipeline.files.append(relative)
+			data = self.load_yaml(relative)
+			if data is None:
+				continue
+			pending.extend(self.local_includes(relative, data))
+			for key, value in data.items():
+				if key == "include":
+					continue
+				if key in pipeline.config and key not in ("variables",):
+					self.error(f"{entry}: key '{key}' defined in more than one included file ({relative})")
+				if key == "variables" and isinstance(value, dict):
+					pipeline.config.setdefault("variables", {}).update(value)
+				else:
+					pipeline.config[key] = value
+		stages = pipeline.config.get("stages")
+		pipeline.stages = [".pre", *stages, ".post"] if isinstance(stages, list) else DEFAULT_STAGES
+		return pipeline
+
+	def jobs(self, pipeline: Pipeline) -> dict[str, Any]:
+		return {name: value for name, value in pipeline.config.items() if name not in RESERVED_KEYS}
+
+	@staticmethod
+	def deep_merge(base: Any, override: Any) -> Any:
+		if isinstance(base, dict) and isinstance(override, dict):
+			merged = copy.deepcopy(base)
+			for key, value in override.items():
+				merged[key] = CiConfigChecker.deep_merge(merged.get(key), value) if key in merged else copy.deepcopy(value)
+			return merged
+		return copy.deepcopy(override)
+
+	def resolve_extends(self, pipeline: Pipeline, name: str, stack: list[str]) -> dict[str, Any]:
+		jobs = self.jobs(pipeline)
+		job = jobs.get(name)
+		if not isinstance(job, dict):
+			return {}
+		if name in stack:
+			self.error(f"{pipeline.entry}: extends cycle {' -> '.join([*stack, name])}")
+			return {}
+		parents = job.get("extends", [])
+		parents = [parents] if isinstance(parents, str) else parents
+		resolved: dict[str, Any] = {}
+		for parent in parents:
+			if parent not in jobs:
+				self.error(f"{pipeline.entry}: job '{name}' extends unknown '{parent}'")
+				continue
+			resolved = self.deep_merge(resolved, self.resolve_extends(pipeline, parent, [*stack, name]))
+		own = {key: value for key, value in job.items() if key != "extends"}
+		return self.deep_merge(resolved, own)
+
+	def resolve_references(self, pipeline: Pipeline, value: Any, where: str) -> Any:
+		if isinstance(value, Reference):
+			target: Any = pipeline.config
+			for part in value.path:
+				if not isinstance(target, dict) or part not in target:
+					self.error(f"{pipeline.entry}: {where}: !reference {value.path} does not resolve")
+					return None
+				target = target[part]
+			return self.resolve_references(pipeline, target, where)
+		if isinstance(value, dict):
+			return {key: self.resolve_references(pipeline, item, where) for key, item in value.items()}
+		if isinstance(value, list):
+			flattened: list[Any] = []
+			for item in value:
+				resolved = self.resolve_references(pipeline, item, where)
+				if isinstance(item, Reference) and isinstance(resolved, list):
+					flattened.extend(resolved)
+				else:
+					flattened.append(resolved)
+			return flattened
+		return value
+
+	@staticmethod
+	def script_lines(job: dict[str, Any]) -> list[str]:
+		lines: list[str] = []
+		for key in ("before_script", "script", "after_script"):
+			value = job.get(key)
+			items = value if isinstance(value, list) else ([value] if value is not None else [])
+			for item in items:
+				if isinstance(item, list):
+					lines.extend(str(inner) for inner in item)
+				elif item is not None:
+					lines.append(str(item))
+		return lines
+
+	def check_job(self, pipeline: Pipeline, name: str, job: dict[str, Any], visible: dict[str, dict[str, Any]]) -> None:
+		where = f"{pipeline.entry}: job '{name}'"
+		stage = job.get("stage", "test")
+		if stage not in pipeline.stages:
+			self.error(f"{where}: stage '{stage}' not in stages {pipeline.stages[1:-1]}")
+		trigger = job.get("trigger")
+		if trigger is not None:
+			if "tags" in job or "script" in job:
+				self.error(f"{where}: trigger jobs cannot have tags or script")
+			include = trigger.get("include") if isinstance(trigger, dict) else None
+			entries = include if isinstance(include, list) else ([include] if include is not None else [])
+			for entry in entries:
+				child = entry.get("local") if isinstance(entry, dict) else entry
+				if isinstance(child, str):
+					child = child.lstrip("/")
+					if not (self.repo / child).is_file():
+						self.error(f"{where}: trigger include '{child}' not found")
+					elif child not in [known.entry for known in self.pipelines]:
+						self.pipelines.append(self.load_pipeline(child))
+		else:
+			tags = job.get("tags")
+			if not isinstance(tags, list) or not tags:
+				self.error(f"{where}: no tags (every job must target 'windows' or 'general')")
+			else:
+				for tag in tags:
+					if tag not in RUNNER_TAGS:
+						self.error(f"{where}: unknown runner tag '{tag}' (expected one of {sorted(RUNNER_TAGS)})")
+			if not job.get("script"):
+				self.error(f"{where}: no script")
+		for need in job.get("needs", []) or []:
+			if isinstance(need, str):
+				target, optional = need, False
+			elif isinstance(need, dict) and "job" in need:
+				target, optional = str(need["job"]), bool(need.get("optional", False))
+			else:
+				continue
+			if target not in visible:
+				if not optional:
+					self.error(f"{where}: needs unknown job '{target}'")
+				continue
+			needed_stage = visible[target].get("stage", "test")
+			if needed_stage in pipeline.stages and stage in pipeline.stages and pipeline.stages.index(needed_stage) > pipeline.stages.index(stage):
+				self.error(f"{where}: needs '{target}' from later stage '{needed_stage}'")
+		for dependency in job.get("dependencies", []) or []:
+			if dependency not in visible:
+				self.error(f"{where}: dependencies lists unknown job '{dependency}'")
+		for rule in job.get("rules", []) or []:
+			if isinstance(rule, dict) and "when" in rule and rule["when"] not in RULE_WHEN:
+				self.error(f"{where}: rule when '{rule['when']}' invalid")
+		for line in self.script_lines(job):
+			for match in SCRIPT_PATH.findall(line):
+				relative = match.replace("\\", "/")
+				if not (self.repo / relative).is_file():
+					self.error(f"{where}: script references missing file {relative}")
+
+	def check_pipeline(self, pipeline: Pipeline) -> None:
+		for key in ("stages",):
+			if key not in pipeline.config:
+				self.error(f"{pipeline.entry}: no '{key}' declared")
+		resolved: dict[str, dict[str, Any]] = {}
+		for name in self.jobs(pipeline):
+			if not isinstance(pipeline.config[name], dict):
+				self.error(f"{pipeline.entry}: '{name}' is not a job mapping")
+				continue
+			job = self.resolve_extends(pipeline, name, [])
+			resolved[name] = self.resolve_references(pipeline, job, f"job '{name}'")
+		visible = {name: job for name, job in resolved.items() if not name.startswith(".")}
+		pipeline.resolved = visible
+		if not visible:
+			self.error(f"{pipeline.entry}: no jobs")
+		for name, job in visible.items():
+			self.check_job(pipeline, name, job, visible)
+
+	@staticmethod
+	def image_name(job: dict[str, Any]) -> str | None:
+		image = job.get("image")
+		if isinstance(image, dict):
+			image = image.get("name")
+		return str(image) if image is not None else None
+
+	@staticmethod
+	def environment_name(job: dict[str, Any]) -> str | None:
+		environment = job.get("environment")
+		if isinstance(environment, dict):
+			environment = environment.get("name")
+		return str(environment) if environment is not None else None
+
+	def check_signing_isolation(self) -> None:
+		"""Only `release:sign` may see the updater signing key (environment-scoped to `release-signing`)."""
+		signing_jobs: list[tuple[Pipeline, dict[str, Any]]] = []
+		for pipeline in self.pipelines:
+			for name, job in pipeline.resolved.items():
+				where = f"{pipeline.entry}: job '{name}'"
+				if name == SIGNING_JOB:
+					signing_jobs.append((pipeline, job))
+					continue
+				if SIGNING_KEY_PATTERN.search(yaml.safe_dump(job, default_flow_style=False)):
+					self.error(f"{where}: references TAURI_SIGNING_PRIVATE_KEY - only {SIGNING_JOB} may")
+				if self.environment_name(job) == SIGNING_ENVIRONMENT:
+					self.error(f"{where}: declares environment '{SIGNING_ENVIRONMENT}' - only {SIGNING_JOB} may (it exposes the signing key)")
+				if any("release-sign.sh" in line for line in self.script_lines(job)):
+					self.error(f"{where}: runs scripts/ci/release-sign.sh - only {SIGNING_JOB} may")
+				image = self.image_name(job)
+				if pipeline is not self.pipelines[0] and image is not None and "$" not in image and not IMAGE_DIGEST.search(image):
+					self.error(f"{where}: image '{image}' is not pinned by digest (<name>:<tag>@sha256:<digest>)")
+		if len(signing_jobs) != 1:
+			self.error(f"expected exactly one '{SIGNING_JOB}' job across all pipelines, found {len(signing_jobs)}")
+		for pipeline, job in signing_jobs:
+			where = f"{pipeline.entry}: job '{SIGNING_JOB}'"
+			if pipeline is self.pipelines[0]:
+				self.error(f"{where}: must live in the release child pipeline, not the root pipeline")
+			environment = job.get("environment")
+			if not (isinstance(environment, dict) and environment.get("name") == SIGNING_ENVIRONMENT and environment.get("action") == "prepare"):
+				self.error(f"{where}: needs environment {{name: {SIGNING_ENVIRONMENT}, action: prepare}}, found {environment!r}")
+			if job.get("tags") != ["general"]:
+				self.error(f"{where}: must run on the ephemeral 'general' runner only, found tags {job.get('tags')!r}")
+			image = self.image_name(job) or ""
+			if "$" in image or not IMAGE_DIGEST.search(image):
+				self.error(f"{where}: image '{image}' must be a literal image pinned by digest")
+			for key in ("cache", "before_script", "services"):
+				if job.get(key):
+					self.error(f"{where}: must not use '{key}' (no shared state or extra code next to the key)")
+		for script in sorted((self.repo / "scripts" / "ci").glob("*")):
+			relative = script.relative_to(self.repo).as_posix()
+			if not script.is_file() or relative in SIGNING_KEY_SCRIPTS:
+				continue
+			if SIGNING_KEY_PATTERN.search(script.read_text(encoding="utf-8", errors="replace")):
+				self.error(f"{relative}: names TAURI_SIGNING_PRIVATE_KEY - only {sorted(SIGNING_KEY_SCRIPTS)} may")
+
+	def check_ui_build_tag(self) -> None:
+		variables = self.pipelines[0].config.get("variables", {}) if self.pipelines else {}
+		declared = str(variables.get("UI_BUILD_TAG", ""))
+		toolchain = (self.repo / "rust-toolchain.toml").read_text(encoding="utf-8")
+		match = re.search(r'^\s*channel\s*=\s*"([^"]+)"', toolchain, re.MULTILINE)
+		if not match:
+			self.error("rust-toolchain.toml: no channel")
+			return
+		tree = self.working_tree_hash("docker/ui-build")
+		if tree is None:
+			return
+		expected = f"{match.group(1)}-{tree[:12]}"
+		if declared != expected:
+			self.error(f"UI_BUILD_TAG is '{declared}', docker/ui-build + rust-toolchain.toml give '{expected}' - update .gitlab/ci/templates.yml")
+
+	def working_tree_hash(self, relative: str) -> str | None:
+		"""Git tree hash `relative` will have once committed as it is now (what `git rev-parse HEAD:<dir>` gives CI)."""
+		with tempfile.TemporaryDirectory() as scratch:
+			env = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
+			try:
+				subprocess.run(["git", "add", "--", relative], cwd=self.repo, env=env, check=True, capture_output=True)
+				result = subprocess.run(["git", "write-tree", f"--prefix={relative}/"], cwd=self.repo, env=env, check=True, capture_output=True, text=True)
+			except (OSError, subprocess.CalledProcessError) as ex:
+				self.error(f"cannot hash {relative} with git: {ex}")
+				return None
+			return result.stdout.strip()
+
+	def check_script_syntax(self) -> None:
+		scripts = sorted((self.repo / "scripts" / "ci").glob("*"))
+		bash = self.find_bash()
+		powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+		for script in scripts:
+			relative = script.relative_to(self.repo).as_posix()
+			if script.suffix == ".sh":
+				if bash is None:
+					self.error(f"{relative}: no bash found to syntax-check it")
+					continue
+				result = subprocess.run([bash, "-n", str(script)], capture_output=True, text=True)
+				if result.returncode != 0:
+					self.error(f"{relative}: bash -n failed: {result.stderr.strip()}")
+			elif script.suffix == ".ps1":
+				if powershell is None:
+					print(f"note: {relative}: no Windows PowerShell here - parse check skipped", file=sys.stderr)
+					continue
+				command = (
+					"$errors = $null; $tokens = $null; "
+					f"[System.Management.Automation.Language.Parser]::ParseFile('{script}', [ref]$tokens, [ref]$errors) | Out-Null; "
+					"if ($errors) { $errors | ForEach-Object { \"$($_.Extent.StartLineNumber): $($_.Message)\" }; exit 1 }"
+				)
+				result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", command], capture_output=True, text=True)
+				if result.returncode != 0:
+					self.error(f"{relative}: PowerShell parse errors: {result.stdout.strip()} {result.stderr.strip()}")
+
+	@staticmethod
+	def find_bash() -> str | None:
+		for candidate in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
+			if Path(candidate).is_file():
+				return candidate
+		return shutil.which("bash")
+
+	def run(self, parse_scripts: bool) -> int:
+		self.pipelines.append(self.load_pipeline(".gitlab-ci.yml"))
+		index = 0
+		while index < len(self.pipelines):
+			self.check_pipeline(self.pipelines[index])
+			index += 1
+		self.check_ui_build_tag()
+		self.check_signing_isolation()
+		if parse_scripts:
+			self.check_script_syntax()
+		for pipeline in self.pipelines:
+			jobs = [name for name in self.jobs(pipeline) if not name.startswith(".")]
+			print(f"{pipeline.entry}: {len(pipeline.files)} file(s), {len(jobs)} job(s): {', '.join(jobs)}")
+		if self.errors:
+			for message in self.errors:
+				print(f"ERROR: {message}", file=sys.stderr)
+			print(f"{len(self.errors)} problem(s)", file=sys.stderr)
+			return 1
+		print("GitLab CI config OK")
+		return 0
+
+
+# endregion
+
+# region Functions
+
+
+def main() -> int:
+	parser = argparse.ArgumentParser(description="Offline structural check of the GitLab CI configuration.")
+	parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2], help="repository root")
+	parser.add_argument("--skip-parse", action="store_true", help="skip bash -n / PowerShell parse checks of scripts/ci")
+	arguments = parser.parse_args()
+	return CiConfigChecker(arguments.repo.resolve()).run(parse_scripts=not arguments.skip_parse)
+
+
+if __name__ == "__main__":
+	sys.exit(main())
+
+# endregion

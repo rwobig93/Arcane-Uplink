@@ -124,10 +124,25 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
 async fn forward_connection_status(app: AppHandle, mut status: watch::Receiver<ConnectionStatus>) {
     let mut agent_status_task: Option<JoinHandle<()>> = None;
+    #[cfg(windows)]
+    let mut update_exit_task: Option<JoinHandle<()>> = None;
     loop {
         let current = status.borrow_and_update().clone();
         if let Err(err) = app.emit(EVENT_CONNECTION_STATUS, &current) {
             tracing_fallback(&format!("failed to emit connection status: {err}"));
+        }
+        // Leave cleanly when the agent starts an update install (12-3).
+        #[cfg(windows)]
+        {
+            if current.is_connected()
+                && update_exit_task
+                    .as_ref()
+                    .is_none_or(JoinHandle::is_finished)
+            {
+                update_exit_task = Some(tokio::spawn(crate::update_exit::UpdateExit::watch(
+                    app.clone(),
+                )));
+            }
         }
         if current.is_connected()
             && agent_status_task

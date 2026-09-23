@@ -8,6 +8,7 @@
         "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libayatana-appindicator3-1"],
         "files": {
           "/usr/lib/systemd/system/arcane-uplink-agent.service": "../../crates/uplink-agent/dist/linux/arcane-uplink-agent.service",
+          "/usr/lib/systemd/system/arcane-uplink-update.service": "../../crates/uplink-agent/dist/linux/arcane-uplink-update.service",
           "/usr/lib/sysusers.d/arcane-uplink.conf": "../../packaging/linux/agent/sysusers.d/arcane-uplink.conf",
           "/usr/lib/tmpfiles.d/arcane-uplink.conf": "../../packaging/linux/agent/tmpfiles.d/arcane-uplink.conf",
           "/usr/share/polkit-1/actions/dev.arcaneuplink.policy": "../../crates/uplink-agent/dist/linux/dev.arcaneuplink.policy",
@@ -24,6 +25,7 @@
         "depends": ["webkit2gtk4.1", "gtk3", "libappindicator-gtk3"],
         "files": {
           "/usr/lib/systemd/system/arcane-uplink-agent.service": "../../crates/uplink-agent/dist/linux/arcane-uplink-agent.service",
+          "/usr/lib/systemd/system/arcane-uplink-update.service": "../../crates/uplink-agent/dist/linux/arcane-uplink-update.service",
           "/usr/lib/sysusers.d/arcane-uplink.conf": "../../packaging/linux/agent/sysusers.d/arcane-uplink.conf",
           "/usr/lib/tmpfiles.d/arcane-uplink.conf": "../../packaging/linux/agent/tmpfiles.d/arcane-uplink.conf",
           "/usr/share/polkit-1/actions/dev.arcaneuplink.policy": "../../crates/uplink-agent/dist/linux/dev.arcaneuplink.policy",

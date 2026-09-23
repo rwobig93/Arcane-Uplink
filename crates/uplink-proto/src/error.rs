@@ -15,8 +15,10 @@ pub enum ErrorCode {
     /// The client's authorised tier does not satisfy the tier the command
     /// requires.
     PermissionDenied,
-    /// The command is recognised but not implemented. Every `Act`-tier
-    /// request currently ends here once authorised.
+    /// The command is recognised but not implemented, or this build cannot
+    /// perform it (for example a notify-only update install). Every
+    /// `Act`-tier request ends here once authorised: no pillar has an `Act`
+    /// namespace.
     Unimplemented,
     /// The envelope's declared tier differs from the tier the command body
     /// actually belongs to.

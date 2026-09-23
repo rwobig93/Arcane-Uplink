@@ -20,3 +20,15 @@ uplink-core = { path = "../crates/uplink-core" }
 # Only for `checkpoint-db` (scripts/perf DB-growth measurement); "bundled"
 # matches uplink-store's rusqlite so no external sqlite3 install is needed.
 rusqlite = { version = "0.40", features = ["bundled"] }
+# For `updater-manifest` (item 11-6): serialising latest.json.
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Only for `updater-manifest`'s `pub_date` (RFC 3339 now) - the workspace's
+# chosen timestamp crate (see CONTRIBUTING.md "Storage/time crate choice").
+time = { workspace = true }
+# Only for `updater-manifest`'s installer sha256 - same version as
+# crates/uplink-agent's updater verifier and crates/uplink-enrich.
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3.27"

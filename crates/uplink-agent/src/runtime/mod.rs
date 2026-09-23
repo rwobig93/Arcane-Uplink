@@ -38,6 +38,7 @@ use crate::alerts::secrets::SecretStore;
 use crate::alerts::service::{AlertsHub, AlertsHubDeps, AlertsService};
 use crate::host::{AgentHostBuilder, RunningAgent};
 use crate::local_api::control::LocalApiControl;
+use crate::updates::{UpdatesDeps, UpdatesHub, UpdatesService};
 use enrich::EnrichmentAdapter;
 use maintenance::StoreMaintenance;
 use persistence::{
@@ -102,10 +103,16 @@ impl Runtime {
         .await
         .context("loading alert configuration")?;
         let (fan_in, alerts) = AlertFanIn::new(hub.clone(), mode, self.config.alert_queue_capacity);
+        let updates = UpdatesHub::load(
+            UpdatesDeps::production(self.settings.clone(), self.clock.clone())
+                .context("wiring the updater")?,
+        )
+        .await;
         let builder = builder
             .privilege_mode(mode)
             .collector(Arc::new(fan_in))
-            .pillar(AlertsService::new(hub));
+            .pillar(AlertsService::new(hub))
+            .pillar(UpdatesService::new(updates.clone()));
         let ctx = PillarBuildContext {
             privilege_mode: mode,
             alerts,
@@ -153,6 +160,13 @@ impl Runtime {
                 .clone()
                 .refresh_every(self.config.clock_refresh_interval, self.shutdown.clone()),
         );
+        if self.config.update_checks {
+            tasks.spawn(updates.run(
+                crate::updates::tick_hooks(),
+                crate::updates::TICK_INTERVAL,
+                self.shutdown.clone(),
+            ));
+        }
         Ok(RunningRuntime {
             agent,
             tasks,

@@ -38,3 +38,5 @@ pub mod network;
 pub mod query;
 pub mod reachability;
 pub mod resources;
+pub mod schedule;
+pub mod updates;

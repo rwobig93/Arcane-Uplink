@@ -1,0 +1,687 @@
+//! [`UpdatesHub`]: owns update settings, the last check result and the
+//! install state machine; publishes [`UpdateStatus`] on a watch channel.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use uplink_collectors::service::SettingsStore;
+use uplink_proto::error::{ErrorCode, RemoteError};
+use uplink_proto::query::UnixMs;
+use uplink_proto::updates::{InstallState, UpdateSettings, UpdateStatus};
+
+use super::checker::{
+    CheckSchedule, CheckedRelease, HttpManifestFetcher, ManifestFetcher, PackageSource,
+    ReleaseChecker, ReleaseEndpoints,
+};
+use super::download::PackageDownloader;
+use super::installer::{InstallError, PlatformInstaller};
+use super::settings::UpdateSettingsRepo;
+use super::verify::UpdateVerifier;
+use super::{SystemWallClock, WallClock};
+use crate::local_clock::LocalClock;
+
+/// How often [`UpdatesHub::run`] ticks (checks are still every 6 h).
+pub const TICK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Periodic hook run on every [`UpdatesHub::run`] tick after the check
+/// schedule (12-6's auto-update scheduler implements this).
+#[async_trait]
+pub trait UpdateTick: Send + Sync + 'static {
+    async fn tick(&self, hub: &Arc<UpdatesHub>, now: UnixMs);
+}
+
+pub struct UpdatesDeps {
+    pub settings: Arc<dyn SettingsStore>,
+    pub fetcher: Arc<dyn ManifestFetcher>,
+    pub endpoints: ReleaseEndpoints,
+    pub downloader: Arc<PackageDownloader>,
+    pub installer: Arc<dyn PlatformInstaller>,
+    pub clock: Arc<dyn WallClock>,
+    pub local_clock: Arc<LocalClock>,
+    pub current: semver::Version,
+    pub schedule: CheckSchedule,
+}
+
+impl UpdatesDeps {
+    /// Production wiring: fixed HTTPS endpoints, embedded release key, this
+    /// build's platform installer and the running agent version.
+    pub fn production(
+        settings: Arc<dyn SettingsStore>,
+        local_clock: Arc<LocalClock>,
+    ) -> anyhow::Result<Self> {
+        let endpoints = ReleaseEndpoints::production();
+        let verifier = UpdateVerifier::embedded()?;
+        Ok(Self {
+            settings,
+            fetcher: Arc::new(HttpManifestFetcher::new(&endpoints)?),
+            downloader: Arc::new(PackageDownloader::new(
+                Arc::new(verifier),
+                endpoints.require_https,
+            )?),
+            endpoints,
+            installer: super::installer::platform_installer(),
+            clock: Arc::new(SystemWallClock),
+            local_clock,
+            current: ReleaseChecker::agent_version(),
+            schedule: CheckSchedule::default(),
+        })
+    }
+}
+
+pub struct UpdatesHub {
+    settings_repo: UpdateSettingsRepo,
+    /// The same store `settings_repo` wraps; a seam for state beyond
+    /// `updates.settings` (12-6's auto-update attempt marker).
+    settings_store: Arc<dyn SettingsStore>,
+    settings: RwLock<UpdateSettings>,
+    checker: ReleaseChecker,
+    schedule: CheckSchedule,
+    downloader: Arc<PackageDownloader>,
+    installer: Arc<dyn PlatformInstaller>,
+    clock: Arc<dyn WallClock>,
+    local_clock: Arc<LocalClock>,
+    status: watch::Sender<UpdateStatus>,
+    release: RwLock<Option<CheckedRelease>>,
+    last_attempt: Mutex<Option<UnixMs>>,
+    check_lock: tokio::sync::Mutex<()>,
+}
+
+fn bad_request(message: impl Into<String>) -> RemoteError {
+    RemoteError::new(ErrorCode::BadRequest, message)
+}
+
+impl UpdatesHub {
+    pub async fn load(deps: UpdatesDeps) -> Arc<Self> {
+        let settings_store = deps.settings.clone();
+        let settings_repo = UpdateSettingsRepo::new(deps.settings);
+        let settings = settings_repo.load().await;
+        let platform_key = deps.installer.manifest_key();
+        let initial = UpdateStatus {
+            current: deps.current.to_string(),
+            install_supported: platform_key.is_some(),
+            ..UpdateStatus::default()
+        };
+        Arc::new(Self {
+            settings_repo,
+            settings_store,
+            settings: RwLock::new(settings),
+            checker: ReleaseChecker::new(deps.fetcher, deps.endpoints, deps.current, platform_key),
+            schedule: deps.schedule,
+            downloader: deps.downloader,
+            installer: deps.installer,
+            clock: deps.clock,
+            local_clock: deps.local_clock,
+            status: watch::channel(initial).0,
+            release: RwLock::new(None),
+            last_attempt: Mutex::new(None),
+            check_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn status(&self) -> UpdateStatus {
+        self.status.borrow().clone()
+    }
+
+    /// Current value first, then every change.
+    pub fn subscribe(&self) -> watch::Receiver<UpdateStatus> {
+        self.status.subscribe()
+    }
+
+    pub fn settings(&self) -> UpdateSettings {
+        *self.settings.read()
+    }
+
+    /// The last successful check, including the package source; `None` =
+    /// unknown.
+    pub fn latest_release(&self) -> Option<CheckedRelease> {
+        self.release.read().clone()
+    }
+
+    pub fn local_clock(&self) -> &Arc<LocalClock> {
+        &self.local_clock
+    }
+
+    /// The agent settings store, for state seams beyond `updates.settings`
+    /// (12-6's auto-update attempt marker survives a restart through it).
+    pub fn settings_store(&self) -> Arc<dyn SettingsStore> {
+        self.settings_store.clone()
+    }
+
+    pub fn now_unix_ms(&self) -> UnixMs {
+        self.clock.now_unix_ms()
+    }
+
+    pub async fn set_settings(
+        &self,
+        settings: UpdateSettings,
+    ) -> Result<UpdateSettings, RemoteError> {
+        UpdateSettingsRepo::validate(&settings).map_err(bad_request)?;
+        self.settings_repo
+            .save(&settings)
+            .await
+            .map_err(|err| RemoteError::new(ErrorCode::Internal, err.to_string()))?;
+        *self.settings.write() = settings;
+        Ok(settings)
+    }
+
+    /// Checks now regardless of `check_enabled`; concurrent calls serialise.
+    pub async fn check_now(&self) -> UpdateStatus {
+        let _one_at_a_time = self.check_lock.lock().await;
+        let result = self.checker.check().await;
+        let now = self.clock.now_unix_ms();
+        *self.last_attempt.lock() = Some(now);
+        match result {
+            Ok(release) => {
+                let info = release.info.clone();
+                *self.release.write() = Some(release);
+                self.status.send_modify(|status| {
+                    status.latest = Some(info);
+                    status.error = None;
+                    status.checked_at_unix_ms = Some(now);
+                });
+            }
+            Err(err) => {
+                tracing::warn!(%err, "update check failed; status unknown");
+                *self.release.write() = None;
+                self.status.send_modify(|status| {
+                    status.latest = None;
+                    status.error = Some(err.to_string());
+                    status.checked_at_unix_ms = Some(now);
+                });
+            }
+        }
+        self.status()
+    }
+
+    /// Runs a scheduled check when enabled and due; `true` if one ran.
+    pub async fn tick_checks(&self) -> bool {
+        if !self.settings().check_enabled {
+            return false;
+        }
+        let last = *self.last_attempt.lock();
+        if !self.schedule.is_due(last, self.clock.now_unix_ms()) {
+            return false;
+        }
+        self.check_now().await;
+        true
+    }
+
+    /// Ticks immediately (the startup check), then every `every`, running
+    /// the check schedule and each hook until `shutdown`.
+    pub async fn run(
+        self: Arc<Self>,
+        hooks: Vec<Arc<dyn UpdateTick>>,
+        every: Duration,
+        shutdown: CancellationToken,
+    ) {
+        let mut ticker = tokio::time::interval(every.max(Duration::from_millis(10)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                _ = ticker.tick() => {}
+            }
+            let tick = async {
+                self.tick_checks().await;
+                let now = self.clock.now_unix_ms();
+                for hook in &hooks {
+                    hook.tick(&self, now).await;
+                }
+            };
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                () = tick => {}
+            }
+        }
+    }
+
+    /// Starts installing `version` in the background and returns the status
+    /// (`Downloading`). Callers are already authorised; this re-checks only
+    /// what the request must match.
+    pub async fn install(self: &Arc<Self>, version: &str) -> Result<UpdateStatus, RemoteError> {
+        if self.installer.manifest_key().is_none() {
+            return Err(RemoteError::new(
+                ErrorCode::Unimplemented,
+                InstallError::Unsupported.to_string(),
+            ));
+        }
+        let release = self
+            .latest_release()
+            .ok_or_else(|| bad_request("no release is known; check for updates first"))?;
+        let requested = semver::Version::parse(version.trim())
+            .map_err(|_| bad_request(format!("'{version}' is not a version")))?;
+        if requested != release.version {
+            return Err(bad_request(format!(
+                "{requested} is not the latest known release ({})",
+                release.version
+            )));
+        }
+        if !release.info.update_available {
+            return Err(bad_request(format!(
+                "{requested} is not newer than the running {}",
+                self.checker.current()
+            )));
+        }
+        let package = release
+            .package
+            .clone()
+            .ok_or_else(|| bad_request("the release has no installer for this platform"))?;
+        let claimed = self.status.send_if_modified(|status| {
+            if status.install.in_progress() {
+                false
+            } else {
+                status.install = InstallState::Downloading {
+                    version: requested.to_string(),
+                };
+                true
+            }
+        });
+        if !claimed {
+            return Err(bad_request("an update install is already in progress"));
+        }
+        tracing::info!(version = %requested, "update install started");
+        tokio::spawn(Arc::clone(self).perform_install(requested, package));
+        Ok(self.status())
+    }
+
+    async fn perform_install(self: Arc<Self>, version: semver::Version, package: PackageSource) {
+        let result = async {
+            let dir = self.installer.staging_dir().map_err(|e| e.to_string())?;
+            let verified = self
+                .downloader
+                .download(&package, &version, &dir)
+                .await
+                .map_err(|e| e.to_string())?;
+            // Before `Installing`: UIs exit on it (12-3 relaunch marker).
+            self.installer
+                .prepare(&verified)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.set_install(InstallState::Installing {
+                version: version.to_string(),
+            });
+            self.installer
+                .install(verified)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        .await;
+        if let Err(reason) = result {
+            tracing::warn!(%version, %reason, "update install failed");
+            self.set_install(InstallState::Failed {
+                version: version.to_string(),
+                reason,
+            });
+        }
+    }
+
+    fn set_install(&self, state: InstallState) {
+        self.status.send_modify(|status| status.install = state);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::updates::checker::test_support::StaticFetcher;
+    use crate::updates::checker::CheckError;
+    use crate::updates::installer::NotifyOnlyInstaller;
+    use crate::updates::verify::fixtures;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use uplink_collectors::service::MemorySettingsStore;
+
+    pub struct TestClock(pub AtomicI64);
+
+    impl WallClock for TestClock {
+        fn now_unix_ms(&self) -> UnixMs {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl TestClock {
+        pub fn advance(&self, by: Duration) {
+            self.0
+                .fetch_add(i64::try_from(by.as_millis()).unwrap(), Ordering::SeqCst);
+        }
+    }
+
+    pub fn deps(
+        fetch: Result<Vec<u8>, CheckError>,
+        installer: Arc<dyn PlatformInstaller>,
+        endpoints: ReleaseEndpoints,
+        clock: Arc<TestClock>,
+    ) -> UpdatesDeps {
+        let verifier = UpdateVerifier::from_public_key_file(fixtures::PUBLIC_KEY).unwrap();
+        UpdatesDeps {
+            settings: Arc::new(MemorySettingsStore::default()),
+            fetcher: Arc::new(StaticFetcher::new(fetch)),
+            downloader: Arc::new(PackageDownloader::new(Arc::new(verifier), false).unwrap()),
+            endpoints,
+            installer,
+            clock,
+            local_clock: Arc::new(LocalClock::utc()),
+            current: semver::Version::parse("9.9.8").unwrap(),
+            schedule: CheckSchedule::default(),
+        }
+    }
+
+    pub fn notify_only() -> Arc<dyn PlatformInstaller> {
+        Arc::new(NotifyOnlyInstaller)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::updates::checker::test_support::{manifest, StaticFetcher};
+    use crate::updates::checker::CheckError;
+    use crate::updates::download::VerifiedPackage;
+    use crate::updates::verify::fixtures;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicI64;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const KEY: &str = "windows-x86_64-nsis";
+
+    fn clock() -> Arc<TestClock> {
+        Arc::new(TestClock(AtomicI64::new(1_000_000)))
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_is_unknown_never_up_to_date() {
+        for err in [
+            CheckError::HttpStatus(404),
+            CheckError::TimedOut,
+            CheckError::TooLarge,
+            CheckError::Malformed("x".into()),
+            CheckError::Unreachable("x".into()),
+        ] {
+            let hub = UpdatesHub::load(deps(
+                Err(err.clone()),
+                notify_only(),
+                ReleaseEndpoints::production(),
+                clock(),
+            ))
+            .await;
+            let status = hub.check_now().await;
+            assert_eq!(status.latest, None, "{err}");
+            assert_eq!(status.error, Some(err.to_string()));
+            assert_eq!(status.checked_at_unix_ms, Some(1_000_000));
+            assert_eq!(hub.latest_release(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_success_forgets_the_old_answer() {
+        let fetcher = Arc::new(StaticFetcher::new(Ok(manifest("9.9.8", json!({})))));
+        let mut deps = deps(
+            Ok(Vec::new()),
+            notify_only(),
+            ReleaseEndpoints::production(),
+            clock(),
+        );
+        deps.fetcher = fetcher.clone();
+        let hub = UpdatesHub::load(deps).await;
+        let events = hub.subscribe();
+        let status = hub.check_now().await;
+        assert!(
+            !status.latest.unwrap().update_available,
+            "equal = up to date"
+        );
+        assert!(!status.install_supported);
+        assert_eq!(status.current, "9.9.8");
+        assert!(events.has_changed().unwrap(), "a check publishes a change");
+
+        fetcher.set(Err(CheckError::HttpStatus(503)));
+        let status = hub.check_now().await;
+        assert_eq!(status.latest, None, "a stale up-to-date must not survive");
+        assert!(status.error.unwrap().contains("503"));
+    }
+
+    #[tokio::test]
+    async fn checks_run_at_startup_then_every_six_hours_only_when_enabled() {
+        let clock = clock();
+        let hub = UpdatesHub::load(deps(
+            Ok(manifest("9.9.9", json!({}))),
+            notify_only(),
+            ReleaseEndpoints::production(),
+            clock.clone(),
+        ))
+        .await;
+        assert!(hub.tick_checks().await, "startup check");
+        assert!(!hub.tick_checks().await);
+        clock.advance(Duration::from_secs(6 * 3600 - 1));
+        assert!(!hub.tick_checks().await);
+        clock.advance(Duration::from_secs(1));
+        assert!(hub.tick_checks().await);
+
+        clock.advance(Duration::from_secs(7 * 3600));
+        hub.set_settings(UpdateSettings {
+            check_enabled: false,
+            ..UpdateSettings::default()
+        })
+        .await
+        .unwrap();
+        assert!(!hub.tick_checks().await, "disabled checks never run");
+        // A manual check still runs.
+        assert_eq!(
+            hub.check_now().await.checked_at_unix_ms,
+            Some(hub.now_unix_ms())
+        );
+    }
+
+    #[tokio::test]
+    async fn run_performs_the_startup_check_and_stops_on_shutdown() {
+        let hub = UpdatesHub::load(deps(
+            Ok(manifest("9.9.9", json!({}))),
+            notify_only(),
+            ReleaseEndpoints::production(),
+            clock(),
+        ))
+        .await;
+        let mut status = hub.subscribe();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(Arc::clone(&hub).run(Vec::new(), TICK_INTERVAL, shutdown.clone()));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            status.wait_for(|s| s.latest.is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        shutdown.cancel();
+        task.await.unwrap();
+        assert!(hub.status().latest.unwrap().update_available);
+    }
+
+    #[tokio::test]
+    async fn settings_changes_persist_and_invalid_ones_are_refused() {
+        let hub = UpdatesHub::load(deps(
+            Ok(Vec::new()),
+            notify_only(),
+            ReleaseEndpoints::production(),
+            clock(),
+        ))
+        .await;
+        assert_eq!(hub.settings(), UpdateSettings::default());
+        let mut bad = UpdateSettings::default();
+        bad.allowed_hours.start_minute_of_day = 5000;
+        assert_eq!(
+            hub.set_settings(bad).await.unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+        let good = UpdateSettings {
+            auto_update: true,
+            ..UpdateSettings::default()
+        };
+        assert_eq!(hub.set_settings(good).await.unwrap(), good);
+        assert_eq!(hub.settings(), good);
+    }
+
+    #[tokio::test]
+    async fn notify_only_builds_refuse_to_install_with_a_clear_error() {
+        let hub = UpdatesHub::load(deps(
+            Ok(manifest("9.9.9", json!({}))),
+            notify_only(),
+            ReleaseEndpoints::production(),
+            clock(),
+        ))
+        .await;
+        hub.check_now().await;
+        let err = hub.install("9.9.9").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unimplemented);
+        assert!(err.message.contains("not supported"), "{}", err.message);
+        assert_eq!(hub.status().install, InstallState::Idle);
+    }
+
+    /// Records the package it was handed; stands in for 12-3/12-4.
+    struct RecordingInstaller {
+        dir: PathBuf,
+        installed: Mutex<Vec<VerifiedPackage>>,
+    }
+
+    #[async_trait]
+    impl PlatformInstaller for RecordingInstaller {
+        fn manifest_key(&self) -> Option<&'static str> {
+            Some(KEY)
+        }
+
+        fn staging_dir(&self) -> Result<PathBuf, InstallError> {
+            Ok(self.dir.clone())
+        }
+
+        async fn install(&self, package: VerifiedPackage) -> Result<(), InstallError> {
+            self.installed.lock().push(package);
+            Ok(())
+        }
+    }
+
+    async fn installing_hub(
+        package_body: Vec<u8>,
+    ) -> (
+        MockServer,
+        tempfile::TempDir,
+        Arc<RecordingInstaller>,
+        Arc<UpdatesHub>,
+    ) {
+        let server = MockServer::start().await;
+        let endpoints = ReleaseEndpoints::custom(&server.uri());
+        let version = semver::Version::parse("9.9.9").unwrap();
+        let url = endpoints.asset_url(&version, fixtures::NAME);
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/releases/v9.9.9/downloads/{}",
+                fixtures::NAME
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(package_body))
+            .mount(&server)
+            .await;
+        let bytes = manifest(
+            "9.9.9",
+            json!({ KEY: {
+                "url": url,
+                "signature": fixtures::SIGNATURE,
+                "sha256": crate::updates::verify::sha256_hex(fixtures::PACKAGE),
+            }}),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let installer = Arc::new(RecordingInstaller {
+            dir: dir.path().to_path_buf(),
+            installed: Mutex::new(Vec::new()),
+        });
+        let hub = UpdatesHub::load(deps(Ok(bytes), installer.clone(), endpoints, clock())).await;
+        (server, dir, installer, hub)
+    }
+
+    async fn settled(hub: &UpdatesHub) -> InstallState {
+        let mut rx = hub.subscribe();
+        let state = tokio::time::timeout(
+            Duration::from_secs(10),
+            rx.wait_for(|s| {
+                matches!(
+                    s.install,
+                    InstallState::Installing { .. } | InstallState::Failed { .. }
+                )
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .install
+        .clone();
+        state
+    }
+
+    #[tokio::test]
+    async fn a_verified_package_reaches_the_platform_installer() {
+        let (_server, _dir, installer, hub) = installing_hub(fixtures::PACKAGE.to_vec()).await;
+        assert!(hub.check_now().await.install_supported);
+        let started = hub.install("9.9.9").await.unwrap();
+        assert_eq!(
+            started.install,
+            InstallState::Downloading {
+                version: "9.9.9".into()
+            }
+        );
+        assert_eq!(
+            settled(&hub).await,
+            InstallState::Installing {
+                version: "9.9.9".into()
+            }
+        );
+        let installed = installer.installed.lock().clone();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].file_name(), fixtures::NAME);
+        assert_eq!(
+            std::fs::read(installed[0].path()).unwrap(),
+            fixtures::PACKAGE
+        );
+        // A second install while one is running is refused.
+        assert_eq!(
+            hub.install("9.9.9").await.unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tampered_package_never_reaches_the_installer() {
+        let mut tampered = fixtures::PACKAGE.to_vec();
+        tampered[3] ^= 0x20;
+        let (_server, dir, installer, hub) = installing_hub(tampered).await;
+        hub.check_now().await;
+        hub.install("9.9.9").await.unwrap();
+        let InstallState::Failed { version, reason } = settled(&hub).await else {
+            panic!("tampered package must fail");
+        };
+        assert_eq!(version, "9.9.9");
+        assert!(reason.contains("sha256"), "{reason}");
+        assert!(installer.installed.lock().is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn install_requests_must_name_the_latest_newer_release() {
+        let (_server, _dir, _installer, hub) = installing_hub(fixtures::PACKAGE.to_vec()).await;
+        assert_eq!(
+            hub.install("9.9.9").await.unwrap_err().code,
+            ErrorCode::BadRequest,
+            "nothing known before a check"
+        );
+        hub.check_now().await;
+        for wrong in ["9.9.7", "10.0.0", "garbage"] {
+            assert_eq!(
+                hub.install(wrong).await.unwrap_err().code,
+                ErrorCode::BadRequest,
+                "{wrong}"
+            );
+        }
+        assert_eq!(hub.status().install, InstallState::Idle);
+    }
+}

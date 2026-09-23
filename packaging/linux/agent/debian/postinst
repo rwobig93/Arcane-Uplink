@@ -12,6 +12,15 @@ case "$1" in
     configure)
         arcane_uplink_provision_system_identity
         arcane_uplink_enable_service
+        # The old version's prerm deliberately did NOT stop the service on
+        # `upgrade` (see debian/prerm), so the unit still holds the admin's
+        # intent here: try-restart brings it back onto the new binary if it
+        # was running, and does nothing if it was stopped or (fresh install)
+        # never started. Unconditional on `configure` on purpose - see
+        # arcane_uplink_try_restart_service in
+        # /usr/lib/arcane-uplink/packaging-common.sh for why this is not
+        # gated on "$2".
+        arcane_uplink_try_restart_service
         arcane_uplink_print_group_hint
         ;;
     abort-upgrade | abort-remove | abort-deconfigure)

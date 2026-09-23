@@ -114,7 +114,7 @@ async fn legacy_plaintext_channels_are_re_encrypted_on_load_and_open_again() {
     let mut store = StoreConfig::at_path(dir.path().join("store.db"));
     store.writer_batch.flush_interval = Duration::from_millis(20);
     let db = store.db_path.clone();
-    let config = RuntimeConfig::at_store(PrivilegeMode::Degraded, store);
+    let config = RuntimeConfig::at_store(PrivilegeMode::Degraded, store).without_update_checks();
     std::fs::create_dir_all(&config.settings_dir).unwrap();
     std::fs::write(
         config.settings_dir.join("alerts.channels.msgpack"),

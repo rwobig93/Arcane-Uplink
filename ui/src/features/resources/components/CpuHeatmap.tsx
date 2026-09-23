@@ -1,3 +1,5 @@
+import { memo } from "react";
+
 import { Panel, useTheme } from "../../../design";
 import { heatmapColor, heatmapTextColor } from "../lib/heatmapColor";
 
@@ -13,7 +15,7 @@ export interface CpuHeatmapProps {
  * in a visually-hidden list. A missing/invalid reading renders "—", never
  * "0%", so a gap in the data can't be misread as an idle core.
  */
-export function CpuHeatmap({ perCorePct }: CpuHeatmapProps) {
+function CpuHeatmapComponent({ perCorePct }: CpuHeatmapProps) {
   const { theme } = useTheme();
   const stops = {
     success: theme.colors.status.success,
@@ -56,3 +58,30 @@ export function CpuHeatmap({ perCorePct }: CpuHeatmapProps) {
     </Panel>
   );
 }
+
+/**
+ * `React.memo` comparator for `CpuHeatmap`: the snapshot arrives over IPC as fresh JSON every 1
+ * Hz tick, so `perCorePct` is a brand-new array reference each render even when every core's own
+ * value is unchanged - a plain `React.memo(CpuHeatmapComponent)` would therefore be a no-op.
+ * Compares element-wise instead (cheap; core count is small). `null` vs an array, or a length
+ * change (core count changing), is always unequal. `Number.isNaN` is checked on both sides so a
+ * NaN "unknown" reading doesn't spuriously compare unequal to itself, while a number transitioning
+ * to/from NaN (known <-> unknown) still compares unequal and re-renders.
+ */
+function arePropsEqual(prev: CpuHeatmapProps, next: CpuHeatmapProps): boolean {
+  const a = prev.perCorePct;
+  const b = next.perCorePct;
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const av = a[i];
+    const bv = b[i];
+    if (av === bv) continue;
+    if (Number.isNaN(av) && Number.isNaN(bv)) continue;
+    return false;
+  }
+  return true;
+}
+
+export const CpuHeatmap = memo(CpuHeatmapComponent, arePropsEqual);

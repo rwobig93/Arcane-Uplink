@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# Proves the deb/rpm maintainer-script *upgrade contract* (item 13-3):
+#
+#   fresh install                      -> unit enabled but NOT started
+#   upgrade while the unit is running  -> unit is running afterwards,
+#                                         on the NEW files (MainPID changes)
+#   upgrade while the unit is stopped  -> unit is still stopped afterwards
+#   remove                             -> unit stopped
+#
+# Unlike test-matrix.sh this needs NO Tauri build output. It assembles
+# throwaway v1/v2/v3 packages *around the real maintainer scripts*
+# (packaging/linux/agent/debian/{postinst,prerm,postrm},
+# packaging/linux/agent/rpm/{post_install,pre_remove,post_remove}.sh and
+# packaging/linux/agent/scripts/common.sh, all copied in byte-for-byte) and
+# runs genuine `dpkg -i` / `rpm -U` upgrades against them inside a
+# privileged systemd container. Real dpkg and real rpm therefore decide the
+# scriptlet ORDER and the `$1`/`$2` arguments - the exact thing the first
+# attempt at 13-3 got wrong:
+#   * deb: old prerm(upgrade) -> unpack -> new postinst(configure <oldver>)
+#   * rpm: new %pre -> unpack -> new %post -> old %preun -> old %postun
+# Versions only ever go up (1.0.0 -> 2.0.0 -> 3.0.0) so every transition is
+# a real upgrade; rpm refuses downgrades without --oldpackage and a
+# downgrade would not exercise the same code path anyway.
+#
+# WHAT THIS DOES NOT COVER (use test-matrix.sh with real bundles for these):
+#   * the real agent binary. The unit shipped here is the real one with
+#     Type=, ExecStart= and WatchdogSec= rewritten so a stub can reach
+#     `active` (the real unit is Type=notify + watchdog and would never come
+#     up behind a stub). Every hardening directive is kept as shipped. Unit
+#     correctness itself is verify-units.sh's `systemd-analyze verify` job.
+#   * Tauri's bundler wiring these files into the right slots - asserted
+#     statically from ui/src-tauri/tauri.linux.conf.json instead, see
+#     assert_bundler_wiring below.
+#   * cross-distro coverage (debian:13 + fedora:latest only).
+#
+# Prerequisites: docker.
+# Usage: packaging/linux/scriptlet-upgrade-test.sh [deb|rpm|both]
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=packaging/linux/lib/docker-systemd.sh
+. "$SCRIPT_DIR/lib/docker-systemd.sh"
+cd "$SCRIPT_DIR/../.."
+
+ARCANE_REPO_ROOT="$(arcane_repo_root)"
+UNIT="arcane-uplink-agent.service"
+DEB_IMAGE="${ARCANE_DEB_IMAGE:-debian:13}"
+RPM_IMAGE="${ARCANE_RPM_IMAGE:-fedora:latest}"
+# Neither the debian:* nor the fedora:* base image ships systemd, so there
+# is no /sbin/init for PID 1 - install one first (see docker_systemd_start).
+# Keep these minimal: they run before systemd exists, so every second spent
+# here is a second the readiness poll is waiting on. `dpkg-deb` ships in
+# `dpkg` itself (no dpkg-dev needed - that would drag in perl and binutils);
+# `rpmbuild` genuinely needs rpm-build, installed after boot instead.
+DEB_BOOTSTRAP='export DEBIAN_FRONTEND=noninteractive; apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends systemd systemd-sysv dbus >/dev/null'
+RPM_BOOTSTRAP='dnf install -y -q systemd >/dev/null'
+
+ok() { echo "  ok   - $*"; }
+fail() { echo "  FAIL - $*" >&2; return 1; }
+
+assert_state() { docker_systemd_assert_state "$1" "$UNIT" "$2" "$3"; }
+cexec() { docker exec "$1" bash -euo pipefail -c "$2"; }
+
+# --- static check: the scripts are wired into the slots we reason about ---
+# Everything below assumes postInstallScript -> postinst/%post,
+# preRemoveScript -> prerm/%preun, postRemoveScript -> postrm/%postun. If
+# those are ever re-pointed in the Tauri config the container runs would
+# keep passing while the shipped package regressed, so pin it here.
+assert_bundler_wiring() {
+    local conf="ui/src-tauri/tauri.linux.conf.json" missing=0 pair fmt rest key path
+    echo "=== bundler wiring ($conf) ==="
+    for pair in \
+        'deb:postInstallScript:packaging/linux/agent/debian/postinst' \
+        'deb:preRemoveScript:packaging/linux/agent/debian/prerm' \
+        'deb:postRemoveScript:packaging/linux/agent/debian/postrm' \
+        'rpm:postInstallScript:packaging/linux/agent/rpm/post_install.sh' \
+        'rpm:preRemoveScript:packaging/linux/agent/rpm/pre_remove.sh' \
+        'rpm:postRemoveScript:packaging/linux/agent/rpm/post_remove.sh'
+    do
+        fmt="${pair%%:*}"; rest="${pair#*:}"
+        key="${rest%%:*}"; path="${rest#*:}"
+        if grep -qF "\"$key\": \"../../$path\"" "$conf"; then
+            ok "$fmt $key -> $path"
+        else
+            echo "  FAIL - $fmt $key does not point at $path" >&2
+            missing=1
+        fi
+    done
+    [[ $missing -eq 0 ]] || return 1
+}
+
+# ------------------------------------------------ container-side helpers --
+# Shared by both package builders. Single-quoted here so the *container's*
+# bash does the expanding.
+STUBS='
+# The real unit with only the three directives a stub cannot satisfy
+# rewritten: Type=notify (nothing to sd_notify with), ExecStart=, and
+# WatchdogSec= (systemd would kill an un-pinging stub after 30s and
+# Restart=on-failure would then flap it). All hardening kept as shipped.
+stub_unit() {
+    sed -e "s#^Type=notify\$#Type=exec#" \
+        -e "s#^ExecStart=.*#ExecStart=/usr/bin/uplink-agent#" \
+        -e "s#^WatchdogSec=.*#\# WatchdogSec removed by scriptlet-upgrade-test.sh#" \
+        /workspace/crates/uplink-agent/dist/linux/arcane-uplink-agent.service > "$1"
+    chmod 644 "$1"
+}
+# Announces its version on stdout so journalctl shows which build the
+# currently-running service came from.
+stub_agent() {
+    printf "#!/bin/sh\necho \"stub uplink-agent %s starting\"\nexec sleep infinity\n" "$2" > "$1"
+    chmod 755 "$1"
+}
+'
+
+DEB_BUILD='
+build_deb() {
+    v="$1"; root="/tmp/debroot-$v"; S=/workspace/packaging/linux/agent
+    rm -rf "$root"
+    mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/lib/systemd/system" \
+             "$root/usr/lib/sysusers.d" "$root/usr/lib/tmpfiles.d" \
+             "$root/usr/lib/arcane-uplink"
+    install -m755 "$S/debian/postinst" "$root/DEBIAN/postinst"
+    install -m755 "$S/debian/prerm"    "$root/DEBIAN/prerm"
+    install -m755 "$S/debian/postrm"   "$root/DEBIAN/postrm"
+    install -m644 "$S/scripts/common.sh" "$root/usr/lib/arcane-uplink/packaging-common.sh"
+    install -m644 "$S/sysusers.d/arcane-uplink.conf" "$root/usr/lib/sysusers.d/arcane-uplink.conf"
+    install -m644 "$S/tmpfiles.d/arcane-uplink.conf" "$root/usr/lib/tmpfiles.d/arcane-uplink.conf"
+    stub_unit  "$root/usr/lib/systemd/system/arcane-uplink-agent.service"
+    stub_agent "$root/usr/bin/uplink-agent" "$v"
+    cat > "$root/DEBIAN/control" <<CTL
+Package: arcane-uplink
+Version: $v
+Section: admin
+Priority: optional
+Architecture: all
+Maintainer: arcane-uplink packaging tests <noreply@example.invalid>
+Description: scriptlet-upgrade-test stand-in for the real arcane-uplink package
+ Carries the real Debian maintainer scripts around a stub binary and unit.
+CTL
+    dpkg-deb --build "$root" "/tmp/arcane-uplink_${v}_all.deb" >/dev/null
+}
+'
+
+RPM_BUILD='
+build_rpm() {
+    v="$1"; root="/tmp/rpmroot-$v"; S=/workspace/packaging/linux/agent
+    rm -rf "$root"
+    mkdir -p "$root/usr/bin" "$root/usr/lib/systemd/system" \
+             "$root/usr/lib/sysusers.d" "$root/usr/lib/tmpfiles.d"
+    install -m644 "$S/sysusers.d/arcane-uplink.conf" "$root/usr/lib/sysusers.d/arcane-uplink.conf"
+    install -m644 "$S/tmpfiles.d/arcane-uplink.conf" "$root/usr/lib/tmpfiles.d/arcane-uplink.conf"
+    stub_unit  "$root/usr/lib/systemd/system/arcane-uplink-agent.service"
+    stub_agent "$root/usr/bin/uplink-agent" "$v"
+
+    # Tauri writes these bodies straight into the rpm header, where no spec
+    # macro expansion happens. rpmbuild DOES expand macros, and our scripts
+    # legitimately contain %post/%preun/%postun in comments - double every
+    # % so rpmbuild emits the file verbatim instead of expanding them.
+    mkdir -p /tmp/spec
+    {
+        echo "Name:      arcane-uplink"
+        echo "Version:   $v"
+        echo "Release:   1"
+        echo "Summary:   scriptlet-upgrade-test stand-in for arcane-uplink"
+        echo "License:   MIT"
+        echo "BuildArch: noarch"
+        echo "%description"
+        echo "Carries the real rpm scriptlets around a stub binary and unit."
+        echo "%install"
+        echo "cp -a $root/. %{buildroot}/"
+        echo "%files"
+        echo "/usr/bin/uplink-agent"
+        echo "/usr/lib/systemd/system/arcane-uplink-agent.service"
+        echo "/usr/lib/sysusers.d/arcane-uplink.conf"
+        echo "/usr/lib/tmpfiles.d/arcane-uplink.conf"
+        echo "%post"
+        sed "s/%/%%/g" "$S/rpm/post_install.sh"
+        echo "%preun"
+        sed "s/%/%%/g" "$S/rpm/pre_remove.sh"
+        echo "%postun"
+        sed "s/%/%%/g" "$S/rpm/post_remove.sh"
+    } > "/tmp/spec/arcane-uplink-$v.spec"
+
+    rpmbuild -bb --quiet \
+        --define "_topdir /tmp/rpmbuild" \
+        --define "_rpmdir /tmp" \
+        --define "_rpmfilename arcane-uplink-$v.rpm" \
+        "/tmp/spec/arcane-uplink-$v.spec" >/dev/null
+}
+'
+
+# ------------------------------------------------------- the contract ----
+# run_upgrade_contract <container> <install-v1> <upgrade-v2> <upgrade-v3> <remove>
+# Each command string is run verbatim inside the container.
+run_upgrade_contract() {
+    local name="$1" install_v1="$2" upgrade_v2="$3" upgrade_v3="$4" remove_cmd="$5"
+    local before after
+
+    echo "--- 1. fresh install must NOT auto-start ---"
+    cexec "$name" "$install_v1"
+    assert_state "$name" inactive "fresh install does not auto-start"
+    if docker exec "$name" systemctl is-enabled "$UNIT" >/dev/null 2>&1; then
+        ok "fresh install enables the unit"
+    else
+        fail "fresh install did not enable the unit"
+    fi
+
+    echo "--- 2. upgrade while RUNNING must stay running (13-3 regression) ---"
+    docker exec "$name" systemctl start "$UNIT"
+    assert_state "$name" active "precondition: running before upgrade"
+    before="$(docker exec "$name" systemctl show -p MainPID --value "$UNIT" | tr -d '\r')"
+    cexec "$name" "$upgrade_v2"
+    assert_state "$name" active "upgrade leaves a running service running"
+    after="$(docker exec "$name" systemctl show -p MainPID --value "$UNIT" | tr -d '\r')"
+    if [[ "$before" != "$after" ]]; then
+        ok "service really was restarted onto the new files (MainPID $before -> $after)"
+    else
+        fail "MainPID unchanged ($before): never restarted, still running the OLD binary"
+    fi
+    # Independent confirmation of which build is live: the stub logs its own
+    # version at startup.
+    docker exec "$name" bash -lc "journalctl -u $UNIT --no-pager | grep -o 'stub uplink-agent [0-9.]* starting' | tail -1" \
+        | sed 's/^/  ..   journal: /'
+
+    echo "--- 3. upgrade while DELIBERATELY STOPPED must stay stopped ---"
+    docker exec "$name" systemctl stop "$UNIT"
+    assert_state "$name" inactive "precondition: admin stopped the service"
+    cexec "$name" "$upgrade_v3"
+    assert_state "$name" inactive "upgrade must not start a deliberately stopped service"
+
+    echo "--- 4. remove must stop the service ---"
+    docker exec "$name" systemctl start "$UNIT"
+    assert_state "$name" active "precondition: running before remove"
+    cexec "$name" "$remove_cmd"
+    if docker exec "$name" systemctl is-active "$UNIT" >/dev/null 2>&1; then
+        fail "still active after remove"
+    fi
+    ok "remove stops the service"
+}
+
+test_deb() {
+    local name="arcane-uplink-13-3-scriptlet-deb"
+    echo "=== deb ($DEB_IMAGE) ==="
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    docker_systemd_start "$name" "$DEB_IMAGE" "$DEB_BOOTSTRAP"
+    cexec "$name" "$STUBS$DEB_BUILD
+        build_deb 1.0.0; build_deb 2.0.0; build_deb 3.0.0
+        ls -l /tmp/*.deb"
+    # `dpkg -D2` logs every maintainer script it invokes, so the deb half of
+    # the ordering claim lands in the transcript instead of being inferred.
+    # Output is captured to a file rather than piped so a dpkg failure is
+    # never swallowed by the grep.
+    local upgrade='dpkg -D2 -i /tmp/arcane-uplink_@V@_all.deb >/tmp/dpkg.log 2>&1 || { cat /tmp/dpkg.log; exit 1; }
+        grep -iE "(fork/exec|running).*(preinst|prerm|postinst|postrm)" /tmp/dpkg.log | sed "s/^/  ..   dpkg: /" || true'
+    run_upgrade_contract "$name" \
+        "dpkg -i /tmp/arcane-uplink_1.0.0_all.deb >/dev/null" \
+        "${upgrade//@V@/2.0.0}" \
+        "${upgrade//@V@/3.0.0}" \
+        "dpkg --purge arcane-uplink >/dev/null"
+    docker rm -f "$name" >/dev/null
+    echo "=== deb: PASS ==="
+}
+
+test_rpm() {
+    local name="arcane-uplink-13-3-scriptlet-rpm"
+    echo "=== rpm ($RPM_IMAGE) ==="
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    docker_systemd_start "$name" "$RPM_IMAGE" "$RPM_BOOTSTRAP"
+    cexec "$name" "dnf install -y -q rpm-build >/tmp/dnf.log 2>&1 || { cat /tmp/dnf.log; exit 1; }
+        $STUBS$RPM_BUILD
+        # rpmbuild warns about a missing %%changelog on every build; keep the
+        # log and only surface it on a real failure.
+        { build_rpm 1.0.0; build_rpm 2.0.0; build_rpm 3.0.0; } >/tmp/rpmbuild.log 2>&1 || { cat /tmp/rpmbuild.log; exit 1; }
+        ls -l /tmp/*.rpm"
+    # `rpm -Uvv` prints "running %post/%preun/%postun scriptlet" in
+    # execution order - direct evidence for the ordering claim.
+    local upgrade='rpm -Uvv /tmp/arcane-uplink-@V@.rpm >/tmp/rpm.log 2>&1 || { cat /tmp/rpm.log; exit 1; }
+        grep -oE "%(post|preun|postun)\(arcane-uplink-[0-9.]+-[^)]*\)" /tmp/rpm.log | uniq | sed "s/^/  ..   rpm ran: /" || true'
+    run_upgrade_contract "$name" \
+        "rpm -U /tmp/arcane-uplink-1.0.0.rpm >/dev/null 2>&1" \
+        "${upgrade//@V@/2.0.0}" \
+        "${upgrade//@V@/3.0.0}" \
+        "rpm -e arcane-uplink"
+    docker rm -f "$name" >/dev/null
+    echo "=== rpm: PASS ==="
+}
+
+assert_bundler_wiring
+
+case "${1:-both}" in
+    deb) test_deb ;;
+    rpm) test_rpm ;;
+    both) test_deb; test_rpm ;;
+    *) echo "usage: $0 [deb|rpm|both]" >&2; exit 2 ;;
+esac
+
+echo "=== scriptlet-upgrade-test: PASS ==="

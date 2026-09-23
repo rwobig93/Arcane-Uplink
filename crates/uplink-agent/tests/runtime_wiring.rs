@@ -349,7 +349,8 @@ impl TestAgent {
     async fn start_in(tag: &str, dir: TempDir, factories: PillarFactories) -> Self {
         let mut store = StoreConfig::at_path(dir.path().join("store.db"));
         store.writer_batch.flush_interval = Duration::from_millis(20);
-        let config = RuntimeConfig::at_store(PrivilegeMode::Degraded, store);
+        let config =
+            RuntimeConfig::at_store(PrivilegeMode::Degraded, store).without_update_checks();
         let secrets = Arc::new(FileSecretStore::new(dir.path().join("secrets.json")));
         let runtime = Runtime::open(config, secrets).await.unwrap();
         let endpoint = Endpoint::unique(tag);

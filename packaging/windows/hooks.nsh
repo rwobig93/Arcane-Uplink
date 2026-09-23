@@ -36,7 +36,10 @@
   nsExec::ExecToLog '"powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\scripts\postinstall.ps1" -InstallDir "$INSTDIR"'
   Pop $0
   IntCmp $0 0 postinstall_ok
-    MessageBox MB_ICONEXCLAMATION|MB_OK "Arcane Uplink installed, but the agent service, firewall rule, or ProgramData setup reported an error (exit code $0). Run packaging\windows\scripts\postinstall.ps1 as Administrator to retry, or see packaging\windows\README.md."
+    ; /SD: NSIS shows a MessageBox even in a silent run unless /SD is given;
+    ; the agent's in-app update (`/S /UPDATE` as SYSTEM, session 0) would
+    ; block forever on an invisible dialog.
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Arcane Uplink installed, but the agent service, firewall rule, or ProgramData setup reported an error (exit code $0). Run packaging\windows\scripts\postinstall.ps1 as Administrator to retry, or see packaging\windows\README.md." /SD IDOK
   postinstall_ok:
 !macroend
 
@@ -45,10 +48,11 @@
   nsExec::ExecToLog '"powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\scripts\preuninstall.ps1" -InstallDir "$INSTDIR"'
   Pop $0
 
-  ; Default to "No" (button 2) - never silently delete user data.
+  ; Default to "No" (button 2) - never silently delete user data; a silent
+  ; uninstall (/S) answers No instead of blocking on the dialog.
   MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 \
     "Remove Arcane Uplink's data in ProgramData (logs, cached state)? This cannot be undone.$\n$\nChoose No to keep it (e.g. if you plan to reinstall)." \
-    IDYES remove_program_data
+    /SD IDNO IDYES remove_program_data
   Goto keep_program_data
   remove_program_data:
     DetailPrint "Arcane Uplink: removing ProgramData\ArcaneUplink..."

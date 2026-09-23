@@ -1,0 +1,26 @@
+# CI image for every `general` job (item 11-3): docker/ui-build/ pushed as
+# $CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG. On main it always runs and only
+# builds when the tag is missing from the registry; on MRs only when its
+# inputs change. Consumers `needs:` it optionally, so they wait for it when it
+# is in the pipeline and start immediately otherwise.
+
+image:ui-build:
+  extends: .dind
+  stage: check
+  tags:
+    - general
+  image: docker:29-cli
+  interruptible: true
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        paths:
+          - docker/ui-build/**/*
+          - rust-toolchain.toml
+          - .gitlab/ci/image.yml
+          - .gitlab/ci/templates.yml
+          - scripts/ci/build-ui-image.sh
+  script:
+    - sh scripts/ci/docker-ready.sh
+    - sh scripts/ci/build-ui-image.sh

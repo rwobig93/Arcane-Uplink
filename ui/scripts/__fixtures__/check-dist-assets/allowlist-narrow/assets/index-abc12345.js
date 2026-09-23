@@ -1,0 +1,1 @@
+function s(e){return import.meta.resolve?import.meta.resolve(e):new URL(e,import.meta.url).href}function unrelatedHelperWithNoBearingOnTheShimIdiomAtAll(a,b,c){return a+b+c}const q=new URL(someOtherVar,import.meta.url);console.log(s,q,unrelatedHelperWithNoBearingOnTheShimIdiomAtAll);

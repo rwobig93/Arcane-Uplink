@@ -6,6 +6,15 @@
 //! the runtime does and ask the real [`RuntimeAuthority`] the same question
 //! `Webview::on_message` asks before dispatching an `invoke`.
 //!
+//! Coverage is not limited to app (non-plugin) commands:
+//! [`widget_windows_only_get_the_widget_plugin_surface`] asks the same
+//! resolved authority about every `core:window`/`core:event` command, so any
+//! over-grant that would let a `widget-*` window reach one - whether from
+//! `widgets.json` itself, or from a wholly new capability file whose
+//! `windows` glob happens to match `widget-*` - is caught here even though
+//! `src/widgets/scope.rs`'s check only ever reads the two known capability
+//! files' raw JSON.
+//!
 //! Revert check: drop the `app_manifest(...)` from `build.rs` and the build
 //! fails outright (the `allow-…` permissions the capabilities name no longer
 //! exist); remove those permissions too and `has_app_acl` goes false, which
@@ -48,12 +57,49 @@ const MAIN_ONLY_COMMANDS: &[&str] = &[
 const MAIN_LABEL: &str = "main";
 const WIDGET_LABEL: &str = "widget-abc";
 
+/// The plugin keys `widgets.json` may grant permissions from - kept in sync
+/// with `src/widgets/scope.rs::ALLOWED_WIDGET_CORE_PERMISSIONS`'s prefixes.
+/// `scope.rs` proves the raw JSON of the two known capability files only
+/// ever names permissions under these plugins; the check below proves the
+/// *resolved* ACL grants nothing beyond [`WIDGET_ALLOWED_PLUGIN_COMMANDS`]
+/// for those plugins, so a stray third capability file (or a
+/// `core:window:default`/wildcard grant hiding in either known file) that
+/// widens a widget window's reach is caught too.
+const WIDGET_PLUGIN_KEYS: &[&str] = &["core:window", "core:event"];
+
+/// Exactly the `core:window`/`core:event` commands a widget window may
+/// invoke, sorted - the `plugin:<name>|<command>` form of
+/// `src/widgets/scope.rs::ALLOWED_WIDGET_CORE_PERMISSIONS`.
+/// `widget_capability_is_least_privilege` (`scope.rs`) proves `widgets.json`
+/// itself never names a permission outside that list; this proves the same
+/// bound against the *resolved* ACL `RuntimeAuthority` actually enforces, so
+/// it also catches a permission reaching a `widget-*` window through some
+/// other capability file `scope.rs` never reads, or a `core:window:default`
+/// grant that would resolve to many more commands than any explicit
+/// `allow-…` entry names.
+const WIDGET_ALLOWED_PLUGIN_COMMANDS: &[&str] = &[
+    "plugin:event|listen",
+    "plugin:event|unlisten",
+    "plugin:window|close",
+    "plugin:window|current_monitor",
+    "plugin:window|outer_position",
+    "plugin:window|outer_size",
+    "plugin:window|set_position",
+    "plugin:window|set_size",
+    "plugin:window|start_dragging",
+    "plugin:window|start_resize_dragging",
+];
+
 /// The app's access control list as the running app resolves it.
 struct CommandAcl {
     authority: RuntimeAuthority,
     /// Tauri only checks app (non-plugin) commands when this is set; it is
     /// set by `build.rs` declaring an `AppManifest`.
     has_app_acl: bool,
+    /// Every `plugin:<name>|<command>` identifier [`WIDGET_PLUGIN_KEYS`]'
+    /// manifests declare an `allow-…` permission for - see
+    /// [`plugin_commands_for`].
+    plugin_commands: Vec<String>,
 }
 
 impl CommandAcl {
@@ -61,12 +107,17 @@ impl CommandAcl {
     fn load() -> Self {
         let acl: BTreeMap<String, Manifest> = read_json("acl-manifests.json");
         let capabilities: BTreeMap<String, Capability> = read_json("capabilities.json");
+        let plugin_commands: Vec<String> = WIDGET_PLUGIN_KEYS
+            .iter()
+            .flat_map(|key| plugin_commands_for(&acl, key))
+            .collect();
         let resolved = Resolved::resolve(&acl, capabilities, Target::current())
             .expect("capabilities must resolve against the generated ACL manifests");
         let has_app_acl = resolved.has_app_acl;
         Self {
             authority: runtime_authority(acl, resolved),
             has_app_acl,
+            plugin_commands,
         }
     }
 
@@ -89,6 +140,43 @@ impl CommandAcl {
         allowed.sort_unstable();
         allowed
     }
+
+    /// Every [`WIDGET_PLUGIN_KEYS`] command this window label may invoke,
+    /// sorted.
+    fn allowed_plugin_commands(&self, window_label: &str) -> Vec<&str> {
+        let mut allowed: Vec<&str> = self
+            .plugin_commands
+            .iter()
+            .map(String::as_str)
+            .filter(|command| self.allows(window_label, command))
+            .collect();
+        allowed.sort_unstable();
+        allowed
+    }
+}
+
+/// Every command `plugin_key`'s manifest declares an `allow-…` permission
+/// for, as the full `plugin:<name>|<command>` identifier `resolve_access`
+/// expects (see `tauri_utils::acl::resolved::Resolved::resolve`, which
+/// strips the `core:` prefix and joins on `|`). Read from the generated
+/// manifest rather than hand-listed, so a tauri upgrade that adds a new
+/// `core:window`/`core:event` command is covered without editing this file.
+fn plugin_commands_for(acl: &BTreeMap<String, Manifest>, plugin_key: &str) -> Vec<String> {
+    let manifest = acl
+        .get(plugin_key)
+        .unwrap_or_else(|| panic!("acl-manifests.json has no '{plugin_key}' manifest"));
+    let plugin_name = plugin_key.strip_prefix("core:").unwrap_or_else(|| {
+        panic!("WIDGET_PLUGIN_KEYS entries must be core:-prefixed, got '{plugin_key}'")
+    });
+    let mut commands: Vec<String> = manifest
+        .permissions
+        .values()
+        .flat_map(|permission| permission.commands.allow.iter())
+        .map(|command| format!("plugin:{plugin_name}|{command}"))
+        .collect();
+    commands.sort_unstable();
+    commands.dedup();
+    commands
 }
 
 /// `RuntimeAuthority::new` takes the manifests only when Tauri can report
@@ -171,6 +259,15 @@ fn widget_windows_only_get_the_widget_read_surface() {
 }
 
 #[test]
+fn widget_windows_only_get_the_widget_plugin_surface() {
+    let acl = CommandAcl::load();
+    assert_eq!(
+        acl.allowed_plugin_commands(WIDGET_LABEL),
+        WIDGET_ALLOWED_PLUGIN_COMMANDS
+    );
+}
+
+#[test]
 fn widget_windows_are_refused_main_window_commands() {
     let acl = CommandAcl::load();
     for command in MAIN_ONLY_COMMANDS {
@@ -185,10 +282,48 @@ fn widget_windows_are_refused_main_window_commands() {
     }
 }
 
+/// Item 12-7: `updates` Install is `Configure`-tier, so the unelevated main
+/// window can trigger an agent-side install. Widget windows must have no path
+/// to it at all: the `updates` pillar is only reachable through the generic
+/// pillar commands (there are no dedicated `updates_*` Tauri commands - any
+/// added later is covered by the prefix scan), and none of them is granted to
+/// a widget window. `guard_caller` (`src/widgets/scope.rs`) refuses
+/// `Configure` from widget labels again at runtime.
+#[test]
+fn widget_windows_cannot_reach_any_updates_command_path() {
+    const PILLAR_PATHS: &[&str] = &["pillar_request", "pillar_subscribe", "pillar_unsubscribe"];
+    let acl = CommandAcl::load();
+    let paths: Vec<&str> = PILLAR_PATHS
+        .iter()
+        .copied()
+        .chain(
+            APP_COMMANDS
+                .iter()
+                .copied()
+                .filter(|command| command.starts_with("update")),
+        )
+        .collect();
+    for command in &paths {
+        assert!(
+            APP_COMMANDS.contains(command),
+            "{command} is not a registered command"
+        );
+        assert!(
+            acl.allows(MAIN_LABEL, command),
+            "the main window must reach the updates pillar via {command}"
+        );
+        assert!(
+            !acl.allows(WIDGET_LABEL, command),
+            "a widget window must not reach the updates pillar via {command}"
+        );
+    }
+}
+
 #[test]
 fn unknown_windows_get_nothing() {
     let acl = CommandAcl::load();
     assert_eq!(acl.allowed_commands("rogue"), Vec::<&str>::new());
+    assert_eq!(acl.allowed_plugin_commands("rogue"), Vec::<&str>::new());
 }
 
 #[test]

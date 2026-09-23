@@ -1,4 +1,5 @@
-//! [`LocalClock`]: agent-local wall clock for quiet hours.
+//! [`LocalClock`]: agent-local wall clock for alert quiet hours and the
+//! "Auto Update Allowed Hours" window (shared since item 12-2).
 //!
 //! Backed by `jiff`'s system time zone (`GetDynamicTimeZoneInformation` on
 //! Windows, `TZ` / `/etc/localtime` on Unix) read through safe `std` APIs, so

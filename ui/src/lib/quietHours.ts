@@ -1,4 +1,4 @@
-import type { generated } from "../../../app/ipc/pillars";
+import type { generated } from "../app/ipc/pillars";
 
 type QuietHours = generated.alerts.QuietHours;
 
@@ -33,6 +33,11 @@ export function minuteOfDayFromDate(date: Date): number {
  * regardless of `enabled`, and `start > end` wraps past midnight
  * (overnight-spanning window) - both handled here in addition to the
  * `enabled` toggle itself.
+ *
+ * Shared between alerts (notification quiet hours) and settings/updates
+ * ("Auto Update Allowed Hours") - both use the same `QuietHours` wire type
+ * (`crates/uplink-proto/src/schedule.rs`, item 12-2), just for different
+ * purposes.
  */
 export function isQuietHoursActive(quietHours: QuietHours, minuteOfDay: number): boolean {
   if (!quietHours.enabled) return false;

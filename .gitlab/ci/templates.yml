@@ -1,0 +1,94 @@
+# Shared hidden jobs for every pipeline (root and the release child pipeline).
+# Runners: `general` = Ubuntu 24.04 docker executor (privileged),
+# `windows` = Windows Server 2025 shell executor, Windows PowerShell 5.1.
+
+variables:
+  # <rust-toolchain.toml channel>-<first 12 chars of the git tree hash of
+  # docker/ui-build/>. `python scripts/ci/check-gitlab-ci.py` and the
+  # image:ui-build job both fail when this is stale.
+  UI_BUILD_TAG: "1.97.1-b6ac5a55f80f"
+  UI_BUILD_IMAGE: "$CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG"
+  # Keep in sync with docker/ui-build/Dockerfile (Linux side).
+  CARGO_DENY_VERSION: "0.20.2"
+  NODE_MAJOR: "24"
+  PNPM_MAJOR: "10"
+
+# MR pipelines and default-branch pipelines (the workflow already excludes
+# everything else; this keeps jobs out of the release child pipeline).
+.rules:mr-and-main:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline"
+
+.linux:
+  tags:
+    - general
+  image: $UI_BUILD_IMAGE
+  needs:
+    - job: "image:ui-build"
+      optional: true
+  variables:
+    CARGO_HOME: "$CI_PROJECT_DIR/.cargo-home"
+    # Keep incremental state when the runner reuses the build volume; the
+    # release builds override this with a full clean.
+    GIT_CLEAN_FLAGS: "-ffdx -e /target/ -e /.cargo-home/ -e /.pnpm-store/ -e /ui/node_modules/"
+  cache:
+    - key:
+        prefix: cargo-registry
+        files:
+          - Cargo.lock
+      paths:
+        - .cargo-home/registry/index/
+        - .cargo-home/registry/cache/
+        - .cargo-home/git/db/
+    - key:
+        prefix: pnpm-store
+        files:
+          - ui/pnpm-lock.yaml
+      paths:
+        - .pnpm-store/
+  before_script:
+    - . scripts/ci/lib.sh
+    - ci_linux_setup
+
+# Line endings: since item 13-1 `.gitattributes` pins `text eol=lf` on every
+# source/config type the toolchain requires, so this block is belt-and-braces -
+# it still covers types the attributes do not yet name.
+# The host git may have core.autocrlf=true, which checks every
+# text=auto file out as CRLF and fails `cargo fmt --check` (newline_style =
+# Unix) and prettier (endOfLine lf) on every file. GIT_CONFIG_* forces
+# autocrlf=false/eol=lf for the runner's own clone/fetch (git >= 2.31), and
+# Enter-WindowsCi.ps1 re-checks the working tree and re-checks-out any file
+# still carrying CRLF, so a build directory cloned before this setting existed
+# is repaired too. `.gitattributes` eol=crlf entries (*.ps1, *.cmd) are kept.
+.windows:
+  tags:
+    - windows
+  variables:
+    GIT_CONFIG_COUNT: "2"
+    GIT_CONFIG_KEY_0: core.autocrlf
+    GIT_CONFIG_VALUE_0: "false"
+    GIT_CONFIG_KEY_1: core.eol
+    GIT_CONFIG_VALUE_1: lf
+    # Shell executor: target/ stays in the per-project build directory
+    # (never a global CARGO_TARGET_DIR); release builds override with -ffdx.
+    GIT_CLEAN_FLAGS: "-ffdx -e /target/ -e /ui/node_modules/ -e /.ci-cache/"
+  before_script:
+    - '& .\scripts\ci\Assert-WindowsRunner.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+    # A dot-sourced script's `exit 1` does not end the session - check it.
+    - '. .\scripts\ci\Enter-WindowsCi.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+
+# docker:dind with TLS. Needs the `general` runner's config.toml to share
+# "/certs/client" (volumes = ["/certs/client", "/cache"]) besides
+# privileged = true; scripts/ci/docker-ready.sh fails with that hint if the
+# client certificates never appear. The build directory is shared with the
+# service, so the suites' `--mount type=bind,source=$CI_PROJECT_DIR` works.
+.dind:
+  services:
+    - name: docker:29-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: /certs/client

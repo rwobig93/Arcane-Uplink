@@ -37,6 +37,15 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl enable "$UNIT_NAME" || true
 fi
 
+# NOTE: the upgrade restart is deliberately NOT here. On an rpm upgrade the
+# scriptlet order is
+#     new %pre -> unpack new files -> new %post -> old %preun -> old %postun
+# so a `systemctl try-restart` in this file would be undone by whatever the
+# old package's %preun does next. It lives in the old package's %postun
+# (post_remove.sh), the last scriptlet to run - matching
+# %systemd_postun_with_restart's `if [ $1 -ge 1 ]` placement in systemd's
+# macros.systemd.in (item 13-3).
+
 invoking_user="${SUDO_USER:-}"
 if [ -z "$invoking_user" ]; then
     invoking_user="$(logname 2>/dev/null || true)"

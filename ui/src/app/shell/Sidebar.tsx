@@ -1,6 +1,7 @@
 import { NavLink } from "react-router";
 
 import { Tooltip } from "../../design";
+import { SidebarUpdateFooter } from "../../features/updates/components/SidebarUpdateFooter";
 import { useUiStore } from "../store/uiStore";
 import "./sidebar.css";
 
@@ -67,6 +68,7 @@ export function Sidebar() {
           );
         })}
       </ul>
+      <SidebarUpdateFooter />
     </nav>
   );
 }

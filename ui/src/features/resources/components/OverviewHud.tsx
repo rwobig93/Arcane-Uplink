@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { memo, useCallback, useMemo } from "react";
 import type uPlot from "uplot";
 
 import { Gauge, TimeSeries } from "../../../design";
@@ -21,7 +21,7 @@ export interface OverviewHudProps {
   snapshot: ResourceSnapshot | null;
 }
 
-interface RingSpec {
+export interface RingSpec {
   key: string;
   label: string;
   value: number | null;
@@ -58,7 +58,7 @@ function sparklineData(buffer: SparklinePoint[]): uPlot.AlignedData {
 
 /** One gauge ring + sparkline (plan step 4), time-windowed and back-filled from stored history
  * (plan item 6-9) via `useSeededSparkline`. */
-function ResourceRing({ spec }: { spec: RingSpec }) {
+function ResourceRingImpl({ spec }: { spec: RingSpec }) {
   const point = useMemo<SparklinePoint | null>(
     () => (spec.value === null || spec.ts === null ? null : { ts: spec.ts, value: spec.value }),
     [spec.value, spec.ts],
@@ -85,6 +85,37 @@ function ResourceRing({ spec }: { spec: RingSpec }) {
     </div>
   );
 }
+
+/**
+ * `React.memo` comparator for `ResourceRing`: `OverviewHud` rebuilds a fresh `RingSpec` object
+ * literal every render (`rings`, below) since the snapshot itself is a new object every 1 Hz tick
+ * - a plain `React.memo(ResourceRingImpl)` would therefore be a no-op. Compares the primitive
+ * fields the render actually depends on instead. `seriesKey`/`toValue` are compared by reference
+ * rather than value - both are already held stable by the module-level `*_SERIES_KEY` constants
+ * and `memoryToValue`'s `useCallback` below, so a reference comparison is correct and cheap.
+ *
+ * `ts` is included deliberately, even though it means a ring can't skip a render on a genuine
+ * tick: `useSeededSparkline`/`useSparklineBuffer` merge a new point into the sparkline's history
+ * during their own render pass (an "adjust state during render" pattern - see that hook's docs),
+ * not in an effect. If this comparator ignored `ts`, a real tick would bail out the render and the
+ * hook would never run, silently dropping that tick's point from the sparkline. Excluding a
+ * changed `value` (or a number <-> unknown transition) would be a correctness bug for the same
+ * reason `CpuHeatmap`'s comparator treats a known/unknown transition as unequal.
+ */
+function ringPropsEqual(prev: { spec: RingSpec }, next: { spec: RingSpec }): boolean {
+  const a = prev.spec;
+  const b = next.spec;
+  return (
+    a.value === b.value &&
+    a.ts === b.ts &&
+    a.status === b.status &&
+    a.label === b.label &&
+    a.seriesKey === b.seriesKey &&
+    a.toValue === b.toValue
+  );
+}
+
+export const ResourceRing = memo(ResourceRingImpl, ringPropsEqual);
 
 /**
  * Overview HUD (plan step 4): `Gauge` rings for CPU/mem/disk/net/GPU with

@@ -22,6 +22,10 @@ is a boundary test (`crates/uplink-agent/tests/act_tier_surface.rs`).
 | B6 | Agent data dir / logs -> other local users | any local user (Windows), group members (Linux) | directory ACL/mode (`crates/uplink-agent/src/secure_dir.rs:32`) | restricted to SYSTEM/Administrators (Windows) and `0700` (Unix); packaging lags, see M1 |
 | B7 | Agent binary/bytecode integrity | local administrator / service manager | embedded eBPF object, PawnIO driver signature, quoted service ImagePath | holds except the eBPF env override, see M2 |
 | B8 | UI decisions -> agent | the (unprivileged) UI process | agent re-derives tier and re-authorises every request | holds, see "Verified clean" |
+| B9 | Agent -> release host (manifest + package download) | the release server and the network path; no IPC caller chooses the destination | compile-time `MANIFEST_URL`, HTTPS only, asset URL must equal `<RELEASE_BASE_URL>v<V>/downloads/<asset>` (`crates/uplink-agent/src/updates/checker.rs`) | added 2026-09-21, see "In-app updates" |
+| B10 | Release package -> code the agent runs as SYSTEM / root | whoever can publish a release | sha256 + minisign against the embedded key `packaging/updater/updater.pub` (`updates/verify.rs`), signed file name must name the expected asset | added 2026-09-21, see "In-app updates" |
+| B11 | Windows: verified package -> SYSTEM-launched NSIS installer -> relaunched UI per session | any interactive user (may request the install, item 12-7) | SYSTEM/Administrators-only staging dir, locked handle + re-hash before launch, UI relaunch only as the recorded session's own user (`updates/install_windows.rs`, `updates/relaunch_windows.rs`) | added 2026-09-21, see "In-app updates" |
+| B12 | Linux: agent account -> root update helper | the `arcane-uplink` service account | polkit rule scoped to start of one unit, helper re-verifies everything it installs (`updates/install_linux.rs`, `dist/linux/50-arcane-uplink.rules`) | added 2026-09-21; fails closed on Ubuntu 22.04, see "In-app updates" |
 
 ## Findings
 
@@ -523,6 +527,158 @@ machine environment of a LocalSystem service; on Linux the privileged path refus
 outright (`config.rs:127`, `RuntimeConfigError::UnsecurableOnLinux`). Recorded as an accepted,
 correctly-reasoned design point rather than a defect.
 
+## In-app updates (items 12-1 to 12-7, 2026-09-21)
+
+The agent checks a fixed release manifest, downloads the platform installer, verifies it and runs
+it with its own privileges (SYSTEM on Windows, a root helper on Linux). This section records the
+boundaries that added and the decisions behind them. Code: `crates/uplink-agent/src/updates/`,
+wire types `crates/uplink-proto/src/updates.rs`.
+
+### Command surface and tiers
+
+| Command | Tier | Windows consent | Why |
+|---|---|---|---|
+| `Read(Status)`, `Read(Settings)`, `Topic::Status` | `Read` | - | status and settings carry no secrets |
+| `Configure(CheckNow)` | `Configure` | none | fetches the compile-time `MANIFEST_URL` with no caller data, the same request the agent makes every 6 h |
+| `Configure(SetSettings)` with `auto_update: false` | `Configure` | none | local setting |
+| `Configure(SetSettings)` with `auto_update: true` | `Configure` | elevated token (`ConsentPolicy::update_settings_class`) | enables unattended SYSTEM installs, a standing machine-wide policy |
+| `Configure(Install { version })` | `Configure` | none (`ConsentPolicy::TABLE` row `updates/Install`) | see the decision below |
+
+There is no `Act` namespace in `updates` or any other pillar, so the "`Act` tier exposes nothing"
+result under "Verified clean" still holds and `tests/act_tier_surface.rs` covers `updates` like
+every other pillar.
+
+### Decision: `Install` is `Configure`-tier (item 12-7)
+
+Item 12-1 shipped `Install` as the only `Act` command (Windows: SYSTEM or elevated admin), which
+refused the normal unelevated UI and so broke the one-click "Update to vX.Y.Z" entry. 12-7 moved
+it to `ConfigureCommand::Install` because the caller supplies nothing that decides *what* runs:
+
+- the request is a version string only - no URL, path, package, signature or arguments;
+- the hub installs it only if it equals the latest release from the last successful check of the
+  fixed manifest URL, and that release is strictly newer than the running agent
+  (`UpdatesHub::install`); anything else is `BadRequest` before any download;
+- the package must pass sha256 + minisign against the embedded key, with the signed file name
+  equal to the expected asset (which embeds the version), before the installer sees it.
+
+So the caller chooses only *when* an already-authentic upgrade happens. Mechanism: `Install` moved
+into the `Configure` command enum rather than keeping an `Act` variant whose `tier()` maps to
+`Configure`. That keeps the invariant that the tier is derived from the namespace
+(`docs/architecture/contracts.md`), and the dispatcher's opt-in for `Act` pillars (12-1's
+`PillarService::ACT_ENABLED`) was removed, so every `Act` request is again refused for every
+pillar with no per-pillar exception to audit (`crates/uplink-agent/src/dispatch.rs`). The pillar
+re-checks the Windows token at the call (`TierGate::check(peer, Configure)` in
+`updates/service.rs`), so a non-interactive token is refused even behind a misconfigured
+authorizer. Widget windows cannot reach it: they are granted no pillar command at all
+(`ui/src-tauri/tests/command_acl.rs::widget_windows_cannot_reach_any_updates_command_path`) and
+`guard_caller` refuses `Configure` from widget labels at runtime.
+
+Linux is unchanged in strength: `Configure` requires polkit `dev.arcaneuplink.configure`, whose
+default is `auth_admin`, the same default as `dev.arcaneuplink.act`.
+
+Residual effects an unelevated Windows user can now cause, all accepted:
+
+- restarting the agent and briefly closing the UI in every session (it is relaunched as each
+  session's own user) to move to the newer signed release an administrator would install anyway;
+- repeated downloads (up to 512 MiB each, one at a time) by retrying a failing install, from the
+  fixed release host only.
+
+`SetSettings` enabling `auto_update` keeps its elevation. A manual install is attended, one-off and
+pinned; enabling auto-update is a standing machine-wide policy that lets SYSTEM install without
+anyone present, including on a shared or multi-user host, so it is worth one elevation. It is not
+what keeps the install safe - the pinning and signature are - which is why the manual install does
+not need it. Turning auto-update off stays unprompted (the fail-safe direction).
+
+### B9: fixed-host egress
+
+`MANIFEST_URL` and `RELEASE_BASE_URL` are compile-time constants (`updates/checker.rs`); no IPC
+command carries a URL, so there is no caller-steered egress or SSRF. Clients are HTTPS-only with at
+most 5 redirects; redirect targets are chosen by the release server (GitLab release links may
+redirect to its object storage), not by a caller, and are not trusted for integrity. Size caps:
+manifest 64 KiB, package 512 MiB; timeouts 10 s (manifest), 10 s connect / 60 s read (package).
+The manifest itself is not signed: a hostile server or network path can withhold updates (freeze)
+or advertise a version, but cannot get anything installed without a valid signature, and cannot
+downgrade (strictly newer only, and the signed file name embeds the version).
+
+### B10: signature trust root
+
+`packaging/updater/updater.pub` is embedded at compile time (`include_str!` in `updates/verify.rs`);
+there is no runtime key override in production. `verify_file` hashes and verifies in one pass
+(prehashed minisign only), rejects a different key id, and requires the trusted comment's `file:`
+to equal the expected asset name. `VerifiedPackage` can only be built after verification. Rotating
+the key needs a release signed with the old key that embeds the new one; a leaked private key is
+game over for this boundary until such a release ships (release signing is items 11-6/11-7).
+
+CI key custody: `TAURI_SIGNING_PRIVATE_KEY`/`_PASSWORD` are Protected and scoped to the
+`release-signing` environment, which only the release child pipeline's `release:sign` job declares
+(`action: prepare`). Build and check jobs, which run repo code (`build.rs`, npm lifecycle scripts)
+on runners MR jobs share, produce unsigned installers and never receive the key; `release:sign`
+runs in a digest-pinned image on a fresh `general` container, fetches a lockfile-pinned tauri CLI
+without installing repo dependencies, and verifies every `.sig` against `updater.pub`
+(`scripts/ci/release-sign.sh`). `scripts/ci/check-gitlab-ci.py` fails if any other job references
+the key or the environment, and `release:version` fails while the key is still visible to it.
+Residual: the signer signs whatever the build jobs produced, so a compromised build host can get a
+tampered installer signed, though it can no longer take the key. User actions (variable scope,
+optional runner separation): `packaging/updater/README.md` "One-time GitLab setup".
+
+### B11: Windows SYSTEM-launched NSIS installer and session relaunch
+
+- Only the LocalSystem service installs; a console agent is notify-only.
+- Staging: `%ProgramData%\ArcaneUplink\updates`, secured with
+  `secure_dir::ensure_secure_directory_chain` (SYSTEM/Administrators only, reparse points never
+  followed). Old packages are purged on service start.
+- TOCTOU: the package is opened with `FILE_SHARE_READ` only and `FILE_FLAG_OPEN_REPARSE_POINT`,
+  re-hashed through that handle, and launched while the handle is held, so it cannot be swapped
+  between verification and launch.
+- Launch: `<setup>.exe /S /UPDATE`, detached (breakaway from job, own process group); `/R` is not
+  passed (it would run a user-context relaunch from session 0). A 15 min timeout kills a hung
+  installer; a detached watchdog starts the service again if the installer leaves it stopped.
+  `hooks.nsh` dialogs carry `/SD` so a silent SYSTEM run can never block on an invisible session-0
+  message box.
+- Relaunch: `relaunch.json` records `{session_id, user_sid}` only (`deny_unknown_fields`, 16 KiB
+  cap, regular file, 1 h max age, deleted on read). `UiRelauncher` starts only
+  `<agent exe dir>\uplink-ui.exe`, only into sessions whose current user SID matches the record and
+  that do not already run the UI, via `WTSQueryUserToken` + `CreateProcessAsUserW` on
+  `winsta0\default` - the process runs as that user, never as SYSTEM.
+
+### B12: Linux root helper and polkit rule
+
+- The agent runs as `arcane-uplink`; it installs only when it is itself owned by the
+  `arcane-uplink` deb/rpm (AppImage / tarball are notify-only). It stages the package and a
+  `install-request.json` in `/var/lib/arcane-uplink/updates` (0700) and starts
+  `arcane-uplink-update.service`.
+- `dist/linux/50-arcane-uplink.rules` now has a second rule: `org.freedesktop.systemd1.manage-units`
+  for `subject.user == "arcane-uplink"`, unit `arcane-uplink-update.service`, verb `start` only. The
+  agent account cannot stop, restart or start any other unit (behaviour test
+  `packaging/linux/tests/polkit-rules.test.mjs`). The earlier statement under "Verified clean" that
+  the rule grants only `org.freedesktop.policykit.check` is superseded by this.
+- The root helper (`uplink-agent update-helper`) trusts nothing the agent wrote: it validates the
+  request (`deny_unknown_fields`, canonical semver, deb/rpm key, exact asset file name), opens the
+  staging dir and files with `O_NOFOLLOW` and decides on `fstat` of the opened fd (owner, mode,
+  link count, regular file, size), copies into its own root-owned `CacheDirectory`, re-verifies
+  sha256 + minisign on that copy against the embedded key, requires the version to be strictly
+  newer than its own and the format to match what `dpkg -S` / `rpm -qf` report, then runs
+  `apt-get` / `dnf` (or `rpm -U`). It always asks systemd to start the agent again afterwards.
+  A compromised agent account can therefore make root install at most an authentic, newer signed
+  release.
+- The helper unit omits `NoNewPrivileges`, `ProtectSystem`, `ProtectHome`, `RestrictSUIDSGID`,
+  `MemoryDenyWriteExecute` and `SystemCallFilter`, because a package transaction runs arbitrary
+  maintainer scripts and SELinux transitions; the reasoning is in
+  `dist/linux/arcane-uplink-update.service`. The agent unit's hardening is unchanged.
+- Ubuntu 22.04 (polkit 0.105) ignores `.rules` files: `StartUnit` is refused and the install
+  fails closed with a message naming the rules file. The pre-existing `policykit.check` rule has
+  the same limitation there. No `.pkla` was added because it cannot scope by unit or verb.
+
+### Tests
+
+`crates/uplink-agent/tests/updates_pillar.rs` (Configure caller installs and reaches the hub; Read
+caller refused; non-interactive token refused by the pillar; non-latest, not-newer and
+URL/path-shaped versions refused; `Act`-labelled install refused for every caller; auto-update
+elevation), `tests/act_tier_surface.rs` (no `Act` namespace anywhere, `updates` included),
+`authz::tests` (classification table, `TierGate`), `ui/src-tauri/tests/command_acl.rs` and
+`ipc/pillars/router.rs` tests (widget windows), plus the per-item suites listed in
+`temp/finished/12-*.md`.
+
 ## Verified clean
 
 Each item below was reviewed and holds as designed.
@@ -608,7 +764,9 @@ Each item below was reviewed and holds as designed.
   `MemoryDenyWriteExecute=yes`, `ProtectSystem=strict`, `RestrictAddressFamilies`,
   `SystemCallFilter=@system-service bpf perf_event_open`, `PrivateDevices`, `DeviceAllow=`
   (`crates/uplink-agent/dist/linux/arcane-uplink-agent.service`). The polkit rule grants the agent
-  account only `org.freedesktop.policykit.check` (`dist/linux/50-arcane-uplink.rules`).
+  account only `org.freedesktop.policykit.check` (`dist/linux/50-arcane-uplink.rules`). Since item
+  12-4 it also lets that account start `arcane-uplink-update.service` and nothing else - see "In-app
+  updates", B12.
 - **Supply chain.** `deny.toml` denies unknown registries/git sources, yanked crates and
   copyleft licences, with each exception annotated; `uplink-ebpf`'s dual MIT/GPL-2.0 is isolated
   outside the workspace (`deny.toml`). No committed signing key material: `packaging/windows/dev-keys`
@@ -624,7 +782,7 @@ Each item below was reviewed and holds as designed.
 | Item | Why | Owner |
 |---|---|---|
 | `cargo-fuzz` targets + committed corpus for the `uplink-proto` decoder (plan step 3) | Needs `cargo-fuzz` and a nightly toolchain, which are not part of this repo's toolchain pin (`rust-toolchain.toml`); out of budget for a static review pass. Decoder robustness is argued above (length-before-alloc, no `unsafe`, decode errors mapped to `BadRequest`) but not fuzz-proven. | new follow-up item (suggest 4-3a), or fold into 4-4 |
-| Tauri updater signature verification test (plan step 9) | No updater is configured: `ui/src-tauri/tauri.conf.json` has no `plugins.updater`, the capability set has no updater permission, and `release-windows.yml:70` states the plugin "is not wired into tauri.conf.json yet" while still signing a manifest. There is nothing to verify yet. | 4-1 |
+| Tauri updater signature verification test (plan step 9) | Superseded 2026-09-21: updates are installed by the agent, not the Tauri updater plugin (still not configured). Signature verification is tested in `crates/uplink-agent/src/updates/verify.rs` and the installer suites - see "In-app updates". A live end-to-end upgrade needs two releases signed with the production key. | 12-8 (manual VM checks) |
 | Live verification of the Windows service install (writable-directory check on the resolved `ImagePath`, live DACL under LocalSystem, service start) | Requires elevation and a real install; this review performed no elevated operations. Static checks (quoting, install-dir ACL, ProgramData SDDL) are done. | 4-1 install test script |
 | Live polkit prompt / group-membership behaviour on a real desktop | Needs a live Linux desktop session; not available here. | 4-2 / user |
 | Per-app firewall (item 5-3) authorisation boundaries | Design notes only, not scheduled - no `Act` surface exists to review. The pattern any future `Act` item must follow is recorded above (independent authorisation at the point of the privileged call, never trusting IPC connectivity or a UI confirmation dialog). | 5-3 |

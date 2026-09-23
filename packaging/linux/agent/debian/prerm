@@ -12,18 +12,29 @@ case "$1" in
         # Permanent removal (not an upgrade): stop and disable.
         arcane_uplink_stop_service 1
         ;;
-    upgrade | deconfigure)
-        # dpkg is about to unpack a new version's files over this one (or
-        # temporarily deconfigure for a conflicting package's install); only
-        # stop so the binary isn't in use during the file swap, keep it
-        # enabled so the new version's postinst starting it back up is a
-        # clean continuation, not a fresh opt-in.
-        arcane_uplink_stop_service 0
-        ;;
-    failed-upgrade)
-        # The *new* version's preinst failed and dpkg is re-invoking the old
-        # version's prerm as part of rollback; same as a plain upgrade stop.
-        arcane_uplink_stop_service 0
+    upgrade | deconfigure | failed-upgrade)
+        # Deliberately NOTHING - do not stop the unit here.
+        #
+        # This is debhelper's compat-10+ default ("the unit file is not
+        # stopped until after the package upgrade has been completed",
+        # dh_installsystemd(1)): its generated prerm only stops on
+        # `[ "$1" = remove ]`, and the restart is left to the new version's
+        # postinst. Stopping here instead would erase the only record of
+        # whether the admin had the agent running, which is exactly what
+        # `postinst configure`'s try-restart has to read
+        # (agent/scripts/common.sh) - a stopped unit makes try-restart a
+        # no-op, so the agent would never come back up (item 13-3).
+        #
+        # Leaving the process running across the file swap is safe: dpkg
+        # unpacks each file under a temporary name and rename(2)s it into
+        # place, so the running agent keeps its original inode for
+        # /usr/bin/uplink-agent until postinst restarts it onto the new one.
+        #
+        # `deconfigure` (temporary deconfiguration for a conflicting
+        # package) and `failed-upgrade` (the new version's preinst failed
+        # and dpkg re-invoked this old prerm) are handled the same way, for
+        # the same reason and to match dh_installsystemd.
+        :
         ;;
     *)
         echo "prerm: unrecognised argument '$1'" >&2

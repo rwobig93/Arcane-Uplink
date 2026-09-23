@@ -70,12 +70,45 @@ pub struct TrayState {
     dynamic: Mutex<TrayDynamic>,
 }
 
+impl TrayState {
+    /// Whether a tray icon was actually created this launch - see the
+    /// module doc for why that is not the same as "the icon is visible".
+    pub(crate) fn created(&self) -> bool {
+        self.created.load(Ordering::Relaxed)
+    }
+
+    /// The store backing the persisted close-to-tray preference and the
+    /// "stay hidden across an update relaunch" flag (item 13-4) - shared so
+    /// `update_exit` writes through the same instance [`setup`] already
+    /// loaded, instead of opening a second copy of `tray.json`.
+    pub(crate) fn settings(&self) -> &TraySettingsStore {
+        &self.settings
+    }
+}
+
 /// A user's close-to-tray preference is only ever honoured while a tray
 /// icon was actually created - see the module doc for why "created"
 /// doesn't guarantee "visible", and why the Settings UI additionally
 /// requires the user to confirm visibility before enabling this at all.
 fn effective_close_to_tray(user_enabled: bool, tray_created: bool) -> bool {
     user_enabled && tray_created
+}
+
+/// Whether the main window should be shown at startup (item 13-4), given
+/// the persisted "stay hidden across this relaunch" flag `update_exit`
+/// wrote just before `app.exit(0)`, and whether a tray icon was actually
+/// created this launch.
+///
+/// Fails safe exactly like [`effective_close_to_tray`]: staying hidden
+/// requires *both* the flag *and* a working tray, so a tray icon that
+/// failed to create - or a missing/corrupt `tray.json`, which
+/// `TraySettingsStore::read` already turns into a default `false` flag -
+/// can never leave the user with no way to reach a window that starts
+/// hidden. Kept a plain function of its inputs, like `effective_close_to_tray`
+/// and `startup_close_to_tray` above, so it stays provable without a Tauri
+/// runtime.
+pub(crate) fn should_show_main_window_at_startup(stay_hidden: bool, tray_created: bool) -> bool {
+    !(stay_hidden && tray_created)
 }
 
 /// The value the close guard must already hold when the event loop starts:
@@ -515,6 +548,26 @@ mod tests {
         assert!(effective_close_to_tray(true, true));
         assert!(!effective_close_to_tray(false, true));
         assert!(!effective_close_to_tray(false, false));
+    }
+
+    /// Item 13-4: the main window stays hidden across an update relaunch
+    /// only when both the persisted flag says so *and* a tray icon exists
+    /// to bring it back - every other combination fails safe to showing.
+    #[test]
+    fn main_window_only_stays_hidden_when_both_the_flag_and_a_tray_icon_are_present() {
+        assert!(!should_show_main_window_at_startup(true, true));
+        assert!(
+            should_show_main_window_at_startup(true, false),
+            "no tray icon means no way back - must show even though the flag says stay hidden"
+        );
+        assert!(
+            should_show_main_window_at_startup(false, true),
+            "ordinary startup: nothing was recorded, so the window shows"
+        );
+        assert!(
+            should_show_main_window_at_startup(false, false),
+            "no flag and no tray: still shows"
+        );
     }
 
     #[test]

@@ -56,6 +56,19 @@ pub struct TraySettings {
     /// silently erase the preference.
     #[serde(default)]
     pub close_to_tray_enabled: bool,
+    /// Set by [`crate::update_exit`] immediately before the process exits to
+    /// hand off to the installer (Windows only, item 13-4): records whether
+    /// the main window was hidden to the tray at that moment, so the UI the
+    /// agent relaunches after the install can start hidden too instead of
+    /// popping a window open that the user had deliberately put away.
+    ///
+    /// Consumed exactly once, by [`TraySettingsStore::take_hidden_at_update_exit`]
+    /// during the very next launch's startup - never left set across more
+    /// than one relaunch, so a later ordinary launch (or a crash that skips
+    /// the consuming read) can never leave the user stuck with no visible
+    /// window.
+    #[serde(default)]
+    pub hidden_at_update_exit: bool,
 }
 
 impl Default for TraySettings {
@@ -63,6 +76,7 @@ impl Default for TraySettings {
         Self {
             version: SETTINGS_VERSION,
             close_to_tray_enabled: false,
+            hidden_at_update_exit: false,
         }
     }
 }
@@ -123,6 +137,55 @@ impl TraySettingsStore {
             );
         }
         enabled
+    }
+
+    /// Records whether the main window was hidden at the moment
+    /// `update_exit` is about to call `app.exit(0)`. Only ever written from
+    /// that one call site - see [`TraySettings::hidden_at_update_exit`].
+    ///
+    /// `update_exit` is `#[cfg(windows)] mod update_exit;` (see `lib.rs`),
+    /// so this has no non-test caller on other platforms - same idiom as
+    /// `geolocation/mod.rs`'s `windows_status`/`geoclue_status` modules.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_hidden_at_update_exit(&self, hidden: bool) {
+        let settings = {
+            let mut current = self.current_locked();
+            if current.hidden_at_update_exit == hidden {
+                return;
+            }
+            current.hidden_at_update_exit = hidden;
+            current.version = SETTINGS_VERSION;
+            *current
+        };
+        if let Err(err) = self.write(&settings) {
+            host_log!(
+                "tray-settings: saving {} failed: {err}",
+                self.path.display()
+            );
+        }
+    }
+
+    /// Reads and clears the "stay hidden across this relaunch" flag in one
+    /// step, so it can only ever affect the single startup that consumes it.
+    /// A stale `true` left behind by a crash or a skipped read must never
+    /// silently hide the window on some later, unrelated launch.
+    pub fn take_hidden_at_update_exit(&self) -> bool {
+        let settings = {
+            let mut current = self.current_locked();
+            if !current.hidden_at_update_exit {
+                return false;
+            }
+            current.hidden_at_update_exit = false;
+            current.version = SETTINGS_VERSION;
+            *current
+        };
+        if let Err(err) = self.write(&settings) {
+            host_log!(
+                "tray-settings: saving {} failed: {err}",
+                self.path.display()
+            );
+        }
+        true
     }
 
     fn current(&self) -> TraySettings {
@@ -221,5 +284,51 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(TraySettingsStore::in_dir(&dir).requested());
+    }
+
+    /// Backward compatibility for item 13-4: a `tray.json` written before
+    /// `hidden_at_update_exit` existed must still load, and the missing
+    /// field must default to "not hidden" so an old file can never cause a
+    /// window to start hidden.
+    #[test]
+    fn hidden_at_update_exit_defaults_to_false_when_absent_from_an_older_file() {
+        let dir = scratch_dir("hidden-flag-backward-compat");
+        fs::write(
+            dir.join(SETTINGS_FILE_NAME),
+            r#"{ "version": 1, "closeToTrayEnabled": true }"#,
+        )
+        .unwrap();
+        assert!(!TraySettingsStore::in_dir(&dir).take_hidden_at_update_exit());
+    }
+
+    #[test]
+    fn hidden_at_update_exit_round_trips_across_a_restart() {
+        let dir = scratch_dir("hidden-flag-roundtrip");
+        TraySettingsStore::in_dir(&dir).set_hidden_at_update_exit(true);
+        assert!(TraySettingsStore::in_dir(&dir).take_hidden_at_update_exit());
+    }
+
+    #[test]
+    fn taking_the_flag_clears_it_so_a_later_launch_is_unaffected() {
+        let dir = scratch_dir("hidden-flag-consumed-once");
+        TraySettingsStore::in_dir(&dir).set_hidden_at_update_exit(true);
+
+        let first_launch = TraySettingsStore::in_dir(&dir);
+        assert!(first_launch.take_hidden_at_update_exit());
+
+        // The flag was cleared by the read above, both in that store's
+        // memory and on disk - a second, independent load must see it gone.
+        assert!(!TraySettingsStore::in_dir(&dir).take_hidden_at_update_exit());
+    }
+
+    #[test]
+    fn setting_the_hidden_flag_does_not_disturb_the_close_to_tray_preference() {
+        let dir = scratch_dir("hidden-flag-preserves-other-fields");
+        TraySettingsStore::in_dir(&dir).set_requested(true);
+        TraySettingsStore::in_dir(&dir).set_hidden_at_update_exit(true);
+
+        let store = TraySettingsStore::in_dir(&dir);
+        assert!(store.requested());
+        assert!(store.take_hidden_at_update_exit());
     }
 }

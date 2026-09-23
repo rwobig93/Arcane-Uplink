@@ -32,6 +32,71 @@ shared by `Measure-UiPerf.ps1` and `Measure-WidgetPerf.ps1` via `using module` (
 dot-sourcing - see that file's own doc comment for why PowerShell classes need it). It
 is not a script to run on its own.
 
+`CdpDriver.psm1` holds `[WebViewDevTools]` (item 10-4), the reusable Chrome DevTools
+Protocol (CDP) driver for a running Arcane Uplink UI's WebView2 host - re-derived from a
+scratch-only driver that had previously been rebuilt from scratch three times in a
+session scratchpad (see `.claude/memories/repo/driving-the-app.md`). `Measure-WidgetPerf.ps1`
+consumes it (for its close-to-tray CDP call) via the same `using module` convention as
+`PerfCommon.psm1`; it is also usable on its own from any other script under
+`scripts/perf/` - see "Driving the app over CDP" below. It is not a script to run on its
+own, and has no dependency on `PerfCommon.psm1`'s own types, so a caller only needs its
+own `using module '.\CdpDriver.psm1'` line.
+
+## Driving the app over CDP
+
+`[WebViewDevTools]` (`CdpDriver.psm1`) attaches to a running app's WebView2 Chrome
+DevTools Protocol (CDP) port and runs JavaScript in the main window's page context over
+`Runtime.evaluate`. Two ways to get the port open:
+
+- **Attach to an app you (or another script) already launched** with the port open:
+
+  ```powershell
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=17845"
+  Start-Process target\debug\uplink-ui.exe
+  ```
+
+- **Launch it yourself** with `[WebViewDevTools]::LaunchWithCdp($exePath, $port)`, which
+  sets the same environment variable and returns the launched `Process` (`-PassThru`) so
+  the caller owns its lifetime - the same pattern
+  `[WidgetProcessController]::StartUi` (`Measure-WidgetPerf.ps1`) uses.
+
+Either way, evaluate an expression in the main window and get its decoded value back
+with the one entry point, `[WebViewDevTools]::EvaluateOnMainWindow($port, $expression,
+$timeoutSeconds)`:
+
+```powershell
+using module '.\CdpDriver.psm1'
+
+$value = [WebViewDevTools]::EvaluateOnMainWindow(17845, "document.title", 30)
+```
+
+It polls for the CDP port and the main-window target (not a widget window - see
+`[WebViewDevTools]::SelectMainWindowTarget`'s own doc comment) for up to
+`$timeoutSeconds`, then evaluates `$expression` (awaiting its promise, if any) and
+returns the decoded value. **A thrown JS error never comes back looking like a normal
+result** - it throws instead, with the JS exception's own description, the same as any
+other CDP-level failure (a protocol error, a transport failure, or no main-window target
+found within the timeout). Wrap the call in `try`/`catch` if the caller needs to handle
+that case rather than let it propagate.
+
+**Run the launcher shell non-elevated.** WebView2 (Runtime 150+) deliberately ignores
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` (and other user-scoped CDP overrides) for an
+elevated host process, by design (MicrosoftEdge/WebView2Feedback#5640, #5718) - an
+elevated run never opens the port, no matter how long a caller waits. Both
+`LaunchWithCdp` and `EvaluateOnMainWindow` check `[WebViewDevTools]::IsElevated()`
+themselves and throw immediately with this explanation, rather than let a caller
+discover it only after a "no CDP target found" timeout that looks identical to a slow
+race but never resolves.
+
+For the lower-level pieces (`Evaluate`, `ParseEvaluateResponse`, request/response id
+correlation, target selection from a raw `/json` list) - useful when a caller wants to
+inspect a raw CDP response itself instead of only the decoded value, or needs to handle
+a transport failure differently from a JS exception - see `CdpDriver.psm1`'s own class
+doc comments, and `scripts/perf/tests/CdpDriver.Tests.ps1` for worked examples against
+synthetic CDP responses. `Measure-EffectsFramePacing.ps1` (below) still carries its own
+separate, private `[CdpEvaluator]` - it predates this module and has not been migrated
+to it.
+
 The store writer budget is a Rust integration test, not a script here:
 
 ```powershell

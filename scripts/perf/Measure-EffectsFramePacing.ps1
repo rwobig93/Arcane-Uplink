@@ -1,3 +1,5 @@
+using module '.\CdpDriver.psm1'
+
 <#
 .SYNOPSIS
 	Measures the ambient effects scene's real frame pacing in a running
@@ -54,6 +56,14 @@
 
 	Results land in the gitignored target/perf/results/, like the other
 	scripts/perf harnesses.
+
+	Item 13-5: evaluates over the shared scripts/perf/CdpDriver.psm1
+	`[WebViewDevTools]` driver (`EvaluateOnMainWindowOnce`) instead of this
+	script's own former private `[CdpEvaluator]` - that private class hard-
+	coded its Runtime.evaluate request id to 1 with no id correlation, a
+	latent mis-decode risk if an async CDP event notification interleaved on
+	the same socket; the shared driver's id correlation fixes that as a
+	side effect of the move, not a targeted change of its own.
 #>
 [CmdletBinding()]
 param(
@@ -74,79 +84,38 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-#region CDP transport
+#region In-page probe
 
-# One-shot Runtime.evaluate over the window's CDP endpoint. Deliberately one
-# connection per call: every expression here is a single fast round trip, and
-# the probe's own state lives on `window.__effectsPacing`, so it survives
-# between calls without a persistent socket.
-class CdpEvaluator {
+# Item 13-5: this probe used to hold its own private [CdpEvaluator] (a
+# one-shot Runtime.evaluate transport hard-coded to request id 1, no id
+# correlation) - it now evaluates through the shared
+# scripts/perf/CdpDriver.psm1 [WebViewDevTools]::EvaluateOnMainWindowOnce,
+# a single-attempt lookup-and-evaluate with the same "throw immediately, no
+# polling" contract [CdpEvaluator] had (this script only ever runs against
+# an already-running app). The probe's own state still lives on
+# `window.__effectsPacing`, so it survives between calls without a
+# persistent socket.
+class FramePacingProbe {
 	[int]$Port
 
-	CdpEvaluator([int]$port) {
+	FramePacingProbe([int]$port) {
 		$this.Port = $port
-	}
-
-	[string] FindMainWindowWebSocketUrl() {
-		try {
-			$targets = Invoke-RestMethod -Uri "http://127.0.0.1:$($this.Port)/json" -TimeoutSec 3 -ErrorAction Stop
-			foreach ($target in $targets) {
-				if ($target.type -eq "page" -and $target.url -notlike "*/widget/*") { return [string]$target.webSocketDebuggerUrl }
-			}
-			return $null
-		}
-		catch {
-			return $null
-		}
 	}
 
 	# Returns the expression's value, or throws with the page-side reason.
 	# Never returns a silent $null for a failed evaluate: a measurement that
 	# did not run must not be reported as an empty measurement.
 	[object] Evaluate([string]$expression, [int]$timeoutSeconds) {
-		$url = $this.FindMainWindowWebSocketUrl()
-		if (-not $url) { throw "no CDP page target on port $($this.Port) - is the app running with --remote-debugging-port=$($this.Port)?" }
-
-		$socket = [System.Net.WebSockets.ClientWebSocket]::new()
-		$cts = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($timeoutSeconds))
-		try {
-			$socket.ConnectAsync([uri]$url, $cts.Token).GetAwaiter().GetResult()
-			$request = @{
-				id     = 1
-				method = "Runtime.evaluate"
-				params = @{ expression = $expression; awaitPromise = $true; returnByValue = $true }
-			} | ConvertTo-Json -Depth 6 -Compress
-			$bytes = [System.Text.Encoding]::UTF8.GetBytes($request)
-			$socket.SendAsync([ArraySegment[byte]]::new($bytes), [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $cts.Token).GetAwaiter().GetResult() | Out-Null
-
-			$buffer = New-Object byte[] 262144
-			$received = New-Object System.Text.StringBuilder
-			do {
-				$chunk = $socket.ReceiveAsync([ArraySegment[byte]]::new($buffer), $cts.Token).GetAwaiter().GetResult()
-				$received.Append([System.Text.Encoding]::UTF8.GetString($buffer, 0, $chunk.Count)) | Out-Null
-			} while (-not $chunk.EndOfMessage)
-
-			$response = $received.ToString() | ConvertFrom-Json
-			if ($response.PSObject.Properties.Name -contains "error") { throw "CDP error: $($response.error | ConvertTo-Json -Compress)" }
-			if ($response.result.PSObject.Properties.Name -contains "exceptionDetails") { throw "page exception: $($response.result.exceptionDetails | ConvertTo-Json -Depth 5 -Compress)" }
-			return $response.result.result.value
-		}
-		finally {
-			$socket.Dispose()
-			$cts.Dispose()
-		}
+		return [WebViewDevTools]::EvaluateOnMainWindowOnce($this.Port, $expression, $timeoutSeconds)
 	}
-}
 
-#endregion
-
-#region In-page probe
-
-class FramePacingProbe {
-	[CdpEvaluator]$Cdp
-
-	FramePacingProbe([CdpEvaluator]$cdp) {
-		$this.Cdp = $cdp
+	# As above, with a larger receive buffer - Dump() below returns this
+	# probe's whole sample set (up to 600s of scene/vsync/commit timestamps),
+	# the one call in this script large enough to matter, matching the
+	# 262144B buffer this script's former private [CdpEvaluator] used for
+	# every call.
+	[object] Evaluate([string]$expression, [int]$timeoutSeconds, [int]$bufferSize) {
+		return [WebViewDevTools]::EvaluateOnMainWindowOnce($this.Port, $expression, $timeoutSeconds, $bufferSize)
 	}
 
 	# Clicks the sidebar link for `route`. Returns what happened, so a caller
@@ -163,7 +132,7 @@ class FramePacingProbe {
 	return 'clicked $route';
 })()
 "@
-		return [string]$this.Cdp.Evaluate($script, 20)
+		return [string]$this.Evaluate($script, 20)
 	}
 
 	[string] Install() {
@@ -217,7 +186,7 @@ class FramePacingProbe {
 	return 'installed on ' + prototypes.length + ' WebGL prototype(s)';
 })()
 '@
-		return [string]$this.Cdp.Evaluate($script, 30)
+		return [string]$this.Evaluate($script, 30)
 	}
 
 	[psobject] Dump() {
@@ -236,7 +205,7 @@ class FramePacingProbe {
 	});
 })()
 '@
-		$raw = [string]$this.Cdp.Evaluate($script, 120)
+		$raw = [string]$this.Evaluate($script, 120, 262144)
 		return $raw | ConvertFrom-Json
 	}
 }
@@ -336,8 +305,7 @@ class PacingReport {
 #endregion
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$cdp = [CdpEvaluator]::new($Port)
-$probe = [FramePacingProbe]::new($cdp)
+$probe = [FramePacingProbe]::new($Port)
 
 if ($Route) {
 	$navigation = $probe.NavigateTo($Route)

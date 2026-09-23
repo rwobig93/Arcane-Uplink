@@ -61,12 +61,17 @@ pub trait SubscriptionSink: Send + Sync + 'static {
     fn send(&self, message: PillarMessage) -> bool;
 }
 
-/// Client-side UX guard (the agent stays the authority): the fallback only
-/// serves reads and no route accepts `Act`.
+/// Client-side UX guard (the agent stays the authority and authorises every
+/// request): the fallback only serves reads; `Configure` needs the agent, and
+/// so would `Act` - which no pillar has, so the agent refuses it anyway.
 pub fn tier_allowed(tier: PermissionTier, mode: RouteMode) -> bool {
     matches!(
         (tier, mode),
-        (PermissionTier::Read, _) | (PermissionTier::Configure, RouteMode::Agent)
+        (PermissionTier::Read, _)
+            | (
+                PermissionTier::Configure | PermissionTier::Act,
+                RouteMode::Agent
+            )
     )
 }
 
@@ -510,7 +515,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tier_guard_blocks_configure_without_the_agent_and_act_everywhere() {
+    async fn tier_guard_blocks_configure_and_act_without_the_agent() {
         let (router, agent, fallback, connected) = router(false);
         assert_eq!(
             router.request("resources", configure_settings()).await,
@@ -530,8 +535,58 @@ mod tests {
         ));
         assert_eq!(agent.calls(), ["request:resources"]);
         assert!(tier_allowed(PermissionTier::Read, RouteMode::Fallback));
-        assert!(!tier_allowed(PermissionTier::Act, RouteMode::Agent));
+        // Act is sent to the agent only, which re-authorises it.
+        assert!(tier_allowed(PermissionTier::Act, RouteMode::Agent));
         assert!(!tier_allowed(PermissionTier::Act, RouteMode::Fallback));
+    }
+
+    #[tokio::test]
+    async fn updates_install_goes_to_the_agent_only() {
+        // Item 12-7: Install is Configure-tier; the 12-1 Act shape is gone.
+        let install = json!({ "Configure": { "Install": { "version": "1.2.3" } } });
+        let (router, agent, fallback, connected) = router(false);
+        assert_eq!(
+            router.command_tier("updates", &install),
+            Ok(PermissionTier::Configure)
+        );
+        assert!(router
+            .command_tier(
+                "updates",
+                &json!({ "Act": { "Install": { "version": "1.2.3" } } })
+            )
+            .is_err());
+        assert_eq!(
+            router.request("updates", install.clone()).await,
+            Err(PillarError::TierNotAllowed {
+                tier: PermissionTier::Configure,
+                mode: RouteMode::Fallback,
+            })
+        );
+        assert!(fallback.calls().is_empty());
+        connected.send_replace(true);
+        assert!(matches!(
+            router.request("updates", install).await,
+            Ok(PillarReply::Ok {
+                source: RouteMode::Agent,
+                ..
+            })
+        ));
+        assert_eq!(agent.calls(), ["request:updates"]);
+        // `guard_caller` refuses it from widget windows before routing.
+        use crate::widgets::scope::caller_tier_allowed;
+        assert!(!caller_tier_allowed(
+            "widget-abc",
+            PermissionTier::Configure
+        ));
+        assert!(caller_tier_allowed("main", PermissionTier::Configure));
+        assert_eq!(
+            router.command_tier("updates", &json!({ "Read": "Status" })),
+            Ok(PermissionTier::Read)
+        );
+        assert_eq!(
+            router.command_tier("updates", &json!({ "Configure": "CheckNow" })),
+            Ok(PermissionTier::Configure)
+        );
     }
 
     #[tokio::test]

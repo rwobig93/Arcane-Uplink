@@ -238,6 +238,11 @@ impl Dispatcher {
     ///    command under a `Read` label.
     /// 4. Derived `Act` (only possible once `Act` commands exist) -> step 1.
     /// 5. Authorizer check for the derived tier -> `PermissionDenied`.
+    ///
+    /// No pillar has an `Act` namespace. Item 12-1 briefly added an opt-in
+    /// for `updates` Install; 12-7 moved Install to `Configure` (the agent
+    /// pins what it installs) and removed the opt-in, so this path stays
+    /// fail-closed for every pillar with no per-pillar exception to audit.
     async fn authorize(
         &self,
         declared: PermissionTier,

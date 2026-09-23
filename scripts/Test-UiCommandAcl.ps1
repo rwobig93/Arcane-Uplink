@@ -1,4 +1,5 @@
 using module '.\perf\PerfCommon.psm1'
+using module '.\perf\CdpDriver.psm1'
 
 <#
 .SYNOPSIS
@@ -61,6 +62,22 @@ using module '.\perf\PerfCommon.psm1'
 	rather than a running app. An elevated shell cannot use the CDP endpoint
 	at all (WebView2 ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS when the
 	host process is elevated), so run this from a normal shell.
+
+	Item 13-5: drives the app over the shared scripts/perf/CdpDriver.psm1
+	`[WebViewDevTools]` (`FindMainWindowWebSocketUrl`, `WaitForTarget`,
+	`InvokeCommand`, `PageText`/`WaitForPageText`) instead of this script's
+	own former private `[DevToolsClient]`, which duplicated that transport
+	and - like Measure-EffectsFramePacing.ps1's former `[CdpEvaluator]` -
+	hard-coded its Runtime.evaluate request id to 1 with no id correlation;
+	the shared driver's id correlation fixes that as a side effect of the
+	move. This script's own CDP port (17846, deliberately different from
+	Measure-WidgetPerf.ps1's 17845 so the two can never attach to each
+	other's host process) stays a script-local `$CdpPort` value - the shared
+	module never bakes in a port. `CdpDriver.psm1` deliberately has no
+	dependency on PerfCommon.psm1, so it cannot call `[Logger]` itself; the
+	`Evaluate` transport-failure diagnostic it used to log via `[Logger]`
+	from inside `[DevToolsClient]` now goes through `Write-Verbose` instead,
+	surfaced here by setting `$VerbosePreference = "Continue"` below.
 #>
 
 [CmdletBinding()]
@@ -87,157 +104,17 @@ param(
 
 #region Classes
 
-# Drives a running WebView2 host over the Chrome DevTools Protocol. WebView2
-# opens the port because AppProcesses sets
-# WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS before launching the UI - a
-# documented WebView2 automation technique, not a private API (the same one
-# scripts/perf/Measure-WidgetPerf.ps1 uses).
-class DevToolsClient {
-	# Not Measure-WidgetPerf.ps1's port, so a perf run and this check can
-	# never attach to each other's host process.
-	static [int]$Port = 17846
-
-	static [string] BrowserArguments() {
-		return "--remote-debugging-port=$([DevToolsClient]::Port)"
-	}
-
-	# Page targets currently open, newest last. $null while the port is not
-	# listening yet (WebView2 takes a moment after the host process starts).
-	static [psobject[]] Pages() {
-		try {
-			$targets = Invoke-RestMethod -Uri "http://127.0.0.1:$([DevToolsClient]::Port)/json" -TimeoutSec 3 -ErrorAction Stop
-			return @($targets | Where-Object { $_.type -eq "page" })
-		}
-		catch {
-			return $null
-		}
-	}
-
-	# The debugger URL of the one page whose URL matches $pattern, or $null.
-	# The main window stays at `/`; widget windows navigate to `/widget/:id`
-	# (ui/src/app/routes.tsx).
-	static [string] FindPage([string]$pattern) {
-		$pages = [DevToolsClient]::Pages()
-		if (-not $pages) { return $null }
-		$match = $pages | Where-Object { $_.url -like $pattern } | Select-Object -First 1
-		if ($match) { return $match.webSocketDebuggerUrl }
-		return $null
-	}
-
-	# The main window is the one page that is not a widget window.
-	static [string] FindMainPage() {
-		$pages = [DevToolsClient]::Pages()
-		if (-not $pages) { return $null }
-		$match = $pages | Where-Object { $_.url -notlike "*/widget/*" } | Select-Object -First 1
-		if ($match) { return $match.webSocketDebuggerUrl }
-		return $null
-	}
-
-	# Polls FindPage until it answers or $timeoutSeconds elapse.
-	static [string] WaitForPage([string]$pattern, [int]$timeoutSeconds) {
-		$deadline = (Get-Date).AddSeconds($timeoutSeconds)
-		while ((Get-Date) -lt $deadline) {
-			$url = [DevToolsClient]::FindPage($pattern)
-			if ($url) { return $url }
-			Start-Sleep -Milliseconds 500
-		}
-		return $null
-	}
-
-	# Runs $expression in the page behind $webSocketUrl (awaiting its
-	# promise, returned by value) and returns the decoded CDP response, or
-	# $null on any socket/timeout failure.
-	static [psobject] Evaluate([string]$webSocketUrl, [string]$expression) {
-		$socket = [System.Net.WebSockets.ClientWebSocket]::new()
-		$cts = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(20))
-		try {
-			$socket.ConnectAsync([uri]$webSocketUrl, $cts.Token).GetAwaiter().GetResult()
-			$request = @{
-				id     = 1
-				method = "Runtime.evaluate"
-				params = @{ expression = $expression; awaitPromise = $true; returnByValue = $true }
-			} | ConvertTo-Json -Depth 6 -Compress
-			$sendBytes = [System.Text.Encoding]::UTF8.GetBytes($request)
-			$socket.SendAsync([ArraySegment[byte]]::new($sendBytes), [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $cts.Token).GetAwaiter().GetResult() | Out-Null
-
-			$buffer = New-Object byte[] 65536
-			$received = New-Object System.Text.StringBuilder
-			do {
-				$result = $socket.ReceiveAsync([ArraySegment[byte]]::new($buffer), $cts.Token).GetAwaiter().GetResult()
-				$received.Append([System.Text.Encoding]::UTF8.GetString($buffer, 0, $result.Count)) | Out-Null
-			} while (-not $result.EndOfMessage)
-
-			return ($received.ToString() | ConvertFrom-Json)
-		}
-		catch {
-			[Logger]::Logger.Log("CDP evaluate failed: $($PSItem.ToString())", "DarkGray")
-			return $null
-		}
-		finally {
-			$cts.Dispose()
-			$socket.Dispose()
-		}
-	}
-
-	# The visible text of a page, for checking the app actually rendered
-	# rather than an error page. Empty string when the page cannot be read.
-	static [string] PageText([string]$webSocketUrl) {
-		$response = [DevToolsClient]::Evaluate($webSocketUrl, "document.body.innerText")
-		if (-not $response -or -not $response.result -or $response.result.result.type -ne "string") { return "" }
-		return [string]$response.result.result.value
-	}
-
-	# Polls PageText until the route's lazy chunks have mounted (the shell
-	# shows "Loading..." until then), so what follows judges a loaded app.
-	static [string] WaitForPageText([string]$webSocketUrl, [int]$timeoutSeconds) {
-		$deadline = (Get-Date).AddSeconds($timeoutSeconds)
-		$text = ""
-		while ((Get-Date) -lt $deadline) {
-			$text = [DevToolsClient]::PageText($webSocketUrl)
-			if ($text.Length -gt 0 -and $text -notmatch "^\s*Loading\.\.\.\s*$") { return $text }
-			Start-Sleep -Milliseconds 500
-		}
-		return $text
-	}
-
-	# The value InvokeCommand reports for a call that was accepted and is
-	# still running when its deadline passes.
-	static [string]$Pending = "<pending>"
-
-	# Calls a Tauri command in that page's own context, exactly as the
-	# frontend does (`@tauri-apps/api`'s invoke() is a thin wrapper over this
-	# global). Returns @{ ok = $bool; value = <parsed>; error = <string> };
-	# `ok = $false` with a $null error means the page could not be reached.
-	static [hashtable] InvokeCommand([string]$webSocketUrl, [string]$command, [hashtable]$commandArgs) {
-		return [DevToolsClient]::InvokeCommand($webSocketUrl, $command, $commandArgs, 0)
-	}
-
-	# As above, but stops waiting after $pendingMs and reports
-	# `value = <pending>`. The ACL is checked before the command body runs and
-	# refuses synchronously, so a call that is still pending was certainly not
-	# refused - which is the only way to check a command that blocks on the OS
-	# (`current_location` waits on the Windows Geolocator, which can outlast
-	# any sensible deadline on a machine with no fix).
-	static [hashtable] InvokeCommand([string]$webSocketUrl, [string]$command, [hashtable]$commandArgs, [int]$pendingMs) {
-		$argsJson = ($commandArgs | ConvertTo-Json -Depth 6 -Compress)
-		if (-not $commandArgs -or $commandArgs.Count -eq 0) { $argsJson = "{}" }
-		$call = "window.__TAURI_INTERNALS__.invoke('$command', $argsJson)" + `
-			".then(function (value) { return { ok: true, value: value === undefined ? null : value }; })" + `
-			".catch(function (error) { return { ok: false, error: String(error && error.message ? error.message : error) }; })"
-		if ($pendingMs -gt 0) {
-			$call = "Promise.race([$call, new Promise(function (resolve) { setTimeout(function () " + `
-				"{ resolve({ ok: true, value: '$([DevToolsClient]::Pending)' }); }, $pendingMs); })])"
-		}
-		$expression = "$call.then(function (result) { return JSON.stringify(result); })"
-
-		$response = [DevToolsClient]::Evaluate($webSocketUrl, $expression)
-		if (-not $response -or -not $response.result -or $response.result.exceptionDetails -or $response.result.result.type -ne "string") {
-			return @{ ok = $false; value = $null; error = $null }
-		}
-		$decoded = $response.result.result.value | ConvertFrom-Json
-		return @{ ok = [bool]$decoded.ok; value = $decoded.value; error = $decoded.error }
-	}
-}
+# Item 13-5: this script used to hold its own private [DevToolsClient] (a
+# static CDP driver duplicating scripts/perf/CdpDriver.psm1's
+# [WebViewDevTools], with its own Runtime.evaluate request id hard-coded to
+# 1 and no id correlation). It now calls [WebViewDevTools] directly -
+# FindMainWindowWebSocketUrl, WaitForTarget, InvokeCommand,
+# PageText/WaitForPageText - with $CdpPort (below) as the CDP port every
+# call site passes in; the shared module itself never bakes in a port, so
+# this script keeps 17846 (deliberately different from
+# scripts/perf/Measure-WidgetPerf.ps1's 17845, so a perf run and this check
+# can never attach to each other's host process) as its own value.
+$script:CdpPort = 17846
 
 # Starts and - whatever happens - stops the agent and UI this check drives.
 class AppProcesses {
@@ -272,14 +149,14 @@ class AppProcesses {
 	[bool] StartUi() {
 		try {
 			$previous = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
-			$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = [DevToolsClient]::BrowserArguments()
+			$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = [WebViewDevTools]::BrowserArguments($script:CdpPort)
 			try {
 				$this.Ui = Start-Process -FilePath $this.UiExe -PassThru
 			}
 			finally {
 				$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $previous
 			}
-			[Logger]::Logger.Log("ui started (pid $($this.Ui.Id), CDP port $([DevToolsClient]::Port))", "DarkGray")
+			[Logger]::Logger.Log("ui started (pid $($this.Ui.Id), CDP port $script:CdpPort)", "DarkGray")
 			return $true
 		}
 		catch {
@@ -341,6 +218,13 @@ class CheckResults {
 
 #region Script Execution
 
+# CdpDriver.psm1 has no dependency on PerfCommon.psm1 (so it cannot call
+# [Logger] itself); its Evaluate method surfaces a CDP transport failure via
+# Write-Verbose instead (see this script's own .NOTES, item 13-5) - turn
+# that stream on so this script's operator still sees it, the way the
+# former private [DevToolsClient] logged the same failures via [Logger].
+$VerbosePreference = "Continue"
+
 $startTime = Get-Date
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $processes = $null
@@ -380,37 +264,37 @@ try {
 	$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
 	$mainPage = $null
 	while (-not $mainPage -and (Get-Date) -lt $deadline) {
-		$mainPage = [DevToolsClient]::FindMainPage()
+		$mainPage = [WebViewDevTools]::FindMainWindowWebSocketUrl($script:CdpPort)
 		if (-not $mainPage) { Start-Sleep -Milliseconds 500 }
 	}
 	if (-not $mainPage) {
-		[ScriptControl]::StopOnFailure("the UI's CDP endpoint never came up on port $([DevToolsClient]::Port) within ${TimeoutSeconds}s - an elevated shell cannot use it (WebView2 ignores the env var when elevated)")
+		[ScriptControl]::StopOnFailure("the UI's CDP endpoint never came up on port $script:CdpPort within ${TimeoutSeconds}s - an elevated shell cannot use it (WebView2 ignores the env var when elevated)")
 	}
 
 	[Logger]::Logger.LogDisplay("Main window", "Cyan")
 
-	$mainText = [DevToolsClient]::WaitForPageText($mainPage, $TimeoutSeconds)
+	$mainText = [WebViewDevTools]::WaitForPageText($mainPage, $TimeoutSeconds)
 	$results.Assert($mainText.Length -gt 0 -and $mainText -notmatch "not allowed", "the app shell rendered without a permission error (first line: $(($mainText -split "`n" | Select-Object -First 1)))")
 
-	$platform = [DevToolsClient]::InvokeCommand($mainPage, "current_platform", @{})
+	$platform = [WebViewDevTools]::InvokeCommand($mainPage, "current_platform", @{})
 	$results.Assert($platform.ok -and $platform.value -eq "windows", "current_platform returns 'windows' (value: $($platform.value))")
 
-	$snapshot = [DevToolsClient]::InvokeCommand($mainPage, "pillar_request", @{ pillar = "resources"; command = @{ Read = "Snapshot" } })
+	$snapshot = [WebViewDevTools]::InvokeCommand($mainPage, "pillar_request", @{ pillar = "resources"; command = @{ Read = "Snapshot" } })
 	$results.Assert($snapshot.ok -and $snapshot.value.status -eq "ok", "pillar_request resources Snapshot loads data (status: $($snapshot.value.status), source: $($snapshot.value.source), error: $($snapshot.error))")
 
-	$results.AssertAllowed([DevToolsClient]::InvokeCommand($mainPage, "ipc_connection_status", @{}), "ipc_connection_status is allowed")
-	$results.AssertAllowed([DevToolsClient]::InvokeCommand($mainPage, "agent_status", @{}), "agent_status is allowed")
-	$results.AssertAllowed([DevToolsClient]::InvokeCommand($mainPage, "tray_status", @{}), "tray_status is allowed")
-	$results.AssertAllowed([DevToolsClient]::InvokeCommand($mainPage, "widgets_list", @{}), "widgets_list is allowed")
-	$results.AssertAllowed([DevToolsClient]::InvokeCommand($mainPage, "pillar_mode", @{}), "pillar_mode is allowed")
+	$results.AssertAllowed([WebViewDevTools]::InvokeCommand($mainPage, "ipc_connection_status", @{}), "ipc_connection_status is allowed")
+	$results.AssertAllowed([WebViewDevTools]::InvokeCommand($mainPage, "agent_status", @{}), "agent_status is allowed")
+	$results.AssertAllowed([WebViewDevTools]::InvokeCommand($mainPage, "tray_status", @{}), "tray_status is allowed")
+	$results.AssertAllowed([WebViewDevTools]::InvokeCommand($mainPage, "widgets_list", @{}), "widgets_list is allowed")
+	$results.AssertAllowed([WebViewDevTools]::InvokeCommand($mainPage, "pillar_mode", @{}), "pillar_mode is allowed")
 	# Not asserted successful: a machine with location services off answers
 	# with a typed geolocation error and one without a fix keeps the call
 	# pending - both prove the command was reached rather than refused.
-	$results.AssertAllowed([DevToolsClient]::InvokeCommand($mainPage, "current_location", @{}, 4000), "current_location is allowed")
+	$results.AssertAllowed([WebViewDevTools]::InvokeCommand($mainPage, "current_location", @{}, 4000), "current_location is allowed")
 
 	[Logger]::Logger.LogDisplay("Widget window", "Cyan")
 
-	$widget = [DevToolsClient]::InvokeCommand($mainPage, "widgets_add", @{ kind = "compact-horizontal"; mode = "window"; width = 320.0; height = 160.0 })
+	$widget = [WebViewDevTools]::InvokeCommand($mainPage, "widgets_add", @{ kind = "compact-horizontal"; mode = "window"; width = 320.0; height = 160.0 })
 	if (-not $widget.ok) {
 		[ScriptControl]::StopOnFailure("the main window could not add a widget ($($widget.error)) - with no widget window there is nothing to check")
 	}
@@ -418,35 +302,35 @@ try {
 	$results.Assert($true, "main window added widget '$widgetId'")
 
 	try {
-		$opened = [DevToolsClient]::InvokeCommand($mainPage, "widgets_set_open", @{ id = $widgetId; open = $true })
+		$opened = [WebViewDevTools]::InvokeCommand($mainPage, "widgets_set_open", @{ id = $widgetId; open = $true })
 		$results.Assert($opened.ok, "main window opened the widget window (error: $($opened.error))")
 
-		$widgetPage = [DevToolsClient]::WaitForPage("*/widget/$widgetId*", $TimeoutSeconds)
+		$widgetPage = [WebViewDevTools]::WaitForTarget($script:CdpPort, "*/widget/$widgetId*", $TimeoutSeconds)
 		if (-not $widgetPage) {
 			[ScriptControl]::StopOnFailure("the widget window never appeared as a CDP target within ${TimeoutSeconds}s")
 		}
 
-		$widgetText = [DevToolsClient]::WaitForPageText($widgetPage, $TimeoutSeconds)
+		$widgetText = [WebViewDevTools]::WaitForPageText($widgetPage, $TimeoutSeconds)
 		$results.Assert($widgetText.Length -gt 0 -and $widgetText -notmatch "not allowed", "the widget rendered without a permission error (text: $($widgetText -replace "`n", ' '))")
 
-		$results.AssertAllowed([DevToolsClient]::InvokeCommand($widgetPage, "widget_get", @{ id = $widgetId }), "widget may read its own config")
-		$results.AssertAllowed([DevToolsClient]::InvokeCommand($widgetPage, "widgets_feed_latest", @{}), "widget may read the shared feed")
+		$results.AssertAllowed([WebViewDevTools]::InvokeCommand($widgetPage, "widget_get", @{ id = $widgetId }), "widget may read its own config")
+		$results.AssertAllowed([WebViewDevTools]::InvokeCommand($widgetPage, "widgets_feed_latest", @{}), "widget may read the shared feed")
 
-		$results.AssertRefused([DevToolsClient]::InvokeCommand($widgetPage, "current_location", @{}), "widget is refused current_location")
-		$results.AssertRefused([DevToolsClient]::InvokeCommand($widgetPage, "set_close_to_tray_enabled", @{ enabled = $true }), "widget is refused set_close_to_tray_enabled")
-		$results.AssertRefused([DevToolsClient]::InvokeCommand($widgetPage, "agent_set_log_level", @{ level = "debug" }), "widget is refused agent_set_log_level")
-		$results.AssertRefused([DevToolsClient]::InvokeCommand($widgetPage, "widgets_add", @{ kind = "full"; mode = "window"; width = 320.0; height = 160.0 }), "widget is refused widgets_add")
-		$results.AssertRefused([DevToolsClient]::InvokeCommand($widgetPage, "widgets_list", @{}), "widget is refused widgets_list")
-		$results.AssertRefused([DevToolsClient]::InvokeCommand($widgetPage, "pillar_unsubscribe", @{ id = 1 }), "widget is refused pillar_unsubscribe")
+		$results.AssertRefused([WebViewDevTools]::InvokeCommand($widgetPage, "current_location", @{}), "widget is refused current_location")
+		$results.AssertRefused([WebViewDevTools]::InvokeCommand($widgetPage, "set_close_to_tray_enabled", @{ enabled = $true }), "widget is refused set_close_to_tray_enabled")
+		$results.AssertRefused([WebViewDevTools]::InvokeCommand($widgetPage, "agent_set_log_level", @{ level = "debug" }), "widget is refused agent_set_log_level")
+		$results.AssertRefused([WebViewDevTools]::InvokeCommand($widgetPage, "widgets_add", @{ kind = "full"; mode = "window"; width = 320.0; height = 160.0 }), "widget is refused widgets_add")
+		$results.AssertRefused([WebViewDevTools]::InvokeCommand($widgetPage, "widgets_list", @{}), "widget is refused widgets_list")
+		$results.AssertRefused([WebViewDevTools]::InvokeCommand($widgetPage, "pillar_unsubscribe", @{ id = 1 }), "widget is refused pillar_unsubscribe")
 		# A widget never talks to the agent: its data comes from the host-owned
 		# `widgets://feed` broadcast, whose history seed the host fetches for it
 		# (item 8-7), so the pillar commands are not in its capability at all.
-		$results.AssertRefused([DevToolsClient]::InvokeCommand($widgetPage, "pillar_request", @{ pillar = "resources"; command = @{ Read = "Snapshot" } }), "widget is refused pillar_request")
-		$results.AssertRefused([DevToolsClient]::InvokeCommand($widgetPage, "pillar_subscribe", @{ pillar = "resources"; topic = @{ Snapshot = @{ interval_ms = 1000; include_processes = $false } } }), "widget is refused pillar_subscribe")
-		$results.AssertRefused([DevToolsClient]::InvokeCommand($widgetPage, "current_platform", @{}), "widget is refused current_platform")
+		$results.AssertRefused([WebViewDevTools]::InvokeCommand($widgetPage, "pillar_request", @{ pillar = "resources"; command = @{ Read = "Snapshot" } }), "widget is refused pillar_request")
+		$results.AssertRefused([WebViewDevTools]::InvokeCommand($widgetPage, "pillar_subscribe", @{ pillar = "resources"; topic = @{ Snapshot = @{ interval_ms = 1000; include_processes = $false } } }), "widget is refused pillar_subscribe")
+		$results.AssertRefused([WebViewDevTools]::InvokeCommand($widgetPage, "current_platform", @{}), "widget is refused current_platform")
 	}
 	finally {
-		$removed = [DevToolsClient]::InvokeCommand($mainPage, "widgets_remove", @{ id = $widgetId })
+		$removed = [WebViewDevTools]::InvokeCommand($mainPage, "widgets_remove", @{ id = $widgetId })
 		[Logger]::Logger.Log("removed widget '$widgetId' (ok: $($removed.ok) $($removed.error))", "DarkGray")
 	}
 

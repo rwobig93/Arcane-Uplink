@@ -26,6 +26,7 @@ fn main() -> ExitCode {
         CliCommand::Service(options) => run::service(options),
         CliCommand::Install { start } => run::install(start),
         CliCommand::Uninstall => run::uninstall(),
+        CliCommand::UpdateHelper => update_helper(),
         CliCommand::Help => {
             println!("{USAGE}");
             Ok(())
@@ -66,8 +67,23 @@ fn fatal_log_dir(command: &CliCommand) -> Option<PathBuf> {
                 .clone()
                 .unwrap_or_else(logging::service_log_dir),
         ),
-        CliCommand::Install { .. } | CliCommand::Uninstall | CliCommand::Help => None,
+        // The helper logs to the journal (stdout) only.
+        CliCommand::Install { .. }
+        | CliCommand::Uninstall
+        | CliCommand::UpdateHelper
+        | CliCommand::Help => None,
     }
+}
+
+/// Root update helper (item 12-4), run by `arcane-uplink-update.service`.
+#[cfg(target_os = "linux")]
+fn update_helper() -> anyhow::Result<()> {
+    uplink_agent::updates::install_linux::run_helper_main()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn update_helper() -> anyhow::Result<()> {
+    anyhow::bail!("update-helper is only available on Linux")
 }
 
 /// Appends one line to a fixed-name file in `dir`, independent of the

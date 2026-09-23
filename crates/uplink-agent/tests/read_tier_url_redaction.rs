@@ -346,7 +346,7 @@ async fn no_read_tier_surface_returns_a_check_url_in_full() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = StoreConfig::at_path(dir.path().join("store.db"));
     store.writer_batch.flush_interval = Duration::from_millis(20);
-    let config = RuntimeConfig::at_store(PrivilegeMode::Degraded, store);
+    let config = RuntimeConfig::at_store(PrivilegeMode::Degraded, store).without_update_checks();
     let secrets = Arc::new(FileSecretStore::new(dir.path().join("secrets.json")));
     let runtime = Runtime::open(config, secrets).await.unwrap();
     let endpoint = Endpoint::unique("read-tier-url-redaction");

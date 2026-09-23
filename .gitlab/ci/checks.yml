@@ -1,0 +1,156 @@
+# Pre-main checks (item 11-4): MR pipelines and every main pipeline (main
+# re-runs them before the release child pipeline starts).
+
+.check:
+  stage: check
+  interruptible: true
+  rules: !reference [.rules:mr-and-main, rules]
+
+# --- Linux (general, ui-build image) ---------------------------------------
+
+lint:linux:
+  extends: [.linux, .check]
+  script:
+    - cargo xtask lint
+
+typecheck:linux:
+  extends: [.linux, .check]
+  script:
+    - cargo xtask typecheck
+
+test:linux:
+  extends: [.linux, .check]
+  script:
+    - cargo xtask test
+
+gen-ts:check:
+  extends: [.linux, .check]
+  script:
+    # gen-ts formats with the UI's prettier, so node_modules must exist.
+    - pnpm --dir ui install --frozen-lockfile
+    - cargo xtask gen-ts --check
+
+dist-assets:check:
+  extends: [.linux, .check]
+  script:
+    - pnpm --dir ui install --frozen-lockfile
+    - pnpm --dir ui run build
+    - pnpm --dir ui run check-assets
+
+version:check:
+  extends: [.linux, .check]
+  script:
+    - cargo xtask version check
+
+# --- Windows (shell executor, PowerShell 5.1) --------------------------------
+
+lint:windows:
+  extends: [.windows, .check]
+  script:
+    - Invoke-CiStep cargo xtask lint
+
+typecheck:windows:
+  extends: [.windows, .check]
+  script:
+    - Invoke-CiStep cargo xtask typecheck
+
+test:windows:
+  extends: [.windows, .check]
+  script:
+    - Invoke-CiStep cargo xtask test
+
+# --- Privileged Linux suites (general + docker:dind) -------------------------
+# The xtask commands shell out to docker/**/run.sh and scripts/test-*.sh,
+# which `docker build` + `docker run --mount type=bind,source=<repo>` against
+# DOCKER_HOST (the dind service). On MRs they run only when their code
+# changes; on main always.
+
+.suite:
+  extends: [.linux, .dind]
+  stage: check
+  interruptible: true
+  timeout: 2h
+
+suite:network-linux:
+  extends: .suite
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        paths:
+          - crates/uplink-collectors/Cargo.toml
+          - crates/uplink-collectors/src/network/**/*
+          - crates/uplink-collectors/tests/network_linux*
+          - crates/uplink-collectors/tests/fixtures/network/**/*
+          - crates/uplink-ebpf/**/*
+          - crates/uplink-core/**/*
+          - crates/uplink-proto/**/*
+          - docker/ebpf-build/**/*
+          - Cargo.lock
+          - rust-toolchain.toml
+          - .gitlab/ci/checks.yml
+          - .gitlab/ci/templates.yml
+          - scripts/ci/docker-ready.sh
+  script:
+    - sh scripts/ci/docker-ready.sh
+    # fixtures + embed-check (builds crates/uplink-ebpf, i.e. build-ebpf) +
+    # live-degraded.
+    - cargo xtask test-network-linux all-unprivileged
+
+# Privileged live eBPF attach needs BTF from the runner host kernel (Ubuntu
+# 24.04 ships /sys/kernel/btf/vmlinux) through two container layers. Allowed
+# to fail until the first main pipeline proves it; then drop allow_failure.
+suite:network-linux-live-ebpf:
+  extends: suite:network-linux
+  allow_failure: true
+  script:
+    - sh scripts/ci/docker-ready.sh
+    - cargo xtask test-network-linux live-ebpf
+
+suite:reachability-netns:
+  extends: .suite
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        paths:
+          - crates/uplink-collectors/Cargo.toml
+          - crates/uplink-collectors/src/reachability/**/*
+          - crates/uplink-collectors/tests/reachability_lab.rs
+          - crates/uplink-core/**/*
+          - crates/uplink-proto/**/*
+          - docker/reachability-lab/**/*
+          - scripts/test-reachability-netns.sh
+          - Cargo.lock
+          - rust-toolchain.toml
+          - .gitlab/ci/checks.yml
+          - .gitlab/ci/templates.yml
+          - scripts/ci/docker-ready.sh
+  script:
+    - sh scripts/ci/docker-ready.sh
+    - cargo xtask test-reachability-netns
+
+suite:installs-linux:
+  extends: .suite
+  parallel:
+    matrix:
+      - INSTALLS_DISTRO: [debian, ubuntu, fedora, arch, opensuse]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        paths:
+          - crates/uplink-collectors/Cargo.toml
+          - crates/uplink-collectors/src/installs/**/*
+          - crates/uplink-collectors/tests/fixtures/installs/**/*
+          - crates/uplink-core/**/*
+          - crates/uplink-proto/**/*
+          - scripts/test-installs-linux.sh
+          - Cargo.lock
+          - rust-toolchain.toml
+          - .gitlab/ci/checks.yml
+          - .gitlab/ci/templates.yml
+          - scripts/ci/docker-ready.sh
+  script:
+    - sh scripts/ci/docker-ready.sh
+    - cargo xtask test-installs-linux "$INSTALLS_DISTRO"

@@ -172,7 +172,7 @@ async fn no_read_tier_surface_returns_a_channel_access_field() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = StoreConfig::at_path(dir.path().join("store.db"));
     store.writer_batch.flush_interval = Duration::from_millis(20);
-    let config = RuntimeConfig::at_store(PrivilegeMode::Degraded, store);
+    let config = RuntimeConfig::at_store(PrivilegeMode::Degraded, store).without_update_checks();
     // Seeded as a legacy settings file, which `Runtime::open` imports.
     std::fs::create_dir_all(&config.settings_dir).unwrap();
     std::fs::write(

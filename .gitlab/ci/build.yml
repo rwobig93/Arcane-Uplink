@@ -1,0 +1,47 @@
+# Production artifacts (item 11-5). Included by the root pipeline (manual MR
+# builds) and by the release child pipeline (main builds, versioned by
+# release:version's dotenv RELEASE_VERSION). Each job leaves a flat dist/
+# holding the contract asset names plus .sha256 - always UNSIGNED. These jobs
+# run repo code (build.rs, npm lifecycle scripts; Windows on the persistent
+# shell host MR jobs share), so they must never receive the updater signing
+# key: release:sign (release-pipeline.yml) is the only job that does.
+
+.build:rules:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: manual
+      allow_failure: true
+    - if: $CI_PIPELINE_SOURCE == "parent_pipeline" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
+
+.build:
+  stage: build
+  timeout: 2h
+  variables:
+    # Release artifacts never reuse incremental state from earlier jobs.
+    GIT_CLEAN_FLAGS: "-ffdx"
+    RUNNER_GENERATE_ARTIFACTS_METADATA: "true"
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 30 days
+
+build:windows:
+  extends: [.windows, .build, .build:rules]
+  needs:
+    - job: release:version
+      optional: true
+  script:
+    - '& .\scripts\ci\Build-Windows.ps1 -DistDir dist; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+
+build:linux:
+  extends: [.linux, .build, .build:rules]
+  needs:
+    - job: "image:ui-build"
+      optional: true
+    - job: release:version
+      optional: true
+  variables:
+    # linuxdeploy (AppImage) is itself an AppImage; no FUSE in the container.
+    APPIMAGE_EXTRACT_AND_RUN: "1"
+  script:
+    - bash scripts/ci/build-linux.sh dist

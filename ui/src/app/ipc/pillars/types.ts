@@ -49,6 +49,12 @@ export interface PillarTypes {
     generated.resources.Topic,
     generated.resources.Event
   >;
+  updates: PillarShape<
+    generated.updates.Command,
+    generated.updates.Response,
+    generated.updates.Topic,
+    generated.updates.Event
+  >;
 }
 
 export type PillarName = keyof PillarTypes;

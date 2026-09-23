@@ -5,7 +5,8 @@
 //!
 //! Served: resources (snapshot, processes, settings, snapshot topic), network
 //! (live, capabilities, settings, live topic), reachability (capabilities).
-//! Everything else answers `Degraded { reason }`.
+//! Everything else answers `Degraded { reason }` - for `updates` that means
+//! "unknown while the agent is unreachable", never "up to date".
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,7 +24,7 @@ use uplink_core::identity::AppIdentity;
 use uplink_proto::pillar::{PillarCommand, PillarTopic};
 use uplink_proto::query::{EventQuery, HistoryQuery, SeriesPoint};
 use uplink_proto::resources::{SeriesDescriptor, SeriesKey};
-use uplink_proto::{network, reachability, resources};
+use uplink_proto::{network, reachability, resources, updates};
 
 use super::catalog::{decode, encode};
 use super::router::{PillarRoute, RouteOutcome, RouteSubscription};
@@ -34,6 +35,7 @@ const AGENT_ONLY: &str = "this pillar needs the agent";
 const NO_HISTORY: &str = "history is recorded by the agent";
 const NO_ACTIVITY: &str = "activity detection needs the agent's first-seen history";
 const NO_TARGETS: &str = "reachability targets are managed by the agent";
+const NO_UPDATES: &str = "update status is unknown while the agent is unreachable";
 
 /// Fallback persistence: writes are dropped, history reads are unavailable.
 struct NoPersistence;
@@ -264,6 +266,7 @@ async fn build_pillar(pillar: &str) -> Result<Arc<dyn FallbackPillar>, String> {
                 .map(|parts| served(parts, true, network_command, network_topic)),
             reachability::PILLAR => uplink_collectors::reachability::service::build(&ctx, store)
                 .map(|parts| served(parts, false, reachability_command, reachability_topic)),
+            updates::PILLAR => return Err(NO_UPDATES.to_string()),
             _ => return Err(AGENT_ONLY.to_string()),
         }
         .map_err(|err| err.to_string())
@@ -322,6 +325,29 @@ impl PillarRoute for FallbackRoute {
             .collect();
         for pillar in released {
             pillar.stop().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Without the agent nothing checked for releases, so the fallback must
+    /// say "unknown" rather than answer with any status at all.
+    #[tokio::test]
+    async fn updates_are_unknown_without_the_agent() {
+        let route = FallbackRoute::default();
+        for command in [json!({ "Read": "Status" }), json!({ "Read": "Settings" })] {
+            match route.request(updates::PILLAR, command).await {
+                Ok(RouteOutcome::Degraded { reason }) => assert_eq!(reason, NO_UPDATES),
+                _ => panic!("updates must be degraded in the fallback"),
+            }
+        }
+        match route.subscribe(updates::PILLAR, json!("Status")).await {
+            Ok(RouteSubscription::Degraded { reason }) => assert_eq!(reason, NO_UPDATES),
+            _ => panic!("update events must be degraded in the fallback"),
         }
     }
 }

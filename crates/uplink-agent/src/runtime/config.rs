@@ -48,6 +48,10 @@ pub struct RuntimeConfig {
     pub geoip_dir: PathBuf,
     pub alert_queue_capacity: usize,
     pub clock_refresh_interval: Duration,
+    /// Runs the scheduled release checks (startup + every 6 h while the
+    /// `check_enabled` setting is on). The `updates` pillar is registered
+    /// either way; tests turn this off so they never reach the network.
+    pub update_checks: bool,
 }
 
 impl RuntimeConfig {
@@ -104,7 +108,14 @@ impl RuntimeConfig {
             store,
             alert_queue_capacity: 1024,
             clock_refresh_interval: Duration::from_secs(300),
+            update_checks: true,
         }
+    }
+
+    /// Same config without scheduled release checks.
+    pub fn without_update_checks(mut self) -> Self {
+        self.update_checks = false;
+        self
     }
 }
 

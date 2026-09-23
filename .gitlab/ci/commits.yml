@@ -1,0 +1,15 @@
+# Conventional Commits gate (item 11-2), MR pipelines only. Lints every commit
+# the MR adds (history before the MR base is exempt) plus the MR title, which
+# becomes the commit subject on main when the MR is squash-merged. Editing the
+# title does not re-run the pipeline - re-run this job after renaming.
+
+commits:conventional:
+  extends: .linux
+  stage: check
+  interruptible: true
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - bash scripts/ci/lint-commits.sh

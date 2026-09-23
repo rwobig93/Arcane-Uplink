@@ -60,8 +60,39 @@ arcane_uplink_enable_service() {
     fi
 }
 
+# Restarts the service only if it is currently active, and is a no-op
+# otherwise (systemctl(1) try-restart: "restart ... if [the units] are
+# running. This does nothing if units are not running").
+#
+# This is the whole upgrade contract, and it only holds because prerm no
+# longer stops the unit on `upgrade` (see debian/prerm - the
+# dh_installsystemd compat-10+ "restart after upgrade" idiom): by the time
+# the new version's `postinst configure` runs, the unit is still in whatever
+# state the admin left it in, so
+#   - running before the upgrade  -> restarted onto the new binary/unit,
+#   - deliberately stopped        -> stays stopped,
+#   - fresh install (never run)   -> stays stopped, preserving the
+#     "admins control the first start" choice in
+#     arcane_uplink_enable_service above.
+#
+# Note this is deliberately *not* dh_installsystemd's generated
+# `start`-on-install / `restart`-on-upgrade split: that would start the unit
+# on a fresh install, which this package must not do. `try-restart` alone
+# gives the correct behaviour in all three cases, so postinst calls it
+# unconditionally on `configure` rather than gating on "$2".
+arcane_uplink_try_restart_service() {
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemctl try-restart "$UNIT_NAME" >/dev/null 2>&1 || true
+    fi
+}
+
 # Stops (and, on permanent removal, disables) the service. Safe to call even
 # if the service was never started.
+#
+# Only ever called for a *permanent* removal (prerm remove). It must not be
+# called on `upgrade`: stopping there destroys the information
+# arcane_uplink_try_restart_service needs, leaving a previously-running
+# agent down after the upgrade.
 arcane_uplink_stop_service() {
     disable="${1:-0}"
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then

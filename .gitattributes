@@ -9,9 +9,37 @@
 *.conf text eol=lf
 *.desktop text eol=lf
 *.spec text eol=lf
+# Windows-native script types stay CRLF. PowerShell modules match .ps1.
 *.ps1 text eol=crlf
+*.psm1 text eol=crlf
 *.cmd text eol=crlf
 *.bat text eol=crlf
+# Source and config the toolchain requires to be LF, pinned explicitly so a
+# clone with core.autocrlf=true still satisfies .rustfmt.toml's
+# newline_style = "Unix" (cargo fmt --check) and prettier's default endOfLine
+# lf (pnpm format:check) - both run by `cargo xtask lint`. text=auto alone
+# would check these out as CRLF on Windows.
+# Deliberately NOT listed: *.reg (Windows registry exports are CRLF by
+# convention), *.xml, *.txt and *.bin (binary-adjacent collector fixtures) -
+# they keep text=auto. crates/uplink-agent/tests/fixtures/updates/ has its own
+# `* -text` .gitattributes, which overrides everything here for signed
+# updater fixtures.
+*.rs text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.sql text eol=lf
+*.py text eol=lf
+Cargo.lock text eol=lf
 *.png binary
 *.ico binary
 *.icns binary
@@ -22,3 +50,16 @@
 packaging/linux/agent/debian/postinst text eol=lf
 packaging/linux/agent/debian/postrm text eol=lf
 packaging/linux/agent/debian/prerm text eol=lf
+# Extensionless text files (dotfiles, Dockerfiles, LICENSE, maintainer scripts)
+# fall through to bare `* text=auto` and check out CRLF on a Windows clone
+# with core.autocrlf=true, since a glob can't match "no extension" - each one
+# needs naming explicitly. Dockerfiles matter most: a CRLF Dockerfile can
+# break shell continuations (`\` line joins) in the Linux image builds under
+# docker/.
+.gitattributes text eol=lf
+.gitignore text eol=lf
+.prettierignore text eol=lf
+.dockerignore text eol=lf
+LICENSE text eol=lf
+Dockerfile text eol=lf
+packaging/linux/agent/debian/copyright text eol=lf

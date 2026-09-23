@@ -19,6 +19,10 @@ use uplink_proto::transport::{
     Endpoint, PlatformTransport, ServerTrust, Transport, TransportOptions,
 };
 
+mod sign_artifacts;
+mod updater_manifest;
+mod version;
+
 /// Runs the xtask subcommands against a fixed repo root. Encapsulated as a
 /// struct (rather than free functions) so commands share the resolved root
 /// and can be extended/tested without re-deriving paths each time.
@@ -119,6 +123,12 @@ impl Xtask {
         self.cargo(&workspace_args)?;
         self.pnpm(&["install", "--frozen-lockfile"])?;
         self.pnpm(&["build"])?;
+        // Every asset the emitted ui/dist bundle references must exist on
+        // disk - Tauri's asset protocol answers a missing path with
+        // `index.html` at HTTP 200 instead of a 404, so a missing bundled
+        // file is otherwise invisible at runtime (see
+        // ui/scripts/check-dist-assets.mjs's doc comment).
+        self.pnpm(&["run", "check-assets"])?;
         let mut ui_args: Vec<&str> = vec![
             "build",
             "-p",
@@ -1323,7 +1333,10 @@ fn print_usage() {
          test-network-linux [mode]         item 2-5 Linux network collector tests in Docker (default: fixtures)\n  \
          test-installs-linux [distro...]   item 2-3 Linux install-tracker live tests in Docker\n  \
          test-reachability-netns [scenario...]  item 2-6 netns drop-localisation lab in Docker\n  \
-         build-ebpf            build crates/uplink-ebpf in Docker (nightly + bpf-linker)"
+         build-ebpf            build crates/uplink-ebpf in Docker (nightly + bpf-linker)\n  \
+         version <current|next|write <X.Y.Z>|check|lint <range>>   compute/stamp the semver from Conventional Commits (item 11-1)\n  \
+         sign-artifacts <dir>   sign every installer (*-setup.exe/*.deb/*.rpm/*.AppImage) in <dir> via `pnpm --dir ui exec tauri signer sign`; needs TAURI_SIGNING_PRIVATE_KEY(_PASSWORD) set (item 11-6)\n  \
+         updater-manifest --version <X.Y.Z> --dir <dir> --base-url <url> --out <file> [--notes <text>]   write latest.json from <dir>'s signed installers (item 11-6)"
     );
 }
 
@@ -1371,6 +1384,21 @@ fn main() -> Result<()> {
         Some("test-installs-linux") => xtask.test_installs_linux(&args.collect::<Vec<_>>()),
         Some("test-reachability-netns") => xtask.test_reachability_netns(&args.collect::<Vec<_>>()),
         Some("build-ebpf") => xtask.build_ebpf(),
+        Some("version") => {
+            let rest: Vec<String> = args.collect();
+            let code = version::run(&xtask.repo_root, &rest)?;
+            std::process::exit(code);
+        }
+        Some("sign-artifacts") => {
+            let rest: Vec<String> = args.collect();
+            let code = sign_artifacts::run(&xtask.repo_root, &rest)?;
+            std::process::exit(code);
+        }
+        Some("updater-manifest") => {
+            let rest: Vec<String> = args.collect();
+            let code = updater_manifest::run(&xtask.repo_root, &rest)?;
+            std::process::exit(code);
+        }
         _ => {
             print_usage();
             bail!("missing or unknown xtask command");
