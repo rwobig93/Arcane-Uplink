@@ -1,6 +1,5 @@
 //! Spike 0-3: Windows ETW network collection feasibility.
-//! See temp/finished/0-3-spike-windows-etw-network.md for the brief and
-//! temp/research/spike-0-3-results.md for the findings this binary produced.
+//! See item 0-3 for the brief; spike 0-3 findings document this binary's behavior.
 //!
 //! Subcommands:
 //!   snapshot        - non-privileged: GetExtendedTcpTable/UdpTable + process

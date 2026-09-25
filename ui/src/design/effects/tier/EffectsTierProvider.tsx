@@ -15,8 +15,7 @@ export interface EffectsTierProviderProps {
 }
 
 /**
- * Owns the FPS-hysteresis tier state machine described in
- * `temp/research/spike-0-2-results.md` and exposes it via
+ * Owns the FPS-hysteresis tier state machine (spike 0-2) and exposes it via
  * `useEffectsTier()`. Responsibilities:
  *
  * - Picks a starting tier from platform/GPU detection (`detectInitialTier`).

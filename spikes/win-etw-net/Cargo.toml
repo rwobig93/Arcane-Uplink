@@ -7,7 +7,7 @@ description = "Throwaway spike (item 0-3): feasibility of ferrisetw/ETW for per-
 
 # Empty [workspace] table: makes this its own workspace root so it is never
 # pulled into the parent repo's root Cargo.toml workspace members, and gets
-# its own target/ dir. See temp/finished/0-3-spike-windows-etw-network.md.
+# its own target/ dir. See item 0-3.
 [workspace]
 
 [[bin]]

@@ -31,7 +31,7 @@ agent-load windows (the latter is the harness's own load generator).
 | Metric | Budget | Measured (median) | Spread | Machine state | Pass/fail |
 |---|---|---|---|---|---|
 | Store writer, 2000 series/s (debug) | <=2% | **8.60%** (4-4, before item 4-7; not re-measured) | 8.18-8.64% | idle, NVMe | **FAIL** (4.3x) |
-| Store writer, 2000 series/s (release) | <=2% | **5.43%** after item 4-12 restored the SQLite-default 1,000-page `wal_autocheckpoint` (durability) and added an 8 MB writer `cache_size`; was **3.03%** with the 10,000-page checkpoint (item 4-7), **6.77%** at 4-4 | 5.12-5.90% | no cargo, rustc or rustc-driven process running for the whole window (a 5s watcher confirmed this for each accepted run; two earlier attempts overlapped a concurrent agent's build and were discarded), machine-wide CPU ~4.1-6.4% (median ~5.6%, sampled immediately after the accepted runs), Ryzen 9 9950X3D, NVMe | **FAIL** (2.7x) - user-chosen durability trade-off (item 4-12), see [`temp/finished/4-12-writer-durability-and-cache.md`](../../temp/finished/4-12-writer-durability-and-cache.md) |
+| Store writer, 2000 series/s (release) | <=2% | **5.43%** after item 4-12 restored the SQLite-default 1,000-page `wal_autocheckpoint` (durability) and added an 8 MB writer `cache_size`; was **3.03%** with the 10,000-page checkpoint (item 4-7), **6.77%** at 4-4 | 5.12-5.90% | no cargo, rustc or rustc-driven process running for the whole window (a 5s watcher confirmed this for each accepted run; two earlier attempts overlapped a concurrent agent's build and were discarded), machine-wide CPU ~4.1-6.4% (median ~5.6%, sampled immediately after the accepted runs), Ryzen 9 9950X3D, NVMe | **FAIL** (2.7x) - user-chosen durability trade-off (item 4-12), see item 4-12 |
 | Agent idle CPU | <=2% | **1.868% of one core** (item 4-13; see below) | 1.744-1.907% | idle, unelevated | **PASS** (20% headroom) |
 | Agent idle RSS | <=80 MB | **74.5 MB** | 74.3-74.9 MB | idle, unelevated | **PASS** (7% headroom) |
 | Agent under local load, CPU | (no budget; 1 Gbps budget is <=3%) | **2.744% of one core** | 2.672-2.916% | 40 churn processes + loopback TCP | not the budget scenario |
@@ -76,8 +76,7 @@ debug figure settles at 8.60% - still above the 1-2 baseline's claimed ~6-7.5% a
 `execute`), not disk and not codegen" - is superseded.** Targeted timing in item 4-7
 (raw rusqlite on the real schema/pragmas, timing `execute` and `commit` separately)
 found the per-row machinery cost ~0.15us/row, the uncached statement ~3us/row, and the
-SQL itself ~1us/row - all minor. Full harness and numbers in
-[`temp/finished/4-7-store-writer-batched-samples.md`](../../temp/finished/4-7-store-writer-batched-samples.md).
+SQL itself ~1us/row - all minor. Full harness and numbers in item 4-7.
 
 - **Commit was dominated by SQLite's default WAL checkpoint, not fsync.** `samples_raw`
   is `WITHOUT ROWID` clustered by `(series_id, ts)`, so a 500-row commit dirties ~500
@@ -144,7 +143,7 @@ against it and had already started acting on it before the correction:
 > idle cost is likely **higher**, not lower.
 
 **This was wrong.** Item 4-8
-([`temp/finished/4-8-agent-sampler-health-visibility.md`](../../temp/finished/4-8-agent-sampler-health-visibility.md))
+(plan file since removed)
 reproduced the agent persisting correctly - 636 samples in 25s, 1,238 in 53s, 2,288 in
 95s - and traced "zero rows" to three faults in *this item's own harness*, not the
 product:
@@ -889,8 +888,8 @@ The 1.868% measurement now passes the 2% budget with 20% headroom, so these fixe
 
 | Item | File | Approach |
 |---|---|---|
-| Store writer throughput | `temp/finished/4-7-store-writer-batched-samples.md`, `temp/finished/4-12-writer-durability-and-cache.md` | **Decision made, budget still failed.** Item 4-7 shipped batched `insert_samples` plus a 10,000-page checkpoint (3.03% median) but widened the power-loss window to ~3 minutes; item 4-12 restored the user-required ~20s window (1,000-page default) and added an 8 MB writer cache, re-measuring at 5.43% median (2.7x over the 2% budget). Remaining lever (not taken, trades the power-loss window again): a larger checkpoint threshold. The only lever that doesn't: a time-bucketed schema migration (not attempted) |
-| ~~Agent persists no samples~~ | `temp/finished/4-8-agent-sampler-health-visibility.md` | **Done** - was a harness measurement artifact, not a product defect; see the correction above. 4-8 also fixed a real (different) silent-degraded-health bug it found along the way |
+| Store writer throughput | Item 4-7, item 4-12 | **Decision made, budget still failed.** Item 4-7 shipped batched `insert_samples` plus a 10,000-page checkpoint (3.03% median) but widened the power-loss window to ~3 minutes; item 4-12 restored the user-required ~20s window (1,000-page default) and added an 8 MB writer cache, re-measuring at 5.43% median (2.7x over the 2% budget). Remaining lever (not taken, trades the power-loss window again): a larger checkpoint threshold. The only lever that doesn't: a time-bucketed schema migration (not attempted) |
+| ~~Agent persists no samples~~ | Item 4-8 | **Done** - was a harness measurement artifact, not a product defect; see the correction above. 4-8 also fixed a real (different) silent-degraded-health bug it found along the way |
 | ~~Agent idle CPU budget basis~~ | (decision made 2026-09-16, raised 2026-09-18) | **Done** - measured against one core (2026-09-16), budget raised from 1% to 2% (2026-09-18); item 4-13 measures 1.868%, now passes with 20% headroom |
 | Database growth steady-state | (this doc, no file yet) | Raw growth rate is now measured (3.48 MB/h median, see above); a valid <=500MB verdict still needs a run long enough for `uplink-store`'s retention/size-cap job to engage |
 

@@ -1,9 +1,11 @@
-import { render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as themeContext from "../../../design/theme/ThemeContext";
 import { ThemeProvider, themes } from "../../../design";
 import { heatmapColor, heatmapTextColor } from "../lib/heatmapColor";
+import { useHistoryGroupsStore } from "../lib/resourcesHistoryStore";
+import { CPU_CORES_SUBGROUP_ID } from "../lib/seriesGroups";
 import { CpuHeatmap } from "./CpuHeatmap";
 
 const stops = {
@@ -39,6 +41,12 @@ function renderHeatmap(perCorePct: number[] | null) {
 function renderCountSpy() {
   return vi.spyOn(themeContext, "useTheme");
 }
+
+beforeEach(() => {
+  // The Cores `Disclosure` open state lives in a module-level store shared with `HistoryView`'s
+  // CPU group (item 14-11 Decision 3) - reset it so one test's toggle doesn't leak into the next.
+  useHistoryGroupsStore.setState({ openOverrides: {} });
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -161,6 +169,46 @@ describe("CpuHeatmap", () => {
         </ThemeProvider>,
       );
       expect(spy.mock.calls.length).toBeGreaterThan(callsBefore);
+    });
+  });
+
+  // Item 14-11 defect 3: the Cores panel must be a `Disclosure`, not a `Panel`, so it can
+  // collapse - and its open state lives in the same store as `HistoryView`'s CPU group so it
+  // survives switching Resources tabs away and back (Decision 3), simulated here by unmounting
+  // and remounting (a tab switch swaps which tree is mounted, it doesn't reset the store).
+  describe("collapse/expand", () => {
+    it("toggles content visibility via aria-expanded when the trigger is clicked", () => {
+      renderHeatmap([12, 87]);
+      const trigger = screen.getByRole("button", { name: "Per-core load" });
+      const initiallyOpen = trigger.getAttribute("aria-expanded") === "true";
+
+      fireEvent.click(trigger);
+      expect(trigger).toHaveAttribute("aria-expanded", String(!initiallyOpen));
+
+      fireEvent.click(trigger);
+      expect(trigger).toHaveAttribute("aria-expanded", String(initiallyOpen));
+    });
+
+    it("persists open state across a simulated tab switch (unmount/remount)", () => {
+      const first = renderHeatmap([12, 87]);
+      const firstTrigger = screen.getByRole("button", { name: "Per-core load" });
+      const openedState = firstTrigger.getAttribute("aria-expanded") !== "true";
+      fireEvent.click(firstTrigger);
+      expect(firstTrigger).toHaveAttribute("aria-expanded", String(openedState));
+      first.unmount();
+
+      renderHeatmap([12, 87]);
+      const secondTrigger = screen.getByRole("button", { name: "Per-core load" });
+      expect(secondTrigger).toHaveAttribute("aria-expanded", String(openedState));
+    });
+
+    it("shares its open state with HistoryView's CPU-cores subgroup key", () => {
+      renderHeatmap([12, 87]);
+      const trigger = screen.getByRole("button", { name: "Per-core load" });
+      fireEvent.click(trigger);
+      expect(useHistoryGroupsStore.getState().openOverrides[CPU_CORES_SUBGROUP_ID]).toBe(
+        trigger.getAttribute("aria-expanded") === "true",
+      );
     });
   });
 });

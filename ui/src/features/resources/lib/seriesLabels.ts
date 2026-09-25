@@ -12,6 +12,7 @@ const METRIC_LABELS: Record<ResourceMetric, string> = {
   DiskUsedBytes: "Disk used",
   DiskReadBps: "Disk read",
   DiskWriteBps: "Disk write",
+  DiskBusyPct: "Disk busy",
   NetRxBps: "Network in",
   NetTxBps: "Network out",
   GpuUtilPct: "GPU utilization",

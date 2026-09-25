@@ -32,21 +32,11 @@
   gap: 12px;
 }
 
-.au-network__range-picker {
+.au-network__header {
   display: flex;
-  gap: 4px;
-}
-
-.au-network__range-button {
-  background: none;
-  border: 1px solid var(--au-color-border-default);
-  color: inherit;
-  cursor: pointer;
-  padding: 2px 8px;
-}
-
-.au-network__range-button--active {
-  background: var(--au-color-background-panel);
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .au-network__app-select {

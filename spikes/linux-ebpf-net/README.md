@@ -1,7 +1,6 @@
 # Spike 0-4: Linux eBPF network collection
 
-Throwaway spike code for `temp/finished/0-4-spike-linux-ebpf-network.md`.
-Results: `temp/research/spike-0-4-results.md`.
+Throwaway spike code for item 0-4 (results file since purged).
 
 Two independent single-crate Cargo workspaces (see each crate's `Cargo.toml`
 doc comment for why they're not unified or part of the root workspace):
@@ -33,5 +32,5 @@ Other `entrypoint.sh` subcommands: `build-ebpf`, `build-userspace`, `build`,
 sudo ./scripts/matrix.sh 60
 ```
 
-See `temp/research/spike-0-4-results.md` for why this spike's own Docker
-Desktop environment could only ever exercise one kernel (WSL2 6.6).
+Spike 0-4 findings showed this spike's own Docker Desktop environment could only
+ever exercise one kernel (WSL2 6.6).

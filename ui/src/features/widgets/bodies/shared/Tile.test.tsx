@@ -181,6 +181,53 @@ describe("Tile", () => {
     expect(currentOpts()?.scales?.y).toBeUndefined();
   });
 
+  describe("chartScale (14-15)", () => {
+    /** Mounts a percent or non-percent tile at the given `chartScale` and returns the y range
+     * uPlot was actually constructed with (`undefined` = auto-scale) - the chart only mounts once
+     * the sparkline has >= 2 points, so this always renders twice, as the tests above do. */
+    function rangeFor(
+      shape: "percent" | "non-percent",
+      chartScale: "dynamic" | "absolute" | undefined,
+    ): [number, number] | undefined {
+      lastOpts = null;
+      const props =
+        shape === "percent"
+          ? { id: "cpu-load", value: "10%", raw: 10 }
+          : { id: "cpu-temp", label: "CPU Temp", value: "40°C", raw: 40 };
+      const { rerender } = render(
+        <ThemeProvider>
+          <Tile tile={tile(props)} ts={1_000} size="full" chartScale={chartScale} />
+        </ThemeProvider>,
+      );
+      const nextProps =
+        shape === "percent"
+          ? { id: "cpu-load", value: "20%", raw: 20 }
+          : { id: "cpu-temp", label: "CPU Temp", value: "45°C", raw: 45 };
+      rerender(
+        <ThemeProvider>
+          <Tile tile={tile(nextProps)} ts={2_000} size="full" chartScale={chartScale} />
+        </ThemeProvider>,
+      );
+      return currentOpts()?.scales?.y?.range;
+    }
+
+    // Truth table across {percent-shaped, non-percent-shaped} x {undefined, "dynamic", "absolute"}
+    // (plan step 8/9): "absolute" (or unset) pins a percent tile to [0, 100] - today's only
+    // behaviour, and the default-equivalent (Decision 3/Step 5's correction: "dynamic" is the new
+    // opt-in that removes the pin, not the no-op a naive reading of the two names would suggest).
+    // Non-percent tiles never pin, regardless of `chartScale` - no defined ceiling exists for them.
+    it.each([
+      ["percent", undefined, [0, 100]],
+      ["percent", "absolute", [0, 100]],
+      ["percent", "dynamic", undefined],
+      ["non-percent", undefined, undefined],
+      ["non-percent", "absolute", undefined],
+      ["non-percent", "dynamic", undefined],
+    ] as const)("%s tile, chartScale=%s -> range %j", (shape, chartScale, expected) => {
+      expect(rangeFor(shape, chartScale)).toEqual(expected);
+    });
+  });
+
   it.each(Object.keys(themes) as Array<keyof typeof themes>)(
     "gives the chart a resolved theme colour, not the border's CSS var, in the %s theme",
     (themeId) => {

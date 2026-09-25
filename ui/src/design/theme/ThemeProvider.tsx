@@ -1,4 +1,11 @@
-import { useCallback, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 
 import "../fonts/fonts.css";
 import "./base.css";
@@ -40,6 +47,23 @@ export function ThemeProvider({
   );
 
   const style = useMemo<CSSProperties>(() => resolveThemeCssVars(theme) as CSSProperties, [theme]);
+
+  // `Modal`/`Tooltip`/`ToastProvider` all `createPortal(..., document.body)`,
+  // which is a *sibling* of `.au-theme-root`, not a descendant - so the
+  // `--au-color-*` vars set via `style` above never reach them and their CSS
+  // (`var(--au-color-*)`) resolves to nothing. Mirror the same vars onto
+  // `document.documentElement` so every portal in this document (there is
+  // exactly one `ThemeProvider` per document - see `WidgetHost.tsx`, which
+  // mounts its own in a separate webview) resolves them too. The inline
+  // `style` above is kept unchanged so `.au-theme-root`'s own CSS keeps
+  // working exactly as before; this only adds a second write.
+  useEffect(() => {
+    const vars = resolveThemeCssVars(theme);
+    const root = document.documentElement;
+    for (const [name, value] of Object.entries(vars)) {
+      root.style.setProperty(name, value);
+    }
+  }, [theme]);
 
   const value = useMemo(() => ({ theme, themeId, setThemeId }), [theme, themeId, setThemeId]);
 

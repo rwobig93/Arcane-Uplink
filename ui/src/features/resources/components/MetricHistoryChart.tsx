@@ -52,6 +52,8 @@ export function MetricHistoryChart({ title, seriesKey, unit, range }: MetricHist
         <TimeSeries
           data={chartData}
           series={[{ label: title }]}
+          height={120}
+          showLegend
           empty={empty}
           emptyMessage={emptyMessage}
         />

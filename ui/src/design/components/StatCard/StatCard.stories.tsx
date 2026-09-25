@@ -37,3 +37,21 @@ Loading.decorators = [withTheme("arcane")];
 
 export const Danger = () => <StatCard label="Disk Errors" value="17" status="danger" />;
 Danger.decorators = [withTheme("arcane")];
+
+// Regression coverage for a long value stretching the card's row (see
+// `ui/src/design/components/StatCard/statCard.css`'s `.au-stat-card__value`
+// nowrap/ellipsis rule): a pathologically long value next to a short one,
+// both rendered at the same fixed track width, should read at the same
+// height - the long one ellipsis-truncates instead of wrapping, with the
+// full value one hover away via its `title` attribute.
+export const LongValueOverflow = () => (
+  <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 200px)", gap: "12px" }}>
+    <StatCard label="Memory" value="12.3 / 32.0 GB" status="info" />
+    <StatCard
+      label="Memory"
+      value="1234567.8 / 9876543.2 GB (pathologically long reading)"
+      status="info"
+    />
+  </div>
+);
+LongValueOverflow.decorators = [withTheme("arcane")];

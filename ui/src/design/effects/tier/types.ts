@@ -1,6 +1,5 @@
 /**
- * Effects-quality tier model, per `temp/research/spike-0-2-results.md`
- * "Proposed effects-quality tier model" table. Every continuously-animating
+ * Effects-quality tier model from spike 0-2. Every continuously-animating
  * consumer (EffectsLayer's bloom/particles, deck.gl-style map overlays,
  * chart/graph animated edges) reads its config from `TIER_CONFIGS[tier]`
  * instead of hardcoding effect intensity.

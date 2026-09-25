@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type uPlot from "uplot";
 
-import { Panel, TimeSeries } from "../../../design";
+import { Panel, RangePicker, TimeSeries } from "../../../design";
 import { useTrafficHistory } from "../hooks/useTrafficHistory";
-import type { HistoryRangeId } from "../lib/timeRanges";
-import { RangePicker } from "./RangePicker";
+import { HISTORY_RANGE_IDS, HISTORY_RANGE_LABELS, type HistoryRangeId } from "../lib/timeRanges";
 
 export interface AppHistoryChartProps {
   appIdentityId: string;
@@ -42,7 +41,15 @@ export function AppHistoryChart({ appIdentityId, appLabel }: AppHistoryChartProp
   return (
     <Panel
       title={`Traffic history - ${appLabel}`}
-      footer={<RangePicker value={range} onChange={setRange} />}
+      footer={
+        <RangePicker
+          ids={HISTORY_RANGE_IDS}
+          labels={HISTORY_RANGE_LABELS}
+          value={range}
+          onChange={setRange}
+          ariaLabel="History range"
+        />
+      }
     >
       <div ref={hostRef}>
         <TimeSeries

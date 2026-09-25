@@ -1,17 +1,25 @@
 import { lazy, Suspense, useMemo, useState } from "react";
 
 import { Badge, EmptyState, Panel, Tabs } from "../../design";
+import { LastUpdated } from "../../design/components/LastUpdated";
 import { useLiveNetworkView } from "./hooks/useLiveNetworkView";
 import { useNetworkCapabilities } from "./hooks/useNetworkCapabilities";
 import { deriveNetworkDataAvailability } from "./lib/degradedLabels";
 import { staleLabel } from "./lib/liveActivity";
 import { mapEndpointsFromFlows } from "./lib/mapEndpoints";
+import { LIVE_INTERVAL_MS } from "./api/networkClient";
 import { AppHistoryChart } from "./components/AppHistoryChart";
 import { HomeLocationBanner } from "./components/HomeLocationBanner";
 import { HostAggregateView } from "./components/HostAggregateView";
 import { LiveAppTable } from "./components/LiveAppTable";
 import { NewAppFeed } from "./components/NewAppFeed";
 import "./network.css";
+
+// 5x the 1s live cadence (`LIVE_INTERVAL_MS`) rather than `LastUpdated`'s
+// generic 30s default - Decision 3/Risk: this page's own tick rate is known,
+// so a much tighter stale threshold reads correctly instead of the
+// indicator staying "fresh" for 30s of missed 1s ticks.
+const LAST_UPDATED_STALE_AFTER_MS = LIVE_INTERVAL_MS * 5;
 
 // MapLibre GL JS + deck.gl are the largest dependency this feature pulls in
 // (see this item's Outcome notes) and only matter once the "Map" tab is
@@ -42,7 +50,22 @@ export default function NetworkPage() {
 
   return (
     <section className="au-network">
-      <h1>Network</h1>
+      <div className="au-network__header">
+        <h1>Network</h1>
+        {/* `receivedAtMs`/`ts_unix_ms` are plain numbers read off `live` (already
+            re-rendering `NetworkPage` every live tick per the existing
+            `apps`/`flows`/`mapEndpoints` derivation above) - not a second
+            subscription, and not the full `live.data` object threaded through a
+            new prop. `LastUpdated`'s own 1s relative-age tick is isolated inside
+            itself (`useSharedTickNow`'s `useSyncExternalStore`), so it cannot
+            force `NetworkPage` - or `LiveAppTable`/`HostAggregateView` beneath it
+            - to re-render (Decision 2). */}
+        <LastUpdated
+          receivedAtMs={live.receivedAtMs}
+          serverTimestampMs={live.data?.ts_unix_ms ?? null}
+          staleAfterMs={LAST_UPDATED_STALE_AFTER_MS}
+        />
+      </div>
       <HomeLocationBanner />
 
       {live.stale && (

@@ -64,6 +64,38 @@ pub const NETWORK_RX_PATH: &str = r"\Network Interface(*)\Bytes Received/sec";
 #[allow(dead_code)]
 pub const NETWORK_TX_PATH: &str = r"\Network Interface(*)\Bytes Sent/sec";
 
+/// Per-logical-disk idle time, one instance per drive letter (`C:`), per
+/// mount-less volume (`HarddiskVolume3`), plus a `_Total` aggregate -
+/// expanded via [`PdhQuery::expand_wildcard_path`].
+///
+/// Busy percent is derived as `100 - idle` (see [`compute_disk_busy_pct`])
+/// rather than read straight from `% Disk Time`. `% Disk Time` is
+/// `Avg. Disk Queue Length x 100`, so it exceeds 100% whenever more than one
+/// I/O is outstanding - routine on multi-queue/NVMe devices - which makes it
+/// unusable as a 0-100 utilisation figure without inventing an
+/// interpretation for the overshoot. `% Idle Time` is a straight timer: the
+/// share of the interval the device had nothing in flight.
+///
+/// `LogicalDisk`, not `PhysicalDisk`, because `DiskStats` entries are
+/// volumes (one per mount point, from sysinfo) - see
+/// [`logical_disk_instance`] for how the two are correlated.
+pub const LOGICAL_DISK_IDLE_PATH: &str = r"\LogicalDisk(*)\% Idle Time";
+
+/// System-wide CPU frequency scaling, single `_Total` instance (no wildcard).
+/// Task Manager's own "Speed" figure is this counter x the nominal clock, not
+/// sysinfo's `Cpu::frequency()` (`CallNtPowerInformation(ProcessorInformation)`
+/// -> `PROCESSOR_POWER_INFORMATION.CurrentMhz`), which is documented to report
+/// a static/near-base value and does not track Turbo Boost - see
+/// [`super::sampler`] for the flat-line symptom this fixes.
+pub const CPU_PROCESSOR_PERFORMANCE_PATH: &str =
+    r"\Processor Information(_Total)\% Processor Performance";
+
+/// Registry path (relative to `HKEY_LOCAL_MACHINE`) of the nominal/base CPU
+/// clock - the same value Windows itself derives its own base-clock figure
+/// from. Read once at [`PdhCpuFrequencySource::open`], never per tick.
+const CPU_BASE_CLOCK_KEY: &str = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
+const CPU_BASE_CLOCK_VALUE: &str = "~MHz";
+
 fn check(status: u32) -> Result<(), SourceError> {
     if status == ERROR_SUCCESS.0 {
         Ok(())
@@ -277,6 +309,188 @@ pub fn parse_gpu_luid(instance: &str) -> Option<AdapterLuid> {
     Some(AdapterLuid::new(high, low))
 }
 
+/// One-time nominal/base CPU clock in MHz, from [`CPU_BASE_CLOCK_KEY`]. This
+/// is the same value Windows itself derives its own base-clock figure from.
+/// `None` when unavailable (locked-down registry access, exotic CPU vendor) -
+/// callers fall back to sysinfo's static reading (Decision 5 of the plan
+/// item that introduced this source).
+pub fn read_base_clock_mhz() -> Option<u64> {
+    let key = windows_registry::LOCAL_MACHINE
+        .open(CPU_BASE_CLOCK_KEY)
+        .ok()?;
+    let mhz = key.get_u32(CPU_BASE_CLOCK_VALUE).ok()?;
+    (mhz > 0).then_some(mhz as u64)
+}
+
+/// `nominal_mhz * (pct_processor_performance / 100.0)`, rounded to the
+/// nearest MHz. Deliberately NOT clamped to `nominal_mhz` - `% Processor
+/// Performance` legitimately exceeds 100% under Turbo Boost, so the derived
+/// value legitimately exceeds the nominal clock. A negative or non-finite
+/// reading (the counter gave us something uninterpretable) is unknown, not
+/// zero - same "unknown, not zero" discipline the GPU byte-counter reader
+/// follows for negative counter values.
+pub fn compute_frequency_mhz(nominal_mhz: u64, pct_processor_performance: f64) -> Option<u64> {
+    if !pct_processor_performance.is_finite() || pct_processor_performance < 0.0 {
+        return None;
+    }
+    let mhz = nominal_mhz as f64 * (pct_processor_performance / 100.0);
+    (mhz.is_finite() && mhz >= 0.0).then_some(mhz.round() as u64)
+}
+
+/// `% Idle Time` -> disk busy percent.
+///
+/// Clamped to 0-100: the counter is a timer sampled against an interval, so
+/// at interval boundaries it can read marginally outside its nominal range,
+/// and a reading above 100 would otherwise turn into a negative busy figure.
+/// A non-finite reading is uninterpretable, which is unknown - never zero,
+/// same discipline as [`compute_frequency_mhz`].
+pub fn compute_disk_busy_pct(idle_pct: f64) -> Option<f64> {
+    idle_pct
+        .is_finite()
+        .then(|| (100.0 - idle_pct).clamp(0.0, 100.0))
+}
+
+/// Canonical PDH `LogicalDisk` instance key for a drive, from either side of
+/// the correlation: a PDH instance name (`C:`, `c:`) or a sysinfo
+/// `DiskStats::mount_point` (`C:\`).
+///
+/// Correlation is on the MOUNT POINT, not on `DiskStats::name`: sysinfo's
+/// Windows `Disk::name()` is the volume *label* from `GetVolumeInformationW`
+/// (whatever the user called the drive, and empty on an unlabelled volume),
+/// so it cannot identify a `LogicalDisk` instance and is not even unique
+/// across disks. `mount_point` is the drive root, which is exactly the form
+/// PDH names its drive instances with.
+///
+/// `None` for anything that is not a drive-letter root, which deliberately
+/// drops both the `_Total` aggregate (an average across volumes, not a disk)
+/// and directory mount points such as `C:\mounts\data\` (whose volume
+/// appears to PDH as `HarddiskVolumeN`, with no way to tie it back to the
+/// path). Those disks report unknown rather than borrowing another drive's
+/// number.
+pub fn logical_disk_instance(drive_or_mount_point: &str) -> Option<String> {
+    let trimmed = drive_or_mount_point.trim_end_matches(['\\', '/']);
+    let mut chars = trimmed.chars();
+    let letter = chars.next()?;
+    (letter.is_ascii_alphabetic() && chars.as_str() == ":")
+        .then(|| format!("{}:", letter.to_ascii_uppercase()))
+}
+
+/// The disk-busy half of a tick, as
+/// [`super::sampler::WindowsResourceSampler`] sees it.
+///
+/// A trait for the same reason as [`CpuFrequencySource`]: the sampler's
+/// instance-to-disk correlation and its "unknown, not zero" fallback are
+/// reachable from a test without a live PDH session.
+pub trait DiskBusySource: Send {
+    /// Busy percent (0-100) keyed by [`logical_disk_instance`]. A drive
+    /// absent from the map is unknown for this tick, never zero: `% Idle
+    /// Time` reports nothing until its second [`PdhQuery::collect`], and a
+    /// virtualised or network-backed volume may never populate it at all.
+    fn sample(&mut self) -> Result<HashMap<String, f64>, SourceError>;
+}
+
+/// PDH-backed disk busy percent from [`LOGICAL_DISK_IDLE_PATH`]. Own query
+/// and wildcard instance set, mirroring [`super::gpu::PdhGpuSource`]'s shape.
+pub struct PdhDiskBusySource {
+    query: PdhQuery,
+    counters: HashMap<String, PDH_HCOUNTER>,
+}
+
+// Counter handles and query are opaque pointers owned exclusively by this
+// struct and only ever touched from the single blocking-task thread driving
+// the sampler, same reasoning as `PdhQuery`/`PdhGpuSource`.
+unsafe impl Send for PdhDiskBusySource {}
+
+impl PdhDiskBusySource {
+    pub fn open() -> Result<Self, SourceError> {
+        Ok(Self {
+            query: PdhQuery::open()?,
+            counters: HashMap::new(),
+        })
+    }
+}
+
+impl DiskBusySource for PdhDiskBusySource {
+    fn sample(&mut self) -> Result<HashMap<String, f64>, SourceError> {
+        // Volumes come and go (removable media, mounted VHDs), so the
+        // instance set is resynced every tick like the GPU counter sets.
+        sync_wildcard_counters(&mut self.query, &mut self.counters, LOGICAL_DISK_IDLE_PATH)?;
+        self.query.collect()?;
+        let mut busy = HashMap::with_capacity(self.counters.len());
+        for (instance, counter) in &self.counters {
+            // Drops `_Total` and mount-less `HarddiskVolumeN` instances.
+            let Some(key) = logical_disk_instance(instance) else {
+                continue;
+            };
+            let Some(idle_pct) = PdhQuery::formatted_value(*counter)? else {
+                continue;
+            };
+            if let Some(pct) = compute_disk_busy_pct(idle_pct) {
+                busy.insert(key, pct);
+            }
+        }
+        Ok(busy)
+    }
+}
+
+/// The CPU-frequency half of a tick, as
+/// [`super::sampler::WindowsResourceSampler`] sees it.
+///
+/// A trait purely so the sampler's fallback path (a failed PDH/registry read
+/// yields the existing sysinfo value, never `0`/`None`) is reachable from a
+/// test without a live PDH session - same reasoning as [`super::gpu::GpuSource`].
+pub trait CpuFrequencySource: Send {
+    /// `Ok(None)` covers both `NO_DATA_YET` (the counter is a ratio counter
+    /// and needs a second [`PdhQuery::collect`] before its first tick) and
+    /// any other "nothing usable this tick" case - the sampler treats both
+    /// identically: fall back to sysinfo's `Cpu::frequency()` for that tick.
+    fn sample(&mut self) -> Result<Option<u64>, SourceError>;
+}
+
+/// PDH-backed CPU frequency: [`CPU_PROCESSOR_PERFORMANCE_PATH`] x the nominal
+/// clock read once from the registry. Own query lifecycle, mirroring
+/// [`super::gpu::PdhGpuSource`]'s shape - a single, non-wildcard counter, so
+/// no [`sync_wildcard_counters`] is needed.
+pub struct PdhCpuFrequencySource {
+    query: PdhQuery,
+    counter: PDH_HCOUNTER,
+    nominal_mhz: u64,
+}
+
+// Counter handle and query are opaque pointers owned exclusively by this
+// struct and only ever touched from the single blocking-task thread driving
+// the sampler, same reasoning as `PdhQuery`/`PdhGpuSource`.
+unsafe impl Send for PdhCpuFrequencySource {}
+
+impl PdhCpuFrequencySource {
+    /// A missing/unreadable base clock is treated the same as a failed
+    /// counter add: the whole source fails to open, and the sampler falls
+    /// back to sysinfo for every tick rather than reporting a frequency
+    /// derived from a guessed nominal clock.
+    pub fn open() -> Result<Self, SourceError> {
+        let nominal_mhz = read_base_clock_mhz().ok_or_else(|| {
+            SourceError::Unavailable("CPU base clock registry value unavailable".into())
+        })?;
+        let mut query = PdhQuery::open()?;
+        let counter = query.add_counter(CPU_PROCESSOR_PERFORMANCE_PATH)?;
+        Ok(Self {
+            query,
+            counter,
+            nominal_mhz,
+        })
+    }
+}
+
+impl CpuFrequencySource for PdhCpuFrequencySource {
+    fn sample(&mut self) -> Result<Option<u64>, SourceError> {
+        self.query.collect()?;
+        let Some(pct) = PdhQuery::formatted_value(self.counter)? else {
+            return Ok(None);
+        };
+        Ok(compute_frequency_mhz(self.nominal_mhz, pct))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +591,124 @@ mod tests {
             }
         }
         assert_eq!(pids, vec![4820, 4820, 9100, 9100]);
+    }
+
+    /// Decision 1: busy is `100 - idle`, and the derived figure stays inside
+    /// the 0-100 scale a percentage promises even when the timer overshoots
+    /// its nominal range at an interval boundary.
+    #[test]
+    fn disk_busy_is_the_complement_of_idle_time_within_zero_to_one_hundred() {
+        assert_eq!(compute_disk_busy_pct(100.0), Some(0.0));
+        assert_eq!(compute_disk_busy_pct(72.5), Some(27.5));
+        assert_eq!(compute_disk_busy_pct(0.0), Some(100.0));
+        // Overshoot in both directions saturates rather than producing a
+        // negative busy figure or one above 100.
+        assert_eq!(compute_disk_busy_pct(104.0), Some(0.0));
+        assert_eq!(compute_disk_busy_pct(-3.0), Some(100.0));
+    }
+
+    /// An uninterpretable reading is unknown, never zero - a `0` here would
+    /// render as a genuinely idle disk.
+    #[test]
+    fn non_finite_idle_readings_are_unknown_not_zero() {
+        assert_eq!(compute_disk_busy_pct(f64::NAN), None);
+        assert_eq!(compute_disk_busy_pct(f64::INFINITY), None);
+    }
+
+    /// The correlation this item deliberately reintroduces, scoped to
+    /// busy-percent only: a PDH `LogicalDisk` instance and a sysinfo
+    /// `DiskStats::mount_point` must reduce to the same key.
+    #[test]
+    fn pdh_instances_and_sysinfo_mount_points_reduce_to_the_same_key() {
+        let from_pdh = logical_disk_instance("C:").expect("pdh instance");
+        let from_sysinfo = logical_disk_instance(r"C:\").expect("mount point");
+
+        assert_eq!(from_pdh, "C:");
+        assert_eq!(from_pdh, from_sysinfo);
+        assert_eq!(logical_disk_instance("d:"), Some("D:".into()));
+    }
+
+    /// Everything that is not a drive-letter root is dropped rather than
+    /// guessed at: `_Total` is an average across volumes, and a directory
+    /// mount point's volume is named `HarddiskVolumeN` by PDH with no way
+    /// back to the path. Both must report unknown, not another drive's load.
+    #[test]
+    fn non_drive_letter_instances_are_dropped_rather_than_guessed() {
+        assert_eq!(logical_disk_instance("_Total"), None);
+        assert_eq!(logical_disk_instance("HarddiskVolume3"), None);
+        assert_eq!(logical_disk_instance(r"C:\mounts\data\"), None);
+        assert_eq!(logical_disk_instance(r"\\server\share"), None);
+        assert_eq!(logical_disk_instance(""), None);
+    }
+
+    /// Live proof against the real `\LogicalDisk(*)\% Idle Time` counter set
+    /// on the running machine - the half a fixture cannot cover, since PDH's
+    /// instance naming is exactly what this item had to assume.
+    ///
+    /// `#[ignore]`d by default: it needs a real PDH session and two collects
+    /// a tick apart, which is not something the unit-test suite should pay
+    /// for. Run it deliberately with
+    /// `cargo test -p uplink-collectors --lib -- --ignored disk_busy`
+    /// when validating on a new machine or a virtualised disk (where
+    /// `% Idle Time` may never populate - in which case the correct result
+    /// is an empty map, not a fabricated number, which is what this asserts).
+    #[test]
+    #[ignore = "opens a live PDH session and sleeps a tick; run with --ignored"]
+    fn live_pdh_disk_busy_reports_drive_letters_within_range() {
+        let mut source = PdhDiskBusySource::open().expect("PDH query");
+
+        // `% Idle Time` is a timer counter: the first collect only
+        // establishes a baseline, so this must report nothing at all.
+        let first = source.sample().expect("first sample");
+        assert!(first.is_empty(), "{first:?} before a second collect");
+
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let second = source.sample().expect("second sample");
+
+        for (instance, pct) in &second {
+            assert_eq!(
+                logical_disk_instance(instance).as_deref(),
+                Some(instance.as_str()),
+                "instance keys are already canonical"
+            );
+            assert!((0.0..=100.0).contains(pct), "{instance} -> {pct}");
+        }
+        eprintln!("live LogicalDisk busy percent: {second:?}");
+    }
+
+    /// The regression this whole item exists to fix: sysinfo's Windows
+    /// `Cpu::frequency()` is a near-static reading, so the history graph was
+    /// a flat line. Feeding varying `% Processor Performance` readings
+    /// through the pure arithmetic - the same shape a live PDH session would
+    /// hand the sampler tick to tick - must NOT collapse to one value.
+    #[test]
+    fn frequency_varies_with_processor_performance_across_ticks() {
+        let nominal_mhz = 3_600;
+        let idle = compute_frequency_mhz(nominal_mhz, 42.0);
+        let turbo = compute_frequency_mhz(nominal_mhz, 138.0);
+
+        assert_eq!(idle, Some(1_512));
+        assert_eq!(turbo, Some(4_968));
+        assert_ne!(idle, turbo, "frequency must not be constant across ticks");
+    }
+
+    /// Decision 2: `% Processor Performance` legitimately exceeds 100% under
+    /// Turbo Boost, so the derived MHz must be allowed to exceed the nominal
+    /// clock - clamping would silently reintroduce the flat-line-at-base
+    /// symptom this item exists to fix.
+    #[test]
+    fn turbo_boost_readings_are_not_clamped_to_the_nominal_clock() {
+        let nominal_mhz = 3_600;
+        let turbo = compute_frequency_mhz(nominal_mhz, 150.0).expect("value present");
+        assert!(turbo > nominal_mhz, "{turbo} did not exceed {nominal_mhz}");
+    }
+
+    /// A negative or non-finite counter reading is unknown, never zero.
+    #[test]
+    fn invalid_processor_performance_readings_are_unknown_not_zero() {
+        assert_eq!(compute_frequency_mhz(3_600, -1.0), None);
+        assert_eq!(compute_frequency_mhz(3_600, f64::NAN), None);
+        assert_eq!(compute_frequency_mhz(3_600, f64::INFINITY), None);
+        assert_eq!(compute_frequency_mhz(3_600, 0.0), Some(0));
     }
 }

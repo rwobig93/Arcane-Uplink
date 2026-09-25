@@ -1,0 +1,12 @@
+.au-last-updated {
+  display: inline-flex;
+  align-items: center;
+  font-family: "Inter", sans-serif;
+  font-size: 0.8125rem;
+  color: var(--au-color-text-secondary);
+  white-space: nowrap;
+}
+
+.au-last-updated--stale {
+  color: var(--au-color-status-warning);
+}

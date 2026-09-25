@@ -68,13 +68,14 @@ function physicalSize(args: unknown): { width: number; height: number } {
 
 afterEach(() => {
   clearMocks();
+  localStorage.clear();
 });
 
 describe("WidgetFrame", () => {
   it("has no always-on title row and no title text - the overlay only carries the close button", () => {
     mockWidgetWindow();
     const { container } = render(
-      <WidgetFrame title="Full Strip" expandable={false}>
+      <WidgetFrame id="abc" title="Full Strip" expandable={false}>
         content
       </WidgetFrame>,
     );
@@ -96,7 +97,7 @@ describe("WidgetFrame", () => {
   it("keeps the close button reachable without a mouse even though it's hover/focus-only", () => {
     mockWidgetWindow();
     render(
-      <WidgetFrame title="Full Strip" expandable={false}>
+      <WidgetFrame id="abc" title="Full Strip" expandable={false}>
         content
       </WidgetFrame>,
     );
@@ -112,7 +113,7 @@ describe("WidgetFrame", () => {
   it("double-click on a full widget expands it to the current monitor's work-area width", async () => {
     const calls = mockWidgetWindow();
     const { container } = render(
-      <WidgetFrame title="Full Strip" expandable={true}>
+      <WidgetFrame id="abc" title="Full Strip" expandable={true}>
         content
       </WidgetFrame>,
     );
@@ -137,7 +138,7 @@ describe("WidgetFrame", () => {
   it("a second double-click restores the exact pre-expand geometry", async () => {
     const calls = mockWidgetWindow();
     const { container } = render(
-      <WidgetFrame title="Full Strip" expandable={true}>
+      <WidgetFrame id="abc" title="Full Strip" expandable={true}>
         content
       </WidgetFrame>,
     );
@@ -158,7 +159,7 @@ describe("WidgetFrame", () => {
   it("double-click on a non-full widget kind does nothing", () => {
     const calls = mockWidgetWindow();
     const { container } = render(
-      <WidgetFrame title="Compact" expandable={false}>
+      <WidgetFrame id="abc" title="Compact" expandable={false}>
         content
       </WidgetFrame>,
     );
@@ -172,7 +173,7 @@ describe("WidgetFrame", () => {
   it("double-click on the close button does not trigger the toggle", () => {
     const calls = mockWidgetWindow();
     render(
-      <WidgetFrame title="Full Strip" expandable={true}>
+      <WidgetFrame id="abc" title="Full Strip" expandable={true}>
         content
       </WidgetFrame>,
     );
@@ -181,5 +182,52 @@ describe("WidgetFrame", () => {
     expect(geometryCalls(calls, "plugin:window|set_size")).toHaveLength(0);
     expect(geometryCalls(calls, "plugin:window|set_position")).toHaveLength(0);
     expect(geometryCalls(calls, "plugin:window|current_monitor")).toHaveLength(0);
+  });
+
+  it("persists the pre-expand geometry so a restart-simulated remount can still restore it", async () => {
+    const calls = mockWidgetWindow();
+    const { container, unmount } = render(
+      <WidgetFrame id="abc" title="Full Strip" expandable={true}>
+        content
+      </WidgetFrame>,
+    );
+    const frame = container.querySelector(".au-widget-frame") as Element;
+
+    fireEvent.doubleClick(frame);
+    await vi.waitFor(() => expect(geometryCalls(calls, "plugin:window|set_size")).toHaveLength(1));
+
+    // Simulates the app restarting while expanded: the component tree is torn
+    // down and rebuilt from scratch (a fresh `useRef`/`useState`), but
+    // `localStorage` (unlike the in-memory ref) survives the round trip.
+    unmount();
+    expect(localStorage.getItem("au-widget-expand:abc")).not.toBeNull();
+
+    const { container: remounted } = render(
+      <WidgetFrame id="abc" title="Full Strip" expandable={true}>
+        content
+      </WidgetFrame>,
+    );
+    // A double-click on the fresh mount is a restore (not a second expand),
+    // because it starts already knowing it's expanded.
+    fireEvent.doubleClick(remounted.querySelector(".au-widget-frame") as Element);
+    await vi.waitFor(() => expect(geometryCalls(calls, "plugin:window|set_size")).toHaveLength(2));
+
+    const restorePosition = geometryCalls(calls, "plugin:window|set_position")[1].args;
+    const restoreSize = geometryCalls(calls, "plugin:window|set_size")[1].args;
+    expect(physicalPosition(restorePosition)).toEqual(CURRENT_POSITION);
+    expect(physicalSize(restoreSize)).toEqual(CURRENT_SIZE);
+    // Restoring clears the persisted entry - a further restart no longer
+    // reopens already-expanded.
+    expect(localStorage.getItem("au-widget-expand:abc")).toBeNull();
+  });
+
+  it("a widget that was never expanded remounts with no stored geometry to restore", () => {
+    mockWidgetWindow();
+    render(
+      <WidgetFrame id="abc" title="Full Strip" expandable={true}>
+        content
+      </WidgetFrame>,
+    );
+    expect(localStorage.getItem("au-widget-expand:abc")).toBeNull();
   });
 });

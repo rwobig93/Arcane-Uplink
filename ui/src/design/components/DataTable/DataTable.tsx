@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   columnResizingFeature,
   columnSizingFeature,
@@ -14,6 +14,14 @@ import {
 import { useVirtualizer } from "@tanstack/react-virtual";
 
 import { EmptyState } from "../EmptyState/EmptyState";
+import {
+  applyAutoColumnSizes,
+  computeAutoColumnSizes,
+  computeColumnsSignature,
+  computeDataSignature,
+  createTextMeasurer,
+  resolveElementFont,
+} from "./columnAutoWidth";
 import "./dataTable.css";
 
 /**
@@ -80,10 +88,69 @@ export function DataTable<TData extends AnyRowData>({
 }: DataTableProps<TData>) {
   const containerRef = useRef<HTMLDivElement | null>(null);
 
+  // Auto-width (14-5): read the header/body cell's live computed font ONCE
+  // (Decision 1) from real mounted elements, cached in a ref so this never
+  // re-queries the DOM once resolved. Runs as an effect with no deps array
+  // because the very first render(s) can predate the table markup existing
+  // at all (e.g. the empty-state branch below) - the ref guard makes every
+  // post-resolution render's cost a single boolean check.
+  const fontsResolvedRef = useRef(false);
+  const [fonts, setFonts] = useState<{ header: string; cell: string } | null>(null);
+  // Intentionally no deps array - the empty-state branch below means the
+  // table markup this reads may not exist on the first render(s), so this
+  // has to retry on every render until it succeeds; `fontsResolvedRef` (not
+  // a dep array) is what stops it from looping once resolved, and
+  // `setFonts` is only ever called once (guarded by the same ref) so this
+  // can't cause the update loop `react-hooks/exhaustive-deps` warns about.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useLayoutEffect(() => {
+    if (fontsResolvedRef.current) return;
+    const container = containerRef.current;
+    if (!container) return;
+    const headerEl = container.querySelector<HTMLElement>(".au-data-table__th");
+    const cellEl = container.querySelector<HTMLElement>(".au-data-table__td");
+    if (!headerEl || !cellEl) return;
+    fontsResolvedRef.current = true;
+    setFonts({ header: resolveElementFont(headerEl), cell: resolveElementFont(cellEl) });
+  });
+
+  const measurers = useMemo(
+    () =>
+      fonts
+        ? { header: createTextMeasurer(fonts.header), cell: createTextMeasurer(fonts.cell) }
+        : null,
+    [fonts],
+  );
+
+  // Cheap structural signatures (Decision 4) - recomputed every render, but
+  // bounded regardless of column/row count, so this never scales with table
+  // size. `autoSizeById` below - the expensive canvas-measuring pass - is
+  // keyed on these strings rather than on `columns`/`data` identity, so
+  // consumers that recreate those arrays every render (every real DataTable
+  // consumer does) don't force a re-measure on every render.
+  const columnsSignature = computeColumnsSignature(columns);
+  const dataSignature = computeDataSignature(data, columns);
+
+  const autoSizeById = useMemo(
+    () => (measurers ? computeAutoColumnSizes(columns, data, measurers) : {}),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on structural signatures, not columns/data identity; see the comment above.
+    [columnsSignature, dataSignature, measurers],
+  );
+
+  // Merging the computed sizes back onto `columns` is O(columns) with no
+  // measurement, so - unlike `autoSizeById` above - it's cheap enough to run
+  // on every render, which is required to keep every column's live closures
+  // (onClick handlers, etc. - see AlertsList/ProcessTable) fresh rather than
+  // reusing a memoised-and-now-stale columns array.
+  const columnsWithAutoSize = applyAutoColumnSizes<TData, DataTableColumn<TData>>(
+    columns,
+    autoSizeById,
+  );
+
   const table = useTable(
     {
       features: dataTableFeatures,
-      columns,
+      columns: columnsWithAutoSize,
       data,
       getRowId: getRowId as ((row: TData) => string) | undefined,
       initialState: initialSorting ? { sorting: initialSorting } : undefined,

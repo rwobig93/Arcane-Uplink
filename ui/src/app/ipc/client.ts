@@ -17,6 +17,8 @@ import type {
   Platform,
   SetCloseToTrayResult,
   TrayStatus,
+  UiStorageHealth,
+  UiStorageResetReason,
 } from "./types";
 
 export const EVENT_CONNECTION_STATUS = "ipc://connection-status";
@@ -44,6 +46,21 @@ export function setCloseToTrayEnabled(enabled: boolean): Promise<SetCloseToTrayR
 
 export function currentPlatform(): Promise<Platform> {
   return invoke("current_platform");
+}
+
+/** Whether this launch's UI preferences will survive a restart - see
+ * `ui/src-tauri/src/webview_storage.rs`. */
+export function uiStorageHealth(): Promise<UiStorageHealth> {
+  return invoke("ui_storage_health");
+}
+
+/** Asks the host to rebuild the preference store at the next startup, for
+ * the given reason. Destructive to local UI preferences, so only ever
+ * called from an explicit user gesture: `"corrupt"` from
+ * `ui/src/app/shell/StoragePersistenceBanner.tsx`, `"userRequested"` from a
+ * deliberate "clear cache" action. */
+export function uiStorageRequestReset(reason: UiStorageResetReason): Promise<UiStorageHealth> {
+  return invoke("ui_storage_request_reset", { reason });
 }
 
 export function onConnectionStatus(

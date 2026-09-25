@@ -6,6 +6,9 @@ type ResourceSnapshot = generated.resources.ResourceSnapshot;
 const UNKNOWN = "—";
 const GIB = 1024 ** 3;
 const DISK_PREFIX = "disk:";
+/** New in 14-15: disk I/O-utilisation tiles, kept as a separate id prefix from `disk:` (used-space)
+ * rather than reinterpreting it - see the migration decision in `temp/todo/14-15-widget-tile-model.md`. */
+const DISK_BUSY_PREFIX = "disk-busy:";
 
 /** Colour group a tile belongs to - one accent per metric family (plan: "one hue per metric group"). */
 export type TileGroup = "cpu" | "memory" | "gpu" | "network" | "disk";
@@ -24,6 +27,15 @@ export interface TileValue {
 /** Every tile-based body's settings shape. `tiles: null` means "use the type's own default set". */
 export interface TileWidgetSettings {
   tiles: string[] | null;
+  /**
+   * Sparkline y-axis for percent-shaped tiles (`Tile.tsx`'s `percentYRange`) - `"absolute"` pins
+   * `[0, 100]`, `"dynamic"` auto-scales even a percent tile. Additive and optional so every
+   * existing saved `{ tiles: [...] }` blob (no `chartScale` key) keeps parsing; `undefined` is
+   * treated as `"absolute"`, which is today's only behaviour (percent tiles are already pinned),
+   * so nothing regresses for a widget that never sets it. Non-percent tiles (°C, bytes/sec) always
+   * auto-scale regardless of this setting - no defined ceiling exists for them to pin to.
+   */
+  chartScale?: "dynamic" | "absolute";
 }
 
 /** Theme CSS var per group, resolved by `ThemeProvider` - see `design/tokens/themes.ts`. Fine for
@@ -120,9 +132,19 @@ export function diskTileId(diskName: string): string {
   return `${DISK_PREFIX}${diskName}`;
 }
 
-/** The drive a `disk:<name>` tile id names, or `null` for any other id. */
+/** The drive a `disk:<name>` (used-space) tile id names, or `null` for any other id - including a
+ * `disk-busy:<name>` id, which is a distinct prefix (see `diskBusyNameFromTileId`). */
 export function diskNameFromTileId(id: string): string | null {
   return id.startsWith(DISK_PREFIX) ? id.slice(DISK_PREFIX.length) : null;
+}
+
+export function diskBusyTileId(diskName: string): string {
+  return `${DISK_BUSY_PREFIX}${diskName}`;
+}
+
+/** The drive a `disk-busy:<name>` (I/O utilisation) tile id names, or `null` for any other id. */
+export function diskBusyNameFromTileId(id: string): string | null {
+  return id.startsWith(DISK_BUSY_PREFIX) ? id.slice(DISK_BUSY_PREFIX.length) : null;
 }
 
 /** Default tile order for the full-strip layout (plan's design bullet); one tile per drive is
@@ -149,12 +171,20 @@ export const COMPACT_DEFAULT_TILE_IDS: readonly StaticTileId[] = [
 function isTileSettings(settings: unknown): settings is TileWidgetSettings {
   if (typeof settings !== "object" || settings === null || !("tiles" in settings)) return false;
   const tiles = (settings as { tiles: unknown }).tiles;
-  return tiles === null || (Array.isArray(tiles) && tiles.every((t) => typeof t === "string"));
+  if (tiles !== null && !(Array.isArray(tiles) && tiles.every((t) => typeof t === "string")))
+    return false;
+  if ("chartScale" in settings) {
+    const chartScale = (settings as { chartScale: unknown }).chartScale;
+    if (chartScale !== undefined && chartScale !== "dynamic" && chartScale !== "absolute")
+      return false;
+  }
+  return true;
 }
 
-/** The widget's own tile order from `widget.settings`, or `defaultIds` (+ one tile per currently
- * reported drive when `includeDisks`) when settings has no explicit list yet. An explicit empty
- * array is a valid choice (no tiles), so this checks `!== null` rather than truthiness. */
+/** The widget's own tile order from `widget.settings`, or `defaultIds` (+ one I/O-utilisation tile
+ * per currently reported drive when `includeDisks` - the new default per the migration decision;
+ * see `diskBusyTileId`) when settings has no explicit list yet. An explicit empty array is a valid
+ * choice (no tiles), so this checks `!== null` rather than truthiness. */
 export function resolveTileIds(
   defaultIds: readonly string[],
   settings: unknown,
@@ -163,22 +193,42 @@ export function resolveTileIds(
 ): string[] {
   const custom = isTileSettings(settings) ? settings.tiles : null;
   if (custom !== null) return custom;
-  const disks = includeDisks && snapshot ? snapshot.disks.map((disk) => diskTileId(disk.name)) : [];
+  const disks =
+    includeDisks && snapshot ? snapshot.disks.map((disk) => diskBusyTileId(disk.name)) : [];
   return [...defaultIds, ...disks];
 }
 
-/** Every tile id the settings picker should offer: every static id, plus one per drive currently reported. */
+/** The widget's own chart-scale choice from `widget.settings`, or `undefined` when unset/invalid -
+ * see `TileWidgetSettings.chartScale`'s doc for what `undefined` means to `Tile`. */
+export function resolveChartScale(settings: unknown): "dynamic" | "absolute" | undefined {
+  return isTileSettings(settings) ? settings.chartScale : undefined;
+}
+
+/** Every tile id the settings picker should offer: every static id, plus both the I/O-utilisation
+ * and used-space tile per drive currently reported. */
 export function availableTileIds(snapshot: ResourceSnapshot | null): string[] {
-  return [...STATIC_TILE_IDS, ...(snapshot?.disks.map((disk) => diskTileId(disk.name)) ?? [])];
+  const disks = snapshot?.disks ?? [];
+  return [
+    ...STATIC_TILE_IDS,
+    ...disks.map((disk) => diskBusyTileId(disk.name)),
+    ...disks.map((disk) => diskTileId(disk.name)),
+  ];
 }
 
 /** A tile id's label for the picker - static ids use a fixed label; a drive id looks up its
- * current mount point/name, falling back to the raw id once the drive is no longer reported. */
+ * current mount point/name (falling back to the raw drive name once it's no longer reported) and
+ * appends the same "(space)"/"(I/O)" suffix `diskTile`/`diskBusyTile` render on the live tile
+ * (Decision 2), so the two are never ambiguous in the picker either. */
 export function tileLabel(id: string, snapshot: ResourceSnapshot | null): string {
+  const busyName = diskBusyNameFromTileId(id);
+  if (busyName !== null) {
+    const disk = snapshot?.disks.find((d) => d.name === busyName);
+    return `${disk ? (disk.mount_point ?? disk.name) : busyName} (I/O)`;
+  }
   const diskName = diskNameFromTileId(id);
   if (diskName !== null) {
     const disk = snapshot?.disks.find((d) => d.name === diskName);
-    return disk ? (disk.mount_point ?? disk.name) : diskName;
+    return `${disk ? (disk.mount_point ?? disk.name) : diskName} (space)`;
   }
   return STATIC_TILE_LABELS[id as StaticTileId] ?? id;
 }
@@ -287,7 +337,10 @@ function networkTile(snapshot: ResourceSnapshot | null, direction: "in" | "out")
   };
 }
 
-/** `null` (hidden) once the named drive is no longer reported - missing hardware, per the plan. */
+/** Used-space percent (`disk:<name>`) - the original disk tile, kept exactly as-is for any saved
+ * config that already names it (see the migration decision). `null` (hidden) once the named drive
+ * is no longer reported - missing hardware, per the plan. Labelled "(space)" so it can never be
+ * mistaken for the newer I/O-utilisation tile below (Decision 2). */
 function diskTile(id: string, snapshot: ResourceSnapshot | null): TileValue | null {
   const name = diskNameFromTileId(id);
   const disk = name !== null ? snapshot?.disks.find((d) => d.name === name) : undefined;
@@ -296,7 +349,26 @@ function diskTile(id: string, snapshot: ResourceSnapshot | null): TileValue | nu
   return {
     id,
     group: "disk",
-    label: disk.mount_point ?? disk.name,
+    label: `${disk.mount_point ?? disk.name} (space)`,
+    value: percent(raw),
+    raw,
+  };
+}
+
+/** I/O-utilisation percent (`disk-busy:<name>`, 14-10's `busy_pct`) - the new default disk reading
+ * (see the migration decision). `null` (hidden) once the named drive is no longer reported, or
+ * when `busy_pct` itself is unreported for this drive - unknown, never a fabricated 0, per 14-10's
+ * own contract for the field. Labelled "(I/O)" so it can never be mistaken for `diskTile`'s
+ * used-space reading (Decision 2). */
+function diskBusyTile(id: string, snapshot: ResourceSnapshot | null): TileValue | null {
+  const name = diskBusyNameFromTileId(id);
+  const disk = name !== null ? snapshot?.disks.find((d) => d.name === name) : undefined;
+  if (!disk) return null;
+  const raw = disk.busy_pct ?? null;
+  return {
+    id,
+    group: "disk",
+    label: `${disk.mount_point ?? disk.name} (I/O)`,
     value: percent(raw),
     raw,
   };
@@ -305,6 +377,7 @@ function diskTile(id: string, snapshot: ResourceSnapshot | null): TileValue | nu
 /** Resolves one tile id to its current display state, or `null` when the id is unknown or names
  * hardware the snapshot doesn't report. */
 function computeTile(id: string, snapshot: ResourceSnapshot | null): TileValue | null {
+  if (id.startsWith(DISK_BUSY_PREFIX)) return diskBusyTile(id, snapshot);
   if (id.startsWith(DISK_PREFIX)) return diskTile(id, snapshot);
   switch (id) {
     case "cpu-load":

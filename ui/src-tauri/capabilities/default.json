@@ -36,6 +36,8 @@
     "allow-widgets-set-open",
     "allow-widgets-set-mode",
     "allow-widgets-set-settings",
-    "allow-widgets-set-keep-open"
+    "allow-widgets-set-keep-open",
+    "allow-ui-storage-health",
+    "allow-ui-storage-request-reset"
   ]
 }

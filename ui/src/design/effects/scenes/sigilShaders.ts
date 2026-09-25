@@ -1,10 +1,9 @@
 /**
  * GLSL sources for `SigilScene` (adapted from `spikes/webview-render/src/
  * components/EffectsLayer.tsx`, which validated this rotating torus +
- * drifting particle halo against spike 0-2's thresholds - see
- * `temp/research/spike-0-2-results.md`). `uPrimary`/`uSecondary` come from
- * the active theme's `effects.palette` (`tokens/themes.ts`), `uSpeed` from
- * `effects.speed` - previously these two colours and the pace were
+ * drifting particle halo against spike 0-2's thresholds). `uPrimary`/`uSecondary`
+ * come from the active theme's `effects.palette` (`tokens/themes.ts`), `uSpeed`
+ * from `effects.speed` - previously these two colours and the pace were
  * hard-coded GLSL constants.
  */
 

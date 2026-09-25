@@ -1,4 +1,4 @@
-import { EmptyState, Tabs } from "../../design";
+import { EmptyState, Skeleton, Tabs } from "../../design";
 import { useInstallsCapabilities } from "./hooks/useInstallsCapabilities";
 import { InventoryPanel } from "./components/InventoryPanel";
 import { TimelinePanel } from "./components/TimelinePanel";
@@ -21,10 +21,20 @@ export default function InstallsPage() {
       {capabilities.degraded ? (
         <EmptyState title="Agent required" description={capabilities.degraded.reason} />
       ) : !capabilities.data ? (
-        <EmptyState
-          title={capabilities.error ? "Failed to load installs" : "Loading installs..."}
-          description={capabilities.error?.kind}
-        />
+        capabilities.error ? (
+          <EmptyState title="Failed to load installs" description={capabilities.error.kind} />
+        ) : (
+          // Page-shell skeleton (tabs bar + one panel-shaped block): neither
+          // sub-panel is mounted yet while capabilities are still resolving,
+          // so there's no real tab/panel shape to mirror beyond this.
+          <div className="au-installs__page-skeleton" aria-label="Loading installs">
+            <div className="au-installs__page-skeleton-tabs">
+              <Skeleton variant="block" width="6rem" height="2rem" label="" />
+              <Skeleton variant="block" width="6rem" height="2rem" label="" />
+            </div>
+            <Skeleton variant="block" height="20rem" />
+          </div>
+        )
       ) : (
         <Tabs
           items={[

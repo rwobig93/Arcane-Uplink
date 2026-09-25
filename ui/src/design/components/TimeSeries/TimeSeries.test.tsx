@@ -1,6 +1,7 @@
-import { render } from "@testing-library/react";
+import { act, render } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+import { mockOffsetDimensions, restoreOffsetDimensions } from "../../../test/mockOffsetDimensions";
 import { ThemeProvider } from "../../theme/ThemeProvider";
 import { themes } from "../../tokens/themes";
 import { TimeSeries } from "./TimeSeries";
@@ -30,6 +31,9 @@ let setSizeCalls: Array<{ width: number; height: number }> = [];
 type CapturedUPlotOpts = {
   scales?: Record<string, { range?: [number, number]; time?: boolean }>;
   axes?: Array<{ show?: boolean; stroke?: string }>;
+  legend?: { show?: boolean };
+  cursor?: { show?: boolean };
+  hooks?: { setLegend?: Array<(u: { legend: { idx: number | null } }) => void> };
 };
 let lastOpts: CapturedUPlotOpts | null = null;
 let constructCount = 0;
@@ -197,5 +201,136 @@ describe("TimeSeries", () => {
       themes.arcane.colors.text.secondary,
       themes.arcane.colors.text.secondary,
     ]);
+  });
+
+  it("never enables uPlot's native legend, regardless of `showLegend`", () => {
+    // The native legend is a `<table>` that renders in normal flow inside the fixed-height chart
+    // host with no reserved space - see the uPlot entry in `library-gotchas.md`. `legend.show`
+    // must stay `false` at the uPlot options level in every case; the caller-visible legend is the
+    // React footer asserted separately below.
+    lastOpts = null;
+    render(
+      <ThemeProvider>
+        <TimeSeries data={[[], []]} series={[{ label: "CPU" }]} showLegend={false} />
+      </ThemeProvider>,
+    );
+    expect(currentOpts()?.legend).toEqual({ show: false });
+
+    lastOpts = null;
+    render(
+      <ThemeProvider>
+        <TimeSeries data={[[], []]} series={[{ label: "CPU" }]} showLegend />
+      </ThemeProvider>,
+    );
+    expect(currentOpts()?.legend).toEqual({ show: false });
+  });
+
+  it("decouples the hover cursor from `showLegend`: on by default with the legend off, and can be turned off independently of the legend", () => {
+    lastOpts = null;
+    render(
+      <ThemeProvider>
+        <TimeSeries data={[[], []]} series={[{ label: "CPU" }]} />
+      </ThemeProvider>,
+    );
+    // Old behaviour gated the cursor on `showLegend` (`cursor: { show: !showLegend ? false : true
+    // }`), so a legend-less caller had no hover readout at all - the new default restores it.
+    expect(currentOpts()?.cursor).toEqual({ show: true });
+
+    lastOpts = null;
+    render(
+      <ThemeProvider>
+        <TimeSeries data={[[], []]} series={[{ label: "CPU" }]} showCursor={false} />
+      </ThemeProvider>,
+    );
+    expect(currentOpts()?.cursor).toEqual({ show: false });
+
+    lastOpts = null;
+    render(
+      <ThemeProvider>
+        <TimeSeries data={[[], []]} series={[{ label: "CPU" }]} showLegend showCursor={false} />
+      </ThemeProvider>,
+    );
+    // The previously-impossible combination: legend on, cursor off.
+    expect(currentOpts()?.cursor).toEqual({ show: false });
+  });
+
+  it("renders the React legend footer only when `showLegend` is on, as a sibling of the chart host rather than nested inside it", () => {
+    const { container: withoutLegend } = render(
+      <ThemeProvider>
+        <TimeSeries data={[[], []]} series={[{ label: "CPU" }]} />
+      </ThemeProvider>,
+    );
+    expect(withoutLegend.querySelector(".au-time-series__footer")).toBeNull();
+
+    const { container: withLegend } = render(
+      <ThemeProvider>
+        <TimeSeries data={[[], []]} series={[{ label: "CPU" }, { label: "Memory" }]} showLegend />
+      </ThemeProvider>,
+    );
+    const host = withLegend.querySelector(".au-time-series") as HTMLElement;
+    const footer = withLegend.querySelector(".au-time-series__footer") as HTMLElement;
+    expect(footer).not.toBeNull();
+    expect(footer.textContent).toContain("CPU");
+    expect(footer.textContent).toContain("Memory");
+    // A footer nested INSIDE the fixed-height chart host would reproduce exactly the overflow bug
+    // the native legend had - it must be a sibling instead.
+    expect(host.contains(footer)).toBe(false);
+    expect(footer.parentElement).toBe(host.parentElement);
+  });
+
+  it("shows the hovered per-series value in the footer once uPlot's setLegend hook fires, and falls back to a static label-only list otherwise", () => {
+    lastOpts = null;
+    const { container } = render(
+      <ThemeProvider>
+        <TimeSeries
+          data={[
+            [1, 2, 3],
+            [10, 20, 30],
+          ]}
+          series={[{ label: "CPU" }]}
+          showLegend
+        />
+      </ThemeProvider>,
+    );
+
+    const footerBefore = container.querySelector(".au-time-series__footer") as HTMLElement;
+    expect(footerBefore.textContent?.trim()).toBe("CPU");
+
+    act(() => {
+      currentOpts()?.hooks?.setLegend?.[0]?.({ legend: { idx: 1 } });
+    });
+
+    const footerAfter = container.querySelector(".au-time-series__footer") as HTMLElement;
+    expect(footerAfter.textContent).toContain("CPU: 20");
+  });
+
+  it("does not let the legend footer overflow the fixed-height chart host - the wrapping container carries no fixed height of its own", () => {
+    mockOffsetDimensions(20);
+    const { container } = render(
+      <ThemeProvider>
+        <TimeSeries
+          data={[
+            [1, 2],
+            [10, 20],
+          ]}
+          series={[{ label: "CPU" }]}
+          height={100}
+          showLegend
+        />
+      </ThemeProvider>,
+    );
+
+    const root = container.querySelector(".au-time-series-root") as HTMLElement;
+    const host = container.querySelector(".au-time-series") as HTMLElement;
+
+    // The chart host still gets exactly the requested plot-area height...
+    expect(host.style.height).toBe("100px");
+    // ...but the wrapping root has no fixed/clipped height of its own, so the footer below the
+    // host gets real, additional layout space instead of being squeezed into or overflowing past
+    // a box sized only for the chart (the old bug: a fixed-height host with unreserved legend
+    // space inside it).
+    expect(root.style.height).toBe("");
+
+    restoreOffsetDimensions();
   });
 });

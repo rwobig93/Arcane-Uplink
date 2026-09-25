@@ -12,4 +12,18 @@ export type DiskStats = {
   read_bps: number | null;
   write_bps: number | null;
   smart: SmartHealth | null;
+  /**
+   * Disk I/O utilisation over the last tick, 0-100 - the share of the
+   * interval the device spent servicing I/O, NOT how full it is.
+   *
+   * `None` until two samples exist, when the OS exposes no busy-time
+   * counter for this disk, or when that counter could not be correlated
+   * back to this entry. Never `0` standing in for unknown.
+   *
+   * Appended after `smart`; `#[serde(default)]` keeps payloads written by
+   * an agent that predates this field decodable (the wire format is
+   * `rmp_serde::to_vec_named`, so structs are field-name-keyed maps and a
+   * missing key is simply absent).
+   */
+  busy_pct?: number | null;
 };

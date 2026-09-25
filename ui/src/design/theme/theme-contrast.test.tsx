@@ -156,16 +156,36 @@ describe("controls.css covers every raw control (plan 6-4)", () => {
 
   it("themes default buttons, inputs/selects/textareas and checkboxes from tokens, not hardcoded colours", () => {
     expect(controlsCss).toMatch(
-      /\.au-theme-root button,\s*\n\s*\.au-theme-root \.au-btn \{[^}]*background:\s*var\(--au-color-background-raised\)/,
+      /button,\s*\n\s*\.au-btn \{[^}]*background:\s*var\(--au-color-background-raised\)/,
     );
+    expect(controlsCss).toMatch(/input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\)/);
+    expect(controlsCss).toMatch(/select \{/);
+    expect(controlsCss).toMatch(/textarea/);
     expect(controlsCss).toMatch(
-      /\.au-theme-root input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\)/,
+      /input\[type="checkbox"\],\s*\n\s*input\[type="radio"\] \{\s*\n\s*accent-color:\s*var\(--au-color-accent-primary\)/,
     );
-    expect(controlsCss).toMatch(/\.au-theme-root select \{/);
-    expect(controlsCss).toMatch(/\.au-theme-root textarea/);
-    expect(controlsCss).toMatch(
-      /\.au-theme-root input\[type="checkbox"\],\s*\n\s*\.au-theme-root input\[type="radio"\] \{\s*\n\s*accent-color:\s*var\(--au-color-accent-primary\)/,
+  });
+
+  it("does not require a `.au-theme-root` ancestor for control rules, so portalled Modal/Tooltip/Toast controls are themed too (plan 14-20)", () => {
+    // The pre-14-20 rules were literally `.au-theme-root input`, `.au-theme-root
+    // select`, `.au-theme-root button`, `.au-theme-root ::-webkit-scrollbar` -
+    // an ancestor combinator that a `createPortal(..., document.body)` node
+    // (Modal/Tooltip/Toast) can never satisfy, since the portal is a
+    // *sibling* of `.au-theme-root`, not a descendant (see controls.css's
+    // file header and TargetFormModal.test.tsx's `closest(".au-theme-root")
+    // === null` proof). Asserting the absence of that ancestor combinator
+    // directly on the stylesheet text is what makes this falsifiable: revert
+    // controls.css to the `.au-theme-root`-scoped rules and every pattern
+    // below starts matching again, failing this test. Anchored to the start
+    // of a line (`^`, multiline) so this only matches actual selector
+    // lines, not this file's own header-comment prose that mentions
+    // `.au-theme-root` while describing the pre-14-20 rules.
+    expect(controlsCss).not.toMatch(
+      /^\.au-theme-root\s+(button|\.au-btn|input|select|textarea|a)\b/m,
     );
+    expect(controlsCss).not.toMatch(/^\.au-theme-root\s+::-webkit-scrollbar/m);
+    expect(controlsCss).not.toMatch(/^\.au-theme-root\s*\{\s*\n\s*scrollbar-color/m);
+    expect(controlsCss).not.toMatch(/^:where\(\.au-theme-root\)/m);
   });
 
   it("themes the primary (type=submit) and opt-in danger button variants from tokens", () => {
@@ -197,25 +217,20 @@ describe("controls.css covers every raw control (plan 6-4)", () => {
   });
 
   it("themes links (and :visited) with the accent-primary token, not the browser default blue", () => {
+    expect(controlsCss).toMatch(/:where\(a\) \{[^}]*color:\s*var\(--au-color-accent-primary\)/);
     expect(controlsCss).toMatch(
-      /:where\(\.au-theme-root\) a \{[^}]*color:\s*var\(--au-color-accent-primary\)/,
+      /:where\(a:visited\) \{[^}]*color:\s*var\(--au-color-accent-primary\)/,
     );
-    expect(controlsCss).toMatch(
-      /:where\(\.au-theme-root\) a:visited \{[^}]*color:\s*var\(--au-color-accent-primary\)/,
-    );
-    expect(controlsCss).not.toMatch(
-      /:where\(\.au-theme-root\) a \{[^}]*color:\s*(blue|#00f|#0000ff)/i,
-    );
+    expect(controlsCss).not.toMatch(/:where\(a\) \{[^}]*color:\s*(blue|#00f|#0000ff)/i);
   });
 
   it("scopes the prose-link underline reset at zero specificity so nav/icon links can opt out with a single class", () => {
-    // `:where()` contributes no specificity, so `:where(.au-theme-root) a`
-    // stays at plain-element specificity - any single class on the anchor
-    // (e.g. `.au-sidebar__link { text-decoration: none }`) wins without a
-    // specificity fight. A plain `.au-theme-root a` selector would beat
-    // those single-class overrides and silently underline every nav/icon
-    // link added afterwards (regression covered here: it did, for the
-    // sidebar nav and the overview stat-card tiles).
-    expect(controlsCss).toMatch(/:where\(\.au-theme-root\) a \{[^}]*text-decoration:\s*underline/);
+    // `:where()` contributes no specificity, so `:where(a)` stays at zero
+    // specificity - any single class on the anchor (e.g. `.au-sidebar__link
+    // { text-decoration: none }`) wins without a specificity fight. A plain
+    // `a` selector would beat those single-class overrides and silently
+    // underline every nav/icon link added afterwards (regression covered
+    // here: it did, for the sidebar nav and the overview stat-card tiles).
+    expect(controlsCss).toMatch(/:where\(a\) \{[^}]*text-decoration:\s*underline/);
   });
 });

@@ -1,12 +1,34 @@
 import { useMemo, useState } from "react";
 
-import { EmptyState, ExportButtons, Panel } from "../../../design";
+import { EmptyState, ExportButtons, Panel, Skeleton } from "../../../design";
 import { useInventory } from "../hooks/useInventory";
 import { distinctSourceKinds } from "../lib/distinctSources";
 import { EMPTY_INVENTORY_FILTERS, filterInventory } from "../lib/inventoryFilter";
 import { inventoryExportTable } from "../lib/inventoryExport";
 import { InventoryFilterBar } from "./InventoryFilterBar";
 import { InventoryTable } from "./InventoryTable";
+
+/**
+ * Matches `InventoryTable`'s column count (name, version, publisher, source,
+ * install date, last updated, size) so the loading skeleton doesn't visibly
+ * resize once real data arrives (14-12 Decision 1).
+ */
+const INVENTORY_SKELETON_COLUMNS = 7;
+const INVENTORY_SKELETON_ROWS = 6;
+
+function InventoryTableSkeleton() {
+  return (
+    <div className="au-installs__inventory-skeleton" aria-label="Loading inventory">
+      {Array.from({ length: INVENTORY_SKELETON_ROWS }, (_, row) => (
+        <div key={row} className="au-installs__inventory-skeleton-row">
+          {Array.from({ length: INVENTORY_SKELETON_COLUMNS }, (_, col) => (
+            <Skeleton key={col} variant="block" height="1.25rem" label="" />
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 /**
  * Inventory tab: filter bar + virtualised table + CSV/JSON export (plan
@@ -30,12 +52,16 @@ export function InventoryPanel() {
   const exportTable = useMemo(() => inventoryExportTable(filtered), [filtered]);
 
   if (!inventory.data) {
+    if (inventory.error) {
+      return (
+        <Panel title="Package inventory">
+          <EmptyState title="Failed to load inventory" description={inventory.error.kind} />
+        </Panel>
+      );
+    }
     return (
       <Panel title="Package inventory">
-        <EmptyState
-          title={inventory.error ? "Failed to load inventory" : "Loading inventory..."}
-          description={inventory.error?.kind}
-        />
+        <InventoryTableSkeleton />
       </Panel>
     );
   }

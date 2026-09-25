@@ -35,7 +35,62 @@ function stopPropagation(event: MouseEvent): void {
   event.stopPropagation();
 }
 
+/** `localStorage` key for one widget's pre-expand ("normal") geometry - see
+ * `readStoredNormalGeometry`. */
+function expandStorageKey(id: string): string {
+  return `au-widget-expand:${id}`;
+}
+
+/**
+ * The widget's pre-expand geometry, if it is currently expanded - persisted
+ * to `localStorage`, which widget windows share with the main window and
+ * with each other (see `useSharedUiStore`'s own doc comment), and which
+ * survives an app restart (unlike a plain `useRef`, which starts empty on
+ * every fresh mount). Malformed or missing storage reads as "not expanded"
+ * rather than throwing - the toggle simply behaves as if never expanded.
+ */
+function readStoredNormalGeometry(id: string): WindowGeometry | null {
+  try {
+    const raw = localStorage.getItem(expandStorageKey(id));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { x: number; y: number; width: number; height: number };
+    if (
+      typeof parsed.x !== "number" ||
+      typeof parsed.y !== "number" ||
+      typeof parsed.width !== "number" ||
+      typeof parsed.height !== "number"
+    ) {
+      return null;
+    }
+    return {
+      position: new PhysicalPosition(parsed.x, parsed.y),
+      size: new PhysicalSize(parsed.width, parsed.height),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredNormalGeometry(id: string, geometry: WindowGeometry): void {
+  localStorage.setItem(
+    expandStorageKey(id),
+    JSON.stringify({
+      x: geometry.position.x,
+      y: geometry.position.y,
+      width: geometry.size.width,
+      height: geometry.size.height,
+    }),
+  );
+}
+
+function clearStoredNormalGeometry(id: string): void {
+  localStorage.removeItem(expandStorageKey(id));
+}
+
 export interface WidgetFrameProps {
+  /** This widget's id - keys the pre-expand geometry persisted across a
+   * restart (see `readStoredNormalGeometry`). */
+  id: string;
   title: string;
   /**
    * Whether double-clicking the frame toggles it between the monitor's
@@ -57,17 +112,22 @@ export interface WidgetFrameProps {
  * (the user already knows which widget it is); it's the frame's accessible
  * name instead.
  */
-export function WidgetFrame({ title, expandable, children }: WidgetFrameProps) {
-  // Pre-expand geometry, kept only in this window's own memory - see item
-  // 9-8: the Rust host persists whatever geometry the window ends up at
-  // (`WindowEvent::Moved`/`Resized`) as the widget's normal size, so storing
-  // "previous" there would let an expand overwrite it. The cost is that this
-  // is lost if the window is closed and reopened while expanded; `isExpanded`
-  // always starts `false` on a fresh mount, so a double-click right after
-  // reopening captures the (already expanded) current geometry as "previous"
-  // instead of fabricating a narrower one.
-  const previousGeometryRef = useRef<WindowGeometry | null>(null);
-  const [isExpanded, setIsExpanded] = useState(false);
+export function WidgetFrame({ id, title, expandable, children }: WidgetFrameProps) {
+  // Pre-expand geometry. The Rust host persists whatever geometry the window
+  // ends up at (`WindowEvent::Moved`/`Resized`) as the widget's normal size
+  // unconditionally - it has no concept of "this move was an expand, keep
+  // the OTHER geometry as normal" - so an expand-then-restart would persist
+  // the EXPANDED size as if it were normal, stranding the widget with no way
+  // back. `localStorage` (shared across every window, survives a restart -
+  // see `readStoredNormalGeometry`) is the source of truth for "am I
+  // currently expanded, and if so what do I restore to"; `previousGeometryRef`
+  // mirrors it as a same-session fast path so `restore()` never needs an
+  // async read on the common (same-session) toggle.
+  // Computed once up front (not read back from the ref) so neither hook's
+  // initial-value argument accesses `.current` during render.
+  const initialGeometry = expandable ? readStoredNormalGeometry(id) : null;
+  const previousGeometryRef = useRef<WindowGeometry | null>(initialGeometry);
+  const [isExpanded, setIsExpanded] = useState(initialGeometry !== null);
 
   const startDrag = (event: MouseEvent) => {
     if (primaryButton(event)) void getCurrentWindow().startDragging();
@@ -79,7 +139,10 @@ export function WidgetFrame({ title, expandable, children }: WidgetFrameProps) {
   };
 
   const restore = async () => {
-    const previous = previousGeometryRef.current;
+    // Prefers the in-memory ref (same-session fast path); falls back to a
+    // fresh storage read for the post-restart case, where the ref was seeded
+    // at mount but `localStorage` remains the authoritative source.
+    const previous = previousGeometryRef.current ?? readStoredNormalGeometry(id);
     if (!previous) {
       console.warn("au-widget-frame: no stored geometry to restore, leaving the window as-is");
       return;
@@ -88,6 +151,7 @@ export function WidgetFrame({ title, expandable, children }: WidgetFrameProps) {
     await window.setPosition(previous.position);
     await window.setSize(previous.size);
     previousGeometryRef.current = null;
+    clearStoredNormalGeometry(id);
     setIsExpanded(false);
   };
 
@@ -99,7 +163,11 @@ export function WidgetFrame({ title, expandable, children }: WidgetFrameProps) {
     }
     const window = getCurrentWindow();
     const [position, size] = await Promise.all([window.outerPosition(), window.outerSize()]);
-    previousGeometryRef.current = { position, size };
+    const previous = { position, size };
+    previousGeometryRef.current = previous;
+    // Written before the window actually moves, so a crash or restart mid-
+    // expand still has a "normal" geometry to fall back to.
+    writeStoredNormalGeometry(id, previous);
     await window.setPosition(new PhysicalPosition(monitor.workArea.position.x, position.y));
     await window.setSize(new PhysicalSize(monitor.workArea.size.width, size.height));
     setIsExpanded(true);

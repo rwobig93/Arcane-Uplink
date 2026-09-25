@@ -1,7 +1,7 @@
 //! cgroup id -> path/systemd-unit resolution, tested with on-disk fixtures
 //! (see `../fixtures/cgroup/`) since a plain Docker container has no
-//! systemd to validate live unit mapping against (see
-//! `temp/research/spike-0-4-results.md` "cgroup-to-unit mapping").
+//! systemd to validate live unit mapping against (spike 0-4
+//! "cgroup-to-unit mapping").
 //!
 //! Assumes the cgroup v2 unified hierarchy (default on every distro this
 //! spike targets): under cgroup v2, a cgroup's numeric id **is** the inode

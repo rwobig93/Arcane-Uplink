@@ -1,12 +1,11 @@
 import { useState } from "react";
 
-import { ExportButtons } from "../../../design";
+import { ExportButtons, RangePicker } from "../../../design";
 import { useIncidentLog } from "../hooks/useIncidentLog";
 import { incidentsTable } from "../lib/export";
-import type { HistoryRangeId } from "../lib/timeRanges";
+import { HISTORY_RANGE_IDS, HISTORY_RANGE_LABELS, type HistoryRangeId } from "../lib/timeRanges";
 import { IncidentLog } from "./IncidentLog";
 import { IncidentReportActions } from "./IncidentReportActions";
-import { RangePicker } from "./RangePicker";
 
 export interface IncidentsTabProps {
   /** `null` shows every target's incidents. */
@@ -20,7 +19,13 @@ export function IncidentsTab({ targetId }: IncidentsTabProps) {
 
   return (
     <div className="au-reachability__incidents-tab">
-      <RangePicker value={range} onChange={setRange} />
+      <RangePicker
+        ids={HISTORY_RANGE_IDS}
+        labels={HISTORY_RANGE_LABELS}
+        value={range}
+        onChange={setRange}
+        ariaLabel="History range"
+      />
       <ExportButtons
         label="incidents"
         disabled={records.length === 0}

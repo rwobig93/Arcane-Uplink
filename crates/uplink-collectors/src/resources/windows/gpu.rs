@@ -2,8 +2,15 @@
 //! per-process usage the process table consumes.
 //!
 //! Sources, and why each one:
-//! - **Utilization**: `\GPU Engine(*)\Utilization Percentage`. An adapter's
-//!   load is its busiest engine (3D/Compute/Copy/VideoDecode), not their sum.
+//! - **Utilization**: `\GPU Engine(*)\Utilization Percentage`. Matching Task
+//!   Manager: readings are summed within an engine type first (concurrent
+//!   contributors - multiple processes on the same engine, or hardware
+//!   scheduling splitting one type across several `eng_N` queues - are
+//!   additive), each type's sum is clamped to 100, then an adapter's overall
+//!   load is the max across its engine-type sums (3D/Compute/Copy/
+//!   VideoDecode). It is NOT a flat max across every individual instance
+//!   regardless of type - that under-reports whenever load is spread across
+//!   concurrent same-type instances. See [`aggregate_engine_util`].
 //! - **VRAM in use**: `\GPU Adapter Memory(*)\Dedicated Usage`, which is
 //!   ADAPTER-WIDE. It is deliberately not the sum of the per-process
 //!   `\GPU Process Memory(*)\Dedicated Usage` values - that sum double-counts
@@ -53,7 +60,8 @@ pub struct ProcessGpuUsage {
 /// [`AdapterTable::build`] testable on any machine.
 #[derive(Debug, Clone, Default)]
 pub struct GpuTick {
-    /// Busiest engine per adapter, 0-100.
+    /// Per adapter: the max, across engine types, of each type's summed
+    /// same-type instances (see [`aggregate_engine_util`]), 0-100.
     pub util_pct: HashMap<AdapterLuid, f64>,
     /// Adapter-wide dedicated VRAM in use. An adapter absent from this map is
     /// unknown for this tick, never zero.
@@ -323,17 +331,19 @@ impl PdhGpuSource {
     fn read_tick(&self) -> Result<GpuTick, SourceError> {
         let mut tick = GpuTick::default();
         let mut util_by_pid: HashMap<u32, f64> = HashMap::new();
+        let mut engine_readings: Vec<(AdapterLuid, &str, f64)> = Vec::new();
 
         for (instance, counter) in &self.engine_counters {
             let Some(value) = PdhQuery::formatted_value(*counter)? else {
                 continue;
             };
             // GPU Engine 3D/Compute/Copy/VideoDecode instances each report
-            // 0-100; a physical adapter's overall load is its busiest engine.
-            if parse_gpu_engine_type(instance).is_some() {
+            // 0-100 for their own eng_N queue; folded into `tick.util_pct`
+            // below by `aggregate_engine_util` (sum same-type instances, then
+            // max across types).
+            if let Some(engine_type) = parse_gpu_engine_type(instance) {
                 if let Some(luid) = parse_gpu_luid(instance) {
-                    let entry = tick.util_pct.entry(luid).or_default();
-                    *entry = f64::max(*entry, value);
+                    engine_readings.push((luid, engine_type, value));
                 }
             }
             if let Some(pid) = parse_gpu_instance_pid(instance) {
@@ -341,6 +351,7 @@ impl PdhGpuSource {
                 *entry = (*entry + value).min(100.0);
             }
         }
+        tick.util_pct = aggregate_engine_util(engine_readings);
 
         let mut memory_by_pid: HashMap<u32, u64> = HashMap::new();
         for (instance, counter) in &self.memory_counters {
@@ -411,6 +422,34 @@ impl GpuSource for PdhGpuSource {
 /// PDH gave us something we cannot interpret, which is unknown - not zero.
 fn counter_bytes(value: f64) -> Option<u64> {
     (value >= 0.0 && value.is_finite()).then_some(value as u64)
+}
+
+/// Folds `(adapter, engine type, utilization)` readings into `GpuTick.util_pct`,
+/// matching Task Manager's two-step rule: sum readings sharing an engine type
+/// (concurrent contributors - multiple processes on the same engine, or
+/// hardware scheduling splitting one type across several `eng_N` queues - are
+/// additive), clamp each type's sum to 100, then take the max across an
+/// adapter's engine-type sums. The clamp exists because concurrent same-type
+/// queues can sum past 100 on some drivers: hardware scheduling splitting one
+/// engine across queues does not guarantee each queue's reported percentage
+/// is mutually exclusive.
+///
+/// Pure and PDH-free so the arithmetic is pinned directly against fixture
+/// data in the tests below, without a live GPU.
+fn aggregate_engine_util<'a>(
+    readings: impl IntoIterator<Item = (AdapterLuid, &'a str, f64)>,
+) -> HashMap<AdapterLuid, f64> {
+    let mut by_type: HashMap<(AdapterLuid, &'a str), f64> = HashMap::new();
+    for (luid, engine_type, value) in readings {
+        *by_type.entry((luid, engine_type)).or_default() += value;
+    }
+    let mut by_adapter: HashMap<AdapterLuid, f64> = HashMap::new();
+    for ((luid, _engine_type), sum) in by_type {
+        let clamped = sum.min(100.0);
+        let entry = by_adapter.entry(luid).or_default();
+        *entry = f64::max(*entry, clamped);
+    }
+    by_adapter
 }
 
 #[cfg(test)]
@@ -606,6 +645,67 @@ mod tests {
         assert_eq!(counter_bytes(f64::NAN), None);
         assert_eq!(counter_bytes(0.0), Some(0));
         assert_eq!(counter_bytes(3_786_506_240.0), Some(3_786_506_240));
+    }
+
+    /// Test 6b. Task Manager sums concurrent same-engine-type instances
+    /// before taking the max across engine types - the pre-fix flat max
+    /// across every instance regardless of type picks only the busiest
+    /// single contributor and under-reports whenever load is spread. Pinned
+    /// against the real fixture: pids 4820 and 9100 both land an instance on
+    /// the same adapter's `3D` engine, alongside each pid's own different
+    /// second engine type.
+    #[test]
+    fn same_type_engine_instances_sum_before_the_cross_type_max() {
+        use super::super::pdh::parse_instance_name;
+
+        let fixture =
+            include_str!("../../../tests/fixtures/resources/pdh_gpu_engine_instances.txt");
+        let instances: Vec<(AdapterLuid, &str)> = fixture
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let instance = parse_instance_name(line).expect("instance name present");
+                let luid = parse_gpu_luid(instance).expect("luid present");
+                let engine_type = parse_gpu_engine_type(instance).expect("engine type present");
+                (luid, engine_type)
+            })
+            .collect();
+        assert_eq!(
+            instances
+                .iter()
+                .map(|(luid, _)| *luid)
+                .collect::<HashSet<_>>()
+                .len(),
+            1,
+            "fixture's four instances all belong to one adapter"
+        );
+
+        // Fixture order: pid 4820 3D, pid 4820 VideoDecode, pid 9100 3D, pid
+        // 9100 Copy - synthetic utilisation values chosen so the 3D bucket's
+        // sum (55 + 60 = 115) both exceeds 100 (exercising the clamp) and
+        // exceeds every other type's sum (exercising the cross-type max).
+        let values = [55.0, 20.0, 60.0, 15.0];
+        let readings: Vec<(AdapterLuid, &str, f64)> = instances
+            .iter()
+            .zip(values)
+            .map(|(&(luid, engine_type), value)| (luid, engine_type, value))
+            .collect();
+
+        let result = aggregate_engine_util(readings);
+
+        let luid = instances[0].0;
+        // (a) + (c): the two pids' 3D readings sum (115) rather than max
+        // (60), clamped to 100.
+        // (b): the cross-type max still picks the largest type-sum, 100,
+        // over VideoDecode's 20 and Copy's 15.
+        assert_eq!(result.get(&luid), Some(&100.0));
+
+        // The pre-fix flat max across every instance regardless of type
+        // would have reported only the busiest single instance, 60 - the
+        // under-report this fix closes.
+        let flat_max = values.iter().copied().fold(0.0_f64, f64::max);
+        assert_eq!(flat_max, 60.0);
+        assert_ne!(result.get(&luid).copied(), Some(flat_max));
     }
 
     /// NVML detail lands on the adapter with the matching PCI id rather than

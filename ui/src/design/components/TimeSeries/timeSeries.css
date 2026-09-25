@@ -1,3 +1,13 @@
+/* Chart-plus-footer column: the footer renders BELOW `.au-time-series` (never nested inside it),
+ * with no fixed height of its own, so it always gets real, non-overlapping layout space instead
+ * of overflowing the fixed-height chart host the way uPlot's native legend table used to. */
+.au-time-series-root {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+}
+
 .au-time-series {
   width: 100%;
   font-family: "JetBrains Mono", ui-monospace, monospace;
@@ -13,7 +23,27 @@
   border-radius: 0.5rem;
 }
 
-.au-time-series .u-legend {
+.au-time-series__footer {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
   font-size: 0.75rem;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
   color: var(--au-color-text-secondary);
+}
+
+.au-time-series__legend-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.au-time-series__legend-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
 }

@@ -5,10 +5,23 @@
   padding: 16px;
 }
 
+.au-resources__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
 .au-resources__hud {
   display: flex;
   flex-wrap: wrap;
   gap: 16px;
+}
+
+.au-resources__ring-panel {
+  /* Tighter than `Panel`'s default 1rem so a 140px-wide ring card doesn't
+     balloon - opaque background is the point here, not extra chrome. */
+  padding: 8px;
 }
 
 .au-resources__ring {
@@ -67,23 +80,6 @@
   border: 0;
 }
 
-.au-resources__range-picker {
-  display: flex;
-  gap: 4px;
-}
-
-.au-resources__range-button {
-  background: none;
-  border: 1px solid var(--au-color-border-default);
-  color: inherit;
-  cursor: pointer;
-  padding: 2px 8px;
-}
-
-.au-resources__range-button--active {
-  background: var(--au-color-background-panel);
-}
-
 .au-resources__history {
   display: flex;
   flex-direction: column;
@@ -92,7 +88,7 @@
 
 .au-resources__history-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
   gap: 16px;
 }
 

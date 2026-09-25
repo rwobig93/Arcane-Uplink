@@ -46,4 +46,6 @@ pub const APP_COMMANDS: &[&str] = &[
     "widgets_set_mode",
     "widgets_set_settings",
     "widgets_set_keep_open",
+    "ui_storage_health",
+    "ui_storage_request_reset",
 ];

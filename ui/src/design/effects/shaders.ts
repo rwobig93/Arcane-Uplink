@@ -4,9 +4,8 @@
  * instead of per-component CSS `filter: blur()`), shared by every ambient
  * scene kind. The bloom shaders are copied (not imported) from
  * `spikes/webview-render/src/components/EffectsLayer.tsx`, which validated
- * this downscale-blur-upscale bloom pipeline against spike 0-2's
- * thresholds - see `temp/research/spike-0-2-results.md`. Scene-specific
- * shaders (sigil, hologram, ...) live under `scenes/`.
+ * this downscale-blur-upscale bloom pipeline against spike 0-2's thresholds.
+ * Scene-specific shaders (sigil, hologram, ...) live under `scenes/`.
  */
 
 export const brightPassFragment = /* glsl */ `

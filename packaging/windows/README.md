@@ -2,9 +2,8 @@
 
 Produces an unsigned NSIS installer for Arcane Uplink: the Tauri UI plus the
 `uplink-agent` Windows Service, with correct install/upgrade/uninstall
-lifecycle, ProgramData ACLs and ICMP firewall rules. See
-`temp/finished/4-1-windows-packaging-signing.md` (or `temp/todo/` if still
-in progress) for the full plan this implements.
+lifecycle, ProgramData ACLs and ICMP firewall rules. This implements the plan
+from item 4-1.
 
 ## WiX vs NSIS
 

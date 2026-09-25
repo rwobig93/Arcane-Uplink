@@ -44,6 +44,12 @@ export function StatCard({
         <div
           className="au-stat-card__value"
           style={statusColor ? { color: statusColor } : undefined}
+          // A long value is ellipsis-truncated (`statCard.css`) so it can
+          // never wrap and grow the card's height - the full value stays
+          // reachable via this native tooltip. Only set for string values;
+          // a non-string `ReactNode` has no reasonable string form (would
+          // otherwise render as `"[object Object]"`).
+          title={typeof value === "string" ? value : undefined}
         >
           {value ?? "—"}
           {unit && <span className="au-stat-card__unit">{unit}</span>}

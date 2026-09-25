@@ -17,6 +17,7 @@ mod tray;
 mod tray_settings;
 #[cfg(windows)]
 mod update_exit;
+mod webview_storage;
 mod webview_visibility;
 mod widgets;
 
@@ -27,6 +28,16 @@ use crate::hostlog::{host_log, HostLog};
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     HostLog::install("run");
+    let context = tauri::generate_context!();
+
+    // Before `Builder::build`, deliberately: `build` creates the windows
+    // declared in `tauri.conf.json`, and with them the WebView2 environment
+    // that opens - and then holds - the profile directory. A reset the user
+    // asked for on an earlier launch can only be applied while nothing has
+    // that directory open. See `webview_storage.rs` for the whole story.
+    let webview_storage =
+        webview_storage::WebviewStorage::open_before_first_webview(&context.config().identifier);
+
     let mut builder = tauri::Builder::default();
 
     // Single-instance must be registered before other plugins (per
@@ -47,7 +58,8 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .setup(|app| {
+        .setup(move |app| {
+            app.manage(webview_storage);
             #[cfg(desktop)]
             app.handle().plugin(tauri_plugin_autostart::init(
                 tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -84,8 +96,10 @@ pub fn run() {
             widgets::widgets_set_mode,
             widgets::widgets_set_settings,
             widgets::widgets_set_keep_open,
+            webview_storage::ui_storage_health,
+            webview_storage::ui_storage_request_reset,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(log_run_event);
 }

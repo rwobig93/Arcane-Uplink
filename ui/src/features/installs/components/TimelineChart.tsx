@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useTheme } from "../../../design";
 import type { generated } from "../../../app/ipc/pillars";
-import type { BucketSize, InstallBucket } from "../lib/buckets";
+import { nextBucketStart, type BucketSize, type InstallBucket } from "../lib/buckets";
 import "./timelineChart.css";
 
 type ReliabilityEvent = generated.installs.ReliabilityEvent;
@@ -127,6 +127,20 @@ export function TimelineChart({
     markersRef.current = { show: showReliability, events: reliabilityEvents };
   }, [showReliability, reliabilityEvents]);
 
+  /**
+   * Read live inside `setSelect` below (same pattern as `markersRef`) rather
+   * than closing over `buckets` directly - the construction effect this hook
+   * lives in only reruns on a domain/bucket-size change, not on every bucket
+   * count update, so a plain closure would read a stale array reference.
+   * Stale bucket *values* would be harmless here (only `start_unix_ms`
+   * matters, which cannot change for a stable domain/bucketSize), but this
+   * ref avoids relying on that invariant.
+   */
+  const bucketsRef = useRef<InstallBucket[]>(buckets);
+  useEffect(() => {
+    bucketsRef.current = buckets;
+  }, [buckets]);
+
   const xValues = useMemo(() => buckets.map((b) => b.start_unix_ms / 1000), [buckets]);
   const domainStart = xValues[0];
   const domainEnd = xValues[xValues.length - 1];
@@ -140,7 +154,16 @@ export function TimelineChart({
     if (!host || buckets.length === 0) return;
 
     const palette = paletteFromTheme(theme);
-    const barsBuilder = uPlot.paths.bars!({ size: [0.6, 100] });
+    // `align: 1` left-anchors each bar at its x-value (bucket start) instead
+    // of uPlot's default `align: 0` centring - confirmed against
+    // `uPlot.esm.js`'s `xShift` formula: `_align == _dirX` (both `1` under
+    // the default left-to-right x scale) resolves `xShift` to `0`, so a bar
+    // is drawn spanning `[xPos, xPos + barWid]`, matching each bucket's real
+    // `[start_unix_ms, nextBucketStart)` data window instead of straddling
+    // it. Companion to the `setSelect` bucket-snap below (14-12) - without
+    // this, bars would still be visually centred even though the selection
+    // now snaps to true bucket edges.
+    const barsBuilder = uPlot.paths.bars!({ size: [0.6, 100], align: 1 });
 
     const drawMarkers = (u: uPlot) => {
       const { show, events } = markersRef.current;
@@ -240,9 +263,35 @@ export function TimelineChart({
             }
             const startVal = u.posToVal(left, "x") * 1000;
             const endVal = u.posToVal(left + width, "x") * 1000;
+            const dragStart = Math.min(startVal, endVal);
+            const dragEnd = Math.max(startVal, endVal);
+            // Snap to real bucket boundaries (14-12 brush fix) rather than
+            // emitting the raw `posToVal` timestamps directly: a bar is
+            // drawn left-anchored at `bucket.start_unix_ms` (see `align: 1`
+            // above) and represents the data window
+            // `[start_unix_ms, nextBucketStart)`, so the selection a drag
+            // produces must be built from the same bucket boundaries the
+            // chart is already rendering, not an independent pixel-to-value
+            // conversion - that's what let this go wrong before (the pixel
+            // scale was always internally consistent, it just didn't line up
+            // with where bars were painted). Finds every bucket overlapping
+            // the drag's `[dragStart, dragEnd)` window and spans from the
+            // first overlapping bucket's start to the last overlapping
+            // bucket's end, so it can't drift from what's on screen
+            // regardless of bucket width.
+            const overlapping = bucketsRef.current.filter((bucket) => {
+              const bucketEnd = nextBucketStart(bucket.start_unix_ms, bucketSize);
+              return bucket.start_unix_ms < dragEnd && bucketEnd > dragStart;
+            });
+            if (overlapping.length === 0) {
+              setSelection(null);
+              return;
+            }
+            const firstBucket = overlapping[0]!;
+            const lastBucket = overlapping[overlapping.length - 1]!;
             setSelection({
-              start_unix_ms: Math.min(startVal, endVal),
-              end_unix_ms: Math.max(startVal, endVal),
+              start_unix_ms: firstBucket.start_unix_ms,
+              end_unix_ms: nextBucketStart(lastBucket.start_unix_ms, bucketSize),
             });
           },
         ],

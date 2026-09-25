@@ -1,26 +1,60 @@
 import type { WidgetTypeDefinition } from "../../registry/types";
+import { FULL_DEFAULT_TILE_IDS, resolveTileIds } from "../../lib/tiles";
 import { FullBody } from "./FullBody";
 import { FullSettingsEditor } from "./FullSettingsEditor";
 
+/** Each full tile's `min-width` in a 4px-gap flex row (`shared/tiles.css`). */
+const TILE_MIN_WIDTH = 72;
+const TILE_GAP = 4;
+/** The widget's own chrome (`.au-widget-host` padding, `.au-widget-frame`
+ * border, `.au-widget-frame__body` padding - 16px total per `widgets.css`). */
+const CHROME_WIDTH = 16;
+/** Small margin above the bare arithmetic result, kept from the original
+ * static derivation (`10 * 72 + 9 * 4 + 16 = 772`, rounded up to 780). */
+const WIDTH_MARGIN = 8;
+
 /**
- * `minSize` derivation: the default set is 8 static tiles
- * (`FULL_DEFAULT_TILE_IDS`) plus one per drive (`resolveTileIds`,
- * `includeDisks`); two drives is a realistic maximum for a desktop or
- * laptop (system + data drive), so 10 tiles. Each full tile has a 72px
- * `min-width` in a 4px-gap flex row (`shared/tiles.css`):
- * `10 * 72 + 9 * 4 = 756px` of tiles, plus the widget's own chrome
- * (`.au-widget-host` padding, `.au-widget-frame` border,
- * `.au-widget-frame__body` padding - 16px total per `widgets.css`) = 772px,
- * rounded up to 780px for a small margin. `defaultSize` is set to the same
- * value: a new widget starts at exactly its minimum rather than at a size
- * that would immediately get clamped up.
+ * `minWidthForTileCount`: the true minimum width for a full-strip widget
+ * showing exactly `count` tiles - `TILE_MIN_WIDTH` per tile, `TILE_GAP`
+ * between every pair, plus the fixed chrome and margin. Generalises the
+ * static 780px default (originally derived for a fixed 10-tile assumption:
+ * 8 static tiles + up to 2 drives) into a function of the widget's ACTUAL
+ * configured tile count, since a user can select more tiles than that
+ * assumption via the settings picker (`resolveTileIds`'s `tiles` override) -
+ * see `WidgetHost`'s `liveMinSize` call, which recomputes and pushes this
+ * live whenever the widget's settings change instead of only at creation.
  */
+export function minWidthForTileCount(count: number): number {
+  const tiles = Math.max(count, 0);
+  return tiles * TILE_MIN_WIDTH + Math.max(tiles - 1, 0) * TILE_GAP + CHROME_WIDTH + WIDTH_MARGIN;
+}
+
+const MIN_SIZE = { width: 780, height: 110 };
+
+/**
+ * `minSize`/`defaultSize` (the CREATE-time default, still correct for a
+ * brand-new widget at `FULL_DEFAULT_TILE_IDS` + up to 2 drives = 10 tiles,
+ * `minWidthForTileCount(10) === 780`) stay static; `liveMinSize` is the
+ * live-recompute path for a widget whose configured tile count has since
+ * grown past that assumption. `snapshot: null` is safe here even though
+ * `resolveTileIds` can add one tile per drive when disks are included: that
+ * branch is only reached for the untouched default (`settings.tiles ===
+ * null`), which the static `MIN_SIZE` already covers; an explicit `tiles`
+ * override (the case this exists to fix) is returned as-is, unaffected by
+ * the snapshot.
+ */
+function liveMinSize(settings: unknown): { width: number; height: number } {
+  const count = resolveTileIds(FULL_DEFAULT_TILE_IDS, settings, null, true).length;
+  return { width: minWidthForTileCount(count), height: MIN_SIZE.height };
+}
+
 export const widgetType: WidgetTypeDefinition = {
   kind: "full",
   label: "Full strip",
   description: "A horizontal strip of CPU, memory, GPU, network and drive tiles",
-  defaultSize: { width: 780, height: 110 },
-  minSize: { width: 780, height: 110 },
+  defaultSize: MIN_SIZE,
+  minSize: MIN_SIZE,
+  liveMinSize,
   defaultSettings: { tiles: null },
   order: 100,
   Body: FullBody,

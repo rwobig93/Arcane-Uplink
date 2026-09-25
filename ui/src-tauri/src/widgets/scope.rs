@@ -77,6 +77,11 @@ mod tests {
     ///   and always passes the window's existing y straight through.
     /// - `allow-set-size`: same toggle sets the window's width to the work
     ///   area's width, and restores the original size afterward.
+    /// - `allow-set-min-size` (item 14-18): a widget window pushes its own
+    ///   recomputed minimum size live (`WidgetHost`'s `liveMinSize`) whenever
+    ///   its own settings change or it reopens - the window constraining its
+    ///   own future resizes, the same self-geometry category as the grants
+    ///   above, never widget management (which stays behind `require_main`).
     /// - `core:event:allow-listen` / `allow-unlisten`: receiving the
     ///   `widgets://feed` snapshot broadcast.
     ///
@@ -91,6 +96,7 @@ mod tests {
         "core:window:allow-outer-size",
         "core:window:allow-set-position",
         "core:window:allow-set-size",
+        "core:window:allow-set-min-size",
         "core:event:allow-listen",
         "core:event:allow-unlisten",
     ];

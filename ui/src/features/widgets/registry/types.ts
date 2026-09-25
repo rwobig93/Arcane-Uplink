@@ -32,6 +32,24 @@ export interface WidgetTypeDefinition {
    * plain numbers on the widget's stored config, set once at creation.
    */
   minSize: { width: number; height: number };
+  /**
+   * Recomputes the live minimum from the widget's CURRENT `settings`, for
+   * kinds whose true floor depends on user-configured content rather than
+   * just the type's fixed default (e.g. a tile-based kind whose picker lets
+   * the user select more tiles than `minSize` was derived from - see
+   * `bodies/full/index.ts`/`bodies/compact-horizontal/index.ts`). Absent for
+   * kinds whose `minSize` is always correct as-is.
+   *
+   * `WidgetHost` calls this whenever the widget's own config (settings)
+   * changes - including right after the window opens, since a reopened
+   * widget's persisted settings can already exceed the assumption `minSize`
+   * was created from - and pushes the result live via `Window.setMinSize`,
+   * nudging the window's actual size up to it if needed (`setMinSize` only
+   * constrains future resizes, it does not grow an existing window). The
+   * result is never allowed to undercut `minSize` itself - only ever raises
+   * the floor, never lowers it below the type's own static default.
+   */
+  liveMinSize?: (settings: unknown) => { width: number; height: number };
   /** Initial `settings` for a new widget of this type. */
   defaultSettings: unknown;
   /** Lower sorts first in pickers. */

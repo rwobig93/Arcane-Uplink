@@ -20,6 +20,10 @@ use uplink_proto::resources::{
 
 use super::gpu::{GpuSource, PdhGpuSource};
 use super::pawnio::{PawnIoConfig, PawnIoTemperatureSource};
+use super::pdh::{
+    logical_disk_instance, CpuFrequencySource, DiskBusySource, PdhCpuFrequencySource,
+    PdhDiskBusySource,
+};
 use crate::error::SourceError;
 use crate::resources::common::{CounterRates, ResourceSampler};
 use crate::service::{BuildError, PillarBuildContext};
@@ -34,6 +38,8 @@ pub struct WindowsResourceSampler {
     disk_rates: CounterRates<CounterKey>,
     net_rates: CounterRates<CounterKey>,
     gpu: Option<Box<dyn GpuSource>>,
+    cpu_freq: Option<Box<dyn CpuFrequencySource>>,
+    disk_busy: Option<Box<dyn DiskBusySource>>,
     temps: PawnIoTemperatureSource,
 }
 
@@ -48,6 +54,19 @@ impl WindowsResourceSampler {
         let gpu = PdhGpuSource::open()
             .ok()
             .map(|source| Box::new(source) as Box<dyn GpuSource>);
+        // Same reasoning as GPU: a locked-down registry or an unreadable PDH
+        // counter set is a capability the sampler degrades from, never a
+        // hard build failure - `sample()` falls back to sysinfo's
+        // `Cpu::frequency()` for every tick when this is `None`.
+        let cpu_freq = PdhCpuFrequencySource::open()
+            .ok()
+            .map(|source| Box::new(source) as Box<dyn CpuFrequencySource>);
+        // Same reasoning again: the `\LogicalDisk(*)\% Idle Time` counter set
+        // can be absent or disabled, which costs disk busy-percent for the
+        // life of the process and nothing else.
+        let disk_busy = PdhDiskBusySource::open()
+            .ok()
+            .map(|source| Box::new(source) as Box<dyn DiskBusySource>);
         // Probed once: PawnIO absence/unsupported-CPU is a capability flag,
         // never a build failure, and re-probing every sample would be
         // wasted device/registry IO on every tick.
@@ -59,8 +78,53 @@ impl WindowsResourceSampler {
             disk_rates: CounterRates::new(),
             net_rates: CounterRates::new(),
             gpu,
+            cpu_freq,
+            disk_busy,
             temps,
         })
+    }
+
+    /// This tick's disk busy percent per [`logical_disk_instance`] key. An
+    /// absent source or a failed read means unknown for every disk (an empty
+    /// map, which leaves each `busy_pct` as `None`), never `0` - a zero here
+    /// would render as a genuinely idle disk.
+    fn disk_busy_pct(&mut self) -> HashMap<String, f64> {
+        let Some(source) = &mut self.disk_busy else {
+            return HashMap::new();
+        };
+        match source.sample() {
+            Ok(busy) => busy,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "disk busy PDH sample failed; reporting unknown"
+                );
+                HashMap::new()
+            }
+        }
+    }
+
+    /// `frequency_mhz` for this tick: the PDH-derived, Turbo-Boost-tracking
+    /// reading when available, falling back to sysinfo's static
+    /// `Cpu::frequency()` (first core) whenever the PDH source is absent, its
+    /// counter has nothing yet, or the read fails outright. Never `0` or a
+    /// fabricated number - unavailable is `None`.
+    fn frequency_mhz(&mut self) -> Option<u64> {
+        let sysinfo_fallback = self.system.cpus().first().map(|c| c.frequency());
+        let Some(source) = &mut self.cpu_freq else {
+            return sysinfo_fallback;
+        };
+        match source.sample() {
+            Ok(Some(mhz)) => Some(mhz),
+            Ok(None) => sysinfo_fallback,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "CPU frequency PDH sample failed; falling back to sysinfo"
+                );
+                sysinfo_fallback
+            }
+        }
     }
 
     fn capabilities(&self) -> ResourceCapabilities {
@@ -114,6 +178,7 @@ impl ResourceSampler for WindowsResourceSampler {
         }
 
         let ts = now_unix_ms();
+        let frequency_mhz = self.frequency_mhz();
 
         let cpu = CpuStats {
             total_pct: self.system.global_cpu_usage() as f64,
@@ -123,7 +188,7 @@ impl ResourceSampler for WindowsResourceSampler {
                 .iter()
                 .map(|c| c.cpu_usage() as f64)
                 .collect(),
-            frequency_mhz: self.system.cpus().first().map(|c| c.frequency()),
+            frequency_mhz,
         };
 
         let memory = MemoryStats {
@@ -134,6 +199,9 @@ impl ResourceSampler for WindowsResourceSampler {
             swap_used_bytes: self.system.used_swap(),
         };
 
+        // One PDH read for the whole tick, keyed by drive letter; correlated
+        // onto each sysinfo volume below.
+        let disk_busy = self.disk_busy_pct();
         let mut disks = Vec::new();
         for disk in self.disks.list() {
             let name = disk.name().to_string_lossy().to_string();
@@ -144,13 +212,19 @@ impl ResourceSampler for WindowsResourceSampler {
             let write_bps =
                 self.disk_rates
                     .update((name.clone(), "w"), usage.total_written_bytes, ts);
+            // Correlated on the mount point, NOT on `name`: sysinfo's Windows
+            // disk name is the volume label, which PDH knows nothing about.
+            let mount_point = disk.mount_point().to_string_lossy().to_string();
+            let busy_pct = logical_disk_instance(&mount_point)
+                .and_then(|instance| disk_busy.get(&instance).copied());
             disks.push(DiskStats {
-                mount_point: Some(disk.mount_point().to_string_lossy().to_string()),
+                mount_point: Some(mount_point),
                 total_bytes: disk.total_space(),
                 used_bytes: disk.total_space().saturating_sub(disk.available_space()),
                 read_bps,
                 write_bps,
                 smart: None,
+                busy_pct,
                 name,
             });
         }
@@ -320,6 +394,18 @@ mod tests {
     }
 
     fn sampler_with_gpu(gpu: Option<Box<dyn GpuSource>>) -> WindowsResourceSampler {
+        sampler_with(gpu, None, None)
+    }
+
+    fn sampler_with_disk_busy(disk_busy: Box<dyn DiskBusySource>) -> WindowsResourceSampler {
+        sampler_with(None, None, Some(disk_busy))
+    }
+
+    fn sampler_with(
+        gpu: Option<Box<dyn GpuSource>>,
+        cpu_freq: Option<Box<dyn CpuFrequencySource>>,
+        disk_busy: Option<Box<dyn DiskBusySource>>,
+    ) -> WindowsResourceSampler {
         WindowsResourceSampler {
             system: System::new(),
             disks: Disks::new(),
@@ -327,6 +413,8 @@ mod tests {
             disk_rates: CounterRates::new(),
             net_rates: CounterRates::new(),
             gpu,
+            cpu_freq,
+            disk_busy,
             temps: PawnIoTemperatureSource::from_status(PawnIoStatus::NotInstalled),
         }
     }
@@ -396,6 +484,246 @@ mod tests {
         fn has_known_adapters(&self) -> bool {
             !self.adapters.is_empty()
         }
+    }
+
+    /// A scripted CPU-frequency source - same purpose as [`FakeGpuSource`]:
+    /// drives `sample()`'s fallback-to-sysinfo path (Decision 5) without a
+    /// live PDH session or a real registry read.
+    struct FakeCpuFrequencySource {
+        result: Result<Option<u64>, SourceError>,
+    }
+
+    impl FakeCpuFrequencySource {
+        fn reporting(mhz: u64) -> Self {
+            Self {
+                result: Ok(Some(mhz)),
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                result: Err(pdh_error()),
+            }
+        }
+
+        fn no_data_yet() -> Self {
+            Self { result: Ok(None) }
+        }
+    }
+
+    impl CpuFrequencySource for FakeCpuFrequencySource {
+        fn sample(&mut self) -> Result<Option<u64>, SourceError> {
+            match &self.result {
+                Ok(value) => Ok(*value),
+                Err(_) => Err(pdh_error()),
+            }
+        }
+    }
+
+    /// A scripted disk-busy source - same purpose as [`FakeGpuSource`]:
+    /// drives the sampler's instance-to-volume correlation and its
+    /// unknown-on-failure path without a live PDH session.
+    struct FakeDiskBusySource {
+        result: Result<HashMap<String, f64>, SourceError>,
+    }
+
+    impl FakeDiskBusySource {
+        fn reporting(busy: HashMap<String, f64>) -> Self {
+            Self { result: Ok(busy) }
+        }
+
+        fn failing() -> Self {
+            Self {
+                result: Err(pdh_error()),
+            }
+        }
+    }
+
+    impl DiskBusySource for FakeDiskBusySource {
+        fn sample(&mut self) -> Result<HashMap<String, f64>, SourceError> {
+            match &self.result {
+                Ok(busy) => Ok(busy.clone()),
+                Err(_) => Err(pdh_error()),
+            }
+        }
+    }
+
+    /// The system drive, as sysinfo reports it on the running machine -
+    /// the real identity this item's correlation has to land on.
+    fn system_drive_mount_point() -> String {
+        let mut disks = Disks::new();
+        disks.refresh_specifics(true, DiskRefreshKind::everything());
+        disks
+            .list()
+            .iter()
+            .map(|disk| disk.mount_point().to_string_lossy().to_string())
+            .find(|mount_point| logical_disk_instance(mount_point).as_deref() == Some("C:"))
+            .expect("a C: volume on the running machine")
+    }
+
+    /// The correlation this item deliberately reintroduces, exercised
+    /// against the running machine's real disk list: a `LogicalDisk`
+    /// instance lands on the volume it names, and only that one. sysinfo's
+    /// Windows `Disk::name()` is the volume LABEL, so keying on it would put
+    /// the number on the wrong disk (or on none at all, on an unlabelled
+    /// volume) - the mount point is what ties the two together.
+    #[test]
+    fn disk_busy_lands_on_the_volume_its_logical_disk_instance_names() {
+        let mount_point = system_drive_mount_point();
+        let mut sampler = sampler_with_disk_busy(Box::new(FakeDiskBusySource::reporting(
+            HashMap::from([("C:".to_string(), 42.0)]),
+        )));
+
+        let snapshot = sampler
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot");
+
+        let system_drive = snapshot
+            .disks
+            .iter()
+            .find(|disk| disk.mount_point.as_deref() == Some(mount_point.as_str()))
+            .expect("system drive listed");
+        assert_eq!(system_drive.busy_pct, Some(42.0));
+        // Every other volume was not named by the source, so it is unknown -
+        // it must not inherit C:'s number.
+        for disk in &snapshot.disks {
+            if disk.mount_point.as_deref() != Some(mount_point.as_str()) {
+                assert_eq!(disk.busy_pct, None, "{:?}", disk.mount_point);
+            }
+        }
+    }
+
+    /// A failed PDH read (or a machine whose `% Idle Time` counter set never
+    /// populates - thin-provisioned or network-backed virtual disks) is
+    /// unknown for every disk, never `0`. A zero would render as a genuinely
+    /// idle disk and would be persisted as a real sample.
+    #[test]
+    fn a_failed_disk_busy_tick_leaves_every_disk_unknown_not_zero() {
+        let mut failing = sampler_with_disk_busy(Box::new(FakeDiskBusySource::failing()));
+        let mut absent = sampler_with(None, None, None);
+
+        let with_failure = failing
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot");
+        let without_source = absent
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot");
+
+        assert!(!with_failure.disks.is_empty(), "no disks to assert against");
+        assert!(with_failure.disks.iter().all(|d| d.busy_pct.is_none()));
+        assert!(without_source.disks.iter().all(|d| d.busy_pct.is_none()));
+    }
+
+    /// The end-to-end half of the correlation, on the running machine: a real
+    /// PDH session's `LogicalDisk` instances landing on the real sysinfo
+    /// volume list. The fixture-driven tests above can only prove the
+    /// arithmetic and the key normalisation; this proves PDH's instance
+    /// naming and sysinfo's mount points actually meet.
+    ///
+    /// `#[ignore]`d by default - it opens a live PDH session and sleeps a
+    /// tick. Run with
+    /// `cargo test -p uplink-collectors --lib -- --ignored disk_busy`.
+    #[test]
+    #[ignore = "opens a live PDH session and sleeps a tick; run with --ignored"]
+    fn live_disk_busy_reaches_the_snapshot_for_a_real_volume() {
+        let ctx = PillarBuildContext::in_memory(uplink_core::collector::PrivilegeMode::Degraded);
+        let mut sampler = WindowsResourceSampler::new(&ctx).expect("sampler");
+
+        // First tick only baselines the timer counters.
+        sampler
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let snapshot = sampler
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot");
+
+        let drive_letter_volumes: Vec<_> = snapshot
+            .disks
+            .iter()
+            .filter(|disk| {
+                disk.mount_point
+                    .as_deref()
+                    .and_then(logical_disk_instance)
+                    .is_some()
+            })
+            .collect();
+        assert!(
+            !drive_letter_volumes.is_empty(),
+            "no drive-letter volumes to correlate against"
+        );
+        for disk in &drive_letter_volumes {
+            let pct = disk
+                .busy_pct
+                .unwrap_or_else(|| panic!("{:?} got no busy percent", disk.mount_point));
+            assert!(
+                (0.0..=100.0).contains(&pct),
+                "{:?} -> {pct}",
+                disk.mount_point
+            );
+        }
+        eprintln!(
+            "live disk busy: {:?}",
+            drive_letter_volumes
+                .iter()
+                .map(|d| (d.mount_point.clone(), d.busy_pct))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The PDH-derived reading, once available, is what reaches
+    /// `CpuStats::frequency_mhz` - not sysinfo's static value.
+    #[test]
+    fn cpu_frequency_uses_the_pdh_derived_reading_when_available() {
+        let mut sampler = sampler_with(
+            None,
+            Some(Box::new(FakeCpuFrequencySource::reporting(5_368))),
+            None,
+        );
+
+        let snapshot = sampler
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot");
+
+        assert_eq!(snapshot.cpu.frequency_mhz, Some(5_368));
+    }
+
+    /// Decision 5: a failed PDH/registry read must yield the existing
+    /// sysinfo value, never `0`/`None` - proven by comparing against a
+    /// sampler with no CPU-frequency source at all, which takes the same
+    /// fallback path.
+    #[test]
+    fn cpu_frequency_falls_back_to_sysinfo_when_the_pdh_source_fails() {
+        let mut without_source = sampler_with(None, None, None);
+        let mut with_failing_source = sampler_with(
+            None,
+            Some(Box::new(FakeCpuFrequencySource::failing())),
+            None,
+        );
+        let mut with_no_data_yet = sampler_with(
+            None,
+            Some(Box::new(FakeCpuFrequencySource::no_data_yet())),
+            None,
+        );
+
+        let expected = without_source
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot")
+            .cpu
+            .frequency_mhz;
+        let failing = with_failing_source
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot")
+            .cpu
+            .frequency_mhz;
+        let no_data_yet = with_no_data_yet
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot")
+            .cpu
+            .frequency_mhz;
+
+        assert_eq!(failing, expected);
+        assert_eq!(no_data_yet, expected);
     }
 
     /// Test 7. Per-process GPU usage still reaches the process table, so the

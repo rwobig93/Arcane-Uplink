@@ -79,6 +79,7 @@ describe("CompactHorizontalBody", () => {
     expect(screen.getByText("CPU")).toBeInTheDocument();
     expect(screen.getByText("Memory")).toBeInTheDocument();
     expect(screen.getByText("Network In")).toBeInTheDocument();
-    expect(screen.queryByText("C:\\")).toBeNull();
+    expect(screen.queryByText("C:\\ (I/O)")).toBeNull();
+    expect(screen.queryByText("C:\\ (space)")).toBeNull();
   });
 });

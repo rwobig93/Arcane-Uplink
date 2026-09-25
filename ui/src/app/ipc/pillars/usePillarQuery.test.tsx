@@ -44,6 +44,7 @@ describe("usePillarQuery", () => {
     });
     const { result } = renderSettingsQuery();
     expect(result.current.loading).toBe(true);
+    expect(result.current.receivedAtMs).toBeNull();
     await waitFor(() =>
       expect(result.current).toMatchObject({
         loading: false,
@@ -53,6 +54,10 @@ describe("usePillarQuery", () => {
         source: "fallback",
       }),
     );
+    // Stamped from TanStack Query's own `dataUpdatedAt` (Decision 4), not a
+    // second `Date.now()` call - just needs to be a real, recent timestamp.
+    expect(result.current.receivedAtMs).not.toBeNull();
+    expect(result.current.receivedAtMs).toBeLessThanOrEqual(Date.now());
     expect(calls).toEqual([
       { cmd: "pillar_request", args: { pillar: "resources", command: { Read: "Settings" } } },
     ]);
@@ -76,6 +81,8 @@ describe("usePillarQuery", () => {
         source: null,
       }),
     );
+    // No data received means no receive time, same as `data`/`source`.
+    expect(result.current.receivedAtMs).toBeNull();
   });
 
   it("exposes typed bridge errors", async () => {

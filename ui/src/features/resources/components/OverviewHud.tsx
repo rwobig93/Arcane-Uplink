@@ -1,7 +1,7 @@
 import { memo, useCallback, useMemo } from "react";
 import type uPlot from "uplot";
 
-import { Gauge, TimeSeries } from "../../../design";
+import { Gauge, Panel, TimeSeries } from "../../../design";
 import type { generated } from "../../../app/ipc/pillars";
 import { useSeededSparkline } from "../hooks/useSeededSparkline";
 import type { SparklinePoint } from "../hooks/useSparklineBuffer";
@@ -68,21 +68,23 @@ function ResourceRingImpl({ spec }: { spec: RingSpec }) {
     toValue: spec.toValue,
   });
   return (
-    <div className="au-resources__ring">
-      <Gauge
-        value={spec.value ?? 0}
-        label={spec.label}
-        status={spec.status}
-        loading={spec.value === null}
-      />
-      <TimeSeries
-        data={sparklineData(buffer)}
-        series={[{ label: spec.label }]}
-        height={40}
-        empty={buffer.length < 2}
-        emptyMessage=""
-      />
-    </div>
+    <Panel className="au-resources__ring-panel">
+      <div className="au-resources__ring">
+        <Gauge
+          value={spec.value ?? 0}
+          label={spec.label}
+          status={spec.status}
+          loading={spec.value === null}
+        />
+        <TimeSeries
+          data={sparklineData(buffer)}
+          series={[{ label: spec.label }]}
+          height={40}
+          empty={buffer.length < 2}
+          emptyMessage=""
+        />
+      </div>
+    </Panel>
   );
 }
 

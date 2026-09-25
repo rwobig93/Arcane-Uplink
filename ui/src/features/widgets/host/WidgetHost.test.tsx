@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { generated } from "../../../app/ipc/pillars";
 import { standaloneRoutes } from "../../../app/routes";
+import { minWidthForTileCount } from "../bodies/full";
 import type { WidgetFeedMessage, WidgetView } from "../lib/types";
 import { EVENT_WIDGET_FEED } from "../lib/widgetsClient";
 
@@ -236,5 +237,66 @@ describe("WidgetHost", () => {
     mockHost({ widget: { ...WIDGET, kind: "from-the-future" } });
     renderHost();
     expect(await screen.findByText('Unknown widget type "from-the-future"')).toBeInTheDocument();
+  });
+
+  describe("live minimum size (item 14-18)", () => {
+    /** Records every IPC call (command and raw args) the window chrome makes. */
+    function mockLiveMinSizeHost(options: {
+      settings: unknown;
+      outerSize: { width: number; height: number };
+    }) {
+      const calls: Array<{ cmd: string; args: unknown }> = [];
+      mockIPC(
+        (cmd, args) => {
+          calls.push({ cmd, args });
+          if (cmd === "widget_get") {
+            return { ...WIDGET, kind: "full", settings: options.settings };
+          }
+          if (cmd === "widgets_feed_latest") return [];
+          if (cmd === "plugin:window|scale_factor") return 1;
+          if (cmd === "plugin:window|outer_size") return options.outerSize;
+          return null;
+        },
+        { shouldMockEvents: true },
+      );
+      return calls;
+    }
+
+    function setMinSizeWidth(calls: Array<{ cmd: string; args: unknown }>): number | undefined {
+      const call = calls.find((c) => c.cmd === "plugin:window|set_min_size");
+      const args = call?.args as { value: { size: { width: number } } } | undefined;
+      return args?.value.size.width;
+    }
+
+    it("pushes a recomputed minimum once the widget's settings need more than the static floor", async () => {
+      const tiles = Array.from({ length: 12 }, (_, i) => `tile-${i}`);
+      const calls = mockLiveMinSizeHost({
+        settings: { tiles },
+        outerSize: { width: 320, height: 64 },
+      });
+      renderHost();
+
+      await vi.waitFor(() => expect(setMinSizeWidth(calls)).toBe(minWidthForTileCount(12)));
+      // The mocked current width (320) is below the new floor - nudged up
+      // via `set_size` too, since `set_min_size` alone never grows an
+      // already-open window.
+      await vi.waitFor(() =>
+        expect(calls.some((c) => c.cmd === "plugin:window|set_size")).toBe(true),
+      );
+    });
+
+    it("never pushes a minimum smaller than the type's own static floor", async () => {
+      // Untouched default settings: `resolveTileIds` falls back to
+      // `FULL_DEFAULT_TILE_IDS` (8 tiles, no snapshot to add drives from),
+      // which recomputes smaller than the static 780px `minSize` - the
+      // static floor must win.
+      const calls = mockLiveMinSizeHost({
+        settings: { tiles: null },
+        outerSize: { width: 780, height: 110 },
+      });
+      renderHost();
+
+      await vi.waitFor(() => expect(setMinSizeWidth(calls)).toBe(780));
+    });
   });
 });

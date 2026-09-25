@@ -32,6 +32,27 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 - Every adapter's PDH instance reports as `phys_0`, so keying adapters on that index merges distinct GPUs (a discrete card and the Microsoft Basic Render Driver were being summed). Key on the DXGI LUID and drop `DXGI_ADAPTER_FLAG_SOFTWARE` adapters.
 - `PDH_INVALID_DATA` on a counter with no data yet is routine on the first tick and whenever an instance appears mid-window. Treating any non-success status as a hard error fails the whole tick.
 
+## systemd / dpkg / rpm packaging
+- `systemctl try-restart` is documented as a no-op on an INACTIVE unit, so it cannot resurrect a service something already stopped. deb order on upgrade is old `prerm` -> unpack -> new `postinst configure`, so a `try-restart` in `postinst` only works if `prerm` stops the unit ONLY on `remove` (that is what `dh_installsystemd` generates at compat 10+; dpkg replaces files by `rename(2)`, so a running process safely keeps its old inode). rpm order on upgrade, verified with `rpm -Uvv` on a real 1.0.0 -> 2.0.0 upgrade, is new `%post` -> old `%preun` -> old `%postun`, so a restart in `%post` gets undone by the old `%preun`; the restart belongs in `%postun` behind `[ "$1" -ge 1 ]` (`%systemd_postun_with_restart`'s slot) and `%preun` should stop only when `$1 = 0`.
+
+## Docker systemd test containers
+- `debian:*` and `ubuntu:*` images ship NO `/sbin/init` (verified: `docker run --rm debian:13 ls /sbin/init` -> No such file), so a harness that exec's it as PID 1 can never boot. Also, `set -o pipefail` combined with `docker exec ... | grep -q` kills `docker exec` with SIGPIPE (exit 141), so readiness probes silently never succeed. On Git Bash, `MSYS_NO_PATHCONV` must be exported at FILE scope - setting it inside a function invoked via `$(...)` does not prevent docker path rewriting.
+
+## React 19 / testing
+- `React.Profiler`'s `onRender` fires for every commit that reaches its position in the tree EVEN WHEN a `React.memo` descendant bails out, so it is not a valid "did this child re-render" signal in a `rerender()` test. Use a spy on a hook the child itself calls (this repo spies on `useTheme` via its source module `design/theme/ThemeContext`, not the `design` barrel, because `Gauge`/`Panel` import it directly).
+
+## React memoisation with IPC snapshots
+- Snapshots arrive over Tauri `Channel`/`invoke` as a fresh JS object graph every tick, so EVERY nested array/object is a new reference each tick and a plain `React.memo(Component)` is a guaranteed no-op - it needs a custom value-comparing comparator or primitive props.
+
+## pnpm 10 on this Windows host
+- `pnpm --dir ui <cmd>` (space form) fails with `ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL Command "ui" not found`; the equals form `pnpm --dir=ui <cmd>` works. Run it from the repo root - `cd ui` plus `--dir=ui` resolves to `ui/ui` and errors ENOENT.
+
+## git line endings
+- With `core.autocrlf=true` and index blobs already LF, `git status` can report ~1000 entries that are STAT-dirty only, not content changes - `git diff --name-only` (content-level) is the real number, and `git update-index --refresh` clears the noise non-destructively. Vite/Rollup content hashes can contain `-` (real example in this repo: `connectionStatus-C2R2G-kW.js`), so any regex parsing a chunk base name must allow it.
+
+## Tauri window visibility
+- Starting the main window `visible: false` in `tauri.conf.json` and revealing it explicitly in setup is the only flash-free way to support a start-hidden mode, but nothing ties the config to the reveal call - delete the call and the app is permanently invisible while every test still passes, so the pairing needs its own test.
+
 ## Misc
 - rAF frame gating: comparing `now - last >= 1000 / maxFps` is a knife edge - at 240 Hz four vsyncs is bit-for-bit `1000/60`, and on a 60 Hz panel timestamps can land a hundredth of a millisecond under budget, halving the loop to 30 fps. Allow a small tolerance (this repo uses 1 ms, well under a quarter vsync at 240 Hz).
 - `eslint-plugin-react-hooks@7`'s `react-hooks/refs` and `react-hooks/immutability` rules reject passing a ref through `cloneElement` or a render prop. A component needing a measured trigger must own the element it puts `ref` on (why `Tooltip` wraps its child in its own span).

@@ -52,6 +52,11 @@ const MAIN_ONLY_COMMANDS: &[&str] = &[
     "widgets_remove",
     "widgets_set_settings",
     "pillar_unsubscribe",
+    // Item 14-19: rebuilding the shared WebView2 preference store is a
+    // destructive, main-window-only gesture. A widget window shares that
+    // profile and must have no way to wipe it, or to inspect it.
+    "ui_storage_health",
+    "ui_storage_request_reset",
 ];
 
 const MAIN_LABEL: &str = "main";
@@ -84,6 +89,7 @@ const WIDGET_ALLOWED_PLUGIN_COMMANDS: &[&str] = &[
     "plugin:window|current_monitor",
     "plugin:window|outer_position",
     "plugin:window|outer_size",
+    "plugin:window|set_min_size",
     "plugin:window|set_position",
     "plugin:window|set_size",
     "plugin:window|start_dragging",

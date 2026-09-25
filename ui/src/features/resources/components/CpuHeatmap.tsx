@@ -1,7 +1,9 @@
 import { memo } from "react";
 
-import { Panel, useTheme } from "../../../design";
+import { Disclosure, useTheme } from "../../../design";
 import { heatmapColor, heatmapTextColor } from "../lib/heatmapColor";
+import { useHistoryGroupsStore } from "../lib/resourcesHistoryStore";
+import { CPU_CORES_SUBGROUP_ID } from "../lib/seriesGroups";
 
 export interface CpuHeatmapProps {
   /** `null` while the live snapshot hasn't reported per-core data yet. */
@@ -22,9 +24,17 @@ function CpuHeatmapComponent({ perCorePct }: CpuHeatmapProps) {
     warning: theme.colors.status.warning,
     danger: theme.colors.status.danger,
   };
+  // Shared with `HistoryView`'s CPU-group "Cores" `Disclosure` (item 14-11 Decision 3) - same id,
+  // same store, so the open/closed choice is consistent whichever Resources tab reaches it.
+  const open = useHistoryGroupsStore((s) => s.openOverrides[CPU_CORES_SUBGROUP_ID] ?? false);
+  const setOpen = useHistoryGroupsStore((s) => s.setOpen);
 
   return (
-    <Panel title="Per-core load">
+    <Disclosure
+      title="Per-core load"
+      open={open}
+      onToggle={(next) => setOpen(CPU_CORES_SUBGROUP_ID, next)}
+    >
       <div className="au-resources__heatmap">
         {perCorePct === null ? (
           <p className="au-resources__heatmap-empty">Loading per-core data...</p>
@@ -55,7 +65,7 @@ function CpuHeatmapComponent({ perCorePct }: CpuHeatmapProps) {
           </div>
         )}
       </div>
-    </Panel>
+    </Disclosure>
   );
 }
 

@@ -40,7 +40,7 @@ function findCycleEntries(processes: ProcessStats[]): Set<number> {
 
 /**
  * Builds a process tree from flat `ProcessStats` via `ppid` (per
- * `temp/finished/2-13-phase3-backend-gaps.md`). Orphans - `ppid` is `null`
+ * item 2-13). Orphans - `ppid` is `null`
  * or points at a pid outside the current snapshot (the parent already
  * exited, or was excluded by a `Processes` request's `limit`) - become
  * roots, never dropped. Cycles are broken by `findCycleEntries` so bad data

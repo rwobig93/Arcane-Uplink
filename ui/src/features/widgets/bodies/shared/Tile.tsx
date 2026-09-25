@@ -20,19 +20,34 @@ export interface TileProps {
   size: "full" | "compact";
   /** This tile's share of the host's history seed, or `null` when none was seeded. */
   seed?: SparklineSeed | null;
+  /** The widget's `TileWidgetSettings.chartScale` - `undefined`/`"absolute"` keeps a percent-shaped
+   * tile pinned to 0-100 (see `percentYRange`), `"dynamic"` auto-scales even a percent tile. */
+  chartScale?: "dynamic" | "absolute";
 }
 
 /** Matches 6-9's `OverviewHud` ring window, and the window the host seeds (`seed.rs`). */
 const SPARKLINE_WINDOW_MS = 5 * 60_000;
 
 /** Pins the sparkline's y-axis to 0-100 for percentage tiles (cpu/memory/gpu load, GPU VRAM,
- * disk usage) - see `TimeSeries`'s `yRange` doc comment for why. `TileValue` carries no `unit`
+ * disk usage/I-O) - see `TimeSeries`'s `yRange` doc comment for why. `TileValue` carries no `unit`
  * field to key off of, so this reads the one signal `tiles.ts` already guarantees is unique to
  * its `percent()` formatter: the `%` suffix on `value`. That's narrower than mirroring `tiles.ts`'s
  * id list here, and it never drifts out of sync with it. */
 const PERCENT_Y_RANGE: [number, number] = [0, 100];
 
-function percentYRange(tile: TileValue): [number, number] | undefined {
+/**
+ * `chartScale` (14-15) overrides this for percent-shaped tiles: `"dynamic"` auto-scales even a
+ * percent tile (`undefined`), regardless of shape. Everything else - `undefined` or `"absolute"` -
+ * is today's original behaviour: pin percent-shaped tiles to `[0, 100]`, auto-scale the rest.
+ * `"absolute"` is deliberately the default-equivalent, not `"dynamic"` - today's percent tiles are
+ * already pinned, so `"dynamic"` is the new opt-in, not the no-op (see the plan's Decision 3/Step 5
+ * correction - easy to get backwards from a naive reading of the two names).
+ */
+function percentYRange(
+  tile: TileValue,
+  chartScale: "dynamic" | "absolute" | undefined,
+): [number, number] | undefined {
+  if (chartScale === "dynamic") return undefined;
   return tile.value.endsWith("%") ? PERCENT_Y_RANGE : undefined;
 }
 
@@ -41,7 +56,7 @@ function percentYRange(tile: TileValue): [number, number] | undefined {
  * the current value below. Reused by every layout (full strip, compact horizontal/vertical)
  * rather than copied per type - see `TileStrip`.
  */
-export function Tile({ tile, ts, size, seed = null }: TileProps) {
+export function Tile({ tile, ts, size, seed = null, chartScale }: TileProps) {
   const sample = useMemo<SparklineSample | null>(
     () => (tile.raw === null || ts === null ? null : { ts, value: tile.raw }),
     [tile.raw, ts],
@@ -67,7 +82,7 @@ export function Tile({ tile, ts, size, seed = null }: TileProps) {
           data={sparkline.data}
           series={series}
           height={size === "full" ? 32 : 18}
-          yRange={percentYRange(tile)}
+          yRange={percentYRange(tile, chartScale)}
           empty={sparkline.length < 2}
           emptyMessage=""
         />

@@ -52,9 +52,9 @@ export function ThemeSection() {
             ))}
         </select>
         <p className="au-settings-hint">
-          Auto adjusts automatically based on measured frame rate (see
-          `temp/research/spike-0-2-results.md`). Choosing a tier here only sets the starting point -
-          the app can still step down for performance, and back up once it holds steady.
+          Auto adjusts quality based on measured frame rate. Choosing a tier here only sets the
+          starting point - the app can still step down for performance, and back up once it holds
+          steady.
         </p>
       </div>
     </Panel>

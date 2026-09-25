@@ -9,11 +9,15 @@ type AppTraffic = generated.network.AppTraffic;
 type TargetStatus = generated.reachability.TargetStatus;
 type TargetState = generated.reachability.TargetState;
 
-const IDLE: Pick<PillarState<unknown>, "loading" | "error" | "degraded" | "source"> = {
+const IDLE: Pick<
+  PillarState<unknown>,
+  "loading" | "error" | "degraded" | "source" | "receivedAtMs"
+> = {
   loading: false,
   error: null,
   degraded: null,
   source: "agent",
+  receivedAtMs: null,
 };
 
 function state<T>(data: T | null, overrides: Partial<PillarState<T>> = {}): PillarState<T> {

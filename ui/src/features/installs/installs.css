@@ -41,23 +41,6 @@
   margin-bottom: 12px;
 }
 
-.au-installs__range-picker {
-  display: flex;
-  gap: 4px;
-}
-
-.au-installs__range-button {
-  background: none;
-  border: 1px solid var(--au-color-border-default);
-  color: inherit;
-  cursor: pointer;
-  padding: 2px 8px;
-}
-
-.au-installs__range-button--active {
-  background: var(--au-color-background-panel);
-}
-
 .au-installs__reliability-note {
   color: var(--au-color-text-muted);
   font-size: 0.85em;
@@ -111,4 +94,26 @@
 .au-installs__version-diff {
   font-family: var(--au-font-mono, monospace);
   font-size: 0.9em;
+}
+
+.au-installs__page-skeleton,
+.au-installs__inventory-skeleton,
+.au-installs__timeline-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.au-installs__inventory-skeleton-row {
+  display: flex;
+  gap: 12px;
+}
+
+.au-installs__inventory-skeleton-row > * {
+  flex: 1;
+}
+
+.au-installs__page-skeleton-tabs {
+  display: flex;
+  gap: 8px;
 }

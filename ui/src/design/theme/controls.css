@@ -3,9 +3,27 @@
  * here targets bare HTML elements - `button`, `input`, `select`, `textarea`,
  * `a` - because the design system has no Button/Select/Input components yet
  * and about 137 raw controls across the features rely on browser defaults.
- * Scoped under `.au-theme-root` (mirroring `base.css`) and read only from
- * `--au-color-*` custom properties, never a hardcoded colour, so this file
- * stays theme-agnostic and themes.ts stays the single source of truth.
+ * Reads only from `--au-color-*` custom properties, never a hardcoded
+ * colour, so this file stays theme-agnostic and themes.ts stays the single
+ * source of truth.
+ *
+ * Plan item 14-20: these rules used to be scoped `.au-theme-root button`
+ * etc (mirroring `base.css`), but `Modal`/`Tooltip`/`ToastProvider` all
+ * `createPortal(..., document.body)`, which makes their content a *sibling*
+ * of `.au-theme-root`, not a descendant - so the ancestor-scoped selectors
+ * structurally could never match a portalled input/select/button/scrollbar,
+ * regardless of where the `--au-color-*` custom properties lived (14-1
+ * fixed the properties; this is the selector half of the same bug).
+ * `ThemeProvider` mirrors every `--au-color-*` var onto
+ * `document.documentElement` and there is exactly one `ThemeProvider` per
+ * document (the widget host mounts its own in a separate webview - see
+ * `WidgetHost.tsx`), and `index.html` has no content outside `#root`/its
+ * portals (no iframes, no embedded third-party editors) - so every control
+ * in a document is app-owned. These selectors are therefore intentionally
+ * left unscoped (global element selectors) rather than widened to
+ * `:where(.au-theme-root, .au-portal-root)`, which would need a new portal
+ * wrapper class threaded through `Modal`/`Tooltip`/`Toast` for the sole
+ * purpose of a redundant ancestor check that can never fail in this app.
  */
 
 /* ---------- Buttons ---------- */
@@ -14,8 +32,8 @@
  * actions - see TargetFormModal, ChannelForm, QuietHoursSection, RuleEditor.
  * `.au-btn--primary`/`.au-btn--danger` are opt-in classes new call sites (or
  * a future Button component) can add for the same treatment outside a form. */
-.au-theme-root button,
-.au-theme-root .au-btn {
+button,
+.au-btn {
   font-family: "Inter", "Segoe UI", system-ui, sans-serif;
   font-size: 0.875rem;
   font-weight: 600;
@@ -32,45 +50,45 @@
     filter 150ms ease;
 }
 
-.au-theme-root button:hover:not(:disabled),
-.au-theme-root .au-btn:hover:not([aria-disabled="true"]) {
+button:hover:not(:disabled),
+.au-btn:hover:not([aria-disabled="true"]) {
   border-color: var(--au-color-border-strong);
   background: var(--au-color-background-panel);
 }
 
-.au-theme-root button:disabled,
-.au-theme-root .au-btn[aria-disabled="true"] {
+button:disabled,
+.au-btn[aria-disabled="true"] {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-.au-theme-root button[type="submit"]:not(:disabled),
-.au-theme-root .au-btn--primary:not([aria-disabled="true"]) {
+button[type="submit"]:not(:disabled),
+.au-btn--primary:not([aria-disabled="true"]) {
   background: var(--au-color-accent-primary);
   border-color: var(--au-color-accent-primary);
   color: var(--au-color-text-inverse);
 }
 
-.au-theme-root button[type="submit"]:hover:not(:disabled),
-.au-theme-root .au-btn--primary:hover:not([aria-disabled="true"]) {
+button[type="submit"]:hover:not(:disabled),
+.au-btn--primary:hover:not([aria-disabled="true"]) {
   background: var(--au-color-accent-secondary);
   border-color: var(--au-color-accent-secondary);
 }
 
-.au-theme-root .au-btn--danger:not([aria-disabled="true"]) {
+.au-btn--danger:not([aria-disabled="true"]) {
   background: var(--au-color-status-danger);
   border-color: var(--au-color-status-danger);
   color: var(--au-color-text-inverse);
 }
 
-.au-theme-root .au-btn--danger:hover:not([aria-disabled="true"]) {
+.au-btn--danger:hover:not([aria-disabled="true"]) {
   filter: brightness(1.15);
 }
 
 /* ---------- Text-like inputs, search, number, time, url, email, password, textarea ---------- */
-.au-theme-root input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
-.au-theme-root select,
-.au-theme-root textarea {
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+select,
+textarea {
   font-family: inherit;
   font-size: 0.875rem;
   padding: 0.4rem 0.6rem;
@@ -83,88 +101,90 @@
     box-shadow 150ms ease;
 }
 
-.au-theme-root input::placeholder,
-.au-theme-root textarea::placeholder {
+input::placeholder,
+textarea::placeholder {
   color: var(--au-color-text-muted);
   opacity: 1;
 }
 
-.au-theme-root select {
+select {
   cursor: pointer;
 }
 
-.au-theme-root select option {
+select option {
   background: var(--au-color-background-raised);
   color: var(--au-color-text-primary);
 }
 
-.au-theme-root input:hover:not(:disabled):not(:focus-visible),
-.au-theme-root select:hover:not(:disabled):not(:focus-visible),
-.au-theme-root textarea:hover:not(:disabled):not(:focus-visible) {
+input:hover:not(:disabled):not(:focus-visible),
+select:hover:not(:disabled):not(:focus-visible),
+textarea:hover:not(:disabled):not(:focus-visible) {
   border-color: var(--au-color-border-strong);
 }
 
-.au-theme-root input:disabled,
-.au-theme-root select:disabled,
-.au-theme-root textarea:disabled {
+input:disabled,
+select:disabled,
+textarea:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-.au-theme-root input:invalid,
-.au-theme-root input[aria-invalid="true"],
-.au-theme-root select:invalid,
-.au-theme-root select[aria-invalid="true"],
-.au-theme-root textarea:invalid,
-.au-theme-root textarea[aria-invalid="true"] {
+input:invalid,
+input[aria-invalid="true"],
+select:invalid,
+select[aria-invalid="true"],
+textarea:invalid,
+textarea[aria-invalid="true"] {
   border-color: var(--au-color-status-danger);
 }
 
 /* ---------- Checkboxes / radios ---------- */
-.au-theme-root input[type="checkbox"],
-.au-theme-root input[type="radio"] {
+input[type="checkbox"],
+input[type="radio"] {
   accent-color: var(--au-color-accent-primary);
   width: 1rem;
   height: 1rem;
 }
 
 /* ---------- Focus ---------- */
-.au-theme-root button:focus-visible,
-.au-theme-root .au-btn:focus-visible,
-.au-theme-root input:focus-visible,
-.au-theme-root select:focus-visible,
-.au-theme-root textarea:focus-visible,
-.au-theme-root a:focus-visible {
+button:focus-visible,
+.au-btn:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible {
   outline: 2px solid var(--au-color-focus-ring);
   outline-offset: 2px;
 }
 
 /* ---------- Scrollbars ---------- */
 /* Firefox and other Gecko/WebKitGTK builds that honour the standard
- * properties (WebKitGTK - the engine behind Tauri's Linux webview - does). */
-.au-theme-root {
+ * properties (WebKitGTK - the engine behind Tauri's Linux webview - does).
+ * Set on `:root` (not `.au-theme-root`) so it is inherited document-wide,
+ * including by portalled nodes that sit outside `.au-theme-root`. */
+:root {
   scrollbar-color: var(--au-color-border-strong) var(--au-color-background-base);
   scrollbar-width: thin;
 }
 
 /* Chromium/WebKit (Tauri's Windows/macOS webview, plus WebKitGTK, which
  * also implements the `-webkit-scrollbar*` pseudo-elements). */
-.au-theme-root ::-webkit-scrollbar {
+::-webkit-scrollbar {
   width: 10px;
   height: 10px;
 }
 
-.au-theme-root ::-webkit-scrollbar-track {
+::-webkit-scrollbar-track {
   background: var(--au-color-background-base);
 }
 
-.au-theme-root ::-webkit-scrollbar-thumb {
+::-webkit-scrollbar-thumb {
   background-color: var(--au-color-border-strong);
   border-radius: 9999px;
   border: 2px solid var(--au-color-background-base);
 }
 
-.au-theme-root ::-webkit-scrollbar-thumb:hover {
+::-webkit-scrollbar-thumb:hover {
   background-color: var(--au-color-accent-primary);
 }
 
@@ -174,23 +194,25 @@
  * colour without needing a new token. This is a reset for genuine prose/
  * inline links, not for anchors reused as navigation, cards or icon buttons
  * (sidebar nav, overview tiles, etc) - those need their own underline-free
- * treatment. `:where(.au-theme-root)` carries zero specificity itself, so
- * this rule stays at plain-element specificity (0,0,1): any single class on
- * the anchor (e.g. `.au-sidebar__link { text-decoration: none }`) wins
- * without a specificity fight, so the next icon/nav link added anywhere in
- * the app is opted out by its own class instead of needing `!important` or
- * a matching exclusion added here (found underlined via this bug: sidebar
- * nav links and `.au-overview__tile` stat-card links). */
-:where(.au-theme-root) a {
+ * treatment. `:where(a)` carries zero specificity itself, so this rule
+ * stays at zero specificity: any single class on the anchor (e.g.
+ * `.au-sidebar__link { text-decoration: none }`) wins without a
+ * specificity fight, so the next icon/nav link added anywhere in the app is
+ * opted out by its own class instead of needing `!important` or a matching
+ * exclusion added here (found underlined via this bug: sidebar nav links
+ * and `.au-overview__tile` stat-card links). Unscoped (not
+ * `.au-theme-root`-ancestored) so anchors portalled to `document.body`
+ * (`Modal`/`Tooltip`/`Toast` content) are themed too - see the file header. */
+:where(a) {
   color: var(--au-color-accent-primary);
   text-decoration: underline;
   text-underline-offset: 0.15em;
 }
 
-:where(.au-theme-root) a:visited {
+:where(a:visited) {
   color: var(--au-color-accent-primary);
 }
 
-:where(.au-theme-root) a:hover {
+:where(a:hover) {
   color: var(--au-color-accent-secondary);
 }

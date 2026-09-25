@@ -1,0 +1,66 @@
+.au-skeleton {
+  display: block;
+}
+
+.au-skeleton--text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.au-skeleton__shape,
+.au-skeleton__line {
+  border-radius: var(--radius-sm, 4px);
+  background: var(--au-color-border-default);
+}
+
+.au-skeleton--block .au-skeleton__shape {
+  width: 100%;
+  height: 1.5rem;
+}
+
+.au-skeleton--chart .au-skeleton__shape {
+  width: 100%;
+  height: 12rem;
+}
+
+.au-skeleton__line {
+  width: 100%;
+  height: 0.875rem;
+}
+
+/* Shimmer sweep, reused from `StatCard/statCard.css`'s `au-stat-card-pulse`
+ * gradient/keyframe language (same token stops) but scoped under this
+ * component's own class names - applied only when `usePrefersReducedMotion`
+ * is false; otherwise the static `background` above is left in place. */
+.au-skeleton__pulse {
+  background: linear-gradient(
+    90deg,
+    var(--au-color-border-default) 25%,
+    var(--au-color-border-strong) 50%,
+    var(--au-color-border-default) 75%
+  );
+  background-size: 200% 100%;
+  animation: au-skeleton-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes au-skeleton-pulse {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.au-skeleton__sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

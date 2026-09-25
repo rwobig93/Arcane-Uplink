@@ -2,9 +2,8 @@
 
 Produces deb, rpm and AppImage bundles of the UI (via Tauri's bundler,
 configured in `ui/src-tauri/tauri.linux.conf.json`) plus a standalone
-`arcane-uplink-agent` tarball for AppImage users. See
-`temp/finished/4-2-linux-packaging-systemd.md` for the full plan/decisions
-this implements.
+`arcane-uplink-agent` tarball for AppImage users. This implements the plan
+from item 4-2.
 
 ## Layout
 
@@ -56,9 +55,8 @@ requirement, since package names differ by distro family:
 
 The rpm names above are Fedora's; openSUSE/Arch build their own rpm/pkgbuild
 metadata independently of this file (Arch has no rpm/deb target at all -
-Tauri does not produce a native pacman package, see
-`temp/finished/4-2-linux-packaging-systemd.md` "Out of scope" and the
-validation matrix note below).
+Tauri does not produce a native pacman package; see item 4-2's "Out of scope"
+section and the validation matrix note below).
 
 ## Validation
 

@@ -5,10 +5,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 # Dual licensed to satisfy the Linux kernel's GPL-only BPF helper requirement
-# (bpf_get_current_cgroup_id and the tracepoint attach path are GPL-only - see
-# temp/research/spike-0-4-results.md "GPL-only helpers used"). This mirrors
-# `crates/uplink-ebpf`'s licensing so the eventual production port is a
-# drop-in license match.
+# (bpf_get_current_cgroup_id and the tracepoint attach path are GPL-only - spike 0-4
+# "GPL-only helpers used"). This mirrors `crates/uplink-ebpf`'s licensing so the
+# eventual production port is a drop-in license match.
 license = "MIT OR GPL-2.0-only"
 
 # Standalone single-crate workspace: intentionally NOT a member of the root

@@ -1,7 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { Channel, InvokeArgs } from "@tauri-apps/api/core";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PillarMessage, PillarTypes } from "./types";
 import { usePillarSubscription } from "./usePillarSubscription";
@@ -41,6 +41,15 @@ function mockBridge() {
 }
 
 describe("usePillarSubscription", () => {
+  // `Date.now` only (not `vi.useFakeTimers()`), so `waitFor`'s own internal
+  // polling - which relies on real `setTimeout` - still runs normally.
+  let now = 1_700_000_000_000;
+  beforeEach(() => {
+    now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
   it("streams events and follows the bridge through a disconnect mid-subscription", async () => {
     const bridge = mockBridge();
     const { result } = renderHook(() => usePillarSubscription("resources", TOPIC));
@@ -55,6 +64,7 @@ describe("usePillarSubscription", () => {
       degraded: null,
       data: snapshot(12),
       source: "agent",
+      receivedAtMs: 1_700_000_000_000,
     });
 
     // Agent gone and the active route cannot serve the topic: no stale value.
@@ -65,19 +75,23 @@ describe("usePillarSubscription", () => {
       degraded: { reason: "this pillar needs the agent" },
       data: null,
       source: null,
+      receivedAtMs: null,
     });
 
+    now = 1_700_000_005_000;
     bridge.push({ kind: "event", source: "fallback", data: snapshot(30) });
     expect(result.current).toMatchObject({
       degraded: null,
       data: snapshot(30),
       source: "fallback",
+      receivedAtMs: 1_700_000_005_000,
     });
 
     bridge.push({ kind: "error", error: { kind: "failed", message: "boom" } });
     expect(result.current).toMatchObject({
       error: { kind: "failed", message: "boom" },
       data: null,
+      receivedAtMs: null,
     });
     expect(bridge.channels).toHaveLength(1);
   });
@@ -121,6 +135,7 @@ describe("usePillarSubscription", () => {
         degraded: null,
         data: null,
         source: null,
+        receivedAtMs: null,
       }),
     );
   });

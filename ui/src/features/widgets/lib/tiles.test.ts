@@ -5,8 +5,10 @@ import {
   availableTileIds,
   buildTiles,
   COMPACT_DEFAULT_TILE_IDS,
+  diskBusyTileId,
   diskTileId,
   FULL_DEFAULT_TILE_IDS,
+  resolveChartScale,
   resolveTileIds,
   tileLabel,
 } from "./tiles";
@@ -135,9 +137,51 @@ describe("buildTiles", () => {
     });
     const tiles = buildTiles(snap, [diskTileId("C:"), diskTileId("D:")]);
     expect(tiles.map((t) => ({ id: t.id, label: t.label, value: t.value }))).toEqual([
-      { id: "disk:C:", label: "C:\\", value: "25%" },
-      { id: "disk:D:", label: "D:\\", value: "75%" },
+      { id: "disk:C:", label: "C:\\ (space)", value: "25%" },
+      { id: "disk:D:", label: "D:\\ (space)", value: "75%" },
     ]);
+  });
+
+  it("renders a distinct I/O-utilisation tile per drive, independently addressable from the used-space tile", () => {
+    const snap = snapshot({
+      disks: [
+        {
+          name: "C:",
+          mount_point: "C:\\",
+          total_bytes: 100,
+          used_bytes: 25,
+          read_bps: null,
+          write_bps: null,
+          smart: null,
+          busy_pct: 12,
+        },
+      ],
+    });
+    const tiles = buildTiles(snap, [diskTileId("C:"), diskBusyTileId("C:")]);
+    expect(tiles.map((t) => ({ id: t.id, label: t.label, value: t.value }))).toEqual([
+      { id: "disk:C:", label: "C:\\ (space)", value: "25%" },
+      { id: "disk-busy:C:", label: "C:\\ (I/O)", value: "12%" },
+    ]);
+  });
+
+  it("hides an I/O-utilisation tile - unknown, never a fabricated 0 - when busy_pct is unreported", () => {
+    const snap = snapshot({
+      disks: [
+        {
+          name: "C:",
+          mount_point: "C:\\",
+          total_bytes: 100,
+          used_bytes: 25,
+          read_bps: null,
+          write_bps: null,
+          smart: null,
+        },
+      ],
+    });
+    const tiles = buildTiles(snap, [diskBusyTileId("C:")]);
+    expect(tiles).toHaveLength(1);
+    expect(tiles[0].value).toBe("—");
+    expect(tiles[0].raw).toBeNull();
   });
 
   it("shows a dash, never 0, for unknown values", () => {
@@ -170,7 +214,7 @@ describe("resolveTileIds", () => {
     });
     expect(resolveTileIds(FULL_DEFAULT_TILE_IDS, null, snap, true)).toEqual([
       ...FULL_DEFAULT_TILE_IDS,
-      "disk:C:",
+      "disk-busy:C:",
     ]);
     expect(resolveTileIds(COMPACT_DEFAULT_TILE_IDS, { tiles: null }, snap, false)).toEqual([
       ...COMPACT_DEFAULT_TILE_IDS,
@@ -184,6 +228,12 @@ describe("resolveTileIds", () => {
     expect(resolveTileIds(FULL_DEFAULT_TILE_IDS, { tiles: [] }, null, true)).toEqual([]);
   });
 
+  it("leaves an existing saved disk:<name> id resolving to the used-space tile, unchanged (migration decision - no silent reinterpretation)", () => {
+    expect(resolveTileIds(FULL_DEFAULT_TILE_IDS, { tiles: ["disk:C:"] }, null, true)).toEqual([
+      "disk:C:",
+    ]);
+  });
+
   it("ignores malformed settings", () => {
     expect(resolveTileIds(FULL_DEFAULT_TILE_IDS, { tiles: "cpu-load" }, null, false)).toEqual([
       ...FULL_DEFAULT_TILE_IDS,
@@ -194,8 +244,24 @@ describe("resolveTileIds", () => {
   });
 });
 
+describe("resolveChartScale", () => {
+  it('accepts undefined, "dynamic" and "absolute", rejecting anything else', () => {
+    expect(resolveChartScale({ tiles: null })).toBeUndefined();
+    expect(resolveChartScale({ tiles: null, chartScale: "dynamic" })).toBe("dynamic");
+    expect(resolveChartScale({ tiles: null, chartScale: "absolute" })).toBe("absolute");
+    expect(resolveChartScale({ tiles: null, chartScale: undefined })).toBeUndefined();
+  });
+
+  it("falls back to undefined for malformed chartScale values or settings", () => {
+    expect(resolveChartScale({ tiles: null, chartScale: "bogus" })).toBeUndefined();
+    expect(resolveChartScale({ tiles: null, chartScale: 1 })).toBeUndefined();
+    expect(resolveChartScale(null)).toBeUndefined();
+    expect(resolveChartScale("nonsense")).toBeUndefined();
+  });
+});
+
 describe("availableTileIds / tileLabel", () => {
-  it("lists every static tile plus one per current drive", () => {
+  it("lists every static tile plus both the I/O-utilisation and used-space tile per current drive", () => {
     const snap = snapshot({
       disks: [
         {
@@ -210,7 +276,9 @@ describe("availableTileIds / tileLabel", () => {
       ],
     });
     expect(availableTileIds(snap)).toContain("disk:C:");
+    expect(availableTileIds(snap)).toContain("disk-busy:C:");
     expect(availableTileIds(null)).not.toContain("disk:C:");
+    expect(availableTileIds(null)).not.toContain("disk-busy:C:");
   });
 
   it("labels a drive tile from the current snapshot, falling back to the raw id once it's gone", () => {
@@ -227,8 +295,10 @@ describe("availableTileIds / tileLabel", () => {
         },
       ],
     });
-    expect(tileLabel("disk:C:", snap)).toBe("C:\\");
-    expect(tileLabel("disk:C:", null)).toBe("C:");
+    expect(tileLabel("disk:C:", snap)).toBe("C:\\ (space)");
+    expect(tileLabel("disk:C:", null)).toBe("C: (space)");
+    expect(tileLabel("disk-busy:C:", snap)).toBe("C:\\ (I/O)");
+    expect(tileLabel("disk-busy:C:", null)).toBe("C: (I/O)");
     expect(tileLabel("cpu-load", null)).toBe("CPU");
   });
 });

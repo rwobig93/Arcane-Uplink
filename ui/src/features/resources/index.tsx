@@ -1,4 +1,5 @@
 import { EmptyState, Tabs } from "../../design";
+import { LastUpdated } from "../../design/components/LastUpdated";
 import { useProcessList } from "./hooks/useProcessList";
 import { useResourceSnapshot } from "./hooks/useResourceSnapshot";
 import { CpuHeatmap } from "./components/CpuHeatmap";
@@ -22,7 +23,13 @@ export default function ResourcesPage() {
 
   return (
     <section className="au-resources">
-      <h1>Resources</h1>
+      <div className="au-resources__header">
+        <h1>Resources</h1>
+        <LastUpdated
+          receivedAtMs={live.receivedAtMs}
+          serverTimestampMs={live.data?.ts_unix_ms ?? null}
+        />
+      </div>
 
       <Tabs
         items={[

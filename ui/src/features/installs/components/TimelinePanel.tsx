@@ -1,14 +1,18 @@
 import { useMemo, useState } from "react";
 
-import { EmptyState, ExportButtons, Panel } from "../../../design";
+import { EmptyState, ExportButtons, Panel, RangePicker, Skeleton } from "../../../design";
 import type { generated } from "../../../app/ipc/pillars";
 import { useInstallEvents } from "../hooks/useInstallEvents";
 import { useReliabilityEvents } from "../hooks/useReliabilityEvents";
 import { bucketInstallEvents, bucketSizeFor } from "../lib/buckets";
-import { eventTimeRangeFor, type EventRangeId } from "../lib/eventRange";
+import {
+  EVENT_RANGE_IDS,
+  EVENT_RANGE_LABELS,
+  eventTimeRangeFor,
+  type EventRangeId,
+} from "../lib/eventRange";
 import { groupTimelineByDay } from "../lib/timeline";
 import { timelineExportTable } from "../lib/timelineExport";
-import { RangePicker } from "./RangePicker";
 import { ReliabilityToggle } from "./ReliabilityToggle";
 import { Timeline } from "./Timeline";
 import { TimelineChart, type TimeRangeSelection } from "./TimelineChart";
@@ -81,7 +85,13 @@ export function TimelinePanel({ capabilities }: TimelinePanelProps) {
   return (
     <Panel title="Install timeline">
       <div className="au-installs__timeline-controls">
-        <RangePicker value={rangeId} onChange={setRangeId} />
+        <RangePicker
+          ids={EVENT_RANGE_IDS}
+          labels={EVENT_RANGE_LABELS}
+          value={rangeId}
+          onChange={setRangeId}
+          ariaLabel="Timeline range"
+        />
         <ReliabilityToggle
           available={capabilities.reliability_available}
           enabled={showReliability}
@@ -100,11 +110,14 @@ export function TimelinePanel({ capabilities }: TimelinePanelProps) {
           />
           <Timeline days={days} showReliability={reliabilityEnabled} />
         </>
+      ) : events.error ? (
+        <EmptyState title="Failed to load install events" description={events.error.kind} />
       ) : (
-        <EmptyState
-          title={events.error ? "Failed to load install events" : "Loading install events..."}
-          description={events.error?.kind}
-        />
+        <div className="au-installs__timeline-skeleton" aria-label="Loading install events">
+          <Skeleton variant="chart" height={220} />
+          <Skeleton variant="text" lines={2} />
+          <Skeleton variant="text" lines={2} />
+        </div>
       )}
 
       <ExportButtons

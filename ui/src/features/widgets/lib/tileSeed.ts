@@ -1,6 +1,6 @@
 import type { generated } from "../../../app/ipc/pillars";
 import type { SparklineSeed } from "../hooks/useTileSparkline";
-import { cpuTempReading, diskNameFromTileId } from "./tiles";
+import { cpuTempReading, diskBusyNameFromTileId, diskNameFromTileId } from "./tiles";
 import type { WidgetSeedSeries } from "./types";
 
 type ResourceSnapshot = generated.resources.ResourceSnapshot;
@@ -33,6 +33,13 @@ export interface TileSource {
  * across interfaces - so a seeded point and the live point that follows it are on one scale.
  */
 export function tileSource(id: string, snapshot: ResourceSnapshot): TileSource | null {
+  const busyName = diskBusyNameFromTileId(id);
+  if (busyName !== null) {
+    const disk = snapshot.disks.find((d) => d.name === busyName);
+    // Already a 0-100 reading (unlike used-space below), so `scale: 1` - no total to divide by.
+    return disk ? { metric: "DiskBusyPct", instance: busyName, sum: false, scale: 1 } : null;
+  }
+
   const diskName = diskNameFromTileId(id);
   if (diskName !== null) {
     const disk = snapshot.disks.find((d) => d.name === diskName);

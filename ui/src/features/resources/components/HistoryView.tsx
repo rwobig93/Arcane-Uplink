@@ -1,30 +1,15 @@
 import { useState } from "react";
-import { create } from "zustand";
 
-import { Disclosure, EmptyState } from "../../../design";
+import { Disclosure, EmptyState, RangePicker } from "../../../design";
 import { useSeriesList } from "../hooks/useSeriesList";
+import { useHistoryGroupsStore } from "../lib/resourcesHistoryStore";
 import { groupSeries, type SeriesGroup, type SeriesSubgroup } from "../lib/seriesGroups";
 import { seriesKeyId, seriesLabel } from "../lib/seriesLabels";
-import type { HistoryRangeId } from "../lib/timeRanges";
+import { HISTORY_RANGE_IDS, HISTORY_RANGE_LABELS, type HistoryRangeId } from "../lib/timeRanges";
 import { MetricHistoryChart } from "./MetricHistoryChart";
-import { RangePicker } from "./RangePicker";
-
-interface HistoryGroupsState {
-  /** Per group/sub-group id open state, overriding each group's default -
-   * kept in a module-level store (not `localStorage`-persisted) so it
-   * survives switching Resources tabs away from and back to History for the
-   * rest of the session, per the plan's step 3. */
-  openOverrides: Record<string, boolean>;
-  setOpen: (id: string, open: boolean) => void;
-}
-
-const useHistoryGroupsStore = create<HistoryGroupsState>((set) => ({
-  openOverrides: {},
-  setOpen: (id, open) => set((s) => ({ openOverrides: { ...s.openOverrides, [id]: open } })),
-}));
 
 /**
- * Detail view (plan step 5, grouped per `temp/finished/6-10-resources-history-grouping.md`):
+ * Detail view (plan step 5, grouped per item 6-10):
  * one shared range picker driving every per-metric `TimeSeries` chart,
  * grouped by metric prefix (CPU, Memory, Disk, Network, GPU, Pressure,
  * Sensors) so per-core CPU charts no longer take over the page - the CPU
@@ -48,7 +33,13 @@ export function HistoryView() {
 
   return (
     <div className="au-resources__history">
-      <RangePicker value={range} onChange={setRange} />
+      <RangePicker
+        ids={HISTORY_RANGE_IDS}
+        labels={HISTORY_RANGE_LABELS}
+        value={range}
+        onChange={setRange}
+        ariaLabel="History range"
+      />
       {loading ? (
         <EmptyState title="Loading available metrics..." />
       ) : groups.length === 0 ? (

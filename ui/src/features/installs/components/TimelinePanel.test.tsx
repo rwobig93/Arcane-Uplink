@@ -115,6 +115,26 @@ function renderPanel() {
   return render(<TimelinePanel capabilities={CAPABILITIES} />, { wrapper: Wrapper });
 }
 
+describe("TimelinePanel loading state", () => {
+  it("shows a chart/list-shaped skeleton, not bare loading text, while install events are still loading", () => {
+    // Never resolves for the life of this test, so `events.data` stays
+    // `null` with no error - the loading branch (14-12).
+    mockIPC(() => new Promise(() => {}));
+
+    const client = new QueryClient();
+    const Wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>
+        <ThemeProvider>{children}</ThemeProvider>
+      </QueryClientProvider>
+    );
+    render(<TimelinePanel capabilities={CAPABILITIES} />, { wrapper: Wrapper });
+
+    expect(screen.getByLabelText("Loading install events")).toBeInTheDocument();
+    expect(screen.queryByText("Loading install events...")).not.toBeInTheDocument();
+    expect(screen.queryByText("brush recent")).not.toBeInTheDocument();
+  });
+});
+
 describe("TimelinePanel brush filtering", () => {
   it("shows every event before any brush selection", async () => {
     renderPanel();

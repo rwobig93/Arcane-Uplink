@@ -342,8 +342,7 @@ class AgentHarness {
 	# WAL-aware DB-growth reading: SQLite in WAL mode preallocates and
 	# recycles the `-wal` sidecar, so a raw file-size delta (or a read of
 	# store.db alone, leaving `-wal` behind) is not a valid measurement of
-	# what has actually landed - see
-	# temp/finished/4-8-agent-sampler-health-visibility.md. `cargo xtask
+	# what has actually landed (item 4-8). `cargo xtask
 	# checkpoint-db` runs `PRAGMA wal_checkpoint(TRUNCATE)` first (the same
 	# technique uplink-store's own retention job uses to make its on-disk
 	# size checks meaningful), then reports byte and row-count totals.

@@ -1,0 +1,332 @@
+/**
+ * Default column-width measurement for `DataTable` (14-5). TanStack Table
+ * v9 has no built-in content-fit sizing - any column with no explicit
+ * `columnDef.size` resolves to a flat 150px (see the TanStack Table entry in
+ * `.claude/memories/repo/library-gotchas.md`) regardless of how short/long
+ * its header or content actually is. Every function here is pure and
+ * side-effect free (besides the cached canvas context used for real text
+ * measurement) so it is directly unit-testable without mounting `DataTable`.
+ *
+ * `DataTable.tsx` is the only intended caller of the orchestrating
+ * functions (`computeAutoColumnSizes`, `applyAutoColumnSizes`, the
+ * signature helpers) - everything here is duck-typed against a minimal
+ * `AutoWidthColumnDef` shape rather than TanStack's column-def generics so
+ * this file has no dependency on `@tanstack/react-table` at all.
+ */
+
+/** Lower bound for a computed column width, in px - never let auto-sizing collapse a column unreadably narrow. */
+export const AUTO_WIDTH_MIN = 60;
+/** Upper bound for a computed column width, in px - never let one pathological value (a long path/URL) blow out the whole table layout. */
+export const AUTO_WIDTH_MAX = 400;
+/**
+ * Horizontal chrome added around measured text before clamping: the header/cell padding
+ * (12px each side) plus slack for the sort caret/resize handle that sit next to a header's text.
+ */
+export const AUTO_WIDTH_PADDING = 32;
+/**
+ * Bounded sample size per column (Decision 2, 14-5) - large enough to be representative, small
+ * enough to stay cheap regardless of table size (process/install/alert tables can run to
+ * thousands of rows, which is exactly why this component pairs with `@tanstack/react-virtual` in
+ * the first place - a measurement pass must not scale with row count).
+ */
+export const AUTO_WIDTH_SAMPLE_SIZE = 64;
+
+export type MeasureText = (text: string) => number;
+
+/** Minimal structural shape this module needs from a column def - duck-typed against every `DataTableColumn` union member's shared fields. */
+export interface AutoWidthColumnDef<TRow> {
+  id?: string;
+  header?: unknown;
+  size?: number;
+  minSize?: number;
+  maxSize?: number;
+  accessorFn?: (row: TRow, index: number) => unknown;
+  // TanStack's real `accessorKey` type is `(string & {}) | keyof TData` (any property key of the
+  // row, not just `string`) - `PropertyKey` here keeps every `DataTableColumn` union member
+  // structurally assignable to this duck-typed shape without a cast at the `DataTable.tsx` call
+  // site.
+  accessorKey?: PropertyKey;
+}
+
+export interface ColumnWidthMeasurers {
+  header: MeasureText;
+  cell: MeasureText;
+}
+
+// ---------------------------------------------------------------------------
+// Column identity / accessor resolution
+// ---------------------------------------------------------------------------
+
+/**
+ * Mirrors TanStack's own column id resolution (explicit id, then accessorKey, then header
+ * string - see the installed package's `Column_CoreProperties.id` doc comment) closely enough to
+ * key a sizing map by the same identity `DataTable` ultimately applies `size` against. Falls
+ * back to a position-based key only for the rare column with neither an id/key nor a string
+ * header (e.g. a JSX header) - still stable across renders since consumers define columns in a
+ * fixed order.
+ */
+export function resolveColumnId<TRow>(column: AutoWidthColumnDef<TRow>, index: number): string {
+  if (typeof column.id === "string" && column.id.length > 0) return column.id;
+  if (column.accessorKey !== undefined) return String(column.accessorKey);
+  if (typeof column.header === "string") return column.header;
+  return `__autoWidthColumn_${index}`;
+}
+
+/**
+ * Resolves a raw-value accessor for a column, working for both accessor forms `columnHelper`
+ * produces: a function accessor (accessorFn, used by every real `DataTable` consumer) and a
+ * string-key accessor (accessorKey, used by this component's own test/story). Display/group
+ * columns have neither and return null - they size from their header label alone.
+ */
+export function resolveAccessorFn<TRow>(
+  column: AutoWidthColumnDef<TRow>,
+): ((row: TRow, index: number) => unknown) | null {
+  if (typeof column.accessorFn === "function") return column.accessorFn;
+  if (column.accessorKey !== undefined) {
+    const key = column.accessorKey;
+    return (row: TRow) => (row as Record<PropertyKey, unknown>)[key];
+  }
+  return null;
+}
+
+/**
+ * Stringifies a resolved accessor value for measurement. Plain objects (not Date) deliberately
+ * measure as empty: the "return the whole row, render custom JSX in cell" accessor pattern this
+ * codebase uses for Actions-style columns (see the TanStack sorting gotcha in
+ * `library-gotchas.md` for the same `(row) => row` shape) has no meaningful string form -
+ * `String(row)` would just measure the useless literal "[object Object]" on every row, so those
+ * columns size from their header label instead of noise.
+ */
+export function stringifyColumnValue(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    return String(value);
+  }
+  if (value instanceof Date) return value.toLocaleString();
+  return "";
+}
+
+/**
+ * Samples a bounded, deterministic slice of a column's raw values across `data` - the first half
+ * of the budget (most representative of naturally-ordered data) plus an even stride through the
+ * remainder (so a long tail of outliers, e.g. a very long path late in an alphabetised list,
+ * still has a chance to influence the width). Never touches every row.
+ */
+export function sampleColumnValues<TRow>(
+  data: readonly TRow[],
+  accessorFn: (row: TRow, index: number) => unknown,
+  sampleSize: number = AUTO_WIDTH_SAMPLE_SIZE,
+): string[] {
+  if (data.length === 0) return [];
+  if (data.length <= sampleSize) {
+    return data.map((row, index) => stringifyColumnValue(accessorFn(row, index)));
+  }
+
+  const headCount = Math.ceil(sampleSize / 2);
+  const strideCount = sampleSize - headCount;
+  const values: string[] = [];
+  for (let index = 0; index < headCount; index++) {
+    values.push(stringifyColumnValue(accessorFn(data[index], index)));
+  }
+  const remaining = data.length - headCount;
+  const stride = Math.max(1, Math.floor(remaining / strideCount));
+  for (let i = 0, index = headCount; i < strideCount && index < data.length; i++, index += stride) {
+    values.push(stringifyColumnValue(accessorFn(data[index], index)));
+  }
+  return values;
+}
+
+// ---------------------------------------------------------------------------
+// Text measurement (Decision 1, 14-5)
+// ---------------------------------------------------------------------------
+
+const FALLBACK_CHAR_WIDTH_RATIO = 0.6;
+
+let cachedCanvasContext: CanvasRenderingContext2D | null | undefined;
+
+/**
+ * jsdom (this repo's Vitest environment) never implements the 2D canvas context - it doesn't
+ * even define the CanvasRenderingContext2D global - so this checks for that global BEFORE ever
+ * calling getContext("2d"), which would otherwise print a "Not implemented" warning to the
+ * console from every test file that renders a DataTable. Real browsers and the Tauri webview
+ * this app ships in always define this global.
+ */
+export function isCanvasTextMeasurementSupported(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof (window as unknown as { CanvasRenderingContext2D?: unknown })
+      .CanvasRenderingContext2D === "function"
+  );
+}
+
+function getSharedCanvasContext(): CanvasRenderingContext2D | null {
+  if (!isCanvasTextMeasurementSupported()) return null;
+  if (cachedCanvasContext === undefined) {
+    cachedCanvasContext = document.createElement("canvas").getContext("2d");
+  }
+  return cachedCanvasContext;
+}
+
+function extractFontSizePx(font: string): number {
+  const match = /(\d+(?:\.\d+)?)px/.exec(font);
+  return match ? Number(match[1]) : 13;
+}
+
+/**
+ * Builds a text-width function for one resolved CSS font shorthand, via canvas measureText -
+ * chosen (Decision 1, 14-5) over a hidden DOM span because it needs no layout/reflow per
+ * candidate string, the standard technique for bulk text-width measurement. Falls back to a
+ * fixed average-glyph-width heuristic derived from the font's pixel size ONLY when the canvas 2D
+ * context isn't available at all (jsdom in this repo's tests, per
+ * isCanvasTextMeasurementSupported above) - never in a real browser/webview, where canvas
+ * measurement is always used.
+ */
+export function createTextMeasurer(font: string): MeasureText {
+  const ctx = getSharedCanvasContext();
+  if (ctx) {
+    // The canvas context is a single shared instance (module-level cache, not one per measurer),
+    // so font is set on every call rather than once at creation - otherwise a second measurer
+    // built for a different font (header vs. cell, per DataTable.tsx) would silently repoint
+    // the first measurer's later calls at the wrong font.
+    return (text: string) => {
+      ctx.font = font;
+      return ctx.measureText(text).width;
+    };
+  }
+  const fallbackCharWidth = extractFontSizePx(font) * FALLBACK_CHAR_WIDTH_RATIO;
+  return (text: string) => text.length * fallbackCharWidth;
+}
+
+/** Reads the live, resolved CSS font shorthand from a mounted element - read once and cached by the caller (Decision 1, 14-5), not on every render. */
+export function resolveElementFont(element: Element): string {
+  const style = window.getComputedStyle(element);
+  if (style.font) return style.font;
+  return `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`.trim();
+}
+
+// ---------------------------------------------------------------------------
+// Per-column width computation
+// ---------------------------------------------------------------------------
+
+export interface ColumnAutoWidthInput {
+  /** Header label to measure, already toUpperCase()'d by the caller if the header renders with text-transform: uppercase (this component's headers do). null for a non-string (JSX) header. */
+  header: string | null;
+  sampleValues: readonly string[];
+  minSize?: number;
+  maxSize?: number;
+}
+
+/**
+ * Computes one column's default width from its header label plus its sampled content values,
+ * clamped to minSize/maxSize if the column already set them (backward compatible with any caller
+ * that does) or to the component-level AUTO_WIDTH_MIN/AUTO_WIDTH_MAX defaults otherwise
+ * (Decision 3, 14-5).
+ */
+export function computeColumnAutoWidth(
+  input: ColumnAutoWidthInput,
+  measureHeader: MeasureText,
+  measureCell: MeasureText,
+): number {
+  const headerWidth = input.header ? measureHeader(input.header) : 0;
+  let contentWidth = 0;
+  for (const value of input.sampleValues) {
+    if (value.length === 0) continue;
+    const width = measureCell(value);
+    if (width > contentWidth) contentWidth = width;
+  }
+  const rawWidth = Math.ceil(Math.max(headerWidth, contentWidth) + AUTO_WIDTH_PADDING);
+  const min = input.minSize ?? AUTO_WIDTH_MIN;
+  const max = input.maxSize ?? AUTO_WIDTH_MAX;
+  return Math.min(Math.max(rawWidth, min), max);
+}
+
+/**
+ * Computes a default size per column that has no explicit columnDef.size already (an explicit
+ * size is always a hard override this never touches). Returns a plain Record<id, number>, not
+ * mutated columns, so this stays a pure function of its inputs.
+ */
+export function computeAutoColumnSizes<TRow>(
+  columns: readonly AutoWidthColumnDef<TRow>[],
+  data: readonly TRow[],
+  measurers: ColumnWidthMeasurers,
+  sampleSize: number = AUTO_WIDTH_SAMPLE_SIZE,
+): Record<string, number> {
+  const sizes: Record<string, number> = {};
+  columns.forEach((column, index) => {
+    if (column.size !== undefined) return;
+    const id = resolveColumnId(column, index);
+    const header = typeof column.header === "string" ? column.header.toUpperCase() : null;
+    const accessorFn = resolveAccessorFn(column);
+    const sampleValues = accessorFn ? sampleColumnValues(data, accessorFn, sampleSize) : [];
+    sizes[id] = computeColumnAutoWidth(
+      { header, sampleValues, minSize: column.minSize, maxSize: column.maxSize },
+      measurers.header,
+      measurers.cell,
+    );
+  });
+  return sizes;
+}
+
+/**
+ * Merges a computed sizes map back onto the live columns array, preserving every column's
+ * identity/closures untouched (only adding size to columns that don't already have one) - the
+ * merge itself is O(columns) with no measurement, so it's cheap enough to run on every render
+ * even though autoSizeById (the expensive part) is memoised separately (Decision 4, 14-5).
+ */
+export function applyAutoColumnSizes<TRow, TColumn extends AutoWidthColumnDef<TRow>>(
+  columns: readonly TColumn[],
+  autoSizeById: Record<string, number>,
+): TColumn[] {
+  return columns.map((column, index) => {
+    if (column.size !== undefined) return column;
+    const size = autoSizeById[resolveColumnId(column, index)];
+    return size === undefined ? column : { ...column, size };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Memoisation signatures (Decision 4, 14-5)
+// ---------------------------------------------------------------------------
+
+/**
+ * Cheap structural signature of columns' shape (id, header label, explicit size bounds) - a
+ * change here means columns were genuinely added/removed/relabelled/resized-by-default, not
+ * merely recreated with a fresh array identity (a proven pattern in this codebase - see the
+ * TimeSeries seriesKey precedent in library-gotchas.md).
+ */
+export function computeColumnsSignature<TRow>(
+  columns: readonly AutoWidthColumnDef<TRow>[],
+): string {
+  return columns
+    .map((column, index) => {
+      const id = resolveColumnId(column, index);
+      const header = typeof column.header === "string" ? column.header : "";
+      return `${id}:${header}:${column.size ?? ""}:${column.minSize ?? ""}:${column.maxSize ?? ""}`;
+    })
+    .join("|");
+}
+
+/**
+ * Cheap structural signature of data's content, WITHOUT touching every row - data.length plus a
+ * fixed 3-row anchor sample (first/middle/last) stringified through each column's accessor.
+ * Bounded regardless of table size, unlike the full measurement sample, so it's safe to recompute
+ * every render purely to decide whether the (expensive, canvas-measuring) sizing pass needs to
+ * rerun at all.
+ */
+export function computeDataSignature<TRow>(
+  data: readonly TRow[],
+  columns: readonly AutoWidthColumnDef<TRow>[],
+): string {
+  if (data.length === 0) return "0";
+  const accessors = columns.map(resolveAccessorFn);
+  const anchors = Array.from(new Set([0, Math.floor(data.length / 2), data.length - 1]));
+  const parts: string[] = [String(data.length)];
+  for (const index of anchors) {
+    const row = data[index];
+    for (const accessorFn of accessors) {
+      parts.push(accessorFn ? stringifyColumnValue(accessorFn(row, index)) : "");
+    }
+  }
+  return parts.join("|");
+}

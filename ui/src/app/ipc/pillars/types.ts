@@ -92,4 +92,13 @@ export interface PillarState<Data> {
   degraded: Degraded | null;
   data: Data | null;
   source: RouteMode | null;
+  /**
+   * Client receive time (`Date.now()`), i.e. when this `data` arrived in the
+   * UI - `null` whenever `data` is `null` (loading, degraded or failed never
+   * carry a receive time, matching `data`'s own null-while-unknown rule).
+   * Distinct from any server-side sample timestamp a pillar's own payload
+   * may carry (e.g. `ResourceSnapshot.ts_unix_ms`) - this field answers
+   * "when did the UI get this", not "when did the agent sample it".
+   */
+  receivedAtMs: number | null;
 }

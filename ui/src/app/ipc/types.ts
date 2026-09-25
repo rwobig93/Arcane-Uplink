@@ -77,3 +77,41 @@ export interface SetCloseToTrayResult {
 
 /** Mirrors `ui/src-tauri/src/platform.rs::current_platform`'s return value. */
 export type Platform = "windows" | "linux" | "macos" | "unknown";
+
+/** Mirrors `ui/src-tauri/src/webview_storage.rs::Durability`. */
+export type UiStorageDurability = "durable" | "notDurable" | "unknown";
+
+/**
+ * Mirrors `ui/src-tauri/src/webview_storage.rs::ResetReason`. `"corrupt"` is
+ * the guarded automatic recovery path - it only ever moves a store that
+ * still reads `notDurable`. `"userRequested"` is an explicit user gesture
+ * ("clear cache") and moves the store unconditionally, even if it reads
+ * healthy.
+ */
+export type UiStorageResetReason = "corrupt" | "userRequested";
+
+/**
+ * Mirrors `ui/src-tauri/src/webview_storage.rs::UiStorageHealth` - whether
+ * this launch's `localStorage` writes (i.e. everything in
+ * `ui/src/app/store/uiStore.ts`) will still be there after a restart.
+ *
+ * `"unknown"` is the honest answer when nothing could be inspected (a first
+ * launch, or a non-WebView2 engine); it is never rendered as healthy, and
+ * every unresolved path is `null` rather than a fabricated value.
+ */
+export interface UiStorageHealth {
+  durability: UiStorageDurability;
+  /** The LevelDB log line proving `notDurable`, or `null`. */
+  detail: string | null;
+  /** The `Local Storage` directory inspected, or `null`. */
+  storePath: string | null;
+  /** The user asked for a reset; the next startup applies it. */
+  resetPending: boolean;
+  /** This launch started by moving a corrupt store aside. */
+  resetApplied: boolean;
+  /** Where that store was moved - nothing is ever deleted. */
+  movedTo: string | null;
+  /** Why the pending or just-applied reset was requested, or `null` when
+   * neither `resetPending` nor `resetApplied` is set. */
+  resetReason: UiStorageResetReason | null;
+}

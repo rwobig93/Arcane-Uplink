@@ -1,10 +1,19 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ThemeProvider } from "../../theme/ThemeProvider";
 import { mockOffsetDimensions, restoreOffsetDimensions } from "../../../test/mockOffsetDimensions";
+import * as columnAutoWidth from "./columnAutoWidth";
 import { createDataTableColumnHelper, DataTable } from "./DataTable";
 import dataTableCss from "./dataTable.css?raw";
+
+// Spies on the real implementation (not a blind mock) so every other test in this file still
+// gets genuinely-computed widths - only the call count is observed, for the memoisation test
+// below (Decision 4, 14-5).
+vi.mock("./columnAutoWidth", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./columnAutoWidth")>();
+  return { ...actual, computeAutoColumnSizes: vi.fn(actual.computeAutoColumnSizes) };
+});
 
 interface HostRow {
   id: string;
@@ -87,6 +96,130 @@ describe("DataTable column resizing", () => {
 
     const cell = document.querySelector(".au-data-table__td") as HTMLElement;
     expect(cell.style.width).toBe(resizedWidth);
+  });
+});
+
+describe("DataTable auto column width", () => {
+  interface AutoWidthRow {
+    id: string;
+    shortField: string;
+    longField: string;
+  }
+
+  const autoColumnHelper = createDataTableColumnHelper<AutoWidthRow>();
+  // Neither column sets an explicit `size` - the bug this item fixes is every such column
+  // falling back to TanStack's flat 150px default regardless of header/content length.
+  function buildAutoColumns() {
+    return [
+      autoColumnHelper.accessor("shortField", { id: "short", header: "ID" }),
+      autoColumnHelper.accessor("longField", {
+        id: "long",
+        header: "A Very Long Column Header Label",
+      }),
+    ];
+  }
+  function buildAutoRows(): AutoWidthRow[] {
+    return [
+      { id: "1", shortField: "1", longField: "a-reasonably-long-cell-value-here" },
+      { id: "2", shortField: "2", longField: "another-reasonably-long-value" },
+    ];
+  }
+
+  beforeEach(() => {
+    mockOffsetDimensions(420, 1000);
+  });
+
+  afterEach(() => {
+    restoreOffsetDimensions();
+    vi.mocked(columnAutoWidth.computeAutoColumnSizes).mockClear();
+  });
+
+  function widthOf(headerName: string): number {
+    const header = screen.getByRole("columnheader", { name: headerName }) as HTMLElement;
+    return Number.parseFloat(header.style.width);
+  }
+
+  it("gives a long-header column a wider computed width than a short-header column", () => {
+    render(
+      <ThemeProvider>
+        <DataTable data={buildAutoRows()} columns={buildAutoColumns()} getRowId={(r) => r.id} />
+      </ThemeProvider>,
+    );
+
+    expect(widthOf("A Very Long Column Header Label")).toBeGreaterThan(widthOf("ID"));
+    // Neither column should still be sitting at TanStack's flat, content-blind 150px default.
+    expect(widthOf("ID")).not.toBe(150);
+  });
+
+  it("keeps a manually resized column's width after new data arrives (auto-sizing never overrides a user resize)", () => {
+    const { rerender } = render(
+      <ThemeProvider>
+        <DataTable data={buildAutoRows()} columns={buildAutoColumns()} getRowId={(r) => r.id} />
+      </ThemeProvider>,
+    );
+
+    const header = screen.getByRole("columnheader", { name: "ID" }) as HTMLElement;
+    const handle = header.querySelector(".au-data-table__resizer") as HTMLElement;
+    fireEvent.mouseDown(handle, { clientX: 0 });
+    fireEvent.mouseUp(document, { clientX: 200 });
+    const resizedWidth = header.style.width;
+    expect(resizedWidth).not.toBe("");
+
+    const newRows: AutoWidthRow[] = [
+      { id: "3", shortField: "3", longField: "a-completely-different-and-much-longer-value" },
+    ];
+    rerender(
+      <ThemeProvider>
+        <DataTable data={newRows} columns={buildAutoColumns()} getRowId={(r) => r.id} />
+      </ThemeProvider>,
+    );
+
+    expect(screen.getByRole("columnheader", { name: "ID" }).style.width).toBe(resizedWidth);
+  });
+
+  it("does not re-run the measurement pass when columns/data are recreated with the same content (Decision 4)", () => {
+    const { rerender } = render(
+      <ThemeProvider>
+        <DataTable data={buildAutoRows()} columns={buildAutoColumns()} getRowId={(r) => r.id} />
+      </ThemeProvider>,
+    );
+
+    const callsAfterMount = vi.mocked(columnAutoWidth.computeAutoColumnSizes).mock.calls.length;
+    expect(callsAfterMount).toBeGreaterThan(0);
+
+    // Fresh array/object identities, identical content - the exact pattern every real DataTable
+    // consumer uses (columns/data literals rebuilt inline on every render).
+    rerender(
+      <ThemeProvider>
+        <DataTable data={buildAutoRows()} columns={buildAutoColumns()} getRowId={(r) => r.id} />
+      </ThemeProvider>,
+    );
+
+    expect(vi.mocked(columnAutoWidth.computeAutoColumnSizes).mock.calls.length).toBe(
+      callsAfterMount,
+    );
+  });
+
+  it("does re-run the measurement pass when the data content genuinely changes", () => {
+    const { rerender } = render(
+      <ThemeProvider>
+        <DataTable data={buildAutoRows()} columns={buildAutoColumns()} getRowId={(r) => r.id} />
+      </ThemeProvider>,
+    );
+    const callsAfterMount = vi.mocked(columnAutoWidth.computeAutoColumnSizes).mock.calls.length;
+
+    const changedRows: AutoWidthRow[] = [
+      { id: "9", shortField: "9", longField: "a-totally-different-value" },
+    ];
+    rerender(
+      <ThemeProvider>
+        <DataTable data={changedRows} columns={buildAutoColumns()} getRowId={(r) => r.id} />
+      </ThemeProvider>,
+    );
+
+    expect(vi.mocked(columnAutoWidth.computeAutoColumnSizes).mock.calls.length).toBeGreaterThan(
+      callsAfterMount,
+    );
   });
 });
 

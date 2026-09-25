@@ -369,6 +369,39 @@ mod tests {
         assert_eq!(BottomLayerRules::pinned_position(flags, 42), (flags, 42));
     }
 
+    /// Item 14-18: the full-strip widget's double-click "expand"/"restore"
+    /// toggle (`WidgetFrame.tsx`) moves and resizes the window twice in a
+    /// row via Tauri's `set_position`/`set_size` - which always carries
+    /// `SWP_NOZORDER` (Tauri never intends to change z-order on a plain
+    /// move/resize). No prior test exercised that exact two-step sequence
+    /// while pinned to the desktop layer; this pins down that neither the
+    /// expand move/resize nor the restore move/resize is ever redirected to
+    /// `HWND_BOTTOM` or gains `SWP_NOACTIVATE` - only genuine z-order changes
+    /// (no `SWP_NOZORDER`) are rewritten by this subclass, exactly the
+    /// passthrough `moves_without_z_order_change_pass_untouched` already
+    /// covers in isolation, exercised here as the real expand-then-restore
+    /// pair.
+    #[test]
+    fn a_pinned_widgets_expand_then_restore_sequence_passes_every_move_and_resize_through() {
+        // What `Window::set_position`/`set_size` actually send: no z-order
+        // change requested (`SWP_NOZORDER`), each call touching only one of
+        // move/size (`SWP_NOSIZE`/`SWP_NOMOVE`).
+        let expand_move = SWP_NOZORDER.0 | SWP_NOSIZE.0;
+        let expand_resize = SWP_NOZORDER.0 | SWP_NOMOVE.0;
+        let restore_move = SWP_NOZORDER.0 | SWP_NOSIZE.0;
+        let restore_resize = SWP_NOZORDER.0 | SWP_NOMOVE.0;
+        let insert_after = HWND_TOP.0 as isize;
+
+        for flags in [expand_move, expand_resize, restore_move, restore_resize] {
+            assert_eq!(
+                BottomLayerRules::pinned_position(flags, insert_after),
+                (flags, insert_after),
+                "a widget pinned to the desktop layer must never have its expand/restore \
+                 move or resize redirected to HWND_BOTTOM or gain SWP_NOACTIVATE"
+            );
+        }
+    }
+
     /// Real window round trip on this (owning) thread.
     #[test]
     fn attach_and_detach_round_trip_on_a_real_window() {

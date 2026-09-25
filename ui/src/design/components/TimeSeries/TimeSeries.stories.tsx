@@ -14,11 +14,28 @@ const series = [{ label: "CPU" }, { label: "Memory" }];
 export const Arcane = () => <TimeSeries data={data} series={series} />;
 Arcane.decorators = [withTheme("arcane")];
 
+/** Legend on, default cursor on - hover the chart to see the footer switch from static labels to
+ * live per-series values, reading `u.legend.idx` via `hooks.setLegend`. The footer renders below
+ * the chart host as its own row, not inside uPlot's native (now permanently disabled) legend
+ * table, so it never overlaps whatever sits below this story's chart. */
 export const Hologram = () => <TimeSeries data={data} series={series} showLegend />;
 Hologram.decorators = [withTheme("hologram")];
 
 export const HighContrast = () => <TimeSeries data={data} series={series} showAxes />;
 HighContrast.decorators = [withTheme("high-contrast")];
+
+/** Legend off, hover cursor still on (the new default) - proves a caller can get a hover readout
+ * without paying for the legend footer's layout space, the combination the old
+ * `cursor: { show: !showLegend ? false : true }` wiring made impossible. */
+export const LegendOffCursorOn = () => <TimeSeries data={data} series={series} />;
+LegendOffCursorOn.decorators = [withTheme("arcane")];
+
+/** Legend on, hover cursor explicitly off - the previously-impossible other half of the same
+ * decoupling: a static legend footer with no crosshair/cursor readout. */
+export const LegendOnCursorOff = () => (
+  <TimeSeries data={data} series={series} showLegend showCursor={false} />
+);
+LegendOnCursorOff.decorators = [withTheme("arcane")];
 
 export const Empty = () => <TimeSeries data={[[], []]} series={[{ label: "CPU" }]} empty />;
 Empty.decorators = [withTheme("arcane")];

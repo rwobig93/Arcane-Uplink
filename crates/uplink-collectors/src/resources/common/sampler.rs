@@ -87,7 +87,10 @@ pub fn metric_samples(snapshot: &ResourceSnapshot) -> Vec<MetricSample> {
             push(ResourceMetric::DiskReadBps, name.clone(), bps);
         }
         if let Some(bps) = disk.write_bps {
-            push(ResourceMetric::DiskWriteBps, name, bps);
+            push(ResourceMetric::DiskWriteBps, name.clone(), bps);
+        }
+        if let Some(pct) = disk.busy_pct {
+            push(ResourceMetric::DiskBusyPct, name, pct);
         }
     }
     for iface in &snapshot.interfaces {
@@ -166,6 +169,7 @@ mod tests {
                 read_bps: Some(100.0),
                 write_bps: None,
                 smart: None,
+                busy_pct: Some(37.5),
             }],
             interfaces: vec![],
             gpus: vec![GpuStats {
@@ -210,11 +214,35 @@ mod tests {
                 "resources.swap.used_bytes",
                 "resources.disk.used_bytes[sda]",
                 "resources.disk.read_bps[sda]",
+                "resources.disk.busy_pct[sda]",
                 "resources.gpu.util_pct[0]",
                 "resources.pressure.cpu_some_avg10",
                 "resources.pressure.memory_some_avg10",
                 "resources.pressure.io_some_avg10",
             ]
+        );
+    }
+
+    /// Disk busy-percent follows this function's "absent values produce no
+    /// sample" contract: a disk whose OS busy-time counter is unavailable
+    /// (no second sample yet, no counter, or no correlation to this entry)
+    /// contributes no `disk.busy_pct` sample at all, rather than a `0` that
+    /// would read as a genuinely idle disk.
+    #[test]
+    fn an_unknown_disk_busy_percent_produces_no_sample() {
+        let mut snapshot = snapshot();
+        snapshot.disks[0].busy_pct = None;
+
+        let names: Vec<_> = metric_samples(&snapshot)
+            .iter()
+            .map(|sample| sample.key.series_name())
+            .collect();
+
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.starts_with("resources.disk.busy_pct")),
+            "{names:?}"
         );
     }
 }

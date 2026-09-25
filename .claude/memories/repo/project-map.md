@@ -4,14 +4,14 @@ Format: `path - what lives here / when to look here`.
 
 ## Areas
 - `README.md` - project readme.
-- `BACKLOG.md` - open, unscheduled items (checkbox list); deferred-by-decision items point at `temp/deferred/` instead of duplicating them.
+- `BACKLOG.md` - open, unscheduled items (checkbox list); deferred-by-decision items are recorded inline in their own section, not in a separate plan file.
 - `.cargo/config.toml` - `cargo xtask` alias.
 - `.gitattributes` - EOL rules pinned per file type (`eol=lf` for source/config, `eol=crlf` for `.ps1`/`.psm1`/`.cmd`/`.bat`, plus exact-name/glob rules for extensionless files - `.gitignore`, `.gitattributes`, `.prettierignore`, `.dockerignore`, `LICENSE`, `Dockerfile`, the debian `copyright` file - since a glob can't match "no extension") so a Windows clone with `core.autocrlf=true` still passes `cargo xtask lint` (13-1).
 - `.claude/memories/repo/library-gotchas.md` - hard-won third-party library traps (TanStack Table, uPlot, MapLibre, Tauri, Windows GPU/PDH APIs), each confirmed against the installed version.
 - `.claude/memories/repo/driving-the-app.md` - ordered steps to observe the running app over WebView2 CDP (non-elevated shell required, build flags, log/config locations).
 - `.gitlab-ci.yml` + `.gitlab/ci/` - GitLab CI (modular `include:local`): `templates.yml` (runner tags `general` docker / `windows` shell), `image.yml` (ui-build CI image), `checks.yml` (lint/typecheck/test both OSes, gen-ts, version check, privileged dind suites, `dist-assets:check` - builds `ui/dist` then runs `ui/scripts/check-dist-assets.mjs`), `commits.yml` (Conventional Commits MR gate), `build.yml`, `release.yml` + `release-pipeline.yml` (every merge to `main`: child pipeline behind `resource_group: release` - version, builds, sign, manifest, publish, `glab release create`). Offline validator `scripts/ci/check-gitlab-ci.py`.
 - `scripts/ci/` - CI job logic (`*.sh` Linux, `*.ps1` Windows PowerShell 5.1): build, release steps, `Assert-WindowsRunner.ps1`, `Enter-WindowsCi.ps1` (forces LF checkout on the Windows runner).
-- `xtask/src/version.rs` - `cargo xtask version current|next|write|check|lint` (Conventional Commits bump since latest `v*` tag; exit 3 = nothing to release); wrappers `scripts/version.{ps1,sh}`. `xtask/src/{sign_artifacts,updater_manifest}.rs` - minisign-sign installers and build `latest.json`. Contracts: `temp/finished/11-9-contracts.md`.
+- `xtask/src/version.rs` - `cargo xtask version current|next|write|check|lint` (Conventional Commits bump since latest `v*` tag; exit 3 = nothing to release); wrappers `scripts/version.{ps1,sh}`. `xtask/src/{sign_artifacts,updater_manifest}.rs` - minisign-sign installers and build `latest.json`.
 - `assets/geoip/` - runtime location for downloaded mmdb files (never committed).
 - `cargo xtask checkpoint-db <path>` - WAL checkpoint helper used by the perf harness so row counts and file growth are readable.
 - `Cargo.toml` - workspace root; `[workspace.dependencies]` shared versions. Never edit for a single item's own dep needs - see `CONTRIBUTING.md` "Parallel work rules".
@@ -35,7 +35,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-collectors/src/reachability/common/analysis.rs` - path analysis, drop localisation, incident summaries.
 - `crates/uplink-collectors/src/reachability/common/limits.rs` - `ProbeLimits`: target count, ping count, hop count, interval and timeout bounds; refused with BadRequest, never clamped.
 - `crates/uplink-collectors/src/reachability/consent.rs` - single source of truth for reachability Configure consent classification (agent `authz.rs` delegates here).
-- `crates/uplink-collectors/src/resources/windows/` - Windows resources sampler. GPU: `gpu.rs` (`AdapterTable`, adapter identity by LUID, adapter-wide VRAM), `dxgi.rs` (adapter name/capacity/software flag; `QueryVideoMemoryInfo` is deliberately unused - it is per-process), `pdh.rs` (`\GPU Adapter Memory(*)` for system VRAM, `\GPU Process Memory(*)` for the process table only).
+- `crates/uplink-collectors/src/resources/windows/` - Windows resources sampler. GPU: `gpu.rs` (`AdapterTable`, adapter identity by LUID, adapter-wide VRAM), `dxgi.rs` (adapter name/capacity/software flag; `QueryVideoMemoryInfo` is deliberately unused - it is per-process), `pdh.rs` (`\GPU Adapter Memory(*)` for system VRAM, `\GPU Process Memory(*)` for the process table only; also `PdhCpuFrequencySource` off `% Processor Performance` and `PdhDiskBusySource` off `\LogicalDisk(*)\% Idle Time`, correlated to disks by mount point since sysinfo's Windows disk name is the volume label).
 - `crates/uplink-collectors/src/resources/windows/pawnio/` - PawnIO detection, IOCTL transport, Intel MSR / AMD SMN CPU temperature readers; wired into `resources/windows/sampler.rs`.
 - `crates/uplink-collectors/tests/fixtures/installs/` - install tracker fixtures (Windows reliability event XML, Linux package DB samples).
 - `crates/uplink-collectors/tests/resources_service.rs` - collector health accuracy: health must not claim "not started" while writes succeed, nor "healthy" after stop.
@@ -46,7 +46,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-ebpf/` - Linux eBPF programs, dual MIT OR GPL-2.0, excluded from workspace.
 - `crates/uplink-enrich/` - GeoIP (DB-IP Lite/GeoLite2 mmdb), rDNS cache, bogon classification, DB updater.
 - `crates/uplink-proto/` - IPC envelope, MessagePack framing, handshake, tier-namespaced pillar commands; `src/transport/` named pipe + Unix socket with DACL/peer-cred checks.
-- `crates/uplink-store/` - SQLite store: migrations, batched single writer, rollup/retention jobs, LTTB queries, per-pillar repos in `src/repos/` (settings, metrics, installs, network, probes, alerts); API table in `temp/finished/2-12-store-pillar-repositories.md`.
+- `crates/uplink-store/` - SQLite store: migrations, batched single writer, rollup/retention jobs, LTTB queries, per-pillar repos in `src/repos/` (settings, metrics, installs, network, probes, alerts).
 - `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0005 phase 3 backend gaps); never edit applied migrations.
 - `docker/ebpf-build/` - eBPF build and Linux network test harness.
 - `docker/reachability-lab/` - netns lab for reachability hop-blame tests.
@@ -65,9 +65,7 @@ Format: `path - what lives here / when to look here`.
 - `scripts/` - thin ps1/sh wrappers over xtask plus geoip update scripts.
 - `scripts/perf/` - performance harnesses (`Measure-AgentPerf.ps1`, `Measure-UiPerf.ps1`, `.sh` equivalents); JSON results land in gitignored `target/perf/results/`. `Measure-AgentThreadCpu.ps1` gives per-thread agent CPU (4-13). `Measure-EffectsFramePacing.ps1` reads the ambient scene's real frame pacing over CDP - the FPS gap `Measure-UiPerf.ps1` documents it cannot cover (9-16). `CdpDriver.psm1` (`[WebViewDevTools]`) is now the ONLY WebView2 CDP driver in the repo (13-5) - both `Measure-EffectsFramePacing.ps1` and `scripts/Test-UiCommandAcl.ps1` were migrated onto it, their former private drivers deleted; Pester specs in `tests/`.
 - `spikes/` - standalone throwaway spikes (webview-render, win-etw-net, linux-ebpf-net), not workspace members.
-- `temp/finished/` - completed plan items.
-- `temp/handoff.md` - resume point for paused implementation; read first when continuing.
-- `temp/research/` - research findings backing the plan (features, platform mechanisms, caveats, UI stack).
+- `temp/finished/` - completed plan items land here; gitignored and intentionally untracked. Contents are disposable and periodically purged - losing them is expected, not a defect.
 - `temp/todo/` - active plan items; start at `00-overview.md`.
 - `ui/.ladle/` - component catalogue config.
 - `ui/` - Tauri 2 + React 19 + TypeScript + Vite app (pnpm-managed), scaffolded via `create-tauri-app`.
@@ -78,6 +76,7 @@ Format: `path - what lives here / when to look here`.
 - `ui/src-tauri/src/ipc/` - UI-side IPC client and Tauri commands/events.
 - `ui/src-tauri/src/hostlog.rs` - `HostLog`: bounded lifecycle log at the agent's log dir (`uplink-ui.log`); records startup, window create/close/destroy, close-to-tray decisions and every exit path. Lifecycle only - never per-frame or per-tick.
 - `ui/src-tauri/src/tray_settings.rs` - `TraySettingsStore`: host-owned close-to-tray preference (`<app config dir>/tray.json`), loaded in `tray::setup` before the event loop so the close guard can never read a stale webview default (2026-09-20 exit-code-0 defect). Also holds `hidden_at_update_exit` (consume-once flag written just before an update-triggered `app.exit(0)`, read by `lib.rs` on the next launch) so an agent-driven update relaunch comes back hidden if the window was hidden at exit; `tauri.conf.json`'s `main` window now starts `visible: false` so Rust decides show/stay-hidden before first paint (13-4).
+- `ui/src-tauri/src/webview_storage.rs` - `WebviewStorage`: detects that the webview's own `localStorage` is not durable by reading LevelDB's `Corruption:` line out of `<app local data>/EBWebView/<profile>/Local Storage/leveldb/LOG` (plus `LOG.old`), and applies a user-requested recovery by moving that directory aside before the first webview exists - constructed in `lib.rs` ahead of `Builder::build` for exactly that reason. Consume-once request flag in `webview-storage.json`; never deletes, never runs without consent, never moves a store that still reads clean. WebView2-only by design (14-19).
 - `ui/src-tauri/src/ipc/pillars/` - `PillarRouter`: pillar_request/subscribe/unsubscribe/mode commands, tier checks, agent vs in-process degraded fallback (`fallback.rs`).
 - `ui/src-tauri/tests/window_visibility_pairing.rs` - guards the pairing between `tauri.conf.json`'s `visible: false` main window and the reveal call in `lib.rs`, so deleting that call fails a test instead of shipping a permanently invisible app.
 - `ui/src-tauri/src/geolocation/` - native `current_location` command (WinRT Geolocator on Windows, GeoClue2 on Linux, typed errors, no IP fallback).
@@ -89,8 +88,9 @@ Format: `path - what lives here / when to look here`.
 - `ui/src-tauri/tauri.linux.conf.json` - Linux bundler config (deb/rpm/AppImage targets, runtime deps, maintainer scripts, RPM license tag).
 - `ui/src-tauri/tauri.windows.conf.json` - Windows NSIS bundler config; agent embedded as `externalBin` sidecar.
 - `ui/src/app/` - app shell, IPC client, state stores, degraded-mode logic.
-- `ui/src/app/ipc/pillars/` - typed `PillarClient` plus `usePillarQuery`/`usePillarSubscription` hooks for phase 3 features; API summary in `temp/finished/2-11-ui-pillar-bridge.md`.
+- `ui/src/app/ipc/pillars/` - typed `PillarClient` plus `usePillarQuery`/`usePillarSubscription` hooks for phase 3 features.
 - `ui/src/app/ipc/pillars/generated/` - TypeScript bindings generated from `uplink-proto` by `cargo xtask gen-ts` (one `.ts` per type, one dir per proto module, namespaced `index.ts` barrels); do not hand-edit, regenerate instead.
+- `ui/src/app/shell/StoragePersistenceBanner.tsx` + `storagePersistence.ts` - surfaces the 14-19 durability verdict: "UI preferences are not being saved", the scheduled-reset state, and the one-time "preferences were reset, old store moved to X" notice. Dismissal is React state only - remembering it in `localStorage` would be the first casualty of the bug it reports.
 - `ui/src/app/routes.tsx` - route table, append-only.
 - `ui/src/design/` - built design system (Panel, Gauge, TimeSeries, DataTable, Tooltip, StatusGlyph, EffectsLayer, Toast, Modal, Badge, Tabs, EmptyState + stories); read-only for phase 3 features.
 - `ui/src/design/components/ExportButtons/csvExport.ts` - shared `ExportTable`/`triggerDownload` CSV+JSON dialect (CRLF, quote-on-demand, unknown as empty/`null` never `0`, formula-injection guard) used by both installs and reachability's feature-owned row-shaping (`installs/lib/{inventory,timeline}Export.ts`, `reachability/lib/export.ts`); paired with `ExportButtons`.
@@ -113,9 +113,10 @@ Format: `path - what lives here / when to look here`.
 - `ui/src/features/widgets/` - `/widgets` management page, `host/` widget window content, `registry/` type registry, `bodies/<kind>/` widget types (full, compact-horizontal, compact-vertical), `lib/tiles.ts` tile catalog, `lib/tileSeed.ts` (broadcast seed -> per-tile history), `hooks/useTileSparkline.ts` (fixed 5-minute window, gaps never 0), `lib/budget.ts`.
 - `ui/src/features/reachability/` - target manager, status board, hop table, lazy `PathGraph` (xyflow), latency history, incident log; `lib/pathLayout.ts` is the pure ECMP layout; 5-2 extension points: `TargetFormModal.extraFields`, `IncidentLog.rowActions`.
 - `ui/src/features/reachability/lib/incidentReport.ts` + `components/IncidentReportActions.tsx` - incident report export (HTML/PDF) via the agent, replacing the old JSON stop-gap.
-- `ui/src/features/resources/` - overview HUD, CPU heatmap (2D canvas), history charts with range picker, process table/tree, temps and PSI panels.
+- `ui/src/features/resources/` - overview HUD, CPU heatmap (CSS grid, not canvas), history charts with range picker, process table/tree, temps and PSI panels.
 - `ui/src/features/settings/HomeLocationSection.tsx` - home location setting (native OS location plus manual lat/lon entry).
 - `ui/src/features/settings/NetworkLiveSection.tsx` - network live-view idle prune threshold (`live_idle_prune_secs`).
 - `ui/src/features/settings/LocalApiSection.tsx` + `localApiClient.ts` - local API enable/port/token rotate; token shown once, never re-displayed.
+- `ui/src/features/settings/ClearCacheSection.tsx` - "Clear cache" button (Startup & tray tab); `Modal`-gated confirm, calls `uiStorageRequestReset("userRequested")` (item 16-2).
 - `ui/src/test/` - shared Vitest helpers (e.g. `mockOffsetDimensions` for jsdom layout stubs).
 - `xtask/` - `cargo xtask` entry for build/test/lint/typecheck/dev/license/checksums/agent-install/docker-cargo/docker-cargo-ui/gen-ts/stage-sidecar/smoke/test-network-linux/test-installs-linux/test-reachability-netns/build-ebpf; `gen-ts` sets `TS_RS_LARGE_INT=number` and fails if `bigint` leaks into output; `stage-sidecar` builds+copies the `uplink-agent` externalBin sidecar, called by lint/test/dev/build.

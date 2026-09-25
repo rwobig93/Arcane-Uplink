@@ -1,10 +1,9 @@
 import { useState } from "react";
 
-import { StatCard } from "../../../design";
+import { RangePicker, StatCard } from "../../../design";
 import type { generated } from "../../../app/ipc/pillars";
-import type { HistoryRangeId } from "../lib/timeRanges";
+import { HISTORY_RANGE_IDS, HISTORY_RANGE_LABELS, type HistoryRangeId } from "../lib/timeRanges";
 import { MetricHistoryChart } from "./MetricHistoryChart";
-import { RangePicker } from "./RangePicker";
 
 type PressureStats = generated.resources.PressureStats;
 
@@ -46,7 +45,13 @@ export function PressurePanel({ pressure }: PressurePanelProps) {
           loading={pressure === null}
         />
       </div>
-      <RangePicker value={range} onChange={setRange} />
+      <RangePicker
+        ids={HISTORY_RANGE_IDS}
+        labels={HISTORY_RANGE_LABELS}
+        value={range}
+        onChange={setRange}
+        ariaLabel="Pressure history range"
+      />
       <div className="au-resources__pressure-charts">
         <MetricHistoryChart
           title="CPU pressure"

@@ -31,6 +31,25 @@ export interface UiState {
  * Local-only UI state, persisted to `localStorage`. See
  * `ui/src/app/store/index.ts` for why this is Zustand rather than a Query -
  * none of this is derived from the agent connection.
+ *
+ * **Durability is a property of the webview profile, not of this file**
+ * (item 14-19). The write path here was measured correct: every `set()`
+ * writes the complete payload synchronously, and on a healthy profile that
+ * write survives an immediate `Stop-Process -Force` 7 times out of 7. What
+ * can still go wrong is underneath: if the WebView2 profile's LevelDB
+ * write-ahead log is corrupt, LevelDB truncates at the bad record on every
+ * open and silently discards every write made after it - permanently, for
+ * this whole key, not just `themeId`. Nothing observable from here
+ * distinguishes that from working correctly, because the writes read back
+ * fine until the next launch.
+ *
+ * So do not add retry, verification or a second copy of these fields here.
+ * The host detects the condition from the storage engine's own log
+ * (`ui/src-tauri/src/webview_storage.rs`) and
+ * `ui/src/app/shell/StoragePersistenceBanner.tsx` surfaces it with an
+ * explicit repair. Equally, do not move this off `localStorage`: the
+ * `storage` event it raises is the live cross-window theme channel that
+ * `ui/src/features/widgets/hooks/useSharedUiStore.ts` depends on.
  */
 export const useUiStore = create<UiState>()(
   persist(

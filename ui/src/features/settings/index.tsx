@@ -1,6 +1,7 @@
 import { Tabs } from "../../design";
 import { AgentSection } from "./AgentSection";
 import { AutostartSection } from "./AutostartSection";
+import { ClearCacheSection } from "./ClearCacheSection";
 import { CloseToTraySection } from "./CloseToTraySection";
 import { HomeLocationSection } from "./HomeLocationSection";
 import { LocalApiSection } from "./LocalApiSection";
@@ -45,6 +46,7 @@ export default function SettingsPage() {
               <div className="au-settings-stack">
                 <AutostartSection />
                 <CloseToTraySection />
+                <ClearCacheSection />
               </div>
             ),
           },

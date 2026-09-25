@@ -99,4 +99,20 @@ describe("OverviewHud", () => {
     // client-side aggregates and run live-only (see OverviewHud's `RingSpec.seriesKey`).
     expect([...seriesQueried].sort()).toEqual(["CpuTotalPct", "MemoryUsedBytes"]);
   });
+
+  // Item 14-11 defect 1: each ring's gauge+sparkline must sit on an opaque `Panel` background, not
+  // a bare `div`, so the ambient `EffectsLayer` scene doesn't bleed through behind it.
+  it("wraps each ring in an opaque Panel background", () => {
+    mockIPC((cmd) =>
+      cmd === "pillar_request"
+        ? { status: "ok", source: "agent", data: { History: { key: null, points: [] } } }
+        : undefined,
+    );
+    renderHud();
+
+    const cpuMeter = screen.getByRole("meter", { name: "CPU" });
+    const panel = cpuMeter.closest(".au-panel");
+    expect(panel).not.toBeNull();
+    expect(panel).toHaveClass("au-resources__ring-panel");
+  });
 });

@@ -134,20 +134,3 @@
   gap: 8px;
   margin: 12px 0;
 }
-
-.au-reachability__range-picker {
-  display: flex;
-  gap: 4px;
-}
-
-.au-reachability__range-button {
-  background: none;
-  border: 1px solid var(--au-color-border-default);
-  color: inherit;
-  cursor: pointer;
-  padding: 2px 8px;
-}
-
-.au-reachability__range-button--active {
-  background: var(--au-color-background-panel);
-}

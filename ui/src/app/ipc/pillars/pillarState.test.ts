@@ -1,5 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   IDLE_STATE,
@@ -18,40 +18,66 @@ const failed: PillarState<number> = stateFromMessage({
   error: { kind: "failed", message: "boom" },
 });
 
+describe("stateFromMessage", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("stamps receivedAtMs with the client receive time on an event", () => {
+    vi.setSystemTime(1_000_000);
+    expect(stateFromMessage({ kind: "event", source: "agent", data: 1 })).toMatchObject({
+      receivedAtMs: 1_000_000,
+    });
+  });
+
+  it("never stamps receivedAtMs on degraded or error messages", () => {
+    expect(degraded.receivedAtMs).toBeNull();
+    expect(failed.receivedAtMs).toBeNull();
+  });
+});
+
 describe("retainLastGood", () => {
   it("keeps the previous data, marked stale, on a degraded message", () => {
-    expect(retainLastGood({ data: 7, source: "agent" }, degraded)).toEqual({
+    expect(retainLastGood({ data: 7, source: "agent", receivedAtMs: 500 }, degraded)).toEqual({
       loading: false,
       error: null,
       degraded: { reason: "agent gone" },
       data: 7,
       source: "agent",
+      receivedAtMs: 500,
       stale: true,
     });
   });
 
   it("keeps the previous data, marked stale, on an error message", () => {
-    expect(retainLastGood({ data: 7, source: "fallback" }, failed)).toMatchObject({
+    expect(
+      retainLastGood({ data: 7, source: "fallback", receivedAtMs: 500 }, failed),
+    ).toMatchObject({
       error: { kind: "failed", message: "boom" },
       data: 7,
+      receivedAtMs: 500,
       stale: true,
     });
   });
 
   it("lets fresh data win and clears the stale mark", () => {
-    expect(retainLastGood({ data: 7, source: "agent" }, fresh(9))).toMatchObject({
-      data: 9,
+    const freshState = fresh(9);
+    expect(retainLastGood({ data: 7, source: "agent", receivedAtMs: 500 }, freshState)).toEqual({
+      ...freshState,
       stale: false,
     });
   });
 
   it("never invents data: nothing kept means nothing shown", () => {
     expect(retainLastGood(null, degraded)).toMatchObject({ data: null, stale: false });
-    expect(retainLastGood({ data: 7, source: "agent" }, LOADING_STATE)).toMatchObject({
+    expect(
+      retainLastGood({ data: 7, source: "agent", receivedAtMs: 500 }, LOADING_STATE),
+    ).toMatchObject({
       data: null,
       stale: false,
     });
-    expect(retainLastGood({ data: 7, source: "agent" }, IDLE_STATE)).toMatchObject({
+    expect(
+      retainLastGood({ data: 7, source: "agent", receivedAtMs: 500 }, IDLE_STATE),
+    ).toMatchObject({
       data: null,
       stale: false,
     });
@@ -72,11 +98,15 @@ describe("useRetainedPillarState", () => {
     expect(result.current).toMatchObject({ data: 1, stale: false });
 
     act(() => rerender({ state: fresh(2), key: "live:1000" }));
+    const receivedAtBeforeDegraded = result.current.receivedAtMs;
     act(() => rerender({ state: degraded, key: "live:1000" }));
     expect(result.current).toMatchObject({
       data: 2,
       stale: true,
       degraded: { reason: "agent gone" },
+      // The retained value keeps its original receive time, not the time
+      // the degraded message that triggered retention arrived.
+      receivedAtMs: receivedAtBeforeDegraded,
     });
 
     act(() => rerender({ state: fresh(3), key: "live:1000" }));
@@ -84,6 +114,6 @@ describe("useRetainedPillarState", () => {
 
     // A topic change means the kept value describes something else.
     act(() => rerender({ state: degraded, key: "live:500" }));
-    expect(result.current).toMatchObject({ data: null, stale: false });
+    expect(result.current).toMatchObject({ data: null, stale: false, receivedAtMs: null });
   });
 });

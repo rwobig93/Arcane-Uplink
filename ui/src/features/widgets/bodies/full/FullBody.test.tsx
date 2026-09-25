@@ -82,7 +82,8 @@ describe("FullBody", () => {
     expect(screen.getByText("Memory")).toBeInTheDocument();
     expect(screen.getByText("Network In")).toBeInTheDocument();
     expect(screen.getByText("Network Out")).toBeInTheDocument();
-    expect(screen.getByText("C:\\")).toBeInTheDocument();
+    // 14-15: the default drive tile is now I/O-utilisation, not used-space (migration decision).
+    expect(screen.getByText("C:\\ (I/O)")).toBeInTheDocument();
     expect(screen.queryByText("GPU")).toBeNull();
   });
 });

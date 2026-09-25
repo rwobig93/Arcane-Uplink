@@ -10,8 +10,7 @@ const CENTER: [number, number] = [-0.1, 51.5];
 // Deliberately tile-free (single flat background layer): the spike's map
 // stress-test is about MapLibre's compositor + deck.gl's WebGL overlay
 // render cost, not network tile fetch/decoding, and it keeps the
-// measurement run reproducible without a network dependency. See
-// temp/research/spike-0-2-results.md for the caveat.
+// measurement run reproducible without a network dependency (spike 0-2 caveat).
 // (typed loosely as `object` - maplibre-gl's `StyleSpecification` type
 // isn't part of its public export surface in this version)
 const OFFLINE_STYLE = {
@@ -58,10 +57,9 @@ export default function MapPanel() {
     // Non-interleaved (deck.gl's own overlay canvas) rather than
     // `interleaved: true`: interleaved mode crashed on `getViewport`
     // reading `.height` of an undefined transform against this MapLibre
-    // version/minimal-style combo (see temp/research/spike-0-2-results.md
-    // caveat). Overlay mode still exercises a second continuously
-    // repainting WebGL context composited over the map, which is what the
-    // stress test needs.
+    // version/minimal-style combo (spike 0-2 caveat). Overlay mode still
+    // exercises a second continuously repainting WebGL context composited
+    // over the map, which is what the stress test needs.
     const overlay = new MapboxOverlay({
       layers: [
         new ArcLayer({

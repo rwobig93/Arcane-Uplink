@@ -485,6 +485,31 @@ impl WidgetManager {
         Ok(view)
     }
 
+    /// Updates a widget's own minimum size after creation (e.g. the frontend
+    /// recomputed it because the widget's configured tile count grew past
+    /// the assumption its `minSize` was created from - see
+    /// `ui/src/features/widgets/registry/types.ts`'s `liveMinSize`).
+    /// Persists the new floor (so a later `open()` uses it too), re-clamps
+    /// the widget's current geometry against it, and - only when the widget
+    /// is currently open - pushes it live via
+    /// [`super::host::WidgetWindowHost::set_min_size`]. `settings` stays
+    /// untouched and opaque; only the plain numeric floor changes.
+    pub fn set_min_size(&self, id: &str, min_size: WidgetMinSize) -> Result<WidgetView, String> {
+        let (view, is_open) = {
+            let mut state = self.lock();
+            let widget = state.file.get_mut(id).ok_or_else(|| unknown(id))?;
+            widget.min_size = Some(min_size);
+            widget.geometry = widget.geometry.clamped(Some(min_size));
+            self.save(&mut state);
+            let is_open = state.effective.contains_key(id);
+            (state.view_of(id)?, is_open)
+        };
+        if is_open {
+            self.host.set_min_size(id, min_size);
+        }
+        Ok(view)
+    }
+
     pub fn set_keep_open(&self, enabled: bool) {
         {
             let mut state = self.lock();
@@ -671,6 +696,13 @@ mod tests {
             self.push(format!("config:{}", view.id));
         }
 
+        fn set_min_size(&self, id: &str, min_size: WidgetMinSize) {
+            self.push(format!(
+                "min-size:{id}:{}x{}",
+                min_size.width, min_size.height
+            ));
+        }
+
         fn announce_changed(&self) {}
     }
 
@@ -813,6 +845,100 @@ mod tests {
         let geometry = resized.get(&view.id).unwrap().geometry;
         assert_eq!(geometry.width, 780.0);
         assert_eq!(geometry.height, 110.0);
+    }
+
+    #[test]
+    fn set_min_size_persists_and_reclamps_geometry_currently_below_it() {
+        let h = harness("set-min-size", FakeHost::default(), None);
+        let view = h.manager.add(new_widget(WidgetMode::Window)).unwrap();
+        assert_eq!(view.geometry.width, 300.0);
+
+        let updated = h
+            .manager
+            .set_min_size(
+                &view.id,
+                WidgetMinSize {
+                    width: 780.0,
+                    height: 110.0,
+                },
+            )
+            .unwrap();
+        // The current geometry's width (300) was below the new floor (780) -
+        // re-clamped up immediately, not just recorded for next time. Height
+        // (120) was already above the new floor (110) and is left alone -
+        // `clamped` only ever raises a dimension, never lowers it.
+        assert_eq!(updated.geometry.width, 780.0);
+        assert_eq!(updated.geometry.height, 120.0);
+
+        // Persisted without needing `flush()` - unlike drag geometry, this is
+        // not debounced.
+        let saved = h.store.load();
+        let saved_widget = saved.get(&view.id).unwrap();
+        assert_eq!(
+            saved_widget.min_size,
+            Some(WidgetMinSize {
+                width: 780.0,
+                height: 110.0
+            })
+        );
+        assert_eq!(saved_widget.geometry.width, 780.0);
+    }
+
+    #[test]
+    fn set_min_size_pushes_live_to_an_open_window_but_not_a_closed_one() {
+        let h = harness("set-min-size-live", FakeHost::default(), None);
+        let view = h.manager.add(new_widget(WidgetMode::Window)).unwrap();
+
+        h.manager
+            .set_min_size(
+                &view.id,
+                WidgetMinSize {
+                    width: 400.0,
+                    height: 90.0,
+                },
+            )
+            .unwrap();
+        assert!(h
+            .host
+            .log()
+            .contains(&format!("min-size:{}:400x90", view.id)));
+
+        h.manager.set_open(&view.id, false).unwrap();
+        let before = h.host.log().len();
+        h.manager
+            .set_min_size(
+                &view.id,
+                WidgetMinSize {
+                    width: 500.0,
+                    height: 90.0,
+                },
+            )
+            .unwrap();
+        // Persisted (a later reopen picks it up), but no live push - the
+        // window is not open.
+        assert_eq!(h.host.log().len(), before);
+        assert_eq!(
+            h.store.load().get(&view.id).unwrap().min_size,
+            Some(WidgetMinSize {
+                width: 500.0,
+                height: 90.0
+            })
+        );
+    }
+
+    #[test]
+    fn set_min_size_on_an_unknown_widget_is_refused() {
+        let h = harness("set-min-size-unknown", FakeHost::default(), None);
+        assert!(h
+            .manager
+            .set_min_size(
+                "missing",
+                WidgetMinSize {
+                    width: 100.0,
+                    height: 100.0
+                }
+            )
+            .is_err());
     }
 
     #[test]

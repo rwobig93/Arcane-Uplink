@@ -9,7 +9,7 @@ use tauri::{
     WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
-use super::config::{WidgetConfig, WidgetGeometry, WidgetMode};
+use super::config::{WidgetConfig, WidgetGeometry, WidgetMinSize, WidgetMode};
 use super::desktop::{DesktopLayer, ModeAvailability};
 use super::manager::WidgetView;
 use super::scope::{label_for, MAIN_LABEL};
@@ -31,6 +31,13 @@ pub trait WidgetWindowHost: Send + Sync {
     fn set_layer(&self, id: &str, from: WidgetMode, to: WidgetMode) -> Result<(), String>;
     /// Sends the widget its (changed) config.
     fn push_config(&self, view: &WidgetView);
+    /// Pushes a newly-recomputed per-widget minimum live to an already-open
+    /// window (`Window::set_min_size`); a no-op when the window is not open.
+    /// Unlike `open`'s `min_inner_size`, this never grows an existing window
+    /// on its own - it only constrains future resizes (see
+    /// `WidgetManager::set_min_size`, which is the only caller and is what
+    /// actually decides whether the window is open).
+    fn set_min_size(&self, id: &str, min_size: WidgetMinSize);
     /// Tells the main window the widget list changed.
     fn announce_changed(&self);
 }
@@ -333,6 +340,12 @@ impl WidgetWindowHost for TauriWindowHost {
             EVENT_WIDGET_CONFIG,
             view,
         );
+    }
+
+    fn set_min_size(&self, id: &str, min_size: WidgetMinSize) {
+        if let Some(window) = self.window(id) {
+            let _ = window.set_min_size(Some(LogicalSize::new(min_size.width, min_size.height)));
+        }
     }
 
     fn announce_changed(&self) {

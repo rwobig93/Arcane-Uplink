@@ -62,12 +62,20 @@ export function usePillarQuery<P extends PillarName>(
   }, [enabled, refetch]);
 
   const reply = query.data;
+  const ok = reply?.status === "ok";
   return {
     loading: enabled && query.isPending,
     error: query.error === null ? null : toPillarError(query.error),
     degraded: reply?.status === "degraded" ? { reason: reply.reason } : null,
-    data: reply?.status === "ok" ? reply.data : null,
-    source: reply?.status === "ok" ? reply.source : null,
+    data: ok ? reply.data : null,
+    source: ok ? reply.source : null,
+    // `dataUpdatedAt` is TanStack Query's own "when did this resolve"
+    // timestamp (Decision 4) - reading it here means this object updates
+    // whenever a fresh reply lands, with no second `Date.now()` call to
+    // drift from what TanStack itself considers fresh. `0` means "never
+    // fetched"; matches `data`'s own null-while-unknown rule by only
+    // stamping a receive time when there is data to receive it for.
+    receivedAtMs: ok && query.dataUpdatedAt > 0 ? query.dataUpdatedAt : null,
     refetch: () => void refetch(),
   };
 }

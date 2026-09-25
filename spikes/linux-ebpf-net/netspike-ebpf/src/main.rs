@@ -2,7 +2,7 @@
 //!
 //! Per-process/per-cgroup TCP+UDP byte accounting via a per-CPU hash map,
 //! polled from userspace once per second (no per-packet ring-buffer events -
-//! see `temp/research/spike-0-4-results.md` "design constraints").
+//! spike 0-4 "design constraints").
 //!
 //! Program set (fentry primary, kprobe fallback for kernels/configs without
 //! BTF fentry support - the userspace loader decides which to attach):

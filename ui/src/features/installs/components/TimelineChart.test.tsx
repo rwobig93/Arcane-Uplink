@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { generated } from "../../../app/ipc/pillars";
 import { ThemeProvider } from "../../../design";
 import { themes } from "../../../design/tokens/themes";
-import type { InstallBucket } from "../lib/buckets";
+import { nextBucketStart, type InstallBucket } from "../lib/buckets";
 import { TimelineChart } from "./TimelineChart";
 
 type ReliabilityEvent = generated.installs.ReliabilityEvent;
@@ -41,10 +41,17 @@ vi.stubGlobal("ResizeObserver", FakeResizeObserver);
  */
 const constructorCalls: { opts: uPlot.Options; data: uPlot.AlignedData }[] = [];
 const setDataCalls: uPlot.AlignedData[] = [];
+/** Every options object handed to `uPlot.paths.bars!(...)` - lets a test pin the `align` setting (14-12 Decision 3) without needing a real canvas. */
+const barsBuilderCalls: { align?: number }[] = [];
 
 vi.mock("uplot", () => {
   class MockUPlot {
-    static paths = { bars: () => () => {} };
+    static paths = {
+      bars: (opts: { align?: number }) => {
+        barsBuilderCalls.push(opts);
+        return () => {};
+      },
+    };
     static pxRatio = 1;
     select = { left: 0, top: 0, width: 0, height: 0 };
     constructor(opts: uPlot.Options, data: uPlot.AlignedData) {
@@ -70,6 +77,7 @@ vi.mock("uplot", () => {
 afterEach(() => {
   constructorCalls.length = 0;
   setDataCalls.length = 0;
+  barsBuilderCalls.length = 0;
 });
 
 function bucket(overrides: Partial<InstallBucket> = {}): InstallBucket {
@@ -267,5 +275,106 @@ describe("TimelineChart hover readout", () => {
     const hover = screen.getByLabelText("Hovered bucket");
     expect(hover.textContent).toContain("Installed: 0");
     expect(hover.textContent).not.toMatch(/Installed: -/);
+  });
+});
+
+/**
+ * Pins the brush-selection mapping directly (14-12's Decision 4): a bar is
+ * drawn left-anchored at its bucket's `start_unix_ms` (see the "bar
+ * rendering alignment" describe block below) and represents the data window
+ * `[start_unix_ms, nextBucketStart)`, so a drag that lands anywhere inside
+ * that window - not just one that happens to hit the bucket's exact edges -
+ * must resolve to the *whole* bucket window, not the raw pixel-derived
+ * timestamps `setSelect` starts from. Exercises the captured `setSelect`
+ * hook directly with a fake `u` (`{ select, posToVal }`), the same pattern
+ * `TimelineChart hover readout` above uses for `setLegend` - this proves
+ * what the component does with a given drag, not that uPlot itself calls the
+ * hook with that shape at the right time (already true today; unrelated to
+ * this bug).
+ */
+describe("TimelineChart brush selection - bucket-boundary snapping (14-12)", () => {
+  const HOUR_MS = 60 * 60 * 1000;
+
+  function hourlyBuckets(startMs: number, count: number): InstallBucket[] {
+    return Array.from({ length: count }, (_, i) =>
+      bucket({ start_unix_ms: startMs + i * HOUR_MS }),
+    );
+  }
+
+  function fakeDrag(startMs: number, endMs: number) {
+    return {
+      select: { left: 10, width: 20 },
+      posToVal: (pos: number) => (pos === 10 ? startMs / 1000 : endMs / 1000),
+    } as unknown as uPlot;
+  }
+
+  it("snaps a drag landing entirely inside one bucket to that bucket's full [start, nextBucketStart) window", () => {
+    const base = new Date(2026, 8, 15, 9, 0, 0).getTime();
+    const buckets = hourlyBuckets(base, 3);
+    const onSelectionChange = vi.fn();
+    renderChart({ buckets, bucketSize: "hour", onSelectionChange });
+
+    const setSelect = constructorCalls[0]!.opts.hooks!.setSelect![0]!;
+    // 20-40 minutes into the middle bucket - nowhere near either edge, so a
+    // pass here proves the output is the bucket's real window, not an
+    // echo of these particular drag timestamps (the pre-fix bug: a
+    // half-bucket-shifted raw `posToVal` range).
+    const dragStart = buckets[1]!.start_unix_ms + 20 * 60_000;
+    const dragEnd = buckets[1]!.start_unix_ms + 40 * 60_000;
+    act(() => {
+      setSelect(fakeDrag(dragStart, dragEnd));
+    });
+
+    expect(onSelectionChange).toHaveBeenLastCalledWith({
+      start_unix_ms: buckets[1]!.start_unix_ms,
+      end_unix_ms: nextBucketStart(buckets[1]!.start_unix_ms, "hour"),
+    });
+  });
+
+  it("spans from the first to the last bucket when a drag covers two adjacent buckets", () => {
+    const base = new Date(2026, 8, 15, 9, 0, 0).getTime();
+    const buckets = hourlyBuckets(base, 3);
+    const onSelectionChange = vi.fn();
+    renderChart({ buckets, bucketSize: "hour", onSelectionChange });
+
+    const setSelect = constructorCalls[0]!.opts.hooks!.setSelect![0]!;
+    const dragStart = buckets[0]!.start_unix_ms + 45 * 60_000;
+    const dragEnd = buckets[1]!.start_unix_ms + 15 * 60_000;
+    act(() => {
+      setSelect(fakeDrag(dragStart, dragEnd));
+    });
+
+    expect(onSelectionChange).toHaveBeenLastCalledWith({
+      start_unix_ms: buckets[0]!.start_unix_ms,
+      end_unix_ms: nextBucketStart(buckets[1]!.start_unix_ms, "hour"),
+    });
+  });
+
+  it("clears the selection when the drag falls entirely outside every bucket's window", () => {
+    const base = new Date(2026, 8, 15, 9, 0, 0).getTime();
+    const buckets = hourlyBuckets(base, 3);
+    const onSelectionChange = vi.fn();
+    renderChart({ buckets, bucketSize: "hour", onSelectionChange });
+
+    const setSelect = constructorCalls[0]!.opts.hooks!.setSelect![0]!;
+    const before = buckets[0]!.start_unix_ms - 2 * HOUR_MS;
+    act(() => {
+      setSelect(fakeDrag(before, before + HOUR_MS));
+    });
+
+    expect(onSelectionChange).toHaveBeenLastCalledWith(null);
+  });
+});
+
+/**
+ * Companion to the selection-mapping fix above (14-12 Decision 3): without
+ * this, bars would still be painted centred on their bucket's `start_unix_ms`
+ * even though the selection now snaps to the bucket's true left/right edges.
+ */
+describe("TimelineChart bar rendering alignment (14-12)", () => {
+  it("left-anchors bars at their bucket-start x-value (align: 1), not uPlot's default centred align", () => {
+    renderChart();
+    expect(barsBuilderCalls).toHaveLength(1);
+    expect(barsBuilderCalls[0]!.align).toBe(1);
   });
 });

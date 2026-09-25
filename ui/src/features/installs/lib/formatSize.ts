@@ -5,7 +5,7 @@ type SizeSource = Pick<PackageRecord, "size_bytes" | "source" | "attributions">;
 
 /**
  * Flatpak-reported sizes are approximate (GLib decimal units) per the
- * backend's Outcome notes (`temp/finished/2-13-phase3-backend-gaps.md`) -
+ * backend's Outcome notes (item 2-13) -
  * true whenever Flatpak is the primary source or merged in as an
  * attribution, so a merged record still gets the approximate marker.
  */

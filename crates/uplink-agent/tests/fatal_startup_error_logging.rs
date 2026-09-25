@@ -1,8 +1,7 @@
 //! A fatal startup error (e.g. a failed IPC bind) must reach the log file,
 //! not only `eprintln!` - the perf harness (and any other caller starting
 //! the agent hidden) discards stderr, which previously made the failure
-//! disappear entirely. See `crates/uplink-agent/src/main.rs` and
-//! `temp/finished/4-8-agent-sampler-health-visibility.md`.
+//! disappear entirely. See `crates/uplink-agent/src/main.rs` (item 4-8).
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

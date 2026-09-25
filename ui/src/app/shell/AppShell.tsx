@@ -4,6 +4,7 @@ import { EffectsLayer, EffectsTierProvider, ThemeProvider, ToastProvider } from 
 import { useUiStore } from "../store/uiStore";
 import { DegradedModeBanner } from "./DegradedModeBanner";
 import { Sidebar } from "./Sidebar";
+import { StoragePersistenceBanner } from "./StoragePersistenceBanner";
 import { Titlebar } from "./Titlebar";
 import { useRequestNotificationPermission } from "./useRequestNotificationPermission";
 import "./appShell.css";
@@ -43,6 +44,11 @@ export function AppShell() {
               <div className="au-app-shell__body">
                 <Sidebar />
                 <main className="au-app-shell__main">
+                  {/* Above the degraded-mode banner on purpose: "your
+                      preferences are not being saved" is a defect in this
+                      app, not a transient connection state, and it is the
+                      only thing here the user must act on. */}
+                  <StoragePersistenceBanner />
                   <DegradedModeBanner />
                   <div className="au-app-shell__content">
                     <Outlet />

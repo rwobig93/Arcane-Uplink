@@ -60,3 +60,17 @@ describe("InstallsPage degraded (agent-only) state", () => {
     expect(screen.getByText("Timeline")).toBeInTheDocument();
   });
 });
+
+describe("InstallsPage loading state", () => {
+  it("shows a page-shell skeleton, not bare loading text, while capabilities are still resolving", () => {
+    // Never resolves for the life of this test, so `capabilities.data` stays
+    // `null` with no error - the loading branch (14-12).
+    mockIPC(() => new Promise(() => {}));
+    renderInstallsPage();
+
+    expect(screen.getByLabelText("Loading installs")).toBeInTheDocument();
+    expect(screen.queryByText("Loading installs...")).not.toBeInTheDocument();
+    expect(screen.queryByText("Inventory")).not.toBeInTheDocument();
+    expect(screen.queryByText("Timeline")).not.toBeInTheDocument();
+  });
+});

@@ -38,6 +38,7 @@ const METRIC_GROUP: Record<ResourceMetric, SeriesGroupId> = {
   DiskUsedBytes: "disk",
   DiskReadBps: "disk",
   DiskWriteBps: "disk",
+  DiskBusyPct: "disk",
   NetRxBps: "network",
   NetTxBps: "network",
   GpuUtilPct: "gpu",

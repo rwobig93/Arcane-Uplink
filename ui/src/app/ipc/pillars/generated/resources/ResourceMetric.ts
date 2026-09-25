@@ -21,4 +21,5 @@ export type ResourceMetric =
   | "PressureCpuSomeAvg10"
   | "PressureMemorySomeAvg10"
   | "PressureIoSomeAvg10"
-  | "TemperatureCelsius";
+  | "TemperatureCelsius"
+  | "DiskBusyPct";

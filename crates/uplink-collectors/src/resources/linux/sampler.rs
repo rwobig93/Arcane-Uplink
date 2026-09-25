@@ -1,10 +1,13 @@
 //! [`LinuxResourceSampler`]: sysinfo covers CPU/memory/disk/network/process/
-//! uptime/load average; `psi` adds PSI pressure; `hwmon` adds temperatures;
+//! uptime/load average; [`DiskBusyTicks`] adds per-disk I/O busy-percent from
+//! `/proc/diskstats` (sysinfo only exposes that file's byte counters);
+//! `psi` adds PSI pressure; `hwmon` adds temperatures;
 //! `amdgpu`+`nvml` add GPU stats; `fdinfo` adds per-process GPU engine time
 //! for the top-N processes only (never the whole process table, per the
 //! plan's per-process-read budget); `smart` is privileged-only and gated by
 //! [`ResourceSettings::smart_enabled`] + [`PrivilegeMode::Privileged`].
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,6 +40,7 @@ pub struct LinuxResourceSampler {
     disks: Disks,
     networks: Networks,
     disk_rates: CounterRates<CounterKey>,
+    disk_busy: DiskBusyTicks,
     net_rates: CounterRates<CounterKey>,
     gpu_engine_rates: CounterRates<u32>,
     nvml: Option<NvmlSource>,
@@ -55,6 +59,7 @@ impl LinuxResourceSampler {
             disks: Disks::new(),
             networks: Networks::new(),
             disk_rates: CounterRates::new(),
+            disk_busy: DiskBusyTicks::new(),
             net_rates: CounterRates::new(),
             gpu_engine_rates: CounterRates::new(),
             nvml: NvmlSource::probe(),
@@ -154,6 +159,9 @@ impl ResourceSampler for LinuxResourceSampler {
         };
 
         let smart_enabled = self.smart_enabled_capable && settings.smart_enabled;
+        // One read of `/proc/diskstats` for the whole tick, keyed by kernel
+        // device name; correlated onto each sysinfo disk below.
+        let disk_busy = self.disk_busy.sample(&self.proc_root, ts);
         let mut disks = Vec::new();
         for disk in self.disks.list() {
             let name = disk.name().to_string_lossy().to_string();
@@ -167,6 +175,10 @@ impl ResourceSampler for LinuxResourceSampler {
             let smart = smart_enabled.then(|| {
                 query_smart_health(Path::new(disk.name())).unwrap_or(SmartHealth::Unknown)
             });
+            // Unknown (no second sample yet, or no `/proc/diskstats` row for
+            // this device) stays `None` - never a fabricated `0`.
+            let busy_pct =
+                kernel_device_name(&name).and_then(|device| disk_busy.get(&device).copied());
             disks.push(DiskStats {
                 mount_point: Some(disk.mount_point().to_string_lossy().to_string()),
                 total_bytes: disk.total_space(),
@@ -174,6 +186,7 @@ impl ResourceSampler for LinuxResourceSampler {
                 read_bps,
                 write_bps,
                 smart,
+                busy_pct,
                 name,
             });
         }
@@ -279,6 +292,112 @@ impl ResourceSampler for LinuxResourceSampler {
     }
 }
 
+/// Per-disk I/O busy-percent derived from `/proc/diskstats`, which sysinfo
+/// reads only for its byte counters.
+///
+/// Built on [`CounterRates`] - the same cumulative-counter mechanism
+/// `read_bps`/`write_bps` already use - so the first sample for a device, a
+/// counter reset and a zero-length interval all re-baseline to "unknown"
+/// instead of reporting a fabricated spike.
+#[derive(Debug, Default)]
+struct DiskBusyTicks {
+    io_ticks: CounterRates<String>,
+}
+
+impl DiskBusyTicks {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reads `<proc_root>/diskstats` and returns this tick's busy percent per
+    /// kernel device name. An unreadable file yields an empty map - every
+    /// disk stays unknown, never `0`.
+    fn sample(&mut self, proc_root: &Path, ts: UnixMs) -> HashMap<String, f64> {
+        match std::fs::read_to_string(proc_root.join("diskstats")) {
+            Ok(content) => self.update(&content, ts),
+            Err(err) => {
+                tracing::debug!(error = %err, "/proc/diskstats unreadable; disk busy unknown");
+                HashMap::new()
+            }
+        }
+    }
+
+    /// The pure half of [`Self::sample`]: file contents in, busy percent per
+    /// device out, so the delta arithmetic is testable without `/proc`.
+    fn update(&mut self, content: &str, ts: UnixMs) -> HashMap<String, f64> {
+        let ticks = parse_diskstats_io_ticks(content);
+        let mut busy = HashMap::with_capacity(ticks.len());
+        for (device, io_ticks) in &ticks {
+            if let Some(pct) = self
+                .io_ticks
+                .update(device.clone(), *io_ticks, ts)
+                .and_then(busy_pct_from_io_ms_per_sec)
+            {
+                busy.insert(device.clone(), pct);
+            }
+        }
+        // Drops devices that no longer appear (disk unplugged, dm target
+        // removed), mirroring the `disk_rates`/`net_rates` pruning above.
+        self.io_ticks.retain(|device| ticks.contains_key(device));
+        busy
+    }
+}
+
+/// `/proc/diskstats` -> `io_ticks` (milliseconds the device spent with I/O in
+/// flight) per device name.
+///
+/// Columns are `major minor name` followed by the stats fields the kernel's
+/// iostats documentation numbers 1-11; field 10 is "time spent doing I/Os
+/// (ms)", i.e. the 13th whitespace column. Kernels 4.18+ append four
+/// discard/flush fields and 5.5+ two more, which is why this indexes from the
+/// left and ignores everything past field 10 rather than expecting a fixed
+/// column count. Lines that are too short (or non-numeric) are skipped, not
+/// defaulted to `0`.
+fn parse_diskstats_io_ticks(content: &str) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(device) = fields.nth(2) else {
+            continue;
+        };
+        // 9 further fields separate "reads completed" from `io_ticks`.
+        let Some(io_ticks) = fields.nth(9).and_then(|value| value.parse::<u64>().ok()) else {
+            continue;
+        };
+        out.insert(device.to_string(), io_ticks);
+    }
+    out
+}
+
+/// [`CounterRates`] hands back `io_ticks` milliseconds per second of wall
+/// clock; 1000 ms of I/O time per second is a fully busy device, so busy
+/// percent is `ms_per_sec / 10`.
+///
+/// Saturates at 100 rather than overflowing the scale: `io_ticks` is
+/// jiffy-granular and a multi-queue device servicing overlapping requests can
+/// report marginally more than a second of I/O time per second. A non-finite
+/// or negative reading is unknown, never zero.
+fn busy_pct_from_io_ms_per_sec(ms_per_sec: f64) -> Option<f64> {
+    (ms_per_sec.is_finite() && ms_per_sec >= 0.0).then(|| (ms_per_sec / 10.0).min(100.0))
+}
+
+/// sysinfo reports a disk's `name` as the `/proc/mounts` device spec
+/// (`/dev/nvme0n1p2`, `/dev/mapper/vg-root`), while `/proc/diskstats` is keyed
+/// by the kernel device name (`nvme0n1p2`, `dm-0`).
+///
+/// Canonicalising first resolves `/dev/mapper` and `/dev/disk/by-*` symlinks
+/// onto their real device node - the same correlation sysinfo itself performs
+/// between these two files. A name that is not a device path at all (`tmpfs`,
+/// an overlay) simply never matches a `/proc/diskstats` row, so that disk's
+/// busy percent stays unknown.
+fn kernel_device_name(disk_name: &str) -> Option<String> {
+    let path = Path::new(disk_name);
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let device = resolved.strip_prefix("/dev").unwrap_or(&resolved);
+    let device = device.to_string_lossy().to_string();
+    (!device.is_empty()).then_some(device)
+}
+
 fn to_process_stats(process: &sysinfo::Process) -> ProcessStats {
     ProcessStats {
         pid: process.pid().as_u32(),
@@ -326,6 +445,126 @@ fn now_unix_ms() -> UnixMs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two lines of a real `/proc/diskstats`: a kernel with the pre-4.18
+    /// 14-column layout and one with the discard/flush fields appended. Both
+    /// must yield the same field - `io_ticks` - which is only true if the
+    /// parser indexes from the left.
+    const DISKSTATS_T0: &str = concat!(
+        " 259       0 nvme0n1 120 0 9000 40 300 12 24000 260 0 1200 300 0 0 0 0 0 0\n",
+        "   8       0 sda 50 0 400 10 20 0 160 5 0 800 15\n",
+    );
+    const DISKSTATS_T1: &str = concat!(
+        " 259       0 nvme0n1 140 0 9800 44 360 14 26000 280 0 1450 340 0 0 0 0 0 0\n",
+        "   8       0 sda 55 0 440 11 22 0 170 6 0 800 16\n",
+    );
+
+    #[test]
+    fn diskstats_io_ticks_parse_across_kernel_column_layouts() {
+        let ticks = parse_diskstats_io_ticks(DISKSTATS_T0);
+
+        assert_eq!(ticks.get("nvme0n1"), Some(&1_200));
+        assert_eq!(ticks.get("sda"), Some(&800));
+    }
+
+    #[test]
+    fn short_or_non_numeric_diskstats_lines_are_skipped_not_zeroed() {
+        let ticks = parse_diskstats_io_ticks(" 8 0 sdb 1 2 3\n 8 16 sdc 1 2 3 4 5 6 7 8 9 x 11\n");
+
+        assert_eq!(ticks.get("sdb"), None);
+        assert_eq!(ticks.get("sdc"), None);
+    }
+
+    /// The delta arithmetic this item exists for: `io_ticks` milliseconds
+    /// over the tick interval become a 0-100 busy percent, per device.
+    #[test]
+    fn io_ticks_deltas_become_a_per_device_busy_percent() {
+        let mut busy = DiskBusyTicks::new();
+
+        // First sample re-baselines: no interval to divide by yet.
+        assert!(busy.update(DISKSTATS_T0, 10_000).is_empty());
+
+        // One second later: nvme0n1 spent 250 ms of it doing I/O (25%),
+        // sda none at all (0%, which is a measured zero, not unknown).
+        let tick = busy.update(DISKSTATS_T1, 11_000);
+
+        assert_eq!(tick.get("nvme0n1"), Some(&25.0));
+        assert_eq!(tick.get("sda"), Some(&0.0));
+    }
+
+    /// The documented saturation ceiling: `io_ticks` is jiffy-granular and a
+    /// multi-queue device can report marginally more than a second of I/O
+    /// time per second of wall clock. That saturates at 100, it does not run
+    /// off the end of the scale.
+    #[test]
+    fn a_saturated_device_reports_100_percent_not_more() {
+        let mut busy = DiskBusyTicks::new();
+        let t0 = " 259 0 nvme0n1 0 0 0 0 0 0 0 0 0 0 0\n";
+        let t1 = " 259 0 nvme0n1 0 0 0 0 0 0 0 0 0 1080 0\n";
+
+        busy.update(t0, 0);
+        let tick = busy.update(t1, 1_000);
+
+        assert_eq!(tick.get("nvme0n1"), Some(&100.0));
+    }
+
+    /// A device that vanishes between ticks must not keep a stale baseline
+    /// around, and must report nothing for the tick it is missing from.
+    #[test]
+    fn a_removed_device_is_pruned_and_reports_nothing() {
+        let mut busy = DiskBusyTicks::new();
+        busy.update(DISKSTATS_T0, 0);
+
+        let tick = busy.update(
+            " 259 0 nvme0n1 140 0 9800 44 360 14 26000 280 0 1450 340\n",
+            1_000,
+        );
+
+        assert!(tick.contains_key("nvme0n1"));
+        assert!(!tick.contains_key("sda"));
+        assert_eq!(busy.io_ticks.len(), 1, "sda's baseline was not pruned");
+    }
+
+    /// sysinfo names a disk by its `/proc/mounts` device spec; the
+    /// `/proc/diskstats` key is the bare kernel device name.
+    #[test]
+    fn sysinfo_disk_names_map_onto_kernel_device_names() {
+        assert_eq!(
+            kernel_device_name("/dev/nvme0n1p2"),
+            Some("nvme0n1p2".into())
+        );
+        assert_eq!(kernel_device_name("/dev/sda1"), Some("sda1".into()));
+        // Not a device path: never matches a diskstats row, so that disk's
+        // busy percent stays unknown rather than being attributed wrongly.
+        assert_eq!(kernel_device_name("tmpfs"), Some("tmpfs".into()));
+        assert_eq!(kernel_device_name(""), None);
+    }
+
+    /// End to end on the running kernel: every disk either reports a busy
+    /// percent inside 0-100 or reports unknown. Nothing else is acceptable -
+    /// in particular a disk must never be handed a `0` that reads as idle
+    /// when the real answer is "no counter for it".
+    #[test]
+    fn sampled_disk_busy_percent_is_either_unknown_or_within_range() {
+        let ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
+        let mut sampler = LinuxResourceSampler::new(&ctx).expect("sampler");
+
+        // First tick re-baselines every counter, so nothing is known yet.
+        let first = sampler
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot");
+        assert!(first.disks.iter().all(|disk| disk.busy_pct.is_none()));
+
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let second = sampler
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot");
+        for disk in &second.disks {
+            if let Some(pct) = disk.busy_pct {
+                assert!((0.0..=100.0).contains(&pct), "{} -> {pct}", disk.name);
+            }
+        }
+    }
 
     #[test]
     fn processes_report_the_parent_pid_of_a_spawned_child() {

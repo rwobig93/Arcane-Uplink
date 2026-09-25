@@ -8,15 +8,28 @@ export const IDLE_STATE: PillarState<never> = {
   degraded: null,
   data: null,
   source: null,
+  receivedAtMs: null,
 };
 
 export const LOADING_STATE: PillarState<never> = { ...IDLE_STATE, loading: true };
 
-/** State after a bridge message; degraded and error states never keep stale data. */
+/**
+ * State after a bridge message; degraded and error states never keep stale
+ * data, and never stamp a receive time - `receivedAtMs` is `Date.now()`
+ * exactly when real data arrived (the `"event"` branch), matching `data`'s
+ * own null-while-unknown rule. This is the single place a subscription-path
+ * receive time is stamped (see `usePillarSubscription`'s `update` closure,
+ * which just forwards this result).
+ */
 export function stateFromMessage<Data>(message: PillarMessage<Data>): PillarState<Data> {
   switch (message.kind) {
     case "event":
-      return { ...IDLE_STATE, data: message.data, source: message.source };
+      return {
+        ...IDLE_STATE,
+        data: message.data,
+        source: message.source,
+        receivedAtMs: Date.now(),
+      };
     case "degraded":
       return { ...IDLE_STATE, degraded: { reason: message.reason } };
     case "error":
@@ -37,6 +50,7 @@ export interface RetainedPillarState<Data> extends PillarState<Data> {
 export interface LastGood<Data> {
   data: Data;
   source: RouteMode | null;
+  receivedAtMs: number | null;
 }
 
 /**
@@ -54,7 +68,13 @@ export function retainLastGood<Data>(
 ): RetainedPillarState<Data> {
   if (next.data !== null) return { ...next, stale: false };
   if (previous !== null && (next.degraded !== null || next.error !== null)) {
-    return { ...next, data: previous.data, source: previous.source, stale: true };
+    return {
+      ...next,
+      data: previous.data,
+      source: previous.source,
+      receivedAtMs: previous.receivedAtMs,
+      stale: true,
+    };
   }
   return { ...next, stale: false };
 }
@@ -78,7 +98,12 @@ export function useRetainedPillarState<Data>(
   ) {
     // Adjusting state while rendering (React's "storing information from
     // previous renders" pattern): the retained value tracks every fresh one.
-    setKept({ key: resetKey, data: state.data, source: state.source });
+    setKept({
+      key: resetKey,
+      data: state.data,
+      source: state.source,
+      receivedAtMs: state.receivedAtMs,
+    });
   }
   return retainLastGood(kept !== null && kept.key === resetKey ? kept : null, state);
 }

@@ -16,7 +16,7 @@ interface PillarRequestArgs {
  * Mocks the pillar bridge in fallback/degraded mode: `Capabilities` is the
  * only reachability read the fallback serves (plan Corrections), every
  * other read is `degraded`, and `Configure`/subscriptions are likewise
- * unavailable - mirrors `temp/finished/2-11-ui-pillar-bridge.md`'s actual
+ * unavailable - mirrors item 2-11's actual
  * fallback behaviour rather than inventing a different shape.
  */
 function mockDegradedReachabilityBridge() {

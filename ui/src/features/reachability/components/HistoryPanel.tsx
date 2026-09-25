@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type uPlot from "uplot";
 
-import { EmptyState, ExportButtons, Panel, TimeSeries } from "../../../design";
+import { EmptyState, ExportButtons, Panel, RangePicker, TimeSeries } from "../../../design";
 import type { generated } from "../../../app/ipc/pillars";
 import { useLatencyHistory } from "../hooks/useLatencyHistory";
 import { useRunsHistory } from "../hooks/useRunsHistory";
@@ -11,8 +11,7 @@ import {
   hopLossHistoryFromRuns,
   lossHistoryFromRuns,
 } from "../lib/runsHistory";
-import type { HistoryRangeId } from "../lib/timeRanges";
-import { RangePicker } from "./RangePicker";
+import { HISTORY_RANGE_IDS, HISTORY_RANGE_LABELS, type HistoryRangeId } from "../lib/timeRanges";
 
 type HopStat = generated.reachability.HopStat;
 
@@ -82,7 +81,13 @@ export function HistoryPanel({ targetId, targetLabel, latestHops }: HistoryPanel
       title={`History - ${targetLabel}`}
       footer={
         <>
-          <RangePicker value={range} onChange={setRange} />
+          <RangePicker
+            ids={HISTORY_RANGE_IDS}
+            labels={HISTORY_RANGE_LABELS}
+            value={range}
+            onChange={setRange}
+            ariaLabel="History range"
+          />
           <ExportButtons
             label="history"
             disabled={historyEmpty}

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { generated } from "../../../app/ipc/pillars";
 import { TileSeeds, tileSource } from "./tileSeed";
-import { buildTiles } from "./tiles";
+import { buildTiles, diskBusyTileId, diskTileId } from "./tiles";
 import type { WidgetSeedSeries } from "./types";
 
 type ResourceSnapshot = generated.resources.ResourceSnapshot;
@@ -57,7 +57,32 @@ describe("tileSource", () => {
 
   it("has no stored series when the total a percentage needs is unknown", () => {
     expect(tileSource("memory", snapshot({ memory: { total_bytes: 0 } as never }))).toBeNull();
-    expect(tileSource("disk:C:", snapshot())).toBeNull();
+    expect(tileSource(diskTileId("C:"), snapshot())).toBeNull();
+  });
+
+  it("sources an I/O-utilisation tile from DiskBusyPct at scale 1 - already 0-100, no total involved", () => {
+    const snap = snapshot({
+      disks: [
+        {
+          name: "C:",
+          mount_point: "C:\\",
+          total_bytes: 100,
+          used_bytes: 10,
+          read_bps: null,
+          write_bps: null,
+          smart: null,
+          busy_pct: 42,
+        },
+      ],
+    });
+    expect(tileSource(diskBusyTileId("C:"), snap)).toEqual({
+      metric: "DiskBusyPct",
+      instance: "C:",
+      sum: false,
+      scale: 1,
+    });
+    // The drive no longer reported: no source, same "hidden hardware" contract as `disk:<name>`.
+    expect(tileSource(diskBusyTileId("D:"), snap)).toBeNull();
   });
 
   it("reads history for the same CPU sensor the tile shows", () => {

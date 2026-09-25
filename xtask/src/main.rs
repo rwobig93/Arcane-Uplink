@@ -775,8 +775,7 @@ impl Xtask {
     ///
     /// WAL mode preallocates and recycles the `-wal` file, so neither a raw
     /// file-size delta nor a read of `store.db` alone (leaving `-wal`
-    /// behind) reflects what actually landed - see
-    /// `temp/finished/4-8-agent-sampler-health-visibility.md`. Checkpointing
+    /// behind) reflects what actually landed (item 4-8). Checkpointing
     /// first (`PRAGMA wal_checkpoint(TRUNCATE)`) flushes the WAL into the
     /// main file and truncates it, the same technique
     /// `uplink-store::retention` already uses to make its own on-disk size

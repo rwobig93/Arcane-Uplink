@@ -13,6 +13,12 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 12px;
+  /* Defence in depth on top of StatCard's own nowrap/ellipsis fix: a
+     default-stretch grid makes every tile in a row match the row's
+     tallest tile, so any future overflow source (label, trend text, a
+     value slot that legitimately needs two lines) would still stretch
+     its neighbours without this. */
+  align-items: start;
 }
 
 .au-overview__tile {

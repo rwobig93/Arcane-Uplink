@@ -11,6 +11,16 @@
   font-weight: 500;
   line-height: 1.2;
   margin-top: 0.25rem;
+  /* A long value (e.g. the memory tile's "12.3 / 32.0 GB") must never wrap
+     to a second line: `.au-overview__grid` is a default-stretch CSS grid,
+     so one taller tile would stretch its whole row. Ellipsis-truncate
+     instead of shrinking the font, so every card keeps a consistent
+     typographic weight; the full value is still reachable via the
+     `title` attribute `StatCard.tsx` sets whenever `value` is a string. */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
 }
 
 .au-stat-card__unit {

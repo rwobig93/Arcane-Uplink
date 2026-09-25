@@ -16,8 +16,13 @@ export function bucketSizeFor(startMs: number, endMs: number): BucketSize {
   return endMs - startMs <= HOURLY_THRESHOLD_MS ? "hour" : "day";
 }
 
-/** Local-time start of the hour/day containing `ts` (mirrors `lib/timeline.ts`'s local calendar-day grouping). */
-function bucketStart(ts: number, size: BucketSize): number {
+/**
+ * Local-time start of the hour/day containing `ts` (mirrors `lib/timeline.ts`'s
+ * local calendar-day grouping). Exported so `TimelineChart.tsx` can snap a
+ * drag-selection's raw pixel-derived timestamps to real bucket boundaries
+ * instead of duplicating this calendar arithmetic (14-12 brush fix).
+ */
+export function bucketStart(ts: number, size: BucketSize): number {
   const date = new Date(ts);
   return size === "hour"
     ? new Date(date.getFullYear(), date.getMonth(), date.getDate(), date.getHours()).getTime()
@@ -25,7 +30,7 @@ function bucketStart(ts: number, size: BucketSize): number {
 }
 
 /** Local-time start of the next hour/day after `ts` - uses `Date` field arithmetic (not a fixed millisecond step) so DST transitions don't skip or duplicate a bucket. */
-function nextBucketStart(ts: number, size: BucketSize): number {
+export function nextBucketStart(ts: number, size: BucketSize): number {
   const date = new Date(ts);
   return size === "hour"
     ? new Date(date.getFullYear(), date.getMonth(), date.getDate(), date.getHours() + 1).getTime()

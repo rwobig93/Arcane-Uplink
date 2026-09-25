@@ -676,8 +676,7 @@ caller refused; non-interactive token refused by the pillar; non-latest, not-new
 URL/path-shaped versions refused; `Act`-labelled install refused for every caller; auto-update
 elevation), `tests/act_tier_surface.rs` (no `Act` namespace anywhere, `updates` included),
 `authz::tests` (classification table, `TierGate`), `ui/src-tauri/tests/command_acl.rs` and
-`ipc/pillars/router.rs` tests (widget windows), plus the per-item suites listed in
-`temp/finished/12-*.md`.
+`ipc/pillars/router.rs` tests (widget windows), plus the per-item suites from items 12-1 to 12-7.
 
 ## Verified clean
 

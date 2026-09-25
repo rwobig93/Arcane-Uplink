@@ -123,6 +123,12 @@ pub enum ResourceMetric {
     PressureMemorySomeAvg10,
     PressureIoSomeAvg10,
     TemperatureCelsius,
+    /// Per-disk I/O utilisation percent (`DiskStats::busy_pct`). Appended
+    /// last: this enum is append-only, and
+    /// `uplink-agent`'s `runtime::persistence::labels::StoreLabel for
+    /// ResourceMetric` keeps a hand-maintained `ALL` array that must list
+    /// every variant or history reads of this series fail at query time.
+    DiskBusyPct,
 }
 
 impl ResourceMetric {
@@ -145,6 +151,7 @@ impl ResourceMetric {
             ResourceMetric::PressureMemorySomeAvg10 => "pressure.memory_some_avg10",
             ResourceMetric::PressureIoSomeAvg10 => "pressure.io_some_avg10",
             ResourceMetric::TemperatureCelsius => "sensor.temperature_c",
+            ResourceMetric::DiskBusyPct => "disk.busy_pct",
         }
     }
 
@@ -155,7 +162,8 @@ impl ResourceMetric {
             | ResourceMetric::GpuUtilPct
             | ResourceMetric::PressureCpuSomeAvg10
             | ResourceMetric::PressureMemorySomeAvg10
-            | ResourceMetric::PressureIoSomeAvg10 => "percent",
+            | ResourceMetric::PressureIoSomeAvg10
+            | ResourceMetric::DiskBusyPct => "percent",
             ResourceMetric::CpuFrequencyMhz => "MHz",
             ResourceMetric::MemoryUsedBytes
             | ResourceMetric::SwapUsedBytes
@@ -297,6 +305,20 @@ pub struct DiskStats {
     pub read_bps: Option<f64>,
     pub write_bps: Option<f64>,
     pub smart: Option<SmartHealth>,
+    /// Disk I/O utilisation over the last tick, 0-100 - the share of the
+    /// interval the device spent servicing I/O, NOT how full it is.
+    ///
+    /// `None` until two samples exist, when the OS exposes no busy-time
+    /// counter for this disk, or when that counter could not be correlated
+    /// back to this entry. Never `0` standing in for unknown.
+    ///
+    /// Appended after `smart`; `#[serde(default)]` keeps payloads written by
+    /// an agent that predates this field decodable (the wire format is
+    /// `rmp_serde::to_vec_named`, so structs are field-name-keyed maps and a
+    /// missing key is simply absent).
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
+    pub busy_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -457,6 +479,7 @@ mod tests {
                 read_bps: Some(1.0),
                 write_bps: None,
                 smart: Some(SmartHealth::Passed),
+                busy_pct: Some(12.5),
             }],
             interfaces: vec![InterfaceStats {
                 name: "eth0".into(),
@@ -582,6 +605,36 @@ mod tests {
         assert_eq!(
             SeriesKey::new(ResourceMetric::DiskReadBps, Some("sda".into())).series_name(),
             "resources.disk.read_bps[sda]"
+        );
+    }
+
+    /// `busy_pct` was appended to `DiskStats` after the field set shipped, so
+    /// a payload from an agent that predates it must still decode - with the
+    /// new field unknown (`None`), never `0`.
+    #[test]
+    fn legacy_disk_stats_without_busy_pct_decodes_as_unknown() {
+        let legacy = serde_json::json!({
+            "name": "nvme0n1",
+            "mount_point": "/",
+            "total_bytes": 100,
+            "used_bytes": 50,
+            "read_bps": 1.0,
+            "write_bps": null,
+            "smart": "Passed",
+        });
+        let disk: DiskStats = serde_json::from_value(legacy).unwrap();
+        assert_eq!(disk.busy_pct, None);
+    }
+
+    /// The contract other items are written against: series name and unit of
+    /// the disk busy-percent metric.
+    #[test]
+    fn disk_busy_percent_has_a_stable_series_name_and_unit() {
+        assert_eq!(ResourceMetric::DiskBusyPct.name(), "disk.busy_pct");
+        assert_eq!(ResourceMetric::DiskBusyPct.unit(), "percent");
+        assert_eq!(
+            SeriesKey::new(ResourceMetric::DiskBusyPct, Some("C:".into())).series_name(),
+            "resources.disk.busy_pct[C:]"
         );
     }
 }

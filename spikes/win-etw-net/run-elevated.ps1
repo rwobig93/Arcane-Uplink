@@ -7,11 +7,11 @@
 .DESCRIPTION
   This spike's binary (`spike.exe full-run`) can only exercise the
   `ArcaneUplink-Net` real-time ETW session when the process is elevated
-  (Administrator, or a member of "Performance Log Users" - see the results
-  doc for why full Admin was used here instead of just that group
-  membership). Everything else the binary does (network table snapshot,
-  service enumeration, process identity) works at any privilege level and
-  was already exercised non-elevated - see temp/research/spike-0-3-results.md.
+  (Administrator, or a member of "Performance Log Users" - spike 0-3 findings
+  explain why full Admin was used here instead of just that group membership).
+  Everything else the binary does (network table snapshot, service enumeration,
+  process identity) works at any privilege level and was already exercised
+  non-elevated.
 
   This script:
     1. Verifies the current process is elevated (fails fast if not - it
@@ -84,7 +84,7 @@ Write-Host @"
 
 -----------------------------------------------------------------------------
 NOT automated by this script (documented as a manual/separate procedure,
-see temp/research/spike-0-3-results.md "Unverified / manual" section):
+per spike 0-3 "Unverified / manual" findings):
 
   * Standard-user (non-elevated) session-creation failure was already
     captured non-elevated via `spike.exe etw-attempt` (see results doc) -

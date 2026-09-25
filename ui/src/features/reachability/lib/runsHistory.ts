@@ -6,7 +6,7 @@ type SeriesPoint = generated.query.SeriesPoint;
 /**
  * Per-target loss % history (plan step 9). There is no dedicated
  * `LossHistory` read command (only `LatencyHistory`, see
- * `temp/finished/2-13-phase3-backend-gaps.md`'s API table), so this reshapes
+ * item 2-13's API table), so this reshapes
  * the `Runs` history the engine already persists - runs are ordered oldest
  * first and every point comes from an actual completed run, never a
  * fabricated/zero-filled gap.

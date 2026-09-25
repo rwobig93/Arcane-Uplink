@@ -106,7 +106,9 @@ describe("TileStrip", () => {
       tileSize: "full",
     });
     expect(screen.getByText("CPU")).toBeInTheDocument();
-    expect(screen.getByText("C:\\")).toBeInTheDocument();
+    // Unconfigured widgets default to the I/O-utilisation disk tile, not used-space (migration
+    // decision) - labelled "(I/O)" so it's never confused with the separate "(space)" tile.
+    expect(screen.getByText("C:\\ (I/O)")).toBeInTheDocument();
   });
 
   it("hides tiles for hardware the snapshot doesn't report", () => {

@@ -22,7 +22,7 @@ export interface TargetMutationResult {
 /**
  * Target CRUD (plan step 3) - `Configure`-tier commands, so these are
  * agent-only (the fallback only serves `Read`, see
- * `temp/finished/2-11-ui-pillar-bridge.md`'s tier guard); a rejection here
+ * item 2-11's tier guard); a rejection here
  * surfaces as `error`, not a silent no-op. Every mutation invalidates the
  * cached `Targets` read so the target manager and status board refetch.
  */

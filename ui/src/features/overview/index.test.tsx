@@ -24,7 +24,7 @@ type RequestHandler = (command: unknown) => unknown;
 /**
  * Mocks the pillar bridge for the overview page: `resources` and `network`
  * are subscription-driven (both served by the in-process fallback per
- * `temp/finished/2-11-ui-pillar-bridge.md`), `reachability`/`alerts`/
+ * item 2-11), `reachability`/`alerts`/
  * `installs` are one-shot `pillar_request` reads answered by the handlers
  * passed in - mirrors the real bridge shape rather than inventing one.
  */

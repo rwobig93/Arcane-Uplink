@@ -217,15 +217,26 @@ pub async fn widgets_set_mode(
     state.set_mode(&id, mode)
 }
 
+/// Item 14-18: `min_size` is an optional, separate, opaque parameter (never
+/// derived from `settings` here - Rust still never inspects it) that lets a
+/// caller which already knows the widget's new tile count (the frontend
+/// registry, e.g. `WidgetTypeDefinition.liveMinSize`) persist the recomputed
+/// floor in the same round trip as the settings change that caused it.
+/// Omitted (`None`) leaves `min_size` untouched, matching every caller today.
 #[tauri::command]
 pub async fn widgets_set_settings(
     window: tauri::Window,
     state: tauri::State<'_, WidgetManager>,
     id: String,
     settings: Value,
+    min_size: Option<WidgetMinSize>,
 ) -> Result<WidgetView, String> {
     require_main(window.label())?;
-    state.set_settings(&id, settings)
+    let view = state.set_settings(&id, settings)?;
+    match min_size {
+        Some(min_size) => state.set_min_size(&id, min_size),
+        None => Ok(view),
+    }
 }
 
 #[tauri::command]

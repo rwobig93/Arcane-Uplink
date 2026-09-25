@@ -199,6 +199,13 @@ impl StoreLabel for ResourceMetric {
         ResourceMetric::PressureMemorySomeAvg10,
         ResourceMetric::PressureIoSomeAvg10,
         ResourceMetric::TemperatureCelsius,
+        // Every `ResourceMetric` variant must appear here. The compiler
+        // cannot check this array against the enum, and a missing variant is
+        // a silent runtime failure: writes still succeed (series rows are
+        // created from `metric.name()`), but reading that series back fails
+        // with `PersistError("unknown resource metric label '...'")` from
+        // `super::metrics::SeriesName::parse` at history-query time.
+        ResourceMetric::DiskBusyPct,
     ];
 
     fn store_label(&self) -> &str {
@@ -253,8 +260,65 @@ mod tests {
         );
     }
 
+    /// Compile-time tripwire for the hand-maintained [`ResourceMetric`]
+    /// `ALL` array, which the compiler cannot otherwise check against the
+    /// enum. A variant missing from `ALL` is a *silent* runtime failure -
+    /// writes succeed (the series row is created from `metric.name()`) while
+    /// history reads of that series fail with
+    /// `PersistError("unknown resource metric label '...'")` - so this
+    /// exhaustive match turns adding a variant into a build failure right
+    /// next to the array that must also list it.
+    ///
+    /// Adding a `ResourceMetric` variant? Add it to `ALL` above and to this
+    /// match. Never add a `_ =>` arm here - that defeats the entire guard.
+    fn resource_metric_exhaustiveness_guard(metric: ResourceMetric) {
+        match metric {
+            ResourceMetric::CpuTotalPct
+            | ResourceMetric::CpuCorePct
+            | ResourceMetric::CpuFrequencyMhz
+            | ResourceMetric::MemoryUsedBytes
+            | ResourceMetric::SwapUsedBytes
+            | ResourceMetric::DiskUsedBytes
+            | ResourceMetric::DiskReadBps
+            | ResourceMetric::DiskWriteBps
+            | ResourceMetric::DiskBusyPct
+            | ResourceMetric::NetRxBps
+            | ResourceMetric::NetTxBps
+            | ResourceMetric::GpuUtilPct
+            | ResourceMetric::GpuMemoryUsedBytes
+            | ResourceMetric::LoadAverage1m
+            | ResourceMetric::PressureCpuSomeAvg10
+            | ResourceMetric::PressureMemorySomeAvg10
+            | ResourceMetric::PressureIoSomeAvg10
+            | ResourceMetric::TemperatureCelsius => {
+                assert!(
+                    ResourceMetric::ALL.contains(&metric),
+                    "{} is missing from ResourceMetric::ALL",
+                    metric.name()
+                );
+            }
+        }
+    }
+
+    /// The disk busy-percent series is persisted like any other metric, so
+    /// its stored label has to parse back into its variant - otherwise
+    /// `resources.disk.busy_pct[...]` writes fine and then breaks every
+    /// history query and `list_series` call that touches it.
+    #[test]
+    fn the_disk_busy_percent_label_round_trips_through_the_store() {
+        assert_eq!(ResourceMetric::DiskBusyPct.store_label(), "disk.busy_pct");
+        assert_eq!(
+            ResourceMetric::from_store_label("disk.busy_pct").unwrap(),
+            ResourceMetric::DiskBusyPct
+        );
+        resource_metric_exhaustiveness_guard(ResourceMetric::DiskBusyPct);
+    }
+
     #[test]
     fn every_listed_variant_round_trips_with_a_unique_label() {
+        for metric in ResourceMetric::ALL {
+            resource_metric_exhaustiveness_guard(*metric);
+        }
         assert_round_trips(PackageSourceKind::ALL);
         assert_round_trips(Transport::ALL);
         assert_round_trips(HostSource::ALL);
