@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ThemeProvider } from "../../../design";
 import type { TimeSeriesProps } from "../../../design/components/TimeSeries";
+import { formatResourceHistoryValue } from "../lib/metricUnits";
 import { MetricHistoryChart } from "./MetricHistoryChart";
 
 /**
@@ -101,5 +102,18 @@ describe("MetricHistoryChart legend/sizing props", () => {
     const lastCall = timeSeriesCalls[timeSeriesCalls.length - 1];
     expect(lastCall.showLegend).toBe(true);
     expect(lastCall.height).toBe(120);
+  });
+
+  it("passes the resources-local formatResourceHistoryValue as TimeSeries's formatValue (item 17-10)", async () => {
+    mockIPC((cmd) =>
+      cmd === "pillar_request"
+        ? { status: "degraded", reason: "history is recorded by the agent" }
+        : undefined,
+    );
+    renderChart();
+    await screen.findByText("history is recorded by the agent");
+
+    const lastCall = timeSeriesCalls[timeSeriesCalls.length - 1];
+    expect(lastCall.formatValue).toBe(formatResourceHistoryValue);
   });
 });

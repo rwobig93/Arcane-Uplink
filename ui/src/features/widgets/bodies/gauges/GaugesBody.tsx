@@ -2,12 +2,16 @@
 // statically pulls in the design system's effects layer (OGL) - see item 7-5, `shared/Tile.tsx`'s
 // identical comment.
 import { Gauge } from "../../../../design/components/Gauge";
-import { buildTiles, resolveTileIds, type TileValue } from "../../lib/tiles";
+import { buildTiles, isPercentTileId, resolveTileIds, type TileValue } from "../../lib/tiles";
 import type { WidgetBodyProps } from "../../registry/types";
 import "./gauges.css";
 
-/** The three percent-shaped tile ids this widget can show a ring for (Decision 3). */
-const GAUGE_TILE_IDS = ["cpu-load", "memory", "gpu-load"] as const;
+/** A new gauges widget's starting selection - a small, curated set rather than every
+ * percent-shaped tile at once (Decision 3). Any OTHER percent-shaped tile the user adds via the
+ * picker (e.g. `gpu-vram`, a `disk:`/`disk-busy:` id) renders too - see `isPercentTileId`, which
+ * this body now filters through instead of a fixed whitelist (17-7 Decision 2: gauges dropped
+ * every tile outside a hardcoded three-id list, even ones the picker offered). */
+const GAUGE_DEFAULT_TILE_IDS = ["cpu-load", "memory", "gpu-load"] as const;
 
 /**
  * Status band cut points (Decision 4): reusing `resources/components/OverviewHud.tsx`'s own
@@ -30,17 +34,21 @@ function clampPct(value: number | null): number {
 }
 
 /**
- * Circular-gauge widget (item 14-17): up to 3 `Gauge` rings (CPU load, memory, GPU load) built
- * from the same `lib/tiles.ts` percentage computations the tile-strip types already use, rather
- * than re-deriving percentages from the raw snapshot (Decision 3). The GPU gauge is omitted, not
- * shown as an "unknown" gauge, once `buildTiles` reports no GPU - the same null-means-hidden
- * contract `gpuTile` already implements.
+ * Circular-gauge widget (item 14-17): a `Gauge` ring per configured tile, built from the same
+ * `lib/tiles.ts` computations the tile-strip types already use, rather than re-deriving
+ * percentages from the raw snapshot (Decision 3). Renders every percent-shaped tile the widget is
+ * configured with - not just the original three - by filtering through `isPercentTileId` rather
+ * than a hardcoded id whitelist (17-7 Decision 2), so a tile the settings picker offers can never
+ * be silently dropped here. The GPU gauge is omitted, not shown as an "unknown" gauge, once
+ * `buildTiles` reports no GPU - the same null-means-hidden contract `gpuTile` already implements.
  */
 export function GaugesBody({ widget, feed }: WidgetBodyProps) {
-  const tileIds = resolveTileIds(GAUGE_TILE_IDS, widget.settings, feed.snapshot, false).filter(
-    (id): id is (typeof GAUGE_TILE_IDS)[number] =>
-      (GAUGE_TILE_IDS as readonly string[]).includes(id),
-  );
+  const tileIds = resolveTileIds(
+    GAUGE_DEFAULT_TILE_IDS,
+    widget.settings,
+    feed.snapshot,
+    false,
+  ).filter(isPercentTileId);
   const tiles: TileValue[] = buildTiles(feed.snapshot, tileIds);
 
   if (tiles.length === 0) {

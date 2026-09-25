@@ -1,3 +1,6 @@
+import { Combobox } from "../../../design";
+import { useSeriesOptions } from "../hooks/useSeriesOptions";
+import { RULE_FIELD_HELP } from "../lib/fieldHelp";
 import {
   ACTIVITY_KINDS,
   COMPARISONS,
@@ -8,6 +11,7 @@ import {
   type RuleKind,
 } from "../lib/ruleKinds";
 import type { RuleValidationErrors } from "../lib/ruleValidation";
+import { FieldHelp } from "./FieldHelp";
 
 export interface RuleKindFieldsProps {
   kind: RuleKind;
@@ -27,23 +31,55 @@ function toggle<T>(list: T[], value: T): T[] {
  * `ActivityKind::NewAppConnection`), and `InstallChange`.
  */
 export function RuleKindFields({ kind, onChange, errors }: RuleKindFieldsProps) {
+  // Called unconditionally (Rules of Hooks) even though only the
+  // `MetricThreshold` branch below uses the result - `RuleKindFields`
+  // switches its returned JSX per variant, not its hook calls.
+  const seriesOptions = useSeriesOptions();
+
   if ("MetricThreshold" in kind) {
     const m = kind.MetricThreshold;
+    const knownSeries = seriesOptions.data;
+    const trimmedSeries = m.series.trim();
+    // `ListSeries` only lists series that have already been sampled at
+    // least once, so a value missing from it is not necessarily wrong (see
+    // `useSeriesOptions`) - warn without blocking, and only once we
+    // actually have a list to check against (loading/degraded stays quiet
+    // rather than falsely claiming "not reporting").
+    const seriesNotReporting =
+      knownSeries !== null &&
+      trimmedSeries.length > 0 &&
+      !knownSeries.some((option) => option.value === trimmedSeries);
     return (
       <div className="au-alerts__kind-fields">
         <div className="au-alerts__field">
-          <label htmlFor="rule-series">Metric series</label>
-          <input
+          <span className="au-alerts__label-row">
+            <label htmlFor="rule-series">Metric series</label>
+            <FieldHelp label="Metric series" description={RULE_FIELD_HELP.series} />
+          </span>
+          <Combobox
             id="rule-series"
-            type="text"
+            options={knownSeries ?? []}
             value={m.series}
-            placeholder="e.g. cpu.percent"
-            onChange={(e) => onChange({ MetricThreshold: { ...m, series: e.target.value } })}
+            onChange={(value) => onChange({ MetricThreshold: { ...m, series: value } })}
+            ariaLabel="Metric series"
+            placeholder="e.g. resources.cpu.total_pct"
+            allowCustomValue
+            loading={seriesOptions.loading}
+            emptyMessage="Not currently reporting - entering it is still allowed"
           />
+          {seriesNotReporting && (
+            <p className="au-alerts__warning">
+              The series &quot;{trimmedSeries}&quot; is not currently reporting - entering it is
+              still allowed.
+            </p>
+          )}
           {errors.series && <p className="au-alerts__error">{errors.series}</p>}
         </div>
         <div className="au-alerts__field au-alerts__field-row">
-          <label htmlFor="rule-comparison">Comparison</label>
+          <span className="au-alerts__label-row">
+            <label htmlFor="rule-comparison">Comparison</label>
+            <FieldHelp label="Comparison" description={RULE_FIELD_HELP.comparison} />
+          </span>
           <select
             id="rule-comparison"
             value={m.comparison}
@@ -62,7 +98,10 @@ export function RuleKindFields({ kind, onChange, errors }: RuleKindFieldsProps) 
               </option>
             ))}
           </select>
-          <label htmlFor="rule-threshold">Threshold</label>
+          <span className="au-alerts__label-row">
+            <label htmlFor="rule-threshold">Threshold</label>
+            <FieldHelp label="Threshold" description={RULE_FIELD_HELP.threshold} />
+          </span>
           <input
             id="rule-threshold"
             type="number"
@@ -74,7 +113,10 @@ export function RuleKindFields({ kind, onChange, errors }: RuleKindFieldsProps) 
         </div>
         {errors.threshold && <p className="au-alerts__error">{errors.threshold}</p>}
         <div className="au-alerts__field au-alerts__field-row">
-          <label htmlFor="rule-hysteresis">Hysteresis</label>
+          <span className="au-alerts__label-row">
+            <label htmlFor="rule-hysteresis">Hysteresis</label>
+            <FieldHelp label="Hysteresis" description={RULE_FIELD_HELP.hysteresis} />
+          </span>
           <input
             id="rule-hysteresis"
             type="number"
@@ -84,7 +126,10 @@ export function RuleKindFields({ kind, onChange, errors }: RuleKindFieldsProps) 
               onChange({ MetricThreshold: { ...m, hysteresis: Number(e.target.value) } })
             }
           />
-          <label htmlFor="rule-for-seconds">For (seconds)</label>
+          <span className="au-alerts__label-row">
+            <label htmlFor="rule-for-seconds">For (seconds)</label>
+            <FieldHelp label="For (seconds)" description={RULE_FIELD_HELP.forSeconds} />
+          </span>
           <input
             id="rule-for-seconds"
             type="number"

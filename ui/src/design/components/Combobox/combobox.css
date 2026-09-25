@@ -1,0 +1,71 @@
+.au-combobox {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  width: 100%;
+}
+
+.au-combobox__input {
+  width: 100%;
+}
+
+/*
+ * Portal-rendered into `document.body` (see `Combobox.tsx`), positioned
+ * with `position: fixed` from the input's live `getBoundingClientRect()`
+ * rather than a CSS-anchored popup inside the caller's own layout, so it
+ * can never be clipped by an ancestor's `overflow` (e.g. `Modal`'s
+ * `overflow: auto`) regardless of where the input sits. `z-index` clears
+ * `Modal`/`Tooltip`'s `z-index: 100` since the primary consumer (17-6) is a
+ * combobox field inside a `Modal` form.
+ */
+.au-combobox__listbox {
+  position: fixed;
+  z-index: 150;
+  margin: 0;
+  padding: 0.25rem;
+  list-style: none;
+  max-height: 16rem;
+  overflow-y: auto;
+  background: var(--au-color-background-raised);
+  color: var(--au-color-text-primary);
+  border: 1px solid var(--au-color-border-strong);
+  border-radius: 0.375rem;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.au-combobox__option {
+  display: flex;
+  flex-direction: column;
+  padding: 0.4rem 0.6rem;
+  border-radius: 0.25rem;
+  cursor: pointer;
+  color: var(--au-color-text-primary);
+}
+
+.au-combobox__option-label {
+  font-size: 0.875rem;
+}
+
+.au-combobox__option-description {
+  font-size: 0.75rem;
+  color: var(--au-color-text-muted);
+}
+
+.au-combobox__option--active {
+  background: color-mix(
+    in srgb,
+    var(--au-color-accent-primary) 20%,
+    var(--au-color-background-panel)
+  );
+  color: var(--au-color-accent-primary);
+}
+
+.au-combobox__option--active .au-combobox__option-description {
+  color: var(--au-color-accent-primary);
+}
+
+.au-combobox__status {
+  padding: 0.4rem 0.6rem;
+  font-size: 0.8125rem;
+  color: var(--au-color-text-muted);
+}

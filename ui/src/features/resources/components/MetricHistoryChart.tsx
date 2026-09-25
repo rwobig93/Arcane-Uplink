@@ -4,6 +4,7 @@ import { Panel, TimeSeries } from "../../../design";
 import { useChartPointCount } from "../hooks/useChartPointCount";
 import { useSeriesHistory } from "../hooks/useSeriesHistory";
 import type { generated } from "../../../app/ipc/pillars";
+import { formatResourceHistoryValue, metricPanelTitle, scaleMetricUnit } from "../lib/metricUnits";
 import type { HistoryRangeId } from "../lib/timeRanges";
 
 type SeriesKey = generated.resources.SeriesKey;
@@ -33,8 +34,15 @@ export function MetricHistoryChart({ title, seriesKey, unit, range }: MetricHist
     pointCount,
   );
 
+  // Scaled feature-locally (17-4) so `TimeSeries` - shared with network, reachability and installs
+  // - never has to learn about bytes; `scaleMetricUnit` is a no-op for every non-byte unit, and the
+  // call with `[]` before data arrives still resolves the right display unit for the title below.
+  const { values: scaledValues, unit: displayUnit } = scaleMetricUnit(
+    unit,
+    data ? data.points.map((p) => p.value) : [],
+  );
   const chartData: uPlot.AlignedData = data
-    ? [data.points.map((p) => p.ts_unix_ms / 1000), data.points.map((p) => p.value)]
+    ? [data.points.map((p) => p.ts_unix_ms / 1000), scaledValues]
     : [[], []];
 
   const empty = !data || loading || degraded !== null || error !== null;
@@ -47,7 +55,7 @@ export function MetricHistoryChart({ title, seriesKey, unit, range }: MetricHist
         : "No data";
 
   return (
-    <Panel title={unit ? `${title} (${unit})` : title}>
+    <Panel title={metricPanelTitle(title, displayUnit)}>
       <div ref={containerRef}>
         <TimeSeries
           data={chartData}
@@ -56,6 +64,7 @@ export function MetricHistoryChart({ title, seriesKey, unit, range }: MetricHist
           showLegend
           empty={empty}
           emptyMessage={emptyMessage}
+          formatValue={formatResourceHistoryValue}
         />
       </div>
     </Panel>

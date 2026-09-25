@@ -304,6 +304,80 @@ describe("TimeSeries", () => {
     expect(footerAfter.textContent).toContain("CPU: 20");
   });
 
+  it("uses a caller-supplied `formatValue` for the hovered legend value when given (item 17-10)", () => {
+    lastOpts = null;
+    const { container } = render(
+      <ThemeProvider>
+        <TimeSeries
+          data={[
+            [1, 2, 3],
+            [10, 20, 30],
+          ]}
+          series={[{ label: "CPU" }]}
+          showLegend
+          formatValue={(value) => `~${value}~`}
+        />
+      </ThemeProvider>,
+    );
+
+    act(() => {
+      currentOpts()?.hooks?.setLegend?.[0]?.({ legend: { idx: 1 } });
+    });
+
+    const footer = container.querySelector(".au-time-series__footer") as HTMLElement;
+    expect(footer.textContent).toContain("CPU: ~20~");
+  });
+
+  it("still renders a dash for a null/NaN hovered value even with `formatValue` set, without ever calling it", () => {
+    lastOpts = null;
+    const formatValue = vi.fn((value: number) => String(value));
+    const { container } = render(
+      <ThemeProvider>
+        <TimeSeries
+          data={[
+            [1, 2],
+            [10, null as unknown as number],
+          ]}
+          series={[{ label: "CPU" }]}
+          showLegend
+          formatValue={formatValue}
+        />
+      </ThemeProvider>,
+    );
+
+    act(() => {
+      currentOpts()?.hooks?.setLegend?.[0]?.({ legend: { idx: 1 } });
+    });
+
+    const footer = container.querySelector(".au-time-series__footer") as HTMLElement;
+    expect(footer.textContent).toContain("CPU: -");
+    expect(formatValue).not.toHaveBeenCalled();
+  });
+
+  it("omitting `formatValue` keeps the exact historical legend formatting - purely additive (item 17-10)", () => {
+    lastOpts = null;
+    const { container } = render(
+      <ThemeProvider>
+        <TimeSeries
+          data={[
+            [1, 2],
+            [10, 20.5],
+          ]}
+          series={[{ label: "CPU" }]}
+          showLegend
+        />
+      </ThemeProvider>,
+    );
+
+    act(() => {
+      currentOpts()?.hooks?.setLegend?.[0]?.({ legend: { idx: 1 } });
+    });
+
+    const footer = container.querySelector(".au-time-series__footer") as HTMLElement;
+    // Non-integer still rounds to 2 decimals, exactly as before `formatValue` existed.
+    expect(footer.textContent).toContain("CPU: 20.50");
+  });
+
   it("does not let the legend footer overflow the fixed-height chart host - the wrapping container carries no fixed height of its own", () => {
     mockOffsetDimensions(20);
     const { container } = render(

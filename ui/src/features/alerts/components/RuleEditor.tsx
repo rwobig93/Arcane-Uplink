@@ -9,8 +9,10 @@ import {
   ruleKindTag,
   type RuleKindTag,
 } from "../lib/ruleKinds";
+import { RULE_FIELD_HELP } from "../lib/fieldHelp";
 import { validateRule } from "../lib/ruleValidation";
 import { ActionsList } from "./ActionsList";
+import { FieldHelp } from "./FieldHelp";
 import { RuleKindFields } from "./RuleKindFields";
 import { RulePreviewPanel } from "./RulePreviewPanel";
 
@@ -79,7 +81,10 @@ export function RuleEditor({
       }}
     >
       <div className="au-alerts__field">
-        <label htmlFor="rule-name">Name</label>
+        <span className="au-alerts__label-row">
+          <label htmlFor="rule-name">Name</label>
+          <FieldHelp label="Name" description={RULE_FIELD_HELP.name} />
+        </span>
         <input
           id="rule-name"
           type="text"
@@ -90,16 +95,22 @@ export function RuleEditor({
       </div>
 
       <div className="au-alerts__field au-alerts__field-row">
-        <label htmlFor="rule-enabled">
-          <input
-            id="rule-enabled"
-            type="checkbox"
-            checked={rule.enabled}
-            onChange={(e) => setRule({ ...rule, enabled: e.target.checked })}
-          />
-          Enabled
-        </label>
-        <label htmlFor="rule-severity">Severity</label>
+        <span className="au-alerts__label-row">
+          <label htmlFor="rule-enabled">
+            <input
+              id="rule-enabled"
+              type="checkbox"
+              checked={rule.enabled}
+              onChange={(e) => setRule({ ...rule, enabled: e.target.checked })}
+            />
+            Enabled
+          </label>
+          <FieldHelp label="Enabled" description={RULE_FIELD_HELP.enabled} />
+        </span>
+        <span className="au-alerts__label-row">
+          <label htmlFor="rule-severity">Severity</label>
+          <FieldHelp label="Severity" description={RULE_FIELD_HELP.severity} />
+        </span>
         <select
           id="rule-severity"
           value={rule.severity}
@@ -111,7 +122,10 @@ export function RuleEditor({
             </option>
           ))}
         </select>
-        <label htmlFor="rule-cooldown">Cooldown (seconds)</label>
+        <span className="au-alerts__label-row">
+          <label htmlFor="rule-cooldown">Cooldown (seconds)</label>
+          <FieldHelp label="Cooldown (seconds)" description={RULE_FIELD_HELP.cooldown} />
+        </span>
         <input
           id="rule-cooldown"
           type="number"
@@ -123,7 +137,10 @@ export function RuleEditor({
       {errors.cooldown_secs && <p className="au-alerts__error">{errors.cooldown_secs}</p>}
 
       <div className="au-alerts__field">
-        <label htmlFor="rule-kind">Rule kind</label>
+        <span className="au-alerts__label-row">
+          <label htmlFor="rule-kind">Rule kind</label>
+          <FieldHelp label="Rule kind" description={RULE_FIELD_HELP.ruleKind} />
+        </span>
         <select
           id="rule-kind"
           value={kindTag}

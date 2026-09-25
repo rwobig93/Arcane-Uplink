@@ -43,6 +43,13 @@ export interface TimeSeriesProps {
   /** When true, renders an empty-state message instead of a chart (e.g. no data yet). */
   empty?: boolean;
   emptyMessage?: string;
+  /** Overrides how a hovered/current value is rendered in the legend footer (see
+   * `formatSeriesValue` below). Purely additive - `null`/`NaN` values still render as `-` before
+   * this is ever called, so a caller only ever sees genuine numbers, and omitting the prop keeps
+   * the historical `toFixed(2)`-style formatting byte-for-byte (item 17-10). This stays generic on
+   * purpose: `TimeSeries` is shared with network, reachability and installs, so no caller-specific
+   * unit knowledge (e.g. bytes) belongs here - a feature that needs that passes its own formatter. */
+  formatValue?: (value: number) => string;
 }
 
 const DEFAULT_PALETTE_KEYS: Array<keyof ReturnType<typeof paletteFromTheme>> = [
@@ -65,12 +72,19 @@ function paletteFromTheme(theme: ReturnType<typeof useTheme>["theme"]) {
   };
 }
 
-/** Formats a hovered/current series value for the legend footer - integers render bare, anything
+/** Formats a hovered/current series value for the legend footer. `null`/`NaN` (outside the
+ * plotted range, or a genuinely missing sample) always render as a dash rather than "NaN" or a
+ * blank cell - regardless of `formatValue`, so a caller-supplied formatter never has to guard
+ * against those cases itself. When no `formatValue` is given, integers render bare and anything
  * else rounds to 2 decimals so a noisy float series doesn't spam a dozen digits into a small
- * footer row. `null`/`NaN` (outside the plotted range, or a genuinely missing sample) render as
- * a dash rather than "NaN" or a blank cell. */
-function formatSeriesValue(value: number | null | undefined): string {
+ * footer row - this is the exact historical (pre-17-10) behaviour, pinned by `TimeSeries.test.tsx`
+ * so adding `formatValue` stays a purely additive change for every existing caller. */
+function formatSeriesValue(
+  value: number | null | undefined,
+  formatValue?: (value: number) => string,
+): string {
   if (value == null || Number.isNaN(value)) return "-";
+  if (formatValue) return formatValue(value);
   return Number.isInteger(value) ? String(value) : value.toFixed(2);
 }
 
@@ -92,6 +106,7 @@ export function TimeSeries({
   yRange,
   empty,
   emptyMessage = "No data",
+  formatValue,
 }: TimeSeriesProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const uplotRef = useRef<uPlot | null>(null);
@@ -236,7 +251,7 @@ export function TimeSeries({
                 style={{ backgroundColor: seriesColors[i] }}
               />
               {hovered !== null
-                ? `${s.label}: ${formatSeriesValue(data[i + 1]?.[hovered] as number | null | undefined)}`
+                ? `${s.label}: ${formatSeriesValue(data[i + 1]?.[hovered] as number | null | undefined, formatValue)}`
                 : s.label}
             </li>
           ))}

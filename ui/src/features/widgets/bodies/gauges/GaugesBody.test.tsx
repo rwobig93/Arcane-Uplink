@@ -3,7 +3,12 @@ import { describe, expect, it } from "vitest";
 
 import { ThemeProvider } from "../../../../design";
 import type { generated } from "../../../../app/ipc/pillars";
-import type { TileWidgetSettings } from "../../lib/tiles";
+import {
+  diskBusyTileId,
+  diskTileId,
+  isPercentTileId,
+  type TileWidgetSettings,
+} from "../../lib/tiles";
 import type { WidgetFeedState, WidgetView } from "../../lib/types";
 import { widgetTypes } from "../../registry";
 import { GaugesBody } from "./GaugesBody";
@@ -119,5 +124,59 @@ describe("GaugesBody", () => {
       </ThemeProvider>,
     );
     expect(screen.getByText("No gauges selected.")).toBeInTheDocument();
+  });
+
+  // 17-7 Decision 2: `GaugesBody` used to filter every configured tile through a hardcoded
+  // three-id whitelist (`cpu-load`, `memory`, `gpu-load`), silently dropping anything else the
+  // picker offered - including every `disk-busy:`/`disk:` id from item 14-15. It now renders any
+  // tile whose value is percent-shaped (`isPercentTileId`), which a drive tile is.
+  //
+  // REVERT-CHECK: restoring the old `GAUGE_TILE_IDS` whitelist filter in `GaugesBody.tsx` makes
+  // this test fail (`disk-busy:C:` is outside that three-id list) - confirmed manually per the
+  // completion report; kept as a plain comment rather than a toggle so the fix can't regress back
+  // to a hardcoded list without a code review noticing.
+  it("renders a drive gauge - the tile family dropped by the old three-id whitelist", () => {
+    const withDisk = snapshot({
+      disks: [
+        {
+          name: "C:",
+          mount_point: "C:\\",
+          total_bytes: 100,
+          used_bytes: 10,
+          read_bps: null,
+          write_bps: null,
+          smart: null,
+          busy_pct: 33,
+        },
+      ],
+    });
+    render(
+      <ThemeProvider>
+        <GaugesBody
+          widget={widget({ tiles: [diskBusyTileId("C:"), diskTileId("C:")] })}
+          feed={feedWith(withDisk)}
+        />
+      </ThemeProvider>,
+    );
+    expect(screen.getByRole("meter", { name: "C:\\ (I/O)" })).toBeInTheDocument();
+    expect(screen.getByRole("meter", { name: "C:\\ (space)" })).toBeInTheDocument();
+  });
+
+  it("never offers/renders a non-percentage tile - the invariant the picker restriction (17-8) relies on", () => {
+    // `cpu-temp` is a real, valid tile id (`buildTiles` resolves it fine elsewhere - see
+    // `TileStrip`) but its value is a temperature, not a bounded percentage, so a `Gauge` ring
+    // cannot draw it. A gauges widget explicitly configured with it must still drop it, proving
+    // `isPercentTileId` - not hardware presence - is the thing gating what renders here.
+    expect(isPercentTileId("cpu-temp")).toBe(false);
+    render(
+      <ThemeProvider>
+        <GaugesBody
+          widget={widget({ tiles: ["cpu-temp", "memory"] })}
+          feed={feedWith(snapshot())}
+        />
+      </ThemeProvider>,
+    );
+    expect(screen.queryByRole("meter", { name: "CPU Temp" })).toBeNull();
+    expect(screen.getByRole("meter", { name: "Memory" })).toBeInTheDocument();
   });
 });

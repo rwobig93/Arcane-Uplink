@@ -3,9 +3,74 @@ import { describe, expect, it, vi } from "vitest";
 
 import { ThemeProvider } from "../../../../design";
 import { themes } from "../../../../design/tokens/themes";
-import { tileGroupChartColor, type TileValue } from "../../lib/tiles";
+import type { generated } from "../../../../app/ipc/pillars";
+import {
+  diskBusyTileId,
+  diskTileId,
+  FULL_DEFAULT_TILE_IDS,
+  tileGroupChartColor,
+  type TileValue,
+} from "../../lib/tiles";
+import type { WidgetFeedState, WidgetView } from "../../lib/types";
 import { Tile } from "./Tile";
+import { TileStrip } from "./TileStrip";
 import tilesCss from "./tiles.css?raw";
+
+type ResourceSnapshot = generated.resources.ResourceSnapshot;
+
+/** A snapshot with several drives - the realistic case that pushes a full-strip widget's tile
+ * count past what its original width assumed (see 17-7's brief on 14-15). */
+function snapshotWithDrives(): ResourceSnapshot {
+  const disk = (name: string) => ({
+    name,
+    mount_point: `${name}\\`,
+    total_bytes: 100,
+    used_bytes: 10,
+    read_bps: null,
+    write_bps: null,
+    smart: null,
+    busy_pct: 5,
+  });
+  return {
+    ts_unix_ms: 1,
+    cpu: { total_pct: 10, per_core_pct: [], frequency_mhz: null },
+    memory: {
+      total_bytes: 0,
+      used_bytes: 0,
+      available_bytes: 0,
+      swap_total_bytes: 0,
+      swap_used_bytes: 0,
+    },
+    disks: ["C:", "D:", "E:", "F:"].map(disk),
+    interfaces: [],
+    gpus: [
+      {
+        index: 0,
+        name: "Test GPU",
+        util_pct: 10,
+        memory_used_bytes: 1,
+        memory_total_bytes: 10,
+        temperature_c: 50,
+      },
+    ],
+    top_processes: [],
+    system: { uptime_secs: 0, load_average: null },
+    pressure: null,
+    temperatures: [],
+    capabilities: {
+      cpu_frequency_available: false,
+      disk_io_available: false,
+      gpu_available: false,
+      per_process_gpu_available: false,
+      pressure_available: false,
+      load_average_available: false,
+      temperatures_available: false,
+      smart_available: false,
+      cpu_temps_requires: null,
+      cpu_temps_action_url: null,
+    },
+  } as ResourceSnapshot;
+}
 
 /**
  * jsdom has no `ResizeObserver` - stubbed the same way as the design system's other uPlot-backed
@@ -337,5 +402,75 @@ describe("Tile height-responsive layout", () => {
     expect(container.querySelector(".au-widget-tile__label")).not.toBeNull();
     expect(container.querySelector(".au-widget-tile__chart")).not.toBeNull();
     expect(container.querySelector(".au-widget-tile__value")).not.toBeNull();
+  });
+});
+
+describe("Tile width legibility (17-7 Decision 1)", () => {
+  // jsdom does not lay out flex/overflow, so - as with the height-responsive block above - these
+  // assert what jsdom *can* prove: the stylesheet rules a realistic tile count actually depends on
+  // for legibility. The real visual result (a full-strip widget with 12+ tiles at the default
+  // window size, and an old narrow window scrolling instead of clipping) was checked manually -
+  // see the completion report.
+
+  it("raises the full/compact tile floor widths past the old 72px/52px", () => {
+    const fullRule = tilesCss.match(/\.au-widget-tile--full\s*\{[^}]*\}/)?.[0] ?? "";
+    const compactRule = tilesCss.match(/\.au-widget-tile--compact\s*\{[^}]*\}/)?.[0] ?? "";
+    const fullMinWidth = Number(fullRule.match(/min-width:\s*(\d+)px/)?.[1]);
+    const compactMinWidth = Number(compactRule.match(/min-width:\s*(\d+)px/)?.[1]);
+    expect(fullMinWidth).toBeGreaterThan(72);
+    expect(compactMinWidth).toBeGreaterThan(52);
+    // Must match `bodies/full/index.ts`/`bodies/compact-horizontal/index.ts`'s own
+    // `TILE_MIN_WIDTH`, or `minWidthForTileCount` silently under/over-sizes the window.
+    expect(fullMinWidth).toBe(88);
+    expect(compactMinWidth).toBe(64);
+  });
+
+  it("scrolls a tile row horizontally instead of clipping tiles once they no longer fit", () => {
+    const rowRule = tilesCss.match(/\.au-widget-tiles--row\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(rowRule).toMatch(/overflow-x:\s*auto/);
+    // A wrapped row would need MORE height, which a fixed-height widget window doesn't have -
+    // scrolling, not wrapping, is what makes every tile reachable without more vertical space.
+    expect(rowRule).toMatch(/flex-wrap:\s*nowrap/);
+  });
+
+  it("keeps every configured tile in the DOM at a realistic (14-tile) count - scrolling, not dropping, is what makes them reachable", () => {
+    const manyTileIds = [
+      ...FULL_DEFAULT_TILE_IDS,
+      diskBusyTileId("C:"),
+      diskBusyTileId("D:"),
+      diskTileId("C:"),
+      diskTileId("D:"),
+      diskBusyTileId("E:"),
+      diskBusyTileId("F:"),
+    ];
+    const feed: WidgetFeedState = {
+      snapshot: snapshotWithDrives(),
+      source: "agent",
+      problem: null,
+      seed: null,
+    };
+    const widget: WidgetView = {
+      id: "a",
+      kind: "full",
+      mode: "window",
+      effectiveMode: "window",
+      modeNote: null,
+      open: true,
+      geometry: { x: null, y: null, width: 780, height: 110 },
+      settings: { tiles: manyTileIds },
+    };
+    const { container } = render(
+      <ThemeProvider>
+        <TileStrip
+          widget={widget}
+          feed={feed}
+          defaultTileIds={FULL_DEFAULT_TILE_IDS}
+          includeDisks
+          direction="row"
+          tileSize="full"
+        />
+      </ThemeProvider>,
+    );
+    expect(container.querySelectorAll(".au-widget-tile")).toHaveLength(manyTileIds.length);
   });
 });

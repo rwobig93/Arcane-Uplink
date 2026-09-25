@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 
 import { useTheme } from "../../theme/ThemeContext";
 import { Panel } from "../Panel/Panel";
@@ -31,6 +31,26 @@ export function StatCard({
 }: StatCardProps) {
   const { theme } = useTheme();
   const statusColor = status === "neutral" ? undefined : theme.colors.status[status];
+  // `statCard.css` reads `--au-stat-card-chars` to compute a fit-to-width
+  // font-size for the value - only meaningful for a string `value` (a
+  // non-string `ReactNode` has no known length, same branch as `title`
+  // below). Left unset, the stylesheet falls back to the original fixed
+  // size and its ellipsis-truncation fallback.
+  //
+  // `--au-stat-card-unit-chars` is the same idea for `unit`: the value and
+  // the unit share one line, so `statCard.css` must reserve the unit
+  // span's own (fixed-size, unscaled) width before fitting the value text
+  // to what is left - see item 17-12.
+  const valueStyle:
+    | (CSSProperties & { "--au-stat-card-chars"?: number; "--au-stat-card-unit-chars"?: number })
+    | undefined =
+    statusColor || typeof value === "string" || unit
+      ? {
+          ...(statusColor ? { color: statusColor } : undefined),
+          ...(typeof value === "string" ? { "--au-stat-card-chars": value.length } : undefined),
+          ...(unit ? { "--au-stat-card-unit-chars": unit.length } : undefined),
+        }
+      : undefined;
 
   return (
     <Panel
@@ -43,7 +63,7 @@ export function StatCard({
       ) : (
         <div
           className="au-stat-card__value"
-          style={statusColor ? { color: statusColor } : undefined}
+          style={valueStyle}
           // A long value is ellipsis-truncated (`statCard.css`) so it can
           // never wrap and grow the card's height - the full value stays
           // reachable via this native tooltip. Only set for string values;

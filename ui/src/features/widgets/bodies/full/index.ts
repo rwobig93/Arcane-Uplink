@@ -1,16 +1,20 @@
 import type { WidgetTypeDefinition } from "../../registry/types";
 import { FULL_DEFAULT_TILE_IDS, resolveTileIds } from "../../lib/tiles";
+import { FULL_STRIP_TILE_PREVIEW } from "../shared/TilePreview";
 import { FullBody } from "./FullBody";
 import { FullSettingsEditor } from "./FullSettingsEditor";
 
-/** Each full tile's `min-width` in a 4px-gap flex row (`shared/tiles.css`). */
-const TILE_MIN_WIDTH = 72;
+/** Each full tile's `min-width` in a 4px-gap flex row (`shared/tiles.css`) - raised from 72px by
+ * 17-7 (Decision 1: skinny charts) for legibility; keep this in sync with
+ * `.au-widget-tile--full`'s `min-width` there. */
+const TILE_MIN_WIDTH = 88;
 const TILE_GAP = 4;
 /** The widget's own chrome (`.au-widget-host` padding, `.au-widget-frame`
  * border, `.au-widget-frame__body` padding - 16px total per `widgets.css`). */
 const CHROME_WIDTH = 16;
 /** Small margin above the bare arithmetic result, kept from the original
- * static derivation (`10 * 72 + 9 * 4 + 16 = 772`, rounded up to 780). */
+ * static derivation (originally `10 * 72 + 9 * 4 + 16 = 772`, rounded up to 780 with an 8px
+ * margin; now `10 * 88 + 9 * 4 + 16 = 932`, `+ 8 = 940` - see `MIN_SIZE`). */
 const WIDTH_MARGIN = 8;
 
 /**
@@ -29,12 +33,13 @@ export function minWidthForTileCount(count: number): number {
   return tiles * TILE_MIN_WIDTH + Math.max(tiles - 1, 0) * TILE_GAP + CHROME_WIDTH + WIDTH_MARGIN;
 }
 
-const MIN_SIZE = { width: 780, height: 110 };
+const MIN_SIZE = { width: 940, height: 110 };
 
 /**
  * `minSize`/`defaultSize` (the CREATE-time default, still correct for a
  * brand-new widget at `FULL_DEFAULT_TILE_IDS` + up to 2 drives = 10 tiles,
- * `minWidthForTileCount(10) === 780`) stay static; `liveMinSize` is the
+ * `minWidthForTileCount(10) === 940` - raised from 780 by 17-7's wider tile floor) stay
+ * static; `liveMinSize` is the
  * live-recompute path for a widget whose configured tile count has since
  * grown past that assumption. `snapshot: null` is safe here even though
  * `resolveTileIds` can add one tile per drive when disks are included: that
@@ -59,4 +64,11 @@ export const widgetType: WidgetTypeDefinition = {
   order: 100,
   Body: FullBody,
   SettingsEditor: FullSettingsEditor,
+  // 17-8: the full-strip's own tile picker affordances - a real `Tile` at full size, every
+  // static/drive id offered (not percent-restricted), the chart-scale control shown.
+  tilePicker: {
+    Preview: FULL_STRIP_TILE_PREVIEW,
+    percentTilesOnly: false,
+    chartScaleApplies: true,
+  },
 };

@@ -8,6 +8,7 @@ import {
   diskBusyTileId,
   diskTileId,
   FULL_DEFAULT_TILE_IDS,
+  isPercentTileId,
   resolveChartScale,
   resolveTileIds,
   tileLabel,
@@ -300,5 +301,33 @@ describe("availableTileIds / tileLabel", () => {
     expect(tileLabel("disk-busy:C:", snap)).toBe("C:\\ (I/O)");
     expect(tileLabel("disk-busy:C:", null)).toBe("C: (I/O)");
     expect(tileLabel("cpu-load", null)).toBe("CPU");
+  });
+});
+
+describe("isPercentTileId", () => {
+  it("is true for every id whose builder computes a bounded 0-100 percentage", () => {
+    expect(isPercentTileId("cpu-load")).toBe(true);
+    expect(isPercentTileId("memory")).toBe(true);
+    expect(isPercentTileId("gpu-load")).toBe(true);
+    // `gpu-vram`'s displayed `value` is a "used / total GiB" pair, not a "%" string, but its
+    // `raw` (what `GaugesBody` actually plots) is the same used/total percentage as `memory` -
+    // proves this reads the tile's real shape, not `value`'s display formatting.
+    expect(isPercentTileId("gpu-vram")).toBe(true);
+  });
+
+  it("is false for every id whose value is not a bounded percentage", () => {
+    expect(isPercentTileId("cpu-temp")).toBe(false);
+    expect(isPercentTileId("gpu-temp")).toBe(false);
+    expect(isPercentTileId("network-in")).toBe(false);
+    expect(isPercentTileId("network-out")).toBe(false);
+  });
+
+  it("is true for both drive tile families, for any drive name, independent of hardware presence", () => {
+    expect(isPercentTileId(diskTileId("C:"))).toBe(true);
+    expect(isPercentTileId(diskBusyTileId("some-drive-not-currently-plugged-in"))).toBe(true);
+  });
+
+  it("is false for an unknown id", () => {
+    expect(isPercentTileId("not-a-real-tile")).toBe(false);
   });
 });

@@ -1,6 +1,7 @@
 import type { WidgetTypeDefinition } from "../../registry/types";
 import { GaugesBody } from "./GaugesBody";
 import { GaugesSettingsEditor } from "./GaugesSettingsEditor";
+import { GaugesTilePreview } from "./GaugesTilePreview";
 
 /**
  * `defaultSize`/`minSize` derivation: the default set is all 3 gauges (CPU load, memory, GPU
@@ -31,4 +32,13 @@ export const widgetType: WidgetTypeDefinition = {
   order: 130,
   Body: GaugesBody,
   SettingsEditor: GaugesSettingsEditor,
+  // 17-8: gauges' own tile picker affordances - a real `Gauge` ring preview, the picker
+  // restricted to percent-shaped tiles only (matching 17-7's `isPercentTileId` render-side
+  // filter, so the picker never offers a tile `GaugesBody` would silently drop), and the
+  // chart-scale control hidden (it only affects `Tile`'s y-axis, which a ring never has).
+  tilePicker: {
+    Preview: GaugesTilePreview,
+    percentTilesOnly: true,
+    chartScaleApplies: false,
+  },
 };

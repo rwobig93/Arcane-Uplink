@@ -39,8 +39,9 @@ function mockWidgets(state: WidgetsOverview) {
     calls.push([cmd, args]);
     if (cmd === "widgets_list") return state;
     if (cmd === "widgets_add") return { ...WIDGET, id: "w2", mode: "alwaysOnTop" };
-    // The tile picker previews a widget from the shared feed, which replays as
-    // a list of messages (`widgets_feed_latest`).
+    // `WidgetsPage` itself subscribes once (17-8) so the tile picker's OPTION list can discover
+    // currently-plugged-in drives; it replays as a list of messages (`widgets_feed_latest`). The
+    // preview values shown inside the picker no longer come from this feed at all.
     if (cmd === "widgets_feed_latest") return [];
     return null;
   });
@@ -68,10 +69,10 @@ describe("WidgetsPage", () => {
     fireEvent.click(button);
     await waitFor(() => expect(calls.some(([cmd]) => cmd === "widgets_add")).toBe(true));
     const [, args] = calls.find(([cmd]) => cmd === "widgets_add")!;
-    // 780, not 720: the full strip's `defaultSize` was raised to its
-    // tile-count-derived `minSize` (9-9) so a new widget never starts below
-    // it.
-    expect(args).toMatchObject({ kind: "full", mode: "window", width: 780, height: 110 });
+    // 940, not 720: the full strip's `defaultSize` was raised to its
+    // tile-count-derived `minSize` (9-9), then again to 940 by 17-7's wider
+    // per-tile floor, so a new widget never starts below it.
+    expect(args).toMatchObject({ kind: "full", mode: "window", width: 940, height: 110 });
   });
 
   it("lists widgets with the fallback note and offers on-desktop only as unavailable", async () => {

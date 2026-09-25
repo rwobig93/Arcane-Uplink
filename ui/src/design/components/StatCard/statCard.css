@@ -1,3 +1,9 @@
+.au-stat-card {
+  /* Container query context for `.au-stat-card__value`'s fit-to-width
+     font-size below - `cqi` resolves against this element's inline size. */
+  container-type: inline-size;
+}
+
 .au-stat-card__label {
   font-size: 0.75rem;
   text-transform: uppercase;
@@ -7,16 +13,59 @@
 
 .au-stat-card__value {
   font-family: "JetBrains Mono", ui-monospace, monospace;
-  font-size: 2rem;
+  /* JetBrains Mono's per-glyph advance as a fraction of its own font-size
+     (monospace, so every glyph is this wide) - the ratio the fit-to-width
+     calc below divides by. Named and commented so it is not a magic
+     number. */
+  --au-stat-card-glyph-advance: 0.6;
+  /* Fit-to-width, computed rather than measured: `StatCard.tsx` publishes
+     the string `value`'s length as `--au-stat-card-chars`, so
+     `chars * advance` is the value's width in multiples of its own
+     font-size, and the width available divided by that gives the
+     font-size that exactly fills it - the tile can be as narrow as 160px
+     (`.au-overview__grid`). Clamped between a legibility floor and the
+     original fixed 2rem ceiling. `--au-stat-card-chars` defaults to `1`
+     when unset (a non-string `value`, which has no known length),
+     resolving well above the ceiling so it simply clamps to the original
+     2rem - the `white-space`/`overflow`/`text-overflow` rules below
+     remain the fallback for that case, and for any value that is still
+     too wide once at the floor size.
+
+     The width available is `100cqi` (this element's own inline size, via
+     `.au-stat-card`'s `container-type: inline-size`) minus room for the
+     `.au-stat-card__unit` span, which shares this line. Container query
+     length units resolve against the query container's *content box*
+     (CSS Conditional Rules L5 <https://drafts.csswg.org/css-conditional-5/#container-lengths>,
+     "the inline-size container feature queries the size of the query
+     container's content box") - since `container-type` and `padding` are
+     both declared on that same `.au-stat-card` element, `100cqi` already
+     excludes its padding, so nothing further needs subtracting for that.
+     `--au-stat-card-unit-chars` (unset - i.e. `0` - when there is no
+     `unit`) accounts for the unit span's own text at its own fixed 1rem
+     size (not the value's scaled size), and `min(unit-chars, 1) * 0.25rem`
+     adds its `margin-left` below, but only when a unit is actually
+     present. */
+  font-size: clamp(
+    0.875rem,
+    calc(
+      (
+          100cqi - (var(--au-stat-card-unit-chars, 0) * var(--au-stat-card-glyph-advance) * 1rem) -
+            (min(var(--au-stat-card-unit-chars, 0), 1) * 0.25rem)
+        ) /
+        (var(--au-stat-card-chars, 1) * var(--au-stat-card-glyph-advance))
+    ),
+    2rem
+  );
   font-weight: 500;
   line-height: 1.2;
   margin-top: 0.25rem;
   /* A long value (e.g. the memory tile's "12.3 / 32.0 GB") must never wrap
      to a second line: `.au-overview__grid` is a default-stretch CSS grid,
-     so one taller tile would stretch its whole row. Ellipsis-truncate
-     instead of shrinking the font, so every card keeps a consistent
-     typographic weight; the full value is still reachable via the
-     `title` attribute `StatCard.tsx` sets whenever `value` is a string. */
+     so one taller tile would stretch its whole row. This is the fallback
+     once the fit-to-width font-size above is at its floor, and the only
+     behaviour for a non-string `value` (no length to fit from); the full
+     value is still reachable via the `title` attribute `StatCard.tsx`
+     sets whenever `value` is a string. */
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -25,6 +74,8 @@
 
 .au-stat-card__unit {
   font-size: 1rem;
+  /* Kept in sync with the `0.25rem` reserved for this margin in
+     `.au-stat-card__value`'s fit-to-width `font-size` calc above. */
   margin-left: 0.25rem;
   color: var(--au-color-text-secondary);
 }

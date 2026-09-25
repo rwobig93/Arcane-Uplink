@@ -33,7 +33,7 @@
   transition: transform 150ms ease;
 }
 
-.au-disclosure[data-open="true"] .au-disclosure__chevron {
+.au-disclosure[data-open="true"] > .au-disclosure__trigger > .au-disclosure__chevron {
   transform: rotate(45deg);
 }
 
@@ -44,12 +44,15 @@
   transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
 }
 
-.au-disclosure[data-open="true"] .au-disclosure__content {
+.au-disclosure[data-open="true"] > .au-disclosure__content {
   grid-template-rows: 1fr;
 }
 
 .au-disclosure__body {
   overflow: hidden;
   min-height: 0;
+}
+
+.au-disclosure__inner {
   padding: 0 1rem 1rem;
 }

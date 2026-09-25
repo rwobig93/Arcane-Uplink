@@ -6,9 +6,20 @@
   overflow: hidden;
 }
 
+/* A row never wraps (tiles need width, not more rows, in a fixed-height widget) and, below the
+ * realistic tile count `full`/`compact-horizontal`'s `minWidthForTileCount` sizes for, keeps every
+ * tile at its floor width and scrolls horizontally instead of compressing them further or clipping
+ * the overflow away. This is what actually saves a widget stuck below its live minimum (14-15 grew
+ * typical tile counts past what an already-open window was sized for, and `liveMinSize` only
+ * raises the floor for FUTURE resizes - see `bodies/full/index.ts`) - every configured tile stays
+ * reachable and at a legible width, just not all visible at once, rather than some silently
+ * vanishing past the old `overflow: hidden` edge. */
 .au-widget-tiles--row {
   flex-direction: row;
+  flex-wrap: nowrap;
   align-items: stretch;
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .au-widget-tiles--column {
@@ -36,12 +47,19 @@
   container-name: au-tile;
 }
 
+/* Floors raised from the original 72px/52px (17-7 Decision 1): at the old floor, a tile's chart
+ * area (floor minus the 4px horizontal padding, minus the 1px border either side) was only
+ * ~62px wide against a fixed 32px-tall sparkline - readable in isolation, but 14-15 pushed typical
+ * tile counts past what `full`'s original 780px default comfortably fit at that floor, so most
+ * real widgets sat every tile AT the floor rather than above it. `TILE_MIN_WIDTH` in
+ * `bodies/full/index.ts` and `bodies/compact-horizontal/index.ts` must stay in sync with these two
+ * values - see their own comments. */
 .au-widget-tile--full {
-  min-width: 72px;
+  min-width: 88px;
 }
 
 .au-widget-tile--compact {
-  min-width: 52px;
+  min-width: 64px;
   padding: 1px 3px;
 }
 
@@ -79,11 +97,15 @@
  *
  * Threshold (68px): the exact natural (content-driven, no clipping) height of a stacked
  * `--full` tile, measured by rendering the real markup/CSS below with the actual Inter-400
- * webfont in headless Chrome via `getBoundingClientRect()` (border-box, width 72px = the
- * `--full` min-width, chart placeholder 32px tall = the height `Tile.tsx` passes `TimeSeries`
+ * webfont in headless Chrome via `getBoundingClientRect()` (border-box, width 72px at
+ * measurement time - since widened to 88px by 17-7, but width only shrinks this height further by
+ * forcing label wraps, never grows it, so a wider floor can only make the true natural height
+ * <= 68px; the threshold stays a safe, if now slightly conservative, upper bound - chart
+ * placeholder 32px tall = the height `Tile.tsx` passes `TimeSeries`
  * for `size="full"`): padding 2px top/bottom + label line box + gap 1px + chart 32px + gap 1px +
  * value line box = 68px. A `--compact` tile's equivalent stacked height measures 52px (18px
- * chart, 1px/3px padding), so it switches to the side-by-side layout somewhat before it strictly
+ * chart, 1px/3px padding) at its own former 52px floor (also widened, to 64px, by 17-7, same
+ * safe-upper-bound reasoning), so it switches to the side-by-side layout somewhat before it strictly
  * needs to under this shared threshold - a deliberate simplification (one threshold, not two) in
  * favour of never clipping the larger `--full` tile, which is the binding constraint.
  */

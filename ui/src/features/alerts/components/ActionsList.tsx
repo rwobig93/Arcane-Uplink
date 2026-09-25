@@ -1,5 +1,7 @@
 import type { generated } from "../../../app/ipc/pillars";
 import { ACTION_REGISTRY } from "../lib/actionsRegistry";
+import { RULE_FIELD_HELP } from "../lib/fieldHelp";
+import { FieldHelp } from "./FieldHelp";
 
 type ChannelView = generated.alerts.ChannelView;
 
@@ -20,7 +22,10 @@ export interface ActionsListProps {
 export function ActionsList({ channels, selectedChannelIds, onToggleChannel }: ActionsListProps) {
   return (
     <fieldset className="au-alerts__actions-list">
-      <legend>Actions</legend>
+      <legend className="au-alerts__label-row">
+        Actions
+        <FieldHelp label="Actions" description={RULE_FIELD_HELP.actions} />
+      </legend>
       {ACTION_REGISTRY.map((entry) => (
         <div
           key={entry.id}

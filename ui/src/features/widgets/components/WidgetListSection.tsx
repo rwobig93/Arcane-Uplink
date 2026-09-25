@@ -1,13 +1,19 @@
 import { Badge, EmptyState, Panel } from "../../../design";
+import type { generated } from "../../../app/ipc/pillars";
 import { WIDGET_MODE_LABELS, type ModeInfo, type WidgetMode, type WidgetView } from "../lib/types";
 import type { WidgetTypeRegistry } from "../registry";
 import { ModeSelect } from "./ModeSelect";
+
+type ResourceSnapshot = generated.resources.ResourceSnapshot;
 
 export interface WidgetListSectionProps {
   widgets: WidgetView[];
   modes: ModeInfo[];
   registry: WidgetTypeRegistry;
   busy: boolean;
+  /** The page's single live feed snapshot, forwarded to every settings editor as
+   * `driveSnapshot` (17-8) - see `WidgetSettingsEditorProps`'s doc. */
+  driveSnapshot: ResourceSnapshot | null;
   onSetOpen: (id: string, open: boolean) => void;
   onSetMode: (id: string, mode: WidgetMode) => void;
   onSetSettings: (id: string, settings: unknown) => void;
@@ -19,6 +25,7 @@ export function WidgetListSection({
   modes,
   registry,
   busy,
+  driveSnapshot,
   onSetOpen,
   onSetMode,
   onSetSettings,
@@ -80,6 +87,7 @@ export function WidgetListSection({
                 <Editor
                   widget={widget}
                   onChange={(settings) => onSetSettings(widget.id, settings)}
+                  driveSnapshot={driveSnapshot}
                 />
               )}
             </li>

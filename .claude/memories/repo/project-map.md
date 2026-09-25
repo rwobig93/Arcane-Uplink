@@ -85,6 +85,7 @@ Format: `path - what lives here / when to look here`.
 - `ui/src-tauri/src/commands.rs` - the single list of app commands, included by `build.rs` so Tauri's ACL gates our own commands per capability.
 - `ui/src-tauri/tests/command_acl.rs` - resolves the generated ACL schemas and asserts what each window label may invoke.
 - `scripts/Test-UiCommandAcl.ps1` - drives the running app over WebView2 CDP to prove the ACL holds end to end.
+- `ui/src-tauri/tauri.conf.json` - main Tauri config; `dragDropEnabled: false` on the main window, required for HTML5 drag reordering and mutually exclusive with native file drop (17-5).
 - `ui/src-tauri/tauri.linux.conf.json` - Linux bundler config (deb/rpm/AppImage targets, runtime deps, maintainer scripts, RPM license tag).
 - `ui/src-tauri/tauri.windows.conf.json` - Windows NSIS bundler config; agent embedded as `externalBin` sidecar.
 - `ui/src/app/` - app shell, IPC client, state stores, degraded-mode logic.
@@ -95,6 +96,8 @@ Format: `path - what lives here / when to look here`.
 - `ui/src/design/` - built design system (Panel, Gauge, TimeSeries, DataTable, Tooltip, StatusGlyph, EffectsLayer, Toast, Modal, Badge, Tabs, EmptyState + stories); read-only for phase 3 features.
 - `ui/src/design/components/ExportButtons/csvExport.ts` - shared `ExportTable`/`triggerDownload` CSV+JSON dialect (CRLF, quote-on-demand, unknown as empty/`null` never `0`, formula-injection guard) used by both installs and reachability's feature-owned row-shaping (`installs/lib/{inventory,timeline}Export.ts`, `reachability/lib/export.ts`); paired with `ExportButtons`.
 - `ui/src/design/components/Disclosure/` - accessible expand/collapse section (aria-expanded, reduced-motion aware).
+- `ui/src/design/components/Combobox/` - searchable single-select; keyboard-first (Up/Down/Enter/Escape), portal-rendered listbox so a modal's overflow cannot clip it, optional `allowCustomValue` (17-3).
+- `ui/src/design/components/TimeSeries/` - charting component with optional `formatValue` prop (absent by default so all consumers unchanged); 5-minute dashboard sparklines (17-10).
 - `ui/src/design/effects/scenes/` - theme-driven ambient scenes (`AmbientScene` interface, `sceneFactory`, Sigil/Hologram/Runes/None); themes pick one via the `effects` field in `tokens/themes.ts`.
 - `ui/src/design/effects/rafThrottle.ts` - fps-capped rAF gate for the ambient scene; `SCHEDULING_TOLERANCE_MS` absorbs vsync timestamp jitter so the cap can't quantise into a slower actual rate (9-16 - was silently halving to 30fps on some 60Hz displays).
 - `ui/src/design/theme/controls.css` - global themed buttons, inputs, selects, scrollbars and links.
@@ -102,6 +105,10 @@ Format: `path - what lives here / when to look here`.
 - `ui/src/features/<feature>/` - one dir per pillar (overview, resources, installs, network, reachability, alerts, settings), each with a placeholder `index.tsx`; owned exclusively by that feature's phase-3 item once implemented.
 - `ui/src/features/about/` - About screen (app name/version via Tauri's `plugin:app` bridge, MIT licence, third-party notices pointer, DB-IP Lite CC BY 4.0 attribution); `attribution.ts` mirrors `crates/uplink-enrich`'s `DBIP_ATTRIBUTION_TEXT`/`_HTML`, `attribution.sync.test.ts` reads that Rust source directly to catch drift.
 - `ui/src/features/alerts/` - active/history alert lists with ack/snooze, rule editor, action registry (Notify only), channel config with test-send, global quiet hours. `components/WriteOnlyField.tsx` keeps stored write-only values unless replaced.
+- `ui/src/features/alerts/lib/seriesOptions.ts` - maps observed `SeriesDescriptor` values to combobox options; hand-mirrors the Rust `SeriesKey::series_name` format, so it must follow if that format changes (17-6).
+- `ui/src/features/alerts/hooks/useSeriesOptions.ts` - alerts-owned live metric series list; calls `usePillarQuery("resources", { Read: "ListSeries" })` directly rather than importing the resources feature's hook (17-6).
+- `ui/src/features/alerts/lib/fieldHelp.ts` - single source of truth for add-rule field help copy, written from the Rust alert engine semantics (17-6).
+- `ui/src/features/alerts/components/FieldHelp.tsx` - the hoverable and focusable "i" affordance built on the design-system `Tooltip` (17-6).
 - `ui/src/features/updates/` - updates client/hooks and `SidebarUpdateFooter` ("Update to vX.Y.Z"); settings tab `ui/src/features/settings/UpdatesSection.tsx`; shared quiet-hours helpers `ui/src/lib/quietHours.ts`. Host-side clean exit on install `ui/src-tauri/src/update_exit.rs`.
 - `ui/src/features/installs/` - inventory (virtualised) and timeline tabs, uPlot stacked-bar timeline chart with brush filter (`lib/buckets.ts`), reliability overlay, CSV/JSON export via the design-system `ExportButtons`.
 - `ui/src/features/network/` - live per-app table, per-host view, history, first-seen feed, home-location store/banner, lazy `NetworkMap` (MapLibre + deck.gl interleaved, offline Natural Earth basemap).
@@ -109,8 +116,13 @@ Format: `path - what lives here / when to look here`.
 - `ui/src/features/network/lib/liveActivity.ts` - live-view idle labels, idle-threshold validation, stable row keys.
 - `ui/src/features/network/components/mapSupport.ts` - `MapSupport`: WebGL2 detection, MapLibre v6 worker-URL wiring (`?worker&url` + `setWorkerUrl`, item 9-6) and the map error/stall reasons behind `NetworkMap`'s empty state.
 - `ui/src/features/resources/lib/seriesGroups.ts` - groups history series (CPU/Memory/Disk/Network/GPU/Pressure/Sensors) for the grouped History view.
+- `ui/src/features/resources/lib/metricUnits.ts` - resources-local byte-to-MiB scaling plus the history charts' value formatter; `scaleMetricUnit` is a pure 1024 squared division, precision lives in the formatter (17-4, 17-10).
 - `ui/src/features/resources/hooks/useSeededSparkline.ts` - 5-minute gauge sparklines seeded from history, live-only fallback.
-- `ui/src/features/widgets/` - `/widgets` management page, `host/` widget window content, `registry/` type registry, `bodies/<kind>/` widget types (full, compact-horizontal, compact-vertical), `lib/tiles.ts` tile catalog, `lib/tileSeed.ts` (broadcast seed -> per-tile history), `hooks/useTileSparkline.ts` (fixed 5-minute window, gaps never 0), `lib/budget.ts`.
+- `ui/src/features/widgets/` - `/widgets` management page, `host/` widget window content, `bodies/<kind>/` widget types (full, compact-horizontal, compact-vertical), `lib/tiles.ts` tile catalog, `lib/tileSeed.ts` (broadcast seed -> per-tile history), `hooks/useTileSparkline.ts` (fixed 5-minute window, gaps never 0), `lib/budget.ts`.
+- `ui/src/features/widgets/registry/types.ts` - `WidgetTypeDefinition` with `tilePicker` capability, which drives per-type previews, percent-only tile filtering and whether chart scale applies (17-8).
+- `ui/src/features/widgets/lib/exampleSnapshot.ts` - deterministic fixture snapshot for tile config previews, so the editor holds no live feed subscription (17-8); `exampleSnapshotForTile(id)` (17-13) synthesises a disk named after the requested `disk:`/`disk-busy:` id rather than matching against the fixture's own fixed disk name, since a Windows disk `name` is the volume label (can be empty) - `TileSettingsEditor` resolves through this rather than the raw `EXAMPLE_SNAPSHOT` constant.
+- `ui/src/features/widgets/bodies/shared/TilePreview.tsx` - per-widget-type tile previews used by the config editor (17-8).
+- `ui/src/features/widgets/bodies/gauges/GaugesTilePreview.tsx` - gauge-ring preview for the gauges config editor (17-8).
 - `ui/src/features/reachability/` - target manager, status board, hop table, lazy `PathGraph` (xyflow), latency history, incident log; `lib/pathLayout.ts` is the pure ECMP layout; 5-2 extension points: `TargetFormModal.extraFields`, `IncidentLog.rowActions`.
 - `ui/src/features/reachability/lib/incidentReport.ts` + `components/IncidentReportActions.tsx` - incident report export (HTML/PDF) via the agent, replacing the old JSON stop-gap.
 - `ui/src/features/resources/` - overview HUD, CPU heatmap (CSS grid, not canvas), history charts with range picker, process table/tree, temps and PSI panels.

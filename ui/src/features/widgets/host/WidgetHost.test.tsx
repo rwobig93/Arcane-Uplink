@@ -288,15 +288,15 @@ describe("WidgetHost", () => {
     it("never pushes a minimum smaller than the type's own static floor", async () => {
       // Untouched default settings: `resolveTileIds` falls back to
       // `FULL_DEFAULT_TILE_IDS` (8 tiles, no snapshot to add drives from),
-      // which recomputes smaller than the static 780px `minSize` - the
-      // static floor must win.
+      // which recomputes smaller than the static 940px `minSize` (17-7's
+      // wider per-tile floor) - the static floor must win.
       const calls = mockLiveMinSizeHost({
         settings: { tiles: null },
-        outerSize: { width: 780, height: 110 },
+        outerSize: { width: 940, height: 110 },
       });
       renderHost();
 
-      await vi.waitFor(() => expect(setMinSizeWidth(calls)).toBe(780));
+      await vi.waitFor(() => expect(setMinSizeWidth(calls)).toBe(940));
     });
   });
 });

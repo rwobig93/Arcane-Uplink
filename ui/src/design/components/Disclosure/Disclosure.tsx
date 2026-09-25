@@ -42,7 +42,9 @@ export function Disclosure({ title, children, open, onToggle, className }: Discl
         className="au-disclosure__content"
         style={{ transitionDuration: resolveMotionDuration("base", prefersReducedMotion) }}
       >
-        <div className="au-disclosure__body">{children}</div>
+        <div className="au-disclosure__body">
+          <div className="au-disclosure__inner">{children}</div>
+        </div>
       </div>
     </section>
   );

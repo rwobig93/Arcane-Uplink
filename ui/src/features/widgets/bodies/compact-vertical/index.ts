@@ -1,4 +1,5 @@
 import type { WidgetTypeDefinition } from "../../registry/types";
+import { COMPACT_STRIP_TILE_PREVIEW } from "../shared/TilePreview";
 import { CompactVerticalBody } from "./CompactVerticalBody";
 import { CompactVerticalSettingsEditor } from "./CompactVerticalSettingsEditor";
 
@@ -19,4 +20,11 @@ export const widgetType: WidgetTypeDefinition = {
   order: 120,
   Body: CompactVerticalBody,
   SettingsEditor: CompactVerticalSettingsEditor,
+  // 17-8: same tile-strip affordances as `full`/`compact-horizontal` - the stacked column layout
+  // is `TileStrip`'s own `direction`, not a difference in how one tile previews.
+  tilePicker: {
+    Preview: COMPACT_STRIP_TILE_PREVIEW,
+    percentTilesOnly: false,
+    chartScaleApplies: true,
+  },
 };

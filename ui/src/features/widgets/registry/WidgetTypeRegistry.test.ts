@@ -30,10 +30,10 @@ describe("WidgetTypeRegistry", () => {
       expect(type?.minSize.height).toBeGreaterThan(0);
     }
     // 8 static tiles (FULL_DEFAULT_TILE_IDS) plus one per drive - two drives
-    // is a realistic maximum - at the full tile's 72px min-width in a 4px-gap
-    // row (see the derivation comment in bodies/full/index.ts).
+    // is a realistic maximum - at the full tile's 88px min-width (17-7) in a
+    // 4px-gap row (see the derivation comment in bodies/full/index.ts).
     const tileCount = 10;
-    const tileMinWidth = 72;
+    const tileMinWidth = 88;
     const gap = 4;
     const tilesWidth = tileCount * tileMinWidth + (tileCount - 1) * gap;
     expect(widgetTypes.get("full")?.minSize.width).toBeGreaterThanOrEqual(tilesWidth);

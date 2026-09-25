@@ -233,6 +233,44 @@ export function tileLabel(id: string, snapshot: ResourceSnapshot | null): string
   return STATIC_TILE_LABELS[id as StaticTileId] ?? id;
 }
 
+/** Every static id's own shape: `true` when its `raw` is a bounded 0-100 percentage (the only
+ * shape a `Gauge` ring can draw), `false` otherwise. Keyed 1:1 with the builder that actually
+ * computes each id below (`cpuLoadTile` etc.) rather than duplicated as a second, hand-maintained
+ * id list somewhere else - `Record<StaticTileId, boolean>` makes the mapping exhaustive, so adding
+ * a new id to `STATIC_TILE_IDS` without deciding its shape here is a compile error, not a silent
+ * drift (see `isPercentTileId`'s doc for the defect this replaces). */
+const STATIC_TILE_PERCENT: Record<StaticTileId, boolean> = {
+  "cpu-load": true,
+  "cpu-temp": false,
+  memory: true,
+  "gpu-load": true,
+  "gpu-vram": true,
+  "gpu-temp": false,
+  "network-in": false,
+  "network-out": false,
+};
+
+/**
+ * Gauge-eligibility test (17-7 Decision 2): a `Gauge` ring needs a bounded `[0, 100]` reading, so
+ * the real constraint on what gauges can render is a tile's VALUE SHAPE, not its identity.
+ * `disk:`/`disk-busy:` ids are always percent-shaped - `diskTile`/`diskBusyTile` both compute a
+ * used/total or `busy_pct` percentage for every drive, so this reuses the same prefix helpers
+ * `computeTile` itself dispatches on rather than naming drives here. Static ids read
+ * `STATIC_TILE_PERCENT` above.
+ *
+ * Deliberately independent of whether the snapshot currently resolves `id` - a `disk-busy:<name>`
+ * id for a drive that's momentarily unreported, or `gpu-load` with no GPU plugged in, both stay
+ * percent-eligible. Hardware presence is a separate, pre-existing "hide, don't drop" contract
+ * `buildTiles` already owns (see `computeTile`'s per-builder `null` returns); this only answers
+ * the shape question, so a gauges picker built on this never flickers an option in and out purely
+ * because a drive disconnected. Unknown ids (never produced by `availableTileIds`) are
+ * conservatively `false`.
+ */
+export function isPercentTileId(id: string): boolean {
+  if (diskNameFromTileId(id) !== null || diskBusyNameFromTileId(id) !== null) return true;
+  return STATIC_TILE_PERCENT[id as StaticTileId] ?? false;
+}
+
 function cpuLoadTile(snapshot: ResourceSnapshot | null): TileValue {
   const coreCount = snapshot?.cpu.per_core_pct.length ?? 0;
   return {

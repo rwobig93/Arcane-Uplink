@@ -87,3 +87,44 @@ describe("StatCard value overflow", () => {
     expect(results.violations).toEqual([]);
   });
 });
+
+describe("StatCard fit-to-width value text", () => {
+  it("publishes a string value's character count as `--au-stat-card-chars`, for `statCard.css` to fit the font-size to", () => {
+    const { container } = renderCard({ label: "Network", value: LONG_VALUE });
+    const valueEl = container.querySelector(".au-stat-card__value") as HTMLElement;
+    expect(valueEl.style.getPropertyValue("--au-stat-card-chars")).toBe(String(LONG_VALUE.length));
+  });
+
+  it("does not set `--au-stat-card-chars` for a non-string value, keeping the ellipsis fallback path", () => {
+    const { container } = renderCard({ label: "Network", value: <strong>42</strong> });
+    const valueEl = container.querySelector(".au-stat-card__value") as HTMLElement;
+    expect(valueEl.style.getPropertyValue("--au-stat-card-chars")).toBe("");
+  });
+
+  it("does not set `--au-stat-card-chars` for the '—' unknown-value fallback", () => {
+    const { container } = renderCard({ label: "Network", value: undefined });
+    const valueEl = container.querySelector(".au-stat-card__value") as HTMLElement;
+    expect(valueEl.style.getPropertyValue("--au-stat-card-chars")).toBe("");
+  });
+
+  // 17-12: the value and `.au-stat-card__unit` share one line, so the
+  // fit-to-width calc must know the unit's length too, to reserve its
+  // (unscaled) width. jsdom cannot evaluate `cqi`, so this only proves the
+  // input reaches the DOM as a style property - not that the resulting
+  // font-size actually fits, which needs a running build to measure.
+  it("publishes a unit string's character count as `--au-stat-card-unit-chars`, for `statCard.css` to reserve its width", () => {
+    const { container } = renderCard({ label: "Network", value: SHORT_VALUE, unit: "%" });
+    const valueEl = container.querySelector(".au-stat-card__value") as HTMLElement;
+    expect(valueEl.style.getPropertyValue("--au-stat-card-unit-chars")).toBe("1");
+  });
+
+  it("does not set `--au-stat-card-unit-chars` when there is no unit", () => {
+    const { container } = renderCard({ label: "Network", value: SHORT_VALUE });
+    const valueEl = container.querySelector(".au-stat-card__value") as HTMLElement;
+    expect(valueEl.style.getPropertyValue("--au-stat-card-unit-chars")).toBe("");
+  });
+
+  it("references `--au-stat-card-unit-chars` in the fit-to-width calc, so a unit's width is reserved rather than assumed to be free - the CSS-source companion to the two tests above", () => {
+    expect(statCardCss).toMatch(/font-size:\s*clamp\([^]*--au-stat-card-unit-chars[^]*\);/);
+  });
+});

@@ -67,6 +67,35 @@
   margin: 2px 0;
 }
 
+.au-alerts__warning {
+  color: var(--au-color-status-warning);
+  font-size: 0.85rem;
+  margin: 2px 0;
+}
+
+.au-alerts__label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.au-alerts__field-help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--au-color-border-default);
+  background: transparent;
+  color: var(--au-color-text-secondary);
+  font-size: 0.7rem;
+  font-style: italic;
+  line-height: 1;
+  cursor: help;
+}
+
 .au-alerts__kind-fields {
   display: flex;
   flex-direction: column;

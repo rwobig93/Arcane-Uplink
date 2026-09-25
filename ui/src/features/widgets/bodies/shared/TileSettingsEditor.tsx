@@ -1,30 +1,44 @@
 import { useId, useState, type DragEvent } from "react";
 
 import { Disclosure } from "../../../../design/components/Disclosure";
-import { useWidgetFeed } from "../../hooks/useWidgetFeed";
+import { exampleSnapshotForTile } from "../../lib/exampleSnapshot";
 import {
   availableTileIds,
   buildTiles,
+  isPercentTileId,
   resolveChartScale,
   resolveTileIds,
   tileLabel,
   type TileWidgetSettings,
 } from "../../lib/tiles";
-import type { WidgetSettingsEditorProps } from "../../registry/types";
-import { Tile } from "./Tile";
+import type { TilePickerCapability, WidgetSettingsEditorProps } from "../../registry/types";
 import "./tiles.css";
 
-export interface TileSettingsEditorProps extends WidgetSettingsEditorProps {
+export interface TileSettingsEditorProps extends WidgetSettingsEditorProps, TilePickerCapability {
   defaultTileIds: readonly string[];
   includeDisks: boolean;
 }
 
 /**
  * Shared per-widget tile picker (plan 6-14 step 3, reworked by 14-16 into a collapsed-by-default,
- * draggable picker), rendered by `WidgetListSection` for every tile-based type. Reads the live
- * feed itself (the settings editor lives on the Widgets page, not inside a widget window) so
- * drives currently plugged in show up as options; a drive already selected but no longer reported
- * stays listed (by its stored id) so it can still be removed.
+ * draggable picker; 17-8 replaced its own live feed subscription with the split below), rendered
+ * by `WidgetListSection` for every tile-based type.
+ *
+ * Two data sources, deliberately kept separate (17-8 Defect 1):
+ * - `driveSnapshot` (a prop - see `WidgetSettingsEditorProps`'s doc) drives the OPTION list:
+ *   which drives currently exist (`availableTileIds`) and their labels (`tileLabel`). A drive
+ *   already selected but no longer reported stays listed (by its stored id) so it can still be
+ *   removed. It comes from a single `useWidgetFeed()` call on the Widgets page, not from a
+ *   subscription this component opens itself - the original defect was every one of N widgets'
+ *   editors independently subscribing and replaying, kept alive even while collapsed.
+ * - `exampleSnapshotForTile` (a static, hand-authored fixture resolved per tile id -
+ *   `lib/exampleSnapshot.ts`, 17-13) drives every tile's PREVIEW value. A config-time thumbnail
+ *   doesn't need to track live data, so this component makes zero IPC calls of its own.
+ *
+ * `Preview`/`percentTilesOnly`/`chartScaleApplies` (`TilePickerCapability`) are the type's own
+ * settings-editor affordances (17-8 Defects 2/3) - declared once per type and threaded through by
+ * that type's `*SettingsEditor` wrapper, so this shared component never branches on `widget.kind`.
+ *
  * Saved as `{ tiles: string[], chartScale? }` via `widgets_set_settings` (`TileWidgetSettings`).
  */
 export function TileSettingsEditor({
@@ -32,12 +46,16 @@ export function TileSettingsEditor({
   onChange,
   defaultTileIds,
   includeDisks,
+  driveSnapshot,
+  Preview,
+  percentTilesOnly,
+  chartScaleApplies,
 }: TileSettingsEditorProps) {
-  const feed = useWidgetFeed();
-  const snapshot = feed.snapshot;
-  const selected = resolveTileIds(defaultTileIds, widget.settings, snapshot, includeDisks);
+  const selected = resolveTileIds(defaultTileIds, widget.settings, driveSnapshot, includeDisks);
   const chartScale = resolveChartScale(widget.settings);
-  const known = availableTileIds(snapshot);
+  const known = availableTileIds(driveSnapshot).filter(
+    (id) => !percentTilesOnly || isPercentTileId(id),
+  );
   const addable = known.filter((id) => !selected.includes(id));
 
   // Collapsed by default (14-16 Decision 1) - local, unpersisted UI state; see `Disclosure`'s own
@@ -98,23 +116,25 @@ export function TileSettingsEditor({
   return (
     <Disclosure title="Tiles" open={open} onToggle={setOpen} className="au-widget-tile-editor">
       <fieldset className="au-widget-tile-editor__fieldset" aria-label="Tiles">
-        <div className="au-widget-tile-editor__chart-scale">
-          <label htmlFor={chartScaleId}>Chart scale</label>
-          <select
-            id={chartScaleId}
-            value={chartScale ?? "absolute"}
-            onChange={(event) =>
-              save({ chartScale: event.target.value === "dynamic" ? "dynamic" : "absolute" })
-            }
-          >
-            <option value="absolute">Fixed 0-100%</option>
-            <option value="dynamic">Auto-scale</option>
-          </select>
-        </div>
+        {chartScaleApplies && (
+          <div className="au-widget-tile-editor__chart-scale">
+            <label htmlFor={chartScaleId}>Chart scale</label>
+            <select
+              id={chartScaleId}
+              value={chartScale ?? "absolute"}
+              onChange={(event) =>
+                save({ chartScale: event.target.value === "dynamic" ? "dynamic" : "absolute" })
+              }
+            >
+              <option value="absolute">Fixed 0-100%</option>
+              <option value="dynamic">Auto-scale</option>
+            </select>
+          </div>
+        )}
         <ul className="au-widget-tile-editor__list au-widget-tile-editor__list--selected">
           {selected.map((id, index) => {
-            const label = tileLabel(id, snapshot);
-            const tileValue = buildTiles(snapshot, [id])[0] ?? null;
+            const label = tileLabel(id, driveSnapshot);
+            const tileValue = buildTiles(exampleSnapshotForTile(id), [id])[0] ?? null;
             const rowClassName = [
               "au-widget-tile-editor__row",
               dragId === id && "au-widget-tile-editor__row--dragging",
@@ -134,13 +154,7 @@ export function TileSettingsEditor({
               >
                 <div className="au-widget-tile-editor__preview" aria-hidden="true">
                   {tileValue ? (
-                    <Tile
-                      tile={tileValue}
-                      ts={null}
-                      size="compact"
-                      seed={null}
-                      chartScale={chartScale}
-                    />
+                    <Preview tile={tileValue} chartScale={chartScale} />
                   ) : (
                     <div className="au-widget-tile-editor__preview-placeholder">{label}</div>
                   )}
@@ -172,7 +186,7 @@ export function TileSettingsEditor({
         {addable.length > 0 && (
           <ul className="au-widget-tile-editor__list au-widget-tile-editor__list--addable">
             {addable.map((id) => {
-              const label = tileLabel(id, snapshot);
+              const label = tileLabel(id, driveSnapshot);
               return (
                 <li key={id} className="au-widget-tile-editor__row">
                   <label>
