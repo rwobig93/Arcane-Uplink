@@ -697,6 +697,20 @@ Each item below was reviewed and holds as designed.
 - **Client-side agent authentication.** Both transports verify the server's identity before use, and
   release builds of the UI use `ServerTrust::Privileged` (`transport/policy.rs:79`,
   `transport/windows.rs:596`, `transport/unix.rs:216`, `ui/src-tauri/src/ipc/mod.rs:83`).
+- **Elevated console agent (item 18-1, added 2026-09-25).** `console --privileged` lets a developer
+  run a non-service agent with `PrivilegeMode::Privileged`, but only after refusing to start unless
+  the process token is genuinely elevated (`crates/uplink-agent/src/elevation.rs`). The resulting
+  process gets `BUILTIN\Administrators` as its default pipe owner, which
+  `windows_server_owner_trusted` (`transport/policy.rs:79`) accepts unconditionally for both
+  `ServerTrust::Privileged` and `PrivilegedOrCurrentUser` - so this pipe is indistinguishable from a
+  SYSTEM service's at the transport-trust layer; both satisfy the same BA/SY owner check. This grants
+  no privilege an Administrator lacked: the same account can already install and start the service
+  (see "Windows service registration" above). Test gap: no test proves *live* acceptance of an
+  elevated-Administrator-owned pipe by a release-mode UI build; it is asserted only by an inline
+  comment in `privileged_trust_refuses_a_user_owned_pipe_server`
+  (`crates/uplink-proto/src/transport/windows.rs:751`), which skips its own assertion when the test
+  process happens to run as SYSTEM rather than exercising the BA case directly. Recorded as a
+  deferred item below.
 - **Unix socket creation.** Mode 0660 plus group ownership, refuses to replace a non-socket or a
   live socket, removes only stale sockets (`transport/unix.rs:35`, `:85`).
 - **Peer credentials and polkit.** `SO_PEERCRED` captured at accept together with
@@ -785,6 +799,7 @@ Each item below was reviewed and holds as designed.
 | Live verification of the Windows service install (writable-directory check on the resolved `ImagePath`, live DACL under LocalSystem, service start) | Requires elevation and a real install; this review performed no elevated operations. Static checks (quoting, install-dir ACL, ProgramData SDDL) are done. | 4-1 install test script |
 | Live polkit prompt / group-membership behaviour on a real desktop | Needs a live Linux desktop session; not available here. | 4-2 / user |
 | Per-app firewall (item 5-3) authorisation boundaries | Design notes only, not scheduled - no `Act` surface exists to review. The pattern any future `Act` item must follow is recorded above (independent authorisation at the point of the privileged call, never trusting IPC connectivity or a UI confirmation dialog). | 5-3 |
+| Live test proving a release-mode UI accepts an elevated `console --privileged` agent's BA-owned pipe | Needs a real elevated process and a release UI build; currently only argued statically (see "Elevated console agent" above) and asserted by an inline comment in `privileged_trust_refuses_a_user_owned_pipe_server`. | 18-3 follow-up |
 
 ## Verification performed
 

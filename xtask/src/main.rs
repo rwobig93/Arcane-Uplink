@@ -706,6 +706,11 @@ impl Xtask {
     /// appended after it. Runs with inherited stdio and returns the agent
     /// process's own exit code, so callers/CI observe exactly what the agent
     /// reported.
+    ///
+    /// `--privileged` (item 18-1's `console` flag, item 18-2 here) is one of
+    /// `extra_args` like any other and is forwarded as-is; detecting it only
+    /// changes how the process gets *launched* - see
+    /// [`Self::agent_privileged`].
     fn agent(&self, extra_args: &[String]) -> Result<i32> {
         let built_exe = self.build_agent_debug()?;
 
@@ -744,6 +749,10 @@ impl Xtask {
             }
         }
 
+        if extra_args.iter().any(|arg| arg == "--privileged") {
+            return self.agent_privileged(&run_exe, extra_args, &run_dir);
+        }
+
         let mut args: Vec<&str> = vec!["console"];
         args.extend(extra_args.iter().map(String::as_str));
         eprintln!(
@@ -758,6 +767,120 @@ impl Xtask {
             .status()
             .with_context(|| format!("failed to spawn '{}'", run_exe.display()))?;
         Ok(status.code().unwrap_or(1))
+    }
+
+    /// `agent --privileged` (item 18-2): the agent side (item 18-1) refuses
+    /// `console --privileged` unless the *agent process itself* is
+    /// genuinely elevated (`elevation::require_privileged_elevation`), so
+    /// this only has to get the agent running elevated - it does not, and
+    /// must not, decide whether privileged mode is granted.
+    ///
+    /// Two cases, decided with the user (see 18-2's brief):
+    /// 1. This xtask shell is already elevated: nothing to prompt for, so
+    ///    run inline exactly like the unprivileged path above - inherited
+    ///    stdio, same blocking semantics - so output keeps streaming here.
+    /// 2. Not elevated: raise the UAC prompt via PowerShell's
+    ///    `Start-Process -Verb RunAs` (no `windows`-crate dependency added to
+    ///    xtask just for this - see 18-2's brief) and run the agent elevated
+    ///    in its own console. That console's stdio is not this process's, so
+    ///    the agent is pointed at an explicit log directory via `--log-dir`
+    ///    (unless the caller already passed one), and that directory is
+    ///    printed BEFORE blocking on the elevated process - the developer
+    ///    must never have to guess where the output went.
+    ///
+    /// Windows-only for now (mirrors `agent_service_command`'s refusal on
+    /// non-Windows); a Linux `sudo` equivalent is a reasonable follow-up.
+    fn agent_privileged(
+        &self,
+        run_exe: &Path,
+        extra_args: &[String],
+        run_dir: &Path,
+    ) -> Result<i32> {
+        if !cfg!(target_os = "windows") {
+            bail!(
+                "cargo xtask agent --privileged is Windows-only for now; on Linux, run \
+                 `sudo {} console --privileged` directly instead",
+                run_exe.display()
+            );
+        }
+
+        let mut args: Vec<&str> = vec!["console"];
+        args.extend(extra_args.iter().map(String::as_str));
+
+        if Self::is_windows_process_elevated()? {
+            eprintln!(
+                "+ (cwd={}) {} {}  [already elevated - running inline]",
+                self.repo_root.display(),
+                run_exe.display(),
+                args.join(" ")
+            );
+            let status = Command::new(run_exe)
+                .args(&args)
+                .current_dir(&self.repo_root)
+                .status()
+                .with_context(|| format!("failed to spawn '{}'", run_exe.display()))?;
+            return Ok(status.code().unwrap_or(1));
+        }
+
+        let caller_gave_log_dir = extra_args.iter().any(|arg| arg == "--log-dir");
+        let log_dir = run_dir.join("privileged-logs");
+        if !caller_gave_log_dir {
+            std::fs::create_dir_all(&log_dir)
+                .with_context(|| format!("creating '{}'", log_dir.display()))?;
+            args.push("--log-dir");
+            args.push(
+                log_dir
+                    .to_str()
+                    .context("privileged log directory path is not valid UTF-8")?,
+            );
+        }
+        let log_dir_display = if caller_gave_log_dir {
+            "the --log-dir you passed".to_string()
+        } else {
+            log_dir.display().to_string()
+        };
+
+        // Printed BEFORE the blocking Start-Process call below - see this
+        // method's doc comment.
+        eprintln!(
+            "cargo xtask agent --privileged: this shell is not elevated - raising a UAC \
+             prompt; agent output is logged to {log_dir_display}"
+        );
+
+        let argument_string = build_elevated_argument_string(&args);
+        let script = format!(
+            "$p = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru; \
+             exit $p.ExitCode",
+            powershell_single_quoted(&run_exe.to_string_lossy()),
+            powershell_single_quoted(&argument_string),
+        );
+        eprintln!(
+            "+ (cwd={}) powershell -Command <elevated Start-Process -Verb RunAs>",
+            self.repo_root.display()
+        );
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .current_dir(&self.repo_root)
+            .status()
+            .context("failed to spawn powershell to raise the UAC prompt")?;
+        Ok(status.code().unwrap_or(1))
+    }
+
+    /// Whether this xtask process is already elevated: the classic `net
+    /// session` probe - enumerating the Server service's sessions requires
+    /// Administrator, and (like `crates/uplink-agent`'s own
+    /// `service_windows::is_elevated`) a UAC-filtered token is correctly
+    /// refused rather than treated as elevated just because the user account
+    /// is an administrator. Output is discarded; only the exit code matters.
+    fn is_windows_process_elevated() -> Result<bool> {
+        let status = Command::new("net")
+            .args(["session"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("failed to spawn 'net session' to probe elevation")?;
+        Ok(status.success())
     }
 
     /// Builds the agent, starts it in console mode against a fresh
@@ -1309,6 +1432,75 @@ impl Xtask {
     }
 }
 
+/// Quotes a single argument the way the Windows C runtime parses a command
+/// line (the same algorithm behind `CommandLineToArgvW`, and the one
+/// `std::process::Command` itself applies to each argument it is given).
+///
+/// This is needed because that automatic quoting only happens for arguments
+/// handed to `Command` directly. `agent_privileged`'s elevated invocation
+/// instead has to build a single `-ArgumentList` *string* for PowerShell's
+/// `Start-Process -Verb RunAs` - and unlike `Command`, `Start-Process`'s
+/// array form of `-ArgumentList` does no quoting at all: it just joins the
+/// array with plain spaces, silently mis-splitting any argument (e.g. a repo
+/// path) that contains whitespace or a `"`. Quoting each argument ourselves
+/// before joining is the only way such a path survives the round trip.
+fn quote_windows_argument(arg: &str) -> String {
+    let needs_quotes = arg.is_empty() || arg.contains([' ', '\t', '"']);
+    if !needs_quotes {
+        return arg.to_string();
+    }
+
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    let mut chars = arg.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let mut backslash_count = 1;
+            while chars.peek() == Some(&'\\') {
+                backslash_count += 1;
+                chars.next();
+            }
+            // A run of backslashes only needs doubling when it immediately
+            // precedes a literal `"` (or the closing quote this function
+            // adds at the end) - otherwise it is passed through unchanged.
+            let multiplier = if matches!(chars.peek(), Some('"') | None) {
+                2
+            } else {
+                1
+            };
+            for _ in 0..backslash_count * multiplier {
+                quoted.push('\\');
+            }
+        } else if c == '"' {
+            quoted.push('\\');
+            quoted.push('"');
+        } else {
+            quoted.push(c);
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Builds the single `-ArgumentList` string `Start-Process` expects from
+/// already-separate argv-style arguments, quoting each one with
+/// [`quote_windows_argument`] first.
+fn build_elevated_argument_string(args: &[&str]) -> String {
+    args.iter()
+        .map(|arg| quote_windows_argument(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Escapes text for embedding inside a PowerShell single-quoted string
+/// literal - the only rule is doubling an embedded `'`. Single-quoted
+/// strings do no interpolation or backslash processing, which is exactly
+/// what's wanted for a repo path that might otherwise contain `$` or a
+/// backtick.
+fn powershell_single_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
 fn print_usage() {
     eprintln!(
         "cargo xtask <command>\n\n\
@@ -1320,7 +1512,7 @@ fn print_usage() {
          dev          pnpm --dir ui tauri dev\n  \
          license      cargo deny check licenses only\n  \
          checksums [dir]   SHA-256 checksum files for release artifacts (default target/release)\n  \
-         agent [args...]   build uplink-agent (debug) and run it from target/dev-agent/ (not target/debug/, which a running agent would lock) - defaults to `console`, passes any extra args (e.g. --data-dir) through\n  \
+         agent [args...]   build uplink-agent (debug) and run it from target/dev-agent/ (not target/debug/, which a running agent would lock) - defaults to `console`, passes any extra args (e.g. --data-dir) through; with --privileged (item 18-1's console flag), Windows-only: runs inline if this shell is already elevated, otherwise raises a UAC prompt and runs the agent elevated in its own console, printing the log directory before blocking\n  \
          agent-install     Windows dev (elevated): build + install + start the agent service\n  \
          agent-uninstall   Windows dev (elevated): stop + remove the agent service\n  \
          docker-cargo <args>  run `cargo <args>` in a Linux rust container (e.g. test -p uplink-agent)\n  \
@@ -1402,5 +1594,120 @@ fn main() -> Result<()> {
             print_usage();
             bail!("missing or unknown xtask command");
         }
+    }
+}
+
+#[cfg(test)]
+mod elevated_agent_quoting_tests {
+    use super::*;
+
+    #[test]
+    fn quote_windows_argument_leaves_simple_text_unquoted() {
+        assert_eq!(quote_windows_argument("console"), "console");
+        assert_eq!(quote_windows_argument("--privileged"), "--privileged");
+    }
+
+    #[test]
+    fn quote_windows_argument_wraps_a_path_with_spaces() {
+        assert_eq!(
+            quote_windows_argument(r"C:\Users\dev name\repo"),
+            r#""C:\Users\dev name\repo""#
+        );
+    }
+
+    #[test]
+    fn quote_windows_argument_escapes_an_embedded_quote() {
+        // A literal `"` inside the argument (e.g. a maliciously or oddly
+        // named directory) must not be able to terminate the quoted
+        // argument early.
+        assert_eq!(
+            quote_windows_argument(r#"C:\Users\dev "quoted" name\repo"#),
+            r#""C:\Users\dev \"quoted\" name\repo""#
+        );
+    }
+
+    #[test]
+    fn quote_windows_argument_doubles_backslashes_before_a_trailing_quote() {
+        // A path ending in a backslash immediately before the closing quote
+        // this function adds needs that backslash doubled, or the parser on
+        // the other end reads it as escaping the closing quote itself.
+        assert_eq!(
+            quote_windows_argument(r"C:\Users\dev name\"),
+            r#""C:\Users\dev name\\""#
+        );
+    }
+
+    #[test]
+    fn quote_windows_argument_does_not_double_backslashes_with_no_following_quote() {
+        assert_eq!(
+            quote_windows_argument(r"C:\Users\dev name\repo"),
+            r#""C:\Users\dev name\repo""#
+        );
+    }
+
+    #[test]
+    fn quote_windows_argument_quotes_an_empty_argument() {
+        assert_eq!(quote_windows_argument(""), r#""""#);
+    }
+
+    #[test]
+    fn build_elevated_argument_string_joins_and_quotes_every_argument() {
+        assert_eq!(
+            build_elevated_argument_string(&[
+                "console",
+                "--privileged",
+                "--data-dir",
+                r"C:\Users\dev name\data",
+            ]),
+            r#"console --privileged --data-dir "C:\Users\dev name\data""#
+        );
+    }
+
+    #[test]
+    fn powershell_single_quoted_wraps_plain_text() {
+        assert_eq!(
+            powershell_single_quoted(r"C:\Users\dev\repo"),
+            r"'C:\Users\dev\repo'"
+        );
+    }
+
+    #[test]
+    fn powershell_single_quoted_doubles_an_embedded_single_quote() {
+        assert_eq!(
+            powershell_single_quoted("C:\\Users\\dev's repo"),
+            "'C:\\Users\\dev''s repo'"
+        );
+    }
+
+    #[test]
+    fn powershell_single_quoted_is_inert_to_powershell_special_characters() {
+        // `$` and a backtick would otherwise trigger interpolation/escaping
+        // inside a double-quoted PowerShell string - single-quoting must
+        // pass them through untouched.
+        assert_eq!(
+            powershell_single_quoted(r"C:\Users\dev`$name\repo"),
+            r"'C:\Users\dev`$name\repo'"
+        );
+    }
+
+    #[test]
+    fn round_trip_survives_a_repo_path_with_spaces_and_a_quote() {
+        // The exact failure mode 18-2's brief calls out: a repo path
+        // containing both a space and an embedded double quote, going
+        // through argv quoting and then PowerShell single-quote embedding.
+        let path = r#"D:\dev work\"weird" repo\uplink-agent.exe"#;
+        let quoted_arg = quote_windows_argument(path);
+        assert_eq!(
+            quoted_arg,
+            r#""D:\dev work\\\"weird\" repo\uplink-agent.exe""#
+        );
+        let embedded = powershell_single_quoted(&quoted_arg);
+        assert_eq!(
+            embedded,
+            r#"'"D:\dev work\\\"weird\" repo\uplink-agent.exe"'"#
+        );
+        // No stray single quote was introduced, and the PowerShell literal's
+        // outer delimiters are exactly one pair.
+        assert_eq!(embedded.matches('\'').count(), 2);
     }
 }

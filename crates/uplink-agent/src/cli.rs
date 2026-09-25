@@ -24,6 +24,16 @@ Options (console/service):
   --data-dir <DIR>        Data directory override (default: per-OS location;
                           also settable via ARCANE_UPLINK_DATA_DIR, CLI wins)
 
+Options (console only):
+  --privileged            Run with PrivilegeMode::Privileged (ETW network
+                          attribution, raw-socket reachability probing,
+                          Linux SMART) instead of the console default of
+                          Degraded. Requires a genuinely elevated process
+                          (Administrator on Windows, root on Linux) - exits
+                          with an error rather than silently degrading if the
+                          process is not elevated. Shares the machine-wide
+                          data root and pipe name with an installed service.
+
 Options (install):
   --start                 Start the service after installing";
 
@@ -34,6 +44,10 @@ pub struct RunOptions {
     pub log_level: Option<LogLevel>,
     pub socket_group: Option<String>,
     pub data_dir: Option<PathBuf>,
+    /// `console`-only; requests `PrivilegeMode::Privileged` instead of the
+    /// console default of `Degraded`. See `elevation::require_privileged_elevation`
+    /// for the guard that refuses this without a genuinely elevated process.
+    pub privileged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,10 +95,18 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Stri
                     "--log-level" => options.log_level = Some(parse_level(&value()?)?),
                     "--socket-group" => options.socket_group = Some(value()?),
                     "--data-dir" => options.data_dir = Some(PathBuf::from(value()?)),
+                    "--privileged" => options.privileged = true,
                     other => return Err(format!("unknown option '{other}'")),
                 }
             }
             Ok(if command.as_deref() == Some("service") {
+                if options.privileged {
+                    return Err(
+                        "--privileged is not supported for 'service' - service hosts already \
+                         run PrivilegeMode::Privileged"
+                            .to_string(),
+                    );
+                }
                 CliCommand::Service(options)
             } else {
                 CliCommand::Console(options)
@@ -149,6 +171,7 @@ mod tests {
                 log_level: Some(LogLevel::Debug),
                 socket_group: Some("g".into()),
                 data_dir: None,
+                privileged: false,
             })
         );
         assert!(matches!(
@@ -184,5 +207,52 @@ mod tests {
             parse(args(&["install", "--start"])).unwrap(),
             CliCommand::Install { start: true }
         );
+    }
+
+    /// The invariant this change is most likely to break: absent
+    /// `--privileged`, console stays `Degraded` (i.e. `privileged: false`).
+    #[test]
+    fn console_defaults_to_unprivileged() {
+        assert_eq!(
+            parse(args(&[])).unwrap(),
+            CliCommand::Console(RunOptions::default())
+        );
+        assert!(!matches!(
+            parse(args(&[])).unwrap(),
+            CliCommand::Console(RunOptions {
+                privileged: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            parse(args(&["console"])).unwrap(),
+            CliCommand::Console(RunOptions::default())
+        );
+    }
+
+    #[test]
+    fn parses_privileged_for_console_only() {
+        assert_eq!(
+            parse(args(&["console", "--privileged"])).unwrap(),
+            CliCommand::Console(RunOptions {
+                privileged: true,
+                ..RunOptions::default()
+            })
+        );
+        // No leading command name defaults to console; must also accept it.
+        assert_eq!(
+            parse(args(&["--privileged"])).unwrap(),
+            CliCommand::Console(RunOptions {
+                privileged: true,
+                ..RunOptions::default()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_privileged_for_service_install_uninstall() {
+        assert!(parse(args(&["service", "--privileged"])).is_err());
+        assert!(parse(args(&["install", "--privileged"])).is_err());
+        assert!(parse(args(&["uninstall", "--privileged"])).is_err());
     }
 }

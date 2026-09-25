@@ -10,6 +10,7 @@ use uplink_proto::transport::{Endpoint, PlatformTransport, TransportOptions};
 use crate::alerts::secrets::default_secret_store;
 use crate::authz::platform_authorizer;
 use crate::cli::RunOptions;
+use crate::elevation;
 use crate::host::AgentHost;
 use crate::logging::{self, LoggingConfig};
 use crate::runtime::{PillarFactories, Runtime, RuntimeConfig};
@@ -32,7 +33,26 @@ pub fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 
 /// Foreground development mode: stdout + per-user log files, no service
 /// manager, stops on Ctrl+C (and SIGTERM on Unix).
+///
+/// `--privileged` (item 18-1) requests `PrivilegeMode::Privileged` instead
+/// of the default `Degraded`, so ETW network attribution, raw-socket
+/// reachability probing and Linux SMART are attempted from a developer
+/// console rather than only from an installed service. The request is
+/// refused - never silently downgraded - unless the process is genuinely
+/// elevated; see `elevation::require_privileged_elevation`. Because
+/// `RuntimeConfig::resolve_with_override` gives `Privileged` the same
+/// machine-wide data root a service uses, a privileged console run shares
+/// that root and the default pipe name with an installed service: the pipe
+/// bind's `FILE_FLAG_FIRST_PIPE_INSTANCE` check (`uplink_proto::transport`)
+/// makes the second process to start fail loudly rather than silently
+/// double-serving the same endpoint.
 pub fn console(options: RunOptions) -> anyhow::Result<()> {
+    let privilege_mode = if options.privileged {
+        elevation::require_privileged_elevation(elevation::is_process_elevated)?;
+        PrivilegeMode::Privileged
+    } else {
+        PrivilegeMode::Degraded
+    };
     let log_dir = options
         .log_dir
         .clone()
@@ -52,6 +72,14 @@ pub fn console(options: RunOptions) -> anyhow::Result<()> {
         log_dir,
         level: options.log_level.unwrap_or(LogLevel::Info),
     })?;
+    if privilege_mode == PrivilegeMode::Privileged {
+        tracing::warn!(
+            "console mode running PRIVILEGED (--privileged, elevated process confirmed) - \
+             this is a developer console, not the installed service, but it uses the same \
+             machine-wide data root and default pipe name; do not run alongside an installed \
+             service instance"
+        );
+    }
 
     runtime()?.block_on(async {
         let endpoint = endpoint(&options);
@@ -60,10 +88,7 @@ pub fn console(options: RunOptions) -> anyhow::Result<()> {
             ..TransportOptions::default()
         });
         let agent_runtime = Runtime::open(
-            RuntimeConfig::resolve_with_override(
-                PrivilegeMode::Degraded,
-                options.data_dir.clone(),
-            )?,
+            RuntimeConfig::resolve_with_override(privilege_mode, options.data_dir.clone())?,
             default_secret_store()?,
         )
         .await?;

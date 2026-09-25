@@ -116,13 +116,20 @@ Starts `uplink-agent console` against a scratch data dir, warms up, samples
 for 60s, repeats 3 times per scenario, and writes JSON to
 `target/perf/results/`. Build the agent first (`cargo build -p uplink-agent`).
 
-Two things change what this measures, and both are recorded in the JSON:
+One thing changes what this measures, and it is recorded in the JSON:
 
-- **Elevation.** The Windows network collector opens a privileged ETW session
-  and needs Administrator or Performance Log Users
-  (`crates/uplink-collectors/src/network/windows/etw.rs:322`). Unelevated, it
-  reports Unavailable and its cost is simply absent. Run an elevated shell for
-  a full-collector number.
+- **Elevation does not add the privileged collector here.** This script always
+  starts the agent as plain `console` (`PrivilegeMode::Degraded`,
+  `crates/uplink-agent/src/run.rs`), which never attempts the ETW network
+  collector - `SourceSelector::initial` maps `Degraded` straight to the
+  connection-table source. Running the script from an elevated shell changes
+  nothing; the collector's cost is absent from every number this script has
+  ever produced. **Any number gathered under the old assumption that
+  elevation was enough excluded the privileged collector entirely - do not
+  trust it as a full-collector measurement.** Getting a real number needs a
+  privileged agent (`uplink-agent console --privileged` from a genuinely
+  elevated shell, item 18-1, or the installed service) sampled separately;
+  this script does not do that yet.
 - **Machine state.** Every run records CPU model, core count, machine-wide CPU
   during the window and the top CPU consumers. A number taken while `cargo` is
   building is not a valid number - discard it rather than reporting it.
@@ -130,7 +137,7 @@ Two things change what this measures, and both are recorded in the JSON:
 The `load` scenario generates process churn plus loopback TCP traffic and
 reports the transfer rate it actually achieved. It is **not** the 1 Gbps
 network-attribution test, which needs `iperf3` against a second host (or a
-link that can sustain it) plus an elevated agent.
+link that can sustain it) plus a privileged agent.
 
 ## Measure the UI
 
@@ -182,8 +189,13 @@ It reports the scene's frame interval percentiles, the same percentiles split
 by whether the interval contained a React commit, and the number of uPlot
 chart rebuilds (`<canvas>` constructions), which should be 0 in steady state.
 A debug `uplink-ui` needs `--features tauri/custom-protocol` to serve the
-production bundle instead of the dev server; a release build refuses a
-console-mode agent, so use the debug build when live data matters.
+production bundle instead of the dev server. A release build refuses an
+*unelevated* console-mode agent, but accepts an *elevated* one
+(`console --privileged`, item 18-1) - its pipe owner is
+`BUILTIN\Administrators`, which `windows_server_owner_trusted` trusts
+unconditionally. Use either the debug UI build with a plain console agent, or
+any UI build with an elevated `console --privileged` agent, when live data
+matters.
 
 ## Measure widgets (item 6-17)
 

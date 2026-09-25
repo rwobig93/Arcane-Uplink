@@ -56,14 +56,20 @@
 	Author: Arcane Uplink contributors
 	Source: scripts/perf/Measure-AgentPerf.ps1 (item 4-4)
 
-	The Windows network collector opens a privileged ETW session and needs
-	Administrator or Performance Log Users (crates/uplink-collectors/src/
-	network/windows/etw.rs:322). Run unelevated, that collector reports
-	Unavailable and its cost is absent from these numbers - the script
-	records elevation state in the JSON so such a run is never mistaken for
-	a full-collector one. The 1 Gbps network-attribution budget needs an
-	elevated run plus iperf3 against a second host and is out of this
-	script's scope.
+	This script always starts the agent as plain `console`
+	(PrivilegeMode::Degraded, crates/uplink-agent/src/run.rs), which never
+	attempts the Windows network collector's privileged ETW session -
+	SourceSelector::initial maps Degraded straight to the connection-table
+	source and never requests it. Running this script from an elevated
+	shell does NOT change that: the collector's cost is absent from every
+	number it produces, elevated or not. The script records elevation state
+	in the JSON, but that state does not mean the collector ran - do not
+	read any past result as a full-collector number on that basis. Getting
+	a full-collector number needs a separately started privileged agent
+	(`uplink-agent console --privileged` from a genuinely elevated shell,
+	item 18-1, or the installed service); this script does not start one.
+	The 1 Gbps network-attribution budget needs such a privileged agent
+	plus iperf3 against a second host and is out of this script's scope.
 #>
 [CmdletBinding()]
 param(

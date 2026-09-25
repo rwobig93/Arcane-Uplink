@@ -23,6 +23,7 @@ pub mod alerts;
 pub mod authz;
 pub mod cli;
 pub mod dispatch;
+pub mod elevation;
 pub mod host;
 pub mod local_api;
 pub mod local_clock;
