@@ -61,6 +61,10 @@
   margin-top: 8px;
 }
 
+.au-network__home-banner-form {
+  margin-top: 8px;
+}
+
 .au-network__map-note {
   color: var(--au-color-text-muted);
   font-size: 0.9em;

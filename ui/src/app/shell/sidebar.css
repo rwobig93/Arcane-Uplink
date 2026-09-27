@@ -61,9 +61,12 @@
 }
 
 .au-sidebar__glyph {
-  width: 1.25em;
-  text-align: center;
   color: var(--au-color-accent-secondary);
+}
+
+.au-sidebar--collapsed .au-sidebar__link {
+  justify-content: center;
+  padding: 10px 6px;
 }
 
 .au-sidebar__update {

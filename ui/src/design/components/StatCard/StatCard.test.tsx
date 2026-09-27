@@ -128,3 +128,69 @@ describe("StatCard fit-to-width value text", () => {
     expect(statCardCss).toMatch(/font-size:\s*clamp\([^]*--au-stat-card-unit-chars[^]*\);/);
   });
 });
+
+describe("StatCard detail line (19-1)", () => {
+  it("renders a detail line when supplied, beneath the value", () => {
+    renderCard({ label: "Memory", value: "50%", detail: "8.0 / 16.0 GB" });
+    expect(screen.getByText("8.0 / 16.0 GB")).toHaveClass("au-stat-card__detail");
+  });
+
+  it("renders no detail element at all when detail is not supplied - existing callers unaffected", () => {
+    const { container } = renderCard({ label: "CPU", value: "45%" });
+    expect(container.querySelector(".au-stat-card__detail")).not.toBeInTheDocument();
+  });
+
+  it("sets a title attribute on a string detail, so ellipsis truncation stays one hover away", () => {
+    renderCard({ label: "Memory", value: "50%", detail: LONG_VALUE });
+    expect(screen.getByText(LONG_VALUE)).toHaveAttribute("title", LONG_VALUE);
+  });
+
+  it("omits the detail line while loading, same as the trend line", () => {
+    const { container } = renderCard({
+      label: "Memory",
+      value: "50%",
+      detail: "8.0 / 16.0 GB",
+      loading: true,
+    });
+    expect(container.querySelector(".au-stat-card__detail")).not.toBeInTheDocument();
+  });
+
+  // The shared min-height (`statCard.css`) is what actually makes a bare
+  // value (CPU/Reachability - no detail) match a value+detail pairing
+  // (Memory/Network) in height - unlike the earlier "keeps the rendered
+  // card the same height" test above, `offsetHeight` is stubbed to one
+  // fixed constant for every element in jsdom (see `mockOffsetDimensions`),
+  // so it can't distinguish two real layouts and would pass even with the
+  // min-height rule deleted. `min-height` itself is not layout-dependent -
+  // it is a plain declared CSS value - so jsdom's `getComputedStyle` can
+  // resolve it directly without a real layout engine, which is what makes
+  // this assertion actually sensitive to the rule's presence (verified via
+  // the plan's revert-check).
+  it("gives a card with a detail line the same computed min-height as one without, both non-zero", () => {
+    const { container: bareContainer, unmount: unmountBare } = renderCard({
+      label: "CPU",
+      value: "45%",
+    });
+    const bareMinHeight = getComputedStyle(
+      bareContainer.querySelector(".au-stat-card") as HTMLElement,
+    ).minHeight;
+    unmountBare();
+
+    const { container: detailContainer, unmount: unmountDetail } = renderCard({
+      label: "Memory",
+      value: "50%",
+      detail: "8.0 / 16.0 GB",
+    });
+    const detailMinHeight = getComputedStyle(
+      detailContainer.querySelector(".au-stat-card") as HTMLElement,
+    ).minHeight;
+    unmountDetail();
+
+    // `min-height`'s initial value is `auto` - jsdom's `getComputedStyle`
+    // resolves it to the literal string `"auto"` (not `"0px"`) when no rule
+    // sets it, which is what the plan's revert-check actually exercises.
+    expect(bareMinHeight).not.toBe("");
+    expect(bareMinHeight).not.toBe("auto");
+    expect(detailMinHeight).toBe(bareMinHeight);
+  });
+});

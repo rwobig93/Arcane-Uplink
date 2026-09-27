@@ -10,6 +10,12 @@ type TargetState = generated.reachability.TargetState;
 
 export interface TileView {
   value: string | undefined;
+  /**
+   * Secondary figure shown beneath `value` (19-1) - e.g. the used/total
+   * reading behind a short percentage. Optional and only ever set alongside
+   * a known `value`; never fabricated when `value` is unknown.
+   */
+  detail?: string;
   status: StatCardStatus;
   /** Tooltip text explaining an unknown `value` - never set alongside a known value. */
   reason: string | undefined;
@@ -56,13 +62,23 @@ function formatGiB(bytes: number): string {
   return (bytes / 1024 ** 3).toFixed(1);
 }
 
-/** Memory tile (plan step 1): used/total from the resources pillar's live snapshot. */
+/**
+ * Memory tile (19-1): primary is a short percentage, like CPU, so it clamps
+ * to the same fit-to-width font-size instead of tracking container width;
+ * the used/total figure that used to be the whole value moves to `detail`.
+ */
 export function memoryTile(state: PillarState<ResourceSnapshot>): TileView {
   const snapshot = state.data;
   const pct = memoryPercent(snapshot);
   if (!snapshot || pct === null) return unknownTile(unknownReason(state), state.loading);
-  const value = `${formatGiB(snapshot.memory.used_bytes)} / ${formatGiB(snapshot.memory.total_bytes)} GB`;
-  return { value, status: percentStatus(pct), reason: undefined, loading: false };
+  const detail = `${formatGiB(snapshot.memory.used_bytes)} / ${formatGiB(snapshot.memory.total_bytes)} GB`;
+  return {
+    value: `${Math.round(pct)}%`,
+    detail,
+    status: percentStatus(pct),
+    reason: undefined,
+    loading: false,
+  };
 }
 
 function formatRate(bytesPerSec: number): string {
@@ -90,7 +106,11 @@ function sumDirection(apps: AppTraffic[], key: "tx_bps" | "rx_bps"): number | nu
   return known ? total : null;
 }
 
-/** Network tile (plan step 1): combined up/down throughput from the network pillar's live view. */
+/**
+ * Network tile (19-1): primary is a single combined throughput figure (up +
+ * down summed), short like CPU's percentage; the up/down split that used to
+ * be the whole value moves to `detail`.
+ */
 export function networkTile(state: PillarState<LiveView>): TileView {
   const apps = state.data?.apps ?? null;
   if (!apps) return unknownTile(unknownReason(state), state.loading);
@@ -99,7 +119,8 @@ export function networkTile(state: PillarState<LiveView>): TileView {
   if (up === null || down === null)
     return unknownTile("throughput not reported in this mode", false);
   return {
-    value: `↑ ${formatRate(up)} / ↓ ${formatRate(down)}`,
+    value: formatRate(up + down),
+    detail: `↑ ${formatRate(up)} / ↓ ${formatRate(down)}`,
     status: "info",
     reason: undefined,
     loading: false,

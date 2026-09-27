@@ -7,7 +7,8 @@ import { diskBusyTileId, diskTileId, FULL_DEFAULT_TILE_IDS } from "../../lib/til
 import type { WidgetView } from "../../lib/types";
 import { WidgetsClient } from "../../lib/widgetsClient";
 import type { TilePreviewProps } from "../../registry/types";
-import { GaugesTilePreview } from "../gauges/GaugesTilePreview";
+import { TILE_MIN_WIDTH as FULL_TILE_MIN_WIDTH } from "../full";
+import { GAUGE_PREVIEW_SIZE, GaugesTilePreview } from "../gauges/GaugesTilePreview";
 import { FULL_STRIP_TILE_PREVIEW } from "./TilePreview";
 import { TileSettingsEditor, type TileSettingsEditorProps } from "./TileSettingsEditor";
 
@@ -42,6 +43,7 @@ function renderEditor(
         Preview={FULL_STRIP_TILE_PREVIEW}
         percentTilesOnly={false}
         chartScaleApplies
+        previewSize={{ width: FULL_TILE_MIN_WIDTH, height: 36 }}
         {...props}
       />
     </ThemeProvider>,
@@ -154,14 +156,15 @@ describe("TileSettingsEditor", () => {
     expect(preview?.textContent).toContain("Memory");
   });
 
-  it("falls back to a label placeholder when a selected tile's hardware isn't in the example data", () => {
+  it("falls back to a placeholder that reads as hardware-absent, not a broken chart, when a selected tile's hardware isn't in the example data", () => {
     // `EXAMPLE_SNAPSHOT` reports no GPU (deliberately, so this branch stays exercised) - the
-    // preview must not silently disappear along with it.
+    // preview must not silently disappear along with it, and (19-6) must read as absent hardware
+    // rather than an unlabelled empty box indistinguishable from a failed chart.
     renderEditor({ widget: WIDGET, onChange: () => {} });
     const gpuRow = screen.getByRole("checkbox", { name: "GPU" }).closest("li")!;
     expect(gpuRow.querySelector(".au-widget-tile-editor__preview .au-widget-tile")).toBeNull();
     expect(gpuRow.querySelector(".au-widget-tile-editor__preview-placeholder")?.textContent).toBe(
-      "GPU",
+      "GPU (not detected)",
     );
   });
 
@@ -245,6 +248,53 @@ describe("TileSettingsEditor", () => {
     const cpuRow = screen.getByRole("checkbox", { name: "CPU" }).closest("li")!;
     expect(cpuRow.querySelector(".au-widget-tile-editor__preview .au-gauge")).not.toBeNull();
     expect(cpuRow.querySelector(".au-widget-tile-editor__preview .au-widget-tile")).toBeNull();
+  });
+
+  // 19-6: jsdom computes no layout, so these assert the DECLARED numbers agree rather than
+  // pretending to measure real overflow/clipping - a real render is what actually proves no
+  // spillover (see this item's brief for the CDP procedure).
+  it("sizes the preview box from the type's own previewSize capability, not a fixed box shared by every type", () => {
+    const widget = { ...WIDGET, settings: { tiles: ["cpu-load"] } };
+    renderEditor({ widget, onChange: () => {}, previewSize: { width: 123, height: 45 } });
+    const box = screen
+      .getByRole("checkbox", { name: "CPU" })
+      .closest("li")!
+      .querySelector<HTMLElement>(".au-widget-tile-editor__preview")!;
+    expect(box.style.width).toBe("123px");
+    expect(box.style.height).toBe("45px");
+  });
+
+  it("the full preview box is exactly as wide as full's own real tile min-width, so the box can actually contain what it renders", () => {
+    const widget = { ...WIDGET, settings: { tiles: ["cpu-load"] } };
+    renderEditor({
+      widget,
+      onChange: () => {},
+      previewSize: { width: FULL_TILE_MIN_WIDTH, height: 36 },
+    });
+    const box = screen
+      .getByRole("checkbox", { name: "CPU" })
+      .closest("li")!
+      .querySelector<HTMLElement>(".au-widget-tile-editor__preview")!;
+    expect(box.querySelector(".au-widget-tile--full")).not.toBeNull();
+    expect(box.style.width).toBe(`${FULL_TILE_MIN_WIDTH}px`);
+  });
+
+  it("the gauges preview box is exactly the size of the real Gauge ring it renders, so the ring can never spill past it", () => {
+    const widget = { ...WIDGET, kind: "gauges", settings: { tiles: ["cpu-load"] } };
+    renderEditor({
+      widget,
+      onChange: () => {},
+      Preview: GaugesTilePreview,
+      previewSize: { width: GAUGE_PREVIEW_SIZE, height: GAUGE_PREVIEW_SIZE },
+    });
+    const box = screen
+      .getByRole("checkbox", { name: "CPU" })
+      .closest("li")!
+      .querySelector<HTMLElement>(".au-widget-tile-editor__preview")!;
+    const ring = box.querySelector<HTMLElement>(".au-gauge")!;
+    expect(ring).not.toBeNull();
+    expect(box.style.width).toBe(ring.style.width);
+    expect(box.style.height).toBe(ring.style.height);
   });
 
   // 17-7's picker invariant, enforced from the picker side (17-8).

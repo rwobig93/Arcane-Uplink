@@ -10,6 +10,14 @@ export interface StatCardProps {
   label: string;
   value?: ReactNode;
   unit?: string;
+  /**
+   * Optional secondary line rendered beneath `value` in smaller, dimmer
+   * text - e.g. the used/total figure behind a short percentage (19-1).
+   * Omit entirely for callers that only ever have one figure to show;
+   * existing callers are unaffected since this defaults to not rendering
+   * anything.
+   */
+  detail?: ReactNode;
   trend?: { direction: "up" | "down" | "flat"; label?: string };
   status?: StatCardStatus;
   /** Skeleton/pulse loading state instead of a value. */
@@ -24,6 +32,7 @@ export function StatCard({
   label,
   value,
   unit,
+  detail,
   trend,
   status = "neutral",
   loading,
@@ -73,6 +82,16 @@ export function StatCard({
         >
           {value ?? "—"}
           {unit && <span className="au-stat-card__unit">{unit}</span>}
+        </div>
+      )}
+      {detail !== undefined && !loading && (
+        <div
+          className="au-stat-card__detail"
+          // Same ellipsis-truncation-needs-a-tooltip reasoning as the value
+          // above (17-1) - only meaningful for a string `detail`.
+          title={typeof detail === "string" ? detail : undefined}
+        >
+          {detail}
         </div>
       )}
       {trend && !loading && (

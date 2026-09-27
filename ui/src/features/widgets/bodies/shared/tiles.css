@@ -210,12 +210,18 @@
   white-space: nowrap;
 }
 
-/* Static thumbnail size for the draggable list's `<Tile>` preview (Decision 3) - fixed rather
- * than flexed, so a row's width is driven by its label/buttons, not the chart. */
+/* Thumbnail box for the draggable list's tile/gauge preview (Decision 3) - fixed rather than
+ * flexed, so a row's width is driven by its label/buttons, not the chart. Width/height are no
+ * longer set here: 19-6 found a single 64x36 box for every type is exactly the defect - a `full`
+ * tile's real 88px `min-width` (`.au-widget-tile--full` below) always wins over a 64px box and
+ * spills into the checkbox/reorder buttons, and a `Gauge` ring's fixed 56x56 inline pixel size
+ * always wins over a 36px-tall box and spills into the next row. Each TYPE now sizes its own box
+ * to what its own `Preview` actually draws, via `tilePicker.previewSize` (`registry/types.ts`),
+ * applied as an inline style by `TileSettingsEditor`. `overflow: hidden` stays as a backstop, not
+ * the fix itself - paired with a box sized to fit, it should never actually clip anything. */
 .au-widget-tile-editor__preview {
-  width: 64px;
-  height: 36px;
   flex-shrink: 0;
+  overflow: hidden;
 }
 
 .au-widget-tile-editor__preview .au-widget-tile {

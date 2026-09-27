@@ -90,6 +90,12 @@
   font-size: 0.85em;
 }
 
+/* Item 19-8: the in-the-moment elevation button, rendered inside the
+   submit-error alert only after the elevation gate has refused a save. */
+.au-reachability__elevate {
+  margin-top: 6px;
+}
+
 .au-reachability__form-actions {
   display: flex;
   gap: 8px;

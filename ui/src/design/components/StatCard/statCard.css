@@ -2,6 +2,15 @@
   /* Container query context for `.au-stat-card__value`'s fit-to-width
      font-size below - `cqi` resolves against this element's inline size. */
   container-type: inline-size;
+  /* Shared floor (19-1) so every card reads the same height whether or not
+     it carries a `.au-stat-card__detail` line - without it, a bare value
+     (no detail, no trend - e.g. CPU/Reachability) renders visibly shorter
+     than a value+detail pairing (e.g. Memory/Network), which is the other
+     half of 17-1's own fit-to-width trade-off surfacing (see the plan).
+     Sized for label + value + detail at their default line-heights plus
+     `.au-panel`'s own 1rem top/bottom padding; a card with nothing below
+     the value just gets blank space, which is the point. */
+  min-height: 7.5rem;
 }
 
 .au-stat-card__label {
@@ -78,6 +87,19 @@
      `.au-stat-card__value`'s fit-to-width `font-size` calc above. */
   margin-left: 0.25rem;
   color: var(--au-color-text-secondary);
+}
+
+.au-stat-card__detail {
+  margin-top: 0.375rem;
+  font-size: 0.75rem;
+  color: var(--au-color-text-secondary);
+  font-variant-numeric: tabular-nums;
+  /* Same never-wrap/ellipsis reasoning as `.au-stat-card__value` above - a
+     detail line is not fit-to-width scaled, so a pathologically long one
+     needs the same fallback rather than growing the card. */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .au-stat-card__trend {

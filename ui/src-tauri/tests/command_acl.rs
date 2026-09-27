@@ -57,6 +57,11 @@ const MAIN_ONLY_COMMANDS: &[&str] = &[
     // profile and must have no way to wipe it, or to inspect it.
     "ui_storage_health",
     "ui_storage_request_reset",
+    // Item 19-8: raises a UAC prompt and, once approved, performs an
+    // egress-capable `Configure` command with an elevated token. See
+    // `only_the_main_window_can_raise_an_elevation_prompt` for why this one
+    // matters more than the rest of the list.
+    "elevated_pillar_request",
 ];
 
 const MAIN_LABEL: &str = "main";
@@ -323,6 +328,51 @@ fn widget_windows_cannot_reach_any_updates_command_path() {
             "a widget window must not reach the updates pillar via {command}"
         );
     }
+}
+
+/// Item 19-8: `elevated_pillar_request` is the only command in the app that
+/// can put a Windows consent dialog on screen, and the elevated helper behind
+/// it performs an `Egress`-classified `Configure` command with an
+/// administrator token. A `widget-*` window - a small, always-on-top surface
+/// the user may not even associate with the main app - must never be able to
+/// raise that prompt, and the main window must keep it or the whole
+/// in-the-moment consent flow is unreachable.
+///
+/// Two independent layers, both asserted: the resolved ACL here, and
+/// `scope::require_main` inside the command body (`src/elevation/mod.rs`),
+/// which refuses a widget label again at runtime even if a future capability
+/// file granted it.
+#[test]
+fn only_the_main_window_can_raise_an_elevation_prompt() {
+    const COMMAND: &str = "elevated_pillar_request";
+    let acl = CommandAcl::load();
+    assert!(
+        APP_COMMANDS.contains(&COMMAND),
+        "{COMMAND} must be a registered command, or it ships with no permission at all"
+    );
+    assert!(
+        acl.allows(MAIN_LABEL, COMMAND),
+        "the main window must be able to ask for in-the-moment elevation"
+    );
+    assert!(
+        !acl.allows(WIDGET_LABEL, COMMAND),
+        "a widget window must never be able to raise an elevation prompt"
+    );
+    assert!(
+        !acl.allows("rogue", COMMAND),
+        "an unknown window label must never be able to raise an elevation prompt"
+    );
+    assert!(
+        !acl.allowed_commands(WIDGET_LABEL).contains(&COMMAND),
+        "the widget surface must stay exactly {WIDGET_COMMANDS:?}"
+    );
+    // And the runtime guard, so the ACL is not the only thing standing
+    // between a widget window and a UAC prompt.
+    let elevation = include_str!("../src/elevation/mod.rs");
+    assert!(
+        elevation.contains("require_main(window.label())?"),
+        "elevated_pillar_request must also refuse non-main windows at runtime"
+    );
 }
 
 #[test]

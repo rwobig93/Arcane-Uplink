@@ -26,6 +26,7 @@ is a boundary test (`crates/uplink-agent/tests/act_tier_surface.rs`).
 | B10 | Release package -> code the agent runs as SYSTEM / root | whoever can publish a release | sha256 + minisign against the embedded key `packaging/updater/updater.pub` (`updates/verify.rs`), signed file name must name the expected asset | added 2026-09-21, see "In-app updates" |
 | B11 | Windows: verified package -> SYSTEM-launched NSIS installer -> relaunched UI per session | any interactive user (may request the install, item 12-7) | SYSTEM/Administrators-only staging dir, locked handle + re-hash before launch, UI relaunch only as the recorded session's own user (`updates/install_windows.rs`, `updates/relaunch_windows.rs`) | added 2026-09-21, see "In-app updates" |
 | B12 | Linux: agent account -> root update helper | the `arcane-uplink` service account | polkit rule scoped to start of one unit, helper re-verifies everything it installs (`updates/install_linux.rs`, `dist/linux/50-arcane-uplink.rules`) | added 2026-09-21; fails closed on Ubuntu 22.04, see "In-app updates" |
+| B13 | Windows: unelevated app -> elevated consent helper (`uplink-agent elevated-consent`) | any process running as the interactive user | a fixed allow-list, the sha256 of the approved request pinned on the elevated child's command line, a 120 s freshness window, an elevation self-check and a name-shape check on the `--request` argument, all inside the elevated process (`crates/uplink-agent/src/consent/`) | added 2026-09-26, item 19-8; see "In-the-moment elevation consent" |
 
 ## Findings
 
@@ -211,6 +212,11 @@ egress-capable set is gated: `SetChannelSecret`, `TestChannel`, remote-kind `Ups
 platform rule are defined once, in `crates/uplink-collectors/src/reachability/consent.rs`, with
 `authz.rs` re-exporting `ConsentClass` and delegating `ConsentGate::check` to it, so the two
 pillars cannot drift (`authz::tests::reachability_classification_has_one_source`).
+
+**Consent became obtainable in the moment (2026-09-26, item 19-8).** The gate is unchanged - no
+command was reclassified and nothing is cached - but a user no longer has to relaunch the whole
+application elevated to satisfy it: the app can ask Windows to start a short-lived elevated helper
+that performs one allow-listed action and exits. See "In-the-moment elevation consent" below.
 
 What this does *not* claim: the elevation requirement is a Windows-only second gate. On Linux
 `ConsentGate::check` allows unconditionally by design, because `Configure` already cost a polkit
@@ -677,6 +683,259 @@ URL/path-shaped versions refused; `Act`-labelled install refused for every calle
 elevation), `tests/act_tier_surface.rs` (no `Act` namespace anywhere, `updates` included),
 `authz::tests` (classification table, `TierGate`), `ui/src-tauri/tests/command_acl.rs` and
 `ipc/pillars/router.rs` tests (widget windows), plus the per-item suites from items 12-1 to 12-7.
+
+## In-the-moment elevation consent (item 19-8, 2026-09-26)
+
+F4's Windows gate made consent *required*. It did not make it *obtainable* without restarting the
+whole application elevated, which is what the user reported. This section records the path added so
+a user can approve one egress-capable action at the moment they take it, and the reasoning behind
+every part of it. Code: `crates/uplink-agent/src/consent/`, `ui/src-tauri/src/elevation/`,
+`ui/src/app/ipc/{elevation.ts,useInlineElevation.ts}`.
+
+### What did not change
+
+`ConsentGate` is untouched. No command was reclassified, no "trusted caller" bypass exists, and
+nothing is cached or reused: one UAC prompt performs one action and the helper process exits.
+`ConsentPolicy::TABLE` and `ConsentClass::of_reachability` are byte-identical to before this item.
+Consent became obtainable, not optional.
+
+### Why an elevated child process is the only mechanism
+
+`ConsentGate::check` reads the *connecting client's* impersonated token
+(`query_pipe_client`, `crates/uplink-proto/src/transport/windows.rs`). That token belongs to
+whichever process opened the pipe, so elevating the agent, or installing it as a SYSTEM service,
+cannot satisfy it - both change the agent's token, not the caller's - and an existing connection
+cannot be elevated after the fact. The only way to present an elevated token is for an elevated
+process to make the call. So the unelevated app asks Windows to start
+`uplink-agent elevated-consent` elevated; the UAC prompt is the consent, and the elevated helper
+makes one call with its own token.
+
+### B13: unelevated app -> elevated consent helper
+
+| Who is on the low side | Enforced by | State |
+|---|---|---|
+| the unelevated app, and any other process running as the same user | the helper's own allow-list, the sha256 the approved launch fixed on its command line, a freshness window, an elevation self-check, and a name-shape check on the `--request` argument before any filesystem operation - all inside the elevated process (`consent/request.rs`, `consent/helper.rs`) | added 2026-09-26 |
+
+### The allow-list, and where it is enforced
+
+`consent::request::ALLOWED_COMMANDS` is the entire security surface of the helper. It holds exactly
+one row today - `("reachability", "UpsertTarget")` - the case the user asked for. It is enforced in
+`ElevatedRequest::approve_with`, **inside the elevated process**, against the command name derived
+from the *decoded* payload via `ConsentClassified::command_name`, which is the same function the
+consent gate itself uses, so the two cannot name a command differently.
+
+Order of checks, all fail-closed:
+
+1. envelope version must be exactly `REQUEST_VERSION`;
+2. the request must be less than 120 s old (and not more than 5 s in the future);
+3. the payload must decode into the named pillar's typed `Configure` command - an unknown pillar, a
+   `Read` command or an undecodable body is refused. The helper then sends the **typed** value, so
+   any field this build does not understand is dropped at decode and never reaches the agent;
+4. `(pillar, command)` must be on the allow-list;
+5. the command's `ConsentClass` must be `Egress`. A command the gate would have allowed unelevated
+   is refused even if it were allow-listed: a UAC prompt is only ever the price of an egress action.
+
+`ui/src-tauri/src/elevation/mod.rs::HOST_ALLOWED_COMMANDS` mirrors the list in the unelevated app,
+but only so a command that could never succeed does not cost the user a prompt first. It is
+explicitly **not** a security boundary and the helper trusts nothing it decided.
+
+### The request-passing mechanism and why it is not tamperable
+
+The app writes the request as JSON into a single-use, randomly named file in its own per-user temp
+directory (`create_new`, so a pre-created path is never written through; the name comes from the OS
+CSPRNG) and puts **the sha256 of those exact bytes** on the elevated child's command line. The
+kernel copies that command line into the new process when the AppInfo service creates it, after the
+user approves; a medium integrity process cannot subsequently open a high integrity one for
+`PROCESS_VM_READ` or `PROCESS_VM_WRITE`. So the digest is fixed at the moment of approval and
+cannot be changed afterwards.
+
+That is what closes the time-of-check-to-time-of-use hole. A per-user directory alone would not: a
+same-user process may write there freely, so it could overwrite the file in the window between the
+prompt and the helper's read. It still can - and it gains nothing, because the helper performs the
+request only if the bytes still hash to the approved digest. Substitution, truncation and corruption
+all land on the same refusal. The file is deleted as soon as it has been read (and again by the app
+on every exit path), and the freshness window makes a file left behind by a crash inert.
+
+Confidentiality follows from the same choice. Only the digest travels on a command line, so a
+service check URL in the payload - which finding F5 treats as a secret - is never captured by
+process-creation telemetry or a command-line audit policy. The payload itself is readable by
+processes running as the same user, which is not a boundary Windows defends (such a process can
+already read the app's memory), and by administrators, who can already read the agent's settings
+store.
+
+Rejected alternatives: passing the payload itself on the command line (equally untamperable, but it
+would put an F5-class secret into every process-creation event, and nothing about it is testable);
+a file protected only by directory permissions and an unguessable name (defeated by a same-user
+process enumerating the directory); an AEAD-sealed file keyed from the command line (strictly
+stronger only in confidentiality against a same-user reader, at the cost of duplicating a cipher
+across two crates that deliberately do not share a dependency).
+
+### Launching
+
+`ShellExecuteExW` with the `runas` verb, called from the Tauri host
+(`ui/src-tauri/src/elevation/launch_windows.rs`), with `SEE_MASK_NOCLOSEPROCESS` so the exit code
+can be read, `SEE_MASK_NOASYNC`, `SEE_MASK_FLAG_NO_UI` and `SW_HIDE` (the agent is a console
+subsystem binary, so an approved action must not flash a console window). Deliberately **not**
+`Start-Process -Verb RunAs` through PowerShell: item 18-2 uses that in `xtask`, but that is
+developer tooling, and shipping it would add a scripting host dependency plus a command line a
+script has to re-parse. This is the API `Start-Process -Verb RunAs` itself calls.
+
+The helper is resolved as `uplink-agent.exe` next to the running executable, never from `PATH` and
+never from anything the frontend supplies.
+
+### Result channel
+
+The helper's exit code is its only result channel, so nothing written after the fact can change the
+outcome the user is shown: `0` performed, `10` not actually elevated, `11` request refused, `12`
+agent unreachable, `13` agent refused the command, `14` helper failed, `15` unsupported platform,
+`16` the request expired before it was approved. `16` is separate from `11` deliberately: the app
+waits up to 180 s for the child but an approval is only performable for 120 s
+(`MAX_REQUEST_AGE_MS`), so a user who leaves the UAC dialog up for two minutes and then approves
+used to be told the helper had refused them on security grounds. The freshness window is the
+security-relevant knob and was left at 120 s; the honest answer for a slow human is "try again", and
+the UI keeps the affordance on screen for it (`ElevationOutcome::Expired`). A
+cancelled or denied prompt never creates the process at all - the app sees `ERROR_CANCELLED` from
+`ShellExecuteExW` and reports it as cancelled, leaving the form untouched. Only `0` is reported as
+success.
+
+### Audit
+
+The helper appends one line per attempt - refusals included - to
+`<agent log dir>\uplink-elevated-consent.log`, which on Windows is under `%ProgramData%\ArcaneUplink`
+and is SYSTEM/Administrators-only (`SECURE_DIRECTORY_SDDL`, finding M1).
+
+That ownership is **checked before every write, not assumed from the directory existing** (fixed
+2026-09-26; as first shipped the only test was `is_dir()`). `%ProgramData%` grants `Users`
+create-folder with `CREATOR OWNER` inherit, so on a machine where the agent has never installed, a
+standard user can pre-create `ArcaneUplink\logs` - or plant a directory junction, which needs no
+privilege at all - and steer the elevated `create(true).append(true)` anywhere the administrator
+token can write, with partly-controlled content. `ensure_directory` now calls
+`secure_dir::is_trusted_directory`, which rejects a reparse point outright (`GetNamedSecurityInfoW`
+follows a junction, so an owner check alone would report the *target's* owner) and requires SYSTEM
+or Administrators ownership otherwise.
+
+The helper never *creates* that directory: `create_dir_all` would leave it unprotected, and routing
+through `secure_dir` would quarantine an existing user-owned data directory by renaming it aside,
+which writing an audit line has no business causing. A missing directory drops the line, and an
+untrusted one now gets the same answer - which costs nothing, because a machine where the agent has
+never run has no agent for the helper to reach either. Dropping a line never changes an outcome: the
+exit code is decided independently and no audit failure is ever propagated.
+
+Every variable field is emitted as a quoted, escaped `key="value"` pair (logfmt), so a target id
+containing a space, an `=` or a quote cannot forge a second field - unquoted, a target id of
+`x outcome=performed` put a second `outcome=` into the row ahead of the real one, in the only record
+of what an elevated process was asked to do. Values are also stripped of anything that terminates a
+line for a reader, which means U+2028 and U+2029 as well as `Cc` controls: `char::is_control` covers
+only the latter, while several JavaScript-based log viewers break lines on the former. The detail
+names the target id and host only - never a service check URL (F5).
+
+### Platform scope
+
+Windows only. The `elevated-consent` subcommand refuses to run anywhere else, and the UI affordance
+is gated on `supportsInlineElevation`, which is `windows` alone. On Linux the `Configure` tier
+already costs a polkit `auth_admin` check evaluated per request and `ConsentGate::check` allows a
+Unix peer unconditionally for exactly that reason; a second, Windows-shaped prompt there would
+re-introduce the asymmetry F4 closed, in the other direction.
+
+### Reach of the new path
+
+An unelevated user could already raise this prompt by other means: `uplink-agent.exe` is on disk and
+any local process may ask Windows to elevate it. What this item adds is a *reason* for the user to
+approve one. The residual that follows is the general one for any elevated helper: malware in the
+user's session can raise the same prompt at a moment of its choosing and hope the user approves it.
+
+The helper therefore has **two** input surfaces, and both bound that reach:
+
+- Its *payload* - the request file. Bounded by the allow-list (one command), by the agent's own
+  `ProbeLimits` (target count, probe volume, intervals - finding F3) and by `net_guard` (destination
+  classification - finding F2), all of which still apply to an elevated caller. It cannot become a
+  general run-as-admin oracle, which is the property the allow-list exists to hold.
+- Its *arguments* - `--request <path> --digest <sha256>`, which arrive on the command line of a
+  process the attacker chose to have elevated and are not covered by anything above. This section
+  previously claimed the payload bound alone, which was **not true as first shipped**: `--request`
+  was used unvalidated for a `remove_file` that ran with the administrator token before the loaded
+  request was even inspected, so approving the prompt deleted whatever file the attacker named
+  (`--digest 0` was enough). Fixed 2026-09-26. `consent::request::validate_request_path` now runs
+  **before any filesystem operation** and accepts only the `<32 hex>.json` leaf the app's own
+  `RequestFile::create` mints, and the single-use delete happens only once `load_request` has
+  returned `Ok` - so a file must both carry that name shape and hash to the digest fixed at approval
+  before the helper touches it. Regression test:
+  `consent::helper::tests::a_path_outside_the_single_use_name_shape_is_refused_and_never_deleted`,
+  which asserts the file *still exists* afterwards, not merely that the exit code reads as a
+  refusal (it always did - `BadDigest` - while the file was being deleted anyway).
+
+  The parent directory is deliberately **not** compared against `std::env::temp_dir()`: the elevated
+  child need not share the app's `%TEMP%` (over-the-shoulder elevation runs it as another account
+  entirely), so that check would refuse legitimate requests while adding nothing against an attacker
+  in the user's own session, who can write to the app's request directory regardless. The name shape
+  plus the digest-before-delete ordering is what carries the property.
+
+**Open, and worth fixing before release:** `uplink-agent.exe` carries no version resource and is not
+Authenticode-signed (`scripts/ci/release-publish.sh` says so explicitly). The consent dialog
+therefore reads "Do you want to allow this app from an unknown publisher to make changes to your
+device?" with the program shown as the file name and path and the publisher as "Unknown". That is
+the weakest part of this flow: it is exactly the dialog users are trained to click through, and a
+file description plus a code-signing certificate would let a user tell this prompt from an
+impostor's. Recorded as a follow-up; it is a packaging change, not a change to the mechanism here.
+
+### Tests
+
+`consent::request::tests::an_allow_listed_command_is_the_only_thing_the_helper_will_perform` is the
+load-bearing one: `RunNow` is a real, `Egress`-classified, consent-gated reachability command that
+the same code path could otherwise perform, so it is refused by the allow-list alone rather than by
+a decode failure or the class check. Revert-checked on 2026-09-26 by deleting the allow-list check
+in `approve_with`: four tests failed - that one,
+`widening_the_allow_list_is_what_changes_the_answer`,
+`consent::helper::tests::a_command_outside_the_allow_list_never_reaches_the_dispatcher` (by the test
+dispatcher panicking on being reached at all) and
+`the_json_the_app_writes_is_the_contract_the_helper_parses`, which pins the cross-crate envelope
+using a `RunNow` payload and so asserts `Err(NotAllowed { .. })` too (`request.rs:526`) - and all
+passed again once it was restored.
+
+Alongside it: `a_local_setting_command_is_refused_even_when_allow_listed`,
+`malformed_and_unknown_field_payloads_are_refused`, `unknown_command_fields_never_reach_the_agent`,
+`a_stale_or_future_request_is_refused`,
+`consent::helper::tests::a_request_substituted_after_approval_is_refused_and_nothing_is_performed`
+(the anti-substitution property), `a_truncated_file_is_refused_and_an_approval_cannot_be_replayed`,
+`an_unelevated_helper_performs_nothing`, `agent_outcomes_map_to_distinct_exit_codes`,
+`a_path_outside_the_single_use_name_shape_is_refused_and_never_deleted` and
+`a_digest_mismatch_leaves_the_file_where_it_was` (both assert the file is *still there*, which is
+the argument-surface property above), `an_expired_request_reports_expiry_not_a_security_refusal`,
+`request::tests::only_the_apps_own_request_file_name_shape_is_accepted`, the
+`consent::audit` tests (including `an_untrusted_existing_directory_drops_the_line`,
+`a_field_value_cannot_forge_another_field` and
+`line_breaking_characters_cannot_forge_an_extra_row`),
+`secure_dir::tests::a_user_owned_directory_is_not_a_trusted_directory`, `cli::tests::parses_elevated_consent_and_requires_both_arguments`,
+`ui/src-tauri/tests/command_acl.rs::only_the_main_window_can_raise_an_elevation_prompt` (a widget
+window can never raise a prompt: the resolved ACL and `scope::require_main` are both asserted), the
+`elevation` unit tests in `ui/src-tauri` (only exit code 0 reads as success; the digest covers every
+byte; the request file is removed on drop; the launch never routes through a shell;
+`a_payload_the_helper_always_rejects_never_costs_a_prompt` and
+`an_expired_request_is_reported_as_expiry_not_as_a_refusal`), and the Vitest
+suites for the modal, the hook and the guidance copy.
+
+The envelope is a cross-crate contract that cannot be shared as a type (`uplink-ui` deliberately
+does not depend on `uplink-agent`), so the same literal JSON is pinned from both sides:
+`the_request_shape_matches_the_helpers_contract` (`ui/src-tauri`) and
+`the_json_the_app_writes_is_the_contract_the_helper_parses` (`uplink-agent`). Drift fails closed -
+the helper would refuse every request - but it would only show up on a real elevated run, which is
+why both tests exist.
+
+Their limit is worth stating: they pin **one** literal from both sides, so they catch a rename, a
+reorder or a removal, but they would **not** catch an *optional, serde-defaulted* field added on the
+agent side. The literal still parses (the field defaults), the app still produces the literal, and
+both tests stay green while the UI never sends the field at all - which for an envelope read by an
+elevated process means a new input that nothing exercises. Adding a field to `ElevatedRequest`
+therefore needs the literal on both sides updated in the same change, not just a green suite.
+
+### Not verifiable without a real elevated run
+
+The UAC prompt itself cannot be unit-tested, and nothing below was exercised: the consent dialog
+appearing and its exact wording; `ShellExecuteExW` returning `ERROR_CANCELLED` when it is dismissed;
+the elevated child's token satisfying both `WindowsAuthorizer::granted_tier` (it must still carry
+the INTERACTIVE SID when AppInfo creates it in the user's session) and `ConsentGate::check`; the
+helper reaching the agent's pipe and the target actually appearing; `SW_HIDE` suppressing the
+console window; and the helper's ability to write the audit file under `%ProgramData%\ArcaneUplink`.
 
 ## Verified clean
 

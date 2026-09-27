@@ -2,6 +2,7 @@ import { useState, type FormEvent, type ReactNode } from "react";
 
 import { Modal } from "../../../design";
 import type { generated } from "../../../app/ipc/pillars";
+import { TargetMutationError } from "../hooks/useTargetMutations";
 import {
   targetFormToTarget,
   validateTargetForm,
@@ -31,6 +32,20 @@ export interface TargetFormModalProps {
     set: <K extends keyof TargetFormValues>(key: K, value: TargetFormValues[K]) => void,
     errors: TargetFormErrors,
   ) => ReactNode;
+  /**
+   * In-the-moment elevation consent (item 19-8). Present only where the
+   * platform has one - Windows - so Linux, where polkit already prompts per
+   * request at the same boundary, never renders this affordance at all.
+   *
+   * Offered only *after* a save has been refused by the elevation gate (that
+   * is, when `elevationGuidance` is set on the error), never up front: the
+   * user asked for a prompt when the action requires it, not a blanket one.
+   * Resolves when the agent has accepted the save; rejects with the same
+   * `TargetMutationError` shape as `onSubmit` otherwise, including when the
+   * user dismisses the Windows prompt - in which case the form keeps every
+   * value the user typed.
+   */
+  onElevatedSubmit?: (target: Target) => Promise<void>;
 }
 
 /**
@@ -47,15 +62,36 @@ export function TargetFormModal({
   onCancel,
   onSubmit,
   extraFields,
+  onElevatedSubmit,
 }: TargetFormModalProps) {
   const [values, setValues] = useState(initialValues);
   const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [elevating, setElevating] = useState(false);
+  const [submitError, setSubmitError] = useState<{
+    message: string;
+    /**
+     * Set only for a `PermissionDenied` rejection (`TargetMutationError`,
+     * `useTargetMutations.ts`) - platform-specific "who/why" copy from
+     * `elevationGuidance()` plus the not-ICMP-specific note. Item 19-8's
+     * in-the-moment elevation flow hangs off this exact field: its presence
+     * is precisely "this failure is the elevation gate, offer to fix it",
+     * distinct from every other error kind which never sets it.
+     */
+    elevationGuidance?: string;
+  } | null>(null);
   const errors = validateTargetForm(values, probeModesAvailable);
   const hasErrors = Object.keys(errors).length > 0;
 
   const set = <K extends keyof TargetFormValues>(key: K, value: TargetFormValues[K]) =>
     setValues((prev) => ({ ...prev, [key]: value }));
+
+  const reportFailure = (error: unknown) => {
+    if (error instanceof TargetMutationError) {
+      setSubmitError({ message: error.message, elevationGuidance: error.elevationGuidance });
+    } else {
+      setSubmitError({ message: error instanceof Error ? error.message : "Save failed" });
+    }
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -65,11 +101,35 @@ export function TargetFormModal({
     try {
       await onSubmit(targetFormToTarget(values));
     } catch (error) {
-      setSubmitError(error instanceof Error ? error.message : "Save failed");
+      reportFailure(error);
     } finally {
       setSubmitting(false);
     }
   };
+
+  /**
+   * Item 19-8. Deliberately does not touch `values`: whatever the outcome -
+   * approved, dismissed, or refused by the agent afterwards - the form keeps
+   * everything the user typed, so a cancelled prompt leaves them exactly
+   * where they were.
+   */
+  const handleElevatedSubmit = async () => {
+    if (!onElevatedSubmit || hasErrors) return;
+    setElevating(true);
+    setSubmitError(null);
+    try {
+      await onElevatedSubmit(targetFormToTarget(values));
+    } catch (error) {
+      reportFailure(error);
+    } finally {
+      setElevating(false);
+    }
+  };
+
+  // Only after the elevation gate has actually refused a save, and only where
+  // the platform has an in-the-moment consent flow (the parent passes
+  // `onElevatedSubmit` only on Windows).
+  const offerElevation = Boolean(onElevatedSubmit && submitError?.elevationGuidance);
 
   return (
     <Modal open={open} onClose={onCancel} title={values.id ? "Edit target" : "Add target"}>
@@ -218,16 +278,27 @@ export function TargetFormModal({
         {extraFields?.(values, set, errors)}
 
         {submitError && (
-          <p className="au-reachability__field-error" role="alert">
-            {submitError}
-          </p>
+          <div className="au-reachability__field-error" role="alert">
+            <p>{submitError.message}</p>
+            {submitError.elevationGuidance && <p>{submitError.elevationGuidance}</p>}
+            {offerElevation && (
+              <button
+                type="button"
+                className="au-reachability__elevate"
+                onClick={() => void handleElevatedSubmit()}
+                disabled={hasErrors || elevating || submitting}
+              >
+                {elevating ? "Waiting for Windows..." : "Approve with Windows and save"}
+              </button>
+            )}
+          </div>
         )}
 
         <div className="au-reachability__form-actions">
           <button type="button" onClick={onCancel}>
             Cancel
           </button>
-          <button type="submit" disabled={hasErrors || submitting}>
+          <button type="submit" disabled={hasErrors || submitting || elevating}>
             {submitting ? "Saving..." : "Save"}
           </button>
         </div>

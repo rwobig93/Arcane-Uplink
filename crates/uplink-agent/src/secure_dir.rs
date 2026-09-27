@@ -40,6 +40,37 @@ pub fn trusted_directory_owner(owner_sid: &str) -> bool {
     owner_sid == SID_LOCAL_SYSTEM || owner_sid == SID_BUILTIN_ADMINISTRATORS
 }
 
+/// Whether `path` is a real directory (not a reparse point) owned by SYSTEM
+/// or Administrators - the two conditions [`ensure_secure_directory`] accepts
+/// before it re-secures a directory in place.
+///
+/// Exposed for callers that must *read or write* inside a privileged location
+/// without owning its lifecycle, such as the elevated consent helper's audit
+/// log ([`crate::consent::audit`]). Existence is not evidence of trust:
+/// `%ProgramData%` grants `Users` create-folder with `CREATOR OWNER` inherit,
+/// so on a machine where the agent has never installed, an unprivileged user
+/// can pre-create the directory or plant a junction and redirect a privileged
+/// write. The reparse-point test is the half that catches the junction -
+/// `GetNamedSecurityInfoW` follows one, so an owner check alone would happily
+/// report the *target's* (possibly trusted) owner.
+///
+/// Errors only when `path` cannot be inspected at all; a missing path is an
+/// error, not `false`, so a caller can tell the two apart.
+pub fn is_trusted_directory(path: &Path) -> io::Result<bool> {
+    let wide = to_wide(path);
+    // SAFETY: `wide` is NUL-terminated.
+    let attributes = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(io::Error::last_os_error());
+    }
+    if attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+        || attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    {
+        return Ok(false);
+    }
+    Ok(trusted_directory_owner(&file_security(path)?.0))
+}
+
 fn to_wide(path: &Path) -> Vec<u16> {
     path.as_os_str()
         .encode_wide()
@@ -126,6 +157,32 @@ pub fn ensure_secure_directory(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory the running (unelevated) test user created is not a
+    /// trusted one, and neither is a path that does not exist as a plain
+    /// directory. This is what keeps the consent audit log from being
+    /// steered into a user-controlled location.
+    #[test]
+    fn a_user_owned_directory_is_not_a_trusted_directory() {
+        let base = std::env::temp_dir().join(format!("uplink-trusted-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let owner = file_security(&base).unwrap().0;
+        assert_eq!(
+            is_trusted_directory(&base).unwrap(),
+            trusted_directory_owner(&owner),
+            "trust must follow the owner, not the directory's existence"
+        );
+
+        // A file is not a directory, and a missing path is an error.
+        let file = base.join("not-a-directory");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!is_trusted_directory(&file).unwrap());
+        assert!(is_trusted_directory(&base.join("absent")).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn only_system_and_administrators_are_trusted_owners() {

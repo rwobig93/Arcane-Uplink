@@ -30,3 +30,4 @@ export * from "./components/Skeleton";
 export * from "./components/Spinner";
 export * from "./components/LastUpdated";
 export * from "./components/Combobox";
+export * from "./components/Icon";

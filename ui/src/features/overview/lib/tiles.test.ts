@@ -141,9 +141,10 @@ describe("cpuTile", () => {
 });
 
 describe("memoryTile", () => {
-  it("renders used/total in GB", () => {
+  it("renders a short percentage as the primary value, like CPU, with used/total in GB as the detail", () => {
     const view = memoryTile(state(snapshot()));
-    expect(view.value).toBe("8.0 / 16.0 GB");
+    expect(view.value).toBe("50%");
+    expect(view.detail).toBe("8.0 / 16.0 GB");
     expect(view.status).toBe("success");
   });
 
@@ -168,7 +169,7 @@ describe("memoryTile", () => {
 });
 
 describe("networkTile", () => {
-  it("sums tx/rx across every app", () => {
+  it("renders a single combined throughput as the primary value, with the up/down split as the detail", () => {
     const view = networkTile(
       state(
         liveView([
@@ -177,12 +178,14 @@ describe("networkTile", () => {
         ]),
       ),
     );
-    expect(view.value).toBe("↑ 2.0 KB/s / ↓ 2.0 KB/s");
+    expect(view.value).toBe("4.0 KB/s");
+    expect(view.detail).toBe("↑ 2.0 KB/s / ↓ 2.0 KB/s");
   });
 
   it("renders a real 0 B/s when there are simply no apps", () => {
     const view = networkTile(state(liveView([])));
-    expect(view.value).toBe("↑ 0 B/s / ↓ 0 B/s");
+    expect(view.value).toBe("0 B/s");
+    expect(view.detail).toBe("↑ 0 B/s / ↓ 0 B/s");
   });
 
   it("renders unknown (never 0) when no app reports a direction", () => {

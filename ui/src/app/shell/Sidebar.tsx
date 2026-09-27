@@ -1,6 +1,6 @@
 import { NavLink } from "react-router";
 
-import { Tooltip } from "../../design";
+import { Icon, Tooltip, type IconName } from "../../design";
 import { SidebarUpdateFooter } from "../../features/updates/components/SidebarUpdateFooter";
 import { useUiStore } from "../store/uiStore";
 import "./sidebar.css";
@@ -8,8 +8,14 @@ import "./sidebar.css";
 interface NavEntry {
   to: string;
   label: string;
-  glyph: string;
+  icon: IconName;
 }
+
+/** Icon size in px: bigger than the old inherited 0.85rem text glyph in both
+ * states, and bigger again when collapsed since the 56px rail has the room
+ * and that is the specific "too small" complaint. */
+const ICON_SIZE_EXPANDED = 20;
+const ICON_SIZE_COLLAPSED = 28;
 
 /**
  * Persistent nav for the seven routes from `ui/src/app/routes.tsx` (plan
@@ -19,15 +25,15 @@ interface NavEntry {
  * is a one-line addition here, not a routes.tsx change.
  */
 const NAV_ENTRIES: NavEntry[] = [
-  { to: "/", label: "Overview", glyph: "◈" },
-  { to: "/resources", label: "Resources", glyph: "▤" },
-  { to: "/installs", label: "Installs", glyph: "▣" },
-  { to: "/network", label: "Network", glyph: "⬡" },
-  { to: "/reachability", label: "Reachability", glyph: "◉" },
-  { to: "/alerts", label: "Alerts", glyph: "⚠" },
-  { to: "/widgets", label: "Widgets", glyph: "◫" },
-  { to: "/settings", label: "Settings", glyph: "⚙" },
-  { to: "/about", label: "About", glyph: "ℹ" },
+  { to: "/", label: "Overview", icon: "overview" },
+  { to: "/resources", label: "Resources", icon: "resources" },
+  { to: "/installs", label: "Installs", icon: "installs" },
+  { to: "/network", label: "Network", icon: "network" },
+  { to: "/reachability", label: "Reachability", icon: "reachability" },
+  { to: "/alerts", label: "Alerts", icon: "alerts" },
+  { to: "/widgets", label: "Widgets", icon: "widgets" },
+  { to: "/settings", label: "Settings", icon: "settings" },
+  { to: "/about", label: "About", icon: "about" },
 ];
 
 export function Sidebar() {
@@ -55,9 +61,11 @@ export function Sidebar() {
                 `au-sidebar__link ${isActive ? "au-sidebar__link--active" : ""}`
               }
             >
-              <span className="au-sidebar__glyph" aria-hidden="true">
-                {entry.glyph}
-              </span>
+              <Icon
+                name={entry.icon}
+                size={collapsed ? ICON_SIZE_COLLAPSED : ICON_SIZE_EXPANDED}
+                className="au-sidebar__glyph"
+              />
               {!collapsed && <span className="au-sidebar__label">{entry.label}</span>}
             </NavLink>
           );

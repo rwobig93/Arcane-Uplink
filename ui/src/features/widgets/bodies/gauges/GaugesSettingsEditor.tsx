@@ -1,6 +1,6 @@
 import type { WidgetSettingsEditorProps } from "../../registry/types";
 import { TileSettingsEditor } from "../shared/TileSettingsEditor";
-import { GaugesTilePreview } from "./GaugesTilePreview";
+import { GAUGE_PREVIEW_SIZE, GaugesTilePreview } from "./GaugesTilePreview";
 
 /** A new gauges widget's starting selection (Decision 3) - a small, curated set rather than
  * every percent-shaped tile at once. `TileSettingsEditor`'s picker itself now only OFFERS
@@ -18,6 +18,10 @@ export function GaugesSettingsEditor(props: WidgetSettingsEditorProps) {
       Preview={GaugesTilePreview}
       percentTilesOnly
       chartScaleApplies={false}
+      // 19-6: `Gauge` renders at a fixed `GAUGE_PREVIEW_SIZE` pixel `width`/`height` regardless of
+      // its container, so the box must be exactly that size - the previous shared 64x36 strip box
+      // let a 56px ring spill 20px into the next row.
+      previewSize={{ width: GAUGE_PREVIEW_SIZE, height: GAUGE_PREVIEW_SIZE }}
     />
   );
 }

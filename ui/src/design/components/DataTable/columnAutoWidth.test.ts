@@ -8,11 +8,13 @@ import {
   computeColumnAutoWidth,
   computeColumnsSignature,
   computeDataSignature,
+  computeDomRefinedColumnSizes,
   createTextMeasurer,
   isCanvasTextMeasurementSupported,
   resolveAccessorFn,
   resolveColumnId,
   sampleColumnValues,
+  sampleRenderedCellText,
   stringifyColumnValue,
   type AutoWidthColumnDef,
 } from "./columnAutoWidth";
@@ -204,6 +206,107 @@ describe("computeAutoColumnSizes", () => {
     ];
     const sizes = computeAutoColumnSizes(columns, data, measurers);
     expect(sizes.long).toBeGreaterThan(sizes.short);
+  });
+});
+
+describe("sampleRenderedCellText", () => {
+  function buildContainer(cells: Array<{ columnId: string; text: string }>): HTMLElement {
+    const container = document.createElement("div");
+    for (const { columnId, text } of cells) {
+      const cell = document.createElement("td");
+      cell.className = "au-data-table__td";
+      cell.dataset.columnId = columnId;
+      cell.textContent = text;
+      container.appendChild(cell);
+    }
+    return container;
+  }
+
+  // jsdom performs no layout, but it fully implements the DOM tree/textContent - this is exactly
+  // why the DOM-refinement pass reads textContent rather than any layout-derived geometry (see the
+  // comment on `sampleRenderedCellText` in columnAutoWidth.ts), so it's directly testable here with
+  // no stubbing at all.
+  it("reads rendered text content for the matching column id only", () => {
+    const container = buildContainer([
+      { columnId: "host", text: "arcane-node-001" },
+      { columnId: "status", text: "online" },
+      { columnId: "host", text: "arcane-node-002" },
+    ]);
+    expect(sampleRenderedCellText(container, "host")).toEqual([
+      "arcane-node-001",
+      "arcane-node-002",
+    ]);
+  });
+
+  it("skips empty cells, e.g. a column with no rows currently rendered", () => {
+    const container = buildContainer([{ columnId: "host", text: "" }]);
+    expect(sampleRenderedCellText(container, "host")).toEqual([]);
+  });
+
+  it("bounds the sample to sampleSize regardless of how many matching cells are rendered", () => {
+    const container = buildContainer(
+      Array.from({ length: 10 }, (_, i) => ({ columnId: "host", text: `host-${i}` })),
+    );
+    expect(sampleRenderedCellText(container, "host", 3)).toHaveLength(3);
+  });
+});
+
+describe("computeDomRefinedColumnSizes", () => {
+  const measurers = { header: measureByCharCount, cell: measureByCharCount };
+
+  function buildContainer(cells: Array<{ columnId: string; text: string }>): HTMLElement {
+    const container = document.createElement("div");
+    for (const { columnId, text } of cells) {
+      const cell = document.createElement("td");
+      cell.className = "au-data-table__td";
+      cell.dataset.columnId = columnId;
+      cell.textContent = text;
+      container.appendChild(cell);
+    }
+    return container;
+  }
+
+  it("sizes a whole-row-accessor column from its rendered cell text, not its (empty) accessor value", () => {
+    // Mirrors the real-world "return the whole row, render custom JSX in cell" pattern (e.g.
+    // EndpointsTable's Host column) - accessorFn returns the row, which stringifyColumnValue
+    // (pass 1) measures as "" (see that block above), but the DOM has real rendered text.
+    const columns: AutoWidthColumnDef<HostRow>[] = [
+      { id: "host", header: "Host", accessorFn: (row) => row },
+    ];
+    const container = buildContainer([
+      { columnId: "host", text: "arcane-node-001-a-much-longer-rendered-hostname" },
+    ]);
+    const previousSizes = { host: AUTO_WIDTH_MIN }; // what pass 1 alone would have produced (header-only)
+    const sizes = computeDomRefinedColumnSizes(columns, container, measurers, previousSizes);
+    expect(sizes.host).toBeGreaterThan(previousSizes.host);
+  });
+
+  it("never shrinks a column below its pass-1 size (monotonic merge, part of the convergence guarantee)", () => {
+    const columns: AutoWidthColumnDef<HostRow>[] = [
+      { id: "host", header: "Host", accessorFn: (row) => row },
+    ];
+    const container = buildContainer([{ columnId: "host", text: "x" }]);
+    const previousSizes = { host: 300 };
+    const sizes = computeDomRefinedColumnSizes(columns, container, measurers, previousSizes);
+    expect(sizes.host).toBe(300);
+  });
+
+  it("never computes a size for a column that already sets an explicit size", () => {
+    const columns: AutoWidthColumnDef<HostRow>[] = [
+      { id: "host", header: "Host", accessorFn: (row) => row, size: 160 },
+    ];
+    const container = buildContainer([{ columnId: "host", text: "arcane-node-001" }]);
+    const sizes = computeDomRefinedColumnSizes(columns, container, measurers, {});
+    expect(sizes.host).toBeUndefined();
+  });
+
+  it("clamps to the component-level maximum for a pathologically long rendered value", () => {
+    const columns: AutoWidthColumnDef<HostRow>[] = [
+      { id: "path", header: "Path", accessorFn: (row) => row },
+    ];
+    const container = buildContainer([{ columnId: "path", text: "x".repeat(200) }]);
+    const sizes = computeDomRefinedColumnSizes(columns, container, measurers, {});
+    expect(sizes.path).toBe(AUTO_WIDTH_MAX);
   });
 });
 

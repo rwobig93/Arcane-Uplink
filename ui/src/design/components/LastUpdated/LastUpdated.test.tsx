@@ -44,30 +44,48 @@ describe("LastUpdated", () => {
 
   it("shows the unknown label when receivedAtMs is null", () => {
     render(<LastUpdated receivedAtMs={null} />);
-    expect(screen.getByText("Unknown")).toBeInTheDocument();
+    expect(screen.getByText("Updated Unknown")).toBeInTheDocument();
   });
 
   it("renders fresh data without the stale class", () => {
     const now = Date.now();
     render(<LastUpdated receivedAtMs={now - 5_000} staleAfterMs={30_000} />);
-    expect(screen.getByText("5s ago")).not.toHaveClass("au-last-updated--stale");
+    expect(screen.getByText("Updated 5s ago")).not.toHaveClass("au-last-updated--stale");
   });
 
   it("switches to the stale style once past staleAfterMs, ticking live off the shared clock", () => {
     const now = Date.now();
     render(<LastUpdated receivedAtMs={now - 25_000} staleAfterMs={30_000} />);
-    expect(screen.getByText("25s ago")).not.toHaveClass("au-last-updated--stale");
+    expect(screen.getByText("Updated 25s ago")).not.toHaveClass("au-last-updated--stale");
 
     act(() => vi.advanceTimersByTime(10_000));
-    expect(screen.getByText("35s ago")).toHaveClass("au-last-updated--stale");
+    expect(screen.getByText("Updated 35s ago")).toHaveClass("au-last-updated--stale");
   });
 
   it("includes both receive and sample time in the tooltip title", () => {
     const now = Date.now();
     render(<LastUpdated receivedAtMs={now} serverTimestampMs={now - 1_000} />);
-    const title = screen.getByText("just now").getAttribute("title") ?? "";
+    const title = screen.getByText("Updated just now").getAttribute("title") ?? "";
     expect(title).toContain("Received at");
     expect(title).toContain("Sampled at");
+  });
+
+  it("defaults to an 'Updated' prefix so the readout states a subject", () => {
+    const now = Date.now();
+    render(<LastUpdated receivedAtMs={now} />);
+    expect(screen.getByText("Updated just now")).toBeInTheDocument();
+  });
+
+  it("lets a caller override the prefix", () => {
+    const now = Date.now();
+    render(<LastUpdated receivedAtMs={now} prefix="Sampled" />);
+    expect(screen.getByText("Sampled just now")).toBeInTheDocument();
+  });
+
+  it("omits the prefix entirely when passed an empty string", () => {
+    const now = Date.now();
+    render(<LastUpdated receivedAtMs={now} prefix="" />);
+    expect(screen.getByText("just now")).toBeInTheDocument();
   });
 
   it("shares a single interval across multiple mounted instances", () => {

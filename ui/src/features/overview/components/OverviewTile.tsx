@@ -22,7 +22,13 @@ export function OverviewTile({ label, to, tile }: OverviewTileProps) {
       className="au-overview__tile"
       title={tile.value === undefined ? tile.reason : undefined}
     >
-      <StatCard label={label} value={tile.value} status={tile.status} loading={tile.loading} />
+      <StatCard
+        label={label}
+        value={tile.value}
+        detail={tile.detail}
+        status={tile.status}
+        loading={tile.loading}
+      />
     </Link>
   );
 }

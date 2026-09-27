@@ -1,7 +1,7 @@
 import type { WidgetTypeDefinition } from "../../registry/types";
 import { GaugesBody } from "./GaugesBody";
 import { GaugesSettingsEditor } from "./GaugesSettingsEditor";
-import { GaugesTilePreview } from "./GaugesTilePreview";
+import { GAUGE_PREVIEW_SIZE, GaugesTilePreview } from "./GaugesTilePreview";
 
 /**
  * `defaultSize`/`minSize` derivation: the default set is all 3 gauges (CPU load, memory, GPU
@@ -40,5 +40,9 @@ export const widgetType: WidgetTypeDefinition = {
     Preview: GaugesTilePreview,
     percentTilesOnly: true,
     chartScaleApplies: false,
+    // 19-6: `Gauge` renders at a fixed `GAUGE_PREVIEW_SIZE` pixel `width`/`height` regardless of
+    // its container, so the box must be exactly that size - the previous shared 64x36 strip box
+    // let a 56px ring spill 20px into the next row.
+    previewSize: { width: GAUGE_PREVIEW_SIZE, height: GAUGE_PREVIEW_SIZE },
   },
 };

@@ -200,6 +200,51 @@ describe("DataTable auto column width", () => {
     );
   });
 
+  it("sizes a whole-row-accessor column with a custom JSX cell from its rendered content, not just its header (19-4)", () => {
+    // The bug this covers: a column built as `columnHelper.accessor((row) => row, { cell: ... })`
+    // - the dominant real-world pattern (EndpointsTable's Host, HostAggregateView's Total bytes,
+    // RulesSection's "Fires when", etc.) - has an empty accessor-value string (stringifyColumnValue
+    // returns "" for a plain object), so pre-19-4 it sized from its header alone regardless of
+    // what the custom `cell` actually rendered. Two renders with the same header but very
+    // different rendered cell text must therefore differ in width to prove this is now DOM-driven.
+    interface WholeRowRow {
+      id: string;
+      name: string;
+    }
+    const wholeRowHelper = createDataTableColumnHelper<WholeRowRow>();
+
+    function renderWithCellText(cellText: string) {
+      const columns = [
+        wholeRowHelper.accessor((row) => row, {
+          id: "custom",
+          header: "Name",
+          cell: () => <span>{cellText}</span>,
+        }),
+      ];
+      const data: WholeRowRow[] = [
+        { id: "1", name: "a" },
+        { id: "2", name: "b" },
+      ];
+      return render(
+        <ThemeProvider>
+          <DataTable data={data} columns={columns} getRowId={(row) => row.id} />
+        </ThemeProvider>,
+      );
+    }
+
+    const { unmount: unmountShort } = renderWithCellText("x");
+    const shortWidth = widthOf("Name");
+    unmountShort();
+
+    const { unmount: unmountLong } = renderWithCellText(
+      "a much longer rendered value than the header Name could ever suggest on its own",
+    );
+    const longWidth = widthOf("Name");
+    unmountLong();
+
+    expect(longWidth).toBeGreaterThan(shortWidth);
+  });
+
   it("does re-run the measurement pass when the data content genuinely changes", () => {
     const { rerender } = render(
       <ThemeProvider>

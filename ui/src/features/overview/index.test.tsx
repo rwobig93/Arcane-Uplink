@@ -182,7 +182,11 @@ describe("OverviewPage with the agent connected", () => {
     bridge.push("network", networkLiveEvent(1024, 2048));
 
     expect(await screen.findByText("55%")).toBeInTheDocument();
+    // Memory (19-1): short percentage primary, used/total detail beneath it.
+    expect(await screen.findByText("50%")).toBeInTheDocument();
     expect(await screen.findByText("8.0 / 16.0 GB")).toBeInTheDocument();
+    // Network (19-1): combined throughput primary, up/down split detail beneath it.
+    expect(await screen.findByText("3.0 KB/s")).toBeInTheDocument();
     expect(await screen.findByText("↑ 1.0 KB/s / ↓ 2.0 KB/s")).toBeInTheDocument();
     expect(await screen.findByText("1 / 2")).toBeInTheDocument();
   });

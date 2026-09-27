@@ -1,4 +1,10 @@
 import type { WidgetTypeDefinition } from "../../registry/types";
+// `TILE_MIN_WIDTH` is compact-horizontal's own constant, but both kinds render their tiles at
+// `size="compact"` against the SAME `.au-widget-tile--compact` CSS floor (`shared/tiles.css`), so
+// this kind's picker preview box must match it too (19-6) rather than hand-copying the literal.
+// Imported from `constants` (not `../compact-horizontal`'s barrel) to avoid pulling in that
+// module's own `index.ts`, which is unrelated to this file.
+import { TILE_MIN_WIDTH } from "../compact-horizontal/constants";
 import { COMPACT_STRIP_TILE_PREVIEW } from "../shared/TilePreview";
 import { CompactVerticalBody } from "./CompactVerticalBody";
 import { CompactVerticalSettingsEditor } from "./CompactVerticalSettingsEditor";
@@ -26,5 +32,8 @@ export const widgetType: WidgetTypeDefinition = {
     Preview: COMPACT_STRIP_TILE_PREVIEW,
     percentTilesOnly: false,
     chartScaleApplies: true,
+    // 19-6: same box as compact-horizontal's own picker - both render at `size="compact"` against
+    // the shared `.au-widget-tile--compact` floor.
+    previewSize: { width: TILE_MIN_WIDTH, height: 36 },
   },
 };

@@ -16,7 +16,19 @@
 
 /** Lower bound for a computed column width, in px - never let auto-sizing collapse a column unreadably narrow. */
 export const AUTO_WIDTH_MIN = 60;
-/** Upper bound for a computed column width, in px - never let one pathological value (a long path/URL) blow out the whole table layout. */
+/**
+ * Upper bound for a computed column width, in px - never let one pathological value (a long
+ * path/URL) blow out the whole table layout. Revisited for 19-4: fixing the whole-row-accessor
+ * measurement gap (see `stringifyColumnValue` and `sampleRenderedCellText` below) makes many more
+ * columns size from real content than before, but the cap itself is orthogonal to WHERE the
+ * measured text comes from - it exists so any single column (accessor-derived or DOM-derived)
+ * can't push the rest of the table off screen, and 400px already comfortably fits this app's real
+ * content columns (hostnames, formatted rates, byte totals, rule-condition summaries) once they
+ * measure correctly. Left unchanged rather than made proportional to table width: that would need
+ * the table's own measured width fed back into sizing, which is exactly the measure-render-measure
+ * shape this module has to avoid. A column that still needs more room than 400px can set its own
+ * `maxSize` (already supported, just unused by every consumer today).
+ */
 export const AUTO_WIDTH_MAX = 400;
 /**
  * Horizontal chrome added around measured text before clamping: the header/cell padding
@@ -90,12 +102,18 @@ export function resolveAccessorFn<TRow>(
 }
 
 /**
- * Stringifies a resolved accessor value for measurement. Plain objects (not Date) deliberately
- * measure as empty: the "return the whole row, render custom JSX in cell" accessor pattern this
- * codebase uses for Actions-style columns (see the TanStack sorting gotcha in
- * `library-gotchas.md` for the same `(row) => row` shape) has no meaningful string form -
- * `String(row)` would just measure the useless literal "[object Object]" on every row, so those
- * columns size from their header label instead of noise.
+ * Stringifies a resolved accessor value for the FIRST measurement pass (before any row has ever
+ * painted - see `computeAutoColumnSizes`). Plain objects (not Date) deliberately measure as empty
+ * here: `String(row)` would just measure the useless literal "[object Object]" on every row, so a
+ * whole-row accessor sizes from its header label alone for this pass.
+ *
+ * That is fine for genuine Actions-style columns, but 14-5 wrongly assumed it described every
+ * whole-row-accessor column - in practice this codebase's dominant pattern is "return the whole
+ * row, render real content plus formatting in a custom JSX `cell`" (Host, Up/Down rates, Remote
+ * host, Total bytes, "Fires when", etc. - see the 19-4 plan item). This function is never made to
+ * understand that JSX; instead `sampleRenderedCellText`/`computeDomRefinedColumnSizes` below run a
+ * SECOND pass once real cells have painted, reading each cell's actual rendered text regardless of
+ * accessor shape, and `DataTable.tsx` widens (never narrows) the first pass's result with it.
  */
 export function stringifyColumnValue(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -329,4 +347,87 @@ export function computeDataSignature<TRow>(
     }
   }
   return parts.join("|");
+}
+
+// ---------------------------------------------------------------------------
+// DOM-refined measurement (19-4, second pass)
+// ---------------------------------------------------------------------------
+
+/**
+ * Reads a bounded sample of one column's ACTUALLY RENDERED cell text out of live DOM, keyed by the
+ * `data-column-id` attribute `DataTable.tsx` puts on every body cell (set to TanStack's own
+ * `cell.column.id`, which `resolveColumnId` above is written to match). This is what makes the
+ * measurement uniform across every accessor shape - a whole-row accessor with a custom `cell` that
+ * renders formatted JSX produces exactly the same kind of plain-text node as a simple string
+ * accessor, so there is nothing column-shape-specific here at all.
+ *
+ * Deliberately reads `textContent`, never a bounding box/`offsetWidth`/`getBoundingClientRect` -
+ * jsdom (this repo's Vitest environment) performs no layout at all, so anything reading rendered
+ * geometry would silently measure zero in tests; `textContent` is plain DOM tree data jsdom
+ * supports fully, and it is also the only DOM-derived input that plugs into this module's existing
+ * canvas-measureText pipeline (`computeColumnAutoWidth` below) unchanged.
+ *
+ * `container.querySelectorAll` is bounded here by construction, not by trimming a large list down:
+ * `DataTable` virtualizes rows, so at any moment the DOM holds only the visible window plus
+ * overscan (a small, roughly constant number regardless of table size) - never the full dataset.
+ * `sampleSize` is still applied as a defensive cap so this can never scale with row count even if
+ * a future caller renders unvirtualized rows.
+ */
+export function sampleRenderedCellText(
+  container: Element,
+  columnId: string,
+  sampleSize: number = AUTO_WIDTH_SAMPLE_SIZE,
+): string[] {
+  const cells = container.querySelectorAll<HTMLElement>(".au-data-table__td");
+  const values: string[] = [];
+  for (const cell of cells) {
+    if (cell.dataset.columnId !== columnId) continue;
+    const text = cell.textContent ?? "";
+    if (text.length > 0) values.push(text);
+    if (values.length >= sampleSize) break;
+  }
+  return values;
+}
+
+/**
+ * Second-pass column sizing (19-4): re-measures every non-explicitly-sized column from its
+ * actually-rendered cell text rather than the raw accessor value, so the "whole-row accessor plus
+ * custom JSX cell" pattern (`stringifyColumnValue`'s documented gap) sizes from real content
+ * instead of its header alone.
+ *
+ * `columns` here MUST be the original column defs passed to `DataTable`, not the pass-1-sized
+ * `columnsWithAutoSize` - that array has `size` set on every auto-sized column by
+ * `applyAutoColumnSizes`, which would make the `column.size !== undefined` guard below (correctly)
+ * skip a column a consumer genuinely sized explicitly, but (incorrectly) also skip every column
+ * this module itself just sized in pass 1.
+ *
+ * `previousSizes` (pass 1's `autoSizeById`) is merged in via `Math.max`, never replaced - a column
+ * never SHRINKS between passes in the same commit. This is not just a UX nicety, it is what keeps
+ * this pass from being able to feed back into itself: this module never reads a column's current
+ * pixel width to decide its next one (only `textContent`, which does not depend on width at all),
+ * but always taking the max is a second, independent guarantee against a rendered-then-reflowed
+ * value ever being read as narrower than what already committed.
+ */
+export function computeDomRefinedColumnSizes<TRow>(
+  columns: readonly AutoWidthColumnDef<TRow>[],
+  container: Element,
+  measurers: ColumnWidthMeasurers,
+  previousSizes: Record<string, number>,
+  sampleSize: number = AUTO_WIDTH_SAMPLE_SIZE,
+): Record<string, number> {
+  const sizes: Record<string, number> = {};
+  columns.forEach((column, index) => {
+    if (column.size !== undefined) return;
+    const id = resolveColumnId(column, index);
+    const header = typeof column.header === "string" ? column.header.toUpperCase() : null;
+    const sampleValues = sampleRenderedCellText(container, id, sampleSize);
+    const domWidth = computeColumnAutoWidth(
+      { header, sampleValues, minSize: column.minSize, maxSize: column.maxSize },
+      measurers.header,
+      measurers.cell,
+    );
+    const previous = previousSizes[id];
+    sizes[id] = previous === undefined ? domWidth : Math.max(previous, domWidth);
+  });
+  return sizes;
 }

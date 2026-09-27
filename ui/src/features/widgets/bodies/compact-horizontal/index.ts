@@ -1,13 +1,12 @@
 import type { WidgetTypeDefinition } from "../../registry/types";
 import { COMPACT_DEFAULT_TILE_IDS, resolveTileIds } from "../../lib/tiles";
 import { COMPACT_STRIP_TILE_PREVIEW } from "../shared/TilePreview";
+import { TILE_MIN_WIDTH } from "./constants";
 import { CompactHorizontalBody } from "./CompactHorizontalBody";
 import { CompactHorizontalSettingsEditor } from "./CompactHorizontalSettingsEditor";
 
-/** Each compact tile's `min-width` in a 4px-gap flex row (`shared/tiles.css`) - raised from 52px
- * by 17-7 (Decision 1: skinny charts); keep this in sync with `.au-widget-tile--compact`'s
- * `min-width` there. */
-const TILE_MIN_WIDTH = 64;
+export { TILE_MIN_WIDTH };
+
 const TILE_GAP = 4;
 /** Same fixed chrome as the full-strip kind - see `bodies/full/index.ts`. */
 const CHROME_WIDTH = 16;
@@ -54,5 +53,9 @@ export const widgetType: WidgetTypeDefinition = {
     Preview: COMPACT_STRIP_TILE_PREVIEW,
     percentTilesOnly: false,
     chartScaleApplies: true,
+    // 19-6: this box was already 64x36, matching `TILE_MIN_WIDTH` - the compact kinds were never
+    // the overflow half of the defect, only `full`/gauges were. Kept explicit (not hardcoded 64)
+    // so the two never drift again.
+    previewSize: { width: TILE_MIN_WIDTH, height: 36 },
   },
 };

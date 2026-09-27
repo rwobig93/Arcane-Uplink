@@ -209,13 +209,13 @@ describe("NetworkPage last-updated indicator (item 14-13)", () => {
     const bridge = mockNetworkBridge();
     renderNetworkPage();
     bridge.pushLive({ kind: "event", source: "agent", data: liveEvent(true) });
-    expect(screen.getByText("just now")).toBeInTheDocument();
+    expect(screen.getByText("Updated just now")).toBeInTheDocument();
 
     // The shared `LastUpdated` interval, not a new pillar message - proves the
     // indicator reads as a live delta ("Ns ago") rather than staying pinned
     // at "just now" (which would look like nothing is ticking at all).
     act(() => vi.advanceTimersByTime(5_000));
-    expect(screen.getByText("5s ago")).toBeInTheDocument();
+    expect(screen.getByText("Updated 5s ago")).toBeInTheDocument();
   });
 
   it("does not re-render LiveAppTable on a tick that only advances the relative-age display, not new live data", () => {
@@ -233,7 +233,7 @@ describe("NetworkPage last-updated indicator (item 14-13)", () => {
     act(() => vi.advanceTimersByTime(1_000));
     // Proves the tick really fired (otherwise "unchanged calls" would be
     // vacuously true because nothing happened at all).
-    expect(screen.getByText("1s ago")).toBeInTheDocument();
+    expect(screen.getByText("Updated 1s ago")).toBeInTheDocument();
 
     expect(vi.mocked(liveAppTableModule.LiveAppTable).mock.calls.length).toBe(callsBefore);
   });
@@ -248,7 +248,7 @@ describe("NetworkPage last-updated indicator (item 14-13)", () => {
     expect(callsBefore).toBeGreaterThan(0);
 
     act(() => vi.advanceTimersByTime(1_000));
-    expect(screen.getByText("1s ago")).toBeInTheDocument();
+    expect(screen.getByText("Updated 1s ago")).toBeInTheDocument();
 
     expect(vi.mocked(hostAggregateViewModule.HostAggregateView).mock.calls.length).toBe(
       callsBefore,

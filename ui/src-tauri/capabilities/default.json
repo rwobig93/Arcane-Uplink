@@ -28,6 +28,7 @@
     "allow-set-close-to-tray-enabled",
     "allow-current-platform",
     "allow-current-location",
+    "allow-elevated-pillar-request",
     "allow-widgets-list",
     "allow-widget-get",
     "allow-widgets-feed-latest",

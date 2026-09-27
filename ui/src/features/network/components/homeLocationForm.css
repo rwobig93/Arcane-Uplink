@@ -1,0 +1,21 @@
+.au-home-location-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.au-home-location-form label {
+  color: var(--au-color-text-secondary);
+  font-size: 0.85rem;
+}
+
+.au-home-location-form__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.au-home-location-form__error {
+  color: var(--au-color-status-danger);
+  font-size: 0.8rem;
+}

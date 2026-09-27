@@ -64,4 +64,37 @@ describe("HomeLocationBanner", () => {
     await waitFor(() => expect(screen.getByText(/denied/i)).toBeInTheDocument());
     expect(useHomeLocationStore.getState().homeLocation).toBeNull();
   });
+
+  it("does not show the manual entry form before a location attempt", () => {
+    renderBanner();
+    expect(screen.queryByLabelText("Latitude")).not.toBeInTheDocument();
+  });
+
+  it("shows the manual entry form once an attempt fails, and submitting valid coordinates sets the home location", async () => {
+    mockCurrentLocationDenied();
+    renderBanner();
+    fireEvent.click(screen.getByRole("button", { name: "Set current location" }));
+    await waitFor(() => expect(screen.getByLabelText("Latitude")).toBeInTheDocument());
+
+    fireEvent.change(screen.getByLabelText("Latitude"), { target: { value: "48.8566" } });
+    fireEvent.change(screen.getByLabelText("Longitude"), { target: { value: "2.3522" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set location" }));
+
+    expect(useHomeLocationStore.getState().homeLocation).toEqual({ lat: 48.8566, lon: 2.3522 });
+    expect(screen.queryByText("No home location set")).not.toBeInTheDocument();
+  });
+
+  it("refuses invalid manual entry in the banner and does not set a location", async () => {
+    mockCurrentLocationDenied();
+    renderBanner();
+    fireEvent.click(screen.getByRole("button", { name: "Set current location" }));
+    await waitFor(() => expect(screen.getByLabelText("Latitude")).toBeInTheDocument());
+
+    fireEvent.change(screen.getByLabelText("Latitude"), { target: { value: "95" } });
+    fireEvent.change(screen.getByLabelText("Longitude"), { target: { value: "-200" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set location" }));
+
+    expect(screen.getByText("Latitude must be between -90 and 90.")).toBeInTheDocument();
+    expect(useHomeLocationStore.getState().homeLocation).toBeNull();
+  });
 });

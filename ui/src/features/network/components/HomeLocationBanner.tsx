@@ -1,11 +1,21 @@
 import { Badge, Panel } from "../../../design";
 import { useHomeLocation } from "../hooks/useHomeLocation";
+import { HomeLocationForm } from "./HomeLocationForm";
 
 /**
  * "No home location set" banner (plan's Home location decision): shown at
  * the top of the Network page whenever no home location was ever set and
  * the user hasn't ignored it. "Ignore" persists and hides the banner;
  * Settings still allows setting it later.
+ *
+ * The manual latitude/longitude form (19-2) only appears once a "Set
+ * current location" attempt has actually failed, rather than always or
+ * behind a separate toggle: `locationErrorMessage` (`../lib/geolocation.ts`)
+ * tells the user to "enter coordinates manually below", and showing the
+ * form directly below that error is what makes the sentence literally true
+ * with no extra affordance to discover. It also keeps the banner's default
+ * state - the common case, since most users' OS location just works - a
+ * compact two-button prompt instead of a five-field form.
  */
 export function HomeLocationBanner() {
   const {
@@ -13,6 +23,7 @@ export function HomeLocationBanner() {
     bannerIgnored,
     ignoreBanner,
     setCurrentLocationFromDevice,
+    setManualLocation,
     resolving,
     error,
   } = useHomeLocation();
@@ -37,7 +48,15 @@ export function HomeLocationBanner() {
           Ignore
         </button>
       </div>
-      {error && <Badge tone="danger">{error}</Badge>}
+      {error && (
+        <>
+          <Badge tone="danger">{error}</Badge>
+          <HomeLocationForm
+            setManualLocation={setManualLocation}
+            className="au-network__home-banner-form"
+          />
+        </>
+      )}
     </Panel>
   );
 }

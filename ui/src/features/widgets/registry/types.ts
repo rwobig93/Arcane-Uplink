@@ -50,6 +50,13 @@ export interface TilePreviewProps {
  * - `chartScaleApplies` hides the chart-scale control (Defect 3) for a type whose preview has no
  *   y-axis for it to affect (`chartScale` only ever changes `Tile`'s percent y-range) - `false`
  *   for gauges, `true` for every tile-strip type.
+ * - `previewSize` is the exact box `TileSettingsEditor` renders `Preview` into (19-6). It must be
+ *   large enough to contain what THIS type's `Preview` actually draws - a tile-strip preview's
+ *   real `.au-widget-tile--full`/`--compact` `min-width` (`tiles.css`), or a `Gauge` ring's own
+ *   fixed pixel size - not a single value shared across every type. A box picked without regard to
+ *   the real min-width/fixed size is exactly 19-6's defect: a `min-width` (or a `Gauge`'s inline
+ *   pixel `width`/`height`) always wins over a smaller box, so the preview spills into whatever
+ *   sits next to it.
  *
  * A type with no tile picker at all (`per-core`) simply has no `tilePicker` - not every
  * `WidgetTypeDefinition` uses `TileSettingsEditor`.
@@ -58,6 +65,7 @@ export interface TilePickerCapability {
   Preview: ComponentType<TilePreviewProps>;
   percentTilesOnly: boolean;
   chartScaleApplies: boolean;
+  previewSize: { width: number; height: number };
 }
 
 /**

@@ -19,6 +19,7 @@ import {
   computeAutoColumnSizes,
   computeColumnsSignature,
   computeDataSignature,
+  computeDomRefinedColumnSizes,
   createTextMeasurer,
   resolveElementFont,
 } from "./columnAutoWidth";
@@ -137,6 +138,44 @@ export function DataTable<TData extends AnyRowData>({
     [columnsSignature, dataSignature, measurers],
   );
 
+  // Auto-width, pass 2 (19-4): `autoSizeById` above sizes from the raw accessor value, which is
+  // empty for the "whole row accessor + custom JSX cell" pattern nearly every real DataTable
+  // consumer uses for genuine content columns (Host, Up/Down rates, "Fires when", ...) - those
+  // columns size from their header alone after pass 1. Once real cells have painted, this refines
+  // them from what actually rendered, uniformly, regardless of accessor shape.
+  //
+  // Convergence: this effect is keyed by the SAME structural signature strings as `autoSizeById`
+  // (not by columns/data identity, and not by anything derived from a column's own committed
+  // pixel width), guarded by `domRefinementKeyRef` so it does the expensive DOM read/measure at
+  // most once per distinct (columnsSignature, dataSignature) pair - a plain string-equality check
+  // on every other render. It also never reads column width/layout from the DOM (only
+  // `textContent`, which a column's size cannot affect), so there is no channel for a size change
+  // to alter what this measures next. One extra render can follow the one `setDomRefinedSizeById`
+  // call per signature change (the same shape as the font-resolution effect above); after that,
+  // the guard short-circuits before touching the DOM again until data/columns genuinely change.
+  const domRefinementKeyRef = useRef<string | null>(null);
+  const [domRefinedSizeById, setDomRefinedSizeById] = useState<Record<string, number>>({});
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- retried on every render until it can succeed (mirrors the font-resolution effect above); `domRefinementKeyRef` (not a dep array) is what stops it from re-running once this signature pair is settled.
+  useLayoutEffect(() => {
+    if (!measurers) return;
+    const key = `${columnsSignature}|${dataSignature}`;
+    if (domRefinementKeyRef.current === key) return;
+    const container = containerRef.current;
+    if (!container) return;
+    if (!container.querySelector(".au-data-table__td")) return;
+    const refined = computeDomRefinedColumnSizes(columns, container, measurers, autoSizeById);
+    domRefinementKeyRef.current = key;
+    setDomRefinedSizeById(refined);
+  });
+
+  // DOM-refined sizes (pass 2) always win over pass 1 where present - `computeDomRefinedColumnSizes`
+  // already folds pass 1's value in via `Math.max`, so this is never a regression, only a possible
+  // no-op.
+  const finalSizeById =
+    Object.keys(domRefinedSizeById).length > 0
+      ? { ...autoSizeById, ...domRefinedSizeById }
+      : autoSizeById;
+
   // Merging the computed sizes back onto `columns` is O(columns) with no
   // measurement, so - unlike `autoSizeById` above - it's cheap enough to run
   // on every render, which is required to keep every column's live closures
@@ -144,7 +183,7 @@ export function DataTable<TData extends AnyRowData>({
   // reusing a memoised-and-now-stale columns array.
   const columnsWithAutoSize = applyAutoColumnSizes<TData, DataTableColumn<TData>>(
     columns,
-    autoSizeById,
+    finalSizeById,
   );
 
   const table = useTable(
@@ -250,6 +289,7 @@ export function DataTable<TData extends AnyRowData>({
                   <td
                     key={cell.id}
                     className="au-data-table__td"
+                    data-column-id={cell.column.id}
                     style={{ display: "flex", alignItems: "center", width: cell.column.getSize() }}
                   >
                     <table.FlexRender cell={cell} />

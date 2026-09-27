@@ -15,6 +15,9 @@
 //!   `docs/security/local-api-threat-model.md`).
 //! - [`updates`] - release checks, update settings and verified install
 //!   (items 12-1/12-2).
+//! - [`consent`] - Windows in-the-moment elevation consent (item 19-8): the
+//!   short-lived elevated helper behind `uplink-agent elevated-consent` and
+//!   the allow-list that is its entire security surface.
 //! - Hosts: console mode ([`run::console`]), Windows service
 //!   (`service_windows`), systemd daemon (`systemd`).
 
@@ -22,6 +25,7 @@ pub mod agent_pillar;
 pub mod alerts;
 pub mod authz;
 pub mod cli;
+pub mod consent;
 pub mod dispatch;
 pub mod elevation;
 pub mod host;

@@ -50,6 +50,7 @@ export function TileSettingsEditor({
   Preview,
   percentTilesOnly,
   chartScaleApplies,
+  previewSize,
 }: TileSettingsEditorProps) {
   const selected = resolveTileIds(defaultTileIds, widget.settings, driveSnapshot, includeDisks);
   const chartScale = resolveChartScale(widget.settings);
@@ -152,11 +153,19 @@ export function TileSettingsEditor({
                 onDrop={handleDrop(id)}
                 onDragEnd={endDrag}
               >
-                <div className="au-widget-tile-editor__preview" aria-hidden="true">
+                <div
+                  className="au-widget-tile-editor__preview"
+                  aria-hidden="true"
+                  // Sized per the TYPE's own `tilePicker.previewSize` (19-6), not a single fixed
+                  // box shared by every type - see that capability's doc comment.
+                  style={{ width: previewSize.width, height: previewSize.height }}
+                >
                   {tileValue ? (
                     <Preview tile={tileValue} chartScale={chartScale} />
                   ) : (
-                    <div className="au-widget-tile-editor__preview-placeholder">{label}</div>
+                    <div className="au-widget-tile-editor__preview-placeholder">
+                      {`${label} (not detected)`}
+                    </div>
                   )}
                 </div>
                 <label className="au-widget-tile-editor__checkbox-label">

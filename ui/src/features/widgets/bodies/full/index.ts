@@ -1,13 +1,12 @@
 import type { WidgetTypeDefinition } from "../../registry/types";
 import { FULL_DEFAULT_TILE_IDS, resolveTileIds } from "../../lib/tiles";
 import { FULL_STRIP_TILE_PREVIEW } from "../shared/TilePreview";
+import { TILE_MIN_WIDTH } from "./constants";
 import { FullBody } from "./FullBody";
 import { FullSettingsEditor } from "./FullSettingsEditor";
 
-/** Each full tile's `min-width` in a 4px-gap flex row (`shared/tiles.css`) - raised from 72px by
- * 17-7 (Decision 1: skinny charts) for legibility; keep this in sync with
- * `.au-widget-tile--full`'s `min-width` there. */
-const TILE_MIN_WIDTH = 88;
+export { TILE_MIN_WIDTH };
+
 const TILE_GAP = 4;
 /** The widget's own chrome (`.au-widget-host` padding, `.au-widget-frame`
  * border, `.au-widget-frame__body` padding - 16px total per `widgets.css`). */
@@ -70,5 +69,10 @@ export const widgetType: WidgetTypeDefinition = {
     Preview: FULL_STRIP_TILE_PREVIEW,
     percentTilesOnly: false,
     chartScaleApplies: true,
+    // 19-6: the preview box's width must be at least `TILE_MIN_WIDTH` (`.au-widget-tile--full`'s
+    // own `min-width`) or the real `Tile` it renders overflows the box. Height 36px is unchanged
+    // from 17-8 - a stacked full tile only fits below its `@container` 68px threshold by switching
+    // to the side-by-side layout (`tiles.css`), which this height already sits well under.
+    previewSize: { width: TILE_MIN_WIDTH, height: 36 },
   },
 };

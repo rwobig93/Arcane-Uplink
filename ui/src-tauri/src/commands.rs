@@ -37,6 +37,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "set_close_to_tray_enabled",
     "current_platform",
     "current_location",
+    "elevated_pillar_request",
     "widgets_list",
     "widget_get",
     "widgets_feed_latest",

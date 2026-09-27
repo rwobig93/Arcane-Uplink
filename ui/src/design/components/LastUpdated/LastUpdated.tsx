@@ -5,6 +5,9 @@ import "./lastUpdated.css";
 /** Age past which the indicator switches to its stale style, absent an explicit `staleAfterMs`. */
 const DEFAULT_STALE_AFTER_MS = 30_000;
 
+/** Default visible prefix (item 19-3) - makes the readout read as a sentence, e.g. "Updated just now". */
+const DEFAULT_PREFIX = "Updated";
+
 export interface LastUpdatedProps {
   /**
    * `PillarState.receivedAtMs` - client receive time, the primary readout
@@ -20,26 +23,35 @@ export interface LastUpdatedProps {
   serverTimestampMs?: number | null;
   /** Age (ms) past which the stale style applies. Default 30s (Decision 7); callers with a known pillar tick rate should override this. */
   staleAfterMs?: number;
+  /**
+   * Visible subject prepended to the relative age, e.g. "Updated just now"
+   * (item 19-3) - the component is page-agnostic, so callers whose readout
+   * isn't a refresh can override it. Pass `""` to omit the prefix entirely.
+   */
+  prefix?: string;
   className?: string;
 }
 
 /**
- * Shared "data last updated" indicator (item 14-4): relative age as the
- * visible text, absolute receive/sample time in a native `title` tooltip,
- * and a stale style once the age crosses `staleAfterMs`. Ticks off a single
- * shared interval (`useSharedTickNow`) regardless of how many instances are
- * mounted. Does not itself decide layout - callers (e.g. items 14-11/14-13)
- * place it next to their own page heading.
+ * Shared "data last updated" indicator (item 14-4): a prefixed relative age
+ * (e.g. "Updated just now", item 19-3) as the visible text, absolute
+ * receive/sample time in a native `title` tooltip, and a stale style once
+ * the age crosses `staleAfterMs`. Ticks off a single shared interval
+ * (`useSharedTickNow`) regardless of how many instances are mounted. Does
+ * not itself decide layout - callers (e.g. items 14-11/14-13) place it next
+ * to their own page heading.
  */
 export function LastUpdated({
   receivedAtMs,
   serverTimestampMs = null,
   staleAfterMs = DEFAULT_STALE_AFTER_MS,
+  prefix = DEFAULT_PREFIX,
   className,
 }: LastUpdatedProps) {
   const now = useSharedTickNow();
   const stale = isStale(receivedAtMs, now, staleAfterMs);
-  const relative = receivedAtMs === null ? UNKNOWN_LABEL : formatRelativeAge(receivedAtMs, now);
+  const relativeAge = receivedAtMs === null ? UNKNOWN_LABEL : formatRelativeAge(receivedAtMs, now);
+  const relative = prefix ? `${prefix} ${relativeAge}` : relativeAge;
 
   const titleParts: string[] = [];
   if (receivedAtMs !== null) {

@@ -8,6 +8,7 @@
 /// ACL permissions. See the file's own comments before adding a command.
 pub mod commands;
 
+mod elevation;
 mod geolocation;
 pub mod hostlog;
 mod ipc;
@@ -87,6 +88,7 @@ pub fn run() {
             tray::set_close_to_tray_enabled,
             platform::current_platform,
             geolocation::current_location,
+            elevation::elevated_pillar_request,
             widgets::widgets_list,
             widgets::widget_get,
             widgets::widgets_feed_latest,
