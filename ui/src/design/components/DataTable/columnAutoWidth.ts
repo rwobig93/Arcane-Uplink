@@ -254,8 +254,13 @@ export function computeColumnAutoWidth(
     if (width > contentWidth) contentWidth = width;
   }
   const rawWidth = Math.ceil(Math.max(headerWidth, contentWidth) + AUTO_WIDTH_PADDING);
-  const min = input.minSize ?? AUTO_WIDTH_MIN;
-  const max = input.maxSize ?? AUTO_WIDTH_MAX;
+  return clampColumnWidth(rawWidth, input.minSize, input.maxSize);
+}
+
+/** Clamps a raw measured width to a column's own minSize/maxSize if set, else the component-level defaults (Decision 3, 14-5) - shared by every measurement path (text-based and rendered-geometry-based) so both clamp identically. */
+function clampColumnWidth(rawWidth: number, minSize?: number, maxSize?: number): number {
+  const min = minSize ?? AUTO_WIDTH_MIN;
+  const max = maxSize ?? AUTO_WIDTH_MAX;
   return Math.min(Math.max(rawWidth, min), max);
 }
 
@@ -390,10 +395,49 @@ export function sampleRenderedCellText(
 }
 
 /**
- * Second-pass column sizing (19-4): re-measures every non-explicitly-sized column from its
- * actually-rendered cell text rather than the raw accessor value, so the "whole-row accessor plus
- * custom JSX cell" pattern (`stringifyColumnValue`'s documented gap) sizes from real content
- * instead of its header alone.
+ * Reads each rendered cell's ACTUAL LAID-OUT content width, in px, for one column - `scrollWidth`
+ * of the `.au-data-table__td-content` wrapper `DataTable.tsx` places inside every body cell
+ * (`data-column-id` mirrors `sampleRenderedCellText` above, same identity contract). Unlike that
+ * function (`textContent` run through canvas `measureText`), this captures chrome concatenated
+ * text can never see at all - a button group's own padding/border and its `gap` (20-14: multi-button
+ * action columns like AlertsList's/RulesSection's undersized exactly this way, since
+ * `AUTO_WIDTH_PADDING` only accounts for the cell's OWN padding, not a child button group's).
+ *
+ * The wrapper is `display: inline-flex; flex-shrink: 0` (dataTable.css) specifically so it never
+ * gets compressed down to its own (`overflow: hidden`) td's current width before this reads it -
+ * without that, a `flex-wrap: wrap` button row would reflow onto multiple lines inside a
+ * still-too-narrow column instead of reporting the width it would need on one line, and this
+ * function would just read back the same too-narrow number that caused the problem.
+ *
+ * jsdom performs no real layout at all (this module's canvas-measureText path above exists for
+ * exactly that reason), so `scrollWidth` is always `0` there regardless of markup/CSS - every real
+ * browser/the Tauri webview this app ships in always resolves it. A `0` reading is therefore
+ * treated as "nothing usable to measure" (skipped), never as "this column needs 0px" - the same
+ * convention `sampleRenderedCellText` uses for empty `textContent`.
+ */
+export function sampleRenderedCellWidths(
+  container: Element,
+  columnId: string,
+  sampleSize: number = AUTO_WIDTH_SAMPLE_SIZE,
+): number[] {
+  const wrappers = container.querySelectorAll<HTMLElement>(".au-data-table__td-content");
+  const widths: number[] = [];
+  for (const wrapper of wrappers) {
+    if (wrapper.dataset.columnId !== columnId) continue;
+    if (wrapper.scrollWidth > 0) widths.push(wrapper.scrollWidth);
+    if (widths.length >= sampleSize) break;
+  }
+  return widths;
+}
+
+/**
+ * Second-pass column sizing (19-4, extended 20-14): re-measures every non-explicitly-sized column
+ * from its actually-rendered cell content rather than the raw accessor value, so the "whole-row
+ * accessor plus custom JSX cell" pattern (`stringifyColumnValue`'s documented gap) sizes from real
+ * content instead of its header alone. Two independent signals are combined per column, wider wins:
+ * `sampleRenderedCellText` (`textContent` through canvas `measureText`, the 19-4 pass) and
+ * `sampleRenderedCellWidths` (real laid-out `scrollWidth`, the 20-14 pass) - the latter is what
+ * catches a multi-button action column's padding/border/gap, chrome no text measurement can see.
  *
  * `columns` here MUST be the original column defs passed to `DataTable`, not the pass-1-sized
  * `columnsWithAutoSize` - that array has `size` set on every auto-sized column by
@@ -403,10 +447,12 @@ export function sampleRenderedCellText(
  *
  * `previousSizes` (pass 1's `autoSizeById`) is merged in via `Math.max`, never replaced - a column
  * never SHRINKS between passes in the same commit. This is not just a UX nicety, it is what keeps
- * this pass from being able to feed back into itself: this module never reads a column's current
- * pixel width to decide its next one (only `textContent`, which does not depend on width at all),
- * but always taking the max is a second, independent guarantee against a rendered-then-reflowed
- * value ever being read as narrower than what already committed.
+ * this pass from being able to feed back into itself: neither signal reads a column's CURRENT
+ * pixel width to decide its next one - `textContent` never depends on width at all, and
+ * `scrollWidth` only doesn't because the wrapper it's read from is `flex-shrink: 0` (dataTable.css)
+ * specifically so it resists being compressed to the column's current (possibly too-narrow) width
+ * before this runs - but always taking the max is a second, independent guarantee against a
+ * rendered-then-reflowed value ever being read as narrower than what already committed.
  */
 export function computeDomRefinedColumnSizes<TRow>(
   columns: readonly AutoWidthColumnDef<TRow>[],
@@ -421,11 +467,22 @@ export function computeDomRefinedColumnSizes<TRow>(
     const id = resolveColumnId(column, index);
     const header = typeof column.header === "string" ? column.header.toUpperCase() : null;
     const sampleValues = sampleRenderedCellText(container, id, sampleSize);
-    const domWidth = computeColumnAutoWidth(
+    const textWidth = computeColumnAutoWidth(
       { header, sampleValues, minSize: column.minSize, maxSize: column.maxSize },
       measurers.header,
       measurers.cell,
     );
+    const renderedWidths = sampleRenderedCellWidths(container, id, sampleSize);
+    const maxRenderedWidth = renderedWidths.length > 0 ? Math.max(...renderedWidths) : 0;
+    const geometryWidth =
+      maxRenderedWidth > 0
+        ? clampColumnWidth(
+            Math.ceil(maxRenderedWidth + AUTO_WIDTH_PADDING),
+            column.minSize,
+            column.maxSize,
+          )
+        : 0;
+    const domWidth = Math.max(textWidth, geometryWidth);
     const previous = previousSizes[id];
     sizes[id] = previous === undefined ? domWidth : Math.max(previous, domWidth);
   });

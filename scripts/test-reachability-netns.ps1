@@ -15,7 +15,7 @@
 	.\scripts\test-reachability-netns.ps1 -Scenario iptables-drop-hop3, silent-hop2
 .NOTES
 	Author: Rick Wobig
-	Source: https://github.com/rickwobig/arcane-uplink
+	Source: https://gitlab.wobig.tech/applications/arcane-uplink
 #>
 [CmdletBinding()]
 param(

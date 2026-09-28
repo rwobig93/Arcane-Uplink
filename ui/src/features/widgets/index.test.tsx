@@ -71,8 +71,11 @@ describe("WidgetsPage", () => {
     const [, args] = calls.find(([cmd]) => cmd === "widgets_add")!;
     // 940, not 720: the full strip's `defaultSize` was raised to its
     // tile-count-derived `minSize` (9-9), then again to 940 by 17-7's wider
-    // per-tile floor, so a new widget never starts below it.
-    expect(args).toMatchObject({ kind: "full", mode: "window", width: 940, height: 110 });
+    // per-tile floor, so a new widget never starts below it. Height 48
+    // (was 110, 20-7): the new floor sits a full tile's compact
+    // side-by-side layout height below `tiles.css`'s 68px threshold, so a
+    // brand-new full-strip widget starts in the slim layout already.
+    expect(args).toMatchObject({ kind: "full", mode: "window", width: 940, height: 48 });
   });
 
   it("lists widgets with the fallback note and offers on-desktop only as unavailable", async () => {

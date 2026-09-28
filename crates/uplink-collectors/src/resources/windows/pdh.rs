@@ -20,7 +20,7 @@ use windows::Win32::System::Performance::{
     PdhGetFormattedCounterValue, PdhOpenQueryW, PdhRemoveCounter, PDH_CALC_NEGATIVE_DENOMINATOR,
     PDH_CALC_NEGATIVE_TIMEBASE, PDH_CALC_NEGATIVE_VALUE, PDH_CSTATUS_INVALID_DATA,
     PDH_CSTATUS_NO_COUNTER, PDH_CSTATUS_NO_INSTANCE, PDH_CSTATUS_NO_OBJECT, PDH_FMT_COUNTERVALUE,
-    PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_INVALID_DATA, PDH_NO_DATA,
+    PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_INVALID_DATA, PDH_MORE_DATA, PDH_NO_DATA,
 };
 
 use super::dxgi::AdapterLuid;
@@ -197,11 +197,35 @@ impl PdhQuery {
 
     /// Expands a wildcard counter path (e.g. [`GPU_ENGINE_UTIL_PATH`]) into
     /// its concrete, currently-live instance paths.
+    ///
+    /// The length-probe call's status is checked, not discarded: per
+    /// Microsoft's documented contract, a zero-length input call returns
+    /// `PDH_MORE_DATA` (never `ERROR_SUCCESS`) when the object exists and has
+    /// instances to expand - that is the routine, expected status here, not
+    /// a failure. Any OTHER non-success status used to be silently read as
+    /// "zero instances" (`Ok(Vec::new())`), which made
+    /// [`sync_wildcard_counters`] treat every tracked counter for the path as
+    /// having vanished and remove it - turning one transient probe failure
+    /// into a dropped VRAM/disk-busy reading. Propagating the error instead
+    /// leaves [`sync_wildcard_counters`] short-circuiting before it touches
+    /// the counters map, so existing counters (and their difference-counter
+    /// state) survive the tick.
     pub fn expand_wildcard_path(path: &str) -> Result<Vec<String>, SourceError> {
         let wide = HSTRING::from(path);
         let mut len: u32 = 0;
         // First call (no buffer) reports the required length via `len`.
-        let _ = unsafe { PdhExpandWildCardPathW(PCWSTR::null(), &wide, None, &mut len, 0) };
+        let probe_status =
+            unsafe { PdhExpandWildCardPathW(PCWSTR::null(), &wide, None, &mut len, 0) };
+        if probe_status != PDH_MORE_DATA && probe_status != ERROR_SUCCESS.0 {
+            tracing::debug!(
+                path,
+                status = format!("0x{probe_status:08X}"),
+                "PdhExpandWildCardPathW length probe failed; keeping existing counters this tick"
+            );
+            return Err(SourceError::Unavailable(format!(
+                "PdhExpandWildCardPathW length probe failed for {path}: 0x{probe_status:08X}"
+            )));
+        }
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -215,7 +239,14 @@ impl PdhQuery {
                 0,
             )
         };
-        check(status)?;
+        if let Err(err) = check(status) {
+            tracing::debug!(
+                path,
+                status = format!("0x{status:08X}"),
+                "PdhExpandWildCardPathW expansion failed"
+            );
+            return Err(err);
+        }
         Ok(split_multi_sz(&buf))
     }
 }
@@ -710,5 +741,58 @@ mod tests {
         assert_eq!(compute_frequency_mhz(3_600, f64::NAN), None);
         assert_eq!(compute_frequency_mhz(3_600, f64::INFINITY), None);
         assert_eq!(compute_frequency_mhz(3_600, 0.0), Some(0));
+    }
+
+    /// The regression this item fixes: `expand_wildcard_path` used to
+    /// discard the length-probe call's status entirely, so a transient
+    /// failure (anything other than the documented `PDH_MORE_DATA`) read as
+    /// `len == 0` and returned `Ok(Vec::new())` - "zero instances", which
+    /// `sync_wildcard_counters` then read as every tracked instance having
+    /// vanished. A real, cheap, hardware-independent PDH session (opening a
+    /// query and probing a counter object PDH has never heard of needs no
+    /// GPU/disk/vendor - it is available on any Windows OS) proves the probe
+    /// now surfaces as `Err`, not an empty `Ok`.
+    #[test]
+    fn expand_wildcard_path_errors_on_unknown_object_rather_than_reporting_zero_instances() {
+        let result = PdhQuery::expand_wildcard_path(
+            r"\Uplink Nonexistent Counter Object 20260928(*)\Nonexistent Counter",
+        );
+        assert!(
+            result.is_err(),
+            "{result:?} should be an error, not an empty instance list"
+        );
+    }
+
+    /// `sync_wildcard_counters` must keep counters it already tracks when the
+    /// wildcard expansion for this tick fails, rather than removing every one
+    /// of them as "no longer live" - the actual defect behind the VRAM/disk-
+    /// busy sample gaps this item fixes.
+    #[test]
+    fn sync_wildcard_counters_keeps_existing_counters_when_expansion_fails() {
+        let mut query = PdhQuery::open().expect("PDH query opens with no counters");
+        // A real counter, added independently of the wildcard sync under
+        // test, stands in for state the fix must not disturb. Only its key
+        // surviving in `counters` is asserted - the handle itself is never
+        // dereferenced here.
+        let existing_counter = query
+            .add_counter(CPU_PROCESSOR_PERFORMANCE_PATH)
+            .expect("real, always-present counter adds cleanly");
+        let mut counters = HashMap::new();
+        counters.insert("existing".to_string(), existing_counter);
+
+        let result = sync_wildcard_counters(
+            &mut query,
+            &mut counters,
+            r"\Uplink Nonexistent Counter Object 20260928(*)\Nonexistent Counter",
+        );
+
+        assert!(
+            result.is_err(),
+            "expansion against an unknown counter object must fail"
+        );
+        assert!(
+            counters.contains_key("existing"),
+            "a failed expansion must not drop counters tracked before the call"
+        );
     }
 }

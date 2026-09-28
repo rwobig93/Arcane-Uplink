@@ -115,18 +115,6 @@ export function TargetManager() {
             await mutations.upsertTarget(target);
             setEditing(null);
           }}
-          /* Item 19-8: only where an in-the-moment consent flow exists
-             (Windows). On Linux `elevationSupported` is false, so the modal
-             never renders the affordance and the polkit prompt the
-             `Configure` tier already raises stays the only one. */
-          onElevatedSubmit={
-            mutations.elevationSupported
-              ? async (target) => {
-                  await mutations.upsertTargetElevated(target);
-                  setEditing(null);
-                }
-              : undefined
-          }
           extraFields={(values, set, errors) => (
             <CheckFields
               values={values.check}

@@ -1,17 +1,28 @@
-import { Combobox } from "../../../design";
+import { Combobox, type ComboboxOption } from "../../../design";
+import { useNetworkAppOptions } from "../hooks/useNetworkAppOptions";
+import { useReachabilityTargetOptions } from "../hooks/useReachabilityTargetOptions";
 import { useSeriesOptions } from "../hooks/useSeriesOptions";
 import { RULE_FIELD_HELP } from "../lib/fieldHelp";
 import {
   ACTIVITY_KINDS,
   COMPARISONS,
   INSTALL_CHANGE_KINDS,
+  INSTALL_EXCLUSION_FIELDS,
+  NETWORK_EXCLUSION_FIELDS,
+  PACKAGE_SOURCE_KINDS,
   REACHABILITY_EVENT_KINDS,
   msFromSeconds,
+  optionValueToPackageSourceKind,
+  packageSourceKindToOptionValue,
   secondsFromMs,
   type RuleKind,
 } from "../lib/ruleKinds";
 import type { RuleValidationErrors } from "../lib/ruleValidation";
+import { ExclusionsEditor } from "./ExclusionsEditor";
 import { FieldHelp } from "./FieldHelp";
+
+const ANY_TARGET_OPTION: ComboboxOption = { value: "", label: "Any target" };
+const ANY_APP_OPTION: ComboboxOption = { value: "", label: "Any app" };
 
 export interface RuleKindFieldsProps {
   kind: RuleKind;
@@ -31,10 +42,12 @@ function toggle<T>(list: T[], value: T): T[] {
  * `ActivityKind::NewAppConnection`), and `InstallChange`.
  */
 export function RuleKindFields({ kind, onChange, errors }: RuleKindFieldsProps) {
-  // Called unconditionally (Rules of Hooks) even though only the
-  // `MetricThreshold` branch below uses the result - `RuleKindFields`
-  // switches its returned JSX per variant, not its hook calls.
+  // Called unconditionally (Rules of Hooks) even though each hook's result
+  // is only used by its own branch below - `RuleKindFields` switches its
+  // returned JSX per variant, not its hook calls.
   const seriesOptions = useSeriesOptions();
+  const targetOptions = useReachabilityTargetOptions();
+  const appOptions = useNetworkAppOptions();
 
   if ("MetricThreshold" in kind) {
     const m = kind.MetricThreshold;
@@ -148,18 +161,38 @@ export function RuleKindFields({ kind, onChange, errors }: RuleKindFieldsProps) 
 
   if ("Reachability" in kind) {
     const r = kind.Reachability;
+    const knownTargets = targetOptions.data;
+    const targetId = r.target_id ?? "";
+    // `Targets` lists every configured target, but a rule can still name one
+    // that was since deleted - warn without blocking, and only once we
+    // actually have a list to check against (loading/degraded stays quiet).
+    const targetNotPresent =
+      knownTargets !== null &&
+      targetId.length > 0 &&
+      !knownTargets.some((option) => option.value === targetId);
     return (
       <div className="au-alerts__kind-fields">
         <div className="au-alerts__field">
-          <label htmlFor="rule-target-id">Target id (optional - blank means any target)</label>
-          <input
+          <label htmlFor="rule-target-id">Target</label>
+          <Combobox
             id="rule-target-id"
-            type="text"
-            value={r.target_id ?? ""}
-            onChange={(e) =>
-              onChange({ Reachability: { ...r, target_id: e.target.value.trim() || null } })
+            options={[ANY_TARGET_OPTION, ...(knownTargets ?? [])]}
+            value={targetId}
+            onChange={(value) =>
+              onChange({ Reachability: { ...r, target_id: value.trim() || null } })
             }
+            ariaLabel="Target"
+            placeholder="Any target"
+            allowCustomValue
+            loading={targetOptions.loading}
+            emptyMessage="No targets configured - entering an id is still allowed"
           />
+          {targetNotPresent && (
+            <p className="au-alerts__warning">
+              The target &quot;{targetId}&quot; is not currently configured - entering it is still
+              allowed.
+            </p>
+          )}
         </div>
         <fieldset className="au-alerts__checkbox-group">
           <legend>Reachability events</legend>
@@ -183,20 +216,38 @@ export function RuleKindFields({ kind, onChange, errors }: RuleKindFieldsProps) 
 
   if ("NetworkActivity" in kind) {
     const n = kind.NetworkActivity;
+    const knownApps = appOptions.data;
+    const appId = n.app_identity_id ?? "";
+    // `Live` only lists apps with recent traffic, so a rule can still name
+    // one that isn't currently active - warn without blocking, and only
+    // once we actually have a list to check against (loading/degraded stays
+    // quiet).
+    const appNotPresent =
+      knownApps !== null && appId.length > 0 && !knownApps.some((option) => option.value === appId);
     return (
       <div className="au-alerts__kind-fields">
         <div className="au-alerts__field">
-          <label htmlFor="rule-app-id">App identity id (optional - blank means any app)</label>
-          <input
+          <label htmlFor="rule-app-id">App</label>
+          <Combobox
             id="rule-app-id"
-            type="text"
-            value={n.app_identity_id ?? ""}
-            onChange={(e) =>
+            options={[ANY_APP_OPTION, ...(knownApps ?? [])]}
+            value={appId}
+            onChange={(value) =>
               onChange({
-                NetworkActivity: { ...n, app_identity_id: e.target.value.trim() || null },
+                NetworkActivity: { ...n, app_identity_id: value.trim() || null },
               })
             }
+            ariaLabel="App"
+            placeholder="Any app"
+            allowCustomValue
+            loading={appOptions.loading}
+            emptyMessage="No apps currently reporting - entering an id is still allowed"
           />
+          {appNotPresent && (
+            <p className="au-alerts__warning">
+              The app &quot;{appId}&quot; is not currently reporting - entering it is still allowed.
+            </p>
+          )}
         </div>
         <fieldset className="au-alerts__checkbox-group">
           <legend>Network activity events</legend>
@@ -214,13 +265,46 @@ export function RuleKindFields({ kind, onChange, errors }: RuleKindFieldsProps) 
           ))}
         </fieldset>
         {errors.kinds && <p className="au-alerts__error">{errors.kinds}</p>}
+        <ExclusionsEditor
+          legend="Exclusions"
+          exclude={n.exclude}
+          fields={NETWORK_EXCLUSION_FIELDS}
+          onChange={(exclude) => onChange({ NetworkActivity: { ...n, exclude } })}
+        />
       </div>
     );
   }
 
   const i = kind.InstallChange;
+  const sourceValue = packageSourceKindToOptionValue(i.source);
+  // A stored source that isn't one of `PACKAGE_SOURCE_KINDS` - either the
+  // open-ended `{ Other: ... }` variant or a future named variant this UI
+  // predates - still needs its own `<option>` so selecting it round-trips
+  // instead of silently falling back to "Any source".
+  const sourceIsUnknown =
+    i.source !== null && !(PACKAGE_SOURCE_KINDS as string[]).includes(sourceValue);
   return (
     <div className="au-alerts__kind-fields">
+      <div className="au-alerts__field">
+        <label htmlFor="rule-install-source">Source (optional - blank means any source)</label>
+        <select
+          id="rule-install-source"
+          value={sourceValue}
+          onChange={(e) =>
+            onChange({
+              InstallChange: { ...i, source: optionValueToPackageSourceKind(e.target.value) },
+            })
+          }
+        >
+          <option value="">Any source</option>
+          {sourceIsUnknown && <option value={sourceValue}>{sourceValue}</option>}
+          {PACKAGE_SOURCE_KINDS.map((s) => (
+            <option key={s} value={s}>
+              {s}
+            </option>
+          ))}
+        </select>
+      </div>
       <fieldset className="au-alerts__checkbox-group">
         <legend>Install events</legend>
         {INSTALL_CHANGE_KINDS.map((eventKind) => (
@@ -237,6 +321,12 @@ export function RuleKindFields({ kind, onChange, errors }: RuleKindFieldsProps) 
         ))}
       </fieldset>
       {errors.kinds && <p className="au-alerts__error">{errors.kinds}</p>}
+      <ExclusionsEditor
+        legend="Exclusions"
+        exclude={i.exclude}
+        fields={INSTALL_EXCLUSION_FIELDS}
+        onChange={(exclude) => onChange({ InstallChange: { ...i, exclude } })}
+      />
     </div>
   );
 }

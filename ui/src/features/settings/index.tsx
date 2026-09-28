@@ -5,8 +5,11 @@ import { ClearCacheSection } from "./ClearCacheSection";
 import { CloseToTraySection } from "./CloseToTraySection";
 import { HomeLocationSection } from "./HomeLocationSection";
 import { LocalApiSection } from "./LocalApiSection";
+import { LinkSpeedSection } from "./LinkSpeedSection";
 import { NetworkLiveSection } from "./NetworkLiveSection";
+import { NetworkRateUnitSection } from "./NetworkRateUnitSection";
 import { NotificationChannelsSection } from "./NotificationChannelsSection";
+import { ResourcesSection } from "./ResourcesSection";
 import { RetentionSamplingSection } from "./RetentionSamplingSection";
 import { ThemeSection } from "./ThemeSection";
 import { UpdatesSection } from "./UpdatesSection";
@@ -27,7 +30,18 @@ export default function SettingsPage() {
           { id: "general", label: "General", content: <ThemeSection /> },
           { id: "data", label: "Data", content: <RetentionSamplingSection /> },
           { id: "location", label: "Location", content: <HomeLocationSection /> },
-          { id: "network", label: "Network", content: <NetworkLiveSection /> },
+          { id: "resources", label: "Resources", content: <ResourcesSection /> },
+          {
+            id: "network",
+            label: "Network",
+            content: (
+              <div className="au-settings-stack">
+                <NetworkLiveSection />
+                <NetworkRateUnitSection />
+                <LinkSpeedSection />
+              </div>
+            ),
+          },
           { id: "notifications", label: "Notifications", content: <NotificationChannelsSection /> },
           {
             id: "agent",

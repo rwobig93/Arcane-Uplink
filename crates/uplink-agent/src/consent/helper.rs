@@ -65,6 +65,25 @@ pub enum DispatchOutcome {
     Failed(String),
 }
 
+impl DispatchOutcome {
+    /// The helper's exit code for this outcome, plus the audit line's
+    /// outcome text. Only [`Self::Performed`] maps to [`ExitCodes::OK`].
+    pub fn exit_code_and_audit_text(&self) -> (u8, String) {
+        match self {
+            Self::Performed => (ExitCodes::OK, "performed".to_string()),
+            Self::Rejected(reason) => (
+                ExitCodes::COMMAND_REJECTED,
+                format!("the agent refused it: {reason}"),
+            ),
+            Self::Unreachable(reason) => (
+                ExitCodes::AGENT_UNREACHABLE,
+                format!("the agent was unreachable: {reason}"),
+            ),
+            Self::Failed(reason) => (ExitCodes::HELPER_FAILED, format!("failed: {reason}")),
+        }
+    }
+}
+
 /// How an approved action is carried out. A seam so the helper's refusal,
 /// audit and exit-code behaviour is testable without a running agent or an
 /// elevated process.
@@ -237,20 +256,7 @@ impl<'a, D: ActionDispatch> ElevatedHelper<'a, D> {
 
         let detail = action.audit_detail();
         let outcome = self.dispatch.perform(&action);
-        let (code, text) = match &outcome {
-            DispatchOutcome::Performed => (ExitCodes::OK, "performed".to_string()),
-            DispatchOutcome::Rejected(reason) => (
-                ExitCodes::COMMAND_REJECTED,
-                format!("the agent refused it: {reason}"),
-            ),
-            DispatchOutcome::Unreachable(reason) => (
-                ExitCodes::AGENT_UNREACHABLE,
-                format!("the agent was unreachable: {reason}"),
-            ),
-            DispatchOutcome::Failed(reason) => {
-                (ExitCodes::HELPER_FAILED, format!("failed: {reason}"))
-            }
-        };
+        let (code, text) = outcome.exit_code_and_audit_text();
         self.audit.record(AuditEntry {
             pillar: action.pillar(),
             command: action.command_name(),
@@ -365,26 +371,29 @@ mod tests {
         path
     }
 
+    /// Item 20-13: the helper performs nothing. A genuine, correctly digested
+    /// `UpsertTarget` request - the one command it used to perform - is
+    /// consumed (it was recognised as the approved file) and then refused by
+    /// the empty allow-list, without the dispatcher ever being reached.
     #[test]
-    fn an_approved_request_is_performed_once_and_the_file_is_consumed() {
+    fn a_genuine_request_is_consumed_and_refused_and_nothing_is_performed() {
         let temp = tempfile::tempdir().expect("temp dir");
         let audit = ConsentAudit::at(temp.path());
-        let dispatch = RecordingDispatch::with(DispatchOutcome::Performed);
+        let dispatch = RecordingDispatch::default(); // panics if reached
         let bytes = upsert_request();
         let path = write(temp.path(), &bytes);
 
         let code =
             ElevatedHelper::new(&audit, &dispatch, || Ok(true), NOW).run(&path, &digest_of(&bytes));
 
-        assert_eq!(code, ExitCodes::OK);
-        assert_eq!(dispatch.seen.borrow().len(), 1);
+        assert_eq!(code, ExitCodes::REQUEST_REFUSED);
+        assert!(dispatch.seen.borrow().is_empty());
         assert!(!path.exists(), "the single-use request file must be gone");
         let log = std::fs::read_to_string(audit.path()).expect("audit");
-        assert!(log.contains(r#"command="UpsertTarget""#), "{log}");
-        assert!(log.contains(r#"outcome="performed""#), "{log}");
+        assert!(log.contains("allow-list"), "{log}");
+        assert!(!log.contains(r#"outcome="performed""#), "{log}");
 
-        // Exactly once: the approval cannot be replayed, because there is
-        // nothing left to replay it from.
+        // And a second run over the same arguments has nothing to act on.
         let again = RecordingDispatch::with(DispatchOutcome::Performed);
         assert_eq!(
             ElevatedHelper::new(&audit, &again, || Ok(true), NOW).run(&path, &digest_of(&bytes)),
@@ -553,11 +562,10 @@ mod tests {
         assert!(log.contains("allow-list"), "{log}");
     }
 
+    /// Exercised on the mapping directly: with an empty allow-list no request
+    /// reaches the dispatcher end to end (item 20-13).
     #[test]
     fn agent_outcomes_map_to_distinct_exit_codes() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let audit = ConsentAudit::at(temp.path());
-        let bytes = upsert_request();
         for (outcome, expected) in [
             (DispatchOutcome::Performed, ExitCodes::OK),
             (
@@ -573,12 +581,10 @@ mod tests {
                 ExitCodes::HELPER_FAILED,
             ),
         ] {
-            let dispatch = RecordingDispatch::with(outcome);
-            let path = write(temp.path(), &bytes);
             assert_eq!(
-                ElevatedHelper::new(&audit, &dispatch, || Ok(true), NOW)
-                    .run(&path, &digest_of(&bytes)),
-                expected
+                outcome.exit_code_and_audit_text().0,
+                expected,
+                "{outcome:?}"
             );
         }
     }

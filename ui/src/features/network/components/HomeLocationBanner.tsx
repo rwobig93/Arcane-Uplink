@@ -20,6 +20,7 @@ import { HomeLocationForm } from "./HomeLocationForm";
 export function HomeLocationBanner() {
   const {
     homeLocation,
+    hydrated,
     bannerIgnored,
     ignoreBanner,
     setCurrentLocationFromDevice,
@@ -28,7 +29,12 @@ export function HomeLocationBanner() {
     error,
   } = useHomeLocation();
 
-  if (homeLocation || bannerIgnored) return null;
+  // `homeLocation` reads `null` both before the persisted store has
+  // rehydrated and once it has and genuinely found nothing (`useHomeLocation`
+  // above) - deciding "no home location" on the former would show this
+  // prompt every startup even when one was already saved (this item's
+  // Outcome notes).
+  if (!hydrated || homeLocation || bannerIgnored) return null;
 
   return (
     <Panel title="No home location set" className="au-network__home-banner">

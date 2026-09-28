@@ -1,5 +1,6 @@
 import type { generated, PillarState } from "../../../app/ipc/pillars";
 import type { StatCardStatus } from "../../../design";
+import { currentNetworkRateUnit, formatNetworkRate } from "../../../lib/networkRate";
 import { cpuPercent, memoryPercent } from "../../resources/lib/overviewMetrics";
 
 type ResourceSnapshot = generated.resources.ResourceSnapshot;
@@ -81,10 +82,13 @@ export function memoryTile(state: PillarState<ResourceSnapshot>): TileView {
   };
 }
 
+/**
+ * Item 20-5: reads the network rate unit preference from `uiStore` on every call (rather than a
+ * hook) since this is a plain formatter, not a component - see `currentNetworkRateUnit`'s doc for
+ * why that still reflects a changed setting without restart.
+ */
 function formatRate(bytesPerSec: number): string {
-  if (bytesPerSec < 1024) return `${bytesPerSec.toFixed(0)} B/s`;
-  if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
-  return `${(bytesPerSec / 1024 / 1024).toFixed(1)} MB/s`;
+  return formatNetworkRate(bytesPerSec, currentNetworkRateUnit());
 }
 
 /**

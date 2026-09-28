@@ -30,11 +30,14 @@ function formatMs(value: number | null): string {
 const columnHelper = createDataTableColumnHelper<HopStat>();
 
 /**
- * mtr-style live hop table (plan step 5): hop, host, ASN, loss %, sent,
- * last/avg/best(min)/worst(max)/stdev(jitter) latency. Unknown values (no
- * reply at this ttl, a stat not yet computed, or a hop read back from the
- * store, which has no column for the discrete last RTT) render as
- * "unknown", never `0`.
+ * mtr-style hop table (plan step 5): hop, host, ASN, loss %, sent,
+ * last/avg/best(min)/worst(max)/stdev(jitter) latency. `hops` is the
+ * caller's rolling per-hop window (`useRollingHops`, item 2-11) so a single
+ * noisy run does not dominate the display; falls back to the latest run's
+ * own hops until that window has accumulated. Unknown values (no reply at
+ * this ttl, a stat not yet computed, or a hop read back from the store,
+ * which has no column for the discrete last RTT) render as "unknown", never
+ * `0`.
  */
 export function HopTable({ hops, blamedTtl = null, blamedAddress = null }: HopTableProps) {
   const columns = [

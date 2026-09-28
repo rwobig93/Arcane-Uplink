@@ -19,7 +19,7 @@
 ### Clone and install
 
 ```powershell
-git clone https://github.com/rickwobig/arcane-uplink.git
+git clone https://gitlab.wobig.tech/applications/arcane-uplink.git
 cd arcane-uplink
 pnpm -C ui install --frozen-lockfile
 ```

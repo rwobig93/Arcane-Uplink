@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { elevationGuidance, supportsInlineElevation } from "./elevation";
+import { elevationGuidance } from "./elevation";
 
 /**
  * Item 19-5: `ConsentGate::check` (`crates/uplink-collectors/src/reachability/
@@ -25,60 +25,30 @@ describe("elevationGuidance", () => {
     // deliberately); what must never reappear is telling the user to do it.
     expect(message).not.toMatch(/run arcane uplink's agent as an administrator/i);
     expect(message).not.toMatch(/already runs elevated/i);
-  });
-
-  it("still explains the requirement is deliberate, not a bug", () => {
-    const message = elevationGuidance("windows");
-    expect(message).toMatch(/send or probe/i);
-  });
-});
-
-/**
- * Item 19-8. The who/why half of the copy is unchanged; only the "what do I
- * do now" half moves, and only where an in-the-moment consent flow actually
- * exists. Every other caller - every other pillar, and every non-Windows
- * platform - keeps 19-5's instruction, because relaunching elevated really is
- * their only route.
- */
-describe("elevationGuidance with in-the-moment consent (19-8)", () => {
-  it("offers the one-action prompt on Windows when the caller has one", () => {
-    const message = elevationGuidance("windows", { inlineConsentAvailable: true });
-    expect(message).toMatch(/approve just this one action now/i);
-    // The relaunch route is still named, because one prompt per action is the
-    // wrong trade for someone about to make several changes.
-    expect(message).toMatch(/Run as administrator/);
-    // And the correction 19-5 made is untouched.
-    expect(message).toMatch(/send or probe/i);
-    expect(message).not.toMatch(/run arcane uplink's agent as an administrator/i);
-  });
-
-  it("keeps the relaunch instruction for callers with no in-app path", () => {
-    const message = elevationGuidance("windows");
-    expect(message).not.toMatch(/approve just this one action now/i);
     expect(message).toMatch(/Close Arcane Uplink/);
   });
 
-  it("never mentions an in-app prompt on a non-Windows platform", () => {
-    for (const platform of ["linux", "macos", "unknown"] as const) {
-      const message = elevationGuidance(platform, { inlineConsentAvailable: true });
-      expect(message).not.toMatch(/approve just this one action/i);
-      expect(message).not.toMatch(/Windows/);
+  /**
+   * Item 20-13: only machine-wide changes (local API, auto-update) still need
+   * elevation on Windows, so the copy must not claim the refusal is about
+   * sending or probing - those actions no longer reach this path.
+   */
+  it("explains the requirement as a machine-wide change, not a send or probe", () => {
+    const message = elevationGuidance("windows");
+    expect(message).toMatch(/machine-wide setting/i);
+    expect(message).not.toMatch(/send or probe/i);
+  });
+
+  /** Item 20-13 removed the in-the-moment consent flow along with its copy. */
+  it("never offers an in-app prompt", () => {
+    for (const platform of ["windows", "linux", "macos", "unknown"] as const) {
+      expect(elevationGuidance(platform)).not.toMatch(/approve just this one action/i);
     }
   });
-});
 
-/**
- * Platform scope. `ConsentGate::check` allows a Unix peer unconditionally
- * because the `Configure` tier already cost a polkit `auth_admin` check for
- * the same command, so adding a second, Windows-shaped prompt on Linux would
- * re-introduce the asymmetry review finding F4 closed - in the other
- * direction.
- */
-describe("supportsInlineElevation", () => {
-  it("is Windows-only", () => {
-    expect(supportsInlineElevation("windows")).toBe(true);
-    expect(supportsInlineElevation("linux")).toBe(false);
-    expect(supportsInlineElevation("macos")).toBe(false);
-    expect(supportsInlineElevation("unknown")).toBe(false);
+  it("points Linux at polkit, never at Windows", () => {
+    const message = elevationGuidance("linux");
+    expect(message).toMatch(/polkit/);
+    expect(message).not.toMatch(/Windows/);
   });
 });

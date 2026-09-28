@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { generated } from "../../../app/ipc/pillars";
-import { CPU_CORES_SUBGROUP_ID, groupSeries } from "./seriesGroups";
+import { CPU_CORES_SUBGROUP_ID, groupSeries, isNetworkRateMetric } from "./seriesGroups";
 
 type SeriesDescriptor = generated.resources.SeriesDescriptor;
 
@@ -71,5 +71,26 @@ describe("groupSeries", () => {
     const groups = groupSeries([descriptor("CpuTotalPct")]);
     const cpu = groups.find((g) => g.id === "cpu");
     expect(cpu?.subgroup).toBeNull();
+  });
+});
+
+describe("isNetworkRateMetric", () => {
+  it("is true for both network rate metrics", () => {
+    expect(isNetworkRateMetric("NetRxBps")).toBe(true);
+    expect(isNetworkRateMetric("NetTxBps")).toBe(true);
+  });
+
+  it("is false for disk throughput, which shares the bytes/s unit but is not network (20-5: disk stays bytes)", () => {
+    expect(isNetworkRateMetric("DiskReadBps")).toBe(false);
+    expect(isNetworkRateMetric("DiskWriteBps")).toBe(false);
+  });
+
+  it("is false for NetworkUtilPct, which groups under Network but is already a percent, not a bytes/s rate (20-2 regression)", () => {
+    expect(isNetworkRateMetric("NetworkUtilPct")).toBe(false);
+  });
+
+  it("is false for every other metric", () => {
+    expect(isNetworkRateMetric("CpuTotalPct")).toBe(false);
+    expect(isNetworkRateMetric("MemoryUsedBytes")).toBe(false);
   });
 });

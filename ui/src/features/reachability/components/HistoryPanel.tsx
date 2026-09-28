@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import type uPlot from "uplot";
 
-import { EmptyState, ExportButtons, Panel, RangePicker, TimeSeries } from "../../../design";
+import {
+  Combobox,
+  EmptyState,
+  ExportButtons,
+  Panel,
+  RangePicker,
+  TimeSeries,
+} from "../../../design";
 import type { generated } from "../../../app/ipc/pillars";
 import { useLatencyHistory } from "../hooks/useLatencyHistory";
 import { useRunsHistory } from "../hooks/useRunsHistory";
@@ -13,13 +20,13 @@ import {
 } from "../lib/runsHistory";
 import { HISTORY_RANGE_IDS, HISTORY_RANGE_LABELS, type HistoryRangeId } from "../lib/timeRanges";
 
-type HopStat = generated.reachability.HopStat;
+type TargetStatus = generated.reachability.TargetStatus;
 
 export interface HistoryPanelProps {
-  targetId: string;
-  targetLabel: string;
-  /** Latest known hops, used to populate the per-hop selector. */
-  latestHops: HopStat[];
+  targets: TargetStatus[];
+  /** Shared with the Status tab - `null` when nothing has been picked there yet. */
+  selectedTargetId: string | null;
+  onSelectTarget: (targetId: string) => void;
 }
 
 function toAlignedData(points: { ts_unix_ms: number; value: number }[]): uPlot.AlignedData {
@@ -32,8 +39,14 @@ function toAlignedData(points: { ts_unix_ms: number; value: number }[]): uPlot.A
  * loss % and per-hop series are reshaped from `ReadCommand::Runs` since
  * there is no dedicated history read command for them (see
  * `lib/runsHistory.ts`).
+ *
+ * Item 20-10: owns its own target selector (defaulting to the first target
+ * when `selectedTargetId` is `null`, exactly like the Status/Path & hops
+ * tabs) so switching targets doesn't require a trip back to Status.
  */
-export function HistoryPanel({ targetId, targetLabel, latestHops }: HistoryPanelProps) {
+export function HistoryPanel({ targets, selectedTargetId, onSelectTarget }: HistoryPanelProps) {
+  const selected = targets.find((t) => t.target.id === selectedTargetId) ?? targets[0] ?? null;
+
   const [range, setRange] = useState<HistoryRangeId>("1h");
   const [selectedHopKey, setSelectedHopKey] = useState<string>("");
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -49,6 +62,13 @@ export function HistoryPanel({ targetId, targetLabel, latestHops }: HistoryPanel
     return () => ro.disconnect();
   }, []);
 
+  const targetId = selected?.target.id ?? "";
+  const targetLabel = selected?.target.name ?? "";
+  const latestHops = selected?.last_run?.hops ?? [];
+
+  // Hooks run unconditionally (an empty `targetId` only happens when
+  // `targets` itself is empty, below) - the "no targets" state is handled
+  // entirely in the render output, never by skipping a hook call.
   const latency = useLatencyHistory(targetId, range, width);
   const runs = useRunsHistory(targetId, range);
 
@@ -76,6 +96,17 @@ export function HistoryPanel({ targetId, targetLabel, latestHops }: HistoryPanel
     ]);
   const historyEmpty = (latency.data ?? []).length === 0 && lossPoints.length === 0;
 
+  if (!selected) {
+    return (
+      <Panel title="History">
+        <EmptyState
+          title="No targets configured"
+          description="Add a target on the Targets tab to see its history"
+        />
+      </Panel>
+    );
+  }
+
   return (
     <Panel
       title={`History - ${targetLabel}`}
@@ -97,6 +128,17 @@ export function HistoryPanel({ targetId, targetLabel, latestHops }: HistoryPanel
         </>
       }
     >
+      <div className="au-reachability__history-target">
+        <label htmlFor="reachability-history-target">Target</label>
+        <Combobox
+          id="reachability-history-target"
+          ariaLabel="History target"
+          options={targets.map((t) => ({ value: t.target.id, label: t.target.name }))}
+          value={targetId}
+          onChange={onSelectTarget}
+        />
+      </div>
+
       <div ref={hostRef}>
         <h3>Round-trip latency</h3>
         <TimeSeries

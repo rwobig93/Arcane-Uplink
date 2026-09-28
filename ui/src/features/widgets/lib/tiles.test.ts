@@ -97,8 +97,10 @@ describe("buildTiles", () => {
     expect(tiles.find((t) => t.id === "gpu-load")?.value).toBe("55%");
     expect(tiles.find((t) => t.id === "gpu-vram")?.value).toBe("2.0 / 8.0 GiB");
     expect(tiles.find((t) => t.id === "gpu-temp")?.value).toBe("61°C");
-    expect(tiles.find((t) => t.id === "network-in")?.value).toBe("1.0 KB/s");
-    expect(tiles.find((t) => t.id === "network-out")?.value).toBe("512 B/s");
+    // Bits is the default network rate unit (20-5): 1024 B/s*8 = 8192 bits/s = 8.2 Kbps;
+    // 512 B/s*8 = 4096 bits/s = 4.1 Kbps.
+    expect(tiles.find((t) => t.id === "network-in")?.value).toBe("8.2 Kbps");
+    expect(tiles.find((t) => t.id === "network-out")?.value).toBe("4.1 Kbps");
   });
 
   it("hides GPU and drive tiles when the hardware isn't reported", () => {
@@ -195,6 +197,60 @@ describe("buildTiles", () => {
 
   it("drops unknown tile ids rather than rendering them", () => {
     expect(buildTiles(snapshot(), ["not-a-real-tile"])).toEqual([]);
+  });
+
+  // 20-8: `Tile.tsx`'s `percentYRange` reads `TileValue.isPercent`, not a "%" suffix on `value` -
+  // memory and GPU VRAM are percent-shaped (`isPercentTileId` is `true`) but format `value` as a
+  // "used / total GiB" pair, which never ends in "%". Asserting `isPercent` directly here, on the
+  // actual builder output, is what would fail if a builder stopped setting the flag (or set it from
+  // `value`'s suffix again instead of `isPercentTileId`).
+  it("sets isPercent from isPercentTileId(id), independent of how value is formatted", () => {
+    const snap = snapshot({
+      gpus: [
+        {
+          index: 0,
+          name: "GPU 0",
+          util_pct: 55,
+          memory_used_bytes: 2 * 1024 ** 3,
+          memory_total_bytes: 8 * 1024 ** 3,
+          temperature_c: 61,
+        },
+      ],
+      disks: [
+        {
+          name: "C:",
+          mount_point: "C:\\",
+          total_bytes: 100,
+          used_bytes: 25,
+          read_bps: null,
+          write_bps: null,
+          smart: null,
+          busy_pct: 12,
+        },
+      ],
+    });
+    const tiles = buildTiles(snap, [
+      "cpu-load",
+      "cpu-temp",
+      "memory",
+      "gpu-load",
+      "gpu-vram",
+      "gpu-temp",
+      "network-in",
+      "network-out",
+      diskTileId("C:"),
+      diskBusyTileId("C:"),
+    ]);
+    for (const tile of tiles) {
+      expect(tile.isPercent).toBe(isPercentTileId(tile.id));
+    }
+    // Pin the two cases the plan item exists for: percent-shaped, non-"%" display value.
+    const memory = tiles.find((t) => t.id === "memory");
+    const vram = tiles.find((t) => t.id === "gpu-vram");
+    expect(memory?.value.endsWith("%")).toBe(false);
+    expect(memory?.isPercent).toBe(true);
+    expect(vram?.value.endsWith("%")).toBe(false);
+    expect(vram?.isPercent).toBe(true);
   });
 });
 

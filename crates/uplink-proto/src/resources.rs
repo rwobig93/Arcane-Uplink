@@ -5,6 +5,8 @@
 //! groups are unavailable in the current privilege mode/hardware so it can
 //! show a degraded banner instead of empty charts.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
@@ -21,6 +23,22 @@ pub const MIN_SAMPLE_INTERVAL_MS: u32 = 250;
 
 /// Upper bound on processes returned by [`ReadCommand::Processes`].
 pub const MAX_PROCESS_LIMIT: u32 = 1_000;
+
+/// Link speed assumed for an interface that neither reports one nor has a
+/// [`ResourceSettings::link_speed_overrides`] entry: 1 Gbps, in bits/s.
+pub const DEFAULT_LINK_SPEED_BPS: u64 = 1_000_000_000;
+
+/// Largest accepted link speed override, in bits/s (1 Pbps). Well above any
+/// real link, and below 2^53 so the value survives the UI's JS `number`.
+pub const MAX_LINK_SPEED_OVERRIDE_BPS: u64 = 1_000_000_000_000_000;
+
+/// Upper bound on [`ResourceSettings::link_speed_overrides`] entries, so a
+/// Configure-tier caller cannot grow the stored settings without limit.
+pub const MAX_LINK_SPEED_OVERRIDES: usize = 256;
+
+/// Upper bound on an interface id's length in a link speed override. Windows
+/// interface aliases are at most 256 UTF-16 units; Linux names are 15 bytes.
+pub const MAX_INTERFACE_ID_LEN: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
@@ -129,6 +147,11 @@ pub enum ResourceMetric {
     /// ResourceMetric` keeps a hand-maintained `ALL` array that must list
     /// every variant or history reads of this series fail at query time.
     DiskBusyPct,
+    /// Primary interface link utilisation percent, 0-100:
+    /// `(rx_bps + tx_bps) * 8 / effective link speed * 100`, clamped. One
+    /// series with no instance (see [`InterfaceStats::link_util_pct`]).
+    /// Appended last for the same reason as `DiskBusyPct`.
+    NetworkUtilPct,
 }
 
 impl ResourceMetric {
@@ -152,6 +175,7 @@ impl ResourceMetric {
             ResourceMetric::PressureIoSomeAvg10 => "pressure.io_some_avg10",
             ResourceMetric::TemperatureCelsius => "sensor.temperature_c",
             ResourceMetric::DiskBusyPct => "disk.busy_pct",
+            ResourceMetric::NetworkUtilPct => "network.util_pct",
         }
     }
 
@@ -163,7 +187,8 @@ impl ResourceMetric {
             | ResourceMetric::PressureCpuSomeAvg10
             | ResourceMetric::PressureMemorySomeAvg10
             | ResourceMetric::PressureIoSomeAvg10
-            | ResourceMetric::DiskBusyPct => "percent",
+            | ResourceMetric::DiskBusyPct
+            | ResourceMetric::NetworkUtilPct => "percent",
             ResourceMetric::CpuFrequencyMhz => "MHz",
             ResourceMetric::MemoryUsedBytes
             | ResourceMetric::SwapUsedBytes
@@ -319,6 +344,13 @@ pub struct DiskStats {
     #[serde(default)]
     #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
     pub busy_pct: Option<f64>,
+    /// Whether this is the system disk: the `%SystemDrive%` volume on
+    /// Windows, the disk mounted at `/` on Linux. At most one disk per
+    /// snapshot carries `true`. Appended with `#[serde(default)]` like
+    /// `busy_pct`, so an older payload decodes as `false`.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(as = "Option<bool>", optional))]
+    pub is_system: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,11 +366,95 @@ pub enum SmartHealth {
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct InterfaceStats {
+    /// Interface id: the Windows interface alias (e.g. `Ethernet`) or the
+    /// Linux kernel name (e.g. `eth0`). Both are stable across reboots, so
+    /// this is also the key of [`ResourceSettings::link_speed_overrides`].
     pub name: String,
     pub rx_bps: Option<f64>,
     pub tx_bps: Option<f64>,
     pub rx_total_bytes: u64,
     pub tx_total_bytes: u64,
+    /// Link speed the OS reports, in bits/s. `None` when the adapter reports
+    /// none (virtual adapters, a down link, or a failed read) - never `0`.
+    ///
+    /// This and the fields below are appended with `#[serde(default)]` so a
+    /// payload from an agent that predates them still decodes.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
+    pub link_speed_bps: Option<u64>,
+    /// Whether this interface carries the default route (IPv4, lowest metric
+    /// wins; IPv6 default route as the fallback). At most one per snapshot.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(as = "Option<bool>", optional))]
+    pub is_primary: bool,
+    /// The speed utilisation is measured against, and where it came from.
+    /// `None` only from an agent that predates this field.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
+    pub effective_link_speed: Option<EffectiveLinkSpeed>,
+}
+
+impl InterfaceStats {
+    /// Link utilisation percent: `(rx_bps + tx_bps) * 8 / effective speed *
+    /// 100`, clamped to 0-100. `None` until both rates exist (first sample),
+    /// never a fabricated `0`. A missing `effective_link_speed` (an older
+    /// agent's payload) is measured against [`DEFAULT_LINK_SPEED_BPS`].
+    pub fn link_util_pct(&self) -> Option<f64> {
+        let bytes_per_sec = self.rx_bps? + self.tx_bps?;
+        let speed_bps = self
+            .effective_link_speed
+            .map_or(DEFAULT_LINK_SPEED_BPS, |speed| speed.bps)
+            .max(1);
+        let pct = bytes_per_sec * 8.0 / speed_bps as f64 * 100.0;
+        pct.is_finite().then(|| pct.clamp(0.0, 100.0))
+    }
+}
+
+/// Where [`EffectiveLinkSpeed::bps`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
+pub enum LinkSpeedSource {
+    /// A [`ResourceSettings::link_speed_overrides`] entry.
+    Override,
+    /// The speed the OS reports for the adapter.
+    Reported,
+    /// Neither: [`DEFAULT_LINK_SPEED_BPS`].
+    Default,
+}
+
+/// The link speed an interface's utilisation is measured against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
+pub struct EffectiveLinkSpeed {
+    /// Bits per second, never `0`.
+    pub bps: u64,
+    pub source: LinkSpeedSource,
+}
+
+impl EffectiveLinkSpeed {
+    /// Precedence: a positive override, then a positive reported speed, then
+    /// [`DEFAULT_LINK_SPEED_BPS`]. A `0` from either is treated as absent, so
+    /// the result is always a usable divisor.
+    pub fn resolve(override_bps: Option<u64>, reported_bps: Option<u64>) -> Self {
+        if let Some(bps) = override_bps.filter(|bps| *bps > 0) {
+            return Self {
+                bps,
+                source: LinkSpeedSource::Override,
+            };
+        }
+        if let Some(bps) = reported_bps.filter(|bps| *bps > 0) {
+            return Self {
+                bps,
+                source: LinkSpeedSource::Reported,
+            };
+        }
+        Self {
+            bps: DEFAULT_LINK_SPEED_BPS,
+            source: LinkSpeedSource::Default,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -407,7 +523,7 @@ pub struct TemperatureReading {
     pub celsius: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 #[serde(default)]
@@ -418,6 +534,18 @@ pub struct ResourceSettings {
     pub gpu_enabled: bool,
     /// Privileged-only; ignored in degraded mode.
     pub smart_enabled: bool,
+    /// Per-interface link speed in bits/s, keyed by interface id
+    /// ([`InterfaceStats::name`]). Wins over the reported speed; see
+    /// [`EffectiveLinkSpeed::resolve`]. An entry for an interface that is not
+    /// currently present is kept, not pruned - it applies again when the
+    /// interface returns. Checked by [`ResourceSettings::validate`].
+    /// Appended; the struct-level `#[serde(default)]` decodes settings saved
+    /// before it existed as "no overrides".
+    #[cfg_attr(
+        feature = "ts-export",
+        ts(as = "Option<BTreeMap<String, u64>>", optional)
+    )]
+    pub link_speed_overrides: BTreeMap<String, u64>,
 }
 
 impl Default for ResourceSettings {
@@ -428,7 +556,41 @@ impl Default for ResourceSettings {
             top_n_processes: 10,
             gpu_enabled: true,
             smart_enabled: false,
+            link_speed_overrides: BTreeMap::new(),
         }
+    }
+}
+
+impl ResourceSettings {
+    /// The override for interface `id`, if any.
+    pub fn link_speed_override(&self, id: &str) -> Option<u64> {
+        self.link_speed_overrides.get(id).copied()
+    }
+
+    /// Rejects settings a Configure caller must not be able to store: more
+    /// than [`MAX_LINK_SPEED_OVERRIDES`] overrides, an empty or over-long
+    /// interface id, or a speed of `0` or above
+    /// [`MAX_LINK_SPEED_OVERRIDE_BPS`]. Refused, never clamped - a silently
+    /// altered speed would mislabel the utilisation it feeds.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.link_speed_overrides.len() > MAX_LINK_SPEED_OVERRIDES {
+            return Err(format!(
+                "at most {MAX_LINK_SPEED_OVERRIDES} link speed overrides are allowed"
+            ));
+        }
+        for (id, bps) in &self.link_speed_overrides {
+            if id.trim().is_empty() || id.len() > MAX_INTERFACE_ID_LEN {
+                return Err(format!(
+                    "link speed override interface id must be 1-{MAX_INTERFACE_ID_LEN} bytes"
+                ));
+            }
+            if *bps == 0 || *bps > MAX_LINK_SPEED_OVERRIDE_BPS {
+                return Err(format!(
+                    "link speed override for '{id}' must be 1-{MAX_LINK_SPEED_OVERRIDE_BPS} bits/s"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -480,6 +642,7 @@ mod tests {
                 write_bps: None,
                 smart: Some(SmartHealth::Passed),
                 busy_pct: Some(12.5),
+                is_system: true,
             }],
             interfaces: vec![InterfaceStats {
                 name: "eth0".into(),
@@ -487,6 +650,9 @@ mod tests {
                 tx_bps: Some(3.0),
                 rx_total_bytes: 10,
                 tx_total_bytes: 20,
+                link_speed_bps: Some(2_500_000_000),
+                is_primary: true,
+                effective_link_speed: Some(EffectiveLinkSpeed::resolve(None, Some(2_500_000_000))),
             }],
             gpus: vec![],
             top_processes: vec![ProcessStats {
@@ -547,6 +713,7 @@ mod tests {
             }),
             Command::Read(ReadCommand::Settings),
             Command::Configure(ConfigureCommand::SetSettings(ResourceSettings::default())),
+            Command::Configure(ConfigureCommand::SetSettings(settings_with_overrides())),
         ] {
             assert_round_trip(&command);
         }
@@ -635,6 +802,178 @@ mod tests {
         assert_eq!(
             SeriesKey::new(ResourceMetric::DiskBusyPct, Some("C:".into())).series_name(),
             "resources.disk.busy_pct[C:]"
+        );
+    }
+
+    fn settings_with_overrides() -> ResourceSettings {
+        ResourceSettings {
+            link_speed_overrides: BTreeMap::from([
+                ("Ethernet".to_string(), 2_500_000_000),
+                ("wlan0".to_string(), 866_000_000),
+            ]),
+            ..ResourceSettings::default()
+        }
+    }
+
+    #[test]
+    fn effective_link_speed_prefers_override_then_reported_then_default() {
+        assert_eq!(
+            EffectiveLinkSpeed::resolve(Some(10_000_000_000), Some(1_000_000_000)),
+            EffectiveLinkSpeed {
+                bps: 10_000_000_000,
+                source: LinkSpeedSource::Override
+            }
+        );
+        assert_eq!(
+            EffectiveLinkSpeed::resolve(None, Some(2_500_000_000)),
+            EffectiveLinkSpeed {
+                bps: 2_500_000_000,
+                source: LinkSpeedSource::Reported
+            }
+        );
+        assert_eq!(
+            EffectiveLinkSpeed::resolve(None, None),
+            EffectiveLinkSpeed {
+                bps: DEFAULT_LINK_SPEED_BPS,
+                source: LinkSpeedSource::Default
+            }
+        );
+        // A zero from either side is absent, never a divisor.
+        assert_eq!(
+            EffectiveLinkSpeed::resolve(Some(0), Some(0)).source,
+            LinkSpeedSource::Default
+        );
+        assert_eq!(
+            EffectiveLinkSpeed::resolve(Some(0), Some(100_000_000)).source,
+            LinkSpeedSource::Reported
+        );
+    }
+
+    fn iface(rx: Option<f64>, tx: Option<f64>, speed: Option<u64>) -> InterfaceStats {
+        InterfaceStats {
+            name: "eth0".into(),
+            rx_bps: rx,
+            tx_bps: tx,
+            rx_total_bytes: 0,
+            tx_total_bytes: 0,
+            link_speed_bps: speed,
+            is_primary: true,
+            effective_link_speed: Some(EffectiveLinkSpeed::resolve(None, speed)),
+        }
+    }
+
+    #[test]
+    fn link_utilisation_is_bits_over_effective_speed_clamped_at_100() {
+        // 12.5 MB/s rx + 12.5 MB/s tx = 200 Mbit/s of 1 Gbit/s.
+        let pct = iface(Some(12_500_000.0), Some(12_500_000.0), Some(1_000_000_000))
+            .link_util_pct()
+            .unwrap();
+        assert!((pct - 20.0).abs() < 1e-9, "{pct}");
+        // Full duplex saturation sums past the link speed: clamped.
+        let saturated = iface(
+            Some(125_000_000.0),
+            Some(125_000_000.0),
+            Some(1_000_000_000),
+        );
+        assert_eq!(saturated.link_util_pct(), Some(100.0));
+        // No speed reported: measured against the 1 Gbps default.
+        let defaulted = iface(Some(62_500_000.0), Some(0.0), None);
+        assert_eq!(defaulted.link_util_pct(), Some(50.0));
+        // First sample (no rates yet) is unknown, never 0.
+        assert_eq!(iface(None, None, Some(1_000_000_000)).link_util_pct(), None);
+    }
+
+    /// Payloads from an agent that predates link speed decode with unknown
+    /// speed, no primary and no system disk - never a fabricated value.
+    #[test]
+    fn legacy_interface_and_disk_stats_decode_without_the_new_fields() {
+        let interface: InterfaceStats = serde_json::from_value(serde_json::json!({
+            "name": "eth0",
+            "rx_bps": 1.0,
+            "tx_bps": 2.0,
+            "rx_total_bytes": 3,
+            "tx_total_bytes": 4,
+        }))
+        .unwrap();
+        assert_eq!(interface.link_speed_bps, None);
+        assert!(!interface.is_primary);
+        assert_eq!(interface.effective_link_speed, None);
+
+        let disk: DiskStats = serde_json::from_value(serde_json::json!({
+            "name": "nvme0n1",
+            "mount_point": "/",
+            "total_bytes": 100,
+            "used_bytes": 50,
+            "read_bps": null,
+            "write_bps": null,
+            "smart": null,
+        }))
+        .unwrap();
+        assert!(!disk.is_system);
+    }
+
+    /// Settings saved before `link_speed_overrides` existed (MessagePack,
+    /// field-name-keyed like the settings store writes them) still load.
+    #[test]
+    fn settings_saved_before_link_speed_overrides_decode_with_none() {
+        #[derive(Serialize)]
+        struct LegacySettings {
+            sample_interval_ms: u32,
+            process_interval_ms: u32,
+            top_n_processes: u32,
+            gpu_enabled: bool,
+            smart_enabled: bool,
+        }
+        let bytes = rmp_serde::to_vec_named(&LegacySettings {
+            sample_interval_ms: 2_000,
+            process_interval_ms: 2_000,
+            top_n_processes: 5,
+            gpu_enabled: true,
+            smart_enabled: false,
+        })
+        .unwrap();
+        let settings: ResourceSettings = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(settings.sample_interval_ms, 2_000);
+        assert!(settings.link_speed_overrides.is_empty());
+    }
+
+    #[test]
+    fn link_speed_override_validation_refuses_rather_than_clamps() {
+        assert!(ResourceSettings::default().validate().is_ok());
+        assert!(settings_with_overrides().validate().is_ok());
+        let with = |id: &str, bps: u64| ResourceSettings {
+            link_speed_overrides: BTreeMap::from([(id.to_string(), bps)]),
+            ..ResourceSettings::default()
+        };
+        assert!(with("eth0", 0).validate().is_err());
+        assert!(with("eth0", MAX_LINK_SPEED_OVERRIDE_BPS + 1)
+            .validate()
+            .is_err());
+        assert!(with("eth0", MAX_LINK_SPEED_OVERRIDE_BPS).validate().is_ok());
+        assert!(with(" ", 1_000).validate().is_err());
+        assert!(with(&"x".repeat(MAX_INTERFACE_ID_LEN + 1), 1_000)
+            .validate()
+            .is_err());
+        let too_many = ResourceSettings {
+            link_speed_overrides: (0..=MAX_LINK_SPEED_OVERRIDES)
+                .map(|i| (format!("if{i}"), 1_000))
+                .collect(),
+            ..ResourceSettings::default()
+        };
+        assert!(too_many.validate().is_err());
+    }
+
+    #[test]
+    fn network_utilisation_has_a_stable_series_name_and_unit() {
+        assert_eq!(ResourceMetric::NetworkUtilPct.name(), "network.util_pct");
+        assert_eq!(ResourceMetric::NetworkUtilPct.unit(), "percent");
+        assert_eq!(
+            SeriesKey::new(ResourceMetric::NetworkUtilPct, None).series_name(),
+            "resources.network.util_pct"
+        );
+        assert_eq!(
+            SeriesKey::new(ResourceMetric::GpuUtilPct, None).series_name(),
+            "resources.gpu.util_pct"
         );
     }
 }

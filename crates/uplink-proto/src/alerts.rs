@@ -189,11 +189,48 @@ pub enum RuleKind {
     NetworkActivity {
         app_identity_id: Option<String>,
         kinds: Vec<ActivityKind>,
+        /// Suppresses a fire when the app's name or exe path matches any
+        /// pattern (item 20-16). Persisted before this field existed decode
+        /// as an empty list.
+        #[serde(default)]
+        exclude: Vec<ExclusionPattern>,
     },
     InstallChange {
         kinds: Vec<InstallChangeKind>,
         source: Option<PackageSourceKind>,
+        /// Suppresses a fire when the package's name or publisher matches
+        /// any pattern (item 20-16). Persisted before this field existed
+        /// decode as an empty list.
+        #[serde(default)]
+        exclude: Vec<ExclusionPattern>,
     },
+}
+
+/// Field an [`ExclusionPattern`] tests. `NetworkActivity` exclusions use
+/// `Name` (the app's display name) or `Path` (its exe path);
+/// `InstallChange` exclusions use `Name` (the package name) or `Publisher`.
+/// The agent validates on `UpsertRule` that a rule only uses the pair valid
+/// for its `RuleKind` (item 20-16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub enum ExclusionField {
+    Name,
+    Path,
+    Publisher,
+}
+
+/// One exclusion rule: `pattern` is a case-insensitive, unanchored (unless
+/// it starts with `^`/`$`) regular expression tested against `field`
+/// (decision 2026-09-28). The agent rejects an invalid pattern at
+/// `UpsertRule` rather than silently dropping it; compiled regexes are
+/// cached per rule id, never recompiled per event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
+pub struct ExclusionPattern {
+    pub field: ExclusionField,
+    pub pattern: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -576,6 +613,73 @@ mod tests {
         ] {
             assert_round_trip(&input);
         }
+    }
+
+    /// The pre-20-16 `NetworkActivity`/`InstallChange` `RuleKind` shape,
+    /// which had no `exclude` field.
+    #[derive(Serialize)]
+    enum LegacyRuleKind {
+        NetworkActivity {
+            app_identity_id: Option<String>,
+            kinds: Vec<ActivityKind>,
+        },
+        InstallChange {
+            kinds: Vec<InstallChangeKind>,
+            source: Option<PackageSourceKind>,
+        },
+    }
+
+    /// Rules persisted before item 20-16 added exclusions must still decode,
+    /// with an empty `exclude` list rather than failing to deserialise.
+    #[test]
+    fn rules_written_before_exclusions_existed_still_deserialise_with_an_empty_list() {
+        let legacy = [
+            (
+                LegacyRuleKind::NetworkActivity {
+                    app_identity_id: Some("app-1".into()),
+                    kinds: vec![ActivityKind::NewAppConnection],
+                },
+                RuleKind::NetworkActivity {
+                    app_identity_id: Some("app-1".into()),
+                    kinds: vec![ActivityKind::NewAppConnection],
+                    exclude: Vec::new(),
+                },
+            ),
+            (
+                LegacyRuleKind::InstallChange {
+                    kinds: vec![InstallChangeKind::Installed],
+                    source: None,
+                },
+                RuleKind::InstallChange {
+                    kinds: vec![InstallChangeKind::Installed],
+                    source: None,
+                    exclude: Vec::new(),
+                },
+            ),
+        ];
+        for (legacy, expected) in legacy {
+            let encoded = crate::codec::FrameCodec::encode(&legacy).expect("legacy kind encodes");
+            let decoded: RuleKind =
+                crate::codec::FrameCodec::decode(&encoded).expect("legacy kind decodes");
+            assert_eq!(decoded, expected);
+        }
+
+        assert_round_trip(&RuleKind::NetworkActivity {
+            app_identity_id: None,
+            kinds: vec![ActivityKind::NewAppConnection],
+            exclude: vec![ExclusionPattern {
+                field: ExclusionField::Path,
+                pattern: r"^C:\\Windows\\".into(),
+            }],
+        });
+        assert_round_trip(&RuleKind::InstallChange {
+            kinds: vec![InstallChangeKind::Installed],
+            source: None,
+            exclude: vec![ExclusionPattern {
+                field: ExclusionField::Publisher,
+                pattern: "Contoso".into(),
+            }],
+        });
     }
 
     /// The pre-4-11 [`ChannelKind`], which had no `*_set` flags.

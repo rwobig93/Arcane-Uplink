@@ -10,6 +10,13 @@
 //!   from the destination hop, so TCP/UDP targets get handshake/port RTTs.
 //!   (A single high-TTL round records no destination samples in trippy.)
 //! - `Tracer::run` blocks, so both operations run on the blocking pool.
+//!
+//! Windows: trippy receives on a raw ICMP socket, and Windows Defender
+//! Firewall drops inbound ICMP to a raw socket unless an inbound ICMP allow
+//! rule exists (trippy's own Windows firewall guide). `ping.exe`/`tracert`
+//! and `IcmpSendEcho2` are unaffected - the stack matches those replies
+//! itself - so on Windows this prober only carries TCP/UDP and ICMP goes
+//! through `IcmpSendEcho2` (`windows/privileged.rs`, item 20-9).
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -26,7 +33,8 @@ use crate::reachability::common::{
     HopSeries, PingOptions, PingSeries, ProbeError, Prober, ResolvedTarget, TraceOptions,
 };
 
-/// TTL used for the ping series; far beyond any real path.
+/// Shortest round trippy may run: the floor for the ping spacing, the trace
+/// round length and the per-round timeout.
 const MIN_ROUND: Duration = Duration::from_millis(100);
 
 static NEXT_TRACE_ID: AtomicU16 = AtomicU16::new(1);
@@ -127,21 +135,38 @@ fn hop_series(hop: &Hop, destination: IpAddr) -> HopSeries {
         .addrs_with_counts()
         .max_by_key(|(_, count)| **count)
         .map(|(address, _)| *address);
-    let received = hop.total_recv();
-    let sent = hop.total_sent().max(received);
-    let mut rtts_ms: Vec<Option<f64>> = hop
-        .samples()
-        .iter()
-        .take(received)
-        .map(|rtt| Some(rtt.as_secs_f64() * 1_000.0))
-        .collect();
-    rtts_ms.extend(std::iter::repeat_n(None, sent - received));
     HopSeries {
         ttl: hop.ttl(),
         address,
-        rtts_ms,
+        rtts_ms: send_order_rtts(hop.samples(), hop.total_sent(), hop.total_recv()),
         is_destination: hop.addrs().any(|address| *address == destination),
     }
+}
+
+/// Per-probe RTTs in send order from trippy's sample history.
+///
+/// trippy inserts one sample per sent probe at the *front* of the history and
+/// records a lost (awaited) or failed probe as a zero duration, so the
+/// history is newest first with placeholders interleaved. The previous
+/// reading - the first `total_recv` samples - counted a zero placeholder as a
+/// 0 ms reply and dropped real replies behind it.
+fn send_order_rtts(samples: &[Duration], sent: usize, received: usize) -> Vec<Option<f64>> {
+    let sent = sent.max(received);
+    let mut rtts_ms: Vec<Option<f64>> = Vec::with_capacity(sent);
+    // The history is capped (trippy's `max_samples`); probes older than it
+    // are unknown to us, so they count as lost rather than being invented.
+    rtts_ms.extend(std::iter::repeat_n(
+        None,
+        sent.saturating_sub(samples.len()),
+    ));
+    rtts_ms.extend(
+        samples
+            .iter()
+            .take(sent)
+            .rev()
+            .map(|rtt| (!rtt.is_zero()).then_some(rtt.as_secs_f64() * 1_000.0)),
+    );
+    rtts_ms
 }
 
 #[async_trait]
@@ -201,5 +226,40 @@ impl Prober for TrippyProber {
             .map(|hop| hop_series(hop, target.address))
             .collect();
         Ok(TtlSweep::finish(hops))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    #[test]
+    fn samples_become_send_order_with_losses_as_none() {
+        // trippy history, newest first: 10 ms, lost, 30 ms (oldest).
+        let samples = [ms(10), Duration::ZERO, ms(30)];
+        assert_eq!(
+            send_order_rtts(&samples, 3, 2),
+            vec![Some(30.0), None, Some(10.0)]
+        );
+    }
+
+    #[test]
+    fn a_newest_loss_is_not_read_as_a_zero_ms_reply() {
+        // The previous `take(received)` reading returned [0 ms, 12 ms, lost].
+        let samples = [Duration::ZERO, ms(12), ms(11)];
+        let rtts = send_order_rtts(&samples, 3, 2);
+        assert_eq!(rtts, vec![Some(11.0), Some(12.0), None]);
+        assert!(rtts.iter().flatten().all(|rtt| *rtt > 0.0));
+    }
+
+    #[test]
+    fn all_lost_and_a_history_shorter_than_sent() {
+        assert_eq!(send_order_rtts(&[Duration::ZERO; 3], 3, 0), vec![None; 3]);
+        assert_eq!(send_order_rtts(&[ms(5)], 3, 1), vec![None, None, Some(5.0)]);
+        assert!(send_order_rtts(&[], 0, 0).is_empty());
     }
 }

@@ -157,3 +157,29 @@
   border-top: 1px solid var(--au-color-border-default);
   padding-top: 10px;
 }
+
+.au-alerts__exclusions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--au-color-border-default);
+  padding: 8px;
+}
+
+.au-alerts__exclusion-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.au-alerts__exclusion-row-fields {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.au-alerts__exclusion-row-fields input[type="text"] {
+  flex: 1;
+  min-width: 160px;
+}

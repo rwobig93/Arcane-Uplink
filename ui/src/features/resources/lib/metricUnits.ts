@@ -22,6 +22,12 @@
  * reading visibly non-zero WITHOUT touching the plotted value.
  */
 
+import type { generated } from "../../../app/ipc/pillars";
+import { currentNetworkRateUnit, scaleNetworkRateSeries } from "../../../lib/networkRate";
+import { isNetworkRateMetric } from "./seriesGroups";
+
+type ResourceMetric = generated.resources.ResourceMetric;
+
 const BYTES_PER_MIB = 1024 * 1024;
 
 const BINARY_UNIT_SCALERS: Record<string, { factor: number; label: string }> = {
@@ -40,8 +46,22 @@ export interface ScaledMetricUnit {
  * map (`"%"`, `"mhz"`, `"celsius"`, `"load"`) - passes both the values and the unit through
  * unchanged. A pure unit conversion: the exact-zero case stays exact, and no other value is
  * altered from its true converted magnitude (see the 17-10 note above for why that matters).
+ *
+ * Item 20-5: `metric`, when passed, lets the Network group's two rate series (`NetRxBps`/
+ * `NetTxBps`) opt into the network rate unit preference (Mbps by default, auto-scaling; or MiB/s
+ * to match the disk series next to them) instead of this function's own fixed MiB/s scaling -
+ * `isNetworkRateMetric` is how disk throughput, sharing the same `"bytes/s"` wire unit, is told
+ * apart from network throughput. Every other metric (including disk) ignores `metric` and keeps
+ * today's behaviour exactly, so every existing 2-arg call site is unaffected.
  */
-export function scaleMetricUnit(unit: string | undefined, values: number[]): ScaledMetricUnit {
+export function scaleMetricUnit(
+  unit: string | undefined,
+  values: number[],
+  metric?: ResourceMetric,
+): ScaledMetricUnit {
+  if (metric && isNetworkRateMetric(metric)) {
+    return scaleNetworkRateSeries(currentNetworkRateUnit(), values);
+  }
   const scaler = unit ? BINARY_UNIT_SCALERS[unit] : undefined;
   if (!scaler) return { values, unit };
   return {

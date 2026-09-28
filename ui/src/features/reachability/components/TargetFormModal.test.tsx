@@ -1,18 +1,12 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
 
 import { ThemeProvider } from "../../../design";
-import type { generated } from "../../../app/ipc/pillars";
 import { TargetMutationError } from "../hooks/useTargetMutations";
 import { emptyTargetForm } from "../lib/targetForm";
 import { TargetFormModal } from "./TargetFormModal";
 
-type Target = generated.reachability.Target;
-
-function renderModal(
-  onSubmit: () => Promise<void> = async () => {},
-  onElevatedSubmit?: (target: Target) => Promise<void>,
-) {
+function renderModal(onSubmit: () => Promise<void> = async () => {}) {
   return render(
     <ThemeProvider>
       <TargetFormModal
@@ -22,27 +16,10 @@ function renderModal(
         degradedReason={null}
         onCancel={() => {}}
         onSubmit={onSubmit}
-        onElevatedSubmit={onElevatedSubmit}
       />
     </ThemeProvider>,
   );
 }
-
-/** The `PermissionDenied` rejection `ConsentGate::check` produces, as
- * `useTargetMutations` surfaces it: guidance present means "this was the
- * elevation gate". */
-function deniedByTheElevationGate() {
-  return new TargetMutationError(
-    {
-      kind: "rejected",
-      code: "PermissionDenied",
-      message:
-        "this operation makes the agent send or probe on your behalf and requires an elevated administrator token",
-    },
-    "This requires Arcane Uplink itself to be running as an administrator. You can approve just this one action now.",
-  );
-}
-
 /**
  * Verification for 14-14 (not a local fix - see plan Decisions 1-3):
  * `TargetFormModal` already correctly used the shared `<Modal>`; the bug it
@@ -124,10 +101,9 @@ describe("TargetFormModal submit errors (19-5)", () => {
             kind: "rejected",
             code: "PermissionDenied",
             message:
-              "this operation makes the agent send or probe on your behalf and requires an elevated administrator token",
+              "this operation changes a machine-wide setting of the privileged agent and requires an elevated administrator token",
           },
-          "This requires Arcane Uplink itself to be running as an administrator, not the agent. " +
-            "This is not specific to ICMP - TCP, HTTP and DNS targets are refused the same way.",
+          "This requires Arcane Uplink itself to be running as an administrator, not the agent.",
         ),
       );
     renderModal(onSubmit);
@@ -141,8 +117,6 @@ describe("TargetFormModal submit errors (19-5)", () => {
     // names the app - the defect being fixed - never the agent.
     expect(alert).toHaveTextContent(/Arcane Uplink/);
     expect(alert).not.toHaveTextContent(/run.{0,20}agent.{0,30}administrator/i);
-    // And it says this isn't an ICMP-only restriction.
-    expect(alert).toHaveTextContent(/not specific to ICMP/i);
   });
 
   it("surfaces other error kinds normally, without inventing elevation guidance", async () => {
@@ -173,131 +147,31 @@ describe("TargetFormModal submit errors (19-5)", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Save failed");
   });
-});
 
-/**
- * Item 19-8: in-the-moment elevation consent. The trigger is 19-5's typed
- * `elevationGuidance` field - "this failure was the elevation gate" - not a
- * match on the agent's error text, and the affordance exists only where the
- * platform has a consent flow (the parent passes `onElevatedSubmit` on
- * Windows only).
- */
-describe("TargetFormModal in-the-moment elevation (19-8)", () => {
-  const ELEVATE = /Approve with Windows and save/;
-
-  it("offers the elevation path only after the elevation gate refuses a save", async () => {
-    const onElevatedSubmit = vi.fn(async () => {});
-    renderModal(() => Promise.reject(deniedByTheElevationGate()), onElevatedSubmit);
-
-    // Nothing is offered up front - the user asked for a prompt only when the
-    // action requires one.
-    expect(screen.queryByRole("button", { name: ELEVATE })).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await screen.findByRole("alert");
-
-    expect(screen.getByRole("button", { name: ELEVATE })).toBeInTheDocument();
-    expect(onElevatedSubmit).not.toHaveBeenCalled();
-  });
-
-  it("does not offer it for any other failure", async () => {
-    const onElevatedSubmit = vi.fn(async () => {});
-    renderModal(
-      () =>
-        Promise.reject(
-          new TargetMutationError({ kind: "rejected", code: "BadRequest", message: "bad host" }),
+  /**
+   * Item 20-13: an interactive user is no longer refused for saving a target,
+   * so the item 19-8 in-the-moment Windows approval button is gone - even a
+   * refusal that still happens (Linux polkit, a non-interactive token) shows
+   * guidance only, never an in-app elevation affordance.
+   */
+  it("never offers an in-app Windows approval", async () => {
+    const onSubmit = () =>
+      Promise.reject(
+        new TargetMutationError(
+          {
+            kind: "rejected",
+            code: "PermissionDenied",
+            message: "polkit denied dev.arcaneuplink.configure",
+          },
+          "This change requires authorization via polkit.",
         ),
-      onElevatedSubmit,
-    );
+      );
+    renderModal(onSubmit);
 
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await screen.findByRole("alert");
 
-    expect(screen.queryByRole("button", { name: ELEVATE })).toBeNull();
-  });
-
-  /**
-   * Linux: `ConsentGate::check` always allows a Unix peer because the
-   * `Configure` tier already cost a polkit `auth_admin` check per request, so
-   * `TargetManager` passes no `onElevatedSubmit` there. A Windows-shaped
-   * flow must never appear.
-   */
-  it("renders nothing elevation-shaped when the platform has no consent flow", async () => {
-    renderModal(() => Promise.reject(deniedByTheElevationGate()));
-
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     const alert = await screen.findByRole("alert");
-
-    expect(screen.queryByRole("button", { name: ELEVATE })).toBeNull();
-    // The guidance itself still shows - that is 19-5's behaviour, unchanged.
-    expect(alert).toHaveTextContent(/administrator/i);
-  });
-
-  it("sends the form's current values, not the initial ones, when approved", async () => {
-    const onElevatedSubmit = vi.fn<(target: Target) => Promise<void>>(async () => {});
-    renderModal(() => Promise.reject(deniedByTheElevationGate()), onElevatedSubmit);
-
-    fireEvent.change(screen.getByLabelText("Host"), { target: { value: "edited.internal" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await screen.findByRole("alert");
-    fireEvent.click(screen.getByRole("button", { name: ELEVATE }));
-
-    await waitFor(() => expect(onElevatedSubmit).toHaveBeenCalledTimes(1));
-    expect(onElevatedSubmit.mock.calls[0][0]).toMatchObject({ host: "edited.internal" });
-  });
-
-  /**
-   * The outcome the brief calls out by name: a dismissed UAC prompt must
-   * leave the user exactly where they were. Nothing typed is lost, no
-   * success is implied, and the offer stays so they can try again.
-   */
-  it("keeps every form value and claims no success when the prompt is cancelled", async () => {
-    const cancelled = new TargetMutationError(
-      {
-        kind: "failed",
-        message: "Windows elevation was cancelled, so nothing was changed.",
-      },
-      "You can approve just this one action now.",
-    );
-    const onElevatedSubmit = vi.fn(() => Promise.reject(cancelled));
-    renderModal(() => Promise.reject(deniedByTheElevationGate()), onElevatedSubmit);
-
-    fireEvent.change(screen.getByLabelText("Host"), { target: { value: "kept.internal" } });
-    fireEvent.change(screen.getByLabelText("Ping count"), { target: { value: "7" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await screen.findByRole("alert");
-    fireEvent.click(screen.getByRole("button", { name: ELEVATE }));
-
-    const alert = await screen.findByText(/cancelled/i);
-    expect(alert).toBeInTheDocument();
-    expect(screen.getByLabelText("Host")).toHaveValue("kept.internal");
-    expect(screen.getByLabelText("Ping count")).toHaveValue("7");
-    expect(screen.getByLabelText("Name")).toHaveValue("db-1");
-    // Still offered: cancelling is retryable, unlike a refusal.
-    expect(screen.getByRole("button", { name: ELEVATE })).toBeInTheDocument();
-    // And the form is usable again.
-    expect(screen.getByRole("button", { name: "Save" })).not.toBeDisabled();
-  });
-
-  /**
-   * "Approved, but the agent refused it" is its own outcome: the elevation
-   * worked, so prompting again would only reach the same answer. The error
-   * carries no guidance, and the offer disappears.
-   */
-  it("stops offering the prompt when the agent refused the elevated action", async () => {
-    const rejected = new TargetMutationError({
-      kind: "rejected",
-      code: "Rejected",
-      message: "the agent was reached with your approval but refused the change",
-    });
-    const onElevatedSubmit = vi.fn(() => Promise.reject(rejected));
-    renderModal(() => Promise.reject(deniedByTheElevationGate()), onElevatedSubmit);
-
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await screen.findByRole("alert");
-    fireEvent.click(screen.getByRole("button", { name: ELEVATE }));
-
-    await screen.findByText(/refused the change/);
-    expect(screen.queryByRole("button", { name: ELEVATE })).toBeNull();
+    expect(alert).toHaveTextContent(/polkit/);
+    expect(screen.queryByRole("button", { name: /Approve with Windows/i })).toBeNull();
   });
 });

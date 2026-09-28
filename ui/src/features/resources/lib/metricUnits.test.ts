@@ -1,6 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
+import { useUiStore } from "../../../app/store/uiStore";
 import { formatResourceHistoryValue, metricPanelTitle, scaleMetricUnit } from "./metricUnits";
+
+afterEach(() => {
+  useUiStore.setState({ networkRateUnit: "bits" });
+});
 
 describe("scaleMetricUnit", () => {
   it("scales bytes to MiB using binary maths", () => {
@@ -62,6 +67,43 @@ describe("scaleMetricUnit", () => {
   it("converts a byte reading already above the old clamp floor at its true magnitude", () => {
     const result = scaleMetricUnit("bytes", [bytesForMib(0.02)]);
     expect(result.values[0]).toBeCloseTo(0.02);
+  });
+
+  // Item 20-5: the Network group's two rate metrics opt into the network rate unit preference
+  // instead of this function's own fixed MiB/s scaling - disk shares the same "bytes/s" wire unit
+  // but stays on MiB/s regardless, since `metric` distinguishes them (not the unit string).
+  describe("network rate metrics (20-5)", () => {
+    it("scales NetRxBps/NetTxBps to Mbps when the preference is bits (the default)", () => {
+      const result = scaleMetricUnit("bytes/s", [125_000, 250_000], "NetRxBps");
+      expect(result.unit).toBe("Mbps");
+      expect(result.values).toEqual([1, 2]);
+    });
+
+    it("scales NetRxBps/NetTxBps to MiB/s when the preference is bytes", () => {
+      useUiStore.setState({ networkRateUnit: "bytes" });
+      const result = scaleMetricUnit("bytes/s", [1024 * 1024], "NetTxBps");
+      expect(result.unit).toBe("MiB/s");
+      expect(result.values[0]).toBeCloseTo(1);
+    });
+
+    it("leaves disk throughput on the existing MiB/s scaling even though it shares the bytes/s unit", () => {
+      const result = scaleMetricUnit("bytes/s", [512 * 1024], "DiskReadBps");
+      expect(result.unit).toBe("MiB/s");
+      expect(result.values[0]).toBeCloseTo(0.5);
+    });
+
+    it("ignores the network preference for a non-network metric passed alongside a plain bytes unit", () => {
+      useUiStore.setState({ networkRateUnit: "bytes" });
+      const result = scaleMetricUnit("bytes", [1024 * 1024], "MemoryUsedBytes");
+      expect(result.unit).toBe("MiB");
+      expect(result.values).toEqual([1]);
+    });
+
+    it("keeps the 2-arg call site's behaviour unchanged when metric is omitted", () => {
+      const result = scaleMetricUnit("bytes/s", [512 * 1024]);
+      expect(result.unit).toBe("MiB/s");
+      expect(result.values[0]).toBeCloseTo(0.5);
+    });
   });
 });
 

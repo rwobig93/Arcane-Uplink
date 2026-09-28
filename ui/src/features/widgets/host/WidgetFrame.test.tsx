@@ -230,4 +230,35 @@ describe("WidgetFrame", () => {
     );
     expect(localStorage.getItem("au-widget-expand:abc")).toBeNull();
   });
+
+  /**
+   * Item 20-7: `getCurrentWindow().startDragging()` enters a native OS
+   * window-move loop on the same UI thread that also has to deliver the
+   * mouseup completing a double-click - calling it unconditionally on every
+   * mousedown (the confirmed cause) can consume that mouseup before the DOM
+   * ever sees it, so a double-click's second click never reaches `detail`
+   * 2 and `dblclick` never fires. `event.detail` (native click-count) is
+   * how a mousedown identifies itself as part of a multi-click sequence
+   * *before* `dblclick` itself has fired - the fix skips `startDragging()`
+   * for any of those, not just the literal second one, so no click in an
+   * in-progress multi-click gesture can trigger it.
+   */
+  it("does not start a native window drag for a mousedown that is part of a multi-click sequence", () => {
+    const calls = mockWidgetWindow();
+    const { container } = render(
+      <WidgetFrame id="abc" title="Full Strip" expandable={true}>
+        content
+      </WidgetFrame>,
+    );
+    const frame = container.querySelector(".au-widget-frame") as Element;
+
+    fireEvent.mouseDown(frame, { button: 0, detail: 1 });
+    expect(geometryCalls(calls, "plugin:window|start_dragging")).toHaveLength(1);
+
+    fireEvent.mouseDown(frame, { button: 0, detail: 2 });
+    // Still just the one call from the first (genuinely single) click above -
+    // the second click of the double-click never asked the OS to start a
+    // window move, leaving the double-click gesture undisturbed.
+    expect(geometryCalls(calls, "plugin:window|start_dragging")).toHaveLength(1);
+  });
 });

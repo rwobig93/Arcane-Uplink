@@ -1,6 +1,17 @@
 //! In-the-moment elevation consent (item 19-8): the short-lived elevated
 //! helper behind `uplink-agent elevated-consent`.
 //!
+//! # Status: inert since item 20-13
+//!
+//! The helper's only use was reachability `UpsertTarget`, which item 20-13
+//! reclassified so any interactive user may run it without elevation. Its
+//! allow-list ([`request::ALLOWED_COMMANDS`]) is now empty and its class
+//! check admits only `Privileged` commands, none of which it can decode, so
+//! it performs nothing. The code is kept rather than deleted inside a
+//! security-boundary change; removing it (and the app side,
+//! `ui/src-tauri/src/elevation/`) is a `BACKLOG.md` item. The rest of this
+//! page describes the mechanism as built.
+//!
 //! # Why this exists
 //!
 //! `ConsentGate::check` (`uplink_collectors::reachability::consent`, review

@@ -9,4 +9,14 @@ export type ResourceSettings = {
    * Privileged-only; ignored in degraded mode.
    */
   smart_enabled: boolean;
+  /**
+   * Per-interface link speed in bits/s, keyed by interface id
+   * ([`InterfaceStats::name`]). Wins over the reported speed; see
+   * [`EffectiveLinkSpeed::resolve`]. An entry for an interface that is not
+   * currently present is kept, not pruned - it applies again when the
+   * interface returns. Checked by [`ResourceSettings::validate`].
+   * Appended; the struct-level `#[serde(default)]` decodes settings saved
+   * before it existed as "no overrides".
+   */
+  link_speed_overrides?: { [key in string]: number };
 };

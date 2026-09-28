@@ -164,8 +164,9 @@ impl PillarService for AgentPillarService {
             }
             Command::Configure(command) => {
                 // Second, narrower gate than the tier check: on Windows the
-                // commands that make the LocalSystem agent send, probe or
-                // listen need an elevated token (finding F4).
+                // commands that make the LocalSystem agent listen (the local
+                // REST API and its token) are `Privileged` and need an
+                // elevated token (finding F4, kept by item 20-13).
                 if let AuthzDecision::Deny { reason } =
                     ConsentGate::check_command(&ctx.peer, &command)
                 {

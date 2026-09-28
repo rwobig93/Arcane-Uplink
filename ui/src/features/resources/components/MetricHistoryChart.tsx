@@ -40,6 +40,7 @@ export function MetricHistoryChart({ title, seriesKey, unit, range }: MetricHist
   const { values: scaledValues, unit: displayUnit } = scaleMetricUnit(
     unit,
     data ? data.points.map((p) => p.value) : [],
+    seriesKey.metric,
   );
   const chartData: uPlot.AlignedData = data
     ? [data.points.map((p) => p.ts_unix_ms / 1000), scaledValues]

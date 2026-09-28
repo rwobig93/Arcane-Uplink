@@ -1,4 +1,5 @@
 import type { generated } from "../../../app/ipc/pillars";
+import { currentNetworkRateUnit, formatNetworkRate } from "../../../lib/networkRate";
 import { formatByteRateValue, type NetworkDataAvailability } from "./degradedLabels";
 
 type FlowStat = generated.network.FlowStat;
@@ -29,9 +30,13 @@ export function validateIdlePruneSecs(value: number): IdlePruneValidation {
   return { valid: true };
 }
 
+/**
+ * Item 20-5: reads the live/endpoints/host-view network rate unit preference from `uiStore` on
+ * every call (rather than a hook) since this is a plain formatter, not a component - see
+ * `currentNetworkRateUnit`'s doc for why that still reflects a changed setting without restart.
+ */
 export function formatRate(value: number): string {
-  if (value < 1024) return `${value.toFixed(0)} B/s`;
-  return `${(value / 1024).toFixed(1)} KB/s`;
+  return formatNetworkRate(value, currentNetworkRateUnit());
 }
 
 export function formatIdle(secs: number): string {

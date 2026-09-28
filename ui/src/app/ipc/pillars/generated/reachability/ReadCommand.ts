@@ -9,6 +9,7 @@ export type ReadCommand =
   | { Target: { target_id: string } }
   | { Runs: { target_id: string; query: EventQuery } }
   | { LatencyHistory: { target_id: string; query: HistoryQuery } }
+  | { RollingHops: { target_id: string } }
   | "Capabilities"
   | { Events: { target_id: string | null; query: EventQuery } }
   | {

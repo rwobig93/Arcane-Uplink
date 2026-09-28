@@ -1,10 +1,33 @@
-import { useCallback, useState } from "react";
+import { useCallback, useState, useSyncExternalStore } from "react";
 
 import { resolveCurrentLocation } from "../lib/geolocation";
 import { useHomeLocationStore, type HomeLocation } from "../store/homeLocationStore";
 
+/**
+ * `zustand/persist` rehydrates `homeLocation` from `localStorage`
+ * asynchronously (its `getItem` call is wrapped in a `.then()` chain even
+ * for synchronous storage - see the Outcome notes on this item), so
+ * `homeLocation` reads `null` both before rehydration has run AND once it
+ * has run and genuinely found nothing. Consumers that show a "no home
+ * location" prompt on a `null` read need this to tell the two apart -
+ * without it, a prompt can flash (or, worse, on a slow read, actually
+ * render) before the persisted value has been applied.
+ */
+function subscribeHomeLocationHydration(onChange: () => void): () => void {
+  if (useHomeLocationStore.persist.hasHydrated()) return () => {};
+  return useHomeLocationStore.persist.onFinishHydration(onChange);
+}
+
+function getHomeLocationHydrated(): boolean {
+  return useHomeLocationStore.persist.hasHydrated();
+}
+
 export interface UseHomeLocationResult {
   homeLocation: HomeLocation | null;
+  /** False until the persisted value has been read from storage. See
+   * `subscribeHomeLocationHydration` above - callers must not decide "no
+   * home location" while this is false. */
+  hydrated: boolean;
   bannerIgnored: boolean;
   ignoreBanner: () => void;
   clearHomeLocation: () => void;
@@ -28,6 +51,11 @@ export interface UseHomeLocationResult {
  * (Network page) so the resolution/error-handling logic lives in one place.
  */
 export function useHomeLocation(): UseHomeLocationResult {
+  const hydrated = useSyncExternalStore(
+    subscribeHomeLocationHydration,
+    getHomeLocationHydrated,
+    getHomeLocationHydrated,
+  );
   const homeLocation = useHomeLocationStore((s) => s.homeLocation);
   const setHomeLocation = useHomeLocationStore((s) => s.setHomeLocation);
   const clearHomeLocation = useHomeLocationStore((s) => s.clearHomeLocation);
@@ -62,6 +90,7 @@ export function useHomeLocation(): UseHomeLocationResult {
 
   return {
     homeLocation,
+    hydrated,
     bannerIgnored,
     ignoreBanner,
     clearHomeLocation,

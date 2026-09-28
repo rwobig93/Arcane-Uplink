@@ -1,13 +1,29 @@
-//! Consent gate for `Configure`-tier commands that make the privileged agent
-//! send or probe (security review findings F3 and F4).
+//! Consent gate for `Configure`-tier commands (security review findings F3,
+//! F4 and item 20-13).
 //!
 //! Windows admits any *interactive* token to `Configure`, while Linux gates
-//! the same tier behind polkit `auth_admin`, so the two platforms enforced
-//! materially different trust levels for identical operations (F4). Product
-//! decision (2026-09-15): on Windows, ordinary settings changes stay
-//! unprompted and only the subset that makes the LocalSystem agent *send* or
-//! *probe* additionally requires an elevated/consented token; Linux is
-//! unchanged.
+//! the same tier behind polkit `auth_admin`. On top of the tier check, every
+//! `Configure` command carries a [`ConsentClass`] that decides which Windows
+//! tokens may run it:
+//!
+//! - [`ConsentClass::LocalSetting`] - agent-local state only; any caller the
+//!   tier check admitted.
+//! - [`ConsentClass::Egress`] - makes the agent probe or send to a
+//!   caller-chosen destination (reachability targets, remote alert channels).
+//!   Product decision (user, 2026-09-28, item 20-13, "narrow" scope): the
+//!   agent acts on behalf of the signed-in user, so an *interactive* token is
+//!   enough - no elevation. Non-interactive tokens (services, network and
+//!   batch logons) and unidentified callers are still refused. What bounds
+//!   the reach is the pillars' own guards (`ProbeLimits`, the `net_guard` SSRF
+//!   policy), not this gate.
+//! - [`ConsentClass::Privileged`] - a standing machine-wide change to the
+//!   LocalSystem agent (opening the local REST API, minting its token,
+//!   enabling unattended installs). Needs an elevated administrator or SYSTEM
+//!   token, matching Linux's `auth_admin`. **The default for anything
+//!   unclassified**, so a new command fails closed at the strictest class.
+//!
+//! Linux is unchanged for every class: `Configure` already required polkit
+//! `auth_admin` per request.
 //!
 //! # Why the rule lives in this crate
 //!
@@ -16,20 +32,20 @@
 //! which is here, and `uplink-agent` depends on `uplink-collectors`, not the
 //! other way round. So the rule is defined once here and
 //! `uplink_agent::authz` re-exports [`ConsentClass`] and delegates
-//! [`ConsentGate::check`] to it: the alerts pillar's remote channels and this
-//! pillar's probes run the *same* code, rather than two implementations that
-//! can drift apart.
+//! [`ConsentGate::check`] to it: every pillar runs the *same* code, rather
+//! than implementations that can drift apart.
 
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::reachability::ConfigureCommand;
-use uplink_proto::transport::PeerCredentials;
+use uplink_proto::transport::{PeerCredentials, WindowsPeer};
 
 /// Refusal text. Deliberately free of caller input, because it is returned
 /// over IPC and may be logged.
-const NEEDS_ELEVATION: &str = "this operation makes the agent send or probe on your behalf and \
-                               requires an elevated administrator token";
-const NEEDS_IDENTITY: &str = "this operation makes the agent send or probe on your behalf and \
-                              requires an identified caller";
+const NEEDS_ELEVATION: &str = "this operation changes a machine-wide setting of the privileged \
+                               agent and requires an elevated administrator token";
+const NEEDS_INTERACTIVE: &str = "this operation makes the agent send or probe on your behalf and \
+                                 requires an interactive signed-in user";
+const NEEDS_IDENTITY: &str = "this operation requires an identified caller";
 
 /// What a `Configure`-tier command does at the privilege boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,18 +54,35 @@ pub enum ConsentClass {
     /// privileged effect outside the agent's own state.
     LocalSetting,
     /// Causes the agent to send or probe, or stores the destination it would
-    /// use. Requires elevation or consent on Windows.
+    /// use. Windows: any interactive user (item 20-13), bounded by the
+    /// pillars' own egress guards.
     Egress,
+    /// A standing machine-wide change to the privileged agent. Windows:
+    /// elevated administrator or SYSTEM only. The fail-closed default.
+    Privileged,
 }
 
 impl ConsentClass {
     /// Classifies a reachability `Configure` command, by name through
     /// [`ConsentPolicy`], so the two halves of the decision are separately
     /// enforced: [`command_name`] is exhaustive (a new variant is a *compile
-    /// error*) and an unlisted name is [`Self::Egress`] (a new variant that
-    /// is named but not thought about still fails closed).
+    /// error*) and an unlisted name is [`Self::Privileged`] (a new variant
+    /// that is named but not thought about still fails closed).
     pub fn of_reachability(command: &ConfigureCommand) -> Self {
         ConsentPolicy::class_for(command_name(command))
+    }
+
+    /// Whether a Windows token may run a command of this class, or the
+    /// refusal text if not.
+    fn windows_decision(self, peer: &WindowsPeer) -> Result<(), &'static str> {
+        let privileged = peer.is_local_system || peer.is_elevated_admin;
+        match self {
+            Self::LocalSetting => Ok(()),
+            Self::Egress if privileged || peer.is_interactive => Ok(()),
+            Self::Egress => Err(NEEDS_INTERACTIVE),
+            Self::Privileged if privileged => Ok(()),
+            Self::Privileged => Err(NEEDS_ELEVATION),
+        }
     }
 }
 
@@ -64,14 +97,21 @@ impl ConsentPolicy {
         "RemoveTarget",
     ];
 
-    /// Fails closed: anything not named in [`Self::LOCAL_SETTINGS`] is
-    /// treated as egress, so a sending command cannot ship unguarded by
-    /// omission.
+    /// Commands that make the agent probe a caller-chosen host. Admitted for
+    /// any interactive Windows user (item 20-13); `ProbeLimits` bounds every
+    /// target's volume and the target count regardless of who asked.
+    const EGRESS: &'static [&'static str] = &["UpsertTarget", "RunNow"];
+
+    /// Fails closed: anything named in neither list is
+    /// [`ConsentClass::Privileged`], so a new command cannot ship with less
+    /// than the strictest gate by omission.
     pub fn class_for(command: &str) -> ConsentClass {
         if Self::LOCAL_SETTINGS.contains(&command) {
             ConsentClass::LocalSetting
-        } else {
+        } else if Self::EGRESS.contains(&command) {
             ConsentClass::Egress
+        } else {
+            ConsentClass::Privileged
         }
     }
 }
@@ -103,9 +143,11 @@ impl ConsentGate {
         Self::check(peer, ConsentClass::of_reachability(command))
     }
 
-    /// Windows: [`ConsentClass::Egress`] needs an elevated administrator (or
-    /// SYSTEM) token, matching Linux's `auth_admin`; everything else is
-    /// allowed for any caller the tier check admitted.
+    /// Windows: [`ConsentClass::LocalSetting`] for any caller the tier check
+    /// admitted; [`ConsentClass::Egress`] for an interactive, elevated
+    /// administrator or SYSTEM token (a non-interactive token is refused here
+    /// even if the tier check were misconfigured); [`ConsentClass::Privileged`]
+    /// for an elevated administrator or SYSTEM token only.
     ///
     /// Linux: always allowed here - `Configure` already required the polkit
     /// action `dev.arcaneuplink.configure` (default `auth_admin`), evaluated
@@ -113,20 +155,14 @@ impl ConsentGate {
     /// prompt would add nothing.
     ///
     /// No peer at all (`None`, i.e. an in-process backend) fails closed for
-    /// `Egress`: nothing identified the caller, so nothing consented. The
+    /// everything but `LocalSetting`: nothing identified the caller. The
     /// degraded in-process UI serves reads only, so this refuses no feature.
     pub fn check(peer: Option<&PeerCredentials>, class: ConsentClass) -> Result<(), RemoteError> {
         if class == ConsentClass::LocalSetting {
             return Ok(());
         }
         match peer {
-            Some(PeerCredentials::Windows(peer)) => {
-                if peer.is_local_system || peer.is_elevated_admin {
-                    Ok(())
-                } else {
-                    Err(denied(NEEDS_ELEVATION))
-                }
-            }
+            Some(PeerCredentials::Windows(peer)) => class.windows_decision(peer).map_err(denied),
             Some(PeerCredentials::Unix(_)) => Ok(()),
             None => Err(denied(NEEDS_IDENTITY)),
         }
@@ -141,16 +177,26 @@ fn denied(reason: &'static str) -> RemoteError {
 mod tests {
     use super::*;
     use uplink_proto::reachability::Target;
-    use uplink_proto::transport::{UnixPeer, WindowsPeer};
+    use uplink_proto::transport::UnixPeer;
 
-    fn windows(system: bool, elevated: bool) -> PeerCredentials {
+    fn token(system: bool, elevated: bool, interactive: bool) -> PeerCredentials {
         PeerCredentials::Windows(WindowsPeer {
             pid: 42,
             user_sid: "S-1-5-21-1-2-3-1001".into(),
             is_local_system: system,
             is_elevated_admin: elevated,
-            is_interactive: true,
+            is_interactive: interactive,
         })
+    }
+
+    /// An interactive Windows token.
+    fn windows(system: bool, elevated: bool) -> PeerCredentials {
+        token(system, elevated, true)
+    }
+
+    /// A service, network or batch logon: no INTERACTIVE SID, not elevated.
+    fn non_interactive() -> PeerCredentials {
+        token(false, false, false)
     }
 
     fn unix() -> PeerCredentials {
@@ -162,18 +208,24 @@ mod tests {
         })
     }
 
+    fn upsert() -> ConfigureCommand {
+        ConfigureCommand::UpsertTarget(Target::new("t", "1.1.1.1"))
+    }
+
+    fn run_now() -> ConfigureCommand {
+        ConfigureCommand::RunNow {
+            target_id: "t".into(),
+        }
+    }
+
     #[test]
     fn sending_commands_are_classified_as_egress() {
         assert_eq!(
-            ConsentClass::of_reachability(&ConfigureCommand::UpsertTarget(Target::new(
-                "t", "1.1.1.1"
-            ))),
+            ConsentClass::of_reachability(&upsert()),
             ConsentClass::Egress
         );
         assert_eq!(
-            ConsentClass::of_reachability(&ConfigureCommand::RunNow {
-                target_id: "t".into()
-            }),
+            ConsentClass::of_reachability(&run_now()),
             ConsentClass::Egress
         );
         assert_eq!(
@@ -184,28 +236,57 @@ mod tests {
         );
     }
 
+    /// Item 20-13: an interactive, unelevated Windows user may add a target
+    /// and run it now - the agent acts on their behalf, bounded by
+    /// `ProbeLimits`. A non-interactive token still may not.
     #[test]
-    fn windows_egress_needs_an_elevated_token() {
-        let run_now = ConfigureCommand::RunNow {
-            target_id: "t".into(),
-        };
-        let err = ConsentGate::check_reachability(Some(&windows(false, false)), &run_now)
-            .expect_err("an unelevated interactive user must not make the agent probe");
+    fn windows_egress_admits_an_interactive_user_but_not_a_non_interactive_token() {
+        for command in [upsert(), run_now()] {
+            assert!(
+                ConsentGate::check_reachability(Some(&windows(false, false)), &command).is_ok(),
+                "an interactive unelevated user may make the agent probe: {command:?}"
+            );
+            let err = ConsentGate::check_reachability(Some(&non_interactive()), &command)
+                .expect_err("a non-interactive token must not make the agent probe");
+            assert_eq!(err.code, ErrorCode::PermissionDenied);
+            assert!(ConsentGate::check_reachability(Some(&windows(false, true)), &command).is_ok());
+            assert!(
+                ConsentGate::check_reachability(Some(&token(true, false, false)), &command).is_ok(),
+                "SYSTEM is admitted without the INTERACTIVE SID"
+            );
+            // Linux already paid for this at the polkit prompt.
+            assert!(ConsentGate::check_reachability(Some(&unix()), &command).is_ok());
+            assert!(
+                ConsentGate::check_reachability(None, &command).is_err(),
+                "an unidentified caller cannot have consented"
+            );
+        }
+    }
+
+    /// `Privileged` keeps the pre-20-13 rule: an elevated administrator or
+    /// SYSTEM token, and nothing less - an interactive user is refused.
+    #[test]
+    fn windows_privileged_needs_an_elevated_token() {
+        let class = ConsentClass::Privileged;
+        let err = ConsentGate::check(Some(&windows(false, false)), class)
+            .expect_err("an unelevated interactive user must not make a privileged change");
         assert_eq!(err.code, ErrorCode::PermissionDenied);
-        assert!(ConsentGate::check_reachability(Some(&windows(false, true)), &run_now).is_ok());
-        assert!(ConsentGate::check_reachability(Some(&windows(true, false)), &run_now).is_ok());
-        // Linux already paid for this at the polkit prompt.
-        assert!(ConsentGate::check_reachability(Some(&unix()), &run_now).is_ok());
+        assert!(err.message.contains("elevated administrator"));
+        assert!(ConsentGate::check(Some(&non_interactive()), class).is_err());
+        assert!(ConsentGate::check(Some(&windows(false, true)), class).is_ok());
+        assert!(ConsentGate::check(Some(&token(true, false, false)), class).is_ok());
+        assert!(ConsentGate::check(Some(&unix()), class).is_ok());
+        assert!(ConsentGate::check(None, class).is_err());
     }
 
     /// A command that reaches the gate without an explicit decision must be
-    /// refused, not allowed: the classification defaults to egress, so a
-    /// future sending command added without thought is still gated.
+    /// refused, not allowed: the classification defaults to `Privileged`, so
+    /// a future command added without thought gets the strictest gate.
     #[test]
-    fn an_unclassified_command_defaults_to_requiring_consent() {
+    fn an_unclassified_command_defaults_to_privileged() {
         assert_eq!(
             ConsentPolicy::class_for("SomeNewSendingCommand"),
-            ConsentClass::Egress,
+            ConsentClass::Privileged,
             "an unclassified command must fail closed"
         );
         assert!(
@@ -214,18 +295,16 @@ mod tests {
                 ConsentPolicy::class_for("SomeNewSendingCommand")
             )
             .is_err(),
-            "and the gate must then refuse an unelevated caller"
+            "and the gate must then refuse an unelevated interactive caller"
         );
         // Every named command is classified through the same function, so the
         // default is the one a new variant lands on.
         for command in [
-            ConfigureCommand::UpsertTarget(Target::new("t", "1.1.1.1")),
+            upsert(),
             ConfigureCommand::RemoveTarget {
                 target_id: "t".into(),
             },
-            ConfigureCommand::RunNow {
-                target_id: "t".into(),
-            },
+            run_now(),
         ] {
             assert_eq!(
                 ConsentClass::of_reachability(&command),

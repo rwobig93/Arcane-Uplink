@@ -32,6 +32,9 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 - Every adapter's PDH instance reports as `phys_0`, so keying adapters on that index merges distinct GPUs (a discrete card and the Microsoft Basic Render Driver were being summed). Key on the DXGI LUID and drop `DXGI_ADAPTER_FLAG_SOFTWARE` adapters.
 - `PDH_INVALID_DATA` on a counter with no data yet is routine on the first tick and whenever an instance appears mid-window. Treating any non-success status as a hard error fails the whole tick.
 
+## trippy-core (Windows)
+- On Windows, trippy-core receives replies on a raw ICMP socket, which Windows Defender Firewall silently drops unless an inbound ICMP (echo-reply, time-exceeded) allow rule exists - every probe reads as 100% loss while `ping.exe` works. ICMP ping/trace use `IcmpSendEcho2` instead (`reachability/windows/privileged.rs`); TCP/UDP traces through trippy still need the firewall rule (20-9, https://trippy.rs/guides/windows_firewall/).
+
 ## systemd / dpkg / rpm packaging
 - `systemctl try-restart` is documented as a no-op on an INACTIVE unit, so it cannot resurrect a service something already stopped. deb order on upgrade is old `prerm` -> unpack -> new `postinst configure`, so a `try-restart` in `postinst` only works if `prerm` stops the unit ONLY on `remove` (that is what `dh_installsystemd` generates at compat 10+; dpkg replaces files by `rename(2)`, so a running process safely keeps its old inode). rpm order on upgrade, verified with `rpm -Uvv` on a real 1.0.0 -> 2.0.0 upgrade, is new `%post` -> old `%preun` -> old `%postun`, so a restart in `%post` gets undone by the old `%preun`; the restart belongs in `%postun` behind `[ "$1" -ge 1 ]` (`%systemd_postun_with_restart`'s slot) and `%preun` should stop only when `$1 = 0`.
 

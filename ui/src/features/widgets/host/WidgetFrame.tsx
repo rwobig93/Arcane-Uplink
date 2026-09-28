@@ -129,8 +129,27 @@ export function WidgetFrame({ id, title, expandable, children }: WidgetFrameProp
   const previousGeometryRef = useRef<WindowGeometry | null>(initialGeometry);
   const [isExpanded, setIsExpanded] = useState(initialGeometry !== null);
 
+  /**
+   * `startDragging()` enters a native OS window-move loop (Windows:
+   * `DragWindow`'s own modal message loop off `WM_SYSCOMMAND`/`SC_MOVE`) on
+   * the SAME UI thread that pumps the widget window's other input and IPC
+   * traffic. Item 20-7: calling it unconditionally on every mousedown -
+   * including the SECOND click of a double-click - lets that native loop's
+   * own message pump race the DOM's own double-click detection for the
+   * mouseup that follows; on a real (non-zero-latency) machine the loop can
+   * still be draining messages when the second click's mouseup arrives,
+   * consuming it before Chromium's input pipeline ever sees it, so `detail`
+   * never reaches 2 and `dblclick` (`toggleFullWidth` below) never fires.
+   * `event.detail` (native click-count, tracked by the browser process
+   * itself off the OS's own double-click time/distance thresholds) is 2+ for
+   * a click that is already part of a multi-click sequence - never asking
+   * the OS to start a window move for one of those leaves the double-click
+   * gesture entirely alone to complete undisturbed, at the cost of a
+   * (harmless) inability to drag-move by holding down the second click of a
+   * double-click, which nothing relies on.
+   */
   const startDrag = (event: MouseEvent) => {
-    if (primaryButton(event)) void getCurrentWindow().startDragging();
+    if (primaryButton(event) && event.detail <= 1) void getCurrentWindow().startDragging();
   };
   const startResize = (direction: ResizeDirection) => (event: MouseEvent) => {
     if (!primaryButton(event)) return;

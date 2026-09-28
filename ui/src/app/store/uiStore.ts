@@ -6,12 +6,34 @@ import type { EffectsTier, ThemeId } from "../../design";
 /** `null` = auto (FPS-hysteresis-driven, the design system's default). */
 export type EffectsTierOverride = EffectsTier | null;
 
+/**
+ * Network throughput display unit (item 20-5): `"bits"` (Mbps home, decimal/1000-based - the
+ * industry convention for link speed, auto-scaling to Kbps/Gbps) or `"bytes"` (this repo's
+ * existing binary B/s-KB/s-MB/s-GB/s scaling, matching the byte totals shown alongside it). Rates
+ * only - byte totals (e.g. endpoint totals) and disk readings never switch off bytes. See
+ * `ui/src/lib/networkRate.ts`, the shared formatter this preference drives.
+ */
+export type NetworkRateUnit = "bits" | "bytes";
+
 export interface UiState {
   themeId: ThemeId;
   setThemeId: (id: ThemeId) => void;
 
   effectsTierOverride: EffectsTierOverride;
   setEffectsTierOverride: (tier: EffectsTierOverride) => void;
+
+  networkRateUnit: NetworkRateUnit;
+  setNetworkRateUnit: (unit: NetworkRateUnit) => void;
+
+  /**
+   * Overview page disk ring selection (item 20-18): the mount point of the
+   * disk whose I/O busy % the ring shows. `null` (the default) means "the
+   * system disk" - i.e. follow `DiskStats.is_system` from the live resources
+   * snapshot rather than pinning to a specific mount point. UI-only, no
+   * agent round-trip.
+   */
+  overviewDisk: string | null;
+  setOverviewDisk: (mountPoint: string | null) => void;
 
   sidebarCollapsed: boolean;
   toggleSidebar: () => void;
@@ -59,6 +81,12 @@ export const useUiStore = create<UiState>()(
 
       effectsTierOverride: null,
       setEffectsTierOverride: (tier) => set({ effectsTierOverride: tier }),
+
+      networkRateUnit: "bits",
+      setNetworkRateUnit: (unit) => set({ networkRateUnit: unit }),
+
+      overviewDisk: null,
+      setOverviewDisk: (mountPoint) => set({ overviewDisk: mountPoint }),
 
       sidebarCollapsed: false,
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),

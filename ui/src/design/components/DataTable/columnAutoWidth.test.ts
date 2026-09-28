@@ -15,6 +15,7 @@ import {
   resolveColumnId,
   sampleColumnValues,
   sampleRenderedCellText,
+  sampleRenderedCellWidths,
   stringifyColumnValue,
   type AutoWidthColumnDef,
 } from "./columnAutoWidth";
@@ -251,6 +252,44 @@ describe("sampleRenderedCellText", () => {
   });
 });
 
+describe("sampleRenderedCellWidths", () => {
+  function buildContainer(cells: Array<{ columnId: string; scrollWidth: number }>): HTMLElement {
+    const container = document.createElement("div");
+    for (const { columnId, scrollWidth } of cells) {
+      const wrapper = document.createElement("span");
+      wrapper.className = "au-data-table__td-content";
+      wrapper.dataset.columnId = columnId;
+      // jsdom never performs real layout, so `scrollWidth` always reads 0 from the prototype -
+      // redefined per element here (not globally), so this test can tell rows apart and genuinely
+      // fails if `sampleRenderedCellWidths` stops reading it.
+      Object.defineProperty(wrapper, "scrollWidth", { configurable: true, value: scrollWidth });
+      container.appendChild(wrapper);
+    }
+    return container;
+  }
+
+  it("reads scrollWidth for the matching column id only", () => {
+    const container = buildContainer([
+      { columnId: "actions", scrollWidth: 180 },
+      { columnId: "host", scrollWidth: 90 },
+      { columnId: "actions", scrollWidth: 210 },
+    ]);
+    expect(sampleRenderedCellWidths(container, "actions")).toEqual([180, 210]);
+  });
+
+  it("skips a zero reading (jsdom's unstubbed default - nothing usable to measure, not '0px wide')", () => {
+    const container = buildContainer([{ columnId: "actions", scrollWidth: 0 }]);
+    expect(sampleRenderedCellWidths(container, "actions")).toEqual([]);
+  });
+
+  it("bounds the sample to sampleSize regardless of how many matching wrappers are rendered", () => {
+    const container = buildContainer(
+      Array.from({ length: 10 }, () => ({ columnId: "actions", scrollWidth: 100 })),
+    );
+    expect(sampleRenderedCellWidths(container, "actions", 3)).toHaveLength(3);
+  });
+});
+
 describe("computeDomRefinedColumnSizes", () => {
   const measurers = { header: measureByCharCount, cell: measureByCharCount };
 
@@ -263,6 +302,25 @@ describe("computeDomRefinedColumnSizes", () => {
       cell.textContent = text;
       container.appendChild(cell);
     }
+    return container;
+  }
+
+  function buildContainerWithRenderedWidth(
+    columnId: string,
+    text: string,
+    scrollWidth: number,
+  ): HTMLElement {
+    const container = document.createElement("div");
+    const cell = document.createElement("td");
+    cell.className = "au-data-table__td";
+    cell.dataset.columnId = columnId;
+    cell.textContent = text;
+    const wrapper = document.createElement("span");
+    wrapper.className = "au-data-table__td-content";
+    wrapper.dataset.columnId = columnId;
+    Object.defineProperty(wrapper, "scrollWidth", { configurable: true, value: scrollWidth });
+    cell.appendChild(wrapper);
+    container.appendChild(cell);
     return container;
   }
 
@@ -307,6 +365,51 @@ describe("computeDomRefinedColumnSizes", () => {
     const container = buildContainer([{ columnId: "path", text: "x".repeat(200) }]);
     const sizes = computeDomRefinedColumnSizes(columns, container, measurers, {});
     expect(sizes.path).toBe(AUTO_WIDTH_MAX);
+  });
+
+  it("widens a multi-button action column from rendered geometry (scrollWidth) beyond what concatenated button text alone would give (20-14)", () => {
+    const columns: AutoWidthColumnDef<HostRow>[] = [
+      { id: "actions", header: "Actions", accessorFn: (row) => row },
+    ];
+    // Concatenated button labels ("AckSnooze", 9 chars * 7 = 63 + padding = 95) is what
+    // `sampleRenderedCellText` alone would give - far short of the button group's real rendered
+    // width (260px, standing in for two buttons' padding/border plus their `gap`).
+    const container = buildContainerWithRenderedWidth("actions", "AckSnooze", 260);
+    const sizes = computeDomRefinedColumnSizes(columns, container, measurers, {});
+    expect(sizes.actions).toBe(260 + AUTO_WIDTH_PADDING);
+  });
+
+  it("sum of button widths plus gap: a rendered width at least that large always wins over the text-only measurement", () => {
+    const buttonWidth = 90;
+    const gap = 6;
+    const renderedButtonGroupWidth = buttonWidth * 2 + gap;
+    const columns: AutoWidthColumnDef<HostRow>[] = [
+      { id: "actions", header: "Actions", accessorFn: (row) => row },
+    ];
+    const container = buildContainerWithRenderedWidth(
+      "actions",
+      "AcknowledgeSnooze",
+      renderedButtonGroupWidth,
+    );
+    const sizes = computeDomRefinedColumnSizes(columns, container, measurers, {});
+    expect(sizes.actions).toBeGreaterThanOrEqual(renderedButtonGroupWidth);
+  });
+
+  it("never lets a zero/unstubbed scrollWidth reading (jsdom's real-world default) contribute a size", () => {
+    const columns: AutoWidthColumnDef<HostRow>[] = [
+      { id: "host", header: "Host", accessorFn: (row) => row },
+    ];
+    // No `.au-data-table__td-content` wrapper at all - mirrors real jsdom test runs where
+    // `scrollWidth` is never stubbed; the text-only signal must still drive the result.
+    const container = buildContainer([{ columnId: "host", text: "arcane-node-001" }]);
+    const sizes = computeDomRefinedColumnSizes(columns, container, measurers, {});
+    expect(sizes.host).toBe(
+      computeColumnAutoWidth(
+        { header: "HOST", sampleValues: ["arcane-node-001"] },
+        measurers.header,
+        measurers.cell,
+      ),
+    );
   });
 });
 

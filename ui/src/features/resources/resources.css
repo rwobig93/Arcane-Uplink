@@ -32,6 +32,16 @@
   width: 140px;
 }
 
+.au-resources__ring-detail {
+  /* Item 20-2: the Network ring's primary interface name + effective link speed/source, under
+     the sparkline - small and muted so it reads as a caption, not a competing value. */
+  margin: 0;
+  font-size: 0.7rem;
+  line-height: 1.2;
+  color: var(--au-color-text-muted);
+  text-align: center;
+}
+
 .au-resources__heatmap {
   position: relative;
 }

@@ -56,8 +56,9 @@ export interface LastGood<Data> {
 /**
  * Opt-in "stale while degraded" for views where a brief degraded or error
  * message must not blank the screen (the network live view, item 6-1).
- * Fresh data always wins; a degraded/error state with no data keeps
- * `previous` and is marked stale. Loading and idle states keep nothing.
+ * Fresh data always wins; a degraded, error or loading (resubscribe) state
+ * with no data keeps `previous` and is marked stale (item 20-4). Idle - the
+ * subscription is disabled - keeps nothing.
  *
  * Deliberately not applied inside {@link stateFromMessage}: other pillars
  * promise "`data` is `null` while degraded, never a stale value".
@@ -67,7 +68,7 @@ export function retainLastGood<Data>(
   next: PillarState<Data>,
 ): RetainedPillarState<Data> {
   if (next.data !== null) return { ...next, stale: false };
-  if (previous !== null && (next.degraded !== null || next.error !== null)) {
+  if (previous !== null && (next.degraded !== null || next.error !== null || next.loading)) {
     return {
       ...next,
       data: previous.data,

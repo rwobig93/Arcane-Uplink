@@ -65,20 +65,19 @@ export default function ReachabilityPage() {
               <PathAndHops
                 targetId={selected?.target.id ?? null}
                 targetLabel={selected?.target.name ?? ""}
+                seedRun={selected?.last_run ?? null}
               />
             ),
           },
           {
             id: "history",
             label: "History",
-            content: selected ? (
+            content: (
               <HistoryPanel
-                targetId={selected.target.id}
-                targetLabel={selected.target.name}
-                latestHops={selected.last_run?.hops ?? []}
+                targets={targets}
+                selectedTargetId={selected?.target.id ?? null}
+                onSelectTarget={setSelectedTargetId}
               />
-            ) : (
-              <EmptyState title="Select a target on the Status tab to see its history" />
             ),
           },
           {

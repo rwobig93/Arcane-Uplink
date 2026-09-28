@@ -5,6 +5,12 @@ import { describe, expect, it } from "vitest";
 import { ThemeProvider } from "../../design";
 import { DBIP_ATTRIBUTION_TEXT, DBIP_ATTRIBUTION_URL } from "./attribution";
 import AboutPage from "./index";
+import {
+  DOCUMENTATION_URL,
+  LICENSE_URL,
+  SOURCE_CODE_URL,
+  THIRD_PARTY_NOTICES_URL,
+} from "./links";
 
 /**
  * Mocks the `plugin:app` commands `useAppInfo` calls
@@ -47,7 +53,7 @@ describe("AboutPage", () => {
     expect(screen.queryByText("0")).not.toBeInTheDocument();
   });
 
-  it("shows the MIT licence", async () => {
+  it("links the MIT licence to the repository's LICENSE file", async () => {
     mockAppInfoBridge();
     render(
       <ThemeProvider>
@@ -55,10 +61,11 @@ describe("AboutPage", () => {
       </ThemeProvider>,
     );
 
-    expect(screen.getByText(/^MIT/)).toBeInTheDocument();
+    const link = screen.getByRole("link", { name: "MIT" });
+    expect(link).toHaveAttribute("href", LICENSE_URL);
   });
 
-  it("points at the generated third-party notices file", async () => {
+  it("links to the repository's source code, documentation and third-party notices", async () => {
     mockAppInfoBridge();
     render(
       <ThemeProvider>
@@ -66,7 +73,32 @@ describe("AboutPage", () => {
       </ThemeProvider>,
     );
 
-    expect(screen.getByText("ui/THIRD_PARTY_NOTICES")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Source code" })).toHaveAttribute(
+      "href",
+      SOURCE_CODE_URL,
+    );
+    expect(screen.getByRole("link", { name: "Documentation" })).toHaveAttribute(
+      "href",
+      DOCUMENTATION_URL,
+    );
+    expect(screen.getByRole("link", { name: "Third-party notices" })).toHaveAttribute(
+      "href",
+      THIRD_PARTY_NOTICES_URL,
+    );
+  });
+
+  it("never renders developer-facing file paths or commands", async () => {
+    mockAppInfoBridge();
+    render(
+      <ThemeProvider>
+        <AboutPage />
+      </ThemeProvider>,
+    );
+
+    const text = document.body.textContent ?? "";
+    expect(text).not.toMatch(/\bpnpm\b/);
+    expect(text).not.toMatch(/\bcargo\b/);
+    expect(text).not.toMatch(/\bui\//);
   });
 
   it("renders the DB-IP Lite attribution verbatim as a link to db-ip.com", async () => {

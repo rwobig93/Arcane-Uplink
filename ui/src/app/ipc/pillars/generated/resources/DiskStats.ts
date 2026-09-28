@@ -26,4 +26,11 @@ export type DiskStats = {
    * missing key is simply absent).
    */
   busy_pct?: number | null;
+  /**
+   * Whether this is the system disk: the `%SystemDrive%` volume on
+   * Windows, the disk mounted at `/` on Linux. At most one disk per
+   * snapshot carries `true`. Appended with `#[serde(default)]` like
+   * `busy_pct`, so an older payload decodes as `false`.
+   */
+  is_system?: boolean;
 };

@@ -67,7 +67,8 @@ const connectionsOnly = deriveNetworkDataAvailability({
 describe("idle display", () => {
   it("shows 'idle Ns' instead of a zero rate for an idle flow", () => {
     expect(formatRateOrIdle(0, 7, withBytes)).toBe("idle 7s");
-    expect(formatRateOrIdle(2048, null, withBytes)).toBe("2.0 KB/s");
+    // 2048 bytes/s * 8 = 16,384 bits/s = 16.4 Kbps - bits is the default network rate unit (20-5).
+    expect(formatRateOrIdle(2048, null, withBytes)).toBe("16.4 Kbps");
   });
 
   it("never turns unknown into idle or zero without byte counts", () => {

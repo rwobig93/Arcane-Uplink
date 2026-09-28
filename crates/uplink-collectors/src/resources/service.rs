@@ -250,11 +250,9 @@ impl ResourceRuntime {
             loop {
                 let settings = runtime.load_settings().await;
                 let gather_processes = runtime.wants_processes();
+                let interval_ms = settings.sample_interval_ms as u64;
                 runtime.sample_once(settings, gather_processes).await;
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    settings.sample_interval_ms as u64,
-                ))
-                .await;
+                tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
             }
         }));
     }
@@ -364,6 +362,11 @@ impl PillarBackend for RuntimeBackend {
             Command::Configure(ConfigureCommand::SetSettings(mut settings)) => {
                 settings.sample_interval_ms =
                     settings.sample_interval_ms.max(MIN_SAMPLE_INTERVAL_MS);
+                // Link speed overrides are refused, never clamped: a silently
+                // altered speed would mislabel the utilisation it feeds.
+                settings
+                    .validate()
+                    .map_err(|reason| RemoteError::new(ErrorCode::BadRequest, reason))?;
                 runtime
                     .settings
                     .save_typed(&runtime.settings_key(), &settings)

@@ -15,7 +15,8 @@ use uplink_collectors::error::PersistError;
 use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_proto::alerts::{
     AlertInput, AlertRecord, AlertState, ChannelConfig, ChannelView, Command, ConfigureCommand,
-    Event, QuietHours, ReadCommand, Response, Rule, Severity, ToastNotification, Topic, PILLAR,
+    Event, ExclusionField, ExclusionPattern, QuietHours, ReadCommand, Response, Rule, RuleKind,
+    Severity, ToastNotification, Topic, PILLAR,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::transport::PeerCredentials;
@@ -30,7 +31,7 @@ use super::notify::{build_notifier, ChannelRegistry, Notifier, NotifierError};
 use super::persistence::{PersistenceError, StoreAlertsPersistence};
 use super::secrets::SecretStore;
 use super::AlertsPillar;
-use crate::authz::{AuthzDecision, ConsentGate};
+use crate::authz::{AuthzDecision, ConsentClass, ConsentClassified, ConsentGate, ConsentPolicy};
 use crate::dispatch::{PillarService, RequestContext};
 use crate::runtime::persistence::StoreBridge;
 
@@ -254,6 +255,69 @@ impl AlertsHub {
         Ok(())
     }
 
+    /// Item 20-16: at most this many exclusion patterns per rule.
+    const MAX_EXCLUSIONS: usize = 32;
+    /// Item 20-16: at most this many characters per exclusion pattern.
+    const MAX_EXCLUSION_PATTERN_LEN: usize = 512;
+
+    /// Rejects an `UpsertRule` whose `NetworkActivity`/`InstallChange`
+    /// exclusions are invalid, rather than silently dropping or truncating
+    /// them (item 20-16): too many patterns, a pattern over the length cap,
+    /// a field not valid for this `RuleKind`, or a pattern that fails to
+    /// compile as a regex.
+    fn validate_rule(rule: &Rule) -> Result<(), RemoteError> {
+        let (kind_name, allowed_fields, exclude): (&str, &[ExclusionField], &[ExclusionPattern]) =
+            match &rule.kind {
+                RuleKind::NetworkActivity { exclude, .. } => (
+                    "NetworkActivity",
+                    &[ExclusionField::Name, ExclusionField::Path],
+                    exclude,
+                ),
+                RuleKind::InstallChange { exclude, .. } => (
+                    "InstallChange",
+                    &[ExclusionField::Name, ExclusionField::Publisher],
+                    exclude,
+                ),
+                _ => return Ok(()),
+            };
+        if exclude.len() > Self::MAX_EXCLUSIONS {
+            return Err(RemoteError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "{kind_name} allows at most {} exclusion patterns",
+                    Self::MAX_EXCLUSIONS
+                ),
+            ));
+        }
+        for exclusion in exclude {
+            if exclusion.pattern.len() > Self::MAX_EXCLUSION_PATTERN_LEN {
+                return Err(RemoteError::new(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "exclusion pattern exceeds {} characters",
+                        Self::MAX_EXCLUSION_PATTERN_LEN
+                    ),
+                ));
+            }
+            if !allowed_fields.contains(&exclusion.field) {
+                return Err(RemoteError::new(
+                    ErrorCode::BadRequest,
+                    format!("{kind_name} exclusions cannot target {:?}", exclusion.field),
+                ));
+            }
+            if let Err(err) = regex::RegexBuilder::new(&exclusion.pattern)
+                .case_insensitive(true)
+                .build()
+            {
+                return Err(RemoteError::new(
+                    ErrorCode::BadRequest,
+                    format!("invalid exclusion pattern '{}': {err}", exclusion.pattern),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// `channel_id` names the data key's secret entry, not a channel.
     fn refuse_reserved(channel_id: &str) -> Result<(), RemoteError> {
         match ChannelFieldCipher::is_reserved(channel_id) {
@@ -406,6 +470,7 @@ impl AlertsHub {
         let _guard = self.config_lock.lock().await;
         match command {
             ConfigureCommand::UpsertRule(rule) => {
+                Self::validate_rule(&rule)?;
                 let mut rules = self.pillar.rules();
                 match rules.iter_mut().find(|existing| existing.id == rule.id) {
                     Some(existing) => *existing = rule,
@@ -610,12 +675,26 @@ impl PillarService for AlertsService {
                 .map(Response::ActionsLog)
                 .map_err(Self::read_error),
             Command::Configure(command) => {
-                // Second, narrower gate than the tier check: on Windows the
-                // commands that make the LocalSystem agent send or probe need
-                // an elevated token (finding F4).
-                if let AuthzDecision::Deny { reason } =
-                    ConsentGate::check_command(&ctx.peer, &command)
-                {
+                // Second, narrower gate than the tier check (finding F4): on
+                // Windows the commands that make the LocalSystem agent send
+                // need an interactive caller (item 20-13), and the SSRF
+                // policy bounds where they go. `TestChannel` carries only
+                // an id, so the flat table can't see past it to a channel
+                // kind the way `UpsertChannel` can - resolve the *stored*
+                // channel's kind here and refine with the same
+                // `ConsentPolicy::channel_class` (item 20-12): a desktop
+                // toast has no egress surface, so test-sending one is an
+                // ordinary settings change. An id with no stored channel
+                // stays `Egress` (fail closed).
+                let class = match &command {
+                    ConfigureCommand::TestChannel { channel_id } => self
+                        .hub
+                        .channel_config(channel_id)
+                        .map(|config| ConsentPolicy::channel_class(&config.kind))
+                        .unwrap_or(ConsentClass::Egress),
+                    _ => command.consent_class(),
+                };
+                if let AuthzDecision::Deny { reason } = ConsentGate::check(&ctx.peer, class) {
                     return Err(RemoteError::new(ErrorCode::PermissionDenied, reason));
                 }
                 self.hub.configure(command, Some(Self::actor(ctx))).await?;
@@ -646,21 +725,29 @@ mod tests {
     use uplink_collectors::service::MemorySettingsStore;
     use uplink_core::action::ActionOutcome;
     use uplink_proto::alerts::{ChannelKind, Comparison, RuleKind, Secret, SmtpTls};
+    use uplink_proto::installs::InstallChangeKind;
+    use uplink_proto::network::ActivityKind;
     use uplink_proto::query::{EventQuery, TimeRange};
     use uplink_proto::transport::WindowsPeer;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// An interactive Windows caller; `elevated` decides whether the consent
-    /// gate (finding F4) lets a sending command through.
+    /// An interactive Windows caller; `elevated` is the token's elevation.
+    /// Since item 20-13 any interactive caller may make the agent send.
     fn ctx(elevated: bool) -> RequestContext {
+        token_ctx(elevated, true)
+    }
+
+    /// A Windows caller with an explicit INTERACTIVE SID bit, so a
+    /// non-interactive (service, network or batch logon) token can be tested.
+    fn token_ctx(elevated: bool, interactive: bool) -> RequestContext {
         RequestContext {
             peer: PeerCredentials::Windows(WindowsPeer {
                 pid: 1,
                 user_sid: "S-1-5-21-1-2-3-1001".into(),
                 is_local_system: false,
                 is_elevated_admin: elevated,
-                is_interactive: true,
+                is_interactive: interactive,
             }),
             protocol_version: 1,
         }
@@ -723,6 +810,126 @@ mod tests {
         let reloaded = hub(&temp, settings).await;
         assert_eq!(reloaded.pillar.rules(), vec![rule()]);
         assert_eq!(reloaded.pillar.quiet_hours(), quiet_hours);
+    }
+
+    fn network_rule(exclude: Vec<uplink_proto::alerts::ExclusionPattern>) -> Rule {
+        Rule {
+            id: "network".into(),
+            name: "Network".into(),
+            enabled: true,
+            severity: Severity::Warning,
+            kind: RuleKind::NetworkActivity {
+                app_identity_id: None,
+                kinds: vec![ActivityKind::NewAppConnection],
+                exclude,
+            },
+            channels: vec![],
+            cooldown_secs: 0,
+        }
+    }
+
+    /// Item 20-16: an invalid pattern, one over the length cap, too many
+    /// patterns, or a field this `RuleKind` cannot use are all refused on
+    /// `UpsertRule` rather than silently dropped or truncated, and nothing
+    /// is persisted when they are; a valid rule upserts and round-trips.
+    #[tokio::test]
+    async fn upsert_rule_rejects_invalid_or_out_of_bounds_exclusions() {
+        use uplink_proto::alerts::{ExclusionField, ExclusionPattern};
+
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+
+        let invalid_regex = network_rule(vec![ExclusionPattern {
+            field: ExclusionField::Name,
+            pattern: "(unterminated".into(),
+        }]);
+        let err = hub
+            .configure(ConfigureCommand::UpsertRule(invalid_regex), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(hub.pillar.rules().is_empty(), "nothing was persisted");
+
+        let too_long = network_rule(vec![ExclusionPattern {
+            field: ExclusionField::Name,
+            pattern: "a".repeat(513),
+        }]);
+        let err = hub
+            .configure(ConfigureCommand::UpsertRule(too_long), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+
+        let too_many = network_rule(
+            (0..33)
+                .map(|i| ExclusionPattern {
+                    field: ExclusionField::Name,
+                    pattern: format!("app-{i}"),
+                })
+                .collect(),
+        );
+        let err = hub
+            .configure(ConfigureCommand::UpsertRule(too_many), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+
+        // `Publisher` is an `InstallChange` field, not a `NetworkActivity` one.
+        let wrong_field = network_rule(vec![ExclusionPattern {
+            field: ExclusionField::Publisher,
+            pattern: "contoso".into(),
+        }]);
+        let err = hub
+            .configure(ConfigureCommand::UpsertRule(wrong_field), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+
+        let valid = network_rule(vec![
+            ExclusionPattern {
+                field: ExclusionField::Name,
+                pattern: "chrome".into(),
+            },
+            ExclusionPattern {
+                field: ExclusionField::Path,
+                pattern: r"^c:\\windows\\".into(),
+            },
+        ]);
+        hub.configure(ConfigureCommand::UpsertRule(valid.clone()), None)
+            .await
+            .expect("a valid rule upserts");
+        assert_eq!(hub.pillar.rules(), vec![valid]);
+    }
+
+    /// The `InstallChange` side of the same validation: `Path` is not valid
+    /// for it, `Publisher` is.
+    #[tokio::test]
+    async fn upsert_rule_rejects_a_path_exclusion_on_an_install_change_rule() {
+        use uplink_proto::alerts::{ExclusionField, ExclusionPattern};
+
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        let rule = Rule {
+            id: "install".into(),
+            name: "Install".into(),
+            enabled: true,
+            severity: Severity::Info,
+            kind: RuleKind::InstallChange {
+                kinds: vec![InstallChangeKind::Installed],
+                source: None,
+                exclude: vec![ExclusionPattern {
+                    field: ExclusionField::Path,
+                    pattern: "anything".into(),
+                }],
+            },
+            channels: vec![],
+            cooldown_secs: 0,
+        };
+        let err = hub
+            .configure(ConfigureCommand::UpsertRule(rule), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
     }
 
     #[tokio::test]
@@ -1318,10 +1525,12 @@ mod tests {
         );
     }
 
-    /// F4: on Windows the commands that make the LocalSystem agent send need
-    /// an elevated token; ordinary settings changes stay unprompted.
+    /// F4 as revised by item 20-13: the commands that make the LocalSystem
+    /// agent send are admitted for any interactive Windows user, while a
+    /// non-interactive token is refused; ordinary settings changes stay
+    /// unprompted. An unknown `TestChannel` id stays `Egress` (fail closed).
     #[tokio::test]
-    async fn sending_commands_require_elevation_but_settings_changes_do_not() {
+    async fn sending_commands_need_an_interactive_caller_and_settings_changes_do_not() {
         let temp = TempStore::open().await;
         let service =
             AlertsService::new(hub(&temp, Arc::new(MemorySettingsStore::default())).await);
@@ -1330,17 +1539,26 @@ mod tests {
         });
 
         let denied = service
-            .handle(test_channel.clone(), &ctx(false))
+            .handle(test_channel.clone(), &token_ctx(false, false))
             .await
             .unwrap_err();
-        assert_eq!(denied.code, ErrorCode::PermissionDenied);
-
-        let elevated = service.handle(test_channel, &ctx(true)).await.unwrap_err();
         assert_eq!(
-            elevated.code,
-            ErrorCode::BadRequest,
-            "an elevated caller gets past consent and fails on the missing channel instead"
+            denied.code,
+            ErrorCode::PermissionDenied,
+            "a non-interactive token must not make the agent send"
         );
+
+        for caller in [ctx(false), ctx(true)] {
+            let admitted = service
+                .handle(test_channel.clone(), &caller)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                admitted.code,
+                ErrorCode::BadRequest,
+                "an interactive caller gets past consent and fails on the missing channel instead"
+            );
+        }
 
         service
             .handle(
@@ -1349,5 +1567,138 @@ mod tests {
             )
             .await
             .expect("an ordinary settings change needs no elevation");
+    }
+
+    /// Item 20-13: an interactive, unelevated caller can add a webhook
+    /// channel, set its secret and test-send it with no elevation. The SSRF
+    /// policy still applies to that caller - an internal destination is
+    /// refused as `BadRequest` and nothing is stored - and a non-interactive
+    /// token is still refused for every one of these commands.
+    #[tokio::test]
+    async fn an_interactive_user_manages_remote_channels_and_the_ssrf_policy_still_applies() {
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        let service = AlertsService::new(hub.clone());
+        let webhook = ChannelConfig {
+            id: "hook".into(),
+            name: "Webhook".into(),
+            enabled: true,
+            kind: ChannelKind::Webhook,
+        };
+        let set_secret = |url: &str| {
+            Command::Configure(ConfigureCommand::SetChannelSecret {
+                channel_id: "hook".into(),
+                secret: Secret(url.into()),
+            })
+        };
+        let test_send = Command::Configure(ConfigureCommand::TestChannel {
+            channel_id: "hook".into(),
+        });
+
+        // A non-interactive token is refused before anything is stored.
+        let non_interactive = token_ctx(false, false);
+        for command in [
+            Command::Configure(ConfigureCommand::UpsertChannel(webhook.clone())),
+            set_secret("https://hooks.example.test/x"),
+            test_send.clone(),
+        ] {
+            let err = service.handle(command, &non_interactive).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::PermissionDenied);
+        }
+        assert!(
+            hub.channel_views().is_empty(),
+            "a refused command stores nothing"
+        );
+
+        let user = ctx(false);
+        assert_eq!(
+            service
+                .handle(
+                    Command::Configure(ConfigureCommand::UpsertChannel(webhook)),
+                    &user
+                )
+                .await
+                .expect("an interactive user may add a webhook channel"),
+            Response::Ack
+        );
+
+        let err = service
+            .handle(set_secret("http://127.0.0.1:9000/admin"), &user)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::BadRequest,
+            "the caller passed consent, and the SSRF policy refused the destination"
+        );
+        assert!(
+            !hub.channel_views()[0].secret_set,
+            "the refused destination was not stored"
+        );
+
+        // With no destination stored the channel is not ready, so the
+        // test-send fails on readiness - after consent admitted it.
+        let err = service.handle(test_send, &user).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+
+    /// Item 20-12: `TestChannel` carries only an id, so it is refined by the
+    /// *stored* channel's kind (mirroring `UpsertChannel`) rather than by the
+    /// flat table default. A desktop toast is a `LocalSetting` - even a
+    /// non-interactive token may test-send it - while a webhook is `Egress`
+    /// and needs an interactive caller (item 20-13).
+    #[tokio::test]
+    async fn test_channel_is_classified_by_the_stored_channel_kind() {
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        let service = AlertsService::new(hub.clone());
+
+        upsert(
+            &hub,
+            ChannelConfig {
+                id: "toast".into(),
+                name: "Desktop".into(),
+                enabled: true,
+                kind: ChannelKind::DesktopToast,
+            },
+        )
+        .await
+        .expect("a desktop toast is an ordinary settings change to create");
+        upsert(
+            &hub,
+            ChannelConfig {
+                id: "hook".into(),
+                name: "Webhook".into(),
+                enabled: true,
+                kind: ChannelKind::Webhook,
+            },
+        )
+        .await
+        .expect("a webhook with no secret yet is a valid configuration");
+
+        service
+            .handle(
+                Command::Configure(ConfigureCommand::TestChannel {
+                    channel_id: "toast".into(),
+                }),
+                &token_ctx(false, false),
+            )
+            .await
+            .expect("a desktop toast has no egress surface, so no consent class applies");
+
+        let denied = service
+            .handle(
+                Command::Configure(ConfigureCommand::TestChannel {
+                    channel_id: "hook".into(),
+                }),
+                &token_ctx(false, false),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            denied.code,
+            ErrorCode::PermissionDenied,
+            "a webhook test-send is egress, so a non-interactive token is refused"
+        );
     }
 }

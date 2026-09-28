@@ -32,7 +32,22 @@ export function minWidthForTileCount(count: number): number {
   return tiles * TILE_MIN_WIDTH + Math.max(tiles - 1, 0) * TILE_GAP + CHROME_WIDTH + WIDTH_MARGIN;
 }
 
-const MIN_SIZE = { width: 940, height: 110 };
+/**
+ * Height 48 = the same 12px vertical chrome `minWidthForTileCount` accounts
+ * for on the width axis (`.au-widget-host` padding 2+2, `.au-widget-frame`
+ * border 1+1, `.au-widget-frame__body` padding 3+3 - `widgets.css`) plus a
+ * 36px tile row, the same compact tile height already used everywhere else
+ * a "short graph beside the label/value" full tile is rendered
+ * (`tilePicker.previewSize` below, and `compact-horizontal`'s own preview
+ * box). 36px sits well under `tiles.css`'s shared 68px `@container au-tile`
+ * threshold, so the existing side-by-side layout (graph right, name+value
+ * left) activates immediately at this floor with no CSS change needed -
+ * unlike the old 110px floor (98px tile height), which never crossed 68px
+ * and so never showed it (item 20-7). Raised from the old 110 only by
+ * `WidgetGeometry::effective_min` in `config.rs`, which floors every widget
+ * at 40px regardless - 48 already clears that.
+ */
+const MIN_SIZE = { width: 940, height: 48 };
 
 /**
  * `minSize`/`defaultSize` (the CREATE-time default, still correct for a

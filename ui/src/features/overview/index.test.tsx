@@ -185,9 +185,11 @@ describe("OverviewPage with the agent connected", () => {
     // Memory (19-1): short percentage primary, used/total detail beneath it.
     expect(await screen.findByText("50%")).toBeInTheDocument();
     expect(await screen.findByText("8.0 / 16.0 GB")).toBeInTheDocument();
-    // Network (19-1): combined throughput primary, up/down split detail beneath it.
-    expect(await screen.findByText("3.0 KB/s")).toBeInTheDocument();
-    expect(await screen.findByText("↑ 1.0 KB/s / ↓ 2.0 KB/s")).toBeInTheDocument();
+    // Network (19-1): combined throughput primary, up/down split detail beneath it. Bits is the
+    // default network rate unit (20-5): 1024 B/s*8 = 8.2 Kbps, 2048 B/s*8 = 16.4 Kbps, combined
+    // 3072 B/s*8 = 24.6 Kbps.
+    expect(await screen.findByText("24.6 Kbps")).toBeInTheDocument();
+    expect(await screen.findByText("↑ 8.2 Kbps / ↓ 16.4 Kbps")).toBeInTheDocument();
     expect(await screen.findByText("1 / 2")).toBeInTheDocument();
   });
 

@@ -178,14 +178,16 @@ describe("networkTile", () => {
         ]),
       ),
     );
-    expect(view.value).toBe("4.0 KB/s");
-    expect(view.detail).toBe("↑ 2.0 KB/s / ↓ 2.0 KB/s");
+    // tx totals 2048 B/s, rx totals 2048 B/s, combined 4096 B/s - bits is the default network
+    // rate unit (20-5): 2048*8 = 16,384 bits/s = 16.4 Kbps; 4096*8 = 32,768 bits/s = 32.8 Kbps.
+    expect(view.value).toBe("32.8 Kbps");
+    expect(view.detail).toBe("↑ 16.4 Kbps / ↓ 16.4 Kbps");
   });
 
-  it("renders a real 0 B/s when there are simply no apps", () => {
+  it("renders a real 0.0 Mbps when there are simply no apps", () => {
     const view = networkTile(state(liveView([])));
-    expect(view.value).toBe("0 B/s");
-    expect(view.detail).toBe("↑ 0 B/s / ↓ 0 B/s");
+    expect(view.value).toBe("0.0 Mbps");
+    expect(view.detail).toBe("↑ 0.0 Mbps / ↓ 0.0 Mbps");
   });
 
   it("renders unknown (never 0) when no app reports a direction", () => {

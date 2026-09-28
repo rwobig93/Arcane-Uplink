@@ -249,17 +249,22 @@ fn harness_with(prober: Arc<ScriptedProber>, alerts: AlertSink, limits: ProbeLim
     }
 }
 
-/// An interactive Windows caller; `elevated` decides whether the consent gate
-/// (findings F3/F4) lets a sending command through. Deterministic on every
-/// platform - the gate reads the peer's own credentials, not the host OS.
+/// An interactive Windows caller; `elevated` is the token's elevation. Since
+/// item 20-13 any interactive caller may make the agent probe, so this only
+/// matters for `Privileged`-class commands. Deterministic on every platform -
+/// the gate reads the peer's own credentials, not the host OS.
 fn windows_caller(elevated: bool) -> BackendContext {
+    windows_token(elevated, true)
+}
+
+fn windows_token(elevated: bool, interactive: bool) -> BackendContext {
     BackendContext {
         peer: Some(PeerCredentials::Windows(WindowsPeer {
             pid: 42,
             user_sid: "S-1-5-21-1-2-3-1001".into(),
             is_local_system: false,
             is_elevated_admin: elevated,
-            is_interactive: true,
+            is_interactive: interactive,
         })),
         protocol_version: 1,
     }
@@ -385,6 +390,57 @@ async fn engine_localises_an_outage_and_recovers() {
             );
             assert!(records.iter().all(|record| !record.summary.is_empty()));
         }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// The hop table and path graph read rolling per-hop stats over
+/// `ReadCommand::RollingHops` rather than only the latest run, so a noisy
+/// single run does not dominate the display (item 2-11).
+#[tokio::test]
+async fn rolling_hops_read_command_returns_the_analyzer_window() {
+    let prober = ScriptedProber::new(ProbeModes::ICMP_ONLY, vec![reachable(); 3], reachable());
+    let (tx, _rx) = mpsc::channel(16);
+    let h = harness(prober, AlertSink::new(tx));
+    let target = Target::new("t", DEST.to_string());
+    h.engine.upsert_target(target).await.unwrap();
+
+    for _ in 0..3 {
+        h.engine.run_target("t", true).await.unwrap();
+    }
+
+    let backend = ReachabilityBackend::new(h.engine.clone());
+    match backend
+        .handle(
+            Command::Read(ReadCommand::RollingHops {
+                target_id: "t".into(),
+            }),
+            &BackendContext::in_process(),
+        )
+        .await
+        .unwrap()
+    {
+        Response::RollingHops(hops) => {
+            assert_eq!(hops.len(), 2, "one entry per traced TTL");
+            assert_eq!(hops, h.engine.rolling_hops("t"));
+            let hop1 = hops.iter().find(|h| h.ttl == 1).unwrap();
+            assert_eq!(hop1.address, Some(HOP1));
+            assert_eq!(hop1.loss_pct, 0.0);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    match backend
+        .handle(
+            Command::Read(ReadCommand::RollingHops {
+                target_id: "unknown".into(),
+            }),
+            &BackendContext::in_process(),
+        )
+        .await
+        .unwrap()
+    {
+        Response::RollingHops(hops) => assert!(hops.is_empty(), "no window for an unknown target"),
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -846,16 +902,18 @@ async fn an_out_of_range_persisted_target_never_reaches_the_prober() {
     assert_eq!(prober.traces(), 0, "no trace was sent");
 }
 
-/// Findings F3/F4: the commands that make the privileged agent probe need a
-/// consented caller on Windows, while the ones that send nothing stay
-/// unprompted. Linux is unchanged - `Configure` already required polkit
-/// `auth_admin` - and an unidentified in-process caller fails closed.
+/// Findings F3/F4 as revised by item 20-13: the commands that make the
+/// privileged agent probe are admitted for any interactive Windows user, with
+/// no elevation. A non-interactive token (service, network or batch logon)
+/// and an unidentified in-process caller are still refused. Linux is
+/// unchanged - `Configure` already required polkit `auth_admin`.
 #[tokio::test]
-async fn sending_commands_need_consent_and_local_settings_do_not() {
+async fn an_interactive_user_may_probe_but_a_non_interactive_token_may_not() {
     let prober = ScriptedProber::new(ProbeModes::ICMP_ONLY, Vec::new(), reachable());
     let h = harness(prober.clone(), AlertSink::disconnected());
     let backend = ReachabilityBackend::new(h.engine.clone());
     let unelevated = windows_caller(false);
+    let non_interactive = windows_token(false, false);
 
     for command in [
         ConfigureCommand::UpsertTarget(Target::new("t", DEST.to_string())),
@@ -864,9 +922,9 @@ async fn sending_commands_need_consent_and_local_settings_do_not() {
         },
     ] {
         let err = backend
-            .handle(Command::Configure(command.clone()), &unelevated)
+            .handle(Command::Configure(command.clone()), &non_interactive)
             .await
-            .expect_err("an unelevated interactive user must not make the agent probe");
+            .expect_err("a non-interactive token must not make the agent probe");
         assert_eq!(err.code, ErrorCode::PermissionDenied, "{command:?}");
         let err = backend
             .handle(
@@ -893,13 +951,25 @@ async fn sending_commands_need_consent_and_local_settings_do_not() {
                     "t",
                     DEST.to_string()
                 ))),
-                &consented(),
+                &unelevated,
             )
             .await
-            .unwrap(),
+            .expect("an unelevated interactive user may add a target"),
         Response::Ack,
-        "an elevated caller reaches the engine"
     );
+    assert_eq!(
+        backend
+            .handle(
+                Command::Configure(ConfigureCommand::RunNow {
+                    target_id: "t".into()
+                }),
+                &unelevated,
+            )
+            .await
+            .expect("an unelevated interactive user may run it now"),
+        Response::Ack,
+    );
+    assert_eq!(h.engine.statuses().len(), 1);
 
     // Forgetting a target sends nothing, so it is not gated: this fails on
     // the unknown id, not on consent.
@@ -921,4 +991,252 @@ async fn sending_commands_need_consent_and_local_settings_do_not() {
             .unwrap(),
         Response::Targets(_)
     ));
+}
+
+/// Item 20-13 removed elevation from target creation, so `ProbeLimits` is
+/// now the only bound on what an interactive user can make the agent send.
+/// It must hold for that caller exactly as it does for an elevated one:
+/// refused with `BadRequest`, never clamped, and nothing persisted.
+#[tokio::test]
+async fn probe_limits_still_bound_an_admitted_interactive_caller() {
+    let limits = ProbeLimits {
+        max_targets: 2,
+        ..ProbeLimits::DEFAULT
+    };
+    let prober = ScriptedProber::new(ProbeModes::ICMP_ONLY, Vec::new(), reachable());
+    let h = harness_with(prober, AlertSink::disconnected(), limits);
+    let backend = ReachabilityBackend::new(h.engine.clone());
+    let unelevated = windows_caller(false);
+    let upsert = |target: Target| Command::Configure(ConfigureCommand::UpsertTarget(target));
+
+    let mut flood = Target::new("flood", DEST.to_string());
+    flood.ping_count = limits.max_ping_count + 1;
+    let err = backend
+        .handle(upsert(flood), &unelevated)
+        .await
+        .expect_err("an out-of-range ping count is refused for an interactive caller");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(err.message.contains("ping_count"), "{}", err.message);
+
+    let mut fast = Target::new("fast", DEST.to_string());
+    fast.ping_interval_secs = limits.min_interval_secs.saturating_sub(1);
+    let err = backend
+        .handle(upsert(fast), &unelevated)
+        .await
+        .expect_err("an interval below the floor is refused for an interactive caller");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(h.engine.statuses().is_empty(), "nothing refused was stored");
+
+    for index in 0..limits.max_targets {
+        backend
+            .handle(
+                upsert(Target::new(format!("t{index}"), DEST.to_string())),
+                &unelevated,
+            )
+            .await
+            .expect("targets up to the cap are accepted");
+    }
+    let err = backend
+        .handle(
+            upsert(Target::new("one-too-many", DEST.to_string())),
+            &unelevated,
+        )
+        .await
+        .expect_err("the target count cap applies to an interactive caller");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert_eq!(h.engine.statuses().len(), limits.max_targets);
+}
+
+fn events_read(target_id: &str) -> Command {
+    Command::Read(ReadCommand::Events {
+        target_id: Some(target_id.into()),
+        query: EventQuery::new(TimeRange::new(0, i64::MAX), 50),
+    })
+}
+
+async fn read_events(
+    backend: &ReachabilityBackend,
+    target_id: &str,
+) -> Vec<ReachabilityEventRecord> {
+    match backend
+        .handle(events_read(target_id), &BackendContext::in_process())
+        .await
+        .unwrap()
+    {
+        Response::Events(records) => records,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+async fn next_event_of(
+    events: &mut tokio::sync::broadcast::Receiver<ReachabilityEvent>,
+    kind: ReachabilityEventKind,
+) -> ReachabilityEvent {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let event = events.recv().await.expect("events stay open");
+            if event.kind() == kind {
+                return event;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {kind:?} event"))
+}
+
+/// Item 20-9: the incident path end to end through the *scheduler*, as the
+/// agent runs it - an unroutable target (every echo and every hop silent, as
+/// 192.0.2.1 behaves) opens `EndpointDown` after the default three
+/// consecutive failures, the incident is persisted and returned by the
+/// `Events` read the Incidents view uses, and recovery closes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_unreachable_target_opens_and_closes_an_incident() {
+    let unreachable = Step {
+        ping: vec![None; 3],
+        hops: vec![hop(1, None), hop(2, None), hop(3, None)],
+    };
+    let prober = ScriptedProber::new(ProbeModes::FULL, vec![unreachable; 3], reachable());
+    let h = fast_harness(prober, AlertSink::disconnected());
+    let mut target = Target::new("down", DEST.to_string());
+    target.ping_interval_secs = 1;
+    assert_eq!(target.thresholds.consecutive_failures, 3, "shipped default");
+    h.engine.upsert_target(target).await.unwrap();
+    let backend = ReachabilityBackend::new(h.engine.clone());
+    let collector = ReachabilityCollector::new(h.engine.clone(), PrivilegeMode::Privileged);
+    let mut events = h.engine.subscribe_events();
+    collector.start().await.unwrap();
+
+    let down = next_event_of(&mut events, ReachabilityEventKind::EndpointDown).await;
+    match &down {
+        ReachabilityEvent::EndpointDown {
+            consecutive_failures,
+            blamed_hop,
+            ..
+        } => {
+            assert_eq!(*consecutive_failures, 3);
+            assert_eq!(blamed_hop.as_ref().map(|hop| hop.ttl), Some(1));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let status = h.engine.status("down").unwrap();
+    assert_eq!(
+        (status.state, status.consecutive_failures),
+        (TargetState::Down, 3)
+    );
+    let records = read_events(&backend, "down").await;
+    let opened = records
+        .iter()
+        .find(|record| record.event.kind() == ReachabilityEventKind::EndpointDown)
+        .expect("the open incident is persisted and readable");
+    assert_eq!(opened.event, down);
+    assert!(opened.summary.contains("unreachable after 3 failed runs"));
+
+    next_event_of(&mut events, ReachabilityEventKind::EndpointRecovered).await;
+    collector.stop().await.unwrap();
+    assert_eq!(h.engine.status("down").unwrap().state, TargetState::Up);
+    let records = read_events(&backend, "down").await;
+    assert_eq!(
+        records[0].event.kind(),
+        ReachabilityEventKind::EndpointRecovered,
+        "newest first: recovery closes the incident"
+    );
+    let open_close: Vec<_> = records
+        .iter()
+        .rev()
+        .map(|record| record.event.kind())
+        .filter(|kind| {
+            matches!(
+                kind,
+                ReachabilityEventKind::EndpointDown | ReachabilityEventKind::EndpointRecovered
+            )
+        })
+        .collect();
+    assert_eq!(
+        open_close,
+        [
+            ReachabilityEventKind::EndpointDown,
+            ReachabilityEventKind::EndpointRecovered
+        ]
+    );
+}
+
+/// A prober that fails outright (the shape a broken raw-socket path takes)
+/// on an unreachable target still counts as a failed run: only a local
+/// capability problem - permission denied, unsupported protocol - is kept out
+/// of the incident log.
+struct ErroringProber(ProbeError);
+
+#[async_trait]
+impl Prober for ErroringProber {
+    fn mode(&self) -> ProbeMode {
+        ProbeMode::Privileged
+    }
+
+    fn probe_modes(&self) -> ProbeModes {
+        ProbeModes::FULL
+    }
+
+    async fn ping(
+        &self,
+        _target: &ResolvedTarget,
+        _options: &PingOptions,
+    ) -> Result<PingSeries, ProbeError> {
+        Err(self.0.clone())
+    }
+
+    async fn trace(
+        &self,
+        _target: &ResolvedTarget,
+        _options: &TraceOptions,
+    ) -> Result<Vec<HopSeries>, ProbeError> {
+        Err(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn probe_errors_open_incidents_but_permission_problems_do_not() {
+    for (error, opens) in [
+        (ProbeError::Io("no route to host".into()), true),
+        (ProbeError::Timeout, true),
+        (
+            ProbeError::PermissionDenied("access is denied".into()),
+            false,
+        ),
+    ] {
+        let store = Arc::new(MemoryStore::default());
+        let engine = ReachabilityEngine::new(
+            EngineDeps {
+                prober: Arc::new(ErroringProber(error.clone())),
+                store: store.clone(),
+                enricher: Arc::new(TransitEnricher),
+                alerts: AlertSink::disconnected(),
+                settings: Arc::new(MemorySettingsStore::default()),
+            },
+            EngineConfig::default(),
+        );
+        engine
+            .upsert_target(Target::new("t", DEST.to_string()))
+            .await
+            .unwrap();
+        let mut emitted = Vec::new();
+        for _ in 0..3 {
+            emitted.extend(engine.run_target("t", false).await.unwrap().1);
+        }
+        let backend = ReachabilityBackend::new(engine.clone());
+        let persisted = read_events(&backend, "t").await;
+        if opens {
+            assert_eq!(
+                kinds(&emitted)[0],
+                ReachabilityEventKind::EndpointDown,
+                "{error}"
+            );
+            assert_eq!(engine.status("t").unwrap().state, TargetState::Down);
+            assert!(persisted
+                .iter()
+                .any(|record| record.event.kind() == ReachabilityEventKind::EndpointDown));
+        } else {
+            assert!(emitted.is_empty(), "{error}");
+            assert!(persisted.is_empty(), "{error}");
+        }
+    }
 }

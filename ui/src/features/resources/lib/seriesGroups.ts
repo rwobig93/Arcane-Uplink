@@ -41,6 +41,7 @@ const METRIC_GROUP: Record<ResourceMetric, SeriesGroupId> = {
   DiskBusyPct: "disk",
   NetRxBps: "network",
   NetTxBps: "network",
+  NetworkUtilPct: "network",
   GpuUtilPct: "gpu",
   GpuMemoryUsedBytes: "gpu",
   PressureCpuSomeAvg10: "pressure",
@@ -71,6 +72,20 @@ const GROUP_ORDER: SeriesGroupId[] = [
 ];
 
 export const CPU_CORES_SUBGROUP_ID = "cpu.cores";
+
+/**
+ * True only for the Network group's two rate metrics (`NetRxBps`/`NetTxBps`) - the only metrics
+ * `metricUnits.ts`'s bits/bytes network rate unit preference (item 20-5) applies to. Every other
+ * `"bytes"`/`"bytes/s"`-unit metric (memory, swap, disk, GPU memory) stays on the existing binary
+ * MiB/MiB-per-s scaling regardless of that preference - disk throughput shares the `"bytes/s"`
+ * wire unit with network throughput, so distinguishing them needs the series id (metric), not the
+ * unit string. Checking group membership alone (`METRIC_GROUP[metric] === "network"`) is not
+ * enough: `NetworkUtilPct` (item 20-1) is also grouped under Network but is already a percent, not
+ * a `bytes/s` rate, so it must never be rescaled through the bits/bytes formatter.
+ */
+export function isNetworkRateMetric(metric: ResourceMetric): boolean {
+  return metric === "NetRxBps" || metric === "NetTxBps";
+}
 
 /**
  * Groups series descriptors by metric prefix, in the plan's fixed display

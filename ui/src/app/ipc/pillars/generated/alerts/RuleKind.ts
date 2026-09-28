@@ -4,6 +4,7 @@ import type { PackageSourceKind } from "../installs/PackageSourceKind";
 import type { ActivityKind } from "../network/ActivityKind";
 import type { ReachabilityEventKind } from "../reachability/ReachabilityEventKind";
 import type { Comparison } from "./Comparison";
+import type { ExclusionPattern } from "./ExclusionPattern";
 
 export type RuleKind =
   | {
@@ -16,5 +17,27 @@ export type RuleKind =
       };
     }
   | { Reachability: { target_id: string | null; kinds: Array<ReachabilityEventKind> } }
-  | { NetworkActivity: { app_identity_id: string | null; kinds: Array<ActivityKind> } }
-  | { InstallChange: { kinds: Array<InstallChangeKind>; source: PackageSourceKind | null } };
+  | {
+      NetworkActivity: {
+        app_identity_id: string | null;
+        kinds: Array<ActivityKind>;
+        /**
+         * Suppresses a fire when the app's name or exe path matches any
+         * pattern (item 20-16). Persisted before this field existed decode
+         * as an empty list.
+         */
+        exclude: Array<ExclusionPattern>;
+      };
+    }
+  | {
+      InstallChange: {
+        kinds: Array<InstallChangeKind>;
+        source: PackageSourceKind | null;
+        /**
+         * Suppresses a fire when the package's name or publisher matches
+         * any pattern (item 20-16). Persisted before this field existed
+         * decode as an empty list.
+         */
+        exclude: Array<ExclusionPattern>;
+      };
+    };

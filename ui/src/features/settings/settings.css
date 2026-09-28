@@ -69,3 +69,26 @@
   flex-direction: column;
   gap: 6px;
 }
+
+.au-settings-link-speed {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.au-settings-link-speed th {
+  text-align: left;
+  color: var(--au-color-text-secondary);
+  font-size: 0.78rem;
+  font-weight: 500;
+  padding: 4px 10px 4px 0;
+}
+
+.au-settings-link-speed td {
+  vertical-align: top;
+  padding: 8px 10px 8px 0;
+  border-top: 1px solid var(--au-color-border-default);
+}
+
+.au-settings-link-speed input[type="number"] {
+  width: 100px;
+}

@@ -45,6 +45,12 @@ pub enum ReadCommand {
         target_id: String,
         query: HistoryQuery,
     },
+    /// Per-hop loss/latency statistics aggregated over the analyzer's rolling
+    /// window of recent traced runs, by TTL. Empty when the target has no
+    /// traced runs yet (item 2-11).
+    RollingHops {
+        target_id: String,
+    },
     Capabilities,
     /// Past [`ReachabilityEvent`]s, newest first, for one target or all.
     Events {
@@ -92,6 +98,8 @@ pub enum Response {
     Target(Box<TargetStatus>),
     Runs(Vec<ProbeRun>),
     LatencyHistory(Vec<SeriesPoint>),
+    /// Rolling per-hop statistics, ordered by TTL (item 2-11).
+    RollingHops(Vec<HopStat>),
     Capabilities(ReachabilityCapabilities),
     Ack,
     Events(Vec<ReachabilityEventRecord>),
@@ -781,6 +789,9 @@ mod tests {
                 target_id: "t1".into(),
                 query: HistoryQuery::new(range, 100),
             }),
+            Command::Read(ReadCommand::RollingHops {
+                target_id: "t1".into(),
+            }),
             Command::Read(ReadCommand::Capabilities),
             Command::Read(ReadCommand::Events {
                 target_id: None,
@@ -822,6 +833,7 @@ mod tests {
                 ts_unix_ms: 0,
                 value: 12.0,
             }]),
+            Response::RollingHops(run().hops),
             Response::Capabilities(capabilities),
             Response::Ack,
             Response::Events(vec![ReachabilityEventRecord {

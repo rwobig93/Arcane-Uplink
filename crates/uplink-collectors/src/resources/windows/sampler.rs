@@ -6,7 +6,7 @@
 //! is always `None` on Windows (see [`ResourceCapabilities::load_average_available`]).
 
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sysinfo::{
     CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind,
@@ -19,13 +19,14 @@ use uplink_proto::resources::{
 };
 
 use super::gpu::{GpuSource, PdhGpuSource};
+use super::net_link::IpHelperLinkSource;
 use super::pawnio::{PawnIoConfig, PawnIoTemperatureSource};
 use super::pdh::{
     logical_disk_instance, CpuFrequencySource, DiskBusySource, PdhCpuFrequencySource,
     PdhDiskBusySource,
 };
 use crate::error::SourceError;
-use crate::resources::common::{CounterRates, ResourceSampler};
+use crate::resources::common::{CounterRates, LinkRefresher, ResourceSampler};
 use crate::service::{BuildError, PillarBuildContext};
 
 /// Disk/network cumulative-counter keys: `(instance name, "r"|"w"/"rx"|"tx")`.
@@ -41,6 +42,10 @@ pub struct WindowsResourceSampler {
     cpu_freq: Option<Box<dyn CpuFrequencySource>>,
     disk_busy: Option<Box<dyn DiskBusySource>>,
     temps: PawnIoTemperatureSource,
+    /// Link speed + primary interface, re-read on a slow cadence (20-1).
+    links: LinkRefresher,
+    /// `%SystemDrive%` as a [`logical_disk_instance`] key, resolved once.
+    system_drive: Option<String>,
 }
 
 impl WindowsResourceSampler {
@@ -81,6 +86,8 @@ impl WindowsResourceSampler {
             cpu_freq,
             disk_busy,
             temps,
+            links: LinkRefresher::new(Box::new(IpHelperLinkSource::new())),
+            system_drive: system_drive(),
         })
     }
 
@@ -225,9 +232,11 @@ impl ResourceSampler for WindowsResourceSampler {
                 write_bps,
                 smart: None,
                 busy_pct,
+                is_system: false,
                 name,
             });
         }
+        mark_system_disk(&mut disks, self.system_drive.as_deref());
         {
             let live: std::collections::HashSet<_> = disks.iter().map(|d| d.name.clone()).collect();
             self.disk_rates.retain(|(name, _)| live.contains(name));
@@ -247,8 +256,12 @@ impl ResourceSampler for WindowsResourceSampler {
                 tx_bps,
                 rx_total_bytes: data.total_received(),
                 tx_total_bytes: data.total_transmitted(),
+                link_speed_bps: None,
+                is_primary: false,
+                effective_link_speed: None,
             });
         }
+        self.links.apply(&mut interfaces, settings, Instant::now());
         {
             let live: std::collections::HashSet<_> =
                 interfaces.iter().map(|i| i.name.clone()).collect();
@@ -369,6 +382,37 @@ fn sort_processes(processes: &mut [ProcessStats], sort: ProcessSort) {
     });
 }
 
+/// `%SystemDrive%` (e.g. `C:`) as a [`logical_disk_instance`] key, falling
+/// back to the drive of `%SystemRoot%`/`%windir%`. Both are set for services
+/// running as LocalSystem too. `None` leaves every disk non-system.
+fn system_drive() -> Option<String> {
+    ["SystemDrive", "SystemRoot", "windir"]
+        .iter()
+        .find_map(|var| system_drive_from(&std::env::var(var).ok()?))
+}
+
+/// The drive-letter prefix of `path` (`C:\Windows` -> `C:`).
+fn system_drive_from(path: &str) -> Option<String> {
+    logical_disk_instance(path.get(..2)?)
+}
+
+/// Marks the disk mounted at `system_drive` as the system disk. Only the
+/// first match, so a volume sysinfo lists twice cannot yield two.
+fn mark_system_disk(disks: &mut [DiskStats], system_drive: Option<&str>) {
+    let Some(drive) = system_drive else {
+        return;
+    };
+    if let Some(disk) = disks.iter_mut().find(|disk| {
+        disk.mount_point
+            .as_deref()
+            .and_then(logical_disk_instance)
+            .as_deref()
+            == Some(drive)
+    }) {
+        disk.is_system = true;
+    }
+}
+
 fn now_unix_ms() -> UnixMs {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -378,11 +422,12 @@ fn now_unix_ms() -> UnixMs {
 
 #[cfg(test)]
 mod tests {
-    use uplink_proto::resources::GpuStats;
+    use uplink_proto::resources::{EffectiveLinkSpeed, GpuStats, LinkSpeedSource};
 
     use super::super::gpu::ProcessGpuUsage;
     use super::super::pawnio::{PawnIoStatus, PAWNIO_INSTALLER_URL};
     use super::*;
+    use crate::resources::common::{LinkTable, LinkTableSource};
 
     /// Regression seam for the sampler <-> PawnIO wiring: if `capabilities`
     /// stops deriving `temperatures_available`/`cpu_temps_requires`/
@@ -416,7 +461,163 @@ mod tests {
             cpu_freq,
             disk_busy,
             temps: PawnIoTemperatureSource::from_status(PawnIoStatus::NotInstalled),
+            links: LinkRefresher::new(Box::new(FakeLinkSource(LinkTable::default()))),
+            system_drive: system_drive(),
         }
+    }
+
+    /// A scripted link table - drives the sampler's link stamping without
+    /// touching the host's interface and route tables.
+    struct FakeLinkSource(LinkTable);
+
+    impl LinkTableSource for FakeLinkSource {
+        fn read(&mut self) -> Result<LinkTable, SourceError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn disk(mount_point: &str) -> DiskStats {
+        DiskStats {
+            name: String::new(),
+            mount_point: Some(mount_point.into()),
+            total_bytes: 1,
+            used_bytes: 0,
+            read_bps: None,
+            write_bps: None,
+            smart: None,
+            busy_pct: None,
+            is_system: false,
+        }
+    }
+
+    #[test]
+    fn system_drive_is_the_drive_prefix_of_the_variable() {
+        assert_eq!(system_drive_from("C:").as_deref(), Some("C:"));
+        assert_eq!(system_drive_from("d:\\Windows").as_deref(), Some("D:"));
+        assert_eq!(system_drive_from("\\\\?\\Volume"), None);
+        assert_eq!(system_drive_from(""), None);
+    }
+
+    #[test]
+    fn exactly_one_disk_is_marked_system_even_if_listed_twice() {
+        let mut disks = vec![disk("D:\\"), disk("C:\\"), disk("C:\\"), disk("E:\\mnt")];
+        mark_system_disk(&mut disks, Some("C:"));
+        let marked: Vec<_> = disks.iter().map(|d| d.is_system).collect();
+        assert_eq!(marked, vec![false, true, false, false]);
+
+        let mut none = vec![disk("D:\\")];
+        mark_system_disk(&mut none, None);
+        assert!(!none[0].is_system);
+    }
+
+    /// On the running machine: the real volume list has exactly one system
+    /// disk, and it is the `%SystemDrive%` volume.
+    #[test]
+    fn the_running_machine_reports_exactly_one_system_disk() {
+        let snapshot = sampler()
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot");
+        let system: Vec<_> = snapshot.disks.iter().filter(|d| d.is_system).collect();
+        assert_eq!(system.len(), 1, "{:?}", snapshot.disks);
+        assert_eq!(
+            system[0]
+                .mount_point
+                .as_deref()
+                .and_then(logical_disk_instance),
+            system_drive()
+        );
+    }
+
+    /// Item 20-1's live check, end to end through the real sampler: the
+    /// default-route interface is listed by sysinfo, marked primary, carries
+    /// a reported link speed, and its utilisation becomes the
+    /// `network.util_pct` overview series once rates exist.
+    ///
+    /// `#[ignore]`d - it depends on the host having a default route. Run with
+    /// `cargo test -p uplink-collectors --lib -- --ignored live_primary`.
+    #[test]
+    #[ignore = "depends on the host's live network state; run with --ignored"]
+    fn live_primary_interface_feeds_the_network_utilisation_series() {
+        let ctx = PillarBuildContext::in_memory(uplink_core::collector::PrivilegeMode::Degraded);
+        let mut sampler = WindowsResourceSampler::new(&ctx).expect("sampler");
+        let settings = ResourceSettings::default();
+        sampler.sample(&settings, false).expect("snapshot");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let snapshot = sampler.sample(&settings, false).expect("snapshot");
+
+        let primary: Vec<_> = snapshot
+            .interfaces
+            .iter()
+            .filter(|i| i.is_primary)
+            .collect();
+        assert_eq!(primary.len(), 1, "{:?}", snapshot.interfaces);
+        let samples = crate::resources::common::metric_samples(&snapshot);
+        let util: Vec<_> = samples
+            .iter()
+            .filter(|s| s.key.series_name() == "resources.network.util_pct")
+            .collect();
+        eprintln!(
+            "live primary: {:?} reported {:?} effective {:?} util {:?}",
+            primary[0].name,
+            primary[0].link_speed_bps,
+            primary[0].effective_link_speed,
+            util.first().map(|s| s.value)
+        );
+        assert!(primary[0].link_speed_bps.is_some());
+        assert_eq!(util.len(), 1);
+        assert!((0.0..=100.0).contains(&util[0].value));
+    }
+
+    /// The link table reaches the snapshot: the primary interface is marked
+    /// and a saved override wins over the reported speed.
+    #[test]
+    fn link_table_and_overrides_reach_the_snapshot_interfaces() {
+        let mut probe = sampler();
+        let names: Vec<String> = probe
+            .sample(&ResourceSettings::default(), false)
+            .expect("snapshot")
+            .interfaces
+            .into_iter()
+            .map(|i| i.name)
+            .collect();
+        let Some(first) = names.first().cloned() else {
+            eprintln!("no interfaces listed by sysinfo; nothing to stamp");
+            return;
+        };
+        let mut sampler = sampler();
+        sampler.links = LinkRefresher::new(Box::new(FakeLinkSource(LinkTable {
+            speeds: HashMap::from([(first.clone(), Some(1_000_000_000))]),
+            primary: Some(first.clone()),
+        })));
+        let settings = ResourceSettings {
+            link_speed_overrides: std::collections::BTreeMap::from([(
+                first.clone(),
+                2_500_000_000,
+            )]),
+            ..ResourceSettings::default()
+        };
+
+        let snapshot = sampler.sample(&settings, false).expect("snapshot");
+
+        let primary: Vec<_> = snapshot
+            .interfaces
+            .iter()
+            .filter(|i| i.is_primary)
+            .collect();
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].name, first);
+        assert_eq!(primary[0].link_speed_bps, Some(1_000_000_000));
+        assert_eq!(
+            primary[0].effective_link_speed,
+            Some(EffectiveLinkSpeed {
+                bps: 2_500_000_000,
+                source: LinkSpeedSource::Override
+            })
+        );
+        assert!(snapshot
+            .interfaces
+            .iter()
+            .all(|i| i.effective_link_speed.is_some()));
     }
 
     /// A scripted GPU source. `result` is what [`GpuSource::sample`] returns,

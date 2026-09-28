@@ -15,10 +15,29 @@ const TICK_MS = 1000;
 const listeners = new Set<() => void>();
 let intervalId: ReturnType<typeof setInterval> | null = null;
 
+/**
+ * The value `getSnapshot` returns. `useSyncExternalStore` requires `getSnapshot`
+ * to return the exact same (`Object.is`-equal) value between store
+ * notifications - calling `Date.now()` fresh on every invocation violates that
+ * (React calls `getSnapshot` more than once per render to check for tearing),
+ * and once mounted rendering takes long enough for real wall-clock time to
+ * cross a millisecond boundary between those calls, React treats the store as
+ * perpetually "changed", forcing an unbroken chain of synchronous re-renders
+ * until it hits the nested-update limit ("Maximum update depth exceeded").
+ * Snapshotting `Date.now()` only here, once per tick, keeps `getSnapshot`
+ * itself pure between ticks.
+ */
+let cachedNow = Date.now();
+
 function subscribe(callback: () => void): () => void {
   listeners.add(callback);
   if (intervalId === null) {
+    // Refresh immediately: `cachedNow` may be stale by however long it's
+    // been since module import (or since the last listener unsubscribed),
+    // not just since the last tick.
+    cachedNow = Date.now();
     intervalId = setInterval(() => {
+      cachedNow = Date.now();
       for (const listener of listeners) listener();
     }, TICK_MS);
   }
@@ -32,7 +51,7 @@ function subscribe(callback: () => void): () => void {
 }
 
 function getSnapshot(): number {
-  return Date.now();
+  return cachedNow;
 }
 
 function getServerSnapshot(): number {

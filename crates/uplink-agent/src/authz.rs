@@ -99,13 +99,17 @@ impl Authorizer for WindowsAuthorizer {
 /// behind polkit `auth_admin`, so the two platforms enforced materially
 /// different trust levels for identical operations (review finding F4).
 ///
-/// Product decision (2026-09-15): on Windows, ordinary settings changes stay
-/// unprompted, and only the subset that makes the LocalSystem agent *send* or
-/// *probe* - or that stores the material it would send with - additionally
-/// requires an elevated/consented token. Linux keeps its polkit behaviour
-/// unchanged. That subset is declared as data in [`ConsentPolicy::TABLE`]
-/// rather than as scattered `if` checks, and anything unclassified is treated
-/// as [`ConsentClass::Egress`] so a new command fails closed.
+/// Product decisions: 2026-09-15 made ordinary settings changes unprompted on
+/// Windows while the egress-capable subset needed an elevated token; on
+/// 2026-09-28 (item 20-13, "narrow" scope) the user moved that egress subset
+/// ([`ConsentClass::Egress`] - reachability targets and `RunNow`, remote
+/// alert channels, channel secrets, test-sends) to any *interactive* user,
+/// and kept elevation only for standing machine-wide changes to the
+/// LocalSystem agent ([`ConsentClass::Privileged`] - the local REST API, its
+/// token, enabling auto-update). Linux keeps its polkit behaviour unchanged.
+/// The classes are declared as data in [`ConsentPolicy::TABLE`] rather than
+/// as scattered `if` checks, and anything unclassified is treated as
+/// [`ConsentClass::Privileged`] so a new command fails closed.
 ///
 /// The class itself and the platform rule are defined once, in
 /// `uplink_collectors::reachability::consent`: that crate holds the
@@ -119,16 +123,19 @@ pub struct ConsentPolicy;
 
 impl ConsentPolicy {
     /// `(pillar, command variant, class)`. Adding a command without adding a
-    /// row here leaves it [`ConsentClass::Egress`] - the safe default - and
-    /// fails `every_configure_command_is_classified`.
+    /// row here leaves it [`ConsentClass::Privileged`] - the safe default -
+    /// and fails `every_configure_command_is_classified`.
     const TABLE: &'static [(&'static str, &'static str, ConsentClass)] = &[
         // agent: log verbosity is agent-local, but the local REST API opens a
         // listening socket in the LocalSystem process and mints the only
-        // credential guarding it (item 5-4).
+        // credential guarding it (item 5-4) - a standing machine-wide change,
+        // so it keeps elevation (item 20-13).
         ("agent", "SetLogLevel", ConsentClass::LocalSetting),
-        ("agent", "SetLocalApi", ConsentClass::Egress),
-        ("agent", "RotateLocalApiToken", ConsentClass::Egress),
-        // alerts: channel destinations and secrets drive outbound delivery.
+        ("agent", "SetLocalApi", ConsentClass::Privileged),
+        ("agent", "RotateLocalApiToken", ConsentClass::Privileged),
+        // alerts: channel destinations and secrets drive outbound delivery on
+        // the signed-in user's behalf - any interactive user since item
+        // 20-13, bounded by the `net_guard` SSRF policy.
         ("alerts", "UpsertRule", ConsentClass::LocalSetting),
         ("alerts", "DeleteRule", ConsentClass::LocalSetting),
         // UpsertChannel is refined per channel kind - see `channel_class`.
@@ -141,6 +148,7 @@ impl ConsentPolicy {
         ("alerts", "SnoozeAlert", ConsentClass::LocalSetting),
         ("alerts", "UnsnoozeAlert", ConsentClass::LocalSetting),
         // reachability: a target is a probe destination; RunNow fires one now.
+        // Any interactive user since item 20-13, bounded by `ProbeLimits`.
         ("reachability", "UpsertTarget", ConsentClass::Egress),
         ("reachability", "RemoveTarget", ConsentClass::LocalSetting),
         ("reachability", "RunNow", ConsentClass::Egress),
@@ -149,7 +157,7 @@ impl ConsentPolicy {
         // anyway - so it is not a caller-steered egress. SetSettings is
         // refined by payload - see `update_settings_class`.
         ("updates", "CheckNow", ConsentClass::LocalSetting),
-        ("updates", "SetSettings", ConsentClass::Egress),
+        ("updates", "SetSettings", ConsentClass::Privileged),
         // Install (item 12-7) runs a SYSTEM installer, so it is not "local"
         // in effect - but nothing about it is caller-steered: the request is
         // a version string that must equal the latest release from the fixed
@@ -162,13 +170,13 @@ impl ConsentPolicy {
         ("updates", "Install", ConsentClass::LocalSetting),
     ];
 
-    /// Fails closed: an unlisted command requires consent.
+    /// Fails closed: an unlisted command gets the strictest class.
     pub fn class_for(pillar: &str, command: &str) -> ConsentClass {
         Self::TABLE
             .iter()
             .find(|(p, c, _)| *p == pillar && *c == command)
             .map(|(_, _, class)| *class)
-            .unwrap_or(ConsentClass::Egress)
+            .unwrap_or(ConsentClass::Privileged)
     }
 
     /// Whether `command` carries an explicit decision (as opposed to falling
@@ -179,10 +187,14 @@ impl ConsentPolicy {
             .any(|(p, c, _)| *p == pillar && *c == command)
     }
 
-    /// Refines `UpsertChannel` by channel kind: a desktop-toast channel is
-    /// delivered to the UI over the existing subscription and sends nothing,
-    /// so creating one is an ordinary settings change. Every kind with a
-    /// remote destination is egress.
+    /// Refines `UpsertChannel` and `TestChannel` by channel kind: a
+    /// desktop-toast channel is delivered to the UI over the existing
+    /// subscription and sends nothing, so creating or test-sending one is an
+    /// ordinary settings change. Every kind with a remote destination is
+    /// egress. `TestChannel` carries only an id, so `AlertsService::handle`
+    /// resolves the stored channel's kind before calling this (item 20-12);
+    /// an id with no stored channel is not passed here at all and stays
+    /// `Egress` (fail closed).
     ///
     /// The match is exhaustive, so a new channel kind is a compile error here
     /// rather than silently inheriting the cheaper class.
@@ -202,11 +214,12 @@ impl ConsentPolicy {
 
 impl ConsentPolicy {
     /// Refines `SetSettings`: turning on (or keeping on) `auto_update` lets the
-    /// LocalSystem agent run signed installers unattended, so it needs the
-    /// same consent as egress; any payload with it off is a local setting.
+    /// LocalSystem agent run signed installers unattended - a standing
+    /// machine-wide policy, so it keeps elevation (item 20-13); any payload
+    /// with it off is a local setting.
     pub fn update_settings_class(settings: &uplink_proto::updates::UpdateSettings) -> ConsentClass {
         if settings.auto_update {
-            ConsentClass::Egress
+            ConsentClass::Privileged
         } else {
             ConsentClass::LocalSetting
         }
@@ -216,7 +229,7 @@ impl ConsentPolicy {
 /// A `Configure`-tier command enum that can be classified. The
 /// [`Self::command_name`] match must be exhaustive, so adding a variant is a
 /// compile error until it is named here, and an unlisted name then falls back
-/// to [`ConsentClass::Egress`].
+/// to [`ConsentClass::Privileged`].
 pub trait ConsentClassified {
     const PILLAR: &'static str;
 
@@ -352,9 +365,11 @@ impl ConsentGate {
         Self::check(peer, command.consent_class())
     }
 
-    /// Windows: [`ConsentClass::Egress`] needs an elevated administrator (or
-    /// SYSTEM) token, matching Linux's `auth_admin`; everything else is
-    /// allowed for any caller the tier check admitted.
+    /// Windows: [`ConsentClass::Privileged`] needs an elevated administrator
+    /// (or SYSTEM) token, matching Linux's `auth_admin`;
+    /// [`ConsentClass::Egress`] needs an interactive, elevated or SYSTEM token
+    /// (item 20-13); [`ConsentClass::LocalSetting`] is allowed for any caller
+    /// the tier check admitted.
     ///
     /// Linux: always allowed here - `Configure` already required the polkit
     /// action `dev.arcaneuplink.configure` (default `auth_admin`), evaluated
@@ -588,14 +603,14 @@ mod tests {
                 ConsentClass::LocalSetting,
             ),
             (
-                // Opening a listening socket in the privileged process is not
-                // an ordinary settings change.
+                // Opening a listening socket in the privileged process is a
+                // standing machine-wide change, so it keeps elevation.
                 ag::ConfigureCommand::SetLocalApi(ag::LocalApiConfig::default()),
-                ConsentClass::Egress,
+                ConsentClass::Privileged,
             ),
             (
                 ag::ConfigureCommand::RotateLocalApiToken,
-                ConsentClass::Egress,
+                ConsentClass::Privileged,
             ),
         ];
 
@@ -715,12 +730,12 @@ mod tests {
                 ConsentClass::LocalSetting,
             ),
             (
-                // Refined by payload: auto_update on needs consent.
+                // Refined by payload: auto_update on keeps elevation.
                 u::ConfigureCommand::SetSettings(u::UpdateSettings {
                     auto_update: true,
                     ..u::UpdateSettings::default()
                 }),
-                ConsentClass::Egress,
+                ConsentClass::Privileged,
             ),
         ];
         assert_eq!(
@@ -773,7 +788,7 @@ mod tests {
         );
         assert_eq!(
             ConsentPolicy::class_for("alerts", "SomeNewSendingCommand"),
-            ConsentClass::Egress,
+            ConsentClass::Privileged,
             "an unclassified command must fail closed"
         );
     }
@@ -806,24 +821,76 @@ mod tests {
         }
     }
 
+    /// Item 20-13 ("narrow" scope): every egress-capable command is admitted
+    /// for an interactive, unelevated Windows user - the agent acts on their
+    /// behalf - while a non-interactive token is still refused.
     #[test]
-    fn windows_consent_is_required_for_sending_commands_only() {
+    fn windows_egress_is_admitted_for_any_interactive_user() {
+        use uplink_proto::alerts as a;
+        use uplink_proto::reachability as r;
+
+        let standard = windows_peer(false, false, true);
+        let non_interactive = windows_peer(false, false, false);
+        let elevated = windows_peer(false, true, true);
+        let system = windows_peer(true, false, false);
+        let webhook = a::ChannelConfig {
+            id: "c".into(),
+            name: "c".into(),
+            enabled: true,
+            kind: a::ChannelKind::Webhook,
+        };
+
+        let alerts = [
+            a::ConfigureCommand::UpsertChannel(webhook),
+            a::ConfigureCommand::SetChannelSecret {
+                channel_id: "c".into(),
+                secret: a::Secret("s".into()),
+            },
+            a::ConfigureCommand::TestChannel {
+                channel_id: "c".into(),
+            },
+        ];
+        for command in &alerts {
+            assert_eq!(command.consent_class(), ConsentClass::Egress, "{command:?}");
+            assert!(
+                ConsentGate::check_command(&standard, command).is_allowed(),
+                "an interactive user may make the agent send: {command:?}"
+            );
+            assert!(
+                !ConsentGate::check_command(&non_interactive, command).is_allowed(),
+                "a non-interactive token must not make the agent send: {command:?}"
+            );
+            assert!(ConsentGate::check_command(&elevated, command).is_allowed());
+            assert!(ConsentGate::check_command(&system, command).is_allowed());
+        }
+
+        let reachability = [
+            r::ConfigureCommand::UpsertTarget(r::Target::new("t1", "1.1.1.1")),
+            r::ConfigureCommand::RunNow {
+                target_id: "t1".into(),
+            },
+        ];
+        for command in &reachability {
+            assert_eq!(command.consent_class(), ConsentClass::Egress, "{command:?}");
+            assert!(
+                ConsentGate::check_command(&standard, command).is_allowed(),
+                "an interactive user may make the agent probe: {command:?}"
+            );
+            assert!(
+                !ConsentGate::check_command(&non_interactive, command).is_allowed(),
+                "a non-interactive token must not make the agent probe: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_privileged_changes_keep_elevation() {
         use uplink_proto::alerts::{ConfigureCommand, QuietHours};
 
         let standard = windows_peer(false, false, true);
         let elevated = windows_peer(false, true, true);
         let system = windows_peer(true, false, false);
-        let test_channel = ConfigureCommand::TestChannel {
-            channel_id: "c".into(),
-        };
         let quiet_hours = ConfigureCommand::SetQuietHours(QuietHours::default());
-
-        assert!(
-            !ConsentGate::check_command(&standard, &test_channel).is_allowed(),
-            "an unelevated interactive user must not make the LocalSystem agent send"
-        );
-        assert!(ConsentGate::check_command(&elevated, &test_channel).is_allowed());
-        assert!(ConsentGate::check_command(&system, &test_channel).is_allowed());
         assert!(
             ConsentGate::check_command(&standard, &quiet_hours).is_allowed(),
             "ordinary settings changes stay unprompted"
@@ -831,8 +898,9 @@ mod tests {
 
         // Item 5-4: enabling the local REST API opens a listening socket in
         // the LocalSystem agent, and rotating its token mints the only
-        // credential guarding that socket, so both need consent on Windows -
-        // while changing the log level stays unprompted.
+        // credential guarding that socket, so both keep elevation on Windows
+        // (item 20-13 `Privileged`) - while changing the log level stays
+        // unprompted.
         use uplink_proto::agent::{
             ConfigureCommand as AgentCommand, LocalApiConfig, LogLevel as AgentLogLevel,
         };
@@ -850,6 +918,15 @@ mod tests {
         );
         assert!(ConsentGate::check_command(&elevated, &enable_local_api).is_allowed());
         assert!(ConsentGate::check_command(&system, &enable_local_api).is_allowed());
+        assert!(
+            ConsentGate::check_command(&elevated, &AgentCommand::RotateLocalApiToken).is_allowed()
+        );
+        // Unclassified commands land on `Privileged`, so an interactive user
+        // is refused and an elevated one admitted.
+        let unclassified = ConsentPolicy::class_for("agent", "SomeNewCommand");
+        assert_eq!(unclassified, ConsentClass::Privileged);
+        assert!(!ConsentGate::check(&standard, unclassified).is_allowed());
+        assert!(ConsentGate::check(&elevated, unclassified).is_allowed());
         assert!(ConsentGate::check_command(
             &standard,
             &AgentCommand::SetLogLevel {

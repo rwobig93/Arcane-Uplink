@@ -59,6 +59,18 @@ describe("retainLastGood", () => {
     });
   });
 
+  it("keeps the previous data, marked stale, through a loading (resubscribe) state", () => {
+    expect(retainLastGood({ data: 7, source: "agent", receivedAtMs: 500 }, LOADING_STATE)).toEqual({
+      loading: true,
+      error: null,
+      degraded: null,
+      data: 7,
+      source: "agent",
+      receivedAtMs: 500,
+      stale: true,
+    });
+  });
+
   it("lets fresh data win and clears the stale mark", () => {
     const freshState = fresh(9);
     expect(retainLastGood({ data: 7, source: "agent", receivedAtMs: 500 }, freshState)).toEqual({
@@ -69,12 +81,7 @@ describe("retainLastGood", () => {
 
   it("never invents data: nothing kept means nothing shown", () => {
     expect(retainLastGood(null, degraded)).toMatchObject({ data: null, stale: false });
-    expect(
-      retainLastGood({ data: 7, source: "agent", receivedAtMs: 500 }, LOADING_STATE),
-    ).toMatchObject({
-      data: null,
-      stale: false,
-    });
+    expect(retainLastGood(null, LOADING_STATE)).toMatchObject({ data: null, stale: false });
     expect(
       retainLastGood({ data: 7, source: "agent", receivedAtMs: 500 }, IDLE_STATE),
     ).toMatchObject({
@@ -111,6 +118,10 @@ describe("useRetainedPillarState", () => {
 
     act(() => rerender({ state: fresh(3), key: "live:1000" }));
     expect(result.current).toMatchObject({ data: 3, stale: false });
+
+    // A resubscribe on the same topic must not blank the view (item 20-4).
+    act(() => rerender({ state: LOADING_STATE, key: "live:1000" }));
+    expect(result.current).toMatchObject({ data: 3, stale: true, loading: true });
 
     // A topic change means the kept value describes something else.
     act(() => rerender({ state: degraded, key: "live:500" }));

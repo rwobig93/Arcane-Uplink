@@ -32,6 +32,20 @@ Deferred-by-decision items are listed separately below, not as new work. In-flig
 
 - [ ] Two residuals from the item 19-8 security review (2026-09-26) are open by conscious choice. The elevated-consent audit row is logfmt with quoted fields, so it is unambiguous to a quote-aware parser but a naive regex taking the first `outcome=` still reads the wrong value out of a hostile `detail="target=x outcome=performed"`; only percent-escaping closes that, at the cost of an unreadable operator-facing log. Separately, `ConsentGate`'s reach is now correctly bounded but the audit line silently drops when `%ProgramData%\ArcaneUplink\logs` is absent or untrusted, so a console/dev-mode machine can perform approved elevated actions with no audit trail and nothing surfaces that to the user (area: security, priority: medium)
 
+- [ ] Add a program-scoped inbound ICMP (echo-reply, time-exceeded) Windows Firewall rule for `uplink-agent.exe` in the NSIS hooks (`packaging/windows/`) so trippy TCP/UDP traces see transit hops and UDP destinations - ICMP ping/trace moved to `IcmpSendEcho2` in 20-9 and no longer need it (area: packaging-windows, priority: medium)
+
+- [ ] GPU sampler lists "Microsoft Basic Render Driver" adapters on a host with no real GPU exposed - the software-adapter filter in `crates/uplink-collectors/src/resources/windows/gpu.rs` appears not to catch them; verify on this machine and filter them out of GPU tiles and the `gpu.util_pct` aggregate (area: resources-windows, priority: medium)
+
+- [ ] `resources/service.rs` never caches the latest snapshot unless a subscriber exists, so every `Read Snapshot` samples on demand - cache the last sampled snapshot regardless of subscribers (area: resources, priority: low)
+
+- [ ] Windows per-disk series are keyed by volume label (`DiskStats.name`), which can be empty or duplicated; the overview disk ring (20-2) falls back to live-only for such disks - key disk series by mount point instead (area: resources-windows, priority: low)
+
+- [ ] Remove the now-unused in-the-moment elevation machinery - since item 20-13 the `uplink-agent elevated-consent` helper (`crates/uplink-agent/src/consent/`, its CLI subcommand and audit log) has an empty allow-list and performs nothing, and the app side (`ui/src-tauri/src/elevation/`, the `elevated_pillar_request` command, its `commands.rs` entry, capability grant and `command_acl.rs` assertion) refuses every request without a prompt; deleting it removes an elevated code path nothing uses. `ui/src-tauri/src/elevation/mod.rs` already has pre-existing Linux-only clippy dead-code errors (its Windows-only helpers are unused off Windows), which go away with it (area: security, priority: medium)
+
+- [ ] `ui/src/app/shell/routing.test.tsx` takes ~4.1s of its 5s timeout standalone and times out under the full parallel vitest suite, so a full `pnpm --dir=ui vitest run` is never green - speed up the lazy route imports it waits on or give the test an explicit budget with a stated reason (area: ui-tests, priority: medium)
+
+- [ ] Live-verify phase 20 in the running app: 1.1.1.1 ICMP target and Incidents under `cargo xtask agent --privileged` and the installed service, no elevation prompt for targets/channels, widget double-click full width in always-on-top, home location surviving restart, 10 minutes of GPU VRAM/temp tiles without gaps, overview rings seeded on load (area: verification, priority: high)
+
 ## Deferred by explicit user decision
 
 - item 4-1: Windows installer/signing work - detailed plan file was purged; the decision stands

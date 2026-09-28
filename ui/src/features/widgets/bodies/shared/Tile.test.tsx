@@ -128,6 +128,7 @@ function tile(overrides: Partial<TileValue> = {}): TileValue {
     label: "CPU",
     value: "10%",
     raw: 10,
+    isPercent: true,
     ...overrides,
   };
 }
@@ -211,13 +212,21 @@ describe("Tile", () => {
     lastOpts = null;
     const { rerender } = render(
       <ThemeProvider>
-        <Tile tile={tile({ id: "cpu-load", value: "10%", raw: 10 })} ts={1_000} size="full" />
+        <Tile
+          tile={tile({ id: "cpu-load", value: "10%", raw: 10, isPercent: true })}
+          ts={1_000}
+          size="full"
+        />
       </ThemeProvider>,
     );
     // The chart only mounts once the sparkline has >= 2 points - see the first test above.
     rerender(
       <ThemeProvider>
-        <Tile tile={tile({ id: "cpu-load", value: "20%", raw: 20 })} ts={2_000} size="full" />
+        <Tile
+          tile={tile({ id: "cpu-load", value: "20%", raw: 20, isPercent: true })}
+          ts={2_000}
+          size="full"
+        />
       </ThemeProvider>,
     );
     expect(currentOpts()?.scales?.y?.range).toEqual([0, 100]);
@@ -226,7 +235,13 @@ describe("Tile", () => {
     const { rerender: rerenderTemp } = render(
       <ThemeProvider>
         <Tile
-          tile={tile({ id: "cpu-temp", label: "CPU Temp", value: "40°C", raw: 40 })}
+          tile={tile({
+            id: "cpu-temp",
+            label: "CPU Temp",
+            value: "40°C",
+            raw: 40,
+            isPercent: false,
+          })}
           ts={1_000}
           size="full"
         />
@@ -235,7 +250,13 @@ describe("Tile", () => {
     rerenderTemp(
       <ThemeProvider>
         <Tile
-          tile={tile({ id: "cpu-temp", label: "CPU Temp", value: "45°C", raw: 45 })}
+          tile={tile({
+            id: "cpu-temp",
+            label: "CPU Temp",
+            value: "45°C",
+            raw: 45,
+            isPercent: false,
+          })}
           ts={2_000}
           size="full"
         />
@@ -244,6 +265,45 @@ describe("Tile", () => {
     // A non-percentage tile (temperature here) must keep uPlot's own auto-scale - a hard 0-100
     // range would wreck a series whose real values never reach that range.
     expect(currentOpts()?.scales?.y).toBeUndefined();
+  });
+
+  // 20-8: memory/GPU VRAM tiles are percent-shaped (`isPercentTileId` -> `raw` is 0-100) but
+  // `tiles.ts` formats their `value` as a "used / total GiB" pair, which never ends in `%`. This
+  // proves `Tile` decides off `tile.isPercent`, not a `%` suffix sniffed from `value` - it fails if
+  // `percentYRange` reverts to the old `tile.value.endsWith("%")` check.
+  it("pins the sparkline's y range to 0-100 for a percent-shaped tile whose value has no % suffix (memory/VRAM)", () => {
+    lastOpts = null;
+    const { rerender } = render(
+      <ThemeProvider>
+        <Tile
+          tile={tile({
+            id: "memory",
+            label: "Memory",
+            value: "3.5 / 16.0 GiB",
+            raw: 21.875,
+            isPercent: true,
+          })}
+          ts={1_000}
+          size="full"
+        />
+      </ThemeProvider>,
+    );
+    rerender(
+      <ThemeProvider>
+        <Tile
+          tile={tile({
+            id: "memory",
+            label: "Memory",
+            value: "4.0 / 16.0 GiB",
+            raw: 25,
+            isPercent: true,
+          })}
+          ts={2_000}
+          size="full"
+        />
+      </ThemeProvider>,
+    );
+    expect(currentOpts()?.scales?.y?.range).toEqual([0, 100]);
   });
 
   describe("chartScale (14-15)", () => {
@@ -257,8 +317,8 @@ describe("Tile", () => {
       lastOpts = null;
       const props =
         shape === "percent"
-          ? { id: "cpu-load", value: "10%", raw: 10 }
-          : { id: "cpu-temp", label: "CPU Temp", value: "40°C", raw: 40 };
+          ? { id: "cpu-load", value: "10%", raw: 10, isPercent: true }
+          : { id: "cpu-temp", label: "CPU Temp", value: "40°C", raw: 40, isPercent: false };
       const { rerender } = render(
         <ThemeProvider>
           <Tile tile={tile(props)} ts={1_000} size="full" chartScale={chartScale} />
@@ -266,8 +326,8 @@ describe("Tile", () => {
       );
       const nextProps =
         shape === "percent"
-          ? { id: "cpu-load", value: "20%", raw: 20 }
-          : { id: "cpu-temp", label: "CPU Temp", value: "45°C", raw: 45 };
+          ? { id: "cpu-load", value: "20%", raw: 20, isPercent: true }
+          : { id: "cpu-temp", label: "CPU Temp", value: "45°C", raw: 45, isPercent: false };
       rerender(
         <ThemeProvider>
           <Tile tile={tile(nextProps)} ts={2_000} size="full" chartScale={chartScale} />

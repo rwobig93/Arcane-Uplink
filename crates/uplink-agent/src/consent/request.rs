@@ -48,14 +48,15 @@ pub struct AllowedCommand {
 /// a row may only be added with an argument for why a single UAC prompt is
 /// the right price for it.
 ///
-/// Today: reachability target creation only - the case the user asked for
-/// (item 19-8). The mechanism is generic over the `Egress`-classified set
-/// (`ConsentPolicy::TABLE` in `authz.rs`), so alert channels can adopt it by
-/// adding a row plus an [`ApprovedAction`] variant; nothing else is wired.
-pub const ALLOWED_COMMANDS: &[AllowedCommand] = &[AllowedCommand {
-    pillar: reachability::PILLAR,
-    command: "UpsertTarget",
-}];
+/// **Empty since item 20-13, so the helper performs nothing.** Its one row,
+/// reachability `UpsertTarget` (item 19-8), became an `Egress` command that
+/// any interactive user may run without elevation, so a UAC prompt for it
+/// would be pointless - and the class check in
+/// [`ElevatedRequest::approve_with`] now admits only `Privileged` commands,
+/// none of which `ElevatedRequest::decode` can produce. The machinery is
+/// kept (not deleted in a security-boundary change) and its removal is a
+/// `BACKLOG.md` item.
+pub const ALLOWED_COMMANDS: &[AllowedCommand] = &[];
 
 /// The request the app writes for one approved action.
 ///
@@ -153,7 +154,7 @@ pub enum RequestError {
     #[error("'{pillar}/{command}' is not on the elevated helper's allow-list")]
     NotAllowed { pillar: String, command: String },
     #[error("'{pillar}/{command}' does not require elevation, so it is never performed this way")]
-    NotEgress { pillar: String, command: String },
+    NotPrivileged { pillar: String, command: String },
     #[error("the request expired before it was performed")]
     Expired,
 }
@@ -214,9 +215,10 @@ impl ElevatedRequest {
 
         // Defence in depth: this path exists only to satisfy the elevation
         // gate, so a command the gate would have allowed unelevated must not
-        // travel it. Nothing that needs no prompt is worth one.
-        if action.consent_class() != ConsentClass::Egress {
-            return Err(RequestError::NotEgress {
+        // travel it. Nothing that needs no prompt is worth one - and since
+        // item 20-13 only `Privileged` commands need one.
+        if action.consent_class() != ConsentClass::Privileged {
+            return Err(RequestError::NotPrivileged {
                 pillar: pillar.to_string(),
                 command: command.to_string(),
             });
@@ -402,28 +404,21 @@ mod tests {
         })
     }
 
-    /// **The most important test in item 19-8.** The elevated helper must
-    /// perform only what [`ALLOWED_COMMANDS`] names. Delete or widen that
-    /// check in [`ElevatedRequest::approve_with`] and the refusals below turn
-    /// into successes - which is precisely the "general run-as-admin oracle"
-    /// this item must never ship.
-    ///
-    /// `RunNow` is the sharpest case: it is a real, `Egress`-classified,
-    /// consent-gated reachability command that the *same* helper code path
-    /// could otherwise perform, so it is refused by the allow-list alone -
-    /// not by a decode failure, an unknown pillar or the class check.
+    /// **The load-bearing test since item 20-13.** The elevated helper must
+    /// perform nothing: its allow-list is empty, so every command - including
+    /// `UpsertTarget`, the one it used to perform - is refused by the
+    /// allow-list itself, not by a decode failure or an unknown pillar.
     #[test]
-    fn an_allow_listed_command_is_the_only_thing_the_helper_will_perform() {
-        let approved = request(reachability::PILLAR, upsert_target())
-            .approve(NOW)
-            .expect("the one allow-listed command must be performable");
-        assert_eq!(approved.pillar(), "reachability");
-        assert_eq!(approved.command_name(), "UpsertTarget");
-
-        for (case, payload) in [("RunNow", run_now()), ("RemoveTarget", remove_target())] {
+    fn the_helper_performs_nothing() {
+        assert_eq!(ALLOWED_COMMANDS, &[] as &[AllowedCommand]);
+        for (case, payload) in [
+            ("UpsertTarget", upsert_target()),
+            ("RunNow", run_now()),
+            ("RemoveTarget", remove_target()),
+        ] {
             let error = request(reachability::PILLAR, payload)
                 .approve(NOW)
-                .expect_err("only UpsertTarget is allow-listed today");
+                .expect_err("nothing is allow-listed");
             assert!(
                 matches!(error, RequestError::NotAllowed { ref command, .. } if command == case),
                 "{case} must be refused by the allow-list itself, got {error:?}"
@@ -456,12 +451,14 @@ mod tests {
         );
     }
 
-    /// The allow-list is the *only* thing standing between `RunNow` and an
-    /// elevated execution: widen it and the same request goes through. This
-    /// is what makes the refusals above meaningful rather than an accident of
-    /// some other check.
+    /// The second, independent check: even if someone re-adds a row, the
+    /// helper performs only a `Privileged` command, and every command it can
+    /// decode is `Egress` or `LocalSetting` - both of which the agent admits
+    /// for an unelevated interactive user, so a UAC prompt for them would be
+    /// pointless. Widening the list therefore moves the refusal from the
+    /// allow-list to the class check; it never produces a performable action.
     #[test]
-    fn widening_the_allow_list_is_what_changes_the_answer() {
+    fn widening_the_allow_list_alone_still_performs_nothing() {
         const WIDENED: &[AllowedCommand] = &[
             AllowedCommand {
                 pillar: "reachability",
@@ -471,28 +468,24 @@ mod tests {
                 pillar: "reachability",
                 command: "RunNow",
             },
+            AllowedCommand {
+                pillar: "reachability",
+                command: "RemoveTarget",
+            },
         ];
-        assert!(request(reachability::PILLAR, run_now())
-            .approve(NOW)
-            .is_err());
-        assert!(request(reachability::PILLAR, run_now())
-            .approve_with(WIDENED, NOW)
-            .is_ok());
-    }
-
-    /// A command the consent gate would allow unelevated must not be
-    /// performed through an elevated helper even if someone allow-lists it:
-    /// a UAC prompt is only ever the price of an `Egress` action.
-    #[test]
-    fn a_local_setting_command_is_refused_even_when_allow_listed() {
-        const WIDENED: &[AllowedCommand] = &[AllowedCommand {
-            pillar: "reachability",
-            command: "RemoveTarget",
-        }];
-        let error = request(reachability::PILLAR, remove_target())
-            .approve_with(WIDENED, NOW)
-            .expect_err("RemoveTarget is a LocalSetting");
-        assert!(matches!(error, RequestError::NotEgress { .. }), "{error:?}");
+        for payload in [upsert_target(), run_now(), remove_target()] {
+            assert!(matches!(
+                request(reachability::PILLAR, payload.clone()).approve(NOW),
+                Err(RequestError::NotAllowed { .. })
+            ));
+            let error = request(reachability::PILLAR, payload)
+                .approve_with(WIDENED, NOW)
+                .expect_err("no decodable command is Privileged");
+            assert!(
+                matches!(error, RequestError::NotPrivileged { .. }),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
@@ -540,7 +533,8 @@ mod tests {
 
     /// A field this build does not know is dropped at decode and never
     /// reaches the agent, so the helper can only ever send a value it fully
-    /// understands.
+    /// understands. Exercised on `decode` directly, since nothing is
+    /// performable end to end while the allow-list is empty (item 20-13).
     #[test]
     fn unknown_command_fields_never_reach_the_agent() {
         let mut command = upsert_target();
@@ -549,7 +543,7 @@ mod tests {
             .expect("the target is an object")
             .insert("raw_socket".into(), serde_json::json!(true));
         let approved = request(reachability::PILLAR, command)
-            .approve(NOW)
+            .decode()
             .expect("the known fields still decode");
         let ApprovedAction::Reachability(ConfigureCommand::UpsertTarget(target)) = approved else {
             panic!("expected an upsert");
@@ -565,7 +559,12 @@ mod tests {
             minted.approve(NOW + MAX_REQUEST_AGE_MS + 1),
             Err(RequestError::Expired)
         ));
-        assert!(minted.approve(NOW + MAX_REQUEST_AGE_MS).is_ok());
+        // At the edge of the window the request is still fresh: it gets past
+        // the freshness check and is refused later, by the allow-list.
+        assert!(matches!(
+            minted.approve(NOW + MAX_REQUEST_AGE_MS),
+            Err(RequestError::NotAllowed { .. })
+        ));
         assert!(matches!(
             minted.approve(NOW - MAX_REQUEST_SKEW_MS - 1),
             Err(RequestError::Expired)

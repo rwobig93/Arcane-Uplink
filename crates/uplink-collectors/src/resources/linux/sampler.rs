@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sysinfo::{
     CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind,
@@ -26,11 +26,12 @@ use uplink_proto::resources::{
 use super::amdgpu::read_amdgpu_cards;
 use super::fdinfo::{read_process_fdinfo, total_engine_ns};
 use super::hwmon::read_hwmon_dir;
+use super::net_link::SysfsLinkSource;
 use super::nvml::NvmlSource;
 use super::psi::read_pressure_file;
 use super::smart::query_smart_health;
 use crate::error::SourceError;
-use crate::resources::common::{CounterRates, ResourceSampler};
+use crate::resources::common::{CounterRates, LinkRefresher, ResourceSampler};
 use crate::service::{BuildError, PillarBuildContext};
 
 type CounterKey = (String, &'static str);
@@ -47,6 +48,8 @@ pub struct LinuxResourceSampler {
     smart_enabled_capable: bool,
     proc_root: PathBuf,
     sys_root: PathBuf,
+    /// Link speed + primary interface, re-read on a slow cadence (20-1).
+    links: LinkRefresher,
 }
 
 impl LinuxResourceSampler {
@@ -66,6 +69,10 @@ impl LinuxResourceSampler {
             smart_enabled_capable: ctx.privilege_mode == PrivilegeMode::Privileged,
             proc_root: PathBuf::from("/proc"),
             sys_root: PathBuf::from("/sys"),
+            links: LinkRefresher::new(Box::new(SysfsLinkSource::new(
+                PathBuf::from("/sys"),
+                PathBuf::from("/proc"),
+            ))),
         })
     }
 
@@ -187,9 +194,11 @@ impl ResourceSampler for LinuxResourceSampler {
                 write_bps,
                 smart,
                 busy_pct,
+                is_system: false,
                 name,
             });
         }
+        mark_system_disk(&mut disks);
         {
             let live: std::collections::HashSet<_> = disks.iter().map(|d| d.name.clone()).collect();
             self.disk_rates.retain(|(name, _)| live.contains(name));
@@ -209,8 +218,12 @@ impl ResourceSampler for LinuxResourceSampler {
                 tx_bps,
                 rx_total_bytes: data.total_received(),
                 tx_total_bytes: data.total_transmitted(),
+                link_speed_bps: None,
+                is_primary: false,
+                effective_link_speed: None,
             });
         }
+        self.links.apply(&mut interfaces, settings, Instant::now());
         {
             let live: std::collections::HashSet<_> =
                 interfaces.iter().map(|i| i.name.clone()).collect();
@@ -435,6 +448,18 @@ fn load_average() -> LoadAverage {
     LoadAverage { one, five, fifteen }
 }
 
+/// Marks the disk mounted at `/` as the system disk. Only the first match:
+/// sysinfo can list `/` more than once (bind mounts, overlay in containers),
+/// and at most one disk may claim it.
+fn mark_system_disk(disks: &mut [DiskStats]) {
+    if let Some(disk) = disks
+        .iter_mut()
+        .find(|disk| disk.mount_point.as_deref() == Some("/"))
+    {
+        disk.is_system = true;
+    }
+}
+
 fn now_unix_ms() -> UnixMs {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -564,6 +589,33 @@ mod tests {
                 assert!((0.0..=100.0).contains(&pct), "{} -> {pct}", disk.name);
             }
         }
+    }
+
+    fn disk(name: &str, mount_point: &str) -> DiskStats {
+        DiskStats {
+            name: name.into(),
+            mount_point: Some(mount_point.into()),
+            total_bytes: 1,
+            used_bytes: 0,
+            read_bps: None,
+            write_bps: None,
+            smart: None,
+            busy_pct: None,
+            is_system: false,
+        }
+    }
+
+    #[test]
+    fn the_root_mount_is_the_only_system_disk() {
+        let mut disks = vec![
+            disk("/dev/sdb1", "/home"),
+            disk("/dev/sda2", "/"),
+            disk("overlay", "/"),
+            disk("/dev/sda1", "/boot/efi"),
+        ];
+        mark_system_disk(&mut disks);
+        let marked: Vec<_> = disks.iter().map(|d| d.is_system).collect();
+        assert_eq!(marked, vec![false, true, false, false]);
     }
 
     #[test]

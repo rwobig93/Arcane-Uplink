@@ -13,6 +13,7 @@ import { useHomeLocation } from "../network/hooks/useHomeLocation";
 export function HomeLocationSection() {
   const {
     homeLocation,
+    hydrated,
     clearHomeLocation,
     setCurrentLocationFromDevice,
     setManualLocation,
@@ -28,7 +29,13 @@ export function HomeLocationSection() {
         lookups); this app itself sends no data to any external service.
       </p>
       <div className="au-settings-field au-settings-field--row">
-        {homeLocation ? (
+        {!hydrated ? (
+          // Not yet known whether a location was previously saved (the
+          // persisted store hasn't rehydrated) - "Not set" would be wrong
+          // for anyone who already has one saved (this item's Outcome
+          // notes), so show neither badge until it is.
+          <Badge tone="neutral">Loading...</Badge>
+        ) : homeLocation ? (
           <Badge tone="success">
             {homeLocation.lat.toFixed(3)}, {homeLocation.lon.toFixed(3)}
           </Badge>

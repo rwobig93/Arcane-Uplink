@@ -111,6 +111,36 @@ mod tests {
         assert!(dir.join("alerts.rules.msgpack").exists(), "files are kept");
     }
 
+    /// Item 20-1: `link_speed_overrides` survives the real store, including
+    /// an override for an interface that is not currently present.
+    #[tokio::test]
+    async fn resource_link_speed_overrides_round_trip_through_the_store() {
+        use std::collections::BTreeMap;
+        use uplink_collectors::service::settings_key;
+        use uplink_proto::resources::{ResourceSettings, PILLAR};
+
+        let temp = TempStore::open().await;
+        let store: std::sync::Arc<dyn SettingsStore> =
+            std::sync::Arc::new(StoreSettingsStore::new(temp.store.settings()));
+        let key = settings_key(PILLAR, "settings");
+        let settings = ResourceSettings {
+            link_speed_overrides: BTreeMap::from([
+                ("Ethernet".to_string(), 2_500_000_000),
+                ("Absent Adapter".to_string(), 866_000_000),
+            ]),
+            ..ResourceSettings::default()
+        };
+
+        store.save_typed(&key, &settings).await.unwrap();
+        let loaded: ResourceSettings = store.load_or_default(&key).await.unwrap();
+
+        assert_eq!(loaded, settings);
+        assert_eq!(
+            loaded.link_speed_override("Absent Adapter"),
+            Some(866_000_000)
+        );
+    }
+
     #[tokio::test]
     async fn a_missing_settings_directory_imports_nothing() {
         let temp = TempStore::open().await;

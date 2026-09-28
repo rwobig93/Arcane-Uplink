@@ -22,4 +22,5 @@ export type ResourceMetric =
   | "PressureMemorySomeAvg10"
   | "PressureIoSomeAvg10"
   | "TemperatureCelsius"
-  | "DiskBusyPct";
+  | "DiskBusyPct"
+  | "NetworkUtilPct";

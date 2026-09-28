@@ -26,6 +26,10 @@ export const reachabilityCommands = {
   latencyHistory: (targetId: string, query: HistoryQuery): Command => ({
     Read: { LatencyHistory: { target_id: targetId, query } },
   }),
+  /** Rolling per-hop loss/latency stats over the analyzer's recent-runs window (item 2-11). */
+  rollingHops: (targetId: string): Command => ({
+    Read: { RollingHops: { target_id: targetId } },
+  }),
   capabilities: (): Command => ({ Read: "Capabilities" }),
   events: (targetId: string | null, query: EventQuery): Command => ({
     Read: { Events: { target_id: targetId, query } },
@@ -58,7 +62,14 @@ export const reachabilityTopics = {
 
 type Response = generated.reachability.Response;
 type ResponseKey =
-  "Targets" | "Target" | "Runs" | "LatencyHistory" | "Capabilities" | "Events" | "IncidentReport";
+  | "Targets"
+  | "Target"
+  | "Runs"
+  | "LatencyHistory"
+  | "RollingHops"
+  | "Capabilities"
+  | "Events"
+  | "IncidentReport";
 
 /**
  * Narrows a `reachability` pillar `Response` (which includes the bare string

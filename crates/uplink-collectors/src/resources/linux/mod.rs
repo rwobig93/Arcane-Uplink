@@ -7,12 +7,15 @@
 //! for per-unit data yet); `hwmon` reads temperature/fan sensors; `amdgpu`
 //! and `nvml` cover AMD/NVIDIA GPUs; `fdinfo` adds per-process GPU engine
 //! time for the processes actually being returned; `smart` is a privileged,
-//! optional `smartctl` subprocess.
+//! optional `smartctl` subprocess. `net_link` reads link speed from
+//! `/sys/class/net` and the primary interface from `/proc/net/*route` on a
+//! slow cadence (item 20-1).
 
 mod amdgpu;
 mod cgroup;
 mod fdinfo;
 mod hwmon;
+mod net_link;
 mod nvml;
 mod psi;
 mod sampler;

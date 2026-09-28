@@ -7,8 +7,9 @@
 //!   to the alert engine ([`AlertSink`]) and subscribers.
 //! - [`ReachabilityBackend`] - `PillarBackend` over the engine.
 //! - [`ReachabilityCollector`] - owns the scheduler task lifecycle/health.
-//! - [`platform_prober`] - trippy-core when privileged, the OS ICMP-only
-//!   prober when degraded.
+//! - [`platform_prober`] - trippy-core when privileged (on Windows only for
+//!   TCP/UDP; ICMP uses `IcmpSendEcho2`, item 20-9), the OS ICMP-only prober
+//!   when degraded.
 //!
 //! Each run is a ping series followed by a trace when the trace interval has
 //! elapsed, on `RunNow`, or whenever the ping series was entirely lost (so
@@ -71,11 +72,15 @@ pub fn build(
 }
 
 /// The prober for this OS and privilege mode.
+///
+/// Privileged Windows sends ICMP through `IcmpSendEcho2` rather than trippy:
+/// the default firewall drops inbound ICMP to trippy's raw socket, which read
+/// as 100% loss on every ICMP target (item 20-9, `windows/privileged.rs`).
 #[cfg(target_os = "windows")]
 pub fn platform_prober(mode: PrivilegeMode) -> Result<Arc<dyn Prober>, BuildError> {
-    use super::windows::{IcmpEchoProber, TrippyProber};
+    use super::windows::{IcmpEchoProber, WindowsPrivilegedProber};
     Ok(match mode {
-        PrivilegeMode::Privileged => Arc::new(TrippyProber::new()),
+        PrivilegeMode::Privileged => Arc::new(WindowsPrivilegedProber::new()),
         PrivilegeMode::Degraded => Arc::new(IcmpEchoProber::new()),
     })
 }
@@ -618,6 +623,9 @@ impl PillarBackend for ReachabilityBackend {
             Command::Read(ReadCommand::LatencyHistory { target_id, query }) => Ok(
                 Response::LatencyHistory(engine.store.latency_history(&target_id, query).await?),
             ),
+            Command::Read(ReadCommand::RollingHops { target_id }) => {
+                Ok(Response::RollingHops(engine.rolling_hops(&target_id)))
+            }
             Command::Read(ReadCommand::Capabilities) => {
                 Ok(Response::Capabilities(engine.capabilities()))
             }
@@ -634,9 +642,10 @@ impl PillarBackend for ReachabilityBackend {
             Command::Configure(command) => {
                 // A second, narrower gate than the tier check: on Windows a
                 // command that makes the LocalSystem agent probe needs an
-                // elevated token (findings F3/F4). Linux already paid for it
-                // at the polkit prompt, and an unidentified in-process caller
-                // fails closed.
+                // interactive caller (findings F3/F4, item 20-13), and
+                // `ProbeLimits` bounds what it can send. Linux already paid
+                // for it at the polkit prompt, and an unidentified in-process
+                // caller fails closed.
                 ConsentGate::check_reachability(ctx.peer.as_ref(), &command)?;
                 match command {
                     ConfigureCommand::UpsertTarget(target) => {

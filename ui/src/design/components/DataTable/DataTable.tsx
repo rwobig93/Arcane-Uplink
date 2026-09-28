@@ -261,6 +261,14 @@ export function DataTable<TData extends AnyRowData>({
                         header.getResizeHandler()(event);
                       }}
                       onClick={(event) => event.stopPropagation()}
+                      onDoubleClick={(event) => {
+                        // Auto-fit (20-14): clear this column's manual size override so
+                        // `getSize()` falls back to `columnDef.size`, which `columnsWithAutoSize`
+                        // above keeps set to the latest measured (header + rendered cells) auto
+                        // width on every render - no separate re-measurement needed here.
+                        event.stopPropagation();
+                        header.column.resetSize();
+                      }}
                     />
                   ) : null}
                 </th>
@@ -292,7 +300,13 @@ export function DataTable<TData extends AnyRowData>({
                     data-column-id={cell.column.id}
                     style={{ display: "flex", alignItems: "center", width: cell.column.getSize() }}
                   >
-                    <table.FlexRender cell={cell} />
+                    {/* Measurement wrapper (20-14) - `computeDomRefinedColumnSizes` reads this
+                        element's `scrollWidth` to catch chrome (button padding/border/gap) plain
+                        `textContent` measurement can't see; see `dataTable.css` for why it's
+                        `flex-shrink: 0`. */}
+                    <span className="au-data-table__td-content" data-column-id={cell.column.id}>
+                      <table.FlexRender cell={cell} />
+                    </span>
                   </td>
                 ))}
               </tr>

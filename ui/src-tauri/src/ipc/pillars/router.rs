@@ -15,6 +15,7 @@ use uplink_core::tier::PermissionTier;
 
 use super::catalog::PillarCatalog;
 use super::{PillarError, PillarMessage, PillarReply};
+use crate::hostlog::host_log;
 
 /// Where a call is served; serialised as `"agent"` / `"fallback"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -252,6 +253,13 @@ impl PillarRouter {
         let mut connected = self.connected.clone();
         while connected.changed().await.is_ok() {
             let mode = RouteMode::from_connected(*connected.borrow_and_update());
+            // A flip is a connection-lifecycle event (the watch only fires on
+            // a real change), so it may go in the host log; lets a live-view
+            // blank be correlated with the source switch (item 20-4).
+            host_log!(
+                "pillars: route mode -> {mode:?} ({} subscription(s) re-routing)",
+                self.registry.entries().len()
+            );
             if mode == RouteMode::Agent {
                 self.routes.fallback.release().await;
             }

@@ -81,7 +81,11 @@ const HELPER_TIMEOUT: Duration = Duration::from_secs(180);
 /// **Not a security boundary** - see the module docs. It mirrors
 /// `consent::request::ALLOWED_COMMANDS` so a command that the elevated helper
 /// would refuse never costs the user a UAC prompt first.
-pub const HOST_ALLOWED_COMMANDS: &[(&str, &str)] = &[("reachability", "UpsertTarget")];
+///
+/// Empty since item 20-13, mirroring the helper: its one row (reachability
+/// `UpsertTarget`) no longer needs elevation, so every request is refused
+/// here without a prompt. Removing this module is a `BACKLOG.md` item.
+pub const HOST_ALLOWED_COMMANDS: &[(&str, &str)] = &[];
 
 /// What the app tells the frontend happened. Every outcome the user can hit
 /// is distinct, so the UI never has to guess: a cancelled prompt in
@@ -426,11 +430,14 @@ mod tests {
     }
 
     /// The prompt is only offered for what the helper would actually accept.
-    /// This mirrors, and does not replace, the helper's own allow-list.
+    /// This mirrors, and does not replace, the helper's own allow-list -
+    /// which is empty since item 20-13, so nothing reaches a prompt, not even
+    /// the `UpsertTarget` that used to.
     #[test]
     fn only_mirrored_allow_list_commands_reach_a_prompt() {
+        assert_eq!(HOST_ALLOWED_COMMANDS, &[] as &[(&str, &str)]);
         let upsert = serde_json::json!({ "Configure": { "UpsertTarget": { "id": "t1" } } });
-        assert!(host_allows("reachability", &upsert));
+        assert!(!host_allows("reachability", &upsert));
         assert!(!host_allows(
             "reachability",
             &serde_json::json!({ "Configure": { "RunNow": { "target_id": "t1" } } })

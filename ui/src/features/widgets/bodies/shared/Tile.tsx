@@ -29,10 +29,10 @@ export interface TileProps {
 const SPARKLINE_WINDOW_MS = 5 * 60_000;
 
 /** Pins the sparkline's y-axis to 0-100 for percentage tiles (cpu/memory/gpu load, GPU VRAM,
- * disk usage/I-O) - see `TimeSeries`'s `yRange` doc comment for why. `TileValue` carries no `unit`
- * field to key off of, so this reads the one signal `tiles.ts` already guarantees is unique to
- * its `percent()` formatter: the `%` suffix on `value`. That's narrower than mirroring `tiles.ts`'s
- * id list here, and it never drifts out of sync with it. */
+ * disk usage/I-O) - see `TimeSeries`'s `yRange` doc comment for why. Reads `TileValue.isPercent`
+ * (20-8) rather than sniffing `value` for a `%` suffix - memory and GPU VRAM are percent-shaped but
+ * format `value` as `"3.5 / 16.0 GiB"`, which never ends in `%`, so the old string check silently
+ * autoscaled them instead of pinning to [0, 100]. */
 const PERCENT_Y_RANGE: [number, number] = [0, 100];
 
 /**
@@ -48,7 +48,7 @@ function percentYRange(
   chartScale: "dynamic" | "absolute" | undefined,
 ): [number, number] | undefined {
   if (chartScale === "dynamic") return undefined;
-  return tile.value.endsWith("%") ? PERCENT_Y_RANGE : undefined;
+  return tile.isPercent ? PERCENT_Y_RANGE : undefined;
 }
 
 /**

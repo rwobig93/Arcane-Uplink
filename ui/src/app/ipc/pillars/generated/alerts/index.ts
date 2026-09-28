@@ -12,6 +12,8 @@ export type { Command } from "./Command";
 export type { Comparison } from "./Comparison";
 export type { ConfigureCommand } from "./ConfigureCommand";
 export type { Event } from "./Event";
+export type { ExclusionField } from "./ExclusionField";
+export type { ExclusionPattern } from "./ExclusionPattern";
 export type { QuietHours } from "./QuietHours";
 export type { ReadCommand } from "./ReadCommand";
 export type { Response } from "./Response";

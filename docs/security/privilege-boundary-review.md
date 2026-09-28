@@ -16,8 +16,8 @@ is a boundary test (`crates/uplink-agent/tests/act_tier_surface.rs`).
 |---|---|---|---|---|
 | B1 | UI process -> agent (Windows named pipe `\\.\pipe\arcane-uplink`) | any interactive local user | pipe DACL + `PIPE_REJECT_REMOTE_CLIENTS` + token impersonation (`crates/uplink-proto/src/transport/windows.rs:175`, `crates/uplink-proto/src/transport/policy.rs:47`) | holds |
 | B2 | UI process -> agent (Unix socket `/run/arcane-uplink/agent.sock`) | members of group `arcane-uplink` | socket mode 0660 + `SO_PEERCRED` + start-time pinning (`crates/uplink-proto/src/transport/unix.rs:85`, `:131`) | holds |
-| B3 | Request tier -> privileged operation | any admitted client | authorisation middleware before dispatch (`crates/uplink-agent/src/dispatch.rs:241`) | holds; Windows egress-capable commands now additionally require elevation, see F4 |
-| B4 | Agent -> outside world (notifier HTTP, SMTP, probes) | any `Configure`-tier caller | shared egress guard (`crates/uplink-core/src/net_guard/`), probe volume bounds (`reachability/common/limits.rs`), and a consent gate on egress-capable `Configure` commands (`reachability/consent.rs`) | F2, F3, F4 fixed |
+| B3 | Request tier -> privileged operation | any admitted client | authorisation middleware before dispatch (`crates/uplink-agent/src/dispatch.rs:241`) | holds; on Windows every `Configure` command also passes a three-class consent gate - `Privileged` needs elevation, `Egress` an interactive user (item 20-13) - see F4 |
+| B4 | Agent -> outside world (notifier HTTP, SMTP, probes) | any `Configure`-tier caller; on Windows any interactive local user with no elevation since item 20-13 | shared egress guard (`crates/uplink-core/src/net_guard/`), probe volume bounds (`reachability/common/limits.rs`), and a consent gate refusing non-interactive and unidentified callers (`reachability/consent.rs`) | F2, F3 fixed; F4 decided (item 20-13 residual accepted) |
 | B5 | Agent secrets -> any reader | any `Read`-tier caller, any local user with DB read access | keyring / 0600 file + write-only IPC contract (`crates/uplink-proto/src/alerts.rs:10`) | holds; error strings are URL- and token-free, see F1 |
 | B6 | Agent data dir / logs -> other local users | any local user (Windows), group members (Linux) | directory ACL/mode (`crates/uplink-agent/src/secure_dir.rs:32`) | restricted to SYSTEM/Administrators (Windows) and `0700` (Unix); packaging lags, see M1 |
 | B7 | Agent binary/bytecode integrity | local administrator / service manager | embedded eBPF object, PawnIO driver signature, quoted service ImagePath | holds except the eBPF env override, see M2 |
@@ -26,7 +26,7 @@ is a boundary test (`crates/uplink-agent/tests/act_tier_surface.rs`).
 | B10 | Release package -> code the agent runs as SYSTEM / root | whoever can publish a release | sha256 + minisign against the embedded key `packaging/updater/updater.pub` (`updates/verify.rs`), signed file name must name the expected asset | added 2026-09-21, see "In-app updates" |
 | B11 | Windows: verified package -> SYSTEM-launched NSIS installer -> relaunched UI per session | any interactive user (may request the install, item 12-7) | SYSTEM/Administrators-only staging dir, locked handle + re-hash before launch, UI relaunch only as the recorded session's own user (`updates/install_windows.rs`, `updates/relaunch_windows.rs`) | added 2026-09-21, see "In-app updates" |
 | B12 | Linux: agent account -> root update helper | the `arcane-uplink` service account | polkit rule scoped to start of one unit, helper re-verifies everything it installs (`updates/install_linux.rs`, `dist/linux/50-arcane-uplink.rules`) | added 2026-09-21; fails closed on Ubuntu 22.04, see "In-app updates" |
-| B13 | Windows: unelevated app -> elevated consent helper (`uplink-agent elevated-consent`) | any process running as the interactive user | a fixed allow-list, the sha256 of the approved request pinned on the elevated child's command line, a 120 s freshness window, an elevation self-check and a name-shape check on the `--request` argument, all inside the elevated process (`crates/uplink-agent/src/consent/`) | added 2026-09-26, item 19-8; see "In-the-moment elevation consent" |
+| B13 | Windows: unelevated app -> elevated consent helper (`uplink-agent elevated-consent`) | any process running as the interactive user | a fixed allow-list, the sha256 of the approved request pinned on the elevated child's command line, a 120 s freshness window, an elevation self-check and a name-shape check on the `--request` argument, all inside the elevated process (`crates/uplink-agent/src/consent/`) | added 2026-09-26, item 19-8; inert since 2026-09-28 (item 20-13: empty allow-list, performs nothing), removal in `BACKLOG.md`; see "In-the-moment elevation consent" |
 
 ## Findings
 
@@ -124,6 +124,15 @@ per-target LAN and plaintext opt-ins. Unspecified, multicast, broadcast, documen
 benchmarking and reserved space is refused for every caller, opted in or not. Merged test suite:
 `crates/uplink-core/tests/net_guard.rs`.
 
+**Who can reach this path (2026-09-28, item 20-13).** `UpsertChannel` (remote kinds),
+`SetChannelSecret` and `TestChannel` no longer require an elevated token on Windows; any interactive
+user may run them (see F4). The guard above is therefore the bound on where a standard user can make
+the agent send, and it applies to that caller unchanged:
+`alerts::service::tests::an_interactive_user_manages_remote_channels_and_the_ssrf_policy_still_applies`
+drives an unelevated interactive caller through `AlertsService::handle` and asserts a loopback
+webhook destination is still refused with `BadRequest` and not stored. Write-only secrets (F1, F6)
+and at-rest channel encryption are unchanged.
+
 ### F3 (high, unelevated on Windows / polkit-gated on Linux) Unbounded probe volume: the agent as a flood tool
 
 `ReachabilityEngine::upsert_target` validates only that `id` and `host` are non-empty
@@ -171,6 +180,14 @@ the class and the platform rule defined once in
 `crates/uplink-collectors/src/reachability/consent.rs` and `uplink_agent::authz` re-exporting
 `ConsentClass` and delegating `ConsentGate::check` to it.
 
+**Who can reach this path (2026-09-28, item 20-13).** `UpsertTarget` and `RunNow` no longer require
+an elevated token on Windows; any interactive user may run them (see F4). `ProbeLimits` is therefore
+the bound on what a standard user can make the agent send, and it applies to that caller unchanged:
+`probe_limits_still_bound_an_admitted_interactive_caller`
+(`crates/uplink-collectors/tests/reachability_service.rs`) drives an unelevated interactive caller
+through `ReachabilityBackend::handle` and asserts an out-of-range `ping_count`, an interval below the
+floor and the target after the cap are all refused with `BadRequest` and nothing is stored.
+
 ### F4 (high, unelevated) Windows `Configure` requires no elevation or consent; Linux requires `auth_admin`
 
 `WindowsAuthorizer::granted_tier` maps any *interactive* token to `Configure`
@@ -193,36 +210,75 @@ the egress-capable subset (`SetChannelSecret`, `TestChannel`, `UpsertChannel`, r
 `UpsertTarget`/`RunNow`) behind an elevation/consent check. Document whichever is chosen in the
 threat model, because the current asymmetry is easy to mistake for parity.
 
-Status: **resolved 2026-09-15** (item 4-5, reachability enforcement added with F3). The user chose the second option on
-2026-09-15: `Configure` still admits an interactive token on Windows, but the egress-capable
-subset additionally requires an elevated administrator (or SYSTEM) token. The decision is
-declarative, not scattered `if`s - `ConsentClass`, `ConsentPolicy::TABLE` and `ConsentGate` in
-`crates/uplink-agent/src/authz.rs`, with `ConsentClassified::command_name` an exhaustive match
-(a new variant is a compile error) and any unclassified command defaulting to `Egress`, so a new
-sending command fails closed. `UpsertChannel` is refined by channel kind, since a desktop-toast
-channel has no remote destination. Linux is unchanged: `Configure` already requires polkit
-`auth_admin` per request.
+Status: **decided 2026-09-28** (item 20-13, superseding the 2026-09-15 resolution from item 4-5).
+The history matters for reading the code, so it is kept below the current model.
 
-Enforced at all three `Configure` boundaries: `AlertsService::handle`
-(`crates/uplink-agent/src/alerts/service.rs:516`), `AgentPillarService::handle`
-(`crates/uplink-agent/src/agent_pillar.rs:170`) and `ReachabilityBackend::handle`
-(`crates/uplink-collectors/src/reachability/service.rs:621`) - so the whole classified
-egress-capable set is gated: `SetChannelSecret`, `TestChannel`, remote-kind `UpsertChannel`,
-`SetLocalApi`, `RotateLocalApiToken`, and reachability `UpsertTarget`/`RunNow`. The class and the
-platform rule are defined once, in `crates/uplink-collectors/src/reachability/consent.rs`, with
-`authz.rs` re-exporting `ConsentClass` and delegating `ConsentGate::check` to it, so the two
-pillars cannot drift (`authz::tests::reachability_classification_has_one_source`).
+**Current model: three consent classes.** `Configure` still admits an interactive token on Windows
+(`WindowsAuthorizer::granted_tier`). Every `Configure` command then passes `ConsentGate::check`,
+which reads the command's `ConsentClass`:
 
-**Consent became obtainable in the moment (2026-09-26, item 19-8).** The gate is unchanged - no
-command was reclassified and nothing is cached - but a user no longer has to relaunch the whole
-application elevated to satisfy it: the app can ask Windows to start a short-lived elevated helper
-that performs one allow-listed action and exits. See "In-the-moment elevation consent" below.
+| Class | Windows callers admitted | Commands |
+|---|---|---|
+| `LocalSetting` | any caller the tier check admitted | rules, quiet hours, acknowledge/snooze, delete channel/target, toast `UpsertChannel`/`TestChannel`, log level, updates `CheckNow`/`Install`/`SetSettings` with auto-update off |
+| `Egress` | an interactive token, an elevated administrator or SYSTEM; refused for a non-interactive token (service, network or batch logon) and for an unidentified caller | reachability `UpsertTarget`, `RunNow`; alerts `UpsertChannel` (remote kinds), `SetChannelSecret`, `TestChannel` (remote kinds, and an id with no stored channel) |
+| `Privileged` | an elevated administrator or SYSTEM only | `SetLocalApi`, `RotateLocalApiToken`, updates `SetSettings` enabling auto-update; **the default for any unclassified command** |
 
-What this does *not* claim: the elevation requirement is a Windows-only second gate. On Linux
-`ConsentGate::check` allows unconditionally by design, because `Configure` already cost a polkit
-`auth_admin` check for the same command - the asymmetry F4 reported is closed by raising Windows,
-not by adding a second Linux prompt. A caller with no peer credentials (`peer: None`, i.e. an
-in-process backend) is refused for `Egress`.
+The class and the platform rule are defined once, in
+`crates/uplink-collectors/src/reachability/consent.rs` (`ConsentClass::windows_decision`), with
+`crates/uplink-agent/src/authz.rs` re-exporting `ConsentClass` and delegating to it, so the
+pillars cannot drift (`authz::tests::reachability_classification_has_one_source`). The
+classification is declarative: `ConsentPolicy::TABLE` in `authz.rs` and `LOCAL_SETTINGS`/`EGRESS`
+in `consent.rs`, with `ConsentClassified::command_name` an exhaustive match (a new variant is a
+compile error) and an unlisted name falling to `Privileged`, so a new command fails closed at the
+strictest class. `UpsertChannel` and `TestChannel` are refined by channel kind
+(`ConsentPolicy::channel_class`), `SetSettings` by payload (`ConsentPolicy::update_settings_class`).
+Enforced at every `Configure` boundary: `AlertsService::handle`, `AgentPillarService::handle`,
+`UpdatesService::handle` and `ReachabilityBackend::handle`. Linux is unchanged for every class:
+`Configure` already costs polkit `auth_admin` per request, so `ConsentGate::check` allows a Unix
+peer, and a caller with no peer credentials (`peer: None`, an in-process backend) is refused for
+everything but `LocalSetting`.
+
+**User decision (2026-09-28, item 20-13, "narrow" scope).** The user asked that adding a
+reachability target, running it now, adding a remote alert channel, setting its secret and
+test-sending it work for any interactive user with no elevation and no elevation messaging: the
+agent runs as SYSTEM and acts on behalf of the signed-in user. Of the two scopes offered, the user
+chose the narrow one - only those commands moved (`Egress` became interactive-admitted), while the
+standing machine-wide changes that had shared the same class (the local REST API listener and its
+token, enabling unattended installs) moved to the new `Privileged` class and keep the elevated
+token they required before. Tests: `authz::tests::windows_egress_is_admitted_for_any_interactive_user`,
+`windows_privileged_changes_keep_elevation`, `every_configure_command_is_classified`,
+`reachability::consent::tests::*`, `an_interactive_user_may_probe_but_a_non_interactive_token_may_not`
+(`crates/uplink-collectors/tests/reachability_service.rs`),
+`alerts::service::tests::sending_commands_need_an_interactive_caller_and_settings_changes_do_not`,
+`an_interactive_user_manages_remote_channels_and_the_ssrf_policy_still_applies`,
+`test_channel_is_classified_by_the_stored_channel_kind`, and the unchanged
+`tests/local_api_wiring.rs` and `tests/updates_pillar.rs` refusals for an unelevated caller.
+
+**Residual risk, accepted by that decision.** Any interactive local user - including a second
+signed-in standard user on a shared or multi-user host, and any code running in such a user's
+session - can make the SYSTEM agent probe, or send an alert notification to, a host of their
+choosing, with no prompt. This is the asymmetry F4 originally reported, re-opened on purpose for
+the egress subset: on Linux the same commands still cost `auth_admin`. What bounds it is not
+consent but the pillars' own guards, all unchanged and all applied to an unelevated caller:
+`ProbeLimits` (at most 64 targets, bounded ping count, hop count, intervals and timeouts, refused
+never clamped - F3), the `net_guard` SSRF policy on every channel destination, checked on save and
+before every send (F2), write-only channel secrets and fields (F1, F6) and at-rest channel
+encryption. A user can also see and remove another user's targets and channels, as any
+`Configure` caller always could. Not verified live: the checks were run as unit and integration
+tests against synthetic peer credentials; a run against the installed service and
+`cargo xtask agent --privileged` confirming no prompt or elevation message appears is pending.
+
+**History.** On 2026-09-15 (item 4-5) the user chose the second option above: `Configure` kept
+admitting an interactive token, but the whole egress-capable subset - including `SetLocalApi` and
+`RotateLocalApiToken` - required an elevated administrator (or SYSTEM) token, and anything
+unclassified defaulted to `Egress`. On 2026-09-26 (item 19-8) that elevation became obtainable in the
+moment through a short-lived elevated helper (see "In-the-moment elevation consent"), for
+reachability `UpsertTarget` only. On 2026-09-28 (item 20-12) `TestChannel` was refined by the stored
+channel's kind, because it carries only a channel id: `AlertsService::handle` looks up the *stored*
+channel before the consent check and reuses `ConsentPolicy::channel_class`, so a desktop-toast
+test-send is a `LocalSetting`; an id with no stored channel is never passed to `channel_class` and
+stays `Egress` (fail closed). That refinement is kept. Item 20-13 then made the 19-8 helper's only
+row unnecessary; the helper's allow-list is now empty and it performs nothing.
 
 ### F5 (high, unelevated) Service check URLs are returned in full to any `Read`-tier caller
 
@@ -692,6 +748,19 @@ a user can approve one egress-capable action at the moment they take it, and the
 every part of it. Code: `crates/uplink-agent/src/consent/`, `ui/src-tauri/src/elevation/`,
 `ui/src/app/ipc/{elevation.ts,useInlineElevation.ts}`.
 
+**Status: inert since 2026-09-28 (item 20-13).** The helper's only use was reachability
+`UpsertTarget`, which item 20-13 moved to the `Egress` class that any interactive user may run
+without elevation (see F4). So `consent::request::ALLOWED_COMMANDS` and the app's
+`HOST_ALLOWED_COMMANDS` are both **empty**, and the helper's class check (step 5 below) now admits
+only `Privileged` commands - none of which its decoder can produce - so it performs nothing even if
+a row were re-added. The app refuses every `elevated_pillar_request` without raising a prompt. The
+frontend half is gone: `useInlineElevation.ts` is deleted, `elevation.ts` keeps only
+`elevationGuidance()` (the relaunch-as-administrator copy still shown for a `Privileged` refusal),
+and the reachability form no longer offers "Approve with Windows and save". The helper, the app-side
+command and this section's mechanism are kept rather than deleted inside a security-boundary change;
+removing them is an open `BACKLOG.md` item. The rest of this section describes the mechanism as
+built and is historical where it names the one-row allow-list.
+
 ### What did not change
 
 `ConsentGate` is untouched. No command was reclassified, no "trusted caller" bypass exists, and
@@ -718,8 +787,9 @@ makes one call with its own token.
 
 ### The allow-list, and where it is enforced
 
-`consent::request::ALLOWED_COMMANDS` is the entire security surface of the helper. It holds exactly
-one row today - `("reachability", "UpsertTarget")` - the case the user asked for. It is enforced in
+`consent::request::ALLOWED_COMMANDS` is the entire security surface of the helper. It held exactly
+one row - `("reachability", "UpsertTarget")` - the case the user asked for, and is empty since item
+20-13. It is enforced in
 `ElevatedRequest::approve_with`, **inside the elevated process**, against the command name derived
 from the *decoded* payload via `ConsentClassified::command_name`, which is the same function the
 consent gate itself uses, so the two cannot name a command differently.
@@ -732,8 +802,9 @@ Order of checks, all fail-closed:
    `Read` command or an undecodable body is refused. The helper then sends the **typed** value, so
    any field this build does not understand is dropped at decode and never reaches the agent;
 4. `(pillar, command)` must be on the allow-list;
-5. the command's `ConsentClass` must be `Egress`. A command the gate would have allowed unelevated
-   is refused even if it were allow-listed: a UAC prompt is only ever the price of an egress action.
+5. the command's `ConsentClass` must be `Privileged` (it was `Egress` until item 20-13, when
+   `Egress` stopped needing elevation). A command the gate would have allowed unelevated is refused
+   even if it were allow-listed: a UAC prompt is only ever the price of an action that needs one.
 
 `ui/src-tauri/src/elevation/mod.rs::HOST_ALLOWED_COMMANDS` mirrors the list in the unelevated app,
 but only so a command that could never succeed does not cost the user a prompt first. It is
@@ -880,7 +951,23 @@ impostor's. Recorded as a follow-up; it is a packaging change, not a change to t
 
 ### Tests
 
-`consent::request::tests::an_allow_listed_command_is_the_only_thing_the_helper_will_perform` is the
+**Since item 20-13** the load-bearing tests are
+`consent::request::tests::the_helper_performs_nothing` (every reachability command, `UpsertTarget`
+included, is refused by the empty allow-list itself), `widening_the_allow_list_alone_still_performs_nothing`
+(re-adding the rows moves the refusal to the `Privileged` class check - `NotPrivileged`, formerly
+`NotEgress` - and never yields a performable action),
+`consent::helper::tests::a_genuine_request_is_consumed_and_refused_and_nothing_is_performed` (a
+correctly digested request never reaches the dispatcher) and
+`elevation::tests::only_mirrored_allow_list_commands_reach_a_prompt` in `ui/src-tauri` (nothing
+reaches a prompt). `agent_outcomes_map_to_distinct_exit_codes` now tests
+`DispatchOutcome::exit_code_and_audit_text` directly and `unknown_command_fields_never_reach_the_agent`
+tests the decoder directly, since nothing is performable end to end. The names below are the item
+19-8 suite as it stood; `an_allow_listed_command_is_the_only_thing_the_helper_will_perform`,
+`widening_the_allow_list_is_what_changes_the_answer`, `a_local_setting_command_is_refused_even_when_allow_listed`
+and `an_approved_request_is_performed_once_and_the_file_is_consumed` were replaced by the tests above,
+and the frontend hook and modal suites for the inline flow were removed with it.
+
+`consent::request::tests::an_allow_listed_command_is_the_only_thing_the_helper_will_perform` was the
 load-bearing one: `RunNow` is a real, `Egress`-classified, consent-gated reachability command that
 the same code path could otherwise perform, so it is refused by the allow-list alone rather than by
 a decode failure or the class check. Revert-checked on 2026-09-26 by deleting the allow-list check

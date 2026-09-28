@@ -79,3 +79,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Measurement wrapper (20-14) around a cell's rendered content - `inline-flex` plus
+   `flex-shrink: 0` so it never gets compressed to fit its own (`overflow: hidden`) td before
+   `computeDomRefinedColumnSizes` reads its `scrollWidth`; without this a `flex-wrap: wrap` button
+   group (e.g. AlertsList's row actions) would reflow onto multiple lines in a too-narrow column
+   instead of reporting the width it needs on one line. */
+.au-data-table__td-content {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}

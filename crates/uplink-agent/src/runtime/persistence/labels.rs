@@ -206,6 +206,7 @@ impl StoreLabel for ResourceMetric {
         // with `PersistError("unknown resource metric label '...'")` from
         // `super::metrics::SeriesName::parse` at history-query time.
         ResourceMetric::DiskBusyPct,
+        ResourceMetric::NetworkUtilPct,
     ];
 
     fn store_label(&self) -> &str {
@@ -284,6 +285,7 @@ mod tests {
             | ResourceMetric::DiskBusyPct
             | ResourceMetric::NetRxBps
             | ResourceMetric::NetTxBps
+            | ResourceMetric::NetworkUtilPct
             | ResourceMetric::GpuUtilPct
             | ResourceMetric::GpuMemoryUsedBytes
             | ResourceMetric::LoadAverage1m
@@ -312,6 +314,16 @@ mod tests {
             ResourceMetric::DiskBusyPct
         );
         resource_metric_exhaustiveness_guard(ResourceMetric::DiskBusyPct);
+    }
+
+    /// Same contract for the overview network-utilisation series (20-1).
+    #[test]
+    fn the_network_utilisation_label_round_trips_through_the_store() {
+        assert_eq!(
+            ResourceMetric::from_store_label("network.util_pct").unwrap(),
+            ResourceMetric::NetworkUtilPct
+        );
+        resource_metric_exhaustiveness_guard(ResourceMetric::NetworkUtilPct);
     }
 
     #[test]

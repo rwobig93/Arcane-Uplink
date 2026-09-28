@@ -117,13 +117,17 @@ describe("validateRule - Reachability", () => {
 
 describe("validateRule - NetworkActivity", () => {
   it("requires at least one activity kind", () => {
-    const rule = baseRule({ kind: { NetworkActivity: { app_identity_id: null, kinds: [] } } });
+    const rule = baseRule({
+      kind: { NetworkActivity: { app_identity_id: null, kinds: [], exclude: [] } },
+    });
     expect(validateRule(rule).kinds).toBeDefined();
   });
 
   it("is valid once a kind is selected", () => {
     const rule = baseRule({
-      kind: { NetworkActivity: { app_identity_id: null, kinds: ["NewAppConnection"] } },
+      kind: {
+        NetworkActivity: { app_identity_id: null, kinds: ["NewAppConnection"], exclude: [] },
+      },
     });
     expect(isRuleValid(rule)).toBe(true);
   });
@@ -131,12 +135,14 @@ describe("validateRule - NetworkActivity", () => {
 
 describe("validateRule - InstallChange", () => {
   it("requires at least one install-change kind", () => {
-    const rule = baseRule({ kind: { InstallChange: { kinds: [], source: null } } });
+    const rule = baseRule({ kind: { InstallChange: { kinds: [], source: null, exclude: [] } } });
     expect(validateRule(rule).kinds).toBeDefined();
   });
 
   it("is valid once a kind is selected", () => {
-    const rule = baseRule({ kind: { InstallChange: { kinds: ["Installed"], source: null } } });
+    const rule = baseRule({
+      kind: { InstallChange: { kinds: ["Installed"], source: null, exclude: [] } },
+    });
     expect(isRuleValid(rule)).toBe(true);
   });
 });

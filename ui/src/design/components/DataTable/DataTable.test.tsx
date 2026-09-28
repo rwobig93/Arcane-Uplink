@@ -177,6 +177,26 @@ describe("DataTable auto column width", () => {
     expect(screen.getByRole("columnheader", { name: "ID" }).style.width).toBe(resizedWidth);
   });
 
+  it("double-click on a resizer resets a manually shrunk column back to its auto-fit width (20-14)", () => {
+    render(
+      <ThemeProvider>
+        <DataTable data={buildAutoRows()} columns={buildAutoColumns()} getRowId={(r) => r.id} />
+      </ThemeProvider>,
+    );
+
+    const autoWidth = widthOf("ID");
+
+    const header = screen.getByRole("columnheader", { name: "ID" }) as HTMLElement;
+    const handle = header.querySelector(".au-data-table__resizer") as HTMLElement;
+    fireEvent.mouseDown(handle, { clientX: 300 });
+    fireEvent.mouseUp(document, { clientX: 0 });
+    expect(widthOf("ID")).toBeLessThan(autoWidth);
+
+    fireEvent.doubleClick(handle);
+
+    expect(widthOf("ID")).toBe(autoWidth);
+  });
+
   it("does not re-run the measurement pass when columns/data are recreated with the same content (Decision 4)", () => {
     const { rerender } = render(
       <ThemeProvider>
@@ -265,6 +285,75 @@ describe("DataTable auto column width", () => {
     expect(vi.mocked(columnAutoWidth.computeAutoColumnSizes).mock.calls.length).toBeGreaterThan(
       callsAfterMount,
     );
+  });
+});
+
+describe("DataTable multi-button action column auto-fit (20-14)", () => {
+  interface ActionRow {
+    id: string;
+  }
+  const actionColumnHelper = createDataTableColumnHelper<ActionRow>();
+
+  let originalScrollWidth: PropertyDescriptor | undefined;
+
+  beforeEach(() => {
+    mockOffsetDimensions(420, 1000);
+    originalScrollWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollWidth");
+  });
+
+  afterEach(() => {
+    restoreOffsetDimensions();
+    if (originalScrollWidth) {
+      Object.defineProperty(HTMLElement.prototype, "scrollWidth", originalScrollWidth);
+    } else {
+      delete (HTMLElement.prototype as { scrollWidth?: number }).scrollWidth;
+    }
+  });
+
+  it("sizes a multi-button action column at least as wide as the buttons' real rendered width plus their gap, not just their concatenated label text", () => {
+    // jsdom performs no real layout - concatenated button text ("AcknowledgeSnooze") measures
+    // tiny under the canvas-unsupported fallback, so without reading rendered geometry the column
+    // would stay well under this. Stubbing `scrollWidth` per-element, keyed on THIS column's id
+    // (not a blanket constant for every element - see the BACKLOG note on `mockOffsetDimensions`
+    // being vacuous), proves the width genuinely comes from the rendered wrapper: reverting the
+    // implementation to textContent-only measurement makes this assertion fail.
+    const buttonWidth = 90;
+    const gap = 6;
+    const renderedButtonGroupWidth = buttonWidth * 2 + gap;
+    Object.defineProperty(HTMLElement.prototype, "scrollWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList.contains("au-data-table__td-content") &&
+          this.dataset.columnId === "actions"
+          ? renderedButtonGroupWidth
+          : 0;
+      },
+    });
+
+    const columns = [
+      actionColumnHelper.accessor((row) => row, {
+        id: "actions",
+        header: "Actions",
+        cell: () => (
+          <div className="au-alerts__row-actions">
+            <button type="button">Acknowledge</button>
+            <button type="button">Snooze</button>
+          </div>
+        ),
+      }),
+    ];
+    const data: ActionRow[] = [{ id: "1" }, { id: "2" }];
+
+    render(
+      <ThemeProvider>
+        <DataTable data={data} columns={columns} getRowId={(row) => row.id} />
+      </ThemeProvider>,
+    );
+
+    const width = Number.parseFloat(
+      (screen.getByRole("columnheader", { name: "Actions" }) as HTMLElement).style.width,
+    );
+    expect(width).toBeGreaterThanOrEqual(renderedButtonGroupWidth);
   });
 });
 

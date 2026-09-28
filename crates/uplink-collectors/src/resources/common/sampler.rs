@@ -102,6 +102,17 @@ pub fn metric_samples(snapshot: &ResourceSnapshot) -> Vec<MetricSample> {
             push(ResourceMetric::NetTxBps, name, bps);
         }
     }
+    // One overview series for the primary interface's link utilisation, so
+    // the ring seeds from history. Absent without a primary interface or
+    // before its second sample - never a fabricated 0.
+    if let Some(pct) = snapshot
+        .interfaces
+        .iter()
+        .find(|iface| iface.is_primary)
+        .and_then(|iface| iface.link_util_pct())
+    {
+        push(ResourceMetric::NetworkUtilPct, None, pct);
+    }
     for gpu in &snapshot.gpus {
         let index = Some(gpu.index.to_string());
         if let Some(pct) = gpu.util_pct {
@@ -110,6 +121,18 @@ pub fn metric_samples(snapshot: &ResourceSnapshot) -> Vec<MetricSample> {
         if let Some(bytes) = gpu.memory_used_bytes {
             push(ResourceMetric::GpuMemoryUsedBytes, index, bytes as f64);
         }
+    }
+    // Aggregate overview series: the busiest adapter. The OS samplers list
+    // hardware adapters only (Windows drops `DXGI_ADAPTER_FLAG_SOFTWARE`), so
+    // this is the max across non-software adapters. Absent when no adapter
+    // reported a value this tick.
+    if let Some(busiest) = snapshot
+        .gpus
+        .iter()
+        .filter_map(|gpu| gpu.util_pct)
+        .reduce(f64::max)
+    {
+        push(ResourceMetric::GpuUtilPct, None, busiest);
     }
     if let Some(load) = snapshot.system.load_average {
         push(ResourceMetric::LoadAverage1m, None, load.one);
@@ -145,7 +168,8 @@ pub fn metric_samples(snapshot: &ResourceSnapshot) -> Vec<MetricSample> {
 mod tests {
     use super::*;
     use uplink_proto::resources::{
-        CpuStats, DiskStats, GpuStats, MemoryStats, PressureStats, SystemStats,
+        CpuStats, DiskStats, EffectiveLinkSpeed, GpuStats, InterfaceStats, MemoryStats,
+        PressureStats, SystemStats,
     };
 
     fn snapshot() -> ResourceSnapshot {
@@ -170,6 +194,7 @@ mod tests {
                 write_bps: None,
                 smart: None,
                 busy_pct: Some(37.5),
+                is_system: true,
             }],
             interfaces: vec![],
             gpus: vec![GpuStats {
@@ -216,6 +241,7 @@ mod tests {
                 "resources.disk.read_bps[sda]",
                 "resources.disk.busy_pct[sda]",
                 "resources.gpu.util_pct[0]",
+                "resources.gpu.util_pct",
                 "resources.pressure.cpu_some_avg10",
                 "resources.pressure.memory_some_avg10",
                 "resources.pressure.io_some_avg10",
@@ -244,5 +270,68 @@ mod tests {
                 .any(|name| name.starts_with("resources.disk.busy_pct")),
             "{names:?}"
         );
+    }
+
+    fn interface(name: &str, primary: bool, rate: Option<f64>) -> InterfaceStats {
+        InterfaceStats {
+            name: name.into(),
+            rx_bps: rate,
+            tx_bps: rate,
+            rx_total_bytes: 0,
+            tx_total_bytes: 0,
+            link_speed_bps: Some(100_000_000),
+            is_primary: primary,
+            effective_link_speed: Some(EffectiveLinkSpeed::resolve(None, Some(100_000_000))),
+        }
+    }
+
+    fn samples_named(snapshot: &ResourceSnapshot, name: &str) -> Vec<f64> {
+        metric_samples(snapshot)
+            .into_iter()
+            .filter(|sample| sample.key.series_name() == name)
+            .map(|sample| sample.value)
+            .collect()
+    }
+
+    /// `network.util_pct` follows the primary interface only, and is absent
+    /// when there is none.
+    #[test]
+    fn network_utilisation_is_recorded_for_the_primary_interface_only() {
+        let mut snapshot = snapshot();
+        // 6.25 MB/s each way on a 100 Mbit/s link: 100 Mbit/s total = 100%.
+        snapshot.interfaces = vec![
+            interface("wlan0", false, Some(1_000_000.0)),
+            interface("eth0", true, Some(6_250_000.0)),
+        ];
+        assert_eq!(
+            samples_named(&snapshot, "resources.network.util_pct"),
+            vec![100.0]
+        );
+
+        snapshot.interfaces[1].is_primary = false;
+        assert!(samples_named(&snapshot, "resources.network.util_pct").is_empty());
+    }
+
+    /// `gpu.util_pct` (no instance) is the busiest adapter; adapters with an
+    /// unknown value are skipped, and all-unknown records nothing.
+    #[test]
+    fn gpu_aggregate_is_the_max_across_adapters() {
+        let mut snapshot = snapshot();
+        let mut second = snapshot.gpus[0].clone();
+        second.index = 1;
+        second.util_pct = Some(64.0);
+        let mut third = snapshot.gpus[0].clone();
+        third.index = 2;
+        third.util_pct = None;
+        snapshot.gpus.extend([second, third]);
+        assert_eq!(
+            samples_named(&snapshot, "resources.gpu.util_pct"),
+            vec![64.0]
+        );
+
+        for gpu in &mut snapshot.gpus {
+            gpu.util_pct = None;
+        }
+        assert!(samples_named(&snapshot, "resources.gpu.util_pct").is_empty());
     }
 }

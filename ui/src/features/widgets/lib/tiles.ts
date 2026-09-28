@@ -1,5 +1,6 @@
 import type { generated } from "../../../app/ipc/pillars";
 import type { Theme } from "../../../design/tokens/themes";
+import { currentNetworkRateUnit, formatNetworkRate } from "../../../lib/networkRate";
 
 type ResourceSnapshot = generated.resources.ResourceSnapshot;
 
@@ -22,6 +23,11 @@ export interface TileValue {
   /** Raw numeric reading behind `value`, for the sparkline - `null` keeps the point out of the
    * buffer rather than plotting a fabricated zero (see `Tile`). */
   raw: number | null;
+  /** Whether `raw` is a bounded 0-100 percentage - always `isPercentTileId(id)` (20-8). `Tile.tsx`'s
+   * `percentYRange` reads this instead of sniffing `value` for a `%` suffix: memory and GPU VRAM
+   * are percent-shaped but format `value` as `"3.5 / 16.0 GiB"`, which never ends in `%`, so the
+   * old string check silently left them auto-scaling instead of pinned to [0, 100]. */
+  isPercent: boolean;
 }
 
 /** Every tile-based body's settings shape. `tiles: null` means "use the type's own default set". */
@@ -97,11 +103,16 @@ function celsius(value: number | null | undefined): string {
     : `${Math.round(value)}°C`;
 }
 
+/**
+ * Item 20-5: reads the network rate unit preference from `uiStore` on every call (rather than a
+ * hook) since this is a plain formatter, not a component - see `currentNetworkRateUnit`'s doc for
+ * why that still reflects a changed setting without restart. The null/non-finite check stays
+ * local so an unknown network reading keeps this file's own `UNKNOWN` ("—"), not
+ * `formatNetworkRate`'s own "unknown" text.
+ */
 function bytesPerSec(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return UNKNOWN;
-  if (value < 1024) return `${value.toFixed(0)} B/s`;
-  if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KB/s`;
-  return `${(value / 1024 ** 2).toFixed(1)} MB/s`;
+  return formatNetworkRate(value, currentNetworkRateUnit());
 }
 
 /** Static tile ids, independent of how much hardware is reported - the picker's base catalog. */
@@ -279,6 +290,7 @@ function cpuLoadTile(snapshot: ResourceSnapshot | null): TileValue {
     label: coreCount > 0 ? `CPU (${coreCount}c)` : "CPU",
     value: percent(snapshot?.cpu.total_pct),
     raw: snapshot?.cpu.total_pct ?? null,
+    isPercent: isPercentTileId("cpu-load"),
   };
 }
 
@@ -301,6 +313,7 @@ function cpuTempTile(snapshot: ResourceSnapshot | null): TileValue {
     label: "CPU Temp",
     value: celsius(reading?.celsius),
     raw: reading?.celsius ?? null,
+    isPercent: isPercentTileId("cpu-temp"),
   };
 }
 
@@ -315,6 +328,7 @@ function memoryTile(snapshot: ResourceSnapshot | null): TileValue {
     label: "Memory",
     value: pair(used, total, "GiB", GIB),
     raw,
+    isPercent: isPercentTileId("memory"),
   };
 }
 
@@ -331,6 +345,7 @@ function gpuTile(snapshot: ResourceSnapshot | null, field: GpuField): TileValue 
       label: "GPU",
       value: percent(gpu.util_pct),
       raw: gpu.util_pct,
+      isPercent: isPercentTileId("gpu-load"),
     };
   }
   if (field === "temp") {
@@ -340,6 +355,7 @@ function gpuTile(snapshot: ResourceSnapshot | null, field: GpuField): TileValue 
       label: "GPU Temp",
       value: celsius(gpu.temperature_c),
       raw: gpu.temperature_c,
+      isPercent: isPercentTileId("gpu-temp"),
     };
   }
   const raw =
@@ -352,6 +368,7 @@ function gpuTile(snapshot: ResourceSnapshot | null, field: GpuField): TileValue 
     label: "GPU VRAM",
     value: pair(gpu.memory_used_bytes, gpu.memory_total_bytes, "GiB", GIB),
     raw,
+    isPercent: isPercentTileId("gpu-vram"),
   };
 }
 
@@ -372,6 +389,7 @@ function networkTile(snapshot: ResourceSnapshot | null, direction: "in" | "out")
     label: direction === "in" ? "Network In" : "Network Out",
     value: bytesPerSec(known ? total : null),
     raw: known ? total : null,
+    isPercent: isPercentTileId(direction === "in" ? "network-in" : "network-out"),
   };
 }
 
@@ -390,6 +408,7 @@ function diskTile(id: string, snapshot: ResourceSnapshot | null): TileValue | nu
     label: `${disk.mount_point ?? disk.name} (space)`,
     value: percent(raw),
     raw,
+    isPercent: isPercentTileId(id),
   };
 }
 
@@ -409,6 +428,7 @@ function diskBusyTile(id: string, snapshot: ResourceSnapshot | null): TileValue 
     label: `${disk.mount_point ?? disk.name} (I/O)`,
     value: percent(raw),
     raw,
+    isPercent: isPercentTileId(id),
   };
 }
 

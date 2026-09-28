@@ -3,14 +3,17 @@ import type uPlot from "uplot";
 
 import { Gauge, Panel, TimeSeries } from "../../../design";
 import type { generated } from "../../../app/ipc/pillars";
+import { useUiStore } from "../../../app/store/uiStore";
 import { useSeededSparkline } from "../hooks/useSeededSparkline";
 import type { SparklinePoint } from "../hooks/useSparklineBuffer";
 import {
   cpuPercent,
-  diskPercent,
+  diskBusyPercent,
+  diskBusySeriesKey,
   gpuPercent,
   memoryPercent,
-  networkPercent,
+  networkRingDetail,
+  networkUtilPercent,
 } from "../lib/overviewMetrics";
 
 type ResourceSnapshot = generated.resources.ResourceSnapshot;
@@ -31,19 +34,31 @@ export interface RingSpec {
   ts: number | null;
   status: "success" | "warning" | "danger" | "info";
   /**
-   * The single stored series that matches this ring's value, or `null` when the ring is a
-   * client-side aggregate across several series (disk/network/GPU - see `overviewMetrics`) that
-   * the store has no single series for. `null` rings run live-only (`useSeededSparkline`'s
-   * fallback) rather than approximating a multi-series backfill here.
+   * The single stored series this ring's value/sparkline is seeded from, or `null` when no
+   * series can be safely matched this tick (e.g. the disk ring when the selected disk's name is
+   * empty or shared with another disk - see `overviewMetrics.diskBusySeriesKey`). `null` rings
+   * run live-only (`useSeededSparkline`'s fallback, unknown seed) rather than approximating a
+   * backfill from the wrong series.
    */
   seriesKey: SeriesKey | null;
   toValue?: (point: SeriesPoint) => number | null;
+  /** Optional detail line under the sparkline (item 20-2: the Network ring's primary interface
+   * name + effective link speed and its source). */
+  detail?: string | null;
 }
 
 // Module-level so identity is stable across renders (`useSeededSparkline`'s `command`/`seed`
 // memoization keys off `seriesKey`; a fresh object literal per render would defeat it).
 const CPU_SERIES_KEY: SeriesKey = { metric: "CpuTotalPct", instance: null };
 const MEMORY_SERIES_KEY: SeriesKey = { metric: "MemoryUsedBytes", instance: null };
+// Both are agent-recorded aggregate series (item 20-1: no instance) - unlike disk, their series
+// key never depends on the current snapshot, so a fixed module-level key is always correct.
+const NETWORK_UTIL_SERIES_KEY: SeriesKey = { metric: "NetworkUtilPct", instance: null };
+const GPU_UTIL_SERIES_KEY: SeriesKey = { metric: "GpuUtilPct", instance: null };
+/** Every ring's sparkline is pinned to a fixed 0-100% scale (item 20-2 step 1) rather than
+ * autoscaling to the visible window's min/max - see the uPlot gotcha in
+ * `.claude/memories/repo/library-gotchas.md`. */
+const RING_Y_RANGE: [number, number] = [0, 100];
 
 function statusFor(value: number | null): "success" | "warning" | "danger" | "info" {
   if (value === null) return "info";
@@ -80,9 +95,11 @@ function ResourceRingImpl({ spec }: { spec: RingSpec }) {
           data={sparklineData(buffer)}
           series={[{ label: spec.label }]}
           height={40}
+          yRange={RING_Y_RANGE}
           empty={buffer.length < 2}
           emptyMessage=""
         />
+        {spec.detail && <p className="au-resources__ring-detail">{spec.detail}</p>}
       </div>
     </Panel>
   );
@@ -113,7 +130,8 @@ function ringPropsEqual(prev: { spec: RingSpec }, next: { spec: RingSpec }): boo
     a.status === b.status &&
     a.label === b.label &&
     a.seriesKey === b.seriesKey &&
-    a.toValue === b.toValue
+    a.toValue === b.toValue &&
+    a.detail === b.detail
   );
 }
 
@@ -123,6 +141,10 @@ export const ResourceRing = memo(ResourceRingImpl, ringPropsEqual);
  * Overview HUD (plan step 4): `Gauge` rings for CPU/mem/disk/net/GPU with
  * small sparklines underneath, fed by the 1s live subscription. GPU is
  * omitted (not zero-filled) on machines with no reported GPU.
+ *
+ * Disk shows I/O busy % of the selected disk (`uiStore.overviewDisk`, else the system disk) and
+ * Network shows primary-interface link utilisation - both agent-recorded series (item 20-1), not
+ * the disk-capacity/assumed-bandwidth approximations this HUD used before item 20-2.
  */
 export function OverviewHud({ snapshot }: OverviewHudProps) {
   // `MemoryUsedBytes` is stored as bytes, not the pct this ring displays - convert using the
@@ -134,6 +156,18 @@ export function OverviewHud({ snapshot }: OverviewHudProps) {
     (point: SeriesPoint): number | null =>
       memoryTotalBytes > 0 ? (point.value / memoryTotalBytes) * 100 : null,
     [memoryTotalBytes],
+  );
+
+  // The Disk ring's preferred disk (item 20-18); `null` means "the system disk".
+  const overviewDisk = useUiStore((s) => s.overviewDisk);
+  // Only the matched disk's *name* drives the series key's identity (see
+  // `overviewMetrics.diskBusySeriesKey`) - rebuilding the key object only when that name changes
+  // (not on every snapshot tick) keeps it stable the same way `CPU_SERIES_KEY` is, per
+  // `useSeededSparkline`'s memoization note above.
+  const diskInstance = diskBusySeriesKey(snapshot, overviewDisk)?.instance ?? null;
+  const diskSeriesKey = useMemo<SeriesKey | null>(
+    () => (diskInstance === null ? null : { metric: "DiskBusyPct", instance: diskInstance }),
+    [diskInstance],
   );
 
   const ts = snapshot?.ts_unix_ms ?? null;
@@ -159,21 +193,23 @@ export function OverviewHud({ snapshot }: OverviewHudProps) {
     {
       key: "disk",
       label: "Disk",
-      value: diskPercent(snapshot),
+      value: diskBusyPercent(snapshot, overviewDisk),
       ts,
-      status: statusFor(diskPercent(snapshot)),
-      // Aggregated across every reported disk (see `overviewMetrics.diskPercent`) - no single
-      // stored series matches it, so this ring runs live-only.
-      seriesKey: null,
+      status: statusFor(diskBusyPercent(snapshot, overviewDisk)),
+      // I/O busy %, not capacity used (see `overviewMetrics.diskBusyPercent`) - `null` (live-only)
+      // when the selected disk's name can't be safely matched to a stored series.
+      seriesKey: diskSeriesKey,
     },
     {
       key: "network",
       label: "Network",
-      value: networkPercent(snapshot),
+      value: networkUtilPercent(snapshot),
       ts,
-      status: statusFor(networkPercent(snapshot)),
-      // Aggregated across every interface (see `overviewMetrics.networkPercent`) - live-only.
-      seriesKey: null,
+      status: statusFor(networkUtilPercent(snapshot)),
+      // Agent-recorded primary-interface link utilisation (see
+      // `overviewMetrics.networkUtilPercent`/`NetworkUtilPct`).
+      seriesKey: NETWORK_UTIL_SERIES_KEY,
+      detail: networkRingDetail(snapshot),
     },
   ];
   const gpu = gpuPercent(snapshot);
@@ -184,8 +220,9 @@ export function OverviewHud({ snapshot }: OverviewHudProps) {
       value: gpu,
       ts,
       status: statusFor(gpu),
-      // Averaged across every reported GPU (see `overviewMetrics.gpuPercent`) - live-only.
-      seriesKey: null,
+      // Busiest adapter, matching the agent's aggregate series (see
+      // `overviewMetrics.gpuPercent`/`GpuUtilPct`).
+      seriesKey: GPU_UTIL_SERIES_KEY,
     });
   }
 

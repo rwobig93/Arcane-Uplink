@@ -1,10 +1,12 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ThemeProvider } from "../../../design";
 import { useHomeLocationStore } from "../store/homeLocationStore";
 import { HomeLocationBanner } from "./HomeLocationBanner";
+
+const STORAGE_KEY = "arcane-uplink-network-home-location";
 
 function renderBanner() {
   return render(
@@ -96,5 +98,94 @@ describe("HomeLocationBanner", () => {
 
     expect(screen.getByText("Latitude must be between -90 and 90.")).toBeInTheDocument();
     expect(useHomeLocationStore.getState().homeLocation).toBeNull();
+  });
+});
+
+/**
+ * 20-3: home location asked again on every startup. These use a fresh
+ * module graph per test (`vi.resetModules` + dynamic `import`) rather than
+ * `useHomeLocationStore.setState` above, so the persisted value actually
+ * goes through `zustand/persist`'s real rehydration path instead of being
+ * injected directly into the already-hydrated singleton the rest of this
+ * file shares.
+ */
+describe("HomeLocationBanner rehydration (20-3)", () => {
+  beforeEach(() => {
+    // The rest of this file statically imports `HomeLocationBanner` (and
+    // transitively `homeLocationStore`) at file load, so without this reset
+    // the dynamic `import()`s below would resolve to that already-hydrated
+    // singleton instead of re-running rehydration against the localStorage
+    // this describe block seeds per test.
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.resetModules();
+  });
+
+  it("stays hidden across a simulated restart when a location was already saved", async () => {
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        state: { homeLocation: { lat: 10, lon: 20 }, bannerIgnored: false },
+        version: 0,
+      }),
+    );
+
+    const [{ HomeLocationBanner: FreshBanner }, { ThemeProvider: FreshThemeProvider }] =
+      await Promise.all([import("./HomeLocationBanner"), import("../../../design")]);
+
+    render(
+      <FreshThemeProvider>
+        <FreshBanner />
+      </FreshThemeProvider>,
+    );
+
+    expect(screen.queryByText("No home location set")).not.toBeInTheDocument();
+  });
+
+  it("does not claim 'no home location' while rehydration is still pending on a slow storage read", async () => {
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        state: { homeLocation: { lat: 10, lon: 20 }, bannerIgnored: false },
+        version: 0,
+      }),
+    );
+
+    // Force a genuinely async localStorage read - zustand's persist storage
+    // adapter already supports this (`createJSONStorage`'s `instanceof
+    // Promise` branch) - so the component's first render happens before
+    // rehydration completes, the way it can on a real WebView2 profile
+    // rather than jsdom's effectively-instant in-memory storage.
+    let releaseRead: (() => void) | undefined;
+    const realGetItem = Storage.prototype.getItem;
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      const value: string | null = realGetItem.call(this, key);
+      if (key !== STORAGE_KEY) return value;
+      return new Promise<string | null>((resolve) => {
+        releaseRead = () => resolve(value);
+      }) as unknown as string;
+    });
+
+    const [{ HomeLocationBanner: FreshBanner }, { ThemeProvider: FreshThemeProvider }] =
+      await Promise.all([import("./HomeLocationBanner"), import("../../../design")]);
+
+    render(
+      <FreshThemeProvider>
+        <FreshBanner />
+      </FreshThemeProvider>,
+    );
+
+    // Rehydration is still pending here: must not render the "no home
+    // location" prompt on the strength of the not-yet-rehydrated `null`.
+    expect(screen.queryByText("No home location set")).not.toBeInTheDocument();
+
+    releaseRead?.();
+    await waitFor(() => expect(screen.queryByText("No home location set")).not.toBeInTheDocument());
   });
 });

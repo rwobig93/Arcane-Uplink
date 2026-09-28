@@ -154,7 +154,7 @@ async fn http(address: std::net::SocketAddr, extra: &str) -> String {
 }
 
 /// Enabling the API opens a listening socket in a LocalSystem process, so it
-/// is `ConsentClass::Egress` (finding F4, option b): an unelevated interactive
+/// is `ConsentClass::Privileged` (finding F4; kept by item 20-13): an unelevated interactive
 /// Windows caller is refused even though the tier check admitted them for
 /// `Configure` - and crucially no socket is opened by the refused call.
 #[tokio::test]

@@ -30,8 +30,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use parking_lot::RwLock;
+use regex::{Regex, RegexBuilder};
 use uplink_collectors::reachability::common::incident_summary;
-use uplink_proto::alerts::{AlertInput, Comparison, Rule, RuleKind, Severity};
+use uplink_proto::alerts::{
+    AlertInput, Comparison, ExclusionField, ExclusionPattern, Rule, RuleKind, Severity,
+};
 use uplink_proto::installs::{InstallChangeKind, InstallEvent, PackageSourceKind};
 use uplink_proto::network::ActivityEvent;
 use uplink_proto::query::UnixMs;
@@ -76,6 +79,56 @@ struct ThresholdState {
     firing: bool,
 }
 
+/// A single [`ExclusionPattern`] with its regex already compiled (item
+/// 20-16) - built once per rule set change, never per event.
+struct CompiledExclusion {
+    field: ExclusionField,
+    regex: Regex,
+}
+
+/// Compiles every `NetworkActivity`/`InstallChange` rule's `exclude`
+/// patterns, keyed by rule id. `UpsertRule` already refuses an invalid
+/// pattern (`crate::alerts::service`), so a compile failure here only means
+/// a rule was persisted or injected before that validation existed; such a
+/// pattern is skipped rather than panicking mid-evaluation.
+fn compile_exclusions(rules: &[Rule]) -> HashMap<String, Vec<CompiledExclusion>> {
+    let mut compiled = HashMap::new();
+    for rule in rules {
+        let patterns: &[ExclusionPattern] = match &rule.kind {
+            RuleKind::NetworkActivity { exclude, .. } => exclude,
+            RuleKind::InstallChange { exclude, .. } => exclude,
+            _ => continue,
+        };
+        if patterns.is_empty() {
+            continue;
+        }
+        let mut rule_exclusions = Vec::with_capacity(patterns.len());
+        for pattern in patterns {
+            match RegexBuilder::new(&pattern.pattern)
+                .case_insensitive(true)
+                .build()
+            {
+                Ok(regex) => rule_exclusions.push(CompiledExclusion {
+                    field: pattern.field,
+                    regex,
+                }),
+                Err(err) => {
+                    tracing::warn!(
+                        rule_id = %rule.id,
+                        pattern = %pattern.pattern,
+                        %err,
+                        "alert exclusion pattern failed to compile, ignoring it"
+                    );
+                }
+            }
+        }
+        if !rule_exclusions.is_empty() {
+            compiled.insert(rule.id.clone(), rule_exclusions);
+        }
+    }
+    compiled
+}
+
 /// Evaluates `Rule`s against incoming `AlertInput`s. Cheap to share via
 /// `Arc` - all mutable state is behind `parking_lot::RwLock` (matching
 /// `uplink_core::collector::CollectorRegistry`'s pattern).
@@ -87,14 +140,20 @@ pub struct AlertEngine {
     /// re-fire (the collector may emit this on every sample, not just on
     /// the edge).
     bandwidth_state: RwLock<HashMap<String, bool>>,
+    /// Compiled `NetworkActivity`/`InstallChange` exclusion patterns, keyed
+    /// by rule id (item 20-16) - rebuilt whenever the rule set changes,
+    /// never recompiled while evaluating an event.
+    exclusions: RwLock<HashMap<String, Vec<CompiledExclusion>>>,
 }
 
 impl AlertEngine {
     pub fn new(rules: Vec<Rule>) -> Self {
+        let exclusions = compile_exclusions(&rules);
         Self {
             rules: RwLock::new(rules),
             threshold_state: RwLock::new(HashMap::new()),
             bandwidth_state: RwLock::new(HashMap::new()),
+            exclusions: RwLock::new(exclusions),
         }
     }
 
@@ -103,6 +162,7 @@ impl AlertEngine {
     /// Per-rule debounce state for rule ids that still exist is left as-is;
     /// state for removed rule ids is simply never read again.
     pub fn set_rules(&self, rules: Vec<Rule>) {
+        *self.exclusions.write() = compile_exclusions(&rules);
         *self.rules.write() = rules;
     }
 
@@ -151,11 +211,12 @@ impl AlertEngine {
                     RuleKind::NetworkActivity {
                         app_identity_id,
                         kinds,
+                        ..
                     },
                     AlertInput::Network(event),
                 ) => self.evaluate_network(rule, app_identity_id.as_deref(), kinds, event),
-                (RuleKind::InstallChange { kinds, source }, AlertInput::Install(event)) => {
-                    Self::evaluate_install(rule, kinds, source.as_ref(), event)
+                (RuleKind::InstallChange { kinds, source, .. }, AlertInput::Install(event)) => {
+                    self.evaluate_install(rule, kinds, source.as_ref(), event)
                 }
                 _ => None,
             };
@@ -325,6 +386,24 @@ impl AlertEngine {
         })
     }
 
+    /// Whether `rule_id`'s compiled exclusion patterns match `name` (an
+    /// app's display name / a package's name, always checked against
+    /// [`ExclusionField::Name`]) or `secondary` (an app's exe path /
+    /// a package's publisher, checked against `Path`/`Publisher` - whichever
+    /// one the rule's own `RuleKind` uses, per `UpsertRule` validation).
+    fn excluded(&self, rule_id: &str, name: &str, secondary: Option<&str>) -> bool {
+        let cache = self.exclusions.read();
+        let Some(patterns) = cache.get(rule_id) else {
+            return false;
+        };
+        patterns.iter().any(|exclusion| match exclusion.field {
+            ExclusionField::Name => exclusion.regex.is_match(name),
+            ExclusionField::Path | ExclusionField::Publisher => {
+                secondary.is_some_and(|value| exclusion.regex.is_match(value))
+            }
+        })
+    }
+
     fn evaluate_network(
         &self,
         rule: &Rule,
@@ -344,6 +423,9 @@ impl AlertEngine {
                     if filter != app.app_identity_id {
                         return None;
                     }
+                }
+                if self.excluded(&rule.id, &app.display_name, app.exe_path.as_deref()) {
+                    return None;
                 }
                 let dedup_key = format!("{}|{}", rule.id, app.app_identity_id);
                 let mut details = BTreeMap::new();
@@ -374,6 +456,9 @@ impl AlertEngine {
                     if filter != app.app_identity_id {
                         return None;
                     }
+                }
+                if self.excluded(&rule.id, &app.display_name, app.exe_path.as_deref()) {
+                    return None;
                 }
                 let dedup_key = format!("{}|{}|{direction:?}", rule.id, app.app_identity_id);
                 let mut states = self.bandwidth_state.write();
@@ -410,6 +495,7 @@ impl AlertEngine {
     }
 
     fn evaluate_install(
+        &self,
         rule: &Rule,
         kinds: &[InstallChangeKind],
         source_filter: Option<&PackageSourceKind>,
@@ -426,6 +512,13 @@ impl AlertEngine {
             if &event.package.source != filter {
                 return None;
             }
+        }
+        if self.excluded(
+            &rule.id,
+            &event.package.name,
+            event.package.publisher.as_deref(),
+        ) {
+            return None;
         }
         let dedup_key = format!("{}|{}", rule.id, event.package.key.0);
         let mut details = BTreeMap::new();
@@ -598,6 +691,7 @@ mod tests {
             kind: RuleKind::InstallChange {
                 kinds: vec![InstallChangeKind::Installed],
                 source: None,
+                exclude: vec![],
             },
             channels: vec!["desktop".into()],
             cooldown_secs: 0,
@@ -651,5 +745,156 @@ mod tests {
         let fired = AlertEngine::new(vec![rule]).evaluate(&AlertInput::Reachability(event.clone()));
         assert_eq!(fired[0].summary, incident_summary(&event));
         assert!(fired[0].summary.contains("loss begins at hop 4"));
+    }
+
+    /// `app_identity_id` is derived from `display_name` so distinct test
+    /// apps get distinct dedup keys - `evaluate_network`'s
+    /// `BandwidthThresholdCrossed` handling only re-fires on an `above`
+    /// edge *per app*, so two different apps must not collide on one id.
+    fn app(display_name: &str, exe_path: Option<&str>) -> uplink_proto::network::AppRef {
+        uplink_proto::network::AppRef {
+            app_identity_id: display_name.into(),
+            display_name: display_name.into(),
+            exe_path: exe_path.map(Into::into),
+            pid: None,
+            services: vec![],
+            systemd_unit: None,
+        }
+    }
+
+    fn bandwidth_crossed(app: uplink_proto::network::AppRef, ts_unix_ms: i64) -> AlertInput {
+        AlertInput::Network(ActivityEvent::BandwidthThresholdCrossed {
+            app,
+            direction: uplink_proto::network::Direction::Outbound,
+            observed_bps: 1_000_000.0,
+            threshold_bps: 500_000,
+            above: true,
+            ts_unix_ms,
+        })
+    }
+
+    fn network_rule(exclude: Vec<uplink_proto::alerts::ExclusionPattern>) -> Rule {
+        Rule {
+            id: "bandwidth".into(),
+            name: "Bandwidth".into(),
+            enabled: true,
+            severity: Severity::Warning,
+            kind: RuleKind::NetworkActivity {
+                app_identity_id: None,
+                kinds: vec![uplink_proto::network::ActivityKind::BandwidthThresholdCrossed],
+                exclude,
+            },
+            channels: vec!["desktop".into()],
+            cooldown_secs: 0,
+        }
+    }
+
+    #[test]
+    fn network_activity_name_exclusion_suppresses_the_matching_app_but_not_others() {
+        use uplink_proto::alerts::{ExclusionField, ExclusionPattern};
+
+        let rule = network_rule(vec![ExclusionPattern {
+            field: ExclusionField::Name,
+            pattern: "chrome".into(),
+        }]);
+        let engine = AlertEngine::new(vec![rule]);
+
+        assert!(engine
+            .evaluate(&bandwidth_crossed(app("Google Chrome", None), 1_000))
+            .is_empty());
+        let fired = engine.evaluate(&bandwidth_crossed(app("Firefox", None), 2_000));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, TransitionKind::Fired);
+    }
+
+    #[test]
+    fn network_activity_path_exclusion_matches_the_exe_path_case_insensitively() {
+        use uplink_proto::alerts::{ExclusionField, ExclusionPattern};
+
+        let rule = network_rule(vec![ExclusionPattern {
+            field: ExclusionField::Path,
+            pattern: r"^c:\\windows\\".into(),
+        }]);
+        let engine = AlertEngine::new(vec![rule]);
+
+        assert!(engine
+            .evaluate(&bandwidth_crossed(
+                app("System", Some(r"C:\Windows\System32\svchost.exe")),
+                1_000,
+            ))
+            .is_empty());
+        let fired = engine.evaluate(&bandwidth_crossed(
+            app("My App", Some(r"C:\Program Files\MyApp\app.exe")),
+            2_000,
+        ));
+        assert_eq!(fired.len(), 1);
+
+        // An app with no exe path never matches a `Path` exclusion.
+        let fired = engine.evaluate(&bandwidth_crossed(app("Unknown", None), 3_000));
+        assert_eq!(fired.len(), 1);
+    }
+
+    #[test]
+    fn install_change_name_and_publisher_exclusions_suppress_matching_packages() {
+        use uplink_proto::alerts::{ExclusionField, ExclusionPattern};
+        use uplink_proto::installs::{PackageKey, PackageRecord, TimestampPrecision};
+
+        let rule = Rule {
+            id: "install".into(),
+            name: "Install".into(),
+            enabled: true,
+            severity: Severity::Info,
+            kind: RuleKind::InstallChange {
+                kinds: vec![InstallChangeKind::Installed],
+                source: None,
+                exclude: vec![
+                    ExclusionPattern {
+                        field: ExclusionField::Name,
+                        pattern: "helper".into(),
+                    },
+                    ExclusionPattern {
+                        field: ExclusionField::Publisher,
+                        pattern: "^contoso$".into(),
+                    },
+                ],
+            },
+            channels: vec!["desktop".into()],
+            cooldown_secs: 0,
+        };
+        let engine = AlertEngine::new(vec![rule]);
+
+        let event = |name: &str, publisher: Option<&str>| {
+            let mut package = PackageRecord::new(
+                PackageKey::source_name(&PackageSourceKind::Winget, name),
+                name,
+                PackageSourceKind::Winget,
+            );
+            package.publisher = publisher.map(Into::into);
+            InstallEvent {
+                package,
+                kind: uplink_proto::installs::InstallEventKind::Installed,
+                ts_unix_ms: 1_000,
+                precision: TimestampPrecision::Detected,
+                detected_by: PackageSourceKind::Winget,
+            }
+        };
+
+        // Name exclusion.
+        assert!(engine
+            .evaluate(&AlertInput::Install(Box::new(event("Update Helper", None))))
+            .is_empty());
+        // Publisher exclusion (case-insensitive, anchored).
+        assert!(engine
+            .evaluate(&AlertInput::Install(Box::new(event(
+                "Some App",
+                Some("CONTOSO")
+            ))))
+            .is_empty());
+        // Neither field matches - fires normally.
+        let fired = engine.evaluate(&AlertInput::Install(Box::new(event(
+            "Other App",
+            Some("Fabrikam"),
+        ))));
+        assert_eq!(fired.len(), 1);
     }
 }
