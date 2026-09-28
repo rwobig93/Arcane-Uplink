@@ -63,3 +63,6 @@ packaging/linux/agent/debian/prerm text eol=lf
 LICENSE text eol=lf
 Dockerfile text eol=lf
 packaging/linux/agent/debian/copyright text eol=lf
+
+# Linux procfs route fixtures (20-1) are parsed byte-for-byte; keep LF on Windows checkouts.
+crates/uplink-collectors/tests/fixtures/resources/proc_net_* text eol=lf
