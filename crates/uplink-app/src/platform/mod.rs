@@ -1,6 +1,7 @@
 //! Platform integrations.
 
 pub mod autostart;
+pub mod frame_probe;
 pub mod icon;
 pub mod notifications;
 pub mod renderer;

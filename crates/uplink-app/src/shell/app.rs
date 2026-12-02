@@ -126,6 +126,7 @@ pub fn run() -> iced::Result {
     crate::format::time::LocalOffset::init();
     HostLog::install("iced shell");
     init_tracing();
+    crate::platform::frame_probe::start();
 
     let config = ConfigHandle::load();
     renderer::apply_before_boot(&config.get());
@@ -287,6 +288,7 @@ impl App {
             ctx.theme.is_animating(ctx.clock.now()) || self.sidebar.is_animating(&ctx.clock);
         Subscription::batch([
             frames(animating).map(Message::Frame),
+            crate::platform::frame_probe::subscription(),
             ctx.toasts.subscription(&ctx.clock).map(Message::ToastTick),
             self.host_events.subscription().map(Message::Host),
             self.themes.subscription().map(Message::ThemeReload),
@@ -481,6 +483,7 @@ impl App {
     fn shutdown(&mut self) -> Task<Message> {
         self.ctx.config.flush();
         self.widgets.flush();
+        crate::platform::frame_probe::flush();
         HostLog::record(format_args!("host: shutting down"));
         iced::exit()
     }

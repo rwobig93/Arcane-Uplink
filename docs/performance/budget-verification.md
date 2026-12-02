@@ -12,7 +12,7 @@ maintainers. Date: 2026-09-16. Harness: `scripts/perf/` (see
 > measured by difference on the single `uplink-ui` process by `scripts/perf/Measure-WidgetPerf.ps1`
 > (see `scripts/perf/README.md`, "Measure widgets"); the figures in "Widget budget" predate it and
 > must be re-taken before they are quoted for the iced app. The UI visible/hidden budgets and
-> effects frame pacing have no harness yet (`BACKLOG.md`).
+> effects frame pacing are measured by `Measure-UiPerf.ps1` and `Measure-FramePacing.ps1` (rows below and "UI and frame pacing on the iced app").
 
 Every number below was taken on an otherwise idle machine, was repeated at least three
 times, and is reported as median with spread. Numbers that could not be taken honestly
@@ -48,9 +48,9 @@ agent-load windows (the latter is the harness's own load generator).
 | Agent under local load, RSS | - | **75.4 MB** | 75.2-75.9 MB | as above | - |
 | Agent under ~1 Gbps attributed traffic | <=3% CPU | NOT MEASURED | - | - | needs elevation + iperf3/second host |
 | Database growth at default retention | <=500 MB | **3.48 MB/h** raw growth (median of 3, `samples_raw` only) | 3.29-3.66 MB/h | idle, unelevated, WAL-checkpointed reads, ~77s windows | not a steady-state figure - see corrected finding below |
-| UI visible dashboard CPU | <=15% of one core | NOT MEASURED | - | - | needs a GUI session |
-| UI visible dashboard RSS | <=400 MB | NOT MEASURED | - | - | needs a GUI session |
-| UI hidden / tray CPU | <=1% | NOT MEASURED | - | - | needs a GUI session |
+| UI visible dashboard CPU (iced, 2026-12-02) | <=15% of one core | **3.99%** | 3.94-4.05% | release build, tiny-skia software renderer, agent service attached, Xeon Platinum 8168 (see "UI and frame pacing on the iced app") | **PASS** |
+| UI visible dashboard RSS (iced, 2026-12-02) | <=400 MB | **44.3 MB** peak working set | 3 launches | as above | **PASS** |
+| UI hidden / tray CPU (iced, 2026-12-02) | <=1% | **0.64%** | 0.51-2.11% | as above, main window hidden to the tray, no widgets | **PASS** (one launch read 2.11%) |
 | WebView per effects tier (Full/Reduced/Minimal) | 0-2 thresholds | NOT MEASURED | - | - | needs a GUI session |
 | Widget private bytes, per widget (item 6-17/7-7/8-3) | <=80 MB/widget (item 8-3 changed the metric to direct per-renderer private bytes, see below) | **34.8-38.4 MB** pooled median across the three kinds (item 8-3, 2026-09-20) | 33.2-48.1 MB across kinds/N | fallback feed, unelevated | **PASS** all three kinds - supersedes the 2026-09-19 tree-difference reading (115.6 MB at N=1, FAIL), which used a since-superseded division method and hit a since-fixed harness/UI defect that aborted two of three kinds at N=1; see "Widget budget" below |
 | Widget CPU, per widget at 1s update (item 6-17/7-7/8-3) | <=1% of one core/widget | **0.18-0.335%** pooled median across the three kinds (item 8-3, 2026-09-20) | 0.04-1.41% across kinds/N | fallback feed, unelevated | **PASS** all three kinds - supersedes the 2026-09-19 tree-difference reading (2.69% at N=1, FAIL); see "Widget budget" below |
@@ -917,3 +917,42 @@ for the WAL-aware `checkpoint-db` DB-growth reading above).
 Linux equivalents (`scripts/perf/measure-agent.sh`, `measure-ui.sh`) are written but
 **have not been run** - no Linux desktop or VM was available here. The Ubuntu 24.04
 GNOME Wayland reference machine in the item brief remains entirely unmeasured.
+
+## UI and frame pacing on the iced app (item 33-26, 2026-12-02)
+
+Harnesses: `scripts/perf/Measure-UiPerf.ps1` and `scripts/perf/Measure-FramePacing.ps1`
+(method in `scripts/perf/README.md`, "Measure UI frame pacing and UI CPU and memory").
+Frame pacing comes from the in-app probe (`UPLINK_FRAME_PROBE=<path>`,
+`crates/uplink-app/src/platform/frame_probe.rs`): intervals between redraws of the main window,
+10 s warmup excluded, a frame is missed when its interval exceeds 1.5x the median.
+
+Machine and state for every number below: Intel Xeon Platinum 8168 (2.70 GHz), Windows 11 Pro
+10.0.26200, **release build, tiny-skia software renderer** (`backend=tiny-skia adapter=Microsoft
+Basic Render Driver`, glass not available), installed agent service attached, no widgets,
+`ui.json`/`tray.json`/`widgets.json` restored byte-identically after each run (SHA-256 identical
+before and after). Other agents may have been compiling on the machine during the runs.
+
+### UI CPU and memory (`Measure-UiPerf.ps1 -Repeats 3`, 60 s windows, 15 s settle, `glass` theme)
+
+| State | Budget | CPU, % of one core (median, range) | Peak working set (median) | Result |
+|---|---|---|---|---|
+| Visible, Resources route | <=15% CPU, <=400 MB | 3.99% (3.94-4.05%) | 44.3 MB (private 18.6 MB) | PASS |
+| Hidden to the tray | <=1% CPU | 0.64% (0.51-2.11%) | 40.6 MB | PASS |
+
+The hidden process still uses 0.5-2% of a core, with one
+launch at 2.11%; that spread is worth a look if the 1% budget is tightened.
+
+### Frame pacing (`Measure-FramePacing.ps1`, `tron` theme, effects tier `high`, Overview route)
+
+| Pass | Frames (60 s) | p50 | p95 | p99 | max | Missed (>1.5x median) |
+|---|---|---|---|---|---|---|
+| attached (agent service feeding pillar data) | 3304 | 15.0 ms | 33.6 ms | 34.1 ms | 45.6 ms | 1023 of 3303 (31.0%) |
+| detached (no agent) | not measured | - | - | - | - | - |
+
+The detached pass could not run: the installed agent service was running and stopping it needs
+elevation, so there is no no-agent baseline and no pillar-commit delta yet. Run the script from a
+machine state without the service (or stop it from an elevated shell) to get both passes and the
+delta. In the attached pass p95 is about twice the p50 (15 ms against 33.6 ms),
+so the missed share is high by
+construction of the 1.5x-median rule; the figure to compare across runs is the p95/p99/max, not
+the missed percentage alone. No regression is claimed or ruled out against the 1 s pillar commit.

@@ -13,6 +13,8 @@ Budgets under test:
 | Store writer, 2000 series/s | <=2% CPU |
 | Database growth at default retention | <=500MB |
 | Widget, per open widget | <=80MB private bytes delta, <=1% of one core at a 1s update |
+| UI visible dashboard | <=15% of one core, <=400MB RSS |
+| UI hidden to the tray | <=1% of one core |
 
 ## Scripts
 
@@ -21,10 +23,12 @@ Budgets under test:
 | `Measure-AgentPerf.ps1` / `measure-agent.sh` | Agent CPU, RSS and store growth, idle and under generated load | No |
 | `Measure-AgentThreadCpu.ps1` | Idle agent CPU decomposed by OS thread - no elevation needed, unlike ETW/WPR CPU sampling | No |
 | `Measure-WidgetPerf.ps1` | Per-widget CPU and memory cost of the `uplink-ui` process, by difference, per kind and mode, at N=0/1/2/4 widgets | No - it seeds the widget config and relaunches the UI itself |
+| `Measure-FramePacing.ps1` | Main window redraw pacing (p50/p95/p99/max, missed frames) on an effects theme, without and with an agent | No - it launches the UI itself |
+| `Measure-UiPerf.ps1` | UI process CPU and working set, main window visible and hidden to the tray | No - it launches the UI itself |
 | `../bench-resources.ps1` / `.sh` | Resources sampler CPU only | No |
 
-`PerfCommon.psm1` holds `Logger`/`ScriptControl`/`MachineState`/`UiProcessSampler`,
-used by `Measure-WidgetPerf.ps1` via `using module` (not dot-sourcing - see that file's own
+`PerfCommon.psm1` holds `Logger`/`ScriptControl`/`MachineState`/`UiProcessSampler` and the UI run helpers (`UiRunConfig`, `UiLauncher`, `UiWindows`, `UiBudget`, `FramePacingSummary`),
+used by the `Measure-*.ps1` UI scripts via `using module` (not dot-sourcing - see that file's own
 doc comment for why PowerShell classes need it). It is not a script to run on its own.
 
 `tests/` holds the Pester specs for the pure classes in these scripts
@@ -170,6 +174,39 @@ Each N's results are flushed to the output JSON as soon as that N finishes
 every N measured so far. If a window fails, the error says whether
 `uplink-ui` exited (with its exit code, or "unknown" if unreadable - never a
 guessed number) or something else threw while sampling.
+
+## Measure UI frame pacing and UI CPU and memory
+
+Both scripts drive the release UI (`cargo build --release -p uplink-app`),
+refuse to start while another `uplink-ui` runs, and back up `ui.json`,
+`tray.json` and `widgets.json`, restore them byte-identically even on failure and
+print their SHA-256 before and after. Record the renderer with every number: the
+result JSON carries the `renderer:` line of `uplink-ui.log`, and a
+`backend=tiny-skia` line means software rendering.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-FramePacing.ps1
+powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-UiPerf.ps1 -Repeats 3
+```
+
+`Measure-FramePacing.ps1` launches the UI on the Overview route with an effects
+theme (`-Theme`, default `tron`) and `UPLINK_FRAME_PROBE=<path>`. The in-app
+probe (`crates/uplink-app/src/platform/frame_probe.rs`) records the interval
+between redraws of the main window after a 10 s warmup and writes p50, p95, p99,
+max and missed frames (interval over 1.5x the median) as JSON every 10 s and on
+exit. It runs a `detached` pass (no agent) and an `attached` pass (a privileged
+agent feeding pillar data: the installed service or an elevated
+`uplink-agent console --privileged`; a release UI refuses a plain console
+agent). Which pass is possible depends on the agent already running, because
+stopping a service needs elevation: the other pass is reported as skipped with
+the reason, and the delta is printed only when both ran.
+
+`Measure-UiPerf.ps1` samples CPU (percent of one core) and working set for the
+main window visible on the Resources route and hidden to the tray (the real
+close-to-tray path), `-Seconds` (default 60) each, and compares them with the
+budget rows: visible <=15% and <=400MB, hidden <=1%. `widgets.json` is emptied
+for the run, so the hidden figure is the N=0 baseline of
+`Measure-WidgetPerf.ps1`.
 
 ## Output
 

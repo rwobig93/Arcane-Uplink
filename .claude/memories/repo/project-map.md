@@ -68,7 +68,7 @@ Format: `path - what lives here / when to look here`.
 - `packaging/windows/` - NSIS template `installer.nsi` (cargo-packager default plus `Arcane Uplink:` blocks), install/uninstall PowerShell (`scripts/`), `README.md` with known follow-ups.
 - `rust-toolchain.toml`, `.rustfmt.toml`, `.clippy.toml`, `deny.toml` - shared Rust toolchain/lint/licence config.
 - `scripts/` - thin ps1/sh wrappers over xtask plus geoip update scripts.
-- `scripts/perf/` - performance harnesses (`Measure-AgentPerf.ps1`, `Measure-AgentThreadCpu.ps1`, `Measure-WidgetPerf.ps1` by-difference widget cost on the single `uplink-ui` process, `.sh` equivalents); JSON results land in gitignored `target/perf/results/`; Pester specs in `tests/`. UI CPU/RSS and effects frame-pacing harnesses do not exist yet (`BACKLOG.md`).
+- `scripts/perf/` - performance harnesses (`Measure-AgentPerf.ps1`, `Measure-AgentThreadCpu.ps1`, `Measure-WidgetPerf.ps1` by-difference widget cost on the single `uplink-ui` process, `.sh` equivalents); JSON results land in gitignored `target/perf/results/`; Pester specs in `tests/`. `Measure-UiPerf.ps1` (visible/hidden UI CPU and RSS) and `Measure-FramePacing.ps1` (redraw pacing via the in-app probe `crates/uplink-app/src/platform/frame_probe.rs`, `UPLINK_FRAME_PROBE=<path>`).
 - `spikes/` - standalone throwaway spikes (win-etw-net, linux-ebpf-net, iced-ui, iced-glass, iced-tray), not workspace members.
 - `spikes/iced-ui/` - iced 0.14 UI spike (shared neon theme/anim/mock lib, `main_menu`, `settings`, `widget_full` bins); README has run steps and findings.
 - `spikes/iced-glass/` - window glass/chrome/renderer probe (adapter, alpha modes, vibrancy); its README holds the real-glass fallback rule.
