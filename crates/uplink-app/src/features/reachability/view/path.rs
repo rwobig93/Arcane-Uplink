@@ -72,6 +72,7 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
 
     let graph = container(state.path_graph.view(p, ctx.clock, GRAPH_HEIGHT))
         .width(Length::Fill)
+        .clip(true)
         .style(p.panel());
 
     column![

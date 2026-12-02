@@ -382,8 +382,12 @@ impl GraphProgram<'_> {
     }
 
     fn draw_nodes(&self, frame: &mut Frame, vp: Viewport) {
+        let view = Rectangle::with_size(frame.size());
         for node in &self.graph.layout.nodes {
-            self.draw_node(frame, vp, node);
+            let centre = vp.to_screen(self.graph.position(node, &self.clock));
+            if node_intersects(centre, vp.scale, view) {
+                self.draw_node(frame, vp, node);
+            }
         }
     }
 
@@ -745,9 +749,11 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
             palette: self.palette,
         };
         let mut layers = vec![self.graph.cache.draw(renderer, size, key, |frame| {
-            self.draw_background(frame, size, vp);
-            self.draw_edges(frame, vp);
-            self.draw_nodes(frame, vp);
+            frame.with_clip(Rectangle::with_size(size), |frame| {
+                self.draw_background(frame, size, vp);
+                self.draw_edges(frame, vp);
+                self.draw_nodes(frame, vp);
+            });
         })];
 
         let hovered = cursor
@@ -761,7 +767,9 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
                 self.draw_pulses(&mut frame, vp);
             }
             if let Some((node, p)) = hovered {
-                self.draw_tooltip(&mut frame, node, p);
+                frame.with_clip(Rectangle::with_size(size), |frame| {
+                    self.draw_tooltip(frame, node, p);
+                });
             }
             layers.push(frame.into_geometry());
         }
@@ -782,6 +790,19 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
             mouse::Interaction::default()
         }
     }
+}
+
+/// Whether a node centred at `centre` (including its halo) overlaps `view`.
+fn node_intersects(centre: Point, scale: f32, view: Rectangle) -> bool {
+    let halo = 6.0 * scale;
+    let node = Rectangle::new(
+        Point::new(
+            centre.x - NODE_W * scale / 2.0 - halo,
+            centre.y - NODE_H * scale / 2.0 - halo,
+        ),
+        Size::new(NODE_W * scale + 2.0 * halo, NODE_H * scale + 2.0 * halo),
+    );
+    node.intersects(&view)
 }
 
 /// Rectangle with clipped corners, the rune-frame silhouette.
@@ -883,6 +904,32 @@ mod tests {
 
     use super::*;
     use crate::features::reachability::model::path_layout::compute_path_layout;
+
+    #[test]
+    fn nodes_outside_the_view_are_culled() {
+        let view = Rectangle::with_size(Size::new(400.0, 300.0));
+        assert!(node_intersects(Point::new(200.0, 150.0), 1.0, view));
+        assert!(node_intersects(Point::new(-60.0, 150.0), 1.0, view));
+        assert!(!node_intersects(Point::new(-200.0, 150.0), 1.0, view));
+        assert!(!node_intersects(Point::new(200.0, 500.0), 1.0, view));
+        assert!(!node_intersects(Point::new(700.0, 150.0), 1.0, view));
+    }
+
+    #[test]
+    fn tooltip_stays_inside_the_view_at_every_edge() {
+        let area = Rectangle::with_size(Size::new(400.0, 300.0));
+        let size = Size::new(120.0, 80.0);
+        for cursor in [
+            Point::new(2.0, 2.0),
+            Point::new(398.0, 2.0),
+            Point::new(2.0, 298.0),
+            Point::new(398.0, 298.0),
+        ] {
+            let o = tooltip_origin(cursor, size, area);
+            assert!(o.x >= 0.0 && o.y >= 0.0);
+            assert!(o.x + size.width <= 400.0 && o.y + size.height <= 300.0);
+        }
+    }
 
     fn hop(ttl: u8, loss_pct: f64) -> HopStat {
         HopStat {
