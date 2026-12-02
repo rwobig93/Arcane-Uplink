@@ -3,7 +3,7 @@
 //! The manual form only appears once a locate attempt has failed, directly under the error that
 //! tells the user to enter coordinates manually.
 
-use iced::widget::{button, column, row, text, text_input};
+use iced::widget::{column, row, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 
 use super::lib::geolocation::{
@@ -12,6 +12,7 @@ use super::lib::geolocation::{
 use super::Message;
 use crate::config::{HomeLocation, UiConfig};
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
 use crate::shell::ctx::AppCtx;
 use crate::theme::{ButtonKind, Palette};
@@ -83,14 +84,14 @@ impl HomeLocationPrompt {
         let locate_label = if self.resolving {
             "Locating..."
         } else {
-            "Set current location"
+            crate::copy::USE_CURRENT_LOCATION
         };
         let actions = row![
-            button(text(locate_label).size(13))
+            focus_button(p, text(locate_label).size(13))
                 .padding([6, 12])
                 .style(p.button(ButtonKind::Primary))
                 .on_press_maybe((!self.resolving).then_some(Message::HomeLocate)),
-            button(text("Ignore").size(13))
+            focus_button(p, text("Not now").size(13))
                 .padding([6, 12])
                 .style(p.button(ButtonKind::Ghost))
                 .on_press(Message::HomeIgnore),
@@ -100,7 +101,7 @@ impl HomeLocationPrompt {
         let mut body = column![
             text(
                 "Set a home location to draw connection arcs on the map. Without one, the map \
-                 still shows endpoints, just without arcs."
+                 still shows remote servers, just without arcs."
             )
             .size(13)
             .color(p.text_secondary),
@@ -113,14 +114,14 @@ impl HomeLocationPrompt {
                 .push(self.form(p));
         }
         Panel::new(body)
-            .title("No home location set")
+            .title("No home location yet")
             .width(Length::Fill)
             .view(p)
     }
 
     fn form<'a>(&'a self, p: Palette) -> Element<'a, Message> {
         let mut form = column![
-            text("Enter coordinates manually (decimal degrees, degrees-minutes, or degrees-minutes-seconds)")
+            text("Enter your coordinates by hand. Decimal degrees and degrees-minutes-seconds both work.")
                 .size(12)
                 .color(p.text_secondary),
             row![
@@ -136,7 +137,7 @@ impl HomeLocationPrompt {
                     .size(13)
                     .padding([6, 10])
                     .style(p.text_input()),
-                button(text("Set location").size(13))
+                focus_button(p, text("Save").size(13))
                     .padding([6, 12])
                     .style(p.button(ButtonKind::Primary))
                     .on_press(Message::HomeSubmit),

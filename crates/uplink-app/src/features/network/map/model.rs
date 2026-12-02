@@ -55,7 +55,7 @@ impl Marker {
         if self.clustered {
             lines.push(self.region_label.clone());
             lines.push(format!(
-                "{} endpoint{}",
+                "{} remote server{}",
                 self.endpoints,
                 if self.endpoints == 1 { "" } else { "s" }
             ));
@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(model.markers[0].bytes, Some(105));
         let tooltip = model.markers[0].tooltip(&flows);
         assert_eq!(tooltip[0], "AS0 (SE)");
-        assert_eq!(tooltip[1], "105 endpoints");
+        assert_eq!(tooltip[1], "105 remote servers");
     }
 
     #[test]

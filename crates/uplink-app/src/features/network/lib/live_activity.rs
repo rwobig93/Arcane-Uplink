@@ -20,7 +20,7 @@ pub fn validate_idle_prune_secs(value: f64) -> Result<(), String> {
 }
 
 pub fn format_idle(secs: u32) -> String {
-    format!("idle {secs}s")
+    format!("Idle for {secs} s")
 }
 
 /// Seconds a listed flow has been idle, or `None` when it moved bytes this window or the idle
@@ -40,7 +40,7 @@ pub fn app_idle_secs<'a>(flows: impl IntoIterator<Item = &'a FlowStat>) -> Optio
     idle
 }
 
-/// A rate cell: "idle Ns" in place of a zero rate for an idle flow or app, otherwise the rate,
+/// A rate cell: "Idle for N s" in place of a zero rate for an idle flow or app, otherwise the rate,
 /// or "unknown" when bytes are not counted.
 pub fn format_rate_or_idle(
     value: Option<f64>,
@@ -78,9 +78,9 @@ pub fn flow_row_id(flow: &FlowStat) -> String {
 pub fn stale_label(reason: Option<&str>) -> String {
     match reason {
         Some(reason) if !reason.is_empty() => {
-            format!("Stale - live updates paused ({reason})")
+            format!("Not updating - live data paused ({reason})")
         }
-        _ => "Stale - live updates paused".to_owned(),
+        _ => "Not updating - live data paused".to_owned(),
     }
 }
 
@@ -119,7 +119,7 @@ mod tests {
         let unit = NetworkRateUnit::Bits;
         assert_eq!(
             format_rate_or_idle(Some(0.0), Some(7), &with_bytes, unit),
-            "idle 7s"
+            "Idle for 7 s"
         );
         // 2048 bytes/s is 16,384 bits/s.
         assert_eq!(
@@ -195,8 +195,8 @@ mod tests {
     fn stale_label_names_the_reason_when_there_is_one() {
         assert_eq!(
             stale_label(Some("agent gone")),
-            "Stale - live updates paused (agent gone)"
+            "Not updating - live data paused (agent gone)"
         );
-        assert_eq!(stale_label(None), "Stale - live updates paused");
+        assert_eq!(stale_label(None), "Not updating - live data paused");
     }
 }

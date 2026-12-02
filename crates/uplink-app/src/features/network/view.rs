@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use iced::widget::{button, column, container, row, scrollable, space, text};
+use iced::widget::{column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 use uplink_proto::network::{AppRef, FlowStat};
 
@@ -17,6 +17,7 @@ use super::{
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::combobox::Combobox;
 use crate::kit::empty_state::EmptyState;
+use crate::kit::focus_button::focus_button;
 use crate::kit::last_updated::{now_ms, LastUpdated};
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
@@ -114,7 +115,7 @@ fn live_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     let mut tab = column![state.live.view(p)].spacing(12);
     if let Some(selected) = state.live.selected_row() {
         tab = tab.push(detail(
-            format!("Endpoints - {}", selected.name),
+            format!("Connections - {}", selected.name),
             state.live_detail.view(p),
             Message::CloseLiveDetail,
             p,
@@ -127,7 +128,7 @@ fn hosts_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     let mut tab = column![state.hosts.view(p)].spacing(12);
     if let Some(selected) = state.hosts.selected_row() {
         tab = tab.push(detail(
-            format!("Apps talking to {}", selected.host),
+            format!("Apps connected to {}", selected.host),
             state.host_detail.view(p),
             Message::CloseHostDetail,
             p,
@@ -142,7 +143,7 @@ fn detail<'a>(
     close: Message,
     p: Palette,
 ) -> Element<'a, Message> {
-    let close = button(text("Close").size(12))
+    let close = focus_button(p, text("Close").size(12))
         .padding([3, 10])
         .style(p.button(ButtonKind::Ghost))
         .on_press(close);
@@ -179,7 +180,7 @@ fn history_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let picker = row![
         text("App").size(13).color(p.text_secondary),
         container(
-            Combobox::new(state.history.picker(), "All apps / search apps")
+            Combobox::new(state.history.picker(), "All apps - or type to search")
                 .view(p)
                 .map(Message::HistoryApp)
         )
@@ -200,10 +201,14 @@ fn history_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         ]
         .spacing(8)
         .into(),
-        Status::Ready | Status::Idle => EmptyState::new("No data").view(p),
+        Status::Ready | Status::Idle => EmptyState::new("No traffic recorded in this range")
+            .description("Choose a longer range or another app.")
+            .view(p),
         Status::Loading => EmptyState::new("Loading...").view(p),
         Status::Unavailable(reason) => EmptyState::new(reason.clone()).view(p),
-        Status::Failed(_) => EmptyState::new("History unavailable").view(p),
+        Status::Failed(reason) => EmptyState::new("History unavailable")
+            .description(reason.clone())
+            .view(p),
     };
 
     let range = RangePicker::new(
@@ -223,7 +228,7 @@ fn history_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .view(p);
 
     Panel::new(column![picker, chart].spacing(12))
-        .title("Per-app traffic history")
+        .title("Traffic history by app")
         .width(Length::Fill)
         .view(p)
 }
@@ -231,8 +236,10 @@ fn history_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
 fn new_apps_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     let feed = &state.new_apps;
     let body: Element<'a, Message> = if let Some(reason) = feed.degraded() {
-        EmptyState::new("Requires the agent")
-            .description(format!("This feed needs the privileged agent ({reason})."))
+        EmptyState::new("Needs the Arcane Uplink service")
+            .description(format!(
+                "Install and start the service to see new apps. ({reason})"
+            ))
             .view(p)
     } else if feed.is_empty() {
         let mut empty = EmptyState::new(feed.empty_title());

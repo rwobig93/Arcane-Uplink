@@ -285,8 +285,8 @@ pub fn chart_data(history: &TrafficHistory, unit: NetworkRateUnit) -> ChartData 
     let up = merged.values().map(|v| v.0).collect();
     let down = merged.values().map(|v| v.1).collect();
     ChartData::new(xs)
-        .with_series(Series::new("Up", up))
-        .with_series(Series::new("Down", down))
+        .with_series(Series::new("Upload", up))
+        .with_series(Series::new("Download", down))
 }
 
 #[cfg(test)]

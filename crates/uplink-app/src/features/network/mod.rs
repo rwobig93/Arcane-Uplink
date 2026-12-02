@@ -119,7 +119,7 @@ impl State {
         Self {
             client,
             tabs: TabsState::new(LIVE_TAB),
-            tab_items: ["Live", "By host", "History", "Map", "New apps"]
+            tab_items: ["Live", "Remote servers", "History", "Map", "New apps"]
                 .into_iter()
                 .map(TabItem::new)
                 .collect(),
@@ -133,28 +133,28 @@ impl State {
                 LiveRow::key,
                 Message::Live,
                 TABLE_HEIGHT,
-                "No active app traffic",
+                "No apps are using the network right now",
             ),
             live_detail: Grid::new(
                 EndpointRow::columns(),
                 EndpointRow::key,
                 Message::LiveDetail,
                 DETAIL_HEIGHT,
-                "No endpoints",
+                "No connections yet",
             ),
             hosts: Grid::new(
                 HostRow::columns(),
                 HostRow::key,
                 Message::Hosts,
                 TABLE_HEIGHT,
-                "No active remote hosts",
+                "No remote servers yet",
             ),
             host_detail: Grid::new(
                 EndpointRow::columns(),
                 EndpointRow::key,
                 Message::HostDetail,
                 DETAIL_HEIGHT,
-                "No endpoints",
+                "No connections yet",
             ),
             history: History::default(),
             new_apps: NewAppFeed::default(),

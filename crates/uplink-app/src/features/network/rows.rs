@@ -88,7 +88,7 @@ fn compare_opt<T: PartialOrd>(a: &Option<T>, b: &Option<T>) -> Ordering {
     }
 }
 
-/// Sort value for a rate column: `None` exactly when the cell shows "idle Ns" or "unknown", so
+/// Sort value for a rate column: `None` exactly when the cell shows "Idle for N s" or "unknown", so
 /// those rows never sort as if they were the quietest app.
 fn rate_sort_value(
     value: Option<f64>,
@@ -173,22 +173,22 @@ impl LiveRow {
             Column::new("name", "App", live_name)
                 .fill(3)
                 .sortable(|a, b| compare_text(&a.name, &b.name)),
-            Column::new("service", "Service / unit", live_service)
+            Column::new("service", "Service", live_service)
                 .fill(3)
                 .sortable(|a, b| compare_text(&a.service, &b.service)),
-            Column::new("up", "Up", live_up)
+            Column::new("up", "Upload speed", live_up)
                 .fill(2)
                 .sortable_unknown_last(
                     |r| r.up_sort.is_none(),
                     |a, b| compare_opt(&a.up_sort, &b.up_sort),
                 ),
-            Column::new("down", "Down", live_down)
+            Column::new("down", "Download speed", live_down)
                 .fill(2)
                 .sortable_unknown_last(
                     |r| r.down_sort.is_none(),
                     |a, b| compare_opt(&a.down_sort, &b.down_sort),
                 ),
-            Column::new("total", "Total", live_total)
+            Column::new("total", "Total data", live_total)
                 .fill(2)
                 .sortable_unknown_last(
                     |r| r.total_sort.is_none(),
@@ -249,13 +249,13 @@ impl HostRow {
 
     pub fn columns() -> Vec<Column<Self, Message>> {
         vec![
-            Column::new("host", "Remote host", host_name)
+            Column::new("host", "Remote server", host_name)
                 .fill(4)
                 .sortable(|a, b| compare_text(&a.host, &b.host)),
             Column::new("apps", "Apps", host_apps)
                 .fill(1)
                 .sortable(|a, b| a.apps.cmp(&b.apps)),
-            Column::new("bytes", "Total bytes", host_total)
+            Column::new("bytes", "Total data", host_total)
                 .fill(2)
                 .sortable_unknown_last(
                     |r| r.bytes_sort.is_none(),
@@ -268,7 +268,7 @@ impl HostRow {
     }
 }
 
-/// Host text, or an "encrypted DNS" pill when the destination has no DNS record.
+/// Host text, or a "name hidden (encrypted DNS)" pill when the destination has no DNS record.
 fn host_cell<'a>(label: &'a str, encrypted: bool, source: Option<&'a str>) -> Element<'a, Message> {
     if encrypted {
         return container(text(label).size(CELL_TEXT - 1.0))
@@ -351,14 +351,14 @@ impl EndpointRow {
         vec![
             Column::new("ip", "Remote IP", endpoint_ip).fill(3),
             Column::new("host", "Host", endpoint_host).fill(4),
-            Column::new("asn", "ASN", endpoint_asn).fill(3),
+            Column::new("asn", "Network owner (ASN)", endpoint_asn).fill(3),
             Column::new("country", "Country", endpoint_country).fill(2),
             Column::new("port", "Port", endpoint_port).fill(1),
             Column::new("transport", "Protocol", endpoint_protocol).fill(1),
-            Column::new("up", "Up", endpoint_up).fill(2),
-            Column::new("down", "Down", endpoint_down).fill(2),
-            Column::new("sent", "Sent", endpoint_sent).fill(2),
-            Column::new("received", "Received", endpoint_received).fill(2),
+            Column::new("up", "Upload speed", endpoint_up).fill(2),
+            Column::new("down", "Download speed", endpoint_down).fill(2),
+            Column::new("sent", "Data sent", endpoint_sent).fill(2),
+            Column::new("received", "Data received", endpoint_received).fill(2),
             Column::new("connections", "Connections", endpoint_connections).fill(2),
         ]
     }
@@ -433,7 +433,7 @@ mod tests {
             &availability(true),
             NetworkRateUnit::Bits,
         );
-        assert_eq!(rows[0].up, "idle 9s");
+        assert_eq!(rows[0].up, "Idle for 9 s");
         assert_eq!(rows[0].up_sort, None);
     }
 
@@ -485,7 +485,7 @@ mod tests {
         assert_eq!(rows[0].asn, "unknown");
         assert_eq!(rows[0].country, "unknown");
         assert_eq!(rows[0].protocol, "tcp");
-        assert_eq!(rows[0].host_source, "DNS");
+        assert_eq!(rows[0].host_source, "from DNS");
         assert!(!rows[0].encrypted_dns);
     }
 }

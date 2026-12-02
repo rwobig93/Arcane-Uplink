@@ -74,9 +74,6 @@ enum AxisKind {
     Lon,
 }
 
-const UNPARSEABLE: &str =
-    "could not be parsed. Use decimal degrees, degrees and decimal minutes, or degrees-minutes-seconds.";
-
 /// One coordinate axis as written: optional hemisphere letter before or after, optional sign,
 /// degrees, optional minutes, optional seconds. Symbol variants and interior whitespace are
 /// tolerated, so `47°36'22.3"N`, `47d36m22.3sN` and `47° 36' 22.3" N` all scan to the same shape.
@@ -264,7 +261,12 @@ fn parse_axis_value(text: &str, kind: AxisKind, label: &str, limit: f64) -> Resu
         chars: &chars,
         pos: 0,
     };
-    let unparseable = || format!("{label} {UNPARSEABLE}");
+    let example = if kind == AxisKind::Lat {
+        "47.6062 or 47 36.37 N"
+    } else {
+        "-122.3321 or 122 19.93 W"
+    };
+    let unparseable = || format!("{label} is not valid. Examples: {example}.");
     let axis = scanner.axis().ok_or_else(unparseable)?;
     if scanner.pos != chars.len() {
         return Err(unparseable());
@@ -372,7 +374,7 @@ mod tests {
         }
     }
 
-    const LAT_UNPARSEABLE: &str = "Latitude could not be parsed. Use decimal degrees, degrees and decimal minutes, or degrees-minutes-seconds.";
+    const LAT_UNPARSEABLE: &str = "Latitude is not valid. Examples: 47.6062 or 47 36.37 N.";
 
     #[test]
     fn location_errors_map_to_their_messages() {
@@ -479,10 +481,7 @@ mod tests {
             errors("", "abc"),
             CoordinateErrors {
                 lat: Some("Latitude is required.".into()),
-                lon: Some(
-                    "Longitude could not be parsed. Use decimal degrees, degrees and decimal minutes, or degrees-minutes-seconds."
-                        .into()
-                ),
+                lon: Some("Longitude is not valid. Examples: -122.3321 or 122 19.93 W.".into()),
             }
         );
         for bad in ["1e2", "0x10", "Infinity", "NaN", "1,5", "--1", "banana"] {

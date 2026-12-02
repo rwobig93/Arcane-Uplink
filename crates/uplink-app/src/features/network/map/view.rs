@@ -13,7 +13,7 @@ use iced::widget::canvas::{
     self, fill::Rule, gradient::Linear, Action, Event, Fill, Frame, Geometry, Gradient, Path,
     Stroke, Style, Text,
 };
-use iced::widget::{button, container, row, space, text, Canvas};
+use iced::widget::{container, row, space, text, Canvas};
 use iced::{
     window, Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer,
     Size, Theme, Vector,
@@ -26,6 +26,7 @@ use super::projection::{GeoBounds, GeoPoint, ScreenPoint, Viewport};
 use super::{arcs, Message, State};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::chart::{tooltip_origin, KeyedCache};
+use crate::kit::focus_button::focus_button;
 use crate::kit::tooltip::Tooltip;
 use crate::motion::{frame_interval, Easing};
 use crate::platform::renderer::RendererInfo;
@@ -517,15 +518,15 @@ pub fn toolbar<'a>(
     p: Palette,
 ) -> Element<'a, Message> {
     let caption = match (model.endpoint_count, model.clustered) {
-        (0, _) => "No geolocated endpoints - private addresses and flows without enrichment are \
-                   not plotted"
+        (0, _) => "No remote servers to plot - local addresses and servers with no known \
+                   location are not shown"
             .to_owned(),
         (count, true) => format!(
-            "{count} endpoints grouped into {} regions",
+            "{count} remote servers grouped into {} regions",
             model.markers.len()
         ),
-        (1, false) => "1 endpoint".to_owned(),
-        (count, false) => format!("{count} endpoints"),
+        (1, false) => "1 remote server".to_owned(),
+        (count, false) => format!("{count} remote servers"),
     };
     let mut status = row![text(caption).size(13).color(p.text_secondary)]
         .spacing(10)
@@ -539,7 +540,7 @@ pub fn toolbar<'a>(
     }
 
     let control = |label: &'a str, hint: &'a str, message: Option<Message>| {
-        let button = button(text(label).size(13))
+        let button = focus_button(p, text(label).size(13))
             .padding([4, 10])
             .style(p.button(ButtonKind::Ghost))
             .on_press_maybe(message);

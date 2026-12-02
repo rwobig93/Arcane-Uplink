@@ -2,7 +2,7 @@
 
 use uplink_proto::network::{HostSource, RemoteEndpoint};
 
-pub const ENCRYPTED_DNS_LABEL: &str = "encrypted DNS";
+pub const ENCRYPTED_DNS_LABEL: &str = "name hidden (encrypted DNS)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostLabel {
@@ -33,8 +33,8 @@ pub fn host_label_of(host: Option<&str>, source: HostSource) -> HostLabel {
 /// Short qualifier for where a resolved host name came from.
 pub fn host_source_label(source: HostSource) -> &'static str {
     match source {
-        HostSource::ReverseDns => "rDNS",
-        _ => "DNS",
+        HostSource::ReverseDns => "found by reverse DNS",
+        _ => "from DNS",
     }
 }
 
