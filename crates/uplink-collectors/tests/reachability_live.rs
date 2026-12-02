@@ -171,7 +171,11 @@ impl ProbePersistence for EventLog {
         Ok(Vec::new())
     }
 
-    async fn record_event(&self, event: &ReachabilityEvent) -> Result<(), PersistError> {
+    async fn record_event(
+        &self,
+        event: &ReachabilityEvent,
+        _target_name: &str,
+    ) -> Result<(), PersistError> {
         self.events.lock().unwrap().push(event.clone());
         Ok(())
     }

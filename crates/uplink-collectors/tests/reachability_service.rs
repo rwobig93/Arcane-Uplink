@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use uplink_collectors::error::PersistError;
 use uplink_collectors::reachability::common::scheduler::SchedulerConfig;
 use uplink_collectors::reachability::common::{
-    incident_summary, HopEnrichment, HopSeries, PingOptions, PingSeries, ProbeError,
+    incident_summary_named, HopEnrichment, HopSeries, PingOptions, PingSeries, ProbeError,
     ProbeFailureKind, ProbeLimits, ProbeMode, ProbeModes, ProbePersistence, ProbeProtocol,
     ProbeRun, Prober, ReachabilityEvent, ResolvedTarget, Target, TargetState, TraceOptions,
 };
@@ -113,6 +113,7 @@ impl Prober for ScriptedProber {
 struct MemoryStore {
     runs: Mutex<Vec<ProbeRun>>,
     events: Mutex<Vec<ReachabilityEvent>>,
+    event_target_names: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -158,7 +159,15 @@ impl ProbePersistence for MemoryStore {
             .collect())
     }
 
-    async fn record_event(&self, event: &ReachabilityEvent) -> Result<(), PersistError> {
+    async fn record_event(
+        &self,
+        event: &ReachabilityEvent,
+        target_name: &str,
+    ) -> Result<(), PersistError> {
+        self.event_target_names
+            .lock()
+            .unwrap()
+            .push(target_name.to_string());
         self.events.lock().unwrap().push(event.clone());
         Ok(())
     }
@@ -177,7 +186,7 @@ impl ProbePersistence for MemoryStore {
             .filter(|event| target_id.is_none_or(|id| event.target_id() == id))
             .map(|event| ReachabilityEventRecord {
                 event: event.clone(),
-                summary: incident_summary(event),
+                summary: incident_summary_named(event, event.target_id()),
             })
             .collect())
     }
@@ -457,6 +466,7 @@ async fn the_events_topic_streams_each_incident_with_its_summary() {
     let prober = ScriptedProber::new(ProbeModes::ICMP_ONLY, vec![down.clone(), down], reachable());
     let h = harness(prober, AlertSink::disconnected());
     let mut target = Target::new("t", DEST.to_string());
+    target.name = "Home router".into();
     target.thresholds.consecutive_failures = 1;
     h.engine.upsert_target(target).await.unwrap();
 
@@ -477,7 +487,11 @@ async fn the_events_topic_streams_each_incident_with_its_summary() {
     match streamed {
         Event::Incident(record) => {
             assert_eq!(&record.event, first);
-            assert_eq!(record.summary, incident_summary(first));
+            assert_eq!(record.summary, incident_summary_named(first, "Home router"));
+            assert!(record.summary.contains("Home router"));
+            let stored = h.store.event_target_names.lock().unwrap();
+            assert!(!stored.is_empty());
+            assert!(stored.iter().all(|name| name == "Home router"));
             assert!(!record.summary.is_empty(), "the summary is the log's text");
         }
         other => panic!("expected a summarised incident, got {other:?}"),

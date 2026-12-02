@@ -27,8 +27,13 @@ pub trait ProbePersistence: Send + Sync {
         query: HistoryQuery,
     ) -> Result<Vec<SeriesPoint>, PersistError>;
 
-    /// Records one emitted event; stores without event history ignore it.
-    async fn record_event(&self, _event: &ReachabilityEvent) -> Result<(), PersistError> {
+    /// Records one emitted event, with the name of its target for the stored
+    /// incident summary; stores without event history ignore it.
+    async fn record_event(
+        &self,
+        _event: &ReachabilityEvent,
+        _target_name: &str,
+    ) -> Result<(), PersistError> {
         Ok(())
     }
 

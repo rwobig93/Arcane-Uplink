@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use uplink_collectors::error::PersistError;
-use uplink_collectors::reachability::common::{incident_summary, ProbePersistence};
+use uplink_collectors::reachability::common::{incident_summary_named, ProbePersistence};
 use uplink_proto::query::{EventQuery, HistoryQuery, SeriesPoint};
 use uplink_proto::reachability::{
     HopEnrichment, HopStat, PingSummary, ProbeFailure, ProbeFailureKind, ProbeMode, ProbeRun,
@@ -144,12 +144,15 @@ impl ProbeRows {
         })
     }
 
-    fn event_row(event: &ReachabilityEvent) -> Result<ReachabilityEventRow, PersistError> {
+    fn event_row(
+        event: &ReachabilityEvent,
+        target_name: &str,
+    ) -> Result<ReachabilityEventRow, PersistError> {
         Ok(ReachabilityEventRow {
             target_id: event.target_id().to_string(),
             ts_unix_ms: event.ts_unix_ms(),
             kind: event.kind().store_label().to_string(),
-            summary: incident_summary(event),
+            summary: incident_summary_named(event, target_name),
             event_json: serde_json::to_string(event)
                 .map_err(|err| PersistError(format!("encoding reachability event: {err}")))?,
         })
@@ -227,9 +230,13 @@ impl ProbePersistence for StoreProbePersistence {
         Ok(StoreBridge::points(points))
     }
 
-    async fn record_event(&self, event: &ReachabilityEvent) -> Result<(), PersistError> {
+    async fn record_event(
+        &self,
+        event: &ReachabilityEvent,
+        target_name: &str,
+    ) -> Result<(), PersistError> {
         self.repo
-            .record_event(ProbeRows::event_row(event)?)
+            .record_event(ProbeRows::event_row(event, target_name)?)
             .await
             .map_err(StoreBridge::error)
     }
@@ -372,13 +379,13 @@ mod tests {
             ts_unix_ms: 3_000,
         };
         for event in [&down, &recovered, &other] {
-            probes.record_event(event).await.unwrap();
+            probes.record_event(event, "Home router").await.unwrap();
         }
 
         let all = EventQuery::new(TimeRange::new(0, i64::MAX), 100);
         let record = |event: &ReachabilityEvent| ReachabilityEventRecord {
             event: event.clone(),
-            summary: incident_summary(event),
+            summary: incident_summary_named(event, "Home router"),
         };
         assert_eq!(
             probes.query_events(None, all).await.unwrap(),
@@ -387,6 +394,7 @@ mod tests {
         let t1 = probes.query_events(Some("t1"), all).await.unwrap();
         assert_eq!(t1, vec![record(&recovered), record(&down)]);
         assert!(!t1[1].summary.is_empty());
+        assert!(t1[1].summary.contains("Home router"));
     }
 
     #[tokio::test]

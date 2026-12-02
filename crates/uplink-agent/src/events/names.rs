@@ -60,7 +60,13 @@ impl EventNames {
     }
 
     async fn target_name(&self, draft: &EventDraft) -> Option<String> {
-        let id = Self::field(draft, field::TARGET)?;
+        self.target_name_of(Self::field(draft, field::TARGET)?)
+            .await
+    }
+
+    /// The name stored for reachability target `id`; `None` once the target
+    /// is gone or has no name.
+    pub async fn target_name_of(&self, id: &str) -> Option<String> {
         let targets: Vec<Target> = self
             .settings
             .load_or_default(&settings_key(
@@ -116,6 +122,25 @@ mod tests {
         assert_eq!(draft.title, "Target down: t-9");
         assert_eq!(draft.summary, "t-9 stopped responding");
         assert_eq!(draft.dedup_key.as_deref(), Some("reach:t-9"));
+    }
+
+    #[tokio::test]
+    async fn a_target_name_is_looked_up_by_id() {
+        let (names, settings) = names();
+        assert_eq!(names.target_name_of("t-9").await, None);
+        let mut target = Target::new("t-9", "192.168.1.1");
+        target.name = "Home router".into();
+        settings
+            .save_typed(
+                &settings_key(uplink_proto::reachability::PILLAR, REACHABILITY_TARGETS),
+                &vec![target],
+            )
+            .await
+            .expect("saved");
+        assert_eq!(
+            names.target_name_of("t-9").await.as_deref(),
+            Some("Home router")
+        );
     }
 
     #[tokio::test]

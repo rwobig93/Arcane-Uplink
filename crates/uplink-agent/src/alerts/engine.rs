@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use parking_lot::RwLock;
 use regex::{Regex, RegexBuilder};
-use uplink_collectors::reachability::common::incident_summary;
+use uplink_collectors::reachability::common::incident_summary_named;
 
 use crate::alerts::wording::Wording;
 use uplink_proto::alerts::{
@@ -180,6 +180,13 @@ impl AlertEngine {
     /// transitions (a single input can match at most one rule kind, but
     /// several rules of that kind).
     pub fn evaluate(&self, input: &AlertInput) -> Vec<Transition> {
+        self.evaluate_named(input, None)
+    }
+
+    /// [`Self::evaluate`] with the display name of the reachability target
+    /// `input` concerns, used in incident summaries; the target id stands in
+    /// when it is `None`.
+    pub fn evaluate_named(&self, input: &AlertInput, target_name: Option<&str>) -> Vec<Transition> {
         let rules = self.rules.read().clone();
         let mut out = Vec::new();
         for rule in rules.iter().filter(|r| r.enabled) {
@@ -208,7 +215,13 @@ impl AlertEngine {
                     *ts_unix_ms,
                 ),
                 (RuleKind::Reachability { target_id, kinds }, AlertInput::Reachability(event)) => {
-                    Self::evaluate_reachability(rule, target_id.as_deref(), kinds, event)
+                    Self::evaluate_reachability(
+                        rule,
+                        target_id.as_deref(),
+                        kinds,
+                        event,
+                        target_name,
+                    )
                 }
                 (
                     RuleKind::NetworkActivity {
@@ -312,6 +325,7 @@ impl AlertEngine {
         target_filter: Option<&str>,
         kinds: &[uplink_proto::reachability::ReachabilityEventKind],
         event: &ReachabilityEvent,
+        target_name: Option<&str>,
     ) -> Option<Transition> {
         let kind = event.kind();
         if !kinds.contains(&kind) {
@@ -378,7 +392,7 @@ impl AlertEngine {
                 (TransitionKind::Fired, false)
             }
         };
-        let summary = incident_summary(event);
+        let summary = incident_summary_named(event, target_name.unwrap_or(target_id));
 
         Some(Transition {
             rule_id: rule.id.clone(),
@@ -849,9 +863,19 @@ mod tests {
             }),
             ts_unix_ms: 1,
         };
-        let fired = AlertEngine::new(vec![rule]).evaluate(&AlertInput::Reachability(event.clone()));
-        assert_eq!(fired[0].summary, incident_summary(&event));
+        let engine = AlertEngine::new(vec![rule]);
+        let input = AlertInput::Reachability(event.clone());
+        let fired = engine.evaluate(&input);
+        assert_eq!(fired[0].summary, incident_summary_named(&event, "t1"));
         assert!(fired[0].summary.contains("the problem starts at hop 4"));
+
+        let named = engine.evaluate_named(&input, Some("Home router"));
+        assert_eq!(
+            named[0].summary,
+            incident_summary_named(&event, "Home router")
+        );
+        assert!(named[0].summary.contains("Home router"));
+        assert!(!named[0].summary.contains("t1"));
     }
 
     /// `app_identity_id` is derived from `display_name` so distinct test

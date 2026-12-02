@@ -70,9 +70,9 @@ pub mod notify;
 pub mod persistence;
 pub mod secrets;
 pub mod service;
-pub mod wording;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub mod wording;
 
 use std::sync::Arc;
 
@@ -153,8 +153,18 @@ impl<P: AlertsPersistence + ActionsAudit> AlertsPillar<P> {
     /// caller can also publish `Topic::Lifecycle` events - that IPC
     /// publishing is the later integration step's job, not this module's.
     pub async fn handle_input(&self, input: &AlertInput) -> Vec<AlertEvent> {
+        self.handle_input_named(input, None).await
+    }
+
+    /// [`Self::handle_input`] naming the reachability target `input` concerns
+    /// in incident summaries.
+    pub async fn handle_input_named(
+        &self,
+        input: &AlertInput,
+        target_name: Option<&str>,
+    ) -> Vec<AlertEvent> {
         let mut events = Vec::new();
-        for transition in self.engine.evaluate(input) {
+        for transition in self.engine.evaluate_named(input, target_name) {
             let Some(rule) = self.engine.rule(&transition.rule_id) else {
                 continue;
             };

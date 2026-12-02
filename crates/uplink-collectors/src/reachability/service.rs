@@ -35,7 +35,7 @@ use uplink_proto::reachability::{
 };
 
 use super::checks::{CheckPlan, WriteOnlyUrl};
-use super::common::analysis::{destination_reached, incident_summary};
+use super::common::analysis::{destination_reached, incident_summary_named};
 use super::common::limits::{self, ProbeLimits};
 use super::common::scheduler::{Jitter, ProbeScheduler, SchedulerConfig};
 use super::common::stats::{hop_stat, summarise};
@@ -296,6 +296,18 @@ impl ReachabilityEngine {
         self.lock().targets.get(target_id).cloned()
     }
 
+    /// The display name incident text uses for `target_id`; the id itself
+    /// once the target no longer exists or has no name.
+    pub fn target_name(&self, target_id: &str) -> String {
+        self.lock()
+            .targets
+            .get(target_id)
+            .map(|target| target.name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(target_id)
+            .to_string()
+    }
+
     /// A target's `Read`-tier status. Its service check URL is redacted here,
     /// at the only place a status is built, so no reader - IPC, the local REST
     /// API or an in-process consumer - can receive it in full (item 4-6).
@@ -511,7 +523,12 @@ impl ReachabilityEngine {
         };
         let _ = self.runs.send(run);
         for event in &events {
-            if self.store.record_event(event).await.is_err() {
+            let name = if target.name.trim().is_empty() {
+                target.id.as_str()
+            } else {
+                target.name.as_str()
+            };
+            if self.store.record_event(event, name).await.is_err() {
                 self.persist_failures.fetch_add(1, Ordering::Relaxed);
             }
             self.alerts.emit(AlertInput::Reachability(event.clone()));
@@ -684,12 +701,14 @@ impl PillarBackend for ReachabilityBackend {
                 });
             }
             Topic::Events => {
-                forward(self.engine.subscribe_events(), tx, |event| {
+                let engine = Arc::clone(&self.engine);
+                forward(self.engine.subscribe_events(), tx, move |event| {
                     // Stream the same summary the persisted record carries,
                     // so a live subscriber appends the incident directly
                     // instead of refetching history just for its text.
+                    let name = engine.target_name(event.target_id());
                     Some(Event::Incident(Box::new(ReachabilityEventRecord {
-                        summary: incident_summary(&event),
+                        summary: incident_summary_named(&event, &name),
                         event,
                     })))
                 });

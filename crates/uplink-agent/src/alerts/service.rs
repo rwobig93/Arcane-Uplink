@@ -21,6 +21,8 @@ use uplink_proto::alerts::{
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::transport::PeerCredentials;
 
+use crate::events::names::EventNames;
+
 use super::channel_cipher::{ChannelFieldCipher, UnreadableChannel};
 use super::channel_contract::WriteOnlyChannelFields;
 use super::lifecycle::AlertEvent;
@@ -222,7 +224,19 @@ impl AlertsHub {
 
     /// Evaluates one pillar input and publishes the resulting lifecycle events.
     pub async fn handle_input(&self, input: &AlertInput) {
-        for event in self.pillar.handle_input(input).await {
+        let target_name = match input {
+            AlertInput::Reachability(event) => {
+                EventNames::new(self.settings.clone())
+                    .target_name_of(event.target_id())
+                    .await
+            }
+            _ => None,
+        };
+        for event in self
+            .pillar
+            .handle_input_named(input, target_name.as_deref())
+            .await
+        {
             match self.persistence.record(event.alert_id) {
                 Ok(Some(record)) => {
                     if let (false, Some(events)) = (event.resolved, self.events.get()) {
