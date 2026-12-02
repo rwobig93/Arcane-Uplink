@@ -577,7 +577,8 @@ async fn runtime_registers_every_pillar_persists_samples_fires_alerts_and_stops(
             "installs.fake",
             "network.fake",
             "reachability.fake",
-            "resources.fake"
+            "resources.fake",
+            "updates.https"
         ]
     );
 

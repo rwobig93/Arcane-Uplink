@@ -13,6 +13,7 @@
 //! subscription recomputes its own user's count from that.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ use uplink_store::{StoreError, TimeRange};
 
 use super::names::EventNames;
 use super::routing::{BuiltinAlerts, EventRouter};
-use super::sink::EventDraft;
+use super::sink::{DropLog, EventDraft};
 use super::throughput::ThroughputWatchFeed;
 use super::UserKey;
 use crate::runtime::persistence::StoreBridge;
@@ -44,6 +45,10 @@ pub const DEFAULT_DEDUP_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 const STREAM_BUFFER: usize = 64;
 const DRAIN_BATCH: usize = 64;
+/// Wait before the single retry of a failed batch write.
+const WRITE_RETRY_DELAY: Duration = Duration::from_millis(500);
+/// Minimum spacing of the queue-overflow log line.
+const DROP_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct EventsHubDeps {
     pub repo: EventsRepo,
@@ -82,6 +87,7 @@ pub struct EventsHub {
     read_changes: broadcast::Sender<UserKey>,
     generation: watch::Sender<u64>,
     known_users: Mutex<HashSet<UserKey>>,
+    store_dropped: AtomicU64,
 }
 
 impl EventsHub {
@@ -105,28 +111,71 @@ impl EventsHub {
             read_changes: broadcast::channel(STREAM_BUFFER).0,
             generation: watch::channel(0).0,
             known_users: Mutex::new(HashSet::new()),
+            store_dropped: AtomicU64::new(0),
         }))
     }
 
     /// Records drafts from `drafts` until every sink is dropped or
     /// `shutdown` fires. Queued drafts are taken in batches so a burst costs
-    /// one store write, not one per draft.
+    /// one store write, not one per draft; on shutdown what is still queued
+    /// is written before this returns.
     pub async fn run(
+        self: Arc<Self>,
+        drafts: mpsc::Receiver<EventDraft>,
+        shutdown: CancellationToken,
+    ) {
+        self.run_logging_drops(drafts, shutdown, None).await;
+    }
+
+    /// [`Self::run`] that also logs, at most once a minute, when the sink
+    /// behind `queue_drops` ([`super::EventSink::drop_counter`]) has dropped
+    /// more drafts because its queue was full.
+    pub async fn run_logging_drops(
         self: Arc<Self>,
         mut drafts: mpsc::Receiver<EventDraft>,
         shutdown: CancellationToken,
+        queue_drops: Option<Arc<AtomicU64>>,
     ) {
         let mut batch = Vec::with_capacity(DRAIN_BATCH);
+        let mut drop_log = queue_drops.map(DropLog::new);
+        let mut ticker = tokio::time::interval(DROP_LOG_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                () = shutdown.cancelled() => break,
+                () = shutdown.cancelled() => {
+                    self.drain_queued(&mut drafts, &mut batch).await;
+                    break;
+                }
+                _ = ticker.tick() => {
+                    if let Some(log) = drop_log.as_mut() {
+                        log.report();
+                    }
+                }
                 received = drafts.recv_many(&mut batch, DRAIN_BATCH) => {
                     if received == 0 {
                         break;
                     }
-                    self.record_batch(std::mem::take(&mut batch)).await;
+                    self.record_drained(&mut batch).await;
                 }
             }
+        }
+    }
+
+    /// Writes every draft still queued, `DRAIN_BATCH` at a time.
+    async fn drain_queued(
+        &self,
+        drafts: &mut mpsc::Receiver<EventDraft>,
+        batch: &mut Vec<EventDraft>,
+    ) {
+        drafts.close();
+        while let Ok(draft) = drafts.try_recv() {
+            batch.push(draft);
+            if batch.len() == DRAIN_BATCH {
+                self.record_drained(batch).await;
+            }
+        }
+        if !batch.is_empty() {
+            self.record_drained(batch).await;
         }
     }
 
@@ -136,11 +185,16 @@ impl EventsHub {
     }
 
     /// Records `drafts` in order and returns what was stored.
-    pub async fn record_batch(&self, drafts: Vec<EventDraft>) -> Vec<EventRecord> {
+    pub async fn record_batch(&self, mut drafts: Vec<EventDraft>) -> Vec<EventRecord> {
+        self.record_drained(&mut drafts).await
+    }
+
+    /// [`Self::record_batch`] that empties `drafts` but keeps its capacity.
+    async fn record_drained(&self, drafts: &mut Vec<EventDraft>) -> Vec<EventRecord> {
         let accepted: Vec<(EventDraft, Criticality)> = {
             let settings = self.settings.read();
             drafts
-                .into_iter()
+                .drain(..)
                 .filter_map(|draft| {
                     let setting = settings.effective(&draft.kind);
                     setting.enabled.then_some((draft, setting.criticality))
@@ -155,20 +209,12 @@ impl EventsHub {
             named.push((self.names.resolve(draft).await, criticality));
         }
         let accepted = named;
-        let rows = accepted
+        let rows: Vec<NewEvent> = accepted
             .iter()
             .map(|(draft, criticality)| EventCodec::new_event(draft, *criticality))
             .collect();
-        let ids = match self
-            .repo
-            .insert_many_deduped(rows, self.dedup_window_ms)
-            .await
-        {
-            Ok(ids) => ids,
-            Err(err) => {
-                tracing::warn!(%err, dropped = accepted.len(), "failed to record events");
-                return Vec::new();
-            }
+        let Some(ids) = self.insert_with_retry(rows).await else {
+            return Vec::new();
         };
 
         let records: Vec<EventRecord> = accepted
@@ -189,6 +235,38 @@ impl EventsHub {
             self.router.route(record).await;
         }
         records
+    }
+
+    /// One retry after [`WRITE_RETRY_DELAY`]; a second failure drops the
+    /// batch, logged and counted in [`Self::store_dropped`].
+    async fn insert_with_retry(&self, rows: Vec<NewEvent>) -> Option<Vec<Option<i64>>> {
+        let size = rows.len();
+        match self
+            .repo
+            .insert_many_deduped(rows.clone(), self.dedup_window_ms)
+            .await
+        {
+            Ok(ids) => return Some(ids),
+            Err(err) => tracing::warn!(%err, size, "failed to record events, retrying"),
+        }
+        tokio::time::sleep(WRITE_RETRY_DELAY).await;
+        match self
+            .repo
+            .insert_many_deduped(rows, self.dedup_window_ms)
+            .await
+        {
+            Ok(ids) => Some(ids),
+            Err(err) => {
+                tracing::warn!(%err, dropped = size, "failed to record events");
+                self.store_dropped.fetch_add(size as u64, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Events lost because the store write failed twice.
+    pub fn store_dropped(&self) -> u64 {
+        self.store_dropped.load(Ordering::Relaxed)
     }
 
     pub fn settings(&self) -> EventSettings {
@@ -244,7 +322,8 @@ impl EventsHub {
         Ok(())
     }
 
-    pub fn list(
+    /// Runs on the blocking pool: the store read is synchronous SQLite.
+    pub async fn list(
         &self,
         user: &UserKey,
         query: &EventListQuery,
@@ -261,16 +340,25 @@ impl EventsHub {
             unread_only: query.unread_only,
             before_id: query.before_id,
         };
-        let rows = self
-            .repo
-            .list(user.as_str(), &filter)
-            .map_err(Self::store_error)?;
+        let repo = self.repo.clone();
+        let user = user.as_str().to_owned();
+        let rows = Self::blocking(move || repo.list(&user, &filter)).await?;
         Ok(rows.into_iter().map(EventCodec::record).collect())
     }
 
-    pub fn unread_count(&self, user: &UserKey) -> Result<u32, RemoteError> {
-        self.repo
-            .unread_count(user.as_str())
+    /// Runs on the blocking pool, like [`Self::list`].
+    pub async fn unread_count(&self, user: &UserKey) -> Result<u32, RemoteError> {
+        let repo = self.repo.clone();
+        let user = user.as_str().to_owned();
+        Self::blocking(move || repo.unread_count(&user)).await
+    }
+
+    async fn blocking<T: Send + 'static>(
+        read: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, RemoteError> {
+        tokio::task::spawn_blocking(read)
+            .await
+            .map_err(|err| RemoteError::new(ErrorCode::Internal, err.to_string()))?
             .map_err(Self::store_error)
     }
 
@@ -316,7 +404,7 @@ impl EventsHub {
         self.generation.subscribe()
     }
 
-    fn read_state_changed(&self, user: &UserKey) {
+    pub(crate) fn read_state_changed(&self, user: &UserKey) {
         self.bump_generation();
         let _ = self.read_changes.send(user.clone());
     }
@@ -509,6 +597,7 @@ mod tests {
         assert!(fixture
             .hub
             .list(&alice, &everything())
+            .await
             .expect("list")
             .is_empty());
     }
@@ -527,12 +616,12 @@ mod tests {
             .expect("stored");
         assert_eq!(record.criticality, Criticality::Log);
         assert!(record.read);
-        assert_eq!(fixture.hub.unread_count(&alice).expect("count"), 0);
+        assert_eq!(fixture.hub.unread_count(&alice).await.expect("count"), 0);
         assert!(
             !generation.has_changed().expect("open"),
             "a Log append changes nobody's count"
         );
-        let listed = fixture.hub.list(&alice, &everything()).expect("list");
+        let listed = fixture.hub.list(&alice, &everything()).await.expect("list");
         assert!(listed[0].read);
     }
 
@@ -551,6 +640,7 @@ mod tests {
         let listed = fixture
             .hub
             .list(&user("unix:1"), &everything())
+            .await
             .expect("list");
         assert_eq!(listed[0].fields, appended.fields);
         assert_eq!(
@@ -575,6 +665,7 @@ mod tests {
             fixture
                 .hub
                 .list(&user("unix:1"), &everything())
+                .await
                 .expect("list")
                 .len(),
             2
@@ -623,6 +714,7 @@ mod tests {
         let listed = fixture
             .hub
             .list(&user("unix:1"), &everything())
+            .await
             .expect("list");
         assert_eq!(listed, vec![appended]);
     }
@@ -718,5 +810,87 @@ mod tests {
             .await
             .expect("stops")
             .expect("no panic");
+    }
+
+    /// Makes every insert into `events` fail until [`Self::release`].
+    struct WriteBlock(rusqlite::Connection);
+
+    impl WriteBlock {
+        fn engage(fixture: &Fixture) -> Self {
+            let conn = rusqlite::Connection::open(&fixture.temp.store.config().db_path)
+                .expect("open second connection");
+            conn.busy_timeout(Duration::from_secs(5)).expect("timeout");
+            conn.execute_batch(
+                "CREATE TRIGGER block_events BEFORE INSERT ON events
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .expect("trigger");
+            Self(conn)
+        }
+
+        fn release(&self) {
+            self.0
+                .execute_batch("DROP TRIGGER block_events;")
+                .expect("drop trigger");
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_writes_the_drafts_still_queued() {
+        let fixture = Fixture::open().await;
+        let (sink, drafts) = EventSink::channel(DRAIN_BATCH * 2 + 8);
+        let total = DRAIN_BATCH + 5;
+        for index in 0..total {
+            assert!(sink.emit(EventDraft {
+                ts_unix_ms: 1_000 + index as i64,
+                ..draft(EventKind::InstallAdded)
+            }));
+        }
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+
+        fixture.hub.clone().run(drafts, shutdown).await;
+
+        let stored = fixture
+            .hub
+            .list(&user("unix:1"), &everything())
+            .await
+            .expect("list");
+        assert_eq!(stored.len(), total);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_is_retried_once_and_keeps_the_batch() {
+        let fixture = Fixture::open().await;
+        let block = WriteBlock::engage(&fixture);
+        let hub = fixture.hub.clone();
+        let writing = tokio::spawn(async move {
+            hub.record_batch(vec![
+                draft(EventKind::InstallAdded),
+                draft(EventKind::InstallRemoved),
+            ])
+            .await
+        });
+        tokio::time::sleep(WRITE_RETRY_DELAY / 5).await;
+        block.release();
+
+        let records = writing.await.expect("no panic");
+        assert_eq!(records.len(), 2);
+        assert_eq!(fixture.hub.store_dropped(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_fails_twice_is_counted_as_dropped() {
+        let fixture = Fixture::open().await;
+        let _block = WriteBlock::engage(&fixture);
+        let records = fixture
+            .hub
+            .record_batch(vec![
+                draft(EventKind::InstallAdded),
+                draft(EventKind::InstallRemoved),
+            ])
+            .await;
+        assert!(records.is_empty());
+        assert_eq!(fixture.hub.store_dropped(), 2);
     }
 }

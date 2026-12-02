@@ -169,6 +169,39 @@ impl EventSink {
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+
+    /// The shared counter behind [`Self::dropped`], for a consumer that must
+    /// not hold a sender (which would keep the queue open).
+    pub fn drop_counter(&self) -> Arc<AtomicU64> {
+        self.dropped.clone()
+    }
+}
+
+/// Reports growth of an [`EventSink`] drop counter; call [`Self::report`] on
+/// a timer to log at most once per call, and only when it increased.
+pub(crate) struct DropLog {
+    counter: Arc<AtomicU64>,
+    reported: u64,
+}
+
+impl DropLog {
+    pub(crate) fn new(counter: Arc<AtomicU64>) -> Self {
+        Self {
+            counter,
+            reported: 0,
+        }
+    }
+
+    /// Logs and returns the number of drafts dropped since the last report.
+    pub(crate) fn report(&mut self) -> u64 {
+        let total = self.counter.load(Ordering::Relaxed);
+        let new = total.saturating_sub(self.reported);
+        if new > 0 {
+            tracing::warn!(new, total, "event queue full, drafts dropped");
+            self.reported = total;
+        }
+        new
+    }
 }
 
 #[cfg(test)]
@@ -188,6 +221,18 @@ mod tests {
         assert_eq!(sink.dropped(), 2, "clones share the counter");
         assert!(!sink.try_emit(None));
         assert_eq!(rx.try_recv().expect("queued"), draft());
+    }
+
+    #[test]
+    fn the_drop_log_reports_only_growth() {
+        let (sink, _rx) = EventSink::channel(1);
+        let mut log = DropLog::new(sink.drop_counter());
+        assert_eq!(log.report(), 0);
+        sink.emit(draft());
+        sink.emit(draft());
+        sink.emit(draft());
+        assert_eq!(log.report(), 2);
+        assert_eq!(log.report(), 0);
     }
 
     #[test]

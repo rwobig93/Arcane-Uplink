@@ -238,7 +238,7 @@ impl EventsService {
             loop {
                 generation.borrow_and_update();
                 let checked_at = Instant::now();
-                match hub.unread_count(&user) {
+                match hub.unread_count(&user).await {
                     Ok(count) if last_sent != Some(count) => {
                         if tx.send(Event::UnreadCount(count)).await.is_err() {
                             break;
@@ -291,10 +291,10 @@ impl PillarService for EventsService {
                         query.kinds.len()
                     )));
                 }
-                Ok(Response::Events(self.hub.list(&user, &query)?))
+                Ok(Response::Events(self.hub.list(&user, &query).await?))
             }
             Command::Read(ReadCommand::UnreadCount) => {
-                Ok(Response::UnreadCount(self.hub.unread_count(&user)?))
+                Ok(Response::UnreadCount(self.hub.unread_count(&user).await?))
             }
             Command::Read(ReadCommand::Settings) => Ok(Response::Settings(self.hub.settings())),
             Command::Configure(ConfigureCommand::MarkRead { ids }) => {
@@ -338,6 +338,7 @@ mod tests {
     use uplink_proto::transport::{PeerCredentials, UnixPeer, WindowsPeer};
 
     use super::super::hub::test_support::{draft, Fixture};
+    use super::super::sink::EventDraft;
     use super::*;
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -747,6 +748,46 @@ mod tests {
         assert_eq!(fixture.hub.settings(), with_extra_path("data"));
     }
 
+    #[tokio::test]
+    async fn a_burst_of_appends_collapses_into_one_recount() {
+        let (fixture, service) = service().await;
+        let alice = unix_user(1000);
+        let mut count = service
+            .subscribe(Topic::UnreadCount, &alice)
+            .await
+            .expect("sub");
+        assert_eq!(next(&mut count).await, Event::UnreadCount(0));
+
+        for index in 0..5 {
+            fixture
+                .hub
+                .record(EventDraft {
+                    ts_unix_ms: 1_000 + index,
+                    ..draft(EventKind::InstallAdded)
+                })
+                .await
+                .expect("stored");
+        }
+
+        let mut seen = Vec::new();
+        while let Ok(Some(event)) = tokio::time::timeout(QUIET, count.recv()).await {
+            seen.push(event);
+        }
+        assert_eq!(seen.last(), Some(&Event::UnreadCount(5)), "{seen:?}");
+        assert!(seen.len() <= 2, "one recount per interval: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lagging_stream_subscriber_is_told_to_refresh_read_state() {
+        let (fixture, service) = service().await;
+        let alice = unix_user(1000);
+        let mut stream = service.subscribe(Topic::Stream, &alice).await.expect("sub");
+        let other = UserKey("unix:2000".into());
+        for _ in 0..200 {
+            fixture.hub.read_state_changed(&other);
+        }
+        assert_eq!(next(&mut stream).await, Event::ReadStateChanged);
+    }
     #[tokio::test]
     async fn an_accepted_change_writes_one_audit_line_without_path_values() {
         let (_fixture, service) = service().await;

@@ -186,7 +186,11 @@ impl Runtime {
             storage,
         )
         .spawn(&mut tasks, self.shutdown.clone());
-        tasks.spawn(events_hub.clone().run(event_drafts, self.shutdown.clone()));
+        tasks.spawn(events_hub.clone().run_logging_drops(
+            event_drafts,
+            self.shutdown.clone(),
+            Some(events.drop_counter()),
+        ));
         tasks.spawn(
             AgentVersionEvents::new(self.settings.clone(), events.clone())
                 .run(updates.clone(), self.shutdown.clone()),
