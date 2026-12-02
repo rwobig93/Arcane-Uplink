@@ -213,32 +213,73 @@ class NsisToolset {
 		return Join-Path $this.Root "makensis.exe"
 	}
 
-	# $null when makensis.exe is missing or reports something unexpected.
-	[version] InstalledVersion() {
+	# Raw `makensis /VERSION` text (stdout and stderr, exit code ignored), or
+	# $null when makensis.exe is missing or cannot be started.
+	[string] ReadVersionText() {
 		$makensis = $this.MakeNsis()
 		if (-not (Test-Path -LiteralPath $makensis -PathType Leaf)) {
 			return $null
 		}
-		$reported = Get-CiNativeOutputOrNull $makensis "/VERSION"
-		$match = [regex]::Match([string]$reported, '^v?(\d+)\.(\d+)')
+		try {
+			$info = [System.Diagnostics.ProcessStartInfo]::new($makensis, "/VERSION")
+			$info.UseShellExecute = $false
+			$info.RedirectStandardOutput = $true
+			$info.RedirectStandardError = $true
+			$info.CreateNoWindow = $true
+			$process = [System.Diagnostics.Process]::Start($info)
+			$stdout = $process.StandardOutput.ReadToEndAsync()
+			$stderr = $process.StandardError.ReadToEndAsync()
+			if (-not $process.WaitForExit(60000)) {
+				$process.Kill()
+				return $null
+			}
+			return ($stdout.Result + "`n" + $stderr.Result).Trim()
+		}
+		catch {
+			return "start failed: $($_.Exception.Message)"
+		}
+	}
+
+	# $null when makensis.exe is missing or reports something unexpected.
+	[version] InstalledVersion() {
+		$reported = $this.ReadVersionText()
+		if ($null -eq $reported) {
+			return $null
+		}
+		$match = [regex]::Match($reported, '(?m)^\s*v?(\d+)\.(\d+)')
 		if (-not $match.Success) {
 			return $null
 		}
 		return [version]"$($match.Groups[1].Value).$($match.Groups[2].Value)"
 	}
 
-	[bool] IsUsable() {
-		foreach ($file in [NsisToolset]::RequiredFiles) {
-			if (-not (Test-Path -LiteralPath (Join-Path $this.Root $file) -PathType Leaf)) {
-				return $false
-			}
+	# Every reason the toolset at Root is unusable; empty when it is usable.
+	[string[]] Problems() {
+		$problems = [System.Collections.Generic.List[string]]::new()
+		$missing = @([NsisToolset]::RequiredFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $this.Root $_) -PathType Leaf) })
+		if ($missing.Count -gt 0) {
+			$problems.Add("missing files: $($missing -join ', ')")
 		}
 		$utils = Join-Path $this.Root "Plugins\x86-unicode\nsis_tauri_utils.dll"
-		if ((Get-FileHash -LiteralPath $utils -Algorithm SHA256).Hash -ne [NsisToolset]::UtilsSha256) {
-			return $false
+		if (Test-Path -LiteralPath $utils -PathType Leaf) {
+			$actual = (Get-FileHash -LiteralPath $utils -Algorithm SHA256).Hash
+			if ($actual -ne [NsisToolset]::UtilsSha256) {
+				$problems.Add("nsis_tauri_utils.dll SHA-256 $actual, expected $([NsisToolset]::UtilsSha256)")
+			}
 		}
+		$reported = $this.ReadVersionText()
 		$found = $this.InstalledVersion()
-		return ($null -ne $found) -and ($found -ge [NsisToolset]::Minimum)
+		if ($null -eq $found) {
+			$problems.Add("makensis /VERSION unreadable, output: '$reported'")
+		}
+		elseif ($found -lt [NsisToolset]::Minimum) {
+			$problems.Add("makensis $found is older than $([NsisToolset]::Minimum)")
+		}
+		return $problems.ToArray()
+	}
+
+	[bool] IsUsable() {
+		return $this.Problems().Count -eq 0
 	}
 
 	[void] Ensure() {
@@ -274,8 +315,9 @@ class NsisToolset {
 		Move-Item -LiteralPath $staged -Destination $this.Root
 		Remove-Item -Path $this.Downloads -Recurse -Force
 
-		if (-not $this.IsUsable()) {
-			throw "provisioned NSIS at $($this.Root) is incomplete or older than $([NsisToolset]::Minimum)"
+		$problems = $this.Problems()
+		if ($problems.Count -gt 0) {
+			throw "provisioned NSIS at $($this.Root) is unusable: $($problems -join '; ')"
 		}
 		Write-CiLog "NSIS $($this.InstalledVersion()) provisioned at $($this.Root)" -Level Success
 	}
