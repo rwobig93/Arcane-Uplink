@@ -3,16 +3,18 @@
 use std::collections::BTreeMap;
 
 use iced::Task;
-use uplink_proto::network::{AppRef, AppTraffic, TrafficHistory};
-use uplink_proto::query::{SeriesPoint, TimeRange};
+use uplink_proto::network::{AppRef, TrafficHistory};
+use uplink_proto::query::{EventQuery, SeriesPoint, TimeRange, MAX_EVENTS_LIMIT};
 
 use super::client::{Failure, NetworkClient};
+use super::view::AppChoice;
 use super::Message;
 use crate::config::NetworkRateUnit;
 use crate::format::rate::scale_network_rate_series;
 use crate::kit::chart::{
     ChartData, ChartKind, ChartState, PointCountOptions, Series, ValueFormat, YAxis,
 };
+use crate::kit::combobox::{ComboboxMessage, ComboboxState};
 use crate::kit::range_picker::TimeRangePreset;
 use crate::motion::MotionClock;
 
@@ -31,10 +33,14 @@ pub enum Status {
     Failed(String),
 }
 
-#[derive(Debug)]
+/// Id of the entry that clears the selection; real app ids are never empty.
+const ALL_APPS_ID: &str = "";
+
 pub struct History {
-    selected_app: Option<String>,
-    loaded_app: Option<String>,
+    picker: ComboboxState<AppChoice>,
+    apps_generation: u64,
+    /// The chart's subject as last requested; the inner `None` is the total series.
+    loaded: Option<Option<String>>,
     preset: Option<TimeRangePreset>,
     last_preset: TimeRangePreset,
     chart: ChartState,
@@ -44,11 +50,29 @@ pub struct History {
     generation: u64,
 }
 
+impl std::fmt::Debug for History {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("History")
+            .field("selected_app", &self.selected_app())
+            .field("loaded", &self.loaded)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+fn all_apps_choice() -> AppChoice {
+    AppChoice {
+        id: ALL_APPS_ID.to_owned(),
+        name: "All apps".to_owned(),
+    }
+}
+
 impl Default for History {
     fn default() -> Self {
         Self {
-            selected_app: None,
-            loaded_app: None,
+            picker: ComboboxState::new(vec![all_apps_choice()]),
+            apps_generation: 0,
+            loaded: None,
             preset: Some(TimeRangePreset::OneHour),
             last_preset: TimeRangePreset::OneHour,
             chart: new_chart(NetworkRateUnit::default()),
@@ -89,8 +113,34 @@ impl History {
         scale_network_rate_series(unit, &[]).unit
     }
 
-    pub fn select_app(&mut self, app_identity_id: String) {
-        self.selected_app = Some(app_identity_id);
+    pub fn picker(&self) -> &ComboboxState<AppChoice> {
+        &self.picker
+    }
+
+    /// Id of the chosen app; `None` shows the total series.
+    pub fn selected_app(&self) -> Option<&str> {
+        self.picker
+            .selected()
+            .map(|choice| choice.id.as_str())
+            .filter(|id| *id != ALL_APPS_ID)
+    }
+
+    /// Name shown in the chart title.
+    pub fn selected_name(&self) -> &str {
+        self.picker
+            .selected()
+            .filter(|choice| choice.id != ALL_APPS_ID)
+            .map_or("All apps", |choice| choice.name.as_str())
+    }
+
+    /// Applies a picker message; choosing the clear entry returns to the total.
+    pub fn update_picker(&mut self, message: ComboboxMessage<AppChoice>) {
+        match message {
+            ComboboxMessage::Selected(choice) if choice.id == ALL_APPS_ID => {
+                self.picker.select(None);
+            }
+            other => self.picker.update(other),
+        }
     }
 
     pub fn select_preset(&mut self, preset: TimeRangePreset) {
@@ -98,34 +148,48 @@ impl History {
         self.last_preset = preset;
     }
 
-    /// The chosen app when it is still listed, otherwise the first listed one.
-    pub fn effective_app<'a>(&self, apps: &'a [AppTraffic]) -> Option<&'a AppRef> {
-        self.selected_app
-            .as_deref()
-            .and_then(|id| apps.iter().find(|a| a.app.app_identity_id == id))
-            .or_else(|| apps.first())
-            .map(|a| &a.app)
-    }
-
-    /// Whether the chart shows (or is loading) something other than `app_identity_id`.
-    pub fn needs_load_for(&self, app_identity_id: &str) -> bool {
-        self.loaded_app.as_deref() != Some(app_identity_id)
+    /// Whether the chart shows (or is loading) something other than the chosen subject.
+    pub fn needs_load(&self) -> bool {
+        self.loaded.as_ref().map(|id| id.as_deref()) != Some(self.selected_app())
     }
 
     pub fn clear(&mut self) {
-        self.loaded_app = None;
+        self.loaded = None;
         self.status = Status::Idle;
     }
 
+    /// Fetches the apps with traffic in the active range.
+    pub fn load_apps(&mut self, client: &NetworkClient, now_ms: i64) -> Task<Message> {
+        self.apps_generation += 1;
+        let generation = self.apps_generation;
+        let range = self
+            .preset
+            .unwrap_or(self.last_preset)
+            .window_ending_at(now_ms);
+        Task::perform(
+            client
+                .clone()
+                .apps(EventQuery::new(range, MAX_EVENTS_LIMIT)),
+            move |result| Message::HistoryApps { generation, result },
+        )
+    }
+
+    /// Replaces the listed apps; the selection stays even when the new list omits it.
+    pub fn on_apps(&mut self, generation: u64, result: Result<Vec<AppRef>, Failure>) {
+        if generation != self.apps_generation {
+            return;
+        }
+        let Ok(apps) = result else { return };
+        let mut options = vec![all_apps_choice()];
+        options.extend(apps.iter().map(AppChoice::from));
+        self.picker.set_options(options);
+    }
+
     /// Queries the history of `app_identity_id` over the active range.
-    pub fn load(
-        &mut self,
-        client: &NetworkClient,
-        app_identity_id: &str,
-        now_ms: i64,
-    ) -> Task<Message> {
+    pub fn load(&mut self, client: &NetworkClient, now_ms: i64) -> Task<Message> {
         self.generation += 1;
-        self.loaded_app = Some(app_identity_id.to_owned());
+        let app_identity_id = self.selected_app().map(str::to_owned);
+        self.loaded = Some(app_identity_id.clone());
         self.status = Status::Loading;
         let generation = self.generation;
         let preset = self.preset.unwrap_or(self.last_preset);
@@ -138,7 +202,7 @@ impl History {
         );
         Task::perform(
             client.clone().traffic_history(
-                app_identity_id.to_owned(),
+                app_identity_id,
                 preset.window_ending_at(now_ms),
                 points,
             ),
@@ -258,45 +322,89 @@ mod tests {
         assert_eq!(data.series[0].values, vec![Some(1.0)]);
     }
 
+    fn app(id: &str, name: &str) -> AppRef {
+        AppRef {
+            app_identity_id: id.into(),
+            display_name: name.into(),
+            exe_path: None,
+            pid: None,
+            services: vec![],
+            systemd_unit: None,
+        }
+    }
+
+    fn choice(id: &str, name: &str) -> AppChoice {
+        AppChoice {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+
+    fn fetched(history: &mut History, generation: u64, apps: Vec<AppRef>) {
+        history.apps_generation = generation;
+        history.on_apps(generation, Ok(apps));
+    }
+
     #[test]
-    fn effective_app_falls_back_to_the_first_listed() {
-        let app = |id: &str| AppTraffic {
-            app: AppRef {
-                app_identity_id: id.into(),
-                display_name: id.into(),
-                exe_path: None,
-                pid: None,
-                services: vec![],
-                systemd_unit: None,
-            },
-            tx_bps: None,
-            rx_bps: None,
-            bytes_sent: None,
-            bytes_recv: None,
-            active_flows: 0,
-        };
-        let apps = [app("a"), app("b")];
+    fn selection_survives_a_new_list_that_omits_it() {
         let mut history = History::default();
-        assert_eq!(
-            history
-                .effective_app(&apps)
-                .map(|a| a.app_identity_id.as_str()),
-            Some("a")
+        fetched(&mut history, 1, vec![app("a", "Alpha"), app("b", "Beta")]);
+        history.update_picker(ComboboxMessage::Selected(choice("b", "Beta")));
+        assert_eq!(history.selected_app(), Some("b"));
+        fetched(&mut history, 2, vec![app("a", "Alpha")]);
+        assert_eq!(history.selected_app(), Some("b"));
+        assert_eq!(history.selected_name(), "Beta");
+        history.select_preset(TimeRangePreset::OneHour);
+        assert_eq!(history.selected_app(), Some("b"));
+    }
+
+    #[test]
+    fn fetched_list_replaces_the_options() {
+        let mut history = History::default();
+        fetched(&mut history, 1, vec![app("a", "Alpha")]);
+        fetched(&mut history, 2, vec![app("b", "Beta"), app("c", "Gamma")]);
+        let names: Vec<&str> = history
+            .picker()
+            .options()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["All apps", "Beta", "Gamma"]);
+    }
+
+    #[test]
+    fn stale_and_failed_replies_are_ignored() {
+        let mut history = History::default();
+        history.apps_generation = 2;
+        history.on_apps(1, Ok(vec![app("a", "Alpha")]));
+        assert_eq!(history.picker().options().len(), 1);
+        history.on_apps(2, Err(Failure::Failed("x".into())));
+        assert_eq!(history.picker().options().len(), 1);
+    }
+
+    #[test]
+    fn clear_entry_returns_to_the_total() {
+        let mut history = History::default();
+        assert!(history.needs_load());
+        history.update_picker(ComboboxMessage::Selected(choice("a", "Alpha")));
+        history.loaded = Some(Some("a".into()));
+        assert!(!history.needs_load());
+        history.update_picker(ComboboxMessage::Selected(all_apps_choice()));
+        assert_eq!(history.selected_app(), None);
+        assert_eq!(history.selected_name(), "All apps");
+        assert!(history.needs_load());
+    }
+
+    #[test]
+    fn picker_filters_by_case_insensitive_substring() {
+        let mut history = History::default();
+        fetched(
+            &mut history,
+            1,
+            vec![app("a", "Firefox"), app("b", "Steam")],
         );
-        history.select_app("b".into());
-        assert_eq!(
-            history
-                .effective_app(&apps)
-                .map(|a| a.app_identity_id.as_str()),
-            Some("b")
-        );
-        history.select_app("gone".into());
-        assert_eq!(
-            history
-                .effective_app(&apps)
-                .map(|a| a.app_identity_id.as_str()),
-            Some("a")
-        );
-        assert!(history.effective_app(&[]).is_none());
+        let hits = history.picker().matching("FIRE");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "a");
     }
 }

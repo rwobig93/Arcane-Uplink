@@ -18,7 +18,9 @@ use iced::event::Status;
 use iced::futures::stream::{self, Stream};
 use iced::futures::StreamExt;
 use iced::{Element, Event, Subscription, Task};
-use uplink_proto::network::{Event as NetworkEvent, NetworkCapabilities, Topic, TrafficHistory};
+use uplink_proto::network::{
+    AppRef, Event as NetworkEvent, NetworkCapabilities, Topic, TrafficHistory,
+};
 use uplink_proto::query::TimeRange;
 
 pub use self::client::LIVE_INTERVAL_MS;
@@ -33,6 +35,7 @@ use self::rows::{EndpointRow, HostRow, LiveRow};
 pub use self::view::AppChoice;
 use crate::config::{HomeLocation, NetworkRateUnit};
 use crate::features::Route;
+use crate::kit::combobox::ComboboxMessage;
 use crate::kit::last_updated::{now_ms, ticks};
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::table::{TableKey, TableMessage};
@@ -87,7 +90,11 @@ pub enum Message {
     HostDetail(TableMessage),
     CloseLiveDetail,
     CloseHostDetail,
-    HistoryApp(AppChoice),
+    HistoryApp(ComboboxMessage<AppChoice>),
+    HistoryApps {
+        generation: u64,
+        result: Result<Vec<AppRef>, Failure>,
+    },
     HistoryPreset(TimeRangePreset),
     HistoryBrush(TimeRange),
     HistoryLegend(usize),
@@ -173,7 +180,12 @@ impl State {
                 } else {
                     Task::none()
                 };
-                Task::batch([self.load_history_if_needed(ctx), new_apps])
+                let apps = if index == HISTORY_TAB {
+                    self.history.load_apps(&self.client, now_unix_ms())
+                } else {
+                    Task::none()
+                };
+                Task::batch([self.load_history_if_needed(ctx), new_apps, apps])
             }
             Message::Live(message) => {
                 let task = self.live.update(message);
@@ -197,15 +209,19 @@ impl State {
                 self.rebuild_details(ctx);
                 Task::none()
             }
-            Message::HistoryApp(choice) => {
-                self.history.select_app(choice.id);
-                self.history.clear();
+            Message::HistoryApp(message) => {
+                self.history.update_picker(message);
                 self.load_history_if_needed(ctx)
+            }
+            Message::HistoryApps { generation, result } => {
+                self.history.on_apps(generation, result);
+                Task::none()
             }
             Message::HistoryPreset(preset) => {
                 self.history.select_preset(preset);
                 self.history.clear();
-                self.load_history_if_needed(ctx)
+                let apps = self.history.load_apps(&self.client, now_unix_ms());
+                Task::batch([self.load_history_if_needed(ctx), apps])
             }
             Message::HistoryBrush(window) => {
                 self.history.brush(window, &ctx.clock);
@@ -456,18 +472,10 @@ impl State {
         if self.tabs.selected() != HISTORY_TAB {
             return Task::none();
         }
-        let apps = self
-            .feed
-            .view()
-            .map_or(&[][..], |view| view.apps.as_slice());
-        let Some(app) = self.history.effective_app(apps) else {
-            return Task::none();
-        };
-        if !self.history.needs_load_for(&app.app_identity_id) {
+        if !self.history.needs_load() {
             return Task::none();
         }
-        let id = app.app_identity_id.clone();
-        self.history.load(&self.client, &id, now_unix_ms())
+        self.history.load(&self.client, now_unix_ms())
     }
 }
 

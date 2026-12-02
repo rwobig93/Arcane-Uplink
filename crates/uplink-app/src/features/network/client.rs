@@ -8,8 +8,10 @@ use uplink_proto::events::{
     Command as EventsCommand, EventKind, EventListQuery, EventRecord, ReadCommand as EventsRead,
     Response as EventsResponse, PILLAR as EVENTS_PILLAR,
 };
-use uplink_proto::network::{Command, Event, ReadCommand, Response, Topic, TrafficHistory, PILLAR};
-use uplink_proto::query::{HistoryQuery, TimeRange};
+use uplink_proto::network::{
+    AppRef, Command, Event, ReadCommand, Response, Topic, TrafficHistory, PILLAR,
+};
+use uplink_proto::query::{EventQuery, HistoryQuery, TimeRange};
 
 /// The live view cadence the screen subscribes with.
 pub const LIVE_INTERVAL_MS: u32 = 1000;
@@ -130,15 +132,25 @@ impl NetworkClient {
         Self { host }
     }
 
-    /// Per-app and per-flow rate history for one app, as plotted by the history tab.
+    /// Every app with traffic in the query's range, sorted by name.
+    pub async fn apps(self, query: EventQuery) -> Result<Vec<AppRef>, Failure> {
+        let command = Command::Read(ReadCommand::Apps { query });
+        let value = serde_json::to_value(&command).map_err(|e| Failure::Failed(e.to_string()))?;
+        match decode_reply(self.host.request(PILLAR, value).await)? {
+            Response::Apps(apps) => Ok(apps),
+            other => Err(Failure::Failed(format!("unexpected reply: {other:?}"))),
+        }
+    }
+
+    /// Rate history for one app, or the total when `app_identity_id` is `None`.
     pub async fn traffic_history(
         self,
-        app_identity_id: String,
+        app_identity_id: Option<String>,
         range: TimeRange,
         max_points: u32,
     ) -> Result<TrafficHistory, Failure> {
         let command = Command::Read(ReadCommand::TrafficHistory {
-            app_identity_id: Some(app_identity_id),
+            app_identity_id,
             query: HistoryQuery::new(range, max_points),
         });
         let value = serde_json::to_value(&command).map_err(|e| Failure::Failed(e.to_string()))?;

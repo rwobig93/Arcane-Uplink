@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use iced::widget::{button, column, pick_list, row, scrollable, space, text};
+use iced::widget::{button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 use uplink_proto::network::{AppRef, FlowStat};
 
@@ -15,6 +15,7 @@ use super::{
     Message, State, HISTORY_TAB, HOSTS_TAB, LIVE_INTERVAL_MS, LIVE_TAB, MAP_TAB, NEW_APPS_TAB,
 };
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::combobox::Combobox;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::last_updated::{now_ms, LastUpdated};
 use crate::kit::panel::Panel;
@@ -175,25 +176,14 @@ impl fmt::Display for AppChoice {
 
 fn history_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
-    let apps = state
-        .feed
-        .view()
-        .map_or(&[][..], |view| view.apps.as_slice());
-    let Some(app) = state.history.effective_app(apps) else {
-        return Panel::new(EmptyState::new("No apps to chart yet").view(p))
-            .title("Per-app traffic history")
-            .width(Length::Fill)
-            .view(p);
-    };
-
-    let choices: Vec<AppChoice> = apps.iter().map(|a| AppChoice::from(&a.app)).collect();
     let picker = row![
         text("App").size(13).color(p.text_secondary),
-        pick_list(choices, Some(AppChoice::from(app)), Message::HistoryApp)
-            .text_size(13)
-            .padding([4, 10])
-            .style(p.pick_list())
-            .menu_style(p.menu()),
+        container(
+            Combobox::new(state.history.picker(), "All apps / search apps")
+                .view(p)
+                .map(Message::HistoryApp)
+        )
+        .width(260),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -224,7 +214,10 @@ fn history_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     );
     let unit = state.history.unit_label(ctx.config.network_rate_unit);
     let chart = Panel::new(chart_body)
-        .title(format!("Traffic history - {} ({unit})", app.display_name))
+        .title(format!(
+            "Traffic history - {} ({unit})",
+            state.history.selected_name()
+        ))
         .footer(range.view())
         .width(Length::Fill)
         .view(p);
