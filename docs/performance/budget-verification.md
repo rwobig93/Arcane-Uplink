@@ -956,3 +956,48 @@ delta. In the attached pass p95 is about twice the p50 (15 ms against 33.6 ms),
 so the missed share is high by
 construction of the 1.5x-median rule; the figure to compare across runs is the p95/p99/max, not
 the missed percentage alone. No regression is claimed or ruled out against the 1 s pillar commit.
+
+## Widgets on the agent feed in every window mode (`Measure-WidgetPerf.ps1 -Feed Agent`)
+
+Machine and state: Intel Xeon Platinum 8168, Windows 11 Pro 10.0.26200, **release build, tiny-skia
+software renderer** (`renderer: setting=Auto backend=tiny-skia adapter=Microsoft Basic Render
+Driver glass_capable=false`), `full` widgets at the default 1 s update, main window hidden to the
+tray, feed route `service-agent` (the installed, privileged agent service). Per widget is
+`(total(N) - total(0)) / N`; CPU is % of one core, memory is private bytes. 60 s windows, 3 windows
+per N for `on-desktop` and 5 for the other two (three were not enough to survive the machine's
+background load, see below). `ui.json`, `widgets.json` and `tray.json` were restored byte-identically
+(widgets.json SHA-256 `C276C172...F70D8` before and after every run; `tray.json` absent before and after).
+
+| Feed | Mode | N | CPU, total | Private, total | CPU per widget (budget <=1%) | Private per widget (budget <=80 MB) | Verdict |
+|---|---|---|---|---|---|---|---|
+| Agent | window | 0 | 0.59% | 18.2 MB | baseline | baseline | - |
+| Agent | window | 1 | 3.17% | 19.7 MB | 2.58% | 1.5 MB | **FAIL** CPU |
+| Agent | window | 3 | 7.24% | 21.8 MB | 2.22% | 1.2 MB | **FAIL** CPU |
+| Agent | always-on-top | 0 | 0.59% | 18.3 MB | baseline | baseline | - |
+| Agent | always-on-top | 1 | 3.53% | 19.8 MB | 2.94% | 1.5 MB | **FAIL** CPU |
+| Agent | always-on-top | 3 | 7.32% | 21.3 MB | 2.24% | 1.0 MB | **FAIL** CPU |
+| Agent | on-desktop | 0 | 0.89% | 18.1 MB | baseline | baseline | - |
+| Agent | on-desktop | 1 | 3.43% | 20.1 MB | 2.54% | 2.1 MB | **FAIL** CPU |
+| Agent | on-desktop | 3 | 7.39% | 21.0 MB | 2.17% | 1.0 MB | **FAIL** CPU |
+| Fallback | any | 0, 1, 3 | not measured | - | - | - | cannot be produced here |
+
+Findings:
+
+- **Memory is far inside the budget** in every mode: 1-2 MB private per widget against 80 MB.
+- **CPU is over the 1% budget in every mode**, at 2.2-2.9% of one core per widget (marginal cost
+  of an added widget 1.9-2.0%). The three modes are within run-to-run noise of each other, so the
+  window mode does not change the cost; the cost is the widget redraw. The figures come from the
+  software renderer, so a GPU backend would be expected to be lower, but that is not measured here.
+  Fixing it is out of scope for this item.
+- **The fallback feed was not measured.** A release UI always connects to the platform-default
+  endpoint, the installed service is running and stopping it needs elevation, so the in-process
+  route cannot be produced; the harness refuses `-Feed Fallback` here with that reason instead of
+  recording agent numbers as fallback. Run it from a shell where the service is stopped.
+  The earlier fallback-feed figures in "Widget budget" above were taken on the retired WebView
+  build and do not carry over.
+- **Background load.** Other builds were compiling during the runs (external load 20-95% of one
+  core, with rustc and link spikes above 100%). Windows whose external load departed from the run's
+  own median by more than 10 points were excluded by the harness; the first attempt at the default
+  3 windows and a 50% absolute ceiling left every N unmeasured, so the accepted `window` and
+  `always-on-top` rows come from 5 windows with `-ExternalLoadAbsoluteCeilingPercent 400` (relative
+  rule only). Treat the totals as indicative of a loaded machine.

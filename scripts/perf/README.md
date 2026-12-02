@@ -22,7 +22,7 @@ Budgets under test:
 |---|---|---|
 | `Measure-AgentPerf.ps1` / `measure-agent.sh` | Agent CPU, RSS and store growth, idle and under generated load | No |
 | `Measure-AgentThreadCpu.ps1` | Idle agent CPU decomposed by OS thread - no elevation needed, unlike ETW/WPR CPU sampling | No |
-| `Measure-WidgetPerf.ps1` | Per-widget CPU and memory cost of the `uplink-ui` process, by difference, per kind and mode, at N=0/1/2/4 widgets | No - it seeds the widget config and relaunches the UI itself |
+| `Measure-WidgetPerf.ps1` | Per-widget CPU and memory cost of the `uplink-ui` process, by difference, per kind, mode and feed (agent or fallback), at N=0/1/2/4 widgets | No - it seeds the widget config and relaunches the UI itself |
 | `Measure-FramePacing.ps1` | Main window redraw pacing (p50/p95/p99/max, missed frames) on an effects theme, without and with an agent | No - it launches the UI itself |
 | `Measure-UiPerf.ps1` | UI process CPU and working set, main window visible and hidden to the tray | No - it launches the UI itself |
 | `../bench-resources.ps1` / `.sh` | Resources sampler CPU only | No |
@@ -120,7 +120,7 @@ Behaviours worth knowing:
 - **Config files are restored.** `widgets.json` and `tray.json` are restored
   byte-identically on success and failure (or removed again if they did not
   exist), so a run never changes the operator's layout or close-to-tray
-  preference.
+  preference. The SHA-256 before and after is printed (`ConfigFileGuard`).
 - **Builds.** `target/release/uplink-ui.exe` is preferred, falling back to
   `target/debug` with a warning (debug CPU is not a product number). `-UiExe`
   overrides.
@@ -133,7 +133,20 @@ Behaviours worth knowing:
   agent.
 - **Kinds and modes.** `-Kind` is `full`, `compact-horizontal`,
   `compact-vertical`, `gauges` or `per-core`; `-Mode` is `window`,
-  `always-on-top` or `on-desktop`. Repeat per combination of interest.
+  `always-on-top` or `on-desktop` (`AlwaysOnTop` and `OnDesktop` spellings are
+  accepted too; `on-desktop` is Windows only). Repeat per combination of
+  interest.
+- **Feed.** `-Feed Agent` (default) measures widgets fed by the agent through
+  the host router: an agent already running (the installed service, or a console
+  agent) is used as is, otherwise a scratch console agent is started - debug UI
+  builds only, because a release UI accepts only a privileged agent.
+  `-Feed Fallback` measures the in-process collectors: a debug UI is pointed at
+  an unreachable `ARCANE_UPLINK_ENDPOINT`, a release UI needs no agent running
+  (it always reaches the platform-default endpoint, so the installed service must
+  be stopped, which needs elevation). A combination the machine cannot produce
+  is refused with the reason (`[WidgetFeedPlan]`), never recorded under the wrong
+  route; the feed is in the result JSON (`machine.feed`) and its file name.
+  Matrix example: `foreach ($m in "window","always-on-top","on-desktop") { Measure-WidgetPerf.ps1 -Feed Agent -Mode $m -Counts 0,1,3 -WindowSeconds 60 }`.
 - **`-Counts`** takes `0,1,2,4` from either `-File` or `-Command` (parsed by
   `[WidgetCountsParser]::Parse`), must include the `0` baseline, and every
   value must be 0-16 - this is a budget harness, not a stress test.

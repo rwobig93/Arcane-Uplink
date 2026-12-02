@@ -50,7 +50,7 @@ using module '.\PerfCommon.psm1'
 	rather than measure a visible window; -AllowVisibleMainWindow measures
 	with it visible on purpose.
 
-	Unless -SkipAgent is passed, the script starts a scratch
+	Unless -SkipAgent is passed or -Feed is Fallback, the script starts a scratch
 	`uplink-agent console` against a freshly stamped data directory (deleted
 	afterwards) and stops it afterwards - unless an agent process is already
 	running, in which case it is left alone. A scratch agent that does not
@@ -64,9 +64,21 @@ using module '.\PerfCommon.psm1'
 	Widget kind id (full, compact-horizontal, compact-vertical, gauges or
 	per-core - `WidgetKind::id` in crates/uplink-app/src/widgets/kind.rs).
 
-.PARAMETER Mode
-	Widget layering mode (window, always-on-top or on-desktop - the CLI
-	spelling; written to widgets.json as WidgetMode's camelCase form).
+	.PARAMETER Mode
+	Widget layering mode (window, always-on-top or on-desktop - also accepted
+	as alwaysontop / ondesktop, any case; written to widgets.json as
+	WidgetMode's camelCase form). on-desktop is Windows only.
+
+.PARAMETER Feed
+	Which data route the widgets run on. Agent: widgets are fed by the agent
+	through the host router - an agent already running (the installed service,
+	or a console agent) is used as is, otherwise a scratch console agent is
+	started (debug UI builds only: a release UI accepts only a privileged
+	agent, which a plain console agent is not). Fallback: no agent is reached,
+	so the in-process collectors feed the widgets. A release UI always finds the
+	installed service, so Fallback needs it stopped; a debug UI is pointed at a
+	nonexistent endpoint instead. A combination the machine cannot produce is
+	refused with the reason, never measured as the other route.
 
 .PARAMETER Counts
 	Widget counts to measure. Default 0, 1, 2, 4 (0 is the required
@@ -139,8 +151,12 @@ param(
 	[string]$Kind = "full",
 
 	[Parameter(Mandatory = $false)]
-	[ValidateSet("window", "always-on-top", "on-desktop")]
+	[ValidateSet("window", "always-on-top", "alwaysontop", "on-desktop", "ondesktop")]
 	[string]$Mode = "window",
+
+	[Parameter(Mandatory = $false)]
+	[ValidateSet("Agent", "Fallback")]
+	[string]$Feed = "Agent",
 
 	[Parameter(Mandatory = $false)]
 	[ValidateNotNullOrEmpty()]
@@ -258,112 +274,36 @@ class WidgetKindSizes {
 	}
 }
 
-# Decides what [FileBackup]::Restore() must do with one backed-up file,
-# given whether the file existed before this run started (`$hadOriginal` -
-# recorded once, by Backup(), at its own start) and whether a file happens to
-# be sitting at the target path right now (`$pathExistsNow`). Pure decision,
-# no I/O, so it is unit-testable without a real filesystem - see
-# scripts/perf/tests/FileBackup.Tests.ps1. Three outcomes:
-#   - "restore": a real original existed - copy the backup back over the
-#     path, regardless of what is there now (even if this run's own write
-#     never happened, e.g. it failed before writing, the backup is still the
-#     correct thing to have in place).
-#   - "remove": no original existed, but something is at the path now (this
-#     run's own write) - delete it so the file goes back to not existing,
-#     never left behind as an empty or default file.
-#   - "noop": no original existed and nothing is there now - nothing to do.
-class FileBackupPlan {
-	static [string] RestoreAction([bool]$hadOriginal, [bool]$pathExistsNow) {
-		if ($hadOriginal) { return "restore" }
-		if ($pathExistsNow) { return "remove" }
-		return "noop"
-	}
-}
-# Backs up one file at its current path before this run overwrites it, and
-# restores it afterwards - byte-identically on success and on failure alike
-# (the caller's own try/finally calls Restore() unconditionally regardless of
-# how the run ended), including the case the file did not exist before this
-# run started (removed again on Restore(), never left behind as an empty or
-# default file - see [FileBackupPlan]'s "remove" action). Used for both
-# widgets.json and tray.json.
-#
-# Known sharp edge: Backup() captures whatever it finds at its own start, so
-# a nested or concurrent run of this script backs up whatever an *outer*,
-# still-running instance has already written, not the operator's true
-# original. [InstancePrecondition] refuses to start a second run once
-# uplink-ui itself is already up, which covers the common case, but not two
-# script processes racing before either has launched uplink-ui.
-class FileBackup {
-	[string]$Path
-	[string]$BackupPath
-	[string]$Label
-	[bool]$HadOriginal
-
-	FileBackup([string]$path, [string]$label) {
-		$this.Path = $path
-		$this.BackupPath = "$path.perf-backup"
-		$this.Label = $label
-		$this.HadOriginal = $false
-	}
-
-	[void] Backup() {
-		if (Test-Path $this.Path) {
-			$this.HadOriginal = $true
-			Copy-Item -Path $this.Path -Destination $this.BackupPath -Force
-			[Logger]::Logger.Log("backed up existing $($this.Label) to $($this.BackupPath)", "DarkGray")
-		}
-		else {
-			$this.HadOriginal = $false
-		}
-	}
-
-	[void] Restore() {
-		$action = [FileBackupPlan]::RestoreAction($this.HadOriginal, (Test-Path $this.Path))
-		if ($action -eq "restore") {
-			Copy-Item -Path $this.BackupPath -Destination $this.Path -Force
-			[Logger]::Logger.Log("restored the original $($this.Label)", "DarkGray")
-		}
-		elseif ($action -eq "remove") {
-			Remove-Item -Path $this.Path -Force -ErrorAction SilentlyContinue
-			[Logger]::Logger.Log("removed the $($this.Label) this run created (none existed before)", "DarkGray")
-		}
-		if ((Test-Path $this.BackupPath)) {
-			Remove-Item -Path $this.BackupPath -Force -ErrorAction SilentlyContinue
-		}
-	}
-}
 # Writes N widgets.json entries of one kind/mode; backup/restore of the
-# operator's real file is delegated to [FileBackup] (see its own doc
-# comment). `WidgetConfig`/`WidgetsFile` shapes match
+# operator's real file is delegated to [ConfigFileGuard] (PerfCommon.psm1). `WidgetConfig`/`WidgetsFile` shapes match
 # crates/uplink-host/src/widgets/config.rs exactly (camelCase, x/y omitted so
 # they default to `None` and the OS picks the first position).
 class WidgetConfigWriter {
 	[string]$Path
-	[FileBackup]$FileBackup
+	[ConfigFileGuard]$Guard
 
 	WidgetConfigWriter([string]$path) {
 		$this.Path = $path
-		$this.FileBackup = [FileBackup]::new($path, "widgets.json")
+		$this.Guard = [ConfigFileGuard]::new($path)
 	}
 
 	static [string] ModeJson([string]$mode) {
-		if ($mode -eq "window") { return "window" }
-		if ($mode -eq "always-on-top") { return "alwaysOnTop" }
-		if ($mode -eq "on-desktop") { return "onDesktop" }
+		$key = $mode.ToLowerInvariant().Replace("-", "")
+		if ($key -eq "window") { return "window" }
+		if ($key -eq "alwaysontop") { return "alwaysOnTop" }
+		if ($key -eq "ondesktop") { return "onDesktop" }
 		throw "unknown widget mode '$mode'"
 	}
 
 	[void] Backup() {
-		$this.FileBackup.Backup()
+		$this.Guard.Backup()
 	}
 
 	[void] Restore() {
-		$this.FileBackup.Restore()
+		$this.Guard.Restore()
 	}
 
 	[void] WriteWidgets([string]$kind, [string]$mode, [int]$count) {
-		$dir = Split-Path -Parent $this.Path
-		New-Item -ItemType Directory -Force -Path $dir | Out-Null
 		$size = [WidgetKindSizes]::Sizes[$kind]
 		$modeJson = [WidgetConfigWriter]::ModeJson($mode)
 		$widgets = @()
@@ -383,24 +323,21 @@ class WidgetConfigWriter {
 			widgets                = @($widgets)
 		}
 		$json = $file | ConvertTo-Json -Depth 8
-		# No BOM: serde_json (config.rs's ConfigStore::load) does not skip a
-		# leading byte-order mark, so a BOM'd file would be treated as
-		# corrupt and moved aside to widgets.json.bad.
-		[System.IO.File]::WriteAllText($this.Path, $json, (New-Object System.Text.UTF8Encoding($false)))
+		$this.Guard.WriteText($json)
 	}
 }
 # Persists close-to-tray in `<app config dir>/tray.json`
 # (crates/uplink-host/src/tray_settings.rs) so the app's real close guard
 # hides the main window on WM_CLOSE instead of quitting. Backup/restore is
-# delegated to [FileBackup], so the operator's own preference is never
+# delegated to [ConfigFileGuard], so the operator's own preference is never
 # changed by a run.
 class TraySettingsWriter {
 	[string]$Path
-	[FileBackup]$FileBackup
+	[ConfigFileGuard]$Guard
 
 	TraySettingsWriter([string]$path) {
 		$this.Path = $path
-		$this.FileBackup = [FileBackup]::new($path, "tray.json")
+		$this.Guard = [ConfigFileGuard]::new($path)
 	}
 
 	static [string] EnabledJson() {
@@ -412,19 +349,15 @@ class TraySettingsWriter {
 	}
 
 	[void] Backup() {
-		$this.FileBackup.Backup()
+		$this.Guard.Backup()
 	}
 
 	[void] Restore() {
-		$this.FileBackup.Restore()
+		$this.Guard.Restore()
 	}
 
 	[void] EnableCloseToTray() {
-		$dir = Split-Path -Parent $this.Path
-		New-Item -ItemType Directory -Force -Path $dir | Out-Null
-		# No BOM: serde_json does not skip a leading byte-order mark, so a
-		# BOM'd file would be moved aside to tray.json.bad.
-		[System.IO.File]::WriteAllText($this.Path, [TraySettingsWriter]::EnabledJson(), (New-Object System.Text.UTF8Encoding($false)))
+		$this.Guard.WriteText([TraySettingsWriter]::EnabledJson())
 	}
 }
 
@@ -518,6 +451,8 @@ class WidgetProcessController {
 	# own doc comment and [InstancePrecondition] for why that distinction is
 	# the actual fix, not merely a refactor.
 	[System.Diagnostics.Process]$UiProcess
+	# Environment set for the uplink-ui child only (see [UiLauncher]::Launch).
+	[hashtable]$UiEnvironment
 
 	WidgetProcessController([string]$uiExe, [string]$agentExe, [bool]$skipAgent, [string]$agentDataDir) {
 		$this.UiExe = $uiExe
@@ -527,6 +462,7 @@ class WidgetProcessController {
 		$this.AgentLogDir = Join-Path $agentDataDir "logs"
 		$this.StartedAgent = $false
 		$this.AgentStartFailed = $false
+		$this.UiEnvironment = @{}
 	}
 
 	[void] EnsureAgent() {
@@ -617,7 +553,7 @@ class WidgetProcessController {
 	# [UiProcessSampler] to this exact PID instead of discovering by name.
 	# Also tracked on $this.UiProcess so StopUi knows what it owns.
 	[System.Diagnostics.Process] StartUi() {
-		$this.UiProcess = Start-Process -FilePath $this.UiExe -PassThru
+		$this.UiProcess = [UiLauncher]::Launch($this.UiExe, @(), $this.UiEnvironment)
 		return $this.UiProcess
 	}
 }
@@ -1030,7 +966,7 @@ class WidgetBudgetReport {
 			$outDir = Join-Path $this.RepoRoot "target\perf\results"
 			New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 			$stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH-mm-ssZ")
-			$this.SavedPath = Join-Path $outDir "widget-perf-$($this.Kind)-$($this.Mode)-$stamp.json"
+			$this.SavedPath = Join-Path $outDir "widget-perf-$($this.Machine.feed)-$($this.Kind)-$($this.Mode)-$stamp.json"
 		}
 		@{
 			machine                               = $this.Machine
@@ -1043,6 +979,55 @@ class WidgetBudgetReport {
 			perCount                              = $this.PerCount
 		} | ConvertTo-Json -Depth 12 | Set-Content -Path $this.SavedPath -Encoding UTF8
 		return $this.SavedPath
+	}
+}
+
+# Decides whether the requested -Feed can be produced on this machine and how:
+# whether a scratch agent must be started and whether a debug UI must be
+# pointed away from the installed service. Pure decision over already-fetched
+# facts, so it is unit-testable without a live service or process - see
+# scripts/perf/tests/WidgetFeedPlan.Tests.ps1.
+#
+# A release UI always connects to the platform-default endpoint and accepts
+# only a privileged agent, so on a machine with the service installed and
+# running it cannot be made to use the fallback route, and a plain scratch
+# console agent is refused by it. A debug UI honours ARCANE_UPLINK_ENDPOINT
+# (crates/uplink-host/src/ipc/client.rs), which makes both routes reachable.
+class WidgetFeedPlan {
+	static [string] UnreachableEndpoint() {
+		return "\.\pipe\arcane-uplink-perf-nofeed-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+	}
+
+	# $agentRunning: the service or any uplink-agent process is already up.
+	# $scratchAgentAllowed: false under -SkipAgent.
+	static [psobject] Evaluate([string]$feed, [bool]$debugBuild, [bool]$agentRunning, [bool]$scratchAgentAllowed) {
+		$plan = [pscustomobject]@{ canRun = $true; reason = $null; startScratchAgent = $false; endpointOverride = $null }
+		if ($feed -eq "Agent") {
+			if ($agentRunning) { return $plan }
+			if (-not $scratchAgentAllowed) {
+				$plan.canRun = $false
+				$plan.reason = "-Feed Agent needs an agent but none is running and -SkipAgent forbids starting one"
+			}
+			elseif (-not $debugBuild) {
+				$plan.canRun = $false
+				$plan.reason = "-Feed Agent needs a privileged agent for a release UI (the installed service, or an elevated `uplink-agent console --privileged`) and none is running; a scratch console agent is refused by a release UI, so the run would silently measure the fallback route"
+			}
+			else {
+				$plan.startScratchAgent = $true
+			}
+			return $plan
+		}
+		if ($feed -eq "Fallback") {
+			if ($debugBuild) {
+				$plan.endpointOverride = [WidgetFeedPlan]::UnreachableEndpoint()
+			}
+			elseif ($agentRunning) {
+				$plan.canRun = $false
+				$plan.reason = "-Feed Fallback cannot be produced: an agent is running and a release UI always reaches the platform-default endpoint. Stop the agent (the ArcaneUplinkAgent service needs elevation) or use a debug UI build, which honours ARCANE_UPLINK_ENDPOINT"
+			}
+			return $plan
+		}
+		throw "unknown feed '$feed'"
 	}
 }
 
@@ -1321,14 +1306,21 @@ try {
 		[Logger]::Logger.Log("measuring a debug build - not representative of a release build's cost", "Yellow")
 	}
 
-	if (-not $SkipAgent -and -not $AgentExe) {
+	$serviceRunning = [bool](Get-Service -Name ([WidgetRunPreflight]::AgentServiceName) -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq "Running" })
+	$agentRunning = $serviceRunning -or [bool](Get-Process -Name "uplink-agent" -ErrorAction SilentlyContinue)
+	$plan = [WidgetFeedPlan]::Evaluate($Feed, [bool]($UiExe -match "\\debug\\"), $agentRunning, (-not [bool]$SkipAgent))
+	if (-not $plan.canRun) {
+		[ScriptControl]::StopOnFailure($plan.reason)
+	}
+
+	if ($plan.startScratchAgent -and -not $AgentExe) {
 		foreach ($candidate in @("target\dev-agent\uplink-agent.exe", "target\debug\uplink-agent.exe", "target\release\uplink-agent.exe")) {
 			$full = Join-Path $repoRoot $candidate
 			if (Test-Path $full) { $AgentExe = $full; break }
 		}
 	}
-	if (-not $SkipAgent -and (-not $AgentExe -or -not (Test-Path $AgentExe)) -and -not (Get-Process -Name "uplink-agent" -ErrorAction SilentlyContinue)) {
-		[ScriptControl]::StopOnFailure("uplink-agent not found and none is running. Build it first (cargo xtask agent, or cargo build -p uplink-agent), or pass -SkipAgent to measure widgets against a disconnected feed")
+	if ($plan.startScratchAgent -and (-not $AgentExe -or -not (Test-Path $AgentExe))) {
+		[ScriptControl]::StopOnFailure("uplink-agent not found and none is running. Build it first (cargo xtask agent, or cargo build -p uplink-agent)")
 	}
 
 	$machine = [MachineState]::Capture()
@@ -1336,8 +1328,9 @@ try {
 	$machine.agentStartFailed = $false
 	$machine.agentStartFailureReason = $null
 	$machine.feedRoute = $null
+	$machine.feed = $Feed
 	[Logger]::Logger.Log("Machine: $($machine.cpuModel), $($machine.logicalCores) logical cores", "DarkGray")
-	[Logger]::Logger.Log("kind=$Kind mode=$Mode counts=$($parsedCounts -join ',') UiExe=$UiExe", "DarkGray")
+	[Logger]::Logger.Log("feed=$Feed kind=$Kind mode=$Mode counts=$($parsedCounts -join ',') UiExe=$UiExe", "DarkGray")
 
 	$identifier = [UiProcessSampler]::Identifier
 	$appConfigDir = Join-Path $env:APPDATA $identifier
@@ -1356,7 +1349,10 @@ try {
 	# database (see [WidgetProcessController]::EnsureAgent's own doc
 	# comment). Deleted again by CleanupAgentData() once this run is done.
 	$agentDataDir = Join-Path $repoRoot "target\perf\widget-agent-data-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
-	$controller = [WidgetProcessController]::new($UiExe, $AgentExe, [bool]$SkipAgent, $agentDataDir)
+	$controller = [WidgetProcessController]::new($UiExe, $AgentExe, (-not $plan.startScratchAgent), $agentDataDir)
+	if ($plan.endpointOverride) {
+		$controller.UiEnvironment["ARCANE_UPLINK_ENDPOINT"] = $plan.endpointOverride
+	}
 
 	$report = [WidgetBudgetReport]::new($repoRoot, $machine, $Kind, $Mode, $ExternalLoadDeviationThresholdPercent, $ExternalLoadAbsoluteCeilingPercent)
 
@@ -1367,9 +1363,14 @@ try {
 
 		$serviceRunning = [bool](Get-Service -Name ([WidgetRunPreflight]::AgentServiceName) -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq "Running" })
 		$agentRunning = [bool](Get-Process -Name "uplink-agent" -ErrorAction SilentlyContinue)
-		$machine.feedRoute = [WidgetRunPreflight]::FeedRoute($serviceRunning, $agentRunning)
+		$machine.feedRoute = if ($plan.endpointOverride) { "fallback" } else { [WidgetRunPreflight]::FeedRoute($serviceRunning, $agentRunning) }
+		$machine.endpointOverride = $plan.endpointOverride
+		$routeIsAgent = ($machine.feedRoute -ne "fallback")
+		if (($Feed -eq "Agent") -ne $routeIsAgent) {
+			[ScriptControl]::StopOnFailure("-Feed $Feed was requested but the run would measure the $($machine.feedRoute) route (scratch agent failed to start: $($machine.agentStartFailed)) - refusing to record it under the wrong feed")
+		}
 		if ($machine.feedRoute -eq "fallback") {
-			[Logger]::Logger.Log("no agent is running: the app serves pillars from in-process collectors, which changes what is being measured", "Yellow")
+			[Logger]::Logger.Log("no agent is reached: the app serves pillars from in-process collectors", "Yellow")
 		}
 
 		foreach ($count in $parsedCounts) {
@@ -1490,8 +1491,12 @@ catch {
 	Exit 1
 }
 finally {
-	if ($configWriter) { $configWriter.Restore() }
-	if ($trayWriter) { $trayWriter.Restore() }
+	foreach ($writer in @($configWriter, $trayWriter)) {
+		if (-not $writer) { continue }
+		$writer.Restore()
+		$name = Split-Path -Leaf $writer.Path
+		[Logger]::Logger.Log("$name restored byte-identically: $($writer.Guard.MatchesOriginal()) (sha256 before $($writer.Guard.HashBefore), after $([ConfigFileGuard]::Hash($writer.Path)))", "DarkGray")
+	}
 }
 
 #endregion Script Execution
