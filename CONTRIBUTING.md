@@ -36,8 +36,7 @@ that promise:
 
 ## Conventional Commits
 
-Every commit subject on an MR, and the MR title (it becomes the squash commit
-on `main`), must follow [Conventional Commits 1.0](https://www.conventionalcommits.org/en/v1.0.0/):
+Every commit subject on an MR, and the MR title, must follow [Conventional Commits 1.0](https://www.conventionalcommits.org/en/v1.0.0/):
 
 ```
 <type>[(<scope>)][!]: <description>
@@ -50,6 +49,11 @@ handshake`. The MR pipeline's `commits:conventional` job enforces it with
 the MR base is exempt. A leading `Draft:` marker on the title is stripped
 before linting. Renaming the MR does not re-run the pipeline - re-run the
 job after fixing the title.
+
+Merges to `main` keep the MR's commits (no squash), so every commit subject
+is what the release tooling reads. Update `CHANGELOG.md` in the same MR for
+`feat` and `fix` changes; `cargo xtask version notes` prints the section for
+a version, or generates one from the commits when the changelog has none.
 
 Every merge to `main` releases when something release-worthy landed since
 the latest `v*` tag (`cargo xtask version next`):

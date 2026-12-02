@@ -20,6 +20,9 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
+#[path = "version_notes.rs"]
+mod notes;
+
 /// A parsed `major.minor.patch` version. No pre-release/build metadata -
 /// every version field this project stamps (`Cargo.toml`) is a plain `X.Y.Z`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -688,6 +691,10 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
             eprintln!("version check: all declared versions agree on {version}");
             Ok(0)
         }
+        Some("notes") => {
+            let rest: Vec<String> = args.cloned().collect();
+            notes::run(&workspace, &git, &rest)
+        }
         Some("lint") => {
             let range = args
                 .next()
@@ -737,7 +744,7 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
             }
         }
         _ => bail!(
-            "usage: cargo xtask version <current|next|write <X.Y.Z>|check|lint <rev-range> \
+            "usage: cargo xtask version <current|next|write <X.Y.Z>|check|notes [--version V]|lint <rev-range> \
              [--title \"<subject>\"]>"
         ),
     }

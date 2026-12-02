@@ -24,6 +24,7 @@ fi
 
 ci_require_env RELEASE_VERSION "from the release:version dotenv"
 ci_require_env RELEASE_PACKAGE_NAME
+ci_require_env RELEASE_PROJECT_URL
 ci_require_env CI_JOB_TOKEN
 ci_require_env CI_API_V4_URL
 ci_require_env CI_PROJECT_ID
@@ -63,11 +64,6 @@ for file in "${files[@]}"; do
 done
 printf ']\n' >>"$links"
 
-{
-	printf '## Arcane Uplink v%s\n\n' "$version"
-	printf 'Commit: %s\n\n' "$CI_COMMIT_SHA"
-	printf 'Installers are signed for the in-app updater (minisign, see packaging/updater/). '
-	printf 'They are not Authenticode-signed. Verify downloads with the matching .sha256 files.\n'
-} >"$out/notes.md"
+bash scripts/ci/release-notes.sh "$out/notes.md" || ci_die "composing the release notes failed"
 
 ci_log "published ${#files[@]} files to $package_url"

@@ -31,12 +31,26 @@ while IFS= read -r installer; do
 done < <(ci_release_installers "$version")
 
 base_url="$RELEASE_PROJECT_URL/-/releases/v$version/downloads"
+release_url="$RELEASE_PROJECT_URL/-/releases/v$version"
+
+# Short text the updater shows: the first Highlights bullet, else a pointer
+# to the release page.
+notes_text="See release notes: $release_url"
+if section="$(cargo xtask version notes --version "$version" 2>/dev/null)"; then
+	first_highlight="$(printf '%s\n' "$section" | awk '
+		/^### / { in_highlights = ($0 == "### Highlights"); next }
+		in_highlights && /^- / { sub(/^- /, ""); print; exit }')"
+	if [[ -n "$first_highlight" ]]; then
+		notes_text="$first_highlight"
+	fi
+fi
+
 cargo xtask updater-manifest \
 	--version "$version" \
 	--dir "$dist" \
 	--base-url "$base_url" \
 	--out "$dist/latest.json" \
-	--notes "${CI_COMMIT_TITLE:-}" || ci_die "cargo xtask updater-manifest failed"
+	--notes "$notes_text" || ci_die "cargo xtask updater-manifest failed"
 
 ci_require_file "$dist/latest.json"
 grep -q "\"version\": *\"$version\"" "$dist/latest.json" || ci_die "$dist/latest.json does not declare version $version"

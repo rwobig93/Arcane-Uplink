@@ -1082,7 +1082,7 @@ fn print_usage() {
          test-installs-linux [distro...]   item 2-3 Linux install-tracker live tests in Docker\n  \
          test-reachability-netns [scenario...]  item 2-6 netns drop-localisation lab in Docker\n  \
          build-ebpf            build crates/uplink-ebpf in Docker (nightly + bpf-linker)\n  \
-         version <current|next|write <X.Y.Z>|check|lint <range>>   compute/stamp the semver from Conventional Commits (item 11-1)\n  \
+         version <current|next|write <X.Y.Z>|check|notes [--version V]|lint <range>>   compute/stamp the semver from Conventional Commits (item 11-1)\n  \
          sign-artifacts <dir>   sign every installer (*-setup.exe/*.deb/*.rpm/*.AppImage) in <dir> with minisign; needs TAURI_SIGNING_PRIVATE_KEY (and optional TAURI_SIGNING_PRIVATE_KEY_PASSWORD, historical names) set (item 11-6)\n  \
          verify-signature <file> [--sig <path>] [--public-key <path>]   verify <file> against its .sig and the updater public key\n  \
          updater-manifest --version <X.Y.Z> --dir <dir> --base-url <url> --out <file> [--notes <text>]   write latest.json from <dir>'s signed installers (item 11-6)"
