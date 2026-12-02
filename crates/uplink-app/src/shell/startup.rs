@@ -92,7 +92,6 @@ pub fn route_from_name(name: &str) -> Option<Route> {
 pub struct StartupState {
     args: LaunchArgs,
     tray_created: bool,
-    keep_widgets_open: bool,
     plan: OnceLock<StartupPlan>,
 }
 
@@ -107,7 +106,6 @@ impl StartupState {
         Self {
             args,
             tray_created: false,
-            keep_widgets_open: false,
             plan: OnceLock::new(),
         }
     }
@@ -124,11 +122,6 @@ impl StartupState {
 
     pub fn tray_created(&self) -> bool {
         self.tray_created
-    }
-
-    /// Reports whether any widget window is set to outlive the main window.
-    pub fn set_keep_widgets_open(&mut self, keep: bool) {
-        self.keep_widgets_open = keep;
     }
 }
 
@@ -180,20 +173,16 @@ pub enum CloseDecision {
 }
 
 impl CloseDecision {
-    pub fn decide(
-        close_to_tray_requested: bool,
-        tray_created: bool,
-        keep_widgets_open: bool,
-    ) -> Self {
-        Self::from_effective(
-            effective_close_to_tray(close_to_tray_requested, tray_created),
-            keep_widgets_open,
-        )
+    pub fn decide(close_to_tray_requested: bool, tray_created: bool) -> Self {
+        Self::from_effective(effective_close_to_tray(
+            close_to_tray_requested,
+            tray_created,
+        ))
     }
 
     /// `close_to_tray` is the already tray-aware setting.
-    pub fn from_effective(close_to_tray: bool, keep_widgets_open: bool) -> Self {
-        if close_to_tray || keep_widgets_open {
+    pub fn from_effective(close_to_tray: bool) -> Self {
+        if close_to_tray {
             Self::HideToTray
         } else {
             Self::Exit
@@ -206,10 +195,7 @@ pub fn on_close_requested(ctx: &mut AppCtx) -> CloseDecision {
         .tray_settings
         .as_ref()
         .is_some_and(|store| store.requested());
-    let decision = CloseDecision::from_effective(
-        ctx.tray.effective_close_to_tray(requested),
-        ctx.startup.keep_widgets_open,
-    );
+    let decision = CloseDecision::from_effective(ctx.tray.effective_close_to_tray(requested));
     HostLog::record(format_args!(
         "close: main window close requested -> {decision:?}"
     ));
@@ -245,45 +231,26 @@ mod tests {
     #[test]
     fn close_decision_from_effective_setting() {
         assert_eq!(
-            CloseDecision::from_effective(true, false),
+            CloseDecision::from_effective(true),
             CloseDecision::HideToTray
         );
-        assert_eq!(
-            CloseDecision::from_effective(false, false),
-            CloseDecision::Exit
-        );
-        assert_eq!(
-            CloseDecision::from_effective(false, true),
-            CloseDecision::HideToTray
-        );
+        assert_eq!(CloseDecision::from_effective(false), CloseDecision::Exit);
     }
 
     #[test]
     fn close_without_a_created_tray_exits_even_when_requested() {
         let tray = crate::platform::tray::State::default();
         assert_eq!(
-            CloseDecision::from_effective(tray.effective_close_to_tray(true), false),
+            CloseDecision::from_effective(tray.effective_close_to_tray(true)),
             CloseDecision::Exit
         );
     }
 
     #[test]
-    fn close_decision_never_hides_without_a_tray_or_kept_widget() {
-        assert_eq!(
-            CloseDecision::decide(true, true, false),
-            CloseDecision::HideToTray
-        );
-        assert_eq!(
-            CloseDecision::decide(true, false, false),
-            CloseDecision::Exit
-        );
-        assert_eq!(
-            CloseDecision::decide(false, true, false),
-            CloseDecision::Exit
-        );
-        assert_eq!(
-            CloseDecision::decide(false, false, true),
-            CloseDecision::HideToTray
-        );
+    fn close_decision_hides_only_when_close_to_tray_is_on_and_a_tray_exists() {
+        assert_eq!(CloseDecision::decide(true, true), CloseDecision::HideToTray);
+        assert_eq!(CloseDecision::decide(true, false), CloseDecision::Exit);
+        assert_eq!(CloseDecision::decide(false, true), CloseDecision::Exit);
+        assert_eq!(CloseDecision::decide(false, false), CloseDecision::Exit);
     }
 }

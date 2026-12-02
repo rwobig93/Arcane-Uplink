@@ -336,14 +336,15 @@ fn tile_editor<'a>(
 fn keep_open_section<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     let mut body = column![
         toggler(state.overview.keep_open_when_main_closed)
-            .label("Keep widgets open when the main window is closed")
+            .label("Keep widgets open while the app is in the tray")
             .size(18)
             .text_size(13)
             .style(p.toggler())
             .on_toggle(Message::KeepOpen),
         hint(
-            "Applies when the main window is closed to the tray. When off, widgets hide with it \
-             and come back when it is shown. Quitting the app always closes widgets",
+            "Closing the main window quits the app unless Settings > OS > Close button minimizes \
+             to tray is on. When off, widgets hide with the main window and come back when it is \
+             shown",
             p,
         ),
     ]

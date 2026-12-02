@@ -57,15 +57,10 @@ fn hidden_flag_is_consumed_once() {
 }
 
 #[test]
-fn close_hides_only_with_a_tray_or_kept_widget() {
-    assert_eq!(
-        CloseDecision::decide(true, true, false),
-        CloseDecision::HideToTray
-    );
-    assert_eq!(
-        CloseDecision::decide(true, false, false),
-        CloseDecision::Exit
-    );
+fn close_hides_only_with_close_to_tray_and_a_tray() {
+    assert_eq!(CloseDecision::decide(true, true), CloseDecision::HideToTray);
+    assert_eq!(CloseDecision::decide(true, false), CloseDecision::Exit);
+    assert_eq!(CloseDecision::decide(false, true), CloseDecision::Exit);
 }
 
 #[test]

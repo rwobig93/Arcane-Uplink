@@ -301,7 +301,7 @@ impl State {
                 p,
             ),
             switch(
-                "Close button minimises to tray instead of quitting",
+                "Close button minimizes to tray instead of quitting (off: closing quits, widgets included)",
                 self.close_to_tray && confirmed,
                 confirmed.then_some(Message::CloseToTray),
                 p,

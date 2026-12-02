@@ -134,7 +134,6 @@ impl Runtime {
                 && overview.widgets.iter().any(|w| w.effective_mode.is_some());
             if self.keep_open != Some(keep) {
                 self.keep_open = Some(keep);
-                ctx.startup.set_keep_widgets_open(keep);
             }
         }
         Task::batch(tasks)
