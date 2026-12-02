@@ -51,22 +51,27 @@ pub fn widgets_toggle_text(hidden: bool) -> &'static str {
     }
 }
 
+/// Two-line quick stats: the service connection, then the collector summary.
 pub fn format_quick_stats(
     conn: ConnState,
     collectors_total: usize,
     collectors_degraded: usize,
 ) -> String {
     match conn {
-        ConnState::Connecting => "Agent: connecting...".to_string(),
-        ConnState::Disconnected => "Agent: disconnected (degraded mode)".to_string(),
-        ConnState::Connected if collectors_total == 0 => "Agent: connected".to_string(),
+        ConnState::Connecting => "Service: connecting...\nCollectors: checking".to_string(),
+        ConnState::Disconnected => "Service: disconnected\nLimited mode".to_string(),
+        ConnState::Connected if collectors_total == 0 => {
+            "Service: connected\nNo collectors running".to_string()
+        }
         ConnState::Connected => {
             let noun = if collectors_total == 1 {
                 "collector"
             } else {
                 "collectors"
             };
-            format!("Agent: connected - {collectors_total} {noun} ({collectors_degraded} degraded)")
+            format!(
+                "Service: connected\n{collectors_total} {noun} ({collectors_degraded} degraded)"
+            )
         }
     }
 }
@@ -85,15 +90,15 @@ mod tests {
     fn quick_stats_text_reflects_connection_state() {
         assert_eq!(
             format_quick_stats(ConnState::Connecting, 0, 0),
-            "Agent: connecting..."
+            "Service: connecting...\nCollectors: checking"
         );
         assert_eq!(
             format_quick_stats(ConnState::Disconnected, 0, 0),
-            "Agent: disconnected (degraded mode)"
+            "Service: disconnected\nLimited mode"
         );
         assert_eq!(
             format_quick_stats(ConnState::Connected, 0, 0),
-            "Agent: connected"
+            "Service: connected\nNo collectors running"
         );
     }
 
@@ -101,11 +106,11 @@ mod tests {
     fn quick_stats_text_pluralises_collector_counts() {
         assert_eq!(
             format_quick_stats(ConnState::Connected, 1, 0),
-            "Agent: connected - 1 collector (0 degraded)"
+            "Service: connected\n1 collector (0 degraded)"
         );
         assert_eq!(
             format_quick_stats(ConnState::Connected, 3, 1),
-            "Agent: connected - 3 collectors (1 degraded)"
+            "Service: connected\n3 collectors (1 degraded)"
         );
     }
 }

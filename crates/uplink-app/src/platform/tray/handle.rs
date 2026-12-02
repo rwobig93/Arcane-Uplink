@@ -1,11 +1,15 @@
-//! Owner of the OS tray icon and its menu items.
+//! Owner of the OS tray icon. Windows draws the menu itself (see `menu.rs`); other platforms
+//! get a native menu mapped from the same model.
 
+#[cfg(not(windows))]
 use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+#[cfg(not(windows))]
+use uplink_host::hostlog::HostLog;
 
 use super::badge::{badge_fill, badge_label, badge_ring, base_icon, render_badged_icon};
-use super::bridge::{ids, Bridge};
-use super::stats::{format_quick_stats, widgets_toggle_text, ConnState};
+use super::bridge::Bridge;
+use super::menu::MenuInputs;
 use crate::theme::Palette;
 
 const TOOLTIP: &str = "Arcane Uplink";
@@ -55,10 +59,10 @@ impl Rendered {
 
 pub struct TrayHandle {
     icon: TrayIcon,
-    quick_stats: MenuItem,
-    widgets: MenuItem,
     rendered: Rendered,
-    stats_text: String,
+    /// Inputs of the native menu last installed; `None` until the first sync.
+    #[cfg_attr(windows, allow(dead_code))]
+    menu: Option<MenuInputs>,
 }
 
 impl TrayHandle {
@@ -68,39 +72,21 @@ impl TrayHandle {
         Bridge::install_handlers();
 
         let rendered = Rendered::current(unread, palette);
-        let stats_text = format_quick_stats(ConnState::Connecting, 0, 0);
-        let quick_stats = MenuItem::with_id(ids::QUICK_STATS, &stats_text, false, None);
-        let widgets =
-            MenuItem::with_id(ids::WIDGETS_TOGGLE, widgets_toggle_text(false), true, None);
-        let show = MenuItem::with_id(ids::SHOW, "Show", true, None);
-        let hide = MenuItem::with_id(ids::HIDE, "Hide", true, None);
-        let quit = MenuItem::with_id(ids::QUIT, "Quit", true, None);
-        let menu = Menu::new();
-        menu.append_items(&[
-            &quick_stats,
-            &PredefinedMenuItem::separator(),
-            &show,
-            &hide,
-            &widgets,
-            &PredefinedMenuItem::separator(),
-            &quit,
-        ])
-        .map_err(|e| e.to_string())?;
-
-        let icon = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .with_id("main-tray")
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
             .with_tooltip(TOOLTIP)
-            .with_icon(Self::icon_for(unread, palette, rendered.size)?)
-            .build()
-            .map_err(|e| e.to_string())?;
+            .with_icon(Self::icon_for(unread, palette, rendered.size)?);
+        // Windows has no native menu: right clicks arrive as click events and open the themed
+        // popup. Other platforms keep their native menu, installed by `set_menu`.
+        #[cfg(windows)]
+        let builder = builder.with_menu_on_right_click(false);
+        #[cfg(not(windows))]
+        let builder = builder.with_menu_on_left_click(false);
+        let icon = builder.build().map_err(|e| e.to_string())?;
         Ok(Self {
             icon,
-            quick_stats,
-            widgets,
             rendered,
-            stats_text,
+            menu: None,
         })
     }
 
@@ -125,15 +111,28 @@ impl TrayHandle {
         Ok(())
     }
 
-    pub fn set_stats_text(&mut self, text: String) {
-        if text != self.stats_text {
-            self.quick_stats.set_text(&text);
-            self.stats_text = text;
-        }
-    }
+    /// Replaces the native menu when its inputs changed.
+    #[cfg(not(windows))]
+    pub fn set_menu(&mut self, inputs: MenuInputs) {
+        use super::menu::{entries, native_rows, NativeRow};
 
-    pub fn set_widgets_hidden(&self, hidden: bool) {
-        self.widgets.set_text(widgets_toggle_text(hidden));
+        if self.menu == Some(inputs) {
+            return;
+        }
+        let menu = Menu::new();
+        for row in native_rows(&entries(&inputs)) {
+            let appended = match row {
+                NativeRow::Item { id, label, enabled } => {
+                    menu.append(&MenuItem::with_id(id, label, enabled, None))
+                }
+                NativeRow::Separator => menu.append(&PredefinedMenuItem::separator()),
+            };
+            if let Err(err) = appended {
+                HostLog::record(format_args!("tray: menu item failed ({err})"));
+            }
+        }
+        self.icon.set_menu(Some(Box::new(menu)));
+        self.menu = Some(inputs);
     }
 
     fn icon_for(unread: u32, palette: &Palette, size: u32) -> Result<Icon, String> {

@@ -3,6 +3,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
+use crate::shell::popup::{ScreenPoint, ScreenRect};
 use iced::futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use iced::futures::{Stream, StreamExt};
 use iced::Subscription;
@@ -10,13 +11,13 @@ use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use uplink_host::startup::{TrayButton, TrayButtonState};
 
-/// Menu item ids; the menu in `handle.rs` is built from the same constants.
+/// Ids of the actions the tray handles itself; `menu.rs` attaches them to its entries.
 pub mod ids {
     pub const SHOW: &str = "show";
     pub const HIDE: &str = "hide";
     pub const QUIT: &str = "quit";
     pub const WIDGETS_TOGGLE: &str = "widgets-toggle";
-    pub const QUICK_STATS: &str = "quick-stats";
+    pub const EVENTS: &str = "events";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub enum BridgeEvent {
     Click {
         button: TrayButton,
         state: TrayButtonState,
+        position: ScreenPoint,
+        rect: ScreenRect,
     },
     Menu(String),
 }
@@ -72,12 +75,21 @@ impl Bridge {
             if let TrayIconEvent::Click {
                 button: b,
                 button_state,
+                position,
+                rect,
                 ..
             } = event
             {
                 Bridge::send(BridgeEvent::Click {
                     button: button(b),
                     state: state(button_state),
+                    position: ScreenPoint::rounded(position.x, position.y),
+                    rect: ScreenRect::rounded(
+                        rect.position.x,
+                        rect.position.y,
+                        rect.size.width,
+                        rect.size.height,
+                    ),
                 });
             }
         }));

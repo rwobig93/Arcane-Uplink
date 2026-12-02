@@ -8,6 +8,7 @@
 mod badge;
 mod bridge;
 mod handle;
+mod menu;
 mod stats;
 
 use std::time::Duration;
@@ -18,12 +19,14 @@ use uplink_host::startup::{dispatch_tray_click, effective_close_to_tray, TrayCli
 
 use self::bridge::{ids, Bridge, BridgeEvent};
 use self::handle::TrayHandle;
-use self::stats::{collector_counts, format_quick_stats, ConnState};
+use self::menu::{MenuInputs, WidgetsState};
+use self::stats::{collector_counts, ConnState};
 use crate::config::ClickTarget;
 use crate::features::events::unread::{UnreadWatch, UNREAD_OWNER};
 use crate::features::Route;
 use crate::shell::ctx::AppCtx;
 use crate::shell::pillar::PillarEvent;
+use crate::shell::popup::{Anchor, PopupKind, PopupRequest};
 use crate::shell::routing::click_route;
 
 /// How often the icon and menu are reconciled with the application state.
@@ -147,16 +150,27 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
             sync(ctx);
             Task::none()
         }
-        Message::Bridge(BridgeEvent::Click { button, state }) => {
-            match dispatch_tray_click(button, state, ctx.main_visible) {
-                TrayClickAction::ShowAndFocus => Task::batch(
-                    click_messages(ctx.ui.click_target, ctx.route)
-                        .into_iter()
-                        .map(Task::done),
-                ),
-                TrayClickAction::Delegate => Task::none(),
+        Message::Bridge(BridgeEvent::Click {
+            button,
+            state,
+            position,
+            rect,
+        }) => match dispatch_tray_click(button, state, ctx.main_visible) {
+            TrayClickAction::ShowAndFocus => Task::batch(
+                click_messages(ctx.ui.click_target, ctx.route)
+                    .into_iter()
+                    .map(Task::done),
+            ),
+            TrayClickAction::ShowMenu => {
+                let menu = menu::model(&menu_inputs(ctx));
+                let anchor = Anchor::Screen {
+                    point: position,
+                    avoid: Some(rect),
+                };
+                Task::done(PopupRequest::new(PopupKind::Tray, menu, anchor).into_message())
             }
-        }
+            TrayClickAction::Delegate => Task::none(),
+        },
         Message::Bridge(BridgeEvent::Menu(id)) => on_menu(&id, ctx),
     }
 }
@@ -173,11 +187,12 @@ fn on_menu(id: &str, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
     match id {
         ids::SHOW => Task::done(crate::shell::Message::ShowMain),
         ids::HIDE => Task::done(crate::shell::Message::HideMain),
+        ids::EVENTS => Task::batch([
+            Task::done(crate::shell::Message::ShowMain),
+            Task::done(crate::shell::Message::Navigate(Route::Events)),
+        ]),
         ids::WIDGETS_TOGGLE => {
             ctx.tray.widgets_hidden = !ctx.tray.widgets_hidden;
-            if let Phase::Created(handle) = &ctx.tray.phase {
-                handle.set_widgets_hidden(ctx.tray.widgets_hidden);
-            }
             Task::none()
         }
         ids::QUIT => {
@@ -185,7 +200,28 @@ fn on_menu(id: &str, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
             ctx.config.flush();
             iced::exit()
         }
-        _ => Task::none(),
+        native => {
+            menu::native_action(native, &menu_inputs(ctx)).map_or_else(Task::none, Task::done)
+        }
+    }
+}
+
+/// Everything the menu text depends on, read from the application state.
+fn menu_inputs(ctx: &AppCtx) -> MenuInputs {
+    let (total, degraded) = collector_counts(ctx.agent.as_ref());
+    let widgets = if ctx.widgets.manager().overview().widgets.is_empty() {
+        WidgetsState::None
+    } else if ctx.tray.widgets_hidden {
+        WidgetsState::Hidden
+    } else {
+        WidgetsState::Shown
+    };
+    MenuInputs {
+        conn: ConnState::of(&ctx.connection),
+        collectors_total: total,
+        collectors_degraded: degraded,
+        unread: unread(ctx),
+        widgets,
     }
 }
 
@@ -217,20 +253,21 @@ pub fn ensure_created(ctx: &mut AppCtx) {
     ctx.startup.set_tray_created(ctx.tray.created());
 }
 
-/// Brings the icon badge and quick-stats line in line with the application state.
+/// Brings the icon badge and native menu in line with the application state.
 fn sync(ctx: &mut AppCtx) {
     if !ctx.tray.created() {
         return;
     }
     let count = unread(ctx);
     let palette = ctx.palette();
-    let (total, degraded) = collector_counts(ctx.agent.as_ref());
-    let text = format_quick_stats(ConnState::of(&ctx.connection), total, degraded);
+    #[cfg(not(windows))]
+    let inputs = menu_inputs(ctx);
     if let Phase::Created(handle) = &mut ctx.tray.phase {
         if let Err(err) = handle.render(count, &palette) {
             HostLog::record(format_args!("tray: icon update failed ({err})"));
         }
-        handle.set_stats_text(text);
+        #[cfg(not(windows))]
+        handle.set_menu(inputs);
     }
 }
 
@@ -255,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_left_button_release_shows_the_window() {
+    fn a_left_release_shows_the_window_and_a_right_release_opens_the_menu() {
         use uplink_host::startup::{TrayButton, TrayButtonState};
         assert_eq!(
             dispatch_tray_click(TrayButton::Left, TrayButtonState::Up, false),
@@ -263,7 +300,7 @@ mod tests {
         );
         assert_eq!(
             dispatch_tray_click(TrayButton::Right, TrayButtonState::Up, false),
-            TrayClickAction::Delegate
+            TrayClickAction::ShowMenu
         );
     }
 

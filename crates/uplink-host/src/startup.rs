@@ -55,8 +55,9 @@ pub enum TrayButtonState {
 pub enum TrayClickAction {
     /// Show (or re-focus) and focus the main window.
     ShowAndFocus,
-    /// Take no action: either this button/state pair is never acted on, or
-    /// (right-click) the platform already shows its context menu itself.
+    /// Open the tray context menu at the icon (right button release).
+    ShowMenu,
+    /// Take no action: this button/state pair is never acted on.
     Delegate,
 }
 
@@ -68,7 +69,7 @@ pub enum TrayClickAction {
 /// Left-click always shows and focuses, even when the main window is
 /// already visible, mirroring the "Show" menu item; it deliberately does
 /// not toggle back to hidden, so a habitual double-click stays idempotent.
-/// Every other button and state delegates.
+/// A right-button release opens the tray menu; every other button and state delegates.
 pub fn dispatch_tray_click(
     button: TrayButton,
     button_state: TrayButtonState,
@@ -76,6 +77,7 @@ pub fn dispatch_tray_click(
 ) -> TrayClickAction {
     match (button, button_state) {
         (TrayButton::Left, TrayButtonState::Up) => TrayClickAction::ShowAndFocus,
+        (TrayButton::Right, TrayButtonState::Up) => TrayClickAction::ShowMenu,
         _ => TrayClickAction::Delegate,
     }
 }
@@ -165,10 +167,10 @@ mod tests {
     }
 
     #[test]
-    fn right_click_delegates_to_the_platform_default_menu_regardless_of_button_state() {
+    fn right_button_release_opens_the_menu_and_press_is_ignored() {
         assert_eq!(
             dispatch_tray_click(TrayButton::Right, TrayButtonState::Up, false),
-            TrayClickAction::Delegate
+            TrayClickAction::ShowMenu
         );
         assert_eq!(
             dispatch_tray_click(TrayButton::Right, TrayButtonState::Down, false),
