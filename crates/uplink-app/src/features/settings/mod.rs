@@ -70,7 +70,7 @@ impl Tab {
         match self {
             Tab::Appearance => "Appearance",
             Tab::General => "General",
-            Tab::Data => "Data",
+            Tab::Data => "Data storage",
             Tab::Location => "Location",
             Tab::Resources => "Resources",
             Tab::Network => "Network",
@@ -157,7 +157,7 @@ impl State {
             // Routed to the shared updates state by `Features` before it reaches here.
             Message::Updates(_) => {}
             Message::General(m) => general::update(m, ctx),
-            Message::Data(m) => self.data.update(m),
+            Message::Data(m) => return self.data.update(m, &self.client).map(Message::Data),
             Message::Location(m) => return self.location.update(m, ctx).map(Message::Location),
             Message::Hardware(m) => {
                 return self
@@ -196,6 +196,7 @@ impl State {
                 self.hardware.load(&self.client).map(Message::Hardware),
             ]),
             Tab::Agent => self.local_api.load(&self.client).map(Message::LocalApi),
+            Tab::Data => self.data.load(&self.client).map(Message::Data),
             Tab::Os => {
                 self.startup.refresh(ctx);
                 Task::none()
@@ -221,7 +222,7 @@ impl State {
         let body: Element<'a, Message> = match self.tab {
             Tab::Appearance => self.appearance.view(ctx).map(Message::Appearance),
             Tab::General => scroll_page(general::view(ctx).map(Message::General), p),
-            Tab::Data => scroll_page(self.data.view(ctx).map(Message::Data), p),
+            Tab::Data => self.data.view(ctx).map(Message::Data),
             Tab::Location => scroll_page(self.location.view(ctx).map(Message::Location), p),
             Tab::Resources => scroll_page(self.hardware.view_disk(ctx).map(Message::Hardware), p),
             Tab::Network => scroll_page(

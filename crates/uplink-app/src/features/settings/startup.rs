@@ -1,5 +1,5 @@
 //! OS tab: launch at login, close to tray, the tray and notification click
-//! target, and clearing saved preferences.
+//! target, and resetting saved preferences.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -194,12 +194,12 @@ impl State {
 
         let mut clear = column![
             hint(
-                "Reset saved UI preferences - theme, window and display options, home location - \
-                 if something looks wrong and you want a clean slate.",
+                "Reset your theme, window and display options, home location and tray choice to \
+                 their defaults if something looks wrong and you want a clean slate.",
                 p,
             ),
             row![action(
-                "Clear cache",
+                "Reset preferences...",
                 Some(Message::AskClear),
                 ButtonKind::Danger,
                 p
@@ -208,16 +208,9 @@ impl State {
         .spacing(10);
         match &self.clear_result {
             Some(Ok(backup)) => {
-                clear = clear.push(
-                    Badge::new("Preferences cleared")
-                        .tone(Tone::Success)
-                        .view(p),
-                );
+                clear = clear.push(Badge::new("Preferences reset").tone(Tone::Success).view(p));
                 if let Some(path) = backup {
-                    clear = clear.push(hint(
-                        format!("Previous settings kept at {}", path.display()),
-                        p,
-                    ));
+                    clear = clear.push(hint(format!("Backup saved to {}", path.display()), p));
                 }
             }
             Some(Err(error)) => clear = clear.push(error_line(error.as_str(), p)),
@@ -229,7 +222,7 @@ impl State {
                 panel("Startup", login, p),
                 panel("Tray", self.tray_body(ctx, p), p),
                 panel("Notifications and tray clicks", click, p),
-                panel("Cache", clear, p),
+                panel("Reset preferences", clear, p),
             ]
             .spacing(16),
             p,
@@ -241,7 +234,7 @@ impl State {
         let footer = row![
             action("Cancel", Some(Message::CancelClear), ButtonKind::Ghost, p),
             action(
-                "Clear cache",
+                "Reset preferences",
                 Some(Message::ConfirmClear),
                 ButtonKind::Danger,
                 p
@@ -252,9 +245,9 @@ impl State {
             page,
             column![
                 text(
-                    "This resets your saved UI preferences - theme, window and display options, \
-                     home location. Your current settings file is copied aside first, in case \
-                     you need it back."
+                    "This resets your theme, window and display options, home location and tray \
+                     choice to their defaults. A backup copy of your current preferences is \
+                     saved first. Your alerts, history and service settings are not affected."
                 )
                 .size(13)
                 .color(p.text),
@@ -265,7 +258,7 @@ impl State {
             .spacing(8),
             Message::CancelClear,
         )
-        .title("Clear cache?")
+        .title("Reset saved preferences?")
         .footer(footer)
         .view(p)
     }

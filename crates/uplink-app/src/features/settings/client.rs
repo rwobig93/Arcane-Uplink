@@ -10,7 +10,8 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use uplink_host::ipc::{HostHandle, IpcCommandError, PillarError, PillarReply};
 use uplink_proto::agent::{
-    self, LocalApiConfig, LocalApiToken, LocalApiView, LogLevel, PILLAR as AGENT_PILLAR,
+    self, LocalApiConfig, LocalApiToken, LocalApiView, LogLevel, StorageSettings,
+    PILLAR as AGENT_PILLAR,
 };
 use uplink_proto::network::{self, NetworkSettings, PILLAR as NETWORK_PILLAR};
 use uplink_proto::resources::{
@@ -193,6 +194,20 @@ impl SettingsClient {
         }
     }
 
+    pub async fn storage(self) -> Result<StorageSettings, Failure> {
+        let command = agent::Command::Read(agent::ReadCommand::Storage);
+        storage_settings(self.call(AGENT_PILLAR, &command).await?)
+    }
+
+    /// Saves the retention windows and size cap; the reply is the value the agent now holds.
+    pub async fn set_storage(self, settings: StorageSettings) -> Result<StorageSettings, Failure> {
+        let command = agent::Command::Configure(agent::ConfigureCommand::SetStorage(settings));
+        match self.call(AGENT_PILLAR, &command).await? {
+            agent::Response::Ack => Ok(settings),
+            other => storage_settings(other),
+        }
+    }
+
     pub async fn set_log_level(self, level: LogLevel) -> Result<(), Failure> {
         self.host.set_agent_log_level(level).await?;
         Ok(())
@@ -205,6 +220,13 @@ fn local_api_view(response: agent::Response) -> Result<LocalApiView, Failure> {
         _ => Err(Failure::Failed(
             "The agent did not report the local API state.".into(),
         )),
+    }
+}
+
+fn storage_settings(response: agent::Response) -> Result<StorageSettings, Failure> {
+    match response {
+        agent::Response::Storage(settings) => Ok(settings),
+        _ => Err(unexpected("the data storage settings")),
     }
 }
 

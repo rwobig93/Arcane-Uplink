@@ -2,13 +2,10 @@
 //! field. The agent refuses invalid values with `BadRequest` and never clamps, so these checks
 //! only spare a round trip.
 
-use uplink_proto::resources::MAX_LINK_SPEED_OVERRIDE_BPS;
+use uplink_proto::resources::{MAX_LINK_SPEED_OVERRIDE_BPS, MIN_SAMPLE_INTERVAL_MS};
 
-pub const MIN_RETENTION_DAYS: u32 = 1;
-pub const MAX_RETENTION_DAYS: u32 = 365;
-
-pub const MIN_SAMPLING_INTERVAL_MS: u32 = 250;
-pub const MAX_SAMPLING_INTERVAL_MS: u32 = 60_000;
+/// The agent has no upper bound on the sampling interval; a minute keeps the history useful.
+pub const MAX_SAMPLE_INTERVAL_MS: u32 = 60_000;
 
 /// Privileged ports are refused because the agent runs privileged and could bind one. Port 0
 /// would let the OS choose, leaving no stable port to point a client at.
@@ -30,27 +27,47 @@ fn whole(value: f64, what: &str) -> Result<(), String> {
     }
 }
 
-pub fn validate_retention_days(value: f64) -> Result<(), String> {
-    whole(value, "Retention must be a whole number of days.")?;
-    if value < f64::from(MIN_RETENTION_DAYS) || value > f64::from(MAX_RETENTION_DAYS) {
-        return Err(format!(
-            "Retention must be between {MIN_RETENTION_DAYS} and {MAX_RETENTION_DAYS} days."
-        ));
+/// A whole number within `range`, named by `name` in the message.
+pub fn validate_whole_in(
+    value: f64,
+    name: &str,
+    range: std::ops::RangeInclusive<u32>,
+) -> Result<u32, String> {
+    let message = || {
+        format!(
+            "{name} must be a whole number from {} to {}.",
+            range.start(),
+            range.end()
+        )
+    };
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 {
+        return Err(message());
     }
-    Ok(())
+    let value = value as u64;
+    match u32::try_from(value) {
+        Ok(v) if range.contains(&v) => Ok(v),
+        _ => Err(message()),
+    }
 }
 
-pub fn validate_sampling_interval_ms(value: f64) -> Result<(), String> {
-    whole(
-        value,
-        "Sampling interval must be a whole number of milliseconds.",
-    )?;
-    if value < f64::from(MIN_SAMPLING_INTERVAL_MS) || value > f64::from(MAX_SAMPLING_INTERVAL_MS) {
+/// A sampling interval typed in seconds, returned in milliseconds.
+pub fn validate_sampling_seconds(text: &str) -> Result<u32, String> {
+    let min = MIN_SAMPLE_INTERVAL_MS;
+    let seconds = parse_number(text);
+    let ms = (seconds * 1000.0).round();
+    if !seconds.is_finite() || ms < f64::from(min) || ms > f64::from(MAX_SAMPLE_INTERVAL_MS) {
         return Err(format!(
-            "Sampling interval must be between {MIN_SAMPLING_INTERVAL_MS} and {MAX_SAMPLING_INTERVAL_MS} ms."
+            "Reading interval must be a number of seconds from {} to {}.",
+            seconds_text(min),
+            seconds_text(MAX_SAMPLE_INTERVAL_MS)
         ));
     }
-    Ok(())
+    Ok(ms as u32)
+}
+
+/// `250` -> `0.25`, `1000` -> `1`.
+pub fn seconds_text(ms: u32) -> String {
+    format_mbps_number(f64::from(ms) / 1000.0)
 }
 
 pub fn validate_local_api_port(value: f64) -> Result<u16, String> {
@@ -101,24 +118,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retention_accepts_values_within_range() {
-        for days in [30.0, 1.0, 365.0] {
-            assert_eq!(validate_retention_days(days), Ok(()));
+    fn whole_windows_are_range_checked() {
+        assert_eq!(validate_whole_in(7.0, "Window", 7..=365), Ok(7));
+        for bad in [6.0, 366.0, 1.5, -1.0, f64::INFINITY, 5_000_000_000.0] {
+            let error = validate_whole_in(bad, "Event log", 7..=365).unwrap_err();
+            assert_eq!(error, "Event log must be a whole number from 7 to 365.");
         }
     }
 
     #[test]
-    fn retention_rejects_out_of_range_values() {
-        for days in [0.0, 366.0, -5.0] {
-            assert!(validate_retention_days(days).is_err());
+    fn sampling_seconds_convert_to_milliseconds() {
+        assert_eq!(validate_sampling_seconds("1"), Ok(1000));
+        assert_eq!(validate_sampling_seconds(" 0.25 "), Ok(250));
+        assert_eq!(validate_sampling_seconds("60"), Ok(60_000));
+        for bad in ["0.2", "61", "abc", ""] {
+            assert!(validate_sampling_seconds(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn retention_rejects_non_integers_and_non_finite_values() {
-        for days in [1.5, f64::NAN, f64::INFINITY] {
-            assert!(validate_retention_days(days).is_err());
-        }
+        assert_eq!(seconds_text(250), "0.25");
+        assert_eq!(seconds_text(1000), "1");
     }
 
     #[test]
@@ -143,23 +160,9 @@ mod tests {
     }
 
     #[test]
-    fn sampling_accepts_values_within_range() {
-        for ms in [1000.0, 250.0, 60_000.0] {
-            assert_eq!(validate_sampling_interval_ms(ms), Ok(()));
-        }
-    }
-
-    #[test]
-    fn sampling_rejects_out_of_range_and_fractions() {
-        for ms in [100.0, 120_000.0, 500.5] {
-            assert!(validate_sampling_interval_ms(ms).is_err());
-        }
-    }
-
-    #[test]
     fn unparsable_text_is_rejected_by_every_validator() {
         let nan = parse_number("abc");
-        assert!(validate_retention_days(nan).is_err());
+        assert!(validate_whole_in(nan, "Window", 1..=10).is_err());
         assert!(validate_local_api_port(parse_number("")).is_err());
         assert_eq!(parse_number(" 42 "), 42.0);
     }
