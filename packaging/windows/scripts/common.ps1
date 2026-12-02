@@ -23,6 +23,12 @@ $script:AgentExeName = 'uplink-agent.exe'
 # accepts this directory on first service start instead of quarantining it.
 $script:SecureDirectorySddl = 'O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 
+# Full SDDL applied to the install directory by postinstall.ps1: owner
+# Administrators, protected DACL (no inheritance from the parent, so a path
+# like C:\Tools does not inherit Authenticated Users Modify), SYSTEM and
+# Administrators full control, Users read and execute. Children inherit it.
+$script:InstallDirectorySddl = 'O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)'
+
 # Firewall rule names must match exactly between postinstall.ps1 (create)
 # and preuninstall.ps1 (delete) - see packaging/windows/README.md "Firewall
 # rules" for why each of the four is scoped to one ICMP type/version.

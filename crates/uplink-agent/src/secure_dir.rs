@@ -71,6 +71,36 @@ pub fn is_trusted_directory(path: &Path) -> io::Result<bool> {
     Ok(trusted_directory_owner(&file_security(path)?.0))
 }
 
+/// Rights that let a principal alter a directory or what runs from it: write
+/// data / add file, append data / add subdirectory, delete child, `DELETE`,
+/// `WRITE_DAC`, `WRITE_OWNER`, and the generic write/all bits.
+const MODIFY_MASK: u32 =
+    0x0000_0002 | 0x0000_0004 | 0x0000_0040 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000
+        | 0x4000_0000 | 0x1000_0000;
+
+/// `CREATOR OWNER`: only ever resolves to the (administrator) creator of
+/// files the installer writes.
+const SID_CREATOR_OWNER: &str = "S-1-3-0";
+/// Service SIDs such as `NT SERVICE\TrustedInstaller` (`S-1-5-80-*`).
+const SERVICE_SID_PREFIX: &str = "S-1-5-80-";
+
+fn is_administrative_sid(sid: &str) -> bool {
+    sid == SID_LOCAL_SYSTEM
+        || sid == SID_BUILTIN_ADMINISTRATORS
+        || sid == SID_CREATOR_OWNER
+        || sid.starts_with(SERVICE_SID_PREFIX)
+}
+
+/// Whether any allow ACE on `path` grants a modify right to a principal other
+/// than SYSTEM, Administrators, `CREATOR OWNER` or a service SID. Deny ACEs
+/// are ignored, so this errs towards reporting a directory as writable.
+pub fn is_writable_by_non_administrators(path: &Path) -> io::Result<bool> {
+    let (_, dacl) = file_security(path)?;
+    Ok(dacl.aces.iter().any(|ace| {
+        ace.ace_type == 0 && ace.mask & MODIFY_MASK != 0 && !is_administrative_sid(&ace.sid)
+    }))
+}
+
 fn to_wide(path: &Path) -> Vec<u16> {
     path.as_os_str()
         .encode_wide()
@@ -180,6 +210,36 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         assert!(!is_trusted_directory(&file).unwrap());
         assert!(is_trusted_directory(&base.join("absent")).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_directory_granting_users_write_is_writable_by_non_administrators() {
+        let base = std::env::temp_dir().join(format!("uplink-writable-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let cases = [
+            // Users read+execute only: the hardened install directory.
+            ("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)", false),
+            // Users modify: what a non-default path inherits from `C:\`.
+            ("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)", true),
+            // Authenticated Users create-file only.
+            ("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x100002;;;AU)", true),
+            // CREATOR OWNER full control is how Program Files looks.
+            ("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;CO)(A;OICI;0x1200a9;;;BU)", false),
+        ];
+        for (sddl, writable) in cases {
+            let descriptor = SecurityDescriptor::from_sddl(sddl).unwrap();
+            set_protected_dacl(&base, &descriptor).unwrap();
+            assert_eq!(
+                is_writable_by_non_administrators(&base).unwrap(),
+                writable,
+                "{sddl}"
+            );
+        }
+        assert!(is_writable_by_non_administrators(&base.join("absent")).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
     }

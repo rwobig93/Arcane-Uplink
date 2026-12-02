@@ -22,6 +22,30 @@ try {
         throw "agent executable not found at '$agentExe' - check the packager binaries in crates/uplink-app/Cargo.toml match `$AgentExeName in common.ps1"
     }
 
+    # 0. Lock down the install directory. The service binary, the UI the agent
+    #    relaunches into user sessions and resources\scripts (run as SYSTEM by
+    #    the in-app update) live here, so a standard user must not be able to
+    #    modify them. A non-default directory such as C:\Tools inherits
+    #    Authenticated Users Modify from the drive root; the protected DACL
+    #    below drops that. Applied on every install, including under
+    #    %ProgramFiles%, and propagated to existing children. A failure aborts
+    #    before the service is registered or started (exit code 2).
+    try {
+        $installAcl = New-Object System.Security.AccessControl.DirectorySecurity
+        $installAcl.SetSecurityDescriptorSddlForm($InstallDirectorySddl)
+        Set-Acl -Path $InstallDir -AclObject $installAcl
+        # Children only: /reset on the directory itself would re-enable
+        # inheritance and undo the protected DACL.
+        & icacls.exe "$InstallDir\*" /reset /T /C /Q | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "icacls /reset exited with code $LASTEXITCODE"
+        }
+    } catch {
+        Write-Warning "Arcane Uplink: could not restrict permissions on '$InstallDir': $_"
+        $exitCode = 2
+        throw
+    }
+
     # 1. ProgramData\ArcaneUplink, owned by Administrators with a protected
     #    DACL (see common.ps1 $SecureDirectorySddl). The agent re-validates
     #    this itself on first start (crates/uplink-agent/src/secure_dir.rs)
@@ -82,7 +106,7 @@ try {
     Write-Output "Arcane Uplink: postinstall complete."
 } catch {
     Write-Warning "Arcane Uplink: postinstall failed: $_"
-    $exitCode = 1
+    if ($exitCode -eq 0) { $exitCode = 1 }
 }
 
 exit $exitCode

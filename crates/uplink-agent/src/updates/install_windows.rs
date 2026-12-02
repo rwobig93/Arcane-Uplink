@@ -67,9 +67,70 @@ const INSTALLER_SUFFIX: &str = "-setup.exe";
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ERROR_ACCESS_DENIED: i32 = 5;
+/// Status reported when the install directory could be tampered with by a
+/// standard user.
+const UNTRUSTED_INSTALL_DIR: &str = "Install directory is writable by non-administrators";
 
 fn failed(message: impl Into<String>) -> InstallError {
     InstallError::Failed(message.into())
+}
+
+/// The directories whose contents run as SYSTEM: the agent's own directory
+/// (the service binary, the UI it relaunches) and `resources\scripts` (the
+/// installer hooks run with `-ExecutionPolicy Bypass`). Both must be owned by
+/// SYSTEM or Administrators and grant write access to nobody else, otherwise
+/// a standard user could plant code that the next service start or in-app
+/// update runs as SYSTEM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallDirAudit {
+    directories: Vec<PathBuf>,
+}
+
+impl InstallDirAudit {
+    pub fn for_install_dir(install_dir: &Path) -> Self {
+        Self {
+            directories: vec![
+                install_dir.to_path_buf(),
+                install_dir.join("resources").join("scripts"),
+            ],
+        }
+    }
+
+    pub fn for_current_exe() -> io::Result<Self> {
+        let exe = std::env::current_exe()?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| io::Error::other("the agent executable has no directory"))?;
+        Ok(Self::for_install_dir(dir))
+    }
+
+    /// Directories that cannot be proven safe; an uninspectable directory
+    /// counts as unsafe.
+    pub fn untrusted(&self) -> Vec<PathBuf> {
+        self.directories
+            .iter()
+            .filter(|dir| !Self::is_safe(dir))
+            .cloned()
+            .collect()
+    }
+
+    fn is_safe(dir: &Path) -> bool {
+        matches!(secure_dir::is_trusted_directory(dir), Ok(true))
+            && matches!(
+                secure_dir::is_writable_by_non_administrators(dir),
+                Ok(false)
+            )
+    }
+
+    pub fn check(&self) -> Result<(), InstallError> {
+        let untrusted = self.untrusted();
+        if untrusted.is_empty() {
+            return Ok(());
+        }
+        let directories: Vec<String> = untrusted.iter().map(|d| d.display().to_string()).collect();
+        tracing::error!(?directories, "{UNTRUSTED_INSTALL_DIR}; refusing to install updates");
+        Err(failed(UNTRUSTED_INSTALL_DIR))
+    }
 }
 
 /// `%ProgramData%\ArcaneUplink\updates`: packages and the relaunch marker.
@@ -315,6 +376,7 @@ pub struct WindowsInstaller {
     service_watchdog: bool,
     install_timeout: Duration,
     poll_interval: Duration,
+    install_audit: Option<InstallDirAudit>,
 }
 
 impl WindowsInstaller {
@@ -340,7 +402,19 @@ impl WindowsInstaller {
             service_watchdog,
             install_timeout: INSTALL_TIMEOUT,
             poll_interval: POLL_INTERVAL,
+            install_audit: None,
         }
+    }
+
+    pub fn with_install_audit(mut self, audit: InstallDirAudit) -> Self {
+        self.install_audit = Some(audit);
+        self
+    }
+
+    fn check_install_dir(&self) -> Result<(), InstallError> {
+        self.install_audit
+            .as_ref()
+            .map_or(Ok(()), InstallDirAudit::check)
     }
 
     pub fn with_timing(mut self, install_timeout: Duration, poll_interval: Duration) -> Self {
@@ -372,7 +446,8 @@ impl WindowsInstaller {
             Arc::new(SystemWallClock),
             PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())),
             true,
-        ))
+        )
+        .with_install_audit(InstallDirAudit::for_current_exe()?))
     }
 
     /// Whether this process runs as LocalSystem (the only host that can
@@ -386,6 +461,11 @@ impl WindowsInstaller {
     /// and relaunch the UI recorded before an install. Never fails the
     /// service; everything is logged.
     pub fn on_service_start() {
+        if let Ok(audit) = InstallDirAudit::for_current_exe() {
+            if let Err(err) = audit.check() {
+                tracing::error!(%err, "in-app updates are disabled until the install directory is secured");
+            }
+        }
         let staging = StagingDir::production();
         let dir = match staging.secure() {
             Ok(dir) => dir,
@@ -463,6 +543,7 @@ impl WindowsInstaller {
     }
 
     async fn run_installer(&self, package: &VerifiedPackage) -> Result<(), InstallError> {
+        self.check_install_dir()?;
         self.check_package(package)?;
         self.check_no_installer_running()?;
         let plan = LaunchPlan::installer(package.path(), &self.staging.path());
@@ -534,7 +615,8 @@ impl PlatformInstaller for WindowsInstaller {
 
     async fn prepare(&self, package: &VerifiedPackage) -> Result<(), InstallError> {
         let checked = self
-            .check_package(package)
+            .check_install_dir()
+            .and_then(|()| self.check_package(package))
             .and_then(|()| self.check_no_installer_running());
         if let Err(err) = checked {
             let _ = std::fs::remove_file(package.path());
@@ -1163,6 +1245,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_user_writable_install_directory_is_refused() {
+        let base = std::env::temp_dir().join(format!("uplink-install-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("resources").join("scripts")).unwrap();
+        let grant_users_write =
+            SecurityDescriptor::from_sddl("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)")
+                .unwrap();
+        set_protected_dacl(&base, &grant_users_write).unwrap();
+
+        let audit = InstallDirAudit::for_install_dir(&base);
+        assert!(audit.untrusted().contains(&base));
+        let err = audit.check().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Install directory is writable by non-administrators"),
+            "{err}"
+        );
+        assert!(
+            InstallDirAudit::for_install_dir(&base.join("absent"))
+                .check()
+                .is_err(),
+            "a directory that cannot be inspected is not trusted"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

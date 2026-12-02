@@ -77,7 +77,15 @@ ${StrLoc}
   nsExec::ExecToLog '${UPLINK_POWERSHELL} "$INSTDIR\resources\scripts\postinstall.ps1" -InstallDir "$INSTDIR"'
   Pop $0
   IntCmp $0 0 uplink_postinstall_ok
+  IntCmp $0 2 uplink_postinstall_acl_failed
     MessageBox MB_ICONEXCLAMATION|MB_OK "Arcane Uplink installed, but the agent service, firewall rule, or ProgramData setup reported an error (exit code $0). Run $INSTDIR\resources\scripts\postinstall.ps1 -InstallDir $\"$INSTDIR$\" as Administrator to retry." /SD IDOK
+  Goto uplink_postinstall_ok
+  uplink_postinstall_acl_failed:
+    ; Exit code 2: the install directory could not be restricted to
+    ; administrators, so the SYSTEM service and update scripts would be
+    ; modifiable by standard users. The install fails rather than continuing.
+    MessageBox MB_ICONSTOP|MB_OK "Arcane Uplink could not restrict permissions on $INSTDIR, so the installation was stopped. Install to a folder under Program Files, or run the installer as an administrator." /SD IDOK
+    Abort
   uplink_postinstall_ok:
 !macroend
 
@@ -373,7 +381,11 @@ Var AppStartMenuFolder
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "$(createDesktop)"
 !define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
 ; Show run app after installation.
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${MAINBINARYNAME}.exe"
+; Arcane Uplink: the installer is elevated, so a plain run would leave the tray
+; app with an administrator token for the whole session. Launch it through the
+; running (unelevated) shell instead.
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchAppUnelevated
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_FINISH
 
@@ -731,6 +743,18 @@ FunctionEnd
 
 Function SkipIfPassive
   ${IfThen} $PassiveMode == 1  ${|} Abort ${|}
+FunctionEnd
+
+; Arcane Uplink: starts the app through explorer.exe so it runs in the
+; logged-in user's unelevated context. Without a running shell (no
+; Shell_TrayWnd window) explorer would start its own shell as the elevated
+; account, so the launch is skipped instead - never run elevated.
+Function LaunchAppUnelevated
+  FindWindow $0 "Shell_TrayWnd"
+  ${If} $0 == 0
+    Return
+  ${EndIf}
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\${MAINBINARYNAME}.exe"'
 FunctionEnd
 
 Function CreateDesktopShortcut
