@@ -36,7 +36,19 @@ if git cat-file -e "$conventional_since^{commit}" 2>/dev/null &&
 	start="$conventional_since"
 	ci_log "commits up to $conventional_since predate the gate and are exempt"
 fi
-range="$start..$CI_COMMIT_SHA"
-ci_log "linting $range and MR title: $title"
-cargo xtask version lint "$range" --title "$title" ||
-	ci_die "non-Conventional commit subject(s) or MR title - see CONTRIBUTING.md \"Conventional Commits\""
+# Published before the gate could catch it (its subject is a trailer line); it
+# cannot be reworded without rewriting shared history, so it is linted around.
+exempt_commit="e5cd0d443a64d59cd4a06959e4c944f94f01fd3f"
+ranges=("$start..$CI_COMMIT_SHA")
+if git cat-file -e "$exempt_commit^{commit}" 2>/dev/null &&
+	git merge-base --is-ancestor "$start" "$exempt_commit" &&
+	git merge-base --is-ancestor "$exempt_commit" "$CI_COMMIT_SHA" &&
+	[ "$start" != "$exempt_commit" ]; then
+	ranges=("$start..$exempt_commit^" "$exempt_commit..$CI_COMMIT_SHA")
+	ci_log "commit $exempt_commit is exempt"
+fi
+ci_log "linting ${ranges[*]} and MR title: $title"
+for range in "${ranges[@]}"; do
+	cargo xtask version lint "$range" --title "$title" ||
+		ci_die "non-Conventional commit subject(s) or MR title - see CONTRIBUTING.md \"Conventional Commits\""
+done
