@@ -738,8 +738,10 @@ impl fmt::Display for PathProblem {
         match self {
             PathProblem::Empty => f.write_str("is empty"),
             PathProblem::TooLong => write!(f, "is longer than {MAX_WATCH_PATH_CHARS} characters"),
-            PathProblem::ContainsNul => f.write_str("contains a NUL character"),
-            PathProblem::NotAbsolute => f.write_str("is not an absolute path"),
+            PathProblem::ContainsNul => f.write_str("contains an invalid character"),
+            PathProblem::NotAbsolute => {
+                f.write_str("is not a full path (start from the drive letter or /)")
+            }
             PathProblem::NotLocal => f.write_str("is not on a local drive"),
             PathProblem::DotComponent => f.write_str("contains a . or .. folder"),
             PathProblem::PseudoFileSystem => f.write_str("is under /proc, /sys or /dev"),
@@ -758,7 +760,7 @@ pub enum EventSettingsError {
         problem: PathProblem,
     },
     #[error(
-        "throughput threshold {mbps} Mb/s is outside {MIN_THROUGHPUT_MBPS}..={MAX_THROUGHPUT_MBPS}"
+        "throughput threshold {mbps} Mbps is outside {MIN_THROUGHPUT_MBPS}..={MAX_THROUGHPUT_MBPS}"
     )]
     ThroughputOutOfRange { mbps: u32 },
 }

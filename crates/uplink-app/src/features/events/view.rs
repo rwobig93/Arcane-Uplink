@@ -6,9 +6,10 @@ use uplink_proto::events::{Criticality, EventRecord};
 
 use super::lib::{is_unread, kind_icon, KindGroup};
 use super::{detail, Availability, Message, State, LOG_TAB};
-use crate::copy::CriticalityLabels;
+use crate::copy::{service_needed, CriticalityLabels};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
+use crate::kit::focus_button::focus_button;
 use crate::kit::last_updated::{format_relative_age, now_ms};
 use crate::kit::tabs::Tabs;
 use crate::motion::MotionClock;
@@ -55,7 +56,7 @@ fn header(state: &State, p: Palette) -> Element<'_, Message> {
                 .view(p),
         );
     }
-    let mark_all = button(text("Mark all as read").size(13))
+    let mark_all = focus_button(p, text("Mark all as read").size(13))
         .padding([6, 12])
         .style(p.button(ButtonKind::Primary))
         .on_press_maybe((unread > 0).then_some(Message::MarkAll));
@@ -82,7 +83,7 @@ fn chip(
     } else {
         ButtonKind::Ghost
     };
-    button(text(label).size(12))
+    focus_button(p, text(label).size(12))
         .padding([3, 10])
         .style(p.button(kind))
         .on_press(message)
@@ -102,11 +103,11 @@ fn filters(state: &State, p: Palette) -> Element<'_, Message> {
     }
 
     let levels = [
-        ("Any", None),
-        ("Event+", Some(Criticality::Event)),
-        ("Alert", Some(Criticality::Alert)),
+        ("All", None),
+        ("Notify and above", Some(Criticality::Event)),
+        ("Alerts only", Some(Criticality::Alert)),
     ];
-    let mut criticality = row![text("Minimum").size(12).color(p.text_secondary)]
+    let mut criticality = row![text("Show").size(12).color(p.text_secondary)]
         .spacing(6)
         .align_y(Alignment::Center);
     for (label, level) in levels {
@@ -136,7 +137,7 @@ fn filters(state: &State, p: Palette) -> Element<'_, Message> {
         .align_y(Alignment::Center);
     if filter.is_active() {
         second = second.push(
-            button(text("Clear filters").size(12))
+            focus_button(p, text("Clear filters").size(12))
                 .padding([3, 10])
                 .style(p.button(ButtonKind::Ghost))
                 .on_press(Message::ClearFilters),
@@ -148,8 +149,8 @@ fn filters(state: &State, p: Palette) -> Element<'_, Message> {
 fn log_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
     match &state.availability {
         Availability::Unavailable(reason) => {
-            return EmptyState::new("Event history needs the agent")
-                .description(format!("The event log is unavailable: {reason}."))
+            return EmptyState::new(service_needed("Events"))
+                .description(reason.clone())
                 .view(p);
         }
         Availability::Error(message) => {
@@ -165,8 +166,8 @@ fn log_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a
 
     if state.visible.is_empty() {
         let empty = if state.filter.is_active() {
-            EmptyState::new("No events match the filters").action(
-                button(text("Clear filters").size(13))
+            EmptyState::new("No events match your filters").action(
+                focus_button(p, text("Clear filters").size(13))
                     .padding([6, 12])
                     .style(p.button(ButtonKind::Ghost))
                     .on_press(Message::ClearFilters),
@@ -191,7 +192,7 @@ fn log_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a
         };
         list = list.push(
             container(
-                button(text(label).size(13))
+                focus_button(p, text(label).size(13))
                     .padding([6, 14])
                     .style(p.button(ButtonKind::Ghost))
                     .on_press_maybe((!state.loading_more).then_some(Message::LoadMore)),
@@ -282,7 +283,8 @@ fn event_row<'a>(
     .align_y(Alignment::Center);
 
     let base_alpha = if expanded { 0.08 } else { 0.0 };
-    let row_button = button(line)
+    let row_button = focus_button(p, line)
+        .ring_radius(8.0)
         .width(Length::Fill)
         .padding([8, 10])
         .on_press(Message::Open(record.id))

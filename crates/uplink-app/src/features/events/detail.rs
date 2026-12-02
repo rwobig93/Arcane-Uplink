@@ -1,6 +1,6 @@
 //! The event detail dialog: everything the service captured about one event.
 
-use iced::widget::{button, column, container, row, scrollable, space, text};
+use iced::widget::{column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 use time::UtcOffset;
 use uplink_proto::events::EventRecord;
@@ -12,6 +12,7 @@ use super::Message;
 use crate::copy::{event_kind_label, CriticalityLabels};
 use crate::format::time::{format_absolute, format_absolute_at};
 use crate::kit::badge::Badge;
+use crate::kit::focus_button::focus_button;
 use crate::kit::modal::Modal;
 use crate::kit::tooltip::Tooltip;
 use crate::shell::routing;
@@ -104,7 +105,7 @@ fn field_row<'a>(label: String, value: String, p: Palette) -> Element<'a, Messag
 }
 
 fn path_row<'a>(path: &'a str, available: bool, p: Palette) -> Element<'a, Message> {
-    let open = button(text("Open directory").size(13))
+    let open = focus_button(p, text("Open directory").size(13))
         .padding([5, 12])
         .style(p.button(ButtonKind::Primary))
         .on_press_maybe(available.then_some(Message::OpenDirectory));
@@ -113,7 +114,7 @@ fn path_row<'a>(path: &'a str, available: bool, p: Palette) -> Element<'a, Messa
     } else {
         Tooltip::new(open, "The path no longer exists on this computer.").view(p)
     };
-    let copy = button(text("Copy path").size(13))
+    let copy = focus_button(p, text("Copy path").size(13))
         .padding([5, 12])
         .style(p.button(ButtonKind::Ghost))
         .on_press(Message::CopyPath);
@@ -128,7 +129,7 @@ fn path_row<'a>(path: &'a str, available: bool, p: Palette) -> Element<'a, Messa
 }
 
 fn footer<'a>(record: &'a EventRecord, p: Palette) -> Element<'a, Message> {
-    let mut actions = row![button(text("Copy all").size(13))
+    let mut actions = row![focus_button(p, text("Copy all").size(13))
         .padding([6, 12])
         .style(p.button(ButtonKind::Ghost))
         .on_press(Message::CopyAll)]
@@ -137,7 +138,7 @@ fn footer<'a>(record: &'a EventRecord, p: Palette) -> Element<'a, Message> {
     actions = actions.push(space().width(Length::Fill));
     if let Some(route) = record.source_ref.as_ref().and_then(route_for) {
         actions = actions.push(
-            button(text(format!("Go to {}", routing::label(route))).size(13))
+            focus_button(p, text(format!("Go to {}", routing::label(route))).size(13))
                 .padding([6, 12])
                 .style(p.button(ButtonKind::Ghost))
                 .on_press(Message::GoTo(route)),
@@ -145,7 +146,7 @@ fn footer<'a>(record: &'a EventRecord, p: Palette) -> Element<'a, Message> {
     }
     actions
         .push(
-            button(text("Close").size(13))
+            focus_button(p, text("Close").size(13))
                 .padding([6, 14])
                 .style(p.button(ButtonKind::Primary))
                 .on_press(Message::CloseDetail),

@@ -1,23 +1,26 @@
 //! Rendering for the event types tab.
 
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input, toggler};
+use iced::widget::{column, container, row, scrollable, space, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 use uplink_proto::events::{
     Criticality, WatchList, DEFAULT_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS, MIN_THROUGHPUT_MBPS,
 };
 
-use super::model::{
-    criticality_help, criticality_name, curated_paths, kind_description, kind_label, list_label,
-    Row, TypeGroup,
-};
+use super::model::{curated_paths, kind_description, list_label, Row, TypeGroup};
 use super::{slot, Browse, Load, Message, Save, TypesState};
+use crate::copy::{event_kind_label, CriticalityLabels};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
+use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
 use crate::kit::tooltip::Tooltip;
 use crate::theme::{ButtonKind, Palette};
 
-const LEVELS: [Criticality; 3] = [Criticality::Log, Criticality::Event, Criticality::Alert];
+const PATH_PLACEHOLDER: &str = if cfg!(windows) {
+    "Full path, for example C:\\Users\\..."
+} else {
+    "Full path, for example /home/..."
+};
 
 fn tone(criticality: Criticality) -> Tone {
     match criticality {
@@ -37,7 +40,7 @@ pub fn tab(state: &TypesState, p: Palette) -> Element<'_, Message> {
         body = body.push(
             Panel::new(
                 text(format!(
-                    "Settings cannot be changed right now ({reason}). The defaults are shown."
+                    "Settings cannot be changed right now. {reason} The defaults are shown."
                 ))
                 .size(13)
                 .color(p.warning),
@@ -68,18 +71,18 @@ pub fn tab(state: &TypesState, p: Palette) -> Element<'_, Message> {
 
 fn levels_panel(p: Palette) -> Element<'static, Message> {
     let mut legend = column![].spacing(6);
-    for level in LEVELS {
+    for level in CriticalityLabels::ALL {
         let badge = Tooltip::new(
-            Badge::new(criticality_name(level))
+            Badge::new(CriticalityLabels::name(level))
                 .tone(tone(level))
                 .view(p),
-            criticality_help(level),
+            CriticalityLabels::help(level),
         )
         .view(p);
         legend = legend.push(
             row![
                 badge,
-                text(criticality_help(level))
+                text(CriticalityLabels::help(level))
                     .size(13)
                     .color(p.text_secondary)
             ]
@@ -87,7 +90,9 @@ fn levels_panel(p: Palette) -> Element<'static, Message> {
             .align_y(Alignment::Center),
         );
     }
-    Panel::new(legend).title("Criticality").view(p)
+    Panel::new(legend)
+        .title("How important is each event?")
+        .view(p)
 }
 
 fn save_status(state: &TypesState, p: Palette) -> Element<'_, Message> {
@@ -95,7 +100,7 @@ fn save_status(state: &TypesState, p: Palette) -> Element<'_, Message> {
         Save::Idle => space().into(),
         Save::Pending | Save::Saving => text("Saving...").size(12).color(p.text_muted).into(),
         Save::Saved => text("Saved").size(12).color(p.success).into(),
-        Save::Failed(error) => text(format!("Not saved: {error}"))
+        Save::Failed(error) => text(format!("Not saved. {error}"))
             .size(12)
             .color(p.danger)
             .into(),
@@ -116,7 +121,7 @@ fn denied_notice() -> &'static str {
 }
 
 fn toolbar(state: &TypesState, p: Palette) -> Element<'_, Message> {
-    let reset = button(text("Reset all types to default").size(12))
+    let reset = focus_button(p, text("Reset all to defaults").size(12))
         .padding([4, 10])
         .style(p.button(ButtonKind::Ghost))
         .on_press_maybe(
@@ -142,11 +147,13 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
         .style(p.toggler());
 
     let mut labels = column![
-        text(kind_label(&kind)).size(14).color(if setting.enabled {
-            p.text
-        } else {
-            p.text_muted
-        }),
+        text(event_kind_label(&kind))
+            .size(14)
+            .color(if setting.enabled {
+                p.text
+            } else {
+                p.text_muted
+            }),
         text(kind_description(&kind))
             .size(12)
             .color(p.text_secondary),
@@ -155,17 +162,17 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
     .width(Length::Fill);
     if setting.enabled && setting.criticality == Criticality::Alert {
         labels = labels.push(
-            text("Alert rules you created still fire on their own; this raises a separate alert.")
+            text("Your own alert rules still work separately; this adds an extra alert.")
                 .size(12)
                 .color(p.warning),
         );
     }
 
     let mut levels = row![].spacing(4).align_y(Alignment::Center);
-    for level in LEVELS {
+    for level in CriticalityLabels::ALL {
         let selected = setting.criticality == level;
         let kind_for_level = kind.clone();
-        let chip = button(text(criticality_name(level)).size(12))
+        let chip = focus_button(p, text(CriticalityLabels::name(level)).size(12))
             .padding([3, 10])
             .style(p.button(if selected {
                 ButtonKind::Primary
@@ -175,21 +182,20 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
             .on_press_maybe(
                 (editable && !selected).then_some(Message::Level(kind_for_level, level)),
             );
-        levels = levels.push(Tooltip::new(chip, criticality_help(level)).view(p));
+        levels = levels.push(Tooltip::new(chip, CriticalityLabels::help(level)).view(p));
     }
 
-    let default_note = text(format!(
-        "Default: {}{}",
-        if row_data.default.enabled {
-            ""
-        } else {
-            "off, "
-        },
-        criticality_name(row_data.default.criticality)
-    ))
+    let default_note = text(if row_data.default.enabled {
+        format!(
+            "Default: {}",
+            CriticalityLabels::name(row_data.default.criticality)
+        )
+    } else {
+        "Default: off".to_owned()
+    })
     .size(12)
     .color(p.text_muted);
-    let reset = button(text("Reset").size(12))
+    let reset = focus_button(p, text("Reset to default").size(12))
         .padding([3, 10])
         .style(p.button(ButtonKind::Ghost))
         .on_press_maybe(
@@ -215,7 +221,7 @@ fn throughput_threshold(state: &TypesState, editable: bool, p: Palette) -> Eleme
         .padding([6, 10])
         .width(120)
         .style(p.text_input());
-    let reset = button(text("Reset").size(12))
+    let reset = focus_button(p, text("Reset to default").size(12))
         .padding([5, 10])
         .style(p.button(ButtonKind::Ghost))
         .on_press_maybe(
@@ -241,8 +247,7 @@ fn throughput_threshold(state: &TypesState, editable: bool, p: Palette) -> Eleme
 }
 
 fn system_files(state: &TypesState, editable: bool, p: Palette) -> Element<'_, Message> {
-    let mut curated =
-        column![text("Always watched on this system").size(13).color(p.text),].spacing(2);
+    let mut curated = column![text("Always watched").size(13).color(p.text),].spacing(2);
     for name in curated_paths() {
         curated = curated.push(text(*name).size(12).color(p.text_secondary));
     }
@@ -280,7 +285,7 @@ fn path_list<'a>(
         entries = entries.push(
             row![
                 text(path).size(13).color(p.text).width(Length::Fill),
-                button(text("Remove").size(12))
+                focus_button(p, text("Remove").size(12))
                     .padding([2, 8])
                     .style(p.button(ButtonKind::Ghost))
                     .on_press_maybe(editable.then_some(Message::Remove(list, index))),
@@ -290,7 +295,7 @@ fn path_list<'a>(
         );
     }
 
-    let input = text_input("Absolute path", &state.inputs[slot(list)])
+    let input = text_input(PATH_PLACEHOLDER, &state.inputs[slot(list)])
         .on_input_maybe(editable.then_some(move |value| Message::Input(list, value)))
         .on_submit_maybe(editable.then_some(Message::Add(list)))
         .size(13)
@@ -298,7 +303,7 @@ fn path_list<'a>(
         .width(Length::Fill)
         .style(p.text_input());
     let action = |label: &'static str, message: Message| {
-        button(text(label).size(12))
+        focus_button(p, text(label).size(12))
             .padding([5, 10])
             .style(p.button(ButtonKind::Ghost))
             .on_press_maybe(editable.then_some(message))
@@ -306,8 +311,8 @@ fn path_list<'a>(
     let controls = row![
         input,
         action("Add", Message::Add(list)),
-        action("File...", Message::Browse(list, Browse::File)),
-        action("Folder...", Message::Browse(list, Browse::Folder)),
+        action("Choose file...", Message::Browse(list, Browse::File)),
+        action("Choose folder...", Message::Browse(list, Browse::Folder)),
     ]
     .spacing(6)
     .align_y(Alignment::Center);

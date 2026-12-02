@@ -18,22 +18,20 @@ pub const PAGE_SIZE: u32 = 200;
 pub enum KindGroup {
     Network,
     Installs,
-    Agent,
+    Updates,
     SystemFiles,
     Devices,
-    Hardware,
     Reachability,
     Alerts,
 }
 
 impl KindGroup {
-    pub const ALL: [KindGroup; 8] = [
+    pub const ALL: [KindGroup; 7] = [
         KindGroup::Network,
         KindGroup::Installs,
-        KindGroup::Agent,
+        KindGroup::Updates,
         KindGroup::SystemFiles,
         KindGroup::Devices,
-        KindGroup::Hardware,
         KindGroup::Reachability,
         KindGroup::Alerts,
     ];
@@ -42,10 +40,9 @@ impl KindGroup {
         match self {
             KindGroup::Network => "Network",
             KindGroup::Installs => "Installs",
-            KindGroup::Agent => "Agent",
+            KindGroup::Updates => "Updates",
             KindGroup::SystemFiles => "System files",
-            KindGroup::Devices => "Devices",
-            KindGroup::Hardware => "Hardware",
+            KindGroup::Devices => "Devices and hardware",
             KindGroup::Reachability => "Reachability",
             KindGroup::Alerts => "Alerts",
         }
@@ -59,10 +56,11 @@ impl KindGroup {
             | EventKind::InstallUpdated
             | EventKind::InstallRemoved
             | EventKind::InstallFailed => KindGroup::Installs,
-            EventKind::AgentUpdateAvailable | EventKind::AgentVersionChanged => KindGroup::Agent,
+            EventKind::AgentUpdateAvailable | EventKind::AgentVersionChanged => KindGroup::Updates,
             EventKind::SystemFileChanged => KindGroup::SystemFiles,
-            EventKind::DeviceAdded | EventKind::DeviceRemoved => KindGroup::Devices,
-            EventKind::HardwareChanged(_) => KindGroup::Hardware,
+            EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_) => {
+                KindGroup::Devices
+            }
             EventKind::ReachabilityIncident => KindGroup::Reachability,
             EventKind::AlertFired => KindGroup::Alerts,
             EventKind::Other(_) => return None,
@@ -437,13 +435,30 @@ mod tests {
     }
 
     #[test]
+    fn filter_groups_match_the_types_tab() {
+        let labels: Vec<_> = KindGroup::ALL.into_iter().map(KindGroup::label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Network",
+                "Installs",
+                "Updates",
+                "System files",
+                "Devices and hardware",
+                "Reachability",
+                "Alerts",
+            ]
+        );
+    }
+
+    #[test]
     fn server_query_carries_the_filter() {
         let mut filter = EventFilter::default();
-        filter.toggle_group(KindGroup::Hardware);
+        filter.toggle_group(KindGroup::Devices);
         filter.min_criticality = Some(Criticality::Event);
         filter.unread_only = true;
         let query = filter.query(TimeRange::new(0, 10), Some(9));
-        assert_eq!(query.kinds.len(), HardwareClass::ALL.len());
+        assert_eq!(query.kinds.len(), HardwareClass::ALL.len() + 2);
         assert_eq!(query.min_criticality, Some(Criticality::Event));
         assert!(query.unread_only);
         assert_eq!(query.before_id, Some(9));

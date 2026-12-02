@@ -1,9 +1,8 @@
 //! Pure model of the event type settings: grouped rows and the editable draft.
 
 use uplink_proto::events::{
-    Criticality, EventKind, EventSettings, EventSettingsError, HardwareClass, KindSetting,
-    PathStyle, ThroughputWatch, WatchList, MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS,
-    MIN_THROUGHPUT_MBPS,
+    Criticality, EventKind, EventSettings, EventSettingsError, KindSetting, PathProblem, PathStyle,
+    ThroughputWatch, WatchList, MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
 };
 
 /// Section of the settings list.
@@ -60,41 +59,10 @@ impl TypeGroup {
     }
 }
 
-/// What the user sees for one event kind.
-pub fn kind_label(kind: &EventKind) -> String {
-    match kind {
-        EventKind::NetworkFirstSeen => "App seen on the network for the first time".into(),
-        EventKind::NetworkThroughput => "High network throughput".into(),
-        EventKind::InstallAdded => "Install added".into(),
-        EventKind::InstallUpdated => "Install updated".into(),
-        EventKind::InstallRemoved => "Install removed".into(),
-        EventKind::InstallFailed => "Install failed".into(),
-        EventKind::AgentUpdateAvailable => "Agent update available".into(),
-        EventKind::AgentVersionChanged => "Agent version changed".into(),
-        EventKind::SystemFileChanged => "System file changed".into(),
-        EventKind::DeviceAdded => "Device added".into(),
-        EventKind::DeviceRemoved => "Device removed".into(),
-        EventKind::HardwareChanged(class) => format!("Hardware changed: {}", class_label(*class)),
-        EventKind::ReachabilityIncident => "Reachability incident".into(),
-        EventKind::AlertFired => "Alert fired".into(),
-        EventKind::Other(id) => id.clone(),
-    }
-}
-
-fn class_label(class: HardwareClass) -> &'static str {
-    match class {
-        HardwareClass::Gpu => "GPU",
-        HardwareClass::Disk => "disk",
-        HardwareClass::Nic => "network adapter",
-        HardwareClass::Monitor => "monitor",
-        HardwareClass::Ram => "memory",
-    }
-}
-
 /// One-line explanation shown under a row's label.
 pub fn kind_description(kind: &EventKind) -> &'static str {
     match kind {
-        EventKind::NetworkFirstSeen => "A program makes its first network connection",
+        EventKind::NetworkFirstSeen => "An app makes its first network connection",
         EventKind::NetworkThroughput => {
             "An app's combined upload and download speed is above the threshold"
         }
@@ -102,33 +70,15 @@ pub fn kind_description(kind: &EventKind) -> &'static str {
         EventKind::InstallUpdated => "An installed program changes version",
         EventKind::InstallRemoved => "A program or package disappears",
         EventKind::InstallFailed => "An install or update does not complete",
-        EventKind::AgentUpdateAvailable => "A newer agent version can be installed",
-        EventKind::AgentVersionChanged => "The agent was updated or rolled back",
+        EventKind::AgentUpdateAvailable => "A newer version of Arcane Uplink can be installed",
+        EventKind::AgentVersionChanged => "Arcane Uplink was updated or rolled back",
         EventKind::SystemFileChanged => "A watched system file or folder changes",
-        EventKind::DeviceAdded => "A device is plugged in",
-        EventKind::DeviceRemoved => "A device is unplugged",
-        EventKind::HardwareChanged(_) => "The hardware of this class changes",
+        EventKind::DeviceAdded => "A device is connected",
+        EventKind::DeviceRemoved => "A device is disconnected",
+        EventKind::HardwareChanged(_) => "The hardware of this type changes",
         EventKind::ReachabilityIncident => "A monitored target becomes unreachable",
-        EventKind::AlertFired => "One of your alert rules fires",
-        EventKind::Other(_) => "Reported by a newer agent",
-    }
-}
-
-pub fn criticality_name(criticality: Criticality) -> &'static str {
-    match criticality {
-        Criticality::Log => "Log",
-        Criticality::Event => "Event",
-        Criticality::Alert => "Alert",
-    }
-}
-
-pub fn criticality_help(criticality: Criticality) -> &'static str {
-    match criticality {
-        Criticality::Log => "Recorded in the log only.",
-        Criticality::Event => "Recorded, counted as unread and shown as a desktop notification.",
-        Criticality::Alert => {
-            "Recorded, counted as unread and raised as an alert through your alert channels."
-        }
+        EventKind::AlertFired => "One of your alert rules raises an alert",
+        EventKind::Other(_) => "Reported by a newer version of the Arcane Uplink service",
     }
 }
 
@@ -170,7 +120,7 @@ pub fn curated_paths() -> &'static [&'static str] {
     if cfg!(windows) {
         &[
             "Hosts file",
-            "Kernel drivers (a .sys file appearing or disappearing)",
+            "Kernel drivers (.sys files added or removed)",
             "Scheduled tasks",
             "Startup folder for all users",
         ]
@@ -193,8 +143,8 @@ pub fn curated_paths() -> &'static [&'static str] {
 
 pub fn list_label(list: WatchList) -> &'static str {
     match list {
-        WatchList::ExtraPaths => "Extra watch paths",
-        WatchList::IgnorePaths => "Ignore paths",
+        WatchList::ExtraPaths => "Extra files and folders to watch",
+        WatchList::IgnorePaths => "Files and folders to ignore",
     }
 }
 
@@ -275,10 +225,10 @@ impl Draft {
     ) -> Result<(), String> {
         let entry = raw.trim();
         if self.paths(list).iter().any(|existing| existing == entry) {
-            return Err("This path is already in the list".into());
+            return Err("That path is already in the list.".into());
         }
         if self.paths(list).len() >= MAX_WATCH_PATHS {
-            return Err(format!("At most {MAX_WATCH_PATHS} paths are allowed"));
+            return Err(format!("You can add up to {MAX_WATCH_PATHS} paths."));
         }
         // Checked on its own so a problem elsewhere in the lists is not blamed on this input.
         let mut alone = EventSettings {
@@ -293,7 +243,12 @@ impl Draft {
         match alone.validate_for(style) {
             Ok(()) => {}
             Err(EventSettingsError::InvalidEntry { problem, .. }) => {
-                return Err(format!("This path {problem}"));
+                return Err(match problem {
+                    PathProblem::NotAbsolute => {
+                        "Enter the full path, starting from the drive letter or /.".to_owned()
+                    }
+                    other => format!("This path {other}."),
+                });
             }
             Err(error) => {
                 return Err(error_message(&error));
@@ -437,6 +392,22 @@ mod tests {
         assert!(draft.paths(WatchList::ExtraPaths).is_empty());
         assert!(unix(&mut draft, WatchList::ExtraPaths, " /etc/hosts ").is_ok());
         assert_eq!(draft.paths(WatchList::ExtraPaths), ["/etc/hosts"]);
+    }
+
+    #[test]
+    fn path_messages_are_plain_sentences() {
+        let mut draft = Draft::default();
+        assert_eq!(
+            unix(&mut draft, WatchList::ExtraPaths, "etc/hosts"),
+            Err("Enter the full path, starting from the drive letter or /.".to_owned())
+        );
+        unix(&mut draft, WatchList::ExtraPaths, "/etc/hosts").unwrap();
+        assert_eq!(
+            unix(&mut draft, WatchList::ExtraPaths, "/etc/hosts"),
+            Err("That path is already in the list.".to_owned())
+        );
+        let message = unix(&mut draft, WatchList::ExtraPaths, "/a b").unwrap_err();
+        assert_eq!(message, "This path contains an invalid character.");
     }
 
     #[test]
