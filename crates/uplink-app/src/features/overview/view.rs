@@ -12,6 +12,7 @@ use crate::features::alerts::format::{format_date_time, severity_label, severity
 use crate::features::Route;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
+use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
 use crate::kit::skeleton::Skeleton;
 use crate::shell::ctx::ViewCtx;
@@ -31,7 +32,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     .spacing(12);
 
     let body = column![
-        text("Overview").size(24).color(p.text),
+        text("Overview").size(22).color(p.text),
         column![first, second].spacing(12),
         alerts_panel(state, p, ctx),
         installs_panel(state, p, ctx),
@@ -42,7 +43,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
 }
 
 fn link<'a>(label: &'static str, route: Route, p: Palette) -> Element<'a, Message> {
-    button(text(label).size(13))
+    focus_button(p, text(label).size(13))
         .padding(0)
         .on_press(Message::Open(route))
         .style(move |_, status| button::Style {
@@ -124,7 +125,7 @@ fn alerts_panel<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, 
     );
     Panel::new(content)
         .title("Recent alerts")
-        .footer(link("Go to Alerts", Route::Alerts, p))
+        .footer(link("View all alerts", Route::Alerts, p))
         .view(p)
 }
 
@@ -156,6 +157,6 @@ fn installs_panel<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a
     );
     Panel::new(content)
         .title("Recent installs")
-        .footer(link("Go to Installs", Route::Installs, p))
+        .footer(link("View all installs", Route::Installs, p))
         .view(p)
 }

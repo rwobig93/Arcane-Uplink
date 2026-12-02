@@ -114,9 +114,13 @@ impl StripBody {
         let p = *palette;
         let clock = *clock;
         if self.tiles.is_empty() {
-            return container(text("No tiles selected.").size(12).color(p.text_muted))
-                .center(Length::Fill)
-                .into();
+            return container(
+                text("Nothing selected. Open the Items list and pick what to show.")
+                    .size(12)
+                    .color(p.text_muted),
+            )
+            .center(Length::Fill)
+            .into();
         }
         let size = self.spec.size;
         match self.spec.direction {

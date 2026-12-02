@@ -63,16 +63,16 @@ impl<T> Feed<T> {
         self.loading = false;
     }
 
-    /// Why the value is unknown: the degraded reason, the failure, "loading" or "no data yet".
+    /// Why the value is unknown: the degraded reason, the failure, "Loading..." or "No data yet".
     pub fn unknown_reason(&self) -> String {
         if let Some(reason) = &self.degraded {
             reason.clone()
         } else if let Some(error) = &self.error {
-            format!("error: {error}")
+            format!("Could not load ({error})")
         } else if self.loading {
-            "loading live data".into()
+            "Loading...".into()
         } else {
-            "no data yet".into()
+            "No data yet".into()
         }
     }
 }
@@ -187,16 +187,16 @@ pub fn selected_disk<'a>(
     crate::features::resources::live::metrics::selected_disk(snapshot, overview_disk)
 }
 
-/// I/O busy share of the selected disk (not how full it is).
+/// Activity share of the selected disk (not how full it is).
 pub fn disk_tile(feed: &Feed<ResourceSnapshot>, overview_disk: Option<&str>) -> TileView {
     let Some(snapshot) = &feed.data else {
         return TileView::unknown(feed.unknown_reason(), feed.loading);
     };
     let Some(disk) = selected_disk(snapshot, overview_disk) else {
-        return TileView::unknown("no matching disk reported".into(), false);
+        return TileView::unknown("Chosen disk not found - check Settings".into(), false);
     };
     let Some(busy) = disk.busy_pct else {
-        return TileView::unknown("disk activity not reported yet".into(), false);
+        return TileView::unknown("Disk activity not available yet".into(), false);
     };
     let label = disk
         .mount_point
@@ -204,7 +204,7 @@ pub fn disk_tile(feed: &Feed<ResourceSnapshot>, overview_disk: Option<&str>) -> 
         .filter(|mount| !mount.is_empty())
         .unwrap_or_else(|| disk.name.clone());
     TileView::known(percent_text(busy), percent_tone(busy), busy)
-        .with_detail(format!("{label} I/O busy"))
+        .with_detail(format!("{label} activity"))
 }
 
 /// How full the selected disk is: used share as the value, used and total size as the detail.
@@ -213,10 +213,10 @@ pub fn disk_space_tile(feed: &Feed<ResourceSnapshot>, overview_disk: Option<&str
         return TileView::unknown(feed.unknown_reason(), feed.loading);
     };
     let Some(disk) = selected_disk(snapshot, overview_disk) else {
-        return TileView::unknown("no matching disk reported".into(), false);
+        return TileView::unknown("Chosen disk not found - check Settings".into(), false);
     };
     if disk.total_bytes == 0 {
-        return TileView::unknown("disk size not reported".into(), false);
+        return TileView::unknown("Disk size not available".into(), false);
     }
     let pct = (disk.used_bytes as f64 / disk.total_bytes as f64 * 100.0).clamp(0.0, 100.0);
     let label = disk
@@ -249,7 +249,10 @@ pub fn network_tile(feed: &Feed<LiveView>, unit: NetworkRateUnit) -> TileView {
     let up = sum_direction(&live.apps, |app| app.tx_bps);
     let down = sum_direction(&live.apps, |app| app.rx_bps);
     let (Some(up), Some(down)) = (up, down) else {
-        return TileView::unknown("throughput not reported in this mode".into(), false);
+        return TileView::unknown(
+            "Network speed needs the Arcane Uplink service".into(),
+            false,
+        );
     };
     let rate = |value: f64| format_network_rate(Some(value), unit);
     TileView::known(rate(up + down), Tone::Info, up + down).with_detail(format!(
@@ -419,10 +422,13 @@ mod tests {
     #[test]
     fn cpu_tile_is_unknown_with_the_degraded_reason() {
         let mut feed: Feed<ResourceSnapshot> = Feed::default();
-        feed.degrade("no privileged agent");
+        feed.degrade("The Arcane Uplink service is not running");
         let tile = cpu_tile(&feed);
         assert_eq!(tile.value, None);
-        assert_eq!(tile.reason.as_deref(), Some("no privileged agent"));
+        assert_eq!(
+            tile.reason.as_deref(),
+            Some("The Arcane Uplink service is not running")
+        );
         assert_eq!(tile.reading, None);
     }
 
@@ -448,7 +454,7 @@ mod tests {
         feed.data = None;
         let tile = memory_tile(&feed);
         assert_eq!(tile.value, None);
-        assert_eq!(tile.reason.as_deref(), Some("loading live data"));
+        assert_eq!(tile.reason.as_deref(), Some("Loading..."));
 
         let zero_total = Feed::with_data(snapshot(0.0, MemoryStats::default()));
         assert_eq!(memory_tile(&zero_total).value, None);
@@ -490,7 +496,7 @@ mod tests {
         let feed: Feed<LiveView> = Feed::default();
         let tile = network_tile(&feed, NetworkRateUnit::Bits);
         assert_eq!(tile.value, None);
-        assert_eq!(tile.reason.as_deref(), Some("loading live data"));
+        assert_eq!(tile.reason.as_deref(), Some("Loading..."));
         assert!(tile.loading);
     }
 
@@ -522,14 +528,14 @@ mod tests {
     }
 
     #[test]
-    fn reachability_tile_is_unknown_without_the_agent() {
+    fn reachability_tile_is_unknown_without_the_service() {
         let mut feed: Feed<Vec<TargetStatus>> = Feed::default();
-        feed.degrade("reachability targets are managed by the agent");
+        feed.degrade("Targets need the Arcane Uplink service");
         let tile = reachability_tile(&feed);
         assert_eq!(tile.value, None);
         assert_eq!(
             tile.reason.as_deref(),
-            Some("reachability targets are managed by the agent")
+            Some("Targets need the Arcane Uplink service")
         );
     }
 
@@ -543,7 +549,7 @@ mod tests {
         let feed = Feed::with_data(data);
         assert_eq!(
             disk_tile(&feed, None).detail.as_deref(),
-            Some("C:\\ I/O busy")
+            Some("C:\\ activity")
         );
         let chosen = disk_tile(&feed, Some("D:\\"));
         assert_eq!(chosen.value.as_deref(), Some("80%"));

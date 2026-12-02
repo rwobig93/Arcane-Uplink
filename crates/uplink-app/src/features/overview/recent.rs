@@ -17,9 +17,9 @@ pub fn take_recent_alerts(alerts: &[AlertRecord], limit: usize) -> &[AlertRecord
 pub fn install_kind_label(kind: &InstallEventKind) -> &'static str {
     match kind {
         InstallEventKind::Installed => "Installed",
-        InstallEventKind::Uninstalled => "Uninstalled",
+        InstallEventKind::Uninstalled => "Removed",
         InstallEventKind::Updated { .. } => "Updated",
-        InstallEventKind::Failed { .. } => "Failed",
+        InstallEventKind::Failed { .. } => "Install failed",
     }
 }
 
@@ -92,7 +92,7 @@ mod tests {
         );
         assert_eq!(
             install_kind_label(&InstallEventKind::Failed { reason: "x".into() }),
-            "Failed"
+            "Install failed"
         );
     }
 }

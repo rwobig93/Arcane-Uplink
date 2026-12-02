@@ -338,8 +338,10 @@ impl Runtime {
                     "widget: 'widget-{id}' could not go on the desktop layer: {reason}"
                 ));
                 ctx.toast(
-                    ToastOptions::new(format!("Widget kept as a normal window: {reason}"))
-                        .tone(Tone::Warning),
+                    ToastOptions::new(format!(
+                        "This widget shows as a normal window because {reason}."
+                    ))
+                    .tone(Tone::Warning),
                 );
                 self.handle.manager().layer_failed(&id, &reason);
                 match self.windows.get_mut(&id) {

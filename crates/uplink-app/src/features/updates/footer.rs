@@ -1,10 +1,12 @@
 //! Sidebar footer: offers the update, then follows the agent-driven install.
 
-use iced::widget::{button, column, progress_bar, space, text};
+use iced::widget::{column, progress_bar, space, text};
 use iced::{Element, Length};
 use uplink_proto::updates::{InstallState, UpdateStatus};
 
 use super::{Message, State};
+use crate::kit::focus_button::focus_button;
+use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::ButtonKind;
 
@@ -70,19 +72,19 @@ pub fn view<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         FooterState::Hidden => {}
         FooterState::Available { version } => {
             let caption = if state.install_pending {
-                "Starting...".to_owned()
+                "Preparing...".to_owned()
             } else if collapsed {
                 "\u{2191}".to_owned()
             } else {
                 label
             };
-            let mut action = button(text(caption).size(13).center())
+            let action = focus_button(p, text(caption).size(13).center())
                 .width(Length::Fill)
                 .padding([6, 10])
-                .style(p.button(ButtonKind::Primary));
-            if !state.install_pending {
-                action = action.on_press(Message::Install(version.clone()));
-            }
+                .style(p.button(ButtonKind::Primary))
+                .on_press_maybe(
+                    (!state.install_pending).then(|| Message::Install(version.clone())),
+                );
             body = body.push(action);
             if let Some(error) = &state.install_error {
                 body = body.push(text(error.clone()).size(11).color(p.danger));
@@ -101,23 +103,26 @@ pub fn view<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         FooterState::Failed { version, reason } => {
             if !collapsed {
                 body = body.push(
-                    text(format!("Update to v{version} failed: {reason}"))
+                    text(format!("Update to v{version} failed. {reason} Try again."))
                         .size(11)
                         .color(p.danger),
                 );
             }
-            let mut retry = button(
+            let retry = focus_button(
+                p,
                 text(if collapsed { "!" } else { "Retry" })
                     .size(13)
                     .center(),
             )
             .width(Length::Fill)
             .padding([6, 10])
-            .style(p.button(ButtonKind::Ghost));
-            if !state.install_pending {
-                retry = retry.on_press(Message::Install(version.clone()));
-            }
-            body = body.push(retry);
+            .style(p.button(ButtonKind::Ghost))
+            .on_press_maybe((!state.install_pending).then(|| Message::Install(version.clone())));
+            body = body.push(if collapsed {
+                Tooltip::new(retry, "Retry update").view(p)
+            } else {
+                retry.into()
+            });
             if let Some(error) = &state.install_error {
                 body = body.push(text(error.clone()).size(11).color(p.danger));
             }

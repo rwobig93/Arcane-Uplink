@@ -128,7 +128,7 @@ impl GaugesBody {
     pub fn view<'a, M: 'a>(&'a self, palette: &Palette, clock: &MotionClock) -> Element<'a, M> {
         if self.gauges.is_empty() {
             return container(
-                text("No gauges selected.")
+                text("Nothing selected. Open the Items list and pick what to show.")
                     .size(12)
                     .color(palette.text_muted),
             )

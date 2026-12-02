@@ -75,7 +75,7 @@ impl Tile {
                 value: None,
                 detail: None,
                 tone: Tone::Neutral,
-                reason: Some("loading live data".into()),
+                reason: Some("Loading...".into()),
                 loading: true,
                 reading: None,
             },

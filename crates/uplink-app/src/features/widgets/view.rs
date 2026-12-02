@@ -3,7 +3,7 @@
 use std::fmt;
 
 use iced::widget::{
-    button, column, container, mouse_area, pick_list, row, scrollable, text, toggler, Column,
+    column, container, mouse_area, pick_list, row, scrollable, text, toggler, Column,
 };
 use iced::{Alignment, Element, Length};
 use uplink_host::widgets::{WidgetMode, WidgetView};
@@ -13,6 +13,7 @@ use super::{Message, State, TileEdit};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::disclosure::Disclosure;
 use crate::kit::empty_state::EmptyState;
+use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
@@ -30,7 +31,7 @@ impl fmt::Display for KindChoice {
 
 pub fn page<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
-    let mut content = column![text("Widgets").size(24)].spacing(14);
+    let mut content = column![text("Widgets").size(22).color(p.text)].spacing(14);
     if let Some(error) = &state.error {
         content = content.push(text(error.clone()).size(13).color(p.danger));
     }
@@ -54,7 +55,7 @@ fn small_button<'a>(
     kind: ButtonKind,
     p: Palette,
 ) -> Element<'a, Message> {
-    button(text(label.to_owned()).size(13))
+    focus_button(p, text(label.to_owned()).size(13))
         .padding([5, 12])
         .on_press_maybe(message)
         .style(p.button(kind))
@@ -101,13 +102,13 @@ fn add_section<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     .menu_style(p.menu());
     let body = column![
         row![
-            text("Type").size(13).color(p.text_secondary),
+            text("Layout").size(13).color(p.text_secondary),
             picker,
             small_button("Add widget", Some(Message::Add), ButtonKind::Primary, p),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
-        row![text("Mode").size(13).color(p.text_secondary)]
+        row![text("Window behavior").size(13).color(p.text_secondary)]
             .push(mode_select(
                 state.add_mode,
                 ModeChoices(&state.overview.modes),
@@ -169,7 +170,7 @@ fn widget_item<'a>(
     let id = widget.id.clone();
     item = item.push(
         row![
-            text("Mode").size(13).color(p.text_secondary),
+            text("Window behavior").size(13).color(p.text_secondary),
             mode_select(
                 widget.mode,
                 ModeChoices(&state.overview.modes),
@@ -217,7 +218,7 @@ fn click_through_toggle<'a>(widget: &WidgetView, p: Palette) -> Element<'a, Mess
             .style(p.toggler())
             .on_toggle(move |enabled| Message::SetClickThrough(id.clone(), enabled)),
         hint(
-            "Click-through. Right-click stops working on the widget while this is on",
+            "Right-click stops working on the widget while this is on",
             p
         ),
     ]
@@ -244,8 +245,8 @@ fn tile_editor<'a>(
             .spacing(8)
             .align_y(Alignment::Center);
         for (option, label) in [
-            (ChartScale::Absolute, "Fixed 0-100%"),
-            (ChartScale::Dynamic, "Auto-scale"),
+            (ChartScale::Absolute, "Fixed (0-100%)"),
+            (ChartScale::Dynamic, "Automatic"),
         ] {
             scale_row = scale_row.push(small_button(
                 label,
@@ -333,7 +334,7 @@ fn tile_editor<'a>(
     }
 
     if !editor.addable.is_empty() {
-        let mut addable = column![hint("Available tiles", p)].spacing(4);
+        let mut addable = column![hint("Items you can add", p)].spacing(4);
         for tile in &editor.addable {
             addable = addable.push(
                 toggler(false)
@@ -350,7 +351,7 @@ fn tile_editor<'a>(
         body = body.push(addable);
     }
 
-    Some(Disclosure::new("Tiles", open, Message::ToggleTiles(id), body).view(p))
+    Some(Disclosure::new("Items to show", open, Message::ToggleTiles(id), body).view(p))
 }
 
 fn keep_open_section<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
@@ -362,20 +363,20 @@ fn keep_open_section<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
             .style(p.toggler())
             .on_toggle(Message::KeepOpen),
         hint(
-            "Closing the main window quits the app unless Settings > OS > Close button minimizes \
-             to tray is on. When off, widgets hide with the main window and come back when it is \
-             shown",
+            "Widgets stay open after you close the window only when \"Closing the window keeps \
+             Arcane Uplink running in the tray\" is on (Settings > OS). When this is off, \
+             widgets hide with the main window and come back when it is shown",
             p,
         ),
     ]
     .spacing(8);
     if state.overview.hidden {
         body = body.push(hint(
-            "Widgets are hidden from the tray menu (Show widgets)",
+            "Widgets are hidden. Choose Show widgets in the tray menu to bring them back",
             p,
         ));
     }
-    Panel::new(body).title("Behaviour").view(p)
+    Panel::new(body).title("Behavior").view(p)
 }
 
 fn budget_section<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {

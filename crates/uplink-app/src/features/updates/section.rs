@@ -1,11 +1,12 @@
 //! Settings > Updates: version and check status, install, and the automatic-update form.
 
-use iced::widget::{button, column, row, space, text, text_input, toggler};
+use iced::widget::{column, row, space, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 
 use super::validation::{validate_interval_input, validate_time_input};
 use super::{FooterState, Message, State};
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::form::action_button;
 use crate::kit::last_updated::format_absolute;
 use crate::kit::panel::Panel;
 use crate::shell::ctx::ViewCtx;
@@ -20,7 +21,7 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     {
         return Panel::new(
             text(format!(
-                "Connect to the agent to view or change update settings ({reason})."
+                "Connect to the Arcane Uplink service to view or change update settings ({reason})."
             ))
             .size(13)
             .color(p.text_secondary),
@@ -37,19 +38,16 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .and_then(|ms| u64::try_from(ms).ok())
         .map_or_else(|| "-".to_owned(), format_absolute);
 
-    let mut check = button(
-        text(if state.check_pending {
+    let check = action_button(
+        p,
+        if state.check_pending {
             "Checking..."
         } else {
             "Check now"
-        })
-        .size(13),
-    )
-    .padding([6, 12])
-    .style(p.button(ButtonKind::Ghost));
-    if !state.check_pending {
-        check = check.on_press(Message::CheckNow);
-    }
+        },
+        ButtonKind::Ghost,
+        (!state.check_pending).then_some(Message::CheckNow),
+    );
 
     let mut body = column![
         text(format!("Current version: {current}")).size(13),
@@ -66,7 +64,7 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
 
     if let Some(error) = state.status.as_ref().and_then(|s| s.error.as_ref()) {
         body = body.push(
-            text(format!("Last check failed: {error}"))
+            text(format!("The last update check failed. {error}"))
                 .size(12)
                 .color(p.danger),
         );
@@ -122,30 +120,26 @@ fn release_block<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
             } else {
                 "Install update"
             };
-            let mut install = button(
-                text(if state.install_pending {
-                    "Starting..."
+            actions = actions.push(action_button(
+                p,
+                if state.install_pending {
+                    "Preparing..."
                 } else {
                     label
-                })
-                .size(13),
-            )
-            .padding([6, 12])
-            .style(p.button(ButtonKind::Primary));
-            if !busy {
-                install = install.on_press(Message::Install(latest.version.clone()));
-            }
-            actions = actions.push(install);
+                },
+                ButtonKind::Primary,
+                (!busy).then(|| Message::Install(latest.version.clone())),
+            ));
         }
         _ => {}
     }
     if !latest.release_page_url.is_empty() {
-        actions = actions.push(
-            button(text("Release page").size(13))
-                .padding([6, 12])
-                .style(p.button(ButtonKind::Ghost))
-                .on_press(Message::OpenReleasePage(latest.release_page_url.clone())),
-        );
+        actions = actions.push(action_button(
+            p,
+            "What's new",
+            ButtonKind::Ghost,
+            Some(Message::OpenReleasePage(latest.release_page_url.clone())),
+        ));
     }
     block = block.push(actions);
     if let FooterState::Failed { reason, .. } = &footer {
@@ -157,7 +151,7 @@ fn release_block<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     block.into()
 }
 
-/// Automatic-check and auto-install switches plus the "Auto Update Allowed Hours" window.
+/// Automatic-check and auto-install switches plus the "Install updates only between" window.
 pub fn form<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
     let editable = state.settings.is_some() && !state.save_pending;
@@ -193,19 +187,16 @@ pub fn form<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         }
         input
     };
-    let mut save = button(
-        text(if state.save_pending {
+    let save = action_button(
+        p,
+        if state.save_pending {
             "Saving..."
         } else {
-            "Save allowed hours"
-        })
-        .size(13),
-    )
-    .padding([6, 12])
-    .style(p.button(ButtonKind::Primary));
-    if hours_valid && editable {
-        save = save.on_press(Message::SaveHours);
-    }
+            "Save"
+        },
+        ButtonKind::Primary,
+        (hours_valid && editable).then_some(Message::SaveHours),
+    );
 
     let interval = state.interval_text();
     let interval_check = validate_interval_input(&interval);
@@ -219,12 +210,12 @@ pub fn form<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
             .on_input(Message::IntervalEdited)
             .on_submit_maybe(interval_check.valid.then_some(Message::SaveInterval));
     }
-    let mut save_interval = button(text("Save").size(13))
-        .padding([6, 12])
-        .style(p.button(ButtonKind::Primary));
-    if interval_active && interval_check.valid {
-        save_interval = save_interval.on_press(Message::SaveInterval);
-    }
+    let save_interval = action_button(
+        p,
+        "Save",
+        ButtonKind::Primary,
+        (interval_active && interval_check.valid).then_some(Message::SaveInterval),
+    );
 
     let mut form = column![
         check,
@@ -237,7 +228,10 @@ pub fn form<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .spacing(8)
         .align_y(Alignment::Center),
         auto,
-        text("Auto Update Allowed Hours")
+        text("Installing may restart Arcane Uplink.")
+            .size(12)
+            .color(p.text_secondary),
+        text("Install updates only between")
             .size(13)
             .color(p.text_secondary),
         row![
@@ -249,6 +243,9 @@ pub fn form<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         ]
         .spacing(8)
         .align_y(Alignment::Center),
+        text("Automatic installs wait for this time window (this computer's time).")
+            .size(12)
+            .color(p.text_secondary),
     ]
     .spacing(10);
     if !interval_check.valid {

@@ -1,19 +1,20 @@
-//! About screen: versions, renderer, links and third-party attribution.
+//! About screen: versions, graphics mode, links and third-party attribution.
 
 pub mod attribution;
 pub mod links;
 
-use iced::widget::{button, column, row, scrollable, text};
+use iced::widget::{column, row, scrollable, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
 
 use self::attribution::{ATTRIBUTIONS, DBIP_ATTRIBUTION_TEXT, DBIP_ATTRIBUTION_URL};
+use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
 use crate::platform::renderer::RendererInfo;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::{ButtonKind, Palette};
 
 const APP_NAME: &str = "Arcane Uplink";
-const LICENCE_NAME: &str = "MIT";
+const LICENSE_NAME: &str = "MIT";
 
 #[derive(Debug, Default)]
 pub struct State {}
@@ -54,14 +55,14 @@ impl State {
         let facts = column![
             fact("Name", APP_NAME, p),
             fact("Version", env!("CARGO_PKG_VERSION"), p),
-            fact("Agent version", agent_version, p),
-            fact("Renderer", &backend, p),
+            fact("Service version", agent_version, p),
+            fact(crate::copy::GRAPHICS_MODE, &backend, p),
             row![
-                text("Licence")
+                text("License")
                     .size(13)
                     .color(p.text_secondary)
                     .width(FACT_LABEL_WIDTH),
-                link(LICENCE_NAME, links::license_url(), p),
+                link(LICENSE_NAME, links::license_url(), p),
             ]
             .align_y(Alignment::Center),
         ]
@@ -76,7 +77,7 @@ impl State {
         .align_x(Alignment::Start);
 
         let mut credits = column![text(
-            "These projects are bundled with or used by the app. Their licences ask for the credits below."
+            "Arcane Uplink includes these open-source projects. Their licenses require the credits below."
         )
         .size(12)
         .color(p.text_secondary)]
@@ -97,7 +98,7 @@ impl State {
         let dbip = column![
             text(
                 "IP geolocation data is provided by DB-IP Lite under a Creative Commons \
-                 Attribution 4.0 International licence, which requires this notice to remain \
+                 Attribution 4.0 International license, which requires this notice to remain \
                  visible in the app:"
             )
             .size(12)
@@ -107,7 +108,7 @@ impl State {
         .spacing(6);
 
         let content = column![
-            text("About").size(24),
+            text("About").size(22).color(p.text),
             Panel::new(facts).title("Application").view(p),
             Panel::new(link_list).title("Links").view(p),
             Panel::new(credits).title("Third-party credits").view(p),
@@ -140,7 +141,7 @@ fn fact<'a>(label: &'a str, value: &str, p: Palette) -> Element<'a, Message> {
 
 /// A text-style button that opens `url`.
 fn link<'a>(label: &str, url: String, p: Palette) -> Element<'a, Message> {
-    button(text(label.to_owned()).size(13).color(p.accent))
+    focus_button(p, text(label.to_owned()).size(13).color(p.accent))
         .padding([2, 0])
         .style(p.button(ButtonKind::Text))
         .on_press(Message::Open(url))
