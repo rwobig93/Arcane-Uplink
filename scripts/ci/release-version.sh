@@ -27,8 +27,7 @@ out="${1:?usage: release-version.sh <dotenv-file>}"
 
 ci_assert_no_signing_key
 
-[[ "$(git rev-parse --is-shallow-repository)" == "false" ]] || ci_die "shallow clone - set GIT_DEPTH: \"0\" on this job"
-git fetch --tags --force --quiet origin || ci_die "git fetch --tags failed"
+ci_require_release_history
 
 # Writes the skip dotenv (declared version, no RELEASE_TAG: dotenv values are
 # never left empty) and logs why.

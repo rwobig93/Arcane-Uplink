@@ -21,8 +21,11 @@ cache and a sha256 dotenv. Every child-pipeline job runs without cache. Only the
 may name the keys.
 
 Supply chain: every image and service that is not the registry-built CI image is digest-pinned (including
-`docker/ui-build/Dockerfile` FROM lines and its hardcoded cargo-deny checksum); MR pipelines use the separate
+`docker/ui-build/Dockerfile` FROM lines and its hardcoded cargo-deny and git-cliff checksums); MR pipelines use the separate
 `ui-build-mr` repository.
+
+Release range: every job that runs a script reading `<latest v* tag>..HEAD` (`FULL_HISTORY_SCRIPTS`: version next,
+the git-cliff release notes) sets `GIT_DEPTH: "0"`.
 
 Usage: python scripts/ci/check-gitlab-ci.py [--repo <dir>] [--skip-parse]
 Exit 0 when clean, 1 listing every problem otherwise.
@@ -78,6 +81,17 @@ CI_IMAGE_VARIABLE = "UI_BUILD_IMAGE"
 CI_IMAGE_MAIN_REPOSITORY = "/ui-build:"
 CI_IMAGE_MR_REPOSITORY = "/ui-build-mr:"
 DOCKERFILE = "docker/ui-build/Dockerfile"
+# Prebuilt tool downloads in the Dockerfile, each verified against a hardcoded SHA-256.
+DOCKERFILE_CHECKSUM_ARGS: tuple[str, ...] = ("CARGO_DENY_SHA256", "GIT_CLIFF_SHA256")
+# scripts/ci entry points that read <v* tag>..HEAD (version next, git-cliff notes): a job running one needs
+# GIT_DEPTH "0". Every script calling ci_require_release_history must be listed here or be called by one that is.
+FULL_HISTORY_SCRIPTS: dict[str, str] = {
+	"release-version.sh": "cargo xtask version next",
+	"release-manifest.sh": "latest.json notes (git-cliff)",
+	"release-publish.sh": "release page notes via release-notes.sh (git-cliff)",
+	"version-check.sh": "the notes a merge would publish (git-cliff)",
+}
+FULL_HISTORY_HELPER = "ci_require_release_history"
 SIGNING_KEY_PATTERN = re.compile(r"TAURI_SIGNING_PRIVATE_KEY")
 # scripts/ci files allowed to name the signing key, and why.
 SIGNING_KEY_SCRIPTS: dict[str, str] = {
@@ -504,6 +518,22 @@ class CiConfigChecker:
 		if not reports.get("dotenv"):
 			self.error(f"{where}: must publish XTASK_SHA256 through artifacts:reports:dotenv")
 
+	def check_full_history(self) -> None:
+		"""Jobs that read the release range (version next, git-cliff notes) clone with full history."""
+		for pipeline in self.pipelines:
+			for name, job in pipeline.resolved.items():
+				lines = self.script_lines(job)
+				needs_history = sorted(script for script in FULL_HISTORY_SCRIPTS if any(re.search(rf"\b{re.escape(script)}\b", line) for line in lines))
+				if needs_history and str((job.get("variables") or {}).get("GIT_DEPTH", "")) != "0":
+					self.error(f"{pipeline.entry}: job '{name}' runs {', '.join(needs_history)} but does not set GIT_DEPTH: \"0\" (needs every commit and tag since the latest v* tag)")
+		ci_dir = self.repo / "scripts" / "ci"
+		entry_texts = [(ci_dir / script).read_text(encoding="utf-8", errors="replace") for script in FULL_HISTORY_SCRIPTS if (ci_dir / script).is_file()]
+		for script in sorted(ci_dir.glob("*.sh")):
+			if script.name == "lib.sh" or script.name in FULL_HISTORY_SCRIPTS:
+				continue
+			if FULL_HISTORY_HELPER in script.read_text(encoding="utf-8", errors="replace") and not any(script.name in text for text in entry_texts):
+				self.error(f"scripts/ci/{script.name}: calls {FULL_HISTORY_HELPER} - add it (or the script calling it) to FULL_HISTORY_SCRIPTS in {Path(__file__).name}")
+
 	def check_release_caches(self) -> None:
 		"""No release child-pipeline job restores a cache (an MR pipeline may have written it)."""
 		for pipeline in self.pipelines[1:]:
@@ -570,8 +600,9 @@ class CiConfigChecker:
 				continue
 			if not IMAGE_DIGEST.search(image):
 				self.error(f"{DOCKERFILE}: FROM {image} is not pinned by digest")
-		if not re.search(r"^ARG CARGO_DENY_SHA256=[0-9a-f]{64}$", text, re.MULTILINE):
-			self.error(f"{DOCKERFILE}: needs a hardcoded ARG CARGO_DENY_SHA256=<sha256> (never the checksum from the download origin)")
+		for argument in DOCKERFILE_CHECKSUM_ARGS:
+			if not re.search(rf"^ARG {argument}=[0-9a-f]{{64}}$", text, re.MULTILINE):
+				self.error(f"{DOCKERFILE}: needs a hardcoded ARG {argument}=<sha256> (never the checksum from the download origin)")
 		if ".tar.gz.sha256" in text:
 			self.error(f"{DOCKERFILE}: downloads a .sha256 next to the artifact - hardcode the checksum instead")
 
@@ -645,6 +676,7 @@ class CiConfigChecker:
 		self.check_signing_isolation()
 		self.check_signer_build()
 		self.check_release_caches()
+		self.check_full_history()
 		self.check_image_pins()
 		self.check_ci_image_isolation()
 		self.check_dockerfile_pins()

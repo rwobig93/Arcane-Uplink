@@ -18,6 +18,7 @@ use uplink_proto::transport::{
     Endpoint, PlatformTransport, ServerTrust, Transport, TransportOptions,
 };
 
+mod changelog;
 mod minisign_sign;
 mod notices;
 mod sign_artifacts;
@@ -1083,7 +1084,8 @@ fn print_usage() {
          test-installs-linux [distro...]   Linux install-tracker live tests in Docker\n  \
          test-reachability-netns [scenario...]  netns drop-localisation lab in Docker\n  \
          build-ebpf            build crates/uplink-ebpf in Docker (nightly + bpf-linker)\n  \
-         version <current|next|write <X.Y.Z>|check|notes [--version V]|lint <range>>   compute/stamp the semver from Conventional Commits\n  \
+         version <current|next|write <X.Y.Z>|check|notes [--version V] [--summary <url>]|lint <range>>   compute/stamp the semver from Conventional Commits; notes renders one release's notes with git-cliff\n  \
+         changelog [--version V] [--output <file>]   render CHANGELOG.md (not committed) with git-cliff from cliff.toml\n  \
          sign-artifacts <dir>   sign every installer (*-setup.exe/*.deb/*.rpm/*.AppImage) in <dir> with minisign; needs TAURI_SIGNING_PRIVATE_KEY (and optional TAURI_SIGNING_PRIVATE_KEY_PASSWORD, historical names) set\n  \
          verify-signature <file> [--sig <path>] [--public-key <path>]   verify <file> against its .sig and the updater public key\n  \
          verify [--quick | --full] [--only a,b] [--skip a,b] [--allow-skip]   run every repository check in order with one PASS/FAIL/SKIPPED summary (exit 1 on failure, 2 when --full skipped a step)\n  \
@@ -1125,6 +1127,11 @@ fn main() -> Result<()> {
         Some("test-installs-linux") => xtask.test_installs_linux(&args.collect::<Vec<_>>()),
         Some("test-reachability-netns") => xtask.test_reachability_netns(&args.collect::<Vec<_>>()),
         Some("build-ebpf") => xtask.build_ebpf(),
+        Some("changelog") => {
+            let rest: Vec<String> = args.collect();
+            let code = changelog::run(&xtask.repo_root, &rest)?;
+            std::process::exit(code);
+        }
         Some("version") => {
             let rest: Vec<String> = args.collect();
             let code = version::run(&xtask.repo_root, &rest)?;

@@ -8,7 +8,7 @@ variables:
   # <rust-toolchain.toml channel>-<first 12 chars of the git tree hash of
   # docker/ui-build/>. `python scripts/ci/check-gitlab-ci.py` and the
   # image:ui-build job both fail when this is stale.
-  UI_BUILD_TAG: "1.97.1-93c9bcb136f3"
+  UI_BUILD_TAG: "1.97.1-f3515dfc5ca8"
   # main and the release child pipeline. MR pipelines replace this with
   # $CI_REGISTRY_IMAGE/ui-build-mr:$UI_BUILD_TAG (.gitlab-ci.yml workflow),
   # so nothing an MR builds is ever pulled by a main or release job.

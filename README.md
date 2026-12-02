@@ -33,11 +33,13 @@ The [user guide](docs/user/README.md) covers first run, every screen, widgets, e
 - Rust `1.97.1` with the `x86_64-pc-windows-msvc` target (pinned in `rust-toolchain.toml`; `rustup` installs it automatically from that file)
 - Microsoft C++ Build Tools, "Desktop development with C++" workload (MSVC linker)
 - Release installers only: `cargo-packager` 0.11.8 (`cargo install cargo-packager --version 0.11.8 --locked`) - see `packaging/windows/README.md`
+- Changelog and release notes only: `git-cliff` 2.14.2 (`cargo install --locked git-cliff@2.14.2`)
 
 **Linux:**
 - Rust `1.97.1` with the `x86_64-unknown-linux-gnu` target
 - System development packages for the iced desktop app (windowing, GPU, D-Bus): `pkg-config build-essential libssl-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcursor-dev libxi-dev libxrandr-dev libvulkan-dev libegl1-mesa-dev libfontconfig1-dev` (the list `docker/ui-build/Dockerfile` installs). `cargo xtask docker-cargo-ui <cargo args>` runs cargo in that image if you would rather not install them
 - Release packages only: `cargo-packager` 0.11.8 and `cargo-generate-rpm` 0.21.1 - see `packaging/linux/README.md`
+- Changelog and release notes only: `git-cliff` 2.14.2, as on Windows
 - Docker, only if you need `cargo xtask test-network-linux`, `test-installs-linux`, `test-reachability-netns` or `build-ebpf`
 
 ### Clone
@@ -99,6 +101,14 @@ cargo xtask test
 `cargo xtask smoke` builds and starts the agent against a scratch data directory and asserts every pillar responds over real IPC
 
 `cargo xtask notices` regenerates `THIRD_PARTY_NOTICES` after a dependency change - commit the result
+
+### Changelog
+
+```powershell
+cargo xtask changelog
+```
+
+Renders `CHANGELOG.md` from the Conventional Commits with git-cliff (`cliff.toml`). It is generated, not committed; each release's notes on the releases page come from the same config - see `CONTRIBUTING.md` "Changelog and release notes"
 
 ### Where to look
 

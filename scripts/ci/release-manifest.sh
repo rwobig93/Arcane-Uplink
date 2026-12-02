@@ -3,6 +3,8 @@
 # `cargo xtask updater-manifest` from the merged build:windows +
 # build:linux dist artifacts. Installer URLs point at the release's
 # /-/releases/v<V>/downloads/<file> paths (direct_asset_path links).
+# Its `notes` come from git-cliff (`cargo xtask version notes --summary`), so
+# the job needs full history with tags (GIT_DEPTH: "0"; fetched here).
 #
 # Usage: scripts/ci/release-manifest.sh <dist-dir>
 set -euo pipefail
@@ -22,6 +24,7 @@ ci_require_env RELEASE_VERSION "from the release:version dotenv"
 ci_require_env RELEASE_PROJECT_URL
 version="$RELEASE_VERSION"
 ci_is_semver "$version" || ci_die "RELEASE_VERSION '$version' is not X.Y.Z"
+ci_require_release_history
 [[ "${CI_PROJECT_URL:-}" == "$RELEASE_PROJECT_URL" ]] || ci_die "CI_PROJECT_URL '${CI_PROJECT_URL:-}' differs from the contract URL '$RELEASE_PROJECT_URL' the agent trusts"
 
 while IFS= read -r installer; do
@@ -33,17 +36,12 @@ done < <(ci_release_installers "$version")
 base_url="$RELEASE_PROJECT_URL/-/releases/v$version/downloads"
 release_url="$RELEASE_PROJECT_URL/-/releases/v$version"
 
-# Short text the updater shows: the first Highlights bullet, else a pointer
-# to the release page.
-notes_text="See release notes: $release_url"
-if section="$(cargo xtask version notes --version "$version" 2>/dev/null)"; then
-	first_highlight="$(printf '%s\n' "$section" | awk '
-		/^### / { in_highlights = ($0 == "### Highlights"); next }
-		in_highlights && /^- / { sub(/^- /, ""); print; exit }')"
-	if [[ -n "$first_highlight" ]]; then
-		notes_text="$first_highlight"
-	fi
-fi
+# Short plain text the app's Updates view shows: the release's changes (up to
+# five listed, else counts per group) and the release page link, rendered by
+# `cargo xtask version notes --summary` with git-cliff.
+notes_text="$(cargo xtask version notes --version "$version" --summary "$release_url")" ||
+	ci_die "cargo xtask version notes --summary failed for $version"
+[[ -n "$notes_text" ]] || ci_die "cargo xtask version notes --summary printed nothing for $version"
 
 cargo xtask updater-manifest \
 	--version "$version" \

@@ -132,5 +132,20 @@ ci_assert_no_signing_key() {
 # before_script for every Linux job in the ui-build image. Runs in the job's
 # own shell, so it deliberately does not change shell options.
 ci_linux_setup() {
-	ci_log "rustc: $(rustc --version) | cargo-deny: $(cargo deny --version 2>/dev/null || echo missing)"
+	ci_log "rustc: $(rustc --version) | cargo-deny: $(cargo deny --version 2>/dev/null || echo missing) | git-cliff: $(git-cliff --version 2>/dev/null || echo missing)"
+}
+
+# Full history and every tag, for jobs that read the release range
+# (`cargo xtask version next|notes`: <latest v* tag>..HEAD). Set GIT_DEPTH: "0"
+# on the job; a build directory left shallow by an earlier job is unshallowed.
+# Outside GitLab CI (a local dry run) only the shallow check runs, so local
+# tags are never overwritten.
+ci_require_release_history() {
+	if [[ "${GITLAB_CI:-}" == "true" ]]; then
+		if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+			git fetch --unshallow --quiet origin || ci_die "git fetch --unshallow failed"
+		fi
+		git fetch --tags --force --quiet origin || ci_die "git fetch --tags failed"
+	fi
+	[[ "$(git rev-parse --is-shallow-repository)" == "false" ]] || ci_die "shallow clone - set GIT_DEPTH: \"0\" on this job"
 }

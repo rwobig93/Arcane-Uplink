@@ -27,8 +27,11 @@ test:linux:
 
 version:check:
   extends: [.linux, .check]
+  variables:
+    # Full history and tags: the notes cover <latest v* tag>..HEAD.
+    GIT_DEPTH: "0"
   script:
-    - cargo xtask version check
+    - bash scripts/ci/version-check.sh
 
 # --- Windows (shell executor, PowerShell 5.1) --------------------------------
 

@@ -6,7 +6,7 @@
 #
 # Also the GitLab CI image for every `general` runner job:
 # `.gitlab/ci/image.yml` pushes it as `$CI_REGISTRY_IMAGE/ui-build:<tag>`, so
-# it additionally carries a pinned cargo-deny, the pinned toolchain's
+# it additionally carries a pinned cargo-deny and git-cliff, the pinned toolchain's
 # rustfmt/clippy/Windows std target (what `rust-toolchain.toml` asks for),
 # cargo-packager and cargo-generate-rpm (packaging/linux/build-packages.sh
 # checks the exact versions), the AppImage tools cargo-packager would
@@ -40,6 +40,12 @@ ARG CARGO_DENY_VERSION=0.20.2
 # SHA-256 of cargo-deny-<version>-x86_64-unknown-linux-musl.tar.gz, pinned here
 # rather than read from the .sha256 published next to the download.
 ARG CARGO_DENY_SHA256=9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+# git-cliff renders the changelog and release notes (cliff.toml); keep in step
+# with GIT_CLIFF_VERSION in xtask/src/changelog.rs. SHA-256 of
+# git-cliff-<version>-x86_64-unknown-linux-musl.tar.gz, computed from the
+# release asset (its published .sha512 matched), pinned here.
+ARG GIT_CLIFF_VERSION=2.14.2
+ARG GIT_CLIFF_SHA256=fa21e2fc70046fcfd0e43e5e4613873ab799aff3d9dc8559c00d31b270e417d0
 ARG CARGO_PACKAGER_VERSION=0.11.8
 ARG CARGO_GENERATE_RPM_VERSION=0.21.1
 
@@ -115,6 +121,18 @@ RUN set -eu; \
     install -m755 "/tmp/${name}/cargo-deny" /usr/local/cargo/bin/cargo-deny; \
     rm -rf "/tmp/${name}" "/tmp/${name}.tar.gz"; \
     cargo deny --version
+
+# Pinned git-cliff (prebuilt static musl build, checksum-verified) for
+# `cargo xtask changelog` and `cargo xtask version notes`.
+RUN set -eu; \
+    name="git-cliff-${GIT_CLIFF_VERSION}"; \
+    asset="${name}-x86_64-unknown-linux-musl.tar.gz"; \
+    curl -fsSL -o "/tmp/${asset}" "https://github.com/orhun/git-cliff/releases/download/v${GIT_CLIFF_VERSION}/${asset}"; \
+    echo "${GIT_CLIFF_SHA256}  /tmp/${asset}" | sha256sum -c -; \
+    tar -xzf "/tmp/${asset}" -C /tmp; \
+    install -m755 "/tmp/${name}/git-cliff" /usr/local/cargo/bin/git-cliff; \
+    rm -rf "/tmp/${name}" "/tmp/${asset}"; \
+    git-cliff --version
 
 # Docker CLI + buildx only (the daemon is the job's docker:dind service).
 COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker

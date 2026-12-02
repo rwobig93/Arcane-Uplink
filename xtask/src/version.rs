@@ -689,7 +689,7 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
         }
         Some("notes") => {
             let rest: Vec<String> = args.cloned().collect();
-            notes::run(&workspace, &git, &rest)
+            notes::run(repo_root, &rest)
         }
         Some("lint") => {
             let range = args
@@ -740,7 +740,7 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
             }
         }
         _ => bail!(
-            "usage: cargo xtask version <current|next|write <X.Y.Z>|check|notes [--version V]|lint <rev-range> \
+            "usage: cargo xtask version <current|next|write <X.Y.Z>|check|notes [--version V] [--summary <url>]|lint <rev-range> \
              [--title \"<subject>\"]>"
         ),
     }

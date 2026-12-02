@@ -51,9 +51,8 @@ before linting. Renaming the MR does not re-run the pipeline - re-run the
 job after fixing the title.
 
 Merges to `main` keep the MR's commits (no squash), so every commit subject
-is what the release tooling reads. Update `CHANGELOG.md` in the same MR for
-`feat` and `fix` changes; `cargo xtask version notes` prints the section for
-a version, or generates one from the commits when the changelog has none.
+is what the release tooling reads - and what users read in the release
+notes, so write the description for them.
 
 Every merge to `main` releases when something release-worthy landed since
 the latest `v*` tag (`cargo xtask version next`):
@@ -68,6 +67,34 @@ the latest `v*` tag (`cargo xtask version next`):
 The first release is the declared `0.1.0`. Releases are tag-only: CI stamps
 the version into the job workspace (`cargo xtask version write`) and creates
 tag `v<version>` on the merge commit - nothing is committed back.
+
+### Changelog and release notes
+
+The changelog and every release's notes are generated from the commits with
+[git-cliff](https://git-cliff.org) 2.14.2 (`cargo install --locked
+git-cliff@2.14.2`; the CI image pins the same release), configured in
+[`cliff.toml`](cliff.toml). Nothing is curated by hand and `CHANGELOG.md` is
+not committed:
+
+| Command | Output |
+|---|---|
+| `cargo xtask changelog [--version X.Y.Z] [--output <file>]` | The whole history as `CHANGELOG.md` (gitignored); commits since the latest `v*` tag form `[Unreleased]`, or `[X.Y.Z]` with `--version` |
+| `cargo xtask version notes [--version X.Y.Z]` | One release's section, without its heading: an existing `v<X.Y.Z>` tag renders that release, otherwise the commits since the latest `v*` tag up to `HEAD` (`CI_COMMIT_SHA` in CI) |
+| `cargo xtask version notes --version X.Y.Z --summary <release-url>` | The short plain text `latest.json` carries for the app's Updates view: up to five changes listed, else counts per group, then the release page link |
+
+Commits are grouped as Features (`feat`), Bug Fixes (`fix`), Performance
+(`perf`), Refactoring (`refactor`) and Reverts (`revert`), each line
+`- *(scope)* Message`, sorted by scope with unscoped lines last. `docs`,
+`chore`, `ci`, `test`, `build` and `style` commits are left out unless they
+are breaking; a breaking commit of any type is kept, marked `[**breaking**]`
+and followed by its `BREAKING CHANGE:` text. Commits that are not
+Conventional Commits (history before they were adopted) are left out.
+
+In CI, `version:check` renders the notes a merge would publish, so a broken
+`cliff.toml` fails the MR. The release pipeline renders them over
+`<previous v* tag>..<merge commit>`: `release:publish` puts the section under
+the release page's heading (`scripts/ci/release-notes.sh`), `release:manifest`
+puts the summary in `latest.json`.
 
 ## eBPF crate (Linux-only)
 
@@ -193,6 +220,8 @@ Text that users read follows [docs/development/ui-text-style.md](docs/developmen
   dependency graph.
 - Packaging: `cargo-packager` 0.11.8 (NSIS, deb, AppImage) and
   `cargo-generate-rpm` 0.21.1.
+- Changelog and release notes: `git-cliff` 2.14.2 (`cliff.toml`; pinned in
+  `docker/ui-build/Dockerfile` and `xtask/src/changelog.rs`).
 
 ## Storage/time crate choice
 
