@@ -374,8 +374,10 @@ mod tests {
 
     #[test]
     fn stale_and_failed_replies_are_ignored() {
-        let mut history = History::default();
-        history.apps_generation = 2;
+        let mut history = History {
+            apps_generation: 2,
+            ..History::default()
+        };
         history.on_apps(1, Ok(vec![app("a", "Alpha")]));
         assert_eq!(history.picker().options().len(), 1);
         history.on_apps(2, Err(Failure::Failed("x".into())));
