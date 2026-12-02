@@ -2,7 +2,8 @@
 //! for ordinary (e.g. Windows cross-check) builds.
 //!
 //! Lookup order:
-//! 1. runtime env `UPLINK_EBPF_OBJECT=<path>`;
+//! 1. runtime env `UPLINK_EBPF_OBJECT=<path>` (debug builds only; release
+//!    builds ignore it and log a warning);
 //! 2. embedded bytes when compiled with `RUSTFLAGS="--cfg uplink_ebpf_embed"`
 //!    and compile-time `UPLINK_EBPF_OBJECT=<path>` (Linux/Docker release
 //!    builds, see `docker/ebpf-build/`);
@@ -60,12 +61,40 @@ pub fn embedded() -> bool {
     !EMBEDDED.is_empty()
 }
 
+/// Outcome of inspecting the runtime override variable.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ObjectSource {
+    /// Load the object at this path before any other source.
+    Override(PathBuf),
+    /// The variable is set but this is a release build, so it is not honoured.
+    IgnoredOverride,
+    /// No override applies; use the embedded or installed object.
+    Default,
+}
+
+impl ObjectSource {
+    pub fn select(env: Option<PathBuf>, is_debug: bool) -> Self {
+        match env {
+            Some(path) if is_debug => Self::Override(path),
+            Some(_) => Self::IgnoredOverride,
+            None => Self::Default,
+        }
+    }
+}
+
 /// First available object, or `None`.
 pub fn locate() -> Option<AlignedObject> {
-    if let Some(path) = std::env::var_os(OBJECT_ENV).map(PathBuf::from) {
-        if let Ok(bytes) = std::fs::read(&path) {
-            return Some(AlignedObject::new(&bytes, path.display().to_string()));
+    let env = std::env::var_os(OBJECT_ENV).map(PathBuf::from);
+    match ObjectSource::select(env, cfg!(debug_assertions)) {
+        ObjectSource::Override(path) => {
+            if let Ok(bytes) = std::fs::read(&path) {
+                return Some(AlignedObject::new(&bytes, path.display().to_string()));
+            }
         }
+        ObjectSource::IgnoredOverride => {
+            tracing::warn!("{OBJECT_ENV} is ignored in release builds");
+        }
+        ObjectSource::Default => {}
     }
     if embedded() {
         return Some(AlignedObject::new(EMBEDDED, "embedded"));
@@ -73,4 +102,24 @@ pub fn locate() -> Option<AlignedObject> {
     std::fs::read(Path::new(INSTALLED_OBJECT))
         .ok()
         .map(|bytes| AlignedObject::new(&bytes, INSTALLED_OBJECT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn override_is_honoured_only_in_debug_builds() {
+        let path = || Some(PathBuf::from("/tmp/x.o"));
+        assert_eq!(
+            ObjectSource::select(path(), true),
+            ObjectSource::Override(PathBuf::from("/tmp/x.o"))
+        );
+        assert_eq!(
+            ObjectSource::select(path(), false),
+            ObjectSource::IgnoredOverride
+        );
+        assert_eq!(ObjectSource::select(None, true), ObjectSource::Default);
+        assert_eq!(ObjectSource::select(None, false), ObjectSource::Default);
+    }
 }

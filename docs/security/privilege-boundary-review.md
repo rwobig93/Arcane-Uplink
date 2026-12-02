@@ -1174,3 +1174,14 @@ Each item below was reviewed and holds as designed.
   this review added only a separate integration-test binary.
 - Static review with `file:line` citations as listed above; no elevated operation, no behaviour
   change, no fix implemented.
+
+## Status update: M2 and L4
+
+- M2 (eBPF object override): `UPLINK_EBPF_OBJECT` at runtime is honoured only in debug builds
+  (`ObjectSource::select` in `crates/uplink-collectors/src/network/linux/ebpf/object.rs`); release
+  builds ignore it and log a warning. The compile-time variable used by the Linux/Docker release
+  build to embed the object is unchanged. Resolved.
+- L4 (DLL search order): both binaries call `uplink_core::dll_search::harden()` first in `main`
+  (`SetDllDirectoryW("")` then `SetDefaultDllDirectories(SYSTEM32 | APPLICATION_DIR)`), and both
+  link with `/DEPENDENTLOADFLAG:0x800` (System32 for load-time imports) via `build.rs`. Resolved;
+  the install test script check suggested above is not added.

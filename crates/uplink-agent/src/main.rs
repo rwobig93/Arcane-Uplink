@@ -9,6 +9,9 @@ use uplink_agent::logging;
 use uplink_agent::run;
 
 fn main() -> ExitCode {
+    if let Err(error) = uplink_core::dll_search::harden() {
+        eprintln!("uplink-agent: DLL search-order hardening failed: {error}");
+    }
     let command = match cli::parse(std::env::args().skip(1)) {
         Ok(command) => command,
         Err(err) => {

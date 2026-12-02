@@ -10,6 +10,7 @@
 pub mod action;
 pub mod checks;
 pub mod collector;
+pub mod dll_search;
 pub mod export;
 pub mod identity;
 pub mod net_guard;

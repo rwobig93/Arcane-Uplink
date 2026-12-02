@@ -5,6 +5,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // 0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32 for load-time imports
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
     let mut res = winresource::WindowsResource::new();
     res.set_icon("resources/icon.ico")
         .set_manifest_file("resources/uplink-ui.manifest")
