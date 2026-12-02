@@ -6,10 +6,9 @@ use crate::theme::Palette;
 /// Sizes needed across Windows DPI scales (100% 16, 125% 20, 150% 24, 200% 32, 300% 48) and common
 /// StatusNotifierItem host sizes.
 #[cfg(test)]
-const ICON_SIZES: [u32; 5] = [16, 20, 24, 32, 48];
+const ICON_SIZES: [u32; 6] = [16, 20, 22, 24, 32, 48];
 
 const BADGE_TEXT: [u8; 3] = [0xFF, 0xFF, 0xFF];
-const PAD: u32 = 2;
 
 /// Pre-rendered glyph bitmaps, one string per row, `#` is lit.
 struct Font {
@@ -18,21 +17,88 @@ struct Font {
     glyphs: &'static [(char, &'static [&'static str])],
 }
 
-const FONT_3X5: Font = Font {
-    width: 3,
-    height: 5,
+/// Bold two-pixel-stroke digits for slots of 24 px and up.
+const FONT_6X9: Font = Font {
+    width: 6,
+    height: 9,
     glyphs: &[
-        ('0', &["###", "#.#", "#.#", "#.#", "###"]),
-        ('1', &[".#.", "##.", ".#.", ".#.", "###"]),
-        ('2', &["###", "..#", "###", "#..", "###"]),
-        ('3', &["###", "..#", "###", "..#", "###"]),
-        ('4', &["#.#", "#.#", "###", "..#", "..#"]),
-        ('5', &["###", "#..", "###", "..#", "###"]),
-        ('6', &["###", "#..", "###", "#.#", "###"]),
-        ('7', &["###", "..#", "..#", "..#", "..#"]),
-        ('8', &["###", "#.#", "###", "#.#", "###"]),
-        ('9', &["###", "#.#", "###", "..#", "###"]),
-        ('+', &["...", ".#.", "###", ".#.", "..."]),
+        (
+            '0',
+            &[
+                ".####.", "##..##", "##..##", "##..##", "##..##", "##..##", "##..##", "##..##",
+                ".####.",
+            ],
+        ),
+        (
+            '1',
+            &[
+                "..##..", ".###..", "####..", "..##..", "..##..", "..##..", "..##..", "..##..",
+                "######",
+            ],
+        ),
+        (
+            '2',
+            &[
+                ".####.", "##..##", "....##", "....##", "..###.", ".##...", "##....", "##....",
+                "######",
+            ],
+        ),
+        (
+            '3',
+            &[
+                ".####.", "##..##", "....##", "..###.", "....##", "....##", "....##", "##..##",
+                ".####.",
+            ],
+        ),
+        (
+            '4',
+            &[
+                "...###", "..####", ".##.##", "##..##", "##..##", "######", "....##", "....##",
+                "....##",
+            ],
+        ),
+        (
+            '5',
+            &[
+                "######", "##....", "##....", "#####.", "....##", "....##", "....##", "##..##",
+                ".####.",
+            ],
+        ),
+        (
+            '6',
+            &[
+                ".####.", "##..##", "##....", "#####.", "##..##", "##..##", "##..##", "##..##",
+                ".####.",
+            ],
+        ),
+        (
+            '7',
+            &[
+                "######", "....##", "....##", "...##.", "...##.", "..##..", "..##..", "..##..",
+                "..##..",
+            ],
+        ),
+        (
+            '8',
+            &[
+                ".####.", "##..##", "##..##", ".####.", "##..##", "##..##", "##..##", "##..##",
+                ".####.",
+            ],
+        ),
+        (
+            '9',
+            &[
+                ".####.", "##..##", "##..##", "##..##", ".#####", "....##", "....##", "##..##",
+                ".####.",
+            ],
+        ),
+        (
+            '+',
+            &[
+                "......", "......", "..##..", "..##..", "######", "..##..", "..##..", "......",
+                "......",
+            ],
+        ),
     ],
 };
 
@@ -173,7 +239,14 @@ pub fn badge_fill(palette: &Palette) -> [u8; 3] {
     [channel(c.r), channel(c.g), channel(c.b)]
 }
 
-/// Pixel rectangle `(x, y, w, h)` the badge occupies in an icon of `size`.
+/// Ring colour separating the badge from the icon, taken from the theme's background.
+pub fn badge_ring(palette: &Palette) -> [u8; 3] {
+    let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let c = palette.base;
+    [channel(c.r), channel(c.g), channel(c.b)]
+}
+
+/// Pixel rectangle `(x, y, w, h)` the badge, including its ring, occupies in an icon of `size`.
 pub fn badge_bounds(size: u32, label: &str) -> (u32, u32, u32, u32) {
     let metrics = Metrics::for_size(size, label);
     let bx = size.saturating_sub(metrics.badge_w);
@@ -181,10 +254,10 @@ pub fn badge_bounds(size: u32, label: &str) -> (u32, u32, u32, u32) {
     (bx, by, metrics.badge_w, metrics.badge_h)
 }
 
-/// The application icon without a badge: the bundled asset scaled to `size`, or a procedural
-/// stand-in when the asset cannot be decoded.
+/// The application icon without a badge: the bundled artwork filling a `size` slot, or a
+/// procedural stand-in when the asset cannot be decoded.
 pub fn base_icon(size: u32) -> Rgba {
-    match icon::scaled(size) {
+    match icon::fitted(size) {
         Some(bundled) => Rgba {
             size,
             pixels: bundled.pixels,
@@ -200,10 +273,10 @@ fn procedural_icon(size: u32) -> Rgba {
 }
 
 /// Copy of `base` with the badge for `label` in the bottom-right corner, filled with the
-/// palette's danger colour.
+/// palette's danger colour and ringed in its background colour.
 pub fn render_badged_icon(base: &Rgba, label: &str, palette: &Palette) -> Rgba {
     let mut img = base.clone();
-    draw_badge(&mut img, label, badge_fill(palette));
+    draw_badge(&mut img, label, badge_fill(palette), badge_ring(palette));
     img
 }
 
@@ -236,42 +309,63 @@ fn draw_base(img: &mut Rgba) {
     );
 }
 
-struct Metrics {
+/// Layout of a badge: fonts, padding and the resulting pixel sizes, all in whole pixels.
+struct Metrics<'a> {
     font: &'static Font,
     scale: u32,
     gap: u32,
+    ring: u32,
+    text: &'a str,
     text_w: u32,
     text_h: u32,
     badge_w: u32,
     badge_h: u32,
 }
 
-impl Metrics {
-    fn for_size(size: u32, label: &str) -> Self {
-        let (font, scale) = match size {
-            0..=23 => (&FONT_3X5, 1),
-            24..=47 => (&FONT_5X7, 1),
-            _ => (&FONT_5X7, 2),
+impl<'a> Metrics<'a> {
+    /// Slots of 20 px and below cannot fit `9+` legibly and show a bare `+`.
+    fn drawn_text(size: u32, label: &'a str) -> &'a str {
+        if size <= 20 && label == "9+" {
+            "+"
+        } else {
+            label
+        }
+    }
+
+    fn for_size(size: u32, label: &'a str) -> Self {
+        // (font, scale, horizontal padding, vertical padding, ring width)
+        let (font, scale, pad_x, pad_y, ring) = match size {
+            0..=19 => (&FONT_5X7, 1, 2, 1, 1),
+            20..=23 => (&FONT_5X7, 1, 2, 2, 1),
+            24..=31 => (&FONT_6X9, 1, 2, 2, 1),
+            32..=47 => (&FONT_6X9, 1, 3, 3, 1),
+            _ => {
+                let s = size / 24;
+                (&FONT_6X9, s, 2 * s, 3 * s, s)
+            }
         };
-        let chars = label.chars().count().max(1) as u32;
+        let text = Self::drawn_text(size, label);
+        let chars = text.chars().count().max(1) as u32;
         let gap = scale;
         let text_w = chars * font.width * scale + (chars - 1) * gap;
         let text_h = font.height * scale;
-        let badge_h = text_h + PAD * 2 * scale;
-        let badge_w = (text_w + PAD * 2 * scale).max(badge_h);
+        let fill_h = text_h + pad_y * 2;
+        let fill_w = (text_w + pad_x * 2).max(fill_h);
         Self {
             font,
             scale,
             gap,
+            ring,
+            text,
             text_w,
             text_h,
-            badge_w,
-            badge_h,
+            badge_w: fill_w + ring * 2,
+            badge_h: fill_h + ring * 2,
         }
     }
 }
 
-fn draw_badge(img: &mut Rgba, label: &str, fill: [u8; 3]) {
+fn draw_badge(img: &mut Rgba, label: &str, fill: [u8; 3], ring_color: [u8; 3]) {
     let m = Metrics::for_size(img.size, label);
     let (bx, by, badge_w, badge_h) = badge_bounds(img.size, label);
     let (font, scale) = (m.font, m.scale);
@@ -282,12 +376,21 @@ fn draw_badge(img: &mut Rgba, label: &str, fill: [u8; 3]) {
         badge_w as f32,
         badge_h as f32,
         badge_h as f32 / 2.0,
+        ring_color,
+    );
+    let ring = m.ring as f32;
+    img.fill_round_rect(
+        bx as f32 + ring,
+        by as f32 + ring,
+        badge_w as f32 - ring * 2.0,
+        badge_h as f32 - ring * 2.0,
+        (badge_h as f32 - ring * 2.0) / 2.0,
         fill,
     );
 
     let tx = bx + (badge_w - m.text_w) / 2;
     let ty = by + (badge_h - m.text_h) / 2;
-    for (n, ch) in label.chars().enumerate() {
+    for (n, ch) in m.text.chars().enumerate() {
         let Some((_, rows)) = font.glyphs.iter().find(|(c, _)| *c == ch) else {
             continue;
         };
@@ -362,7 +465,7 @@ mod tests {
     #[test]
     fn base_icon_comes_from_the_bundled_asset() {
         let base = base_icon(32);
-        assert_eq!(base.pixels, icon::scaled(32).expect("bundled").pixels);
+        assert_eq!(base.pixels, icon::fitted(32).expect("bundled").pixels);
         assert_ne!(base.pixels, procedural_icon(32).pixels);
     }
 
@@ -374,5 +477,124 @@ mod tests {
             render_badged_icon(&base, "9", &palette).pixels,
             render_badged_icon(&base, "9+", &palette).pixels
         );
+    }
+
+    #[test]
+    fn badge_fits_inside_the_icon_for_every_count() {
+        for size in ICON_SIZES {
+            for count in 1..=12 {
+                let label = badge_label(count).expect("label");
+                let m = Metrics::for_size(size, label);
+                assert!(m.badge_w <= size && m.badge_h <= size, "size {size} {label}");
+                let (bx, by, bw, bh) = badge_bounds(size, label);
+                assert_eq!((bx + bw, by + bh), (size, size));
+                assert!(m.text_w + 2 * m.ring <= bw, "text overflows at {size} {label}");
+                assert!(m.text_h + 2 * m.ring <= bh, "text overflows at {size} {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn small_slots_show_a_bare_plus_for_overflow() {
+        assert_eq!(Metrics::drawn_text(16, "9+"), "+");
+        assert_eq!(Metrics::drawn_text(20, "9+"), "+");
+        assert_eq!(Metrics::drawn_text(24, "9+"), "9+");
+        assert_eq!(Metrics::drawn_text(16, "5"), "5");
+    }
+
+    #[test]
+    fn badge_is_ringed_with_the_background_colour() {
+        let palette = Palette::default();
+        let ring = badge_ring(&palette);
+        for size in ICON_SIZES {
+            let badged = render_badged_icon(&base_icon(size), "3", &palette);
+            let (bx, by, _, bh) = badge_bounds(size, "3");
+            let mid = |x: u32, y: u32| {
+                let i = ((y * size + x) * 4) as usize;
+                badged.pixels[i..i + 4].to_vec()
+            };
+            let left = mid(bx, by + bh / 2);
+            assert_eq!(left[..3], ring, "size {size}");
+            assert!(left[3] >= 240, "size {size}");
+            let inner = mid(bx + 3, by + bh / 2);
+            assert_eq!(inner[..3], badge_fill(&palette), "size {size}");
+        }
+    }
+
+    #[test]
+    fn every_digit_draws_light_pixels_inside_the_fill() {
+        let palette = Palette::default();
+        for size in ICON_SIZES {
+            for label in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "9+"] {
+                let badged = render_badged_icon(&Rgba::new(size), label, &palette);
+                let light = badged
+                    .pixels
+                    .chunks_exact(4)
+                    .filter(|p| p[..3] == BADGE_TEXT && p[3] == 255)
+                    .count();
+                assert!(light >= 8, "size {size} label {label}: {light} text pixels");
+            }
+        }
+    }
+
+    /// Writes upscaled previews of every size and several counts when
+    /// `UPLINK_TRAY_BADGE_DIR` names a directory; a no-op otherwise.
+    #[test]
+    fn write_badge_snapshots() {
+        let Some(dir) = std::env::var_os("UPLINK_TRAY_BADGE_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        let palette = Palette::default();
+        const ZOOM: u32 = 8;
+        const GAP: u32 = 2;
+        let counts = [0u32, 1, 3, 9, 12];
+        for size in ICON_SIZES {
+            let cell = size * ZOOM;
+            let sheet_w = (cell + GAP * ZOOM) * counts.len() as u32;
+            let band = cell + GAP * ZOOM;
+            let sheet_h = band * 2;
+            let mut sheet = vec![0u8; (sheet_w * sheet_h * 4) as usize];
+            for (row, bg) in [[0x20u8, 0x20, 0x20], [0xE8, 0xE8, 0xE8]].iter().enumerate() {
+                for y in row as u32 * band..(row as u32 + 1) * band {
+                    for x in 0..sheet_w {
+                        let d = ((y * sheet_w + x) * 4) as usize;
+                        sheet[d..d + 4].copy_from_slice(&[bg[0], bg[1], bg[2], 255]);
+                    }
+                }
+                for (col, count) in counts.iter().enumerate() {
+                    let base = base_icon(size);
+                    let img = match badge_label(*count) {
+                        Some(label) => render_badged_icon(&base, label, &palette),
+                        None => base,
+                    };
+                    let ox = col as u32 * (cell + GAP * ZOOM);
+                    let oy = row as u32 * band;
+                    for y in 0..cell {
+                        for x in 0..cell {
+                            let s = (((y / ZOOM) * size + x / ZOOM) * 4) as usize;
+                            let a = f32::from(img.pixels[s + 3]) / 255.0;
+                            let d = (((oy + y) * sheet_w + ox + x) * 4) as usize;
+                            for c in 0..3 {
+                                let v = f32::from(img.pixels[s + c]) * a
+                                    + f32::from(bg[c]) * (1.0 - a);
+                                sheet[d + c] = v.round() as u8;
+                            }
+                            sheet[d + 3] = 255;
+                        }
+                    }
+                }
+            }
+            let file = std::fs::File::create(dir.join(format!("badge-{size}.png")))
+                .expect("create png");
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), sheet_w, sheet_h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .expect("png header")
+                .write_image_data(&sheet)
+                .expect("png data");
+        }
     }
 }

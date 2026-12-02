@@ -9,6 +9,12 @@ const ICON_PNG: &[u8] = include_bytes!("../../assets/icons/icon.png");
 /// Edge length of the icon handed to window managers; they scale it further.
 const WINDOW_ICON_SIZE: u32 = 128;
 
+/// Alpha at or below this counts as empty when measuring the artwork's extent.
+const ALPHA_FLOOR: u8 = 8;
+
+/// Smallest slot that keeps a margin around the artwork.
+const FITTED_MARGIN_FROM: u32 = 24;
+
 /// A straight-alpha RGBA bitmap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IconImage {
@@ -84,6 +90,63 @@ impl IconImage {
         }
     }
 
+    /// Smallest pixel rectangle `(x, y, w, h)` holding every pixel whose alpha exceeds
+    /// `threshold`, `None` when nothing does.
+    fn opaque_bounds(&self, threshold: u8) -> Option<(u32, u32, u32, u32)> {
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        for (i, px) in self.pixels.chunks_exact(4).enumerate() {
+            if px[3] <= threshold {
+                continue;
+            }
+            let (x, y) = (i as u32 % self.width, i as u32 / self.width);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        (x0 <= x1).then(|| (x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+    }
+
+    /// The opaque content centred on a transparent square canvas, so the artwork's own margins
+    /// and off-centre placement do not shrink it when scaled to a small slot.
+    fn cropped_square(&self) -> Option<Self> {
+        let (bx, by, bw, bh) = self.opaque_bounds(ALPHA_FLOOR)?;
+        let side = bw.max(bh);
+        let (ox, oy) = ((side - bw) / 2, (side - bh) / 2);
+        let mut pixels = vec![0; (side * side * 4) as usize];
+        for y in 0..bh {
+            let src = (((by + y) * self.width + bx) * 4) as usize;
+            let dst = (((oy + y) * side + ox) * 4) as usize;
+            pixels[dst..dst + (bw * 4) as usize]
+                .copy_from_slice(&self.pixels[src..src + (bw * 4) as usize]);
+        }
+        Some(Self {
+            width: side,
+            height: side,
+            pixels,
+        })
+    }
+
+    /// Copy of `self` centred on a transparent `size` x `size` canvas.
+    fn padded_to(&self, size: u32) -> Self {
+        let mut pixels = vec![0; (size * size * 4) as usize];
+        let (ox, oy) = (
+            size.saturating_sub(self.width) / 2,
+            size.saturating_sub(self.height) / 2,
+        );
+        for y in 0..self.height.min(size) {
+            let src = (y * self.width * 4) as usize;
+            let dst = (((oy + y) * size + ox) * 4) as usize;
+            let len = (self.width.min(size) * 4) as usize;
+            pixels[dst..dst + len].copy_from_slice(&self.pixels[src..src + len]);
+        }
+        Self {
+            width: size,
+            height: size,
+            pixels,
+        }
+    }
+
     /// Mean colour of the source box starting at `(x0, y0)` with extent `(w, h)`.
     fn average(&self, x0: f64, y0: f64, w: f64, h: f64) -> [u8; 4] {
         let (x1, y1) = (x0 + w, y0 + h);
@@ -128,6 +191,23 @@ pub fn bundled() -> Option<&'static IconImage> {
 /// The bundled icon scaled to `size` x `size`.
 pub fn scaled(size: u32) -> Option<IconImage> {
     bundled().map(|icon| icon.scaled(size))
+}
+
+static CROPPED: OnceLock<Option<IconImage>> = OnceLock::new();
+
+/// The bundled icon with its transparent margins removed, on a square canvas.
+fn cropped() -> Option<&'static IconImage> {
+    CROPPED
+        .get_or_init(|| bundled().and_then(IconImage::cropped_square))
+        .as_ref()
+}
+
+/// The bundled icon scaled so its artwork fills a `size` x `size` slot. Slots of 24 px and
+/// up keep a 1 px margin; smaller ones use every pixel.
+pub fn fitted(size: u32) -> Option<IconImage> {
+    let margin = u32::from(size >= FITTED_MARGIN_FROM);
+    let inner = size.saturating_sub(margin * 2).max(1);
+    cropped().map(|icon| icon.scaled(inner).padded_to(size))
 }
 
 /// Icon for `window::Settings.icon`; `None` leaves the platform default in place.
@@ -176,6 +256,45 @@ mod tests {
             pixels,
         };
         assert_eq!(img.scaled(1).pixels, [200, 100, 50, 64]);
+    }
+
+    fn span(icon: &IconImage) -> (u32, u32) {
+        let (_, _, w, h) = icon.opaque_bounds(0).expect("has content");
+        (w, h)
+    }
+
+    #[test]
+    fn fitted_icon_fills_its_slot() {
+        for size in [16, 20, 24, 32, 48] {
+            let icon = fitted(size).expect("fitted");
+            assert_eq!((icon.width, icon.height), (size, size));
+            let (w, h) = span(&icon);
+            let (long, short) = (w.max(h), w.min(h));
+            assert!(long * 100 >= size * 90, "size {size}: long axis {long}");
+            assert!(short * 100 >= size * 80, "size {size}: short axis {short}");
+        }
+    }
+
+    #[test]
+    fn fitted_icon_is_centred() {
+        let icon = fitted(32).expect("fitted");
+        let (x, y, w, h) = icon.opaque_bounds(0).expect("has content");
+        assert!(x.abs_diff(32 - x - w) <= 1);
+        assert!(y.abs_diff(32 - y - h) <= 1);
+    }
+
+    #[test]
+    fn cropping_removes_transparent_margins() {
+        let mut pixels = [0, 0, 0, 0].repeat(36);
+        pixels[(2 * 6 + 1) * 4..(2 * 6 + 1) * 4 + 4].copy_from_slice(&[9, 9, 9, 255]);
+        let img = IconImage {
+            width: 6,
+            height: 6,
+            pixels,
+        };
+        let cropped = img.cropped_square().expect("content");
+        assert_eq!((cropped.width, cropped.height), (1, 1));
+        assert_eq!(cropped.pixels, [9, 9, 9, 255]);
     }
 
     #[test]
