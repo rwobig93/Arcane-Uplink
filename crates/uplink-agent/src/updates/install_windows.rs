@@ -128,7 +128,10 @@ impl InstallDirAudit {
             return Ok(());
         }
         let directories: Vec<String> = untrusted.iter().map(|d| d.display().to_string()).collect();
-        tracing::error!(?directories, "{UNTRUSTED_INSTALL_DIR}; refusing to install updates");
+        tracing::error!(
+            ?directories,
+            "{UNTRUSTED_INSTALL_DIR}; refusing to install updates"
+        );
         Err(failed(UNTRUSTED_INSTALL_DIR))
     }
 }
@@ -1249,12 +1252,14 @@ mod tests {
 
     #[test]
     fn a_user_writable_install_directory_is_refused() {
-        let base = std::env::temp_dir().join(format!("uplink-install-audit-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("uplink-install-audit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("resources").join("scripts")).unwrap();
-        let grant_users_write =
-            SecurityDescriptor::from_sddl("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)")
-                .unwrap();
+        let grant_users_write = SecurityDescriptor::from_sddl(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)",
+        )
+        .unwrap();
         set_protected_dacl(&base, &grant_users_write).unwrap();
 
         let audit = InstallDirAudit::for_install_dir(&base);

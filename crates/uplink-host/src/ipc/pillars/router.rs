@@ -321,13 +321,11 @@ impl SubscriptionStream {
             let mode = RouteMode::from_connected(*self.connected.borrow_and_update());
             let route = Arc::clone(self.routes.get(mode));
             let open = match route.subscribe(&self.pillar, self.topic.clone()).await {
-                Ok(RouteSubscription::Stream(events)) => {
-                    match self.forward(events, mode).await {
-                        Forwarded::Closed => false,
-                        Forwarded::Reroute => true,
-                        Forwarded::Ended => self.resubscribe_after_end().await,
-                    }
-                }
+                Ok(RouteSubscription::Stream(events)) => match self.forward(events, mode).await {
+                    Forwarded::Closed => false,
+                    Forwarded::Reroute => true,
+                    Forwarded::Ended => self.resubscribe_after_end().await,
+                },
                 Ok(RouteSubscription::Degraded { reason }) => {
                     self.sink.send(PillarMessage::Degraded { reason })
                         && self.wait_for_switch(mode).await

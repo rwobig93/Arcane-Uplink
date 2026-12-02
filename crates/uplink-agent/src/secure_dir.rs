@@ -74,9 +74,14 @@ pub fn is_trusted_directory(path: &Path) -> io::Result<bool> {
 /// Rights that let a principal alter a directory or what runs from it: write
 /// data / add file, append data / add subdirectory, delete child, `DELETE`,
 /// `WRITE_DAC`, `WRITE_OWNER`, and the generic write/all bits.
-const MODIFY_MASK: u32 =
-    0x0000_0002 | 0x0000_0004 | 0x0000_0040 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000
-        | 0x4000_0000 | 0x1000_0000;
+const MODIFY_MASK: u32 = 0x0000_0002
+    | 0x0000_0004
+    | 0x0000_0040
+    | 0x0001_0000
+    | 0x0004_0000
+    | 0x0008_0000
+    | 0x4000_0000
+    | 0x1000_0000;
 
 /// `CREATOR OWNER`: only ever resolves to the (administrator) creator of
 /// files the installer writes.
@@ -222,13 +227,25 @@ mod tests {
 
         let cases = [
             // Users read+execute only: the hardened install directory.
-            ("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)", false),
+            (
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+                false,
+            ),
             // Users modify: what a non-default path inherits from `C:\`.
-            ("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)", true),
+            (
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)",
+                true,
+            ),
             // Authenticated Users create-file only.
-            ("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x100002;;;AU)", true),
+            (
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x100002;;;AU)",
+                true,
+            ),
             // CREATOR OWNER full control is how Program Files looks.
-            ("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;CO)(A;OICI;0x1200a9;;;BU)", false),
+            (
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;CO)(A;OICI;0x1200a9;;;BU)",
+                false,
+            ),
         ];
         for (sddl, writable) in cases {
             let descriptor = SecurityDescriptor::from_sddl(sddl).unwrap();

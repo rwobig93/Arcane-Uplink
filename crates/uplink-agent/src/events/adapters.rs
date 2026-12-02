@@ -511,7 +511,9 @@ mod tests {
         package.install_location = Some(r"C:\Program Files\Editor".into());
         package.size_bytes = Some(1024);
         package.app_identity_id = Some("app-9".into());
-        package.scope = InstallScope::User { user: "rick".into() };
+        package.scope = InstallScope::User {
+            user: "rick".into(),
+        };
         package
             .extra
             .insert("uninstall_string".into(), r"C:\Editor\unins.exe /S".into());
@@ -582,7 +584,9 @@ mod tests {
                 "Editor",
                 PackageSourceKind::WindowsRegistry,
             );
-            package.extra.insert("uninstall_string".into(), command.into());
+            package
+                .extra
+                .insert("uninstall_string".into(), command.into());
             let draft = install_draft(package.clone(), InstallEventKind::Installed);
             assert_eq!(draft.path.as_deref(), expected, "{command}");
 
@@ -674,7 +678,10 @@ mod tests {
     #[test]
     fn alerts_carry_severity_state_rule_and_sorted_context_details() {
         let mut alert = record("cpu-hot");
-        alert.context.details.insert("threshold".into(), "90".into());
+        alert
+            .context
+            .details
+            .insert("threshold".into(), "90".into());
         alert.context.details.insert("host".into(), "box".into());
         let draft = from_alert_record(&alert).expect("draft");
         assert_eq!(field_value(&draft, "rule_id"), Some("cpu-hot"));

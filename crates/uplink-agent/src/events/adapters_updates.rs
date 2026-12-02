@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
-use tokio_util::sync::CancellationToken;
-use uplink_collectors::service::{settings_key, SettingsStore};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_proto::events::{field, EventKind, PILLAR};
 use uplink_proto::updates::UpdateStatus;
 
