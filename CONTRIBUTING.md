@@ -94,6 +94,25 @@ xtask test --all-features` (the latter needs that toolchain). Release builds
 (`cargo xtask build --release`, the GitLab `build:*` jobs in `.gitlab/ci/build.yml`)
 always enable it explicitly - see 2026-09-15 decision, item 5-4 step 1.
 
+## Checks
+
+`cargo xtask verify` (wrappers `scripts/verify.{ps1,sh}`) runs every repository
+check in a fixed order and ends with one PASS / FAIL / SKIPPED table.
+
+| Mode | Steps |
+|---|---|
+| `--quick` (default) | `fmt`, `clippy`, `tests`, `lint` (cargo-deny licences) |
+| `--full` | quick plus `deny`, `notices`, `ci-check` (`scripts/ci/check-gitlab-ci.py` via `uv`), `pester`, `linux-clippy`, `linux-tests`, `verify-units`, `scriptlet-upgrade`, `cross-version-upgrade`, `agent-no-ca`, `linux-runtime` |
+
+- `--only a,b` runs just the named steps (any mode); `--skip a,b` removes steps.
+- Docker steps (Linux clippy/tests, units, upgrade tests, no-CA agent, Linux
+  runtime harness) are SKIPPED with a reason when docker is missing; the
+  scriptlet, cross-version and runtime steps also need a daemon that allows
+  privileged containers (not rootless).
+- Exit code: 0 all passed, 1 a step failed, 2 `--full` skipped a step. Pass
+  `--allow-skip` to accept skips (for example on a machine without docker).
+- Run `--full` once at the end of a phase, not after every item.
+
 ## CI
 
 GitLab CI lives in `.gitlab-ci.yml` and `.gitlab/ci/*.yml`. Check the structure offline before pushing with `uv run --with pyyaml python scripts/ci/check-gitlab-ci.py`

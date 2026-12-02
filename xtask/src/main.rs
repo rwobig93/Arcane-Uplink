@@ -22,6 +22,7 @@ mod minisign_sign;
 mod notices;
 mod sign_artifacts;
 mod updater_manifest;
+mod verify;
 mod version;
 
 /// Runs the xtask subcommands against a fixed repo root. Encapsulated as a
@@ -1085,6 +1086,7 @@ fn print_usage() {
          version <current|next|write <X.Y.Z>|check|notes [--version V]|lint <range>>   compute/stamp the semver from Conventional Commits (item 11-1)\n  \
          sign-artifacts <dir>   sign every installer (*-setup.exe/*.deb/*.rpm/*.AppImage) in <dir> with minisign; needs TAURI_SIGNING_PRIVATE_KEY (and optional TAURI_SIGNING_PRIVATE_KEY_PASSWORD, historical names) set (item 11-6)\n  \
          verify-signature <file> [--sig <path>] [--public-key <path>]   verify <file> against its .sig and the updater public key\n  \
+         verify [--quick | --full] [--only a,b] [--skip a,b] [--allow-skip]   run every repository check in order with one PASS/FAIL/SKIPPED summary (exit 1 on failure, 2 when --full skipped a step)\n  \
          updater-manifest --version <X.Y.Z> --dir <dir> --base-url <url> --out <file> [--notes <text>]   write latest.json from <dir>'s signed installers (item 11-6)"
     );
 }
@@ -1141,6 +1143,11 @@ fn main() -> Result<()> {
         Some("updater-manifest") => {
             let rest: Vec<String> = args.collect();
             let code = updater_manifest::run(&xtask.repo_root, &rest)?;
+            std::process::exit(code);
+        }
+        Some("verify") => {
+            let rest: Vec<String> = args.collect();
+            let code = verify::run(&xtask.repo_root, &rest)?;
             std::process::exit(code);
         }
         _ => {
