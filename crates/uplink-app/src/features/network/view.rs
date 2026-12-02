@@ -43,6 +43,9 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
                 .view(p),
         );
     }
+    content =
+        content.push(Tabs::new(&state.tab_items, &state.tabs, Message::Tab).view(p, ctx.clock));
+    // Below the tab strip so a notice appearing or going never moves the tabs.
     let availability = state.availability();
     if availability.byte_counts_label.is_some() || availability.visibility_label.is_some() {
         let mut badges = row![].spacing(8);
@@ -57,9 +60,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         }
         content = content.push(badges);
     }
-    content = content
-        .push(Tabs::new(&state.tab_items, &state.tabs, Message::Tab).view(p, ctx.clock))
-        .push(body(state, ctx));
+    content = content.push(body(state, ctx));
     scrollable(content.padding(16).width(Length::Fill))
         .style(p.scrollable())
         .width(Length::Fill)

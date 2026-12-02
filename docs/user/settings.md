@@ -57,6 +57,8 @@ Your home location is used to draw connection lines on the Network map. Choose *
 
 ## Notifications
 
+![Settings, Notifications tab](images/settings-notifications.png)
+
 - **Show system notifications** turns desktop notifications for alerts and events on or off. The unread badge and in-app messages are not affected
 - **Notification channels** explains where alerts are sent and links to Alerts > Channels. See [Alerts and channels](alerts-and-channels.md)
 
@@ -86,6 +88,8 @@ Turning the local API on or off, changing its port and creating a token need adm
 ## Updates
 
 Update checks and installs. See [Updates](updates.md).
+
+![Settings, Updates tab](images/settings-updates.png)
 
 ## Next steps
 

@@ -25,7 +25,9 @@ use crate::theme::{ButtonKind, Palette};
 
 const DENIED: &str =
     "Changing how long history is kept needs Arcane Uplink started as administrator.";
-const DISCONNECTED: &str = "Connect to the Arcane Uplink service to change these.";
+const LOAD_FAILED: &str = "Could not load the data storage settings from the Arcane Uplink \
+                           service. If the service is an older version, update it and reopen \
+                           this page.";
 const UNAVAILABLE: &str = "Could not reach the Arcane Uplink service. Start it and try again.";
 const FAILED: &str = "Could not save the data storage settings. Check the values and try again.";
 const ORDER: &str = "Detailed readings cannot be kept longer than minute history, and minute \
@@ -144,6 +146,8 @@ pub struct State {
     inputs: Inputs,
     /// The service could not be reached when the tab last loaded.
     unavailable: bool,
+    /// What to tell the user when the tab last failed to load.
+    load_problem: Option<String>,
     loading: bool,
     confirming: bool,
     save: Save,
@@ -158,6 +162,7 @@ impl Default for State {
                 &ResourceSettings::default(),
             ),
             unavailable: false,
+            load_problem: None,
             loading: false,
             confirming: false,
             save: Save::Idle,
@@ -189,8 +194,13 @@ impl State {
                         self.inputs = Inputs::from_settings(&loaded.0, &loaded.1);
                         self.loaded = Some(loaded);
                         self.unavailable = false;
+                        self.load_problem = None;
                     }
-                    Err(failure) => self.unavailable = failure.is_unavailable(),
+                    Err(failure) => {
+                        tracing::warn!(error = %failure.message(), "loading data storage settings failed");
+                        self.unavailable = failure.is_unavailable();
+                        self.load_problem = Some(load_problem_text(&failure));
+                    }
                 }
             }
             Message::Detailed(text) => self.edit(|i| i.detailed = text),
@@ -294,8 +304,10 @@ impl State {
         };
 
         let mut body = column![].spacing(14);
-        if !editable && !self.loading {
-            body = body.push(hint(DISCONNECTED, p));
+        if let Some(problem) = self.load_problem.as_ref().filter(|_| !editable) {
+            if !self.loading {
+                body = body.push(hint(problem.clone(), p));
+            }
         }
         body = body
             .push(storage_field(
@@ -426,6 +438,16 @@ impl State {
     }
 }
 
+/// Why the tab is read-only after a failed load. A connected service that cannot answer is
+/// not "disconnected", so only the unavailable cases use the connection wording.
+fn load_problem_text(failure: &Failure) -> String {
+    if failure.is_unavailable() {
+        failure.message()
+    } else {
+        LOAD_FAILED.to_owned()
+    }
+}
+
 fn failure_text(failure: &Failure) -> &'static str {
     match failure {
         Failure::Denied => DENIED,
@@ -457,6 +479,7 @@ fn storage_field<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::copy;
     use crate::features::settings::testing;
 
     fn client() -> (tokio::runtime::Runtime, SettingsClient) {
@@ -600,9 +623,23 @@ mod tests {
         let unreachable = Failure::NotConnected;
         let _ = state.update(Message::Loaded(Err(unreachable)), &client);
         assert!(!state.editable());
+        assert_eq!(state.load_problem.as_deref(), Some(copy::NOT_CONNECTED));
         let _ = state.update(Message::Minute("60".into()), &client);
         let _ = state.update(Message::Save, &client);
         assert!(!state.save.is_pending());
+    }
+
+    #[test]
+    fn a_connected_service_that_cannot_answer_is_not_called_disconnected() {
+        let (_rt, client) = client();
+        let mut state = State::default();
+        let refused = Failure::Failed("unknown variant `Storage`".into());
+        let _ = state.update(Message::Loaded(Err(refused)), &client);
+        assert!(!state.editable());
+        assert_eq!(state.load_problem.as_deref(), Some(LOAD_FAILED));
+        let _ = state.update(Message::Loaded(Ok(loaded())), &client);
+        assert!(state.editable());
+        assert_eq!(state.load_problem, None);
     }
 
     #[test]

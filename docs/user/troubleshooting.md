@@ -39,6 +39,8 @@ sudo usermod -aG arcane-uplink "$USER"
 
 The banner's **How to fix this** button shows these steps in the app.
 
+![The How to fix this dialog](images/degraded-fix-dialog.png)
+
 ## A setting will not save and mentions administrator
 
 Cause: some changes need elevation (see [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights)).

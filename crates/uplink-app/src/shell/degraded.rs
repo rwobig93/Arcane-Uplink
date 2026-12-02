@@ -120,6 +120,19 @@ pub fn guidance_modal<'a>(
         .view(p)
 }
 
+/// A sentence for the reason the client reports. The raw text stays in the client's debug log.
+fn plain_reason(raw: &str) -> &'static str {
+    if raw.starts_with("transport error") {
+        "The service is not running or is not installed."
+    } else if raw.contains("timed out") {
+        "The service did not answer in time."
+    } else if raw.contains("closed") {
+        "The connection to the service was lost."
+    } else {
+        "The app could not connect to the service."
+    }
+}
+
 /// `None` while connected.
 pub fn banner<'a>(info: &DegradedMode, p: Palette) -> Option<Element<'a, Message>> {
     let reason = info.reason?;
@@ -147,11 +160,7 @@ pub fn banner<'a>(info: &DegradedMode, p: Palette) -> Option<Element<'a, Message
     .spacing(2)
     .width(Length::Fill);
     if let Some(error) = &info.last_error {
-        body = body.push(
-            text(format!("Details: {error}"))
-                .size(12)
-                .color(p.text_muted),
-        );
+        body = body.push(text(plain_reason(error)).size(12).color(p.text_muted));
     }
 
     let badge = Badge::new(if connecting {
@@ -236,6 +245,25 @@ mod tests {
         });
         assert!(info.degraded);
         assert_eq!(info.last_error, None);
+    }
+
+    #[test]
+    fn the_banner_reason_is_plain_text_without_os_codes() {
+        let raw =
+            "transport error: The system cannot find the file specified. (os error -2147024894)";
+        assert_eq!(
+            plain_reason(raw),
+            "The service is not running or is not installed."
+        );
+        assert_eq!(
+            plain_reason("connection to the agent closed"),
+            "The connection to the service was lost."
+        );
+        assert_eq!(
+            plain_reason("timed out waiting for the agent"),
+            "The service did not answer in time."
+        );
+        assert!(!plain_reason("protocol violation: x").contains("violation"));
     }
 
     #[test]
