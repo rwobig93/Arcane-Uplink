@@ -57,7 +57,7 @@ pub struct TraySettings {
     #[serde(default)]
     pub close_to_tray_enabled: bool,
     /// Set by [`crate::update_exit`] immediately before the process exits to
-    /// hand off to the installer (Windows only, item 13-4): records whether
+    /// hand off to the installer (Windows only): records whether
     /// the main window was hidden to the tray at that moment, so the UI the
     /// agent relaunches after the install can start hidden too instead of
     /// popping a window open that the user had deliberately put away.
@@ -281,7 +281,7 @@ pub(crate) mod tests {
         assert!(TraySettingsStore::in_dir(&dir).requested());
     }
 
-    /// Backward compatibility for item 13-4: a `tray.json` written before
+    /// Backward compatibility: a `tray.json` written before
     /// `hidden_at_update_exit` existed must still load, and the missing
     /// field must default to "not hidden" so an old file can never cause a
     /// window to start hidden.

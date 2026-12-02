@@ -276,7 +276,7 @@ impl PillarRouter {
             let mode = RouteMode::from_connected(*connected.borrow_and_update());
             // A flip is a connection-lifecycle event (the watch only fires on
             // a real change), so it may go in the host log; lets a live-view
-            // blank be correlated with the source switch (item 20-4).
+            // blank be correlated with the source switch.
             host_log!(
                 "pillars: route mode -> {mode:?} ({} subscription(s) re-routing)",
                 self.registry.entries().len()
@@ -571,7 +571,7 @@ mod tests {
 
     #[tokio::test]
     async fn updates_install_goes_to_the_agent_only() {
-        // Item 12-7: Install is Configure-tier; the 12-1 Act shape is gone.
+        // Install is Configure-tier; there is no Act-tier install shape.
         let install = json!({ "Configure": { "Install": { "version": "1.2.3" } } });
         let (router, agent, fallback, connected) = router(false);
         assert_eq!(

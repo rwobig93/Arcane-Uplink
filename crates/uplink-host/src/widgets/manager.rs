@@ -73,7 +73,7 @@ pub struct ModeInfo {
     pub mode: WidgetMode,
     pub available: bool,
     pub reason: Option<String>,
-    /// Informational caveat shown even when `available` is `true` (8-8), e.g.
+    /// Informational caveat shown even when `available` is `true`, e.g.
     /// "on desktop" behaving like a normal window on Wayland. Never an error.
     pub note: Option<String>,
 }
