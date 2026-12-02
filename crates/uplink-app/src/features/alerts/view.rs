@@ -1,6 +1,6 @@
 //! Rendering for the alerts screen.
 
-use iced::widget::{column, container, pick_list, row, scrollable, space, text};
+use iced::widget::{column, container, pick_list, responsive, row, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 use uplink_proto::alerts::{AlertRecord, AlertState, ChannelView, Rule};
 
@@ -29,6 +29,8 @@ use super::channel_kinds::ChannelKindTag;
 const BADGE_WIDTH: f32 = 90.0;
 const STATE_WIDTH: f32 = 100.0;
 const DATE_WIDTH: f32 = 170.0;
+/// Below this width the alerts table scrolls sideways instead of squeezing its flexible columns.
+const ALERT_TABLE_MIN_WIDTH: f32 = 1180.0;
 const NO_DATA_LABEL: &str = "No data yet";
 const NO_DATA_HELP: &str =
     "This rule's reading has not reported since the service started. Check the reading name.";
@@ -147,27 +149,49 @@ fn alerts_tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Me
         EmptyState::new(empty).description(empty_help).view(p)
     } else {
         let now = now_unix_ms();
-        let rows = records
-            .iter()
-            .map(|record| alert_row(state, record, p, now))
-            .collect();
-        column![
-            header_row(
-                p,
-                vec![
-                    (Length::Fixed(BADGE_WIDTH), "Severity"),
-                    (Length::FillPortion(3), "Alert"),
-                    (Length::Fixed(STATE_WIDTH), "Status"),
-                    (Length::Fixed(DATE_WIDTH), "Started"),
-                    (Length::FillPortion(2), "Acknowledged"),
-                    (Length::Fixed(DATE_WIDTH), "Snoozed until"),
-                    (Length::FillPortion(3), "Actions"),
-                ]
-            ),
-            scroll_list(p, rows),
-        ]
-        .spacing(6)
-        .height(Length::Fill)
+        let table = move |narrow: bool| {
+            let rows = records
+                .iter()
+                .map(|record| alert_row(state, record, p, now))
+                .collect();
+            let width = if narrow {
+                Length::Fixed(ALERT_TABLE_MIN_WIDTH)
+            } else {
+                Length::Fill
+            };
+            column![
+                header_row(
+                    p,
+                    vec![
+                        (Length::Fixed(BADGE_WIDTH), "Severity"),
+                        (Length::FillPortion(3), "Alert"),
+                        (Length::Fixed(STATE_WIDTH), "Status"),
+                        (Length::Fixed(DATE_WIDTH), "Started"),
+                        (Length::FillPortion(2), "Acknowledged"),
+                        (Length::Fixed(DATE_WIDTH), "Snoozed until"),
+                        (Length::FillPortion(3), "Actions"),
+                    ]
+                ),
+                scroll_list(p, rows),
+            ]
+            .spacing(6)
+            .width(width)
+            .height(Length::Fill)
+        };
+        responsive(move |size| {
+            if size.width < ALERT_TABLE_MIN_WIDTH {
+                scrollable(table(true))
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new().width(6).scroller_width(6),
+                    ))
+                    .style(p.scrollable())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                table(false).into()
+            }
+        })
         .into()
     };
     column![
