@@ -472,7 +472,7 @@ impl Gallery {
 fn sample_menu() -> ContextMenu<&'static str> {
     ContextMenu::new()
         .header("CPU 12%  Memory 41%\nDown 1.2 MiB/s  Up 220 KiB/s")
-        .item(MenuItem::new("Show Arcane Uplink", "show").icon(Icon::LayoutDashboard))
+        .item(MenuItem::new("Open Arcane Uplink", "show").icon(Icon::LayoutDashboard))
         .item(MenuItem::new("Events (3 unread)", "events").icon(Icon::Bell))
         .item(
             MenuItem::new("Show widgets", "widgets")

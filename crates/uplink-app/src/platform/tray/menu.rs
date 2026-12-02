@@ -55,8 +55,8 @@ pub fn entries(inputs: &MenuInputs) -> Vec<MenuEntry<Message>> {
             inputs.collectors_total,
             inputs.collectors_degraded,
         )),
-        MenuEntry::Item(MenuItem::new("Show Arcane Uplink", Message::ShowMain)),
-        MenuEntry::Item(MenuItem::new("Hide", Message::HideMain)),
+        MenuEntry::Item(MenuItem::new("Open Arcane Uplink", Message::ShowMain)),
+        MenuEntry::Item(MenuItem::new("Hide window", Message::HideMain)),
         MenuEntry::Item(MenuItem::new(
             events_label(inputs.unread),
             tray_action(ids::EVENTS),
@@ -211,6 +211,13 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn open_and_hide_say_what_they_act_on() {
+        let items = item_labels(&entries(&inputs(0, WidgetsState::Shown)));
+        assert_eq!(items[0].0, "Open Arcane Uplink");
+        assert_eq!(items[1].0, "Hide window");
     }
 
     #[test]

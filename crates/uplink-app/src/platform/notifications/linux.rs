@@ -21,7 +21,7 @@ pub fn show(toast: &Toast) -> Result<(), String> {
     let handle = notify_rust::Notification::new()
         .summary(&escape_markup(&toast.title))
         .body(&escape_markup(&toast.body))
-        .action("default", "Open")
+        .action("default", "Open Arcane Uplink")
         .show()
         .map_err(|e| e.to_string())?;
     let target = toast.target;

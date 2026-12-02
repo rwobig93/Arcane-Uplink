@@ -68,16 +68,18 @@ impl ExportOutcome {
     pub fn toast(&self) -> Option<ToastOptions> {
         match self {
             Self::Saved(path) => Some(
-                ToastOptions::new(path.display().to_string())
+                ToastOptions::new(format!("Saved to {}", path.display()))
                     .title("Export saved")
                     .tone(Tone::Success),
             ),
             Self::Cancelled => None,
             Self::Failed(reason) => Some(
-                ToastOptions::new(reason.clone())
-                    .title("Export failed")
-                    .tone(Tone::Danger)
-                    .duration(None),
+                ToastOptions::new(format!(
+                    "Could not save the file. {reason}. Choose another location and try again."
+                ))
+                .title("Export failed")
+                .tone(Tone::Danger)
+                .duration(None),
             ),
         }
     }
@@ -91,7 +93,7 @@ pub async fn save_export(
 ) -> ExportOutcome {
     let bytes = table.render(format);
     let dialog = rfd::AsyncFileDialog::new()
-        .set_title("Save export")
+        .set_title("Save as")
         .set_file_name(format.file_name(&base_name))
         .add_filter(format.label(), &[format.extension()]);
     let Some(handle) = dialog.save_file().await else {
@@ -118,7 +120,7 @@ mod tests {
             .toast()
             .unwrap();
         assert_eq!(toast.tone, Tone::Success);
-        assert_eq!(toast.message, "a.csv");
+        assert_eq!(toast.message, "Saved to a.csv");
     }
 
     #[test]

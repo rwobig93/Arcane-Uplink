@@ -1,12 +1,12 @@
 //! Degraded-mode derivation and the banner shown above every route while no agent is connected.
 
-use iced::widget::{button, column, container, row, text};
+use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 use uplink_proto::client::ConnectionStatus;
 
 use super::Message;
-use crate::features::Route;
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::modal::Modal;
 use crate::theme::color::with_alpha;
 use crate::theme::{ButtonKind, Palette};
 
@@ -66,34 +66,62 @@ impl Platform {
         }
     }
 
-    /// OS-specific "install and start the agent" guidance.
+    /// OS-specific steps to start the Arcane Uplink service.
     pub fn agent_install_guidance(self) -> &'static str {
         match self {
             Self::Windows => {
-                "Install Arcane Uplink's agent as a Windows service (see the installer or run \
-                 the agent's service-install command), then start the 'Arcane Uplink Agent' \
-                 service from services.msc or `Start-Service`."
+                "Open the Start menu, search for Services, find \"Arcane Uplink Agent\" and \
+                 choose Start. Or open PowerShell as administrator and run \
+                 `Start-Service ArcaneUplinkAgent`. If the service is not listed, install \
+                 Arcane Uplink again and keep the service option selected."
             }
             Self::Linux => {
-                "Install the agent's systemd unit and polkit policy (see \
-                 crates/uplink-agent/dist/linux), then run \
-                 `sudo systemctl enable --now arcane-uplink-agent`."
+                "Open a terminal and run `sudo systemctl enable --now arcane-uplink-agent`. If \
+                 the system says the service does not exist, install the Arcane Uplink package \
+                 again."
             }
-            Self::MacOs => {
-                "Install and start the Arcane Uplink agent for your platform, then reopen this \
-                 app."
+            Self::MacOs | Self::Unknown => {
+                "Install and start the Arcane Uplink service for your system, then reopen \
+                 Arcane Uplink."
             }
-            Self::Unknown => "Install and start the Arcane Uplink agent, then reopen this app.",
         }
     }
 }
 
-/// `None` while connected.
-pub fn banner<'a>(
-    info: &DegradedMode,
+/// Title of the dialog that explains how to start the service.
+pub const GUIDANCE_TITLE: &str = "How to fix this";
+
+/// Dialog over `base` with the steps for `platform`; `close` is sent when it is dismissed.
+pub fn guidance_modal<'a>(
+    base: Element<'a, Message>,
     platform: Platform,
+    close: Message,
     p: Palette,
-) -> Option<Element<'a, Message>> {
+) -> Element<'a, Message> {
+    let body = column![
+        text("The Arcane Uplink service is not running, so the app shows limited data.")
+            .size(13)
+            .color(p.text),
+        text(platform.agent_install_guidance())
+            .size(13)
+            .color(p.text_secondary),
+    ]
+    .spacing(10);
+    let footer = row![
+        space().width(Length::Fill),
+        button(text("Close").size(13))
+            .padding([5, 14])
+            .style(p.button(ButtonKind::Ghost))
+            .on_press(close.clone()),
+    ];
+    Modal::new(base, body, close)
+        .title(GUIDANCE_TITLE)
+        .footer(footer)
+        .view(p)
+}
+
+/// `None` while connected.
+pub fn banner<'a>(info: &DegradedMode, p: Palette) -> Option<Element<'a, Message>> {
     let reason = info.reason?;
     let connecting = reason == DegradedReason::Connecting;
     let tone = if connecting {
@@ -102,17 +130,14 @@ pub fn banner<'a>(
         Tone::Warning
     };
     let headline = if connecting {
-        "Connecting to the Arcane Uplink agent..."
+        "Connecting to the Arcane Uplink service..."
     } else {
-        "Agent not connected"
+        "Not connected to the Arcane Uplink service"
     };
     let detail = if connecting {
-        "Showing unprivileged data only until the connection is established.".to_owned()
+        "Showing limited data until the connection is established."
     } else {
-        format!(
-            "Showing unprivileged, best-effort data only. {}",
-            platform.agent_install_guidance()
-        )
+        "Limited mode: only basic data is shown until the service is running."
     };
 
     let mut body = column![
@@ -123,7 +148,7 @@ pub fn banner<'a>(
     .width(Length::Fill);
     if let Some(error) = &info.last_error {
         body = body.push(
-            text(format!("Last error: {error}"))
+            text(format!("Details: {error}"))
                 .size(12)
                 .color(p.text_muted),
         );
@@ -132,17 +157,17 @@ pub fn banner<'a>(
     let badge = Badge::new(if connecting {
         "Connecting"
     } else {
-        "Degraded mode"
+        "Limited mode"
     })
     .tone(tone)
     .view(p);
     let mut content = row![badge, body].spacing(12).align_y(Alignment::Center);
     if !connecting {
         content = content.push(
-            button(text("Agent setup guidance").size(12))
+            button(text("How to fix this").size(12))
                 .padding([4, 10])
                 .style(p.button(ButtonKind::Ghost))
-                .on_press(Message::Navigate(Route::Settings)),
+                .on_press(Message::Guidance(true)),
         );
     }
 
@@ -214,17 +239,27 @@ mod tests {
     }
 
     #[test]
-    fn guidance_is_platform_specific_with_generic_fallback() {
-        assert!(Platform::Windows
-            .agent_install_guidance()
-            .to_lowercase()
-            .contains("service"));
-        assert!(Platform::Linux
-            .agent_install_guidance()
-            .contains("systemctl"));
-        assert!(Platform::Unknown
-            .agent_install_guidance()
-            .to_lowercase()
-            .contains("install"));
+    fn guidance_names_the_service_and_command_per_os() {
+        let windows = Platform::Windows.agent_install_guidance();
+        assert!(windows.contains("Arcane Uplink Agent"));
+        assert!(windows.contains("Start-Service ArcaneUplinkAgent"));
+        let linux = Platform::Linux.agent_install_guidance();
+        assert!(linux.contains("sudo systemctl enable --now arcane-uplink-agent"));
+        assert!(!Platform::Unknown.agent_install_guidance().is_empty());
+    }
+
+    #[test]
+    fn guidance_has_no_repo_paths_or_jargon() {
+        for platform in [
+            Platform::Windows,
+            Platform::Linux,
+            Platform::MacOs,
+            Platform::Unknown,
+        ] {
+            let text = platform.agent_install_guidance().to_lowercase();
+            for word in ["polkit", "crates/", "unprivileged", "degraded"] {
+                assert!(!text.contains(word), "{word}");
+            }
+        }
     }
 }

@@ -16,6 +16,15 @@ use crate::theme::Palette;
 
 const TOOLTIP: &str = "Arcane Uplink";
 
+/// Tray tooltip; the count is in the text because the badge on the icon is only a picture.
+fn tooltip_text(unread: u32) -> String {
+    match (unread, badge_label(unread)) {
+        (1, _) => format!("{TOOLTIP} - 1 unread event"),
+        (_, Some(label)) => format!("{TOOLTIP} - {label} unread events"),
+        (_, None) => TOOLTIP.to_owned(),
+    }
+}
+
 /// Minimum gap between two logged icon failures.
 const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -131,12 +140,8 @@ impl TrayHandle {
         self.icon
             .set_icon(Some(Self::icon_for(unread, palette, next.size)?))
             .map_err(|e| e.to_string())?;
-        let tooltip = match badge_label(unread) {
-            Some(label) => format!("{TOOLTIP} ({label} unread)"),
-            None => TOOLTIP.to_owned(),
-        };
         self.icon
-            .set_tooltip(Some(tooltip))
+            .set_tooltip(Some(tooltip_text(unread)))
             .map_err(|e| e.to_string())?;
         self.rendered = next;
         Ok(())
@@ -185,6 +190,14 @@ impl TrayHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tooltip_names_the_unread_count() {
+        assert_eq!(tooltip_text(0), "Arcane Uplink");
+        assert_eq!(tooltip_text(1), "Arcane Uplink - 1 unread event");
+        assert_eq!(tooltip_text(4), "Arcane Uplink - 4 unread events");
+        assert_eq!(tooltip_text(40), "Arcane Uplink - 9+ unread events");
+    }
 
     #[test]
     fn failure_log_is_limited_to_one_per_interval_with_a_count() {

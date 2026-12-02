@@ -22,14 +22,18 @@ pub struct Toast {
 
 impl Toast {
     pub fn alert(notification: &ToastNotification) -> Self {
-        let prefix = match (notification.resolved, notification.severity) {
-            (true, _) => "Resolved",
-            (false, Severity::Critical) => "Critical",
-            (false, Severity::Warning) => "Warning",
-            (false, Severity::Info) => "Info",
+        let severity = match notification.severity {
+            Severity::Critical => "Critical",
+            Severity::Warning => "Warning",
+            Severity::Info => "Info",
+        };
+        let state = if notification.resolved {
+            "cleared"
+        } else {
+            "alert"
         };
         Self {
-            title: format!("{prefix}: {}", notification.title),
+            title: format!("[{severity}] {} - {state}", notification.title),
             body: notification.body.clone(),
             kind: ToastKind::Alert,
             target: None,
@@ -40,7 +44,9 @@ impl Toast {
     pub fn summary(suppressed: u32) -> Self {
         Self {
             title: "Arcane Uplink".to_owned(),
-            body: format!("{suppressed} more alerts were raised in the last few seconds"),
+            body: format!(
+                "{suppressed} more alerts in the last few seconds. Open Arcane Uplink to see them."
+            ),
             kind: ToastKind::Alert,
             target: None,
         }
@@ -76,10 +82,10 @@ mod tests {
     #[test]
     fn severity_prefixes_the_title() {
         let cases = [
-            (Severity::Critical, false, "Critical: CPU high"),
-            (Severity::Warning, false, "Warning: CPU high"),
-            (Severity::Info, false, "Info: CPU high"),
-            (Severity::Critical, true, "Resolved: CPU high"),
+            (Severity::Critical, false, "[Critical] CPU high - alert"),
+            (Severity::Warning, false, "[Warning] CPU high - alert"),
+            (Severity::Info, false, "[Info] CPU high - alert"),
+            (Severity::Critical, true, "[Critical] CPU high - cleared"),
         ];
         for (severity, resolved, title) in cases {
             let toast = Toast::alert(&notification(severity, resolved));

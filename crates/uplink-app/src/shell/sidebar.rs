@@ -138,12 +138,11 @@ impl SidebarState {
                 .on_enter(ShellMessage::Sidebar(Message::HoverEnter(index)))
                 .on_exit(ShellMessage::Sidebar(Message::HoverExit(index)))
                 .into();
-            if compact {
-                Tooltip::new(hovered, label)
+            match routing::tooltip(*route, ctx.sidebar.events_unread, compact) {
+                Some(tip) => Tooltip::new(hovered, tip)
                     .position(TooltipPosition::Right)
-                    .view(p)
-            } else {
-                hovered
+                    .view(p),
+                None => hovered,
             }
         });
         let entries = column(items).spacing(ITEM_GAP).width(Length::Fill);

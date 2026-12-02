@@ -73,6 +73,8 @@ pub enum Message {
     Popup(PopupMessage),
     /// Move keyboard focus to the next field, or the previous one when `true`.
     FocusMove(bool),
+    /// Show or hide the "How to fix this" dialog of the limited-mode banner.
+    Guidance(bool),
 }
 
 /// Maps an unhandled Tab / Shift+Tab press to a focus move. A widget that already used the key
@@ -119,6 +121,7 @@ pub struct App {
     widgets: widgets::Runtime,
     glass: GlassState,
     popup: PopupHost,
+    guidance_open: bool,
 }
 
 /// Starts the host, builds the shell and runs the iced daemon until exit.
@@ -250,6 +253,7 @@ impl App {
             widgets,
             glass,
             popup: PopupHost::new(),
+            guidance_open: false,
         };
         (
             app,
@@ -304,6 +308,11 @@ impl App {
             self.widgets.subscription(ctx).map(Message::WidgetWindow),
             self.popup.subscription(),
             iced::event::listen_with(focus_move_for_event),
+            if self.guidance_open {
+                iced::event::listen_with(guidance_escape)
+            } else {
+                Subscription::none()
+            },
         ])
     }
 
@@ -387,6 +396,10 @@ impl App {
                     windows: &mut self.windows,
                 },
             ),
+            Message::Guidance(open) => {
+                self.guidance_open = open;
+                Task::none()
+            }
             Message::FocusMove(backwards) => {
                 if backwards {
                     iced::widget::operation::focus_previous()
@@ -564,7 +577,7 @@ impl App {
             .spacing(12)
             .width(Length::Fill)
             .height(Length::Fill);
-        if let Some(banner) = degraded::banner(&ctx.degraded, Platform::current(), p) {
+        if let Some(banner) = degraded::banner(&ctx.degraded, p) {
             page = page.push(banner);
         }
         page = page.push(
@@ -585,7 +598,32 @@ impl App {
             self.ctx.toasts.view(p, &self.ctx.clock).map(Message::Toast)
         ]
         .push_under(self.effects.view(p).map(Message::Effects));
-        chrome::wrap_main_view(layered.into(), &ctx)
+        let layered: Element<'_, Message> = if self.guidance_open && ctx.degraded.degraded {
+            degraded::guidance_modal(
+                layered.into(),
+                Platform::current(),
+                Message::Guidance(false),
+                p,
+            )
+        } else {
+            layered.into()
+        };
+        chrome::wrap_main_view(layered, &ctx)
+    }
+}
+
+fn guidance_escape(
+    event: iced::Event,
+    _status: event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
+            if crate::kit::modal::is_escape(&key) =>
+        {
+            Some(Message::Guidance(false))
+        }
+        _ => None,
     }
 }
 

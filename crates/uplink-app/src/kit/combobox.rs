@@ -145,7 +145,7 @@ impl<'a, T: Display + Clone + PartialEq + 'static> Combobox<'a, T> {
         if self.state.offers_custom_value() {
             let text = self.state.query.trim().to_owned();
             body = body.push(
-                button(text_widget(format!("Use \"{text}\"")).size(12))
+                button(text_widget(format!("Use \"{text}\" as typed")).size(12))
                     .padding([3, 10])
                     .style(p.button(ButtonKind::Ghost))
                     .on_press(ComboboxMessage::Custom(text)),

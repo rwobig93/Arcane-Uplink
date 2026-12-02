@@ -51,27 +51,30 @@ pub fn widgets_toggle_text(hidden: bool) -> &'static str {
     }
 }
 
-/// Two-line quick stats: the service connection, then the collector summary.
+/// Two-line quick stats: the service connection, then how many monitors run.
 pub fn format_quick_stats(
     conn: ConnState,
     collectors_total: usize,
     collectors_degraded: usize,
 ) -> String {
     match conn {
-        ConnState::Connecting => "Service: connecting...\nCollectors: checking".to_string(),
-        ConnState::Disconnected => "Service: disconnected\nLimited mode".to_string(),
+        ConnState::Connecting => "Service: connecting...\nChecking monitors".to_string(),
+        ConnState::Disconnected => "Service: not connected\nLimited mode".to_string(),
         ConnState::Connected if collectors_total == 0 => {
-            "Service: connected\nNo collectors running".to_string()
+            "Service: connected\nNo monitors running".to_string()
         }
         ConnState::Connected => {
             let noun = if collectors_total == 1 {
-                "collector"
+                "monitor"
             } else {
-                "collectors"
+                "monitors"
             };
-            format!(
-                "Service: connected\n{collectors_total} {noun} ({collectors_degraded} degraded)"
-            )
+            let detail = match collectors_degraded {
+                0 => format!("{collectors_total} {noun} running"),
+                1 => format!("1 of {collectors_total} {noun} has a problem"),
+                n => format!("{n} of {collectors_total} {noun} have a problem"),
+            };
+            format!("Service: connected\n{detail}")
         }
     }
 }
@@ -90,27 +93,35 @@ mod tests {
     fn quick_stats_text_reflects_connection_state() {
         assert_eq!(
             format_quick_stats(ConnState::Connecting, 0, 0),
-            "Service: connecting...\nCollectors: checking"
+            "Service: connecting...\nChecking monitors"
         );
         assert_eq!(
             format_quick_stats(ConnState::Disconnected, 0, 0),
-            "Service: disconnected\nLimited mode"
+            "Service: not connected\nLimited mode"
         );
         assert_eq!(
             format_quick_stats(ConnState::Connected, 0, 0),
-            "Service: connected\nNo collectors running"
+            "Service: connected\nNo monitors running"
         );
     }
 
     #[test]
-    fn quick_stats_text_pluralises_collector_counts() {
+    fn quick_stats_text_counts_monitors_with_problems() {
         assert_eq!(
             format_quick_stats(ConnState::Connected, 1, 0),
-            "Service: connected\n1 collector (0 degraded)"
+            "Service: connected\n1 monitor running"
+        );
+        assert_eq!(
+            format_quick_stats(ConnState::Connected, 3, 0),
+            "Service: connected\n3 monitors running"
         );
         assert_eq!(
             format_quick_stats(ConnState::Connected, 3, 1),
-            "Service: connected\n3 collectors (1 degraded)"
+            "Service: connected\n1 of 3 monitors has a problem"
+        );
+        assert_eq!(
+            format_quick_stats(ConnState::Connected, 3, 2),
+            "Service: connected\n2 of 3 monitors have a problem"
         );
     }
 }

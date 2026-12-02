@@ -111,10 +111,10 @@ impl LastUpdated {
     pub fn details(&self) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(at) = self.received_ms {
-            parts.push(format!("Received at {}", format_absolute(at)));
+            parts.push(format!("Received by the app at {}", format_absolute(at)));
         }
         if let Some(at) = self.sampled_ms {
-            parts.push(format!("Sampled at {}", format_absolute(at)));
+            parts.push(format!("Measured at {}", format_absolute(at)));
         }
         (!parts.is_empty()).then(|| parts.join(" / "))
     }
@@ -183,7 +183,7 @@ mod tests {
             .details();
         assert_eq!(
             d.as_deref(),
-            Some("Received at 1970-01-01 00:00:00 UTC / Sampled at 1970-01-01 00:00:01 UTC")
+            Some("Received by the app at 1970-01-01 00:00:00 UTC / Measured at 1970-01-01 00:00:01 UTC")
         );
         assert!(LastUpdated::new(None, 0).details().is_none());
     }
