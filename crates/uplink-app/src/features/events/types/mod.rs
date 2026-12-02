@@ -48,7 +48,7 @@ pub enum Message {
     Threshold(String),
     ResetThreshold,
     Flush(u64),
-    Saved(u64, Result<(), Failure>),
+    Saved(u64, Result<EventSettings, Failure>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,12 +184,19 @@ impl TypesState {
         }
     }
 
-    fn on_saved(&mut self, revision: u64, result: Result<(), Failure>) {
+    fn on_saved(&mut self, revision: u64, result: Result<EventSettings, Failure>) {
+        // A newer revision means edits were made while the request was in flight; they stay.
         if revision != self.revision {
             return;
         }
         self.save = match result {
-            Ok(()) => Save::Saved,
+            Ok(stored) => {
+                self.draft = Draft::new(stored);
+                if self.threshold_error.is_none() {
+                    self.sync_threshold_input();
+                }
+                Save::Saved
+            }
             Err(failure) => Save::Failed(failure.message().to_owned()),
         };
     }
@@ -316,6 +323,31 @@ mod tests {
         assert_eq!(state.save, Save::Saving);
         state.on_saved(3, Err(Failure::Failed("agent said no".into())));
         assert_eq!(state.save, Save::Failed("agent said no".into()));
+    }
+
+    #[test]
+    fn a_saved_reply_becomes_the_draft() {
+        let mut state = state();
+        state.revision = 1;
+        state.save = Save::Saving;
+        let mut stored = EventSettings::default();
+        stored.network_throughput.threshold_mbps = 700;
+        state.on_saved(1, Ok(stored));
+        assert_eq!(state.save, Save::Saved);
+        assert_eq!(state.draft.threshold_mbps(), 700);
+        assert_eq!(state.threshold_input, "700");
+    }
+
+    #[test]
+    fn a_stale_saved_reply_keeps_local_edits() {
+        let mut state = state();
+        state.revision = 2;
+        state.save = Save::Pending;
+        let mut stored = EventSettings::default();
+        stored.network_throughput.threshold_mbps = 700;
+        state.on_saved(1, Ok(stored));
+        assert_eq!(state.save, Save::Pending);
+        assert_eq!(state.draft.threshold_mbps(), 500);
     }
 
     #[test]

@@ -138,9 +138,15 @@ impl EventsClient {
         }
     }
 
-    pub async fn set_settings(self, settings: EventSettings) -> Result<(), Failure> {
-        self.configure(ConfigureCommand::SetSettings(settings))
-            .await
+    /// Returns the settings as the agent stored them.
+    pub async fn set_settings(self, settings: EventSettings) -> Result<EventSettings, Failure> {
+        match self
+            .call(Command::Configure(ConfigureCommand::SetSettings(settings)))
+            .await?
+        {
+            Response::Settings(stored) => Ok(stored),
+            other => Err(unexpected(&other)),
+        }
     }
 
     async fn configure(&self, command: ConfigureCommand) -> Result<(), Failure> {
@@ -192,6 +198,21 @@ mod tests {
             decode_reply(Err(PillarError::NotConnected)),
             Err(Failure::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn a_settings_reply_decodes_and_ack_is_not_settings() {
+        let stored = EventSettings::default();
+        let ok = PillarReply::Ok {
+            source: RouteMode::Agent,
+            data: serde_json::to_value(Response::Settings(stored.clone())).unwrap(),
+        };
+        assert_eq!(decode_reply(Ok(ok)), Ok(Response::Settings(stored)));
+        let ack = PillarReply::Ok {
+            source: RouteMode::Agent,
+            data: serde_json::to_value(Response::Ack).unwrap(),
+        };
+        assert!(matches!(decode_reply(Ok(ack)), Ok(Response::Ack)));
     }
 
     #[test]

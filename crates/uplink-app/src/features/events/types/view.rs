@@ -1,6 +1,6 @@
 //! Rendering for the event types tab.
 
-use iced::widget::{button, column, row, scrollable, space, text, text_input, toggler};
+use iced::widget::{button, column, container, row, scrollable, space, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 use uplink_proto::events::{
     Criticality, WatchList, DEFAULT_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS, MIN_THROUGHPUT_MBPS,
@@ -109,9 +109,13 @@ fn toolbar(state: &TypesState, p: Palette) -> Element<'_, Message> {
         .on_press_maybe(
             (state.editable() && !state.draft.all_default()).then_some(Message::ResetAll),
         );
-    row![save_status(state, p), space().width(Length::Fill), reset]
-        .align_y(Alignment::Center)
-        .into()
+    row![
+        container(save_status(state, p)).width(Length::Fill),
+        reset.width(Length::Shrink)
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Message> {
