@@ -16,10 +16,10 @@ static CACHE: Mutex<Option<(UtcOffset, Instant)>> = Mutex::new(None);
 
 /// The machine's current UTC offset.
 ///
-/// `time` refuses to read the local offset once a process has more than one thread on Unix
-/// (the underlying libc call is unsound there), so call [`LocalOffset::init`] before spawning
-/// threads. Afterwards a failed refresh keeps the last offset read, and UTC is used when none
-/// was ever read.
+/// On Linux the zone comes from `jiff` (`TZ` or `/etc/localtime`), which is safe to read from
+/// any thread. Elsewhere `time` reads it, and on Unix it refuses once a process has more than
+/// one thread, so call [`LocalOffset::init`] before spawning threads. A failed refresh keeps
+/// the last offset read, and UTC is used when none was ever read.
 pub struct LocalOffset;
 
 impl LocalOffset {
@@ -48,10 +48,22 @@ impl LocalOffset {
         Some(UtcOffset::UTC)
     }
 
-    #[cfg(not(test))]
+    #[cfg(all(not(test), target_os = "linux"))]
+    fn read() -> Option<UtcOffset> {
+        zone_offset_at(&jiff::tz::TimeZone::system(), now_ms())
+    }
+
+    #[cfg(all(not(test), not(target_os = "linux")))]
     fn read() -> Option<UtcOffset> {
         UtcOffset::local_offset_at(OffsetDateTime::now_utc()).ok()
     }
+}
+
+/// The offset `zone` has at `unix_ms`, following its DST rules.
+#[cfg(any(target_os = "linux", test))]
+fn zone_offset_at(zone: &jiff::tz::TimeZone, unix_ms: u64) -> Option<UtcOffset> {
+    let ts = jiff::Timestamp::from_millisecond(i64::try_from(unix_ms).ok()?).ok()?;
+    UtcOffset::from_whole_seconds(zone.to_offset(ts).seconds()).ok()
 }
 
 /// `UTC`, `UTC+05:30` or `UTC-08:00`.
@@ -108,6 +120,24 @@ mod tests {
 
     fn plus_530() -> UtcOffset {
         UtcOffset::from_hms(5, 30, 0).unwrap()
+    }
+
+    #[test]
+    fn local_offset_zone_follows_dst_switch() {
+        let Ok(berlin) = jiff::tz::TimeZone::get("Europe/Berlin") else {
+            return;
+        };
+        let at = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64;
+        let winter = zone_offset_at(&berlin, at("2026-03-29T00:59:59Z"));
+        let summer = zone_offset_at(&berlin, at("2026-03-29T01:00:00Z"));
+        assert_eq!(winter, Some(UtcOffset::from_hms(1, 0, 0).unwrap()));
+        assert_eq!(summer, Some(UtcOffset::from_hms(2, 0, 0).unwrap()));
+    }
+
+    #[test]
+    fn local_offset_utc_zone_is_utc() {
+        let offset = zone_offset_at(&jiff::tz::TimeZone::UTC, 0);
+        assert_eq!(offset, Some(UtcOffset::UTC));
     }
 
     #[test]

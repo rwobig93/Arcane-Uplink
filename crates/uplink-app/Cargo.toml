@@ -28,6 +28,7 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 time = { workspace = true, features = ["local-offset"] }
+jiff = "0.2.37"
 dirs = "6.0"
 raw-window-handle = "0.6"
 notify = "8.2"
