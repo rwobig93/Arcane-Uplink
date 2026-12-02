@@ -124,3 +124,9 @@ The desktop UI is `crates/uplink-app` (iced) over `crates/uplink-host` (framewor
 - Unit: the setting is megabits per second (10^6 bits), default 500, bounds 1-100000; `validate()` refuses values outside and never clamps. `AppTraffic` rates and `BandwidthThreshold.bps` are bytes per second, so `ThroughputWatch::bytes_per_sec()` is `mbps * 125_000`. Event fields `observed_mbps` and `threshold_mbps` carry one decimal.
 - `BandwidthThreshold.source` and `ActivityEvent::BandwidthThresholdCrossed.source` are a `ThresholdSource` (`Rule`, the default, or `EventWatch`; older payloads decode as `Rule`). The alert engine ignores `EventWatch` crossings and the events adapter ignores `Rule` crossings, so the two consumers never see each other's thresholds.
 - Dedup key `thr:<app identity id>` with the hub's default 10 minute window.
+
+## Network apps list
+
+- `network` pillar: `ReadCommand::Apps { query: EventQuery }` and `Response::Apps(Vec<AppRef>)`, appended after the existing variants. A plain `Read`.
+- Returns every app with at least one 1-minute flow bucket inside the query range (idle apps with no flows in range are omitted), ordered by display name then id, capped at the query limit. Display name is the Windows service, else the executable file name, else the systemd unit, else the id. `pid` is always `None`.
+- The shared unknown-process identity is included and labelled `Unknown process` (no `exe_path`), so its traffic stays selectable.

@@ -1094,6 +1094,12 @@ impl FlowPersistence for MemoryStore {
         })
     }
 
+    async fn list_apps(
+        &self,
+        _query: EventQuery,
+    ) -> Result<Vec<uplink_proto::network::AppRef>, PersistError> {
+        Ok(Vec::new())
+    }
     async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {
         Ok(Vec::new())
     }

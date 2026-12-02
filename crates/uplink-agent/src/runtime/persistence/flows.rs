@@ -7,7 +7,7 @@ use uplink_collectors::error::PersistError;
 use uplink_collectors::network::common::FlowPersistence;
 use uplink_core::identity::AppIdentity;
 use uplink_proto::network::{
-    EndpointAsn, EndpointGeo, FlowRollup, RemoteEndpoint, TrafficHistory, Transport,
+    AppRef, EndpointAsn, EndpointGeo, FlowRollup, RemoteEndpoint, TrafficHistory, Transport,
 };
 use uplink_proto::query::{EventQuery, HistoryQuery};
 use uplink_store::repos::app_identity::AppIdentityRepo;
@@ -168,6 +168,23 @@ impl FlowPersistence for StoreFlowPersistence {
             tx_bps: StoreBridge::points(series.tx_bps),
             rx_bps: StoreBridge::points(series.rx_bps),
         })
+    }
+
+    async fn list_apps(&self, query: EventQuery) -> Result<Vec<AppRef>, PersistError> {
+        Ok(self
+            .network
+            .list_apps(StoreBridge::rows(query))
+            .map_err(StoreBridge::error)?
+            .into_iter()
+            .map(|row| AppRef {
+                app_identity_id: row.app_identity_id,
+                display_name: row.display_name,
+                exe_path: row.exe_path,
+                pid: None,
+                services: row.windows_service.into_iter().collect(),
+                systemd_unit: row.systemd_unit,
+            })
+            .collect())
     }
 
     async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {

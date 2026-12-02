@@ -22,6 +22,7 @@ use std::net::IpAddr;
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use uplink_core::identity::{UNKNOWN_PROCESS_EXE, UNKNOWN_PROCESS_ID, UNKNOWN_PROCESS_NAME};
 
 use crate::error::StoreError;
 use crate::lttb::lttb;
@@ -117,6 +118,42 @@ impl EndpointEnrichmentRow {
             lat: details.lat,
             lon: details.lon,
         }))
+    }
+}
+
+/// One app in the per-range app list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppListRow {
+    pub app_identity_id: String,
+    pub display_name: String,
+    pub exe_path: Option<String>,
+    pub windows_service: Option<String>,
+    pub systemd_unit: Option<String>,
+}
+
+impl AppListRow {
+    /// Windows service, else the executable's file name, else the systemd
+    /// unit, else the id. The shared unknown-process identity is labelled
+    /// rather than shown as its placeholder path.
+    fn display_name(
+        id: &str,
+        exe_path: Option<&str>,
+        windows_service: Option<&str>,
+        systemd_unit: Option<&str>,
+    ) -> String {
+        if id == UNKNOWN_PROCESS_ID {
+            return UNKNOWN_PROCESS_NAME.to_string();
+        }
+        windows_service
+            .filter(|s| !s.is_empty() && !s.contains(','))
+            .or_else(|| {
+                exe_path
+                    .and_then(|p| p.rsplit(['/', '\\']).next())
+                    .filter(|n| !n.is_empty())
+            })
+            .or(systemd_unit)
+            .unwrap_or(id)
+            .to_string()
     }
 }
 
@@ -292,6 +329,51 @@ impl NetworkRepo {
         })
     }
 
+    /// Apps with at least one flow bucket in `query`'s range, ordered by
+    /// display name then id. An app whose identity row is missing is listed
+    /// under its id.
+    pub fn list_apps(&self, query: RowQuery) -> Result<Vec<AppListRow>, StoreError> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT f.app_identity_id, i.exe_path, i.windows_service, i.systemd_unit
+             FROM (SELECT DISTINCT app_identity_id FROM network_flows_1m
+                   WHERE bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2) f
+             LEFT JOIN app_identity i ON i.id = f.app_identity_id",
+        )?;
+        let mut apps = stmt
+            .query_map(
+                params![query.range.start_unix_ms(), query.range.end_unix_ms()],
+                |row| {
+                    let id: String = row.get(0)?;
+                    let exe_path: Option<String> = row.get(1)?;
+                    let windows_service: Option<String> = row.get(2)?;
+                    let systemd_unit: Option<String> = row.get(3)?;
+                    Ok(AppListRow {
+                        display_name: AppListRow::display_name(
+                            &id,
+                            exe_path.as_deref(),
+                            windows_service.as_deref(),
+                            systemd_unit.as_deref(),
+                        ),
+                        app_identity_id: id,
+                        exe_path: exe_path.filter(|p| p != UNKNOWN_PROCESS_EXE),
+                        windows_service,
+                        systemd_unit,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        apps.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+                .then_with(|| a.display_name.cmp(&b.display_name))
+                .then_with(|| a.app_identity_id.cmp(&b.app_identity_id))
+        });
+        apps.truncate(query.limit as usize);
+        Ok(apps)
+    }
+
     /// Every persisted app identity id, sorted. A superset of the ids with
     /// recorded traffic (`network_flows_1m` references `app_identity`), and
     /// identities are upserted as soon as an app is attributed, so an app
@@ -353,6 +435,75 @@ mod tests {
 
     fn all() -> RowQuery {
         RowQuery::new(TimeRange::from_unix_ms(i64::MIN, i64::MAX), 100)
+    }
+
+    fn range(start: i64, end: i64) -> RowQuery {
+        RowQuery::new(TimeRange::from_unix_ms(start, end), 100)
+    }
+
+    #[tokio::test]
+    async fn list_apps_returns_apps_with_flows_in_range_ordered_by_name() {
+        let store = open_test_store().await;
+        let zed = app(&store, "/usr/bin/zed").await;
+        let alpha = app(&store, "C:\\Program Files\\Alpha.exe").await;
+        let idle = app(&store, "/usr/bin/idle").await;
+        let _never = app(&store, "/usr/bin/never").await;
+        let repo = store.network();
+        repo.accumulate(vec![
+            row(&zed, 0, 443),
+            row(&alpha, 60_000, 443),
+            row(&idle, 600_000, 443),
+        ])
+        .await
+        .expect("accumulate");
+
+        let apps = repo.list_apps(range(0, 120_000)).expect("apps");
+        let names: Vec<_> = apps.iter().map(|a| a.display_name.as_str()).collect();
+        assert_eq!(names, ["Alpha.exe", "zed"]);
+        assert_eq!(apps[0].app_identity_id, alpha);
+        assert_eq!(apps[1].exe_path.as_deref(), Some("/usr/bin/zed"));
+        assert!(repo
+            .list_apps(range(1_000_000, 2_000_000))
+            .expect("none")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_apps_labels_the_unknown_process_and_orders_ties_by_id() {
+        let store = open_test_store().await;
+        let unknown = uplink_core::identity::AppIdentity::unknown(uplink_core::time::now());
+        store
+            .app_identities()
+            .upsert(&unknown)
+            .await
+            .expect("unknown identity");
+        let a = app(&store, "/opt/one/tool").await;
+        let b = app(&store, "/opt/two/tool").await;
+        let repo = store.network();
+        repo.accumulate(vec![row(&unknown.id, 0, 1), row(&a, 0, 2), row(&b, 0, 3)])
+            .await
+            .expect("accumulate");
+
+        let apps = repo.list_apps(range(0, 60_000)).expect("apps");
+        let mut tools = [a, b];
+        tools.sort();
+        assert_eq!(apps[0].app_identity_id, tools[0]);
+        assert_eq!(apps[1].app_identity_id, tools[1]);
+        assert_eq!(apps[2].display_name, UNKNOWN_PROCESS_NAME);
+        assert_eq!(apps[2].exe_path, None);
+    }
+
+    #[test]
+    fn display_name_falls_back_to_unit_then_id() {
+        assert_eq!(
+            AppListRow::display_name("app-1", None, None, Some("x.service")),
+            "x.service"
+        );
+        assert_eq!(AppListRow::display_name("app-1", None, None, None), "app-1");
+        assert_eq!(
+            AppListRow::display_name("app-1", Some("C:\\a\\b.exe"), Some("Dnscache"), None),
+            "Dnscache"
+        );
     }
 
     #[tokio::test]

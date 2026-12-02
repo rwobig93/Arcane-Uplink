@@ -89,6 +89,10 @@ impl FlowPersistence for NoPersistence {
         no_history()
     }
 
+    async fn list_apps(&self, _query: EventQuery) -> Result<Vec<network::AppRef>, PersistError> {
+        no_history()
+    }
+
     async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {
         Ok(Vec::new())
     }

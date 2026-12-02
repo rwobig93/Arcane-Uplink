@@ -50,6 +50,11 @@ pub enum ReadCommand {
     },
     Capabilities,
     Settings,
+    /// Every app with recorded flows in the range (idle apps outside it are
+    /// omitted), including the shared unknown-process identity.
+    Apps {
+        query: EventQuery,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,6 +70,7 @@ pub enum Response {
     Capabilities(NetworkCapabilities),
     Settings(NetworkSettings),
     Ack,
+    Apps(Vec<AppRef>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -556,6 +562,9 @@ mod tests {
             }),
             Command::Read(ReadCommand::Capabilities),
             Command::Read(ReadCommand::Settings),
+            Command::Read(ReadCommand::Apps {
+                query: EventQuery::new(range, 500),
+            }),
             Command::Configure(ConfigureCommand::SetSettings(NetworkSettings {
                 bandwidth_thresholds: vec![BandwidthThreshold {
                     app_identity_id: None,
@@ -590,6 +599,7 @@ mod tests {
             Response::Capabilities(NetworkCapabilities::unavailable("no BTF")),
             Response::Settings(NetworkSettings::default()),
             Response::Ack,
+            Response::Apps(vec![app()]),
         ] {
             assert_round_trip(&response);
         }
