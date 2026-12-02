@@ -52,6 +52,14 @@ impl Cell {
         }
     }
 
+    /// CSV rendering: only text is guarded, since a negative number also starts with `-`.
+    fn csv_text(&self) -> String {
+        match self {
+            Cell::Text(value) => guard_formula(value),
+            other => other.as_text(),
+        }
+    }
+
     fn to_json(&self) -> String {
         match self {
             Cell::Empty => "null".to_string(),
@@ -192,7 +200,7 @@ impl ExportTable {
         for row in &self.rows {
             lines.push(
                 row.iter()
-                    .map(|cell| csv_escape(&cell.as_text()))
+                    .map(|cell| csv_escape(&cell.csv_text()))
                     .collect::<Vec<_>>()
                     .join(","),
             );
@@ -230,7 +238,11 @@ impl ExportTable {
         };
         let mut table = Self::new(headers);
         for record in records {
-            table.push(record.into_iter().map(Cell::Text))?;
+            table.push(
+                record
+                    .into_iter()
+                    .map(|field| Cell::Text(unguard_formula(field))),
+            )?;
         }
         Ok(table)
     }
@@ -268,6 +280,33 @@ impl ExportTable {
             table.push(cells)?;
         }
         Ok(table.unwrap_or_default())
+    }
+}
+
+const FORMULA_TRIGGERS: [char; 6] = ['=', '+', '-', '@', '\t', '\r'];
+
+/// Neutralises text a spreadsheet would evaluate as a formula by prefixing `'`.
+fn guard_formula(text: &str) -> String {
+    let unquoted = text.strip_prefix('\'').unwrap_or(text);
+    if unquoted.starts_with(FORMULA_TRIGGERS) {
+        format!("'{text}")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Inverse of [`guard_formula`].
+fn unguard_formula(field: String) -> String {
+    match field.strip_prefix('\'') {
+        Some(rest)
+            if rest
+                .strip_prefix('\'')
+                .unwrap_or(rest)
+                .starts_with(FORMULA_TRIGGERS) =>
+        {
+            rest.to_string()
+        }
+        _ => field,
     }
 }
 
@@ -434,6 +473,30 @@ mod tests {
         let json = series_table().to_json();
         assert!(json.contains("\"Value\": null"));
         assert!(!json.contains("\"Value\": 0"));
+    }
+
+    #[test]
+    fn csv_guards_formula_text_and_round_trips() {
+        let mut table = ExportTable::new(["Name", "Value"]);
+        for text in [
+            "=1+1", "+x", "-x", "@sum", "\tx", "\rx", "'=x", "''x", "plain", "it's",
+        ] {
+            table
+                .push([Cell::Text(text.into()), Cell::Float(-0.25)])
+                .unwrap();
+        }
+        let csv = table.to_csv();
+        assert!(
+            csv.contains("'=1+1,-0.25"),
+            "text guarded, number untouched"
+        );
+        let parsed = ExportTable::from_csv(&csv).unwrap();
+        for row in 0..table.row_count() {
+            assert_eq!(
+                parsed.value(row, "Name").map(Cell::as_text),
+                table.value(row, "Name").map(Cell::as_text)
+            );
+        }
     }
 
     #[test]

@@ -10,9 +10,7 @@ use std::time::Duration;
 use iced::{Subscription, Task};
 use interprocess::local_socket::tokio::{Listener, Stream};
 use interprocess::local_socket::traits::tokio::{Listener as _, Stream as _};
-use interprocess::local_socket::{
-    GenericFilePath, GenericNamespaced, ListenerOptions, Name, NameType, ToFsName, ToNsName,
-};
+use interprocess::local_socket::{ListenerOptions, Name};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use uplink_host::hostlog::HostLog;
@@ -70,29 +68,207 @@ pub enum Message {
     Request(Request),
 }
 
-fn socket_name() -> io::Result<Name<'static>> {
-    let user = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_default();
-    let user: String = user
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .collect();
-    let stem = format!("{SOCKET_STEM}.{user}");
-    if GenericNamespaced::is_supported() {
-        stem.to_ns_name::<GenericNamespaced>()
-    } else {
-        std::env::temp_dir()
-            .join(format!("{stem}.sock"))
+/// Per-user identity for the socket name, its access control and peer verification.
+#[cfg(unix)]
+mod os {
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::path::PathBuf;
+
+    use interprocess::local_socket::traits::StreamCommon;
+    use interprocess::local_socket::{GenericFilePath, ListenerOptions, Name, ToFsName};
+    use interprocess::os::unix::local_socket::ListenerOptionsExt;
+
+    use super::SOCKET_STEM;
+
+    type Stream = interprocess::local_socket::tokio::Stream;
+
+    pub fn user_key() -> io::Result<String> {
+        Ok(std::fs::metadata("/proc/self")?.uid().to_string())
+    }
+
+    /// `$XDG_RUNTIME_DIR` when it belongs to this user, else a private 0700 directory.
+    fn socket_dir(uid: u32) -> io::Result<PathBuf> {
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+            if runtime.is_absolute() && std::fs::metadata(&runtime).is_ok_and(|m| m.uid() == uid) {
+                return Ok(runtime);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("{SOCKET_STEM}-{uid}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        let meta = std::fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "socket directory is not private to this user",
+            ));
+        }
+        Ok(dir)
+    }
+
+    pub fn socket_name(user: &str) -> io::Result<Name<'static>> {
+        let uid = user
+            .parse()
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        socket_dir(uid)?
+            .join(format!("{SOCKET_STEM}.{user}.sock"))
             .to_fs_name::<GenericFilePath>()
+    }
+
+    pub fn restrict<'a>(
+        options: ListenerOptions<'a>,
+        _user: &str,
+    ) -> io::Result<ListenerOptions<'a>> {
+        Ok(options.mode(0o600))
+    }
+
+    /// Whether the peer runs as the same user.
+    pub fn same_user(stream: &Stream, user: &str) -> bool {
+        stream
+            .peer_creds()
+            .ok()
+            .and_then(|creds| creds.euid())
+            .is_some_and(|euid| euid.to_string() == user)
+    }
+
+    /// The listener side relies on the 0600 socket permissions as well.
+    pub fn accept_peer_ok(stream: &Stream, user: &str) -> bool {
+        same_user(stream, user)
     }
 }
 
+#[cfg(windows)]
+mod os {
+    use std::io;
+
+    use interprocess::local_socket::traits::StreamCommon;
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name, ToNsName};
+    use interprocess::os::windows::local_socket::ListenerOptionsExt;
+    use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+    use widestring::U16CString;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    use super::SOCKET_STEM;
+
+    type Stream = interprocess::local_socket::tokio::Stream;
+
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by this module and is closed once.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn token_sid(token: HANDLE) -> io::Result<String> {
+        let mut len = 0u32;
+        // SAFETY: a null buffer asks for the required size.
+        unsafe {
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        }
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0u8; len as usize];
+        // SAFETY: `buffer` holds `len` writable bytes.
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buffer.as_mut_ptr().cast()),
+                len,
+                &mut len,
+            )
+        }
+        .map_err(io::Error::other)?;
+        // SAFETY: the buffer now holds a TOKEN_USER whose SID points into the same buffer.
+        let sid: PSID = unsafe { buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned() }
+            .User
+            .Sid;
+        let mut text = windows::core::PWSTR::null();
+        // SAFETY: `sid` is valid for the lifetime of `buffer`.
+        unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(io::Error::other)?;
+        // SAFETY: on success `text` is a LocalAlloc'd, nul-terminated string.
+        let value = unsafe { text.to_string() }.map_err(io::Error::other);
+        // SAFETY: `text` was allocated by ConvertSidToStringSidW.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        }
+        value
+    }
+
+    pub fn user_key() -> io::Result<String> {
+        let mut token = HANDLE::default();
+        // SAFETY: the current-process pseudo handle needs no closing.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .map_err(io::Error::other)?;
+        let token = Handle(token);
+        token_sid(token.0)
+    }
+
+    fn process_sid(pid: u32) -> io::Result<String> {
+        // SAFETY: plain handle open; closed by `Handle`.
+        let process = Handle(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+                .map_err(io::Error::other)?,
+        );
+        let mut token = HANDLE::default();
+        // SAFETY: `process` is a valid process handle.
+        unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }
+            .map_err(io::Error::other)?;
+        let token = Handle(token);
+        token_sid(token.0)
+    }
+
+    pub fn socket_name(user: &str) -> io::Result<Name<'static>> {
+        format!("{SOCKET_STEM}.{user}").to_ns_name::<GenericNamespaced>()
+    }
+
+    /// Grants the pipe to the current user's SID only.
+    pub fn restrict<'a>(
+        options: ListenerOptions<'a>,
+        user: &str,
+    ) -> io::Result<ListenerOptions<'a>> {
+        let sddl = U16CString::from_str(format!("D:P(A;;GA;;;{user})"))
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(options.security_descriptor(SecurityDescriptor::deserialize(&sddl)?))
+    }
+
+    /// Whether the process on the other end of the pipe runs as this user.
+    pub fn same_user(stream: &Stream, user: &str) -> bool {
+        stream
+            .peer_creds()
+            .ok()
+            .and_then(|creds| creds.pid())
+            .and_then(|pid| process_sid(pid).ok())
+            .is_some_and(|sid| sid == user)
+    }
+
+    /// A client may exit before it is inspected, so the pipe ACL is what gates this side.
+    pub fn accept_peer_ok(_stream: &Stream, _user: &str) -> bool {
+        true
+    }
+}
+
+fn socket_name() -> io::Result<Name<'static>> {
+    os::socket_name(&os::user_key()?)
+}
+
 fn listen(name: Name<'_>, overwrite: bool) -> io::Result<Listener> {
-    ListenerOptions::new()
-        .name(name)
-        .try_overwrite(overwrite)
-        .create_tokio()
+    let options = ListenerOptions::new().name(name).try_overwrite(overwrite);
+    os::restrict(options, &os::user_key()?)?.create_tokio()
 }
 
 enum Role {
@@ -116,8 +292,15 @@ async fn claim_name(name: impl Fn() -> io::Result<Name<'static>>) -> io::Result<
     match listen(name()?, false) {
         Ok(listener) => Ok(Role::First(listener)),
         Err(err) if name_taken(&err) => {
-            if Stream::connect(name()?).await.is_ok() {
-                return Ok(Role::Second);
+            if let Ok(stream) = Stream::connect(name()?).await {
+                return if os::same_user(&stream, &os::user_key()?) {
+                    Ok(Role::Second)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "the socket is held by another user",
+                    ))
+                };
             }
             // The owner is gone and left its socket behind.
             listen(name()?, true).map(Role::First)
@@ -133,6 +316,9 @@ async fn send(request: Request) -> io::Result<()> {
 async fn send_to(name: Name<'static>, request: Request) -> io::Result<()> {
     let attempt = async {
         let mut stream = Stream::connect(name).await?;
+        if !os::same_user(&stream, &os::user_key()?) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         stream.write_all(request.encode().as_bytes()).await?;
         stream.flush().await
     };
@@ -142,6 +328,9 @@ async fn send_to(name: Name<'static>, request: Request) -> io::Result<()> {
 }
 
 async fn accept_loop(listener: Listener, requests: mpsc::UnboundedSender<Request>) {
+    let Ok(user) = os::user_key() else {
+        return;
+    };
     loop {
         let stream = match listener.accept().await {
             Ok(stream) => stream,
@@ -151,6 +340,12 @@ async fn accept_loop(listener: Listener, requests: mpsc::UnboundedSender<Request
                 continue;
             }
         };
+        if !os::accept_peer_ok(&stream, &user) {
+            HostLog::record(format_args!(
+                "single-instance: rejected a peer of another user"
+            ));
+            continue;
+        }
         let requests = requests.clone();
         tokio::spawn(async move {
             let mut line = String::new();
@@ -216,7 +411,23 @@ pub fn update(message: Message, _ctx: &mut AppCtx) -> Task<crate::shell::Message
 
 #[cfg(test)]
 mod tests {
+    use interprocess::local_socket::{
+        GenericFilePath, GenericNamespaced, NameType, ToFsName, ToNsName,
+    };
+
     use super::*;
+
+    #[test]
+    fn the_user_key_comes_from_the_os_identity_not_the_environment() {
+        let key = os::user_key().expect("user key");
+        assert!(!key.is_empty());
+        if cfg!(windows) {
+            assert!(key.starts_with("S-1-"), "{key}");
+        } else {
+            assert!(key.chars().all(|c| c.is_ascii_digit()), "{key}");
+        }
+        assert_eq!(os::user_key().expect("stable"), key);
+    }
 
     #[test]
     fn second_instance_message_decodes_to_the_route() {

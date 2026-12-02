@@ -26,12 +26,17 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 /// Default port. Registered nowhere - it is loopback-only. Shared with the
 /// wire type so the agent and the UI cannot disagree about the default.
 pub const DEFAULT_PORT: u16 = uplink_proto::agent::DEFAULT_LOCAL_API_PORT;
 /// Request bytes accepted before the connection is dropped.
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
+/// Connections served at once; further peers wait in the accept backlog.
+const MAX_CONNECTIONS: usize = 16;
+/// How long a peer may stall between reads before the connection is dropped.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1);
 /// Requests allowed per [`RATE_LIMIT_WINDOW`].
 const RATE_LIMIT_BURST: usize = 20;
@@ -290,8 +295,13 @@ impl<S: ReadSource> LocalApi<S> {
         difference == 0
     }
 
-    /// Accepts connections until `listener` is dropped.
-    pub async fn serve(&self, listener: TcpListener) {
+    /// Accepts connections until `listener` is dropped. Each connection is served on its
+    /// own task so an idle peer cannot block the others; the semaphore bounds the fan-out.
+    pub async fn serve(self: Arc<Self>, listener: TcpListener)
+    where
+        S: 'static,
+    {
+        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {
             let Ok((stream, peer)) = listener.accept().await else {
                 return;
@@ -300,7 +310,14 @@ impl<S: ReadSource> LocalApi<S> {
             if !peer.ip().is_loopback() {
                 continue;
             }
-            self.serve_one(stream).await;
+            let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+                return;
+            };
+            let api = Arc::clone(&self);
+            tokio::spawn(async move {
+                api.serve_one(stream).await;
+                drop(permit);
+            });
         }
     }
 
@@ -308,7 +325,12 @@ impl<S: ReadSource> LocalApi<S> {
         let mut buffer = vec![0u8; MAX_REQUEST_BYTES];
         let mut filled = 0;
         let response = loop {
-            match stream.read(&mut buffer[filled..]).await {
+            let read =
+                tokio::time::timeout(REQUEST_READ_TIMEOUT, stream.read(&mut buffer[filled..]));
+            match read
+                .await
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+            {
                 Ok(0) => break ApiResponse::error(400, "empty request"),
                 Ok(read) => {
                     filled += read;
@@ -502,6 +524,26 @@ mod tests {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             "must never bind every interface"
         );
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_does_not_block_a_second_client() {
+        use tokio::io::AsyncReadExt as _;
+        let api = Arc::new(api());
+        let listener = api.bind().await.expect("binds");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(api.serve(listener));
+
+        let _idle = TcpStream::connect(address).await.expect("idle connect");
+        let mut client = TcpStream::connect(address).await.expect("connect");
+        let request = format!("GET /v1/health HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.expect("write");
+        let mut body = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read_to_string(&mut body));
+        read.await
+            .expect("answered while another peer idles")
+            .expect("read");
+        assert!(body.starts_with("HTTP/1.1 200"), "{body}");
     }
 
     #[test]

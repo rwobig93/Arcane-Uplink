@@ -3,10 +3,24 @@
 use super::bridge::{Activation, Bridge};
 use super::toast::Toast;
 
+/// Notification servers render a markup subset in the summary and body.
+fn escape_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub fn show(toast: &Toast) -> Result<(), String> {
     let handle = notify_rust::Notification::new()
-        .summary(&toast.title)
-        .body(&toast.body)
+        .summary(&escape_markup(&toast.title))
+        .body(&escape_markup(&toast.body))
         .action("default", "Open")
         .show()
         .map_err(|e| e.to_string())?;
@@ -20,4 +34,17 @@ pub fn show(toast: &Toast) -> Result<(), String> {
         });
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_markup;
+
+    #[test]
+    fn markup_characters_are_escaped() {
+        assert_eq!(
+            escape_markup("<b>a & b</b>"),
+            "&lt;b&gt;a &amp; b&lt;/b&gt;"
+        );
+    }
 }
