@@ -147,6 +147,19 @@ class WindowsBuild {
 		if ($found[0].Name -notlike "*$($this.Version)*") {
 			throw "installer '$($found[0].Name)' does not carry version $($this.Version) (version write missing?)"
 		}
+	# The windows runners have no cargo-packager preinstalled; install the pinned
+	# release into the runner profile once and reuse it on later jobs.
+	[void] EnsurePackager() {
+		$wanted = "0.11.8"
+		$reported = Get-CiNativeOutputOrNull cargo packager --version
+		if ([string]$reported -match [regex]::Escape($wanted)) {
+			Write-CiLog "cargo-packager $wanted already installed"
+			return
+		}
+		Write-CiLog "installing cargo-packager $wanted"
+		Invoke-CiNative cargo install cargo-packager --version $wanted --locked --force
+	}
+
 		$target = Join-Path $this.Dist $this.InstallerName()
 		Copy-Item -LiteralPath $found[0].FullName -Destination $target -Force
 		Write-CiLog "collected $($found[0].Name) -> $target"
@@ -156,6 +169,7 @@ class WindowsBuild {
 		foreach ($file in @($this.InstallerName(), "$($this.InstallerName()).sha256")) {
 			$path = Join-Path $this.Dist $file
 			if (-not (Test-Path $path) -or (Get-Item $path).Length -eq 0) {
+		$this.EnsurePackager()
 				throw "expected file missing or empty: $path"
 			}
 		}
