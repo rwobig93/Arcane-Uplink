@@ -529,7 +529,7 @@ impl EventSettings {
                 });
             }
             for (index, entry) in entries.iter().enumerate() {
-                if let Some(problem) = PathProblem::of(entry, style) {
+                if let Some(problem) = style.problem(entry) {
                     return Err(EventSettingsError::InvalidEntry {
                         list,
                         index,
@@ -590,14 +590,23 @@ impl ThroughputWatch {
     }
 }
 
-/// Which absolute-path form [`EventSettings::validate_for`] accepts.
+/// Which path form [`EventSettings::validate_for`] accepts. The watcher runs
+/// as LocalSystem/root and opens these paths with its own token, so only
+/// local, plainly absolute paths are accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathStyle {
-    /// Drive letter (`C:\`, `C:/`) or UNC (`\\server\share`, `//server/share`).
+    /// Drive letter only (`C:\`, `C:/`). UNC (`\\server\share`,
+    /// `\\server@80\x`, `//server`), device (`\\.\`), verbatim (`\\?\`) and
+    /// NT (`\??\`) forms are refused: opening one would make the agent
+    /// authenticate to a remote host or reach a raw device.
     Windows,
-    /// Leading `/`.
+    /// Leading `/`, outside the `/proc`, `/sys` and `/dev` pseudo file
+    /// systems.
     Unix,
 }
+
+/// Top-level Unix directories whose entries are kernel objects, not files.
+const UNIX_PSEUDO_ROOTS: [&str; 3] = ["proc", "sys", "dev"];
 
 impl PathStyle {
     pub const fn native() -> Self {
@@ -608,22 +617,87 @@ impl PathStyle {
         }
     }
 
+    /// Whether `path` is absolute in this style: a drive-letter path on
+    /// Windows, a leading `/` on Unix. Says nothing about the other rules in
+    /// [`Self::problem`].
     pub fn is_absolute(self, path: &str) -> bool {
         match self {
             PathStyle::Unix => path.starts_with('/'),
             PathStyle::Windows => {
                 let bytes = path.as_bytes();
-                let is_separator = |byte: u8| byte == b'\\' || byte == b'/';
-                let drive = bytes.len() >= 3
+                bytes.len() >= 3
                     && bytes[0].is_ascii_alphabetic()
                     && bytes[1] == b':'
-                    && is_separator(bytes[2]);
-                let unc = bytes.len() >= 3
-                    && is_separator(bytes[0])
-                    && bytes[1] == bytes[0]
-                    && !is_separator(bytes[2]);
-                drive || unc
+                    && Self::is_windows_separator(bytes[2])
             }
+        }
+    }
+
+    /// Why `entry` may not be watched or ignored, if it may not. The same
+    /// check the agent applies to `SetSettings` and the watcher applies
+    /// again before arming.
+    pub fn problem(self, entry: &str) -> Option<PathProblem> {
+        if entry.is_empty() {
+            Some(PathProblem::Empty)
+        } else if entry.chars().count() > MAX_WATCH_PATH_CHARS {
+            Some(PathProblem::TooLong)
+        } else if entry.contains('\0') {
+            Some(PathProblem::ContainsNul)
+        } else if self == PathStyle::Windows && Self::is_windows_remote_or_device(entry) {
+            Some(PathProblem::NotLocal)
+        } else if !self.is_absolute(entry) {
+            Some(PathProblem::NotAbsolute)
+        } else if self
+            .components(entry)
+            .any(|part| self.is_dot_component(part))
+        {
+            Some(PathProblem::DotComponent)
+        } else if self == PathStyle::Unix
+            && self
+                .components(entry)
+                .next()
+                .is_some_and(|first| UNIX_PSEUDO_ROOTS.contains(&first))
+        {
+            Some(PathProblem::PseudoFileSystem)
+        } else {
+            None
+        }
+    }
+
+    fn is_windows_separator(byte: u8) -> bool {
+        byte == b'\\' || byte == b'/'
+    }
+
+    /// Two leading separators in any mix (`\\`, `//`, `\/`) start a UNC,
+    /// device or verbatim path; `\??\` is the NT object namespace.
+    fn is_windows_remote_or_device(entry: &str) -> bool {
+        let bytes = entry.as_bytes();
+        let double_separator = bytes.len() >= 2
+            && Self::is_windows_separator(bytes[0])
+            && Self::is_windows_separator(bytes[1]);
+        let nt_namespace = bytes.len() >= 4
+            && Self::is_windows_separator(bytes[0])
+            && bytes[1] == b'?'
+            && bytes[2] == b'?'
+            && Self::is_windows_separator(bytes[3]);
+        double_separator || nt_namespace
+    }
+
+    /// Non-empty path components after the root.
+    fn components(self, entry: &str) -> impl Iterator<Item = &str> {
+        let windows = self == PathStyle::Windows;
+        entry
+            .split(move |c: char| c == '/' || (windows && c == '\\'))
+            .skip(usize::from(windows))
+            .filter(|part| !part.is_empty())
+    }
+
+    /// `.` and `..`, plus on Windows any name of only dots and spaces, which
+    /// Win32 path normalisation trims to one of them (`.. `, `...`).
+    fn is_dot_component(self, part: &str) -> bool {
+        match self {
+            PathStyle::Unix => part == "." || part == "..",
+            PathStyle::Windows => part.contains('.') && part.chars().all(|c| c == '.' || c == ' '),
         }
     }
 }
@@ -651,22 +725,12 @@ pub enum PathProblem {
     TooLong,
     ContainsNul,
     NotAbsolute,
-}
-
-impl PathProblem {
-    fn of(entry: &str, style: PathStyle) -> Option<Self> {
-        if entry.is_empty() {
-            Some(PathProblem::Empty)
-        } else if entry.chars().count() > MAX_WATCH_PATH_CHARS {
-            Some(PathProblem::TooLong)
-        } else if entry.contains('\0') {
-            Some(PathProblem::ContainsNul)
-        } else if !style.is_absolute(entry) {
-            Some(PathProblem::NotAbsolute)
-        } else {
-            None
-        }
-    }
+    /// A network share, device or namespace path rather than a local drive.
+    NotLocal,
+    /// Contains a `.` or `..` component.
+    DotComponent,
+    /// Under `/proc`, `/sys` or `/dev`.
+    PseudoFileSystem,
 }
 
 impl fmt::Display for PathProblem {
@@ -676,6 +740,9 @@ impl fmt::Display for PathProblem {
             PathProblem::TooLong => write!(f, "is longer than {MAX_WATCH_PATH_CHARS} characters"),
             PathProblem::ContainsNul => f.write_str("contains a NUL character"),
             PathProblem::NotAbsolute => f.write_str("is not an absolute path"),
+            PathProblem::NotLocal => f.write_str("is not on a local drive"),
+            PathProblem::DotComponent => f.write_str("contains a . or .. folder"),
+            PathProblem::PseudoFileSystem => f.write_str("is under /proc, /sys or /dev"),
         }
     }
 }
@@ -937,12 +1004,21 @@ mod tests {
     fn validate_accepts_absolute_paths_and_globs() {
         let mut settings = EventSettings::default();
         settings.system_files.extra_paths = vec![r"C:\Windows\System32\drivers\etc\hosts".into()];
-        settings.system_files.ignore_paths =
-            vec![r"\\server\share\*.tmp".into(), "C:/Temp/?.log".into()];
+        settings.system_files.ignore_paths = vec![
+            r"D:\share\*.tmp".into(),
+            "C:/Temp/?.log".into(),
+            r"C:\Data\v1.2\...name".into(),
+        ];
         assert_eq!(settings.validate_for(PathStyle::Windows), Ok(()));
 
-        settings.system_files.extra_paths = vec!["/etc/hosts".into()];
-        settings.system_files.ignore_paths = vec!["/etc/*.bak".into(), "/var/cache".into()];
+        settings.system_files.extra_paths = vec!["/etc/hosts".into(), "/var/.cache".into()];
+        settings.system_files.ignore_paths = vec![
+            "/etc/*.bak".into(),
+            "/var/cache".into(),
+            "/home/u/...".into(),
+            "/process".into(),
+            "/srv/proc".into(),
+        ];
         assert_eq!(settings.validate_for(PathStyle::Unix), Ok(()));
         assert_eq!(EventSettings::default().validate(), Ok(()));
     }
@@ -995,8 +1071,125 @@ mod tests {
             (
                 PathStyle::Windows,
                 r"\\\share".into(),
+                PathProblem::NotLocal,
+            ),
+            (
+                PathStyle::Windows,
+                r"\\server\share".into(),
+                PathProblem::NotLocal,
+            ),
+            (
+                PathStyle::Windows,
+                r"\\server@80\x".into(),
+                PathProblem::NotLocal,
+            ),
+            (
+                PathStyle::Windows,
+                r"\\server@SSL@443\DavWWWRoot\x".into(),
+                PathProblem::NotLocal,
+            ),
+            (
+                PathStyle::Windows,
+                "//server/share".into(),
+                PathProblem::NotLocal,
+            ),
+            (
+                PathStyle::Windows,
+                r"\/server\share".into(),
+                PathProblem::NotLocal,
+            ),
+            (
+                PathStyle::Windows,
+                r"\\?\C:\Windows".into(),
+                PathProblem::NotLocal,
+            ),
+            (
+                PathStyle::Windows,
+                r"\\?\UNC\server\share".into(),
+                PathProblem::NotLocal,
+            ),
+            (
+                PathStyle::Windows,
+                r"\\.\PhysicalDrive0".into(),
+                PathProblem::NotLocal,
+            ),
+            (
+                PathStyle::Windows,
+                "//./pipe/x".into(),
+                PathProblem::NotLocal,
+            ),
+            (
+                PathStyle::Windows,
+                r"\??\C:\Windows".into(),
+                PathProblem::NotLocal,
+            ),
+            (
+                PathStyle::Windows,
+                r"\??\UNC\server\share".into(),
+                PathProblem::NotLocal,
+            ),
+            (
+                PathStyle::Windows,
+                r"Global\??\C:\x".into(),
                 PathProblem::NotAbsolute,
             ),
+            (
+                PathStyle::Windows,
+                r"1:\Windows".into(),
+                PathProblem::NotAbsolute,
+            ),
+            (
+                PathStyle::Windows,
+                r"C:\Windows\..\Users".into(),
+                PathProblem::DotComponent,
+            ),
+            (
+                PathStyle::Windows,
+                r"C:\Windows\.\System32".into(),
+                PathProblem::DotComponent,
+            ),
+            (
+                PathStyle::Windows,
+                "C:/Windows/.. /Users".into(),
+                PathProblem::DotComponent,
+            ),
+            (
+                PathStyle::Windows,
+                r"C:\Windows\...".into(),
+                PathProblem::DotComponent,
+            ),
+            (
+                PathStyle::Unix,
+                "/proc".into(),
+                PathProblem::PseudoFileSystem,
+            ),
+            (
+                PathStyle::Unix,
+                "/proc/1/environ".into(),
+                PathProblem::PseudoFileSystem,
+            ),
+            (
+                PathStyle::Unix,
+                "//sys/kernel".into(),
+                PathProblem::PseudoFileSystem,
+            ),
+            (
+                PathStyle::Unix,
+                "/dev/sda".into(),
+                PathProblem::PseudoFileSystem,
+            ),
+            (
+                PathStyle::Unix,
+                "/etc/../proc/1".into(),
+                PathProblem::DotComponent,
+            ),
+            (
+                PathStyle::Unix,
+                "/etc/./hosts".into(),
+                PathProblem::DotComponent,
+            ),
+            (PathStyle::Unix, "/..".into(), PathProblem::DotComponent),
+            (PathStyle::Unix, "./etc".into(), PathProblem::NotAbsolute),
         ];
         for (style, entry, problem) in cases {
             for list in [WatchList::ExtraPaths, WatchList::IgnorePaths] {

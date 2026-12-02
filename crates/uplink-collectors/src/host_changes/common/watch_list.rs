@@ -7,9 +7,11 @@
 //! same on every OS and testable without one.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use uplink_proto::events::SystemFileWatch;
+use uplink_proto::events::{PathProblem, PathStyle, SystemFileWatch};
 use uplink_proto::host_changes::FileChangeKind;
 
 /// What a watch entry points at.
@@ -107,6 +109,9 @@ pub struct Registrations {
     /// Entries that cannot be armed yet because they (or their parent) do
     /// not exist.
     pub missing: Vec<PathBuf>,
+    /// User entries that are never armed as the file system is now (see
+    /// [`UserPathGuard`]).
+    pub refused: Vec<(PathBuf, Refusal)>,
 }
 
 /// Replaces `%NAME%` references using `lookup`; `None` if one is unknown.
@@ -274,33 +279,248 @@ impl IgnoreRules {
     }
 }
 
-/// The curated entries plus the user's, with the user's ignores applied to
-/// both.
+/// Reads where a symbolic link or junction points, without following it.
+pub trait LinkProbe {
+    /// `Ok(None)` when `path` is not a link; an `io::ErrorKind::NotFound`
+    /// error when it does not exist.
+    fn link_target(&self, path: &Path) -> io::Result<Option<PathBuf>>;
+}
+
+/// [`LinkProbe`] over the real file system. `symlink_metadata` opens the
+/// final component without following it, and [`UserPathGuard`] asks about
+/// each prefix in order, so no unchecked link is ever traversed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FsLinks;
+
+impl LinkProbe for FsLinks {
+    fn link_target(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        // Windows reports symlinks and junctions (name-surrogate reparse
+        // points) here; `read_link` fails for other surrogate kinds, which
+        // the guard refuses.
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            std::fs::read_link(path).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// Why a user watch path is not armed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The entry itself fails the settings rules ([`PathStyle::problem`]).
+    Invalid(PathProblem),
+    /// A link on the way to it points somewhere those rules refuse.
+    LinkTarget(PathProblem),
+    /// More than [`UserPathGuard::MAX_LINKS`] links to follow.
+    TooManyLinks,
+    /// A link (or a prefix of the path) could not be read.
+    Unreadable,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::Invalid(problem) => write!(f, "the path {problem}"),
+            Refusal::LinkTarget(problem) => {
+                write!(f, "a link on the path leads to a path that {problem}")
+            }
+            Refusal::TooManyLinks => f.write_str("the path goes through too many links"),
+            Refusal::Unreadable => f.write_str("a link on the path could not be read"),
+        }
+    }
+}
+
+/// Decides whether a user-supplied path may be opened by the privileged
+/// watcher. The path must pass the same rules as `SetSettings`, and so must
+/// every link or junction it goes through once resolved: a link to a UNC
+/// share would otherwise make the agent authenticate to that host when it
+/// arms the watch. Links are resolved one prefix at a time without being
+/// followed; a target that is rooted but has no drive (possibly an NT path
+/// such as `\Device\Mup\...`) is refused rather than guessed at.
+///
+/// The file system can change between this check and arming; that window
+/// is bounded because only an elevated administrator can choose the paths.
+pub struct UserPathGuard<'a, P: LinkProbe> {
+    style: PathStyle,
+    probe: &'a P,
+}
+
+impl<'a, P: LinkProbe> UserPathGuard<'a, P> {
+    pub const MAX_LINKS: usize = 16;
+
+    pub fn new(style: PathStyle, probe: &'a P) -> Self {
+        Self { style, probe }
+    }
+
+    pub fn check(&self, path: &Path) -> Result<(), Refusal> {
+        let text = path.to_string_lossy();
+        if let Some(problem) = self.style.problem(&text) {
+            return Err(Refusal::Invalid(problem));
+        }
+        let mut pending = self.split(&text);
+        for _ in 0..Self::MAX_LINKS {
+            let Some((index, target)) = self.first_link(&pending)? else {
+                return Ok(());
+            };
+            pending = self.resolve(&pending, index, &target)?;
+        }
+        Err(Refusal::TooManyLinks)
+    }
+
+    /// Splits an already validated path into its root (the drive, `C:`, or
+    /// `""` for Unix) and its non-empty components.
+    fn split(&self, text: &str) -> SplitPath {
+        let windows = self.style == PathStyle::Windows;
+        let root = if windows { &text[..2] } else { "" };
+        let parts = text
+            .split(|c: char| c == '/' || (windows && c == '\\'))
+            .skip(usize::from(windows))
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect();
+        SplitPath {
+            root: root.to_owned(),
+            parts,
+        }
+    }
+
+    fn join(&self, root: &str, parts: &[String]) -> String {
+        let separator = if self.style == PathStyle::Windows {
+            "\\"
+        } else {
+            "/"
+        };
+        format!("{root}{separator}{}", parts.join(separator))
+    }
+
+    /// The first prefix of `path` that is a link, as `(component index,
+    /// target)`. A prefix that does not exist ends the walk: there is
+    /// nothing further to traverse and arming reports the path as missing.
+    fn first_link(&self, path: &SplitPath) -> Result<Option<(usize, String)>, Refusal> {
+        for index in 0..path.parts.len() {
+            let prefix = self.join(&path.root, &path.parts[..=index]);
+            match self.probe.link_target(Path::new(&prefix)) {
+                Ok(None) => {}
+                Ok(Some(target)) => {
+                    return Ok(Some((index, target.to_string_lossy().into_owned())))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(Refusal::Unreadable),
+            }
+        }
+        Ok(None)
+    }
+
+    /// `path` with the link at `index` replaced by `target`, checked against
+    /// the settings rules.
+    fn resolve(&self, path: &SplitPath, index: usize, target: &str) -> Result<SplitPath, Refusal> {
+        let windows = self.style == PathStyle::Windows;
+        let target = match target.strip_prefix(r"\\?\") {
+            Some(local) if windows && self.style.is_absolute(local) => local,
+            _ => target,
+        };
+        let is_separator = |c: char| c == '/' || (windows && c == '\\');
+        let rest = &path.parts[index + 1..];
+        let mut resolved = if self.style.is_absolute(target) {
+            self.split(target)
+        } else if target.starts_with(is_separator) || (windows && target.contains(':')) {
+            // Rooted without a drive, drive-relative or a namespace path.
+            let problem = self
+                .style
+                .problem(target)
+                .unwrap_or(PathProblem::NotAbsolute);
+            return Err(Refusal::LinkTarget(problem));
+        } else {
+            // Relative to the link's directory, which this walk has already
+            // found free of links, so leading `..` can be applied lexically.
+            let mut parts: Vec<String> = path.parts[..index].to_vec();
+            let mut pieces = target
+                .split(is_separator)
+                .filter(|piece| !piece.is_empty())
+                .peekable();
+            while let Some(piece) = pieces.peek() {
+                match *piece {
+                    "." => {}
+                    ".." => {
+                        parts.pop();
+                    }
+                    _ => break,
+                }
+                pieces.next();
+            }
+            parts.extend(pieces.map(str::to_owned));
+            SplitPath {
+                root: path.root.clone(),
+                parts,
+            }
+        };
+        resolved.parts.extend(rest.iter().cloned());
+        match self
+            .style
+            .problem(&self.join(&resolved.root, &resolved.parts))
+        {
+            Some(problem) => Err(Refusal::LinkTarget(problem)),
+            None => Ok(resolved),
+        }
+    }
+}
+
+struct SplitPath {
+    root: String,
+    parts: Vec<String>,
+}
+
+/// The curated entries plus the user's. The user's ignores apply only to
+/// the user's entries: the curated list is what tamper detection rests on,
+/// so it cannot be silenced from settings.
 #[derive(Debug, Clone)]
 pub struct WatchList {
     key: PathKey,
+    style: PathStyle,
+    /// Curated entries first, then the user's.
     entries: Vec<WatchEntry>,
+    curated: usize,
     ignores: IgnoreRules,
 }
 
 impl WatchList {
-    pub fn new(
-        curated: Vec<WatchEntry>,
-        settings: &SystemFileWatch,
-        case_insensitive: bool,
-    ) -> Self {
+    /// User entries that fail the settings rules (saved before the rules
+    /// existed, or written to the store directly) are left out and logged.
+    /// Windows paths compare case-insensitively.
+    pub fn new(curated: Vec<WatchEntry>, settings: &SystemFileWatch, style: PathStyle) -> Self {
+        let case_insensitive = style == PathStyle::Windows;
         let key = PathKey { case_insensitive };
+        let curated_len = curated.len();
         let mut entries = curated;
+        let accepted = |list: &str, entry: &String| match style.problem(entry) {
+            None => true,
+            Some(problem) => {
+                tracing::warn!(list, path = %entry, %problem, "system file watch entry refused");
+                false
+            }
+        };
         for extra in &settings.extra_paths {
+            if !accepted("extra_paths", extra) {
+                continue;
+            }
             let entry = WatchEntry::auto(extra);
             if !entries.iter().any(|known| known.path == entry.path) {
                 entries.push(entry);
             }
         }
+        let ignores: Vec<String> = settings
+            .ignore_paths
+            .iter()
+            .filter(|entry| accepted("ignore_paths", entry))
+            .cloned()
+            .collect();
         Self {
             key,
+            style,
             entries,
-            ignores: IgnoreRules::new(&settings.ignore_paths, case_insensitive),
+            curated: curated_len,
+            ignores: IgnoreRules::new(&ignores, case_insensitive),
         }
     }
 
@@ -310,13 +530,26 @@ impl WatchList {
 
     /// The directories to watch for the entries as the file system is now.
     pub fn registrations(&self) -> Registrations {
+        self.registrations_with(&FsLinks)
+    }
+
+    /// [`Self::registrations`] with user entries checked through `links`.
+    pub fn registrations_with(&self, links: &impl LinkProbe) -> Registrations {
+        let guard = UserPathGuard::new(self.style, links);
         let mut wanted: BTreeMap<PathBuf, bool> = BTreeMap::new();
         let mut missing = Vec::new();
+        let mut refused = Vec::new();
         let mut want = |path: PathBuf, recursive: bool| {
             let slot = wanted.entry(path).or_insert(false);
             *slot |= recursive;
         };
-        for entry in &self.entries {
+        for (index, entry) in self.entries.iter().enumerate() {
+            if index >= self.curated {
+                if let Err(refusal) = guard.check(&entry.path) {
+                    refused.push((entry.path.clone(), refusal));
+                    continue;
+                }
+            }
             let kind = match entry.kind {
                 EntryKind::Auto => match std::fs::metadata(&entry.path) {
                     Ok(meta) if meta.is_dir() => EntryKind::Dir,
@@ -350,16 +583,15 @@ impl WatchList {
                 .map(|(path, recursive)| Registration { path, recursive })
                 .collect(),
             missing,
+            refused,
         }
     }
 
-    /// Whether a change to `path` is one the list is interested in.
+    /// Whether a change to `path` is one the list is interested in. Curated
+    /// entries are checked first and are not subject to the ignores.
     pub fn accepts(&self, path: &Path, change: FileChangeKind) -> bool {
-        if self.ignores.matches(path) {
-            return false;
-        }
         let target = self.key.of(path);
-        self.entries.iter().any(|entry| {
+        let hit = |entry: &WatchEntry| {
             let entry_key = self.key.of(&entry.path);
             let hit = match entry.kind {
                 EntryKind::File => target == entry_key,
@@ -367,7 +599,9 @@ impl WatchList {
                 EntryKind::Auto => target == entry_key || is_within(&entry_key, &target),
             };
             hit && entry.filter.accepts(path, change)
-        })
+        };
+        let (curated, user) = self.entries.split_at(self.curated);
+        curated.iter().any(hit) || (!self.ignores.matches(path) && user.iter().any(hit))
     }
 }
 
@@ -418,7 +652,11 @@ mod tests {
 
     #[test]
     fn windows_drivers_count_only_when_they_appear_or_disappear() {
-        let list = WatchList::new(windows_curated(env), &SystemFileWatch::default(), true);
+        let list = WatchList::new(
+            windows_curated(env),
+            &SystemFileWatch::default(),
+            PathStyle::Windows,
+        );
         let sys = Path::new(r"C:\Windows\System32\drivers\EVIL.SYS");
         assert!(list.accepts(sys, FileChangeKind::Created));
         assert!(list.accepts(sys, FileChangeKind::Removed));
@@ -439,7 +677,11 @@ mod tests {
 
     #[test]
     fn the_linux_list_matches_files_exactly_and_dirs_by_content() {
-        let list = WatchList::new(linux_curated(), &SystemFileWatch::default(), false);
+        let list = WatchList::new(
+            linux_curated(),
+            &SystemFileWatch::default(),
+            PathStyle::Unix,
+        );
         assert!(list.accepts(Path::new("/etc/passwd"), FileChangeKind::Modified));
         assert!(!list.accepts(Path::new("/etc/passwd-"), FileChangeKind::Modified));
         assert!(!list.accepts(Path::new("/etc/motd"), FileChangeKind::Modified));
@@ -449,19 +691,215 @@ mod tests {
     }
 
     #[test]
-    fn extra_paths_are_watched_and_ignores_apply_to_every_entry() {
+    fn extra_paths_are_watched_and_ignores_apply_only_to_user_entries() {
         let list = WatchList::new(
             linux_curated(),
-            &settings(&["/opt/app"], &["/etc/cron.d/skip", "/opt/app/cache"]),
-            false,
+            &settings(
+                &["/opt/app"],
+                &["/etc/cron.d/skip", "/opt/app/cache", "/etc/*"],
+            ),
+            PathStyle::Unix,
         );
         assert!(list.accepts(Path::new("/opt/app/conf/a.toml"), FileChangeKind::Modified));
         assert!(list.accepts(Path::new("/opt/app"), FileChangeKind::Modified));
         assert!(!list.accepts(Path::new("/opt/app/cache/x"), FileChangeKind::Created));
         assert!(!list.accepts(Path::new("/opt/app/cache"), FileChangeKind::Created));
         assert!(list.accepts(Path::new("/opt/app/cached"), FileChangeKind::Created));
-        assert!(!list.accepts(Path::new("/etc/cron.d/skip"), FileChangeKind::Created));
+        // Curated entries cannot be silenced from settings.
+        assert!(list.accepts(Path::new("/etc/cron.d/skip"), FileChangeKind::Created));
         assert!(list.accepts(Path::new("/etc/cron.d/keep"), FileChangeKind::Created));
+        assert!(list.accepts(Path::new("/etc/passwd"), FileChangeKind::Modified));
+    }
+
+    #[test]
+    fn windows_curated_entries_ignore_the_user_ignores() {
+        let list = WatchList::new(
+            windows_curated(env),
+            &settings(&[r"C:\Data"], &[r"C:\*", r"C:\Windows"]),
+            PathStyle::Windows,
+        );
+        assert!(list.accepts(
+            Path::new(r"C:\Windows\System32\drivers\etc\hosts"),
+            FileChangeKind::Modified
+        ));
+        assert!(list.accepts(
+            Path::new(r"C:\Windows\System32\drivers\evil.sys"),
+            FileChangeKind::Created
+        ));
+        assert!(list.accepts(
+            Path::new(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\x.lnk"),
+            FileChangeKind::Created
+        ));
+        assert!(!list.accepts(Path::new(r"C:\Data\x"), FileChangeKind::Created));
+    }
+
+    #[test]
+    fn invalid_user_entries_are_left_out() {
+        let list = WatchList::new(
+            windows_curated(env),
+            &settings(
+                &[
+                    r"\\attacker@80\x",
+                    r"\\?\C:\Data",
+                    r"C:\Data\..\Users",
+                    r"C:\Keep",
+                ],
+                &[r"\\server\share"],
+            ),
+            PathStyle::Windows,
+        );
+        let user: Vec<_> = list.entries()[4..].iter().map(|e| e.path.clone()).collect();
+        assert_eq!(user, vec![PathBuf::from(r"C:\Keep")]);
+
+        let list = WatchList::new(
+            linux_curated(),
+            &settings(&["/proc/1", "relative", "/opt/ok"], &[]),
+            PathStyle::Unix,
+        );
+        let curated = linux_curated().len();
+        let user: Vec<_> = list.entries()[curated..]
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        assert_eq!(user, vec![PathBuf::from("/opt/ok")]);
+    }
+
+    /// A fake file system: `links` maps a path to its link target, `absent`
+    /// paths do not exist and `broken` ones cannot be read.
+    #[derive(Default)]
+    struct FakeLinks {
+        links: BTreeMap<String, String>,
+        absent: Vec<String>,
+        broken: Vec<String>,
+    }
+
+    impl FakeLinks {
+        fn link(mut self, from: &str, to: &str) -> Self {
+            self.links.insert(from.into(), to.into());
+            self
+        }
+    }
+
+    impl LinkProbe for FakeLinks {
+        fn link_target(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+            let key = path.to_string_lossy().into_owned();
+            if self.absent.contains(&key) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            if self.broken.contains(&key) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(self.links.get(&key).map(PathBuf::from))
+        }
+    }
+
+    #[test]
+    fn windows_links_to_remote_or_device_targets_are_refused() {
+        let check = |links: &FakeLinks, path: &str| {
+            UserPathGuard::new(PathStyle::Windows, links).check(Path::new(path))
+        };
+        let links = FakeLinks::default()
+            .link(r"C:\Users\me\share", r"\\?\UNC\attacker\x")
+            .link(r"C:\Users\me\dav", r"\\attacker@80\x")
+            .link(r"C:\Users\me\nt", r"\Device\Mup\attacker\x")
+            .link(r"C:\Users\me\pipe", r"\\.\pipe\x")
+            .link(r"C:\Users\me\junction", r"\\?\C:\Windows")
+            .link(r"C:\Users\me\relative", r"..\other")
+            .link(r"C:\Users\me\hop", r"C:\Users\me\share")
+            .link(r"C:\Users\me\drive", r"D:relative")
+            .link(r"C:\Users\me\loop", r"C:\Users\me\loop")
+            .link(r"C:\Users\me\volume", r"\\?\Volume{1234}\x");
+        for path in [
+            r"C:\Users\me\share",
+            r"C:\Users\me\share\deeper",
+            r"C:\Users\me\dav",
+            r"C:\Users\me\pipe",
+            r"C:\Users\me\hop\x",
+            r"C:\Users\me\volume",
+        ] {
+            assert_eq!(
+                check(&links, path),
+                Err(Refusal::LinkTarget(PathProblem::NotLocal)),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            check(&links, r"C:\Users\me\nt"),
+            Err(Refusal::LinkTarget(PathProblem::NotAbsolute)),
+            "a rooted target without a drive may be an NT path"
+        );
+        assert_eq!(
+            check(&links, r"C:\Users\me\drive"),
+            Err(Refusal::LinkTarget(PathProblem::NotAbsolute))
+        );
+        assert_eq!(
+            check(&links, r"C:\Users\me\loop"),
+            Err(Refusal::TooManyLinks)
+        );
+        assert_eq!(check(&links, r"C:\Users\me\junction\System32"), Ok(()));
+        assert_eq!(check(&links, r"C:\Users\me\relative\x"), Ok(()));
+        assert_eq!(check(&links, r"C:\plain\path"), Ok(()));
+        assert_eq!(
+            check(&links, r"\\attacker\x"),
+            Err(Refusal::Invalid(PathProblem::NotLocal))
+        );
+
+        let broken = FakeLinks {
+            broken: vec![r"C:\odd".into()],
+            ..FakeLinks::default()
+        };
+        assert_eq!(check(&broken, r"C:\odd\x"), Err(Refusal::Unreadable));
+        let absent = FakeLinks {
+            absent: vec![r"C:\later".into()],
+            ..FakeLinks::default()
+        };
+        assert_eq!(
+            check(&absent, r"C:\later\x"),
+            Ok(()),
+            "a path that does not exist yet is reported missing when armed, not refused"
+        );
+    }
+
+    #[test]
+    fn unix_links_into_pseudo_file_systems_are_refused() {
+        let links = FakeLinks::default()
+            .link("/home/u/env", "/proc/1/environ")
+            .link("/home/u/up", "../../sys/kernel")
+            .link("/home/u/inner", "a/../../x")
+            .link("/home/u/ok", "../shared")
+            .link("/home/u/dot", "./here");
+        let check = |path: &str| UserPathGuard::new(PathStyle::Unix, &links).check(Path::new(path));
+        assert_eq!(
+            check("/home/u/env"),
+            Err(Refusal::LinkTarget(PathProblem::PseudoFileSystem))
+        );
+        assert_eq!(
+            check("/home/u/up"),
+            Err(Refusal::LinkTarget(PathProblem::PseudoFileSystem))
+        );
+        assert_eq!(
+            check("/home/u/inner"),
+            Err(Refusal::LinkTarget(PathProblem::DotComponent)),
+            "a .. after a name is not resolved lexically"
+        );
+        assert_eq!(check("/home/u/ok/file"), Ok(()));
+        assert_eq!(check("/home/u/dot"), Ok(()));
+    }
+
+    #[test]
+    fn refused_user_entries_are_reported_and_not_armed() {
+        let list = WatchList::new(Vec::new(), &settings(&["/srv/share"], &[]), PathStyle::Unix);
+        let links = FakeLinks::default().link("/srv/share", "/dev/sda");
+        let registrations = list.registrations_with(&links);
+        assert!(registrations.wanted.is_empty());
+        assert!(registrations.missing.is_empty());
+        assert_eq!(
+            registrations.refused,
+            vec![(
+                PathBuf::from("/srv/share"),
+                Refusal::LinkTarget(PathProblem::PseudoFileSystem)
+            )]
+        );
     }
 
     #[test]
@@ -514,7 +952,7 @@ mod tests {
                 ],
                 ignore_paths: Vec::new(),
             },
-            false,
+            PathStyle::native(),
         );
         let registrations = list.registrations();
         assert_eq!(
@@ -527,6 +965,11 @@ mod tests {
         assert_eq!(
             registrations.missing,
             vec![absent_dir, root.join("nowhere")]
+        );
+        assert!(
+            registrations.refused.is_empty(),
+            "{:?}",
+            registrations.refused
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -6,6 +6,8 @@
 //! generation changes and send only real changes, so marking read for one
 //! user sends nothing to another.
 
+use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,11 +17,13 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::events::{
-    Command, ConfigureCommand, Event, ReadCommand, Response, Topic, MAX_MARK_READ_IDS,
+    Command, ConfigureCommand, Criticality, Event, EventKind, EventSettings, ReadCommand, Response,
+    Topic, MAX_MARK_READ_IDS,
 };
 
 use super::hub::EventsHub;
 use super::UserKey;
+use crate::authz::{AuthzDecision, ConsentGate, ConsentPolicy};
 use crate::dispatch::{PillarService, RequestContext};
 
 /// Upper bound on kinds in one list filter.
@@ -30,17 +34,164 @@ pub const UNREAD_COUNT_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 const SUBSCRIPTION_BUFFER: usize = 16;
 
+/// What a `SetSettings` request changes relative to the stored settings.
+/// Drives both the consent class ([`ConsentPolicy::event_change_class`]) and
+/// the audit line, so the log records exactly what the gate judged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsChange {
+    /// New entry count when `system_files.extra_paths` changed.
+    pub extra_paths: Option<usize>,
+    /// New entry count when `system_files.ignore_paths` changed.
+    pub ignore_paths: Option<usize>,
+    pub disabled: Vec<EventKind>,
+    pub enabled: Vec<EventKind>,
+    /// `(kind, from, to)` with `to < from`.
+    pub lowered: Vec<(EventKind, Criticality, Criticality)>,
+    /// `(kind, from, to)` with `to > from`.
+    pub raised: Vec<(EventKind, Criticality, Criticality)>,
+    /// `(from, to)` Mbps.
+    pub throughput: Option<(u32, u32)>,
+}
+
+impl SettingsChange {
+    /// Kinds are compared by their effective setting, so a kind missing from
+    /// either map counts as its default.
+    pub fn between(current: &EventSettings, requested: &EventSettings) -> Self {
+        let mut change = Self::default();
+        let paths = |from: &Vec<String>, to: &Vec<String>| (from != to).then_some(to.len());
+        change.extra_paths = paths(
+            &current.system_files.extra_paths,
+            &requested.system_files.extra_paths,
+        );
+        change.ignore_paths = paths(
+            &current.system_files.ignore_paths,
+            &requested.system_files.ignore_paths,
+        );
+        let kinds: BTreeSet<&EventKind> =
+            current.kinds.keys().chain(requested.kinds.keys()).collect();
+        for kind in kinds {
+            let (from, to) = (current.effective(kind), requested.effective(kind));
+            match (from.enabled, to.enabled) {
+                (true, false) => change.disabled.push(kind.clone()),
+                (false, true) => change.enabled.push(kind.clone()),
+                _ => {}
+            }
+            if to.criticality < from.criticality {
+                change
+                    .lowered
+                    .push((kind.clone(), from.criticality, to.criticality));
+            } else if to.criticality > from.criticality {
+                change
+                    .raised
+                    .push((kind.clone(), from.criticality, to.criticality));
+            }
+        }
+        let (from, to) = (
+            current.network_throughput.threshold_mbps,
+            requested.network_throughput.threshold_mbps,
+        );
+        change.throughput = (from != to).then_some((from, to));
+        change
+    }
+}
+
+/// One line for the agent log: section names, kind ids and counts, never
+/// path values.
+impl fmt::Display for SettingsChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        if let Some(count) = self.extra_paths {
+            parts.push(format!("extra_paths changed ({count} entries)"));
+        }
+        if let Some(count) = self.ignore_paths {
+            parts.push(format!("ignore_paths changed ({count} entries)"));
+        }
+        let ids = |kinds: &[EventKind]| {
+            kinds
+                .iter()
+                .map(|kind| kind.id().into_owned())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        if !self.disabled.is_empty() {
+            parts.push(format!("disabled [{}]", ids(&self.disabled)));
+        }
+        if !self.enabled.is_empty() {
+            parts.push(format!("enabled [{}]", ids(&self.enabled)));
+        }
+        let levels = |moves: &[(EventKind, Criticality, Criticality)]| {
+            moves
+                .iter()
+                .map(|(kind, from, to)| format!("{} {from:?}->{to:?}", kind.id()))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        if !self.lowered.is_empty() {
+            parts.push(format!("criticality lowered [{}]", levels(&self.lowered)));
+        }
+        if !self.raised.is_empty() {
+            parts.push(format!("criticality raised [{}]", levels(&self.raised)));
+        }
+        if let Some((from, to)) = self.throughput {
+            parts.push(format!("throughput threshold {from}->{to} Mbps"));
+        }
+        if parts.is_empty() {
+            f.write_str("no changes")
+        } else {
+            f.write_str(&parts.join("; "))
+        }
+    }
+}
+
 pub struct EventsService {
     hub: Arc<EventsHub>,
+    /// Held from reading the stored settings to storing the new ones, so a
+    /// request is classified against the settings it actually replaces.
+    settings_lock: tokio::sync::Mutex<()>,
 }
 
 impl EventsService {
     pub fn new(hub: Arc<EventsHub>) -> Self {
-        Self { hub }
+        Self {
+            hub,
+            settings_lock: tokio::sync::Mutex::new(()),
+        }
     }
 
     fn bad_request(message: String) -> RemoteError {
         RemoteError::new(ErrorCode::BadRequest, message)
+    }
+
+    fn refuse(decision: AuthzDecision) -> Result<(), RemoteError> {
+        match decision {
+            AuthzDecision::Allow => Ok(()),
+            AuthzDecision::Deny { reason } => {
+                Err(RemoteError::new(ErrorCode::PermissionDenied, reason))
+            }
+        }
+    }
+
+    /// Validates, classifies against the stored settings, enforces consent,
+    /// stores, and writes one audit line naming the caller and what changed.
+    async fn set_settings(
+        &self,
+        settings: EventSettings,
+        user: &UserKey,
+        ctx: &RequestContext,
+    ) -> Result<Response, RemoteError> {
+        settings
+            .validate()
+            .map_err(|err| Self::bad_request(err.to_string()))?;
+        let _guard = self.settings_lock.lock().await;
+        let change = SettingsChange::between(&self.hub.settings(), &settings);
+        let class = ConsentPolicy::event_change_class(&change);
+        if let Err(err) = Self::refuse(ConsentGate::check(&ctx.peer, class)) {
+            tracing::warn!(%user, ?class, %change, "event settings change refused");
+            return Err(err);
+        }
+        let stored = self.hub.set_settings(settings).await?;
+        tracing::info!(%user, ?class, %change, "event settings changed over ipc");
+        Ok(Response::Settings(stored))
     }
 
     /// Appended events, plus `ReadStateChanged` when `user` changes read
@@ -124,6 +275,14 @@ impl PillarService for EventsService {
     ) -> Result<Response, RemoteError> {
         let user = UserKey::of(&ctx.peer);
         self.hub.ensure_user(&user).await?;
+        // Second, narrower gate than the tier check, as in the other pillars.
+        // `SetSettings` is classified against the stored settings inside
+        // `set_settings` instead.
+        if let Command::Configure(configure) = &command {
+            if !matches!(configure, ConfigureCommand::SetSettings(_)) {
+                Self::refuse(ConsentGate::check_command(&ctx.peer, configure))?;
+            }
+        }
         match command {
             Command::Read(ReadCommand::List(query)) => {
                 if query.kinds.len() > MAX_LIST_KINDS {
@@ -153,9 +312,7 @@ impl PillarService for EventsService {
                 Ok(Response::Ack)
             }
             Command::Configure(ConfigureCommand::SetSettings(settings)) => {
-                let stored = self.hub.set_settings(settings).await?;
-                tracing::info!(peer = %ctx.peer, "event settings changed over ipc");
-                Ok(Response::Settings(stored))
+                self.set_settings(settings, &user, ctx).await
             }
         }
     }
@@ -176,7 +333,7 @@ impl PillarService for EventsService {
 
 #[cfg(test)]
 mod tests {
-    use uplink_proto::events::{EventKind, EventListQuery, EventSettings};
+    use uplink_proto::events::{EventListQuery, KindSetting};
     use uplink_proto::query::TimeRange;
     use uplink_proto::transport::{PeerCredentials, UnixPeer, WindowsPeer};
 
@@ -426,5 +583,225 @@ mod tests {
             Response::Settings(stored) => assert_eq!(stored, EventSettings::default()),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    fn windows_peer(sid: &str, elevated: bool) -> RequestContext {
+        RequestContext {
+            peer: PeerCredentials::Windows(WindowsPeer {
+                pid: 1,
+                user_sid: sid.into(),
+                is_local_system: false,
+                is_elevated_admin: elevated,
+                is_interactive: true,
+            }),
+            protocol_version: 1,
+        }
+    }
+
+    /// Settings with one extra path in this host's path style.
+    fn with_extra_path(name: &str) -> EventSettings {
+        let mut settings = EventSettings::default();
+        settings.system_files.extra_paths.push(native_path(name));
+        settings
+    }
+
+    fn native_path(name: &str) -> String {
+        if cfg!(windows) {
+            format!(r"C:\{name}")
+        } else {
+            format!("/{name}")
+        }
+    }
+
+    /// Captures every formatted log line written while it is the default
+    /// subscriber on this thread.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::INFO)
+                    .finish(),
+            )
+        }
+
+        fn lines(&self) -> Vec<String> {
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unelevated_windows_user_cannot_widen_or_silence_the_log() {
+        let (fixture, service) = service().await;
+        let standard = windows_peer("S-1-5-21-1-1001", false);
+
+        let mut disabled = EventSettings::default();
+        disabled.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(false, Criticality::Event),
+        );
+        let mut lowered = EventSettings::default();
+        lowered.kinds.insert(
+            EventKind::SystemFileChanged,
+            KindSetting::new(true, Criticality::Log),
+        );
+        let mut ignored = EventSettings::default();
+        ignored.system_files.ignore_paths.push(native_path("Data"));
+        for settings in [with_extra_path("Data"), disabled, lowered, ignored] {
+            let err = configure(&service, &standard, ConfigureCommand::SetSettings(settings))
+                .await
+                .expect_err("needs elevation");
+            assert_eq!(err.code, ErrorCode::PermissionDenied);
+        }
+        assert_eq!(fixture.hub.settings(), EventSettings::default());
+
+        let elevated = windows_peer("S-1-5-21-1-1001", true);
+        configure(
+            &service,
+            &elevated,
+            ConfigureCommand::SetSettings(with_extra_path("Data")),
+        )
+        .await
+        .expect("an elevated administrator may add a path");
+        assert_eq!(fixture.hub.settings(), with_extra_path("Data"));
+    }
+
+    #[tokio::test]
+    async fn remote_device_and_pseudo_paths_are_bad_requests_even_when_elevated() {
+        let (fixture, service) = service().await;
+        let elevated = windows_peer("S-1-5-21-1-1001", true);
+        let refused: &[&str] = if cfg!(windows) {
+            &[r"\\attacker@80\x", r"\\?\UNC\host\share", r"\\.\pipe\x"]
+        } else {
+            &["/proc/1/environ", "/dev/sda", "/etc/../sys"]
+        };
+        for path in refused {
+            let mut settings = EventSettings::default();
+            settings.system_files.extra_paths.push((*path).into());
+            let err = configure(&service, &elevated, ConfigureCommand::SetSettings(settings))
+                .await
+                .expect_err("refused path");
+            assert_eq!(err.code, ErrorCode::BadRequest, "{path}");
+        }
+        assert_eq!(fixture.hub.settings(), EventSettings::default());
+    }
+
+    #[tokio::test]
+    async fn an_unelevated_windows_user_may_make_the_log_louder() {
+        let (fixture, service) = service().await;
+        let standard = windows_peer("S-1-5-21-1-1001", false);
+        let mut louder = EventSettings::default();
+        louder.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(true, Criticality::Alert),
+        );
+        louder.network_throughput.threshold_mbps = 900;
+        configure(
+            &service,
+            &standard,
+            ConfigureCommand::SetSettings(louder.clone()),
+        )
+        .await
+        .expect("raising and the threshold need no elevation");
+        assert_eq!(fixture.hub.settings(), louder);
+        configure(
+            &service,
+            &standard,
+            ConfigureCommand::MarkAllRead { up_to_id: 1 },
+        )
+        .await
+        .expect("read state needs no elevation");
+    }
+
+    /// Linux keeps its polkit gate at the `Configure` tier (checked by the
+    /// dispatcher), so an admitted socket-group member is not asked again.
+    #[tokio::test]
+    async fn a_linux_group_member_may_change_paths() {
+        let (fixture, service) = service().await;
+        configure(
+            &service,
+            &unix_user(1000),
+            ConfigureCommand::SetSettings(with_extra_path("data")),
+        )
+        .await
+        .expect("group member");
+        assert_eq!(fixture.hub.settings(), with_extra_path("data"));
+    }
+
+    #[tokio::test]
+    async fn an_accepted_change_writes_one_audit_line_without_path_values() {
+        let (_fixture, service) = service().await;
+        let captured = Captured::default();
+        let _guard = captured.install();
+        let elevated = windows_peer("S-1-5-21-1-1001", true);
+        let mut settings = with_extra_path("Secret-Folder-Name");
+        settings.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(false, Criticality::Log),
+        );
+        configure(&service, &elevated, ConfigureCommand::SetSettings(settings))
+            .await
+            .expect("stored");
+
+        let audit: Vec<String> = captured
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("event settings changed over ipc"))
+            .collect();
+        assert_eq!(audit.len(), 1, "{audit:?}");
+        let line = &audit[0];
+        assert!(line.contains("INFO"), "{line}");
+        assert!(line.contains("win:S-1-5-21-1-1001"), "{line}");
+        assert!(line.contains("extra_paths changed (1 entries)"), "{line}");
+        assert!(line.contains("disabled [install_added]"), "{line}");
+        assert!(
+            line.contains("criticality lowered [install_added Event->Log]"),
+            "{line}"
+        );
+        assert!(!line.contains("Secret-Folder-Name"), "{line}");
+    }
+
+    #[test]
+    fn a_settings_change_lists_sections_and_kinds() {
+        let current = EventSettings::default();
+        assert_eq!(
+            SettingsChange::between(&current, &current).to_string(),
+            "no changes"
+        );
+        let mut requested = current.clone();
+        requested.kinds.insert(
+            EventKind::DeviceRemoved,
+            KindSetting::new(true, Criticality::Alert),
+        );
+        requested.network_throughput.threshold_mbps = 750;
+        requested.system_files.ignore_paths = vec!["/a".into(), "/b".into()];
+        let change = SettingsChange::between(&current, &requested);
+        assert_eq!(change.ignore_paths, Some(2));
+        assert_eq!(change.extra_paths, None);
+        assert!(change.disabled.is_empty() && change.lowered.is_empty());
+        assert_eq!(
+            change.to_string(),
+            "ignore_paths changed (2 entries); criticality raised [device_removed Log->Alert]; \
+             throughput threshold 500->750 Mbps"
+        );
     }
 }

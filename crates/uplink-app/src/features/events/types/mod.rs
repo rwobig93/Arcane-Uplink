@@ -31,6 +31,9 @@ pub(super) enum Save {
     Saving,
     Saved,
     Failed(String),
+    /// The service refused the change for lack of permission; the draft was
+    /// put back to the stored settings.
+    Denied,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +65,8 @@ pub struct TypesState {
     pub(super) load: Load,
     pub(super) save: Save,
     pub(super) draft: Draft,
+    /// The settings as the service last confirmed them.
+    stored: EventSettings,
     revision: u64,
     pub(super) inputs: [String; 2],
     pub(super) input_errors: [Option<String>; 2],
@@ -88,6 +93,7 @@ impl TypesState {
             load: Load::Idle,
             save: Save::Idle,
             draft: Draft::default(),
+            stored: EventSettings::default(),
             revision: 0,
             inputs: Default::default(),
             input_errors: Default::default(),
@@ -150,6 +156,7 @@ impl TypesState {
         }
         match result {
             Ok(settings) => {
+                self.stored = settings.clone();
                 self.draft = Draft::new(settings);
                 self.load = Load::Ready;
             }
@@ -191,11 +198,18 @@ impl TypesState {
         }
         self.save = match result {
             Ok(stored) => {
+                self.stored = stored.clone();
                 self.draft = Draft::new(stored);
                 if self.threshold_error.is_none() {
                     self.sync_threshold_input();
                 }
                 Save::Saved
+            }
+            // Keeping the refused draft would show changes that are not in effect.
+            Err(Failure::Denied(_)) => {
+                self.draft = Draft::new(self.stored.clone());
+                self.sync_threshold_input();
+                Save::Denied
             }
             Err(failure) => Save::Failed(failure.message().to_owned()),
         };
@@ -336,6 +350,26 @@ mod tests {
         assert_eq!(state.save, Save::Saved);
         assert_eq!(state.draft.threshold_mbps(), 700);
         assert_eq!(state.threshold_input, "700");
+    }
+
+    #[test]
+    fn a_denied_save_reverts_the_draft_to_the_stored_settings() {
+        let mut state = TypesState::new();
+        state.load = Load::Loading;
+        let mut loaded = EventSettings::default();
+        loaded.network_throughput.threshold_mbps = 600;
+        state.on_loaded(Ok(loaded.clone()));
+
+        state.draft.set_enabled(&EventKind::InstallAdded, false);
+        state.draft.set_threshold_text("800").unwrap();
+        state.threshold_input = "800".into();
+        state.revision = 1;
+        state.save = Save::Saving;
+        state.on_saved(1, Err(Failure::Denied("needs elevation".into())));
+
+        assert_eq!(state.save, Save::Denied);
+        assert_eq!(state.draft.payload().unwrap(), loaded);
+        assert_eq!(state.threshold_input, "600");
     }
 
     #[test]

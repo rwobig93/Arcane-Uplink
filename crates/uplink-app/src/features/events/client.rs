@@ -14,13 +14,17 @@ use uplink_proto::events::{
 pub enum Failure {
     /// The agent is not serving the pillar (not connected, degraded or tier-blocked).
     Unavailable(String),
+    /// The agent refused the change for lack of permission.
+    Denied(String),
     Failed(String),
 }
 
 impl Failure {
     pub fn message(&self) -> &str {
         match self {
-            Failure::Unavailable(message) | Failure::Failed(message) => message,
+            Failure::Unavailable(message) | Failure::Denied(message) | Failure::Failed(message) => {
+                message
+            }
         }
     }
 }
@@ -33,6 +37,9 @@ impl From<PillarError> for Failure {
             }
             PillarError::UnknownPillar { .. } => {
                 Failure::Unavailable("the agent does not provide event history".into())
+            }
+            PillarError::Rejected { code, message } if code == "PermissionDenied" => {
+                Failure::Denied(message)
             }
             PillarError::BadRequest { message }
             | PillarError::Failed { message }
@@ -213,6 +220,20 @@ mod tests {
             data: serde_json::to_value(Response::Ack).unwrap(),
         };
         assert!(matches!(decode_reply(Ok(ack)), Ok(Response::Ack)));
+    }
+
+    #[test]
+    fn a_permission_refusal_is_denied_and_other_rejections_fail() {
+        let denied = decode_reply(Err(PillarError::Rejected {
+            code: "PermissionDenied".into(),
+            message: "needs elevation".into(),
+        }));
+        assert_eq!(denied, Err(Failure::Denied("needs elevation".into())));
+        let other = decode_reply(Err(PillarError::Rejected {
+            code: "Internal".into(),
+            message: "boom".into(),
+        }));
+        assert_eq!(other, Err(Failure::Failed("boom".into())));
     }
 
     #[test]

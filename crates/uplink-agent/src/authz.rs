@@ -150,9 +150,9 @@ impl ConsentPolicy {
         ("alerts", "AcknowledgeAlert", ConsentClass::LocalSetting),
         ("alerts", "SnoozeAlert", ConsentClass::LocalSetting),
         ("alerts", "UnsnoozeAlert", ConsentClass::LocalSetting),
-        // events: read state is per calling user; settings change only which
-        // events are recorded and which paths the watcher reports on. No
-        // socket, credential, egress or execution is involved.
+        // events: read state is per calling user. SetSettings is refined
+        // against the stored settings - see `event_settings_class`; this row
+        // is its class when nothing security-relevant changes.
         ("events", "MarkRead", ConsentClass::LocalSetting),
         ("events", "MarkAllRead", ConsentClass::LocalSetting),
         ("events", "SetSettings", ConsentClass::LocalSetting),
@@ -233,6 +233,36 @@ impl ConsentPolicy {
             ConsentClass::LocalSetting
         }
     }
+
+    /// Refines events `SetSettings` against the settings stored now. The
+    /// LocalSystem watcher opens every `extra_paths` entry with its own token,
+    /// so choosing paths decides what SYSTEM reads (and, for a network path,
+    /// whom it authenticates to); `ignore_paths`, turning a kind off and
+    /// lowering a kind's criticality all hide what the log is meant to show.
+    /// Each of those is [`ConsentClass::Privileged`]. Turning kinds on,
+    /// raising criticality and the throughput threshold only make the log
+    /// louder, so they keep the table's class.
+    pub fn event_settings_class(
+        current: &uplink_proto::events::EventSettings,
+        requested: &uplink_proto::events::EventSettings,
+    ) -> ConsentClass {
+        Self::event_change_class(&crate::events::service::SettingsChange::between(
+            current, requested,
+        ))
+    }
+
+    /// [`Self::event_settings_class`] for an already computed change.
+    pub fn event_change_class(change: &crate::events::service::SettingsChange) -> ConsentClass {
+        let hides_or_widens = change.extra_paths.is_some()
+            || change.ignore_paths.is_some()
+            || !change.disabled.is_empty()
+            || !change.lowered.is_empty();
+        if hides_or_widens {
+            ConsentClass::Privileged
+        } else {
+            Self::class_for(uplink_proto::events::PILLAR, "SetSettings")
+        }
+    }
 }
 
 /// A `Configure`-tier command enum that can be classified. The
@@ -303,6 +333,16 @@ impl ConsentClassified for uplink_proto::events::ConfigureCommand {
             C::MarkRead { .. } => "MarkRead",
             C::MarkAllRead { .. } => "MarkAllRead",
             C::SetSettings(_) => "SetSettings",
+        }
+    }
+
+    /// `SetSettings` can only be classified against the stored settings
+    /// ([`ConsentPolicy::event_settings_class`]), which this has no access
+    /// to, so without them it is the strictest class.
+    fn consent_class(&self) -> ConsentClass {
+        match self {
+            uplink_proto::events::ConfigureCommand::SetSettings(_) => ConsentClass::Privileged,
+            _ => ConsentPolicy::class_for(Self::PILLAR, self.command_name()),
         }
     }
 }
@@ -810,10 +850,17 @@ mod tests {
                 ConsentClass::LocalSetting,
             ),
             (
+                // Without the stored settings to compare against it fails
+                // closed; the service refines it with `event_settings_class`.
                 ev::ConfigureCommand::SetSettings(ev::EventSettings::default()),
-                ConsentClass::LocalSetting,
+                ConsentClass::Privileged,
             ),
         ];
+        assert_eq!(
+            ConsentPolicy::class_for(ev::PILLAR, "SetSettings"),
+            ConsentClass::LocalSetting,
+            "the table row is the class of a change with nothing security-relevant"
+        );
         for (command, expected) in &events {
             let name = command.command_name();
             assert!(
@@ -1049,6 +1096,109 @@ mod tests {
             )
             .is_allowed(),
             "a manual install of the pinned release needs no elevation"
+        );
+    }
+
+    /// Paths, ignores, turning a kind off and lowering criticality need
+    /// elevation on Windows; turning kinds on, raising criticality and the
+    /// throughput threshold do not.
+    #[test]
+    fn event_settings_class_follows_what_the_change_hides_or_widens() {
+        use uplink_proto::events::{Criticality, EventKind, EventSettings, KindSetting};
+
+        type Case<'a> = (&'a str, &'a dyn Fn(&mut EventSettings));
+        let current = EventSettings::default();
+        let class = |edit: &dyn Fn(&mut EventSettings)| {
+            let mut requested = current.clone();
+            edit(&mut requested);
+            ConsentPolicy::event_settings_class(&current, &requested)
+        };
+        let privileged: [Case; 4] = [
+            ("extra path added", &|s| {
+                s.system_files.extra_paths.push(r"C:\Data".into())
+            }),
+            ("ignore path added", &|s| {
+                s.system_files.ignore_paths.push(r"C:\Data".into())
+            }),
+            ("kind turned off", &|s| {
+                s.kinds.insert(
+                    EventKind::InstallAdded,
+                    KindSetting::new(false, Criticality::Event),
+                );
+            }),
+            ("criticality lowered", &|s| {
+                s.kinds.insert(
+                    EventKind::SystemFileChanged,
+                    KindSetting::new(true, Criticality::Log),
+                );
+            }),
+        ];
+        for (name, edit) in privileged {
+            assert_eq!(class(edit), ConsentClass::Privileged, "{name}");
+        }
+
+        let local: [Case; 4] = [
+            ("nothing changed", &|_| {}),
+            ("criticality raised", &|s| {
+                s.kinds.insert(
+                    EventKind::InstallAdded,
+                    KindSetting::new(true, Criticality::Alert),
+                );
+            }),
+            ("threshold changed", &|s| {
+                s.network_throughput.threshold_mbps = 900;
+            }),
+            ("map emptied to the same defaults", &|s| s.kinds.clear()),
+        ];
+        for (name, edit) in local {
+            assert_eq!(class(edit), ConsentClass::LocalSetting, "{name}");
+        }
+
+        // Turning a kind back on from an off state is unelevated, and taking a
+        // path away still needs elevation (it changes what SYSTEM watches).
+        let mut off = EventSettings::default();
+        off.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(false, Criticality::Event),
+        );
+        off.system_files.extra_paths.push(r"C:\Data".into());
+        let mut back_on = off.clone();
+        back_on.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(true, Criticality::Event),
+        );
+        assert_eq!(
+            ConsentPolicy::event_settings_class(&off, &back_on),
+            ConsentClass::LocalSetting
+        );
+        let mut path_removed = off.clone();
+        path_removed.system_files.extra_paths.clear();
+        assert_eq!(
+            ConsentPolicy::event_settings_class(&off, &path_removed),
+            ConsentClass::Privileged
+        );
+
+        // A kind missing from the request falls back to its default, so
+        // dropping a raised kind from the map is a lowering.
+        let mut raised = EventSettings::default();
+        raised.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(true, Criticality::Alert),
+        );
+        let mut dropped = raised.clone();
+        dropped.kinds.remove(&EventKind::InstallAdded);
+        assert_eq!(
+            ConsentPolicy::event_settings_class(&raised, &dropped),
+            ConsentClass::Privileged
+        );
+
+        let standard = windows_peer(false, false, true);
+        let elevated = windows_peer(false, true, true);
+        assert!(!ConsentGate::check(&standard, ConsentClass::Privileged).is_allowed());
+        assert!(ConsentGate::check(&elevated, ConsentClass::Privileged).is_allowed());
+        assert!(
+            ConsentGate::check(&unix_peer(1000, 1000), ConsentClass::Privileged).is_allowed(),
+            "Linux keeps its polkit gate at the tier check"
         );
     }
 

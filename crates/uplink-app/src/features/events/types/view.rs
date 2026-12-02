@@ -99,6 +99,19 @@ fn save_status(state: &TypesState, p: Palette) -> Element<'_, Message> {
             .size(12)
             .color(p.danger)
             .into(),
+        Save::Denied => text(denied_notice()).size(12).color(p.warning).into(),
+    }
+}
+
+/// Shown when the service refuses a change that needs elevation; the draft
+/// has already been put back.
+fn denied_notice() -> &'static str {
+    if cfg!(windows) {
+        "Not saved: changing watched paths, turning off event types or lowering their importance \
+         needs Arcane Uplink started as administrator."
+    } else {
+        "Not saved: changing watched paths, turning off event types or lowering their importance \
+         needs administrator authorization."
     }
 }
 
@@ -245,8 +258,8 @@ fn system_files(state: &TypesState, editable: bool, p: Palette) -> Element<'_, M
         path_list(
             state,
             WatchList::IgnorePaths,
-            "Changes under these paths are never recorded, including paths in the list above. \
-             A path with * or ? is a pattern.",
+            "Changes under these paths are not recorded. Paths that are always watched on this \
+             system are not affected. A path with * or ? is a pattern.",
             editable,
             p,
         ),

@@ -319,7 +319,8 @@ impl State {
                 }
                 Task::none()
             }
-            StreamMessage::Error(Failure::Failed(_)) | StreamMessage::Ignored => Task::none(),
+            StreamMessage::Error(Failure::Failed(_) | Failure::Denied(_))
+            | StreamMessage::Ignored => Task::none(),
         }
     }
 
@@ -360,7 +361,9 @@ impl State {
             Err(Failure::Unavailable(reason)) => {
                 self.availability = Availability::Unavailable(reason);
             }
-            Err(Failure::Failed(message)) => self.availability = Availability::Error(message),
+            Err(Failure::Failed(message) | Failure::Denied(message)) => {
+                self.availability = Availability::Error(message)
+            }
         }
     }
 

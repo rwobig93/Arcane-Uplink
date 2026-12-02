@@ -10,14 +10,12 @@ use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, sleep, MissedTickBehavior};
-use uplink_proto::events::SystemFileWatch;
+use uplink_proto::events::{PathStyle, SystemFileWatch};
 use uplink_proto::host_changes::FileChangeKind;
 use uplink_proto::query::UnixMs;
 
 use super::debounce::{PathDebouncer, FILE_DEBOUNCE};
-use crate::host_changes::common::watch_list::{
-    curated, native_case_insensitive, WatchEntry, WatchList,
-};
+use crate::host_changes::common::watch_list::{curated, WatchEntry, WatchList};
 use crate::host_changes::common::{ChangeEmitter, FileChangeSource, Shutdown};
 
 /// How often paths that could not be armed are tried again.
@@ -73,12 +71,8 @@ impl FileChangeSource for SystemFileWatcher {
             }
         };
 
-        let case_insensitive = native_case_insensitive();
-        let mut list = WatchList::new(
-            self.curated.clone(),
-            &settings.borrow_and_update(),
-            case_insensitive,
-        );
+        let style = PathStyle::native();
+        let mut list = WatchList::new(self.curated.clone(), &settings.borrow_and_update(), style);
         armed.sync(&list);
         let mut debounce = PathDebouncer::new(self.window);
         let mut rearm = interval(self.rearm);
@@ -100,7 +94,7 @@ impl FileChangeSource for SystemFileWatcher {
                     list = WatchList::new(
                         self.curated.clone(),
                         &settings.borrow_and_update(),
-                        case_insensitive,
+                        style,
                     );
                     armed.sync(&list);
                 }
@@ -159,6 +153,7 @@ struct Armed {
     backend: RecommendedWatcher,
     registered: BTreeMap<PathBuf, bool>,
     reported: BTreeSet<PathBuf>,
+    refused: BTreeSet<PathBuf>,
 }
 
 impl Armed {
@@ -167,24 +162,37 @@ impl Armed {
             backend,
             registered: BTreeMap::new(),
             reported: BTreeSet::new(),
+            refused: BTreeSet::new(),
         }
     }
 
     /// Adds, drops and re-arms registrations so they match `list` as the
-    /// file system is now. Each unwatchable path is reported once until it
-    /// recovers.
+    /// file system is now. Each unwatchable or refused path is reported once
+    /// until that changes. A refused path is dropped from `wanted`, so a
+    /// registration made before it turned into a link is removed below.
     fn sync(&mut self, list: &WatchList) {
         let registrations = list.registrations();
+
+        let mut refused = BTreeSet::new();
+        for (path, refusal) in &registrations.refused {
+            if !self.refused.contains(path) {
+                tracing::warn!(path = %path.display(), %refusal, "system path refused, not watched");
+            }
+            refused.insert(path.clone());
+        }
+        self.refused = refused;
 
         let stale: Vec<PathBuf> = self
             .registered
             .iter()
+            // `wanted` first: `exists` follows links, and a refused path must
+            // not be opened again.
             .filter(|(path, recursive)| {
-                !path.exists()
-                    || !registrations
-                        .wanted
-                        .iter()
-                        .any(|want| &want.path == *path && want.recursive == **recursive)
+                !registrations
+                    .wanted
+                    .iter()
+                    .any(|want| &want.path == *path && want.recursive == **recursive)
+                    || !path.exists()
             })
             .map(|(path, _)| path.clone())
             .collect();
@@ -420,14 +428,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ignored_path_under_a_listed_directory_emits_nothing() {
-        let mut harness =
-            Harness::start("ignore", |root| vec![WatchEntry::dir(root.join("watched"))]).await;
+    async fn an_ignored_path_under_an_extra_directory_emits_nothing() {
+        let mut harness = Harness::start("ignore", |_| Vec::new()).await;
         let watched = harness.root.join("watched");
         std::fs::create_dir(&watched).unwrap();
+        harness.set(&[&watched], &[&watched.join("skip*")]);
         sleep(Duration::from_millis(700)).await;
-        harness.set(&[], &[&watched.join("skip*")]);
-        sleep(Duration::from_millis(300)).await;
 
         std::fs::write(watched.join("skip-me"), "x").unwrap();
         std::fs::write(watched.join("keep-me"), "x").unwrap();
@@ -435,6 +441,50 @@ mod tests {
             .changes_within(WINDOW + Duration::from_millis(1_200))
             .await;
         assert_eq!(only(&seen, "keep-me"), FileChangeKind::Created);
+        harness.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_curated_directory_cannot_be_ignored() {
+        let mut harness = Harness::start("curated", |root| {
+            vec![WatchEntry::dir(root.join("watched"))]
+        })
+        .await;
+        let watched = harness.root.join("watched");
+        std::fs::create_dir(&watched).unwrap();
+        sleep(Duration::from_millis(700)).await;
+        harness.set(&[], &[&watched, &harness.root]);
+        sleep(Duration::from_millis(300)).await;
+
+        std::fs::write(watched.join("still-seen"), "x").unwrap();
+        let seen = harness
+            .changes_within(WINDOW + Duration::from_millis(1_200))
+            .await;
+        assert_eq!(only(&seen, "still-seen"), FileChangeKind::Created);
+        harness.stop().await;
+    }
+
+    /// An entry the settings rules refuse is never armed, even if the
+    /// settings store holds one from before the rules existed.
+    #[tokio::test]
+    async fn an_invalid_extra_path_is_not_watched() {
+        let mut harness = Harness::start("invalid", |_| Vec::new()).await;
+        let watched = harness.root.join("watched");
+        std::fs::create_dir(&watched).unwrap();
+        let sep = std::path::MAIN_SEPARATOR;
+        let dotted = PathBuf::from(format!(
+            "{}{sep}..{sep}{}",
+            watched.display(),
+            watched.file_name().unwrap().to_string_lossy()
+        ));
+        harness.set(&[&dotted], &[]);
+        sleep(Duration::from_millis(700)).await;
+
+        std::fs::write(watched.join("unseen"), "x").unwrap();
+        assert!(harness
+            .changes_within(WINDOW + Duration::from_millis(600))
+            .await
+            .is_empty());
         harness.stop().await;
     }
 }
