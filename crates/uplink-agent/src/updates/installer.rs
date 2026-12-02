@@ -106,6 +106,11 @@ mod tests {
         let installer = NotifyOnlyInstaller;
         assert_eq!(installer.manifest_key(), None);
         assert_eq!(installer.staging_dir(), Err(InstallError::Unsupported));
+        // CI runners can run tests as LocalSystem, where the real installer is chosen.
+        #[cfg(windows)]
+        if super::super::install_windows::WindowsInstaller::runs_as_local_system() {
+            return;
+        }
         assert_eq!(platform_installer().manifest_key(), None);
     }
 }
