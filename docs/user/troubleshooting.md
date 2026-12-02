@@ -1,0 +1,115 @@
+# Troubleshooting
+
+Audience: people fixing a problem with Arcane Uplink.
+
+## Where files are
+
+| What | Windows | Linux |
+|---|---|---|
+| App log (`uplink-ui.log`, rolls to `uplink-ui.log.1`) | `%LOCALAPPDATA%\ArcaneUplink\logs` | `$XDG_STATE_HOME/arcane-uplink/logs`, by default `~/.local/state/arcane-uplink/logs` |
+| Preferences folder `dev.arcaneuplink.app` | `%APPDATA%\dev.arcaneuplink.app` | `$XDG_CONFIG_HOME/dev.arcaneuplink.app`, by default `~/.config/dev.arcaneuplink.app` |
+| Service log | `%ProgramData%\ArcaneUplink\logs` (administrators only) | `journalctl -u arcane-uplink-agent`, and files in `/var/log/arcane-uplink` |
+| Service data | `%ProgramData%\ArcaneUplink` | `/var/lib/arcane-uplink` |
+
+Inside the preferences folder:
+
+| File | Holds |
+|---|---|
+| `ui.json` | Theme, display, window, graphics mode and the page a tray or notification click opens |
+| `tray.json` | The close-to-tray choice |
+| `widgets.json` | Your widget layout |
+| `themes/` | Custom themes |
+
+If one of these files is damaged, the app renames it to `<name>.bad` (for example `ui.json.bad`) and starts with defaults. Send the app log along with a problem report. For more detail in the service log, set **Settings > Service > Logging detail** to Detailed, and set it back afterwards.
+
+## The app says it is not connected or shows limited mode
+
+Cause: the Arcane Uplink service is not running, or the app is not allowed to talk to it.
+
+Fix:
+
+- Windows: start "Arcane Uplink Agent" in Services, or run `Start-Service ArcaneUplinkAgent` in PowerShell as administrator. If it is not listed, run the installer again
+- Linux: run `sudo systemctl enable --now arcane-uplink-agent`. If the service exists and runs but the app is still limited, add your user to the group and sign in again:
+
+```bash
+sudo usermod -aG arcane-uplink "$USER"
+```
+
+- Linux AppImage: the AppImage has no service. Install the agent tarball ([Install on Linux](install-linux.md))
+
+The banner's **How to fix this** button shows these steps in the app.
+
+## A setting will not save and mentions administrator
+
+Cause: some changes need elevation (see [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights)).
+
+Fix:
+
+- Windows: close Arcane Uplink and start it with "Run as administrator", make the change, then start it normally again
+- Linux: approve the administrator authorization prompt when it appears
+
+## I cannot find the tray icon, or the window will not come back
+
+Cause: closing the window keeps the app in the tray, but your desktop does not show the icon.
+
+Fix: on GNOME, install the "AppIndicator and KStatusNotifierItem Support" extension. If the app is still running, start Arcane Uplink again from the Start menu or application menu: the running copy shows its window. Then turn off "Closing the window keeps Arcane Uplink running in the tray" in **Settings > OS**.
+
+## A widget ignores right-clicks
+
+Cause: click-through is on for that widget.
+
+Fix: choose **Make widgets interactive** in the tray menu, or switch off "Let clicks pass through to windows below" for the widget on the Widgets page ([Widgets](widgets.md#click-through)).
+
+## Widgets disappeared when I closed the window
+
+Cause: widgets hide with the main window unless the app stays in the tray.
+
+Fix: see [Widgets and the tray](widgets.md#widgets-and-the-tray). To bring hidden widgets back, choose Show widgets in the tray menu, or open the main window.
+
+## "The last update check failed"
+
+Causes and fixes:
+
+- No release is published yet, so there is nothing to find. This is expected before the first public release
+- No internet connection: connect and choose **Check now**
+- Linux without `ca-certificates`: install the `ca-certificates` package and restart the service
+
+See [Updates](updates.md).
+
+## An in-app update does not install on Linux
+
+On Ubuntu 22.04 the polkit version ignores the rule that lets the service start the update helper, so the install is refused and the app shows the reason. Download the new package from the release page and install it yourself. AppImage and tarball installs only notify you about new versions.
+
+## CPU temperature is missing on Windows
+
+Windows needs the optional PawnIO helper driver to read CPU temperature. The Resources > Temperatures tab explains this and links to the PawnIO site. Install it only if you want CPU temperature ([Screens](screens.md#resources)).
+
+## Route traces show no hops
+
+TCP and UDP route traces need the Windows Firewall rules the installer adds. Check that the group "Arcane Uplink" exists:
+
+```powershell
+Get-NetFirewallRule -Group 'Arcane Uplink'
+```
+
+If it is empty, run the installer again. ICMP traces do not need the rules.
+
+## An app shows as Unknown process
+
+The service groups every process it cannot identify under one app called "Unknown process", instead of one entry per process. A process can be unidentified when its program file cannot be read or when it has not been identified yet. If many apps show this way, make sure the service is running: it identifies processes with elevated rights, and the app on its own cannot.
+
+## The app is slow or the window is blank
+
+- In **Settings > Display**, set "Background effects" to Low or Off and "Animations" to Off
+- In **Settings > Appearance**, set "Graphics mode" to Software or GPU and restart. Software works on any computer but is slower. The About page shows which mode is in use
+
+## Reset your preferences
+
+Use **Settings > OS > Reset preferences**. It resets your theme, window and display options, home location and tray choice, and saves a backup of your previous preferences next to them first. Alerts, history and service settings are not changed.
+
+To reset by hand, close the app, then rename or delete `ui.json`, `tray.json` or `widgets.json` in the preferences folder (see [Where files are](#where-files-are)).
+
+## Next steps
+
+- [FAQ](faq.md)
+- [Privacy and permissions](privacy-and-permissions.md)

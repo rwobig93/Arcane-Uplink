@@ -19,7 +19,7 @@ pub fn third_party_notices_url() -> String {
 }
 
 pub fn documentation_url() -> String {
-    repository_file_url("README.md")
+    repository_file_url("docs/user/README.md")
 }
 
 #[cfg(test)]
@@ -32,7 +32,7 @@ mod tests {
             license_url(),
             "https://gitlab.wobig.tech/applications/arcane-uplink/-/blob/main/LICENSE"
         );
-        assert!(documentation_url().ends_with("/-/blob/main/README.md"));
+        assert!(documentation_url().ends_with("/-/blob/main/docs/user/README.md"));
         assert!(third_party_notices_url().ends_with("/-/blob/main/THIRD_PARTY_NOTICES"));
     }
 }

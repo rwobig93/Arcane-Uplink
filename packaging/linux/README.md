@@ -127,7 +127,7 @@ file dialogs load `libdbus` (rfd).
 | Library | Used for | Debian/Ubuntu (deb) | Fedora (rpm) |
 |---|---|---|---|
 | glibc, libgcc | linked | `libc6`, `libgcc-s1` | automatic |
-| CA certificates | agent HTTPS client - the agent does not start without them | `ca-certificates` | `ca-certificates` |
+| CA certificates | agent HTTPS client (updates and HTTP alert channels) - without them the agent still runs and those features report the error | `ca-certificates` | `ca-certificates` |
 | libxkbcommon (+ X11 variant) | keyboard input | `libxkbcommon0`, `libxkbcommon-x11-0` | `libxkbcommon`, `libxkbcommon-x11` |
 | Wayland client, Wayland EGL | Wayland windows | `libwayland-client0`, `libwayland-egl1` | `libwayland-client`, `libwayland-egl` |
 | Xlib, xcb, Xcursor, XInput | X11 windows | `libx11-6`, `libx11-xcb1`, `libxcb1`, `libxcursor1`, `libxi6` | `libX11`, `libX11-xcb`, `libxcb`, `libXcursor`, `libXi` |

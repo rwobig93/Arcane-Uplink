@@ -1,0 +1,103 @@
+# Screens
+
+Audience: people using Arcane Uplink day to day.
+
+The sidebar on the left switches between pages. Pages that need the Arcane Uplink service show a message such as "Installs need the Arcane Uplink service" while it is not running (see [First run](first-run.md)). Tabs inside a page can be selected with the mouse, or with Tab and Enter, and the Left, Right, Home and End keys move between tabs.
+
+## Overview
+
+A summary of the machine: tiles for CPU, Memory, Disk activity, Disk space, Network and Reachability, plus the Recent alerts and Recent installs lists. Selecting a tile opens the page behind it. "View all alerts" and "View all installs" open the full lists. Choose which disk the tiles measure in [Settings](settings.md#display).
+
+![The Overview page](images/overview.png)
+
+## Resources
+
+Tabs:
+
+| Tab | What it shows |
+|---|---|
+| Overview | Live CPU, memory, disk, GPU and network readings |
+| History | Charts of past readings, for the metrics the service has recorded |
+| Processes | Running processes with a name filter, "Show as tree" or "Show as list", and sorting by CPU, Memory, Disk activity or GPU |
+| Temperatures | CPU / motherboard and GPU temperatures |
+| Waiting | Linux only: how much time work spends waiting for CPU, memory or disk, shown when the service reports it |
+
+![Resources, Overview tab](images/resources-live.png)
+
+On Windows, CPU temperature needs a small helper driver (PawnIO) that you install yourself. The Temperatures tab explains this and links to the PawnIO website when the driver is missing. Arcane Uplink does not install it for you.
+
+## Installs
+
+Tabs:
+
+| Tab | What it shows |
+|---|---|
+| Inventory | Installed programs and packages, with search by name, publisher or version and a date range |
+| Timeline | Installs, updates, removals and failures over time. On Windows, a switch adds application crashes and hangs to the chart |
+
+Both tabs can export what you see as CSV or JSON.
+
+![Installs, Inventory tab](images/installs-inventory.png)
+
+## Network
+
+Tabs:
+
+| Tab | What it shows |
+|---|---|
+| Live | Apps using the network right now, with their speeds. Connections that stop sending data stay listed with an idle time, then are hidden after the delay set in [Settings](settings.md#network) |
+| Remote servers | The servers your computer is talking to |
+| History | Traffic over time by app |
+| Map | Remote servers on a world map, with lines from your home location |
+| New apps | Apps that connected to the network for the first time |
+
+Per-app speeds need the Arcane Uplink service. Connections that cannot be matched to a program are grouped under one app called "Unknown process" (see [Troubleshooting](troubleshooting.md#an-app-shows-as-unknown-process)). The Map needs a home location, which you can set from the Map tab or in [Settings](settings.md#location).
+
+![Network, Live tab](images/network-live.png)
+
+![Network, Map tab](images/network-map.png)
+
+## Reachability
+
+Reachability watches servers you choose, called targets. For each target it measures how quickly it replies, how many pings are lost and which route the traffic takes.
+
+Tabs:
+
+| Tab | What it shows |
+|---|---|
+| Status | The current state of every target |
+| Targets | Add, edit, delete and check targets |
+| Path & hops | The route to a target, hop by hop, with a path graph |
+| History | Latency, loss and per-hop history |
+| Incidents | Times a target was down, slow or lossy, with an incident report you can save |
+
+A target has a name, a host, a protocol (ICMP, TCP or UDP) and how often to check. It can also run a service check: Website responds (HTTP or HTTPS), Certificate expiry, Name lookup (DNS) or Port is open. TCP and UDP route traces need the Windows Firewall rules the installer adds (see [Privacy and permissions](privacy-and-permissions.md#windows-firewall-rules)). Some protocols are available only with elevated access, and the editor says when a target falls back to ICMP.
+
+![Reachability, Status tab](images/reachability-status.png)
+
+## Alerts
+
+Active and past alerts, the rules that raise them, the channels that deliver them and quiet hours. See [Alerts and channels](alerts-and-channels.md).
+
+## Events
+
+The activity log of what changed on the machine. See [Events and importance levels](events-and-criticality.md).
+
+## Widgets
+
+Manage the small windows you can place on your desktop. See [Widgets](widgets.md).
+
+## Settings
+
+Nine tabs: Appearance, Display, Data storage, Location, Network, Notifications, Service, OS and Updates. See [Settings](settings.md).
+
+## About
+
+The app version, the service version, the graphics mode in use, the license, and links to the source code, this documentation and the third-party notices. It also lists the open-source projects Arcane Uplink includes and the DB-IP Lite attribution for IP geolocation.
+
+![The About page](images/about.png)
+
+## Next steps
+
+- [Events and importance levels](events-and-criticality.md)
+- [Settings](settings.md)

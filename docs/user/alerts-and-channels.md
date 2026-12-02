@@ -1,0 +1,84 @@
+# Alerts and channels
+
+Audience: people who want to be told when something needs attention.
+
+An alert is raised when a rule you set up is triggered. A channel is where the alert is sent. The **Alerts** page has four tabs: Alerts, Rules, Channels and Quiet hours.
+
+![The Alerts page](images/alerts-active.png)
+
+## Quickstart
+
+1. Open **Alerts > Channels** and choose **Add channel**. Pick a type, fill it in and choose **Save channel**. Use **Send test notification** to check it
+2. Open the **Rules** tab and choose **Add rule**. Pick a rule type, set when it should alert and tick the channels to notify, then choose **Save rule**
+3. When the rule triggers, the alert appears under **Alerts** and is sent to the channels you picked. It is sent again when the alert clears
+
+A rule needs at least one channel, so add a channel first.
+
+## Alerts tab
+
+The tab has two lists: **Active** (with the number of active alerts) and **History**, which holds alerts that have cleared.
+
+Each alert shows its Severity (Info, Warning or Critical), a summary, its Status (Active or Cleared), when it Started, who acknowledged it and when it is snoozed until. Actions:
+
+- **Acknowledge** marks that you have seen it. It keeps the alert but records you as the person who looked
+- **Snooze** silences it for 15 minutes, 1 hour, 4 hours or 24 hours, whichever you pick next to the button. **Cancel snooze** ends it early
+
+## Rules tab
+
+A rule watches something and raises an alert when it matches. Rule types:
+
+| Rule type | Alerts when |
+|---|---|
+| Resource limit | A reading such as CPU total or Disk read goes above or below a limit, for a number of seconds |
+| Target problem | A monitored [Reachability](screens.md#reachability) target has a problem. Pick one target or any |
+| App network activity | An app connects to the network for the first time, or exceeds a bandwidth limit. Pick one app or any |
+| Install change | A program is installed, updated, removed or fails to install, optionally filtered by source (such as winget, MSI, dpkg or Flatpak) and with patterns to skip |
+
+![The rule editor](images/alerts-rule-editor.png)
+
+Settings every rule has:
+
+- **Name**: shown in the rules list, the alert history and notifications
+- **Rule is on**: a rule that is off is kept but never checked
+- **Severity**: Info, Warning or Critical. It labels the alert and its notifications. It does not change when the rule alerts
+- **Wait between alerts (seconds)**: after the rule alerts it waits at least this long before alerting again. 0 means no wait
+- **Notify these channels**
+
+Resource limit rules also have a recovery margin: the value must move this far back inside the limit before the alert clears, which stops rapid on and off alerts. "Must last for (seconds)" is how long the value must stay past the limit before the rule alerts. The editor shows a Preview that describes in plain words when the rule alerts.
+
+## Channels tab
+
+A channel is a destination. Types:
+
+| Channel type | Sends to | Needs |
+|---|---|---|
+| Desktop notification | Your desktop | Nothing |
+| Email | An email address through your mail server | Mail server, port (usually 587), encryption (None, STARTTLS or SSL/TLS), optional username, send from, send to, password |
+| Discord | A Discord channel | Discord webhook address |
+| Slack | A Slack channel | Slack webhook address |
+| ntfy | An ntfy topic | Server address, topic, optional access token |
+| Gotify | A Gotify server | Server address, access token |
+| Webhook | Any web address, as an HTTP request | Webhook address |
+
+Each channel has a name and a "Channel is on" switch. Save the channel first, then add its password, access token or webhook address; the list shows whether the credential is Saved or Missing. Credentials can be replaced but are never shown again, not even to you. They are kept by the service: in the Windows Credential Manager on Windows and in a file only the service can read on Linux.
+
+Email, Discord, Slack, ntfy, Gotify and webhook channels send from the service. If the service has no system certificate store (a Linux system without `ca-certificates`), those channels report an error asking you to install the `ca-certificates` package and restart the service. Other features keep running.
+
+## Quiet hours
+
+Quiet hours stop notifications during a time window each day, using this computer's time. Alerts are still recorded and appear in the app.
+
+1. Open the **Quiet hours** tab and switch on "Quiet hours are on"
+2. Enter Start and End as 24-hour `HH:MM`, for example 22:30. If Start is later than End the window runs overnight
+3. Choose **Save quiet hours**
+
+If Start and End are the same, no time is quiet.
+
+## Notifications from events
+
+Events at the Notify level show as desktop notifications without any rule, and events at the Alert level go to your channels. See [Events and importance levels](events-and-criticality.md). To turn desktop notifications off, use **Settings > Notifications** ([Settings](settings.md#notifications)).
+
+## Next steps
+
+- [Events and importance levels](events-and-criticality.md)
+- [Tray icon](tray.md)

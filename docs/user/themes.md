@@ -1,0 +1,46 @@
+# Themes
+
+Audience: people who want to change how Arcane Uplink looks.
+
+A theme sets the colors, glow and background effects of the app. Open **Settings > Appearance** to change it.
+
+![Settings, Appearance tab](images/settings-appearance.png)
+
+## Switch theme
+
+The Theme panel shows a card for each theme. Click a card to use it right away. Arcane Uplink ships five themes: Glass (the default), Hacker, Tron, Bubblegum and Arcane.
+
+## Make your own theme
+
+Built-in themes cannot be changed. To get an editable copy:
+
+1. On a theme card choose **Duplicate**.
+2. On the copy (marked "Custom") choose **Edit**.
+3. Change the name and the colors. The editor groups colors by role: Background, Border, Text, Accent, Status, Glow and Focus. Under Effects, "Effect strength" sets how strong glows and background animations are, and "Glass tint" sets how strongly the theme tints the blurred background.
+4. Choose **Save**. The editor shows "You have unsaved changes" until you do, and **Revert** drops them.
+
+Glass tint is not available unless the blur effect can run, which needs graphics-card rendering (see [Graphics mode](#window-frame-and-graphics-mode)).
+
+Custom themes are JSON files in the `themes` folder inside the app's config folder (see [Troubleshooting](troubleshooting.md#where-files-are)). Themes that cannot be read are listed under "Themes that could not be loaded" with the reason.
+
+## Import, export and delete
+
+- **Import theme...** reads a theme `.json` file. If a theme with the same name exists, the import is renamed
+- **Export** on a theme card, or **Export file** in the editor, writes the theme as a `.json` file you can share
+- **Delete** in the editor removes a custom theme after you confirm. If it was the active theme, the app switches to Glass
+
+## Window frame and graphics mode
+
+The Window panel on the same tab has two more choices:
+
+- **Window frame**: "Match theme" draws the window frame in the app theme, "System" uses your operating system's frame. It applies immediately
+- **Graphics mode**: Automatic, GPU or Software. Software is slower but works on any computer. Changing it needs a restart. The panel shows which mode is currently in use
+
+## Animations and effects
+
+Animations and the animated background effects are set on **Settings > Display** (see [Settings](settings.md#display)).
+
+## Next steps
+
+- [Settings](settings.md)
+- [Widgets](widgets.md): widgets use the active theme too

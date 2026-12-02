@@ -1,0 +1,93 @@
+# Settings
+
+Audience: people changing how Arcane Uplink behaves.
+
+Open **Settings** in the sidebar. It has nine tabs. Settings that belong to the app (theme, display, tray) apply immediately and are stored for your account only. Settings that belong to the service (data storage, local API, logging, updates) are loaded from the service when you open the tab and need the service to be connected.
+
+| Tab | What it controls |
+|---|---|
+| [Appearance](#appearance) | Theme, window frame, graphics mode |
+| [Display](#display) | Animations, background effects, the disk shown on Overview |
+| [Data storage](#data-storage) | How long history is kept and how often readings are taken |
+| [Location](#location) | Your home location for the Network map |
+| [Network](#network) | Idle connections, speed units, adapter speeds |
+| [Notifications](#notifications) | Desktop notifications |
+| [Service](#service) | Service status, logging detail, the local API |
+| [OS](#os) | Start at sign-in, tray icon, what a click opens, reset preferences |
+| [Updates](#updates) | Update checks and installs |
+
+## Appearance
+
+Themes, the window frame and the graphics mode. See [Themes](themes.md).
+
+## Display
+
+- **Animations**: "Match system" follows your operating system's reduce-motion setting, "Off" replaces animations with instant changes, "On" always animates
+- **Background effects**: Automatic, Off, Low or High. These are the animated backgrounds some themes draw, such as rain or grids. Automatic picks a level that suits your graphics hardware. Lower it if the app feels slow
+- **Disk shown on Overview**: which disk the Overview page measures for disk activity and disk space. The default is your system disk
+
+## Data storage
+
+Controls how long the service keeps data. Shorter periods save disk space.
+
+![Settings, Data storage tab](images/settings-data-storage.png)
+
+| Setting | Meaning |
+|---|---|
+| Detailed readings kept for (hours) | Every reading as it was taken |
+| Minute history kept for (days) | One summary per minute |
+| Hourly history kept for (days) | One summary per hour |
+| Event log kept for (days) | How long events and alert history are listed |
+| Maximum database size (GB) | The most disk space history may use |
+| Take a reading every (seconds) | How often resource readings are taken |
+
+Each field shows its allowed range. Detailed readings cannot be kept longer than minute history, and minute history cannot be kept longer than hourly history. Choose **Save**. If the new settings shorten any period, a dialog titled "Delete older history?" warns that older readings are deleted at the next cleanup and that this cannot be undone.
+
+Changing these settings needs administrator rights (see [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights)). If the app is not allowed, it shows "Changing how long history is kept needs Arcane Uplink started as administrator."
+
+## Location
+
+Your home location is used to draw connection lines on the Network map. Choose **Use my current location** to ask your operating system (which may use Wi-Fi to find you) or type latitude and longitude, for example 47.6062 and -122.3321, and choose **Save location**. **Clear** removes it. Arcane Uplink does not send your location anywhere.
+
+## Network
+
+- **Network live view**: "Hide idle connections after (seconds)". Connections that stop sending data stay on the Network > Live tab and show how long they have been idle, then are hidden after this time. The default is 15 seconds. Needs the service
+- **Network speed units**: show speeds in bits per second (Kbps, Mbps, Gbps) or bytes per second (KiB/s, MiB/s, GiB/s). It applies throughout the app. Byte units are binary, so 1 MiB/s is 1024 KiB/s
+- **Network adapter speed**: the app uses each adapter's speed to work out how busy each connection is. If the detected speed is wrong, type the correct speed in Mbps for that adapter and choose **Save**. **Clear** goes back to the detected speed (or 1 Gbps if none was detected)
+
+## Notifications
+
+- **Show system notifications** turns desktop notifications for alerts and events on or off. The unread badge and in-app messages are not affected
+- **Notification channels** explains where alerts are sent and links to Alerts > Channels. See [Alerts and channels](alerts-and-channels.md)
+
+## Service
+
+- **Service** panel: the connection state ("Connected" with the service version, access level and uptime), and **Logging detail**: Errors only, Warnings, Normal, Detailed or Very detailed. Use Detailed only when support asks, because it writes more to the log
+- **Local API**: a read-only web address that scripts and dashboards on this computer can use to read your monitoring data. It is off by default and only reachable from this computer
+
+To use the local API:
+
+1. Choose **Create access token**. Copy it right away: it is shown only once, and creating a new token stops the old one working
+2. Optionally change the port (default 9713)
+3. Turn on "Turn on the local API" and choose **Save**
+4. Use the "Example command" shown, for example `curl -H "Authorization: Bearer <your token>" http://127.0.0.1:9713/v1/reachability`
+
+Turning the local API on or off, changing its port and creating a token need administrator rights.
+
+## OS
+
+![Settings, OS tab](images/settings-os.png)
+
+- **Startup**: "Start Arcane Uplink when I sign in"
+- **Tray icon**: "I can see the tray icon" and "Closing the window keeps Arcane Uplink running in the tray". See [Tray icon](tray.md)
+- **When I click the tray icon or a notification, open**: Events, Overview, Alerts or "Last page I viewed"
+- **Reset preferences**: resets your theme, window and display options, home location and tray choice to their defaults. A dialog titled "Reset saved preferences?" asks you to confirm. A backup copy of your current preferences is saved next to the preferences file first and its location is shown after the reset. Your alerts, history and service settings are not affected
+
+## Updates
+
+Update checks and installs. See [Updates](updates.md).
+
+## Next steps
+
+- [Updates](updates.md)
+- [Privacy and permissions](privacy-and-permissions.md)

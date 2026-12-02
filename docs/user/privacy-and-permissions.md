@@ -1,0 +1,80 @@
+# Privacy and permissions
+
+Audience: people who want to know what Arcane Uplink collects, where it goes and what rights it needs.
+
+Arcane Uplink is a monitor, so it reads a lot about your computer. All of it is stored on your computer. Arcane Uplink has no account, and the project does not receive your monitoring data.
+
+## What is collected
+
+The Arcane Uplink service collects, and the app displays:
+
+- Resource readings: CPU, memory, disk, GPU, network totals and temperatures, and the list of running processes
+- Network activity: which apps use the network, how much, and which remote servers they talk to. Connections that cannot be matched to a program are grouped as "Unknown process"
+- Installed programs and packages, and when they were installed, updated, removed or failed
+- Devices and hardware that were connected, disconnected or changed, and changes to watched system files
+- Results of the reachability checks you set up: speed, packet loss, routes and service checks
+- Events and alerts that were recorded, and for each user which events they have read
+
+## Where it is stored
+
+| Data | Location | Who can read it |
+|---|---|---|
+| Monitoring history, events, alerts, rules, channels | Windows: `%ProgramData%\ArcaneUplink`. Linux: `/var/lib/arcane-uplink` | The service. On Windows only SYSTEM and Administrators can open the folder. On Linux, the `arcane-uplink` account |
+| Channel passwords, access tokens and webhook addresses | Windows Credential Manager (Windows). A file readable only by the service (Linux) | The service. The app can replace them but never reads them back |
+| Service log | Windows: `%ProgramData%\ArcaneUplink\logs`. Linux: `/var/log/arcane-uplink` and `journalctl -u arcane-uplink-agent` | Administrators |
+| Your preferences, themes and widget layout | A per-user folder (see [Troubleshooting](troubleshooting.md#where-files-are)) | Your account |
+| App log | A per-user folder (see [Troubleshooting](troubleshooting.md#where-files-are)) | Your account |
+
+How long history is kept is set in **Settings > Data storage** ([Settings](settings.md#data-storage)).
+
+## What leaves your computer
+
+Arcane Uplink contacts the network only for these reasons:
+
+- Update checks: the service fetches a small file from the project's GitLab release page on the schedule in [Updates](updates.md). The request carries no data about your computer. Turn it off with "Check for updates automatically"
+- Update downloads, when you or the automatic install setting ask for one
+- Reachability targets and service checks: probes to the hosts you added
+- Notification channels: alert messages to the email server, Discord, Slack, ntfy, Gotify or web address you configured
+- Host name lookups: the service may ask your system's DNS resolver for the names of remote addresses it sees, to label them in the Network pages
+
+Your home location is used only to draw lines on the Network map. Arcane Uplink does not send it anywhere. "Use my current location" asks your operating system, which may use Wi-Fi to find you. The location of remote servers is looked up in DB-IP Lite data on your computer ([attribution on the About page](screens.md#about)).
+
+The app can export tables as CSV or JSON files and save incident reports. These go only where you save them.
+
+## What needs administrator rights
+
+The service runs with elevated rights so it can see network activity per app, watch for installs and run probes that need raw sockets. The app runs as you.
+
+### Windows
+
+- Installing, updating and uninstalling needs an administrator (UAC prompt)
+- The service runs as the local system account. The app talks to it over a local pipe, available to signed-in interactive users
+- Most settings changes need no extra rights for a normal user
+- These changes need Arcane Uplink started as administrator ("Run as administrator"): turning the local API on or off, changing its port or creating its token; changing how long history is kept or how often readings are taken; turning on "Install updates automatically"; and, in the event settings, changing watched paths, turning event types off or lowering their importance. The app puts your old values back and tells you when a change is refused
+- CPU temperature needs the optional PawnIO driver, which you install yourself ([Screens](screens.md#resources))
+
+### Linux
+
+- The deb and rpm install a system service `arcane-uplink-agent` that runs as the unprivileged `arcane-uplink` account with only the network and performance capabilities it needs
+- To use the app without limited mode, your user must be in the `arcane-uplink` group. Add yourself with `sudo usermod -aG arcane-uplink "$USER"` and sign in again
+- Changing anything the service stores (rules, channels, targets, storage, update settings, event settings) is a protected action: the system asks an administrator to authorize it through polkit
+- Installing an update through the app starts a root helper, allowed by a polkit rule that covers only that one unit
+
+### Windows Firewall rules
+
+The Windows installer adds two inbound allow rules in the firewall group "Arcane Uplink", limited to the installed service program: one for ICMPv4 and one for ICMPv6 replies (echo reply, destination unreachable, time exceeded). TCP and UDP route traces need these replies to show the hops between you and a target. ICMP ping and ICMP traces do not. Uninstalling removes the rules.
+
+To remove them yourself, run this in PowerShell as administrator:
+
+```powershell
+Get-NetFirewallRule -Group 'Arcane Uplink' | Remove-NetFirewallRule
+```
+
+## Local API
+
+The local API is off by default. When you turn it on, it listens only on this computer and needs the access token you created. It is read-only. See [Settings](settings.md#service).
+
+## Next steps
+
+- [Settings](settings.md)
+- [Uninstall](uninstall.md): remove the data too

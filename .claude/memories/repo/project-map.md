@@ -56,6 +56,7 @@ Format: `path - what lives here / when to look here`.
 - `docker/ebpf-build/` - eBPF build and Linux network test harness.
 - `docker/reachability-lab/` - netns lab for reachability hop-blame tests.
 - `docker/ui-build/` - Linux image (iced system dev packages, cargo-packager, cargo-generate-rpm, AppImage tools, cargo-deny) for `cargo xtask docker-cargo-ui` and as the CI image.
+- `docs/user/` - end-user guide (index `README.md`; install, first run, screens, events, alerts, settings, updates, privacy, troubleshooting, FAQ); About > Documentation links to `docs/user/README.md`; screenshots in `docs/user/images/`.
 - `docs/architecture/contracts.md` - authoritative file ownership, frozen shared contracts, append-only rules for parallel work.
 - `docs/pawnio-licensing.md` - PawnIO licensing boundary (separate driver, user-downloaded LGPL modules, IOCTL-only).
 - `docs/performance/budget-verification.md` - 4-4 results table, machine state, diagnoses.

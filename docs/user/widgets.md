@@ -1,0 +1,76 @@
+# Widgets
+
+Audience: people who want live numbers on their desktop.
+
+A widget is a small always-visible window that shows live system values such as CPU, memory, GPU, network and drives. You manage widgets on the **Widgets** page. Items inside a widget, such as "CPU load", are called items.
+
+![The Widgets page](images/widgets-page.png)
+
+![A widget on the desktop](images/widget-desktop.png)
+
+## Add a widget
+
+1. Open **Widgets**.
+2. In the Add widget panel choose a layout and a window behavior, then select **Add widget**.
+
+Layouts:
+
+| Layout | Shows |
+|---|---|
+| Full strip | A horizontal strip of CPU, memory, GPU, network and drive tiles |
+| Compact (horizontal) | A single row of key values with tiny sparklines |
+| Compact (vertical) | The same values stacked in a narrow column |
+| Gauges | Circular gauges for CPU load, memory and GPU load |
+| Per-core load | A labelled grid of each CPU core's current load |
+
+Window behavior:
+
+| Mode | Behavior |
+|---|---|
+| Window | An ordinary window |
+| Always on top | Stays above other windows |
+| On desktop | Sits on the desktop behind other windows. Not available on some desktops, such as Wayland, where the option is disabled |
+
+Widgets use the active [theme](themes.md).
+
+## Manage your widgets
+
+The "Your widgets" list shows each widget as Open or Closed and the mode it runs as. For each widget you can:
+
+- Open or close it, or remove it
+- Change its window behavior
+- Turn on "Let clicks pass through to windows below" (click-through)
+- Choose which items it shows under "Items to show": switch items on or off, reorder them with the arrow buttons or by dragging, and pick a chart scale (Fixed 0-100% or Automatic) where it applies
+
+The Resource budget panel shows a plain estimate of what your open widgets cost.
+
+## Widget right-click menu
+
+Right-click a widget to open its menu:
+
+- Refresh now
+- Mode: Window, Always on top or On desktop (unavailable modes are greyed out)
+- Fit to screen width / Restore width, for the Full strip layout
+- Click-through
+- Widget settings...
+- Close widget
+
+![The widget menu](images/widget-menu.png)
+
+## Click-through
+
+Click-through lets mouse clicks pass through a widget to the window below it. While it is on, right-click no longer works on that widget, so its menu is not available. The first time you turn it on in a session, the menu asks you to confirm and tells you how to undo it. To undo it:
+
+- Use **Make widgets interactive** in the [tray menu](tray.md), which appears while any widget is click-through
+- Or switch off "Let clicks pass through to windows below" for that widget on the Widgets page
+
+## Widgets and the tray
+
+- **Hide widgets** and **Show widgets** in the tray menu hide or bring back every widget at once
+- If closing the window quits the app, your widgets close with it. To keep widgets running, turn on "Closing the window keeps Arcane Uplink running in the tray" in **Settings > OS** and "Keep widgets open while the app is in the tray" on the Widgets page. With that setting off, widgets hide with the main window and return when it is shown
+- If the Widgets page says your widgets are hidden, choose Show widgets in the tray menu
+
+## Next steps
+
+- [Tray icon](tray.md)
+- [Settings](settings.md)

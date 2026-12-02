@@ -21,7 +21,8 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 - With `core.autocrlf=true` and index blobs already LF, `git status` can report ~1000 entries that are STAT-dirty only, not content changes - `git diff --name-only` (content-level) is the real number, and `git update-index --refresh` clears the noise non-destructively.
 
 ## iced 0.14 (`iced`, `iced_wgpu`, `iced_tiny_skia`)
-- Buttons are not Tab-focusable: keyboard focus only reaches text inputs and the combobox. Keyboard handling is owned by the screens via `iced::event::listen_with` (see `crates/uplink-app/examples/kit_gallery.rs`); a focusable button widget is in `BACKLOG.md`.
+- Plain iced buttons are not Tab-focusable: use `kit/focus_button.rs` (`focus_button`) for any button that must take keyboard focus; text inputs and the combobox are focusable on their own. Other keyboard handling is owned by the screens via `iced::event::listen_with` (see `crates/uplink-app/examples/kit_gallery.rs`).
+- On this VM `Instant::now()` costs microseconds per call, so per-point clock reads in hot paths add up; iced 0.14 rebuilds and redraws every window after every app message.
 - No accessibility tree or screen reader support (accepted, `BACKLOG.md`).
 - tiny-skia is not vsync-limited: an animating window renders 600+ fps and burns more than a core. Cap animation frame rate whenever the backend is tiny-skia (the effects scenes self-schedule at tier rates for this reason).
 - iced exposes neither the adapter type nor the surface alpha modes publicly. Real glass needs a wgpu renderer, a non-software adapter, a non-`Opaque` alpha mode and a successful vibrancy call; window `transparent` must follow the same decision at creation because it cannot change later. The renderer log lines are the only source of the alpha mode (`spikes/iced-glass/README.md`).
