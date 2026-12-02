@@ -13,6 +13,7 @@ pub mod collector;
 pub mod dll_search;
 pub mod export;
 pub mod identity;
+pub mod minisign;
 pub mod net_guard;
 pub mod reports;
 pub mod tier;

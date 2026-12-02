@@ -11,9 +11,9 @@
 use std::io::Read;
 use std::path::Path;
 
-use base64::Engine;
 use minisign_verify::{PublicKey, Signature};
 use sha2::{Digest, Sha256};
+use uplink_core::minisign::{decode_wrapped, signed_file_name};
 
 /// The release signing public key (key id `6C71D6EBF0FF83D3`).
 pub const EMBEDDED_PUBLIC_KEY: &str = include_str!("../../../../packaging/updater/updater.pub");
@@ -59,7 +59,8 @@ impl UpdateVerifier {
 
     /// `contents` is a minisign `.pub` file: base64 around minisign key text.
     pub fn from_public_key_file(contents: &str) -> Result<Self, VerifyError> {
-        let text = decode_wrapped(contents).map_err(VerifyError::InvalidPublicKey)?;
+        let text = decode_wrapped(contents)
+            .map_err(|err| VerifyError::InvalidPublicKey(err.to_string()))?;
         let key = PublicKey::decode(&text)
             .map_err(|err| VerifyError::InvalidPublicKey(err.to_string()))?;
         Ok(Self { key })
@@ -127,7 +128,8 @@ impl UpdateVerifier {
         expected: &ExpectedPackage,
     ) -> Result<(Signature, [u8; 32]), VerifyError> {
         let want_sha = parse_sha256(&expected.sha256_hex)?;
-        let text = decode_wrapped(&expected.signature).map_err(VerifyError::InvalidSignature)?;
+        let text = decode_wrapped(&expected.signature)
+            .map_err(|err| VerifyError::InvalidSignature(err.to_string()))?;
         let signature = Signature::decode(&text)
             .map_err(|err| VerifyError::InvalidSignature(err.to_string()))?;
         let signed = signed_file_name(signature.trusted_comment()).unwrap_or_default();
@@ -139,13 +141,6 @@ impl UpdateVerifier {
         }
         Ok((signature, want_sha))
     }
-}
-
-/// `file:` value of the trusted comment (`timestamp:<n>\tfile:<name>`).
-pub fn signed_file_name(trusted_comment: &str) -> Option<&str> {
-    trusted_comment
-        .split('\t')
-        .find_map(|field| field.trim().strip_prefix("file:"))
 }
 
 /// Lowercase hex of a sha256 digest.
@@ -182,17 +177,6 @@ fn hex_digit(c: u8) -> Option<u8> {
         b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
     }
-}
-
-fn decode_wrapped(wrapped: &str) -> Result<String, String> {
-    let compact: String = wrapped.chars().filter(|c| !c.is_whitespace()).collect();
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(compact)
-        .map_err(|err| {
-            tracing::debug!(%err, "signature or key text is not base64");
-            "not base64".to_string()
-        })?;
-    String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())
 }
 
 #[cfg(test)]
@@ -326,14 +310,5 @@ mod tests {
             ));
         }
         assert!(UpdateVerifier::from_public_key_file("aGVsbG8=").is_err());
-    }
-
-    #[test]
-    fn the_signed_file_name_is_read_from_the_trusted_comment() {
-        assert_eq!(
-            signed_file_name("timestamp:1\tfile:a_1.0.0.deb"),
-            Some("a_1.0.0.deb")
-        );
-        assert_eq!(signed_file_name("timestamp:1"), None);
     }
 }

@@ -13,26 +13,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
+use uplink_core::minisign::{decode_wrapped, encode_wrapped, signed_file_name, trusted_comment};
 
 const SECRET_KEY_HEADER: &str = "untrusted comment:";
 const READ_CHUNK: usize = 64 * 1024;
-
-fn decode_wrapped(wrapped: &str) -> Result<String> {
-    let compact: String = wrapped.chars().filter(|c| !c.is_whitespace()).collect();
-    let bytes = STANDARD
-        .decode(compact)
-        .map_err(|err| anyhow!("not base64: {err}"))?;
-    String::from_utf8(bytes).map_err(|_| anyhow!("not UTF-8 text"))
-}
-
-/// `file:` value of a trusted comment (`timestamp:<n>\tfile:<name>`).
-fn signed_file_name(trusted_comment: &str) -> Option<&str> {
-    trusted_comment
-        .split('\t')
-        .find_map(|field| field.trim().strip_prefix("file:"))
-}
 
 /// Signs files with a decrypted minisign secret key. The key and password are
 /// never printed or included in error messages.
@@ -65,10 +49,10 @@ impl MinisignSigner {
             .context(
                 "system clock is before the Unix epoch; refusing to sign with a bogus timestamp",
             )?;
-        let trusted = format!("timestamp:{timestamp}\tfile:{file_name}");
+        let trusted = trusted_comment(timestamp, file_name);
         let signature = minisign::sign(None, &self.secret_key, reader, Some(&trusted), None)
             .map_err(|err| anyhow!("signing '{file_name}' failed: {err}"))?;
-        Ok(STANDARD.encode(signature.to_string()))
+        Ok(encode_wrapped(&signature.to_string()))
     }
 
     pub fn sign_file(&self, path: &Path) -> Result<String> {
@@ -196,7 +180,7 @@ mod tests {
             .expect("generate key pair");
         let secret = pair.sk.to_box(None).expect("secret box").to_string();
         let public = pair.pk.to_box().expect("public box").into_string();
-        (STANDARD.encode(secret), STANDARD.encode(public))
+        (encode_wrapped(&secret), encode_wrapped(&public))
     }
 
     fn sign_fixture(secret: &str, name: &str) -> String {

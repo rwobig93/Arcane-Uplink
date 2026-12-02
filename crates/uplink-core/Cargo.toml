@@ -16,6 +16,7 @@ parking_lot = { workspace = true }
 async-trait = "0.1"
 serde_json = { workspace = true }
 url = "2.5.8"
+base64 = "0.22"
 pdf-writer = "0.15.0"
 
 [target.'cfg(windows)'.dependencies]
