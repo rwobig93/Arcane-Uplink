@@ -5,7 +5,7 @@ use iced::widget::{column, container, row, space, text};
 use iced::{Background, Border, Element, Length};
 
 use crate::kit::sparkline::{SparkRange, SparklineState};
-use crate::motion::{Animate, MotionClock};
+use crate::motion::{Animate, FramePace, MotionClock};
 use crate::theme::color::with_alpha;
 use crate::theme::Palette;
 use crate::widgets::layout::TileArrangement;
@@ -128,12 +128,14 @@ impl TileState {
         }
     }
 
+    /// `pace` makes the sparkline redraw its own window while it eases.
     pub fn view<'a, M: 'a>(
         &'a self,
         size: TileSize,
         arrangement: TileArrangement,
         palette: &Palette,
         clock: &MotionClock,
+        pace: Option<FramePace>,
     ) -> Element<'a, M> {
         let p = *palette;
         let color = self.value.group.tone().color(&p);
@@ -145,7 +147,7 @@ impl TileState {
             .size(VALUE_SIZE)
             .color(p.text)
             .wrapping(text::Wrapping::None);
-        let spark = self.spark.view(clock, color);
+        let spark = self.spark.view(clock, color).paced(pace);
         let content: Element<'a, M> = match arrangement {
             TileArrangement::SideBySide => row![
                 column![label, space().height(Length::Fill), value]

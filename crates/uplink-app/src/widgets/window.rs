@@ -22,7 +22,7 @@ use super::{MenuRequest, Message};
 use crate::config::NetworkRateUnit;
 use crate::kit::context_area::ContextArea;
 use crate::kit::resize_edges::ResizeEdges;
-use crate::motion::{Animate, MotionClock};
+use crate::motion::{FramePace, MotionClock};
 use crate::platform::icon;
 use crate::theme::color::with_alpha;
 use crate::theme::{ButtonKind, Palette};
@@ -539,7 +539,7 @@ impl WidgetWindow {
     pub fn view<'a>(&'a self, palette: &Palette, clock: &MotionClock) -> Element<'a, Message> {
         let p = *palette;
         let id = self.widget.clone();
-        let body = container(self.body.view(&p, clock))
+        let body = container(self.body.view(&p, clock, Some(FramePace::for_widgets())))
             .padding(frame_padding())
             .width(Length::Fill)
             .height(Length::Fill)
@@ -589,12 +589,6 @@ impl WidgetWindow {
                 .grip(GRIP)
                 .view();
         stack![hover(base, close), edges].into()
-    }
-}
-
-impl Animate for WidgetWindow {
-    fn is_animating(&self, clock: &MotionClock) -> bool {
-        self.visible && self.body.is_animating(clock)
     }
 }
 

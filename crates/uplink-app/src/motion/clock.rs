@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::{window, Subscription};
@@ -75,9 +76,26 @@ pub fn frame_interval(backend: Backend) -> Option<Duration> {
     }
 }
 
-/// Frame subscription that exists only while `active`, so an idle app draws nothing.
+/// Whether the main window shows. Every frame message rebuilds and redraws every open window,
+/// widget windows included, so main-window motion nobody can see must not produce frames.
+static MAIN_SHOWN: AtomicBool = AtomicBool::new(true);
+
+/// Records whether the main window shows; [`frames`] stays off while it is hidden.
+pub fn set_main_shown(shown: bool) {
+    MAIN_SHOWN.store(shown, Ordering::Relaxed);
+}
+
+fn frames_wanted(active: bool, main_shown: bool) -> bool {
+    active && main_shown
+}
+
+/// Frame subscription for main-window motion that exists only while `active` and the main
+/// window shows, so an idle or hidden app draws nothing.
 pub fn frames(active: bool) -> Subscription<Instant> {
-    frames_for(active, RendererInfo::current().backend)
+    frames_for(
+        frames_wanted(active, MAIN_SHOWN.load(Ordering::Relaxed)),
+        RendererInfo::current().backend,
+    )
 }
 
 fn frames_for(active: bool, backend: Backend) -> Subscription<Instant> {
@@ -100,6 +118,13 @@ mod tests {
         assert!(!MotionPreference::Full.resolve(Some(true)));
         assert!(MotionPreference::Auto.resolve(Some(true)));
         assert!(!MotionPreference::Auto.resolve(None));
+    }
+
+    #[test]
+    fn a_hidden_main_window_gets_no_frames() {
+        assert!(frames_wanted(true, true));
+        assert!(!frames_wanted(true, false));
+        assert!(!frames_wanted(false, true));
     }
 
     #[test]

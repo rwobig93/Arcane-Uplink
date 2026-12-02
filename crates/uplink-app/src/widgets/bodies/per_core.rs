@@ -4,7 +4,7 @@ use iced::widget::{container, responsive, scrollable, text};
 use iced::{Element, Length, Size};
 
 use crate::kit::heatgrid::HeatGridState;
-use crate::motion::{Animate, MotionClock};
+use crate::motion::{Animate, FramePace, MotionClock};
 use crate::theme::Palette;
 use crate::widgets::lib::feed::FeedState;
 
@@ -46,7 +46,12 @@ impl PerCoreBody {
         self.loaded = true;
     }
 
-    pub fn view<'a, M: 'a>(&'a self, palette: &Palette, clock: &MotionClock) -> Element<'a, M> {
+    pub fn view<'a, M: 'a>(
+        &'a self,
+        palette: &Palette,
+        clock: &MotionClock,
+        pace: Option<FramePace>,
+    ) -> Element<'a, M> {
         let p = *palette;
         let clock = *clock;
         if !self.loaded {
@@ -63,7 +68,8 @@ impl PerCoreBody {
                 .grid
                 .view(&clock, &p)
                 .columns(columns_for_width(space.width))
-                .cell_height(CELL_HEIGHT);
+                .cell_height(CELL_HEIGHT)
+                .paced(pace);
             scrollable(grid)
                 .direction(scrollable::Direction::Vertical(
                     scrollable::Scrollbar::new().width(3).scroller_width(3),

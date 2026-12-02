@@ -313,6 +313,7 @@ impl App {
         // Animation ticks change no tray or window-material input.
         let animation_only = is_animation_tick(&message);
         let mut task = self.handle(message);
+        crate::motion::set_main_shown(self.ctx.main_visible);
         self.ctx.toasts.tick(&self.ctx.clock);
         task = Task::batch([task, self.drain_requests()]);
         let widget_windows = self

@@ -21,8 +21,6 @@ pub mod menu;
 pub mod runtime;
 pub mod window;
 
-use std::time::Instant;
-
 use iced::window::Direction;
 use iced::Point;
 use uplink_host::widgets::{WidgetFeed, WidgetMode};
@@ -35,8 +33,6 @@ pub use self::runtime::Runtime;
 pub enum Message {
     /// A frame of the host broadcast.
     Feed(WidgetFeed),
-    /// An animation frame while something eases.
-    Frame(Instant),
     /// A move, resize or close of some window.
     Window(iced::window::Id, WindowEvent),
     Drag(String),

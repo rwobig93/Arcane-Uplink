@@ -1,17 +1,22 @@
 //! Compact filled line over a sliding window of recent samples.
 
+use std::cell::Cell;
 use std::time::Instant;
 
 use iced::mouse::Cursor;
-use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
+use iced::widget::canvas::{self, Action, Event, Frame, Geometry, Path, Stroke};
 use iced::widget::Canvas;
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme};
 
 use crate::kit::chart::{
     is_moving, EasedPoints, KeyedCache, NiceScale, CHART_DURATION, CHART_EASING,
 };
-use crate::motion::{Animate, Animated, MotionClock};
+use crate::motion::{Animate, Animated, FramePace, MotionClock, PacedFrame};
 use crate::theme::color::with_alpha;
+
+/// Below this many pixels between samples a push moves the line by less than a pixel, so the
+/// slide and the new point's growth are not eased.
+const DENSE_SLOT_WIDTH: f32 = 1.0;
 
 /// Vertical range of a sparkline.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,7 +40,8 @@ struct SparkKey {
 ///
 /// Holds one sample more than `capacity` so the oldest point can slide out past the left edge
 /// instead of vanishing. A push slides the window one step left and grows the new point out of
-/// the previous last value; [`SparklineState::replace`] eases every point by index instead.
+/// the previous last value, unless the last draw put samples under a pixel apart;
+/// [`SparklineState::replace`] eases every point by index instead.
 #[derive(Debug)]
 pub struct SparklineState {
     capacity: usize,
@@ -46,6 +52,8 @@ pub struct SparklineState {
     hi: Animated,
     revision: u64,
     cache: KeyedCache<SparkKey>,
+    /// Width of the last draw; zero until drawn.
+    drawn_width: Cell<f32>,
 }
 
 impl SparklineState {
@@ -64,7 +72,14 @@ impl SparklineState {
             hi: Animated::new(hi, duration, CHART_EASING),
             revision: 0,
             cache: KeyedCache::default(),
+            drawn_width: Cell::new(0.0),
         }
+    }
+
+    /// Whether the last draw put samples under [`DENSE_SLOT_WIDTH`] apart.
+    fn is_dense(&self) -> bool {
+        let width = self.drawn_width.get();
+        width > 0.0 && width / ((self.capacity - 1) as f32) < DENSE_SLOT_WIDTH
     }
 
     pub fn len(&self) -> usize {
@@ -82,17 +97,22 @@ impl SparklineState {
     /// Appends a sample (`None` is a gap) and slides the window.
     pub fn push(&mut self, value: Option<f32>, clock: &MotionClock) {
         let value = value.filter(|v| v.is_finite());
+        let dense = self.is_dense();
         let mut shown = self.shown(clock);
         let previous_last = shown.last().copied().flatten();
         let mut goals = self.points.goals();
         goals.push(value);
-        shown.push(previous_last);
+        shown.push(if dense { value } else { previous_last });
         let excess = goals.len().saturating_sub(self.capacity + 1);
         goals.drain(..excess);
         shown.drain(..excess);
         self.rebuild(&shown, &goals, clock);
-        self.slide.snap(0.0, clock.now());
-        self.slide.set(1.0, clock);
+        if dense {
+            self.slide.snap(1.0, clock.now());
+        } else {
+            self.slide.snap(0.0, clock.now());
+            self.slide.set(1.0, clock);
+        }
     }
 
     /// Replaces the whole series, easing each point from its value at the same index.
@@ -126,6 +146,7 @@ impl SparklineState {
             clock: *clock,
             color,
             height: Length::Fixed(28.0),
+            pace: None,
         }
     }
 }
@@ -145,6 +166,7 @@ pub struct Sparkline<'a> {
     clock: MotionClock,
     color: Color,
     height: Length,
+    pace: Option<FramePace>,
 }
 
 impl Sparkline<'_> {
@@ -153,19 +175,25 @@ impl Sparkline<'_> {
         self
     }
 
-    fn paint(&self, frame: &mut Frame) {
+    /// Eases by redrawing its own window at `pace` instead of waiting for app frames.
+    pub fn paced(mut self, pace: Option<FramePace>) -> Self {
+        self.pace = pace;
+        self
+    }
+
+    fn paint(&self, frame: &mut Frame, clock: &MotionClock) {
         let size = frame.size();
         let (w, h) = (size.width, size.height);
         let state = self.state;
-        let values = state.shown(&self.clock);
+        let values = state.shown(clock);
         let n = values.len();
         if n == 0 {
             return;
         }
-        let (lo, hi) = (state.lo.value(&self.clock), state.hi.value(&self.clock));
+        let (lo, hi) = (state.lo.value(clock), state.hi.value(clock));
         let span = (hi - lo).max(f32::EPSILON);
         let dx = w / (state.capacity - 1) as f32;
-        let slide = state.slide.value(&self.clock);
+        let slide = state.slide.value(clock);
         let point = |i: usize, v: f32| {
             let x = w - (n - 1 - i) as f32 * dx + (1.0 - slide) * dx;
             let y = h - 2.0 - (v - lo) / span * (h - 4.0);
@@ -234,28 +262,39 @@ fn clip_to_width(points: &[Point], w: f32) -> Vec<Point> {
 }
 
 impl<M> canvas::Program<M> for Sparkline<'_> {
-    type State = ();
+    type State = PacedFrame;
+
+    fn update(
+        &self,
+        state: &mut PacedFrame,
+        event: &Event,
+        _bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Option<Action<M>> {
+        state.on_event(self.pace, event, &self.clock, |clock| {
+            self.state.is_animating(clock)
+        })
+    }
 
     fn draw(
         &self,
-        _state: &(),
+        state: &PacedFrame,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: Cursor,
     ) -> Vec<Geometry> {
+        let clock = state.clock(&self.clock);
+        self.state.drawn_width.set(bounds.width);
         let key = SparkKey {
             revision: self.state.revision,
-            moving: self
-                .state
-                .is_animating(&self.clock)
-                .then(|| self.clock.now()),
+            moving: self.state.is_animating(&clock).then(|| clock.now()),
             color: self.color,
         };
         vec![self
             .state
             .cache
-            .draw(renderer, bounds.size(), key, |f| self.paint(f))]
+            .draw(renderer, bounds.size(), key, |f| self.paint(f, &clock))]
     }
 }
 
@@ -304,6 +343,74 @@ mod tests {
         assert_eq!(s.shown(&clock), vec![None, Some(3.0), Some(4.0), Some(5.0)]);
         assert!(!s.is_animating(&clock));
         assert_eq!(s.hi.target(), 6.0);
+    }
+
+    #[test]
+    fn samples_under_a_pixel_apart_push_without_easing() {
+        let t0 = Instant::now();
+        let c0 = MotionClock::new(t0, false);
+        let mut s = SparklineState::new(
+            300,
+            SparkRange::Fixed {
+                min: 0.0,
+                max: 100.0,
+            },
+        );
+        s.push(Some(10.0), &c0);
+        s.drawn_width.set(40.0);
+        s.push(Some(80.0), &c0);
+        let mid = MotionClock::new(t0 + Duration::from_millis(1), false);
+        assert!(!s.is_animating(&mid));
+        assert_eq!(s.shown(&mid), vec![Some(10.0), Some(80.0)]);
+
+        s.drawn_width.set(600.0);
+        s.push(Some(20.0), &c0);
+        assert!(s.is_animating(&mid), "two pixels apart still slides");
+    }
+
+    /// The redraw a sparkline asks its window for when redrawn at `at`.
+    fn redraw_at(
+        spark: &Sparkline<'_>,
+        frame: &mut PacedFrame,
+        at: Instant,
+    ) -> Option<iced::window::RedrawRequest> {
+        let event = Event::Window(iced::window::Event::RedrawRequested(at));
+        let bounds = Rectangle::with_size(iced::Size::new(100.0, 28.0));
+        canvas::Program::<()>::update(spark, frame, &event, bounds, Cursor::Unavailable)
+            .map(|action| action.into_inner().1)
+    }
+
+    #[test]
+    fn a_paced_sparkline_redraws_its_window_only_while_it_moves() {
+        let t0 = Instant::now();
+        let c0 = MotionClock::new(t0, false);
+        let mut s = SparklineState::new(
+            4,
+            SparkRange::Fixed {
+                min: 0.0,
+                max: 100.0,
+            },
+        );
+        s.push(Some(10.0), &c0);
+        s.push(Some(60.0), &c0);
+        let pace = FramePace::new(Duration::from_millis(66));
+        let spark = s.view(&c0, Color::WHITE).paced(Some(pace));
+        let mut frame = PacedFrame::default();
+
+        let mid = t0 + Duration::from_millis(100);
+        assert_eq!(
+            redraw_at(&spark, &mut frame, mid),
+            Some(iced::window::RedrawRequest::At(mid + pace.interval()))
+        );
+        let settled = t0 + CHART_DURATION.as_duration();
+        assert_eq!(redraw_at(&spark, &mut frame, settled), None);
+
+        let unpaced = s.view(&c0, Color::WHITE);
+        assert_eq!(
+            redraw_at(&unpaced, &mut PacedFrame::default(), mid),
+            None,
+            "the main window keeps its own frames"
+        );
     }
 
     #[test]

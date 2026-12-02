@@ -54,6 +54,7 @@ agent-load windows (the latter is the harness's own load generator).
 | WebView per effects tier (Full/Reduced/Minimal) | 0-2 thresholds | NOT MEASURED | - | - | needs a GUI session |
 | Widget private bytes, per widget (item 6-17/7-7/8-3) | <=80 MB/widget (item 8-3 changed the metric to direct per-renderer private bytes, see below) | **34.8-38.4 MB** pooled median across the three kinds (item 8-3, 2026-09-20) | 33.2-48.1 MB across kinds/N | fallback feed, unelevated | **PASS** all three kinds - supersedes the 2026-09-19 tree-difference reading (115.6 MB at N=1, FAIL), which used a since-superseded division method and hit a since-fixed harness/UI defect that aborted two of three kinds at N=1; see "Widget budget" below |
 | Widget CPU, per widget at 1s update (item 6-17/7-7/8-3) | <=1% of one core/widget | **0.18-0.335%** pooled median across the three kinds (item 8-3, 2026-09-20) | 0.04-1.41% across kinds/N | fallback feed, unelevated | **PASS** all three kinds - supersedes the 2026-09-19 tree-difference reading (2.69% at N=1, FAIL); see "Widget budget" below |
+| Widget CPU, per widget, iced app on the agent feed (2026-12-02) | <=1% of one core/widget | **0.47-0.94%** (`full`, N = 1 and 3, every window mode) | marginal 0.31-0.94% | release, tiny-skia, installed agent service, main window hidden | **PASS** in window, always-on-top and on-desktop - supersedes the 2.2-2.9% FAIL; see "Re-measured after the widget CPU fixes" |
 
 ### Note on the agent idle CPU budget
 
@@ -986,9 +987,8 @@ Findings:
 - **Memory is far inside the budget** in every mode: 1-2 MB private per widget against 80 MB.
 - **CPU is over the 1% budget in every mode**, at 2.2-2.9% of one core per widget (marginal cost
   of an added widget 1.9-2.0%). The three modes are within run-to-run noise of each other, so the
-  window mode does not change the cost; the cost is the widget redraw. The figures come from the
-  software renderer, so a GPU backend would be expected to be lower, but that is not measured here.
-  Fixing it is out of scope for this item.
+  window mode does not change the cost. The cause turned out to be the feed update rather than the
+  redraw; it is fixed, and the re-measured rows below supersede these.
 - **The fallback feed was not measured.** A release UI always connects to the platform-default
   endpoint, the installed service is running and stopping it needs elevation, so the in-process
   route cannot be produced; the harness refuses `-Feed Fallback` here with that reason instead of
@@ -1001,3 +1001,54 @@ Findings:
   3 windows and a 50% absolute ceiling left every N unmeasured, so the accepted `window` and
   `always-on-top` rows come from 5 windows with `-ExternalLoadAbsoluteCeilingPercent 400` (relative
   rule only). Treat the totals as indicative of a loaded machine.
+
+### Re-measured after the widget CPU fixes (2026-12-02) - PASS in every mode
+
+Same machine, renderer, feed route and method as above (`full` widgets, release build, tiny-skia,
+installed agent service, main window hidden to the tray), `-Counts 0,1,3 -Repeats 3
+-WindowSeconds 60 -ExternalLoadAbsoluteCeilingPercent 400`. CPU totals are medians of the clean
+windows; one `window` N=0 window was excluded for external load (an editor at 62% of a core).
+`widgets.json` SHA-256 `C276C172...F70D8` before and after every run, `tray.json` absent before
+and after, `ui.json` untouched
+
+| Feed | Mode | N | CPU, total | Private, total | CPU per widget (budget <=1%) | Marginal CPU per added widget | Private per widget | Verdict |
+|---|---|---|---|---|---|---|---|---|
+| Agent | window | 0 | 0.58% | 18.5 MB | baseline | - | baseline | - |
+| Agent | window | 1 | 1.52% | 19.4 MB | 0.94% | 0.94% | 0.9 MB | **PASS** |
+| Agent | window | 3 | 2.27% | 21.0 MB | 0.56% | 0.38% | 0.9 MB | **PASS** |
+| Agent | always-on-top | 0 | 0.64% | 18.1 MB | baseline | - | baseline | - |
+| Agent | always-on-top | 1 | 1.44% | 19.8 MB | 0.80% | 0.80% | 1.7 MB | **PASS** |
+| Agent | always-on-top | 3 | 2.06% | 21.5 MB | 0.47% | 0.31% | 1.1 MB | **PASS** |
+| Agent | on-desktop | 0 | 0.64% | 18.0 MB | baseline | - | baseline | - |
+| Agent | on-desktop | 1 | 1.47% | 19.7 MB | 0.83% | 0.83% | 1.7 MB | **PASS** |
+| Agent | on-desktop | 3 | 2.42% | 20.9 MB | 0.59% | 0.48% | 1.0 MB | **PASS** |
+
+A same-day `window` run of the build before the fixes read 0.70% / 2.99% / 7.27% total at N = 0,
+1, 3 (2.2-2.3% per widget), so the drop comes from the code, not from a quieter machine. The
+first widget still carries the shared feed (the widget pillar subscription adds about one host
+event and one feed message per second), which is why N=1 reads higher than the marginal cost of
+later widgets
+
+What the cost was, measured with temporary in-app timers (not part of the build):
+
+- **The feed update, not the redraw.** Each 1 s feed tick spent about 15.7 ms on the UI thread
+  re-deriving a `full` widget's tiles, almost the same in debug and release builds. Each of the
+  ten tiles rebuilt its 301-point sparkline, and every rebuilt point read the system clock
+  (`Instant::now()`); on this virtual machine a clock read costs several microseconds, so about
+  3,000 reads per tick dominated. Points are now created from the update's own clock
+  (`Animated::at_rest`), which removes the per-point clock reads
+- **The redraw was cheap.** A widget window's view, layout and draw took about 0.2 ms per redraw
+  in release. Redraws follow every app update - iced rebuilds and redraws every open window after
+  any message - which here was about five per second (the widget feed plus the hidden main
+  window's pillar traffic)
+- **Easing.** A `full` tile's sparkline puts its 300 samples about 0.13 px apart, so a push now
+  snaps instead of sliding and growing the new point over 400 ms (it moved the line by less than a
+  pixel). Eased widget parts no longer drive an app-wide 30 fps tick: sparklines, gauge rings and
+  per-core cells in widget windows schedule their own window's next redraw while they move, at
+  15 fps on tiny-skia and 30 fps on wgpu, and stop when they settle
+- **Hidden main window.** Main-window frame subscriptions (`motion::frames`) are now off while
+  the main window is hidden, so motion nobody can see no longer turns into app updates that
+  redraw every widget window
+
+No GPU-backend comparison was needed: the budget is met on the software renderer, and this
+machine has no hardware adapter (`Microsoft Basic Render Driver`)

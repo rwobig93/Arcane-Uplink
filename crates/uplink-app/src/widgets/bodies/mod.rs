@@ -20,7 +20,7 @@ use self::tile::{TileSize, TileState};
 use super::kind::WidgetKind;
 use super::layout::TileArrangement;
 use crate::config::NetworkRateUnit;
-use crate::motion::{Animate, MotionClock};
+use crate::motion::{Animate, FramePace, MotionClock};
 use crate::theme::Palette;
 use crate::widgets::lib::feed::FeedState;
 use crate::widgets::lib::tiles::{ChartScale, TileValue};
@@ -73,11 +73,17 @@ impl Body {
         }
     }
 
-    pub fn view<'a, M: 'a>(&'a self, palette: &Palette, clock: &MotionClock) -> Element<'a, M> {
+    /// `pace` makes eased parts redraw their own window instead of waiting for app frames.
+    pub fn view<'a, M: 'a>(
+        &'a self,
+        palette: &Palette,
+        clock: &MotionClock,
+        pace: Option<FramePace>,
+    ) -> Element<'a, M> {
         match self {
-            Self::Strip(body) => body.view(palette, clock),
-            Self::Gauges(body) => body.view(palette, clock),
-            Self::PerCore(body) => body.view(palette, clock),
+            Self::Strip(body) => body.view(palette, clock, pace),
+            Self::Gauges(body) => body.view(palette, clock, pace),
+            Self::PerCore(body) => body.view(palette, clock, pace),
             Self::Unknown(kind) => container(
                 text(format!("Unknown widget type \"{kind}\""))
                     .size(12)
@@ -130,12 +136,13 @@ impl TilePreview {
         }
     }
 
+    /// Eases on the Widgets page's own frames.
     pub fn view<'a, M: 'a>(&'a self, palette: &Palette, clock: &MotionClock) -> Element<'a, M> {
         match self {
             Self::Strip { tile, size } => {
-                tile.view(*size, TileArrangement::SideBySide, palette, clock)
+                tile.view(*size, TileArrangement::SideBySide, palette, clock, None)
             }
-            Self::Gauge(gauge) => gauge.view(palette, clock),
+            Self::Gauge(gauge) => gauge.view(palette, clock, None),
         }
     }
 }

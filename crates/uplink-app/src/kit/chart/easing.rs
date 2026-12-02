@@ -75,8 +75,7 @@ impl EasedPoints {
             .map(|(i, goal)| {
                 let goal = goal.unwrap_or(0.0);
                 let from = start.get(i).copied().flatten().unwrap_or(goal);
-                let mut item = Animated::new(from, self.duration, self.easing);
-                item.snap(from, clock.now());
+                let mut item = Animated::at_rest(from, self.duration, self.easing, clock.now());
                 item.set(goal, clock);
                 item
             })

@@ -5,13 +5,17 @@ use std::time::Instant;
 
 use iced::alignment::Vertical;
 use iced::mouse::Cursor;
-use iced::widget::canvas::{self, path::Arc, Frame, Geometry, LineCap, Path, Stroke, Text};
+use iced::widget::canvas::{
+    self, path::Arc, Action, Event, Frame, Geometry, LineCap, Path, Stroke, Text,
+};
 use iced::widget::text::Alignment as TextAlign;
 use iced::widget::Canvas;
 use iced::{Color, Element, Point, Radians, Rectangle, Renderer, Theme};
 
 use crate::kit::chart::{is_moving, AnimatedTone, ChartColors, KeyedCache, Tone};
-use crate::motion::{Animate, Animated, Easing, MotionClock, MotionDuration};
+use crate::motion::{
+    Animate, Animated, Easing, FramePace, MotionClock, MotionDuration, PacedFrame,
+};
 use crate::theme::color::with_alpha;
 use crate::theme::Palette;
 
@@ -76,6 +80,7 @@ impl GaugeState {
             thickness: 10.0,
             label: None,
             loading: false,
+            pace: None,
         }
     }
 }
@@ -95,6 +100,7 @@ pub struct Gauge<'a> {
     thickness: f32,
     label: Option<String>,
     loading: bool,
+    pace: Option<FramePace>,
 }
 
 impl Gauge<'_> {
@@ -119,15 +125,18 @@ impl Gauge<'_> {
         self
     }
 
-    fn key(&self) -> GaugeKey {
+    /// Eases by redrawing its own window at `pace` instead of waiting for app frames.
+    pub fn paced(mut self, pace: Option<FramePace>) -> Self {
+        self.pace = pace;
+        self
+    }
+
+    fn key(&self, clock: &MotionClock) -> GaugeKey {
         let colors = ChartColors::from_palette(&self.palette);
         GaugeKey {
-            moving: self
-                .state
-                .is_animating(&self.clock)
-                .then(|| self.clock.now()),
-            value: self.state.value(&self.clock),
-            color: self.state.tone.color(&self.palette, &self.clock),
+            moving: self.state.is_animating(clock).then(|| clock.now()),
+            value: self.state.value(clock),
+            color: self.state.tone.color(&self.palette, clock),
             track: colors.track,
             text: self.palette.text,
             muted: self.palette.text_secondary,
@@ -208,17 +217,29 @@ impl Gauge<'_> {
 }
 
 impl<M> canvas::Program<M> for Gauge<'_> {
-    type State = ();
+    type State = PacedFrame;
+
+    fn update(
+        &self,
+        state: &mut PacedFrame,
+        event: &Event,
+        _bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Option<Action<M>> {
+        state.on_event(self.pace, event, &self.clock, |clock| {
+            self.state.is_animating(clock)
+        })
+    }
 
     fn draw(
         &self,
-        _state: &(),
+        state: &PacedFrame,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: Cursor,
     ) -> Vec<Geometry> {
-        let key = self.key();
+        let key = self.key(&state.clock(&self.clock));
         let paint_key = key.clone();
         vec![self
             .state

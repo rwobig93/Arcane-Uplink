@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::tile::{TileSize, TileState};
 use crate::config::NetworkRateUnit;
-use crate::motion::{Animate, MotionClock};
+use crate::motion::{Animate, FramePace, MotionClock};
 use crate::theme::Palette;
 use crate::widgets::layout::{column_tile_height, RowLayout, TileArrangement, TILE_GAP};
 use crate::widgets::lib::feed::FeedState;
@@ -110,7 +110,12 @@ impl StripBody {
         }
     }
 
-    pub fn view<'a, M: 'a>(&'a self, palette: &Palette, clock: &MotionClock) -> Element<'a, M> {
+    pub fn view<'a, M: 'a>(
+        &'a self,
+        palette: &Palette,
+        clock: &MotionClock,
+        pace: Option<FramePace>,
+    ) -> Element<'a, M> {
         let p = *palette;
         let clock = *clock;
         if self.tiles.is_empty() {
@@ -134,7 +139,7 @@ impl StripBody {
                     Length::Fill
                 };
                 let tiles = self.tiles.iter().map(|tile| {
-                    container(tile.view(size, arrangement, &p, &clock))
+                    container(tile.view(size, arrangement, &p, &clock, pace))
                         .width(width)
                         .height(Length::Fill)
                         .into()
@@ -160,7 +165,7 @@ impl StripBody {
                 let height = column_tile_height(space.height, self.tiles.len(), TILE_GAP);
                 let arrangement = TileArrangement::for_height(height);
                 let tiles = self.tiles.iter().map(|tile| {
-                    container(tile.view(size, arrangement, &p, &clock))
+                    container(tile.view(size, arrangement, &p, &clock, pace))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .into()

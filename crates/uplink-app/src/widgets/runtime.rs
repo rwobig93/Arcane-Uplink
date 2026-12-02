@@ -25,7 +25,6 @@ use super::{MenuRequest, Message, WindowEvent};
 use crate::features::Route;
 use crate::kit::badge::Tone;
 use crate::kit::toast::ToastOptions;
-use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::popup::{Anchor, PopupKind, PopupRequest};
 use crate::shell::WindowKind;
@@ -34,10 +33,6 @@ use crate::shell::WindowKind;
 const MAX_DRAIN_ROUNDS: usize = 8;
 /// How long a widget shows "Refreshed" after "Refresh now".
 const REFRESHED_FOR: Duration = Duration::from_millis(1500);
-/// Animation tick while a widget eases. Every tick redraws every open window of the daemon,
-/// and the easing is mostly sub-pixel sparkline sliding, so 30 fps keeps widgets inside their
-/// CPU budget without visible loss.
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 /// A window the manager asked for in this update, created once its layer and visibility for
 /// the same update are known.
@@ -301,7 +296,6 @@ impl Runtime {
                 }
                 Task::none()
             }
-            Message::Frame(_) => Task::none(),
             Message::Window(window_id, event) => self.on_window_event(window_id, event),
             Message::Drag(id) => self
                 .windows
@@ -496,22 +490,17 @@ impl Runtime {
         }
     }
 
-    pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
+    /// The feed and window events. There is no animation tick: any app message rebuilds and
+    /// redraws every open window, so easing widgets pace their own window's redraws instead
+    /// (see [`crate::motion::FramePace`]).
+    pub fn subscription(&self, _ctx: &AppCtx) -> Subscription<Message> {
         if self.windows.is_empty() {
             return Subscription::none();
         }
-        let animating = ctx
-            .clock
-            .any_active(self.windows.values().map(|entry| entry as &dyn Animate));
         Subscription::batch([
             Subscription::run_with(FeedSource(Arc::clone(&self.hub)), feed_frames)
                 .map(Message::Feed),
             event::listen_with(window_event).map(|(id, event)| Message::Window(id, event)),
-            if animating {
-                iced::time::every(FRAME_INTERVAL).map(Message::Frame)
-            } else {
-                Subscription::none()
-            },
         ])
     }
 

@@ -4,13 +4,13 @@ use std::time::Instant;
 
 use iced::alignment::Vertical;
 use iced::mouse::Cursor;
-use iced::widget::canvas::{self, Frame, Geometry, Path, Text};
+use iced::widget::canvas::{self, Action, Event, Frame, Geometry, Path, Text};
 use iced::widget::text::Alignment as TextAlign;
 use iced::widget::Canvas;
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::kit::chart::{mix, EasedPoints, KeyedCache, CHART_DURATION, CHART_EASING};
-use crate::motion::{Animate, MotionClock};
+use crate::motion::{Animate, FramePace, MotionClock, PacedFrame};
 use crate::theme::Palette;
 
 /// Interpolates a 0-100 load across the palette's success, warning and danger colours.
@@ -113,6 +113,7 @@ impl HeatGridState {
             columns: 8,
             cell_height: 34.0,
             gap: 4.0,
+            pace: None,
         }
     }
 }
@@ -124,6 +125,7 @@ impl Animate for HeatGridState {
 }
 
 /// Canvas view of a [`HeatGridState`]; height follows the row count.
+#[derive(Clone, Copy)]
 pub struct HeatGrid<'a> {
     state: &'a HeatGridState,
     clock: MotionClock,
@@ -131,11 +133,18 @@ pub struct HeatGrid<'a> {
     columns: usize,
     cell_height: f32,
     gap: f32,
+    pace: Option<FramePace>,
 }
 
 impl HeatGrid<'_> {
     pub fn columns(mut self, columns: usize) -> Self {
         self.columns = columns.max(1);
+        self
+    }
+
+    /// Eases by redrawing its own window at `pace` instead of waiting for app frames.
+    pub fn paced(mut self, pace: Option<FramePace>) -> Self {
+        self.pace = pace;
         self
     }
 
@@ -230,35 +239,51 @@ impl HeatGrid<'_> {
 }
 
 impl<M> canvas::Program<M> for HeatGrid<'_> {
-    type State = ();
+    type State = PacedFrame;
+
+    fn update(
+        &self,
+        state: &mut PacedFrame,
+        event: &Event,
+        _bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Option<Action<M>> {
+        state.on_event(self.pace, event, &self.clock, |clock| {
+            self.state.is_animating(clock)
+        })
+    }
 
     fn draw(
         &self,
-        _state: &(),
+        state: &PacedFrame,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: Cursor,
     ) -> Vec<Geometry> {
-        let fill_key = FillKey {
-            revision: self.state.revision,
-            moving: self
-                .state
-                .is_animating(&self.clock)
-                .then(|| self.clock.now()),
-            palette: self.palette,
-            columns: self.columns,
+        let grid = HeatGrid {
+            clock: state.clock(&self.clock),
+            ..*self
         };
-        let label_key = self.label_key();
+        let fill_key = FillKey {
+            revision: grid.state.revision,
+            moving: grid
+                .state
+                .is_animating(&grid.clock)
+                .then(|| grid.clock.now()),
+            palette: grid.palette,
+            columns: grid.columns,
+        };
+        let label_key = grid.label_key();
         let labels = label_key.clone();
         vec![
-            self.state
+            grid.state
                 .fills
-                .draw(renderer, bounds.size(), fill_key, |f| self.paint_fills(f)),
-            self.state
+                .draw(renderer, bounds.size(), fill_key, |f| grid.paint_fills(f)),
+            grid.state
                 .labels
                 .draw(renderer, bounds.size(), label_key, |f| {
-                    self.paint_labels(f, &labels)
+                    grid.paint_labels(f, &labels)
                 }),
         ]
     }

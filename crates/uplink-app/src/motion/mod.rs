@@ -5,14 +5,18 @@
 //! the value currently on screen and never restarts from zero. Every query
 //! takes the shared [`MotionClock`], which snaps values to their targets when
 //! reduced motion is in effect. The app subscribes to frames through
-//! [`frames`] only while [`MotionClock::any_active`] reports running motion.
+//! [`frames`] only while [`MotionClock::any_active`] reports running motion;
+//! canvases in widget windows pace their own window's redraws instead
+//! ([`FramePace`]).
 
 mod animated;
 mod clock;
+mod pace;
 mod reduced;
 mod tokens;
 
 pub use animated::{Animated, AnimatedColor, AnimatedVec};
-pub use clock::{frame_interval, frames, Animate, MotionClock, MotionPreference};
+pub use clock::{frame_interval, frames, set_main_shown, Animate, MotionClock, MotionPreference};
+pub use pace::{FramePace, PacedFrame};
 pub use reduced::system_prefers_reduced_motion;
 pub use tokens::{Easing, MotionDuration};

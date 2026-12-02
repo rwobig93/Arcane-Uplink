@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::config::NetworkRateUnit;
 use crate::kit::chart::Tone;
 use crate::kit::gauge::GaugeState;
-use crate::motion::{Animate, MotionClock};
+use crate::motion::{Animate, FramePace, MotionClock};
 use crate::theme::Palette;
 use crate::widgets::lib::feed::FeedState;
 use crate::widgets::lib::tiles::{
@@ -63,10 +63,16 @@ impl GaugeTile {
         self.value = value;
     }
 
-    pub fn view<'a, M: 'a>(&'a self, palette: &Palette, clock: &MotionClock) -> Element<'a, M> {
+    pub fn view<'a, M: 'a>(
+        &'a self,
+        palette: &Palette,
+        clock: &MotionClock,
+        pace: Option<FramePace>,
+    ) -> Element<'a, M> {
         let gauge: Element<'a, M> = self
             .gauge
             .view(clock, palette)
+            .paced(pace)
             .size(GAUGE_SIZE)
             .thickness(GAUGE_THICKNESS)
             .label(self.value.label.clone())
@@ -125,7 +131,12 @@ impl GaugesBody {
         }
     }
 
-    pub fn view<'a, M: 'a>(&'a self, palette: &Palette, clock: &MotionClock) -> Element<'a, M> {
+    pub fn view<'a, M: 'a>(
+        &'a self,
+        palette: &Palette,
+        clock: &MotionClock,
+        pace: Option<FramePace>,
+    ) -> Element<'a, M> {
         if self.gauges.is_empty() {
             return container(
                 text("Nothing selected. Open the Items list and pick what to show.")
@@ -135,7 +146,7 @@ impl GaugesBody {
             .center(Length::Fill)
             .into();
         }
-        let rings = self.gauges.iter().map(|g| g.view(palette, clock));
+        let rings = self.gauges.iter().map(|g| g.view(palette, clock, pace));
         container(Row::with_children(rings).spacing(GAUGE_GAP).wrap())
             .center(Length::Fill)
             .clip(true)

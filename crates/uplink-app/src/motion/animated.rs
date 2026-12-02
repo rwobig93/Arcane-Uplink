@@ -26,6 +26,24 @@ impl Animated {
         }
     }
 
+    /// A value at rest from `now`. Unlike [`Animated::new`] it does not read the system clock,
+    /// which matters for series that rebuild hundreds of points per update: on some machines
+    /// (virtualised timers) each clock read costs microseconds.
+    pub fn at_rest(
+        value: f32,
+        duration: impl Into<Duration>,
+        easing: Easing,
+        now: Instant,
+    ) -> Self {
+        Self {
+            from: value,
+            to: value,
+            start: now,
+            duration: duration.into(),
+            easing,
+        }
+    }
+
     fn progress(&self, now: Instant) -> f32 {
         if self.duration.is_zero() {
             return 1.0;
@@ -113,8 +131,12 @@ impl AnimatedVec {
             item.set(to, clock);
         }
         for &to in &targets[self.items.len()..] {
-            self.items
-                .push(Animated::new(to, self.duration, self.easing));
+            self.items.push(Animated::at_rest(
+                to,
+                self.duration,
+                self.easing,
+                clock.now(),
+            ));
         }
     }
 
@@ -207,6 +229,16 @@ mod tests {
         let after = a.value(&clock_at(t0, 100, false));
         assert!((after - mid).abs() < 1e-3);
         assert!(a.value(&clock_at(t0, 200, false)) < mid);
+    }
+
+    #[test]
+    fn a_value_at_rest_times_its_next_ease_from_the_given_instant() {
+        let t0 = Instant::now() + Duration::from_secs(3600);
+        let mut a = Animated::at_rest(2.0, D, Easing::Linear, t0);
+        assert!(!a.is_animating(&clock_at(t0, 0, false)));
+        assert_eq!(a.value(&clock_at(t0, 0, false)), 2.0);
+        a.set(4.0, &clock_at(t0, 0, false));
+        assert!((a.value(&clock_at(t0, 100, false)) - 3.0).abs() < 1e-3);
     }
 
     #[test]
