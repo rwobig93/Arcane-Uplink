@@ -44,7 +44,7 @@ impl GroupId {
             Self::Disk => "Disk",
             Self::Network => "Network",
             Self::Gpu => "GPU",
-            Self::Pressure => "Pressure",
+            Self::Pressure => "Waiting",
             Self::Sensors => "Sensors",
         }
     }

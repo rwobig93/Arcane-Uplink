@@ -44,7 +44,7 @@ pub fn source_label(source: &PackageSourceKind) -> &str {
 /// Stable key for de-duplication and comparison; `Other` values are namespaced.
 pub fn source_key(source: &PackageSourceKind) -> String {
     match source {
-        PackageSourceKind::Other(value) => format!("Other:{value}"),
+        PackageSourceKind::Other(value) => format!("Other ({value})"),
         named => format!("{named:?}"),
     }
 }
@@ -87,7 +87,7 @@ mod tests {
         let b = PackageSourceKind::Other("b".into());
         assert_eq!(
             source_key(&PackageSourceKind::Other("custom-source".into())),
-            "Other:custom-source"
+            "Other (custom-source)"
         );
         assert_ne!(source_key(&a), source_key(&b));
     }

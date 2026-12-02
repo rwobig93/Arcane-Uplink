@@ -56,6 +56,11 @@ pub fn day_label(ts: i64, offset: UtcOffset) -> String {
     format!("{} {}, {}", date.month(), date.day(), date.year())
 }
 
+/// `YYYY-MM-DD HH:MM:SS`, used in exports.
+pub fn format_date_time(ts: i64, offset: UtcOffset) -> String {
+    format!("{} {}", date_key(ts, offset), format_time(ts, offset))
+}
+
 /// `HH:MM:SS`.
 pub fn format_time(ts: i64, offset: UtcOffset) -> String {
     let t = date_time(ts, offset).time();

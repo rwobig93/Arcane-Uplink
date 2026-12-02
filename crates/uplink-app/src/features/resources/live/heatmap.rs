@@ -33,7 +33,7 @@ pub fn view<'a, M: Clone + 'a>(
     clock: &MotionClock,
 ) -> Element<'a, M> {
     let body: Element<'a, M> = if grid.is_empty() {
-        text("No per-core data reported")
+        text("No per-core data available")
             .size(13)
             .color(p.text_muted)
             .into()

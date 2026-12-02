@@ -239,9 +239,9 @@ impl TimelineState {
             .with_series(Series::new("Installed", column(|b| b.installed)).tone(ChartTone::Success))
             .with_series(Series::new("Updated", column(|b| b.updated)).tone(ChartTone::Info))
             .with_series(
-                Series::new("Uninstalled", column(|b| b.uninstalled)).tone(ChartTone::Warning),
+                Series::new("Removed", column(|b| b.uninstalled)).tone(ChartTone::Warning),
             )
-            .with_series(Series::new("Failed", column(|b| b.failed)).tone(ChartTone::Danger));
+            .with_series(Series::new("Install failed", column(|b| b.failed)).tone(ChartTone::Danger));
         if self.show_reliability {
             let counts = count_reliability(
                 &self.buckets,

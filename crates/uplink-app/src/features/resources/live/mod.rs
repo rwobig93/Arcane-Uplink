@@ -1,4 +1,4 @@
-//! Live resource tabs: Overview (gauges and per-core grid), Temperatures and Pressure, all fed
+//! Live resource tabs: Overview (gauges and per-core grid), Temperatures and Waiting, all fed
 //! by one shared snapshot subscription.
 
 pub mod buffer;
@@ -265,7 +265,7 @@ impl State {
 
     pub fn overview<'a>(&'a self, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
         if self.snapshot.is_none() {
-            return self.feed_empty_state("Live data", p);
+            return self.feed_empty_state("Loading live data...", "Live data unavailable", p);
         }
         let cards = self
             .rings
@@ -293,7 +293,7 @@ impl State {
                 Message::OpenUrl,
                 p,
             ),
-            None => self.feed_empty_state("Capabilities", p),
+            None => self.feed_empty_state("Loading sensor data...", "Sensor data unavailable", p),
         }
     }
 
@@ -301,16 +301,17 @@ impl State {
         self.pressure.view(p, clock).map(Message::Pressure)
     }
 
-    fn feed_empty_state<'a>(&self, what: &str, p: Palette) -> Element<'a, Message> {
+    fn feed_empty_state<'a>(
+        &self,
+        loading: &'static str,
+        unavailable: &'static str,
+        p: Palette,
+    ) -> Element<'a, Message> {
         match &self.feed {
-            Feed::Loading | Feed::Live => {
-                EmptyState::new(format!("Loading {}...", what.to_lowercase())).view(p)
-            }
-            Feed::Degraded(reason) | Feed::Failed(reason) => {
-                EmptyState::new(format!("{what} unavailable"))
-                    .description(reason.clone())
-                    .view(p)
-            }
+            Feed::Loading | Feed::Live => EmptyState::new(loading).view(p),
+            Feed::Degraded(reason) | Feed::Failed(reason) => EmptyState::new(unavailable)
+                .description(reason.clone())
+                .view(p),
         }
     }
 }

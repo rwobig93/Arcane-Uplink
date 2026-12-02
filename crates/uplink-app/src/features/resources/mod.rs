@@ -25,7 +25,7 @@ pub enum Tab {
     History,
     Processes,
     Temperatures,
-    /// Linux only; offered when the agent reports pressure stall data.
+    /// Linux only; offered when the service reports pressure stall data.
     Pressure,
 }
 
@@ -36,7 +36,7 @@ impl Tab {
             Self::History => "History",
             Self::Processes => "Processes",
             Self::Temperatures => "Temperatures",
-            Self::Pressure => "Pressure",
+            Self::Pressure => "Waiting",
         }
     }
 
@@ -270,7 +270,7 @@ mod tests {
                 "History",
                 "Processes",
                 "Temperatures",
-                "Pressure"
+                "Waiting"
             ]
         );
     }

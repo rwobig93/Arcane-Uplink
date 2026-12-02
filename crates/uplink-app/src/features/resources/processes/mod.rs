@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use iced::event::{self, Event, Status as EventStatus};
 use iced::keyboard;
-use iced::widget::{button, column, container, row, space, text, text_input};
+use iced::widget::{column, container, row, space, text, text_input};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use uplink_proto::resources::{
     Command, ProcessSort, ProcessStats, ReadCommand, Response, MAX_PROCESS_LIMIT, PILLAR,
@@ -23,6 +23,7 @@ use self::columns::{flat_columns, tree_columns, tree_info, ProcessRow};
 use self::listing::Listing;
 use super::live::client::{Failure, ResourcesClient};
 use crate::kit::empty_state::EmptyState;
+use crate::kit::form::{chip, small_button};
 use crate::kit::table::{table, Column, Outcome, TableKey, TableMessage, TableState, TreeInfo};
 use crate::motion::MotionClock;
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -34,7 +35,7 @@ const REFRESH: Duration = Duration::from_secs(5);
 const SORTS: [(ProcessSort, &str); 4] = [
     (ProcessSort::Cpu, "CPU"),
     (ProcessSort::Memory, "Memory"),
-    (ProcessSort::DiskIo, "Disk IO"),
+    (ProcessSort::DiskIo, "Disk activity"),
     (ProcessSort::Gpu, "GPU"),
 ];
 
@@ -157,45 +158,34 @@ impl State {
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
 
-        let search = text_input("Filter by name or path", &self.listing.search)
+        let search = text_input("Filter by name or location", &self.listing.search)
             .on_input(Message::Search)
             .size(13)
             .padding([6, 10])
             .width(280)
             .style(p.text_input());
-        let sorts = row(SORTS.iter().map(|&(sort, label)| {
-            let kind = if self.listing.sort == sort {
+        let sorts = row(SORTS
+            .iter()
+            .map(|&(sort, label)| chip(p, label, self.listing.sort == sort, Message::Sort(sort))))
+        .spacing(4);
+        let tree_toggle = small_button(
+            p,
+            if self.listing.tree_view {
+                "Show as tree"
+            } else {
+                "Show as list"
+            },
+            if self.listing.tree_view {
                 ButtonKind::Primary
             } else {
                 ButtonKind::Ghost
-            };
-            Element::from(
-                button(text(label).size(12))
-                    .padding([3, 10])
-                    .style(p.button(kind))
-                    .on_press(Message::Sort(sort)),
-            )
-        }))
-        .spacing(4);
-        let tree_toggle = button(
-            text(if self.listing.tree_view {
-                "Tree view"
-            } else {
-                "Flat view"
-            })
-            .size(12),
-        )
-        .padding([3, 10])
-        .style(p.button(if self.listing.tree_view {
-            ButtonKind::Primary
-        } else {
-            ButtonKind::Ghost
-        }))
-        .on_press(Message::ToggleTree);
+            },
+            Some(Message::ToggleTree),
+        );
 
         let mut note = String::new();
         if let Some(reason) = &self.stale_reason {
-            note = format!("Refresh failed: {reason}");
+            note = format!("Could not refresh. {reason} Showing the last data.");
         } else if matches!(self.status, Status::Ready) {
             note = format!("{} processes", self.shown_count());
         }

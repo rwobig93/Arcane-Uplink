@@ -1,11 +1,12 @@
 //! Temperatures tab: CPU and motherboard sensors, and per-GPU readings.
 
-use iced::widget::{button, column, row, space, text};
+use iced::widget::{column, row, space, text};
 use iced::{Element, Length};
 use uplink_proto::resources::{GpuStats, ResourceCapabilities, TemperatureReading};
 
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
+use crate::kit::form::action_button;
 use crate::kit::panel::Panel;
 use crate::theme::{ButtonKind, Palette};
 
@@ -71,20 +72,20 @@ pub fn view<'a, M: Clone + 'a>(
             column(rows).spacing(4).into()
         }
         CpuSection::Requires { reason, action_url } => {
-            let mut empty = EmptyState::new("CPU temperatures require an additional component")
-                .description(reason);
+            let mut empty =
+                EmptyState::new("CPU temperature needs a small helper driver").description(reason);
             if let Some(url) = action_url {
-                empty = empty.action(
-                    button(text("Get PawnIO").size(13))
-                        .padding([6, 12])
-                        .style(p.button(ButtonKind::Primary))
-                        .on_press(open_url(url)),
-                );
+                empty = empty.action(action_button(
+                    p,
+                    "Get PawnIO (opens website)",
+                    ButtonKind::Primary,
+                    Some(open_url(url)),
+                ));
             }
             empty.view(p)
         }
         CpuSection::Unavailable => {
-            EmptyState::new("CPU temperatures are not available on this system").view(p)
+            EmptyState::new("This computer does not report CPU temperature").view(p)
         }
     };
 
@@ -94,7 +95,7 @@ pub fn view<'a, M: Clone + 'a>(
         let rows = gpus.iter().map(|g| {
             let value: Element<'a, M> = match g.temperature_c {
                 Some(c) => text(format_celsius(c)).size(13).color(p.text).into(),
-                None => Badge::new("unknown").tone(Tone::Neutral).view(p),
+                None => Badge::new("Unknown").tone(Tone::Neutral).view(p),
             };
             reading_row(text(g.name.as_str()).size(13).color(p.text).into(), value)
         });

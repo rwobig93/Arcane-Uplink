@@ -83,7 +83,7 @@ pub fn network_ring_detail(snapshot: &ResourceSnapshot) -> Option<String> {
     let iface = primary_interface(snapshot)?;
     let (bps, source) = match iface.effective_link_speed {
         Some(EffectiveLinkSpeed { bps, source }) => (bps, link_speed_source_label(source)),
-        None => (DEFAULT_LINK_SPEED_BPS, "default"),
+        None => (DEFAULT_LINK_SPEED_BPS, "assumed"),
     };
     Some(format!(
         "{} \u{b7} {} ({source})",
@@ -94,9 +94,9 @@ pub fn network_ring_detail(snapshot: &ResourceSnapshot) -> Option<String> {
 
 fn link_speed_source_label(source: LinkSpeedSource) -> &'static str {
     match source {
-        LinkSpeedSource::Override => "override",
-        LinkSpeedSource::Reported => "reported",
-        LinkSpeedSource::Default => "default",
+        LinkSpeedSource::Override => "set by you",
+        LinkSpeedSource::Reported => "detected",
+        LinkSpeedSource::Default => "assumed",
     }
 }
 
@@ -114,7 +114,8 @@ fn format_mbps(bps: u64) -> String {
     format!("{text} Mbps")
 }
 
-fn group_thousands(value: u64) -> String {
+/// Formats a count with comma grouping, e.g. `1,234`.
+pub fn group_thousands(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
@@ -396,7 +397,7 @@ pub(crate) mod tests {
         s.interfaces = vec![primary];
         assert_eq!(
             network_ring_detail(&s).as_deref(),
-            Some("Ethernet \u{b7} 10,000 Mbps (reported)")
+            Some("Ethernet \u{b7} 10,000 Mbps (detected)")
         );
 
         let mut overridden = iface("eth1");
@@ -408,7 +409,7 @@ pub(crate) mod tests {
         s.interfaces = vec![overridden];
         assert_eq!(
             network_ring_detail(&s).as_deref(),
-            Some("eth1 \u{b7} 2,000 Mbps (override)")
+            Some("eth1 \u{b7} 2,000 Mbps (set by you)")
         );
 
         let mut defaulted = iface("eth2");
@@ -416,7 +417,7 @@ pub(crate) mod tests {
         s.interfaces = vec![defaulted];
         assert_eq!(
             network_ring_detail(&s).as_deref(),
-            Some("eth2 \u{b7} 1,000 Mbps (default)")
+            Some("eth2 \u{b7} 1,000 Mbps (assumed)")
         );
     }
 

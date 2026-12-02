@@ -1,4 +1,4 @@
-//! Pressure tab (Linux PSI): current `some avg10` bars plus a stored history chart per metric.
+//! Waiting tab (Linux pressure stall information): current `some avg10` bars plus a stored history chart per metric.
 
 use iced::widget::{column, row, text, Row};
 use iced::{Element, Length, Task};
@@ -85,9 +85,9 @@ impl State {
             range: DEFAULT_RANGE,
             generation: 0,
             gauges: [
-                Metric::new("CPU pressure", ResourceMetric::PressureCpuSomeAvg10),
-                Metric::new("Memory pressure", ResourceMetric::PressureMemorySomeAvg10),
-                Metric::new("IO pressure", ResourceMetric::PressureIoSomeAvg10),
+                Metric::new("CPU waiting", ResourceMetric::PressureCpuSomeAvg10),
+                Metric::new("Memory waiting", ResourceMetric::PressureMemorySomeAvg10),
+                Metric::new("Disk waiting", ResourceMetric::PressureIoSomeAvg10),
             ],
         }
     }
@@ -205,7 +205,10 @@ impl State {
         let charts = self.gauges.iter().map(|gauge| {
             let body: Element<'a, Message> = match &gauge.history {
                 History::Ready => Element::from(gauge.chart.view(clock, &p).height(CHART_HEIGHT)),
-                History::Loading => text("Loading...").size(13).color(p.text_muted).into(),
+                History::Loading => text("Loading history...")
+                    .size(13)
+                    .color(p.text_muted)
+                    .into(),
                 History::Unavailable(reason) => {
                     text(reason.as_str()).size(13).color(p.text_muted).into()
                 }
@@ -216,6 +219,9 @@ impl State {
                 .view(p)
         });
         column![
+            text("Share of time programs waited for this resource")
+                .size(12)
+                .color(p.text_secondary),
             Row::with_children(bars).spacing(16),
             picker.view(),
             column(charts).spacing(16),

@@ -1,17 +1,19 @@
 use uplink_proto::installs::InstallEvent;
 
+use super::calendar::{display_offset, format_date_time};
 use super::precision::precision_name;
 use super::source_labels::source_label;
 use super::timeline::{event_kind_label, version_diff_for};
 use crate::format::{ExportCell, ExportTable};
 
-const HEADERS: [&str; 7] = [
+const HEADERS: [&str; 8] = [
     "Package",
     "Change",
     "From version",
     "To version",
+    "Date and time",
     "Timestamp (unix ms)",
-    "Timestamp precision",
+    "Time accuracy",
     "Detected by",
 ];
 
@@ -27,6 +29,7 @@ pub fn timeline_export_table<'a>(
             ExportCell::from(event_kind_label(&event.kind)),
             ExportCell::from(diff.as_ref().map(|d| d.from.clone())),
             ExportCell::from(diff.map(|d| d.to)),
+            ExportCell::from(format_date_time(event.ts_unix_ms, display_offset())),
             ExportCell::from(event.ts_unix_ms),
             ExportCell::from(precision_name(event.precision)),
             ExportCell::from(source_label(&event.detected_by)),
@@ -81,7 +84,8 @@ mod tests {
         assert_eq!(parsed.len() - 1, table.rows.len());
         assert_eq!(parsed[2][1], "Updated");
         assert_eq!(parsed[2][2], "1.0.0");
-        assert_eq!(parsed[2][5], "ApproximateAtStartup");
+        assert_eq!(parsed[2][6], "First noticed at startup");
+        assert_eq!(parsed[2][4].len(), 19);
         assert_eq!(parsed[1][2], "");
         assert_eq!(parsed[1][3], "");
     }

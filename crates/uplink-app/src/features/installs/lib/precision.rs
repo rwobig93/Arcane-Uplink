@@ -15,29 +15,29 @@ pub struct PrecisionDisplay {
 pub fn precision_display(precision: TimestampPrecision) -> PrecisionDisplay {
     match precision {
         TimestampPrecision::Exact => PrecisionDisplay {
-            label: "Exact",
+            label: "Exact time",
             tone: Tone::Success,
             muted: false,
         },
         TimestampPrecision::Detected => PrecisionDisplay {
-            label: "Detected",
+            label: "First noticed by Arcane Uplink",
             tone: Tone::Info,
             muted: false,
         },
         TimestampPrecision::ApproximateAtStartup => PrecisionDisplay {
-            label: "Detected at startup - exact time unknown",
+            label: "First noticed at startup (real time unknown)",
             tone: Tone::Warning,
             muted: true,
         },
     }
 }
 
-/// Wire name of a precision, used in exports.
+/// Readable name of a precision, used in exports. Scripts can match on these values.
 pub fn precision_name(precision: TimestampPrecision) -> &'static str {
     match precision {
         TimestampPrecision::Exact => "Exact",
-        TimestampPrecision::Detected => "Detected",
-        TimestampPrecision::ApproximateAtStartup => "ApproximateAtStartup",
+        TimestampPrecision::Detected => "First noticed",
+        TimestampPrecision::ApproximateAtStartup => "First noticed at startup",
     }
 }
 
@@ -74,10 +74,12 @@ mod tests {
     }
 
     #[test]
-    fn names_match_the_wire_values() {
-        for precision in ALL {
-            let json = serde_json::to_value(precision).unwrap();
-            assert_eq!(json, precision_name(precision));
-        }
+    fn export_names_are_readable_and_distinct() {
+        let names: HashSet<_> = ALL.iter().map(|p| precision_name(*p)).collect();
+        assert_eq!(names.len(), 3);
+        assert_eq!(
+            precision_name(TimestampPrecision::ApproximateAtStartup),
+            "First noticed at startup"
+        );
     }
 }

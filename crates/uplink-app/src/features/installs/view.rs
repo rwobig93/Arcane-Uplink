@@ -1,7 +1,7 @@
 //! Rendering for the installs screen.
 
 use iced::widget::{
-    button, column, container, row, scrollable, space, text, text_input, toggler, Column, Row,
+    column, container, row, scrollable, space, text, text_input, toggler, Column, Row,
 };
 use iced::{Alignment, Element, Length};
 
@@ -9,9 +9,12 @@ use super::lib::calendar::{display_offset, format_short};
 use super::lib::source_labels::source_label;
 use super::timeline::{EventLine, ListItem, ReliabilityLine, LIST_LIMIT};
 use super::{Availability, ExportTarget, Load, Message, State, INVENTORY_TAB};
+use crate::copy;
+use crate::features::resources::live::metrics::group_thousands;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
+use crate::kit::form::{chip, small_button};
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::skeleton::Skeleton;
@@ -27,10 +30,10 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
     let body: Element<'a, Message> = match &state.availability {
         Availability::Loading => skeleton_page(p, ctx.clock),
-        Availability::Unavailable(reason) => EmptyState::new("Agent required")
+        Availability::Unavailable(reason) => EmptyState::new(copy::service_needed("Installs"))
             .description(reason.clone())
             .view(p),
-        Availability::Error(message) => EmptyState::new("Failed to load installs")
+        Availability::Error(message) => EmptyState::new("Could not load installs")
             .description(message.clone())
             .view(p),
         Availability::Ready => {
@@ -68,24 +71,11 @@ fn skeleton_rows<'a>(p: Palette, clock: &MotionClock) -> Element<'a, Message> {
     rows.into()
 }
 
-fn chip<'a>(label: String, selected: bool, message: Message, p: Palette) -> Element<'a, Message> {
-    let kind = if selected {
-        ButtonKind::Primary
-    } else {
-        ButtonKind::Ghost
-    };
-    button(text(label).size(12))
-        .padding([3, 10])
-        .style(p.button(kind))
-        .on_press(message)
-        .into()
-}
-
 fn inventory_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
     let inventory = &state.inventory;
     let content: Element<'a, Message> = match &state.inventory_load {
         Load::Loading => skeleton_rows(p, clock),
-        Load::Error(message) => EmptyState::new("Failed to load inventory")
+        Load::Error(message) => EmptyState::new("Could not load the package inventory")
             .description(message.clone())
             .view(p),
         Load::Ready => {
@@ -129,14 +119,19 @@ fn inventory_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Eleme
 
 fn filter_bar<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     let inventory = &state.inventory;
-    let search = text_input("Name, publisher, version", &inventory.filters().search)
+    let labelled = |label: &'static str, input: Element<'a, Message>| -> Element<'a, Message> {
+        column![text(label).size(12).color(p.text_secondary), input]
+            .spacing(4)
+            .into()
+    };
+    let search = text_input("Name, publisher or version", &inventory.filters().search)
         .on_input(Message::Search)
         .size(13)
         .padding([6, 10])
         .width(260)
         .style(p.text_input());
-    let date = |placeholder: &'static str, value: &'a str, on_input: fn(String) -> Message| {
-        text_input(placeholder, value)
+    let date = |value: &'a str, on_input: fn(String) -> Message| {
+        text_input("YYYY-MM-DD", value)
             .on_input(on_input)
             .size(13)
             .padding([6, 10])
@@ -144,27 +139,33 @@ fn filter_bar<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
             .style(p.text_input())
     };
     let mut second = row![
-        search,
-        date("From YYYY-MM-DD", inventory.date_from(), Message::DateFrom),
-        date("To YYYY-MM-DD", inventory.date_to(), Message::DateTo),
+        labelled("Search", search.into()),
+        labelled(
+            "From date (YYYY-MM-DD)",
+            date(inventory.date_from(), Message::DateFrom).into()
+        ),
+        labelled(
+            "To date (YYYY-MM-DD)",
+            date(inventory.date_to(), Message::DateTo).into()
+        ),
     ]
     .spacing(10)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::End);
     if inventory.filters().is_active() {
-        second = second.push(
-            button(text("Clear filters").size(12))
-                .padding([3, 10])
-                .style(p.button(ButtonKind::Ghost))
-                .on_press(Message::ClearFilters),
-        );
+        second = second.push(small_button(
+            p,
+            "Clear filters",
+            ButtonKind::Ghost,
+            Some(Message::ClearFilters),
+        ));
     }
 
     let chips = inventory.source_choices().into_iter().map(|source| {
         chip(
+            p,
             source_label(&source).to_owned(),
             inventory.is_selected(&source),
             Message::ToggleSource(source),
-            p,
         )
     });
     let sources = Row::with_children(chips)
@@ -190,7 +191,7 @@ fn timeline_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Elemen
     .view();
     let overlay: Element<'a, Message> = if reliability_available {
         toggler(timeline.show_reliability())
-            .label("Show reliability/crash overlay")
+            .label("Show crashes and hangs on the chart")
             .size(18)
             .text_size(13)
             .on_toggle(Message::ToggleReliability)
@@ -198,8 +199,8 @@ fn timeline_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Elemen
             .into()
     } else {
         text(
-            "Reliability/crash overlay unavailable - Windows Application log \
-             crash/hang/installer-failure events could not be read on this system.",
+            "Crash and hang information is not available because the Windows Application log \
+             could not be read.",
         )
         .size(12)
         .color(p.text_muted)
@@ -214,7 +215,7 @@ fn timeline_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Elemen
         ]
         .spacing(12)
         .into(),
-        Load::Error(message) => EmptyState::new("Failed to load install events")
+        Load::Error(message) => EmptyState::new("Could not load install events")
             .description(message.clone())
             .view(p),
         Load::Ready => timeline_body(state, p, clock),
@@ -254,16 +255,16 @@ fn timeline_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Eleme
                 .size(12)
                 .color(p.text_secondary),
             )
-            .push(
-                button(text("Clear selection").size(12))
-                    .padding([3, 10])
-                    .style(p.button(ButtonKind::Ghost))
-                    .on_press(Message::ClearSelection),
-            );
+            .push(small_button(
+                p,
+                "Clear selection",
+                ButtonKind::Ghost,
+                Some(Message::ClearSelection),
+            ));
     }
     if timeline.show_reliability() && timeline.reliability_len() == 0 {
         footer = footer.push(
-            text("No reliability events in this range")
+            text("No crashes or hangs in this range")
                 .size(12)
                 .color(p.text_muted),
         );
@@ -298,9 +299,9 @@ fn details<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     if timeline.list_total() > LIST_LIMIT {
         list = list.push(
             text(format!(
-                "Showing the newest {LIST_LIMIT} of {} entries - brush the chart or pick a \
-                 shorter range to narrow the list",
-                timeline.list_total()
+                "Showing the newest {LIST_LIMIT} of {} changes. Select part of the chart or choose \
+                 a shorter time range to see fewer.",
+                group_thousands(timeline.list_total() as u64)
             ))
             .size(12)
             .color(p.text_muted),

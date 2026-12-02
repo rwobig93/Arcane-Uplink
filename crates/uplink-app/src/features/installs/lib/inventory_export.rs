@@ -1,14 +1,16 @@
 use uplink_proto::installs::PackageRecord;
 
+use super::calendar::{display_offset, format_date_time};
 use super::size::is_approximate_size;
 use super::source_labels::source_label;
 use crate::format::{ExportCell, ExportTable};
 
-const HEADERS: [&str; 7] = [
+const HEADERS: [&str; 8] = [
     "Name",
     "Version",
     "Publisher",
     "Source",
+    "Installed on",
     "Installed at (unix ms)",
     "Size (bytes)",
     "Approximate size",
@@ -25,6 +27,11 @@ pub fn inventory_export_table<'a>(
             ExportCell::from(record.version.clone()),
             ExportCell::from(record.publisher.clone()),
             ExportCell::from(source_label(&record.source)),
+            ExportCell::from(
+                record
+                    .installed_at_unix_ms
+                    .map(|ts| format_date_time(ts, display_offset())),
+            ),
             ExportCell::from(record.installed_at_unix_ms),
             ExportCell::from(record.size_bytes),
             ExportCell::from(is_approximate_size(record)),
@@ -67,8 +74,8 @@ mod tests {
         let records = records();
         let table = inventory_export_table(&records);
         assert_eq!(table.rows.len(), 2);
-        assert_eq!(table.rows[0][6], ExportCell::Bool(true));
-        assert_eq!(table.rows[1][5], ExportCell::Null);
+        assert_eq!(table.rows[0][7], ExportCell::Bool(true));
+        assert_eq!(table.rows[1][6], ExportCell::Null);
     }
 
     #[test]
@@ -80,8 +87,9 @@ mod tests {
         assert_eq!(parsed.len() - 1, table.rows.len());
         assert_eq!(parsed[1][0], records[0].name);
         assert_eq!(parsed[1][2], "Acme \"Inc\"");
-        assert_eq!(parsed[1][6], "true");
-        assert_eq!(parsed[2][5], "");
+        assert_eq!(parsed[1][7], "true");
+        assert_eq!(parsed[2][6], "");
+        assert_eq!(parsed[1][4].len(), 19);
     }
 
     #[test]

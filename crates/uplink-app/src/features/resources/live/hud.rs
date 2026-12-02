@@ -45,7 +45,7 @@ impl RingKind {
             Self::Disk => "Disk",
             Self::Network => "Network",
             Self::Gpu => "GPU",
-            Self::Vram => "VRAM",
+            Self::Vram => "Video memory",
         }
     }
 }

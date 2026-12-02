@@ -30,9 +30,9 @@ pub fn version_diff_for(event: &InstallEvent) -> Option<VersionDiff> {
 pub fn event_kind_label(kind: &InstallEventKind) -> &'static str {
     match kind {
         InstallEventKind::Installed => "Installed",
-        InstallEventKind::Uninstalled => "Uninstalled",
+        InstallEventKind::Uninstalled => "Removed",
         InstallEventKind::Updated { .. } => "Updated",
-        InstallEventKind::Failed { .. } => "Failed",
+        InstallEventKind::Failed { .. } => "Install failed",
     }
 }
 
@@ -152,17 +152,14 @@ mod tests {
     #[test]
     fn labels_every_kind() {
         assert_eq!(event_kind_label(&InstallEventKind::Installed), "Installed");
-        assert_eq!(
-            event_kind_label(&InstallEventKind::Uninstalled),
-            "Uninstalled"
-        );
+        assert_eq!(event_kind_label(&InstallEventKind::Uninstalled), "Removed");
         assert_eq!(
             event_kind_label(&InstallEventKind::Updated { from_version: None }),
             "Updated"
         );
         assert_eq!(
             event_kind_label(&InstallEventKind::Failed { reason: "x".into() }),
-            "Failed"
+            "Install failed"
         );
     }
 
