@@ -37,7 +37,7 @@ Import the project's signing key once, compare its fingerprint, check the file a
 gpg --show-keys RPM-GPG-KEY-arcane-uplink.asc
 ```
 
-The fingerprint printed must equal the one in the release notes. If it differs and no key change was announced, stop.
+The fingerprint printed must be `0EE7 FAD9 CF83 AA0C F79E  E652 35B8 8B63 157C 62A4`, the same as in the release notes. If it differs and no key change was announced, stop.
 
 ```bash
 sudo rpm --import RPM-GPG-KEY-arcane-uplink.asc
