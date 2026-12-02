@@ -59,9 +59,9 @@ pub enum CheckError {
     HttpStatus(u16),
     #[error("release manifest exceeds {MAX_MANIFEST_BYTES} bytes")]
     TooLarge,
-    #[error("release manifest is malformed: {0}")]
+    #[error("The update information could not be read. Try again later, or download the installer from the release page.")]
     Malformed(String),
-    #[error("release manifest points '{0}' outside the release downloads")]
+    #[error("The update information could not be read. Try again later, or download the installer from the release page.")]
     UntrustedAssetUrl(String),
 }
 
@@ -249,11 +249,17 @@ impl ReleaseChecker {
         self.parse(&bytes)
     }
 
+    /// The detail goes to the log; the error shown to users stays plain.
+    fn malformed(detail: String) -> CheckError {
+        tracing::debug!(%detail, "release manifest could not be read");
+        CheckError::Malformed(detail)
+    }
+
     pub fn parse(&self, bytes: &[u8]) -> Result<CheckedRelease, CheckError> {
         let manifest: Manifest =
-            serde_json::from_slice(bytes).map_err(|err| CheckError::Malformed(err.to_string()))?;
+            serde_json::from_slice(bytes).map_err(|err| Self::malformed(err.to_string()))?;
         let version = semver::Version::parse(manifest.version.trim())
-            .map_err(|err| CheckError::Malformed(format!("version: {err}")))?;
+            .map_err(|err| Self::malformed(format!("version: {err}")))?;
         let package = self.package(&manifest, &version)?;
         let info = ReleaseInfo {
             version: version.to_string(),
@@ -288,11 +294,12 @@ impl ReleaseChecker {
             return Ok(None);
         };
         let entry: PlatformEntry = serde_json::from_value(raw.clone())
-            .map_err(|err| CheckError::Malformed(format!("platforms.{key}: {err}")))?;
+            .map_err(|err| Self::malformed(format!("platforms.{key}: {err}")))?;
         // The URL must be exactly the contract path for this version's asset,
         // so a manifest cannot point the agent anywhere else.
         let url = self.endpoints.asset_url(version, &file_name);
         if entry.url != url {
+            tracing::debug!(platform = key, "release manifest asset url rejected");
             return Err(CheckError::UntrustedAssetUrl(key.to_string()));
         }
         Ok(Some(PackageSource {

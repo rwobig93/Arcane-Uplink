@@ -31,9 +31,9 @@ pub struct ExpectedPackage {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum VerifyError {
-    #[error("updater public key is invalid: {0}")]
+    #[error("The update could not be verified. Download the installer from the release page.")]
     InvalidPublicKey(String),
-    #[error("update signature is not a valid minisign signature: {0}")]
+    #[error("The update could not be verified. Download the installer from the release page.")]
     InvalidSignature(String),
     #[error("expected sha256 is not 64 hex digits")]
     InvalidChecksum,
@@ -188,7 +188,10 @@ fn decode_wrapped(wrapped: &str) -> Result<String, String> {
     let compact: String = wrapped.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(compact)
-        .map_err(|err| format!("not base64: {err}"))?;
+        .map_err(|err| {
+            tracing::debug!(%err, "signature or key text is not base64");
+            "not base64".to_string()
+        })?;
     String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())
 }
 

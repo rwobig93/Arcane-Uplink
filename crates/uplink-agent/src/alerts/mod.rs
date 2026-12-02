@@ -70,6 +70,7 @@ pub mod notify;
 pub mod persistence;
 pub mod secrets;
 pub mod service;
+pub mod wording;
 #[cfg(test)]
 pub(crate) mod test_support;
 

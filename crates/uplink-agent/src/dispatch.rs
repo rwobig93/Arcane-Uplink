@@ -89,7 +89,11 @@ trait ErasedPillar: Send + Sync {
 struct Erased<S>(S);
 
 fn bad_request(what: &str, err: impl std::fmt::Display) -> RemoteError {
-    RemoteError::new(ErrorCode::BadRequest, format!("invalid {what}: {err}"))
+    tracing::debug!(%err, what, "request could not be decoded");
+    RemoteError::new(
+        ErrorCode::BadRequest,
+        "The request was not understood. Make sure Arcane Uplink and its service are the same version, then try again.",
+    )
 }
 
 #[async_trait]

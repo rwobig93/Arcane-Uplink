@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::alerts::lifecycle::AlertEvent;
 use crate::alerts::notify::sender::HttpSender;
 use crate::alerts::notify::{Notifier, NotifierError};
+use crate::alerts::wording::Wording;
 
 /// Red/orange/blue, roughly matching `Severity::{Critical,Warning,Info}`.
 fn embed_colour(severity: uplink_proto::alerts::Severity) -> u32 {
@@ -49,11 +50,7 @@ impl DiscordNotifier {
 #[async_trait]
 impl Notifier for DiscordNotifier {
     async fn notify(&self, event: &AlertEvent) -> Result<(), NotifierError> {
-        let title = format!(
-            "{} {}",
-            if event.resolved { "Resolved" } else { "Fired" },
-            event.rule_name
-        );
+        let title = Wording::notification_title(event.severity, &event.rule_name, event.resolved);
         let payload = DiscordPayload {
             embeds: vec![Embed {
                 title,
@@ -87,6 +84,25 @@ mod tests {
         let notifier =
             DiscordNotifier::new(HttpSender::for_tests(), format!("{}/hook", server.uri()));
         notifier.notify(&sample_event()).await.expect("notify");
+    }
+
+    #[tokio::test]
+    async fn the_embed_title_uses_the_shared_cleared_shape() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(|req: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                body["embeds"][0]["title"] == "[Critical] Endpoint down - cleared"
+            })
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut event = sample_event();
+        event.resolved = true;
+        let notifier = DiscordNotifier::new(HttpSender::for_tests(), server.uri());
+        notifier.notify(&event).await.expect("notify");
     }
 
     #[tokio::test]

@@ -17,7 +17,8 @@ use uplink_core::net_guard::NetGuard;
 use uplink_proto::alerts::SmtpTls;
 
 use crate::alerts::lifecycle::AlertEvent;
-use crate::alerts::notify::{severity_label, Notifier, NotifierError};
+use crate::alerts::notify::{Notifier, NotifierError};
+use crate::alerts::wording::Wording;
 
 /// Abstraction over `lettre`'s async transport so tests can substitute an
 /// in-process recorder for a real SMTP connection - see this module's tests
@@ -106,12 +107,7 @@ impl Notifier for SmtpNotifier {
         // Re-checked per send, not only when the channel was saved: the host
         // may resolve somewhere new by now (F2, rebinding).
         self.guard.check_host(&self.host, self.port).await?;
-        let subject = format!(
-            "[{}] {} {}",
-            severity_label(event.severity),
-            event.rule_name,
-            if event.resolved { "resolved" } else { "fired" }
-        );
+        let subject = Wording::notification_title(event.severity, &event.rule_name, event.resolved);
         let from = self
             .from
             .parse()
@@ -186,6 +182,22 @@ mod tests {
         let formatted = String::from_utf8_lossy(&sent[0]);
         assert!(formatted.contains("me@example.com"));
         assert!(formatted.contains(&sample_event().summary));
+    }
+
+    #[tokio::test]
+    async fn the_subject_uses_the_shared_alert_shape() {
+        let transport = Arc::new(RecordingTransport::default());
+        notifier(transport.clone(), lan_guard())
+            .notify(&sample_event())
+            .await
+            .expect("notify");
+
+        let sent = transport.sent.lock();
+        let formatted = String::from_utf8_lossy(&sent[0]);
+        assert!(
+            formatted.contains("Subject: [Critical] Endpoint down - alert"),
+            "{formatted}"
+        );
     }
 
     #[tokio::test]

@@ -249,25 +249,26 @@ impl UpdatesHub {
         }
         let release = self
             .latest_release()
-            .ok_or_else(|| bad_request("no release is known; check for updates first"))?;
-        let requested = semver::Version::parse(version.trim())
-            .map_err(|_| bad_request(format!("'{version}' is not a version")))?;
+            .ok_or_else(|| bad_request("No release is known yet. Check for updates first."))?;
+        let requested = semver::Version::parse(version.trim()).map_err(|_| {
+            bad_request("That is not a valid version. Check for updates and try again.")
+        })?;
         if requested != release.version {
             return Err(bad_request(format!(
-                "{requested} is not the latest known release ({})",
+                "Version {requested} is not the latest release ({}). Check for updates and try again.",
                 release.version
             )));
         }
         if !release.info.update_available {
             return Err(bad_request(format!(
-                "{requested} is not newer than the running {}",
+                "Version {requested} is not newer than the version you are running ({}).",
                 self.checker.current()
             )));
         }
         let package = release
             .package
             .clone()
-            .ok_or_else(|| bad_request("the release has no installer for this platform"))?;
+            .ok_or_else(|| bad_request("This release has no installer for this computer. Download it from the release page."))?;
         let claimed = self.status.send_if_modified(|status| {
             if status.install.in_progress() {
                 false
@@ -279,7 +280,7 @@ impl UpdatesHub {
             }
         });
         if !claimed {
-            return Err(bad_request("an update install is already in progress"));
+            return Err(bad_request("An update is already being installed."));
         }
         tracing::info!(version = %requested, "update install started");
         tokio::spawn(Arc::clone(self).perform_install(requested, package));

@@ -199,9 +199,7 @@ impl AlertsHub {
         self.persistence
             .record(alert_id)
             .map_err(AlertsService::read_error)?
-            .ok_or_else(|| {
-                RemoteError::new(ErrorCode::BadRequest, format!("unknown alert {alert_id}"))
-            })
+            .ok_or_else(|| RemoteError::new(ErrorCode::BadRequest, "That alert no longer exists."))
     }
 
     async fn audit_suppression(
@@ -280,27 +278,19 @@ impl AlertsHub {
     /// a field not valid for this `RuleKind`, or a pattern that fails to
     /// compile as a regex.
     fn validate_rule(rule: &Rule) -> Result<(), RemoteError> {
-        let (kind_name, allowed_fields, exclude): (&str, &[ExclusionField], &[ExclusionPattern]) =
-            match &rule.kind {
-                RuleKind::NetworkActivity { exclude, .. } => (
-                    "NetworkActivity",
-                    &[ExclusionField::Name, ExclusionField::Path],
-                    exclude,
-                ),
-                RuleKind::InstallChange { exclude, .. } => (
-                    "InstallChange",
-                    &[ExclusionField::Name, ExclusionField::Publisher],
-                    exclude,
-                ),
-                _ => return Ok(()),
-            };
+        let (allowed_fields, exclude): (&[ExclusionField], &[ExclusionPattern]) = match &rule.kind {
+            RuleKind::NetworkActivity { exclude, .. } => {
+                (&[ExclusionField::Name, ExclusionField::Path], exclude)
+            }
+            RuleKind::InstallChange { exclude, .. } => {
+                (&[ExclusionField::Name, ExclusionField::Publisher], exclude)
+            }
+            _ => return Ok(()),
+        };
         if exclude.len() > Self::MAX_EXCLUSIONS {
             return Err(RemoteError::new(
                 ErrorCode::BadRequest,
-                format!(
-                    "{kind_name} allows at most {} exclusion patterns",
-                    Self::MAX_EXCLUSIONS
-                ),
+                format!("A rule can skip at most {} items.", Self::MAX_EXCLUSIONS),
             ));
         }
         for exclusion in exclude {
@@ -308,7 +298,7 @@ impl AlertsHub {
                 return Err(RemoteError::new(
                     ErrorCode::BadRequest,
                     format!(
-                        "exclusion pattern exceeds {} characters",
+                        "A pattern can be at most {} characters.",
                         Self::MAX_EXCLUSION_PATTERN_LEN
                     ),
                 ));
@@ -316,16 +306,22 @@ impl AlertsHub {
             if !allowed_fields.contains(&exclusion.field) {
                 return Err(RemoteError::new(
                     ErrorCode::BadRequest,
-                    format!("{kind_name} exclusions cannot target {:?}", exclusion.field),
+                    match exclusion.field {
+                        ExclusionField::Path => {
+                            "Install rules cannot skip by program path; use name or publisher."
+                        }
+                        _ => "Network rules cannot skip by publisher; use name or path.",
+                    },
                 ));
             }
             if let Err(err) = regex::RegexBuilder::new(&exclusion.pattern)
                 .case_insensitive(true)
                 .build()
             {
+                tracing::debug!(%err, "alert exclusion pattern rejected");
                 return Err(RemoteError::new(
                     ErrorCode::BadRequest,
-                    format!("invalid exclusion pattern '{}': {err}", exclusion.pattern),
+                    format!("'{}' is not a valid pattern.", exclusion.pattern),
                 ));
             }
         }
@@ -337,7 +333,7 @@ impl AlertsHub {
         match ChannelFieldCipher::is_reserved(channel_id) {
             true => Err(RemoteError::new(
                 ErrorCode::BadRequest,
-                format!("'{channel_id}' is a reserved channel id"),
+                "That channel name is reserved. Choose another.",
             )),
             false => Ok(()),
         }
@@ -444,17 +440,25 @@ impl AlertsHub {
             .iter()
             .find(|channel| channel.sealed.id == channel_id)
         {
+            tracing::warn!(%channel_id, err = %fault.error, "test of an unusable channel refused");
             return Err(RemoteError::new(
                 ErrorCode::Internal,
-                format!("channel '{channel_id}' is unusable: {}", fault.error),
+                "This channel's saved credentials could not be read. Enter them again and save.",
             ));
         }
         let notifier = self.channels.get(channel_id).ok_or_else(|| {
             RemoteError::new(
                 ErrorCode::BadRequest,
-                format!("channel '{channel_id}' is not enabled or not ready"),
+                "This channel is off or not set up yet. Turn it on and save its credentials.",
             )
         })?;
+        let channel_name = self
+            .channel_configs
+            .read()
+            .iter()
+            .find(|config| config.id == channel_id)
+            .map(|config| config.name.clone())
+            .unwrap_or_else(|| "this channel".to_string());
         let now = uplink_core::time::now();
         let event = AlertEvent {
             alert_id: 0,
@@ -462,7 +466,9 @@ impl AlertsHub {
             rule_name: "Test notification".into(),
             severity: Severity::Info,
             resolved: false,
-            summary: format!("Test notification for channel '{channel_id}'"),
+            summary: format!(
+                "This is a test from Arcane Uplink. If you can read this, channel '{channel_name}' works."
+            ),
             details: BTreeMap::new(),
             ts_unix_ms: (now.unix_timestamp_nanos() / 1_000_000) as i64,
         };
@@ -554,7 +560,7 @@ impl AlertsHub {
                 if record.state == AlertState::Resolved {
                     return Err(RemoteError::new(
                         ErrorCode::BadRequest,
-                        format!("alert {alert_id} is already resolved"),
+                        "That alert has already cleared.",
                     ));
                 }
                 let now = StoreBridge::now_unix_ms();
@@ -576,7 +582,7 @@ impl AlertsHub {
                 if until_unix_ms <= now {
                     return Err(RemoteError::new(
                         ErrorCode::BadRequest,
-                        "a snooze must end in the future",
+                        "Choose a snooze end time in the future.",
                     ));
                 }
                 self.persistence
@@ -888,6 +894,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(err.message, "'(unterminated' is not a valid pattern.");
         assert!(hub.pillar.rules().is_empty(), "nothing was persisted");
 
         let too_long = network_rule(vec![ExclusionPattern {
@@ -899,6 +906,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(err.message, "A pattern can be at most 512 characters.");
 
         let too_many = network_rule(
             (0..33)
@@ -913,6 +921,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(err.message, "A rule can skip at most 32 items.");
 
         // `Publisher` is an `InstallChange` field, not a `NetworkActivity` one.
         let wrong_field = network_rule(vec![ExclusionPattern {
@@ -924,6 +933,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(
+            err.message,
+            "Network rules cannot skip by publisher; use name or path."
+        );
 
         let valid = network_rule(vec![
             ExclusionPattern {
@@ -970,6 +983,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(
+            err.message,
+            "Install rules cannot skip by program path; use name or publisher."
+        );
     }
 
     #[tokio::test]
@@ -1474,7 +1491,10 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(err.message.contains("key is missing"), "{}", err.message);
+        assert_eq!(
+            err.message,
+            "This channel's saved credentials could not be read. Enter them again and save."
+        );
 
         let (fan_in, _sink) = AlertFanIn::new(hub.clone(), PrivilegeMode::Degraded, 1);
         fan_in.start().await.unwrap();
@@ -1680,6 +1700,10 @@ mod tests {
         // test-send fails on readiness - after consent admitted it.
         let err = service.handle(test_send, &user).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(
+            err.message,
+            "This channel is off or not set up yet. Turn it on and save its credentials."
+        );
     }
 
     /// Item 20-12: `TestChannel` carries only an id, so it is refined by the

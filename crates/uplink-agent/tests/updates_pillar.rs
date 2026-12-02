@@ -294,8 +294,8 @@ async fn only_the_latest_strictly_newer_version_is_installed() {
         ("998.0.0", "not the latest"),
         ("1000.0.0", "not the latest"),
         (CURRENT, "not the latest"),
-        ("https://evil.example/x.exe", "not a version"),
-        ("C:\\Windows\\Temp\\x.exe", "not a version"),
+        ("https://evil.example/x.exe", "not a valid version"),
+        ("C:\\Windows\\Temp\\x.exe", "not a valid version"),
     ] {
         let (code, message) = h.call(&install(version), &user).await.unwrap_err();
         assert_eq!(code, ErrorCode::BadRequest, "{version}: {message}");

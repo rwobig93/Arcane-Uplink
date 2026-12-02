@@ -7,7 +7,8 @@ use serde::Serialize;
 
 use crate::alerts::lifecycle::AlertEvent;
 use crate::alerts::notify::sender::HttpSender;
-use crate::alerts::notify::{severity_label, Notifier, NotifierError};
+use crate::alerts::notify::{Notifier, NotifierError};
+use crate::alerts::wording::Wording;
 
 #[derive(Debug, Serialize)]
 struct SlackPayload {
@@ -31,14 +32,9 @@ impl SlackNotifier {
 #[async_trait]
 impl Notifier for SlackNotifier {
     async fn notify(&self, event: &AlertEvent) -> Result<(), NotifierError> {
-        let state = if event.resolved { "resolved" } else { "fired" };
+        let title = Wording::notification_title(event.severity, &event.rule_name, event.resolved);
         let payload = SlackPayload {
-            text: format!(
-                "*[{}]* {} _{state}_: {}",
-                severity_label(event.severity),
-                event.rule_name,
-                event.summary
-            ),
+            text: format!("*{title}*\n{}", event.summary),
         };
         self.sender
             .post_json(&self.webhook_url, &payload, &[])
@@ -74,6 +70,25 @@ mod tests {
         let notifier =
             SlackNotifier::new(HttpSender::for_tests(), format!("{}/hook", server.uri()));
         notifier.notify(&event).await.expect("notify");
+    }
+
+    #[tokio::test]
+    async fn the_text_starts_with_the_shared_alert_title() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(|req: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("*[Critical] Endpoint down - alert*\n"))
+            })
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let notifier = SlackNotifier::new(HttpSender::for_tests(), server.uri());
+        notifier.notify(&sample_event()).await.expect("notify");
     }
 
     #[tokio::test]

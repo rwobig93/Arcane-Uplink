@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use crate::alerts::lifecycle::AlertEvent;
 use crate::alerts::notify::sender::HttpSender;
 use crate::alerts::notify::{Notifier, NotifierError};
+use crate::alerts::wording::Wording;
 
 /// ntfy priorities are `1` (min) to `5` (max); `Severity::Critical` maps to
 /// `5` (urgent) so it bypasses the recipient's default notification
@@ -53,15 +54,7 @@ impl NtfyNotifier {
 #[async_trait]
 impl Notifier for NtfyNotifier {
     async fn notify(&self, event: &AlertEvent) -> Result<(), NotifierError> {
-        let title = format!(
-            "{} {}",
-            if event.resolved {
-                "Resolved:"
-            } else {
-                "Alert:"
-            },
-            event.rule_name
-        );
+        let title = Wording::notification_title(event.severity, &event.rule_name, event.resolved);
         let mut headers = vec![
             ("Title", title),
             ("Priority", priority(event.severity).to_string()),
@@ -101,6 +94,20 @@ mod tests {
 
         let notifier = NtfyNotifier::new(HttpSender::for_tests(), server.uri(), "my-topic", None);
         notifier.notify(&event).await.expect("notify");
+    }
+
+    #[tokio::test]
+    async fn the_title_uses_the_shared_alert_shape() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("Title", "[Critical] Endpoint down - alert"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let notifier = NtfyNotifier::new(HttpSender::for_tests(), server.uri(), "topic", None);
+        notifier.notify(&sample_event()).await.expect("notify");
     }
 
     #[tokio::test]

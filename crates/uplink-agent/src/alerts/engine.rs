@@ -32,6 +32,8 @@ use std::collections::{BTreeMap, HashMap};
 use parking_lot::RwLock;
 use regex::{Regex, RegexBuilder};
 use uplink_collectors::reachability::common::incident_summary;
+
+use crate::alerts::wording::Wording;
 use uplink_proto::alerts::{
     AlertInput, Comparison, ExclusionField, ExclusionPattern, Rule, RuleKind, Severity,
 };
@@ -201,6 +203,7 @@ impl AlertEngine {
                     *threshold,
                     *hysteresis,
                     *for_ms,
+                    series,
                     *value,
                     *ts_unix_ms,
                 ),
@@ -235,6 +238,7 @@ impl AlertEngine {
         threshold: f64,
         hysteresis: f64,
         for_ms: u64,
+        series: &str,
         value: f64,
         ts_unix_ms: UnixMs,
     ) -> Option<Transition> {
@@ -261,10 +265,8 @@ impl AlertEngine {
                         kind: TransitionKind::Fired,
                         pairs_with_resolve: true,
                         dedup_key: rule.id.clone(),
-                        summary: format!(
-                            "{} {} {threshold} for at least {for_ms}ms (currently {value})",
-                            rule.name,
-                            comparison_verb(comparison),
+                        summary: Self::threshold_summary(
+                            rule, comparison, series, threshold, for_ms, value,
                         ),
                         details,
                         ts_unix_ms,
@@ -291,7 +293,11 @@ impl AlertEngine {
                     kind: TransitionKind::Resolved,
                     pairs_with_resolve: true,
                     dedup_key: rule.id.clone(),
-                    summary: format!("{} back to normal (currently {value})", rule.name),
+                    summary: format!(
+                        "{} is back to normal ({})",
+                        rule.name,
+                        Wording::value(series, value)
+                    ),
                     details,
                     ts_unix_ms,
                 })
@@ -437,7 +443,7 @@ impl AlertEngine {
                     pairs_with_resolve: false,
                     dedup_key,
                     summary: format!(
-                        "{} made its first observed network connection",
+                        "{} connected to the network for the first time",
                         app.display_name
                     ),
                     details,
@@ -448,6 +454,7 @@ impl AlertEngine {
                 app,
                 direction,
                 observed_bps,
+                threshold_bps,
                 above,
                 ts_unix_ms,
                 source,
@@ -486,15 +493,48 @@ impl AlertEngine {
                     kind: transition_kind,
                     pairs_with_resolve: true,
                     dedup_key,
-                    summary: format!(
-                        "{} bandwidth {} its configured threshold",
-                        app.display_name,
-                        if *above { "exceeded" } else { "back under" }
-                    ),
+                    summary: if *above {
+                        format!(
+                            "{} is using more bandwidth than your limit ({})",
+                            app.display_name,
+                            Wording::rate(*threshold_bps as f64)
+                        )
+                    } else {
+                        format!("{} is back under your bandwidth limit", app.display_name)
+                    },
                     details,
                     ts_unix_ms: *ts_unix_ms,
                 })
             }
+        }
+    }
+
+    fn threshold_summary(
+        rule: &Rule,
+        comparison: Comparison,
+        series: &str,
+        threshold: f64,
+        for_ms: u64,
+        value: f64,
+    ) -> String {
+        let duration = if for_ms == 0 {
+            String::new()
+        } else {
+            format!(" for {}", Wording::duration(for_ms))
+        };
+        format!(
+            "{}: {} is {} your limit of {}{duration}",
+            rule.name,
+            Wording::value(series, value),
+            comparison_verb(comparison),
+            Wording::value(series, threshold),
+        )
+    }
+
+    fn install_summary(change: InstallChangeKind, package: &str) -> String {
+        match change {
+            InstallChangeKind::Failed => format!("Install failed: {package}"),
+            other => format!("{} package {package}", change_verb(other)),
         }
     }
 
@@ -527,7 +567,10 @@ impl AlertEngine {
         let dedup_key = format!("{}|{}", rule.id, event.package.key.0);
         let mut details = BTreeMap::new();
         details.insert("package".to_string(), event.package.name.clone());
-        details.insert("source".to_string(), format!("{:?}", event.package.source));
+        details.insert(
+            "source".to_string(),
+            Wording::install_source(&event.package.source),
+        );
         if let Some(version) = &event.package.version {
             details.insert("version".to_string(), version.clone());
         }
@@ -537,7 +580,7 @@ impl AlertEngine {
             kind: TransitionKind::Fired,
             pairs_with_resolve: false,
             dedup_key,
-            summary: format!("{} package {}", change_verb(change), event.package.name),
+            summary: Self::install_summary(change, &event.package.name),
             details,
             ts_unix_ms: event.ts_unix_ms,
         })
@@ -555,8 +598,8 @@ fn change_verb(kind: InstallChangeKind) -> &'static str {
     match kind {
         InstallChangeKind::Installed => "Installed",
         InstallChangeKind::Updated => "Updated",
-        InstallChangeKind::Uninstalled => "Uninstalled",
-        InstallChangeKind::Failed => "Install failed for",
+        InstallChangeKind::Uninstalled => "Removed",
+        InstallChangeKind::Failed => "Install failed",
     }
 }
 
@@ -604,6 +647,10 @@ mod tests {
         assert!(engine.evaluate(&metric(95.0, 0)).is_empty());
         let fired = engine.evaluate(&metric(95.0, 60_000));
         assert_eq!(fired.len(), 1);
+        assert_eq!(
+            fired[0].summary,
+            "CPU hot: 95% is above your limit of 90% for 1 minute"
+        );
         assert_eq!(fired[0].kind, TransitionKind::Fired);
         assert!(fired[0].pairs_with_resolve);
 
@@ -614,6 +661,7 @@ mod tests {
         let resolved = engine.evaluate(&metric(84.0, 70_000));
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].kind, TransitionKind::Resolved);
+        assert_eq!(resolved[0].summary, "CPU hot is back to normal (84%)");
     }
 
     #[test]
@@ -716,8 +764,63 @@ mod tests {
 
         let fired = engine.evaluate(&AlertInput::Install(Box::new(event)));
         assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].summary, "Installed package Some App");
+        assert_eq!(fired[0].details["source"], "winget");
         assert_eq!(fired[0].kind, TransitionKind::Fired);
         assert!(!fired[0].pairs_with_resolve);
+    }
+
+    #[test]
+    fn failed_installs_read_plainly_and_name_the_source_without_debug_text() {
+        use uplink_proto::installs::{PackageKey, PackageRecord, TimestampPrecision};
+
+        let rule = Rule {
+            id: "failed".into(),
+            name: "Failed installs".into(),
+            enabled: true,
+            severity: Severity::Warning,
+            kind: RuleKind::InstallChange {
+                kinds: vec![InstallChangeKind::Failed],
+                source: None,
+                exclude: vec![],
+            },
+            channels: vec!["desktop".into()],
+            cooldown_secs: 0,
+        };
+        let engine = AlertEngine::new(vec![rule]);
+        let event = InstallEvent {
+            package: PackageRecord::new(
+                PackageKey::source_name(&PackageSourceKind::WindowsRegistry, "Tool"),
+                "Tool",
+                PackageSourceKind::WindowsRegistry,
+            ),
+            kind: uplink_proto::installs::InstallEventKind::Failed {
+                reason: "disk full".into(),
+            },
+            ts_unix_ms: 1_000,
+            precision: TimestampPrecision::Detected,
+            detected_by: PackageSourceKind::WindowsRegistry,
+        };
+        let fired = engine.evaluate(&AlertInput::Install(Box::new(event)));
+        assert_eq!(fired[0].summary, "Install failed: Tool");
+        assert_eq!(fired[0].details["source"], "Windows Registry");
+    }
+
+    #[test]
+    fn network_summaries_read_plainly() {
+        let engine = AlertEngine::new(vec![network_rule(vec![])]);
+        let mut back = bandwidth_crossed(app("Firefox", None), 1_000);
+        engine.evaluate(&back);
+        if let AlertInput::Network(ActivityEvent::BandwidthThresholdCrossed { above, .. }) =
+            &mut back
+        {
+            *above = false;
+        }
+        let resolved = engine.evaluate(&back);
+        assert_eq!(
+            resolved[0].summary,
+            "Firefox is back under your bandwidth limit"
+        );
     }
 
     #[test]
@@ -810,6 +913,10 @@ mod tests {
         let fired = engine.evaluate(&bandwidth_crossed(app("Firefox", None), 2_000));
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].kind, TransitionKind::Fired);
+        assert_eq!(
+            fired[0].summary,
+            "Firefox is using more bandwidth than your limit (500 KB/s)"
+        );
     }
 
     #[test]
