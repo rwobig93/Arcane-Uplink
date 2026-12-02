@@ -344,6 +344,9 @@ pub enum ActivityEvent {
         threshold_bps: u64,
         above: bool,
         ts_unix_ms: UnixMs,
+        /// Which consumer configured the crossed threshold.
+        #[serde(default)]
+        source: ThresholdSource,
     },
 }
 
@@ -371,6 +374,19 @@ pub struct BandwidthThreshold {
     pub app_identity_id: Option<String>,
     pub direction: Direction,
     pub bps: u64,
+    #[serde(default)]
+    pub source: ThresholdSource,
+}
+
+/// Who a [`BandwidthThreshold`] belongs to, carried onto its crossings so
+/// consumers act only on their own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ThresholdSource {
+    /// A user bandwidth alert rule.
+    #[default]
+    Rule,
+    /// The per-app throughput event watch.
+    EventWatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,6 +542,7 @@ mod tests {
             threshold_bps: 500_000,
             above: true,
             ts_unix_ms: 2,
+            source: ThresholdSource::EventWatch,
         };
         for command in [
             Command::Read(ReadCommand::Live),
@@ -544,6 +561,7 @@ mod tests {
                     app_identity_id: None,
                     direction: Direction::Outbound,
                     bps: 1_000,
+                    source: ThresholdSource::EventWatch,
                 }],
                 ..NetworkSettings::default()
             })),

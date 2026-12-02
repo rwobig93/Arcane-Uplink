@@ -1123,6 +1123,7 @@ fn engine_live_view_rollups_and_activity() {
             app_identity_id: None,
             direction: Direction::Outbound,
             bps: 1_000,
+            source: Default::default(),
         }],
         ..NetworkSettings::default()
     };

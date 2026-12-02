@@ -264,6 +264,7 @@ impl NetworkEngine {
                         threshold_bps: threshold.bps,
                         above,
                         ts_unix_ms: now,
+                        source: threshold.source,
                     });
                 }
             }
@@ -277,6 +278,7 @@ impl NetworkEngine {
                         threshold_bps: threshold.bps,
                         above: false,
                         ts_unix_ms: now,
+                        source: threshold.source,
                     });
                 }
             }

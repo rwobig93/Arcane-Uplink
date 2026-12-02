@@ -5,7 +5,7 @@ use uplink_proto::alerts::{AlertInput, AlertRecord};
 use uplink_proto::events::{field, EventKind, SourceRef};
 use uplink_proto::host_changes::{DeviceInfo, FileChangeKind, HostChange};
 use uplink_proto::installs::{InstallEvent, InstallEventKind, InstallScope, PackageRecord};
-use uplink_proto::network::ActivityEvent;
+use uplink_proto::network::{ActivityEvent, AppRef, Direction, ThresholdSource};
 use uplink_proto::reachability::ReachabilityEvent;
 
 use super::EventDraft;
@@ -218,7 +218,75 @@ fn describe(name: &str, version: Option<&str>, what: &str) -> String {
     }
 }
 
+/// Bytes per second as megabits per second, one decimal.
+fn mbps(bytes_per_sec: f64) -> String {
+    format!("{:.1}", bytes_per_sec * 8.0 / 1_000_000.0)
+}
+
+fn throughput_draft(
+    app: &AppRef,
+    direction: Direction,
+    observed_bps: f64,
+    threshold_bps: u64,
+    ts_unix_ms: i64,
+) -> EventDraft {
+    let observed = mbps(observed_bps);
+    let threshold = mbps(threshold_bps as f64);
+    let mut draft = EventDraft::new(
+        EventKind::NetworkThroughput,
+        ts_unix_ms,
+        "High network throughput",
+        format!(
+            "{} at {observed} Mb/s (threshold {threshold} Mb/s)",
+            app.display_name
+        ),
+    )
+    .with_source_ref(SourceRef::NetworkApp {
+        app_identity_id: app.app_identity_id.clone(),
+    })
+    .with_dedup_key(format!("thr:{}", app.app_identity_id))
+    .with_field(field::APP_ID, app.app_identity_id.clone())
+    .with_field(field::OBSERVED_MBPS, observed)
+    .with_field(field::THRESHOLD_MBPS, threshold)
+    .with_field(
+        field::DIRECTION,
+        match direction {
+            Direction::Outbound => "Outbound",
+            Direction::Inbound => "Inbound",
+            Direction::Unknown => "Combined",
+        },
+    );
+    if let Some(path) = &app.exe_path {
+        draft = draft.with_field(field::EXE_PATH, path.clone());
+        if !app.app_identity_id.starts_with("unresolved") {
+            draft = draft.with_path(path.clone());
+        }
+    }
+    if let Some(pid) = app.pid {
+        draft = draft.with_field(field::PID, pid.to_string());
+    }
+    draft
+}
+
 fn from_network(event: &ActivityEvent) -> Option<EventDraft> {
+    if let ActivityEvent::BandwidthThresholdCrossed {
+        app,
+        direction,
+        observed_bps,
+        threshold_bps,
+        above: true,
+        ts_unix_ms,
+        source: ThresholdSource::EventWatch,
+    } = event
+    {
+        return Some(throughput_draft(
+            app,
+            *direction,
+            *observed_bps,
+            *threshold_bps,
+            *ts_unix_ms,
+        ));
+    }
     let ActivityEvent::NewAppConnection {
         app,
         remote,
@@ -747,17 +815,59 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bandwidth_crossings_are_not_events() {
-        let input = AlertInput::Network(ActivityEvent::BandwidthThresholdCrossed {
+    fn crossing(source: ThresholdSource, above: bool) -> AlertInput {
+        AlertInput::Network(ActivityEvent::BandwidthThresholdCrossed {
             app: app(),
-            direction: Direction::Outbound,
-            observed_bps: 2.0,
-            threshold_bps: 1,
-            above: true,
+            direction: Direction::Unknown,
+            observed_bps: 70_000_000.0,
+            threshold_bps: 62_500_000,
+            above,
             ts_unix_ms: 1,
-        });
-        assert_eq!(from_alert_input(&input), None);
+            source,
+        })
+    }
+
+    #[test]
+    fn rule_bandwidth_crossings_are_not_events() {
+        assert_eq!(
+            from_alert_input(&crossing(ThresholdSource::Rule, true)),
+            None
+        );
+    }
+
+    #[test]
+    fn watch_crossings_above_the_threshold_are_throughput_events() {
+        let draft = from_alert_input(&crossing(ThresholdSource::EventWatch, true)).expect("draft");
+        assert_eq!(draft.kind, EventKind::NetworkThroughput);
+        assert_eq!(draft.title, "High network throughput");
+        assert_eq!(draft.summary, "Curl at 560.0 Mb/s (threshold 500.0 Mb/s)");
+        assert_eq!(draft.dedup_key.as_deref(), Some("thr:app-1"));
+        assert_eq!(
+            draft.source_ref,
+            Some(SourceRef::NetworkApp {
+                app_identity_id: "app-1".into()
+            })
+        );
+        let value = |key: &str| {
+            draft
+                .fields
+                .iter()
+                .find(|f| f.key == key)
+                .map(|f| f.value.as_str())
+        };
+        assert_eq!(value(field::OBSERVED_MBPS), Some("560.0"));
+        assert_eq!(value(field::THRESHOLD_MBPS), Some("500.0"));
+        assert_eq!(value(field::DIRECTION), Some("Combined"));
+        assert_eq!(value(field::EXE_PATH), Some("/usr/bin/curl"));
+        assert_eq!(value(field::PID), Some("7"));
+    }
+
+    #[test]
+    fn watch_crossings_back_below_the_threshold_are_not_events() {
+        assert_eq!(
+            from_alert_input(&crossing(ThresholdSource::EventWatch, false)),
+            None
+        );
     }
 
     #[test]

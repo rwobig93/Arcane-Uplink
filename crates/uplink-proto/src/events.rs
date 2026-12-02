@@ -142,6 +142,8 @@ impl EventListQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EventKind {
     NetworkFirstSeen,
+    /// One app's combined throughput rose above [`ThroughputWatch`].
+    NetworkThroughput,
     InstallAdded,
     InstallUpdated,
     InstallRemoved,
@@ -201,6 +203,7 @@ impl EventKind {
     pub fn known() -> Vec<EventKind> {
         let mut kinds = vec![
             EventKind::NetworkFirstSeen,
+            EventKind::NetworkThroughput,
             EventKind::InstallAdded,
             EventKind::InstallUpdated,
             EventKind::InstallRemoved,
@@ -220,6 +223,7 @@ impl EventKind {
     pub fn id(&self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
             EventKind::NetworkFirstSeen => "network_first_seen",
+            EventKind::NetworkThroughput => "network_throughput",
             EventKind::InstallAdded => "install_added",
             EventKind::InstallUpdated => "install_updated",
             EventKind::InstallRemoved => "install_removed",
@@ -243,6 +247,7 @@ impl EventKind {
     pub fn from_id(id: &str) -> Self {
         match id {
             "network_first_seen" => EventKind::NetworkFirstSeen,
+            "network_throughput" => EventKind::NetworkThroughput,
             "install_added" => EventKind::InstallAdded,
             "install_updated" => EventKind::InstallUpdated,
             "install_removed" => EventKind::InstallRemoved,
@@ -446,6 +451,7 @@ impl KindSetting {
                 Criticality::Log
             }
             EventKind::NetworkFirstSeen
+            | EventKind::NetworkThroughput
             | EventKind::InstallAdded
             | EventKind::InstallUpdated
             | EventKind::InstallRemoved
@@ -467,6 +473,7 @@ impl KindSetting {
 pub struct EventSettings {
     pub kinds: BTreeMap<EventKind, KindSetting>,
     pub system_files: SystemFileWatch,
+    pub network_throughput: ThroughputWatch,
 }
 
 impl Default for EventSettings {
@@ -480,6 +487,7 @@ impl Default for EventSettings {
                 })
                 .collect(),
             system_files: SystemFileWatch::default(),
+            network_throughput: ThroughputWatch::default(),
         }
     }
 }
@@ -500,6 +508,7 @@ impl EventSettings {
 
     /// [`Self::validate`] for an explicit path style.
     pub fn validate_for(&self, style: PathStyle) -> Result<(), EventSettingsError> {
+        self.network_throughput.validate()?;
         let lists = [
             (WatchList::ExtraPaths, &self.system_files.extra_paths),
             (WatchList::IgnorePaths, &self.system_files.ignore_paths),
@@ -533,6 +542,44 @@ impl EventSettings {
 pub struct SystemFileWatch {
     pub extra_paths: Vec<String>,
     pub ignore_paths: Vec<String>,
+}
+
+/// Per-app throughput above which a `NetworkThroughput` event fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThroughputWatch {
+    /// Megabits per second (10^6 bits), bounds
+    /// [`MIN_THROUGHPUT_MBPS`]..=[`MAX_THROUGHPUT_MBPS`]; refused, not clamped.
+    pub threshold_mbps: u32,
+}
+
+pub const MIN_THROUGHPUT_MBPS: u32 = 1;
+pub const MAX_THROUGHPUT_MBPS: u32 = 100_000;
+pub const DEFAULT_THROUGHPUT_MBPS: u32 = 500;
+
+impl Default for ThroughputWatch {
+    fn default() -> Self {
+        Self {
+            threshold_mbps: DEFAULT_THROUGHPUT_MBPS,
+        }
+    }
+}
+
+impl ThroughputWatch {
+    /// The threshold in bytes per second, the unit of `AppTraffic`.
+    pub const fn bytes_per_sec(&self) -> u64 {
+        self.threshold_mbps as u64 * 125_000
+    }
+
+    pub fn validate(&self) -> Result<(), EventSettingsError> {
+        if (MIN_THROUGHPUT_MBPS..=MAX_THROUGHPUT_MBPS).contains(&self.threshold_mbps) {
+            Ok(())
+        } else {
+            Err(EventSettingsError::ThroughputOutOfRange {
+                mbps: self.threshold_mbps,
+            })
+        }
+    }
 }
 
 /// Which absolute-path form [`EventSettings::validate_for`] accepts.
@@ -635,6 +682,10 @@ pub enum EventSettingsError {
         index: usize,
         problem: PathProblem,
     },
+    #[error(
+        "throughput threshold {mbps} Mb/s is outside {MIN_THROUGHPUT_MBPS}..={MAX_THROUGHPUT_MBPS}"
+    )]
+    ThroughputOutOfRange { mbps: u32 },
 }
 
 impl PillarCommand for Command {
@@ -719,6 +770,7 @@ mod tests {
     fn kind_ids_are_stable() {
         let expected = [
             (EventKind::NetworkFirstSeen, "network_first_seen"),
+            (EventKind::NetworkThroughput, "network_throughput"),
             (EventKind::InstallAdded, "install_added"),
             (EventKind::InstallUpdated, "install_updated"),
             (EventKind::InstallRemoved, "install_removed"),
@@ -789,6 +841,30 @@ mod tests {
             );
         }
         assert_eq!(settings.system_files, SystemFileWatch::default());
+    }
+
+    #[test]
+    fn throughput_watch_defaults_converts_and_validates() {
+        let mut settings = EventSettings::default();
+        assert_eq!(settings.network_throughput.threshold_mbps, 500);
+        assert_eq!(settings.network_throughput.bytes_per_sec(), 62_500_000);
+        for bad in [0, 100_001] {
+            settings.network_throughput.threshold_mbps = bad;
+            assert_eq!(
+                settings.validate(),
+                Err(EventSettingsError::ThroughputOutOfRange { mbps: bad })
+            );
+        }
+        for good in [1, 100_000] {
+            settings.network_throughput.threshold_mbps = good;
+            assert_eq!(settings.validate(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn settings_saved_before_the_throughput_watch_decode_with_its_default() {
+        let back: EventSettings = serde_json::from_str(r#"{"system_files":{}}"#).expect("decode");
+        assert_eq!(back.network_throughput, ThroughputWatch::default());
     }
 
     #[test]

@@ -79,6 +79,7 @@ pub fn reachability_event_label(kind: ReachabilityEventKind) -> &'static str {
 pub fn event_kind_label(kind: &EventKind) -> String {
     match kind {
         EventKind::NetworkFirstSeen => "New app on the network".into(),
+        EventKind::NetworkThroughput => "High network throughput".into(),
         EventKind::InstallAdded => "Program installed".into(),
         EventKind::InstallUpdated => "Program updated".into(),
         EventKind::InstallRemoved => "Program removed".into(),
@@ -124,6 +125,7 @@ mod tests {
     fn event_kinds() -> Vec<EventKind> {
         vec![
             EventKind::NetworkFirstSeen,
+            EventKind::NetworkThroughput,
             EventKind::InstallAdded,
             EventKind::InstallUpdated,
             EventKind::InstallRemoved,

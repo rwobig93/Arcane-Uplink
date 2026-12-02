@@ -450,8 +450,12 @@ impl AlertEngine {
                 observed_bps,
                 above,
                 ts_unix_ms,
+                source,
                 ..
             } => {
+                if *source == uplink_proto::network::ThresholdSource::EventWatch {
+                    return None;
+                }
                 if let Some(filter) = app_filter {
                     if filter != app.app_identity_id {
                         return None;
@@ -770,6 +774,7 @@ mod tests {
             threshold_bps: 500_000,
             above: true,
             ts_unix_ms,
+            source: uplink_proto::network::ThresholdSource::Rule,
         })
     }
 
@@ -805,6 +810,33 @@ mod tests {
         let fired = engine.evaluate(&bandwidth_crossed(app("Firefox", None), 2_000));
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].kind, TransitionKind::Fired);
+    }
+
+    #[test]
+    fn event_watch_crossings_never_fire_bandwidth_rules() {
+        let engine = AlertEngine::new(vec![network_rule(vec![])]);
+        let AlertInput::Network(ActivityEvent::BandwidthThresholdCrossed {
+            app,
+            direction,
+            observed_bps,
+            threshold_bps,
+            above,
+            ts_unix_ms,
+            ..
+        }) = bandwidth_crossed(app("Firefox", None), 1_000)
+        else {
+            unreachable!()
+        };
+        let watch = AlertInput::Network(ActivityEvent::BandwidthThresholdCrossed {
+            app,
+            direction,
+            observed_bps,
+            threshold_bps,
+            above,
+            ts_unix_ms,
+            source: uplink_proto::network::ThresholdSource::EventWatch,
+        });
+        assert!(engine.evaluate(&watch).is_empty());
     }
 
     #[test]

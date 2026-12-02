@@ -42,7 +42,7 @@ impl TypeGroup {
 
     pub fn of(kind: &EventKind) -> Option<TypeGroup> {
         Some(match kind {
-            EventKind::NetworkFirstSeen => TypeGroup::Network,
+            EventKind::NetworkFirstSeen | EventKind::NetworkThroughput => TypeGroup::Network,
             EventKind::InstallAdded
             | EventKind::InstallUpdated
             | EventKind::InstallRemoved
@@ -63,6 +63,7 @@ impl TypeGroup {
 pub fn kind_label(kind: &EventKind) -> String {
     match kind {
         EventKind::NetworkFirstSeen => "App seen on the network for the first time".into(),
+        EventKind::NetworkThroughput => "High network throughput".into(),
         EventKind::InstallAdded => "Install added".into(),
         EventKind::InstallUpdated => "Install updated".into(),
         EventKind::InstallRemoved => "Install removed".into(),
@@ -93,6 +94,7 @@ fn class_label(class: HardwareClass) -> &'static str {
 pub fn kind_description(kind: &EventKind) -> &'static str {
     match kind {
         EventKind::NetworkFirstSeen => "A program makes its first network connection",
+        EventKind::NetworkThroughput => "One program moves data faster than the configured speed",
         EventKind::InstallAdded => "A new program or package appears",
         EventKind::InstallUpdated => "An installed program changes version",
         EventKind::InstallRemoved => "A program or package disappears",
@@ -289,7 +291,7 @@ impl Draft {
             Err(EventSettingsError::InvalidEntry { problem, .. }) => {
                 return Err(format!("This path {problem}"));
             }
-            Err(error @ EventSettingsError::TooManyEntries { .. }) => {
+            Err(error) => {
                 return Err(error.to_string());
             }
         }

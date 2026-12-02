@@ -254,6 +254,7 @@ fn crossing(
         threshold_bps: threshold.bps,
         above,
         ts_unix_ms: view.ts_unix_ms,
+        source: threshold.source,
     }
 }
 

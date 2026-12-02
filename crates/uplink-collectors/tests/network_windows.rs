@@ -978,6 +978,7 @@ fn activity_detector_announces_new_apps_once_and_threshold_transitions() {
             app_identity_id: None,
             direction: Direction::Outbound,
             bps: 1_000,
+            source: Default::default(),
         }],
         ..NetworkSettings::default()
     };

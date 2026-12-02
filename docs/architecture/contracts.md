@@ -117,3 +117,10 @@ The desktop UI is `crates/uplink-app` (iced) over `crates/uplink-host` (framewor
 - Units and bounds (`validate()` returns `BadRequest`, values are never clamped): `detailed_history_hours` 1-168 (default 24), `minute_history_days` 1-365 (30), `hourly_history_days` 30-1825 (365), `event_log_days` 7-365 (90), `max_database_gb` 1-64 (4, GiB). Ordering invariant: detailed <= minute <= hourly. Older payloads decode with defaults for missing fields.
 - `SetStorage` is `ConsentClass::Privileged` (elevated or SYSTEM on Windows): a shorter window or smaller cap deletes every user's history. `Storage` is a plain `Read`.
 - Applied by `StoreMaintenance`, which reads the settings on every retention pass and also runs one pass as soon as `SetStorage` succeeds. Stored values that fail validation load as the defaults. Sampling frequency is separate (`resources` `SetSettings`, `sample_interval_ms`).
+
+## Throughput watch
+
+- `EventKind::NetworkThroughput` (id `network_throughput`, enabled, criticality Event) fires when one app's combined transmit plus receive rate rises above `EventSettings.network_throughput.threshold_mbps`. Only the upward crossing is an event.
+- Unit: the setting is megabits per second (10^6 bits), default 500, bounds 1-100000; `validate()` refuses values outside and never clamps. `AppTraffic` rates and `BandwidthThreshold.bps` are bytes per second, so `ThroughputWatch::bytes_per_sec()` is `mbps * 125_000`. Event fields `observed_mbps` and `threshold_mbps` carry one decimal.
+- `BandwidthThreshold.source` and `ActivityEvent::BandwidthThresholdCrossed.source` are a `ThresholdSource` (`Rule`, the default, or `EventWatch`; older payloads decode as `Rule`). The alert engine ignores `EventWatch` crossings and the events adapter ignores `Rule` crossings, so the two consumers never see each other's thresholds.
+- Dedup key `thr:<app identity id>` with the hub's default 10 minute window.
