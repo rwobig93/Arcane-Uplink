@@ -29,8 +29,10 @@ use uplink_proto::events::{
 use uplink_store::repos::events::{EventCriticality, EventFilter, EventRow, EventsRepo, NewEvent};
 use uplink_store::{StoreError, TimeRange};
 
+use super::names::EventNames;
 use super::routing::{BuiltinAlerts, EventRouter};
 use super::sink::EventDraft;
+use super::throughput::ThroughputWatchFeed;
 use super::UserKey;
 use crate::runtime::persistence::StoreBridge;
 
@@ -69,9 +71,11 @@ impl EventsHubDeps {
 pub struct EventsHub {
     repo: EventsRepo,
     settings_store: Arc<dyn SettingsStore>,
+    names: EventNames,
     settings: RwLock<EventSettings>,
     config_lock: AsyncMutex<()>,
     system_files: watch::Sender<SystemFileWatch>,
+    throughput: ThroughputWatchFeed,
     router: EventRouter,
     dedup_window_ms: i64,
     stream: broadcast::Sender<EventRecord>,
@@ -89,8 +93,10 @@ impl EventsHub {
             .await?;
         Ok(Arc::new(Self {
             repo: deps.repo,
+            names: EventNames::new(deps.settings.clone()),
             settings_store: deps.settings,
             system_files: watch::channel(settings.system_files.clone()).0,
+            throughput: ThroughputWatchFeed::new(&settings),
             settings: RwLock::new(settings),
             config_lock: AsyncMutex::new(()),
             router: EventRouter::new(deps.alerts),
@@ -144,6 +150,11 @@ impl EventsHub {
         if accepted.is_empty() {
             return Vec::new();
         }
+        let mut named = Vec::with_capacity(accepted.len());
+        for (draft, criticality) in accepted {
+            named.push((self.names.resolve(draft).await, criticality));
+        }
+        let accepted = named;
         let rows = accepted
             .iter()
             .map(|(draft, criticality)| EventCodec::new_event(draft, *criticality))
@@ -205,12 +216,19 @@ impl EventsHub {
             }
             changed
         });
+        self.throughput.apply(&settings);
         Ok(settings)
     }
 
     /// The user-configured system-file watch, current value first.
     pub fn system_files(&self) -> watch::Receiver<SystemFileWatch> {
         self.system_files.subscribe()
+    }
+
+    /// The throughput watch threshold for the network collectors, current
+    /// value first.
+    pub fn throughput_watch(&self) -> ThroughputWatchFeed {
+        self.throughput.clone()
     }
 
     /// Starts read state for a user on first contact (nothing unread).
@@ -641,6 +659,34 @@ mod tests {
         let reloaded = Fixture::hub(&fixture.temp, &fixture.settings, &fixture.alerts).await;
         assert_eq!(reloaded.settings(), good);
         assert_eq!(*reloaded.system_files().borrow(), good.system_files);
+    }
+
+    #[tokio::test]
+    async fn throughput_settings_reach_the_watch_feed_and_refused_ones_do_not() {
+        let fixture = Fixture::open().await;
+        let feed = fixture.hub.throughput_watch().handle();
+        assert_eq!(feed.current().map(|t| t.bps), Some(62_500_000));
+
+        let mut changed = EventSettings::default();
+        changed.network_throughput.threshold_mbps = 5;
+        fixture
+            .hub
+            .set_settings(changed.clone())
+            .await
+            .expect("set");
+        assert_eq!(feed.current().map(|t| t.bps), Some(625_000));
+
+        let mut bad = changed.clone();
+        bad.network_throughput.threshold_mbps = 0;
+        fixture.hub.set_settings(bad).await.expect_err("refused");
+        assert_eq!(feed.current().map(|t| t.bps), Some(625_000));
+
+        changed.kinds.insert(
+            EventKind::NetworkThroughput,
+            KindSetting::new(false, Criticality::Event),
+        );
+        fixture.hub.set_settings(changed).await.expect("set");
+        assert_eq!(feed.current(), None);
     }
 
     #[tokio::test]

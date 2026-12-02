@@ -46,7 +46,7 @@ use uplink_core::collector::{CollectorHealth, PrivilegeMode};
 use uplink_core::identity::{AppIdentity, ProcessKey};
 use uplink_proto::network::{
     ActivityEvent, BandwidthThreshold, CollectionMode, Direction, HostSource, NetworkCapabilities,
-    NetworkSettings, Transport,
+    NetworkSettings, ThresholdSource, Transport,
 };
 
 fn fixture_path(rel: &str) -> PathBuf {
@@ -1419,5 +1419,126 @@ fn engine_keeps_idle_flows_and_prunes_them_past_the_threshold() {
     assert!(
         engine.tick_live(26_000, 1_000).view.flows.is_empty(),
         "a lower threshold prunes once idle time exceeds it"
+    );
+}
+
+fn watch_threshold(bps: u64) -> BandwidthThreshold {
+    BandwidthThreshold {
+        app_identity_id: None,
+        direction: Direction::Unknown,
+        bps,
+        source: ThresholdSource::EventWatch,
+    }
+}
+
+/// `(above, source)` of every crossing in a window where `app` moved
+/// `bytes` (or nothing when `None`), ending at `ts`.
+fn watch_window(
+    engine: &mut NetworkEngine,
+    app: &ResolvedApp,
+    bytes: Option<u64>,
+    ts: i64,
+) -> Vec<(bool, ThresholdSource)> {
+    if let Some(bytes) = bytes {
+        engine.record_flow(
+            flow_event(
+                10,
+                Transport::Tcp,
+                443,
+                FlowActivity::Sent { bytes },
+                ts - 500,
+            ),
+            app,
+        );
+    }
+    engine
+        .tick_live(ts, 1_000)
+        .activities
+        .into_iter()
+        .filter_map(|event| match event {
+            ActivityEvent::BandwidthThresholdCrossed { above, source, .. } => Some((above, source)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn watch_threshold_holds_until_ninety_percent_and_rearms() {
+    let curl = app(10, "/usr/bin/curl");
+    let mut engine = NetworkEngine::new(
+        NetworkSettings::default(),
+        [curl.identity.id.clone()],
+        caps(CollectionMode::Full, true),
+    );
+    engine.set_watch_threshold(Some(watch_threshold(1_000)));
+    let up = vec![(true, ThresholdSource::EventWatch)];
+    let down = vec![(false, ThresholdSource::EventWatch)];
+
+    assert_eq!(watch_window(&mut engine, &curl, Some(1_500), 1_000), up);
+    assert!(watch_window(&mut engine, &curl, Some(1_500), 2_000).is_empty());
+    assert!(watch_window(&mut engine, &curl, Some(950), 3_000).is_empty());
+    assert!(watch_window(&mut engine, &curl, Some(900), 4_000).is_empty());
+    assert_eq!(watch_window(&mut engine, &curl, Some(800), 5_000), down);
+    assert!(watch_window(&mut engine, &curl, Some(950), 6_000).is_empty());
+    assert_eq!(watch_window(&mut engine, &curl, Some(1_500), 7_000), up);
+}
+
+#[test]
+fn watch_threshold_rearms_when_the_app_goes_quiet_and_resets_on_change() {
+    let curl = app(10, "/usr/bin/curl");
+    let mut engine = NetworkEngine::new(
+        NetworkSettings::default(),
+        [curl.identity.id.clone()],
+        caps(CollectionMode::Full, true),
+    );
+    engine.set_watch_threshold(Some(watch_threshold(1_000)));
+    assert_eq!(
+        watch_window(&mut engine, &curl, Some(1_500), 1_000).len(),
+        1
+    );
+    assert_eq!(
+        watch_window(&mut engine, &curl, None, 2_000),
+        vec![(false, ThresholdSource::EventWatch)]
+    );
+    assert_eq!(
+        watch_window(&mut engine, &curl, Some(1_500), 3_000).len(),
+        1
+    );
+
+    engine.set_watch_threshold(Some(watch_threshold(1_200)));
+    assert_eq!(
+        watch_window(&mut engine, &curl, Some(1_500), 4_000).len(),
+        1
+    );
+
+    engine.set_watch_threshold(None);
+    assert!(watch_window(&mut engine, &curl, Some(1_500), 5_000).is_empty());
+    assert!(watch_window(&mut engine, &curl, None, 6_000).is_empty());
+}
+
+#[test]
+fn rule_thresholds_ignore_hysteresis_alongside_the_watch() {
+    let curl = app(10, "/usr/bin/curl");
+    let mut engine = NetworkEngine::new(
+        NetworkSettings {
+            bandwidth_thresholds: vec![BandwidthThreshold {
+                app_identity_id: None,
+                direction: Direction::Unknown,
+                bps: 1_000,
+                source: ThresholdSource::Rule,
+            }],
+            ..NetworkSettings::default()
+        },
+        [curl.identity.id.clone()],
+        caps(CollectionMode::Full, true),
+    );
+    engine.set_watch_threshold(Some(watch_threshold(1_000)));
+    assert_eq!(
+        watch_window(&mut engine, &curl, Some(1_500), 1_000).len(),
+        2
+    );
+    assert_eq!(
+        watch_window(&mut engine, &curl, Some(950), 2_000),
+        vec![(false, ThresholdSource::Rule)]
     );
 }

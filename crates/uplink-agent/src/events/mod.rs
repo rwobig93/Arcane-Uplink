@@ -7,6 +7,8 @@
 //! - [`hub`] - [`EventsHub`]: applies the per-kind settings, dedups,
 //!   persists, publishes and routes each draft; owns the settings and the
 //!   system-file watch channel.
+//! - [`throughput`] - [`throughput::ThroughputWatchFeed`], the network
+//!   throughput threshold handed to the network collectors.
 //! - [`routing`] - what each criticality does beyond the stored row:
 //!   `Alert` raises a built-in alert through [`routing::BuiltinAlerts`].
 //! - [`service`] - [`EventsService`], the pillar over IPC, with read state
@@ -19,6 +21,7 @@ pub mod routing;
 pub mod service;
 pub mod sink;
 
+pub mod throughput;
 use std::fmt;
 
 use uplink_proto::transport::PeerCredentials;

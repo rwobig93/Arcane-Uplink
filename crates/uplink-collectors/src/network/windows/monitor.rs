@@ -35,6 +35,7 @@ use super::live::{ActivityDetector, LiveViewBuilder};
 use super::select::{SourceKind, SourceSelector};
 use super::table::TableFlowSource;
 use crate::error::PersistError;
+use crate::network::throughput_watch::WatchThresholdFeed;
 use crate::service::{
     settings_key, AlertSink, BackendContext, Enricher, PillarBackend, PillarBuildContext,
     SettingsStore,
@@ -132,6 +133,7 @@ struct Inner {
     settings_store: Arc<dyn SettingsStore>,
     enricher: Arc<dyn Enricher>,
     alerts: AlertSink,
+    throughput_watch: WatchThresholdFeed,
     selector: SourceSelector,
     etw: Arc<EtwSession>,
     settings: RwLock<NetworkSettings>,
@@ -211,6 +213,7 @@ impl WindowsNetworkMonitor {
                 settings_store: Arc::clone(&ctx.settings),
                 enricher: Arc::clone(&ctx.enricher),
                 alerts: ctx.alerts.clone(),
+                throughput_watch: ctx.throughput_watch.clone(),
                 selector: SourceSelector,
                 settings: RwLock::new(NetworkSettings::default()),
                 state: RwLock::new(State {
@@ -425,6 +428,9 @@ impl PillarBackend for WindowsNetworkMonitor {
             }) => Ok(Response::TrafficHistory(
                 inner.store.traffic_history(app_identity_id, query).await?,
             )),
+            Command::Read(ReadCommand::Apps { query }) => {
+                Ok(Response::Apps(inner.store.list_apps(query).await?))
+            }
             Command::Read(ReadCommand::Capabilities) => {
                 Ok(Response::Capabilities(self.capabilities()))
             }
@@ -724,6 +730,8 @@ impl Pump {
             now,
         );
         let settings = read(&self.inner.settings).clone();
+        self.detector
+            .set_watch_threshold(self.inner.throughput_watch.current());
         let activity = self.detector.detect(&view, &settings);
         write(&self.inner.state).live = view;
         for event in activity {

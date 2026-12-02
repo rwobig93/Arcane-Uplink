@@ -244,6 +244,9 @@ impl PillarBackend for LinuxNetworkBackend {
             }) => Response::TrafficHistory(
                 shared.store.traffic_history(app_identity_id, query).await?,
             ),
+            Command::Read(ReadCommand::Apps { query }) => {
+                Response::Apps(shared.store.list_apps(query).await?)
+            }
             Command::Read(ReadCommand::Capabilities) => {
                 Response::Capabilities(shared.capabilities())
             }
@@ -499,6 +502,7 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
                         e.dropped_events(),
                     );
                     e.set_capabilities(caps);
+                    e.set_watch_threshold(shared.ctx.throughput_watch.current());
                     e.tick_live(now_unix_ms(), window_ms)
                 };
                 shared.publish_capabilities(tick.view.capabilities.clone());

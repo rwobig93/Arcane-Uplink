@@ -6,13 +6,14 @@ use std::collections::{HashMap, HashSet};
 
 use uplink_core::identity::ProcessKey;
 use uplink_proto::network::{
-    ActivityEvent, AppRef, AppTraffic, Direction, FlowStat, LiveView, NetworkCapabilities,
-    NetworkSettings,
+    ActivityEvent, AppRef, AppTraffic, BandwidthThreshold, Direction, FlowStat, LiveView,
+    NetworkCapabilities, NetworkSettings,
 };
 use uplink_proto::query::UnixMs;
 
 use super::super::common::{FirstSeenTracker, FlowCounters, FlowKey, LiveFlow};
 use super::hosts::HostResolver;
+use crate::network::throughput_watch::{is_above, WATCH_INDEX};
 
 /// Builds a [`LiveView`] from live flows. Byte fields are `None` (never `0`)
 /// when the capabilities say byte counts are unavailable.
@@ -150,6 +151,7 @@ pub struct ActivityDetector {
     first_seen: FirstSeenTracker<String>,
     /// `(app id, threshold index)` currently above, with the app reference.
     above: HashMap<(String, usize), AppRef>,
+    watch: Option<BandwidthThreshold>,
 }
 
 impl ActivityDetector {
@@ -158,6 +160,16 @@ impl ActivityDetector {
         Self {
             first_seen: FirstSeenTracker::new(known),
             above: HashMap::new(),
+            watch: None,
+        }
+    }
+
+    /// Replaces the runtime-only throughput watch threshold. A changed
+    /// threshold restarts its state; removing it emits nothing.
+    pub fn set_watch_threshold(&mut self, watch: Option<BandwidthThreshold>) {
+        if watch != self.watch {
+            self.above.retain(|(_, index), _| *index != WATCH_INDEX);
+            self.watch = watch;
         }
     }
 
@@ -179,7 +191,12 @@ impl ActivityDetector {
             return events;
         }
         let mut still_above = HashSet::new();
-        for (index, threshold) in settings.bandwidth_thresholds.iter().enumerate() {
+        let thresholds = settings
+            .bandwidth_thresholds
+            .iter()
+            .enumerate()
+            .chain(self.watch.as_ref().map(|watch| (WATCH_INDEX, watch)));
+        for (index, threshold) in thresholds {
             for app in &view.apps {
                 if threshold
                     .app_identity_id
@@ -192,7 +209,7 @@ impl ActivityDetector {
                     continue;
                 };
                 let key = (app.app.app_identity_id.clone(), index);
-                if observed_bps > threshold.bps as f64 {
+                if is_above(threshold, observed_bps, self.above.contains_key(&key)) {
                     still_above.insert(key.clone());
                     if self.above.insert(key, app.app.clone()).is_none() {
                         events.push(crossing(
@@ -223,7 +240,12 @@ impl ActivityDetector {
             .collect();
         for key in idle {
             if let Some(app) = self.above.remove(&key) {
-                if let Some(threshold) = settings.bandwidth_thresholds.get(key.1) {
+                let threshold = if key.1 == WATCH_INDEX {
+                    self.watch.as_ref()
+                } else {
+                    settings.bandwidth_thresholds.get(key.1)
+                };
+                if let Some(threshold) = threshold {
                     events.push(crossing(app, threshold, 0.0, false, view));
                 }
             }
@@ -267,7 +289,9 @@ mod tests {
 
     use std::net::{IpAddr, Ipv4Addr};
 
-    use uplink_proto::network::{CollectionMode, Direction, NetworkCapabilities, Transport};
+    use uplink_proto::network::{
+        CollectionMode, Direction, NetworkCapabilities, ThresholdSource, Transport,
+    };
 
     use super::*;
 
@@ -429,5 +453,85 @@ mod tests {
         let input = [(key_a, counters(100)), (key_b, counters(100))];
         let view = LiveViewBuilder.build(&input, same_name, &hosts, &capabilities(), 1_000, 1);
         assert_eq!(app_ids(&view), vec!["app-5", "app-9"]);
+    }
+
+    fn watch(bps: u64) -> BandwidthThreshold {
+        BandwidthThreshold {
+            app_identity_id: None,
+            direction: Direction::Unknown,
+            bps,
+            source: ThresholdSource::EventWatch,
+        }
+    }
+
+    /// Crossing verdicts (`above`) produced for one window of `total` bytes
+    /// (or no traffic at all when `None`).
+    fn crossings(
+        detector: &mut ActivityDetector,
+        total: Option<u64>,
+        ts: i64,
+    ) -> Vec<(bool, ThresholdSource)> {
+        let flows: Vec<_> = total.map(|bytes| flow(1, bytes)).into_iter().collect();
+        let view = LiveViewBuilder.build(
+            &flows,
+            app_for,
+            &HostResolver::default(),
+            &capabilities(),
+            1_000,
+            ts,
+        );
+        detector
+            .detect(&view, &NetworkSettings::default())
+            .into_iter()
+            .filter_map(|event| match event {
+                ActivityEvent::BandwidthThresholdCrossed { above, source, .. } => {
+                    Some((above, source))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn watch_threshold_fires_once_and_holds_until_ninety_percent() {
+        let mut detector = ActivityDetector::new([]);
+        detector.set_watch_threshold(Some(watch(1_000)));
+        let up = vec![(true, ThresholdSource::EventWatch)];
+        let down = vec![(false, ThresholdSource::EventWatch)];
+
+        assert_eq!(crossings(&mut detector, Some(1_500), 1), up);
+        assert!(crossings(&mut detector, Some(1_500), 2).is_empty());
+        assert!(crossings(&mut detector, Some(950), 3).is_empty());
+        assert!(crossings(&mut detector, Some(1_200), 4).is_empty());
+        assert!(crossings(&mut detector, Some(900), 5).is_empty());
+        assert_eq!(crossings(&mut detector, Some(800), 6), down);
+        assert!(crossings(&mut detector, Some(950), 7).is_empty());
+        assert_eq!(crossings(&mut detector, Some(1_500), 8), up);
+    }
+
+    #[test]
+    fn watch_threshold_rearms_when_the_app_disappears() {
+        let mut detector = ActivityDetector::new([]);
+        detector.set_watch_threshold(Some(watch(1_000)));
+        assert_eq!(crossings(&mut detector, Some(1_500), 1).len(), 1);
+        assert_eq!(
+            crossings(&mut detector, None, 2),
+            vec![(false, ThresholdSource::EventWatch)]
+        );
+        assert_eq!(crossings(&mut detector, Some(1_500), 3).len(), 1);
+    }
+
+    #[test]
+    fn changing_or_removing_the_watch_threshold_resets_state_silently() {
+        let mut detector = ActivityDetector::new([]);
+        detector.set_watch_threshold(Some(watch(1_000)));
+        assert_eq!(crossings(&mut detector, Some(1_500), 1).len(), 1);
+
+        detector.set_watch_threshold(Some(watch(1_200)));
+        assert_eq!(crossings(&mut detector, Some(1_500), 2).len(), 1);
+
+        detector.set_watch_threshold(None);
+        assert!(crossings(&mut detector, Some(1_500), 3).is_empty());
+        assert!(crossings(&mut detector, None, 4).is_empty());
     }
 }

@@ -44,6 +44,7 @@ use uplink_proto::reachability::HopEnrichment;
 use uplink_proto::transport::PeerCredentials;
 
 use crate::error::PersistError;
+use crate::network::throughput_watch::WatchThresholdFeed;
 
 /// Caller context handed to backends.
 #[derive(Debug, Clone)]
@@ -119,6 +120,8 @@ pub struct PillarBuildContext {
     pub alerts: AlertSink,
     pub settings: Arc<dyn SettingsStore>,
     pub enricher: Arc<dyn Enricher>,
+    /// Runtime-only throughput threshold for the network collectors.
+    pub throughput_watch: WatchThresholdFeed,
 }
 
 impl PillarBuildContext {
@@ -129,6 +132,7 @@ impl PillarBuildContext {
             alerts: AlertSink::disconnected(),
             settings: Arc::new(MemorySettingsStore::default()),
             enricher: Arc::new(NoEnrichment),
+            throughput_watch: WatchThresholdFeed::default(),
         }
     }
 }

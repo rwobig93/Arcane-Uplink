@@ -134,6 +134,7 @@ impl Runtime {
             alerts,
             settings: self.settings.clone(),
             enricher: self.enricher.clone(),
+            throughput_watch: events_hub.throughput_watch().handle(),
         };
         let stores = PillarStores {
             metrics: Arc::new(StoreMetricSink::new(self.store.metrics())),

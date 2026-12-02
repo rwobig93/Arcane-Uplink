@@ -12,8 +12,9 @@ use std::net::IpAddr;
 use uplink_core::identity::{AppIdentity, ProcessKey};
 use uplink_core::time::Timestamp;
 use uplink_proto::network::{
-    ActivityEvent, AppRef, AppTraffic, CollectionMode, Direction, FlowRollup, FlowStat, HostSource,
-    LiveView, NetworkCapabilities, NetworkSettings, RemoteEndpoint, Transport,
+    ActivityEvent, AppRef, AppTraffic, BandwidthThreshold, CollectionMode, Direction, FlowRollup,
+    FlowStat, HostSource, LiveView, NetworkCapabilities, NetworkSettings, RemoteEndpoint,
+    Transport,
 };
 use uplink_proto::query::UnixMs;
 use uplink_proto::reachability::HopEnrichment;
@@ -22,6 +23,7 @@ use super::identity::ResolvedApp;
 use crate::network::common::{
     DnsCache, DnsObservation, FirstSeenTracker, FlowAggregator, FlowCounters, FlowEvent,
 };
+use crate::network::throughput_watch::{is_above, WATCH_INDEX};
 
 /// Process attributions unused for this long are forgotten.
 const APP_IDLE_MS: i64 = 10 * 60_000;
@@ -49,6 +51,7 @@ pub struct NetworkEngine {
     capabilities: NetworkCapabilities,
     settings: NetworkSettings,
     thresholds: HashMap<(usize, String), (bool, AppRef)>,
+    watch: Option<BandwidthThreshold>,
 }
 
 impl NetworkEngine {
@@ -67,6 +70,7 @@ impl NetworkEngine {
             capabilities,
             settings,
             thresholds: HashMap::new(),
+            watch: None,
         }
     }
 
@@ -74,9 +78,20 @@ impl NetworkEngine {
         &self.settings
     }
 
+    /// Replaces the runtime-only throughput watch threshold. A changed
+    /// threshold restarts its state; removing it emits nothing.
+    pub fn set_watch_threshold(&mut self, watch: Option<BandwidthThreshold>) {
+        if watch != self.watch {
+            self.thresholds
+                .retain(|(index, _), _| *index != WATCH_INDEX);
+            self.watch = watch;
+        }
+    }
+
     pub fn set_settings(&mut self, settings: NetworkSettings) {
         if settings.bandwidth_thresholds != self.settings.bandwidth_thresholds {
-            self.thresholds.clear();
+            self.thresholds
+                .retain(|(index, _), _| *index == WATCH_INDEX);
         }
         self.settings = settings;
     }
@@ -234,7 +249,13 @@ impl NetworkEngine {
         if !self.capabilities.byte_counts_available {
             return events;
         }
-        for (index, threshold) in self.settings.bandwidth_thresholds.iter().enumerate() {
+        let thresholds = self
+            .settings
+            .bandwidth_thresholds
+            .iter()
+            .enumerate()
+            .chain(self.watch.as_ref().map(|watch| (WATCH_INDEX, watch)));
+        for (index, threshold) in thresholds {
             for (app_id, traffic) in apps {
                 if threshold
                     .app_identity_id
@@ -250,12 +271,13 @@ impl NetworkEngine {
                     Direction::Inbound => rx,
                     Direction::Unknown => tx + rx,
                 };
-                let above = observed > threshold.bps as f64;
                 let previous = self
                     .thresholds
-                    .insert((index, app_id.clone()), (above, traffic.app.clone()))
-                    .map(|(was, _)| was)
-                    .unwrap_or(false);
+                    .get(&(index, app_id.clone()))
+                    .is_some_and(|(was, _)| *was);
+                let above = is_above(threshold, observed, previous);
+                self.thresholds
+                    .insert((index, app_id.clone()), (above, traffic.app.clone()));
                 if above != previous {
                     events.push(ActivityEvent::BandwidthThresholdCrossed {
                         app: traffic.app.clone(),

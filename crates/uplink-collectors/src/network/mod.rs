@@ -5,6 +5,7 @@
 
 pub mod common;
 pub mod service;
+pub mod throughput_watch;
 
 #[cfg(target_os = "windows")]
 pub mod windows;
