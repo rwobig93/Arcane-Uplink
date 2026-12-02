@@ -50,13 +50,25 @@ arcane_uplink_provision_system_identity() {
     fi
 }
 
-# Reloads unit files and enables (but does not start) the service, so admins
-# control the first start explicitly (e.g. after confirming group membership
-# below), matching the plan's "enable, not necessarily start" requirement.
+# Decides whether this run may `systemctl enable` the unit. Only a first
+# install enables it; an upgrade keeps whatever enablement the administrator
+# left, so a deliberate `systemctl disable` survives package upgrades.
+# $1: "install" or "upgrade". The rpm %post mirrors this check inline (it
+# cannot source this file) using `[ "$1" -eq 1 ]`.
+uplink_should_enable() {
+    [ "${1:-}" = "install" ]
+}
+
+# Reloads unit files and, on a first install only, enables (but does not
+# start) the service, so admins control the first start explicitly (e.g.
+# after confirming group membership below).
+# $1: "install" or "upgrade" (see uplink_should_enable).
 arcane_uplink_enable_service() {
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl daemon-reload || true
-        systemctl enable "$UNIT_NAME" || true
+        if uplink_should_enable "${1:-upgrade}"; then
+            systemctl enable "$UNIT_NAME" || true
+        fi
     fi
 }
 

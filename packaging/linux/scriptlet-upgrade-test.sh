@@ -2,6 +2,7 @@
 # Proves the deb/rpm maintainer-script *upgrade contract* (item 13-3):
 #
 #   fresh install                      -> unit enabled but NOT started
+#   upgrade of an admin-disabled unit  -> unit stays disabled
 #   upgrade while the unit is running  -> unit is running afterwards,
 #                                         on the NEW files (MainPID changes)
 #   upgrade while the unit is stopped  -> unit is still stopped afterwards
@@ -214,6 +215,12 @@ run_upgrade_contract() {
     echo "--- 2. upgrade while RUNNING must stay running (13-3 regression) ---"
     docker exec "$name" systemctl start "$UNIT"
     assert_state "$name" active "precondition: running before upgrade"
+    # An administrator who disabled the unit (while leaving it running) must
+    # not have it re-enabled by the upgrade.
+    docker exec "$name" systemctl disable "$UNIT" >/dev/null 2>&1
+    if docker exec "$name" systemctl is-enabled "$UNIT" >/dev/null 2>&1; then
+        fail "precondition: unit should be disabled before upgrade"
+    fi
     before="$(docker exec "$name" systemctl show -p MainPID --value "$UNIT" | tr -d '\r')"
     cexec "$name" "$upgrade_v2"
     assert_state "$name" active "upgrade leaves a running service running"
@@ -223,6 +230,10 @@ run_upgrade_contract() {
     else
         fail "MainPID unchanged ($before): never restarted, still running the OLD binary"
     fi
+    if docker exec "$name" systemctl is-enabled "$UNIT" >/dev/null 2>&1; then
+        fail "upgrade re-enabled a unit the administrator disabled"
+    fi
+    ok "upgrade keeps a disabled unit disabled"
     # Independent confirmation of which build is live: the stub logs its own
     # version at startup.
     docker exec "$name" bash -lc "journalctl -u $UNIT --no-pager | grep -o 'stub uplink-agent [0-9.]* starting' | tail -1" \
@@ -280,10 +291,10 @@ test_rpm() {
         ls -l /tmp/*.rpm"
     # `rpm -Uvv` prints "running %post/%preun/%postun scriptlet" in
     # execution order - direct evidence for the ordering claim.
-    local upgrade='rpm -Uvv /tmp/arcane-uplink-@V@.rpm >/tmp/rpm.log 2>&1 || { cat /tmp/rpm.log; exit 1; }
+    local upgrade='rpm -Uvv --nosignature /tmp/arcane-uplink-@V@.rpm >/tmp/rpm.log 2>&1 || { cat /tmp/rpm.log; exit 1; }
         grep -oE "%(post|preun|postun)\(arcane-uplink-[0-9.]+-[^)]*\)" /tmp/rpm.log | uniq | sed "s/^/  ..   rpm ran: /" || true'
     run_upgrade_contract "$name" \
-        "rpm -U /tmp/arcane-uplink-1.0.0.rpm >/dev/null 2>&1" \
+        "rpm -U --nosignature /tmp/arcane-uplink-1.0.0.rpm >/dev/null 2>&1" \
         "${upgrade//@V@/2.0.0}" \
         "${upgrade//@V@/3.0.0}" \
         "rpm -e arcane-uplink"

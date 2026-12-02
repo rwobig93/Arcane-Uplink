@@ -34,7 +34,10 @@ fi
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
-    systemctl enable "$UNIT_NAME" || true
+    # First install only: an upgrade keeps the administrator's enablement.
+    if [ "${1:-1}" -eq 1 ]; then
+        systemctl enable "$UNIT_NAME" || true
+    fi
 fi
 
 # NOTE: the upgrade restart is deliberately NOT here. On an rpm upgrade the

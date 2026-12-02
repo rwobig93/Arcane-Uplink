@@ -11,7 +11,13 @@ set -e
 case "$1" in
     configure)
         arcane_uplink_provision_system_identity
-        arcane_uplink_enable_service
+        # $2 is the previously configured version; empty on a first install,
+        # which is the only time the unit is enabled.
+        if [ -z "${2:-}" ]; then
+            arcane_uplink_enable_service install
+        else
+            arcane_uplink_enable_service upgrade
+        fi
         # The old version's prerm deliberately did NOT stop the service on
         # `upgrade` (see debian/prerm), so the unit still holds the admin's
         # intent here: try-restart brings it back onto the new binary if it
