@@ -1,14 +1,14 @@
 //! One widget window: its creation settings, layering, geometry and frame.
 //!
-//! The whole frame is the drag handle, eight invisible edges resize it, and a close button
-//! appears while the pointer is over the widget. Closing only closes the window; the widget
-//! stays on the Widgets page.
+//! The whole frame is the drag handle, eight invisible edges resize it, a close button appears
+//! while the pointer is over the widget and a right press opens the widget's menu. Closing only
+//! closes the window; the widget stays on the Widgets page.
 
 use std::sync::Arc;
 
 use iced::widget::{button, container, hover, mouse_area, stack, text};
 use iced::window::{self, Direction, Level};
-use iced::{Background, Border, Element, Length, Point, Rectangle, Size, Task};
+use iced::{Background, Border, Color, Element, Length, Point, Rectangle, Size, Task};
 use serde_json::Value;
 use uplink_host::widgets::config::{WidgetConfig, WidgetGeometry, WidgetMinSize, WidgetMode};
 use uplink_host::widgets::window_host::{position_on_screen, ScreenRect};
@@ -18,8 +18,9 @@ use super::bodies::Body;
 use super::kind::WidgetKind;
 use super::layout::{floored, frame_padding, FRAME_BORDER};
 use super::lib::feed::FeedState;
-use super::Message;
+use super::{MenuRequest, Message};
 use crate::config::NetworkRateUnit;
+use crate::kit::context_area::ContextArea;
 use crate::kit::resize_edges::ResizeEdges;
 use crate::motion::{Animate, MotionClock};
 use crate::platform::icon;
@@ -30,6 +31,7 @@ use crate::theme::{ButtonKind, Palette};
 const GRIP: f32 = 5.0;
 /// Positions at or beyond this are where Windows parks minimised windows; never persisted.
 const PARKED_COORDINATE: f32 = -30_000.0;
+const REFRESHED: &str = "Refreshed";
 
 /// The window level a widget mode asks for. "On desktop" is a level only where the platform
 /// layer says so (X11); on Windows it is a native subclass applied after creation.
@@ -329,6 +331,15 @@ pub fn destroy(
     chain(steps)
 }
 
+/// Turns pointer passthrough on or off for an open window.
+pub fn passthrough(id: window::Id, enabled: bool) -> Task<Message> {
+    if enabled {
+        window::enable_mouse_passthrough(id)
+    } else {
+        window::disable_mouse_passthrough(id)
+    }
+}
+
 /// Runs tasks one after the other.
 pub fn chain(tasks: Vec<Task<Message>>) -> Task<Message> {
     tasks
@@ -351,6 +362,10 @@ pub struct WidgetWindow {
     expanded_from: Option<(Point, Size)>,
     pub feed: FeedState,
     body: Body,
+    /// Passthrough as last applied to the window.
+    click_through: bool,
+    /// The "Refreshed" note while it shows, tagged so only the latest refresh clears it.
+    refreshed: Option<u64>,
 }
 
 impl WidgetWindow {
@@ -378,11 +393,45 @@ impl WidgetWindow {
             expanded_from: None,
             feed: FeedState::default(),
             body: Body::new(&config.kind, &config.settings),
+            click_through: config.click_through,
+            refreshed: None,
         }
     }
 
     pub fn kind(&self) -> Option<WidgetKind> {
         self.kind
+    }
+
+    /// Whether a full strip is stretched to the display width and can go back.
+    pub fn expanded(&self) -> bool {
+        self.expanded_from.is_some()
+    }
+
+    pub fn click_through(&self) -> bool {
+        self.click_through
+    }
+
+    /// Follows the stored click-through setting; the passthrough task when it changed.
+    pub fn set_click_through(&mut self, enabled: bool) -> Option<Task<Message>> {
+        if self.click_through == enabled {
+            return None;
+        }
+        self.click_through = enabled;
+        Some(passthrough(self.window, enabled))
+    }
+
+    /// Shows the "Refreshed" note under `tag` until [`Self::clear_refreshed`] gets the same tag.
+    pub fn show_refreshed(&mut self, tag: u64) {
+        self.refreshed = Some(tag);
+    }
+
+    /// Hides the note unless a later refresh replaced it; `true` when it was hidden.
+    pub fn clear_refreshed(&mut self, tag: u64) -> bool {
+        if self.refreshed == Some(tag) {
+            self.refreshed = None;
+            return true;
+        }
+        false
     }
 
     /// Re-derives the body from the window's feed.
@@ -499,6 +548,14 @@ impl WidgetWindow {
         if self.kind.is_some_and(WidgetKind::expands_to_display_width) {
             handle = handle.on_double_click(Message::ToggleExpand(id.clone()));
         }
+        // Resize edges and the close button sit above this layer and take presses over them.
+        let menu_id = id.clone();
+        let handle = ContextArea::new(handle, move |local| {
+            Message::Menu(MenuRequest::Open {
+                id: menu_id.clone(),
+                local,
+            })
+        });
         let framed = container(handle)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -514,7 +571,9 @@ impl WidgetWindow {
             });
         let mut base = stack![framed];
         if let Some(problem) = &self.feed.problem {
-            base = base.push(problem_badge(problem, &p));
+            base = base.push(status_badge(problem, p.warning, &p));
+        } else if self.refreshed.is_some() {
+            base = base.push(status_badge(REFRESHED, p.success, &p));
         }
         let close = container(
             button(text("×").size(12).color(p.text_secondary))
@@ -539,15 +598,15 @@ impl Animate for WidgetWindow {
     }
 }
 
-/// Small notice over the body while the feed reports a problem; it never takes layout space,
-/// so a 48 px strip keeps its tiles.
-fn problem_badge<'a>(problem: &'a str, p: &Palette) -> Element<'a, Message> {
+/// Small notice over the body (a feed problem, or "Refreshed" after a manual refresh); it never
+/// takes layout space, so a 48 px strip keeps its tiles.
+fn status_badge<'a>(message: &'a str, color: Color, p: &Palette) -> Element<'a, Message> {
     let p = *p;
     container(
         container(
-            text(problem)
+            text(message)
                 .size(10)
-                .color(p.warning)
+                .color(color)
                 .wrapping(text::Wrapping::None),
         )
         .padding([1, 4])
@@ -555,7 +614,7 @@ fn problem_badge<'a>(problem: &'a str, p: &Palette) -> Element<'a, Message> {
         .style(move |_| container::Style {
             background: Some(Background::Color(with_alpha(p.panel, 0.92))),
             border: Border {
-                color: with_alpha(p.warning, 0.6),
+                color: with_alpha(color, 0.6),
                 width: 1.0,
                 radius: 3.0.into(),
             },
@@ -642,6 +701,7 @@ mod tests {
                 height: 90.0,
             }),
             settings: Value::Null,
+            click_through: false,
         };
         assert_eq!(min_size_for(&config), Size::new(300.0, 90.0));
         let full = WidgetConfig {

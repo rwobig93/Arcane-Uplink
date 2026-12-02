@@ -15,11 +15,7 @@ use crate::widgets::lib::tiles::{
 use crate::widgets::window::to_min_size;
 
 pub fn mode_label(mode: WidgetMode) -> &'static str {
-    match mode {
-        WidgetMode::Window => "Window",
-        WidgetMode::AlwaysOnTop => "Always on top",
-        WidgetMode::OnDesktop => "On desktop",
-    }
+    crate::copy::widget_mode_label(mode)
 }
 
 /// What the mode picker offers: every mode listed, unavailable ones disabled with the

@@ -11,6 +11,7 @@ use crate::shell::Message;
 pub const ENTRY_PREFIX: &str = "entry:";
 
 const NO_WIDGETS_HINT: &str = "Add a widget on the Widgets page first";
+pub const MAKE_INTERACTIVE: &str = "Make widgets interactive";
 
 /// Whether widgets exist and are currently visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,8 @@ pub struct MenuInputs {
     pub collectors_degraded: usize,
     pub unread: u32,
     pub widgets: WidgetsState,
+    /// Some widget ignores the pointer, so the menu offers the way back.
+    pub click_through: bool,
 }
 
 /// The action of a menu item that the tray handles itself.
@@ -72,6 +75,13 @@ pub fn entries(inputs: &MenuInputs) -> Vec<MenuEntry<Message>> {
             MenuItem::new(widgets_toggle_text(true), tray_action(ids::WIDGETS_TOGGLE))
         }
     }));
+    // A click-through widget cannot be right-clicked, so its way back lives here.
+    if inputs.click_through {
+        entries.push(MenuEntry::Item(MenuItem::new(
+            MAKE_INTERACTIVE,
+            Message::WidgetWindow(crate::widgets::Message::ClearClickThrough),
+        )));
+    }
     entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::Item(MenuItem::new(
         "Quit",
@@ -149,7 +159,48 @@ mod tests {
             collectors_degraded: 1,
             unread,
             widgets,
+            click_through: false,
         }
+    }
+
+    #[test]
+    fn make_widgets_interactive_shows_only_while_a_widget_is_click_through() {
+        let plain = entries(&inputs(0, WidgetsState::Shown));
+        assert!(!item_labels(&plain)
+            .iter()
+            .any(|(label, _)| label == MAKE_INTERACTIVE));
+
+        let through = MenuInputs {
+            click_through: true,
+            ..inputs(0, WidgetsState::Hidden)
+        };
+        let model = entries(&through);
+        let item = model
+            .iter()
+            .find_map(|e| match e {
+                MenuEntry::Item(i) if i.label == MAKE_INTERACTIVE => Some(i),
+                _ => None,
+            })
+            .expect("the way back is offered");
+        assert!(item.enabled);
+        assert!(matches!(
+            item.action,
+            Message::WidgetWindow(crate::widgets::Message::ClearClickThrough)
+        ));
+        let MenuEntry::Item(last) = model.last().unwrap() else {
+            panic!("last entry is Quit");
+        };
+        assert_eq!(last.label, "Quit");
+        let index = model
+            .iter()
+            .position(|e| matches!(e, MenuEntry::Item(i) if i.label == MAKE_INTERACTIVE))
+            .unwrap();
+        assert!(matches!(
+            native_action(&format!("{ENTRY_PREFIX}{index}"), &through),
+            Some(Message::WidgetWindow(
+                crate::widgets::Message::ClearClickThrough
+            ))
+        ));
     }
 
     fn item_labels(entries: &[MenuEntry<Message>]) -> Vec<(String, bool)> {

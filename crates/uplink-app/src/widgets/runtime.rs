@@ -16,18 +16,24 @@ use uplink_host::widgets::{WidgetFeed, WidgetFeedHub, WidgetManager};
 
 use super::host::{HostCommand, WidgetsHandle};
 use super::lib::feed::FeedFrame;
+use super::menu::{confirm_click_through, WidgetMenu};
 use super::window::{
-    chain, creation_settings, destroy, level_for, min_size_for, relayer, to_min_size, WidgetWindow,
+    chain, creation_settings, destroy, level_for, min_size_for, passthrough, relayer, to_min_size,
+    WidgetWindow,
 };
-use super::{Message, WindowEvent};
+use super::{MenuRequest, Message, WindowEvent};
+use crate::features::Route;
 use crate::kit::badge::Tone;
 use crate::kit::toast::ToastOptions;
 use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::popup::{Anchor, PopupKind, PopupRequest};
 use crate::shell::WindowKind;
 
 /// Upper bound on manager round trips per update (a minimum-size update queues one more).
 const MAX_DRAIN_ROUNDS: usize = 8;
+/// How long a widget shows "Refreshed" after "Refresh now".
+const REFRESHED_FOR: Duration = Duration::from_millis(1500);
 /// Animation tick while a widget eases. Every tick redraws every open window of the daemon,
 /// and the easing is mostly sub-pixel sparkline sliding, so 30 fps keeps widgets inside their
 /// CPU budget without visible loss.
@@ -52,6 +58,10 @@ pub struct Runtime {
     /// start in the tray does not hide widgets that were just restored.
     main_visible: Option<bool>,
     keep_open: Option<bool>,
+    /// The user confirmed click-through once this session; later requests apply directly.
+    click_through_confirmed: bool,
+    /// Tags each "Refreshed" note so an older timer cannot hide a newer note.
+    refresh_tag: u64,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -77,6 +87,8 @@ impl Runtime {
             hidden_by_user: false,
             main_visible: None,
             keep_open: None,
+            click_through_confirmed: false,
+            refresh_tag: 0,
         }
     }
 
@@ -192,12 +204,13 @@ impl Runtime {
             HostCommand::PushConfig(view) => {
                 if let Some(open) = pending.iter_mut().find(|p| p.config.id == view.id) {
                     open.config.settings = view.settings;
+                    open.config.click_through = view.click_through;
                     return None;
                 }
                 let entry = self.windows.get_mut(&view.id)?;
                 entry.set_settings(&view.settings, unit, &ctx.clock);
                 follow_min_size(self.handle.manager(), entry);
-                None
+                entry.set_click_through(view.click_through)
             }
             HostCommand::SetMinSize { id, min_size } => {
                 if let Some(open) = pending.iter_mut().find(|p| p.config.id == id) {
@@ -269,6 +282,9 @@ impl Runtime {
                 &desktop,
             ));
         }
+        if config.click_through {
+            steps.push(passthrough(window_id, true));
+        }
         chain(steps)
     }
 
@@ -334,6 +350,97 @@ impl Runtime {
                     None => Task::none(),
                 }
             }
+            // The shell serves these before they get here.
+            Message::Menu(_) => Task::none(),
+            Message::Refresh(id) => self.refresh(&id),
+            Message::NoticeExpired(id, tag) => {
+                if let Some(entry) = self.windows.get_mut(&id) {
+                    entry.clear_refreshed(tag);
+                }
+                Task::none()
+            }
+            Message::SetMode(id, mode) => {
+                if let Err(error) = manager.set_mode(&id, mode) {
+                    HostLog::record(format_args!(
+                        "widget: mode change for 'widget-{id}' failed: {error}"
+                    ));
+                }
+                Task::none()
+            }
+            Message::SetClickThrough { id, enabled } => {
+                if enabled {
+                    self.click_through_confirmed = true;
+                }
+                match manager.set_click_through(&id, enabled) {
+                    Ok(_) => HostLog::record(format_args!(
+                        "widget: 'widget-{id}' click-through {}",
+                        if enabled { "on" } else { "off" }
+                    )),
+                    Err(error) => HostLog::record(format_args!(
+                        "widget: click-through for 'widget-{id}' failed: {error}"
+                    )),
+                }
+                Task::none()
+            }
+            Message::ClearClickThrough => {
+                let cleared = manager.clear_click_through();
+                HostLog::record(format_args!(
+                    "widget: {cleared} click-through widget(s) made interactive"
+                ));
+                Task::none()
+            }
+        }
+    }
+
+    /// "Refresh now": the shared feed re-sends and re-reads for every window, and the asking
+    /// widget shows "Refreshed" for a moment.
+    fn refresh(&mut self, id: &str) -> Task<Message> {
+        if !self.hub.request_refresh() {
+            return Task::none();
+        }
+        let Some(entry) = self.windows.get_mut(id) else {
+            return Task::none();
+        };
+        self.refresh_tag += 1;
+        let tag = self.refresh_tag;
+        entry.show_refreshed(tag);
+        let id = id.to_owned();
+        Task::perform(tokio::time::sleep(REFRESHED_FOR), move |()| {
+            Message::NoticeExpired(id.clone(), tag)
+        })
+    }
+
+    /// Serves a widget's request for a popup or the main window.
+    pub fn on_menu(&self, request: MenuRequest, ctx: &AppCtx) -> Task<crate::shell::Message> {
+        let tray = ctx.tray.created();
+        match request {
+            MenuRequest::Open { id, local } => {
+                let Some(entry) = self.windows.get(&id) else {
+                    return Task::none();
+                };
+                let overview = self.handle.manager().overview();
+                let Some(view) = overview.widgets.iter().find(|w| w.id == id) else {
+                    return Task::none();
+                };
+                let menu = WidgetMenu {
+                    view,
+                    modes: &overview.modes,
+                    expanded: entry.expanded(),
+                    confirmed: self.click_through_confirmed,
+                    tray,
+                    local,
+                }
+                .build();
+                popup(id, menu, local)
+            }
+            MenuRequest::ConfirmClickThrough { id, local } => {
+                let menu = confirm_click_through(&id, tray);
+                popup(id, menu, local)
+            }
+            MenuRequest::OpenSettings => Task::batch([
+                Task::done(crate::shell::Message::ShowMain),
+                Task::done(crate::shell::Message::Navigate(Route::Widgets)),
+            ]),
         }
     }
 
@@ -461,6 +568,15 @@ fn feed_frames(source: &FeedSource) -> impl Stream<Item = WidgetFeed> {
     })
 }
 
+fn popup(
+    id: String,
+    menu: crate::kit::context_menu::ContextMenu<crate::shell::Message>,
+    local: iced::Point,
+) -> Task<crate::shell::Message> {
+    let request = PopupRequest::new(PopupKind::Widget(id), menu, Anchor::Pointer { local });
+    Task::done(request.into_message())
+}
+
 /// Persists and applies the minimum the window's shown tiles need, when it changed. The
 /// manager queues the live push, which the next sync applies.
 fn follow_min_size(manager: &WidgetManager, entry: &WidgetWindow) {
@@ -567,5 +683,61 @@ mod tests {
         let _ = widgets.update(Message::Close(view.id.clone()), &mut ctx);
         assert!(widgets.windows.is_empty());
         assert!(!ctx.widgets.manager().view(&view.id).unwrap().open);
+    }
+
+    #[test]
+    fn click_through_reaches_the_window_survives_a_reopen_and_the_tray_clears_it() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let mut ctx = scratch_ctx(&runtime, "click-through");
+        let mut widgets = Runtime::new(&ctx);
+        let mut shell = HashMap::new();
+        let view = ctx.widgets.manager().add(full_widget()).unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert!(!widgets.windows[&view.id].click_through());
+        assert!(!widgets.click_through_confirmed);
+
+        let on = Message::SetClickThrough {
+            id: view.id.clone(),
+            enabled: true,
+        };
+        let _ = widgets.update(on, &mut ctx);
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert!(widgets.click_through_confirmed);
+        assert!(widgets.windows[&view.id].click_through());
+
+        let _ = widgets.update(Message::Close(view.id.clone()), &mut ctx);
+        ctx.widgets.manager().set_open(&view.id, true).unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert!(
+            widgets.windows[&view.id].click_through(),
+            "a reopened window starts click-through"
+        );
+
+        let _ = widgets.update(Message::ClearClickThrough, &mut ctx);
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert!(!widgets.windows[&view.id].click_through());
+        assert!(!ctx.widgets.manager().any_click_through());
+    }
+
+    #[test]
+    fn refresh_shows_a_note_that_only_its_own_timer_clears() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let mut ctx = scratch_ctx(&runtime, "refresh");
+        let mut widgets = Runtime::new(&ctx);
+        let mut shell = HashMap::new();
+        let view = ctx.widgets.manager().add(full_widget()).unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+
+        let _ = widgets.update(Message::Refresh(view.id.clone()), &mut ctx);
+        let _ = widgets.update(Message::Refresh(view.id.clone()), &mut ctx);
+        assert_eq!(widgets.refresh_tag, 2);
+        let _ = widgets.update(Message::NoticeExpired(view.id.clone(), 1), &mut ctx);
+        let entry = widgets.windows.get_mut(&view.id).unwrap();
+        assert!(
+            entry.clear_refreshed(2),
+            "the older timer left the newer note"
+        );
     }
 }

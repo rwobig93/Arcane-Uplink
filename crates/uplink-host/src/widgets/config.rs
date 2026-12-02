@@ -130,6 +130,11 @@ pub struct WidgetConfig {
     pub min_size: Option<WidgetMinSize>,
     #[serde(default)]
     pub settings: Value,
+    /// Pointer input passes through the window to whatever is below it. The widget itself can
+    /// no longer be right-clicked, so this is undone from the tray menu or the Widgets page.
+    /// Left out of the file while off, so files without it stay byte-identical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub click_through: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -268,6 +273,7 @@ pub(crate) mod tests {
             },
             min_size: None,
             settings: json!({ "tiles": ["cpu", "memory"] }),
+            click_through: false,
         }
     }
 
@@ -315,6 +321,22 @@ pub(crate) mod tests {
         // A config entry written before `minSize` existed loads with `None` -
         // never a fabricated `0`, which would wrongly become a floor.
         assert_eq!(file.widgets[0].min_size, None);
+        assert!(!file.widgets[0].click_through);
+    }
+
+    #[test]
+    fn click_through_is_written_only_while_on_and_survives_a_round_trip() {
+        let off = serde_json::to_value(sample_widget("a", WidgetMode::Window)).unwrap();
+        assert!(off.get("clickThrough").is_none());
+
+        let on = WidgetConfig {
+            click_through: true,
+            ..sample_widget("a", WidgetMode::Window)
+        };
+        let value = serde_json::to_value(&on).unwrap();
+        assert_eq!(value["clickThrough"], json!(true));
+        let back: WidgetConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(back, on);
     }
 
     #[test]

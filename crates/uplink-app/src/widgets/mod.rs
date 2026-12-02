@@ -10,12 +10,14 @@
 //! - [`bodies`]: what each kind draws, plus single-tile previews for the Widgets page.
 //! - [`lib`]: the tile catalogue, seed mapping, preview fixture, feed reducer and budget.
 //! - [`window`]: one window's settings, layering, geometry and frame.
+//! - [`menu`]: the right-click menu and the click-through confirmation.
 
 pub mod bodies;
 pub mod host;
 pub mod kind;
 pub mod layout;
 pub mod lib;
+pub mod menu;
 pub mod runtime;
 pub mod window;
 
@@ -23,7 +25,7 @@ use std::time::Instant;
 
 use iced::window::Direction;
 use iced::Point;
-use uplink_host::widgets::WidgetFeed;
+use uplink_host::widgets::{WidgetFeed, WidgetMode};
 
 pub use self::host::WidgetsHandle;
 pub use self::kind::WidgetKind;
@@ -52,6 +54,30 @@ pub enum Message {
         id: String,
         result: Result<(), String>,
     },
+    /// Requests only the shell can serve: popups and the main window.
+    Menu(MenuRequest),
+    /// "Refresh now" from a widget's menu.
+    Refresh(String),
+    /// The "Refreshed" note of a widget ran out; `u64` tells repeated refreshes apart.
+    NoticeExpired(String, u64),
+    SetMode(String, WidgetMode),
+    SetClickThrough {
+        id: String,
+        enabled: bool,
+    },
+    /// Makes every click-through widget interactive again (the tray's way back).
+    ClearClickThrough,
+}
+
+/// What a widget asks the shell for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MenuRequest {
+    /// A right press at `local`, in the widget window's coordinates.
+    Open { id: String, local: Point },
+    /// Asks before turning click-through on for the first time this session.
+    ConfirmClickThrough { id: String, local: Point },
+    /// Shows the main window on the Widgets page.
+    OpenSettings,
 }
 
 /// The window events the widget runtime follows.

@@ -65,6 +65,8 @@ pub struct WidgetView {
     pub open: bool,
     pub geometry: WidgetGeometry,
     pub settings: Value,
+    /// Pointer input passes through the window.
+    pub click_through: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -127,6 +129,7 @@ impl ManagerState {
             open: widget.open,
             geometry: widget.geometry,
             settings: widget.settings.clone(),
+            click_through: widget.click_through,
         }
     }
 
@@ -362,6 +365,7 @@ impl WidgetManager {
                 geometry: WidgetGeometry::sized(new.width, new.height, new.min_size),
                 min_size: new.min_size,
                 settings: new.settings,
+                click_through: false,
             };
             state.file.widgets.push(widget.clone());
             self.save(&mut state);
@@ -481,6 +485,53 @@ impl WidgetManager {
         self.host.push_config(&view);
         self.changed();
         Ok(view)
+    }
+
+    /// Turns click-through on or off for one widget and pushes it to its window.
+    pub fn set_click_through(&self, id: &str, enabled: bool) -> Result<WidgetView, String> {
+        let view = {
+            let mut state = self.lock();
+            let widget = state.file.get_mut(id).ok_or_else(|| unknown(id))?;
+            if widget.click_through == enabled {
+                return state.view_of(id);
+            }
+            widget.click_through = enabled;
+            self.save(&mut state);
+            state.view_of(id)?
+        };
+        self.host.push_config(&view);
+        self.changed();
+        Ok(view)
+    }
+
+    /// Makes every click-through widget interactive again; the way back for windows that no
+    /// longer take a right-click. Returns how many widgets changed.
+    pub fn clear_click_through(&self) -> usize {
+        let views = {
+            let mut state = self.lock();
+            let mut ids = Vec::new();
+            for widget in state.file.widgets.iter_mut().filter(|w| w.click_through) {
+                widget.click_through = false;
+                ids.push(widget.id.clone());
+            }
+            if ids.is_empty() {
+                return 0;
+            }
+            self.save(&mut state);
+            ids.iter()
+                .filter_map(|id| state.view_of(id).ok())
+                .collect::<Vec<_>>()
+        };
+        for view in &views {
+            self.host.push_config(view);
+        }
+        self.changed();
+        views.len()
+    }
+
+    /// Whether any widget, open or closed, is click-through.
+    pub fn any_click_through(&self) -> bool {
+        self.lock().file.widgets.iter().any(|w| w.click_through)
     }
 
     /// Updates a widget's own minimum size after creation (e.g. the UI
@@ -953,6 +1004,51 @@ mod tests {
                 }
             )
             .is_err());
+    }
+
+    #[test]
+    fn click_through_persists_reaches_the_window_and_is_cleared_in_one_step() {
+        let h = harness("click-through", FakeHost::default(), None);
+        let a = h.manager.add(new_widget(WidgetMode::Window)).unwrap();
+        let b = h.manager.add(new_widget(WidgetMode::AlwaysOnTop)).unwrap();
+        assert!(!a.click_through);
+        assert!(!h.manager.any_click_through());
+
+        let pushes = |id: &str| {
+            h.host
+                .log()
+                .iter()
+                .filter(|e| **e == format!("config:{id}"))
+                .count()
+        };
+        assert!(
+            h.manager
+                .set_click_through(&a.id, true)
+                .unwrap()
+                .click_through
+        );
+        assert_eq!(pushes(&a.id), 1);
+        // Setting the same value again neither saves nor pushes.
+        h.manager.set_click_through(&a.id, true).unwrap();
+        assert_eq!(pushes(&a.id), 1);
+        h.manager.set_click_through(&b.id, true).unwrap();
+        assert!(h.manager.any_click_through());
+        assert!(h.store.load().get(&a.id).unwrap().click_through);
+
+        let restarted = WidgetManager::new(
+            h.store.clone(),
+            Arc::new(FakeHost::default()),
+            Arc::new(FakeFeed::default()),
+        );
+        restarted.restore();
+        assert!(restarted.view(&a.id).unwrap().click_through);
+
+        assert_eq!(h.manager.clear_click_through(), 2);
+        assert_eq!(pushes(&a.id), 2);
+        assert!(!h.manager.any_click_through());
+        assert!(h.store.load().widgets.iter().all(|w| !w.click_through));
+        assert_eq!(h.manager.clear_click_through(), 0);
+        assert!(h.manager.set_click_through("missing", true).is_err());
     }
 
     #[test]

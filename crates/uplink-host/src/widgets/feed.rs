@@ -17,10 +17,11 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast;
-use uplink_proto::resources::{ResourceSnapshot, PILLAR as RESOURCES_PILLAR};
+use uplink_proto::resources::{Command, ReadCommand, ResourceSnapshot, PILLAR as RESOURCES_PILLAR};
 
 use super::seed::{fetch_seed, SeedSeries};
 use super::source::PillarSource;
+use crate::ipc::pillars::PillarReply;
 use crate::ipc::RouteMode;
 
 /// Widget update rate - the per-widget budget is defined at 1s.
@@ -66,11 +67,7 @@ impl WidgetFeed {
                     "fallback" => RouteMode::Fallback,
                     _ => return None,
                 };
-                let mut snapshot = message.get("data")?.get("Snapshot")?.clone();
-                if let Some(processes) = snapshot.get_mut("top_processes") {
-                    *processes = json!([]);
-                }
-                Some(Self::Snapshot { source, snapshot })
+                Self::snapshot(source, message.get("data")?)
             }
             "degraded" => Some(Self::Degraded {
                 reason: message.get("reason")?.as_str()?.to_string(),
@@ -80,6 +77,16 @@ impl WidgetFeed {
             }),
             _ => None,
         }
+    }
+
+    /// A snapshot frame from a pillar `Event` or `Response` payload, both shaped
+    /// `{ "Snapshot": { .. } }`, without the process list.
+    fn snapshot(source: RouteMode, data: &Value) -> Option<Self> {
+        let mut snapshot = data.get("Snapshot")?.clone();
+        if let Some(processes) = snapshot.get_mut("top_processes") {
+            *processes = json!([]);
+        }
+        Some(Self::Snapshot { source, snapshot })
     }
 }
 
@@ -218,6 +225,54 @@ impl WidgetFeedHub {
         });
     }
 
+    /// "Refresh now" from a widget: re-sends what the windows already have, then reads a
+    /// fresh snapshot. A broadcast whose subscription failed is reopened instead, and a
+    /// missing history seed is fetched again with the next snapshot. Does nothing while no
+    /// widget needs the feed. Returns whether a refresh was started.
+    pub fn request_refresh(&self) -> bool {
+        let mut state = lock(&self.state);
+        if !state.active {
+            return false;
+        }
+        for frame in state.replay() {
+            let _ = self.frames.send(frame);
+        }
+        if state.seed.is_none() {
+            state.seeding = false;
+        }
+        if state.subscription.is_none() {
+            self.start(&mut state);
+        } else {
+            self.start_read(state.epoch);
+        }
+        true
+    }
+
+    /// One snapshot read outside the periodic pushes, broadcast like a pushed frame unless
+    /// the broadcast stopped meanwhile.
+    fn start_read(&self, epoch: u64) {
+        let Ok(command) = serde_json::to_value(Command::Read(ReadCommand::Snapshot)) else {
+            return;
+        };
+        let source = Arc::clone(&self.source);
+        let state = Arc::clone(&self.state);
+        let frames = self.frames.clone();
+        self.runtime.spawn(async move {
+            let feed = match source.request(RESOURCES_PILLAR, command).await {
+                Ok(PillarReply::Ok { source, data }) => WidgetFeed::snapshot(source, &data),
+                Ok(PillarReply::Degraded { .. }) | Err(_) => None,
+            };
+            let Some(feed) = feed else {
+                return;
+            };
+            let mut state = lock(&state);
+            if state.active && state.epoch == epoch {
+                state.latest = Some(feed.clone());
+                let _ = frames.send(feed);
+            }
+        });
+    }
+
     fn start(&self, state: &mut HubState) {
         // No resource is held for the process list: no widget shows it.
         let topic = json!({
@@ -274,6 +329,8 @@ impl SnapshotFeed for WidgetFeedHub {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use async_trait::async_trait;
 
     use crate::ipc::pillars::{PillarError, PillarMessage, PillarReply};
@@ -382,21 +439,32 @@ mod tests {
 
     #[derive(Default)]
     struct FakeSource {
-        fail: bool,
+        fail: AtomicBool,
+        /// Answer to a snapshot read; history reads are always degraded.
+        snapshot: Option<Value>,
         subscribed: Mutex<Vec<(String, Value)>>,
         unsubscribed: Mutex<Vec<u64>>,
     }
 
     #[async_trait]
     impl PillarSource for FakeSource {
-        async fn request(&self, _: &str, _: Value) -> Result<PillarReply, PillarError> {
-            Ok(PillarReply::Degraded {
-                reason: "no history".into(),
-            })
+        async fn request(&self, _: &str, command: Value) -> Result<PillarReply, PillarError> {
+            let read = serde_json::from_value::<Command>(command).ok();
+            match (&self.snapshot, read) {
+                (Some(snapshot), Some(Command::Read(ReadCommand::Snapshot))) => {
+                    Ok(PillarReply::Ok {
+                        source: RouteMode::Agent,
+                        data: json!({ "Snapshot": snapshot }),
+                    })
+                }
+                _ => Ok(PillarReply::Degraded {
+                    reason: "no history".into(),
+                }),
+            }
         }
 
         fn subscribe(&self, owner: &str, _: &str, topic: Value) -> Result<u64, PillarError> {
-            if self.fail {
+            if self.fail.load(Ordering::Relaxed) {
                 return Err(PillarError::NotConnected);
             }
             self.subscribed
@@ -472,7 +540,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_subscription_surfaces_as_an_error_frame() {
         let source = Arc::new(FakeSource {
-            fail: true,
+            fail: AtomicBool::new(true),
             ..FakeSource::default()
         });
         let hub = WidgetFeedHub::new(source, Handle::current());
@@ -482,5 +550,53 @@ mod tests {
             [WidgetFeed::Error { .. }]
         ));
         assert!(!hub.owns(7));
+    }
+
+    fn ts_of(feed: &WidgetFeed) -> Option<i64> {
+        match feed {
+            WidgetFeed::Snapshot { snapshot, .. } => snapshot["ts_unix_ms"].as_i64(),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_replays_the_latest_frame_then_broadcasts_a_fresh_read() {
+        let source = Arc::new(FakeSource {
+            snapshot: Some(json!({ "ts_unix_ms": 9, "top_processes": [{ "pid": 1 }] })),
+            ..FakeSource::default()
+        });
+        let hub = WidgetFeedHub::new(source, Handle::current());
+        assert!(!hub.request_refresh(), "nothing to refresh while inactive");
+
+        hub.set_active(true);
+        assert!(hub.ingest(7, &snapshot_message(1)));
+        let (_, mut frames) = hub.subscribe();
+        assert!(hub.request_refresh());
+
+        let replayed = frames.recv().await.unwrap();
+        assert_eq!(ts_of(&replayed), Some(1));
+        let fresh = frames.recv().await.unwrap();
+        assert_eq!(ts_of(&fresh), Some(9));
+        assert!(matches!(
+            &fresh,
+            WidgetFeed::Snapshot { snapshot, .. } if snapshot["top_processes"] == json!([])
+        ));
+        assert_eq!(hub.replay().last().and_then(ts_of), Some(9));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_reopens_a_failed_subscription() {
+        let source = Arc::new(FakeSource {
+            fail: AtomicBool::new(true),
+            ..FakeSource::default()
+        });
+        let hub = WidgetFeedHub::new(source.clone(), Handle::current());
+        hub.set_active(true);
+        assert!(!hub.owns(7));
+
+        source.fail.store(false, Ordering::Relaxed);
+        assert!(hub.request_refresh());
+        assert!(hub.owns(7));
+        assert_eq!(source.subscribed.lock().unwrap().len(), 1);
     }
 }

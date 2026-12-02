@@ -222,6 +222,7 @@ fn menu_inputs(ctx: &AppCtx) -> MenuInputs {
         collectors_degraded: degraded,
         unread: unread(ctx),
         widgets,
+        click_through: ctx.widgets.manager().any_click_through(),
     }
 }
 

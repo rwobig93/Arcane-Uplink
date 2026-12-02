@@ -4,6 +4,7 @@ pub mod badge;
 pub mod bar;
 pub mod chart;
 pub mod combobox;
+pub mod context_area;
 pub mod context_menu;
 pub mod disclosure;
 pub mod empty_state;

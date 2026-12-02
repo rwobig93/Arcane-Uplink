@@ -321,6 +321,9 @@ impl App {
             Message::WindowOpened(id) => self.on_window_opened(id),
             Message::WindowClosed(id) => self.on_window_closed(id),
             Message::CloseRequested(id) => self.on_close_requested(id),
+            Message::WidgetWindow(widgets::Message::Menu(request)) => {
+                self.widgets.on_menu(request, &self.ctx)
+            }
             Message::WidgetWindow(message) => self
                 .widgets
                 .update(message, &mut self.ctx)

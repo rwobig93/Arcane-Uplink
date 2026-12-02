@@ -48,6 +48,7 @@ pub enum Message {
     Add,
     SetOpen(String, bool),
     SetMode(String, WidgetMode),
+    SetClickThrough(String, bool),
     Remove(String),
     KeepOpen(bool),
     /// Expands or collapses a widget's tile editor.
@@ -137,6 +138,14 @@ impl State {
                     let result = ctx.widgets.manager().set_mode(&id, mode).map(|_| ());
                     self.finish(result, ctx);
                 }
+            }
+            Message::SetClickThrough(id, enabled) => {
+                let result = ctx
+                    .widgets
+                    .manager()
+                    .set_click_through(&id, enabled)
+                    .map(|_| ());
+                self.finish(result, ctx);
             }
             Message::Remove(id) => {
                 self.expanded.remove(&id);
@@ -429,6 +438,20 @@ mod tests {
         let _ = state.update(Message::PickMode(WidgetMode::Window), &mut ctx);
         let _ = state.update(Message::PickMode(WidgetMode::OnDesktop), &mut ctx);
         assert_eq!(state.add_mode, WidgetMode::Window);
+    }
+
+    #[test]
+    fn the_click_through_toggle_is_stored_by_the_manager() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "click-through");
+        let _ = state.update(Message::Add, &mut ctx);
+        let id = state.overview.widgets[0].id.clone();
+        let _ = state.update(Message::SetClickThrough(id.clone(), true), &mut ctx);
+        assert!(state.overview.widgets[0].click_through);
+        assert!(ctx.widgets.manager().any_click_through());
+        let _ = state.update(Message::SetClickThrough(id, false), &mut ctx);
+        assert!(!state.overview.widgets[0].click_through);
+        assert_eq!(state.error, None);
     }
 
     #[test]

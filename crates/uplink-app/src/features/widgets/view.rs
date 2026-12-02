@@ -195,6 +195,7 @@ fn widget_item<'a>(
         .spacing(10)
         .align_y(Alignment::Start),
     );
+    item = item.push(click_through_toggle(widget, p));
     if let Some(editor) = tile_editor(state, widget, ctx) {
         item = item.push(editor);
     }
@@ -203,6 +204,25 @@ fn widget_item<'a>(
         .width(Length::Fill)
         .style(p.fill(p.raised, 10.0))
         .into()
+}
+
+/// Click-through is also undone here, because the widget itself no longer takes a right-click.
+fn click_through_toggle<'a>(widget: &WidgetView, p: Palette) -> Element<'a, Message> {
+    let id = widget.id.clone();
+    column![
+        toggler(widget.click_through)
+            .label("Let clicks pass through to windows below")
+            .size(18)
+            .text_size(13)
+            .style(p.toggler())
+            .on_toggle(move |enabled| Message::SetClickThrough(id.clone(), enabled)),
+        hint(
+            "Click-through. Right-click stops working on the widget while this is on",
+            p
+        ),
+    ]
+    .spacing(4)
+    .into()
 }
 
 fn tile_editor<'a>(

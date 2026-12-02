@@ -34,6 +34,16 @@ pub fn feature_unsupported(feature: &str) -> String {
     format!("This version of the service does not provide {feature}. Update the service.")
 }
 
+/// Display name of a widget window mode, on the Widgets page and in a widget's menu.
+pub fn widget_mode_label(mode: uplink_host::widgets::WidgetMode) -> &'static str {
+    use uplink_host::widgets::WidgetMode;
+    match mode {
+        WidgetMode::Window => "Window",
+        WidgetMode::AlwaysOnTop => "Always on top",
+        WidgetMode::OnDesktop => "On desktop",
+    }
+}
+
 /// Display names for the event importance levels. Stored and wire values keep
 /// their `Log`, `Event` and `Alert` names.
 pub struct CriticalityLabels;
