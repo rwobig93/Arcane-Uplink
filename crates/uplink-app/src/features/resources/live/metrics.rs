@@ -25,9 +25,21 @@ pub fn selected_disk<'a>(
         Some(mount) => snapshot
             .disks
             .iter()
-            .find(|disk| disk.mount_point.as_deref() == Some(mount)),
+            .find(|disk| disk.mount_point.as_deref() == Some(mount))
+            .or_else(|| legacy_disk_by_label(snapshot, mount)),
         None => snapshot.disks.iter().find(|disk| disk.is_system),
     }
+}
+
+/// A stored `overview_disk` written before disks were keyed by mount point holds the volume
+/// label. It still selects a disk when exactly one disk carries that label.
+pub fn legacy_disk_by_label<'a>(
+    snapshot: &'a ResourceSnapshot,
+    label: &str,
+) -> Option<&'a DiskStats> {
+    let mut matching = snapshot.disks.iter().filter(|disk| disk.name == label);
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
 }
 
 /// I/O busy share of the selected disk (not how full it is).
@@ -35,23 +47,25 @@ pub fn disk_busy_percent(snapshot: &ResourceSnapshot, overview_disk: Option<&str
     selected_disk(snapshot, overview_disk)?.busy_pct
 }
 
-/// Stored `DiskBusyPct` series of the selected disk, keyed by `DiskStats::name`. Only returned
-/// when that name is non-empty and unique among the snapshot's disks; a shared or empty key
-/// would seed the gauge from another disk's history.
+/// Stored `DiskBusyPct` series of the selected disk, keyed by `DiskStats::series_instance`
+/// (mount point on Windows, device name elsewhere). Only returned when that key is non-empty and
+/// unique among the snapshot's disks; a shared or empty key would seed the gauge from another
+/// disk's history.
 pub fn disk_busy_series_key(
     snapshot: &ResourceSnapshot,
     overview_disk: Option<&str>,
 ) -> Option<SeriesKey> {
     let disk = selected_disk(snapshot, overview_disk)?;
-    if disk.name.is_empty() {
+    let instance = disk.series_instance();
+    if instance.is_empty() {
         return None;
     }
     let sharing = snapshot
         .disks
         .iter()
-        .filter(|candidate| candidate.name == disk.name)
+        .filter(|candidate| candidate.series_instance() == instance)
         .count();
-    (sharing == 1).then(|| SeriesKey::new(ResourceMetric::DiskBusyPct, Some(disk.name.clone())))
+    (sharing == 1).then(|| SeriesKey::new(ResourceMetric::DiskBusyPct, Some(instance.to_owned())))
 }
 
 /// The interface carrying the default route.
@@ -238,6 +252,34 @@ pub(crate) mod tests {
         let mut s = snapshot();
         s.disks = vec![disk("data", "/data", false), disk("os", "/", true)];
         assert_eq!(selected_disk(&s, None).unwrap().name, "os");
+    }
+
+    #[test]
+    fn a_legacy_label_still_selects_a_unique_disk() {
+        let mut s = snapshot();
+        s.disks = vec![disk("Data", "D:\\", false), disk("Twin", "E:\\", false)];
+        assert_eq!(selected_disk(&s, Some("Data")).unwrap().name, "Data");
+        s.disks.push(disk("Twin", "F:\\", false));
+        assert!(selected_disk(&s, Some("Twin")).is_none());
+        assert_eq!(
+            selected_disk(&s, Some("E:\\"))
+                .unwrap()
+                .mount_point
+                .as_deref(),
+            Some("E:\\")
+        );
+    }
+
+    #[test]
+    fn busy_series_is_keyed_by_mount_point_even_with_duplicate_or_empty_labels() {
+        let mut s = snapshot();
+        s.disks = vec![disk("", "C:\\", true), disk("", "D:\\", false)];
+        let key = disk_busy_series_key(&s, Some("D:\\")).unwrap();
+        assert_eq!(key.instance.as_deref(), Some("D:\\"));
+        assert_eq!(
+            disk_busy_series_key(&s, None).unwrap().instance.as_deref(),
+            Some("C:\\")
+        );
     }
 
     #[test]

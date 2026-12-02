@@ -184,13 +184,7 @@ pub fn selected_disk<'a>(
     snapshot: &'a ResourceSnapshot,
     overview_disk: Option<&str>,
 ) -> Option<&'a DiskStats> {
-    match overview_disk {
-        Some(mount) => snapshot
-            .disks
-            .iter()
-            .find(|disk| disk.mount_point.as_deref() == Some(mount)),
-        None => snapshot.disks.iter().find(|disk| disk.is_system),
-    }
+    crate::features::resources::live::metrics::selected_disk(snapshot, overview_disk)
 }
 
 /// I/O busy share of the selected disk (not how full it is).

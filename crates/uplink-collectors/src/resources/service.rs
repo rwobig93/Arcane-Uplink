@@ -12,6 +12,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
@@ -49,22 +50,7 @@ pub fn build_parts(
     sampler: Box<dyn ResourceSampler + 'static>,
     collector_name: &'static str,
 ) -> Result<PillarParts<Command, Topic>, BuildError> {
-    let runtime = Arc::new_cyclic(|weak| ResourceRuntime {
-        self_weak: weak.clone(),
-        name: collector_name,
-        privilege_mode: ctx.privilege_mode,
-        sampler: Mutex::new(sampler),
-        metrics,
-        alerts: ctx.alerts.clone(),
-        settings: ctx.settings.clone(),
-        latest: watch::channel(None).0,
-        health: RwLock::new(CollectorHealth::Unavailable {
-            reason: "not started".into(),
-        }),
-        running: AtomicBool::new(false),
-        task: Mutex::new(None),
-        process_subscribers: AtomicUsize::new(0),
-    });
+    let runtime = ResourceRuntime::new(ctx, metrics, sampler, collector_name);
     Ok(PillarParts::new(RuntimeBackend(runtime.clone())).with_collector(runtime))
 }
 
@@ -83,6 +69,8 @@ struct ResourceRuntime {
     alerts: AlertSink,
     settings: Arc<dyn SettingsStore>,
     latest: watch::Sender<Option<Arc<ResourceSnapshot>>>,
+    /// When `latest` was sampled and whether it carries `top_processes`.
+    latest_meta: Mutex<Option<LatestMeta>>,
     health: RwLock<CollectorHealth>,
     running: AtomicBool,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -93,6 +81,20 @@ struct ResourceRuntime {
     /// it discards - unless another subscriber still wants it, since the
     /// loop and its cached [`Self::latest`] snapshot are shared.
     process_subscribers: AtomicUsize,
+}
+
+#[derive(Clone, Copy)]
+struct LatestMeta {
+    sampled_at: Instant,
+    with_processes: bool,
+}
+
+impl LatestMeta {
+    /// A one-off read may reuse the cached snapshot only while it is younger
+    /// than the sample interval and already carries the process table.
+    fn serves_read(&self, interval: Duration) -> bool {
+        self.with_processes && self.sampled_at.elapsed() < interval
+    }
 }
 
 /// Registers demand for `top_processes` in the shared sampling loop for as
@@ -107,6 +109,31 @@ impl Drop for ProcessDemandGuard {
 }
 
 impl ResourceRuntime {
+    fn new(
+        ctx: &PillarBuildContext,
+        metrics: Arc<dyn MetricSink>,
+        sampler: Box<dyn ResourceSampler + 'static>,
+        name: &'static str,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
+            name,
+            privilege_mode: ctx.privilege_mode,
+            sampler: Mutex::new(sampler),
+            metrics,
+            alerts: ctx.alerts.clone(),
+            settings: ctx.settings.clone(),
+            latest: watch::channel(None).0,
+            latest_meta: Mutex::new(None),
+            health: RwLock::new(CollectorHealth::Unavailable {
+                reason: "not started".into(),
+            }),
+            running: AtomicBool::new(false),
+            task: Mutex::new(None),
+            process_subscribers: AtomicUsize::new(0),
+        })
+    }
+
     fn settings_key(&self) -> String {
         settings_key(PILLAR, "settings")
     }
@@ -182,7 +209,11 @@ impl ResourceRuntime {
             },
         });
         let snapshot = Arc::new(snapshot);
-        let _ = self.latest.send(Some(snapshot.clone()));
+        *self.latest_meta.lock() = Some(LatestMeta {
+            sampled_at: Instant::now(),
+            with_processes: gather_processes,
+        });
+        let _ = self.latest.send_replace(Some(snapshot.clone()));
         Some(snapshot)
     }
 
@@ -318,21 +349,21 @@ impl PillarBackend for RuntimeBackend {
         let runtime = &self.0;
         match command {
             Command::Read(ReadCommand::Snapshot) => {
-                let cached = runtime.latest.borrow().clone();
+                let settings = runtime.load_settings().await;
+                let interval = Duration::from_millis(settings.sample_interval_ms as u64);
+                let meta = *runtime.latest_meta.lock();
+                let cached = meta
+                    .filter(|meta| meta.serves_read(interval))
+                    .and_then(|_| runtime.latest.borrow().clone());
                 let snapshot = match cached {
                     Some(snapshot) => snapshot,
                     // An explicit one-off read always gets the full snapshot -
                     // only the background loop feeding subscribers is demand
-                    // gated (see `wants_processes`).
-                    None => runtime
-                        .sample_once(runtime.load_settings().await, true)
-                        .await
-                        .ok_or_else(|| {
-                            RemoteError::new(
-                                ErrorCode::Internal,
-                                "no resource snapshot available yet",
-                            )
-                        })?,
+                    // gated (see `wants_processes`). The result is cached for
+                    // the next read within the interval.
+                    None => runtime.sample_once(settings, true).await.ok_or_else(|| {
+                        RemoteError::new(ErrorCode::Internal, "no resource snapshot available yet")
+                    })?,
                 };
                 Ok(Response::Snapshot(Box::new((*snapshot).clone())))
             }
@@ -456,4 +487,156 @@ fn platform_sampler(
     _ctx: &PillarBuildContext,
 ) -> Result<(Box<dyn ResourceSampler>, &'static str), BuildError> {
     Err(BuildError::UnsupportedPlatform)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    use uplink_proto::query::{HistoryQuery, SeriesPoint};
+    use uplink_proto::resources::{
+        CpuStats, MemoryStats, ProcessSort, ProcessStats, ResourceCapabilities, SeriesDescriptor,
+        SeriesKey, SystemStats,
+    };
+
+    use crate::error::{PersistError, SourceError};
+    use crate::resources::common::MetricSample;
+
+    struct CountingSampler(Arc<AtomicU32>);
+
+    impl ResourceSampler for CountingSampler {
+        fn capabilities(&self) -> ResourceCapabilities {
+            ResourceCapabilities::default()
+        }
+
+        fn sample(
+            &mut self,
+            _settings: &ResourceSettings,
+            _gather_processes: bool,
+        ) -> Result<ResourceSnapshot, SourceError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ResourceSnapshot {
+                ts_unix_ms: 0,
+                cpu: CpuStats {
+                    total_pct: 1.0,
+                    per_core_pct: vec![],
+                    frequency_mhz: None,
+                },
+                memory: MemoryStats::default(),
+                disks: vec![],
+                interfaces: vec![],
+                gpus: vec![],
+                top_processes: vec![],
+                system: SystemStats {
+                    uptime_secs: 1,
+                    load_average: None,
+                },
+                pressure: None,
+                temperatures: vec![],
+                capabilities: ResourceCapabilities::default(),
+            })
+        }
+
+        fn processes(
+            &mut self,
+            _sort: ProcessSort,
+            _limit: u32,
+        ) -> Result<Vec<ProcessStats>, SourceError> {
+            Ok(vec![])
+        }
+    }
+
+    struct NullSink;
+
+    #[async_trait]
+    impl MetricSink for NullSink {
+        async fn record(&self, _samples: Vec<MetricSample>) -> Result<(), PersistError> {
+            Ok(())
+        }
+
+        async fn list_series(&self) -> Result<Vec<SeriesDescriptor>, PersistError> {
+            Ok(vec![])
+        }
+
+        async fn history(
+            &self,
+            _key: &SeriesKey,
+            _query: HistoryQuery,
+        ) -> Result<Vec<SeriesPoint>, PersistError> {
+            Ok(vec![])
+        }
+    }
+
+    fn runtime(calls: &Arc<AtomicU32>) -> Arc<ResourceRuntime> {
+        let ctx = PillarBuildContext::in_memory(PrivilegeMode::Privileged);
+        ResourceRuntime::new(
+            &ctx,
+            Arc::new(NullSink),
+            Box::new(CountingSampler(calls.clone())),
+            "resources.test",
+        )
+    }
+
+    #[tokio::test]
+    async fn a_sample_is_cached_without_any_subscriber() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let runtime = runtime(&calls);
+        assert!(runtime.latest.borrow().is_none());
+
+        let settings = runtime.load_settings().await;
+        runtime.sample_once(settings, true).await.expect("sampled");
+
+        assert!(runtime.latest.borrow().is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn read_snapshot_serves_the_cache_until_the_interval_passes() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let runtime = runtime(&calls);
+        let backend = RuntimeBackend(runtime.clone());
+        let ctx = BackendContext::in_process();
+        // The first read starts the background loop (whose own tick gathers no
+        // processes) and samples once itself; the sample interval is far longer
+        // than this test, so every later read must come from the cache.
+        backend
+            .handle(Command::Read(ReadCommand::Snapshot), &ctx)
+            .await
+            .expect("snapshot");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        backend
+            .handle(Command::Read(ReadCommand::Snapshot), &ctx)
+            .await
+            .expect("snapshot");
+        let baseline = calls.load(Ordering::SeqCst);
+
+        for _ in 0..3 {
+            backend
+                .handle(Command::Read(ReadCommand::Snapshot), &ctx)
+                .await
+                .expect("snapshot");
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            baseline,
+            "fresh reads must not sample"
+        );
+    }
+
+    #[test]
+    fn a_cached_snapshot_serves_reads_only_when_fresh_and_complete() {
+        let interval = Duration::from_secs(60);
+        let fresh = LatestMeta {
+            sampled_at: Instant::now(),
+            with_processes: true,
+        };
+        assert!(fresh.serves_read(interval));
+        assert!(!LatestMeta {
+            with_processes: false,
+            ..fresh
+        }
+        .serves_read(interval));
+        assert!(!fresh.serves_read(Duration::ZERO));
+    }
 }

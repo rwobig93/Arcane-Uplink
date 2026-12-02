@@ -98,6 +98,24 @@ pub fn disk_choices(disks: &[DiskStats], selected: Option<&str>) -> Vec<DiskChoi
     choices
 }
 
+/// The mount point to store in place of a legacy volume-label `overview_disk`, when the stored
+/// value matches no mount point but names exactly one disk that has one.
+fn legacy_overview_disk_mount(disks: &[DiskStats], stored: Option<&str>) -> Option<String> {
+    let stored = stored?;
+    if disks
+        .iter()
+        .any(|disk| disk.mount_point.as_deref() == Some(stored))
+    {
+        return None;
+    }
+    let mut by_label = disks.iter().filter(|disk| disk.name == stored);
+    let first = by_label.next()?;
+    if by_label.next().is_some() {
+        return None;
+    }
+    first.mount_point.clone().filter(|mount| !mount.is_empty())
+}
+
 fn format_mbps(bps: u64) -> String {
     format!("{} Mbps", format_mbps_number(bps as f64 / BPS_PER_MBPS))
 }
@@ -137,6 +155,12 @@ impl State {
                 match result {
                     Ok(loaded) => {
                         let (hardware, settings) = *loaded;
+                        if let Some(mount) = legacy_overview_disk_mount(
+                            &hardware.disks,
+                            ctx.ui.overview_disk.as_deref(),
+                        ) {
+                            ctx.update_config(|c| c.overview_disk = Some(mount));
+                        }
                         self.hardware = Some(hardware);
                         self.settings = Some(settings);
                         self.unavailable = None;
@@ -413,6 +437,22 @@ mod tests {
             labels,
             ["System disk (default)", "C:\\ (C:) - system disk", "D:"]
         );
+    }
+
+    #[test]
+    fn a_legacy_label_is_rewritten_to_its_mount_point() {
+        let disks = [
+            disk("Data", Some("D:\\"), false),
+            disk("Twin", Some("E:\\"), false),
+            disk("Twin", Some("F:\\"), false),
+        ];
+        assert_eq!(
+            legacy_overview_disk_mount(&disks, Some("Data")).as_deref(),
+            Some("D:\\")
+        );
+        assert_eq!(legacy_overview_disk_mount(&disks, Some("D:\\")), None);
+        assert_eq!(legacy_overview_disk_mount(&disks, Some("Twin")), None);
+        assert_eq!(legacy_overview_disk_mount(&disks, None), None);
     }
 
     #[test]

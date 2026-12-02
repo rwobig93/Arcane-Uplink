@@ -211,17 +211,24 @@ impl ResourceSampler for WindowsResourceSampler {
         let disk_busy = self.disk_busy_pct();
         let mut disks = Vec::new();
         for disk in self.disks.list() {
-            let name = disk.name().to_string_lossy().to_string();
             let usage = disk.usage();
-            let read_bps = self
-                .disk_rates
-                .update((name.clone(), "r"), usage.total_read_bytes, ts);
+            // Rates and stored series are keyed by mount point: the volume
+            // label can be empty or shared, the drive letter cannot.
+            let mount_point = disk.mount_point().to_string_lossy().to_string();
+            let read_bps =
+                self.disk_rates
+                    .update((mount_point.clone(), "r"), usage.total_read_bytes, ts);
             let write_bps =
                 self.disk_rates
-                    .update((name.clone(), "w"), usage.total_written_bytes, ts);
-            // Correlated on the mount point, NOT on `name`: sysinfo's Windows
-            // disk name is the volume label, which PDH knows nothing about.
-            let mount_point = disk.mount_point().to_string_lossy().to_string();
+                    .update((mount_point.clone(), "w"), usage.total_written_bytes, ts);
+            let label = disk.name().to_string_lossy().to_string();
+            let name = if label.is_empty() {
+                mount_point.clone()
+            } else {
+                label
+            };
+            // PDH correlates on the mount point too: sysinfo's Windows disk
+            // name is the volume label, which PDH knows nothing about.
             let busy_pct = logical_disk_instance(&mount_point)
                 .and_then(|instance| disk_busy.get(&instance).copied());
             disks.push(DiskStats {
@@ -238,8 +245,9 @@ impl ResourceSampler for WindowsResourceSampler {
         }
         mark_system_disk(&mut disks, self.system_drive.as_deref());
         {
-            let live: std::collections::HashSet<_> = disks.iter().map(|d| d.name.clone()).collect();
-            self.disk_rates.retain(|(name, _)| live.contains(name));
+            let live: std::collections::HashSet<_> =
+                disks.iter().filter_map(|d| d.mount_point.clone()).collect();
+            self.disk_rates.retain(|(mount, _)| live.contains(mount));
         }
 
         let mut interfaces = Vec::new();

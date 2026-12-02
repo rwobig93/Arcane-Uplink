@@ -317,6 +317,24 @@ pub struct DiskStats {
     pub is_system: bool,
 }
 
+impl DiskStats {
+    /// Instance part of this disk's stored series keys. Windows volumes are
+    /// keyed by drive mount point (`C:\`) because their `name` is the volume
+    /// label, which can be empty or shared by several volumes; every other
+    /// platform keys by `name` (the device).
+    pub fn series_instance(&self) -> &str {
+        match self.mount_point.as_deref() {
+            Some(mount) if is_drive_mount(mount) => mount,
+            _ => &self.name,
+        }
+    }
+}
+
+fn is_drive_mount(mount: &str) -> bool {
+    let bytes = mount.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SmartHealth {
     Passed,
@@ -696,6 +714,29 @@ mod tests {
                 include_processes: true,
             }
         );
+    }
+
+    fn disk_with(name: &str, mount: Option<&str>) -> DiskStats {
+        DiskStats {
+            name: name.into(),
+            mount_point: mount.map(Into::into),
+            total_bytes: 0,
+            used_bytes: 0,
+            read_bps: None,
+            write_bps: None,
+            smart: None,
+            busy_pct: None,
+            is_system: false,
+        }
+    }
+
+    #[test]
+    fn disk_series_instance_is_the_mount_point_on_windows_and_the_name_elsewhere() {
+        assert_eq!(disk_with("", Some("C:\\")).series_instance(), "C:\\");
+        assert_eq!(disk_with("Data", Some("D:\\")).series_instance(), "D:\\");
+        assert_eq!(disk_with("Data", Some("E:\\")).series_instance(), "E:\\");
+        assert_eq!(disk_with("sda", Some("/")).series_instance(), "sda");
+        assert_eq!(disk_with("sdb", None).series_instance(), "sdb");
     }
 
     #[test]

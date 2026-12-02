@@ -77,7 +77,7 @@ pub fn metric_samples(snapshot: &ResourceSnapshot) -> Vec<MetricSample> {
         snapshot.memory.swap_used_bytes as f64,
     );
     for disk in &snapshot.disks {
-        let name = Some(disk.name.clone());
+        let name = Some(disk.series_instance().to_owned());
         push(
             ResourceMetric::DiskUsedBytes,
             name.clone(),
