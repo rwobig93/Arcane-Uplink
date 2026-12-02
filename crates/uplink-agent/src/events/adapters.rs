@@ -32,14 +32,14 @@ pub fn from_alert_record(record: &AlertRecord) -> Option<EventDraft> {
     let draft = EventDraft::new(
         EventKind::AlertFired,
         record.fired_unix_ms,
-        format!("Alert fired: {}", record.rule_id),
+        alert_title(&record.rule_id),
         record.context.summary.clone(),
     )
     .with_source_ref(SourceRef::Alert {
         alert_id: record.id,
     })
     .with_dedup_key(format!("alert:{}", record.id))
-    .with_field(extra_key::RULE_ID, record.rule_id.clone())
+    .with_field(field::RULE_ID, record.rule_id.clone())
     .with_field(field::SEVERITY, format!("{:?}", record.severity))
     .with_field(field::STATE, format!("{:?}", record.state));
     Some(
@@ -48,23 +48,24 @@ pub fn from_alert_record(record: &AlertRecord) -> Option<EventDraft> {
             .details
             .iter()
             .fold(draft, |draft, (key, value)| {
-                draft.with_field(format!("{DETAIL_PREFIX}{key}"), value.clone())
+                // The prefix keeps a rule's own keys from shadowing the shared
+                // [`field`] keys.
+                draft.with_field(format!("{}{key}", field::DETAIL_PREFIX), value.clone())
             }),
     )
 }
 
-/// Prefix for alert context entries, so a rule's own keys cannot shadow the
-/// shared [`field`] keys.
-const DETAIL_PREFIX: &str = "detail.";
+/// Title of an alert event; the hub swaps in the rule name once it is known.
+pub(super) fn alert_title(rule: &str) -> String {
+    format!("Alert: {rule}")
+}
 
-/// Keys with no shared constant in [`field`].
-pub(super) mod extra_key {
-    pub const RULE_ID: &str = "rule_id";
-    pub const WAS: &str = "was";
-    pub const NOW: &str = "now";
-    pub const VERSION: &str = "version";
-    pub const CURRENT_VERSION: &str = "current_version";
-    pub const NOTES: &str = "notes";
+pub(super) fn target_down_title(target: &str) -> String {
+    format!("Target down: {target}")
+}
+
+pub(super) fn target_down_summary(target: &str) -> String {
+    format!("{target} stopped responding")
 }
 
 fn from_install(event: &InstallEvent) -> Option<EventDraft> {
@@ -237,7 +238,7 @@ fn throughput_draft(
         ts_unix_ms,
         "High network throughput",
         format!(
-            "{} at {observed} Mb/s (threshold {threshold} Mb/s)",
+            "{} at {observed} Mbps (threshold {threshold} Mbps)",
             app.display_name
         ),
     )
@@ -257,10 +258,9 @@ fn throughput_draft(
         },
     );
     if let Some(path) = &app.exe_path {
-        draft = draft.with_field(field::EXE_PATH, path.clone());
-        if !app.app_identity_id.starts_with("unresolved") {
-            draft = draft.with_path(path.clone());
-        }
+        draft = draft
+            .with_field(field::EXE_PATH, path.clone())
+            .with_path(path.clone());
     }
     if let Some(pid) = app.pid {
         draft = draft.with_field(field::PID, pid.to_string());
@@ -321,10 +321,9 @@ fn from_network(event: &ActivityEvent) -> Option<EventDraft> {
         .with_field(field::REMOTE_PORT, remote.port.to_string())
         .with_field(field::SERVICES, app.services.join(", "));
     if let Some(path) = &app.exe_path {
-        draft = draft.with_field(field::EXE_PATH, path.clone());
-        if !app.app_identity_id.starts_with("unresolved") {
-            draft = draft.with_path(path.clone());
-        }
+        draft = draft
+            .with_field(field::EXE_PATH, path.clone())
+            .with_path(path.clone());
     }
     if let Some(pid) = app.pid {
         draft = draft.with_field(field::PID, pid.to_string());
@@ -374,8 +373,8 @@ fn from_reachability(event: &ReachabilityEvent) -> Option<EventDraft> {
         EventDraft::new(
             EventKind::ReachabilityIncident,
             *ts_unix_ms,
-            format!("Endpoint down: {target_id}"),
-            format!("{target_id} stopped responding"),
+            target_down_title(target_id),
+            target_down_summary(target_id),
         )
         .with_field(field::TARGET, target_id.clone())
         .with_field(
@@ -403,8 +402,8 @@ fn from_host_change(change: &HostChange) -> Option<EventDraft> {
             EventKind::DeviceRemoved,
             device,
             *ts_unix_ms,
-            "Device removed",
-            "was removed",
+            "Device disconnected",
+            "was disconnected",
         )),
         HostChange::HardwareChanged {
             class,
@@ -434,8 +433,8 @@ fn from_host_change(change: &HostChange) -> Option<EventDraft> {
             ));
             if let (Some(before), Some(after)) = (before, after) {
                 draft = draft
-                    .with_field(extra_key::WAS, before.name.clone())
-                    .with_field(extra_key::NOW, after.name.clone());
+                    .with_field(field::WAS, before.name.clone())
+                    .with_field(field::NOW, after.name.clone());
             }
             Some(draft)
         }
@@ -706,9 +705,9 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_network_apps_have_no_path() {
+    fn network_apps_without_an_executable_have_no_path() {
         let mut app = app();
-        app.app_identity_id = "unresolved:pid=7".into();
+        app.exe_path = None;
         let draft = from_network(&ActivityEvent::NewAppConnection {
             app,
             remote: remote(),
@@ -717,7 +716,7 @@ mod tests {
         })
         .expect("draft");
         assert_eq!(draft.path, None);
-        assert_eq!(field_value(&draft, field::EXE_PATH), Some("/usr/bin/curl"));
+        assert_eq!(field_value(&draft, field::EXE_PATH), None);
     }
 
     #[test]
@@ -840,7 +839,7 @@ mod tests {
         let draft = from_alert_input(&crossing(ThresholdSource::EventWatch, true)).expect("draft");
         assert_eq!(draft.kind, EventKind::NetworkThroughput);
         assert_eq!(draft.title, "High network throughput");
-        assert_eq!(draft.summary, "Curl at 560.0 Mb/s (threshold 500.0 Mb/s)");
+        assert_eq!(draft.summary, "Curl at 560.0 Mbps (threshold 500.0 Mbps)");
         assert_eq!(draft.dedup_key.as_deref(), Some("thr:app-1"));
         assert_eq!(
             draft.source_ref,
@@ -881,6 +880,8 @@ mod tests {
         let draft = from_alert_input(&down).expect("draft");
         assert_eq!(draft.kind, EventKind::ReachabilityIncident);
         assert_eq!(draft.dedup_key.as_deref(), Some("reach:gw"));
+        assert_eq!(draft.title, "Target down: gw");
+        assert_eq!(draft.summary, "gw stopped responding");
         let recovered = AlertInput::Reachability(ReachabilityEvent::EndpointRecovered {
             target_id: "gw".into(),
             down_for_ms: 5,
@@ -893,6 +894,7 @@ mod tests {
     fn user_alerts_map_to_alert_fired_and_builtin_ones_do_not() {
         let draft = from_alert_record(&record("cpu-hot")).expect("draft");
         assert_eq!(draft.kind, EventKind::AlertFired);
+        assert_eq!(draft.title, "Alert: cpu-hot");
         assert_eq!(draft.source_ref, Some(SourceRef::Alert { alert_id: 12 }));
         assert_eq!(draft.dedup_key.as_deref(), Some("alert:12"));
         assert_eq!(
@@ -959,6 +961,8 @@ mod tests {
         }))
         .expect("draft");
         assert_eq!(removed.kind, EventKind::DeviceRemoved);
+        assert_eq!(removed.title, "Device disconnected: Mouse");
+        assert_eq!(removed.summary, "Mouse was disconnected");
         assert_eq!(
             removed.dedup_key.as_deref(),
             Some("device:device_removed:usb:1")

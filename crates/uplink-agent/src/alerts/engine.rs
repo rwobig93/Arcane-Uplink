@@ -748,7 +748,7 @@ mod tests {
         };
         let fired = AlertEngine::new(vec![rule]).evaluate(&AlertInput::Reachability(event.clone()));
         assert_eq!(fired[0].summary, incident_summary(&event));
-        assert!(fired[0].summary.contains("loss begins at hop 4"));
+        assert!(fired[0].summary.contains("the problem starts at hop 4"));
     }
 
     /// `app_identity_id` is derived from `display_name` so distinct test

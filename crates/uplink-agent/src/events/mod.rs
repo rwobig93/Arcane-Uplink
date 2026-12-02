@@ -17,11 +17,12 @@
 pub mod adapters;
 pub mod adapters_updates;
 pub mod hub;
+pub mod names;
 pub mod routing;
 pub mod service;
 pub mod sink;
-
 pub mod throughput;
+
 use std::fmt;
 
 use uplink_proto::transport::PeerCredentials;

@@ -11,7 +11,6 @@ use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_proto::events::{field, EventKind, PILLAR};
 use uplink_proto::updates::UpdateStatus;
 
-use super::adapters::extra_key;
 use super::{EventDraft, EventSink};
 use crate::runtime::persistence::StoreBridge;
 use crate::updates::UpdatesHub;
@@ -75,11 +74,11 @@ impl AgentVersionEvents {
             EventDraft::new(
                 EventKind::AgentVersionChanged,
                 now,
-                "Agent updated",
-                format!("Arcane Uplink changed from {previous} to {current}"),
+                "Arcane Uplink updated",
+                format!("Updated from {previous} to {current}"),
             )
             .with_dedup_key(format!("agent-version:{previous}:{current}"))
-            .with_field(extra_key::VERSION, current)
+            .with_field(field::VERSION, current)
             .with_field(field::FROM_VERSION, previous),
         );
     }
@@ -109,17 +108,17 @@ impl AgentVersionEvents {
         let mut draft = EventDraft::new(
             EventKind::AgentUpdateAvailable,
             now,
-            "Update available",
+            "Arcane Uplink update available",
             format!(
-                "Arcane Uplink {} is available (running {})",
+                "Version {} is available. You are running {}.",
                 release.version, status.current
             ),
         )
         .with_dedup_key(format!("agent-update:{}", release.version))
-        .with_field(extra_key::VERSION, release.version.clone())
-        .with_field(extra_key::CURRENT_VERSION, status.current.clone())
+        .with_field(field::VERSION, release.version.clone())
+        .with_field(field::CURRENT_VERSION, status.current.clone())
         .with_field(field::RELEASE_URL, release.release_page_url.clone())
-        .with_field(extra_key::NOTES, release.notes.clone());
+        .with_field(field::NOTES, release.notes.clone());
         if let Some(pub_date) = release.pub_date_unix_ms.and_then(format_pub_date) {
             draft = draft.with_field(field::PUB_DATE, pub_date);
         }
@@ -186,12 +185,12 @@ mod tests {
         events.announce_update(&status, 1).await;
         let draft = rx.try_recv().expect("announced");
         for (key, expected) in [
-            (extra_key::VERSION, "1.1.0"),
-            (extra_key::CURRENT_VERSION, "1.0.0"),
+            (field::VERSION, "1.1.0"),
+            (field::CURRENT_VERSION, "1.0.0"),
             (field::RELEASE_URL, "https://example.test/r/1.1.0"),
             (field::PUB_DATE, "2023-11-14T22:13:20Z"),
             (field::ASSET, "setup.exe"),
-            (extra_key::NOTES, "Fixes"),
+            (field::NOTES, "Fixes"),
         ] {
             assert_eq!(value(&draft, key), Some(expected), "{key}");
         }
@@ -207,8 +206,9 @@ mod tests {
         events.record_version("1.1.0", 3).await;
         let draft = rx.try_recv().expect("change reported");
         assert_eq!(draft.kind, EventKind::AgentVersionChanged);
-        assert!(draft.summary.contains("1.0.0") && draft.summary.contains("1.1.0"));
-        assert_eq!(value(&draft, extra_key::VERSION), Some("1.1.0"));
+        assert_eq!(draft.title, "Arcane Uplink updated");
+        assert_eq!(draft.summary, "Updated from 1.0.0 to 1.1.0");
+        assert_eq!(value(&draft, field::VERSION), Some("1.1.0"));
         assert_eq!(value(&draft, field::FROM_VERSION), Some("1.0.0"));
         events.record_version("1.1.0", 4).await;
         assert!(rx.try_recv().is_err());
@@ -222,6 +222,11 @@ mod tests {
         events.announce_update(&status("1.1.0", true), 2).await;
         let draft = rx.try_recv().expect("announced");
         assert_eq!(draft.kind, EventKind::AgentUpdateAvailable);
+        assert_eq!(draft.title, "Arcane Uplink update available");
+        assert_eq!(
+            draft.summary,
+            "Version 1.1.0 is available. You are running 1.0.0."
+        );
         events.announce_update(&status("1.1.0", true), 3).await;
         assert!(rx.try_recv().is_err(), "same version is not repeated");
         events.announce_update(&status("1.2.0", true), 4).await;

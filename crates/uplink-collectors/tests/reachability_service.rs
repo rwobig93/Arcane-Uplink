@@ -1129,7 +1129,9 @@ async fn scheduled_unreachable_target_opens_and_closes_an_incident() {
         .find(|record| record.event.kind() == ReachabilityEventKind::EndpointDown)
         .expect("the open incident is persisted and readable");
     assert_eq!(opened.event, down);
-    assert!(opened.summary.contains("unreachable after 3 failed runs"));
+    assert!(opened
+        .summary
+        .contains("did not respond for 3 checks in a row"));
 
     next_event_of(&mut events, ReachabilityEventKind::EndpointRecovered).await;
     collector.stop().await.unwrap();

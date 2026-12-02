@@ -22,7 +22,7 @@
 //!   `HopsSilentDestinationReachable` (usually a firewall dropping inbound
 //!   ICMP time-exceeded) and never as a path failure or path change.
 //!
-//! [`incident_summary`] renders events as "loss begins at hop N (ASN, org)".
+//! [`incident_summary`] renders events as "the problem starts at hop N (ASN, org)".
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
@@ -193,51 +193,52 @@ pub fn describe_hop(hop: &HopRef) -> String {
     format!("hop {} ({})", hop.ttl, parts.join(", "))
 }
 
-/// Human-readable one-line incident summary for an event.
+/// One-line incident summary that refers to the target by its id; see
+/// [`incident_summary_named`].
 pub fn incident_summary(event: &ReachabilityEvent) -> String {
+    incident_summary_named(event, event.target_id())
+}
+
+/// One-line incident summary that refers to the target as `name`.
+pub fn incident_summary_named(event: &ReachabilityEvent, name: &str) -> String {
     match event {
         ReachabilityEvent::EndpointDown {
-            target_id,
             consecutive_failures,
             blamed_hop,
             ..
         } => {
             let location = blamed_hop.as_ref().map_or_else(
-                || "failing hop unknown".to_string(),
-                |hop| format!("loss begins at {}", describe_hop(hop)),
+                || "the failing hop is unknown".to_string(),
+                |hop| format!("the problem starts at {}", describe_hop(hop)),
             );
-            format!("{target_id} unreachable after {consecutive_failures} failed runs; {location}")
+            format!("{name} did not respond for {consecutive_failures} checks in a row; {location}")
         }
-        ReachabilityEvent::EndpointRecovered {
-            target_id,
-            down_for_ms,
-            ..
-        } => format!("{target_id} recovered after {}s down", down_for_ms / 1_000),
+        ReachabilityEvent::EndpointRecovered { down_for_ms, .. } => {
+            format!("{name} responded again after {} seconds", down_for_ms / 1_000)
+        }
         ReachabilityEvent::HighLatency {
-            target_id,
             rtt_ms,
             threshold_ms,
             ..
-        } => format!("{target_id} latency {rtt_ms:.1} ms exceeds {threshold_ms:.1} ms"),
+        } => format!(
+            "{name} took {rtt_ms:.1} ms to respond, above the limit of {threshold_ms:.1} ms"
+        ),
         ReachabilityEvent::PacketLoss {
-            target_id,
             loss_pct,
             threshold_pct,
             from_hop,
             ..
         } => {
-            let summary =
-                format!("{target_id} packet loss {loss_pct:.1}% (threshold {threshold_pct:.1}%)");
+            let summary = format!(
+                "{name} lost {loss_pct:.1}% of packets, above the limit of {threshold_pct:.1}%"
+            );
             match from_hop {
-                Some(hop) => format!("{summary}; loss begins at {}", describe_hop(hop)),
+                Some(hop) => format!("{summary}; the problem starts at {}", describe_hop(hop)),
                 None => summary,
             }
         }
         ReachabilityEvent::PathChanged {
-            target_id,
-            baseline,
-            observed,
-            ..
+            baseline, observed, ..
         } => {
             let first_change = baseline
                 .iter()
@@ -245,22 +246,21 @@ pub fn incident_summary(event: &ReachabilityEvent) -> String {
                 .position(|(before, after)| before.is_some() && after.is_some() && before != after)
                 .map_or(String::new(), |index| format!(", first at hop {}", index + 1));
             format!(
-                "{target_id} path changed ({} -> {} hops{first_change})",
+                "{name} now takes a different route ({} -> {} hops{first_change})",
                 baseline.len(),
                 observed.len()
             )
         }
         ReachabilityEvent::HopFailure {
-            target_id,
             hop,
             consecutive_failures,
             ..
         } => format!(
-            "{target_id}: loss begins at {} ({consecutive_failures} consecutive failed runs)",
+            "{name}: the problem starts at {} ({consecutive_failures} checks in a row failed)",
             describe_hop(hop)
         ),
-        ReachabilityEvent::HopsSilentDestinationReachable { target_id, .. } => format!(
-            "{target_id} reachable but every intermediate hop is silent - a firewall is likely dropping ICMP time-exceeded replies"
+        ReachabilityEvent::HopsSilentDestinationReachable { .. } => format!(
+            "{name} is reachable, but every hop on the way is silent. A firewall is probably dropping the replies"
         ),
     }
 }
@@ -964,6 +964,19 @@ mod tests {
             consecutive_failures: 3,
             ts_unix_ms: 0,
         });
-        assert!(summary.contains("loss begins at hop 5 (AS7922, Comcast)"));
+        assert!(summary.contains("the problem starts at hop 5 (AS7922, Comcast)"));
+        let named = incident_summary_named(
+            &ReachabilityEvent::EndpointDown {
+                target_id: "t-1".into(),
+                consecutive_failures: 3,
+                blamed_hop: None,
+                ts_unix_ms: 0,
+            },
+            "Home router",
+        );
+        assert_eq!(
+            named,
+            "Home router did not respond for 3 checks in a row; the failing hop is unknown"
+        );
     }
 }
