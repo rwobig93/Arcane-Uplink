@@ -48,9 +48,10 @@ pub fn is_stale(received_ms: Option<u64>, now_ms: u64, stale_after: Duration) ->
     received_ms.is_some_and(|at| u128::from(now_ms.saturating_sub(at)) > stale_after.as_millis())
 }
 
-/// `YYYY-MM-DD HH:MM:SS UTC+hh:mm` in the machine's local offset.
+/// `YYYY-MM-DD HH:MM:SS UTC+hh:mm` in the machine's local offset at that moment.
 pub fn format_absolute(ms: u64) -> String {
-    format_absolute_at(ms, LocalOffset::current())
+    let offset = LocalOffset::offset_at(i64::try_from(ms).unwrap_or(i64::MAX));
+    format_absolute_at(ms, offset)
 }
 
 #[derive(Debug, Clone)]

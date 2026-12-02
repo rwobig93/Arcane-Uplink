@@ -13,6 +13,7 @@ pub use crate::kit::last_updated::{format_absolute, format_relative_age, now_ms}
 const REFRESH_AFTER: Duration = Duration::from_secs(60 * 60);
 
 static CACHE: Mutex<Option<(UtcOffset, Instant)>> = Mutex::new(None);
+static ZONE: Mutex<Option<(jiff::tz::TimeZone, Instant)>> = Mutex::new(None);
 
 /// The machine's current UTC offset.
 ///
@@ -42,6 +43,43 @@ impl LocalOffset {
         cache.map_or(UtcOffset::UTC, |(offset, _)| offset)
     }
 
+    /// The offset the system zone has at `unix_ms`, so a timestamp on the other side of a
+    /// daylight-saving switch gets its own offset. Falls back to [`LocalOffset::current`].
+    pub fn offset_at(unix_ms: i64) -> UtcOffset {
+        let zone = Self::zone();
+        u64::try_from(unix_ms)
+            .ok()
+            .and_then(|ms| zone_offset_at(&zone, ms))
+            .unwrap_or_else(Self::current)
+    }
+
+    /// The system zone, re-read after [`REFRESH_AFTER`] so zone changes are picked up.
+    fn zone() -> jiff::tz::TimeZone {
+        let mut cache = ZONE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let stale = cache
+            .as_ref()
+            .is_none_or(|(_, read_at)| now.duration_since(*read_at) >= REFRESH_AFTER);
+        if stale {
+            *cache = Some((Self::read_zone(), now));
+        }
+        cache
+            .as_ref()
+            .map_or(jiff::tz::TimeZone::UTC, |(zone, _)| zone.clone())
+    }
+
+    #[cfg(test)]
+    fn read_zone() -> jiff::tz::TimeZone {
+        jiff::tz::TimeZone::UTC
+    }
+
+    #[cfg(not(test))]
+    fn read_zone() -> jiff::tz::TimeZone {
+        jiff::tz::TimeZone::system()
+    }
+
     /// Tests render in UTC so expectations do not depend on the machine's zone.
     #[cfg(test)]
     fn read() -> Option<UtcOffset> {
@@ -60,7 +98,6 @@ impl LocalOffset {
 }
 
 /// The offset `zone` has at `unix_ms`, following its DST rules.
-#[cfg(any(target_os = "linux", test))]
 fn zone_offset_at(zone: &jiff::tz::TimeZone, unix_ms: u64) -> Option<UtcOffset> {
     let ts = jiff::Timestamp::from_millisecond(i64::try_from(unix_ms).ok()?).ok()?;
     UtcOffset::from_whole_seconds(zone.to_offset(ts).seconds()).ok()
@@ -132,6 +169,29 @@ mod tests {
         let summer = zone_offset_at(&berlin, at("2026-03-29T01:00:00Z"));
         assert_eq!(winter, Some(UtcOffset::from_hms(1, 0, 0).unwrap()));
         assert_eq!(summer, Some(UtcOffset::from_hms(2, 0, 0).unwrap()));
+    }
+
+    #[test]
+    fn formatted_times_use_the_offset_at_each_timestamp() {
+        let Ok(berlin) = jiff::tz::TimeZone::get("Europe/Berlin") else {
+            return;
+        };
+        let at = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64;
+        let format = |ms: u64| format_absolute_at(ms, zone_offset_at(&berlin, ms).unwrap());
+        assert_eq!(
+            format(at("2026-03-28T12:00:00Z")),
+            "2026-03-28 13:00:00 UTC+01:00"
+        );
+        assert_eq!(
+            format(at("2026-03-30T12:00:00Z")),
+            "2026-03-30 14:00:00 UTC+02:00"
+        );
+    }
+
+    #[test]
+    fn offset_at_is_utc_in_tests() {
+        assert_eq!(LocalOffset::offset_at(1_796_047_643_000), UtcOffset::UTC);
+        assert_eq!(LocalOffset::offset_at(-1), UtcOffset::UTC);
     }
 
     #[test]

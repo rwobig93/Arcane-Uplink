@@ -216,7 +216,8 @@ impl State {
             },
             Message::CopyAll => match self.open_record() {
                 Some(record) => {
-                    iced::clipboard::write(fields::copy_all(record, LocalOffset::current()))
+                    let local = LocalOffset::offset_at(record.ts_unix_ms);
+                    iced::clipboard::write(fields::copy_all(record, local))
                 }
                 None => Task::none(),
             },

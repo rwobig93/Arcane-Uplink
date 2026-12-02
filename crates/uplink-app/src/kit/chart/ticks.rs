@@ -107,22 +107,23 @@ pub struct TimeTick {
     pub label: String,
 }
 
-/// Time-axis tick placement and labelling in a fixed UTC offset; the default is the machine's
-/// local offset at the moment of creation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Time-axis tick placement and labelling. A fixed offset applies everywhere; the default
+/// follows the machine's zone, so each timestamp gets the offset in force at that moment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TimeAxis {
-    offset: UtcOffset,
-}
-
-impl Default for TimeAxis {
-    fn default() -> Self {
-        Self::new(crate::format::time::LocalOffset::current())
-    }
+    offset: Option<UtcOffset>,
 }
 
 impl TimeAxis {
     pub fn new(offset: UtcOffset) -> Self {
-        Self { offset }
+        Self {
+            offset: Some(offset),
+        }
+    }
+
+    fn offset_at(&self, at: UnixMs) -> UtcOffset {
+        self.offset
+            .unwrap_or_else(|| crate::format::time::LocalOffset::offset_at(at))
     }
 
     /// Smallest step giving at most `max_ticks` ticks across the window.
@@ -137,12 +138,21 @@ impl TimeAxis {
     }
 
     /// Ticks on local multiples of the chosen step, so hours and midnights line up with the
-    /// wall clock rather than with UTC.
+    /// wall clock rather than with UTC, including across a daylight-saving switch.
     pub fn ticks(&self, window: TimeRange, max_ticks: usize) -> Vec<TimeTick> {
+        self.ticks_with(window, max_ticks, |at| self.offset_at(at))
+    }
+
+    fn ticks_with(
+        &self,
+        window: TimeRange,
+        max_ticks: usize,
+        offset_at: impl Fn(UnixMs) -> UtcOffset,
+    ) -> Vec<TimeTick> {
         let step = Self::step_for(window, max_ticks);
-        let shift = i64::from(self.offset.whole_seconds()) * SECOND;
-        let local_start = window.start_unix_ms + shift;
-        let mut at = local_start.div_euclid(step) * step - shift;
+        let shift_at = |at: UnixMs| i64::from(offset_at(at).whole_seconds()) * SECOND;
+        let shift = shift_at(window.start_unix_ms);
+        let mut at = (window.start_unix_ms + shift).div_euclid(step) * step - shift;
         if at < window.start_unix_ms {
             at += step;
         }
@@ -150,23 +160,34 @@ impl TimeAxis {
         while at < window.end_unix_ms {
             ticks.push(TimeTick {
                 at,
-                label: self.tick_label(at, step),
+                label: Self::label_in(offset_at(at), at, step),
             });
-            at += step;
+            let next = at + step;
+            let shift = shift_at(next);
+            let aligned = (next + shift + step / 2).div_euclid(step) * step - shift;
+            at = if aligned > at { aligned } else { next };
         }
         ticks
     }
 
     fn local(&self, at: UnixMs) -> OffsetDateTime {
+        Self::local_in(self.offset_at(at), at)
+    }
+
+    fn local_in(offset: UtcOffset, at: UnixMs) -> OffsetDateTime {
         OffsetDateTime::from_unix_timestamp_nanos(i128::from(at) * 1_000_000)
             .unwrap_or(OffsetDateTime::UNIX_EPOCH)
-            .to_offset(self.offset)
+            .to_offset(offset)
     }
 
     /// Clock time for sub-day steps, the date at local midnight and for day steps, and the
     /// year for year steps.
     pub fn tick_label(&self, at: UnixMs, step: i64) -> String {
-        let t = self.local(at);
+        Self::label_in(self.offset_at(at), at, step)
+    }
+
+    fn label_in(offset: UtcOffset, at: UnixMs, step: i64) -> String {
+        let t = Self::local_in(offset, at);
         let midnight = t.hour() == 0 && t.minute() == 0 && t.second() == 0;
         if step >= 365 * DAY {
             t.year().to_string()
@@ -280,6 +301,30 @@ mod tests {
             .iter()
             .all(|t| (t.at + shift).rem_euclid(4 * HOUR) == 0));
         assert!(ticks.iter().any(|t| t.label == "Nov 30"));
+    }
+
+    #[test]
+    fn day_ticks_follow_the_offset_across_a_dst_switch() {
+        let Ok(berlin) = jiff::tz::TimeZone::get("Europe/Berlin") else {
+            return;
+        };
+        let at = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        let offset_at = |ms: i64| {
+            UtcOffset::from_whole_seconds(
+                berlin
+                    .to_offset(jiff::Timestamp::from_millisecond(ms).unwrap())
+                    .seconds(),
+            )
+            .unwrap()
+        };
+        let range = TimeRange::new(at("2026-03-27T12:00:00Z"), at("2026-03-31T12:00:00Z"));
+        let ticks = TimeAxis::default().ticks_with(range, 4, offset_at);
+        let labels: Vec<&str> = ticks.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels, ["Mar 28", "Mar 29", "Mar 30", "Mar 31"]);
+        assert_eq!(ticks[0].at, at("2026-03-27T23:00:00Z"));
+        assert_eq!(ticks[1].at, at("2026-03-28T23:00:00Z"));
+        assert_eq!(ticks[2].at, at("2026-03-29T22:00:00Z"));
+        assert_eq!(ticks[3].at, at("2026-03-30T22:00:00Z"));
     }
 
     #[test]

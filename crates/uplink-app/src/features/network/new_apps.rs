@@ -159,7 +159,7 @@ impl NewAppFeed {
 
 /// `HH:MM:SS UTC+hh:mm` in the machine's local offset.
 pub fn format_time_of_day(ts_unix_ms: i64) -> String {
-    format_time_of_day_at(ts_unix_ms, LocalOffset::current())
+    format_time_of_day_at(ts_unix_ms, LocalOffset::offset_at(ts_unix_ms))
 }
 
 #[cfg(test)]
