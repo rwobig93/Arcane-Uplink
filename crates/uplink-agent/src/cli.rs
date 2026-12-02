@@ -14,9 +14,6 @@ Commands:
   uninstall    Windows: stop and remove the agent service (elevated)
   update-helper  Linux: install the staged, verified update (root; run only by
                arcane-uplink-update.service)
-  elevated-consent  Windows: perform ONE user-approved, allow-listed action with
-               this process's elevated token, then exit (item 19-8; launched by
-               the app through UAC, never run by hand)
   help         Show this help
 
 Options (console/service):
@@ -38,17 +35,7 @@ Options (console only):
                           data root and pipe name with an installed service.
 
 Options (install):
-  --start                 Start the service after installing
-
-Options (elevated-consent):
-  --request <FILE>        Single-use file holding the request JSON. Only the
-                          `<32 hex>.json` name the app itself mints is accepted;
-                          any other path is refused before it is opened, read or
-                          deleted, because this process is elevated
-  --digest <SHA256>       64 lowercase hex characters: the sha256 of the exact
-                          bytes the user approved. The helper performs the
-                          request only if the file still hashes to this, so the
-                          contents cannot be swapped after the UAC prompt";
+  --start                 Start the service after installing";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOptions {
@@ -73,16 +60,6 @@ pub enum CliCommand {
     Uninstall,
     /// Linux root helper (`arcane-uplink-update.service`, item 12-4).
     UpdateHelper,
-    /// Windows elevated consent helper (item 19-8). Launched by the app via
-    /// `ShellExecuteExW` + `runas` after the user approves a UAC prompt;
-    /// performs one allow-listed action and exits. Both arguments come from
-    /// the command line the AppInfo service fixed at process creation, which
-    /// is why the digest cannot be tampered with afterwards - see
-    /// `consent::request`.
-    ElevatedConsent {
-        request: PathBuf,
-        digest: String,
-    },
     Help,
 }
 
@@ -153,29 +130,6 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Stri
             None => Ok(CliCommand::UpdateHelper),
             Some(other) => Err(format!("unknown option '{other}'")),
         },
-        Some("elevated-consent") => {
-            let mut request: Option<PathBuf> = None;
-            let mut digest: Option<String> = None;
-            while let Some(flag) = args.next() {
-                let mut value = || {
-                    args.next()
-                        .ok_or_else(|| format!("{flag} requires a value"))
-                };
-                match flag.as_str() {
-                    "--request" => request = Some(PathBuf::from(value()?)),
-                    "--digest" => digest = Some(value()?),
-                    other => return Err(format!("unknown option '{other}'")),
-                }
-            }
-            match (request, digest) {
-                (Some(request), Some(digest)) => {
-                    Ok(CliCommand::ElevatedConsent { request, digest })
-                }
-                _ => Err(
-                    "elevated-consent requires --request <FILE> and --digest <SHA256>".to_string(),
-                ),
-            }
-        }
         Some("help") | Some("-h") => Ok(CliCommand::Help),
         Some(other) => Err(format!("unknown command '{other}'")),
     }
@@ -295,38 +249,15 @@ mod tests {
         );
     }
 
-    /// Item 19-8. Both arguments are mandatory: without the digest there is
-    /// nothing binding the request file to the launch the user approved, so a
-    /// partially specified invocation must not fall back to "just read the
-    /// file".
     #[test]
-    fn parses_elevated_consent_and_requires_both_arguments() {
-        assert_eq!(
-            parse(args(&[
-                "elevated-consent",
-                "--request",
-                r"C:\Users\u\AppData\Local\Temp\r.json",
-                "--digest",
-                "abc123",
-            ]))
-            .unwrap(),
-            CliCommand::ElevatedConsent {
-                request: PathBuf::from(r"C:\Users\u\AppData\Local\Temp\r.json"),
-                digest: "abc123".to_string(),
-            }
-        );
+    fn elevated_consent_is_an_unknown_command() {
         assert!(parse(args(&["elevated-consent"])).is_err());
-        assert!(parse(args(&["elevated-consent", "--request", "r.json"])).is_err());
-        assert!(parse(args(&["elevated-consent", "--digest", "abc"])).is_err());
-        assert!(parse(args(&["elevated-consent", "--request"])).is_err());
         assert!(parse(args(&[
             "elevated-consent",
             "--request",
             "r.json",
             "--digest",
-            "abc",
-            "--run-as",
-            "SYSTEM",
+            "abc"
         ]))
         .is_err());
     }

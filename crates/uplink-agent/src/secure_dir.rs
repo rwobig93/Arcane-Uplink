@@ -45,8 +45,8 @@ pub fn trusted_directory_owner(owner_sid: &str) -> bool {
 /// before it re-secures a directory in place.
 ///
 /// Exposed for callers that must *read or write* inside a privileged location
-/// without owning its lifecycle, such as the elevated consent helper's audit
-/// log ([`crate::consent::audit`]). Existence is not evidence of trust:
+/// without owning its lifecycle, such as the update installer. Existence is not
+/// evidence of trust:
 /// `%ProgramData%` grants `Users` create-folder with `CREATOR OWNER` inherit,
 /// so on a machine where the agent has never installed, an unprivileged user
 /// can pre-create the directory or plant a junction and redirect a privileged
@@ -195,8 +195,7 @@ mod tests {
 
     /// A directory the running (unelevated) test user created is not a
     /// trusted one, and neither is a path that does not exist as a plain
-    /// directory. This is what keeps the consent audit log from being
-    /// steered into a user-controlled location.
+    /// directory.
     #[test]
     fn a_user_owned_directory_is_not_a_trusted_directory() {
         let base = std::env::temp_dir().join(format!("uplink-trusted-dir-{}", std::process::id()));

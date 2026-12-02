@@ -19,14 +19,6 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // The elevated consent helper (item 19-8) reports through its exit code
-    // rather than through `anyhow`, because the app has to tell "the agent
-    // refused the command" from "the request was refused" from "the agent was
-    // unreachable" and act differently on each. Handled before the shared
-    // Ok/Err mapping below, which only has two outcomes.
-    if let CliCommand::ElevatedConsent { request, digest } = &command {
-        return ExitCode::from(uplink_agent::consent::helper::run_main(request, digest));
-    }
     // Resolved before `command` is moved into `run::console`/`run::service`
     // below, using the exact same override-or-default precedence they use
     // internally, so a startup failure can still be logged to the directory
@@ -38,8 +30,6 @@ fn main() -> ExitCode {
         CliCommand::Install { start } => run::install(start),
         CliCommand::Uninstall => run::uninstall(),
         CliCommand::UpdateHelper => update_helper(),
-        // Returned above, before the log directory is resolved.
-        CliCommand::ElevatedConsent { .. } => unreachable!("handled above"),
         CliCommand::Help => {
             println!("{USAGE}");
             Ok(())
@@ -80,12 +70,10 @@ fn fatal_log_dir(command: &CliCommand) -> Option<PathBuf> {
                 .clone()
                 .unwrap_or_else(logging::service_log_dir),
         ),
-        // The helpers log to the journal (stdout) only, or - for
-        // `elevated-consent` - to their own audit file (`consent::audit`).
+        // The helpers log to the journal (stdout) only.
         CliCommand::Install { .. }
         | CliCommand::Uninstall
         | CliCommand::UpdateHelper
-        | CliCommand::ElevatedConsent { .. }
         | CliCommand::Help => None,
     }
 }
