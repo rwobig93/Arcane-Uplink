@@ -2,9 +2,9 @@
 //! count behind the tray and sidebar badges, and desktop toasts for `Criticality::Event` rows.
 
 use uplink_proto::client::ConnectionStatus;
-use uplink_proto::events::{Criticality, Event, EventRecord, Topic, PILLAR};
+use uplink_proto::events::{Criticality, Event, EventRecord, Topic};
 
-use super::client::StreamMessage;
+use super::client::{EventsClient, StreamMessage};
 use crate::features::Route;
 use crate::platform::notifications::{Toast, ToastKind};
 use crate::shell::ctx::AppCtx;
@@ -12,22 +12,9 @@ use crate::shell::ctx::AppCtx;
 /// Opens a subscription to an events topic. The router re-routes it when the agent connection
 /// flips, so one call per launch is enough; `None` means it failed and has to be retried.
 pub fn subscribe(ctx: &AppCtx, owner: &str, topic: &Topic) -> Option<u64> {
-    let topic = match serde_json::to_value(topic) {
-        Ok(topic) => topic,
-        Err(error) => {
-            tracing::warn!(%error, owner, "could not encode the events subscription topic");
-            return None;
-        }
-    };
     // Subscriptions spawn onto the runtime; this can run on a thread outside it.
     let _guard = ctx.runtime.enter();
-    match ctx.host.subscribe(owner, PILLAR, topic) {
-        Ok(id) => Some(id),
-        Err(error) => {
-            tracing::warn!(?error, owner, "events subscription failed");
-            None
-        }
-    }
+    EventsClient::new(ctx.host.clone()).subscribe(owner, topic)
 }
 
 /// What one unread-count subscription message means for the badge.

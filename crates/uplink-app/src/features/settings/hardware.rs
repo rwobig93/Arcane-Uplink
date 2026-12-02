@@ -539,7 +539,7 @@ mod tests {
             saving: Some("eth0".into()),
             ..State::default()
         };
-        let failure = Failure::Failed("override for 'eth0' must be 1-5 bits/s".into());
+        let failure = Failure::rejected("BadRequest", "override for 'eth0' must be 1-5 bits/s");
         let _ = state.update(
             Message::Saved("eth0".into(), Err(failure)),
             &mut ctx,

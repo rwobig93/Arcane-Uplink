@@ -370,7 +370,7 @@ mod tests {
         let mut state = State::default();
         let _ = state.update(Message::Port("9800".into()), &client);
         let _ = state.update(
-            Message::Applied(Err(Failure::Failed("port in use".into()))),
+            Message::Applied(Err(Failure::rejected("BadRequest", "port in use"))),
             &client,
         );
         assert_eq!(state.save, Save::Failed("port in use".into()));

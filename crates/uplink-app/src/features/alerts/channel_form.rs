@@ -566,11 +566,7 @@ impl ChannelForm {
 }
 
 pub fn error_block<'a>(p: Palette, failure: &Failure) -> Element<'a, super::Message> {
-    let mut lines = column![error_text(p, failure.message().to_owned())].spacing(2);
-    if let Some(guidance) = failure.guidance() {
-        lines = lines.push(muted_text(p, guidance));
-    }
-    lines.into()
+    column![error_text(p, failure.message())].spacing(2).into()
 }
 
 /// A channel field the agent withholds at Read tier. While `kept`, only the stored display text

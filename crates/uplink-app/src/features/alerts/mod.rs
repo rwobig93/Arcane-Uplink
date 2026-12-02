@@ -173,9 +173,7 @@ impl State {
             Message::Connection(true) => self.on_connected(ctx),
             Message::Connection(false) => {
                 self.lifecycle_sub = None;
-                self.availability = Availability::Unavailable(
-                    "Not connected to the agent. Start the agent and try again.".into(),
-                );
+                self.availability = Availability::Unavailable(Failure::NotConnected.message());
                 Task::none()
             }
             Message::Pillar(event) => self.on_pillar(event),
@@ -210,7 +208,11 @@ impl State {
                         self.active = active;
                         self.history = history;
                     }
-                    Err(failure @ Failure::Failed(_)) => {
+                    Err(
+                        failure @ (Failure::Failed(_)
+                        | Failure::Rejected { .. }
+                        | Failure::UnexpectedReply),
+                    ) => {
                         failure_toast(ctx, "Could not load alerts", &failure);
                     }
                     Err(_) => {}
@@ -483,7 +485,7 @@ impl State {
         if let Some(id) = self.lifecycle_sub.take() {
             self.client.unsubscribe(id);
         }
-        self.lifecycle_sub = self.client.subscribe_lifecycle(OWNER).ok();
+        self.lifecycle_sub = self.client.subscribe_lifecycle(OWNER);
         Task::batch([
             self.reload_alerts(),
             self.reload_rules(),
@@ -509,13 +511,13 @@ impl State {
                 self.availability = Availability::Ready;
                 Some(value)
             }
-            Err(Failure::Unavailable(reason) | Failure::Denied(reason)) => {
-                self.availability = Availability::Unavailable(reason);
+            Err(failure) if failure.is_unavailable() || failure == Failure::Denied => {
+                self.availability = Availability::Unavailable(failure.message());
                 None
             }
-            Err(Failure::Failed(message)) => {
+            Err(failure) => {
                 if self.availability != Availability::Ready {
-                    self.availability = Availability::Error(message);
+                    self.availability = Availability::Error(failure.message());
                 }
                 None
             }
@@ -671,12 +673,11 @@ impl State {
 }
 
 fn failure_toast(ctx: &mut AppCtx, title: &str, failure: &Failure) {
-    let mut message = failure.message().to_owned();
-    if let Some(guidance) = failure.guidance() {
-        message.push(' ');
-        message.push_str(guidance);
-    }
-    ctx.toast(ToastOptions::new(message).title(title).tone(Tone::Danger));
+    ctx.toast(
+        ToastOptions::new(failure.message())
+            .title(title)
+            .tone(Tone::Danger),
+    );
 }
 
 /// Escape closes the open editor; Enter commits typed picker text unless a widget already used it.
@@ -785,12 +786,12 @@ mod tests {
         let _ = state.update(Message::RulesLoaded(Ok(Vec::new())), &mut ctx);
         assert_eq!(state.availability, Availability::Ready);
         let _ = state.update(
-            Message::ChannelsLoaded(Err(Failure::Unavailable("degraded".into()))),
+            Message::ChannelsLoaded(Err(Failure::NotConnected)),
             &mut ctx,
         );
         assert_eq!(
             state.availability,
-            Availability::Unavailable("degraded".into())
+            Availability::Unavailable(Failure::NotConnected.message())
         );
     }
 
@@ -851,12 +852,9 @@ mod tests {
     fn a_failed_rule_save_keeps_the_editor_with_its_error() {
         let (_runtime, mut ctx, mut state) = state();
         let _ = state.update(Message::AddRule, &mut ctx);
-        let _ = state.update(
-            Message::RuleSaved(Err(Failure::Denied("no".into()))),
-            &mut ctx,
-        );
+        let _ = state.update(Message::RuleSaved(Err(Failure::Denied)), &mut ctx);
         let editor = state.rule_editor.as_ref().expect("editor stays open");
-        assert_eq!(editor.error, Some(Failure::Denied("no".into())));
+        assert_eq!(editor.error, Some(Failure::Denied));
         assert!(!editor.saving);
     }
 }

@@ -205,19 +205,16 @@ mod tests {
     }
 
     #[test]
-    fn failed_apply_shows_the_elevation_guidance() {
+    fn a_denied_apply_shows_the_permission_text() {
         let mut state = State::default();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let ctx = crate::shell::ctx::AppCtx::detached(runtime.handle().clone());
         let _guard = runtime.enter();
         let client = SettingsClient::new(ctx.host.clone());
-        let _ = state.update(
-            Message::Applied(Err(Failure::Denied("Refused.".into()))),
-            &client,
-        );
+        let _ = state.update(Message::Applied(Err(Failure::Denied)), &client);
         let Save::Failed(message) = &state.save else {
             panic!("expected a failure");
         };
-        assert!(message.contains("elevation"));
+        assert_eq!(message, crate::copy::PERMISSION_DENIED);
     }
 }

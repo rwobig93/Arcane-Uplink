@@ -257,7 +257,7 @@ mod tests {
             ..State::default()
         };
         let _ = state.update(
-            Message::IdleSaved(Err(Failure::Failed("refused".into()))),
+            Message::IdleSaved(Err(Failure::rejected("BadRequest", "refused"))),
             &mut ctx,
             &client,
         );

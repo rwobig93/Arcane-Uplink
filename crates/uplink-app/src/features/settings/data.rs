@@ -428,9 +428,9 @@ impl State {
 
 fn failure_text(failure: &Failure) -> &'static str {
     match failure {
-        Failure::Denied(_) => DENIED,
-        Failure::Unavailable(_) => UNAVAILABLE,
-        Failure::Failed(_) => FAILED,
+        Failure::Denied => DENIED,
+        failure if failure.is_unavailable() => UNAVAILABLE,
+        _ => FAILED,
     }
 }
 
@@ -579,7 +579,7 @@ mod tests {
         let mut state = ready();
         let _ = state.update(Message::Minute("60".into()), &client);
         let _ = state.update(Message::Save, &client);
-        let denied = Failure::Denied("PermissionDenied".into());
+        let denied = Failure::Denied;
         let _ = state.update(Message::Saved(Err(denied)), &client);
         assert_eq!(state.save, Save::Failed(DENIED.into()));
         assert_eq!(state.loaded.as_ref().unwrap().0.minute_history_days, 30);
@@ -589,7 +589,7 @@ mod tests {
     fn other_failures_use_plain_text() {
         let failed = Failure::Failed("serde: missing field `x`".into());
         assert_eq!(failure_text(&failed), FAILED);
-        let gone = Failure::Unavailable("the agent is not connected".into());
+        let gone = Failure::NotConnected;
         assert_eq!(failure_text(&gone), UNAVAILABLE);
     }
 
@@ -597,7 +597,7 @@ mod tests {
     fn without_the_service_the_fields_are_disabled() {
         let (_rt, client) = client();
         let mut state = State::default();
-        let unreachable = Failure::Unavailable("the agent is not connected".into());
+        let unreachable = Failure::NotConnected;
         let _ = state.update(Message::Loaded(Err(unreachable)), &client);
         assert!(!state.editable());
         let _ = state.update(Message::Minute("60".into()), &client);

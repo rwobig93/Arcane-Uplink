@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{Element, Subscription, Task};
 use uplink_proto::client::ConnectionStatus;
-use uplink_proto::updates::{UpdateSettings, UpdateStatus};
+use uplink_proto::updates::{Event, UpdateSettings, UpdateStatus};
 
 use self::client::{Failure, StreamMessage, UpdatesClient};
 pub use self::footer::FooterState;
@@ -95,7 +95,7 @@ impl State {
             Message::Connection(true) => self.on_connected(ctx),
             Message::Connection(false) => {
                 self.subscription = None;
-                self.unavailable = Some("the agent is not connected".into());
+                self.unavailable = Some(Failure::NotConnected.message());
                 Task::none()
             }
             Message::Pillar(event) => {
@@ -219,7 +219,7 @@ impl State {
         if let Some(id) = self.subscription.take() {
             self.client.unsubscribe(id);
         }
-        self.subscription = self.client.subscribe(OWNER).ok();
+        self.subscription = self.client.subscribe(OWNER);
         Task::batch([
             Task::perform(self.client.clone().status(), Message::StatusLoaded),
             Task::perform(self.client.clone().settings(), Message::SettingsLoaded),
@@ -231,12 +231,12 @@ impl State {
             return;
         }
         match StreamMessage::parse(&event.data) {
-            StreamMessage::Status(status) => {
-                self.status = Some(*status);
+            StreamMessage::Event(Event::Status(status)) => {
+                self.status = Some(status);
                 self.unavailable = None;
             }
-            StreamMessage::Degraded(reason) => self.unavailable = Some(reason),
-            StreamMessage::Ignored => {}
+            StreamMessage::Degraded(_) => self.unavailable = Some(Failure::NotConnected.message()),
+            StreamMessage::Error(_) | StreamMessage::Ignored => {}
         }
     }
 
@@ -251,8 +251,8 @@ impl State {
     }
 
     fn on_unavailable(&mut self, failure: &Failure) {
-        if let Failure::Unavailable(reason) = failure {
-            self.unavailable = Some(reason.clone());
+        if failure.is_unavailable() {
+            self.unavailable = Some(failure.message());
         }
     }
 

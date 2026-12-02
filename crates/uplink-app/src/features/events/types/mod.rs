@@ -162,7 +162,7 @@ impl TypesState {
             }
             Err(failure) => {
                 self.draft = Draft::default();
-                self.load = Load::ReadOnly(failure.message().to_owned());
+                self.load = Load::ReadOnly(failure.message());
             }
         }
         self.sync_threshold_input();
@@ -206,12 +206,12 @@ impl TypesState {
                 Save::Saved
             }
             // Keeping the refused draft would show changes that are not in effect.
-            Err(Failure::Denied(_)) => {
+            Err(Failure::Denied) => {
                 self.draft = Draft::new(self.stored.clone());
                 self.sync_threshold_input();
                 Save::Denied
             }
-            Err(failure) => Save::Failed(failure.message().to_owned()),
+            Err(failure) => Save::Failed(failure.message()),
         };
     }
 
@@ -314,7 +314,7 @@ mod tests {
     fn a_failed_load_shows_read_only_defaults() {
         let mut state = TypesState::new();
         state.load = Load::Loading;
-        state.on_loaded(Err(Failure::Unavailable("offline".into())));
+        state.on_loaded(Err(Failure::NotConnected));
         assert!(!state.editable());
         assert!(state.draft.all_default());
         assert!(matches!(state.load, Load::ReadOnly(_)));
@@ -335,7 +335,7 @@ mod tests {
         state.save = Save::Saving;
         state.on_saved(2, Err(Failure::Failed("old".into())));
         assert_eq!(state.save, Save::Saving);
-        state.on_saved(3, Err(Failure::Failed("agent said no".into())));
+        state.on_saved(3, Err(Failure::rejected("BadRequest", "agent said no")));
         assert_eq!(state.save, Save::Failed("agent said no".into()));
     }
 
@@ -365,7 +365,7 @@ mod tests {
         state.threshold_input = "800".into();
         state.revision = 1;
         state.save = Save::Saving;
-        state.on_saved(1, Err(Failure::Denied("needs elevation".into())));
+        state.on_saved(1, Err(Failure::Denied));
 
         assert_eq!(state.save, Save::Denied);
         assert_eq!(state.draft.payload().unwrap(), loaded);

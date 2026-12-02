@@ -125,8 +125,7 @@ impl State {
             Message::Connection(true) => self.on_connected(),
             Message::Connection(false) => {
                 if self.log.is_empty() {
-                    self.availability =
-                        Availability::Unavailable("the agent is not connected".into());
+                    self.availability = Availability::Unavailable(Failure::NotConnected.message());
                 }
                 Task::none()
             }
@@ -310,20 +309,22 @@ impl State {
                 Task::none()
             }
             StreamMessage::Event(Event::ReadStateChanged) => self.reload(),
-            StreamMessage::Degraded(reason) => {
-                if self.log.is_empty() {
-                    self.availability = Availability::Unavailable(reason);
-                }
+            StreamMessage::Degraded(_) => {
+                self.mark_unavailable(&Failure::NotConnected);
                 Task::none()
             }
-            StreamMessage::Error(Failure::Unavailable(reason)) => {
-                if self.log.is_empty() {
-                    self.availability = Availability::Unavailable(reason);
-                }
+            StreamMessage::Error(failure) if failure.is_unavailable() => {
+                self.mark_unavailable(&failure);
                 Task::none()
             }
-            StreamMessage::Error(Failure::Failed(_) | Failure::Denied(_))
-            | StreamMessage::Ignored => Task::none(),
+            StreamMessage::Error(_) | StreamMessage::Ignored => Task::none(),
+        }
+    }
+
+    /// A stream that cannot be served only matters while the page has nothing to show.
+    fn mark_unavailable(&mut self, failure: &Failure) {
+        if self.log.is_empty() {
+            self.availability = Availability::Unavailable(failure.message());
         }
     }
 
@@ -361,12 +362,10 @@ impl State {
                     self.log.replace(records);
                 }
             }
-            Err(Failure::Unavailable(reason)) => {
-                self.availability = Availability::Unavailable(reason);
+            Err(failure) if failure.is_unavailable() => {
+                self.availability = Availability::Unavailable(failure.message());
             }
-            Err(Failure::Failed(message) | Failure::Denied(message)) => {
-                self.availability = Availability::Error(message)
-            }
+            Err(failure) => self.availability = Availability::Error(failure.message()),
         }
     }
 
@@ -648,7 +647,10 @@ mod tests {
         assert_eq!(state.availability, Availability::Loading);
         state.log.replace(Vec::new());
         let _ = state.update(feed(StreamMessage::Degraded("down".into())), &mut ctx);
-        assert_eq!(state.availability, Availability::Unavailable("down".into()));
+        assert_eq!(
+            state.availability,
+            Availability::Unavailable(Failure::NotConnected.message())
+        );
     }
 
     #[test]
@@ -685,7 +687,7 @@ mod tests {
             Message::Loaded {
                 generation,
                 more: false,
-                result: Err(Failure::Failed("boom".into())),
+                result: Err(Failure::rejected("Internal", "boom")),
             },
             &mut ctx,
         );
