@@ -111,8 +111,10 @@ impl MetricChart {
                 self.status = Status::Ready;
                 self.rebuild(window, rate, clock);
             }
-            Err(Failure::Unavailable(reason)) => self.status = Status::Unavailable(reason),
-            Err(Failure::Failed(_)) => self.status = Status::Failed,
+            Err(failure) if failure.is_unavailable() => {
+                self.status = Status::Unavailable(failure.message());
+            }
+            Err(_) => self.status = Status::Failed,
         }
     }
 
@@ -248,12 +250,15 @@ mod tests {
         chart.begin_load(1);
         chart.apply(
             1,
-            Err(Failure::Unavailable("degraded".into())),
+            Err(Failure::NotConnected),
             WINDOW,
             NetworkRateUnit::default(),
             &clock(),
         );
-        assert_eq!(chart.status(), &Status::Unavailable("degraded".into()));
+        assert_eq!(
+            chart.status(),
+            &Status::Unavailable(Failure::NotConnected.message())
+        );
         chart.begin_load(2);
         chart.apply(
             2,

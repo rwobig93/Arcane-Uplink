@@ -436,10 +436,7 @@ impl TargetEditor {
             body = body.push(error_text(p, message));
         }
         if let Some(failure) = &self.error {
-            body = body.push(error_text(p, failure.message().to_owned()));
-            if let Some(guidance) = failure.guidance() {
-                body = body.push(muted_text(p, guidance));
-            }
+            body = body.push(error_text(p, failure.message()));
         }
 
         scrollable(container(body).padding([0, 12]))

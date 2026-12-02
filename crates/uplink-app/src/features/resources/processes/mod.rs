@@ -16,7 +16,7 @@ use iced::keyboard;
 use iced::widget::{button, column, container, row, space, text, text_input};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use uplink_proto::resources::{
-    Command, ProcessSort, ProcessStats, ReadCommand, Response, MAX_PROCESS_LIMIT,
+    Command, ProcessSort, ProcessStats, ReadCommand, Response, MAX_PROCESS_LIMIT, PILLAR,
 };
 
 use self::columns::{flat_columns, tree_columns, tree_info, ProcessRow};
@@ -310,10 +310,12 @@ impl State {
                 self.rebuild();
             }
             Err(failure) if self.status == Status::Ready => {
-                self.stale_reason = Some(failure.message().to_owned());
+                self.stale_reason = Some(failure.message());
             }
-            Err(Failure::Unavailable(reason)) => self.status = Status::Unavailable(reason),
-            Err(Failure::Failed(reason)) => self.status = Status::Failed(reason),
+            Err(failure) if failure.is_unavailable() => {
+                self.status = Status::Unavailable(failure.message());
+            }
+            Err(failure) => self.status = Status::Failed(failure.message()),
         }
     }
 
@@ -366,6 +368,6 @@ async fn fetch(client: ResourcesClient, sort: ProcessSort) -> Result<Vec<Process
     });
     match client.call(command).await? {
         Response::Processes(processes) => Ok(processes),
-        other => Err(Failure::Failed(format!("unexpected reply: {other:?}"))),
+        other => Err(Failure::unexpected(PILLAR, &other)),
     }
 }

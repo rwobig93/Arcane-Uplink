@@ -227,8 +227,10 @@ impl History {
                 self.status = Status::Ready;
                 self.rebuild(unit, now_ms, clock);
             }
-            Err(Failure::Unavailable(reason)) => self.status = Status::Unavailable(reason),
-            Err(Failure::Failed(message)) => self.status = Status::Failed(message),
+            Err(failure) if failure.is_unavailable() => {
+                self.status = Status::Unavailable(failure.message());
+            }
+            Err(failure) => self.status = Status::Failed(failure.message()),
         }
     }
 

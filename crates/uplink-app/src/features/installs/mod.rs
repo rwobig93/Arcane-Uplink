@@ -54,7 +54,7 @@ pub enum Load {
 
 impl Load {
     fn from_failure(failure: &Failure) -> Self {
-        Load::Error(failure.message().to_owned())
+        Load::Error(failure.message())
     }
 }
 
@@ -149,8 +149,7 @@ impl State {
             Message::Connection(false) => {
                 self.subscription = None;
                 if self.capabilities.is_none() {
-                    self.availability =
-                        Availability::Unavailable("the agent is not connected".into());
+                    self.availability = Availability::Unavailable(Failure::NotConnected.message());
                 }
                 Task::none()
             }
@@ -299,7 +298,7 @@ impl State {
         if let Some(id) = self.subscription.take() {
             self.client.unsubscribe(id);
         }
-        self.subscription = self.client.subscribe(OWNER, &Topic::Events).ok();
+        self.subscription = self.client.subscribe(OWNER, &Topic::Events);
         self.reload_all()
     }
 
@@ -308,22 +307,26 @@ impl State {
             return Task::none();
         }
         match StreamMessage::parse(&event.data) {
-            StreamMessage::Event(event) => match *event {
+            StreamMessage::Event(event) => match event {
                 Event::Install(_) => self.reload_data(),
                 Event::CapabilitiesChanged(capabilities) => {
                     self.capabilities = Some(capabilities);
                     Task::none()
                 }
             },
-            StreamMessage::Degraded(reason)
-            | StreamMessage::Error(Failure::Unavailable(reason)) => {
-                if self.capabilities.is_none() {
-                    self.availability = Availability::Unavailable(reason);
-                }
-                Task::none()
+            StreamMessage::Degraded(_) => self.on_unavailable(Failure::NotConnected),
+            StreamMessage::Error(failure) if failure.is_unavailable() => {
+                self.on_unavailable(failure)
             }
-            StreamMessage::Error(Failure::Failed(_)) | StreamMessage::Ignored => Task::none(),
+            StreamMessage::Error(_) | StreamMessage::Ignored => Task::none(),
         }
+    }
+
+    fn on_unavailable(&mut self, failure: Failure) -> Task<Message> {
+        if self.capabilities.is_none() {
+            self.availability = Availability::Unavailable(failure.message());
+        }
+        Task::none()
     }
 
     fn on_capabilities(
@@ -341,12 +344,12 @@ impl State {
                 self.availability = Availability::Ready;
                 self.reload_data()
             }
-            Err(Failure::Unavailable(reason)) => {
-                self.availability = Availability::Unavailable(reason);
+            Err(failure) if failure.is_unavailable() => {
+                self.availability = Availability::Unavailable(failure.message());
                 Task::none()
             }
-            Err(Failure::Failed(message)) => {
-                self.availability = Availability::Error(message);
+            Err(failure) => {
+                self.availability = Availability::Error(failure.message());
                 Task::none()
             }
         }

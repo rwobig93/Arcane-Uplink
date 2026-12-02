@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use uplink_host::ipc::{HostHandle, PillarError, PillarReply, RouteMode};
+use uplink_host::ipc::{HostHandle, RouteMode};
 use uplink_proto::events::{
     Command as EventsCommand, EventKind, EventListQuery, EventRecord, ReadCommand as EventsRead,
     Response as EventsResponse, PILLAR as EVENTS_PILLAR,
@@ -13,104 +13,20 @@ use uplink_proto::network::{
 };
 use uplink_proto::query::{EventQuery, HistoryQuery, TimeRange};
 
+pub use crate::client::Failure;
+use crate::client::PillarClient;
+
 /// The live view cadence the screen subscribes with.
 pub const LIVE_INTERVAL_MS: u32 = 1000;
 
-/// Why a pillar call produced no value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Failure {
-    /// The agent is not serving the call (not connected, degraded or tier-blocked).
-    Unavailable(String),
-    Failed(String),
-}
+/// One message of a network subscription.
+pub type StreamMessage = crate::client::StreamMessage<Event>;
 
-impl Failure {
-    pub fn message(&self) -> &str {
-        match self {
-            Failure::Unavailable(message) | Failure::Failed(message) => message,
-        }
-    }
-}
-
-impl From<PillarError> for Failure {
-    fn from(error: PillarError) -> Self {
-        match error {
-            PillarError::NotConnected | PillarError::TierNotAllowed { .. } => {
-                Failure::Unavailable("the agent is not connected".into())
-            }
-            PillarError::UnknownPillar { .. } => {
-                Failure::Unavailable("the agent does not provide network history".into())
-            }
-            PillarError::BadRequest { message }
-            | PillarError::Failed { message }
-            | PillarError::Rejected { message, .. } => Failure::Failed(message),
-        }
-    }
-}
-
-/// Decodes a pillar reply into the network `Response`.
-pub fn decode_reply(reply: Result<PillarReply, PillarError>) -> Result<Response, Failure> {
-    match reply? {
-        PillarReply::Ok { data, .. } => {
-            serde_json::from_value(data).map_err(|e| Failure::Failed(e.to_string()))
-        }
-        PillarReply::Degraded { reason } => Err(Failure::Unavailable(reason)),
-    }
-}
-
-/// One message of a pillar subscription.
-#[derive(Debug, Clone, PartialEq)]
-pub enum StreamMessage {
-    Event {
-        source: RouteMode,
-        event: Box<Event>,
-    },
-    Degraded(String),
-    Error(Failure),
-    Ignored,
-}
-
-impl StreamMessage {
-    /// Parses a serialised `PillarMessage`.
-    pub fn parse(data: &Value) -> Self {
-        match data.get("kind").and_then(Value::as_str) {
-            Some("event") => {
-                let source = match data.get("source").and_then(Value::as_str) {
-                    Some("fallback") => RouteMode::Fallback,
-                    _ => RouteMode::Agent,
-                };
-                data.get("data")
-                    .and_then(|payload| serde_json::from_value(payload.clone()).ok())
-                    .map_or(StreamMessage::Ignored, |event: Event| {
-                        StreamMessage::Event {
-                            source,
-                            event: Box::new(event),
-                        }
-                    })
-            }
-            Some("degraded") => StreamMessage::Degraded(
-                data.get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("degraded")
-                    .to_owned(),
-            ),
-            Some("error") => {
-                let error = data.get("error");
-                let kind = error.and_then(|e| e.get("kind")).and_then(Value::as_str);
-                let message = error
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .or(kind)
-                    .unwrap_or("network stream failed");
-                StreamMessage::Error(match kind {
-                    Some("notConnected" | "unknownPillar" | "tierNotAllowed") => {
-                        Failure::Unavailable(message.to_owned())
-                    }
-                    _ => Failure::Failed(message.to_owned()),
-                })
-            }
-            _ => StreamMessage::Ignored,
-        }
+/// The route that produced a serialised `PillarMessage`.
+pub fn stream_source(data: &Value) -> RouteMode {
+    match data.get("source").and_then(Value::as_str) {
+        Some("fallback") => RouteMode::Fallback,
+        _ => RouteMode::Agent,
     }
 }
 
@@ -124,21 +40,22 @@ pub struct FirstSeenHistory {
 
 #[derive(Clone)]
 pub struct NetworkClient {
-    host: Arc<HostHandle>,
+    pillar: PillarClient,
 }
 
 impl NetworkClient {
     pub fn new(host: Arc<HostHandle>) -> Self {
-        Self { host }
+        Self {
+            pillar: PillarClient::new(host),
+        }
     }
 
     /// Every app with traffic in the query's range, sorted by name.
     pub async fn apps(self, query: EventQuery) -> Result<Vec<AppRef>, Failure> {
         let command = Command::Read(ReadCommand::Apps { query });
-        let value = serde_json::to_value(&command).map_err(|e| Failure::Failed(e.to_string()))?;
-        match decode_reply(self.host.request(PILLAR, value).await)? {
+        match self.pillar.request(command).await? {
             Response::Apps(apps) => Ok(apps),
-            other => Err(Failure::Failed(format!("unexpected reply: {other:?}"))),
+            other => Err(Failure::unexpected(PILLAR, &other)),
         }
     }
 
@@ -153,10 +70,9 @@ impl NetworkClient {
             app_identity_id,
             query: HistoryQuery::new(range, max_points),
         });
-        let value = serde_json::to_value(&command).map_err(|e| Failure::Failed(e.to_string()))?;
-        match decode_reply(self.host.request(PILLAR, value).await)? {
+        match self.pillar.request(command).await? {
             Response::TrafficHistory(history) => Ok(history),
-            other => Err(Failure::Failed(format!("unexpected reply: {other:?}"))),
+            other => Err(Failure::unexpected(PILLAR, &other)),
         }
     }
 
@@ -165,14 +81,16 @@ impl NetworkClient {
         let mut query = EventListQuery::new(TimeRange::new(0, i64::MAX), limit);
         query.kinds = vec![EventKind::NetworkFirstSeen];
         let records = match self
-            .events_call(EventsCommand::Read(EventsRead::List(query)))
+            .pillar
+            .request(EventsCommand::Read(EventsRead::List(query)))
             .await?
         {
             EventsResponse::Events(records) => records,
-            other => return Err(Failure::Failed(format!("unexpected reply: {other:?}"))),
+            other => return Err(Failure::unexpected(EVENTS_PILLAR, &other)),
         };
         let recorded = match self
-            .events_call(EventsCommand::Read(EventsRead::Settings))
+            .pillar
+            .request(EventsCommand::Read(EventsRead::Settings))
             .await
         {
             Ok(EventsResponse::Settings(settings)) => {
@@ -183,24 +101,14 @@ impl NetworkClient {
         Ok(FirstSeenHistory { records, recorded })
     }
 
-    async fn events_call(&self, command: EventsCommand) -> Result<EventsResponse, Failure> {
-        let value = serde_json::to_value(&command).map_err(|e| Failure::Failed(e.to_string()))?;
-        match self.host.request(EVENTS_PILLAR, value).await? {
-            PillarReply::Ok { data, .. } => {
-                serde_json::from_value(data).map_err(|e| Failure::Failed(e.to_string()))
-            }
-            PillarReply::Degraded { reason } => Err(Failure::Unavailable(reason)),
-        }
-    }
-
     pub fn unsubscribe(&self, id: u64) {
-        self.host.unsubscribe(id);
+        self.pillar.unsubscribe(id);
     }
 
-    /// Opens a topic; the id identifies its [`StreamMessage`]s.
-    pub fn subscribe(&self, owner: &str, topic: &Topic) -> Result<u64, Failure> {
-        let value = serde_json::to_value(topic).map_err(|e| Failure::Failed(e.to_string()))?;
-        Ok(self.host.subscribe(owner, PILLAR, value)?)
+    /// Opens a topic; the id identifies its [`StreamMessage`]s. `None` means opening failed
+    /// (already logged).
+    pub fn subscribe(&self, owner: &str, topic: &Topic) -> Option<u64> {
+        self.pillar.subscription_id(owner, topic)
     }
 }
 
@@ -213,9 +121,11 @@ impl std::fmt::Debug for NetworkClient {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use uplink_host::ipc::{PillarError, PillarReply};
     use uplink_proto::network::{CollectionMode, NetworkCapabilities};
 
     use super::*;
+    use crate::client::decode_reply;
 
     #[test]
     fn replies_decode_into_responses() {
@@ -223,15 +133,23 @@ mod tests {
             source: RouteMode::Agent,
             data: serde_json::to_value(Response::Ack).unwrap(),
         };
-        assert_eq!(decode_reply(Ok(ok)), Ok(Response::Ack));
-        assert!(matches!(
-            decode_reply(Ok(PillarReply::Degraded { reason: "x".into() })),
-            Err(Failure::Unavailable(_))
-        ));
-        assert!(matches!(
-            decode_reply(Err(PillarError::NotConnected)),
-            Err(Failure::Unavailable(_))
-        ));
+        assert_eq!(decode_reply::<Response>(PILLAR, Ok(ok)), Ok(Response::Ack));
+        assert_eq!(
+            decode_reply::<Response>(PILLAR, Ok(PillarReply::Degraded { reason: "x".into() })),
+            Err(Failure::NotConnected)
+        );
+    }
+
+    #[test]
+    fn a_permission_refusal_is_denied() {
+        let denied = Err(PillarError::Rejected {
+            code: "PermissionDenied".into(),
+            message: "no".into(),
+        });
+        assert_eq!(
+            decode_reply::<Response>(PILLAR, denied),
+            Err(Failure::Denied)
+        );
     }
 
     #[test]
@@ -246,21 +164,24 @@ mod tests {
             degraded_reason: None,
         };
         let event = serde_json::to_value(Event::CapabilitiesChanged(caps.clone())).unwrap();
+        let data = json!({ "kind": "event", "source": "fallback", "data": event });
+        assert_eq!(stream_source(&data), RouteMode::Fallback);
         assert_eq!(
-            StreamMessage::parse(&json!({ "kind": "event", "source": "fallback", "data": event })),
-            StreamMessage::Event {
-                source: RouteMode::Fallback,
-                event: Box::new(Event::CapabilitiesChanged(caps)),
-            }
+            stream_source(&json!({ "kind": "event", "source": "agent" })),
+            RouteMode::Agent
+        );
+        assert_eq!(
+            StreamMessage::parse(&data),
+            StreamMessage::Event(Event::CapabilitiesChanged(caps))
         );
         assert_eq!(
             StreamMessage::parse(&json!({ "kind": "degraded", "reason": "r" })),
             StreamMessage::Degraded("r".into())
         );
-        assert!(matches!(
+        assert_eq!(
             StreamMessage::parse(&json!({ "kind": "error", "error": { "kind": "notConnected" } })),
-            StreamMessage::Error(Failure::Unavailable(_))
-        ));
+            StreamMessage::Error(Failure::NotConnected)
+        );
         assert_eq!(StreamMessage::parse(&json!({})), StreamMessage::Ignored);
     }
 }

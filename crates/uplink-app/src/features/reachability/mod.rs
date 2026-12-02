@@ -85,10 +85,10 @@ impl<T> Loadable<T> {
     fn from_result(result: Result<T, Failure>) -> Self {
         match result {
             Ok(value) => Self::Ready(value),
-            Err(Failure::Unavailable(reason) | Failure::Denied(reason)) => {
-                Self::Unavailable(reason)
+            Err(failure) if failure.is_unavailable() || failure == Failure::Denied => {
+                Self::Unavailable(failure.message())
             }
-            Err(Failure::Failed(message)) => Self::Failed(message),
+            Err(failure) => Self::Failed(failure.message()),
         }
     }
 
@@ -465,7 +465,7 @@ impl State {
                         self.report_errors.insert(key, reason);
                     }
                     Err(failure) => {
-                        self.report_errors.insert(key, failure.message().to_owned());
+                        self.report_errors.insert(key, failure.message());
                     }
                 }
                 Task::none()
@@ -671,9 +671,8 @@ impl State {
             let _guard = ctx.runtime.enter();
             self.runs_sub = self
                 .client
-                .subscribe(OWNER, &Topic::Runs { target_id: None })
-                .ok();
-            self.events_sub = self.client.subscribe(OWNER, &Topic::Events).ok();
+                .subscribe(OWNER, &Topic::Runs { target_id: None });
+            self.events_sub = self.client.subscribe(OWNER, &Topic::Events);
             self.live_problem = None;
         }
         self.reload_all()
@@ -757,8 +756,12 @@ impl State {
                 }
             }
             // A transient failure keeps the list on screen; an absent agent does not.
-            Err(Failure::Failed(message)) if self.targets.ready().is_some() => {
-                tracing::debug!(%message, "reachability target refresh failed");
+            Err(failure)
+                if self.targets.ready().is_some()
+                    && !failure.is_unavailable()
+                    && failure != Failure::Denied =>
+            {
+                tracing::debug!(?failure, "reachability target refresh failed");
             }
             Err(failure) => self.targets = Loadable::from_result(Err(failure)),
         }
@@ -1022,12 +1025,12 @@ impl State {
                     }
                 }
             }
-            StreamMessage::Degraded(reason) => {
-                self.live_problem = Some(reason);
+            StreamMessage::Degraded(_) => {
+                self.live_problem = Some(Failure::NotConnected.message());
                 Task::none()
             }
             StreamMessage::Error(failure) => {
-                self.live_problem = Some(failure.message().to_owned());
+                self.live_problem = Some(failure.message());
                 Task::none()
             }
             _ => Task::none(),
@@ -1086,7 +1089,7 @@ fn export(table: ExportTable, base: String, format: ExportFormat) -> Task<Messag
 
 fn failure_toast(ctx: &mut AppCtx, title: &str, failure: &Failure) {
     ctx.toast(
-        ToastOptions::new(failure.full_text())
+        ToastOptions::new(failure.message())
             .title(title)
             .tone(Tone::Danger),
     );
@@ -1244,8 +1247,9 @@ mod tests {
         let (_rt, mut ctx, mut state) = state();
         let _ = state.update(Message::AddTarget, &mut ctx);
         let _ = state.update(
-            Message::TargetSaved(Err(Failure::Failed(
-                "ping_count 500 is out of range 1..=60".into(),
+            Message::TargetSaved(Err(Failure::rejected(
+                "BadRequest",
+                "ping_count 500 is out of range 1..=60",
             ))),
             &mut ctx,
         );
@@ -1296,16 +1300,13 @@ mod tests {
         };
         state.report_busy = Some((key.clone(), ReportFormat::Pdf));
         let _ = state.update(
-            Message::ReportSaved(
-                key.clone(),
-                Err(Failure::Unavailable("agent not connected".into())),
-            ),
+            Message::ReportSaved(key.clone(), Err(Failure::NotConnected)),
             &mut ctx,
         );
         assert!(state.report_busy.is_none());
         assert_eq!(
             state.report_errors.get(&key).map(String::as_str),
-            Some("agent not connected")
+            Some(Failure::NotConnected.message().as_str())
         );
     }
 }

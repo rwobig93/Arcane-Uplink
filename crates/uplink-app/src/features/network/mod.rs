@@ -24,7 +24,7 @@ use uplink_proto::network::{
 use uplink_proto::query::TimeRange;
 
 pub use self::client::LIVE_INTERVAL_MS;
-use self::client::{Failure, FirstSeenHistory, NetworkClient, StreamMessage};
+use self::client::{stream_source, Failure, FirstSeenHistory, NetworkClient, StreamMessage};
 use self::grid::Grid;
 use self::history::History;
 use self::home::HomeLocationPrompt;
@@ -332,18 +332,15 @@ impl State {
     fn ensure_subscribed(&mut self, ctx: &AppCtx) -> Task<Message> {
         let _guard = ctx.runtime.enter();
         if self.live_sub.is_none() {
-            self.live_sub = self
-                .client
-                .subscribe(
-                    OWNER,
-                    &Topic::Live {
-                        interval_ms: LIVE_INTERVAL_MS,
-                    },
-                )
-                .ok();
+            self.live_sub = self.client.subscribe(
+                OWNER,
+                &Topic::Live {
+                    interval_ms: LIVE_INTERVAL_MS,
+                },
+            );
         }
         if self.activity_sub.is_none() {
-            self.activity_sub = self.client.subscribe(OWNER, &Topic::Activity).ok();
+            self.activity_sub = self.client.subscribe(OWNER, &Topic::Activity);
             if self.activity_sub.is_some() {
                 return self.load_new_apps();
             }
@@ -358,8 +355,9 @@ impl State {
             return Task::none();
         }
         self.sync_unit(ctx);
+        let source = stream_source(&event.data);
         match StreamMessage::parse(&event.data) {
-            StreamMessage::Event { source, event } => match *event {
+            StreamMessage::Event(event) => match event {
                 NetworkEvent::Live(view) if is_live => {
                     self.capabilities = Some(view.capabilities.clone());
                     self.feed.on_event(source, view, now_ms());
@@ -378,7 +376,8 @@ impl State {
                 NetworkEvent::Live(_) | NetworkEvent::Activity(_) => Task::none(),
             },
             StreamMessage::Ignored => Task::none(),
-            StreamMessage::Degraded(reason) => {
+            StreamMessage::Degraded(_) => {
+                let reason = Failure::NotConnected.message();
                 if is_live {
                     self.feed.on_degraded(reason);
                 } else {
@@ -388,10 +387,9 @@ impl State {
             }
             StreamMessage::Error(failure) => {
                 if is_live {
-                    self.feed.on_error(failure.message().to_owned());
+                    self.feed.on_error(failure.message());
                 } else {
-                    self.new_apps
-                        .set_degraded(Some(failure.message().to_owned()));
+                    self.new_apps.set_degraded(Some(failure.message()));
                 }
                 Task::none()
             }

@@ -26,7 +26,6 @@ use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 
 const OWNER: &str = "overview";
-const NOT_CONNECTED: &str = "the agent is not connected";
 /// Minimum gap between target reloads triggered by probe runs.
 const TARGET_RELOAD_GAP: Duration = Duration::from_secs(5);
 
@@ -223,11 +222,12 @@ impl State {
             }
         }
         if !connected {
-            self.network.degrade(NOT_CONNECTED);
-            self.resources.degrade(NOT_CONNECTED);
-            self.targets.degrade(NOT_CONNECTED);
-            self.alerts.degrade(NOT_CONNECTED);
-            self.installs.degrade(NOT_CONNECTED);
+            let away = Failure::NotConnected.message();
+            self.network.degrade(away.clone());
+            self.resources.degrade(away.clone());
+            self.targets.degrade(away.clone());
+            self.alerts.degrade(away.clone());
+            self.installs.degrade(away);
             self.refresh_all_tiles(ctx);
             return Task::none();
         }
@@ -236,11 +236,11 @@ impl State {
         }
 
         let _guard = ctx.runtime.enter();
-        self.subs.resources = self.client.subscribe_resources(OWNER).ok();
-        self.subs.network = self.client.subscribe_network(OWNER).ok();
-        self.subs.runs = self.client.subscribe_runs(OWNER).ok();
-        self.subs.alerts = self.client.subscribe_alerts(OWNER).ok();
-        self.subs.installs = self.client.subscribe_installs(OWNER).ok();
+        self.subs.resources = self.client.subscribe_resources(OWNER);
+        self.subs.network = self.client.subscribe_network(OWNER);
+        self.subs.runs = self.client.subscribe_runs(OWNER);
+        self.subs.alerts = self.client.subscribe_alerts(OWNER);
+        self.subs.installs = self.client.subscribe_installs(OWNER);
         Task::batch([
             Task::perform(self.client.clone().resource_snapshot(), |result| {
                 Message::Resources(result.map(Box::new))
@@ -348,18 +348,19 @@ impl State {
 fn absorb<T>(feed: &mut Feed<T>, result: Result<T, Failure>) {
     match result {
         Ok(data) => feed.set(data),
-        Err(Failure::Unavailable(reason)) => feed.degrade(reason),
-        Err(Failure::Failed(message)) => feed.fail(message),
+        Err(failure) if failure.is_unavailable() => feed.degrade(failure.message()),
+        Err(failure) => feed.fail(failure.message()),
     }
 }
 
 /// Folds a non-data stream message into its feed.
 fn absorb_stream<E, T>(feed: &mut Feed<T>, message: StreamMessage<E>) {
     match message {
-        StreamMessage::Degraded(reason) | StreamMessage::Error(Failure::Unavailable(reason)) => {
-            feed.degrade(reason);
+        StreamMessage::Degraded(_) => feed.degrade(Failure::NotConnected.message()),
+        StreamMessage::Error(failure) if failure.is_unavailable() => {
+            feed.degrade(failure.message());
         }
-        StreamMessage::Error(Failure::Failed(message)) => feed.fail(message),
+        StreamMessage::Error(failure) => feed.fail(failure.message()),
         StreamMessage::Event(_) | StreamMessage::Ignored => {}
     }
 }
@@ -381,10 +382,10 @@ mod tests {
         assert_eq!(feed.data, Some(3));
         absorb(&mut feed, Err(Failure::Failed("boom".into())));
         assert_eq!(feed.data, Some(3));
-        assert_eq!(feed.error.as_deref(), Some("boom"));
-        absorb(&mut feed, Err(Failure::Unavailable("away".into())));
+        assert_eq!(feed.error, Some(Failure::Failed("boom".into()).message()));
+        absorb(&mut feed, Err(Failure::NotConnected));
         assert_eq!(feed.data, None);
-        assert_eq!(feed.unknown_reason(), "away");
+        assert_eq!(feed.unknown_reason(), Failure::NotConnected.message());
     }
 
     #[test]
@@ -429,6 +430,6 @@ mod tests {
         let mut feed = Feed::with_data(1_u8);
         absorb_stream(&mut feed, StreamMessage::<u8>::Degraded("no agent".into()));
         assert_eq!(feed.data, None);
-        assert_eq!(feed.degraded.as_deref(), Some("no agent"));
+        assert_eq!(feed.degraded, Some(Failure::NotConnected.message()));
     }
 }

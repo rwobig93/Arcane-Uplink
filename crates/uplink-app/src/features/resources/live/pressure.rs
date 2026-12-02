@@ -181,7 +181,7 @@ impl State {
                 gauge.chart.set_window(Some(window), clock);
                 gauge.history = History::Ready;
             }
-            Err(failure) => gauge.history = History::Unavailable(failure.message().to_owned()),
+            Err(failure) => gauge.history = History::Unavailable(failure.message()),
         }
     }
 
@@ -293,10 +293,10 @@ mod tests {
     fn failed_history_shows_the_reason() {
         let mut state = State::new();
         state.generation = 1;
-        state.apply(1, 1, Err(Failure::Unavailable("degraded".into())), &clock());
+        state.apply(1, 1, Err(Failure::NotConnected), &clock());
         assert_eq!(
             state.gauges[1].history,
-            History::Unavailable("degraded".into())
+            History::Unavailable(Failure::NotConnected.message())
         );
     }
 }

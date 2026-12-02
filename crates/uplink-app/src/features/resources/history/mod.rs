@@ -14,7 +14,7 @@ use iced::widget::{column, row, scrollable, space, text};
 use iced::{Element, Length, Task};
 use uplink_proto::query::TimeRange;
 use uplink_proto::resources::{
-    Command, ReadCommand, Response, SeriesDescriptor, SeriesHistory, SeriesKey,
+    Command, ReadCommand, Response, SeriesDescriptor, SeriesHistory, SeriesKey, PILLAR,
 };
 
 use self::chart::{MetricChart, Status};
@@ -160,12 +160,12 @@ impl State {
                 self.series = SeriesList::Ready;
                 self.reload()
             }
-            Message::SeriesLoaded(Err(Failure::Unavailable(reason))) => {
-                self.series = SeriesList::Unavailable(reason);
-                Task::none()
-            }
-            Message::SeriesLoaded(Err(Failure::Failed(reason))) => {
-                self.series = SeriesList::Failed(reason);
+            Message::SeriesLoaded(Err(failure)) => {
+                self.series = if failure.is_unavailable() {
+                    SeriesList::Unavailable(failure.message())
+                } else {
+                    SeriesList::Failed(failure.message())
+                };
                 Task::none()
             }
             Message::Loaded {
@@ -389,7 +389,7 @@ impl State {
 async fn fetch_series(client: ResourcesClient) -> Result<Vec<SeriesDescriptor>, Failure> {
     match client.call(Command::Read(ReadCommand::ListSeries)).await? {
         Response::Series(series) => Ok(series),
-        other => Err(Failure::Failed(format!("unexpected reply: {other:?}"))),
+        other => Err(Failure::unexpected(PILLAR, &other)),
     }
 }
 

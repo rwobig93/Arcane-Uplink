@@ -13,7 +13,9 @@ mod temperatures;
 use iced::widget::{column, Row};
 use iced::{Element, Task};
 use uplink_proto::query::TimeRange;
-use uplink_proto::resources::{ResourceCapabilities, ResourceSnapshot, SeriesHistory, SeriesKey};
+use uplink_proto::resources::{
+    Event, ResourceCapabilities, ResourceSnapshot, SeriesHistory, SeriesKey,
+};
 
 use self::client::{Failure, ResourcesClient, StreamMessage};
 use self::hud::{Reading, Ring, RingKind};
@@ -161,10 +163,9 @@ impl State {
             return Task::none();
         }
         match StreamMessage::parse(&event.data) {
-            StreamMessage::Snapshot(snapshot) => self.ingest(snapshot, ctx),
-            StreamMessage::Degraded(reason) => {
-                self.snapshot = None;
-                self.feed = Feed::Degraded(reason);
+            StreamMessage::Event(Event::Snapshot(snapshot)) => self.ingest(snapshot, ctx),
+            StreamMessage::Degraded(_) => {
+                self.fail(Failure::NotConnected);
                 Task::none()
             }
             StreamMessage::Error(failure) => {
@@ -177,9 +178,10 @@ impl State {
 
     fn fail(&mut self, failure: Failure) {
         self.snapshot = None;
-        self.feed = match failure {
-            Failure::Unavailable(reason) => Feed::Degraded(reason),
-            Failure::Failed(message) => Feed::Failed(message),
+        self.feed = if failure.is_unavailable() {
+            Feed::Degraded(failure.message())
+        } else {
+            Feed::Failed(failure.message())
         };
     }
 
@@ -405,6 +407,6 @@ mod tests {
             &ctx,
         );
         assert!(state.snapshot().is_none());
-        assert_eq!(state.feed, Feed::Degraded("paused".into()));
+        assert_eq!(state.feed, Feed::Degraded(Failure::NotConnected.message()));
     }
 }
