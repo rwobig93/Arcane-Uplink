@@ -216,7 +216,7 @@ impl State {
     pub fn view_disk<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
         let mut body = column![hint(
-            "The Overview page's disk ring shows I/O busy % for this disk. Defaults to the system disk.",
+            "The Overview page's disk activity (I/O busy %) and disk space tiles both show this disk. Defaults to the system disk.",
             p,
         )]
         .spacing(10);

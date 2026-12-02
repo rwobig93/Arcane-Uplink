@@ -9,6 +9,7 @@ use uplink_proto::resources::{DiskStats, ResourceSnapshot};
 
 use crate::config::NetworkRateUnit;
 use crate::format::rate::format_network_rate;
+use crate::format::units::format_size;
 use crate::kit::badge::Tone;
 
 /// The latest state of one pillar feed as the tiles see it.
@@ -210,6 +211,30 @@ pub fn disk_tile(feed: &Feed<ResourceSnapshot>, overview_disk: Option<&str>) -> 
         .unwrap_or_else(|| disk.name.clone());
     TileView::known(percent_text(busy), percent_tone(busy), busy)
         .with_detail(format!("{label} I/O busy"))
+}
+
+/// How full the selected disk is: used share as the value, used and total size as the detail.
+pub fn disk_space_tile(feed: &Feed<ResourceSnapshot>, overview_disk: Option<&str>) -> TileView {
+    let Some(snapshot) = &feed.data else {
+        return TileView::unknown(feed.unknown_reason(), feed.loading);
+    };
+    let Some(disk) = selected_disk(snapshot, overview_disk) else {
+        return TileView::unknown("no matching disk reported".into(), false);
+    };
+    if disk.total_bytes == 0 {
+        return TileView::unknown("disk size not reported".into(), false);
+    }
+    let pct = (disk.used_bytes as f64 / disk.total_bytes as f64 * 100.0).clamp(0.0, 100.0);
+    let label = disk
+        .mount_point
+        .clone()
+        .filter(|mount| !mount.is_empty())
+        .unwrap_or_else(|| disk.name.clone());
+    TileView::known(percent_text(pct), percent_tone(pct), pct).with_detail(format!(
+        "{} of {} on {label}",
+        format_size(Some(disk.used_bytes)),
+        format_size(Some(disk.total_bytes))
+    ))
 }
 
 /// Sums one direction across apps: `None` when no app reports it, `0` when there are no apps.
@@ -538,5 +563,45 @@ mod tests {
         let feed = Feed::with_data(data);
         assert_eq!(disk_tile(&feed, None).value, None);
         assert_eq!(disk_tile(&feed, Some("Z:\\")).value, None);
+    }
+
+    fn sized_disk(used: u64, total: u64) -> DiskStats {
+        DiskStats {
+            total_bytes: total,
+            used_bytes: used,
+            ..disk("System", Some("C:\\"), None, true)
+        }
+    }
+
+    #[test]
+    fn disk_space_tile_shows_used_share_with_sizes() {
+        let mut data = snapshot(0.0, MemoryStats::default());
+        data.disks = vec![sized_disk(50 * GIB, 200 * GIB)];
+        let tile = disk_space_tile(&Feed::with_data(data), None);
+        assert_eq!(tile.value.as_deref(), Some("25%"));
+        assert_eq!(
+            tile.detail.as_deref(),
+            Some("50.0 GiB of 200.0 GiB on C:\\")
+        );
+        assert_eq!(tile.tone, Tone::Success);
+        assert_eq!(tile.reading, Some(25.0));
+    }
+
+    #[test]
+    fn disk_space_tile_tones_a_full_disk() {
+        let mut data = snapshot(0.0, MemoryStats::default());
+        data.disks = vec![sized_disk(99 * GIB, 100 * GIB)];
+        let tile = disk_space_tile(&Feed::with_data(data), None);
+        assert_eq!(tile.value.as_deref(), Some("99%"));
+        assert_eq!(tile.tone, Tone::Danger);
+    }
+
+    #[test]
+    fn disk_space_tile_is_unknown_for_zero_total_or_missing_disk() {
+        let mut data = snapshot(0.0, MemoryStats::default());
+        data.disks = vec![sized_disk(0, 0)];
+        let feed = Feed::with_data(data);
+        assert_eq!(disk_space_tile(&feed, None).value, None);
+        assert_eq!(disk_space_tile(&feed, Some("Z:\\")).value, None);
     }
 }

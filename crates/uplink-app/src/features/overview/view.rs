@@ -1,6 +1,6 @@
 //! Overview layout: tile grid and the two recent-activity panels.
 
-use iced::widget::{button, column, row, scrollable, space, text};
+use iced::widget::{button, column, row, scrollable, text};
 use iced::{Alignment, Element, Length};
 
 use super::recent::{
@@ -26,7 +26,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let second = row![
         open(&state.network_tile),
         open(&state.reachability),
-        space().width(Length::Fill),
+        open(&state.space),
     ]
     .spacing(12);
 

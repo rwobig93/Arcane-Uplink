@@ -96,6 +96,7 @@ pub struct State {
     cpu: Tile,
     memory: Tile,
     disk: Tile,
+    space: Tile,
     network_tile: Tile,
     reachability: Tile,
 }
@@ -131,6 +132,7 @@ impl State {
             cpu: Tile::new("CPU", Route::Resources, Visual::gauge()),
             memory: Tile::new("Memory", Route::Resources, Visual::gauge()),
             disk: Tile::new("Disk activity", Route::Resources, Visual::gauge()),
+            space: Tile::new("Disk space", Route::Resources, Visual::bar()),
             network_tile: Tile::new("Network", Route::Network, Visual::spark()),
             reachability: Tile::new("Reachability", Route::Reachability, Visual::bar()),
         }
@@ -203,6 +205,7 @@ impl State {
             &self.cpu,
             &self.memory,
             &self.disk,
+            &self.space,
             &self.network_tile,
             &self.reachability,
         ]
@@ -324,6 +327,8 @@ impl State {
             .apply(tiles::memory_tile(&self.resources), &ctx.clock);
         self.disk
             .apply(tiles::disk_tile(&self.resources, disk), &ctx.clock);
+        self.space
+            .apply(tiles::disk_space_tile(&self.resources, disk), &ctx.clock);
     }
 
     fn refresh_network_tile(&mut self, ctx: &AppCtx) {

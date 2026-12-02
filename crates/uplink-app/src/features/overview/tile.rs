@@ -1,6 +1,7 @@
 //! One summary tile: label, value, detail and an eased gauge, bar or sparkline.
 
-use iced::widget::{column, mouse_area, row, space, text};
+use iced::widget::text::Wrapping;
+use iced::widget::{column, container, mouse_area, row, space, text};
 use iced::{mouse, Alignment, Element, Length};
 
 use super::tiles::TileView;
@@ -16,6 +17,8 @@ use crate::kit::tooltip::Tooltip;
 use crate::motion::{Animate, MotionClock};
 use crate::theme::Palette;
 
+/// Outer height shared by every stat tile; fits the gauge tiles plus the panel padding.
+pub const TILE_HEIGHT: f32 = 108.0;
 const GAUGE_SIZE: f32 = 68.0;
 const GAUGE_THICKNESS: f32 = 7.0;
 const SPARK_SAMPLES: usize = 60;
@@ -99,7 +102,11 @@ impl Tile {
 
     pub fn view<'a>(&'a self, p: Palette, clock: &MotionClock) -> Element<'a, Route> {
         let content = &self.content;
-        let mut body = column![text(self.label).size(12).color(p.text_secondary)].spacing(4);
+        let mut body = column![text(self.label)
+            .size(12)
+            .wrapping(Wrapping::None)
+            .color(p.text_secondary)]
+        .spacing(4);
         if content.loading {
             body = body.push(Skeleton::block(Length::Fill, 28.0).view(p, clock));
         } else {
@@ -110,7 +117,12 @@ impl Tile {
                     .color(content.tone.value_color(&p)),
             );
             if let Some(detail) = &content.detail {
-                body = body.push(text(detail.clone()).size(12).color(p.text_muted));
+                body = body.push(
+                    text(detail.clone())
+                        .size(12)
+                        .wrapping(Wrapping::None)
+                        .color(p.text_muted),
+                );
             }
         }
         match &self.visual {
@@ -138,10 +150,18 @@ impl Tile {
             line = line.push(space().width(0));
         }
 
-        let card: Element<'a, Route> = mouse_area(Panel::new(line).view(p))
-            .on_press(self.route)
-            .interaction(mouse::Interaction::Pointer)
-            .into();
+        let centred = container(line)
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
+            .clip(true);
+        let card: Element<'a, Route> = mouse_area(
+            Panel::new(centred)
+                .height(Length::Fixed(TILE_HEIGHT))
+                .view(p),
+        )
+        .on_press(self.route)
+        .interaction(mouse::Interaction::Pointer)
+        .into();
         match (&content.value, &content.reason) {
             (None, Some(reason)) if !content.loading => Tooltip::new(card, reason.clone()).view(p),
             _ => card,
@@ -157,4 +177,11 @@ impl Animate for Tile {
             Visual::Spark(spark) => spark.is_animating(clock),
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const _: () = assert!(TILE_HEIGHT >= GAUGE_SIZE + 2.0 * 14.0);
 }
