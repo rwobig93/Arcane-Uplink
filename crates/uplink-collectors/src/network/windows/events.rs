@@ -19,6 +19,15 @@ use super::super::common::{DnsObservation, FlowActivity, FlowEvent, FlowKey};
 
 pub const KERNEL_NETWORK_PROVIDER: u128 = 0x7dd42a49_5329_4832_8dfd_43d979153a88;
 pub const DNS_CLIENT_PROVIDER: u128 = 0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d;
+/// `Microsoft-Windows-Kernel-Process`.
+pub const KERNEL_PROCESS_PROVIDER: u128 = 0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716;
+/// `WINEVENT_KEYWORD_PROCESS`: process start/stop only (no thread or image
+/// load events).
+pub const KERNEL_PROCESS_KEYWORD: u64 = 0x10;
+/// Kernel-Process `ProcessStart`.
+pub const PROCESS_START_EVENT_ID: u16 = 1;
+/// Kernel-Process `ProcessStop`.
+pub const PROCESS_STOP_EVENT_ID: u16 = 2;
 
 /// DNS-Client: query completed (3008), cache lookup result (3018), wire
 /// query response (3020). All carry `QueryName` and `QueryResults`.
@@ -333,6 +342,77 @@ pub fn decode_dns(
     })
 }
 
+/// One decoded Kernel-Process start or stop event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessLifecycleEvent {
+    Start {
+        key: ProcessKey,
+        parent_pid: u32,
+        /// NT device path, e.g. `\Device\HarddiskVolume3\Windows\notepad.exe`.
+        image_name: String,
+    },
+    Stop {
+        key: ProcessKey,
+    },
+}
+
+/// Decodes a Kernel-Process event. `Ok(None)` for other ids. The process is
+/// named by the `ProcessID` property, not the header (a start event is
+/// logged by the parent). Every template version (start v0-v4, stop v0-v2)
+/// carries `ProcessID` and `CreateTime` (`win:FILETIME`); starts also carry
+/// `ParentProcessID` and `ImageName` (`win:UnicodeString`).
+pub fn decode_kernel_process(
+    event_id: u16,
+    props: &impl EventProperties,
+) -> Result<Option<ProcessLifecycleEvent>, DecodeError> {
+    if event_id != PROCESS_START_EVENT_ID && event_id != PROCESS_STOP_EVENT_ID {
+        return Ok(None);
+    }
+    let key = ProcessKey {
+        pid: decode_u32(props, "ProcessID")?,
+        start_time_ticks: decode_filetime(props, "CreateTime")?,
+    };
+    if event_id == PROCESS_STOP_EVENT_ID {
+        return Ok(Some(ProcessLifecycleEvent::Stop { key }));
+    }
+    let image_name = props
+        .string("ImageName")
+        .ok_or(DecodeError::MissingProperty("ImageName"))?;
+    let image_name = image_name.trim_end_matches('\0').trim().to_string();
+    if image_name.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ProcessLifecycleEvent::Start {
+        key,
+        parent_pid: decode_u32(props, "ParentProcessID")?,
+        image_name,
+    }))
+}
+
+fn decode_u32(props: &impl EventProperties, name: &'static str) -> Result<u32, DecodeError> {
+    let raw = required(props, name)?;
+    let bytes: [u8; 4] = raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| DecodeError::BadLength {
+            property: name,
+            len: raw.len(),
+        })?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn decode_filetime(props: &impl EventProperties, name: &'static str) -> Result<u64, DecodeError> {
+    let raw = required(props, name)?;
+    let bytes: [u8; 8] = raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| DecodeError::BadLength {
+            property: name,
+            len: raw.len(),
+        })?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
 /// Parses DNS-Client `QueryResults`, e.g.
 /// `"type:  5 edge.example.net;::ffff:93.184.216.34;2606:2800::1;"`.
 /// CNAME (`type: N name`) entries are skipped; v4-mapped addresses become
@@ -351,4 +431,125 @@ pub fn parse_query_results(results: &str) -> Vec<IpAddr> {
         }
     }
     answers
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    /// Property bytes as TDH lays them out in the payload.
+    #[derive(Default)]
+    struct Props {
+        raw: HashMap<&'static str, Vec<u8>>,
+        strings: HashMap<&'static str, String>,
+    }
+
+    impl Props {
+        fn u32(mut self, name: &'static str, value: u32) -> Self {
+            self.raw.insert(name, value.to_le_bytes().to_vec());
+            self
+        }
+
+        fn u64(mut self, name: &'static str, value: u64) -> Self {
+            self.raw.insert(name, value.to_le_bytes().to_vec());
+            self
+        }
+
+        fn string(mut self, name: &'static str, value: &str) -> Self {
+            self.strings.insert(name, value.to_string());
+            self
+        }
+    }
+
+    impl EventProperties for Props {
+        fn raw(&self, name: &str) -> Option<Vec<u8>> {
+            self.raw.get(name).cloned()
+        }
+
+        fn string(&self, name: &str) -> Option<String> {
+            self.strings.get(name).cloned()
+        }
+    }
+
+    const CREATE: u64 = 134_090_000_000_000_000;
+    const GIT: &str = r"\Device\HarddiskVolume3\Program Files\Git\mingw64\bin\git.exe";
+
+    /// `ProcessStart` v3 as logged on Windows 11 (fields not read omitted).
+    fn start_v3() -> Props {
+        Props::default()
+            .u32("ProcessID", 4_812)
+            .u64("ProcessSequenceNumber", 9_001)
+            .u64("CreateTime", CREATE)
+            .u32("ParentProcessID", 7_300)
+            .u64("ParentProcessSequenceNumber", 8_000)
+            .u32("SessionID", 1)
+            .string("ImageName", GIT)
+    }
+
+    #[test]
+    fn a_process_start_decodes_pid_create_time_parent_and_image() {
+        let event = decode_kernel_process(PROCESS_START_EVENT_ID, &start_v3()).unwrap();
+        assert_eq!(
+            event,
+            Some(ProcessLifecycleEvent::Start {
+                key: ProcessKey {
+                    pid: 4_812,
+                    start_time_ticks: CREATE,
+                },
+                parent_pid: 7_300,
+                image_name: GIT.to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_process_stop_decodes_its_key() {
+        let props = Props::default()
+            .u32("ProcessID", 4_812)
+            .u64("CreateTime", CREATE)
+            .u64("ExitTime", CREATE + 5_000_000)
+            .u32("ExitCode", 0)
+            .string("ImageName", "git.exe");
+        assert_eq!(
+            decode_kernel_process(PROCESS_STOP_EVENT_ID, &props).unwrap(),
+            Some(ProcessLifecycleEvent::Stop {
+                key: ProcessKey {
+                    pid: 4_812,
+                    start_time_ticks: CREATE,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn other_kernel_process_events_are_ignored() {
+        // 3/4 thread start/stop, 5 image load.
+        for id in [3, 4, 5, 15] {
+            assert_eq!(decode_kernel_process(id, &start_v3()), Ok(None));
+        }
+    }
+
+    #[test]
+    fn malformed_process_events_are_decode_errors() {
+        let missing = Props::default().u64("CreateTime", CREATE);
+        assert_eq!(
+            decode_kernel_process(PROCESS_START_EVENT_ID, &missing),
+            Err(DecodeError::MissingProperty("ProcessID"))
+        );
+        let short = start_v3().u32("CreateTime", 1);
+        assert_eq!(
+            decode_kernel_process(PROCESS_STOP_EVENT_ID, &short),
+            Err(DecodeError::BadLength {
+                property: "CreateTime",
+                len: 4,
+            })
+        );
+        let unnamed = start_v3().string("ImageName", "");
+        assert_eq!(
+            decode_kernel_process(PROCESS_START_EVENT_ID, &unnamed),
+            Ok(None)
+        );
+    }
 }

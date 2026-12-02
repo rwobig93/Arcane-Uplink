@@ -1,19 +1,25 @@
 //! Privileged path: one private real-time ferrisetw `UserTrace` session
-//! (`ArcaneUplink-Net`) with `Microsoft-Windows-Kernel-Network` and
-//! `Microsoft-Windows-DNS-Client`, shared by [`EtwFlowSource`] and
+//! (`ArcaneUplink-Net`) with `Microsoft-Windows-Kernel-Network`,
+//! `Microsoft-Windows-DNS-Client` and `Microsoft-Windows-Kernel-Process`
+//! (process keyword only), shared by [`EtwFlowSource`] and
 //! [`EtwDnsObserver`]. The session starts when the first of them starts and
 //! stops when both have stopped. Observation only: no WFP filters.
 //!
 //! - Stale sessions: [`EtwSession`] stops any session with the same name
 //!   before starting (ferrisetw's `stop_if_exist` does the same again).
+//! - Process capture: start/stop events fill [`ProcessLifecycle::global`],
+//!   so processes that exit before attribution keep their image path. If the
+//!   Kernel-Process provider cannot be enabled the session starts without it
+//!   (logged once) and attribution falls back to `OpenProcess`.
 //! - `EventsLost`: ferrisetw 1.2 has no accessor, so
 //!   [`query_session_stats`] calls `ControlTraceW(EVENT_TRACE_CONTROL_QUERY)`
 //!   by name (spike 0-3).
 //! - Hot path: the callback returns early for ignored event ids, decodes
 //!   into a fixed-size [`FlowEvent`] and `try_send`s it; drops are counted.
-//!   Process start-time lookups hit a cache (one `OpenProcess` per new PID
-//!   per revalidation window). Attribution, service names, signer and
-//!   enrichment run later on the pump, never here.
+//!   A pid's start time comes from its recorded start event, else from a
+//!   cache (one `OpenProcess` per new PID per revalidation window).
+//!   Attribution, service names, signer and enrichment run later on the
+//!   pump, never here.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -25,6 +31,7 @@ use ferrisetw::provider::{Provider, TraceFlags};
 use ferrisetw::trace::{stop_trace_by_name, TraceError, UserTrace};
 use ferrisetw::{EventRecord, SchemaLocator};
 use tokio::sync::mpsc;
+use uplink_core::identity::ProcessKey;
 use uplink_proto::network::{CollectionMode, NetworkCapabilities};
 use windows::core::PCWSTR;
 use windows::Win32::System::Diagnostics::Etw::{
@@ -33,10 +40,12 @@ use windows::Win32::System::Diagnostics::Etw::{
 
 use super::super::common::{DnsObservation, DnsObserver, FlowEvent, FlowSource};
 use super::events::{
-    classify, decode_dns, decode_kernel_network, filetime_to_unix_ms, to_flow_event,
-    ConnectionDirections, EventProperties, DNS_CLIENT_PROVIDER, DNS_RESULT_EVENT_IDS,
-    KERNEL_NETWORK_PROVIDER,
+    classify, decode_dns, decode_kernel_network, decode_kernel_process, filetime_to_unix_ms,
+    to_flow_event, ConnectionDirections, EventProperties, ProcessLifecycleEvent,
+    DNS_CLIENT_PROVIDER, DNS_RESULT_EVENT_IDS, KERNEL_NETWORK_PROVIDER, KERNEL_PROCESS_KEYWORD,
+    KERNEL_PROCESS_PROVIDER, PROCESS_START_EVENT_ID, PROCESS_STOP_EVENT_ID,
 };
+use super::lifecycle::ProcessLifecycle;
 use super::process::{ProcessKeyCache, Win32ProcessInfo};
 use crate::error::SourceError;
 
@@ -67,6 +76,8 @@ impl EventProperties for ParserProps<'_, '_> {
 pub struct EtwCounters {
     pub net_events: u64,
     pub dns_events: u64,
+    /// Kernel-Process start/stop events.
+    pub process_events: u64,
     pub decode_errors: u64,
     /// Events dropped because the flow/DNS queue was full.
     pub channel_dropped: u64,
@@ -91,13 +102,44 @@ struct Shared {
     dns: Mutex<Option<mpsc::Sender<DnsObservation>>>,
     dns_attached: AtomicBool,
     decoder: Mutex<Decoder>,
+    lifecycle: &'static ProcessLifecycle,
+    /// Whether the running session includes the Kernel-Process provider.
+    process_capture: AtomicBool,
+    process_capture_warned: AtomicBool,
     net_events: AtomicU64,
     dns_events: AtomicU64,
+    process_events: AtomicU64,
     decode_errors: AtomicU64,
     channel_dropped: AtomicU64,
 }
 
 impl Shared {
+    fn on_kernel_process(&self, record: &EventRecord, locator: &SchemaLocator) {
+        let event_id = record.event_id();
+        if event_id != PROCESS_START_EVENT_ID && event_id != PROCESS_STOP_EVENT_ID {
+            return;
+        }
+        self.process_events.fetch_add(1, Ordering::Relaxed);
+        let Ok(schema) = locator.event_schema(record) else {
+            self.decode_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let props = ParserProps(Parser::create(record, &schema));
+        let now = Instant::now();
+        match decode_kernel_process(event_id, &props) {
+            Ok(Some(ProcessLifecycleEvent::Start {
+                key,
+                parent_pid,
+                image_name,
+            })) => self.lifecycle.on_start(key, parent_pid, &image_name, now),
+            Ok(Some(ProcessLifecycleEvent::Stop { key })) => self.lifecycle.on_stop(key, now),
+            Ok(None) => {}
+            Err(_) => {
+                self.decode_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn on_kernel_network(&self, record: &EventRecord, locator: &SchemaLocator) {
         let event_id = record.event_id();
         if classify(event_id).is_none() {
@@ -122,10 +164,19 @@ impl Shared {
             }
         };
         let ts_unix_ms = filetime_to_unix_ms(record.raw_timestamp());
+        let now = Instant::now();
         let event = {
             let mut decoder = lock(&self.decoder);
             let direction = decoder.directions.observe(&decoded);
-            let process = decoder.processes.resolve(decoded.pid, Instant::now());
+            // A recorded start event names the process even after it exits;
+            // `OpenProcess` covers processes started before the session.
+            let process = match self.lifecycle.current_start(decoded.pid, now) {
+                Some(start_time_ticks) => ProcessKey {
+                    pid: decoded.pid,
+                    start_time_ticks,
+                },
+                None => decoder.processes.resolve(decoded.pid, now),
+            };
             to_flow_event(&decoded, process, direction, ts_unix_ms)
         };
         if let Some(event) = event {
@@ -182,8 +233,12 @@ impl EtwSession {
                         ProcessKeyCache::<Win32ProcessInfo>::DEFAULT_REVALIDATE,
                     ),
                 }),
+                lifecycle: ProcessLifecycle::global(),
+                process_capture: AtomicBool::new(false),
+                process_capture_warned: AtomicBool::new(false),
                 net_events: AtomicU64::new(0),
                 dns_events: AtomicU64::new(0),
+                process_events: AtomicU64::new(0),
                 decode_errors: AtomicU64::new(0),
                 channel_dropped: AtomicU64::new(0),
             }),
@@ -204,6 +259,11 @@ impl EtwSession {
         self.shared.dns_attached.load(Ordering::Relaxed)
     }
 
+    /// `true` while the session records process start/stop events.
+    pub fn process_capture(&self) -> bool {
+        self.is_running() && self.shared.process_capture.load(Ordering::Relaxed)
+    }
+
     /// Last `EventsLost` read by [`Self::refresh_stats`].
     pub fn events_lost(&self) -> u64 {
         self.events_lost.load(Ordering::Relaxed)
@@ -213,6 +273,7 @@ impl EtwSession {
         EtwCounters {
             net_events: self.shared.net_events.load(Ordering::Relaxed),
             dns_events: self.shared.dns_events.load(Ordering::Relaxed),
+            process_events: self.shared.process_events.load(Ordering::Relaxed),
             decode_errors: self.shared.decode_errors.load(Ordering::Relaxed),
             channel_dropped: self.shared.channel_dropped.load(Ordering::Relaxed),
         }
@@ -237,6 +298,35 @@ impl EtwSession {
         // from the start call below, so the result is ignored here.
         let _ = stop_trace_by_name(&self.name);
 
+        let (started, process_capture) = match self.start_trace(true) {
+            Ok(started) => (started, true),
+            Err(process_err) => {
+                // A failed provider enable leaves the half-started session
+                // behind; clear it before retrying without Kernel-Process.
+                let _ = stop_trace_by_name(&self.name);
+                let started = self.start_trace(false).map_err(map_trace_error)?;
+                if !self
+                    .shared
+                    .process_capture_warned
+                    .swap(true, Ordering::Relaxed)
+                {
+                    tracing::warn!(
+                        error = ?process_err,
+                        "ETW process events unavailable; processes that exit quickly may show as unknown"
+                    );
+                }
+                (started, false)
+            }
+        };
+        self.shared
+            .process_capture
+            .store(process_capture, Ordering::Relaxed);
+        self.events_lost.store(0, Ordering::Relaxed);
+        *trace = Some(started);
+        Ok(())
+    }
+
+    fn start_trace(&self, with_process: bool) -> Result<UserTrace, TraceError> {
         let net = Arc::clone(&self.shared);
         let net_provider = Provider::by_guid(KERNEL_NETWORK_PROVIDER)
             .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
@@ -250,15 +340,22 @@ impl EtwSession {
             })
             .trace_flags(TraceFlags::EVENT_ENABLE_PROPERTY_PROCESS_START_KEY)
             .build();
-        let started = UserTrace::new()
+        let mut builder = UserTrace::new()
             .named(self.name.clone())
             .enable(net_provider)
-            .enable(dns_provider)
-            .start_and_process()
-            .map_err(map_trace_error)?;
-        self.events_lost.store(0, Ordering::Relaxed);
-        *trace = Some(started);
-        Ok(())
+            .enable(dns_provider);
+        if with_process {
+            let process = Arc::clone(&self.shared);
+            builder = builder.enable(
+                Provider::by_guid(KERNEL_PROCESS_PROVIDER)
+                    .any(KERNEL_PROCESS_KEYWORD)
+                    .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
+                        process.on_kernel_process(record, locator)
+                    })
+                    .build(),
+            );
+        }
+        builder.start_and_process()
     }
 
     /// Stops the session once neither sink is attached. Blocking.

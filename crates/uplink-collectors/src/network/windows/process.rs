@@ -1,5 +1,7 @@
 //! Process identity: `(pid, start time)` via `OpenProcess` +
-//! `GetProcessTimes`, image path via `QueryFullProcessImageNameW`.
+//! `GetProcessTimes`, image path via the ETW process start record,
+//! `QueryFullProcessImageNameW` or `NtQuerySystemInformation` (see
+//! [`lookup_image_in_order`]).
 //!
 //! [`ProcessKeyCache`] turns bare PIDs (ETW headers, TCP table rows) into
 //! [`ProcessKey`]s and re-checks the start time every `revalidate_after`, so
@@ -13,13 +15,17 @@ use std::time::{Duration, Instant};
 
 use uplink_core::identity::ProcessKey;
 use windows::core::PWSTR;
+use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, STILL_ACTIVE, WIN32_ERROR,
+    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, NTSTATUS, STILL_ACTIVE, UNICODE_STRING,
+    WIN32_ERROR,
 };
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+
+use super::lifecycle::{ImagePath, ProcessLifecycle};
 
 /// Why an image path lookup failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +67,12 @@ pub trait ProcessInfoProvider: Send + Sync {
     fn start_time_ticks(&self, pid: u32) -> Option<u64>;
     fn image_path(&self, pid: u32) -> Option<String>;
 
+    /// File name of the process that started `key` (`powershell.exe`), when
+    /// known.
+    fn parent_name(&self, _key: ProcessKey) -> Option<String> {
+        None
+    }
+
     /// Image path of the process `key` names, with the reason on failure.
     /// A known start time (`key.start_time_ticks != 0`) that no longer
     /// matches the pid's current process means the original is gone.
@@ -77,11 +89,145 @@ pub trait ProcessInfoProvider: Send + Sync {
     }
 }
 
+/// The image sources [`lookup_image_in_order`] consults.
+pub trait ImageSources {
+    /// The process's start event record (ETW), if captured.
+    fn recorded(&self, key: ProcessKey) -> Option<ImagePath>;
+    /// `OpenProcess` + `QueryFullProcessImageNameW`, start time checked.
+    fn open_process(&self, key: ProcessKey) -> Result<String, ImageLookupFailure>;
+    /// Image of whatever process owns `pid` now, without opening it.
+    fn system_query(&self, pid: u32) -> Result<ImagePath, ImageLookupFailure>;
+}
+
+/// Image lookup order: recorded start event (DOS form) -> `OpenProcess` ->
+/// `NtQuerySystemInformation` (protected processes that deny
+/// `OpenProcess`) -> a recorded path without a drive letter -> the
+/// `OpenProcess` failure, which the attributor treats as pending or gone.
+pub fn lookup_image_in_order(
+    sources: &impl ImageSources,
+    key: ProcessKey,
+) -> Result<String, ImageLookupFailure> {
+    let recorded = sources.recorded(key);
+    if let Some(ImagePath::Dos(path)) = recorded {
+        return Ok(path);
+    }
+    let failure = match sources.open_process(key) {
+        Ok(path) => return Ok(path),
+        // The pid no longer names this process, so a pid-only query would
+        // describe a different one.
+        Err(ImageLookupFailure::Gone) => ImageLookupFailure::Gone,
+        Err(failure) => match sources.system_query(key.pid) {
+            Ok(image) => return Ok(image.as_str().to_string()),
+            Err(ImageLookupFailure::Gone) => ImageLookupFailure::Gone,
+            Err(_) => failure,
+        },
+    };
+    match recorded {
+        Some(image) => Ok(image.as_str().to_string()),
+        None => Err(failure),
+    }
+}
+
 /// Win32 implementation. Some system processes deny
 /// `PROCESS_QUERY_LIMITED_INFORMATION` to unelevated callers (spike 0-3);
-/// both lookups then return `None`.
+/// `start_time_ticks` and `image_path` then return `None`, while
+/// `lookup_image` falls back to `NtQuerySystemInformation`. `lookup_image`
+/// and `parent_name` consult [`ProcessLifecycle::global`] first, which the
+/// ETW session fills from process start events.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Win32ProcessInfo;
+
+impl ImageSources for Win32ProcessInfo {
+    fn recorded(&self, key: ProcessKey) -> Option<ImagePath> {
+        ProcessLifecycle::global()
+            .record(key, Instant::now())
+            .map(|record| record.image)
+    }
+
+    fn open_process(&self, key: ProcessKey) -> Result<String, ImageLookupFailure> {
+        let handle = ProcessHandle::try_open(key.pid)?;
+        if key.start_time_ticks != 0
+            && handle
+                .start_time_ticks()
+                .is_some_and(|current| current != key.start_time_ticks)
+        {
+            return Err(ImageLookupFailure::Gone);
+        }
+        // An exited process whose handle is still held elsewhere can often
+        // still be queried, so the exit check only classifies a failure.
+        handle.image_path().map_err(|code| {
+            if handle.has_exited() {
+                ImageLookupFailure::Gone
+            } else {
+                ImageLookupFailure::Query(code)
+            }
+        })
+    }
+
+    fn system_query(&self, pid: u32) -> Result<ImagePath, ImageLookupFailure> {
+        let nt_path = system_process_image(pid)?;
+        Ok(ProcessLifecycle::global().image_path(&nt_path, Instant::now()))
+    }
+}
+
+/// `SystemProcessIdInformation`: image name for a pid, readable for any
+/// process including protected ones. Undocumented but stable since Vista
+/// (used by Process Explorer and System Informer).
+const SYSTEM_PROCESS_ID_INFORMATION: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(88);
+const STATUS_INFO_LENGTH_MISMATCH: NTSTATUS = NTSTATUS(0xC000_0004_u32 as i32);
+const STATUS_INVALID_CID: NTSTATUS = NTSTATUS(0xC000_000B_u32 as i32);
+
+#[repr(C)]
+struct SystemProcessIdInformation {
+    process_id: usize,
+    image_name: UNICODE_STRING,
+}
+
+/// NT path of the process that owns `pid` now, e.g.
+/// `\Device\HarddiskVolume3\Windows\System32\lsass.exe`.
+pub fn system_process_image(pid: u32) -> Result<String, ImageLookupFailure> {
+    if pid == 0 {
+        return Err(ImageLookupFailure::Unavailable);
+    }
+    let mut capacity: u16 = 520;
+    for _ in 0..2 {
+        let mut buf = vec![0u16; usize::from(capacity / 2)];
+        let mut info = SystemProcessIdInformation {
+            process_id: pid as usize,
+            image_name: UNICODE_STRING {
+                Length: 0,
+                MaximumLength: capacity,
+                Buffer: PWSTR(buf.as_mut_ptr()),
+            },
+        };
+        // SAFETY: `info` is the documented-by-convention input/output struct
+        // for class 88 and its buffer holds `MaximumLength` bytes.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_ID_INFORMATION,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<SystemProcessIdInformation>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if status.is_ok() {
+            let len = usize::from(info.image_name.Length / 2).min(buf.len());
+            if info.image_name.Buffer.is_null() || len == 0 {
+                return Err(ImageLookupFailure::Unavailable);
+            }
+            return Ok(String::from_utf16_lossy(&buf[..len]));
+        }
+        match status {
+            // The output `MaximumLength` is a size that would have sufficed.
+            STATUS_INFO_LENGTH_MISMATCH if info.image_name.MaximumLength > capacity => {
+                capacity = info.image_name.MaximumLength;
+            }
+            STATUS_INVALID_CID => return Err(ImageLookupFailure::Gone),
+            _ => return Err(ImageLookupFailure::Unavailable),
+        }
+    }
+    Err(ImageLookupFailure::Unavailable)
+}
 
 struct ProcessHandle(HANDLE);
 
@@ -164,23 +310,29 @@ impl ProcessInfoProvider for Win32ProcessInfo {
     }
 
     fn lookup_image(&self, key: ProcessKey) -> Result<String, ImageLookupFailure> {
-        let handle = ProcessHandle::try_open(key.pid)?;
-        if key.start_time_ticks != 0
-            && handle
-                .start_time_ticks()
-                .is_some_and(|current| current != key.start_time_ticks)
-        {
-            return Err(ImageLookupFailure::Gone);
+        lookup_image_in_order(self, key)
+    }
+
+    /// From the recorded start event: the parent's own record, else the
+    /// live parent if it started no later than the child (an older start
+    /// time means the parent pid was reused).
+    fn parent_name(&self, key: ProcessKey) -> Option<String> {
+        let lifecycle = ProcessLifecycle::global();
+        let now = Instant::now();
+        let child = lifecycle.record(key, now)?;
+        if child.parent_pid == 0 {
+            return None;
         }
-        // An exited process whose handle is still held elsewhere can often
-        // still be queried, so the exit check only classifies a failure.
-        handle.image_path().map_err(|code| {
-            if handle.has_exited() {
-                ImageLookupFailure::Gone
-            } else {
-                ImageLookupFailure::Query(code)
-            }
-        })
+        if let Some(parent) = lifecycle.parent(&child, now) {
+            return parent.image.file_name().map(str::to_string);
+        }
+        let handle = ProcessHandle::open(child.parent_pid)?;
+        let started = handle.start_time_ticks()?;
+        if child.key.start_time_ticks != 0 && started > child.key.start_time_ticks {
+            return None;
+        }
+        let path = handle.image_path().ok()?;
+        ImagePath::Dos(path).file_name().map(str::to_string)
     }
 }
 
@@ -255,5 +407,171 @@ impl<P: ProcessInfoProvider> ProcessKeyCache<P> {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// Scripted sources that log which ones were consulted.
+    struct FakeSources {
+        recorded: Option<ImagePath>,
+        open: Result<String, ImageLookupFailure>,
+        system: Result<ImagePath, ImageLookupFailure>,
+        calls: RefCell<Vec<&'static str>>,
+    }
+
+    impl FakeSources {
+        fn new(
+            recorded: Option<ImagePath>,
+            open: Result<String, ImageLookupFailure>,
+            system: Result<ImagePath, ImageLookupFailure>,
+        ) -> Self {
+            Self {
+                recorded,
+                open,
+                system,
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ImageSources for FakeSources {
+        fn recorded(&self, _key: ProcessKey) -> Option<ImagePath> {
+            self.calls.borrow_mut().push("recorded");
+            self.recorded.clone()
+        }
+
+        fn open_process(&self, _key: ProcessKey) -> Result<String, ImageLookupFailure> {
+            self.calls.borrow_mut().push("open");
+            self.open.clone()
+        }
+
+        fn system_query(&self, _pid: u32) -> Result<ImagePath, ImageLookupFailure> {
+            self.calls.borrow_mut().push("system");
+            self.system.clone()
+        }
+    }
+
+    const KEY: ProcessKey = ProcessKey {
+        pid: 4_812,
+        start_time_ticks: 77,
+    };
+    const DENIED: ImageLookupFailure = ImageLookupFailure::Open(5);
+
+    fn dos(path: &str) -> ImagePath {
+        ImagePath::Dos(path.to_string())
+    }
+
+    fn device(path: &str) -> ImagePath {
+        ImagePath::Device(path.to_string())
+    }
+
+    #[test]
+    fn a_recorded_start_event_wins_without_touching_the_os() {
+        let sources = FakeSources::new(
+            Some(dos(r"C:\git\git.exe")),
+            Ok(r"C:\other.exe".into()),
+            Ok(dos(r"C:\other.exe")),
+        );
+        assert_eq!(
+            lookup_image_in_order(&sources, KEY).as_deref(),
+            Ok(r"C:\git\git.exe")
+        );
+        assert_eq!(*sources.calls.borrow(), ["recorded"]);
+    }
+
+    #[test]
+    fn open_process_is_next_and_preferred_over_a_device_path() {
+        let sources = FakeSources::new(
+            Some(device(r"\Device\Volume{x}\git.exe")),
+            Ok(r"\?\Volume{x}\git.exe".into()),
+            Err(ImageLookupFailure::Unavailable),
+        );
+        assert_eq!(
+            lookup_image_in_order(&sources, KEY).as_deref(),
+            Ok(r"\?\Volume{x}\git.exe")
+        );
+        assert_eq!(*sources.calls.borrow(), ["recorded", "open"]);
+    }
+
+    #[test]
+    fn a_denied_open_falls_back_to_the_system_query() {
+        let sources =
+            FakeSources::new(None, Err(DENIED), Ok(dos(r"C:\Windows\System32\lsass.exe")));
+        assert_eq!(
+            lookup_image_in_order(&sources, KEY).as_deref(),
+            Ok(r"C:\Windows\System32\lsass.exe")
+        );
+        assert_eq!(*sources.calls.borrow(), ["recorded", "open", "system"]);
+    }
+
+    #[test]
+    fn a_gone_process_skips_the_pid_only_query() {
+        let sources = FakeSources::new(
+            None,
+            Err(ImageLookupFailure::Gone),
+            Ok(dos(r"C:\pid-reused-by.exe")),
+        );
+        assert_eq!(
+            lookup_image_in_order(&sources, KEY),
+            Err(ImageLookupFailure::Gone)
+        );
+        assert_eq!(*sources.calls.borrow(), ["recorded", "open"]);
+
+        let recorded = FakeSources::new(
+            Some(device(r"\Device\Volume{x}\git.exe")),
+            Err(ImageLookupFailure::Gone),
+            Err(ImageLookupFailure::Unavailable),
+        );
+        assert_eq!(
+            lookup_image_in_order(&recorded, KEY).as_deref(),
+            Ok(r"\Device\Volume{x}\git.exe"),
+            "a recorded device path beats the unknown identity"
+        );
+    }
+
+    #[test]
+    fn when_every_source_fails_the_open_failure_is_reported() {
+        let sources = FakeSources::new(None, Err(DENIED), Err(ImageLookupFailure::Unavailable));
+        assert_eq!(lookup_image_in_order(&sources, KEY), Err(DENIED));
+
+        let exited = FakeSources::new(None, Err(DENIED), Err(ImageLookupFailure::Gone));
+        assert_eq!(
+            lookup_image_in_order(&exited, KEY),
+            Err(ImageLookupFailure::Gone),
+            "the system query noticing the exit ends the retries"
+        );
+    }
+
+    #[test]
+    fn the_system_query_names_the_current_process() {
+        let pid = std::process::id();
+        let nt_path = system_process_image(pid).expect("own image name");
+        assert!(nt_path.starts_with(r"\Device\"), "{nt_path}");
+        let own = Win32ProcessInfo.image_path(pid).expect("own Win32 path");
+        assert_eq!(
+            Win32ProcessInfo
+                .system_query(pid)
+                .map(|image| image.as_str().to_ascii_lowercase()),
+            Ok(own.to_ascii_lowercase()),
+            "the converted NT path equals the QueryFullProcessImageNameW path"
+        );
+    }
+
+    #[test]
+    fn the_system_query_reports_a_missing_pid_as_gone() {
+        // Pids are multiples of 4, so this one never exists.
+        assert_eq!(
+            system_process_image(0xFFFF_FFF1),
+            Err(ImageLookupFailure::Gone)
+        );
+        assert_eq!(
+            system_process_image(0),
+            Err(ImageLookupFailure::Unavailable)
+        );
     }
 }

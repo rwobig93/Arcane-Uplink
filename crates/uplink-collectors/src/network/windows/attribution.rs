@@ -3,6 +3,9 @@
 //! services, optional cached Authenticode signer, and the process start time
 //! as `first_seen`.
 //!
+//! A process started by a known parent is displayed as `git.exe via
+//! powershell.exe`; the identity and `AppRef.pid` stay the process's own.
+//!
 //! A key whose image path cannot be read is pending: the lookup is retried
 //! on later calls for up to [`AppAttributor::PENDING_LIMIT`], then (or as
 //! soon as the process is known to be gone) the key falls back to the shared
@@ -235,9 +238,15 @@ impl AppAttributor {
         let mut identity = AppIdentity::new(exe_path, windows_service, None, first_seen);
         identity.signer = signer;
         identity.last_seen = seen_at;
+        let mut display = display_name(&services, image.as_deref(), key.pid);
+        if services.is_empty() && image.is_some() {
+            if let Some(parent) = self.processes.parent_name(key) {
+                display = with_parent(display, &parent);
+            }
+        }
         let app = AppRef {
             app_identity_id: identity.id.clone(),
-            display_name: display_name(&services, image.as_deref(), key.pid),
+            display_name: display,
             exe_path: image,
             pid: Some(key.pid),
             services,
@@ -313,6 +322,31 @@ fn display_name(services: &[String], image: Option<&str>, pid: u32) -> String {
         .to_string()
 }
 
+/// Parents that start most programs; naming them adds nothing.
+const LAUNCHER_PARENTS: [&str; 6] = [
+    "explorer.exe",
+    "services.exe",
+    "svchost.exe",
+    "userinit.exe",
+    "wininit.exe",
+    "winlogon.exe",
+];
+
+/// `git.exe via powershell.exe`; unchanged for a launcher parent or one with
+/// the same name (a browser's child processes).
+fn with_parent(display: String, parent: &str) -> String {
+    let parent = parent.trim();
+    if parent.is_empty()
+        || parent.eq_ignore_ascii_case(&display)
+        || LAUNCHER_PARENTS
+            .iter()
+            .any(|launcher| launcher.eq_ignore_ascii_case(parent))
+    {
+        return display;
+    }
+    format!("{display} via {parent}")
+}
+
 /// FILETIME ticks (process creation time) -> [`Timestamp`]; `None` for 0.
 pub fn filetime_to_timestamp(ticks: u64) -> Option<Timestamp> {
     if ticks == 0 {
@@ -336,6 +370,7 @@ mod tests {
         images: Mutex<HashMap<u32, String>>,
         starts: Mutex<HashMap<u32, u64>>,
         denied: Mutex<HashSet<u32>>,
+        parents: Mutex<HashMap<u32, String>>,
     }
 
     impl FakeProcesses {
@@ -370,6 +405,10 @@ mod tests {
                 start_time_ticks: 0,
             })
             .ok()
+        }
+
+        fn parent_name(&self, key: ProcessKey) -> Option<String> {
+            self.0.parents.lock().unwrap().get(&key.pid).cloned()
         }
 
         fn lookup_image(&self, key: ProcessKey) -> Result<String, ImageLookupFailure> {
@@ -478,6 +517,41 @@ mod tests {
         let created = attributor.resolve_all([key(901, 1)], t0);
         assert_eq!(created[0].id, UNKNOWN_PROCESS_ID);
         assert!(!attributor.is_pending(&key(901, 1)));
+    }
+
+    #[test]
+    fn a_known_parent_is_named_in_the_display_but_not_the_identity() {
+        let fake = Arc::new(FakeProcesses::default());
+        fake.spawn(1_000, 10, r"C:\Program Files\Git\cmd\git.exe", false);
+        fake.spawn(1_001, 11, r"C:\Program Files\Git\cmd\git.exe", false);
+        fake.parents
+            .lock()
+            .unwrap()
+            .insert(1_000, "powershell.exe".to_string());
+        let mut attributor = attributor(&fake);
+        let created = attributor.resolve_all([key(1_000, 10), key(1_001, 11)], Instant::now());
+
+        let via = &attributor.get(&key(1_000, 10)).unwrap().app;
+        assert_eq!(via.display_name, "git.exe via powershell.exe");
+        assert_eq!(via.pid, Some(1_000));
+        let plain = &attributor.get(&key(1_001, 11)).unwrap().app;
+        assert_eq!(plain.display_name, "git.exe");
+        assert_eq!(via.app_identity_id, plain.app_identity_id);
+        assert!(created
+            .iter()
+            .all(|identity| identity.id == via.app_identity_id));
+    }
+
+    #[test]
+    fn launcher_and_same_name_parents_are_not_named() {
+        assert_eq!(
+            with_parent("git.exe".into(), "cmd.exe"),
+            "git.exe via cmd.exe"
+        );
+        assert_eq!(with_parent("code.exe".into(), "explorer.exe"), "code.exe");
+        assert_eq!(with_parent("code.exe".into(), "Explorer.EXE"), "code.exe");
+        assert_eq!(with_parent("chrome.exe".into(), "chrome.exe"), "chrome.exe");
+        assert_eq!(with_parent("git.exe".into(), " "), "git.exe");
     }
 
     #[test]

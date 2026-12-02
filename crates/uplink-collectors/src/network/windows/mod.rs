@@ -6,6 +6,7 @@
 //!   snapshots ("connections only", no byte counts).
 //! - [`select`] - automatic source selection and health reasons.
 //! - [`events`] - ETW property decoding (fixture-testable).
+//! - [`lifecycle`] - process start/stop records from ETW Kernel-Process.
 //! - [`process`], [`services`], [`signer`], [`attribution`] - process
 //!   identity, svchost service names, Authenticode signer, `AppIdentity`.
 //! - [`hosts`], [`live`], [`monitor`] - endpoint names, live view, activity
@@ -24,6 +25,7 @@ pub mod attribution;
 pub mod etw;
 pub mod events;
 pub mod hosts;
+pub mod lifecycle;
 pub mod live;
 pub mod monitor;
 pub mod process;
