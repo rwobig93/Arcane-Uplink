@@ -102,3 +102,18 @@ The desktop UI is `crates/uplink-app` (iced) over `crates/uplink-host` (framewor
 - Changes reach the agent as `AlertInput::HostChange`; no alert rule kind matches them. The agent's event adapter maps them to `DeviceAdded`, `DeviceRemoved`, `HardwareChanged(class)` and `SystemFileChanged`.
 - `uplink-collectors` still has no `uplink-store` dependency; the agent registers the pillar in `runtime/pillars.rs` (`PillarRegistrar::with_host_changes`) with the events hub's system-file watch receiver.
 - The pillar's only command is `Read::Inventory`.
+
+## Event detail fields
+
+- `EventRecord` carries `fields: Vec<EventField { key, value }>` and `path: Option<String>`, both `#[serde(default)]` and omitted from the wire when empty, so older payloads decode with no fields and no path. Stored in `events.fields` (JSON array of `{key, value}`) and `events.path` (migration 0009); null columns read as empty.
+- Field keys are stable API: the constants in `uplink_proto::events::field` are snake_case, never renamed or reused, and the UI maps them to labels. Unknown keys must be tolerated by readers.
+- Limits live in `uplink_proto::events::limits` and are enforced by the `EventDraft` builders in the agent, not by the UI: at most 32 fields per event, keys up to 48 bytes, values cut at 2 KiB on a character boundary with a trailing `...`, empty values skipped, paths up to 4 KiB.
+- `path` is the absolute local path of the file or directory the event concerns. It is never a URL or a UNC path.
+- Unreadable `fields` JSON in a stored row reads as no fields and logs one warning per list call.
+
+## Storage settings
+
+- `agent` pillar: `ReadCommand::Storage`, `ConfigureCommand::SetStorage(StorageSettings)` and `Response::Storage(StorageSettings)`, appended after the existing variants. Persisted under `settings_key("agent", "storage")`.
+- Units and bounds (`validate()` returns `BadRequest`, values are never clamped): `detailed_history_hours` 1-168 (default 24), `minute_history_days` 1-365 (30), `hourly_history_days` 30-1825 (365), `event_log_days` 7-365 (90), `max_database_gb` 1-64 (4, GiB). Ordering invariant: detailed <= minute <= hourly. Older payloads decode with defaults for missing fields.
+- `SetStorage` is `ConsentClass::Privileged` (elevated or SYSTEM on Windows): a shorter window or smaller cap deletes every user's history. `Storage` is a plain `Read`.
+- Applied by `StoreMaintenance`, which reads the settings on every retention pass and also runs one pass as soon as `SetStorage` succeeds. Stored values that fail validation load as the defaults. Sampling frequency is separate (`resources` `SetSettings`, `sample_interval_ms`).

@@ -1,13 +1,22 @@
 //! [`RuntimeConfig`] (resolved before the runtime starts) and
-//! [`MaintenanceSettings`] (persisted agent settings).
+//! [`MaintenanceSettings`] and [`StorageSettingsCell`] (persisted agent
+//! settings).
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_core::collector::PrivilegeMode;
+use uplink_proto::agent::{StorageSettings, PILLAR};
+use uplink_store::retention::{EventsRetention, RetentionJob};
 use uplink_store::{StoreConfig, StoreError, StoreMode};
+
+use crate::agent_pillar::StorageControl;
 
 /// `--data-dir` env var fallback, checked when no CLI value is given.
 pub const DATA_DIR_ENV: &str = "ARCANE_UPLINK_DATA_DIR";
@@ -171,9 +180,176 @@ impl MaintenanceSettings {
     }
 }
 
+/// The live history retention settings, persisted under
+/// `settings_key("agent", "storage")`. Shared between the `agent` pillar
+/// (writer) and [`super::maintenance::StoreMaintenance`] (reader), which is
+/// woken by [`Self::changed`] so a shrink applies without waiting for the
+/// next scheduled pass.
+pub struct StorageSettingsCell {
+    store: Arc<dyn SettingsStore>,
+    current: Mutex<StorageSettings>,
+    changed: Notify,
+}
+
+impl StorageSettingsCell {
+    pub const NAME: &'static str = "storage";
+
+    fn key() -> String {
+        settings_key(PILLAR, Self::NAME)
+    }
+
+    /// Loads the persisted settings. Unreadable or invalid stored values fall
+    /// back to the defaults rather than blocking startup.
+    pub async fn load(store: Arc<dyn SettingsStore>) -> Arc<Self> {
+        let stored: StorageSettings =
+            store
+                .load_or_default(&Self::key())
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::warn!(%err, "storage settings unreadable; using defaults");
+                    StorageSettings::default()
+                });
+        let current = match stored.validate() {
+            Ok(()) => stored,
+            Err(err) => {
+                tracing::warn!(%err, "stored storage settings invalid; using defaults");
+                StorageSettings::default()
+            }
+        };
+        Arc::new(Self {
+            store,
+            current: Mutex::new(current),
+            changed: Notify::new(),
+        })
+    }
+
+    pub fn get(&self) -> StorageSettings {
+        *self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Resolves once settings were changed since the last wake (a change made
+    /// while nobody waits is remembered).
+    pub async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
+    /// Validates, persists and publishes `settings`, then wakes the waiting
+    /// maintenance job.
+    pub async fn set(&self, settings: StorageSettings) -> Result<StorageSettings, String> {
+        settings.validate().map_err(|err| err.message)?;
+        self.store
+            .save_typed(&Self::key(), &settings)
+            .await
+            .map_err(|err| err.to_string())?;
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = settings;
+        self.changed.notify_one();
+        Ok(settings)
+    }
+
+    /// `base` with the retention windows and size cap replaced.
+    pub fn retention_job(&self, base: &StoreConfig) -> RetentionJob {
+        let settings = self.get();
+        let mut job = RetentionJob::new(base);
+        job.raw_retention = time::Duration::hours(i64::from(settings.detailed_history_hours));
+        job.rollup_1m_retention = time::Duration::days(i64::from(settings.minute_history_days));
+        job.rollup_1h_retention = time::Duration::days(i64::from(settings.hourly_history_days));
+        job.max_db_size_bytes = u64::from(settings.max_database_gb) * GIB;
+        job
+    }
+
+    pub fn events_retention(&self) -> EventsRetention {
+        EventsRetention {
+            max_age: time::Duration::days(i64::from(self.get().event_log_days)),
+            ..EventsRetention::default()
+        }
+    }
+}
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[async_trait]
+impl StorageControl for StorageSettingsCell {
+    async fn view(&self) -> Result<StorageSettings, String> {
+        Ok(self.get())
+    }
+
+    async fn set(&self, settings: StorageSettings) -> Result<StorageSettings, String> {
+        StorageSettingsCell::set(self, settings).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uplink_collectors::service::MemorySettingsStore;
+
+    #[tokio::test]
+    async fn storage_settings_persist_and_reload() {
+        let backing: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let cell = StorageSettingsCell::load(backing.clone()).await;
+        assert_eq!(cell.get(), StorageSettings::default());
+
+        let wanted = StorageSettings {
+            max_database_gb: 8,
+            ..StorageSettings::default()
+        };
+        cell.set(wanted).await.expect("valid settings are stored");
+        assert_eq!(cell.get(), wanted);
+        assert_eq!(StorageSettingsCell::load(backing).await.get(), wanted);
+    }
+
+    #[tokio::test]
+    async fn invalid_storage_settings_are_refused_and_not_applied() {
+        let backing: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let cell = StorageSettingsCell::load(backing.clone()).await;
+        let bad = StorageSettings {
+            max_database_gb: 0,
+            ..StorageSettings::default()
+        };
+        assert!(cell.set(bad).await.is_err());
+        assert_eq!(cell.get(), StorageSettings::default());
+        assert!(backing
+            .load(&StorageSettingsCell::key())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn stored_values_that_fail_validation_load_as_defaults() {
+        let backing: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let bad = StorageSettings {
+            event_log_days: 1,
+            ..StorageSettings::default()
+        };
+        backing
+            .save_typed(&StorageSettingsCell::key(), &bad)
+            .await
+            .unwrap();
+        let cell = StorageSettingsCell::load(backing).await;
+        assert_eq!(cell.get(), StorageSettings::default());
+    }
+
+    #[tokio::test]
+    async fn jobs_are_built_from_the_current_settings() {
+        let backing: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let cell = StorageSettingsCell::load(backing).await;
+        cell.set(StorageSettings {
+            detailed_history_hours: 2,
+            minute_history_days: 3,
+            hourly_history_days: 40,
+            event_log_days: 10,
+            max_database_gb: 2,
+        })
+        .await
+        .unwrap();
+        let job = cell.retention_job(&StoreConfig::at_path(PathBuf::from("x.db")));
+        assert_eq!(job.raw_retention, time::Duration::hours(2));
+        assert_eq!(job.rollup_1m_retention, time::Duration::days(3));
+        assert_eq!(job.rollup_1h_retention, time::Duration::days(40));
+        assert_eq!(job.max_db_size_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(cell.events_retention().max_age, time::Duration::days(10));
+    }
 
     #[test]
     fn directories_sit_beside_the_database() {

@@ -20,7 +20,9 @@ use tokio::task::JoinHandle;
 use uplink_core::collector::{Collector, CollectorRegistry, PrivilegeMode};
 use uplink_proto::transport::{Endpoint, Transport};
 
-use crate::agent_pillar::{AgentPillarService, AgentState, LogControl, NoLogControl};
+use crate::agent_pillar::{
+    AgentPillarService, AgentState, LogControl, NoLogControl, StorageControl, UnavailableStorage,
+};
 use crate::authz::{platform_authorizer, Authorizer};
 use crate::dispatch::{Dispatcher, PillarService, RegistrationError};
 use crate::local_api::control::{LocalApiControl, UnavailableLocalApi};
@@ -35,6 +37,7 @@ pub struct AgentHostBuilder {
     authorizer: Option<Arc<dyn Authorizer>>,
     log_control: Arc<dyn LogControl>,
     local_api: Arc<dyn LocalApiControl>,
+    storage: Arc<dyn StorageControl>,
     session: SessionConfig,
     pillars: Vec<PillarRegistration>,
 }
@@ -73,6 +76,13 @@ impl AgentHostBuilder {
         self
     }
 
+    /// Wires the history retention settings into the `agent` pillar. Left
+    /// unset, reading and changing them is refused.
+    pub fn storage(mut self, storage: Arc<dyn StorageControl>) -> Self {
+        self.storage = storage;
+        self
+    }
+
     pub fn privilege_mode(mut self, mode: PrivilegeMode) -> Self {
         self.privilege_mode = mode;
         self
@@ -92,7 +102,8 @@ impl AgentHostBuilder {
         let mut dispatcher = Dispatcher::new(authorizer);
         dispatcher.register(
             AgentPillarService::new(Arc::clone(&state), self.log_control)
-                .with_local_api(self.local_api),
+                .with_local_api(self.local_api)
+                .with_storage(self.storage),
         )?;
         for register in self.pillars {
             register(&mut dispatcher)?;
@@ -117,6 +128,7 @@ impl AgentHost {
             authorizer: None,
             log_control: Arc::new(NoLogControl),
             local_api: Arc::new(UnavailableLocalApi),
+            storage: Arc::new(UnavailableStorage),
             session: SessionConfig::default(),
             pillars: Vec::new(),
         }

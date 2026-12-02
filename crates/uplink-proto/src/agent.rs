@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uplink_core::collector::{CollectorHealth, PrivilegeMode};
 use uplink_core::tier::PermissionTier;
 
+use crate::error::{ErrorCode, RemoteError};
 use crate::pillar::{PillarCommand, PillarTopic};
 
 pub const PILLAR: &str = "agent";
@@ -31,6 +32,8 @@ pub enum ReadCommand {
     /// Local REST API configuration and state. Never carries the token - see
     /// [`LocalApiView::token_set`].
     LocalApi,
+    /// The persisted history retention windows and database size cap.
+    Storage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +47,10 @@ pub enum ConfigureCommand {
     /// Mints a fresh local API token and returns it exactly once
     /// ([`Response::LocalApiToken`]); any previous token stops working.
     RotateLocalApiToken,
+    /// Replaces the history retention windows and database size cap. A
+    /// shorter window deletes every user's history, so it is `Privileged`.
+    /// Out-of-range or mis-ordered values are refused, never clamped.
+    SetStorage(StorageSettings),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +70,87 @@ pub enum Response {
     /// The only message that ever carries the local API token, returned once
     /// at generation. No read command can ask for it back.
     LocalApiToken(LocalApiToken),
+    Storage(StorageSettings),
+}
+
+pub const DETAILED_HISTORY_HOURS: std::ops::RangeInclusive<u32> = 1..=168;
+pub const MINUTE_HISTORY_DAYS: std::ops::RangeInclusive<u32> = 1..=365;
+pub const HOURLY_HISTORY_DAYS: std::ops::RangeInclusive<u32> = 30..=1825;
+pub const EVENT_LOG_DAYS: std::ops::RangeInclusive<u32> = 7..=365;
+pub const MAX_DATABASE_GB: std::ops::RangeInclusive<u32> = 1..=64;
+
+/// How long history is kept and how large the database may grow. Applied by
+/// the agent's retention job on its next pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageSettings {
+    /// Raw (per-sample) history, in hours.
+    pub detailed_history_hours: u32,
+    /// One-minute rollups, in days.
+    pub minute_history_days: u32,
+    /// One-hour rollups, in days.
+    pub hourly_history_days: u32,
+    /// Event log age limit, in days.
+    pub event_log_days: u32,
+    /// Database size cap, in GiB.
+    pub max_database_gb: u32,
+}
+
+impl Default for StorageSettings {
+    fn default() -> Self {
+        Self {
+            detailed_history_hours: 24,
+            minute_history_days: 30,
+            hourly_history_days: 365,
+            event_log_days: 90,
+            max_database_gb: 4,
+        }
+    }
+}
+
+impl StorageSettings {
+    /// Refuses out-of-range values and a detailed window longer than the
+    /// minute window, or a minute window longer than the hourly one.
+    pub fn validate(&self) -> Result<(), RemoteError> {
+        let bad = |message: String| Err(RemoteError::new(ErrorCode::BadRequest, message));
+        let ranges = [
+            (
+                "detailed history hours",
+                self.detailed_history_hours,
+                &DETAILED_HISTORY_HOURS,
+            ),
+            (
+                "minute history days",
+                self.minute_history_days,
+                &MINUTE_HISTORY_DAYS,
+            ),
+            (
+                "hourly history days",
+                self.hourly_history_days,
+                &HOURLY_HISTORY_DAYS,
+            ),
+            ("event log days", self.event_log_days, &EVENT_LOG_DAYS),
+            ("max database GB", self.max_database_gb, &MAX_DATABASE_GB),
+        ];
+        for (name, value, range) in ranges {
+            if !range.contains(&value) {
+                return bad(format!(
+                    "{name} must be between {} and {}, got {value}",
+                    range.start(),
+                    range.end()
+                ));
+            }
+        }
+        if self.detailed_history_hours > self.minute_history_days * 24
+            || self.minute_history_days > self.hourly_history_days
+        {
+            return bad(
+                "history windows must not shrink with resolution: detailed <= minute <= hourly"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Local REST API knobs. Disabled by default, and the bind address is
@@ -255,6 +343,116 @@ mod tests {
         assert_eq!(format!("{token:?}"), "LocalApiToken(<redacted>)");
         let response = Response::LocalApiToken(token);
         assert!(!format!("{response:?}").contains("super-secret-token-value"));
+    }
+
+    #[test]
+    fn storage_commands_round_trip_and_are_appended() {
+        let settings = StorageSettings {
+            detailed_history_hours: 48,
+            ..StorageSettings::default()
+        };
+        for command in [
+            Command::Read(ReadCommand::Storage),
+            Command::Configure(ConfigureCommand::SetStorage(settings)),
+        ] {
+            let encoded = FrameCodec::encode(&command).expect("encodes");
+            assert_eq!(FrameCodec::decode::<Command>(&encoded).unwrap(), command);
+        }
+        let encoded = FrameCodec::encode(&Response::Storage(settings)).expect("encodes");
+        assert_eq!(
+            FrameCodec::decode::<Response>(&encoded).unwrap(),
+            Response::Storage(settings)
+        );
+        // Earlier variants keep their positions.
+        let encoded = FrameCodec::encode(&LegacyReadCommand::Status).unwrap();
+        assert_eq!(
+            FrameCodec::decode::<ReadCommand>(&encoded).unwrap(),
+            ReadCommand::Status
+        );
+        let read = Request::from_command(&Command::Read(ReadCommand::Storage)).unwrap();
+        assert_eq!(read.tier, PermissionTier::Read);
+        let set =
+            Request::from_command(&Command::Configure(ConfigureCommand::SetStorage(settings)))
+                .unwrap();
+        assert_eq!(set.tier, PermissionTier::Configure);
+    }
+
+    #[test]
+    fn storage_settings_tolerate_old_payloads_and_default_valid() {
+        #[derive(Serialize)]
+        struct Old {
+            detailed_history_hours: u32,
+        }
+        let encoded = FrameCodec::encode(&Old {
+            detailed_history_hours: 12,
+        })
+        .unwrap();
+        let decoded: StorageSettings = FrameCodec::decode(&encoded).unwrap();
+        assert_eq!(decoded.detailed_history_hours, 12);
+        assert_eq!(decoded.max_database_gb, 4);
+        assert!(StorageSettings::default().validate().is_ok());
+    }
+
+    #[test]
+    fn storage_settings_refuse_out_of_range_and_misordered_values() {
+        let base = StorageSettings::default();
+        let invalid = [
+            StorageSettings {
+                detailed_history_hours: 0,
+                ..base
+            },
+            StorageSettings {
+                detailed_history_hours: 169,
+                ..base
+            },
+            StorageSettings {
+                minute_history_days: 366,
+                ..base
+            },
+            StorageSettings {
+                hourly_history_days: 29,
+                ..base
+            },
+            StorageSettings {
+                hourly_history_days: 1826,
+                ..base
+            },
+            StorageSettings {
+                event_log_days: 6,
+                ..base
+            },
+            StorageSettings {
+                max_database_gb: 0,
+                ..base
+            },
+            StorageSettings {
+                max_database_gb: 65,
+                ..base
+            },
+            // 72 h of detail but only 2 days of minute rollups.
+            StorageSettings {
+                detailed_history_hours: 72,
+                minute_history_days: 2,
+                ..base
+            },
+            StorageSettings {
+                minute_history_days: 60,
+                hourly_history_days: 45,
+                ..base
+            },
+        ];
+        for settings in invalid {
+            let err = settings.validate().expect_err("refused");
+            assert_eq!(err.code, ErrorCode::BadRequest, "{settings:?}");
+        }
+        let edge = StorageSettings {
+            detailed_history_hours: 48,
+            minute_history_days: 2,
+            hourly_history_days: 30,
+            event_log_days: 7,
+            max_database_gb: 64,
+        };
+        assert!(edge.validate().is_ok(), "boundaries are inclusive");
     }
 
     #[test]

@@ -133,6 +133,9 @@ impl ConsentPolicy {
         ("agent", "SetLogLevel", ConsentClass::LocalSetting),
         ("agent", "SetLocalApi", ConsentClass::Privileged),
         ("agent", "RotateLocalApiToken", ConsentClass::Privileged),
+        // A shorter retention window or smaller size cap deletes every user's
+        // history, so it keeps elevation.
+        ("agent", "SetStorage", ConsentClass::Privileged),
         // alerts: channel destinations and secrets drive outbound delivery on
         // the signed-in user's behalf - any interactive user since item
         // 20-13, bounded by the `net_guard` SSRF policy.
@@ -255,6 +258,7 @@ impl ConsentClassified for uplink_proto::agent::ConfigureCommand {
             C::SetLogLevel { .. } => "SetLogLevel",
             C::SetLocalApi(_) => "SetLocalApi",
             C::RotateLocalApiToken => "RotateLocalApiToken",
+            C::SetStorage(_) => "SetStorage",
         }
     }
 }
@@ -632,6 +636,10 @@ mod tests {
                 ag::ConfigureCommand::RotateLocalApiToken,
                 ConsentClass::Privileged,
             ),
+            (
+                ag::ConfigureCommand::SetStorage(ag::StorageSettings::default()),
+                ConsentClass::Privileged,
+            ),
         ];
 
         let rule = a::Rule {
@@ -964,6 +972,13 @@ mod tests {
         assert!(
             ConsentGate::check_command(&elevated, &AgentCommand::RotateLocalApiToken).is_allowed()
         );
+        let set_storage = AgentCommand::SetStorage(uplink_proto::agent::StorageSettings::default());
+        assert!(
+            !ConsentGate::check_command(&standard, &set_storage).is_allowed(),
+            "an unelevated interactive user must not shorten every user's history"
+        );
+        assert!(ConsentGate::check_command(&elevated, &set_storage).is_allowed());
+        assert!(ConsentGate::check_command(&system, &set_storage).is_allowed());
         // Unclassified commands land on `Privileged`, so an interactive user
         // is refused and an elevated one admitted.
         let unclassified = ConsentPolicy::class_for("agent", "SomeNewCommand");

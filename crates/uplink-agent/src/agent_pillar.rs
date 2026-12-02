@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use uplink_core::collector::{CollectorRegistry, PrivilegeMode};
 use uplink_proto::agent::{
     AgentStatus, CollectorStatus, Command, ConfigureCommand, Event, LocalApiToken, LogLevel,
-    ReadCommand, Response, Topic, MIN_STATUS_INTERVAL_MS,
+    ReadCommand, Response, StorageSettings, Topic, MIN_STATUS_INTERVAL_MS,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 
@@ -30,6 +30,35 @@ pub struct NoLogControl;
 impl LogControl for NoLogControl {
     fn set_level(&self, _level: LogLevel) -> Result<(), String> {
         Ok(())
+    }
+}
+
+/// The pillar's handle on the persisted history retention settings
+/// (implemented by `runtime::config::StorageSettingsCell`).
+#[async_trait]
+pub trait StorageControl: Send + Sync + 'static {
+    async fn view(&self) -> Result<StorageSettings, String>;
+
+    /// Validates, persists and applies `settings`; the agent runs a
+    /// retention pass promptly afterwards.
+    async fn set(&self, settings: StorageSettings) -> Result<StorageSettings, String>;
+}
+
+/// Default for hosts that wire no retention settings: reads and writes are
+/// refused.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableStorage;
+
+const STORAGE_UNAVAILABLE: &str = "this agent host has no storage settings wired";
+
+#[async_trait]
+impl StorageControl for UnavailableStorage {
+    async fn view(&self) -> Result<StorageSettings, String> {
+        Err(STORAGE_UNAVAILABLE.to_string())
+    }
+
+    async fn set(&self, _settings: StorageSettings) -> Result<StorageSettings, String> {
+        Err(STORAGE_UNAVAILABLE.to_string())
     }
 }
 
@@ -80,6 +109,7 @@ pub struct AgentPillarService {
     state: Arc<AgentState>,
     log_control: Arc<dyn LogControl>,
     local_api: Arc<dyn LocalApiControl>,
+    storage: Arc<dyn StorageControl>,
 }
 
 impl AgentPillarService {
@@ -91,11 +121,17 @@ impl AgentPillarService {
             state,
             log_control,
             local_api: Arc::new(UnavailableLocalApi),
+            storage: Arc::new(UnavailableStorage),
         }
     }
 
     pub fn with_local_api(mut self, local_api: Arc<dyn LocalApiControl>) -> Self {
         self.local_api = local_api;
+        self
+    }
+
+    pub fn with_storage(mut self, storage: Arc<dyn StorageControl>) -> Self {
+        self.storage = storage;
         self
     }
 
@@ -141,6 +177,12 @@ impl AgentPillarService {
                 // The one and only time a token crosses the IPC boundary.
                 Ok(Response::LocalApiToken(LocalApiToken(token)))
             }
+            ConfigureCommand::SetStorage(settings) => {
+                settings.validate()?;
+                let stored = self.storage.set(settings).await.map_err(Self::failed)?;
+                tracing::info!(peer = %ctx.peer, ?stored, "storage settings changed over ipc");
+                Ok(Response::Storage(stored))
+            }
         }
     }
 }
@@ -162,6 +204,9 @@ impl PillarService for AgentPillarService {
             Command::Read(ReadCommand::LocalApi) => {
                 Ok(Response::LocalApi(self.local_api.view().await))
             }
+            Command::Read(ReadCommand::Storage) => Ok(Response::Storage(
+                self.storage.view().await.map_err(Self::failed)?,
+            )),
             Command::Configure(command) => {
                 // Second, narrower gate than the tier check: on Windows the
                 // commands that make the LocalSystem agent listen (the local

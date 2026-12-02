@@ -15,7 +15,9 @@ pub mod settings;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use config::{MaintenanceSettings, RuntimeConfig, RuntimeConfigError, DATA_DIR_ENV};
+pub use config::{
+    MaintenanceSettings, RuntimeConfig, RuntimeConfigError, StorageSettingsCell, DATA_DIR_ENV,
+};
 pub use local_api::LocalApiService;
 pub use pillars::{PillarBackends, PillarFactories, PillarFactory};
 pub use read_source::PillarReadSource;
@@ -30,7 +32,7 @@ use uplink_collectors::service::{settings_key, Enricher, PillarBuildContext, Set
 use uplink_proto::transport::{Endpoint, Transport};
 use uplink_store::Store;
 
-use crate::agent_pillar::AgentState;
+use crate::agent_pillar::{AgentState, StorageControl};
 use crate::alerts::fan_in::AlertFanIn;
 use crate::alerts::local_clock::LocalClock;
 use crate::alerts::persistence::StoreAlertsPersistence;
@@ -164,16 +166,22 @@ impl Runtime {
             )),
         ));
         local_api.start_from_settings().await;
+        let storage = StorageSettingsCell::load(self.settings.clone()).await;
         let host = builder
             .local_api(Arc::clone(&local_api) as Arc<dyn LocalApiControl>)
+            .storage(Arc::clone(&storage) as Arc<dyn StorageControl>)
             .build()?;
         let pillars = host.pillar_names();
         let agent = host.start(transport, endpoint).await?;
         tracing::info!(?pillars, "agent pillars registered");
 
         let mut tasks = JoinSet::new();
-        StoreMaintenance::new(self.store.clone(), self.maintenance_settings().await)
-            .spawn(&mut tasks, self.shutdown.clone());
+        StoreMaintenance::new(
+            self.store.clone(),
+            self.maintenance_settings().await,
+            storage,
+        )
+        .spawn(&mut tasks, self.shutdown.clone());
         tasks.spawn(events_hub.clone().run(event_drafts, self.shutdown.clone()));
         tasks.spawn(
             AgentVersionEvents::new(self.settings.clone(), events.clone())
