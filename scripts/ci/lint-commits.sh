@@ -26,7 +26,17 @@ if [[ "$title" =~ ^[[:space:]]*(draft:|\[draft\]|\(draft\))[[:space:]]*(.*)$ ]];
 fi
 shopt -u nocasematch
 
-range="$CI_MERGE_REQUEST_DIFF_BASE_SHA..$CI_COMMIT_SHA"
+# History up to the first release branch tip predates the Conventional Commits
+# gate; when that tip lies inside the MR range, lint only what follows it.
+conventional_since="9a0d2f0135fedb498d96e6f0f09db4ca1c6c8a62"
+start="$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+if git cat-file -e "$conventional_since^{commit}" 2>/dev/null &&
+	git merge-base --is-ancestor "$CI_MERGE_REQUEST_DIFF_BASE_SHA" "$conventional_since" &&
+	git merge-base --is-ancestor "$conventional_since" "$CI_COMMIT_SHA"; then
+	start="$conventional_since"
+	ci_log "commits up to $conventional_since predate the gate and are exempt"
+fi
+range="$start..$CI_COMMIT_SHA"
 ci_log "linting $range and MR title: $title"
 cargo xtask version lint "$range" --title "$title" ||
 	ci_die "non-Conventional commit subject(s) or MR title - see CONTRIBUTING.md \"Conventional Commits\""
