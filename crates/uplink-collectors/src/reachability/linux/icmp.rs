@@ -328,7 +328,7 @@ impl Prober for DatagramIcmpProber {
     }
 
     fn degraded_reason(&self) -> Option<String> {
-        Some("agent unavailable: unprivileged ICMP datagram sockets are ICMP-only".into())
+        Some("Without extra permissions only ping (ICMP) checks are available".into())
     }
 
     async fn ping(

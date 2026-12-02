@@ -314,10 +314,7 @@ impl TargetEditor {
         let mut body = column![].spacing(12).width(Length::Fill);
 
         if let Some(reason) = degraded_reason {
-            body = body.push(warning_text(
-                p,
-                format!("ICMP only in this mode ({reason})"),
-            ));
+            body = body.push(warning_text(p, reason.to_owned()));
         }
 
         body = body.push(with_error(
@@ -512,6 +509,7 @@ impl TargetEditor {
         }
 
         scrollable(container(body).padding([0, 12]))
+            .id(crate::kit::focus_reveal::MODAL_BODY)
             .style(p.scrollable())
             .height(Length::Fixed(FORM_HEIGHT))
             .into()

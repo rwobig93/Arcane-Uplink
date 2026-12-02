@@ -22,7 +22,7 @@ pub mod validation;
 use std::time::Instant;
 
 use iced::futures::{stream, Stream, StreamExt};
-use iced::widget::{column, container, scrollable, text};
+use iced::widget::{column, container, text};
 use iced::{Element, Length, Subscription, Task};
 use uplink_proto::client::ConnectionStatus;
 
@@ -33,9 +33,6 @@ use crate::kit::tabs::{TabItem, Tabs, TabsState};
 use crate::motion::frames;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::ButtonKind;
-
-/// Narrower than the default so all nine tabs fit at the default window width.
-const SETTINGS_TAB_WIDTH: f32 = 96.0;
 
 /// The settings tabs, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,14 +202,8 @@ impl State {
     pub fn view<'a>(&'a self, ctx: &ViewCtx, updates: &'a updates::State) -> Element<'a, Message> {
         let p = ctx.palette;
         let tabs = Tabs::new(&self.items, &self.tabs, Message::Tab)
-            .tab_width(SETTINGS_TAB_WIDTH)
+            .fill_width()
             .view(p, ctx.clock);
-        let tabs = scrollable(tabs)
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(4).scroller_width(4),
-            ))
-            .style(p.scrollable())
-            .width(Length::Fill);
         let header = container(column![text("Settings").size(22).color(p.text), tabs].spacing(10))
             .padding([14, 16]);
 

@@ -401,11 +401,12 @@ impl App {
                 Task::none()
             }
             Message::FocusMove(backwards) => {
-                if backwards {
+                let moved = if backwards {
                     iced::widget::operation::focus_previous()
                 } else {
                     iced::widget::operation::focus_next()
-                }
+                };
+                moved.chain(crate::kit::focus_reveal::reveal_focused())
             }
         }
     }

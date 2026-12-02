@@ -61,6 +61,7 @@ pub fn view<'a>(
     }
 
     let scrolling = scrollable(container(body).padding([0, 12]).width(Length::Fill))
+        .id(crate::kit::focus_reveal::MODAL_BODY)
         .style(p.scrollable())
         .height(Length::Shrink);
 

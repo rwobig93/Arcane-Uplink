@@ -17,6 +17,8 @@ use crate::theme::Palette;
 pub const TAB_WIDTH: f32 = 120.0;
 const TAB_HEIGHT: f32 = 34.0;
 const INDICATOR_HEIGHT: f32 = 2.0;
+const FILL_PADDING_UNITS: f32 = 4.0;
+const FILL_UNIT_SCALE: f32 = 10.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabItem {
@@ -100,6 +102,13 @@ pub struct Tabs<'a, M> {
     state: &'a TabsState,
     on_select: Box<dyn Fn(usize) -> M + 'a>,
     tab_width: f32,
+    fill: bool,
+}
+
+fn portion(units: f32) -> u16 {
+    (units * FILL_UNIT_SCALE)
+        .round()
+        .clamp(1.0, f32::from(u16::MAX) - 1.0) as u16
 }
 
 impl<'a, M: Clone + 'a> Tabs<'a, M> {
@@ -113,6 +122,7 @@ impl<'a, M: Clone + 'a> Tabs<'a, M> {
             state,
             on_select: Box::new(on_select),
             tab_width: TAB_WIDTH,
+            fill: false,
         }
     }
 
@@ -122,13 +132,45 @@ impl<'a, M: Clone + 'a> Tabs<'a, M> {
         self
     }
 
-    /// Left offset of the indicator when it sits at fractional tab index `pos`.
-    fn indicator_offset(&self, pos: f32) -> f32 {
-        pos * self.tab_width
+    /// Spreads the tabs over the available width, each sized by its label length, so a long
+    /// strip fits a narrow window without scrolling.
+    pub fn fill_width(mut self) -> Self {
+        self.fill = true;
+        self
+    }
+
+    /// Relative width of every tab: pixels for uniform tabs, label-based units when filling.
+    fn weights(&self) -> Vec<f32> {
+        self.items
+            .iter()
+            .map(|item| {
+                if self.fill {
+                    item.label.chars().count() as f32 + FILL_PADDING_UNITS
+                } else {
+                    self.tab_width
+                }
+            })
+            .collect()
+    }
+
+    /// Left offset and width of the indicator when it sits at fractional tab index `pos`, in the
+    /// same unit as [`Self::weights`].
+    fn indicator_span(&self, pos: f32) -> (f32, f32) {
+        let weights = self.weights();
+        let Some(last) = weights.len().checked_sub(1) else {
+            return (0.0, 0.0);
+        };
+        let pos = pos.clamp(0.0, last as f32);
+        let index = pos.floor() as usize;
+        let fraction = pos - index as f32;
+        let left = weights[..index].iter().sum::<f32>() + fraction * weights[index];
+        let width = weights[index] + fraction * (weights[(index + 1).min(last)] - weights[index]);
+        (left, width)
     }
 
     pub fn view(self, p: Palette, clock: &MotionClock) -> Element<'a, M> {
         let pos = self.state.indicator_position(clock);
+        let weights = self.weights();
         let mut tabs = row![];
         for (i, item) in self.items.iter().enumerate() {
             let weight = (1.0 - (pos - i as f32).abs()).clamp(0.0, 1.0);
@@ -147,7 +189,11 @@ impl<'a, M: Clone + 'a> Tabs<'a, M> {
                     .align_y(Alignment::Center)
                     .color(color),
             )
-            .width(self.tab_width)
+            .width(if self.fill {
+                Length::FillPortion(portion(weights[i]))
+            } else {
+                Length::Fixed(self.tab_width)
+            })
             .height(TAB_HEIGHT)
             .padding([0, 4])
             .ring_radius(6.0)
@@ -170,15 +216,27 @@ impl<'a, M: Clone + 'a> Tabs<'a, M> {
             .on_press_maybe((!item.disabled).then(|| (self.on_select)(i)));
             tabs = tabs.push(tab);
         }
+        let (left, width) = self.indicator_span(pos);
+        let (left_length, width_length, rest_length) = if self.fill {
+            let total: f32 = weights.iter().sum();
+            (
+                Length::FillPortion(portion(left)),
+                Length::FillPortion(portion(width)),
+                Length::FillPortion(portion((total - left - width).max(0.0))),
+            )
+        } else {
+            (Length::Fixed(left), Length::Fixed(width), Length::Shrink)
+        };
         let indicator = row![
-            space().width(self.indicator_offset(pos)),
+            space().width(left_length),
             container(space())
-                .width(self.tab_width)
+                .width(width_length)
                 .height(INDICATOR_HEIGHT)
                 .style(move |_: &Theme| container::Style {
                     background: Some(Background::Color(p.accent)),
                     ..Default::default()
                 }),
+            space().width(rest_length),
         ];
         column![tabs, indicator].into()
     }
@@ -246,13 +304,27 @@ mod tests {
     #[test]
     fn indicator_offset_scales_with_tab_width() {
         let state = TabsState::new(0);
-        let list = items(&[false, false]);
+        let list = items(&[false, false, false]);
         let default = Tabs::new(&list, &state, |i| i);
-        assert_eq!(default.indicator_offset(1.5), 1.5 * TAB_WIDTH);
+        assert_eq!(default.indicator_span(1.5), (1.5 * TAB_WIDTH, TAB_WIDTH));
         let narrow = Tabs::new(&list, &state, |i| i).tab_width(90.0);
-        assert_eq!(narrow.indicator_offset(2.0), 180.0);
+        assert_eq!(narrow.indicator_span(2.0), (180.0, 90.0));
         let clamped = Tabs::new(&list, &state, |i| i).tab_width(-5.0);
-        assert_eq!(clamped.indicator_offset(2.0), 2.0);
+        assert_eq!(clamped.indicator_span(2.0), (2.0, 1.0));
+    }
+
+    #[test]
+    fn filled_tabs_size_the_indicator_by_label_length() {
+        let state = TabsState::new(0);
+        let list = vec![TabItem::new("OS"), TabItem::new("Notifications")];
+        let tabs = Tabs::new(&list, &state, |i| i).fill_width();
+        let short = 2.0 + FILL_PADDING_UNITS;
+        let long = 13.0 + FILL_PADDING_UNITS;
+        assert_eq!(tabs.indicator_span(0.0), (0.0, short));
+        assert_eq!(tabs.indicator_span(1.0), (short, long));
+        let (left, width) = tabs.indicator_span(0.5);
+        assert_eq!(left, short / 2.0);
+        assert_eq!(width, (short + long) / 2.0);
     }
 
     #[test]

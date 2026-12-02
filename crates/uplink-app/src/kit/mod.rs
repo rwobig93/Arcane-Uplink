@@ -10,6 +10,7 @@ pub mod disclosure;
 pub mod empty_state;
 pub mod export;
 pub mod focus_button;
+pub mod focus_reveal;
 pub mod form;
 pub mod form_draft;
 pub mod gauge;

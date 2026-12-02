@@ -974,6 +974,63 @@ mod tests {
     }
 
     #[test]
+    fn dragging_pans_the_view_and_right_click_resets_it() {
+        let clock = MotionClock::new(Instant::now(), false);
+        let mut graph = PathGraph::new();
+        graph.set_layout(compute_path_layout(&[hop(1, 0.0)], None, None), &clock);
+        let program = GraphProgram {
+            graph: &graph,
+            palette: Palette::default(),
+            clock,
+        };
+        let bounds = Rectangle::new(Point::new(50.0, 40.0), Size::new(600.0, 300.0));
+        let mut view = ViewState::default();
+        let send = |view: &mut ViewState, event: mouse::Event, at: Point| {
+            canvas::Program::<()>::update(
+                &program,
+                view,
+                &Event::Mouse(event),
+                bounds,
+                Cursor::Available(at),
+            )
+        };
+
+        send(
+            &mut view,
+            mouse::Event::ButtonPressed(Button::Left),
+            Point::new(150.0, 100.0),
+        );
+        let before = program.viewport(bounds.size(), &view);
+        let moved = send(
+            &mut view,
+            mouse::Event::CursorMoved {
+                position: Point::new(200.0, 140.0),
+            },
+            Point::new(200.0, 140.0),
+        );
+        assert!(moved.is_some(), "a drag requests a redraw");
+        assert_eq!(view.pan, Vector::new(50.0, 40.0));
+        let after = program.viewport(bounds.size(), &view);
+        assert_eq!(after.offset.x - before.offset.x, 50.0);
+        assert_eq!(after.offset.y - before.offset.y, 40.0);
+
+        send(
+            &mut view,
+            mouse::Event::ButtonReleased(Button::Left),
+            Point::new(200.0, 140.0),
+        );
+        assert!(view.drag.is_none());
+        assert_eq!(view.pan, Vector::new(50.0, 40.0));
+
+        send(
+            &mut view,
+            mouse::Event::ButtonPressed(Button::Right),
+            Point::new(200.0, 140.0),
+        );
+        assert_eq!(view.pan, Vector::ZERO);
+    }
+
+    #[test]
     fn fitting_keeps_a_readable_scale_and_starts_long_paths_at_the_origin() {
         let content = Rectangle::new(Point::new(-100.0, -60.0), Size::new(6_800.0, 120.0));
         let vp = Viewport::fit(Size::new(900.0, 340.0), content);

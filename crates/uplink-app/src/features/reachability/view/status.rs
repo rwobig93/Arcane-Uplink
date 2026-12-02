@@ -32,7 +32,7 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
         Loadable::Idle | Loadable::Loading => return EmptyState::new("Loading targets...").view(p),
     };
     if targets.is_empty() {
-        return super::no_targets(p);
+        return super::no_targets(p, false);
     }
     let modes = state.probe_modes();
     let cards = targets.iter().map(|status| {

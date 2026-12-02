@@ -176,6 +176,7 @@ impl RuleEditor {
             body = body.push(error_block(p, error));
         }
         scrollable(container(body).padding([0, 12]))
+            .id(crate::kit::focus_reveal::MODAL_BODY)
             .style(p.scrollable())
             .height(Length::Fixed(400.0))
             .into()

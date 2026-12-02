@@ -18,6 +18,7 @@ use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, muted_text};
 use crate::kit::modal::Modal;
 use crate::kit::tabs::Tabs;
+use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
 
@@ -31,11 +32,11 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .as_ref()
         .filter(|c| c.mode == ProbeMode::Degraded)
     {
-        let label = match &capabilities.degraded_reason {
-            Some(reason) => format!("ICMP only - {reason}"),
-            None => "ICMP only".to_owned(),
-        };
-        title = title.push(Badge::new(label).tone(Tone::Warning).view(p));
+        let badge = Badge::new("ICMP only").tone(Tone::Warning).view(p);
+        title = title.push(match &capabilities.degraded_reason {
+            Some(reason) => Tooltip::new(badge, reason.clone()).view(p),
+            None => badge,
+        });
     }
     let body = match state.tabs.selected() {
         STATUS_TAB => status::tab(state, p, ctx),
@@ -122,11 +123,15 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
     page
 }
 
-/// Empty state shared by every tab when no target exists yet.
-fn no_targets<'a>(p: Palette) -> Element<'a, Message> {
-    EmptyState::new("No targets yet")
-        .description("Add a target on the Targets tab, for example 1.1.1.1 over ICMP.")
-        .view(p)
+/// Empty state shared by every tab when no target exists yet; `on_targets_tab` words the
+/// hint for the tab where the Add button already is.
+fn no_targets<'a>(p: Palette, on_targets_tab: bool) -> Element<'a, Message> {
+    let hint = if on_targets_tab {
+        "Use Add target to start monitoring, for example 1.1.1.1 over ICMP."
+    } else {
+        "Add a target on the Targets tab, for example 1.1.1.1 over ICMP."
+    };
+    EmptyState::new("No targets yet").description(hint).view(p)
 }
 
 /// Empty state shared by every tab when the service does not offer reachability.

@@ -33,7 +33,9 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
     .align_y(Alignment::Center);
 
     if state.selected.is_none() {
-        return column![header, super::no_targets(p)].spacing(12).into();
+        return column![header, super::no_targets(p, false)]
+            .spacing(12)
+            .into();
     }
 
     let mut body = column![

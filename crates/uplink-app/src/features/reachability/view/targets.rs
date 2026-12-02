@@ -32,7 +32,7 @@ pub fn tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     .align_y(Alignment::Center);
 
     let body: Element<'a, Message> = match &state.targets {
-        Loadable::Ready(targets) if targets.is_empty() => super::no_targets(p),
+        Loadable::Ready(targets) if targets.is_empty() => super::no_targets(p, true),
         Loadable::Ready(targets) => scrollable(
             column(targets.iter().map(|status| target_row(state, status, p)))
                 .spacing(6)

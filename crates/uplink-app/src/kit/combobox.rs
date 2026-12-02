@@ -1,16 +1,176 @@
 //! Searchable select built on iced's `combo_box`.
 //!
-//! iced's widget already provides the overlay menu, Up/Down/Tab navigation that wraps at both
-//! ends, Enter to pick the highlighted option and Escape to leave the field, all through a real
-//! focusable text input, so it is wrapped rather than rebuilt. This module adds owned state,
+//! iced's widget already provides the overlay menu, Up/Down navigation that wraps at both ends,
+//! Enter to pick the highlighted option and Escape to leave the field, all through a real
+//! focusable text input, so it is wrapped rather than rebuilt. Tab and Shift+Tab move focus to
+//! the neighbouring fields like any other input. This module adds owned state,
 //! theme styling and a plain-substring match used for the empty-result hint.
 
 use std::fmt::Display;
 
-use iced::widget::{button, column, combo_box, text as text_widget};
-use iced::Element;
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::text::Renderer as TextRenderer;
+use iced::advanced::widget::{tree, Operation, Tree};
+use iced::advanced::{mouse, overlay, renderer, Clipboard, Shell, Widget};
+use iced::widget::{button, column, combo_box, text as text_widget, text_input};
+use iced::{keyboard, Element, Event, Length, Rectangle, Size, Vector};
 
 use crate::theme::{ButtonKind, Palette};
+
+fn is_tab_press(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            ..
+        })
+    )
+}
+
+/// Makes the text input inside an iced `combo_box` a Tab stop.
+///
+/// iced 0.14's `ComboBox` does not forward `operate` to its text input, so `focus_next` and
+/// `focus_previous` walk past it and keyboard users cannot reach the field. This wrapper reports
+/// the inner input's focus state to the operation and delegates everything else untouched.
+struct TabStop<'a, M> {
+    content: Element<'a, M>,
+}
+
+impl<M> Widget<M, iced::Theme, iced::Renderer> for TabStop<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+        if let Some(input) = tree.children[0].children.first_mut() {
+            let state = input
+                .state
+                .downcast_mut::<text_input::State<<iced::Renderer as TextRenderer>::Paragraph>>();
+            operation.focusable(None, layout.bounds(), state);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        // The combo box would spend Tab on stepping through its menu and keep focus; leaving
+        // it unhandled lets the app move focus on (Up and Down still step through the menu).
+        if is_tab_press(event) {
+            return;
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, M: 'a> From<TabStop<'a, M>> for Element<'a, M> {
+    fn from(stop: TabStop<'a, M>) -> Self {
+        Element::new(stop)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ComboboxMessage<T> {
@@ -141,6 +301,10 @@ impl<'a, T: Display + Clone + PartialEq + 'static> Combobox<'a, T> {
         .input_style(p.text_input())
         .menu_style(p.menu());
 
+        let input: Element<'a, ComboboxMessage<T>> = TabStop {
+            content: input.into(),
+        }
+        .into();
         let mut body = column![input].spacing(4);
         if self.state.offers_custom_value() {
             let text = self.state.query.trim().to_owned();

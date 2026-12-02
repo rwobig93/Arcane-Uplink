@@ -246,7 +246,7 @@ impl Prober for IcmpEchoProber {
     }
 
     fn degraded_reason(&self) -> Option<String> {
-        Some("agent unavailable: unelevated IcmpSendEcho2 probing is ICMP-only".into())
+        Some("Without admin rights only ping (ICMP) checks are available".into())
     }
 
     async fn ping(

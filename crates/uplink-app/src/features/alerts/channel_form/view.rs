@@ -163,6 +163,7 @@ impl ChannelForm {
             body = body.push(error_block(p, error));
         }
         scrollable(container(body).padding([0, 12]))
+            .id(crate::kit::focus_reveal::MODAL_BODY)
             .style(p.scrollable())
             .height(Length::Fixed(370.0))
             .into()
