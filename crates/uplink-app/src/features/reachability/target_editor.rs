@@ -18,7 +18,7 @@ use super::model::field_errors::FieldErrors;
 use super::model::limits::ProbeBounds;
 use super::model::target_form::{ProtocolKind, TargetField, TargetFormValues};
 use crate::kit::form::{
-    action_button, caption, error_text, field, input, muted_text, switch, warning_text,
+    action_button, caption, error_slot, error_text, field, input, muted_text, switch, warning_text,
 };
 use crate::theme::color::with_alpha;
 use crate::theme::{ButtonKind, Palette};
@@ -641,13 +641,9 @@ fn with_error<'a>(
     content: impl Into<Element<'a, TargetEdit>>,
     error: Option<String>,
 ) -> Element<'a, TargetEdit> {
-    match error {
-        Some(message) => column![content.into(), error_text(p, message)]
-            .spacing(4)
-            .width(Length::Fill)
-            .into(),
-        None => content.into(),
-    }
+    column![content.into(), error_slot(p, error)]
+        .width(Length::Fill)
+        .into()
 }
 
 fn pair<'a>(a: Element<'a, TargetEdit>, b: Element<'a, TargetEdit>) -> Element<'a, TargetEdit> {
@@ -710,6 +706,22 @@ mod tests {
         assert!(editor.submit(None, 0).is_none());
         assert!(!editor.saving);
         assert!(editor.shown(&errors, TargetField::Name).is_some());
+    }
+
+    #[test]
+    fn an_error_does_not_change_the_shape_around_the_control() {
+        let p = Palette::default();
+        let shape = |error: Option<String>| {
+            let wrapped = with_error(
+                p,
+                field(p, "Host", None, input(p, "", "", TargetEdit::Host)),
+                error,
+            );
+            let children = wrapped.as_widget().children().len();
+            let field_children = wrapped.as_widget().children()[0].children.len();
+            (children, field_children)
+        };
+        assert_eq!(shape(None), shape(Some("Enter a host".into())));
     }
 
     #[test]

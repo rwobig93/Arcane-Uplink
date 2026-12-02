@@ -73,6 +73,23 @@ pub fn error_text<'a, M: 'a>(p: Palette, message: impl Into<String>) -> Element<
     text(message.into()).size(12).color(p.danger).into()
 }
 
+/// Error line below a control. The slot is always present, empty when there is no error, so the
+/// widget tree around the control keeps its shape and the control keeps keyboard focus as the
+/// error appears and clears.
+pub fn error_slot<'a, M: 'a>(p: Palette, message: Option<String>) -> Element<'a, M> {
+    match message {
+        Some(message) => container(error_text(p, message))
+            .padding(iced::Padding {
+                top: 4.0,
+                ..iced::Padding::ZERO
+            })
+            .width(Length::Fill)
+            .into(),
+        // A fixed zero size would be dropped by `column!` as void, changing the child count.
+        None => container(space()).width(Length::Fill).into(),
+    }
+}
+
 pub fn warning_text<'a, M: 'a>(p: Palette, message: impl Into<String>) -> Element<'a, M> {
     text(message.into()).size(12).color(p.warning).into()
 }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use iced::widget::{column, container, row, space, stack};
-use iced::{theme, window, Element, Length, Size, Subscription, Task, Theme};
+use iced::{event, keyboard, theme, window, Element, Length, Size, Subscription, Task, Theme};
 use uplink_host::events::HostEvent;
 use uplink_host::hostlog::HostLog;
 use uplink_host::ipc::HostHandle;
@@ -70,6 +70,32 @@ pub enum Message {
     Effects(EffectsMessage),
     Glass(GlassEvent),
     Popup(PopupMessage),
+    /// Move keyboard focus to the next field, or the previous one when `true`.
+    FocusMove(bool),
+}
+
+/// Maps an unhandled Tab / Shift+Tab press to a focus move. A widget that already used the key
+/// (an open combobox menu) reports it as captured and is left alone.
+fn focus_move(
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+    status: event::Status,
+) -> Option<Message> {
+    let tab = matches!(key, keyboard::Key::Named(keyboard::key::Named::Tab));
+    (tab && status == event::Status::Ignored).then(|| Message::FocusMove(modifiers.shift()))
+}
+
+fn focus_move_for_event(
+    event: iced::Event,
+    status: event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            focus_move(&key, modifiers, status)
+        }
+        _ => None,
+    }
 }
 
 /// Everything created before iced starts.
@@ -272,6 +298,7 @@ impl App {
             self.effects.subscription().map(Message::Effects),
             self.widgets.subscription(ctx).map(Message::WidgetWindow),
             self.popup.subscription(),
+            iced::event::listen_with(focus_move_for_event),
         ])
     }
 
@@ -348,6 +375,13 @@ impl App {
                     windows: &mut self.windows,
                 },
             ),
+            Message::FocusMove(backwards) => {
+                if backwards {
+                    iced::widget::operation::focus_previous()
+                } else {
+                    iced::widget::operation::focus_next()
+                }
+            }
         }
     }
 
@@ -551,6 +585,24 @@ mod tests {
             host_events: bridge.slot,
         });
         app
+    }
+
+    #[test]
+    fn tab_moves_focus_forward_and_shift_tab_backward_unless_captured() {
+        use keyboard::key::Named;
+        use keyboard::{Key, Modifiers};
+        let tab = Key::Named(Named::Tab);
+        let ignored = event::Status::Ignored;
+        assert!(matches!(
+            focus_move(&tab, Modifiers::empty(), ignored),
+            Some(Message::FocusMove(false))
+        ));
+        assert!(matches!(
+            focus_move(&tab, Modifiers::SHIFT, ignored),
+            Some(Message::FocusMove(true))
+        ));
+        assert!(focus_move(&tab, Modifiers::empty(), event::Status::Captured).is_none());
+        assert!(focus_move(&Key::Named(Named::Enter), Modifiers::empty(), ignored).is_none());
     }
 
     #[test]
