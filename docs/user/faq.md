@@ -49,3 +49,7 @@ Installs, Reachability targets, history and incidents can be exported as CSV or 
 ## How do I update?
 
 Settings > Updates, or the update button in the sidebar. See [Updates](updates.md).
+
+## Where do I report a problem?
+
+Open an issue on the [Arcane Uplink issue tracker](https://gitlab.wobig.tech/applications/arcane-uplink/-/issues). You need a free account on that GitLab site. Attach the app log ([Troubleshooting](troubleshooting.md#where-files-are)).
