@@ -1,0 +1,354 @@
+//! Channel editor rendering.
+
+use iced::widget::{column, container, pick_list, row, scrollable, text};
+use iced::{Alignment, Element, Length};
+use uplink_proto::alerts::{ChannelKind, SmtpTls};
+
+use super::super::channel_kinds::{ChannelKindTag, SMTP_TLS_OPTIONS};
+use super::super::client::Failure;
+use super::super::rule_kinds::Choice;
+use super::{ChannelEdit, ChannelForm};
+use crate::kit::form::{action_button, error_text, field, input, muted_text, small_button, switch};
+use crate::theme::{ButtonKind, Palette};
+
+impl ChannelForm {
+    pub fn view<'a>(
+        &'a self,
+        p: Palette,
+        wrap: fn(ChannelEdit) -> super::super::Message,
+    ) -> Element<'a, super::super::Message> {
+        let mut body = column![
+            field(
+                p,
+                "Name",
+                None,
+                input(
+                    p,
+                    "Channel name",
+                    &self.channel.draft().name,
+                    move |v| wrap(ChannelEdit::Name(v))
+                )
+            ),
+            row![
+                switch(p, "Enabled", self.channel.draft().enabled, move |v| wrap(
+                    ChannelEdit::Enabled(v)
+                )),
+                self.kind_picker(p, wrap),
+            ]
+            .spacing(24)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12);
+
+        body = match &self.channel.draft().kind {
+            ChannelKind::Ntfy {
+                server_url,
+                server_url_set,
+                topic,
+                topic_set,
+            } => body
+                .push(write_only_field(
+                    p,
+                    "Server URL",
+                    "server URL",
+                    *server_url_set,
+                    self.stored.server_url.as_deref(),
+                    server_url,
+                    move |v| wrap(ChannelEdit::NtfyServer(v)),
+                    move |k| wrap(ChannelEdit::NtfyServerKept(k)),
+                ))
+                .push(write_only_field(
+                    p,
+                    "Topic",
+                    "topic",
+                    *topic_set,
+                    self.stored.topic.as_deref(),
+                    topic,
+                    move |v| wrap(ChannelEdit::NtfyTopic(v)),
+                    move |k| wrap(ChannelEdit::NtfyTopicKept(k)),
+                )),
+            ChannelKind::Gotify {
+                server_url,
+                server_url_set,
+            } => body.push(write_only_field(
+                p,
+                "Server URL",
+                "server URL",
+                *server_url_set,
+                self.stored.server_url.as_deref(),
+                server_url,
+                move |v| wrap(ChannelEdit::GotifyServer(v)),
+                move |k| wrap(ChannelEdit::GotifyServerKept(k)),
+            )),
+            ChannelKind::Smtp {
+                host,
+                tls,
+                username_set,
+                from,
+                ..
+            } => body
+                .push(
+                    row![
+                        field(
+                            p,
+                            "Host",
+                            None,
+                            input(p, "smtp.example.com", host, move |v| wrap(
+                                ChannelEdit::SmtpHost(v)
+                            ))
+                        ),
+                        container(field(
+                            p,
+                            "Port",
+                            None,
+                            input(p, "587", &self.port_text, move |v| wrap(
+                                ChannelEdit::SmtpPort(v)
+                            ))
+                        ))
+                        .width(90),
+                        container(field(
+                            p,
+                            "TLS",
+                            None,
+                            pick_list(
+                                SMTP_TLS_OPTIONS,
+                                SMTP_TLS_OPTIONS.iter().copied().find(|c| c.value == *tls),
+                                move |c: Choice<SmtpTls>| wrap(ChannelEdit::SmtpTls(c.value)),
+                            )
+                            .text_size(13)
+                            .padding([6, 10])
+                            .style(p.pick_list())
+                            .menu_style(p.menu())
+                        ))
+                        .width(150),
+                    ]
+                    .spacing(12),
+                )
+                .push(write_only_field(
+                    p,
+                    "Username (optional)",
+                    "username",
+                    *username_set,
+                    self.stored.username.as_deref(),
+                    &self.username_text,
+                    move |v| wrap(ChannelEdit::SmtpUsername(v)),
+                    move |k| wrap(ChannelEdit::SmtpUsernameKept(k)),
+                ))
+                .push(field(
+                    p,
+                    "From address",
+                    None,
+                    input(p, "uplink@example.com", from, move |v| {
+                        wrap(ChannelEdit::SmtpFrom(v))
+                    }),
+                ))
+                .push(field(
+                    p,
+                    "To addresses (comma-separated)",
+                    None,
+                    input(p, "me@example.com", &self.to_text, move |v| {
+                        wrap(ChannelEdit::SmtpTo(v))
+                    }),
+                )),
+            _ => body,
+        };
+        if self.tag() == ChannelKindTag::Smtp && !self.port_is_valid() {
+            body = body.push(error_text(p, "Port must be a number from 0 to 65535."));
+        }
+        if self.tag().has_secret() {
+            body = body.push(self.secret_section(p, wrap));
+        }
+        if let Some(error) = self.error() {
+            body = body.push(error_block(p, error));
+        }
+        scrollable(container(body).padding([0, 12]))
+            .style(p.scrollable())
+            .height(Length::Fixed(430.0))
+            .into()
+    }
+
+    fn kind_picker<'a>(
+        &'a self,
+        p: Palette,
+        wrap: fn(ChannelEdit) -> super::super::Message,
+    ) -> Element<'a, super::super::Message> {
+        let picker = pick_list(
+            ChannelKindTag::ALL,
+            Some(self.tag()),
+            move |tag: ChannelKindTag| wrap(ChannelEdit::Kind(tag)),
+        )
+        .text_size(13)
+        .padding([6, 10])
+        .style(p.pick_list())
+        .menu_style(p.menu());
+        if self.is_new {
+            field(p, "Type", None, picker)
+        } else {
+            field(
+                p,
+                "Type",
+                None,
+                text(self.tag().label()).size(13).color(p.text),
+            )
+        }
+    }
+
+    fn secret_section<'a>(
+        &'a self,
+        p: Palette,
+        wrap: fn(ChannelEdit) -> super::super::Message,
+    ) -> Element<'a, super::super::Message> {
+        let label = self.tag().secret_label();
+        let control: Element<'a, super::super::Message> = if self.is_new {
+            muted_text(p, "Save the channel first, then set its secret.")
+        } else if !self.replacing_secret {
+            row![
+                text(if self.secret_set {
+                    "Secret: set"
+                } else {
+                    "Secret: not set"
+                })
+                .size(13)
+                .color(p.text),
+                small_button(
+                    p,
+                    "Replace",
+                    ButtonKind::Ghost,
+                    Some(wrap(ChannelEdit::ReplaceSecret(true)))
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            let save_label = if self.secret_saving {
+                "Saving..."
+            } else {
+                "Save secret"
+            };
+            let can_save = !self.secret_saving && !self.secret_input_is_empty();
+            let mut line = row![
+                input(p, label, &self.secret_input, move |v| wrap(
+                    ChannelEdit::SecretInput(v)
+                ))
+                .secure(true),
+                small_button(
+                    p,
+                    save_label,
+                    ButtonKind::Primary,
+                    can_save.then_some(super::super::Message::SaveChannelSecret)
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if self.secret_set {
+                line = line.push(small_button(
+                    p,
+                    "Cancel",
+                    ButtonKind::Ghost,
+                    Some(wrap(ChannelEdit::ReplaceSecret(false))),
+                ));
+            }
+            let mut stack = column![line].spacing(4);
+            if let Some(error) = &self.secret_error {
+                stack = stack.push(error_text(p, error.message().to_owned()));
+            }
+            stack.into()
+        };
+        field(p, label, None, control)
+    }
+
+    /// Footer actions for the modal.
+    pub fn footer<'a>(&'a self, p: Palette) -> Element<'a, super::super::Message> {
+        let save_label = if self.is_saving() {
+            "Saving..."
+        } else {
+            "Save channel"
+        };
+        let mut actions = row![].spacing(8).align_y(Alignment::Center);
+        if !self.is_new {
+            let test_label = if self.testing {
+                "Sending test..."
+            } else {
+                "Send test"
+            };
+            actions = actions.push(action_button(
+                p,
+                test_label,
+                ButtonKind::Ghost,
+                (!self.testing).then_some(super::super::Message::TestChannel),
+            ));
+        }
+        actions = actions
+            .push(crate::kit::form::spacer())
+            .push(action_button(
+                p,
+                "Cancel",
+                ButtonKind::Ghost,
+                Some(super::super::Message::CloseChannelForm),
+            ))
+            .push(action_button(
+                p,
+                save_label,
+                ButtonKind::Primary,
+                self.can_save()
+                    .then_some(super::super::Message::SaveChannel),
+            ));
+        actions.into()
+    }
+}
+
+pub fn error_block<'a>(p: Palette, failure: &Failure) -> Element<'a, super::super::Message> {
+    column![error_text(p, failure.message())].spacing(2).into()
+}
+
+/// A channel field the agent withholds at Read tier. While `kept`, only the stored display text
+/// and a way to replace it show; the redacted text is never an input value.
+#[allow(clippy::too_many_arguments)]
+fn write_only_field<'a>(
+    p: Palette,
+    label: &'static str,
+    name: &'static str,
+    kept: bool,
+    stored: Option<&str>,
+    value: &str,
+    on_input: impl Fn(String) -> super::super::Message + 'a,
+    on_kept: impl Fn(bool) -> super::super::Message + 'a,
+) -> Element<'a, super::super::Message> {
+    if kept {
+        let shown = match stored {
+            Some(text) if !text.is_empty() => text.to_owned(),
+            _ => "set".to_owned(),
+        };
+        return row![
+            text(format!("{label}: {shown}")).size(13).color(p.text),
+            small_button(
+                p,
+                format!("Replace {name}"),
+                ButtonKind::Ghost,
+                Some(on_kept(false))
+            ),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into();
+    }
+    let entry = input(p, label, value, on_input);
+    let control: Element<'a, super::super::Message> = if stored.is_some() {
+        row![
+            entry,
+            small_button(
+                p,
+                format!("Keep stored {name}"),
+                ButtonKind::Ghost,
+                Some(on_kept(true))
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        entry.into()
+    };
+    field(p, label, None, control)
+}

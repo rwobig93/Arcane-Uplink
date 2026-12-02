@@ -70,7 +70,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
         )
         .title(title)
         .footer(editor.footer(p))
-        .dismissible(!editor.saving)
+        .dismissible(!editor.is_saving())
         .max_width(700.0)
         .view(p);
     }
@@ -87,7 +87,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
         )
         .title(title)
         .footer(form.footer(p))
-        .dismissible(!form.saving)
+        .dismissible(!form.is_saving())
         .max_width(640.0)
         .view(p);
     }

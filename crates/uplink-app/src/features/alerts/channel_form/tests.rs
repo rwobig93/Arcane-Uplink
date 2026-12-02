@@ -1,0 +1,186 @@
+use super::*;
+
+fn stored_ntfy() -> ChannelView {
+    ChannelView {
+        config: ChannelConfig {
+            id: "push".into(),
+            name: "Push".into(),
+            enabled: true,
+            kind: ChannelKind::Ntfy {
+                server_url: "https://ntfy.example.com".into(),
+                server_url_set: true,
+                topic: String::new(),
+                topic_set: true,
+            },
+        },
+        secret_set: false,
+    }
+}
+
+fn webhook(secret_set: bool) -> ChannelView {
+    ChannelView {
+        config: ChannelConfig {
+            id: "c1".into(),
+            name: "My webhook".into(),
+            enabled: true,
+            kind: ChannelKind::Webhook,
+        },
+        secret_set,
+    }
+}
+
+#[test]
+fn an_untouched_secret_is_never_sent() {
+    let form = ChannelForm::edit(&webhook(true));
+    assert!(form.secret_stored());
+    assert_eq!(form.secret_command(), None);
+    let saved = form.to_config();
+    assert_eq!(saved, webhook(true).config);
+}
+
+#[test]
+fn a_secret_is_sent_only_once_typed_and_is_cleared_afterwards() {
+    let mut form = ChannelForm::edit(&webhook(false));
+    form.apply(ChannelEdit::ReplaceSecret(true));
+    assert_eq!(form.secret_command(), None);
+    form.apply(ChannelEdit::SecretInput(
+        "https://example.com/hook?token=secret".into(),
+    ));
+    assert_eq!(
+        form.secret_command(),
+        Some(ConfigureCommand::SetChannelSecret {
+            channel_id: "c1".into(),
+            secret: Secret("https://example.com/hook?token=secret".into()),
+        })
+    );
+    form.clear_secret_input();
+    assert_eq!(form.secret_command(), None);
+}
+
+#[test]
+fn cancelling_a_replacement_discards_what_was_typed() {
+    let mut form = ChannelForm::edit(&webhook(true));
+    form.apply(ChannelEdit::ReplaceSecret(true));
+    form.apply(ChannelEdit::SecretInput("typed".into()));
+    form.apply(ChannelEdit::ReplaceSecret(false));
+    assert_eq!(form.secret_command(), None);
+}
+
+#[test]
+fn saving_keeps_stored_values_and_never_sends_the_redacted_text() {
+    let form = ChannelForm::edit(&stored_ntfy());
+    assert_eq!(
+        form.to_config().kind,
+        ChannelKind::Ntfy {
+            server_url: String::new(),
+            server_url_set: true,
+            topic: String::new(),
+            topic_set: true,
+        }
+    );
+}
+
+#[test]
+fn replacing_one_stored_field_leaves_the_other_kept() {
+    let mut form = ChannelForm::edit(&stored_ntfy());
+    form.apply(ChannelEdit::NtfyTopicKept(false));
+    form.apply(ChannelEdit::NtfyTopic("rotated-topic".into()));
+    assert_eq!(
+        form.to_config().kind,
+        ChannelKind::Ntfy {
+            server_url: String::new(),
+            server_url_set: true,
+            topic: "rotated-topic".into(),
+            topic_set: false,
+        }
+    );
+}
+
+#[test]
+fn going_back_to_the_stored_value_drops_the_replacement() {
+    let mut form = ChannelForm::edit(&stored_ntfy());
+    form.apply(ChannelEdit::NtfyServerKept(false));
+    form.apply(ChannelEdit::NtfyServer("https://x.example".into()));
+    form.apply(ChannelEdit::NtfyServerKept(true));
+    assert_eq!(
+        form.to_config().kind,
+        ChannelKind::Ntfy {
+            server_url: String::new(),
+            server_url_set: true,
+            topic: String::new(),
+            topic_set: true,
+        }
+    );
+}
+
+fn stored_smtp() -> ChannelView {
+    ChannelView {
+        config: ChannelConfig {
+            id: "mail".into(),
+            name: "Mail".into(),
+            enabled: true,
+            kind: ChannelKind::Smtp {
+                host: "smtp.example.com".into(),
+                port: 587,
+                tls: SmtpTls::StartTls,
+                username: None,
+                username_set: true,
+                from: "a@example.com".into(),
+                to: vec!["b@example.com".into()],
+            },
+        },
+        secret_set: true,
+    }
+}
+
+#[test]
+fn a_stored_smtp_username_is_kept_or_deliberately_cleared() {
+    let kept = ChannelForm::edit(&stored_smtp());
+    assert_eq!(kept.to_config(), stored_smtp().config);
+
+    let mut cleared = ChannelForm::edit(&stored_smtp());
+    cleared.apply(ChannelEdit::SmtpUsernameKept(false));
+    let ChannelKind::Smtp {
+        username,
+        username_set,
+        ..
+    } = cleared.to_config().kind
+    else {
+        panic!("kind changed");
+    };
+    assert_eq!(username, None);
+    assert!(!username_set);
+}
+
+#[test]
+fn smtp_text_fields_are_parsed_when_the_config_is_built() {
+    let mut form = ChannelForm::edit(&stored_smtp());
+    form.apply(ChannelEdit::SmtpUsernameKept(false));
+    form.apply(ChannelEdit::SmtpUsername("  me  ".into()));
+    form.apply(ChannelEdit::SmtpPort("465".into()));
+    form.apply(ChannelEdit::SmtpTo(" a@x.io, ,b@x.io ".into()));
+    let ChannelKind::Smtp {
+        username, port, to, ..
+    } = form.to_config().kind
+    else {
+        panic!("kind changed");
+    };
+    assert_eq!(username.as_deref(), Some("me"));
+    assert_eq!(port, 465);
+    assert_eq!(to, vec!["a@x.io".to_owned(), "b@x.io".to_owned()]);
+
+    form.apply(ChannelEdit::SmtpPort("abc".into()));
+    assert!(!form.can_save());
+}
+
+#[test]
+fn only_a_new_channel_can_change_kind() {
+    let mut existing = ChannelForm::edit(&webhook(false));
+    existing.apply(ChannelEdit::Kind(ChannelKindTag::Slack));
+    assert_eq!(existing.tag(), ChannelKindTag::Webhook);
+
+    let mut fresh = ChannelForm::blank();
+    fresh.apply(ChannelEdit::Kind(ChannelKindTag::Slack));
+    assert_eq!(fresh.tag(), ChannelKindTag::Slack);
+    assert!(fresh.is_new());
+}

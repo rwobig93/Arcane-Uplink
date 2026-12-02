@@ -320,8 +320,7 @@ impl State {
                     }
                     Err(failure) => {
                         if let Some(editor) = &mut self.rule_editor {
-                            editor.saving = false;
-                            editor.error = Some(failure);
+                            editor.on_save_failed(failure);
                         }
                     }
                 }
@@ -338,7 +337,7 @@ impl State {
                 }
             },
             Message::CloseRuleEditor => {
-                if self.rule_editor.as_ref().is_some_and(|e| !e.saving) {
+                if self.rule_editor.as_ref().is_some_and(|e| !e.is_saving()) {
                     self.rule_editor = None;
                 }
                 Task::none()
@@ -424,7 +423,7 @@ impl State {
                 }
             },
             Message::CloseChannelForm => {
-                if self.channel_form.as_ref().is_some_and(|f| !f.saving) {
+                if self.channel_form.as_ref().is_some_and(|f| !f.is_saving()) {
                     self.channel_form = None;
                 }
                 Task::none()
@@ -580,11 +579,9 @@ impl State {
         let Some(editor) = &mut self.rule_editor else {
             return Task::none();
         };
-        let Some(rule) = editor.to_rule() else {
+        let Some(rule) = editor.begin_save() else {
             return Task::none();
         };
-        editor.saving = true;
-        editor.error = None;
         Task::perform(self.client.clone().upsert_rule(rule), Message::RuleSaved)
     }
 
@@ -595,10 +592,9 @@ impl State {
         if !form.can_save() {
             return Task::none();
         }
-        form.saving = true;
-        form.error = None;
+        let config = form.begin_save();
         Task::perform(
-            self.client.clone().upsert_channel(form.to_config()),
+            self.client.clone().upsert_channel(config),
             Message::ChannelSaved,
         )
     }
@@ -607,7 +603,7 @@ impl State {
         let Some(form) = &mut self.channel_form else {
             return Task::none();
         };
-        form.saving = false;
+        form.finish_save(result.clone());
         match result {
             Ok(()) => {
                 let keep_open = form.is_new() && form.tag().has_secret();
@@ -624,10 +620,7 @@ impl State {
                 }
                 Task::perform(self.client.clone().channels(), Message::ChannelsLoaded)
             }
-            Err(failure) => {
-                form.error = Some(failure);
-                Task::none()
-            }
+            Err(_) => Task::none(),
         }
     }
 
@@ -664,9 +657,9 @@ impl State {
     }
 
     fn close_editors(&mut self) {
-        if self.rule_editor.as_ref().is_some_and(|e| !e.saving) {
+        if self.rule_editor.as_ref().is_some_and(|e| !e.is_saving()) {
             self.rule_editor = None;
-        } else if self.channel_form.as_ref().is_some_and(|f| !f.saving) {
+        } else if self.channel_form.as_ref().is_some_and(|f| !f.is_saving()) {
             self.channel_form = None;
         }
     }
@@ -819,10 +812,10 @@ mod tests {
         let (_runtime, mut ctx, mut state) = state();
         let _ = state.update(Message::AddChannel, &mut ctx);
         assert!(state.channel_form.is_some());
-        state.channel_form.as_mut().unwrap().saving = true;
+        state.channel_form.as_mut().unwrap().begin_save();
         let _ = state.update(Message::Escape, &mut ctx);
         assert!(state.channel_form.is_some());
-        state.channel_form.as_mut().unwrap().saving = false;
+        state.channel_form.as_mut().unwrap().finish_save(Ok(()));
         let _ = state.update(Message::Escape, &mut ctx);
         assert!(state.channel_form.is_none());
     }
@@ -854,7 +847,7 @@ mod tests {
         let _ = state.update(Message::AddRule, &mut ctx);
         let _ = state.update(Message::RuleSaved(Err(Failure::Denied)), &mut ctx);
         let editor = state.rule_editor.as_ref().expect("editor stays open");
-        assert_eq!(editor.error, Some(Failure::Denied));
-        assert!(!editor.saving);
+        assert_eq!(editor.error(), Some(&Failure::Denied));
+        assert!(!editor.is_saving());
     }
 }
