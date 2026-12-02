@@ -35,11 +35,19 @@ test:windows:
   script:
     - Invoke-CiStep cargo xtask test
 
-# --- Privileged Linux suites (general + docker:dind) -------------------------
+# --- Privileged Linux suites (docker:dind) ----------------------------------
 # The xtask commands shell out to docker/**/run.sh and scripts/test-*.sh,
-# which `docker build` + `docker run --mount type=bind,source=<repo>` against
-# DOCKER_HOST (the dind service). On MRs they run only when their code
-# changes; on main always.
+# which `docker build` + `docker run` (mostly `--privileged`, bind-mounting
+# the repo) against DOCKER_HOST (the dind service): they need a privileged runner.
+# The `general` runners are not privileged, so by default (PRIVILEGED_RUNNER_TAG
+# = general, templates.yml) every suite is manual and allowed to fail: it never
+# blocks an MR or the release. Run them locally with Docker instead:
+#   cargo xtask test-network-linux all-unprivileged
+#   cargo xtask test-network-linux live-ebpf
+#   cargo xtask test-reachability-netns
+#   cargo xtask test-installs-linux <debian|ubuntu|fedora|arch|opensuse>
+# With PRIVILEGED_RUNNER_TAG set to a privileged runner's tag they run there
+# automatically: on main always, on MRs only when their code changes.
 
 .suite:
   extends: [.linux, .dind]
@@ -47,12 +55,20 @@ test:windows:
   interruptible: true
   timeout: 2h
 
+.suite:rules:
+  privileged-main:
+    - if: $PRIVILEGED_RUNNER_TAG != "general" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline"
+  manual-main:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline"
+      when: manual
+      allow_failure: true
+
 suite:network-linux:
   extends: .suite
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes:
+    - !reference [.suite:rules, privileged-main]
+    - if: $PRIVILEGED_RUNNER_TAG != "general" && $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: &network-linux-changes
         paths:
           - crates/uplink-collectors/Cargo.toml
           - crates/uplink-collectors/src/network/**/*
@@ -67,6 +83,11 @@ suite:network-linux:
           - .gitlab/ci/checks.yml
           - .gitlab/ci/templates.yml
           - scripts/ci/docker-ready.sh
+    - !reference [.suite:rules, manual-main]
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *network-linux-changes
+      when: manual
+      allow_failure: true
   script:
     - sh scripts/ci/docker-ready.sh
     # fixtures + embed-check (builds crates/uplink-ebpf, i.e. build-ebpf) +
@@ -75,7 +96,8 @@ suite:network-linux:
 
 # Privileged live eBPF attach needs BTF from the runner host kernel (Ubuntu
 # 24.04 ships /sys/kernel/btf/vmlinux) through two container layers. Allowed
-# to fail until the first main pipeline proves it; then drop allow_failure.
+# to fail even on a privileged runner until a pipeline there proves it; then
+# drop allow_failure.
 suite:network-linux-live-ebpf:
   extends: suite:network-linux
   allow_failure: true
@@ -86,9 +108,9 @@ suite:network-linux-live-ebpf:
 suite:reachability-netns:
   extends: .suite
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes:
+    - !reference [.suite:rules, privileged-main]
+    - if: $PRIVILEGED_RUNNER_TAG != "general" && $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: &reachability-netns-changes
         paths:
           - crates/uplink-collectors/Cargo.toml
           - crates/uplink-collectors/src/reachability/**/*
@@ -102,6 +124,11 @@ suite:reachability-netns:
           - .gitlab/ci/checks.yml
           - .gitlab/ci/templates.yml
           - scripts/ci/docker-ready.sh
+    - !reference [.suite:rules, manual-main]
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *reachability-netns-changes
+      when: manual
+      allow_failure: true
   script:
     - sh scripts/ci/docker-ready.sh
     - cargo xtask test-reachability-netns
@@ -112,9 +139,9 @@ suite:installs-linux:
     matrix:
       - INSTALLS_DISTRO: [debian, ubuntu, fedora, arch, opensuse]
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes:
+    - !reference [.suite:rules, privileged-main]
+    - if: $PRIVILEGED_RUNNER_TAG != "general" && $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: &installs-linux-changes
         paths:
           - crates/uplink-collectors/Cargo.toml
           - crates/uplink-collectors/src/installs/**/*
@@ -127,6 +154,11 @@ suite:installs-linux:
           - .gitlab/ci/checks.yml
           - .gitlab/ci/templates.yml
           - scripts/ci/docker-ready.sh
+    - !reference [.suite:rules, manual-main]
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *installs-linux-changes
+      when: manual
+      allow_failure: true
   script:
     - sh scripts/ci/docker-ready.sh
     - cargo xtask test-installs-linux "$INSTALLS_DISTRO"

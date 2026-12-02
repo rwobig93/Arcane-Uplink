@@ -78,9 +78,9 @@ RUN cargo install --locked --version "${CARGO_PACKAGER_VERSION}" cargo-packager 
 # cargo-packager reads its AppImage tools from <cache dir>/.cargo-packager/AppImage
 # and only downloads the missing ones (unpinned). Seed them here,
 # checksum-verified, and point the cache dir at the seeded location for every
-# user. The linuxdeploy appimage plugin is only published as a rolling
-# `continuous` release, so its checksum must be refreshed when upstream
-# rebuilds it.
+# user. The linuxdeploy appimage plugin comes from its fixed
+# `1-alpha-20250213-1` release, not the rolling `continuous` one whose asset
+# upstream re-uploads (which broke the checksum on every rebuild).
 ENV XDG_CACHE_HOME=/opt/cache
 RUN set -eu; \
     dir="${XDG_CACHE_HOME}/.cargo-packager/AppImage"; \
@@ -97,8 +97,8 @@ RUN set -eu; \
         https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy/linuxdeploy-x86_64.AppImage \
         e762bea85c8eb0d4b3508d46e5c1f037f717d0f9303ae3b4aafc8b04991fa1ef; \
     fetch linuxdeploy-plugin-appimage.AppImage \
-        https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage \
-        49d6a17160675a6bd1781699aae6bdf7692d98552e02a3671d2183d10547842e; \
+        https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-x86_64.AppImage \
+        992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3; \
     chmod -R a+rX "$XDG_CACHE_HOME"
 
 # Pinned cargo-deny (prebuilt, checksum-verified) for `cargo xtask lint`.
