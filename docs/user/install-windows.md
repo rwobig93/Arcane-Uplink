@@ -24,8 +24,6 @@ The installer registers and starts the Arcane Uplink service (shown in Windows S
 
 The installers are not signed with a code-signing certificate (Authenticode), so Windows SmartScreen warns about an unknown publisher the first time you run a new download.
 
-![The SmartScreen warning](images/smartscreen.png)
-
 1. On the "Windows protected your PC" screen, select **More info**.
 2. Select **Run anyway**.
 

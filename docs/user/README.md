@@ -39,28 +39,3 @@ Arcane Uplink does not support screen readers. The graphics toolkit it uses (ice
 ## Development
 
 Building from source and contributing are covered in the [project README](../../README.md) and [CONTRIBUTING](../../CONTRIBUTING.md).
-
-<!--
-Screenshots required for docs/user/images/ (PNG). Each is referenced by the page named in brackets.
-- overview.png: Overview page with live data [screens.md]
-- resources-live.png: Resources > Overview tab [screens.md]
-- network-live.png: Network > Live tab [screens.md]
-- network-map.png: Network > Map tab with a home location [screens.md]
-- installs-inventory.png: Installs > Inventory tab [screens.md]
-- reachability-status.png: Reachability > Status tab [screens.md]
-- alerts-active.png: Alerts > Alerts tab with an active alert [alerts-and-channels.md]
-- alerts-rule-editor.png: the rule editor dialog [alerts-and-channels.md]
-- events-log.png: Events > Log tab [events-and-criticality.md]
-- events-detail.png: an event detail dialog [events-and-criticality.md]
-- events-types.png: Events > Event types tab [events-and-criticality.md]
-- widgets-page.png: Widgets page [widgets.md]
-- widget-desktop.png: a widget on the desktop [widgets.md]
-- widget-menu.png: the widget right-click menu [widgets.md]
-- tray-menu.png: the tray menu [tray.md]
-- settings-appearance.png: Settings > Appearance [themes.md]
-- settings-os.png: Settings > OS [settings.md]
-- settings-data-storage.png: Settings > Data storage [settings.md]
-- degraded-banner.png: limited mode banner with the "How to fix this" dialog [first-run.md]
-- smartscreen.png: the Windows SmartScreen warning with "More info" [install-windows.md]
-- about.png: the About page [screens.md]
--->

@@ -1,0 +1,434 @@
+<#
+.SYNOPSIS
+	Captures the user-guide screenshots in docs/user/images from a built
+	uplink-ui.
+
+.DESCRIPTION
+	Reads a shot plan (JSON, default scripts/docs/doc-screenshots.json), starts
+	the chosen uplink-ui build once per theme/endpoint group, resizes the main
+	window to a fixed size and saves each requested window to a PNG with
+	PrintWindow (or a screen crop for popups that live outside the window).
+
+	Each plan entry is { name, route, theme, target, clicks, settleMs } where
+	  route    - passed to `uplink-ui --route <name>` (omit to stay put)
+	  theme    - theme id (default from -Theme); entries are grouped by theme
+	  target   - main (default), widget, popup (a separate uplink-ui popup
+	             window such as a menu), screen (crop of the main window plus
+	             "margin" pixels) or region (screen rect [x, y, w, h]); the last
+	             two copy screen pixels and can include other applications
+	  clicks   - ordered list of { x, y, button, waitMs, target } in client
+	             pixels of the main window (or the widget when target is
+	             widget), sent as real mouse input before the capture
+	  after    - inputs run after the capture (for example { "key": 27 } sends
+	             Escape to close a dialog); "key" is a virtual-key code
+	  settleMs - wait after route and clicks (default 4000)
+	  envKey/endpoint - when set, ARCANE_UPLINK_ENDPOINT is set to endpoint
+	             for that group (a debug build then finds no agent)
+	An entry with "skip": true is ignored.
+
+	ui.json, widgets.json and tray.json in the app config directory are backed
+	up before the first edit and restored byte-identically afterwards, even on
+	failure; SHA-256 values before and after are printed. -WidgetsJson points at
+	a widgets.json to seed (so a widget is open for widget shots).
+
+	The script refuses to start while another uplink-ui is running and never
+	touches the installed agent service.
+
+.PARAMETER Plan
+	Path to the shot plan JSON.
+
+.PARAMETER Theme
+	Default theme id for entries without one.
+
+.PARAMETER OutputDir
+	Directory the PNGs are written to.
+
+.PARAMETER Width
+	Main window outer width in physical pixels.
+
+.PARAMETER Height
+	Main window outer height in physical pixels.
+
+.PARAMETER Exe
+	uplink-ui executable; defaults to target/debug/uplink-ui.exe.
+
+.PARAMETER Only
+	Capture only the named entries.
+
+.PARAMETER WidgetsJson
+	widgets.json content file to seed before launching.
+
+.PARAMETER ListWindows
+	Launch once, print every uplink-ui window and exit.
+
+.EXAMPLE
+	.\Capture-DocScreenshots.ps1 -Only overview,about
+
+.NOTES
+	Author: Arcane Uplink
+	Source: scripts/docs/Capture-DocScreenshots.ps1
+#>
+[CmdletBinding()]
+param(
+	[Parameter(Mandatory = $false)]
+	[ValidateNotNullOrEmpty()]
+	[string]$Plan,
+
+	[Parameter(Mandatory = $false)]
+	[ValidateNotNullOrEmpty()]
+	[string]$Theme = "glass",
+
+	[Parameter(Mandatory = $false)]
+	[ValidateNotNullOrEmpty()]
+	[string]$OutputDir,
+
+	[Parameter(Mandatory = $false)]
+	[ValidateRange(640, 3840)]
+	[int]$Width = 1280,
+
+	[Parameter(Mandatory = $false)]
+	[ValidateRange(480, 2160)]
+	[int]$Height = 800,
+
+	[Parameter(Mandatory = $false)]
+	[ValidateNotNullOrEmpty()]
+	[string]$Exe,
+
+	[Parameter(Mandatory = $false)]
+	[string[]]$Only,
+
+	[Parameter(Mandatory = $false)]
+	[string]$WidgetsJson,
+
+	[Parameter(Mandatory = $false)]
+	[switch]$ListWindows
+)
+
+#region Classes
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class DocWin {
+	public delegate bool EnumProc(IntPtr h, IntPtr l);
+	[StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+	[StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+	[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+	[DllImport("user32.dll")] static extern bool EnumWindows(EnumProc p, IntPtr l);
+	[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+	[DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+	[DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+	[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+	[DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+	[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int hh, uint f);
+	[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+	[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+	[DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
+	[DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+	[DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint f, UIntPtr e);
+	[DllImport("user32.dll")] static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
+
+	public static List<IntPtr> Windows(uint pid, string title) {
+		var list = new List<IntPtr>();
+		EnumWindows((h, l) => {
+			uint p; GetWindowThreadProcessId(h, out p);
+			if (p != pid || !IsWindowVisible(h)) return true;
+			if (title == null || Title(h) == title) list.Add(h);
+			return true;
+		}, IntPtr.Zero);
+		return list;
+	}
+
+	public static IntPtr Popup(uint pid) {
+		IntPtr best = IntPtr.Zero; long bestArea = 400;
+		EnumWindows((h, l) => {
+			uint p; GetWindowThreadProcessId(h, out p);
+			if (p != pid || !IsWindowVisible(h)) return true;
+			string t = Title(h);
+			if (t == "Arcane Uplink" || t == "Arcane Uplink widget") return true;
+			RECT r; GetWindowRect(h, out r);
+			long a = (long)(r.R - r.L) * (r.B - r.T);
+			if (a > bestArea) { best = h; bestArea = a; }
+			return true;
+		}, IntPtr.Zero);
+		return best;
+	}
+
+	public static string Title(IntPtr h) { var sb = new StringBuilder(256); GetWindowText(h, sb, 256); return sb.ToString(); }
+
+	public static void Place(IntPtr h, int x, int y, int w, int hh) {
+		ShowWindow(h, 9);
+		SetWindowPos(h, new IntPtr(-1), x, y, w, hh, 0x0040);
+		SetForegroundWindow(h);
+	}
+
+	public static void Click(IntPtr h, int cx, int cy, bool right) {
+		var p = new POINT { X = cx, Y = cy }; ClientToScreen(h, ref p);
+		SetCursorPos(p.X - 3, p.Y);
+		System.Threading.Thread.Sleep(200);
+		SetCursorPos(p.X, p.Y);
+		System.Threading.Thread.Sleep(250);
+		uint down = right ? 0x8u : 0x2u, up = right ? 0x10u : 0x4u;
+		mouse_event(down, 0, 0, 0, UIntPtr.Zero);
+		System.Threading.Thread.Sleep(60);
+		mouse_event(up, 0, 0, 0, UIntPtr.Zero);
+	}
+
+	public static void Key(byte vk) {
+		keybd_event(vk, 0, 0, UIntPtr.Zero);
+		keybd_event(vk, 0, 2, UIntPtr.Zero);
+	}
+
+	public static void SavePrintWindow(IntPtr h, string path) {
+		RECT r; GetWindowRect(h, out r);
+		using (var bmp = new Bitmap(r.R - r.L, r.B - r.T))
+		using (var g = Graphics.FromImage(bmp)) {
+			IntPtr dc = g.GetHdc();
+			PrintWindow(h, dc, 2);
+			g.ReleaseHdc(dc);
+			bmp.Save(path, ImageFormat.Png);
+		}
+	}
+
+	public static void SaveScreenRegion(int x, int y, int w, int hh, string path) {
+		using (var bmp = new Bitmap(w, hh))
+		using (var g = Graphics.FromImage(bmp)) {
+			g.CopyFromScreen(x, y, 0, 0, new Size(w, hh));
+			bmp.Save(path, ImageFormat.Png);
+		}
+	}
+
+	public static void SaveScreenCrop(IntPtr h, int margin, string path) {
+		RECT r; GetWindowRect(h, out r);
+		SaveScreenRegion(r.L - margin, r.T - margin, r.R - r.L + 2 * margin, r.B - r.T + 2 * margin, path);
+	}
+}
+"@ -ReferencedAssemblies System.Drawing
+[void][DocWin]::SetProcessDPIAware()
+
+class Logger {
+	static [void] Log([string]$message, [string]$color) {
+		Write-Host $message -ForegroundColor $color
+	}
+}
+
+class ConfigBackup {
+	[string]$Dir
+	[string[]]$Names = @("ui.json", "widgets.json", "tray.json")
+	[hashtable]$Saved = @{}
+	[hashtable]$HashBefore = @{}
+
+	ConfigBackup([string]$dir) {
+		$this.Dir = $dir
+	}
+
+	[void] Save() {
+		foreach ($name in $this.Names) {
+			$path = Join-Path $this.Dir $name
+			if (Test-Path $path) {
+				$this.Saved[$name] = [System.IO.File]::ReadAllBytes($path)
+				$this.HashBefore[$name] = (Get-FileHash $path -Algorithm SHA256).Hash
+			} else {
+				$this.Saved[$name] = $null
+				$this.HashBefore[$name] = "(absent)"
+			}
+		}
+	}
+
+	[void] Restore() {
+		foreach ($name in $this.Names) {
+			$path = Join-Path $this.Dir $name
+			if ($this.Saved.ContainsKey($name)) {
+				if ($null -eq $this.Saved[$name]) {
+					if (Test-Path $path) { Remove-Item $path -Force }
+				} else {
+					[System.IO.File]::WriteAllBytes($path, $this.Saved[$name])
+				}
+			}
+		}
+	}
+
+	[void] Report() {
+		foreach ($name in $this.Names) {
+			$path = Join-Path $this.Dir $name
+			$after = if (Test-Path $path) { (Get-FileHash $path -Algorithm SHA256).Hash } else { "(absent)" }
+			$state = if ($after -eq $this.HashBefore[$name]) { "identical" } else { "DIFFERENT" }
+			[Logger]::Log("$name before=$($this.HashBefore[$name]) after=$after $state", "Cyan")
+		}
+	}
+}
+
+class UiSession {
+	[string]$Exe
+	[System.Diagnostics.Process]$Proc
+	[int]$Width
+	[int]$Height
+
+	UiSession([string]$exe, [int]$width, [int]$height) {
+		$this.Exe = $exe
+		$this.Width = $width
+		$this.Height = $height
+	}
+
+	[void] Start() {
+		$this.Proc = Start-Process -FilePath $this.Exe -PassThru
+		$deadline = (Get-Date).AddSeconds(30)
+		while ((Get-Date) -lt $deadline) {
+			Start-Sleep -Milliseconds 500
+			if ($this.Main() -ne [IntPtr]::Zero) { break }
+		}
+		if ($this.Main() -eq [IntPtr]::Zero) { throw "main window did not appear" }
+		([type]"DocWin")::Place($this.Main(), 40, 20, $this.Width, $this.Height)
+		Start-Sleep -Seconds 3
+	}
+
+	[IntPtr] Main() {
+		$found = ([type]"DocWin")::Windows([uint32]$this.Proc.Id, "Arcane Uplink")
+		if ($found.Count -gt 0) { return $found[0] }
+		return [IntPtr]::Zero
+	}
+
+	[IntPtr] Widget() {
+		$found = ([type]"DocWin")::Windows([uint32]$this.Proc.Id, "Arcane Uplink widget")
+		if ($found.Count -gt 0) { return $found[0] }
+		return [IntPtr]::Zero
+	}
+
+	[void] Route([string]$route) {
+		Start-Process -FilePath $this.Exe -ArgumentList @("--route", $route) -WindowStyle Hidden | Out-Null
+	}
+
+	[void] Stop() {
+		if ($null -ne $this.Proc -and -not $this.Proc.HasExited) {
+			Stop-Process -Id $this.Proc.Id -Force
+			$this.Proc.WaitForExit(5000) | Out-Null
+		}
+	}
+}
+
+class ShotRunner {
+	[UiSession]$Session
+	[string]$OutDir
+
+	ShotRunner([UiSession]$session, [string]$outDir) {
+		$this.Session = $session
+		$this.OutDir = $outDir
+	}
+
+	[void] Capture($shot) {
+		try {
+			if ($shot.route) {
+				$this.Session.Route($shot.route)
+				Start-Sleep -Seconds 2
+			}
+			$this.RunInputs($shot.clicks)
+			$settle = if ($shot.settleMs) { [int]$shot.settleMs } else { 4000 }
+			Start-Sleep -Milliseconds $settle
+			$path = Join-Path $this.OutDir "$($shot.name).png"
+			$mode = if ($shot.target) { [string]$shot.target } else { "main" }
+			switch ($mode) {
+				"widget" { ([type]"DocWin")::SavePrintWindow($this.Session.Widget(), $path) }
+				"popup" {
+					$popup = ([type]"DocWin")::Popup([uint32]$this.Session.Proc.Id)
+					if ($popup -eq [IntPtr]::Zero) { throw "no popup window found" }
+					([type]"DocWin")::SavePrintWindow($popup, $path)
+				}
+				"screen" {
+					$margin = if ($shot.margin) { [int]$shot.margin } else { 0 }
+					([type]"DocWin")::SaveScreenCrop($this.Session.Main(), $margin, $path)
+				}
+				"region" { ([type]"DocWin")::SaveScreenRegion([int]$shot.rect[0], [int]$shot.rect[1], [int]$shot.rect[2], [int]$shot.rect[3], $path) }
+				default { ([type]"DocWin")::SavePrintWindow($this.Session.Main(), $path) }
+			}
+			[Logger]::Log("captured $($shot.name)", "Green")
+			$this.RunInputs($shot.after)
+		} catch {
+			[Logger]::Log("FAILURE: $($shot.name): $($PSItem.ToString())", "Red")
+		}
+	}
+
+	[void] RunInputs($inputs) {
+		if (-not $inputs) { return }
+		$win = [type]"DocWin"
+		foreach ($c in $inputs) {
+			$target = if ($c.target -eq "widget") { $this.Session.Widget() } else { $this.Session.Main() }
+			$win::SetForegroundWindow($target) | Out-Null
+			$wait = if ($c.waitMs) { [int]$c.waitMs } else { 700 }
+			if ($c.key) {
+				$win::Key([byte]$c.key)
+			} else {
+				$win::Click($target, [int]$c.x, [int]$c.y, ($c.button -eq "right"))
+			}
+			Start-Sleep -Milliseconds $wait
+		}
+	}
+}
+#endregion
+
+#region Script Execution
+$backup = $null
+$session = $null
+try {
+	$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+	if (-not $Plan) { $Plan = Join-Path $PSScriptRoot "doc-screenshots.json" }
+	if (-not $OutputDir) { $OutputDir = Join-Path $repoRoot "docs\user\images" }
+	if (-not $Exe) { $Exe = Join-Path $repoRoot "target\debug\uplink-ui.exe" }
+	$exePath = (Resolve-Path $Exe).Path
+	if (Get-Process -Name "uplink-ui" -ErrorAction SilentlyContinue) {
+		throw "an uplink-ui process is already running; close it first"
+	}
+	$entries = @((Get-Content $Plan -Raw | ConvertFrom-Json) | Where-Object { -not $_.skip })
+	if ($Only) {
+		$wanted = @($Only | ForEach-Object { $_ -split "," })
+		$entries = @($entries | Where-Object { $wanted -contains $_.name })
+	}
+	New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+	$outDir = (Resolve-Path $OutputDir).Path
+	$configDir = Join-Path $env:APPDATA "dev.arcaneuplink.app"
+	$backup = [ConfigBackup]::new($configDir)
+	$backup.Save()
+
+	$groups = $entries | Group-Object -Property @{ Expression = { "$(if ($_.theme) { $_.theme } else { $Theme })|$($_.endpoint)|$($_.homeLocation | ConvertTo-Json -Compress)" } }
+	foreach ($group in $groups) {
+		$first = $group.Group[0]
+		$themeId = if ($first.theme) { $first.theme } else { $Theme }
+		$ui = [System.Text.Encoding]::UTF8.GetString($backup.Saved["ui.json"]).TrimStart([char]0xFEFF) | ConvertFrom-Json
+		$ui.theme_id = $themeId
+		$ui.title_bar = "themed"
+		if ($first.homeLocation) { $ui.home_location = $first.homeLocation }
+		[System.IO.File]::WriteAllText((Join-Path $configDir "ui.json"), ($ui | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
+		if ($WidgetsJson) { Copy-Item $WidgetsJson (Join-Path $configDir "widgets.json") -Force }
+		if ($first.endpoint) { [Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", [string]$first.endpoint, "Process") }
+		$session = [UiSession]::new($exePath, $Width, $Height)
+		$session.Start()
+		if ($ListWindows) {
+			Start-Sleep -Seconds 3
+			foreach ($h in [DocWin]::Windows([uint32]$session.Proc.Id, [NullString]::Value)) {
+				$r = New-Object DocWin+RECT
+				[DocWin]::GetWindowRect($h, [ref]$r) | Out-Null
+				[Logger]::Log("$h '$([DocWin]::Title($h))' $($r.L),$($r.T) $($r.R - $r.L)x$($r.B - $r.T)", "Cyan")
+			}
+			break
+		}
+		$runner = [ShotRunner]::new($session, $outDir)
+		foreach ($shot in $group.Group) { $runner.Capture($shot) }
+		$session.Stop()
+		$session = $null
+		[Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", $null, "Process")
+	}
+} catch {
+	[Logger]::Log("FAILURE: $($PSItem.ToString())", "Red")
+	$global:LASTEXITCODE = 1
+} finally {
+	if ($null -ne $session) { $session.Stop() }
+	Start-Sleep -Milliseconds 500
+	if ($null -ne $backup) {
+		$backup.Restore()
+		$backup.Report()
+	}
+}
+#endregion
