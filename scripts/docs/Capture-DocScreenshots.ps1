@@ -20,7 +20,12 @@
 	             pixels of the main window (or the widget when target is
 	             widget), sent as real mouse input before the capture
 	  after    - inputs run after the capture (for example { "key": 27 } sends
-	             Escape to close a dialog); "key" is a virtual-key code
+	             Escape to close a dialog); "key" is a virtual-key code and
+	             takes optional "shift"/"ctrl". Other input steps in clicks and
+	             after: { "text": "abc" }, { "wheel": -120, "x", "y" } and
+	             { "drag": [x1, y1, x2, y2] } and { "double": true, "x", "y" }
+	             A window larger than the display is captured in tiles and
+	             moved on screen for clicks that fall outside the display.
 	  settleMs - wait after route and clicks (default 4000)
 	  envKey/endpoint - when set, ARCANE_UPLINK_ENDPOINT is set to endpoint
 	             for that group (a debug build then finds no agent)
@@ -118,6 +123,7 @@ public static class DocWin {
 	[StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
 	[StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
 	[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+	[DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
 	[DllImport("user32.dll")] static extern bool EnumWindows(EnumProc p, IntPtr l);
 	[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
 	[DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
@@ -166,8 +172,22 @@ public static class DocWin {
 		SetForegroundWindow(h);
 	}
 
+	// Moves the window (size unchanged) when the click target lies outside the
+	// screen, which happens when the window is larger than the display.
+	static void BringIntoView(IntPtr h, ref POINT p) {
+		int sw = GetSystemMetrics(0), sh = GetSystemMetrics(1);
+		if (p.X >= 4 && p.Y >= 4 && p.X <= sw - 4 && p.Y <= sh - 4) return;
+		RECT r; GetWindowRect(h, out r);
+		int dx = (p.X < 4 || p.X > sw - 4) ? sw / 2 - p.X : 0;
+		int dy = (p.Y < 4 || p.Y > sh - 4) ? sh / 2 - p.Y : 0;
+		SetWindowPos(h, IntPtr.Zero, r.L + dx, r.T + dy, 0, 0, 0x0015);
+		System.Threading.Thread.Sleep(800);
+		p.X += dx; p.Y += dy;
+	}
+
 	public static void Click(IntPtr h, int cx, int cy, bool right) {
 		var p = new POINT { X = cx, Y = cy }; ClientToScreen(h, ref p);
+		BringIntoView(h, ref p);
 		SetCursorPos(p.X - 3, p.Y);
 		System.Threading.Thread.Sleep(200);
 		SetCursorPos(p.X, p.Y);
@@ -178,19 +198,104 @@ public static class DocWin {
 		mouse_event(up, 0, 0, 0, UIntPtr.Zero);
 	}
 
+	public static void DoubleClick(IntPtr h, int cx, int cy) {
+		var p = new POINT { X = cx, Y = cy }; ClientToScreen(h, ref p);
+		BringIntoView(h, ref p);
+		SetCursorPos(p.X - 3, p.Y);
+		System.Threading.Thread.Sleep(200);
+		SetCursorPos(p.X, p.Y);
+		System.Threading.Thread.Sleep(250);
+		for (int i = 0; i < 2; i++) {
+			mouse_event(0x2, 0, 0, 0, UIntPtr.Zero);
+			System.Threading.Thread.Sleep(40);
+			mouse_event(0x4, 0, 0, 0, UIntPtr.Zero);
+			System.Threading.Thread.Sleep(60);
+		}
+	}
+
 	public static void Key(byte vk) {
 		keybd_event(vk, 0, 0, UIntPtr.Zero);
 		keybd_event(vk, 0, 2, UIntPtr.Zero);
 	}
 
-	public static void SavePrintWindow(IntPtr h, string path) {
-		RECT r; GetWindowRect(h, out r);
-		using (var bmp = new Bitmap(r.R - r.L, r.B - r.T))
+	public static void KeyMod(byte vk, bool shift, bool ctrl) {
+		if (ctrl) keybd_event(0x11, 0, 0, UIntPtr.Zero);
+		if (shift) keybd_event(0x10, 0, 0, UIntPtr.Zero);
+		Key(vk);
+		if (shift) keybd_event(0x10, 0, 2, UIntPtr.Zero);
+		if (ctrl) keybd_event(0x11, 0, 2, UIntPtr.Zero);
+	}
+
+	[DllImport("user32.dll")] static extern short VkKeyScan(char c);
+
+	public static void Type(string text) {
+		foreach (char c in text) {
+			short s = VkKeyScan(c);
+			KeyMod((byte)(s & 0xff), (s & 0x100) != 0, false);
+			System.Threading.Thread.Sleep(25);
+		}
+	}
+
+	public static void Wheel(IntPtr h, int cx, int cy, int delta) {
+		var p = new POINT { X = cx, Y = cy }; ClientToScreen(h, ref p);
+		SetCursorPos(p.X, p.Y);
+		System.Threading.Thread.Sleep(200);
+		mouse_event(0x800, 0, 0, unchecked((uint)delta), UIntPtr.Zero);
+	}
+
+	public static void Drag(IntPtr h, int x1, int y1, int x2, int y2) {
+		var a = new POINT { X = x1, Y = y1 }; ClientToScreen(h, ref a);
+		var b = new POINT { X = x2, Y = y2 }; ClientToScreen(h, ref b);
+		SetCursorPos(a.X, a.Y);
+		System.Threading.Thread.Sleep(250);
+		mouse_event(0x2, 0, 0, 0, UIntPtr.Zero);
+		for (int i = 1; i <= 10; i++) {
+			SetCursorPos(a.X + (b.X - a.X) * i / 10, a.Y + (b.Y - a.Y) * i / 10);
+			System.Threading.Thread.Sleep(40);
+		}
+		mouse_event(0x4, 0, 0, 0, UIntPtr.Zero);
+	}
+
+	static void PrintInto(IntPtr h, Bitmap bmp) {
 		using (var g = Graphics.FromImage(bmp)) {
 			IntPtr dc = g.GetHdc();
 			PrintWindow(h, dc, 2);
 			g.ReleaseHdc(dc);
-			bmp.Save(path, ImageFormat.Png);
+		}
+	}
+
+	// A window larger than the display only paints its on-screen part, so it is
+	// moved across the screen and the visible tiles are stitched together.
+	public static void SavePrintWindow(IntPtr h, string path) {
+		RECT r; GetWindowRect(h, out r);
+		int w = r.R - r.L, hh = r.B - r.T;
+		int sw = GetSystemMetrics(0), sh = GetSystemMetrics(1);
+		if (w <= sw && hh <= sh) {
+			using (var bmp = new Bitmap(w, hh)) {
+				PrintInto(h, bmp);
+				bmp.Save(path, ImageFormat.Png);
+			}
+			return;
+		}
+		using (var full = new Bitmap(w, hh))
+		using (var fg = Graphics.FromImage(full)) {
+			for (int vy = 0; vy < hh; vy += sh) {
+				for (int vx = 0; vx < w; vx += sw) {
+					int ox = Math.Min(vx, Math.Max(0, w - sw)), oy = Math.Min(vy, Math.Max(0, hh - sh));
+					SetWindowPos(h, IntPtr.Zero, -ox, -oy, 0, 0, 0x0015);
+					// Park the pointer on a blank strip (title bar or bottom margin) so
+					// the moved window shows no hover state or tooltip.
+					SetCursorPos(Math.Min(700, w / 2) - ox, (oy == 0 ? 18 : hh - 5 - oy));
+					System.Threading.Thread.Sleep(1500);
+					using (var tile = new Bitmap(w, hh)) {
+						PrintInto(h, tile);
+						var area = new Rectangle(ox, oy, Math.Min(sw, w - ox), Math.Min(sh, hh - oy));
+						fg.DrawImage(tile, area, area, GraphicsUnit.Pixel);
+					}
+				}
+			}
+			SetWindowPos(h, IntPtr.Zero, r.L, r.T, 0, 0, 0x0015);
+			full.Save(path, ImageFormat.Png);
 		}
 	}
 
@@ -284,6 +389,9 @@ class UiSession {
 		if ($this.Main() -eq [IntPtr]::Zero) { throw "main window did not appear" }
 		([type]"DocWin")::Place($this.Main(), 40, 20, $this.Width, $this.Height)
 		Start-Sleep -Seconds 3
+		# The first click on a freshly started window only focuses it.
+		([type]"DocWin")::Click($this.Main(), 110, 650, $false)
+		Start-Sleep -Milliseconds 500
 	}
 
 	[IntPtr] Main() {
@@ -359,7 +467,15 @@ class ShotRunner {
 			$win::SetForegroundWindow($target) | Out-Null
 			$wait = if ($c.waitMs) { [int]$c.waitMs } else { 700 }
 			if ($c.key) {
-				$win::Key([byte]$c.key)
+				$win::KeyMod([byte]$c.key, [bool]$c.shift, [bool]$c.ctrl)
+			} elseif ($null -ne $c.text) {
+				$win::Type([string]$c.text)
+			} elseif ($null -ne $c.wheel) {
+				$win::Wheel($target, [int]$c.x, [int]$c.y, [int]$c.wheel)
+			} elseif ($c.double) {
+				$win::DoubleClick($target, [int]$c.x, [int]$c.y)
+			} elseif ($c.drag) {
+				$win::Drag($target, [int]$c.drag[0], [int]$c.drag[1], [int]$c.drag[2], [int]$c.drag[3])
 			} else {
 				$win::Click($target, [int]$c.x, [int]$c.y, ($c.button -eq "right"))
 			}
