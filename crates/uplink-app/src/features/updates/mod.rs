@@ -44,6 +44,7 @@ pub struct State {
     save_error: Option<String>,
     start_edit: Option<String>,
     end_edit: Option<String>,
+    interval_edit: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,8 @@ pub enum Message {
     SetAutoUpdate(bool),
     StartEdited(String),
     EndEdited(String),
+    IntervalEdited(String),
+    SaveInterval,
     SaveHours,
     Saved(Result<UpdateSettings, Failure>),
     OpenReleasePage(String),
@@ -83,6 +86,7 @@ impl State {
             save_error: None,
             start_edit: None,
             end_edit: None,
+            interval_edit: None,
         }
     }
 
@@ -149,6 +153,11 @@ impl State {
                 self.end_edit = Some(value);
                 Task::none()
             }
+            Message::IntervalEdited(value) => {
+                self.interval_edit = Some(value);
+                Task::none()
+            }
+            Message::SaveInterval => self.save_interval(),
             Message::SaveHours => self.save_hours(),
             Message::Saved(result) => {
                 self.save_pending = false;
@@ -157,6 +166,7 @@ impl State {
                         self.settings = Some(settings);
                         self.start_edit = None;
                         self.end_edit = None;
+                        self.interval_edit = None;
                     }
                     Err(failure) => self.save_error = Some(failure.message()),
                 }
@@ -252,6 +262,23 @@ impl State {
         };
         change(&mut settings);
         self.save(settings)
+    }
+
+    fn save_interval(&mut self) -> Task<Message> {
+        let Some(hours) = validation::parse_interval_hours(&self.interval_text()) else {
+            return Task::none();
+        };
+        self.save_with(|s| s.check_interval_hours = hours)
+    }
+
+    /// Text of the check-interval field: the user's edit, else the agent's value.
+    fn interval_text(&self) -> String {
+        self.interval_edit.clone().unwrap_or_else(|| {
+            self.settings
+                .as_ref()
+                .map(|s| s.check_interval_hours.to_string())
+                .unwrap_or_default()
+        })
     }
 
     fn save_hours(&mut self) -> Task<Message> {

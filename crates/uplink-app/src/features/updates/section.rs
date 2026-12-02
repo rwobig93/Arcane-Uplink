@@ -3,7 +3,7 @@
 use iced::widget::{button, column, row, space, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 
-use super::validation::validate_time_input;
+use super::validation::{validate_interval_input, validate_time_input};
 use super::{FooterState, Message, State};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::last_updated::format_absolute;
@@ -207,8 +207,35 @@ pub fn form<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         save = save.on_press(Message::SaveHours);
     }
 
+    let interval = state.interval_text();
+    let interval_check = validate_interval_input(&interval);
+    let interval_active = editable && settings.check_enabled;
+    let mut interval_input = text_input("12", &interval)
+        .size(13)
+        .width(60)
+        .style(p.text_input());
+    if interval_active {
+        interval_input = interval_input
+            .on_input(Message::IntervalEdited)
+            .on_submit_maybe(interval_check.valid.then_some(Message::SaveInterval));
+    }
+    let mut save_interval = button(text("Save").size(13))
+        .padding([6, 12])
+        .style(p.button(ButtonKind::Primary));
+    if interval_active && interval_check.valid {
+        save_interval = save_interval.on_press(Message::SaveInterval);
+    }
+
     let mut form = column![
         check,
+        row![
+            text("Check for updates every").size(13),
+            interval_input,
+            text("hours").size(13),
+            save_interval,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
         auto,
         text("Auto Update Allowed Hours")
             .size(13)
@@ -224,6 +251,13 @@ pub fn form<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .align_y(Alignment::Center),
     ]
     .spacing(10);
+    if !interval_check.valid {
+        form = form.push(
+            text(interval_check.error.unwrap_or_default())
+                .size(12)
+                .color(p.danger),
+        );
+    }
     if !hours_valid {
         form = form.push(
             text(start_check.error.or(end_check.error).unwrap_or_default())

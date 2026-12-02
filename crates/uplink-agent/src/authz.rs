@@ -162,7 +162,7 @@ impl ConsentPolicy {
         ("reachability", "RemoveTarget", ConsentClass::LocalSetting),
         ("reachability", "RunNow", ConsentClass::Egress),
         // updates (item 12-1/12-2): CheckNow fetches a compile-time constant
-        // URL with no caller data - the request the agent makes every 6 h
+        // URL with no caller data - the request the agent makes on its check interval
         // anyway - so it is not a caller-steered egress. SetSettings is
         // refined by payload - see `update_settings_class`.
         ("updates", "CheckNow", ConsentClass::LocalSetting),

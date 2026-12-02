@@ -24,8 +24,6 @@ pub const RELEASE_BASE_URL: &str =
     "https://gitlab.wobig.tech/applications/arcane-uplink/-/releases/";
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-/// Scheduled check cadence while `check_enabled`.
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Manifest platform keys and the release asset each one names.
 pub const PLATFORM_ASSETS: &[(&str, &str, &str)] = &[
@@ -322,15 +320,14 @@ pub struct CheckSchedule {
     pub interval: Duration,
 }
 
-impl Default for CheckSchedule {
-    fn default() -> Self {
+impl CheckSchedule {
+    /// Schedule for `hours` between checks (`check_interval_hours`).
+    pub fn every_hours(hours: u32) -> Self {
         Self {
-            interval: CHECK_INTERVAL,
+            interval: Duration::from_secs(u64::from(hours) * 60 * 60),
         }
     }
-}
 
-impl CheckSchedule {
     /// Due when never attempted, after `interval`, or if the clock went back.
     pub fn is_due(&self, last_attempt: Option<UnixMs>, now: UnixMs) -> bool {
         let interval = i64::try_from(self.interval.as_millis()).unwrap_or(i64::MAX);
@@ -512,8 +509,8 @@ mod tests {
     }
 
     #[test]
-    fn schedule_is_due_at_start_after_six_hours_and_after_a_clock_jump_back() {
-        let schedule = CheckSchedule::default();
+    fn schedule_is_due_at_start_after_the_interval_and_after_a_clock_jump_back() {
+        let schedule = CheckSchedule::every_hours(6);
         let six_hours = 6 * 60 * 60 * 1000;
         assert!(schedule.is_due(None, 0));
         assert!(!schedule.is_due(Some(1_000), 1_000 + six_hours - 1));

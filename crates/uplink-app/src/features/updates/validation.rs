@@ -1,6 +1,8 @@
 //! Validation for the "Auto Update Allowed Hours" editor. A text field can carry anything, so the
 //! `HH:MM` shape is checked before a save is allowed.
 
+use uplink_proto::updates::{MAX_CHECK_INTERVAL_HOURS, MIN_CHECK_INTERVAL_HOURS};
+
 pub const INVALID_TIME: &str = "Enter a valid time (HH:MM).";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,9 +43,58 @@ pub fn validate_time_input(value: &str) -> ValidationResult {
     ValidationResult::invalid(INVALID_TIME)
 }
 
+pub const INVALID_INTERVAL: &str = "Enter a whole number of hours from 1 to 168.";
+
+/// Accepts a whole number of hours within the range the agent accepts.
+pub fn validate_interval_input(value: &str) -> ValidationResult {
+    match parse_interval_hours(value) {
+        Some(_) => ValidationResult::ok(),
+        None => ValidationResult::invalid(INVALID_INTERVAL),
+    }
+}
+
+/// The hours in `value`, or `None` when it is not digits only or falls outside 1-168.
+pub fn parse_interval_hours(value: &str) -> Option<u32> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|hours| (MIN_CHECK_INTERVAL_HOURS..=MAX_CHECK_INTERVAL_HOURS).contains(hours))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interval_accepts_one_to_168() {
+        for value in ["1", "12", "168", "024"] {
+            assert!(validate_interval_input(value).valid, "{value}");
+        }
+    }
+
+    #[test]
+    fn interval_rejects_out_of_range_and_malformed_values() {
+        for value in [
+            "",
+            "0",
+            "169",
+            "-1",
+            "+5",
+            "1.5",
+            "12h",
+            " 12",
+            "12 ",
+            "99999999999",
+        ] {
+            let result = validate_interval_input(value);
+            assert!(!result.valid, "{value:?}");
+            assert_eq!(result.error, Some(INVALID_INTERVAL));
+        }
+        assert_eq!(parse_interval_hours("48"), Some(48));
+    }
 
     #[test]
     fn accepts_the_full_day_range() {

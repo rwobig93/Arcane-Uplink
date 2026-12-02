@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use uplink_collectors::error::PersistError;
 use uplink_collectors::service::{settings_key, SettingsStore};
-use uplink_proto::updates::{UpdateSettings, PILLAR};
+use uplink_proto::updates::{
+    UpdateSettings, MAX_CHECK_INTERVAL_HOURS, MIN_CHECK_INTERVAL_HOURS, PILLAR,
+};
 
 pub const SETTINGS_NAME: &str = "settings";
 
@@ -39,8 +41,16 @@ impl UpdateSettingsRepo {
         self.store.save_typed(&Self::key(), settings).await
     }
 
-    /// Refuses windows with a bound outside `0..1440`.
+    /// Refuses windows with a bound outside `0..1440` and check intervals
+    /// outside the supported hour range; nothing is clamped.
     pub fn validate(settings: &UpdateSettings) -> Result<(), String> {
+        if !(MIN_CHECK_INTERVAL_HOURS..=MAX_CHECK_INTERVAL_HOURS)
+            .contains(&settings.check_interval_hours)
+        {
+            return Err(format!(
+                "check_interval_hours must be between {MIN_CHECK_INTERVAL_HOURS} and {MAX_CHECK_INTERVAL_HOURS}"
+            ));
+        }
         if settings.allowed_hours.is_valid() {
             Ok(())
         } else {
@@ -72,6 +82,7 @@ mod tests {
         let (_, repo) = repo();
         let settings = UpdateSettings {
             check_enabled: false,
+            check_interval_hours: 24,
             auto_update: true,
             allowed_hours: QuietHours {
                 enabled: true,
@@ -101,5 +112,19 @@ mod tests {
         assert!(UpdateSettingsRepo::validate(&settings).is_ok());
         settings.allowed_hours.end_minute_of_day = 1440;
         assert!(UpdateSettingsRepo::validate(&settings).is_err());
+    }
+
+    #[test]
+    fn interval_outside_one_to_168_hours_is_refused() {
+        let with = |hours| UpdateSettings {
+            check_interval_hours: hours,
+            ..UpdateSettings::default()
+        };
+        for ok in [1, 12, 168] {
+            assert!(UpdateSettingsRepo::validate(&with(ok)).is_ok(), "{ok}");
+        }
+        for bad in [0, 169, u32::MAX] {
+            assert!(UpdateSettingsRepo::validate(&with(bad)).is_err(), "{bad}");
+        }
     }
 }

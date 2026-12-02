@@ -13,7 +13,7 @@ use uplink_agent::authz::{Authorizer, AuthzDecision};
 use uplink_agent::dispatch::{Dispatcher, RequestContext};
 use uplink_agent::local_clock::LocalClock;
 use uplink_agent::updates::checker::{
-    asset_file_name, CheckError, CheckSchedule, ManifestFetcher, ReleaseEndpoints,
+    asset_file_name, CheckError, ManifestFetcher, ReleaseEndpoints,
 };
 use uplink_agent::updates::download::{PackageDownloader, VerifiedPackage};
 use uplink_agent::updates::installer::{InstallError, NotifyOnlyInstaller, PlatformInstaller};
@@ -117,7 +117,6 @@ impl Harness {
             clock: Arc::new(SystemWallClock),
             local_clock: Arc::new(LocalClock::utc()),
             current: semver::Version::parse(CURRENT).unwrap(),
-            schedule: CheckSchedule::default(),
         })
         .await;
         let mut dispatcher = Dispatcher::new(Arc::new(FixedTier(tier)));

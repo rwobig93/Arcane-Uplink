@@ -64,12 +64,22 @@ pub enum Response {
     Settings(UpdateSettings),
 }
 
+/// Default hours between automatic update checks.
+pub const DEFAULT_CHECK_INTERVAL_HOURS: u32 = 12;
+/// Shortest accepted `check_interval_hours`.
+pub const MIN_CHECK_INTERVAL_HOURS: u32 = 1;
+/// Longest accepted `check_interval_hours` (one week).
+pub const MAX_CHECK_INTERVAL_HOURS: u32 = 168;
+
 /// Persisted update settings (agent settings key `updates.settings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateSettings {
-    /// Check at startup and every 6 hours. Default `true`.
+    /// Check at startup and every `check_interval_hours`. Default `true`.
     pub check_enabled: bool,
+    /// Hours between automatic checks, within
+    /// [`MIN_CHECK_INTERVAL_HOURS`]..=[`MAX_CHECK_INTERVAL_HOURS`]. Default 12.
+    pub check_interval_hours: u32,
     /// Install newer verified releases unattended inside `allowed_hours`.
     /// Default `false`.
     pub auto_update: bool,
@@ -82,6 +92,7 @@ impl Default for UpdateSettings {
     fn default() -> Self {
         Self {
             check_enabled: true,
+            check_interval_hours: DEFAULT_CHECK_INTERVAL_HOURS,
             auto_update: false,
             allowed_hours: DEFAULT_ALLOWED_HOURS,
         }
@@ -245,6 +256,15 @@ mod tests {
                 ..UpdateSettings::default()
             }
         );
+        assert_eq!(decoded.check_interval_hours, 12);
+    }
+
+    #[test]
+    fn interval_defaults_to_twelve_hours_within_bounds() {
+        let settings = UpdateSettings::default();
+        assert_eq!(settings.check_interval_hours, 12);
+        assert!((MIN_CHECK_INTERVAL_HOURS..=MAX_CHECK_INTERVAL_HOURS)
+            .contains(&settings.check_interval_hours));
     }
 
     #[test]

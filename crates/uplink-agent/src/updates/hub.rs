@@ -24,7 +24,7 @@ use super::verify::UpdateVerifier;
 use super::{SystemWallClock, WallClock};
 use crate::local_clock::LocalClock;
 
-/// How often [`UpdatesHub::run`] ticks (checks are still every 6 h).
+/// How often [`UpdatesHub::run`] ticks (checks follow `check_interval_hours`).
 pub const TICK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Periodic hook run on every [`UpdatesHub::run`] tick after the check
@@ -43,7 +43,6 @@ pub struct UpdatesDeps {
     pub clock: Arc<dyn WallClock>,
     pub local_clock: Arc<LocalClock>,
     pub current: semver::Version,
-    pub schedule: CheckSchedule,
 }
 
 impl UpdatesDeps {
@@ -67,7 +66,6 @@ impl UpdatesDeps {
             clock: Arc::new(SystemWallClock),
             local_clock,
             current: ReleaseChecker::agent_version(),
-            schedule: CheckSchedule::default(),
         })
     }
 }
@@ -79,7 +77,6 @@ pub struct UpdatesHub {
     settings_store: Arc<dyn SettingsStore>,
     settings: RwLock<UpdateSettings>,
     checker: ReleaseChecker,
-    schedule: CheckSchedule,
     downloader: Arc<PackageDownloader>,
     installer: Arc<dyn PlatformInstaller>,
     clock: Arc<dyn WallClock>,
@@ -110,7 +107,6 @@ impl UpdatesHub {
             settings_store,
             settings: RwLock::new(settings),
             checker: ReleaseChecker::new(deps.fetcher, deps.endpoints, deps.current, platform_key),
-            schedule: deps.schedule,
             downloader: deps.downloader,
             installer: deps.installer,
             clock: deps.clock,
@@ -199,11 +195,13 @@ impl UpdatesHub {
 
     /// Runs a scheduled check when enabled and due; `true` if one ran.
     pub async fn tick_checks(&self) -> bool {
-        if !self.settings().check_enabled {
+        let settings = self.settings();
+        if !settings.check_enabled {
             return false;
         }
         let last = *self.last_attempt.lock();
-        if !self.schedule.is_due(last, self.clock.now_unix_ms()) {
+        let schedule = CheckSchedule::every_hours(settings.check_interval_hours);
+        if !schedule.is_due(last, self.clock.now_unix_ms()) {
             return false;
         }
         self.check_now().await;
@@ -365,7 +363,6 @@ pub(crate) mod test_support {
             clock,
             local_clock: Arc::new(LocalClock::utc()),
             current: semver::Version::parse("9.9.8").unwrap(),
-            schedule: CheckSchedule::default(),
         }
     }
 
@@ -446,7 +443,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checks_run_at_startup_then_every_six_hours_only_when_enabled() {
+    async fn checks_run_at_startup_then_every_interval_only_when_enabled() {
         let clock = clock();
         let hub = UpdatesHub::load(deps(
             Ok(manifest("9.9.9", json!({}))),
@@ -457,12 +454,12 @@ mod tests {
         .await;
         assert!(hub.tick_checks().await, "startup check");
         assert!(!hub.tick_checks().await);
-        clock.advance(Duration::from_secs(6 * 3600 - 1));
+        clock.advance(Duration::from_secs(12 * 3600 - 1));
         assert!(!hub.tick_checks().await);
         clock.advance(Duration::from_secs(1));
         assert!(hub.tick_checks().await);
 
-        clock.advance(Duration::from_secs(7 * 3600));
+        clock.advance(Duration::from_secs(13 * 3600));
         hub.set_settings(UpdateSettings {
             check_enabled: false,
             ..UpdateSettings::default()
@@ -475,6 +472,37 @@ mod tests {
             hub.check_now().await.checked_at_unix_ms,
             Some(hub.now_unix_ms())
         );
+    }
+
+    #[tokio::test]
+    async fn the_interval_applies_to_the_next_tick_without_a_restart() {
+        let clock = clock();
+        let hub = UpdatesHub::load(deps(
+            Ok(manifest("9.9.9", json!({}))),
+            notify_only(),
+            ReleaseEndpoints::production(),
+            clock.clone(),
+        ))
+        .await;
+        let every = |hours| UpdateSettings {
+            check_interval_hours: hours,
+            ..UpdateSettings::default()
+        };
+        hub.set_settings(every(24)).await.unwrap();
+        assert!(hub.tick_checks().await, "startup check");
+        clock.advance(Duration::from_secs(23 * 3600));
+        assert!(!hub.tick_checks().await, "24 h defers a check at 23 h");
+
+        hub.set_settings(every(1)).await.unwrap();
+        assert!(hub.tick_checks().await, "shortening makes the check due");
+        clock.advance(Duration::from_secs(3600 - 1));
+        assert!(!hub.tick_checks().await);
+        clock.advance(Duration::from_secs(1));
+        assert!(hub.tick_checks().await, "1 h interval");
+
+        hub.set_settings(every(24)).await.unwrap();
+        clock.advance(Duration::from_secs(3600));
+        assert!(!hub.tick_checks().await, "lengthening defers the check");
     }
 
     #[tokio::test]
