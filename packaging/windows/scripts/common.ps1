@@ -29,15 +29,46 @@ $script:SecureDirectorySddl = 'O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 # Administrators full control, Users read and execute. Children inherit it.
 $script:InstallDirectorySddl = 'O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)'
 
-# Firewall rule names must match exactly between postinstall.ps1 (create)
-# and preuninstall.ps1 (delete) - see packaging/windows/README.md "Firewall
-# rules" for why each of the four is scoped to one ICMP type/version.
+# Inbound ICMP rules for the agent's TCP/UDP route traces (trippy needs echo
+# reply, time exceeded and destination unreachable). Both rules share the
+# group so install, upgrade and uninstall address them together.
+$script:FirewallGroup = 'Arcane Uplink'
 $script:FirewallRules = @(
-    @{ Name = 'Arcane Uplink Agent - ICMPv4 Time Exceeded';        Protocol = 'icmpv4:11,any' },
-    @{ Name = 'Arcane Uplink Agent - ICMPv4 Destination Unreachable'; Protocol = 'icmpv4:3,any' },
-    @{ Name = 'Arcane Uplink Agent - ICMPv6 Time Exceeded';        Protocol = 'icmpv6:3,any' },
-    @{ Name = 'Arcane Uplink Agent - ICMPv6 Destination Unreachable'; Protocol = 'icmpv6:1,any' }
+    @{ Name = 'Arcane Uplink - route trace replies (ICMPv4)'; Protocol = 'ICMPv4'; IcmpType = @('0', '3', '11') },
+    @{ Name = 'Arcane Uplink - route trace replies (ICMPv6)'; Protocol = 'ICMPv6'; IcmpType = @('1', '3', '129') }
 )
+# Rule names created by earlier installers, removed on upgrade and uninstall.
+$script:LegacyFirewallRuleNames = @(
+    'Arcane Uplink Agent - ICMPv4 Time Exceeded',
+    'Arcane Uplink Agent - ICMPv4 Destination Unreachable',
+    'Arcane Uplink Agent - ICMPv6 Time Exceeded',
+    'Arcane Uplink Agent - ICMPv6 Destination Unreachable'
+)
+
+function Remove-UplinkTraceFirewallRule {
+    [CmdletBinding()]
+    param()
+    $names = @($FirewallRules | ForEach-Object { $_.Name }) + $LegacyFirewallRuleNames
+    Get-NetFirewallRule -Group $FirewallGroup -ErrorAction SilentlyContinue |
+        Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    foreach ($name in $names) {
+        Remove-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue
+    }
+}
+
+function Set-UplinkTraceFirewallRule {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $AgentPath
+    )
+    Remove-UplinkTraceFirewallRule
+    foreach ($rule in $FirewallRules) {
+        New-NetFirewallRule -DisplayName $rule.Name -Group $FirewallGroup `
+            -Direction Inbound -Action Allow -Profile Any `
+            -Protocol $rule.Protocol -IcmpType $rule.IcmpType `
+            -Program $AgentPath -Enabled True | Out-Null
+    }
+}
 
 function Wait-ServiceState {
     param(

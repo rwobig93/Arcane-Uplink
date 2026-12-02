@@ -133,21 +133,26 @@ and secures its own subdirectories (e.g. `logs`) on first start.
 
 ## Firewall rules
 
-Four inbound rules, one per ICMP type/version (`common.ps1` `$FirewallRules`),
-scoped to the agent executable via `program=`:
+Two inbound allow rules in the firewall group `Arcane Uplink`, scoped to the
+installed agent executable on all profiles (`common.ps1`
+`Set-UplinkTraceFirewallRule`):
 
-| Rule | Protocol |
+| Rule | ICMP types |
 |---|---|
-| ICMPv4 Time Exceeded | `icmpv4:11,any` |
-| ICMPv4 Destination Unreachable | `icmpv4:3,any` |
-| ICMPv6 Time Exceeded | `icmpv6:3,any` |
-| ICMPv6 Destination Unreachable | `icmpv6:1,any` |
+| Arcane Uplink - route trace replies (ICMPv4) | 0 echo reply, 3 destination unreachable, 11 time exceeded |
+| Arcane Uplink - route trace replies (ICMPv6) | 129 echo reply, 1 destination unreachable, 3 time exceeded |
 
-These permit the replies traceroute/reachability probing depends on.
-`postinstall.ps1` adds them (delete-then-add, so re-running on upgrade
-never duplicates); `preuninstall.ps1` removes them. LocalSystem already has
-the privileges needed for the underlying raw ICMP operations, so no
-"Performance Log Users" group membership is needed.
+TCP and UDP route traces need these replies to show transit hops and UDP
+destinations. ICMP ping and ICMP traces use `IcmpSendEcho2` and do not.
+`postinstall.ps1` removes the group's rules (and the names used by earlier
+installers) before adding them, so upgrades never duplicate; a failure only
+warns. `preuninstall.ps1` removes them.
+
+To remove them manually, from an elevated PowerShell:
+
+```powershell
+Get-NetFirewallRule -Group 'Arcane Uplink' | Remove-NetFirewallRule
+```
 
 ## In-app update
 

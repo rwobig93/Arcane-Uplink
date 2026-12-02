@@ -1,6 +1,6 @@
 # UPLINK_HOOK_POSTINSTALL: registers the ArcaneUplinkAgent Windows Service,
 # secures ProgramData\ArcaneUplink, and opens the ICMP firewall rules needed
-# for traceroute/reachability probing. Runs after file copy, so
+# for route-trace replies. Runs after file copy, so
 # $InstallDir\<agent exe> already exists. Idempotent - safe to re-run on
 # upgrade (installer.nsi invokes this on every install, not just fresh ones).
 #
@@ -93,14 +93,12 @@ try {
         Write-Warning "Arcane Uplink: '$ServiceName' did not reach Running state within 30s."
     }
 
-    # 3. Firewall rules. Delete-then-add per rule so re-running on upgrade
-    #    never leaves duplicates.
-    foreach ($rule in $FirewallRules) {
-        & netsh advfirewall firewall delete rule name="$($rule.Name)" | Out-Null
-        & netsh advfirewall firewall add rule name="$($rule.Name)" dir=in action=allow protocol=$($rule.Protocol) program="$agentExe" enable=yes | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "adding firewall rule '$($rule.Name)' exited with code $LASTEXITCODE"
-        }
+    # 3. Inbound ICMP rules for TCP/UDP route traces. Best-effort: without
+    #    them traces lose transit hops but nothing else breaks.
+    try {
+        Set-UplinkTraceFirewallRule -AgentPath $agentExe
+    } catch {
+        Write-Warning "Arcane Uplink: could not add the route trace firewall rules: $_"
     }
 
     Write-Output "Arcane Uplink: postinstall complete."

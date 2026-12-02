@@ -36,8 +36,10 @@ if ($null -eq $svc) {
     }
 }
 
-foreach ($rule in $FirewallRules) {
-    & netsh advfirewall firewall delete rule name="$($rule.Name)" | Out-Null
+try {
+    Remove-UplinkTraceFirewallRule
+} catch {
+    Write-Warning "Arcane Uplink: could not remove the route trace firewall rules: $_"
 }
 Write-Output "Arcane Uplink: preuninstall complete."
 
