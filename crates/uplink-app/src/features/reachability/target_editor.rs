@@ -24,7 +24,7 @@ use crate::kit::form_draft::FormDraft;
 use crate::theme::color::with_alpha;
 use crate::theme::{ButtonKind, Palette};
 
-const FORM_HEIGHT: f32 = 470.0;
+const FORM_HEIGHT: f32 = 370.0;
 
 /// A numeric form field with its explanation and the default a new target starts with.
 struct NumberField<'a> {

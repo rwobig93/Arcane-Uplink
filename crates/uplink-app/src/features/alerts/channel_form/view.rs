@@ -164,7 +164,7 @@ impl ChannelForm {
         }
         scrollable(container(body).padding([0, 12]))
             .style(p.scrollable())
-            .height(Length::Fixed(430.0))
+            .height(Length::Fixed(370.0))
             .into()
     }
 

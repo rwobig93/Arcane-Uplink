@@ -177,7 +177,7 @@ impl RuleEditor {
         }
         scrollable(container(body).padding([0, 12]))
             .style(p.scrollable())
-            .height(Length::Fixed(460.0))
+            .height(Length::Fixed(400.0))
             .into()
     }
 
