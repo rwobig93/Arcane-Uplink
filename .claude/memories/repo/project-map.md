@@ -90,5 +90,5 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-collectors/src/host_changes/` - device and system-file change detection (`common/`, `windows/`, `linux/`, `watch/`); frozen files listed in `docs/architecture/contracts.md`.
 - `packaging/linux/app/` - desktop entry `uplink-ui.desktop` and hicolor icons packaged by `build-packages.sh`.
 - `temp/finished/` - completed plan items land here; gitignored and intentionally untracked. Contents are disposable and periodically purged - losing them is expected, not a defect.
-- `temp/todo/` - active plan items; start at `21-0-overview-iced-migration.md` (iced migration, phases 21-29). Research in `temp/iced-migration/research/`, open decisions in `temp/human-review/decisions.md`.
+- `temp/todo/` - active plan items; start at `30-0-overview-v0.1.0.md` (v0.1.0 plan, phases 30-36). Research in `temp/iced-migration/research/`, open decisions in `temp/human-review/decisions.md`.
 - `xtask/` - `cargo xtask` entry for build/test/lint/dev/license/notices/checksums/agent/agent-install/docker-cargo/docker-cargo-ui/smoke/test-network-linux/test-installs-linux/test-reachability-netns/build-ebpf/version/sign-artifacts/verify-signature/updater-manifest; `build --release` packages via `scripts/ci/Build-Windows.ps1` or `packaging/linux/build-packages.sh`.

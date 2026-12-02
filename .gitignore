@@ -37,3 +37,4 @@ packaging/updater/*.key
 /release.env
 /.ci-cache/
 /.cargo-home/
+__pycache__/
