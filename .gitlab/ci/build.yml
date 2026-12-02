@@ -1,5 +1,5 @@
-# Production artifacts. Included by the root pipeline (manual MR builds) and
-# by the release child pipeline (main builds, versioned by release:version's
+# Production artifacts. Included by the root pipeline (automatic, required MR
+# builds) and by the release child pipeline (main builds, versioned by release:version's
 # dotenv RELEASE_VERSION). Each job leaves a flat dist/ holding the contract
 # asset names plus .sha256 - always UNSIGNED. These jobs run repo code
 # (build.rs; Windows on the persistent shell host MR jobs share), so they must
@@ -10,8 +10,7 @@
 .build:rules:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      when: manual
-      allow_failure: true
+      interruptible: true
     - if: $CI_PIPELINE_SOURCE == "parent_pipeline" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
 
 .build:
@@ -25,7 +24,7 @@
   artifacts:
     paths:
       - dist/
-    expire_in: 30 days
+    expire_in: 7 days
 
 build:windows:
   extends: [.windows, .build, .build:rules]

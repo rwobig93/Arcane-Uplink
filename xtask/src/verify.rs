@@ -112,7 +112,12 @@ pub fn steps() -> Vec<VerifyStep> {
                 "warnings",
             ]),
         ),
-        step("tests", Quick, Needs::None, Cargo(&["test", "--workspace"])),
+        step(
+            "tests",
+            Quick,
+            Needs::None,
+            Cargo(&["test", "--workspace", "--no-fail-fast"]),
+        ),
         step("lint", Quick, Needs::None, SelfXtask(&["license"])),
         step("deny", Long, Needs::None, Cargo(&["deny", "check"])),
         step(

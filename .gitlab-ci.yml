@@ -1,4 +1,7 @@
-# Arcane Uplink GitLab CI. Jobs live in .gitlab/ci/*.yml; the
+# Arcane Uplink GitLab CI. Jobs live in .gitlab/ci/*.yml.
+# Merge requests run production validation (commits, lint, test, version) and
+# the unsigned production builds, all automatic and required, as a `needs:` DAG.
+# Main runs only the CI image job and the release; the
 # main-branch release runs as a child pipeline (.gitlab/ci/release-pipeline.yml)
 # locked by `resource_group: release` - see .gitlab/ci/release.yml.
 # Offline structure check before pushing: python scripts/ci/check-gitlab-ci.py

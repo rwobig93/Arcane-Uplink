@@ -14,12 +14,15 @@
 # safe (worst case is a skipped release, never a wrong latest.json). Switching
 # to oldest_first is optional and documented in packaging/updater/README.md.
 #
-# The trigger waits for every check-stage job of this pipeline (stage order).
+# main runs only the CI image job and this trigger: lint, test and the builds
+# ran in the MR pipeline (merges are fast-forward). The trigger waits for
+# image:ui-build (stage order) so the release child can pull the CI image.
 
 release:
   stage: release
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline"
+  interruptible: false
   resource_group: release
   trigger:
     include:

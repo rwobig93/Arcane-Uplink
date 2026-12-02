@@ -15,17 +15,17 @@ variables:
   UI_BUILD_IMAGE: "$CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG"
   # Keep in sync with docker/ui-build/Dockerfile (Linux side).
   CARGO_DENY_VERSION: "0.20.2"
-  # Runner tag for the jobs that need a privileged Docker daemon (`.dind`,
-  # the suite:* jobs in checks.yml). `general` (the default) means no
-  # privileged runner is registered: those jobs are manual and allowed to
-  # fail, and only run locally (CONTRIBUTING.md "CI"). Set a project CI/CD
-  # variable PRIVILEGED_RUNNER_TAG to the tag of a privileged Docker runner
-  # to run them automatically there. A single variable on purpose: GitLab
-  # expands `tags:` once, before `rules:variables`.
-  PRIVILEGED_RUNNER_TAG: general
 
-# MR pipelines and default-branch pipelines (the workflow already excludes
-# everything else; this keeps jobs out of the release child pipeline).
+# MR pipelines only: lint, test, version and commit checks, which main does
+# not repeat (merges are fast-forward, so the main commit is the MR head they
+# already validated).
+.rules:mr:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+# MR and default-branch pipelines (the workflow already excludes everything
+# else; this keeps jobs out of the release child pipeline). The CI image must
+# exist before the release child pipeline pulls it, so main builds it too.
 .rules:mr-and-main:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -82,23 +82,3 @@ variables:
     - '& .\scripts\ci\Assert-WindowsRunner.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
     # A dot-sourced script's `exit 1` does not end the session - check it.
     - '. .\scripts\ci\Enter-WindowsCi.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
-
-# docker:dind with TLS, for the runner named by PRIVILEGED_RUNNER_TAG only -
-# it cannot start on the unprivileged `general` runners ("mount: permission
-# denied"). That runner's config.toml needs privileged = true and must share
-# "/certs/client" (volumes = ["/certs/client", "/cache"]);
-# scripts/ci/docker-ready.sh fails with that hint if the client certificates
-# never appear. The build directory is shared with the service, so the
-# suites' `--mount type=bind,source=$CI_PROJECT_DIR` works.
-.dind:
-  tags:
-    - $PRIVILEGED_RUNNER_TAG
-  services:
-    # docker 29.10.1-dind, index digest resolved 2026-12-01.
-    - name: docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679
-      alias: docker
-  variables:
-    DOCKER_HOST: tcp://docker:2376
-    DOCKER_TLS_CERTDIR: /certs
-    DOCKER_TLS_VERIFY: "1"
-    DOCKER_CERT_PATH: /certs/client

@@ -1,4 +1,4 @@
-# Conventional Commits gate, MR pipelines only. Lints every commit
+# Conventional Commits gate, MR pipelines only (automatic, required). Lints every commit
 # the MR adds (history before the MR base is exempt) plus the MR title, which
 # becomes the commit subject on main when the MR is squash-merged. Editing the
 # title does not re-run the pipeline - re-run this job after renaming.

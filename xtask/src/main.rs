@@ -111,9 +111,9 @@ impl Xtask {
     /// `crates/uplink-collectors/tests/https_checks_capability.rs` and
     /// CONTRIBUTING.md "Building with/without https-checks".
     fn test(&self, all_features: bool) -> Result<()> {
-        self.cargo(&["test", "--workspace"])?;
+        self.cargo(&["test", "--workspace", "--no-fail-fast"])?;
         if all_features {
-            self.cargo(&["test", "--workspace", "--all-features"])?;
+            self.cargo(&["test", "--workspace", "--all-features", "--no-fail-fast"])?;
         }
         self.test_perf_pester()
     }

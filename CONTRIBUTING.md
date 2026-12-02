@@ -121,18 +121,17 @@ GitLab CI lives in `.gitlab-ci.yml` and `.gitlab/ci/*.yml`. Check the structure 
 |---|---|---|
 | `general` | Docker, not privileged | Every Linux job in the `ui-build` image; `image:ui-build` builds that image with kaniko (no Docker daemon) |
 | `windows` | Shell, Windows PowerShell 5.1 | Every Windows job |
-| `$PRIVILEGED_RUNNER_TAG` | Docker, privileged, `/certs/client` volume | The `suite:*` jobs (docker:dind); defaults to `general`, meaning no privileged runner exists |
 
-The `suite:*` jobs (`.gitlab/ci/checks.yml`) need a privileged Docker daemon, which the `general` runners cannot provide. Until a project CI/CD variable `PRIVILEGED_RUNNER_TAG` names a privileged runner's tag, they are manual, allowed to fail and never block an MR or a release - run them locally with Docker (Docker Desktop with Git Bash on Windows, or Linux) instead:
+A merge request pipeline is lean and fully automatic: every job is required (no manual jobs, no `allow_failure`), so a green pipeline means the MR is ready for production. As a `needs:` DAG it runs `image:ui-build` (builds only when the tag is missing), `commits:conventional`, `lint:linux`, `lint:windows`, `test:linux`, `test:windows`, `version:check`, and the unsigned production builds `build:linux` and `build:windows` (artifacts kept 7 days). Merges are fast-forward, so `main` repeats none of it: it runs `image:ui-build` and the `release` child pipeline (clean-checkout rebuild, sign, manifest, publish, create).
 
-| CI job | Local command |
+The privileged Docker lab suites (network, eBPF, reachability, distro installs) are not CI jobs because no privileged runner exists. Run them locally with Docker (Docker Desktop with Git Bash on Windows, or Linux), all at once through `cargo xtask verify --full` or individually:
+
+| Suite | Local command |
 |---|---|
-| `suite:network-linux` | `cargo xtask test-network-linux all-unprivileged` |
-| `suite:network-linux-live-ebpf` | `cargo xtask test-network-linux live-ebpf` |
-| `suite:reachability-netns` | `cargo xtask test-reachability-netns` |
-| `suite:installs-linux` | `cargo xtask test-installs-linux <debian\|ubuntu\|fedora\|arch\|opensuse>` |
-
-Once `PRIVILEGED_RUNNER_TAG` is set, they run automatically on that runner: on `main` always, on MRs when their code changes
+| network | `cargo xtask test-network-linux all-unprivileged` |
+| live eBPF | `cargo xtask test-network-linux live-ebpf` |
+| reachability | `cargo xtask test-reachability-netns` |
+| installs | `cargo xtask test-installs-linux <debian\|ubuntu\|fedora\|arch\|opensuse>` |
 
 Changing anything under `docker/ui-build/` changes the CI image tag: update `UI_BUILD_TAG` in `.gitlab/ci/templates.yml` to the value `check-gitlab-ci.py` prints
 

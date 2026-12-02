@@ -2,10 +2,13 @@
 
 Checks every pipeline config reachable from `.gitlab-ci.yml` (the root plus any `trigger:include:local`
 child pipeline): included files exist and parse, every `extends` / `needs` / `dependencies` / `!reference`
-target exists, every job's stage is declared, every `tags` entry is a known runner tag (or an allow-listed runner-tag
-variable whose global default is one), every script file
+target exists, every job's stage is declared, every `tags` entry is a known runner tag, every script file
 named in a job exists, `UI_BUILD_TAG` matches `docker/ui-build/` + `rust-toolchain.toml`, and every
 `scripts/ci/*.sh|*.ps1` parses (`bash -n` / Windows PowerShell's parser).
+
+Lean MR pipeline: every root-pipeline job is automatic and required (no `when: manual`, no `allow_failure`,
+including in rules), every MR job except the release trigger runs in MR pipelines, and the production
+validation and build jobs (`REQUIRED_MR_JOBS`) all exist. Main may only run the CI image job and `release`.
 
 Signing key isolation: `release:sign` must be the only job that references `TAURI_SIGNING_PRIVATE_KEY*` or
 declares the `release-signing` environment; it must use `environment: {name: release-signing, action: prepare}`,
@@ -48,10 +51,20 @@ import yaml
 # region Globals
 
 RUNNER_TAGS: set[str] = {"windows", "general"}
-# `tags:` entries that are a variable naming the runner, and why. Each must have a global default in RUNNER_TAGS.
-RUNNER_TAG_VARIABLES: dict[str, str] = {
-	"$PRIVILEGED_RUNNER_TAG": "privileged Docker runner for the docker:dind suites (.gitlab/ci/templates.yml)",
+# Jobs every merge request pipeline must run (automatic, required).
+REQUIRED_MR_JOBS: set[str] = {
+	"image:ui-build",
+	"commits:conventional",
+	"lint:linux",
+	"lint:windows",
+	"test:linux",
+	"test:windows",
+	"version:check",
+	"build:linux",
+	"build:windows",
 }
+# Jobs that may run on default-branch pipelines (everything else is MR-only validation or release-child only).
+MAIN_JOBS: set[str] = {"image:ui-build", "release"}
 RESERVED_KEYS: set[str] = {"default", "include", "stages", "variables", "workflow", "image", "services", "cache", "before_script", "after_script", "spec"}
 DEFAULT_STAGES: list[str] = [".pre", "build", "test", "deploy", ".post"]
 RULE_WHEN: set[str] = {"on_success", "on_failure", "always", "never", "manual", "delayed"}
@@ -281,14 +294,8 @@ class CiConfigChecker:
 				self.error(f"{where}: no tags (every job must target 'windows' or 'general')")
 			else:
 				for tag in tags:
-					if tag in RUNNER_TAG_VARIABLES:
-						default = pipeline.config.get("variables", {}).get(tag.lstrip("$"))
-						if isinstance(default, dict):
-							default = default.get("value")
-						if default not in RUNNER_TAGS:
-							self.error(f"{where}: runner tag variable {tag} needs a global default in {sorted(RUNNER_TAGS)}, found {default!r}")
-					elif tag not in RUNNER_TAGS:
-						self.error(f"{where}: unknown runner tag '{tag}' (expected one of {sorted(RUNNER_TAGS)} or {sorted(RUNNER_TAG_VARIABLES)})")
+					if tag not in RUNNER_TAGS:
+						self.error(f"{where}: unknown runner tag '{tag}' (expected one of {sorted(RUNNER_TAGS)})")
 			if not job.get("script"):
 				self.error(f"{where}: no script")
 		for need in job.get("needs", []) or []:
@@ -348,6 +355,46 @@ class CiConfigChecker:
 		if isinstance(environment, dict):
 			environment = environment.get("name")
 		return str(environment) if environment is not None else None
+
+	@staticmethod
+	def rule_applies(rule: Any, source: str) -> bool:
+		"""Whether a rules entry can start the job in an MR pipeline (`merge_request_event`) or a default-branch one (`main`); reads the `if` text only."""
+		if not isinstance(rule, dict):
+			return False
+		if rule.get("when") == "never":
+			return False
+		condition = str(rule.get("if", ""))
+		if source == "merge_request_event":
+			return not condition or "merge_request_event" in condition
+		return not condition or ("CI_DEFAULT_BRANCH" in condition and "== \"parent_pipeline\"" not in condition)
+
+	def check_lean_pipeline(self) -> None:
+		"""The root pipeline is all automatic and required; main repeats no MR validation."""
+		if not self.pipelines:
+			return
+		root = self.pipelines[0]
+		for name, job in root.resolved.items():
+			where = f"{root.entry}: job '{name}'"
+			if job.get("when") == "manual" or job.get("allow_failure"):
+				self.error(f"{where}: manual or allow_failure - every pipeline job must be automatic and required")
+			for rule in job.get("rules", []) or []:
+				if isinstance(rule, dict) and (rule.get("when") == "manual" or rule.get("allow_failure")):
+					self.error(f"{where}: a rule is manual or allow_failure - every pipeline job must be automatic and required")
+			if name == "release":
+				continue
+			rules = job.get("rules", []) or []
+			if name in MAIN_JOBS:
+				continue
+			if any(self.rule_applies(rule, "main") for rule in rules):
+				self.error(f"{where}: runs on default-branch pipelines - main only runs {sorted(MAIN_JOBS)}")
+			if name in REQUIRED_MR_JOBS and not any(self.rule_applies(rule, "merge_request_event") for rule in rules):
+				self.error(f"{where}: must run in merge request pipelines")
+		for name in sorted(REQUIRED_MR_JOBS):
+			if name not in root.resolved:
+				self.error(f"{root.entry}: required merge request job '{name}' is missing")
+		for name in sorted(root.resolved):
+			if name not in REQUIRED_MR_JOBS and name not in MAIN_JOBS:
+				self.error(f"{root.entry}: unexpected job '{name}' - keep the pipeline lean (add it to REQUIRED_MR_JOBS in {Path(__file__).name} only for production validation or builds)")
 
 	def check_signing_isolation(self) -> None:
 		"""Only `release:sign` may see the updater signing key (environment-scoped to `release-signing`)."""
@@ -594,6 +641,7 @@ class CiConfigChecker:
 			self.check_pipeline(self.pipelines[index])
 			index += 1
 		self.check_ui_build_tag()
+		self.check_lean_pipeline()
 		self.check_signing_isolation()
 		self.check_signer_build()
 		self.check_release_caches()
