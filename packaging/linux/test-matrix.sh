@@ -16,8 +16,11 @@
 # (`packaging/linux/build-packages.sh`) and the standalone tarball built
 # (`packaging/linux/tarball/build-agent-tarball.sh`).
 #
-# Usage: packaging/linux/test-matrix.sh [distro ...]
-#   No arguments runs the full matrix. Distro names: debian12 debian13
+# Usage: packaging/linux/test-matrix.sh [--bundle-dir DIR] [distro ...]
+#   --bundle-dir DIR takes a repo-relative directory holding prebuilt deb/
+#   and rpm/ sets (default target/release/bundle), e.g. a set built by
+#   cross-version-upgrade.sh build.
+#   No distro arguments runs the full matrix. Distro names: debian12 debian13
 #   ubuntu22 ubuntu24 fedora arch opensuse. `systemd-analyze security` is
 #   additionally recorded for ubuntu24 (the plan's representative distro for
 #   that success criterion).
@@ -199,6 +202,12 @@ run_one() {
             ;;
     esac
 }
+
+if [[ "${1:-}" == "--bundle-dir" ]]; then
+    [[ -n "${2:-}" ]] || { echo "test-matrix.sh: --bundle-dir needs a directory" >&2; exit 1; }
+    BUNDLE_DIR="${2%/}"
+    shift 2
+fi
 
 distros=("$@")
 if [[ ${#distros[@]} -eq 0 ]]; then

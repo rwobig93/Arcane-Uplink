@@ -71,19 +71,48 @@ The rpm installs the same files explicitly.
 
 ## Signing
 
-Packages carry no GPG signature. Release artifacts are signed with minisign
-(`cargo xtask sign-artifacts`, see `packaging/updater/README.md`), which is
-what the agent's updater verifies. CI also publishes SHA-256 checksums
-(`cargo xtask checksums`) and GitLab SLSA artifact metadata provenance
-attestations alongside every deb/rpm/AppImage/tarball artifact.
+Release artifacts are signed with minisign (`cargo xtask sign-artifacts`, see
+`packaging/updater/README.md`), which is what the agent's updater verifies.
+CI also publishes SHA-256 checksums (`cargo xtask checksums`) and GitLab SLSA
+artifact metadata provenance attestations alongside every
+deb/rpm/AppImage/tarball artifact.
 
-A GPG-signed apt/rpm repository (so `apt`/`dnf` can verify packages and users
-get update notifications without re-downloading a whole new AppImage/tarball)
-is a free option to add later - it needs a GPG keypair and a static file host
-serving `Release`/`repomd.xml` metadata, neither of which exist yet. Fedora 45
-enforces rpm signatures, so an unsigned rpm installs there only with the
-signature check disabled; the updater falls back to `rpm -U` when `dnf`
-is absent (tracked in `BACKLOG.md`).
+The release rpm also carries an rpm GPG signature from the project release
+key, so `rpm` and `dnf` verify it like any distribution package. `release:sign`
+runs `scripts/ci/release-sign-rpm.sh` before minisign signing (rpmsign rewrites
+the file) and publishes the public key as `RPM-GPG-KEY-arcane-uplink.asc` and
+its fingerprint as `rpm-gpg-fingerprint.txt` with every release. The deb is
+not GPG-signed; apt does not check signatures on a local `.deb`.
+
+### Verifying the rpm
+
+Download the rpm and `RPM-GPG-KEY-arcane-uplink.asc` from the release page,
+then:
+
+```
+gpg --show-keys RPM-GPG-KEY-arcane-uplink.asc
+sudo rpm --import RPM-GPG-KEY-arcane-uplink.asc
+rpm -K arcane-uplink_<version>_linux_x86_64.rpm
+sudo dnf install --setopt=localpkg_gpgcheck=1 ./arcane-uplink_<version>_linux_x86_64.rpm
+```
+
+- The fingerprint `gpg --show-keys` prints must equal the one in the release
+  notes. The key is the same across releases, so a changed fingerprint without
+  an announced key rotation means stop
+- `rpm -K` must report `digests signatures OK`. `SIGNATURES NOT OK` means the
+  key is not imported or the file is not the one CI signed
+- `rpm --import` is needed once per machine; later releases signed with the
+  same key verify without it
+- No `--nogpgcheck` is needed. dnf skips the GPG check for local files by
+  default (`localpkg_gpgcheck=0` on Fedora 45); `--setopt=localpkg_gpgcheck=1`
+  makes it refuse an unsigned file or one signed by a key that is not
+  imported. The in-app updater's `rpm -U` fallback (no dnf) skips the GPG
+  check; the minisign verification before it still guards the file
+
+A GPG-signed apt/rpm repository (so `apt`/`dnf` get update notifications
+without re-downloading a whole new AppImage/tarball) is a free option to add
+later - it needs a static file host serving `Release`/`repomd.xml` metadata,
+which does not exist yet.
 
 ## Distro-specific runtime dependency names
 
@@ -163,6 +192,25 @@ standalone tarball's `install.sh`/`uninstall.sh` path, which is
 distro-agnostic (plain `systemd-sysusers`/`useradd` fallback, no package
 manager involved). `systemd-analyze security arcane-uplink-agent.service`
 is recorded during the Ubuntu 24.04 run per the plan's success criterion.
+
+### Cross-version upgrade with the real agent
+
+`cross-version-upgrade.sh` proves the same contract with real packages of
+two versions and the real `Type=notify` agent:
+
+```bash
+packaging/linux/cross-version-upgrade.sh build   # sets A (current) and B (next patch) -> temp/cross-upgrade/pkgs/{A,B}
+packaging/linux/cross-version-upgrade.sh test    # Debian 13 (deb) and Fedora (rpm) in privileged systemd containers
+packaging/linux/cross-version-upgrade.sh         # both; optional second argument: deb | rpm
+```
+
+`build` works on a throwaway export of HEAD (`ARCANE_SOURCE=worktree` for uncommitted changes) in the `ui-build`
+image and stamps B with `cargo xtask version write`, so the repo is never
+modified (two release builds, long). `test` asserts: install does not start
+the unit, the agent reaches `READY=1`, the upgrade restarts it onto the new
+binary (new MainPID, `/proc/<pid>/exe` is B's agent; the agent has no
+`--version`), the data directory survives, and an admin-disabled unit stays
+disabled. A built set can also be fed to `test-matrix.sh --bundle-dir <dir>`.
 
 ## In-app updates (item 12-4)
 
