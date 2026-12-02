@@ -1,8 +1,9 @@
 //! Inline validation for the rule editor.
 
-use uplink_proto::alerts::{Rule, RuleKind};
+use uplink_proto::alerts::{Rule, RuleKind, SeriesName};
 
 pub const NAME_REQUIRED: &str = "Name is required.";
+pub const SERIES_INVALID: &str = "Reading name is not valid. Pick one from the list.";
 pub const CHANNELS_REQUIRED: &str = "Select at least one notification channel.";
 pub const COOLDOWN_INVALID: &str = "Cooldown must be zero or greater.";
 pub const SERIES_REQUIRED: &str = "Metric series is required.";
@@ -51,6 +52,8 @@ pub fn validate_rule(rule: &Rule) -> RuleValidationErrors {
         } => {
             if series.trim().is_empty() {
                 errors.series = Some(SERIES_REQUIRED);
+            } else if SeriesName::parse(series).is_err() {
+                errors.series = Some(SERIES_INVALID);
             }
             if !threshold.is_finite() {
                 errors.threshold = Some(THRESHOLD_INVALID);
@@ -142,6 +145,22 @@ mod tests {
             ..base_rule()
         };
         assert!(validate_rule(&rule).series.is_some());
+    }
+
+    #[test]
+    fn metric_threshold_refuses_malformed_names_but_not_unknown_valid_ones() {
+        for bad in ["CPU total", "cpu", "resources.disk.read_bps[sda"] {
+            let rule = Rule {
+                kind: metric(bad, 1.0, 0.0),
+                ..base_rule()
+            };
+            assert_eq!(validate_rule(&rule).series, Some(SERIES_INVALID), "{bad}");
+        }
+        let rule = Rule {
+            kind: metric("resources.gpu.util_pct[9]", 1.0, 0.0),
+            ..base_rule()
+        };
+        assert!(is_rule_valid(&rule));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::kit::last_updated::now_ms;
 use crate::kit::modal::Modal;
 use crate::kit::status_glyph::StatusGlyph;
 use crate::kit::tabs::Tabs;
+use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
 
@@ -26,6 +27,9 @@ use super::channel_kinds::ChannelKindTag;
 const BADGE_WIDTH: f32 = 90.0;
 const STATE_WIDTH: f32 = 100.0;
 const DATE_WIDTH: f32 = 170.0;
+const NO_DATA_LABEL: &str = "No data yet";
+const NO_DATA_HELP: &str =
+    "This rule's reading has not reported since the service started. Check the reading name.";
 
 pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
@@ -282,7 +286,11 @@ fn rules_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     let list: Element<'a, Message> = if state.rules.is_empty() {
         EmptyState::new("No rules configured yet").view(p)
     } else {
-        let rows = state.rules.iter().map(|rule| rule_row(rule, p)).collect();
+        let rows = state
+            .rules
+            .iter()
+            .map(|rule| rule_row(rule, state.rule_has_no_data(rule), p))
+            .collect();
         column![
             header_row(
                 p,
@@ -315,7 +323,7 @@ fn enabled_badge<'a>(p: Palette, enabled: bool) -> Element<'a, Message> {
     }
 }
 
-fn rule_row<'a>(rule: &'a Rule, p: Palette) -> Element<'a, Message> {
+fn rule_row<'a>(rule: &'a Rule, no_data: bool, p: Palette) -> Element<'a, Message> {
     card(
         p,
         row![
@@ -338,10 +346,16 @@ fn rule_row<'a>(rule: &'a Rule, p: Palette) -> Element<'a, Message> {
                 ),
             ),
             cell(Length::Fixed(BADGE_WIDTH), enabled_badge(p, rule.enabled)),
-            cell(
-                Length::FillPortion(4),
-                text(describe_rule(rule)).size(12).color(p.text_secondary),
-            ),
+            cell(Length::FillPortion(4), {
+                let description = text(describe_rule(rule)).size(12).color(p.text_secondary);
+                let mut fires_when = column![description].spacing(4);
+                if no_data {
+                    fires_when = fires_when.push(
+                        Tooltip::new(badge(p, NO_DATA_LABEL, Tone::Warning), NO_DATA_HELP).view(p),
+                    );
+                }
+                fires_when
+            }),
             cell(
                 Length::Fixed(130.0),
                 row![

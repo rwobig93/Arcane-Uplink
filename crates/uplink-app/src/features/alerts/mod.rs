@@ -19,7 +19,9 @@ use std::time::Instant;
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{keyboard, Element, Subscription, Task};
-use uplink_proto::alerts::{AlertRecord, AlertState, ChannelView, Event, QuietHours, Rule};
+use uplink_proto::alerts::{
+    AlertRecord, AlertState, ChannelView, Event, QuietHours, Rule, RuleActivity,
+};
 
 use self::channel_form::{ChannelEdit, ChannelForm};
 use self::client::{AlertsClient, Failure, StreamMessage};
@@ -63,6 +65,8 @@ pub struct State {
     active: Vec<AlertRecord>,
     history: Vec<AlertRecord>,
     rules: Vec<Rule>,
+    /// `None` until the service answers, or when it predates match tracking.
+    rule_activity: Option<Vec<RuleActivity>>,
     channels: Vec<ChannelView>,
     quiet_form: QuietHoursForm,
     lookups: Lookups,
@@ -87,6 +91,7 @@ pub enum Message {
 
     AlertsLoaded(Result<(Vec<AlertRecord>, Vec<AlertRecord>), Failure>),
     RulesLoaded(Result<Vec<Rule>, Failure>),
+    RuleActivityLoaded(Result<Vec<RuleActivity>, Failure>),
     ChannelsLoaded(Result<Vec<ChannelView>, Failure>),
     QuietHoursLoaded(Result<QuietHours, Failure>),
     SeriesLoaded(Result<Vec<PickOption>, Failure>),
@@ -143,6 +148,7 @@ impl State {
             active: Vec::new(),
             history: Vec::new(),
             rules: Vec::new(),
+            rule_activity: None,
             channels: Vec::new(),
             quiet_form: QuietHoursForm::new(QuietHours::default()),
             lookups: Lookups::default(),
@@ -186,6 +192,9 @@ impl State {
             }
             Message::Tab(index) => {
                 self.tabs.select(index, &ctx.clock);
+                if index == RULES_TAB {
+                    return self.reload_rule_activity();
+                }
                 Task::none()
             }
             Message::AlertTab(index) => {
@@ -212,6 +221,10 @@ impl State {
                 if let Some(rules) = self.accept(result) {
                     self.rules = rules;
                 }
+                Task::none()
+            }
+            Message::RuleActivityLoaded(result) => {
+                self.rule_activity = result.ok();
                 Task::none()
             }
             Message::ChannelsLoaded(result) => {
@@ -301,7 +314,7 @@ impl State {
                     Ok(()) => {
                         self.rule_editor = None;
                         ctx.toast(ToastOptions::new("Rule saved").tone(Tone::Success));
-                        return Task::perform(self.client.clone().rules(), Message::RulesLoaded);
+                        return self.reload_rules();
                     }
                     Err(failure) => {
                         if let Some(editor) = &mut self.rule_editor {
@@ -315,7 +328,7 @@ impl State {
             Message::RuleDeleted(result) => match result {
                 Ok(()) => {
                     ctx.toast(ToastOptions::new("Rule deleted").tone(Tone::Success));
-                    Task::perform(self.client.clone().rules(), Message::RulesLoaded)
+                    self.reload_rules()
                 }
                 Err(failure) => {
                     failure_toast(ctx, "Could not delete the rule", &failure);
@@ -473,7 +486,7 @@ impl State {
         self.lifecycle_sub = self.client.subscribe_lifecycle(OWNER).ok();
         Task::batch([
             self.reload_alerts(),
-            Task::perform(self.client.clone().rules(), Message::RulesLoaded),
+            self.reload_rules(),
             Task::perform(self.client.clone().channels(), Message::ChannelsLoaded),
             Task::perform(self.client.clone().quiet_hours(), Message::QuietHoursLoaded),
         ])
@@ -507,6 +520,32 @@ impl State {
                 None
             }
         }
+    }
+
+    fn reload_rules(&self) -> Task<Message> {
+        Task::batch([
+            Task::perform(self.client.clone().rules(), Message::RulesLoaded),
+            self.reload_rule_activity(),
+        ])
+    }
+
+    fn reload_rule_activity(&self) -> Task<Message> {
+        Task::perform(
+            self.client.clone().rule_activity(),
+            Message::RuleActivityLoaded,
+        )
+    }
+
+    /// Whether a metric rule's reading has not reported since the service
+    /// started; unknown activity never flags a rule.
+    pub fn rule_has_no_data(&self, rule: &Rule) -> bool {
+        matches!(
+            rule.kind,
+            uplink_proto::alerts::RuleKind::MetricThreshold { .. }
+        ) && self.rule_activity.as_ref().is_some_and(|all| {
+            all.iter()
+                .any(|a| a.rule_id == rule.id && a.last_matched_unix_ms.is_none())
+        })
     }
 
     fn reload_alerts(&self) -> Task<Message> {
@@ -683,6 +722,54 @@ mod tests {
         assert_eq!(state.availability, Availability::Loading);
         assert_eq!(state.tabs.selected(), ALERTS_TAB);
         assert_eq!(state.snooze_choice(7), SNOOZE_PRESETS[0]);
+    }
+
+    #[test]
+    fn only_metric_rules_that_never_matched_get_the_no_data_badge() {
+        use uplink_proto::alerts::{Comparison, Severity};
+
+        let (_runtime, mut ctx, mut state) = state();
+        let metric = Rule {
+            id: "m".into(),
+            name: "CPU".into(),
+            enabled: true,
+            severity: Severity::Warning,
+            kind: uplink_proto::alerts::RuleKind::MetricThreshold {
+                series: "resources.cpu.total_pct".into(),
+                comparison: Comparison::Above,
+                threshold: 90.0,
+                hysteresis: 0.0,
+                for_ms: 0,
+            },
+            channels: vec![],
+            cooldown_secs: 0,
+        };
+        let other = Rule {
+            id: "r".into(),
+            kind: uplink_proto::alerts::RuleKind::Reachability {
+                target_id: None,
+                kinds: vec![],
+            },
+            ..metric.clone()
+        };
+        assert!(!state.rule_has_no_data(&metric), "unknown never flags");
+
+        let activity = |ts| RuleActivity {
+            rule_id: "m".into(),
+            last_matched_unix_ms: ts,
+        };
+        let _ = state.update(
+            Message::RuleActivityLoaded(Ok(vec![activity(None)])),
+            &mut ctx,
+        );
+        assert!(state.rule_has_no_data(&metric));
+        assert!(!state.rule_has_no_data(&other));
+
+        let _ = state.update(
+            Message::RuleActivityLoaded(Ok(vec![activity(Some(9))])),
+            &mut ctx,
+        );
+        assert!(!state.rule_has_no_data(&metric));
     }
 
     #[test]

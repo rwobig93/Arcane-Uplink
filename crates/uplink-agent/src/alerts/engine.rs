@@ -35,7 +35,8 @@ use uplink_collectors::reachability::common::incident_summary_named;
 
 use crate::alerts::wording::Wording;
 use uplink_proto::alerts::{
-    AlertInput, Comparison, ExclusionField, ExclusionPattern, Rule, RuleKind, Severity,
+    AlertInput, Comparison, ExclusionField, ExclusionPattern, Rule, RuleActivity, RuleKind,
+    Severity,
 };
 use uplink_proto::installs::{InstallChangeKind, InstallEvent, PackageSourceKind};
 use uplink_proto::network::ActivityEvent;
@@ -146,6 +147,10 @@ pub struct AlertEngine {
     /// by rule id (item 20-16) - rebuilt whenever the rule set changes,
     /// never recompiled while evaluating an event.
     exclusions: RwLock<HashMap<String, Vec<CompiledExclusion>>>,
+    /// Metric rule id -> (series it matched, timestamp of the latest matching
+    /// sample). In memory only; an edit that changes the series drops the
+    /// entry so a stale match never vouches for a new reading name.
+    last_matched: RwLock<HashMap<String, (String, UnixMs)>>,
 }
 
 impl AlertEngine {
@@ -156,6 +161,33 @@ impl AlertEngine {
             threshold_state: RwLock::new(HashMap::new()),
             bandwidth_state: RwLock::new(HashMap::new()),
             exclusions: RwLock::new(exclusions),
+            last_matched: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// For every metric rule (enabled or not), when a sample of its series
+    /// last arrived; `None` if none has since the service started.
+    pub fn rule_activity(&self) -> Vec<RuleActivity> {
+        let matched = self.last_matched.read();
+        self.rules
+            .read()
+            .iter()
+            .filter(|rule| matches!(rule.kind, RuleKind::MetricThreshold { .. }))
+            .map(|rule| RuleActivity {
+                rule_id: rule.id.clone(),
+                last_matched_unix_ms: matched.get(&rule.id).map(|(_, ts)| *ts),
+            })
+            .collect()
+    }
+
+    fn record_metric_match(&self, rules: &[Rule], series: &str, ts_unix_ms: UnixMs) {
+        let mut matched = self.last_matched.write();
+        for rule in rules {
+            if let RuleKind::MetricThreshold { series: wanted, .. } = &rule.kind {
+                if wanted == series {
+                    matched.insert(rule.id.clone(), (series.to_owned(), ts_unix_ms));
+                }
+            }
         }
     }
 
@@ -165,6 +197,12 @@ impl AlertEngine {
     /// state for removed rule ids is simply never read again.
     pub fn set_rules(&self, rules: Vec<Rule>) {
         *self.exclusions.write() = compile_exclusions(&rules);
+        self.last_matched.write().retain(|rule_id, (series, _)| {
+            rules.iter().any(|rule| {
+                rule.id == *rule_id
+                    && matches!(&rule.kind, RuleKind::MetricThreshold { series: wanted, .. } if wanted == series)
+            })
+        });
         *self.rules.write() = rules;
     }
 
@@ -188,6 +226,12 @@ impl AlertEngine {
     /// when it is `None`.
     pub fn evaluate_named(&self, input: &AlertInput, target_name: Option<&str>) -> Vec<Transition> {
         let rules = self.rules.read().clone();
+        if let AlertInput::Metric {
+            series, ts_unix_ms, ..
+        } = input
+        {
+            self.record_metric_match(&rules, series, *ts_unix_ms);
+        }
         let mut out = Vec::new();
         for rule in rules.iter().filter(|r| r.enabled) {
             let transition = match (&rule.kind, input) {
@@ -646,6 +690,31 @@ mod tests {
             value,
             ts_unix_ms: ts,
         }
+    }
+
+    #[test]
+    fn metric_rules_record_when_their_reading_last_matched() {
+        let engine = AlertEngine::new(vec![threshold_rule()]);
+        let activity = |engine: &AlertEngine| engine.rule_activity()[0].last_matched_unix_ms;
+        assert_eq!(activity(&engine), None);
+
+        engine.evaluate(&AlertInput::Metric {
+            series: "resources.cpu.total_pcr".into(),
+            value: 1.0,
+            ts_unix_ms: 5,
+        });
+        assert_eq!(activity(&engine), None, "a different reading never matches");
+
+        engine.evaluate(&metric(1.0, 10));
+        engine.evaluate(&metric(1.0, 20));
+        assert_eq!(activity(&engine), Some(20));
+
+        let mut renamed = threshold_rule();
+        if let RuleKind::MetricThreshold { series, .. } = &mut renamed.kind {
+            *series = "resources.memory.used_bytes".into();
+        }
+        engine.set_rules(vec![renamed]);
+        assert_eq!(activity(&engine), None, "a new reading starts unmatched");
     }
 
     #[test]

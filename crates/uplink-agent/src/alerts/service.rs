@@ -16,7 +16,7 @@ use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_proto::alerts::{
     AlertInput, AlertRecord, AlertState, ChannelConfig, ChannelView, Command, ConfigureCommand,
     Event, ExclusionField, ExclusionPattern, QuietHours, ReadCommand, Response, Rule, RuleKind,
-    Severity, ToastNotification, Topic, PILLAR,
+    SeriesName, Severity, ToastNotification, Topic, PILLAR,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::transport::PeerCredentials;
@@ -292,6 +292,15 @@ impl AlertsHub {
     /// a field not valid for this `RuleKind`, or a pattern that fails to
     /// compile as a regex.
     fn validate_rule(rule: &Rule) -> Result<(), RemoteError> {
+        if let RuleKind::MetricThreshold { series, .. } = &rule.kind {
+            if let Err(err) = SeriesName::parse(series) {
+                tracing::debug!(%err, "alert reading name rejected");
+                return Err(RemoteError::new(
+                    ErrorCode::BadRequest,
+                    format!("'{series}' is not a valid reading name. Pick one from the list."),
+                ));
+            }
+        }
         let (allowed_fields, exclude): (&[ExclusionField], &[ExclusionPattern]) = match &rule.kind {
             RuleKind::NetworkActivity { exclude, .. } => {
                 (&[ExclusionField::Name, ExclusionField::Path], exclude)
@@ -716,6 +725,9 @@ impl PillarService for AlertsService {
     ) -> Result<Response, RemoteError> {
         match command {
             Command::Read(ReadCommand::Rules) => Ok(Response::Rules(self.hub.pillar.rules())),
+            Command::Read(ReadCommand::RuleActivity) => {
+                Ok(Response::RuleActivity(self.hub.pillar.rule_activity()))
+            }
             Command::Read(ReadCommand::Channels) => {
                 Ok(Response::Channels(self.hub.channel_views()))
             }
@@ -846,6 +858,38 @@ mod tests {
             channels: vec![],
             cooldown_secs: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn upsert_rule_refuses_malformed_reading_names_but_keeps_unknown_valid_ones() {
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        let named = |series: &str| {
+            let mut rule = rule();
+            if let RuleKind::MetricThreshold { series: slot, .. } = &mut rule.kind {
+                *slot = series.into();
+            }
+            rule
+        };
+
+        let err = hub
+            .configure(ConfigureCommand::UpsertRule(named("CPU total")), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(
+            err.message,
+            "'CPU total' is not a valid reading name. Pick one from the list."
+        );
+        assert!(hub.pillar.rules().is_empty(), "nothing was persisted");
+
+        hub.configure(
+            ConfigureCommand::UpsertRule(named("resources.gpu.util_pct[7]")),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hub.pillar.rules().len(), 1);
     }
 
     #[tokio::test]

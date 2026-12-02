@@ -9,7 +9,7 @@ use serde_json::Value;
 use uplink_host::ipc::{HostHandle, PillarError, PillarReply};
 use uplink_proto::alerts::{
     AlertRecord, AlertState, ChannelConfig, ChannelView, Command, ConfigureCommand, Event,
-    QuietHours, ReadCommand, Response, Rule, Secret, Topic, PILLAR,
+    QuietHours, ReadCommand, Response, Rule, RuleActivity, Secret, Topic, PILLAR,
 };
 use uplink_proto::network;
 use uplink_proto::query::{EventQuery, TimeRange};
@@ -164,6 +164,13 @@ impl AlertsClient {
     pub async fn rules(self) -> Result<Vec<Rule>, Failure> {
         match self.call(Command::Read(ReadCommand::Rules)).await? {
             Response::Rules(rules) => Ok(rules),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub async fn rule_activity(self) -> Result<Vec<RuleActivity>, Failure> {
+        match self.call(Command::Read(ReadCommand::RuleActivity)).await? {
+            Response::RuleActivity(activity) => Ok(activity),
             other => Err(unexpected(&other)),
         }
     }

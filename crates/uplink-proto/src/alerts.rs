@@ -50,6 +50,19 @@ pub enum ReadCommand {
     ActionsLog {
         query: EventQuery,
     },
+    /// When each metric rule's reading last matched a sample.
+    RuleActivity,
+}
+
+/// Per-rule match tracking for a metric rule; kept in memory by the agent,
+/// so it starts empty after a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleActivity {
+    pub rule_id: String,
+    /// `None` when no sample has matched the rule's reading since the
+    /// service started.
+    #[serde(default)]
+    pub last_matched_unix_ms: Option<UnixMs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,6 +107,8 @@ pub enum Response {
     Alerts(Vec<AlertRecord>),
     ActionsLog(Vec<ActionLogEntry>),
     Ack,
+    /// One entry per metric rule.
+    RuleActivity(Vec<RuleActivity>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +163,81 @@ pub enum Severity {
 pub enum Comparison {
     Above,
     Below,
+}
+
+/// A well-formed metric reading name such as `resources.cpu.total_pct` or
+/// `resources.disk.read_bps[sda]`: at least two dot-separated segments of
+/// lowercase letters, digits and `_`, then an optional `[label]`. Matching
+/// against real samples stays an exact string comparison; this only rejects
+/// names no collector could ever emit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeriesName(String);
+
+/// Why a reading name was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeriesNameError {
+    TooLong,
+    /// Fewer than two segments, or a segment that is empty or uses a
+    /// character outside `a-z`, `0-9` and `_`.
+    BadSegments,
+    /// The `[label]` is empty, over 128 characters, contains a control
+    /// character, or is not closed at the end of the name.
+    BadLabel,
+}
+
+impl fmt::Display for SeriesNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::TooLong => "reading name is too long",
+            Self::BadSegments => "reading name must be lowercase words joined by dots",
+            Self::BadLabel => "reading name has an invalid [label]",
+        })
+    }
+}
+
+impl std::error::Error for SeriesNameError {}
+
+impl SeriesName {
+    pub const MAX_LEN: usize = 200;
+    pub const MAX_LABEL_LEN: usize = 128;
+
+    pub fn parse(name: &str) -> Result<Self, SeriesNameError> {
+        if name.len() > Self::MAX_LEN {
+            return Err(SeriesNameError::TooLong);
+        }
+        let path = match name.find('[') {
+            Some(open) => {
+                let label = name[open + 1..]
+                    .strip_suffix(']')
+                    .ok_or(SeriesNameError::BadLabel)?;
+                let count = label.chars().count();
+                if count == 0
+                    || count > Self::MAX_LABEL_LEN
+                    || label.chars().any(|c| c.is_control() || c == ']')
+                {
+                    return Err(SeriesNameError::BadLabel);
+                }
+                &name[..open]
+            }
+            None => name,
+        };
+        let segments: Vec<&str> = path.split('.').collect();
+        let valid = segments.len() >= 2
+            && segments.iter().all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            });
+        if !valid {
+            return Err(SeriesNameError::BadSegments);
+        }
+        Ok(Self(name.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -466,6 +556,7 @@ mod tests {
                 state: Some(AlertState::Firing),
             }),
             Command::Read(ReadCommand::ActionsLog { query }),
+            Command::Read(ReadCommand::RuleActivity),
             Command::Configure(ConfigureCommand::UpsertRule(rule.clone())),
             Command::Configure(ConfigureCommand::DeleteRule {
                 rule_id: "r1".into(),
@@ -516,6 +607,16 @@ mod tests {
                 dispatched_unix_ms: 11,
             }]),
             Response::Ack,
+            Response::RuleActivity(vec![
+                RuleActivity {
+                    rule_id: "r1".into(),
+                    last_matched_unix_ms: Some(5),
+                },
+                RuleActivity {
+                    rule_id: "r2".into(),
+                    last_matched_unix_ms: None,
+                },
+            ]),
         ] {
             assert_round_trip(&response);
         }
@@ -529,6 +630,55 @@ mod tests {
             severity: Severity::Critical,
             resolved: false,
         }));
+    }
+
+    #[test]
+    fn series_names_accept_every_real_reading_shape() {
+        for name in [
+            "resources.cpu.total_pct",
+            "resources.cpu.core_pct[0]",
+            "resources.cpu.frequency_mhz",
+            "resources.memory.used_bytes",
+            "resources.swap.used_bytes",
+            "resources.disk.used_bytes[/dev/sda1]",
+            "resources.disk.read_bps[sda]",
+            "resources.disk.write_bps[nvme0n1]",
+            "resources.disk.busy_pct[C:]",
+            "resources.net.rx_bps[Ethernet 2]",
+            "resources.network.util_pct",
+            "resources.gpu.util_pct[0]",
+            "resources.gpu.memory_used_bytes[0]",
+            "resources.system.load_1m",
+            "resources.pressure.cpu_some_avg10",
+            "resources.sensor.temperature_c[coretemp Package id 0]",
+        ] {
+            assert_eq!(SeriesName::parse(name).unwrap().as_str(), name, "{name}");
+        }
+    }
+
+    #[test]
+    fn series_names_refuse_malformed_input() {
+        let long_label = format!("resources.disk.read_bps[{}]", "a".repeat(129));
+        let long_name = format!("resources.{}", "a".repeat(200));
+        for (bad, error) in [
+            ("", SeriesNameError::BadSegments),
+            ("cpu", SeriesNameError::BadSegments),
+            ("Resources.cpu.total_pct", SeriesNameError::BadSegments),
+            ("resources..total_pct", SeriesNameError::BadSegments),
+            ("resources.cpu.total pct", SeriesNameError::BadSegments),
+            (".cpu", SeriesNameError::BadSegments),
+            ("resources.cpu.", SeriesNameError::BadSegments),
+            ("[sda]", SeriesNameError::BadSegments),
+            ("resources.disk.read_bps[]", SeriesNameError::BadLabel),
+            ("resources.disk.read_bps[sda", SeriesNameError::BadLabel),
+            ("resources.disk.read_bps[a]b]", SeriesNameError::BadLabel),
+            ("resources.disk.read_bps[sda]x", SeriesNameError::BadLabel),
+            ("resources.disk.read_bps[a\nb]", SeriesNameError::BadLabel),
+            (long_label.as_str(), SeriesNameError::BadLabel),
+            (long_name.as_str(), SeriesNameError::TooLong),
+        ] {
+            assert_eq!(SeriesName::parse(bad), Err(error), "{bad:?}");
+        }
     }
 
     #[test]

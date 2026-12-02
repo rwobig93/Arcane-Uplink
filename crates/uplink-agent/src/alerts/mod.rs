@@ -124,6 +124,10 @@ impl<P: AlertsPersistence + ActionsAudit> AlertsPillar<P> {
         self.engine.rules()
     }
 
+    pub fn rule_activity(&self) -> Vec<uplink_proto::alerts::RuleActivity> {
+        self.engine.rule_activity()
+    }
+
     /// Replaces the quiet-hours window (`ConfigureCommand::SetQuietHours`).
     pub fn set_quiet_hours(&self, quiet_hours: QuietHours) {
         self.lifecycle.set_quiet_hours(quiet_hours);
