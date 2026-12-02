@@ -4,7 +4,7 @@ Format: `path - what lives here / when to look here`.
 
 ## Areas
 - `README.md` - project readme.
-- `BACKLOG.md` - open, unscheduled items (checkbox list); deferred-by-decision items are recorded inline in their own section, not in a separate plan file.
+- `BACKLOG.md` - large open items beyond the specified scope (checkbox list); deferred items live in `temp/deferred/`, upstream-blocked ones in `temp/human-review/upstream-watch.md`.
 - `.cargo/config.toml` - `cargo xtask` alias.
 - `.gitattributes` - EOL rules pinned per file type (`eol=lf` for source/config, `eol=crlf` for `.ps1`/`.psm1`/`.cmd`/`.bat`, plus exact-name/glob rules for extensionless files - `.gitignore`, `.gitattributes`, `.prettierignore`, `.dockerignore`, `LICENSE`, `Dockerfile`, the debian `copyright` file - since a glob can't match "no extension") so a Windows clone with `core.autocrlf=true` still passes `cargo xtask lint` (13-1).
 - `.claude/memories/repo/library-gotchas.md` - hard-won third-party library traps (iced 0.14, wgpu, Windows GPU/PDH APIs, trippy, systemd/dpkg/rpm, Docker systemd), each confirmed against the installed version.
@@ -90,5 +90,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-collectors/src/host_changes/` - device and system-file change detection (`common/`, `windows/`, `linux/`, `watch/`); frozen files listed in `docs/architecture/contracts.md`.
 - `packaging/linux/app/` - desktop entry `uplink-ui.desktop` and hicolor icons packaged by `build-packages.sh`.
 - `temp/finished/` - completed plan items land here; gitignored and intentionally untracked. Contents are disposable and periodically purged - losing them is expected, not a defect.
-- `temp/todo/` - active plan items; start at `30-0-overview-v0.1.0.md` (v0.1.0 plan, phases 30-36). Research in `temp/iced-migration/research/`, open decisions in `temp/human-review/decisions.md`.
+- `temp/todo/` - active plan items; start at `30-0-overview-v0.1.0.md` (v0.1.0 plan, phases 30-36). Research in `temp/iced-migration/research/`.
+- `temp/human-review/upstream-watch.md` - work blocked on an upstream change (what we need, project/link, action when it lands); human audience.
+- `temp/deferred/` - one file per deliberately deferred item (`<short-title>.md`: context, why deferred, what un-defers it); agent audience.
 - `xtask/` - `cargo xtask` entry for build/test/lint/dev/license/notices/checksums/agent/agent-install/docker-cargo/docker-cargo-ui/smoke/test-network-linux/test-installs-linux/test-reachability-netns/build-ebpf/version/sign-artifacts/verify-signature/updater-manifest; `build --release` packages via `scripts/ci/Build-Windows.ps1` or `packaging/linux/build-packages.sh`.

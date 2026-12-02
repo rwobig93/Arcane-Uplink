@@ -4,7 +4,7 @@ Open, unscheduled items - not a sprint board. One line per item:
 
 `- [ ] <title> - <why it matters> (area: <name>, priority: high|medium|low)`
 
-Deferred-by-decision items are listed separately below, not as new work. In-flight and queued work lives in `temp/todo/`.
+Large open work beyond the specified scope only. In-flight and queued work lives in `temp/todo/`, deferred items in `temp/deferred/`, upstream-blocked items in `temp/human-review/upstream-watch.md`.
 
 ## Open items
 
@@ -34,16 +34,10 @@ Deferred-by-decision items are listed separately below, not as new work. In-flig
 
 - [ ] iced-native frame pacing measurement: the removed Measure-EffectsFramePacing (CDP) has no replacement. Add a frame-interval/vsync-cadence probe for the iced effects scene (e.g. an `UPLINK_EFFECTS_SCENE` diagnostic that logs frame intervals, or example-based capture via `chart_gallery -- --paused/--reduced`) to check the 1 s pillar commit does not disturb pacing. UI visible/hidden CPU and RSS budgets (old Measure-UiPerf rows in `docs/performance/budget-verification.md`) also lack a harness; Measure-WidgetPerf's N=0 baseline is the hidden-tray figure (area: perf, priority: medium)
 - [ ] iced 0.14 buttons are not Tab-focusable - keyboard focus only reaches text inputs and the combobox, so button-only screens depend on owner-wired shortcuts; build a custom focusable button widget with a visible focus ring (area: ui-kit, priority: medium)
-- [ ] Accessibility gap, accepted: iced 0.14 has no screen reader support or UI automation tree, so assistive technology sees an unlabelled surface. Mitigation is keyboard navigation and focus rings; revisit when iced ships accessibility support (area: ui, priority: low)
 - [ ] Sign rpm packages with a GPG key - Fedora 45 enforces rpm signatures on `dnf install ./file.rpm`, so the unsigned rpm needs `--nogpgcheck` today (release notes carry that guidance). Provision an rpm GPG key for the `release-signing` environment and sign in `release:sign`; the updater's detached minisign `.sig` is unaffected, and its `rpm -U` fallback when dnf is absent skips the same check (area: packaging-linux, priority: medium)
 - [ ] The agent exits when no CA store is present (Linux minimal images) - degrade the updater (and other TLS clients) instead of refusing to start (area: agent, priority: medium)
 - [ ] Re-evaluate the `deny.toml` advisory ignores when iced 0.15 lands - the rustybuzz and ttf-parser notices come from iced 0.14's text and svg stack and may disappear with the upgrade (the zbus 5 ones also depend on `tray-icon` and `keyring`) (area: tooling, priority: low)
 - [ ] Linux runtime checks that no Windows-hosted run can cover: tray via StatusNotifierItem (`ksni`) under KDE and GNOME, desktop notifications and click-through, device add/remove uevents feeding the Events page, and local UTC offset for chart time axes (labels are UTC until a local offset source exists) (area: verification, priority: medium)
-
-## Deferred by explicit user decision
-
-- item 4-1: Windows installer/signing work - detailed plan file was purged; the decision stands
-- item 5-3: Per-app firewall - detailed plan file was purged; the decision stands
 
 ## Needs the user
 
