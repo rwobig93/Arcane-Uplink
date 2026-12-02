@@ -363,6 +363,11 @@ async fn accept_loop(listener: Listener, requests: mpsc::UnboundedSender<Request
 /// Runs once after the shell context exists. A second instance forwards its request and exits
 /// the process here, before any window is revealed.
 pub fn init(ctx: &mut AppCtx) -> Task<crate::shell::Message> {
+    // Unit tests build many shells in one process and may run beside a real
+    // app; claiming the guard would make the test binary exit silently.
+    if cfg!(test) {
+        return Task::none();
+    }
     let launch = ctx.startup.args();
     match ctx.runtime.block_on(claim()) {
         Ok(Role::First(listener)) => {
