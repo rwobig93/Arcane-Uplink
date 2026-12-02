@@ -185,20 +185,20 @@ impl TargetFormValues {
         let mut errors = FieldErrors::default();
 
         if self.name.trim().is_empty() {
-            errors.set(TargetField::Name, "Name is required");
+            errors.set(TargetField::Name, "Name is required.");
         }
 
         let host = self.host.trim();
         if host.is_empty() {
-            errors.set(TargetField::Host, "Host is required");
+            errors.set(TargetField::Host, "Host is required.");
         } else if !is_host(host) {
-            errors.set(TargetField::Host, "Enter a valid hostname or IP");
+            errors.set(TargetField::Host, "Host must be a hostname or IP address.");
         }
 
         if self.protocol != ProtocolKind::Icmp
             && !parse_u32(self.port.trim()).is_some_and(|p| (1..=65_535).contains(&p))
         {
-            errors.set(TargetField::Port, "Port must be between 1 and 65535");
+            errors.set(TargetField::Port, "Port must be a number from 1 to 65535.");
         }
         if !self.protocol.is_available(probe_modes) {
             errors.set(
@@ -211,7 +211,7 @@ impl TargetFormValues {
         }
 
         if !self.ipv4 && !self.ipv6 {
-            errors.set(TargetField::Ipv4, "Select at least one of IPv4/IPv6");
+            errors.set(TargetField::Ipv4, "Turn on IPv4, IPv6 or both.");
         }
 
         let interval = bounds.min_interval_secs..=bounds.max_interval_secs;
@@ -219,7 +219,7 @@ impl TargetFormValues {
             errors.set(
                 TargetField::PingIntervalSecs,
                 format!(
-                    "Ping interval must be between {} and {} seconds",
+                    "Check interval must be between {} and {} seconds.",
                     interval.start(),
                     interval.end()
                 ),
@@ -229,7 +229,7 @@ impl TargetFormValues {
             errors.set(
                 TargetField::TraceIntervalSecs,
                 format!(
-                    "Trace interval must be between {} and {} seconds",
+                    "Route check interval must be between {} and {} seconds.",
                     interval.start(),
                     interval.end()
                 ),
@@ -238,7 +238,10 @@ impl TargetFormValues {
         if !parse_u32(&self.ping_count).is_some_and(|v| (1..=bounds.max_ping_count).contains(&v)) {
             errors.set(
                 TargetField::PingCount,
-                format!("Ping count must be between 1 and {}", bounds.max_ping_count),
+                format!(
+                    "Pings per check must be between 1 and {}.",
+                    bounds.max_ping_count
+                ),
             );
         }
         let timeout = bounds.min_timeout_ms..=bounds.max_timeout_ms;
@@ -246,7 +249,7 @@ impl TargetFormValues {
             errors.set(
                 TargetField::TimeoutMs,
                 format!(
-                    "Timeout must be between {} and {} ms",
+                    "Reply wait must be between {} and {} ms.",
                     timeout.start(),
                     timeout.end()
                 ),
@@ -256,17 +259,20 @@ impl TargetFormValues {
         {
             errors.set(
                 TargetField::MaxHops,
-                format!("Max hops must be between 1 and {}", bounds.max_hops),
+                format!("Maximum hops must be between 1 and {}.", bounds.max_hops),
             );
         }
         if !parse_u32(&self.consecutive_failures).is_some_and(|v| v >= 1) {
-            errors.set(TargetField::ConsecutiveFailures, "Must be at least 1");
+            errors.set(
+                TargetField::ConsecutiveFailures,
+                "Failed checks before alert must be at least 1.",
+            );
         }
         let latency = self.latency_ms.trim();
         if !latency.is_empty() && !parse_u32(latency).is_some_and(|v| v > 0) {
             errors.set(
                 TargetField::LatencyMs,
-                "Must be a positive number of milliseconds",
+                "Latency limit must be a whole number of milliseconds above 0.",
             );
         }
         let loss = self.loss_pct.trim();
@@ -277,7 +283,7 @@ impl TargetFormValues {
         {
             errors.set(
                 TargetField::LossPct,
-                "Must be a percentage between 0 and 100",
+                "Packet loss limit must be a percentage above 0 and up to 100.",
             );
         }
 
@@ -633,7 +639,7 @@ mod tests {
             .select_kind(super::super::check_form::CheckKindId::TcpPort);
         assert_eq!(
             error(&values, TargetField::Check).as_deref(),
-            Some("Port must be between 1 and 65535")
+            Some("Port must be a number from 1 to 65535.")
         );
     }
 

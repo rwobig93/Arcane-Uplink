@@ -14,6 +14,7 @@ use super::{
     Message, State, TargetChoice, HISTORY_TAB, INCIDENTS_TAB, PATH_TAB, STATUS_TAB, TARGETS_TAB,
 };
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, muted_text};
 use crate::kit::modal::Modal;
 use crate::kit::tabs::Tabs;
@@ -88,7 +89,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
                 .color(p.text),
             muted_text(
                 p,
-                "Its run history and incidents stay in the agent's store until they age out."
+                "Its history and incidents stay saved by the Arcane Uplink service until they age out."
             ),
         ]
         .spacing(8);
@@ -119,6 +120,20 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
             .view(p);
     }
     page
+}
+
+/// Empty state shared by every tab when no target exists yet.
+fn no_targets<'a>(p: Palette) -> Element<'a, Message> {
+    EmptyState::new("No targets yet")
+        .description("Add a target on the Targets tab, for example 1.1.1.1 over ICMP.")
+        .view(p)
+}
+
+/// Empty state shared by every tab when the service does not offer reachability.
+fn needs_service<'a>(p: Palette, feature: &str, reason: &str) -> Element<'a, Message> {
+    EmptyState::new(crate::copy::service_needed(feature))
+        .description(reason.to_owned())
+        .view(p)
 }
 
 /// Target picker shared by the path and history tabs.

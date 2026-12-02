@@ -33,14 +33,7 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
     .align_y(Alignment::Center);
 
     if state.selected.is_none() {
-        return column![
-            header,
-            EmptyState::new("No targets configured")
-                .description("Add a target on the Targets tab to see its history")
-                .view(p)
-        ]
-        .spacing(12)
-        .into();
+        return column![header, super::no_targets(p)].spacing(12).into();
     }
 
     let mut body = column![
@@ -72,7 +65,7 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
             state.history_hop,
             |choice: HopChoice| Message::HistoryHop(choice),
         )
-        .placeholder("Select a hop...")
+        .placeholder("Choose a hop")
         .text_size(13)
         .padding([6, 10])
         .style(p.pick_list())

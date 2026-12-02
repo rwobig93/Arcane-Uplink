@@ -5,7 +5,7 @@ use iced::widget::{column, row, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 use uplink_proto::reachability::{ReachabilityEventKind, ReachabilityEventRecord};
 
-use super::super::model::incident_events::{event_kind_label, EventKey};
+use super::super::model::incident_events::EventKey;
 use super::super::model::incident_report::{report_format_label, REPORT_FORMATS};
 use super::super::{Loadable, Message, State};
 use crate::kit::badge::{Badge, Tone};
@@ -36,9 +36,7 @@ pub fn tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     .align_y(Alignment::Center);
 
     let body: Element<'a, Message> = match &state.incidents_status {
-        Loadable::Unavailable(reason) => EmptyState::new("Incident log requires the agent")
-            .description(reason.clone())
-            .view(p),
+        Loadable::Unavailable(reason) => super::needs_service(p, "Incidents", reason),
         Loadable::Failed(message) => EmptyState::new("Could not load incidents")
             .description(message.clone())
             .view(p),
@@ -94,7 +92,7 @@ fn incident_row<'a>(
     });
 
     let mut content = column![row![
-        Badge::new(event_kind_label(kind))
+        Badge::new(crate::copy::reachability_event_label(kind))
             .tone(kind_tone(kind))
             .view(p),
         text(at).size(12).color(p.text_muted),

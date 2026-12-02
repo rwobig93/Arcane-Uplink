@@ -172,7 +172,7 @@ pub fn columns() -> Vec<Column<HopRow, super::Message>> {
             .sortable(by_ttl),
         Column::new("host", "Host", host_cell).fill(3),
         Column::new("asn", "ASN", asn_cell).fill(3),
-        Column::new("loss", "Loss %", loss_cell)
+        Column::new("loss", "Packet loss (%)", loss_cell)
             .fixed(80.0)
             .sortable(by_loss),
         Column::new("sent", "Sent", sent_cell).fixed(60.0),
@@ -182,7 +182,7 @@ pub fn columns() -> Vec<Column<HopRow, super::Message>> {
             .sortable(by_avg),
         Column::new("best", "Best", best_cell).fixed(90.0),
         Column::new("worst", "Worst", worst_cell).fixed(90.0),
-        Column::new("stdev", "StDev", stdev_cell).fixed(90.0),
+        Column::new("stdev", "Jitter", stdev_cell).fixed(90.0),
     ]
 }
 

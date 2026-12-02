@@ -37,12 +37,10 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
 
     if state.hop_rows.is_empty() {
         let empty = match &state.rolling_hops {
-            Loadable::Unavailable(reason) => EmptyState::new("Requires the agent")
-                .description(reason.clone())
-                .view(p),
+            Loadable::Unavailable(reason) => super::needs_service(p, "Route details", reason),
             Loadable::Loading => EmptyState::new("Loading...").view(p),
             _ => EmptyState::new("No trace data yet")
-                .description("The path appears after the target's first traced run.")
+                .description("The route appears after the first route check finishes.")
                 .view(p),
         };
         return column![header, empty].spacing(12).into();
@@ -51,9 +49,12 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
     let mut context = row![].spacing(8).align_y(Alignment::Center);
     if let Some(blamed) = state.hop_rows.iter().find(|r| r.blamed) {
         context = context.push(
-            Badge::new(format!("Blamed: hop {} ({})", blamed.ttl, blamed.host))
-                .tone(Tone::Danger)
-                .view(p),
+            Badge::new(format!(
+                "Likely cause: hop {} ({})",
+                blamed.ttl, blamed.host
+            ))
+            .tone(Tone::Danger)
+            .view(p),
         );
     }
     if let Some(change) = latest_path_change(state.context.records(), target_id) {

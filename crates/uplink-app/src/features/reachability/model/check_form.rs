@@ -27,11 +27,11 @@ impl CheckKindId {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::None => "None (ICMP/TCP/UDP probe)",
-            Self::Http => "HTTP(S) status/body",
-            Self::Tls => "TLS certificate expiry",
-            Self::Dns => "DNS resolution",
-            Self::TcpPort => "TCP port open",
+            Self::None => "Ping and route check only",
+            Self::Http => "Website responds (HTTP or HTTPS)",
+            Self::Tls => "Certificate expiry",
+            Self::Dns => "Name lookup (DNS)",
+            Self::TcpPort => "Port is open",
         }
     }
 
@@ -244,16 +244,19 @@ impl CheckFormValues {
 
         let conditions = parse_conditions(&self.conditions);
         if conditions.is_empty() {
-            errors.set(CheckField::Conditions, "Add at least one condition");
+            errors.set(
+                CheckField::Conditions,
+                "Add at least one condition, for example [STATUS] == 200.",
+            );
         } else if conditions.len() > MAX_CONDITIONS {
             errors.set(
                 CheckField::Conditions,
-                format!("At most {MAX_CONDITIONS} conditions"),
+                format!("Use at most {MAX_CONDITIONS} conditions."),
             );
         } else if let Some(malformed) = conditions.iter().find(|c| !looks_like_condition(c)) {
             errors.set(
                 CheckField::Conditions,
-                format!("Not a condition: {malformed}"),
+                format!("'{malformed}' is not a valid condition."),
             );
         }
 
@@ -264,7 +267,7 @@ impl CheckFormValues {
         }
 
         if self.kind.needs_port() && !is_port(&self.port) {
-            errors.set(CheckField::Port, "Port must be between 1 and 65535");
+            errors.set(CheckField::Port, "Port must be a number from 1 to 65535.");
         }
         errors
     }
@@ -288,13 +291,13 @@ fn looks_like_condition(condition: &str) -> bool {
 fn url_error(url: &str, allow_plaintext_http: bool) -> Option<&'static str> {
     let lower = url.to_ascii_lowercase();
     if url.is_empty() {
-        Some("URL is required")
+        Some("Address is required.")
     } else if !lower.starts_with("https://") && !lower.starts_with("http://") {
-        Some("URL must start with https:// (or http:// with the opt-in below)")
+        Some("The address must start with https:// (or turn on Allow unencrypted http:// addresses below).")
     } else if lower.starts_with("http://") && !allow_plaintext_http {
-        Some("Plaintext http:// needs the opt-in below")
+        Some("Turn on Allow unencrypted http:// addresses below to use this address.")
     } else if has_credentials(url) {
-        Some("Remove credentials from the URL")
+        Some("Remove the user name and password from the address.")
     } else {
         None
     }
@@ -440,7 +443,7 @@ mod tests {
         };
         assert_eq!(
             empty.validate().get(CheckField::Url),
-            Some("URL is required")
+            Some("Address is required.")
         );
     }
 
@@ -488,7 +491,7 @@ mod tests {
         };
         assert_eq!(
             base.validate().get(CheckField::Conditions),
-            Some("Add at least one condition")
+            Some("Add at least one condition, for example [STATUS] == 200.")
         );
         let too_many = (0..=MAX_CONDITIONS)
             .map(|i| format!("[STATUS] == {i}"))
@@ -500,7 +503,7 @@ mod tests {
         };
         assert_eq!(
             values.validate().get(CheckField::Conditions),
-            Some(format!("At most {MAX_CONDITIONS} conditions").as_str())
+            Some(format!("Use at most {MAX_CONDITIONS} conditions.").as_str())
         );
     }
 
@@ -518,7 +521,7 @@ mod tests {
             .validate()
             .get(CheckField::Conditions)
             .unwrap()
-            .contains("Not a condition"));
+            .contains("is not a valid condition"));
         // Anything with a placeholder and a comparator passes to the agent.
         let good = CheckFormValues {
             conditions: "[CONNECTED] == true".into(),
@@ -541,17 +544,17 @@ mod tests {
             .map(str::to_owned)
         };
         assert_eq!(http("https://example.com", false), None);
-        assert_eq!(http("", false).as_deref(), Some("URL is required"));
+        assert_eq!(http("", false).as_deref(), Some("Address is required."));
         assert!(http("ftp://example.com", false)
             .unwrap()
             .contains("https://"));
         assert!(http("http://example.com", false)
             .unwrap()
-            .contains("opt-in"));
+            .contains("Allow unencrypted"));
         assert_eq!(http("http://example.com", true), None);
         assert_eq!(
             http("https://user:pw@example.com", false).as_deref(),
-            Some("Remove credentials from the URL")
+            Some("Remove the user name and password from the address.")
         );
     }
 
@@ -567,7 +570,7 @@ mod tests {
             for port in ["", "0", "65536", "http"] {
                 assert_eq!(
                     with_port(port).validate().get(CheckField::Port),
-                    Some("Port must be between 1 and 65535")
+                    Some("Port must be a number from 1 to 65535.")
                 );
             }
         }

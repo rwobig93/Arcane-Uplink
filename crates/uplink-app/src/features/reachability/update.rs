@@ -255,12 +255,12 @@ impl State {
                 match result {
                     Ok(()) => {
                         ctx.toast(
-                            ToastOptions::new("Results arrive when the run completes.")
-                                .title("Run requested")
+                            ToastOptions::new("Results appear when the check finishes.")
+                                .title("Check started")
                                 .tone(Tone::Info),
                         );
                     }
-                    Err(failure) => failure_toast(ctx, "Could not start a run", &failure),
+                    Err(failure) => failure_toast(ctx, "Could not start the check", &failure),
                 }
                 Task::none()
             }
@@ -525,10 +525,16 @@ impl State {
         let window = self.history_range.window_ending_at(now_unix_ms());
         let empty: &[SeriesPoint] = &[];
         let latency = self.latency.ready().map_or(empty, Vec::as_slice);
-        set_series(&mut self.latency_chart, "RTT (ms)", latency, window, clock);
+        set_series(
+            &mut self.latency_chart,
+            "Round-trip time (ms)",
+            latency,
+            window,
+            clock,
+        );
         set_series(
             &mut self.loss_chart,
-            "Loss %",
+            "Packet loss (%)",
             &self.loss_points,
             window,
             clock,
@@ -544,12 +550,18 @@ impl State {
         self.hop_loss_points = hop_loss.len();
         set_series(
             &mut self.hop_latency_chart,
-            "RTT (ms)",
+            "Round-trip time (ms)",
             &hop_latency,
             window,
             clock,
         );
-        set_series(&mut self.hop_loss_chart, "Loss %", &hop_loss, window, clock);
+        set_series(
+            &mut self.hop_loss_chart,
+            "Packet loss (%)",
+            &hop_loss,
+            window,
+            clock,
+        );
     }
 
     pub(super) fn load_incidents(&mut self) -> Task<Message> {

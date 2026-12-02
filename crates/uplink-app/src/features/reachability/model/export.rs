@@ -14,28 +14,28 @@ use crate::format::{ExportCell, ExportTable};
 
 fn protocol_of(protocol: ProbeProtocol) -> String {
     match protocol {
-        ProbeProtocol::Icmp => "Icmp".into(),
-        ProbeProtocol::Tcp { port } => format!("Tcp/{port}"),
-        ProbeProtocol::Udp { port } => format!("Udp/{port}"),
+        ProbeProtocol::Icmp => "ICMP".into(),
+        ProbeProtocol::Tcp { port } => format!("TCP {port}"),
+        ProbeProtocol::Udp { port } => format!("UDP {port}"),
     }
 }
 
 fn family_of(family: AddressFamily) -> &'static str {
     match family {
         AddressFamily::Any => "Any",
-        AddressFamily::PreferV4 => "PreferV4",
-        AddressFamily::PreferV6 => "PreferV6",
-        AddressFamily::V4Only => "V4Only",
-        AddressFamily::V6Only => "V6Only",
+        AddressFamily::PreferV4 => "Prefer IPv4",
+        AddressFamily::PreferV6 => "Prefer IPv6",
+        AddressFamily::V4Only => "IPv4 only",
+        AddressFamily::V6Only => "IPv6 only",
     }
 }
 
 fn check_kind_of(check: &ServiceCheck) -> &'static str {
     match check.kind {
-        CheckKind::Http { .. } => "Http",
-        CheckKind::Tls { .. } => "Tls",
-        CheckKind::Dns { .. } => "Dns",
-        CheckKind::TcpPort { .. } => "TcpPort",
+        CheckKind::Http { .. } => "HTTP",
+        CheckKind::Tls { .. } => "TLS certificate",
+        CheckKind::Dns { .. } => "DNS",
+        CheckKind::TcpPort { .. } => "TCP port",
     }
 }
 
@@ -199,7 +199,7 @@ mod tests {
         let parsed = ExportTable::parse_csv(&table.to_csv());
         assert_eq!(parsed.len(), records.len() + 1);
         assert_eq!(parsed[0], ["kind", "ts_unix_ms", "timestamp", "summary"]);
-        assert_eq!(parsed[1][0], "EndpointDown");
+        assert_eq!(parsed[1][0], "Target went down");
         assert_eq!(parsed[1][3], records[0].summary);
         assert_eq!(parsed[2][3], records[1].summary);
 
@@ -285,13 +285,13 @@ mod tests {
         // A probe-only target has no check: empty cells, not "None".
         assert_eq!(parsed[1][6], "");
         assert_eq!(parsed[1][7], "");
-        assert_eq!(parsed[2][6], "Http");
+        assert_eq!(parsed[2][6], "HTTP");
         assert_eq!(parsed[2][7], "[STATUS] == 200; [RESPONSE_TIME] < 500ms");
-        assert_eq!(parsed[1][3], "Icmp");
+        assert_eq!(parsed[1][3], "ICMP");
 
         let rows = json(&table);
         assert!(rows[0]["check_kind"].is_null());
-        assert_eq!(rows[1]["check_kind"].as_str(), Some("Http"));
+        assert_eq!(rows[1]["check_kind"].as_str(), Some("HTTP"));
     }
 
     #[test]

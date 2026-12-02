@@ -21,21 +21,9 @@ pub fn live_incident_record(event: &Event) -> Option<&ReachabilityEventRecord> {
     }
 }
 
-/// Payload-free discriminant name, as shown in the log and exports.
-pub fn event_kind_label(kind: ReachabilityEventKind) -> &'static str {
-    match kind {
-        ReachabilityEventKind::EndpointDown => "EndpointDown",
-        ReachabilityEventKind::EndpointRecovered => "EndpointRecovered",
-        ReachabilityEventKind::HighLatency => "HighLatency",
-        ReachabilityEventKind::PacketLoss => "PacketLoss",
-        ReachabilityEventKind::PathChanged => "PathChanged",
-        ReachabilityEventKind::HopFailure => "HopFailure",
-        ReachabilityEventKind::HopsSilentDestinationReachable => "HopsSilentDestinationReachable",
-    }
-}
-
+/// Readable name of an event, as shown in the log and exports.
 pub fn event_kind_of(event: &ReachabilityEvent) -> &'static str {
-    event_kind_label(event.kind())
+    crate::copy::reachability_event_label(event.kind())
 }
 
 /// Stable identity of a record. Events carry no agent id, so the key is the discriminant,
@@ -234,11 +222,11 @@ mod tests {
     }
 
     #[test]
-    fn returns_the_payload_free_discriminant_for_every_event_kind() {
-        assert_eq!(event_kind_of(&endpoint_down(1, "t1")), "EndpointDown");
+    fn names_event_kinds_in_plain_words() {
+        assert_eq!(event_kind_of(&endpoint_down(1, "t1")), "Target went down");
         assert_eq!(
             event_kind_of(&endpoint_recovered(1, "t1")),
-            "EndpointRecovered"
+            "Target recovered"
         );
     }
 
@@ -262,7 +250,7 @@ mod tests {
             &[record(endpoint_recovered(3000, "t1"))],
         );
         let kinds: Vec<_> = merged.iter().map(|r| event_kind_of(&r.event)).collect();
-        assert_eq!(kinds, ["EndpointRecovered", "EndpointDown"]);
+        assert_eq!(kinds, ["Target recovered", "Target went down"]);
     }
 
     #[test]

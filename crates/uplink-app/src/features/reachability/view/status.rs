@@ -9,6 +9,7 @@ use super::super::model::target_form::ProtocolKind;
 use super::super::{Loadable, Message, State};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
+use crate::kit::focus_button::focus_button;
 use crate::kit::status_glyph::StatusGlyph;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::color::with_alpha;
@@ -21,9 +22,7 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
     let targets = match &state.targets {
         Loadable::Ready(targets) => targets,
         Loadable::Unavailable(reason) => {
-            return EmptyState::new("Reachability requires the agent")
-                .description(reason.clone())
-                .view(p);
+            return super::needs_service(p, "Targets", reason);
         }
         Loadable::Failed(message) => {
             return EmptyState::new("Could not load targets")
@@ -33,9 +32,7 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
         Loadable::Idle | Loadable::Loading => return EmptyState::new("Loading targets...").view(p),
     };
     if targets.is_empty() {
-        return EmptyState::new("No targets configured")
-            .description("Add a target on the Targets tab, for example 1.1.1.1 over ICMP.")
-            .view(p);
+        return super::no_targets(p);
     }
     let modes = state.probe_modes();
     let cards = targets.iter().map(|status| {
@@ -126,9 +123,10 @@ fn card<'a>(
     .spacing(8);
 
     let accent = tone.color(&p);
-    button(container(content).padding(12).width(Length::Fill))
+    focus_button(p, container(content).padding(12).width(Length::Fill))
         .width(CARD_WIDTH)
         .padding(0)
+        .ring_radius(10.0)
         .on_press(Message::Select(target.id.clone()))
         .style(move |_: &Theme, state| {
             let hovered = matches!(state, button::Status::Hovered | button::Status::Pressed);

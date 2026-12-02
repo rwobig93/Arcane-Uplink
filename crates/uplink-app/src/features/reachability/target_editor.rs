@@ -26,6 +26,25 @@ use crate::theme::{ButtonKind, Palette};
 
 const FORM_HEIGHT: f32 = 470.0;
 
+/// A numeric form field with its explanation and the default a new target starts with.
+struct NumberField<'a> {
+    label: &'static str,
+    help: &'static str,
+    field: TargetField,
+    default: &'a str,
+    unit: &'static str,
+}
+
+impl NumberField<'_> {
+    fn default_note(&self) -> String {
+        match (self.default.is_empty(), self.unit.is_empty()) {
+            (true, _) => "Default: no limit".to_owned(),
+            (false, true) => format!("Default: {}", self.default),
+            (false, false) => format!("Default: {} {}", self.default, self.unit),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum TargetEdit {
     Name(String),
@@ -354,7 +373,11 @@ impl TargetEditor {
         body = body.push(with_error(
             p,
             column![
-                caption(p, "Address family", None),
+                caption(
+                    p,
+                    "Internet protocol versions",
+                    Some("Choose the versions to probe over. Default: IPv4 only."),
+                ),
                 row![
                     switch(p, "IPv4", v.ipv4, TargetEdit::Ipv4),
                     switch(p, "IPv6", v.ipv6, TargetEdit::Ipv6)
@@ -365,20 +388,31 @@ impl TargetEditor {
             self.shown(&errors, TargetField::Ipv4),
         ));
 
+        let defaults = TargetFormValues::empty();
         body = body.push(pair(
             self.number(
                 p,
                 &errors,
-                "Ping interval (s)",
-                TargetField::PingIntervalSecs,
+                NumberField {
+                    label: "Check every (seconds)",
+                    help: "How often the target is pinged to measure speed and packet loss.",
+                    field: TargetField::PingIntervalSecs,
+                    default: &defaults.ping_interval_secs,
+                    unit: "seconds",
+                },
                 &v.ping_interval_secs,
                 TargetEdit::PingInterval,
             ),
             self.number(
                 p,
                 &errors,
-                "Trace interval (s)",
-                TargetField::TraceIntervalSecs,
+                NumberField {
+                    label: "Route check every (seconds)",
+                    help: "How often the route to the target is traced hop by hop.",
+                    field: TargetField::TraceIntervalSecs,
+                    default: &defaults.trace_interval_secs,
+                    unit: "seconds",
+                },
                 &v.trace_interval_secs,
                 TargetEdit::TraceInterval,
             ),
@@ -387,16 +421,26 @@ impl TargetEditor {
             self.number(
                 p,
                 &errors,
-                "Ping count",
-                TargetField::PingCount,
+                NumberField {
+                    label: "Pings per check",
+                    help: "How many pings each check sends. More pings give steadier averages.",
+                    field: TargetField::PingCount,
+                    default: &defaults.ping_count,
+                    unit: "",
+                },
                 &v.ping_count,
                 TargetEdit::PingCount,
             ),
             self.number(
                 p,
                 &errors,
-                "Timeout (ms)",
-                TargetField::TimeoutMs,
+                NumberField {
+                    label: "Wait for a reply (ms)",
+                    help: "How long to wait for a reply before counting a ping as lost.",
+                    field: TargetField::TimeoutMs,
+                    default: &defaults.timeout_ms,
+                    unit: "ms",
+                },
                 &v.timeout_ms,
                 TargetEdit::Timeout,
             ),
@@ -405,16 +449,26 @@ impl TargetEditor {
             self.number(
                 p,
                 &errors,
-                "Max hops",
-                TargetField::MaxHops,
+                NumberField {
+                    label: "Maximum hops",
+                    help: "How many network hops a route check follows before it stops.",
+                    field: TargetField::MaxHops,
+                    default: &defaults.max_hops,
+                    unit: "",
+                },
                 &v.max_hops,
                 TargetEdit::MaxHops,
             ),
             self.number(
                 p,
                 &errors,
-                "Consecutive failures before alert",
-                TargetField::ConsecutiveFailures,
+                NumberField {
+                    label: "Alert after this many failed checks",
+                    help: "The target counts as down after this many failed checks in a row.",
+                    field: TargetField::ConsecutiveFailures,
+                    default: &defaults.consecutive_failures,
+                    unit: "",
+                },
                 &v.consecutive_failures,
                 TargetEdit::ConsecutiveFailures,
             ),
@@ -423,21 +477,31 @@ impl TargetEditor {
             self.number(
                 p,
                 &errors,
-                "Latency threshold (ms, optional)",
-                TargetField::LatencyMs,
+                NumberField {
+                    label: "Alert if latency is above (ms, optional)",
+                    help: "Raises an incident when the average round-trip time is higher than this. Leave blank for no limit.",
+                    field: TargetField::LatencyMs,
+                    default: &defaults.latency_ms,
+                    unit: "ms",
+                },
                 &v.latency_ms,
                 TargetEdit::LatencyMs,
             ),
             self.number(
                 p,
                 &errors,
-                "Loss threshold (%, optional)",
-                TargetField::LossPct,
+                NumberField {
+                    label: "Alert if packet loss is above (%, optional)",
+                    help: "Raises an incident when more than this share of pings is lost. Leave blank for no limit.",
+                    field: TargetField::LossPct,
+                    default: &defaults.loss_pct,
+                    unit: "%",
+                },
                 &v.loss_pct,
                 TargetEdit::LossPct,
             ),
         ));
-        body = body.push(switch(p, "Enabled", v.enabled, TargetEdit::Enabled));
+        body = body.push(switch(p, "Target is on", v.enabled, TargetEdit::Enabled));
         body = body.push(self.check_section(p));
 
         if let Some(message) = self.capacity_error(configured) {
@@ -457,15 +521,23 @@ impl TargetEditor {
         &'a self,
         p: Palette,
         errors: &FieldErrors<TargetField>,
-        label: &'static str,
-        target_field: TargetField,
+        spec: NumberField<'_>,
         value: &'a str,
         on_input: fn(String) -> TargetEdit,
     ) -> Element<'a, TargetEdit> {
         with_error(
             p,
-            field(p, label, None, input(p, "", value, on_input)),
-            self.shown(errors, target_field),
+            column![
+                field(
+                    p,
+                    spec.label,
+                    Some(spec.help),
+                    input(p, "", value, on_input)
+                ),
+                muted_text(p, spec.default_note()),
+            ]
+            .spacing(4),
+            self.shown(errors, spec.field),
         )
     }
 
@@ -487,20 +559,20 @@ impl TargetEditor {
         if check.kind == CheckKindId::None {
             section = section.push(muted_text(
                 p,
-                "This target runs the standard ping/trace probe.",
+                "This target uses only the standard ping and route check.",
             ));
             return fieldset(p, section.into());
         }
 
         if check.kind == CheckKindId::Http {
             let placeholder = if check.stored_url.is_some() {
-                "Leave empty to keep the stored URL"
+                "Leave blank to keep the saved address"
             } else {
                 "https://example.com/health"
             };
             let mut url = column![field(
                 p,
-                "URL",
+                "Address",
                 None,
                 input(p, placeholder, &check.url, TargetEdit::CheckUrl)
             )]
@@ -512,14 +584,14 @@ impl TargetEditor {
                     stored.as_str()
                 };
                 let note = if check.url_set {
-                    format!("Keeping the stored URL: {shown}")
+                    format!("Using the saved address ({shown}). Type a new one to replace it.")
                 } else {
-                    format!("Replacing the stored URL ({shown}); clear the field to keep it")
+                    format!("The new address replaces the saved one ({shown}). Clear the field to keep the saved address.")
                 };
                 url = url.push(muted_text(p, note));
                 url = url.push(muted_text(
                     p,
-                    "Credentials and query string are stored by the agent and never shown",
+                    "Passwords and parameters in the address are saved securely and are not shown.",
                 ));
             }
             section = section.push(with_error(
@@ -593,26 +665,37 @@ impl TargetEditor {
                 caption(
                     p,
                     "Conditions",
-                    Some("One per line, at most 16. The agent checks each one and names the part it cannot parse."),
+                    Some("One condition per line, up to 16. Example: [STATUS] == 200"),
                 ),
                 editor,
-                muted_text(p, format!("Available: {}", check.kind.placeholders().join(" "))),
+                muted_text(
+                    p,
+                    format!("Available: {}", check.kind.placeholders().join(" "))
+                ),
             ]
             .spacing(4),
             self.shown_check(&errors, CheckField::Conditions),
         ));
         section = section.push(switch(
             p,
-            "Allow private/LAN addresses (checks run from the privileged agent)",
+            "Allow addresses inside my network (192.168.x.x, 10.x.x.x and similar)",
             check.allow_private_networks,
             TargetEdit::AllowPrivateNetworks,
+        ));
+        section = section.push(muted_text(
+            p,
+            "Checks run from the Arcane Uplink service, which has wider network access. Only allow this for addresses you trust.",
         ));
         if check.kind == CheckKindId::Http {
             section = section.push(switch(
                 p,
-                "Allow plaintext http://",
+                "Allow unencrypted http:// addresses",
                 check.allow_plaintext_http,
                 TargetEdit::AllowPlaintextHttp,
+            ));
+            section = section.push(muted_text(
+                p,
+                "Unencrypted addresses can be read by anyone on the network path. Default: off.",
             ));
         }
         fieldset(p, section.into())

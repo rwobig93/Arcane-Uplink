@@ -1,4 +1,4 @@
-//! Targets tab: configured targets with add, edit, run-now and delete.
+//! Targets tab: configured targets with add, edit, check-now and delete.
 
 use iced::widget::{column, row, scrollable, space, text};
 use iced::{Alignment, Element, Length};
@@ -32,9 +32,7 @@ pub fn tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     .align_y(Alignment::Center);
 
     let body: Element<'a, Message> = match &state.targets {
-        Loadable::Ready(targets) if targets.is_empty() => EmptyState::new("No targets configured")
-            .description("Add a host to probe, for example 1.1.1.1 over ICMP.")
-            .view(p),
+        Loadable::Ready(targets) if targets.is_empty() => super::no_targets(p),
         Loadable::Ready(targets) => scrollable(
             column(targets.iter().map(|status| target_row(state, status, p)))
                 .spacing(6)
@@ -43,9 +41,7 @@ pub fn tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
         .style(p.scrollable())
         .height(Length::Fill)
         .into(),
-        Loadable::Unavailable(reason) => EmptyState::new("Target management requires the agent")
-            .description(reason.clone())
-            .view(p),
+        Loadable::Unavailable(reason) => super::needs_service(p, "Targets", reason),
         Loadable::Failed(message) => EmptyState::new("Could not load targets")
             .description(message.clone())
             .view(p),
@@ -90,7 +86,7 @@ fn target_row<'a>(state: &'a State, status: &'a TargetStatus, p: Palette) -> Ele
         ),
         small_button(
             p,
-            if running { "Running..." } else { "Run now" },
+            if running { "Checking..." } else { "Check now" },
             ButtonKind::Ghost,
             (!running).then(|| Message::RunNow(id.clone())),
         ),

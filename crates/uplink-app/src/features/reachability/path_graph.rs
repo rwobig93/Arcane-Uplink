@@ -229,7 +229,7 @@ struct Viewport {
 
 impl Viewport {
     /// Fits the content, never below a readable scale nor above 1:1. Content that fits is
-    /// centred; wider content starts at the origin so "you" is always on screen first.
+    /// centred; wider content starts at the origin so "This device" is always on screen first.
     fn fit(size: Size, content: Rectangle) -> Self {
         let fit = (size.width / content.width).min(size.height / content.height);
         let scale = fit.clamp(MIN_FIT_SCALE, 1.0);
@@ -437,7 +437,7 @@ impl GraphProgram<'_> {
         }
         let left = top_left.x + 27.0 * s;
         let title = if node.is_origin() {
-            "you".to_owned()
+            "This device".to_owned()
         } else {
             format!("Hop {}", node.ttl)
         };
@@ -465,7 +465,7 @@ impl GraphProgram<'_> {
         }
 
         let address = if node.is_origin() {
-            "this device".to_owned()
+            "This device".to_owned()
         } else {
             node.address
                 .map_or_else(|| "unknown".to_owned(), |a| a.to_string())
@@ -498,7 +498,7 @@ impl GraphProgram<'_> {
             badges.push((diff.label(), p.info));
         }
         if node.blamed {
-            badges.push(("blamed", p.danger));
+            badges.push(("likely cause", p.danger));
         }
         let mut right = top_left.x + size.width - 10.0 * s;
         let y = top_left.y + size.height - 19.0 * s;
@@ -604,18 +604,18 @@ impl GraphProgram<'_> {
                 p.text_secondary,
             ));
             lines.push((
-                format!("StDev    {}", format_ms(hop.jitter_ms)),
+                format!("Jitter   {}", format_ms(hop.jitter_ms)),
                 p.text_secondary,
             ));
         }
         if let Some(diff) = node.diff {
             lines.push((
-                format!("Path     {} since the last baseline", diff.label()),
+                format!("Route    {} since the last check", diff.label()),
                 p.info,
             ));
         }
         if node.blamed {
-            lines.push(("Blamed for the latest incident".into(), p.danger));
+            lines.push(("Likely cause of the latest problem".into(), p.danger));
         }
 
         let line_height = TIP_SIZE + 5.0;
