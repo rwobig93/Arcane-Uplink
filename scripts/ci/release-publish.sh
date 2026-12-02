@@ -45,6 +45,10 @@ set -e
 
 package_url="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$RELEASE_PACKAGE_NAME/$version"
 mkdir -p "$out"
+# Notes before any upload: they read the rpm key fingerprint, so a missing or
+# malformed one stops the release with nothing uploaded.
+bash scripts/ci/release-notes.sh "$out/notes.md" "$dist" || ci_die "composing the release notes failed"
+
 links="$out/assets-links.json"
 printf '[' >"$links"
 separator=""
@@ -55,7 +59,7 @@ for file in "${files[@]}"; do
 		--upload-file "$dist/$file" \
 		"$package_url/$file" >/dev/null || ci_die "upload of $file to $package_url failed"
 	case "$file" in
-		*.sha256 | *.sig | latest.json) link_type="other" ;;
+		*.sha256 | *.sig | *.asc | *.txt | latest.json) link_type="other" ;;
 		*) link_type="package" ;;
 	esac
 	printf '%s{"name":"%s","url":"%s/%s","direct_asset_path":"/%s","link_type":"%s"}' \
@@ -63,7 +67,5 @@ for file in "${files[@]}"; do
 	separator=","
 done
 printf ']\n' >>"$links"
-
-bash scripts/ci/release-notes.sh "$out/notes.md" || ci_die "composing the release notes failed"
 
 ci_log "published ${#files[@]} files to $package_url"

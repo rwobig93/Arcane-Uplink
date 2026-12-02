@@ -6,7 +6,8 @@
 #
 # The heading carries the UTC publish date; CHANGELOG.md is never modified.
 #
-# Usage: scripts/ci/release-notes.sh <out-file>
+# Usage: scripts/ci/release-notes.sh <out-file> <dist-dir>
+#        <dist-dir> holds rpm-gpg-fingerprint.txt from release-sign-rpm.sh.
 # Env:   RELEASE_VERSION (X.Y.Z), RELEASE_PROJECT_URL (release page base),
 #        CI_COMMIT_SHA (optional), RELEASE_NOTES_DATE (optional, YYYY-MM-DD).
 set -euo pipefail
@@ -16,7 +17,8 @@ cd "$repo_root"
 # shellcheck source=scripts/ci/lib.sh
 . scripts/ci/lib.sh
 
-out="${1:?usage: release-notes.sh <out-file>}"
+out="${1:?usage: release-notes.sh <out-file> <dist-dir>}"
+dist="${2:?usage: release-notes.sh <out-file> <dist-dir>}"
 ci_require_env RELEASE_VERSION "from the release:version dotenv"
 ci_require_env RELEASE_PROJECT_URL
 version="$RELEASE_VERSION"
@@ -26,6 +28,13 @@ release_url="$RELEASE_PROJECT_URL/-/releases/v$version"
 downloads_url="$release_url/downloads"
 date_utc="${RELEASE_NOTES_DATE:-$(date -u +%Y-%m-%d)}"
 
+rpm_key_file="$(ci_rpm_public_key_file)"
+rpm_fingerprint_path="$dist/$(ci_rpm_fingerprint_file)"
+ci_require_file "$rpm_fingerprint_path"
+rpm_fingerprint="$(tr -d '[:space:]' <"$rpm_fingerprint_path")"
+[[ "$rpm_fingerprint" =~ ^([0-9A-F]{40}|[0-9A-F]{64})$ ]] ||
+	ci_die "$rpm_fingerprint_path does not hold an uppercase 40 or 64 hex digit fingerprint"
+
 # minisign public key line (the base64-wrapped .pub holds the comment, then the key).
 updater_public_key() {
 	base64 -d packaging/updater/updater.pub | awk 'NR == 2 { print; exit }'
@@ -34,9 +43,12 @@ updater_public_key() {
 # Fedora/RHEL guidance. Kept in one function so the verification wording can
 # change independently of the rest of the notes.
 rpm_install_block() {
+	local rpm="arcane-uplink_${version}_linux_x86_64.rpm"
 	printf '**Fedora / RHEL (rpm)**\n\n'
-	printf 'The rpm is verified by its minisign signature and checksum (see below); it is not GPG-signed, so dnf needs `--nogpgcheck`:\n\n'
-	printf '```\nsudo dnf install --nogpgcheck ./arcane-uplink_%s_linux_x86_64.rpm\n```\n\n' "$version"
+	printf 'The rpm is GPG-signed with the Arcane Uplink release key, fingerprint `%s`. Check the key, import it, then let rpm and dnf verify the package:\n\n' "$rpm_fingerprint"
+	printf '```\ncurl -LO %s/%s\ngpg --show-keys %s\nsudo rpm --import %s\nrpm -K %s\nsudo dnf install --setopt=localpkg_gpgcheck=1 ./%s\n```\n\n' \
+		"$downloads_url" "$rpm_key_file" "$rpm_key_file" "$rpm_key_file" "$rpm" "$rpm"
+	printf '`gpg --show-keys` must print the fingerprint above and `rpm -K` must report `digests signatures OK`; stop if either differs. The key is imported once and covers later releases signed with it.\n\n'
 }
 
 install_block() {
@@ -55,7 +67,7 @@ install_block() {
 	printf '**AppImage**\n\n```\nchmod +x %s\n./%s\n```\n\n' "$appimage" "$appimage"
 	printf 'The AppImage runs the desktop app only; without an installed agent service it starts in degraded mode.\n\n'
 	printf '**Verify a download**\n\n'
-	printf 'Every file has a `.sha256` checksum and a minisign `.sig`. Assuming `<file>` is the installer you downloaded:\n\n'
+	printf 'Every installer and the agent tarball has a `.sha256` checksum and a minisign `.sig`. Assuming `<file>` is the installer you downloaded:\n\n'
 	printf '```\nsha256sum -c <file>.sha256\nbase64 -d <file>.sig > <file>.minisig\nminisign -Vm <file> -x <file>.minisig -P %s\n```\n\n' "$public_key"
 	printf 'The public key is also committed as `packaging/updater/updater.pub`.\n\n'
 	printf 'Downloads: %s\n\n' "$downloads_url"

@@ -11,19 +11,18 @@
 # Clean builds: every job here sets `cache: []` (through .release:job or
 # .build), so no cache an MR pipeline could have written reaches a release.
 #
-# Signing key isolation: TAURI_SIGNING_PRIVATE_KEY/_PASSWORD are Protected
-# and scoped to the `release-signing` environment, which only release:sign
-# declares (action: prepare - no deployment is recorded). Builds stay
-# unsigned. release:sign never compiles repo code: it runs the xtask binary
-# build:xtask compiled from a fresh clone in a digest-pinned upstream rust
-# image (no CI image, no cache, fresh CARGO_HOME, --locked), after checking
-# its sha256 against build:xtask's dotenv. Nothing an MR pipeline writes
-# (CI image, caches, build directories) reaches either job. rpm packages are signed with the same updater
-# key (detached .sig, verified by the in-app updater), not with an rpm GPG
-# key: Fedora 45 enforces rpm package signatures on `dnf install ./file.rpm`,
-# so release notes keep the `dnf install --nogpgcheck` guidance until an rpm
-# GPG signing key is provisioned for the release-signing environment (none
-# exists yet).
+# Signing key isolation: TAURI_SIGNING_PRIVATE_KEY/_PASSWORD and
+# RPM_GPG_PRIVATE_KEY/RPM_GPG_PASSPHRASE are Protected and scoped to the
+# `release-signing` environment, which only release:sign declares (action:
+# prepare - no deployment is recorded). Builds stay unsigned. release:sign
+# never compiles repo code: it runs the xtask binary build:xtask compiled
+# from a fresh clone in a digest-pinned upstream rust image (no CI image, no
+# cache, fresh CARGO_HOME, --locked), after checking its sha256 against
+# build:xtask's dotenv. Nothing an MR pipeline writes (CI image, caches, build
+# directories) reaches either job. The rpm carries two signatures: an rpm
+# GPG signature from the release key (release-sign-rpm.sh, so dnf verifies it
+# after `rpm --import RPM-GPG-KEY-arcane-uplink.asc`), then, like every
+# artifact, a detached minisign .sig the in-app updater verifies.
 # `python scripts/ci/check-gitlab-ci.py` enforces these properties.
 
 stages:
@@ -96,11 +95,13 @@ build:xtask:
       dotenv: xtask.env
     expire_in: 7 days
 
-# The only job that receives the signing key. Not `.linux`: no ui-build image,
+# The only job that receives the signing keys. Not `.linux`: no ui-build image,
 # no cargo caches, no before_script. Fresh clone on the ephemeral
 # `general` container (never the persistent Windows shell host). The job
 # needs the build jobs directly, so dist/ arrives merged and unsigned;
 # release-sign.sh refuses to run XTASK_BIN unless it matches XTASK_SHA256.
+# rpm GPG signing runs first: rpmsign rewrites the rpm (and its .sha256), so
+# the minisign .sig must be made over the signed file.
 release:sign:
   extends: .release:job
   stage: sign
@@ -121,7 +122,13 @@ release:sign:
     GIT_STRATEGY: clone
     GIT_DEPTH: "1"
     XTASK_BIN: target/release/xtask
+    # rpmsign and gpg from the signed Debian archive at exact versions
+    # (resolved 2026-12-01 for the image above; re-pin steps in
+    # scripts/ci/release-sign-rpm-tools.sh).
+    RPM_SIGN_TOOL_PACKAGES: "rpm=4.20.1+dfsg-3 gpg=2.4.7-21+deb13u1+b5 gpg-agent=2.4.7-21+deb13u1+b5"
   script:
+    - bash scripts/ci/release-sign-rpm-tools.sh
+    - bash scripts/ci/release-sign-rpm.sh dist
     - bash scripts/ci/release-sign.sh dist
   artifacts:
     paths:

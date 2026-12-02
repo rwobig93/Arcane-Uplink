@@ -72,13 +72,25 @@ ci_release_signed() {
 	ci_release_tarball "$1"
 }
 
+# The armored public rpm GPG release key release-sign-rpm.sh publishes.
+ci_rpm_public_key_file() {
+	printf '%s\n' "RPM-GPG-KEY-arcane-uplink.asc"
+}
+
+# Its fingerprint alone (one line), read by release-notes.sh.
+ci_rpm_fingerprint_file() {
+	printf '%s\n' "rpm-gpg-fingerprint.txt"
+}
+
 # Every file a release publishes for version $1: each signed file (+ .sha256,
-# .sig) and latest.json.
+# .sig), the rpm GPG public key and fingerprint, and latest.json.
 ci_release_files() {
 	local v="$1" file
 	while IFS= read -r file; do
 		printf '%s\n' "$file" "$file.sha256" "$file.sig"
 	done < <(ci_release_signed "$v")
+	ci_rpm_public_key_file
+	ci_rpm_fingerprint_file
 	printf '%s\n' "latest.json"
 }
 
@@ -105,13 +117,13 @@ ci_xtask() {
 	fi
 }
 
-# Tripwire for every job except release:sign: the updater signing key must be
-# scoped to the release-signing environment (packaging/updater/README.md), so
-# it is never visible here. Fails without printing the value. The TAURI_*
-# names are historical; they hold the minisign key used by xtask.
+# Tripwire for every job except release:sign: the updater signing key and the
+# rpm GPG key must be scoped to the release-signing environment, so they are
+# never visible here. Fails without printing the value. The TAURI_* names are
+# historical; they hold the minisign key used by xtask.
 ci_assert_no_signing_key() {
 	local name
-	for name in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
+	for name in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD RPM_GPG_PRIVATE_KEY RPM_GPG_PASSPHRASE; do
 		[[ -z "${!name:-}" ]] ||
 			ci_die "$name is visible to this job - set its GitLab environment scope to release-signing (packaging/updater/README.md \"One-time GitLab setup\"); only release:sign may receive it"
 	done

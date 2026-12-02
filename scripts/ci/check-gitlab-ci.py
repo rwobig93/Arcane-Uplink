@@ -10,10 +10,12 @@ named in a job exists, `UI_BUILD_TAG` matches `docker/ui-build/` + `rust-toolcha
 Signing key isolation: `release:sign` must be the only job that references `TAURI_SIGNING_PRIVATE_KEY*` or
 declares the `release-signing` environment; it must use `environment: {name: release-signing, action: prepare}`,
 the `general` runner, a digest-pinned image and no cache/before_script/services, live in a child pipeline, and
-run only the `build:xtask` binary (`XTASK_BIN`, sha256-checked by release-sign.sh). `build:xtask` must build
+run only the `build:xtask` binary (`XTASK_BIN`, sha256-checked by release-sign.sh). The same holds for the rpm GPG
+key: only `release:sign` references `RPM_GPG_*` variables or runs release-sign-rpm.sh, and it GPG-signs the rpm
+before release-sign.sh makes the minisign signatures (rpmsign rewrites the rpm). `build:xtask` must build
 `--locked` in a digest-pinned upstream `rust:<channel>` image with a fresh clone, a CARGO_HOME inside it, no
 cache and a sha256 dotenv. Every child-pipeline job runs without cache. Only the allow-listed `scripts/ci` files
-may name the key.
+may name the keys.
 
 Supply chain: every image and service that is not the registry-built CI image is digest-pinned (including
 `docker/ui-build/Dockerfile` FROM lines and its hardcoded cargo-deny checksum); MR pipelines use the separate
@@ -67,6 +69,15 @@ SIGNING_KEY_PATTERN = re.compile(r"TAURI_SIGNING_PRIVATE_KEY")
 # scripts/ci files allowed to name the signing key, and why.
 SIGNING_KEY_SCRIPTS: dict[str, str] = {
 	"scripts/ci/release-sign.sh": "signs (run only by release:sign)",
+	"scripts/ci/lib.sh": "ci_assert_no_signing_key tripwire (fails if the key is visible)",
+	"scripts/ci/check-gitlab-ci.py": "this checker",
+}
+RPM_KEY_PATTERN = re.compile(r"RPM_GPG_\w+")
+RPM_SIGN_SCRIPT = re.compile(r"release-sign-rpm\.sh\b")
+MINISIGN_SCRIPT = re.compile(r"release-sign\.sh\b")
+# scripts/ci files allowed to name the RPM_GPG_* variables, and why.
+RPM_KEY_SCRIPTS: dict[str, str] = {
+	"scripts/ci/release-sign-rpm.sh": "GPG-signs the rpm (run only by release:sign)",
 	"scripts/ci/lib.sh": "ci_assert_no_signing_key tripwire (fails if the key is visible)",
 	"scripts/ci/check-gitlab-ci.py": "this checker",
 }
@@ -353,6 +364,13 @@ class CiConfigChecker:
 					self.error(f"{where}: declares environment '{SIGNING_ENVIRONMENT}' - only {SIGNING_JOB} may (it exposes the signing key)")
 				if any("release-sign.sh" in line for line in self.script_lines(job)):
 					self.error(f"{where}: runs scripts/ci/release-sign.sh - only {SIGNING_JOB} may")
+				if RPM_KEY_PATTERN.search(yaml.safe_dump(job, default_flow_style=False)):
+					self.error(f"{where}: references RPM_GPG_* variables - only {SIGNING_JOB} may")
+				if any(RPM_SIGN_SCRIPT.search(line) for line in self.script_lines(job)):
+					self.error(f"{where}: runs scripts/ci/release-sign-rpm.sh - only {SIGNING_JOB} may")
+			for key, value in (pipeline.config.get("variables") or {}).items():
+				if SIGNING_KEY_PATTERN.search(f"{key} {value}") or RPM_KEY_PATTERN.search(f"{key} {value}"):
+					self.error(f"{pipeline.entry}: global variable '{key}' names a signing key variable - it would reach every job")
 		if len(signing_jobs) != 1:
 			self.error(f"expected exactly one '{SIGNING_JOB}' job across all pipelines, found {len(signing_jobs)}")
 		for pipeline, job in signing_jobs:
@@ -375,6 +393,7 @@ class CiConfigChecker:
 				self.error(f"{where}: must need '{SIGNER_BUILD_JOB}' (its xtask binary and XTASK_SHA256 dotenv)")
 			if not (job.get("variables") or {}).get("XTASK_BIN"):
 				self.error(f"{where}: must set XTASK_BIN to the {SIGNER_BUILD_JOB} binary (never compile repo code next to the key)")
+			self.check_rpm_sign_order(where, self.script_lines(job))
 		sign_script = self.repo / "scripts" / "ci" / "release-sign.sh"
 		if sign_script.is_file():
 			text = sign_script.read_text(encoding="utf-8")
@@ -382,10 +401,24 @@ class CiConfigChecker:
 				self.error("scripts/ci/release-sign.sh: must verify XTASK_BIN against XTASK_SHA256 before running it")
 		for script in sorted((self.repo / "scripts" / "ci").glob("*")):
 			relative = script.relative_to(self.repo).as_posix()
-			if not script.is_file() or relative in SIGNING_KEY_SCRIPTS:
+			if not script.is_file():
 				continue
-			if SIGNING_KEY_PATTERN.search(script.read_text(encoding="utf-8", errors="replace")):
+			text = script.read_text(encoding="utf-8", errors="replace")
+			if relative not in SIGNING_KEY_SCRIPTS and SIGNING_KEY_PATTERN.search(text):
 				self.error(f"{relative}: names TAURI_SIGNING_PRIVATE_KEY - only {sorted(SIGNING_KEY_SCRIPTS)} may")
+			if relative not in RPM_KEY_SCRIPTS and RPM_KEY_PATTERN.search(text):
+				self.error(f"{relative}: names RPM_GPG_* variables - only {sorted(RPM_KEY_SCRIPTS)} may")
+
+	def check_rpm_sign_order(self, where: str, lines: list[str]) -> None:
+		"""rpm GPG signing must run, and run before minisign signing: rpmsign rewrites the rpm the .sig covers."""
+		rpm_index = next((index for index, line in enumerate(lines) if RPM_SIGN_SCRIPT.search(line)), None)
+		minisign_index = next((index for index, line in enumerate(lines) if MINISIGN_SCRIPT.search(line)), None)
+		if rpm_index is None:
+			self.error(f"{where}: must run scripts/ci/release-sign-rpm.sh (rpm GPG signature)")
+		if minisign_index is None:
+			self.error(f"{where}: must run scripts/ci/release-sign.sh (minisign signatures)")
+		if rpm_index is not None and minisign_index is not None and rpm_index > minisign_index:
+			self.error(f"{where}: release-sign-rpm.sh must run before release-sign.sh (rpmsign rewrites the rpm the minisign .sig covers)")
 
 	def toolchain_channel(self) -> str | None:
 		toolchain = (self.repo / "rust-toolchain.toml").read_text(encoding="utf-8")

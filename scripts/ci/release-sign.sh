@@ -15,7 +15,9 @@
 #      packaging/updater/updater.pub, override with UPDATER_PUBLIC_KEY for
 #      dry runs with a throwaway key) - a wrong key in the CI variables fails
 #      here instead of shipping unverifiable updates.
-# Checksums are made by the build jobs, before signing (no .sig.sha256).
+# Checksums are made by the build jobs, before signing (no .sig.sha256); the
+# rpm's is remade by release-sign-rpm.sh, which GPG-signs the rpm in the same
+# job before this script runs.
 #
 # Usage: scripts/ci/release-sign.sh <dist-dir>
 set -euo pipefail

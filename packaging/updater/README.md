@@ -139,11 +139,11 @@ Signing and manifest generation are entirely `xtask` (`sign_artifacts.rs`,
 `minisign_sign.rs`, `updater_manifest.rs`); there is no updater plugin and no
 bundler-generated updater artifact
 
-rpm packages are signed with this same updater key (a detached `.sig` the
-in-app updater verifies), not with an rpm GPG key. Fedora 45 enforces rpm
-signatures on `dnf install ./file.rpm`, so release notes keep the
-`--nogpgcheck` guidance until an rpm GPG key is provisioned for the
-`release-signing` environment (`BACKLOG.md`)
+rpm packages carry both signatures: the detached `.sig` from this updater key,
+which the in-app updater verifies, and an embedded rpm GPG signature from the
+release GPG key, which `rpm -K` and `dnf install --setopt=localpkg_gpgcheck=1`
+check. The release notes show how to import and verify that key (see
+`packaging/linux/README.md`, "Verifying the rpm")
 
 ### What the key isolation protects, and what it does not
 
