@@ -445,6 +445,23 @@ impl SystemRunner {
         }
     }
 
+    /// A real bash: on Windows a bare `bash` can resolve to the `System32`
+    /// WSL relay stub, which fails without a default distro.
+    fn bash_program() -> String {
+        if cfg!(windows) {
+            for candidate in [
+                r"C:\Program Files\Git\bin\bash.exe",
+                r"C:\Program Files\Git\usr\bin\bash.exe",
+                r"C:\Program Files (x86)\Git\bin\bash.exe",
+            ] {
+                if std::path::Path::new(candidate).is_file() {
+                    return candidate.to_string();
+                }
+            }
+        }
+        "bash".to_string()
+    }
+
     fn powershell() -> Option<&'static str> {
         ["pwsh", "powershell.exe"]
             .into_iter()
@@ -472,12 +489,13 @@ impl Runner for SystemRunner {
                 if !self.repo_root.join(script).is_file() {
                     return Outcome::Skipped(format!("{script} not found"));
                 }
-                if !Self::tool_exists("bash", &["-c", "exit 0"]) {
+                let bash = Self::bash_program();
+                if !Self::tool_exists(&bash, &["-c", "exit 0"]) {
                     return Outcome::Skipped("bash not found on PATH".into());
                 }
                 let mut full = vec![script];
                 full.extend_from_slice(args);
-                self.spawn("bash", &full)
+                self.spawn(&bash, &full)
             }
             Action::UvPython(script) => {
                 if !Self::tool_exists("uv", &["--version"]) {
