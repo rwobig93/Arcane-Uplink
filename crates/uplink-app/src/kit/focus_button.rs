@@ -1,0 +1,860 @@
+//! Kit component: a button that takes part in Tab / Shift+Tab focus traversal.
+//!
+//! iced 0.14 buttons never report themselves to focus operations, so keyboard focus only reached
+//! text inputs. [`FocusButton`] wraps an iced [`Button`] (layout, drawing and pointer handling
+//! stay the button's own) and adds focus state that `operation::focus_next` and
+//! `focus_previous` visit. While focused, Enter or Space presses it and the palette focus ring is
+//! drawn around it. Focus only arrives through focus operations, so a mouse click never shows the
+//! ring; any pointer press clears it, the same way a text input loses focus.
+//!
+//! [`inert`] wraps content that must not take keyboard input or focus, such as the page under a
+//! modal dialog.
+
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::operation::{Focusable, Outcome, Scrollable, TextInput};
+use iced::advanced::widget::{tree, Id, Operation, Tree};
+use iced::advanced::{mouse, overlay, renderer, Clipboard, Shell, Widget};
+use iced::keyboard::{self, key::Named, Key, Modifiers};
+use iced::widget::button::{self, Button};
+use iced::{
+    touch, Background, Color, Element, Event, Length, Padding, Rectangle, Size, Theme, Vector,
+};
+
+use crate::theme::Palette;
+
+/// Corner radius of the ring when none is set; matches [`Palette::button`].
+pub const DEFAULT_RING_RADIUS: f32 = 8.0;
+
+/// Keyboard focus of one button.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FocusState {
+    focused: bool,
+}
+
+/// What a focused button does with a key press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    /// Publish the press message and capture the key.
+    Press,
+    /// Capture the key without pressing (a held activation key repeating).
+    Swallow,
+    /// Focus was dropped; the key stays available to the owner (Escape also closes dialogs).
+    Blur,
+    Ignore,
+}
+
+impl FocusState {
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Whether the ring is drawn. A disabled button never shows it.
+    pub fn ring_visible(&self, enabled: bool) -> bool {
+        self.focused && enabled
+    }
+
+    pub fn on_key(
+        &mut self,
+        key: &Key,
+        modifiers: Modifiers,
+        repeat: bool,
+        enabled: bool,
+    ) -> KeyAction {
+        if !self.focused || !enabled {
+            return KeyAction::Ignore;
+        }
+        if matches!(key, Key::Named(Named::Escape)) {
+            self.focused = false;
+            return KeyAction::Blur;
+        }
+        let chorded = modifiers.control() || modifiers.alt() || modifiers.logo();
+        if !is_activation_key(key) || chorded {
+            KeyAction::Ignore
+        } else if repeat {
+            KeyAction::Swallow
+        } else {
+            KeyAction::Press
+        }
+    }
+
+    /// Any pointer press clears keyboard focus; returns whether it was focused.
+    pub fn on_pointer_press(&mut self) -> bool {
+        std::mem::take(&mut self.focused)
+    }
+}
+
+impl Focusable for FocusState {
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    fn focus(&mut self) {
+        self.focused = true;
+    }
+
+    fn unfocus(&mut self) {
+        self.focused = false;
+    }
+}
+
+fn is_activation_key(key: &Key) -> bool {
+    match key {
+        Key::Named(named) => matches!(named, Named::Enter | Named::Space),
+        Key::Character(c) => c.as_str() == " ",
+        Key::Unidentified => false,
+    }
+}
+
+/// An iced [`Button`] that keyboard focus can reach. Mirrors the button builder.
+pub struct FocusButton<'a, M, Renderer = iced::Renderer>
+where
+    Renderer: iced::advanced::Renderer,
+{
+    button: Button<'a, M, Theme, Renderer>,
+    on_press: Option<M>,
+    id: Option<Id>,
+    palette: Palette,
+    ring_radius: f32,
+}
+
+/// Shorthand for [`FocusButton::new`].
+pub fn focus_button<'a, M, Renderer>(
+    p: Palette,
+    content: impl Into<Element<'a, M, Theme, Renderer>>,
+) -> FocusButton<'a, M, Renderer>
+where
+    Renderer: iced::advanced::Renderer,
+{
+    FocusButton::new(p, content)
+}
+
+impl<'a, M, Renderer> FocusButton<'a, M, Renderer>
+where
+    Renderer: iced::advanced::Renderer,
+{
+    /// `p` supplies the focus ring colour.
+    pub fn new(p: Palette, content: impl Into<Element<'a, M, Theme, Renderer>>) -> Self {
+        Self {
+            button: Button::new(content),
+            on_press: None,
+            id: None,
+            palette: p,
+            ring_radius: DEFAULT_RING_RADIUS,
+        }
+    }
+
+    pub fn on_press(self, message: M) -> Self
+    where
+        M: Clone,
+    {
+        self.on_press_maybe(Some(message))
+    }
+
+    /// Without a message the button is disabled and focus traversal skips it.
+    pub fn on_press_maybe(mut self, message: Option<M>) -> Self
+    where
+        M: Clone,
+    {
+        self.button = self.button.on_press_maybe(message.clone());
+        self.on_press = message;
+        self
+    }
+
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.button = self.button.width(width);
+        self
+    }
+
+    pub fn height(mut self, height: impl Into<Length>) -> Self {
+        self.button = self.button.height(height);
+        self
+    }
+
+    pub fn padding(mut self, padding: impl Into<Padding>) -> Self {
+        self.button = self.button.padding(padding);
+        self
+    }
+
+    pub fn clip(mut self, clip: bool) -> Self {
+        self.button = self.button.clip(clip);
+        self
+    }
+
+    pub fn style(mut self, style: impl Fn(&Theme, button::Status) -> button::Style + 'a) -> Self {
+        self.button = self.button.style(style);
+        self
+    }
+
+    /// Lets `operation::focus(id)` target this button.
+    pub fn id(mut self, id: impl Into<Id>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Corner radius of the focus ring; match the button's own border radius.
+    pub fn ring_radius(mut self, radius: f32) -> Self {
+        self.ring_radius = radius;
+        self
+    }
+
+    fn enabled(&self) -> bool {
+        self.on_press.is_some()
+    }
+}
+
+impl<'a, M, Renderer> FocusButton<'a, M, Renderer>
+where
+    M: Clone + 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+{
+    fn inner(&self) -> &dyn Widget<M, Theme, Renderer> {
+        &self.button
+    }
+
+    fn inner_mut(&mut self) -> &mut dyn Widget<M, Theme, Renderer> {
+        &mut self.button
+    }
+}
+
+fn is_pointer_press(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(touch::Event::FingerPressed { .. })
+    )
+}
+
+impl<'a, M, Renderer> Widget<M, Theme, Renderer> for FocusButton<'a, M, Renderer>
+where
+    M: Clone + 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<FocusState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(FocusState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(self.inner())]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&[self.inner()]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.inner().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.inner().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.inner_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let state = tree.state.downcast_mut::<FocusState>();
+        if self.enabled() {
+            operation.focusable(self.id.as_ref(), layout.bounds(), state);
+        } else {
+            state.unfocus();
+        }
+        self.inner_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let enabled = self.enabled();
+        let state = tree.state.downcast_mut::<FocusState>();
+        if (!enabled && state.is_focused()) || (is_pointer_press(event) && state.on_pointer_press())
+        {
+            state.unfocus();
+            shell.request_redraw();
+        }
+
+        self.inner_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        if shell.is_event_captured() {
+            return;
+        }
+
+        if let Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        }) = event
+        {
+            let state = tree.state.downcast_mut::<FocusState>();
+            match state.on_key(key, *modifiers, *repeat, enabled) {
+                KeyAction::Press => {
+                    if let Some(message) = &self.on_press {
+                        shell.publish(message.clone());
+                    }
+                    shell.capture_event();
+                }
+                KeyAction::Swallow => shell.capture_event(),
+                KeyAction::Blur => shell.request_redraw(),
+                KeyAction::Ignore => {}
+            }
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.inner().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+        if !tree
+            .state
+            .downcast_ref::<FocusState>()
+            .ring_visible(self.enabled())
+        {
+            return;
+        }
+        // Border only: the ring quad sits above the button, so the palette ring's glow shadow
+        // would tint the button face. The border is drawn inside the bounds, which keeps it clear
+        // of scrollable clipping.
+        let border = (self.palette.focus_ring(self.ring_radius))(theme).border;
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: layout.bounds(),
+                border,
+                ..renderer::Quad::default()
+            },
+            Background::Color(Color::TRANSPARENT),
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.inner()
+            .mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
+        self.inner_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, M, Renderer> From<FocusButton<'a, M, Renderer>> for Element<'a, M, Theme, Renderer>
+where
+    M: Clone + 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+{
+    fn from(button: FocusButton<'a, M, Renderer>) -> Self {
+        Element::new(button)
+    }
+}
+
+/// Wraps `content` so it takes no keyboard input and no keyboard focus: key and input-method
+/// events are not delivered to it, and focus operations unfocus its widgets instead of visiting
+/// them. Every other event and operation passes through.
+pub fn inert<'a, M, Th, Renderer>(
+    content: impl Into<Element<'a, M, Th, Renderer>>,
+) -> Element<'a, M, Th, Renderer>
+where
+    M: 'a,
+    Th: 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+{
+    Element::new(Inert {
+        content: content.into(),
+    })
+}
+
+struct Inert<'a, M, Th, Renderer> {
+    content: Element<'a, M, Th, Renderer>,
+}
+
+impl<M, Th, Renderer> Widget<M, Th, Renderer> for Inert<'_, M, Th, Renderer>
+where
+    Renderer: iced::advanced::Renderer,
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            &mut WithoutFocus(operation),
+        );
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        if matches!(event, Event::Keyboard(_) | Event::InputMethod(_)) {
+            return;
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Th,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Th, Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+/// Forwards an operation, except that focusable widgets are unfocused rather than offered to it.
+struct WithoutFocus<'o>(&'o mut dyn Operation);
+
+impl Operation for WithoutFocus<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        self.0
+            .traverse(&mut |operation| operate(&mut WithoutFocus(operation)));
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        self.0.container(id, bounds);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn Scrollable,
+    ) {
+        self.0
+            .scrollable(id, bounds, content_bounds, translation, state);
+    }
+
+    fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+        state.unfocus();
+    }
+
+    fn text_input(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn TextInput) {
+        self.0.text_input(id, bounds, state);
+    }
+
+    fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.0.text(id, bounds, text);
+    }
+
+    fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        self.0.custom(id, bounds, state);
+    }
+
+    fn finish(&self) -> Outcome<()> {
+        self.0.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::clipboard;
+    use iced::advanced::widget::operation::focusable;
+    use iced::keyboard::key::{NativeCode, Physical};
+    use iced::keyboard::Location;
+    use iced::widget::{column, text_input};
+
+    type TestElement<'a> = Element<'a, &'static str, Theme, ()>;
+
+    fn palette() -> Palette {
+        Palette::default()
+    }
+
+    fn key(key: Key, repeat: bool) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat,
+        })
+    }
+
+    fn enter() -> Event {
+        key(Key::Named(Named::Enter), false)
+    }
+
+    fn named(id: &'static str, message: Option<&'static str>) -> TestElement<'static> {
+        focus_button(palette(), iced::widget::text(id))
+            .id(id)
+            .on_press_maybe(message)
+            .into()
+    }
+
+    /// A widget tree laid out with the null renderer, driven the way the runtime drives it.
+    struct Harness<'a> {
+        root: TestElement<'a>,
+        tree: Tree,
+        node: layout::Node,
+    }
+
+    impl<'a> Harness<'a> {
+        fn new(root: TestElement<'a>) -> Self {
+            let mut root = root;
+            let mut tree = Tree::new(&root);
+            let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0));
+            let node = root.as_widget_mut().layout(&mut tree, &(), &limits);
+            Self { root, tree, node }
+        }
+
+        fn run(&mut self, operation: impl Operation + 'static) {
+            let mut current: Box<dyn Operation> = Box::new(operation);
+            loop {
+                self.root.as_widget_mut().operate(
+                    &mut self.tree,
+                    Layout::new(&self.node),
+                    &(),
+                    current.as_mut(),
+                );
+                match current.finish() {
+                    Outcome::Chain(next) => current = next,
+                    Outcome::None | Outcome::Some(()) => break,
+                }
+            }
+        }
+
+        fn tab(&mut self) {
+            self.run(focusable::focus_next::<()>());
+        }
+
+        fn shift_tab(&mut self) {
+            self.run(focusable::focus_previous::<()>());
+        }
+
+        /// Ids of the focused widgets, in tree order.
+        fn focused(&mut self) -> Vec<String> {
+            struct Collect(Vec<String>);
+            impl Operation for Collect {
+                fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                    operate(self);
+                }
+                fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+                    if state.is_focused() {
+                        self.0.push(format!("{:?}", id));
+                    }
+                }
+            }
+            let mut collect = Collect(Vec::new());
+            self.root.as_widget_mut().operate(
+                &mut self.tree,
+                Layout::new(&self.node),
+                &(),
+                &mut collect,
+            );
+            collect.0
+        }
+
+        fn send(&mut self, event: Event) -> Vec<&'static str> {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            self.root.as_widget_mut().update(
+                &mut self.tree,
+                &event,
+                Layout::new(&self.node),
+                mouse::Cursor::Unavailable,
+                &(),
+                &mut clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(Size::new(400.0, 400.0)),
+            );
+            messages
+        }
+    }
+
+    fn id_text(id: &'static str) -> String {
+        format!("{:?}", Some(&Id::from(id)))
+    }
+
+    #[test]
+    fn enter_and_space_press_only_while_focused() {
+        let mut state = FocusState::default();
+        let none = Modifiers::empty();
+        let enter = Key::Named(Named::Enter);
+        let space = Key::Named(Named::Space);
+        assert_eq!(state.on_key(&enter, none, false, true), KeyAction::Ignore);
+        state.focus();
+        assert_eq!(state.on_key(&enter, none, false, true), KeyAction::Press);
+        assert_eq!(state.on_key(&space, none, false, true), KeyAction::Press);
+        assert_eq!(
+            state.on_key(&Key::Character(" ".into()), none, false, true),
+            KeyAction::Press
+        );
+        assert_eq!(state.on_key(&enter, none, true, true), KeyAction::Swallow);
+        assert_eq!(
+            state.on_key(&enter, Modifiers::CTRL, false, true),
+            KeyAction::Ignore
+        );
+        assert_eq!(
+            state.on_key(&Key::Named(Named::Tab), none, false, true),
+            KeyAction::Ignore
+        );
+    }
+
+    #[test]
+    fn escape_blurs_without_claiming_the_key() {
+        let mut state = FocusState::default();
+        state.focus();
+        assert_eq!(
+            state.on_key(&Key::Named(Named::Escape), Modifiers::empty(), false, true),
+            KeyAction::Blur
+        );
+        assert!(!state.is_focused());
+    }
+
+    #[test]
+    fn disabled_buttons_neither_press_nor_show_the_ring() {
+        let mut state = FocusState::default();
+        state.focus();
+        assert!(!state.ring_visible(false));
+        assert_eq!(
+            state.on_key(&Key::Named(Named::Enter), Modifiers::empty(), false, false),
+            KeyAction::Ignore
+        );
+        assert!(state.ring_visible(true));
+    }
+
+    #[test]
+    fn a_pointer_press_clears_focus_and_never_sets_it() {
+        let mut state = FocusState::default();
+        assert!(!state.on_pointer_press());
+        assert!(!state.ring_visible(true));
+        state.focus();
+        assert!(state.on_pointer_press());
+        assert!(!state.ring_visible(true));
+    }
+
+    #[test]
+    fn tab_walks_buttons_and_inputs_in_tree_order_skipping_disabled() {
+        let root: TestElement<'_> = column![
+            named("first", Some("first")),
+            text_input("", "").id("input").on_input(|_| "typed"),
+            named("disabled", None),
+            named("last", Some("last")),
+        ]
+        .into();
+        let mut ui = Harness::new(root);
+        assert!(ui.focused().is_empty());
+        ui.tab();
+        assert_eq!(ui.focused(), vec![id_text("first")]);
+        ui.tab();
+        assert_eq!(ui.focused(), vec![id_text("input")]);
+        ui.tab();
+        assert_eq!(ui.focused(), vec![id_text("last")]);
+        ui.shift_tab();
+        assert_eq!(ui.focused(), vec![id_text("input")]);
+    }
+
+    #[test]
+    fn focused_button_presses_on_enter_and_a_click_clears_it() {
+        let root: TestElement<'_> = column![named("a", Some("a")), named("b", Some("b"))].into();
+        let mut ui = Harness::new(root);
+        assert!(ui.send(enter()).is_empty(), "nothing focused yet");
+        ui.tab();
+        ui.tab();
+        assert_eq!(ui.send(enter()), vec!["b"]);
+        assert_eq!(ui.send(key(Key::Named(Named::Space), false)), vec!["b"]);
+        assert!(ui.send(key(Key::Named(Named::Space), true)).is_empty());
+        ui.send(Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        )));
+        assert!(ui.focused().is_empty());
+        assert!(ui.send(enter()).is_empty());
+    }
+
+    #[test]
+    fn inert_content_is_skipped_by_focus_and_keys() {
+        let root: TestElement<'_> = column![
+            inert(column![named("under", Some("under"))]),
+            named("dialog", Some("dialog")),
+        ]
+        .into();
+        let mut ui = Harness::new(root);
+        ui.tab();
+        assert_eq!(ui.focused(), vec![id_text("dialog")]);
+        assert_eq!(ui.send(enter()), vec!["dialog"]);
+    }
+
+    #[test]
+    fn inert_unfocuses_content_that_was_focused_before() {
+        let mut under = Harness::new(column![named("under", Some("under"))].into());
+        under.tab();
+        let tree = std::mem::replace(&mut under.tree, Tree::empty());
+        let root: TestElement<'_> = inert(column![named("under", Some("under"))]);
+        let mut ui = Harness::new(root);
+        // Reuse the focused state, as the runtime does when the page gains a modal on top.
+        ui.tree.children[0] = tree;
+        assert!(ui.send(enter()).is_empty());
+        ui.tab();
+        assert!(ui.focused().is_empty());
+    }
+}

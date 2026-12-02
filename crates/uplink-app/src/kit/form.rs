@@ -1,9 +1,10 @@
 //! Small form building blocks shared by editors and list views: fields, inputs, switches, cards
 //! and buttons.
 
-use iced::widget::{button, column, container, row, space, text, text_input, toggler};
+use iced::widget::{column, container, row, space, text, text_input, toggler};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 
+use crate::kit::focus_button::focus_button;
 use crate::kit::tooltip::Tooltip;
 use crate::theme::color::with_alpha;
 use crate::theme::{ButtonKind, Palette};
@@ -110,7 +111,7 @@ pub fn chip<'a, M: Clone + 'a>(
     } else {
         ButtonKind::Ghost
     };
-    button(text(label.into()).size(12))
+    focus_button(p, text(label.into()).size(12))
         .padding([3, 10])
         .style(p.button(kind))
         .on_press(message)
@@ -123,7 +124,7 @@ pub fn action_button<'a, M: Clone + 'a>(
     kind: ButtonKind,
     message: Option<M>,
 ) -> Element<'a, M> {
-    button(text(label.into()).size(13))
+    focus_button(p, text(label.into()).size(13))
         .padding([6, 12])
         .style(p.button(kind))
         .on_press_maybe(message)
@@ -136,7 +137,7 @@ pub fn small_button<'a, M: Clone + 'a>(
     kind: ButtonKind,
     message: Option<M>,
 ) -> Element<'a, M> {
-    button(text(label.into()).size(12))
+    focus_button(p, text(label.into()).size(12))
         .padding([3, 10])
         .style(p.button(kind))
         .on_press_maybe(message)

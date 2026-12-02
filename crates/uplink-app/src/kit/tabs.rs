@@ -1,14 +1,15 @@
 //! Tab strip with an eased underline indicator.
 //!
 //! Tabs have a uniform width so the indicator can sit at a fractional index while it slides.
-//! iced buttons are not Tab-focusable, so keyboard use goes through [`TabsState::navigate`],
-//! which the owner feeds from a key subscription.
+//! Tabs are focus buttons, so Tab / Shift+Tab reach them and Enter or Space selects; arrow, Home
+//! and End keys go through [`TabsState::navigate`], which the owner feeds from a key subscription.
 
 use iced::keyboard::key::Named;
 use iced::keyboard::Key;
 use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 
+use crate::kit::focus_button::focus_button;
 use crate::motion::{Animate, Animated, Easing, MotionClock, MotionDuration};
 use crate::theme::color::{lerp_color, with_alpha};
 use crate::theme::Palette;
@@ -136,7 +137,8 @@ impl<'a, M: Clone + 'a> Tabs<'a, M> {
             } else {
                 lerp_color(p.text_secondary, p.accent, weight)
             };
-            let mut tab = button(
+            let tab = focus_button(
+                p,
                 text(item.label.clone())
                     .size(14)
                     .width(Length::Fill)
@@ -148,6 +150,7 @@ impl<'a, M: Clone + 'a> Tabs<'a, M> {
             .width(self.tab_width)
             .height(TAB_HEIGHT)
             .padding([0, 4])
+            .ring_radius(6.0)
             .style(move |_: &Theme, status| button::Style {
                 background: Some(Background::Color(with_alpha(
                     p.accent,
@@ -163,10 +166,8 @@ impl<'a, M: Clone + 'a> Tabs<'a, M> {
                     ..Default::default()
                 },
                 ..Default::default()
-            });
-            if !item.disabled {
-                tab = tab.on_press((self.on_select)(i));
-            }
+            })
+            .on_press_maybe((!item.disabled).then(|| (self.on_select)(i)));
             tabs = tabs.push(tab);
         }
         let indicator = row![

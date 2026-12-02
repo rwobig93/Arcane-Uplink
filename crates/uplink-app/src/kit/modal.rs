@@ -1,13 +1,16 @@
 //! Dialog over a dimming scrim, layered on top of the page it blocks.
 //!
-//! The scrim swallows pointer input meant for the page. Escape is delivered by the owner (see
-//! [`is_escape`]) because iced widgets receive keys only through subscriptions or focus.
+//! The scrim swallows pointer input meant for the page, and the page is inert while the dialog is
+//! open: it gets no key presses and Tab / Shift+Tab only cycle through the dialog. Escape is
+//! delivered by the owner (see [`is_escape`]) because iced widgets receive keys only through
+//! subscriptions or focus.
 
 use iced::keyboard::key::Named;
 use iced::keyboard::Key;
 use iced::widget::{button, column, container, mouse_area, opaque, row, space, stack, text};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 
+use crate::kit::focus_button::{focus_button, inert};
 use crate::theme::color::with_alpha;
 use crate::theme::style::glow_shadow;
 use crate::theme::Palette;
@@ -94,8 +97,9 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
             header = header.push(space().width(Length::Fill));
             if let Some(close) = self.dismiss_message(DismissSource::CloseButton) {
                 header = header.push(
-                    button(text("\u{00d7}").size(18).color(p.text_secondary))
+                    focus_button(p, text("\u{00d7}").size(18).color(p.text_secondary))
                         .padding([0, 8])
+                        .ring_radius(6.0)
                         .on_press(close)
                         .style(move |_: &Theme, status| button::Style {
                             background: Some(Background::Color(with_alpha(
@@ -146,7 +150,7 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
         if let Some(close) = scrim_close {
             scrim = scrim.on_press(close);
         }
-        stack![self.base, opaque(scrim)].into()
+        stack![inert(self.base), opaque(scrim)].into()
     }
 }
 

@@ -3,14 +3,16 @@
 
 use std::time::{Duration, Instant};
 
-use iced::widget::{button, column, container, row, scrollable, space, text, toggler};
-use iced::{keyboard, theme, Alignment, Element, Font, Length, Subscription, Theme};
+use iced::widget::{column, container, row, scrollable, space, text, toggler};
+use iced::{keyboard, theme, Alignment, Element, Font, Length, Subscription, Task, Theme};
 
 use uplink_app::kit::badge::{Badge, Tone};
 use uplink_app::kit::combobox::{Combobox, ComboboxMessage, ComboboxState};
 use uplink_app::kit::context_menu::{ContextMenu, MenuItem, MenuKey, MenuMessage};
 use uplink_app::kit::disclosure::Disclosure;
 use uplink_app::kit::empty_state::EmptyState;
+use uplink_app::kit::focus_button::focus_button;
+use uplink_app::kit::form;
 use uplink_app::kit::icon::Icon;
 use uplink_app::kit::last_updated::{self, LastUpdated};
 use uplink_app::kit::modal::{self, DismissSource, Modal};
@@ -47,6 +49,9 @@ enum Message {
     Theme(String),
     ReducedMotion(bool),
     Tab(usize),
+    FocusMove(bool),
+    FocusInput(String),
+    FocusPressed(&'static str),
     Key(keyboard::Key),
     ToggleDisclosure,
     OpenModal(bool),
@@ -70,6 +75,8 @@ struct Gallery {
     menu: ContextMenu<&'static str>,
     menu_hovered: Option<usize>,
     menu_picked: Option<&'static str>,
+    focus_input: String,
+    focus_pressed: Option<&'static str>,
 }
 
 impl Gallery {
@@ -105,6 +112,8 @@ impl Gallery {
             menu: sample_menu(),
             menu_hovered: None,
             menu_picked: None,
+            focus_input: String::new(),
+            focus_pressed: None,
         }
     }
 
@@ -140,7 +149,7 @@ impl Gallery {
         ])
     }
 
-    fn update(&mut self, message: Message) {
+    fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Frame(now) => {
                 self.clock.tick(now);
@@ -186,14 +195,19 @@ impl Gallery {
             }
             Message::Toasts(message) => self.toasts.update(message, &self.clock),
             Message::Combo(message) => self.combo.update(message),
+            Message::FocusMove(true) => return iced::widget::operation::focus_previous(),
+            Message::FocusMove(false) => return iced::widget::operation::focus_next(),
+            Message::FocusInput(value) => self.focus_input = value,
+            Message::FocusPressed(label) => self.focus_pressed = Some(label),
         }
+        Task::none()
     }
 
     fn view(&self) -> Element<'_, Message> {
         let p = self.palette();
         let clock = &self.clock;
         let ghost = |label: &'static str, message: Message| {
-            button(text(label).size(13))
+            focus_button(p, text(label).size(13))
                 .padding([6, 12])
                 .on_press(message)
                 .style(p.button(ButtonKind::Ghost))
@@ -204,7 +218,7 @@ impl Gallery {
             .align_y(Alignment::Center);
         for spec in self.theme.registry().all() {
             themes = themes.push(
-                button(text(spec.name.clone()).size(13))
+                focus_button(p, text(spec.name.clone()).size(13))
                     .padding([6, 12])
                     .on_press(Message::Theme(spec.id.clone()))
                     .style(p.button(if spec.id == self.theme.id() {
@@ -325,6 +339,51 @@ impl Gallery {
         ]
         .spacing(20);
 
+        let keyboard_focus = column![
+            row![
+                form::action_button(
+                    p,
+                    "Save",
+                    ButtonKind::Primary,
+                    Some(Message::FocusPressed("Save"))
+                ),
+                form::input(
+                    p,
+                    "Type, then Tab on",
+                    &self.focus_input,
+                    Message::FocusInput
+                )
+                .width(220),
+                form::action_button(p, "Disabled", ButtonKind::Ghost, None::<Message>),
+                form::small_button(
+                    p,
+                    "Small",
+                    ButtonKind::Ghost,
+                    Some(Message::FocusPressed("Small"))
+                ),
+                form::chip(p, "Chip", false, Message::FocusPressed("Chip")),
+                form::action_button(
+                    p,
+                    "Delete",
+                    ButtonKind::Danger,
+                    Some(Message::FocusPressed("Delete"))
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(match self.focus_pressed {
+                Some(label) => format!("Pressed: {label}"),
+                None => "Tab and Shift+Tab move focus through buttons and inputs, skipping \
+                         disabled ones. Enter or Space presses the focused button; a mouse click \
+                         never shows the ring."
+                    .to_owned(),
+            })
+            .size(12)
+            .color(p.text_muted),
+        ]
+        .spacing(10)
+        .into();
+
         let page = column![
             themes,
             section(p, intensity, "Context menu", context_menu.into()),
@@ -371,9 +430,10 @@ impl Gallery {
                 "Empty state",
                 EmptyState::new("No data yet")
                     .description("Samples appear here once the agent reports.")
-                    .action(ghost("Retry", Message::Toast(Tone::Info)))
+                    .action_button("Retry", ButtonKind::Ghost, Message::Toast(Tone::Info))
                     .view(p)
             ),
+            section(p, intensity, "Keyboard focus", keyboard_focus),
             section(p, intensity, "Last updated", freshness.into()),
             section(p, intensity, "Modal, toast, tooltip", actions.into()),
         ]
@@ -395,12 +455,12 @@ impl Gallery {
             )
             .title(if dismissible { "Dismissible" } else { "Locked" })
             .dismissible(dismissible)
-            .footer(
-                button(text("Done").size(13))
-                    .padding([6, 14])
-                    .on_press(Message::CloseModal)
-                    .style(p.button(ButtonKind::Primary)),
-            )
+            .footer(form::action_button(
+                p,
+                "Done",
+                ButtonKind::Primary,
+                Some(Message::CloseModal),
+            ))
             .view(p),
             None => base,
         };
@@ -439,10 +499,15 @@ fn section<'a>(
 
 fn key_pressed(
     event: iced::Event,
-    _status: iced::event::Status,
+    status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Message> {
     match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            modifiers,
+            ..
+        }) if status == iced::event::Status::Ignored => Some(Message::FocusMove(modifiers.shift())),
         iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => Some(Message::Key(key)),
         _ => None,
     }
