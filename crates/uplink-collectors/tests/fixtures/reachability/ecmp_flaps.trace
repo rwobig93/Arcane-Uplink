@@ -117,7 +117,7 @@ hop 4 * 0/3
 hop 5 192.0.2.65 3/3
 hop 6 203.0.113.10 3/3
 expect PathChanged
-expect summary path changed
+expect summary now takes a different route
 expect summary first at hop 3
 
 # Route B is the new baseline; its own ECMP variance is tolerated.

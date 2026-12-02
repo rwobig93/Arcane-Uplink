@@ -25,7 +25,7 @@ hop 3 * 0/3
 hop 4 * 0/3
 expect EndpointDown hop=1 addr=-
 expect HopFailure hop=1
-expect summary loss begins at hop 1 (no reply)
+expect summary the problem starts at hop 1 (no reply)
 expect state=Down
 
 run ping=0/10
