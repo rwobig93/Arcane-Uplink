@@ -1,0 +1,189 @@
+use std::net::Ipv4Addr;
+
+use tokio::runtime::Runtime;
+use uplink_proto::reachability::{ReachabilityEvent, Target, TargetState};
+
+use super::model::runs_history::test_support::{hop, run};
+use super::*;
+fn state() -> (Runtime, AppCtx, State) {
+    let runtime = Runtime::new().expect("runtime");
+    let ctx = AppCtx::detached(runtime.handle().clone());
+    let state = State::new(&ctx);
+    (runtime, ctx, state)
+}
+
+fn status(id: &str, run: Option<ProbeRun>) -> TargetStatus {
+    TargetStatus {
+        target: Target::new(id, "1.1.1.1"),
+        state: TargetState::Up,
+        consecutive_failures: 0,
+        last_run: run,
+    }
+}
+
+fn ip(last: u8) -> Option<IpAddr> {
+    Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)))
+}
+
+fn run_for(id: &str, started: i64, hops: Vec<HopStat>) -> ProbeRun {
+    ProbeRun {
+        target_id: id.into(),
+        ..run(started, 0.0, hops)
+    }
+}
+
+#[test]
+fn the_first_target_is_selected_and_its_last_run_seeds_the_path() {
+    let (_rt, mut ctx, mut state) = state();
+    let seeded = run_for("a", 1, vec![hop(1, ip(1), 0.0, Some(2.0))]);
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", Some(seeded)), status("b", None)])),
+        &mut ctx,
+    );
+    assert_eq!(state.selected.as_deref(), Some("a"));
+    assert_eq!(state.hop_rows.len(), 1);
+    assert_eq!(state.path_graph.layout().nodes.len(), 2);
+    assert_eq!(state.hop_choices.len(), 1);
+}
+
+#[test]
+fn rolling_hops_replace_the_seed_and_stale_replies_are_dropped() {
+    let (_rt, mut ctx, mut state) = state();
+    let seeded = run_for("a", 1, vec![hop(1, ip(1), 0.0, Some(2.0))]);
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", Some(seeded)), status("b", None)])),
+        &mut ctx,
+    );
+    let rolling = vec![
+        hop(1, ip(1), 0.0, Some(2.0)),
+        hop(2, ip(2), 60.0, Some(9.0)),
+    ];
+    let _ = state.update(
+        Message::RollingHopsLoaded("b".into(), Ok(rolling.clone())),
+        &mut ctx,
+    );
+    assert_eq!(
+        state.hop_rows.len(),
+        1,
+        "a reply for another target is ignored"
+    );
+    let _ = state.update(
+        Message::RollingHopsLoaded("a".into(), Ok(rolling)),
+        &mut ctx,
+    );
+    assert_eq!(state.hop_rows.len(), 2);
+    assert!(state.path_graph.has_danger_edges());
+}
+
+#[test]
+fn a_blamed_hop_from_the_incident_context_is_highlighted() {
+    let (_rt, mut ctx, mut state) = state();
+    let seeded = run_for("a", 1, vec![hop(1, ip(1), 0.0, Some(2.0))]);
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", Some(seeded))])),
+        &mut ctx,
+    );
+    let record = ReachabilityEventRecord {
+        event: ReachabilityEvent::HopFailure {
+            target_id: "a".into(),
+            hop: uplink_proto::reachability::HopRef {
+                ttl: 1,
+                address: ip(1),
+                enrichment: None,
+            },
+            consecutive_failures: 3,
+            ts_unix_ms: 5,
+        },
+        summary: "hop 1 failing".into(),
+    };
+    let _ = state.update(
+        Message::ContextLoaded("a".into(), Ok(vec![record])),
+        &mut ctx,
+    );
+    assert!(state.hop_rows[0].blamed);
+}
+
+#[test]
+fn a_new_target_editor_saves_and_closes() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(Message::AddTarget, &mut ctx);
+    let _ = state.update(Message::Editor(TargetEdit::Name("CF".into())), &mut ctx);
+    let _ = state.update(
+        Message::Editor(TargetEdit::Host("1.1.1.1".into())),
+        &mut ctx,
+    );
+    let _ = state.update(Message::SaveTarget, &mut ctx);
+    assert!(state.editor.as_ref().unwrap().is_saving());
+    let _ = state.update(Message::Escape, &mut ctx);
+    assert!(state.editor.is_some(), "a saving editor ignores Escape");
+    let _ = state.update(Message::TargetSaved(Ok(())), &mut ctx);
+    assert!(state.editor.is_none());
+}
+
+#[test]
+fn a_refused_save_keeps_the_editor_with_the_agent_message() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(Message::AddTarget, &mut ctx);
+    let _ = state.update(
+        Message::TargetSaved(Err(Failure::rejected(
+            "BadRequest",
+            "ping_count 500 is out of range 1..=60",
+        ))),
+        &mut ctx,
+    );
+    let editor = state.editor.as_ref().expect("stays open");
+    assert!(editor.error().is_some());
+    assert!(!editor.is_saving());
+}
+
+#[test]
+fn a_live_run_updates_the_status_card_and_the_selected_path() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", None)])),
+        &mut ctx,
+    );
+    assert!(state.hop_rows.is_empty());
+    let live = run_for("a", 10, vec![hop(1, ip(1), 0.0, Some(2.0))]);
+    let _ = state.on_run(live, &mut ctx);
+    assert_eq!(state.hop_rows.len(), 1);
+    assert!(state.target("a").unwrap().last_run.is_some());
+}
+
+#[test]
+fn stale_history_replies_are_dropped() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", None)])),
+        &mut ctx,
+    );
+    let stale = HistoryQueryKey {
+        target_id: "a".into(),
+        range: TimeRangePreset::SevenDays,
+    };
+    let _ = state.update(Message::LatencyLoaded(stale, Ok(vec![])), &mut ctx);
+    assert!(matches!(state.latency, Loadable::Idle));
+    let current = state.history_key().unwrap();
+    let _ = state.update(Message::LatencyLoaded(current, Ok(vec![])), &mut ctx);
+    assert!(matches!(state.latency, Loadable::Ready(_)));
+}
+
+#[test]
+fn a_report_failure_is_shown_next_to_its_row() {
+    let (_rt, mut ctx, mut state) = state();
+    let key = EventKey {
+        kind: uplink_proto::reachability::ReachabilityEventKind::EndpointDown,
+        target_id: "a".into(),
+        ts_unix_ms: 1,
+    };
+    state.report_busy = Some((key.clone(), ReportFormat::Pdf));
+    let _ = state.update(
+        Message::ReportSaved(key.clone(), Err(Failure::NotConnected)),
+        &mut ctx,
+    );
+    assert!(state.report_busy.is_none());
+    assert_eq!(
+        state.report_errors.get(&key).map(String::as_str),
+        Some(Failure::NotConnected.message().as_str())
+    );
+}

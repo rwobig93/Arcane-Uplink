@@ -78,6 +78,11 @@ impl<T: Clone + PartialEq, E> FormDraft<T, E> {
         self.error = Some(error);
     }
 
+    /// Drops the error shown for the last failed save, for when the user edits the draft.
+    pub fn clear_error(&mut self) {
+        self.error = None;
+    }
+
     /// Drops the edits and any error; a save already in flight is unaffected.
     pub fn revert(&mut self) {
         self.draft = self.saved.clone();
@@ -178,6 +183,16 @@ mod tests {
         assert_eq!(form.draft(), "b");
         assert_eq!(form.saved(), "a");
         assert_eq!(form.status(), DraftStatus::Failed(&"denied"));
+    }
+
+    #[test]
+    fn clearing_the_error_keeps_the_draft() {
+        let mut form = edited("a", "b");
+        form.on_failed("denied");
+        form.clear_error();
+        assert_eq!(form.error(), None);
+        assert_eq!(form.draft(), "b");
+        assert_eq!(form.status(), DraftStatus::Dirty);
     }
 
     #[test]

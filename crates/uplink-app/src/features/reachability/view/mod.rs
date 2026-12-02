@@ -77,7 +77,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
         )
         .title(title)
         .footer(editor.footer(p, Message::SaveTarget, Message::CloseEditor))
-        .dismissible(!editor.saving)
+        .dismissible(!editor.is_saving())
         .max_width(640.0)
         .view(p);
     }

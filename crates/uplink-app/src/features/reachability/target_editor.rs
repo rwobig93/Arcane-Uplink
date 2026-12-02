@@ -20,6 +20,7 @@ use super::model::target_form::{ProtocolKind, TargetField, TargetFormValues};
 use crate::kit::form::{
     action_button, caption, error_slot, error_text, field, input, muted_text, switch, warning_text,
 };
+use crate::kit::form_draft::FormDraft;
 use crate::theme::color::with_alpha;
 use crate::theme::{ButtonKind, Palette};
 
@@ -88,21 +89,19 @@ impl fmt::Display for RecordChoice {
 }
 
 pub struct TargetEditor {
-    pub values: TargetFormValues,
+    form: FormDraft<TargetFormValues, Failure>,
     conditions: text_editor::Content,
     touched: HashSet<TargetField>,
     check_touched: HashSet<CheckField>,
     show_all: bool,
-    pub saving: bool,
-    pub error: Option<Failure>,
 }
 
 impl fmt::Debug for TargetEditor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TargetEditor")
-            .field("values", &self.values)
-            .field("saving", &self.saving)
-            .field("error", &self.error)
+            .field("values", self.form.draft())
+            .field("saving", &self.form.is_saving())
+            .field("error", &self.form.error())
             .finish_non_exhaustive()
     }
 }
@@ -119,21 +118,32 @@ impl TargetEditor {
     fn from_values(values: TargetFormValues) -> Self {
         Self {
             conditions: text_editor::Content::with_text(&values.check.conditions),
-            values,
+            form: FormDraft::new(values),
             touched: HashSet::new(),
             check_touched: HashSet::new(),
             show_all: false,
-            saving: false,
-            error: None,
         }
     }
 
+    pub fn error(&self) -> Option<&Failure> {
+        self.form.error()
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.form.is_saving()
+    }
+
+    /// Ends the in-flight save and keeps the draft so the user can retry.
+    pub fn on_failed(&mut self, failure: Failure) {
+        self.form.on_failed(failure);
+    }
+
     pub fn is_new(&self) -> bool {
-        self.values.is_new()
+        self.form.draft().is_new()
     }
 
     pub fn apply(&mut self, edit: TargetEdit) {
-        let v = &mut self.values;
+        let v = self.form.draft_mut();
         let touched = match edit {
             TargetEdit::Name(s) => {
                 v.name = s;
@@ -240,7 +250,7 @@ impl TargetEditor {
         if let Some(field) = touched {
             self.touched.insert(field);
         }
-        self.error = None;
+        self.form.clear_error();
     }
 
     /// Form-level refusal that no single field owns.
@@ -250,17 +260,15 @@ impl TargetEditor {
 
     /// The target to save, or `None` with every error revealed.
     pub fn submit(&mut self, modes: Option<&ProbeModes>, configured: usize) -> Option<Target> {
-        if self.saving {
+        if self.form.is_saving() {
             return None;
         }
-        let errors = self.values.validate(modes);
+        let errors = self.form.draft().validate(modes);
         if !errors.is_empty() || self.capacity_error(configured).is_some() {
             self.show_all = true;
             return None;
         }
-        self.saving = true;
-        self.error = None;
-        Some(self.values.to_target())
+        Some(self.form.begin_save().to_target())
     }
 
     fn shown(&self, errors: &FieldErrors<TargetField>, field: TargetField) -> Option<String> {
@@ -282,7 +290,7 @@ impl TargetEditor {
         degraded_reason: Option<&str>,
         configured: usize,
     ) -> Element<'a, TargetEdit> {
-        let v = &self.values;
+        let v = self.form.draft();
         let errors = v.validate(modes);
         let mut body = column![].spacing(12).width(Length::Fill);
 
@@ -435,7 +443,7 @@ impl TargetEditor {
         if let Some(message) = self.capacity_error(configured) {
             body = body.push(error_text(p, message));
         }
-        if let Some(failure) = &self.error {
+        if let Some(failure) = self.form.error() {
             body = body.push(error_text(p, failure.message()));
         }
 
@@ -462,7 +470,7 @@ impl TargetEditor {
     }
 
     fn check_section<'a>(&'a self, p: Palette) -> Element<'a, TargetEdit> {
-        let check = &self.values.check;
+        let check = &self.form.draft().check;
         let errors = check.validate();
         let kinds = pick_list(CheckKindId::ALL, Some(check.kind), TargetEdit::CheckKind)
             .text_size(13)
@@ -611,20 +619,24 @@ impl TargetEditor {
     }
 
     pub fn footer<'a, M: Clone + 'a>(&self, p: Palette, save: M, cancel: M) -> Element<'a, M> {
-        let label = if self.saving { "Saving..." } else { "Save" };
+        let label = if self.form.is_saving() {
+            "Saving..."
+        } else {
+            "Save"
+        };
         row![
             iced::widget::space().width(Length::Fill),
             action_button(
                 p,
                 "Cancel",
                 ButtonKind::Ghost,
-                (!self.saving).then_some(cancel)
+                (!self.form.is_saving()).then_some(cancel)
             ),
             action_button(
                 p,
                 label,
                 ButtonKind::Primary,
-                (!self.saving).then_some(save)
+                (!self.form.is_saving()).then_some(save)
             ),
         ]
         .spacing(8)
@@ -692,16 +704,16 @@ mod tests {
     #[test]
     fn errors_show_only_for_edited_fields_until_a_save_is_attempted() {
         let mut editor = TargetEditor::blank();
-        let errors = editor.values.validate(None);
+        let errors = editor.form.draft().validate(None);
         assert!(errors.get(TargetField::Name).is_some());
         assert!(editor.shown(&errors, TargetField::Name).is_none());
 
         editor.apply(TargetEdit::Host("bad host!".into()));
-        let errors = editor.values.validate(None);
+        let errors = editor.form.draft().validate(None);
         assert!(editor.shown(&errors, TargetField::Host).is_some());
 
         assert!(editor.submit(None, 0).is_none());
-        assert!(!editor.saving);
+        assert!(!editor.is_saving());
         assert!(editor.shown(&errors, TargetField::Name).is_some());
     }
 
@@ -728,7 +740,7 @@ mod tests {
         editor.apply(TargetEdit::Host("1.1.1.1".into()));
         let target = editor.submit(None, 0).expect("valid");
         assert_eq!(target.host, "1.1.1.1");
-        assert!(editor.saving);
+        assert!(editor.is_saving());
         assert!(editor.submit(None, 0).is_none(), "no double submit");
     }
 
@@ -740,7 +752,7 @@ mod tests {
         let cap = ProbeBounds::DEFAULT.max_targets;
         assert!(editor.submit(None, cap).is_none());
 
-        let existing = editor.values.to_target();
+        let existing = editor.form.draft().to_target();
         let mut edit = TargetEditor::edit(&existing);
         assert!(edit.submit(None, cap).is_some());
     }
@@ -750,6 +762,6 @@ mod tests {
         let mut editor = TargetEditor::blank();
         editor.apply(TargetEdit::CheckKind(CheckKindId::TcpPort));
         assert_eq!(editor.conditions.text(), "[CONNECTED] == true");
-        assert_eq!(editor.values.check.conditions, "[CONNECTED] == true");
+        assert_eq!(editor.form.draft().check.conditions, "[CONNECTED] == true");
     }
 }
