@@ -34,34 +34,32 @@ use crate::motion::frames;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::ButtonKind;
 
-/// Narrower than the default so all ten tabs fit at the default window width.
+/// Narrower than the default so all nine tabs fit at the default window width.
 const SETTINGS_TAB_WIDTH: f32 = 96.0;
 
 /// The settings tabs, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Appearance,
-    General,
+    Display,
     Data,
     Location,
-    Resources,
     Network,
     Notifications,
-    Agent,
+    Service,
     Os,
     Updates,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 10] = [
+    pub const ALL: [Tab; 9] = [
         Tab::Appearance,
-        Tab::General,
+        Tab::Display,
         Tab::Data,
         Tab::Location,
-        Tab::Resources,
         Tab::Network,
         Tab::Notifications,
-        Tab::Agent,
+        Tab::Service,
         Tab::Os,
         Tab::Updates,
     ];
@@ -69,13 +67,12 @@ impl Tab {
     pub fn label(self) -> &'static str {
         match self {
             Tab::Appearance => "Appearance",
-            Tab::General => "General",
+            Tab::Display => "Display",
             Tab::Data => "Data storage",
             Tab::Location => "Location",
-            Tab::Resources => "Resources",
             Tab::Network => "Network",
             Tab::Notifications => "Notifications",
-            Tab::Agent => "Agent",
+            Tab::Service => "Service",
             Tab::Os => "OS",
             Tab::Updates => "Updates",
         }
@@ -190,12 +187,12 @@ impl State {
     /// Reloads whatever the visible tab shows from the agent or the OS.
     fn enter_tab(&mut self, ctx: &AppCtx) -> Task<Message> {
         match self.tab {
-            Tab::Resources => self.hardware.load(&self.client).map(Message::Hardware),
+            Tab::Display => self.hardware.load(&self.client).map(Message::Hardware),
             Tab::Network => Task::batch([
                 self.network.load(&self.client).map(Message::Network),
                 self.hardware.load(&self.client).map(Message::Hardware),
             ]),
-            Tab::Agent => self.local_api.load(&self.client).map(Message::LocalApi),
+            Tab::Service => self.local_api.load(&self.client).map(Message::LocalApi),
             Tab::Data => self.data.load(&self.client).map(Message::Data),
             Tab::Os => {
                 self.startup.refresh(ctx);
@@ -221,10 +218,16 @@ impl State {
 
         let body: Element<'a, Message> = match self.tab {
             Tab::Appearance => self.appearance.view(ctx).map(Message::Appearance),
-            Tab::General => scroll_page(general::view(ctx).map(Message::General), p),
+            Tab::Display => scroll_page(
+                column![
+                    general::view(ctx).map(Message::General),
+                    self.hardware.view_disk(ctx).map(Message::Hardware),
+                ]
+                .spacing(16),
+                p,
+            ),
             Tab::Data => self.data.view(ctx).map(Message::Data),
             Tab::Location => scroll_page(self.location.view(ctx).map(Message::Location), p),
-            Tab::Resources => scroll_page(self.hardware.view_disk(ctx).map(Message::Hardware), p),
             Tab::Network => scroll_page(
                 column![
                     self.network.view_idle(ctx).map(Message::Network),
@@ -235,7 +238,7 @@ impl State {
                 p,
             ),
             Tab::Notifications => scroll_page(notifications_view(ctx), p),
-            Tab::Agent => scroll_page(
+            Tab::Service => scroll_page(
                 column![
                     self.agent.view(ctx).map(Message::Agent),
                     self.local_api.view(ctx).map(Message::LocalApi),
@@ -304,12 +307,12 @@ fn notifications_view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
         "Notification channels",
         column![
             hint(
-                "Desktop toast, webhook, Discord, Slack, ntfy, Gotify and SMTP channels are \
-                 configured from the Alerts page.",
+                "Choose where alerts are sent (desktop notification, email, Discord, Slack, \
+                 ntfy, Gotify or a webhook) on the Alerts page.",
                 p,
             ),
             action(
-                "Go to Alerts > Channels",
+                "Open Alerts > Channels",
                 Some(Message::OpenAlerts),
                 ButtonKind::Ghost,
                 p,
@@ -338,7 +341,7 @@ mod tests {
     fn tabs_cover_every_section_once() {
         let mut seen = Tab::ALL.to_vec();
         seen.dedup();
-        assert_eq!(seen.len(), 10);
+        assert_eq!(seen.len(), 9);
         assert_eq!(Tab::ALL[0], Tab::Appearance);
     }
 

@@ -164,7 +164,7 @@ impl State {
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
         let mut login = column![switch(
-            "Launch Arcane Uplink at login",
+            "Start Arcane Uplink when I sign in",
             self.autostart.unwrap_or(false),
             self.autostart.is_some().then_some(Message::Autostart),
             p,
@@ -179,15 +179,15 @@ impl State {
                 (ClickTarget::Events, "Events"),
                 (ClickTarget::Overview, "Overview"),
                 (ClickTarget::Alerts, "Alerts"),
-                (ClickTarget::LastView, "Last view"),
+                (ClickTarget::LastView, "Last page I viewed"),
             ],
             ctx.config.click_target,
             Message::ClickTarget,
             p,
         );
         let click = setting_row(
-            "Tray and notification click opens",
-            "The page shown when the tray icon or a notification is clicked.",
+            "When I click the tray icon or a notification, open",
+            "The page that opens. \"Last page I viewed\" reopens the page you were on.",
             target,
             p,
         );
@@ -220,8 +220,8 @@ impl State {
         let page = scroll_page(
             column![
                 panel("Startup", login, p),
-                panel("Tray", self.tray_body(ctx, p), p),
-                panel("Notifications and tray clicks", click, p),
+                panel("Tray icon", self.tray_body(ctx, p), p),
+                panel("When I click the tray icon or a notification", click, p),
                 panel("Reset preferences", clear, p),
             ]
             .spacing(16),
@@ -270,8 +270,8 @@ impl State {
                     .tone(Tone::Warning)
                     .view(p),
                 hint(
-                    "A tray icon could not be created on this system. Closing the window will \
-                     quit the app; it will never be minimised to an inaccessible tray.",
+                    "No tray icon is available on this system, so closing the window quits \
+                     Arcane Uplink.",
                     p,
                 ),
             ]
@@ -281,22 +281,26 @@ impl State {
         let confirmed = ctx.config.tray_visible_confirmed;
         column![
             switch(
-                "I can see the Arcane Uplink tray icon",
+                "I can see the tray icon",
                 confirmed,
                 Some(Message::TrayVisibleConfirmed),
                 p,
             ),
             hint(
-                "On GNOME Wayland the tray icon only appears with the \"AppIndicator and \
-                 KStatusNotifierItem Support\" GNOME Shell extension installed - a desktop \
-                 limitation this app cannot fix. Confirm visibility before enabling close to tray, \
-                 or you may be unable to reopen the window.",
+                "Confirm this before turning on the setting below. If you cannot see the \
+                 icon you may not be able to reopen the window. On GNOME the tray icon needs \
+                 the \"AppIndicator and KStatusNotifierItem Support\" extension; without it, \
+                 keep the setting below off.",
                 p,
             ),
             switch(
-                "Close button minimizes to tray instead of quitting (off: closing quits, widgets included)",
+                "Closing the window keeps Arcane Uplink running in the tray",
                 self.close_to_tray && confirmed,
                 confirmed.then_some(Message::CloseToTray),
+                p,
+            ),
+            hint(
+                "When this is off, closing the window quits Arcane Uplink and closes your widgets.",
                 p,
             ),
         ]

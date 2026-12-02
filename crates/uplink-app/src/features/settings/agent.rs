@@ -1,8 +1,8 @@
-//! Agent tab, status half: connection and collector health, plus the agent log level.
+//! Service tab, status half: connection and collector health, plus the service log level.
 
 use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Task};
-use uplink_core::collector::CollectorHealth;
+use uplink_core::collector::{CollectorHealth, PrivilegeMode};
 use uplink_proto::agent::{AgentStatus, LogLevel};
 
 use super::client::{Failure, SettingsClient};
@@ -46,10 +46,10 @@ pub fn health_tone(health: &CollectorHealth) -> Tone {
 
 pub fn health_label(health: &CollectorHealth) -> String {
     match health {
-        CollectorHealth::Healthy => "Healthy".into(),
-        CollectorHealth::Starting => "Starting...".into(),
-        CollectorHealth::Degraded { reason } => format!("Degraded: {reason}"),
-        CollectorHealth::Unavailable { reason } => format!("Unavailable: {reason}"),
+        CollectorHealth::Healthy => "Working".into(),
+        CollectorHealth::Starting => "Starting".into(),
+        CollectorHealth::Degraded { reason } => format!("Limited: {reason}"),
+        CollectorHealth::Unavailable { reason } => format!("Not available: {reason}"),
     }
 }
 
@@ -77,17 +77,16 @@ impl State {
         if ctx.degraded.degraded {
             let (title, detail) = match ctx.degraded.reason {
                 Some(DegradedReason::Connecting) => (
-                    "Connecting to the agent...",
-                    "Agent status and the settings that need the agent become available once connected."
-                        .to_owned(),
+                    "Connecting to the Arcane Uplink service...",
+                    "Service status and some settings appear once connected.".to_owned(),
                 ),
                 _ => (
-                    "Agent not connected",
+                    "Not connected to the service",
                     Platform::current().agent_install_guidance().to_owned(),
                 ),
             };
             return panel(
-                "Agent",
+                "Service",
                 column![text(title).size(14).color(p.text), hint(detail, p)].spacing(6),
                 p,
             );
@@ -124,11 +123,11 @@ impl State {
 
         let levels = choices(
             &[
-                (LogLevel::Error, "Error"),
-                (LogLevel::Warn, "Warn"),
-                (LogLevel::Info, "Info"),
-                (LogLevel::Debug, "Debug"),
-                (LogLevel::Trace, "Trace"),
+                (LogLevel::Error, "Errors only"),
+                (LogLevel::Warn, "Warnings"),
+                (LogLevel::Info, "Normal"),
+                (LogLevel::Debug, "Detailed"),
+                (LogLevel::Trace, "Very detailed"),
             ],
             self.level,
             Message::Level,
@@ -136,14 +135,14 @@ impl State {
         );
         body = body
             .push(field(
-                "Agent log level",
+                "Logging detail",
                 row![
                     levels,
                     action(
                         if self.save.is_pending() {
-                            "Applying..."
+                            "Saving..."
                         } else {
-                            "Apply"
+                            "Save"
                         },
                         (!self.save.is_pending()).then_some(Message::Apply),
                         ButtonKind::Primary,
@@ -154,16 +153,23 @@ impl State {
                 .align_y(Alignment::Center),
                 p,
             ))
-            .push(self.save.view("Applied", p));
-        panel("Agent", body, p)
+            .push(hint(
+                "Use Detailed only when support asks; it writes more to the log.",
+                p,
+            ))
+            .push(self.save.view("Saved", p));
+        panel("Service", body, p)
     }
 }
 
 fn status_line(status: &AgentStatus) -> String {
+    let access = match status.privilege_mode {
+        PrivilegeMode::Privileged => "full access",
+        PrivilegeMode::Degraded => "limited access",
+    };
     format!(
-        "v{} - {:?} - uptime {}m",
+        "Version {} - {access} - running for {} minutes",
         status.agent_version,
-        status.privilege_mode,
         status.uptime_secs / 60
     )
 }
@@ -180,13 +186,13 @@ mod tests {
             reason: "slow".into(),
         };
         assert_eq!(health_tone(&degraded), Tone::Warning);
-        assert_eq!(health_label(&degraded), "Degraded: slow");
+        assert_eq!(health_label(&degraded), "Limited: slow");
         let gone = CollectorHealth::Unavailable {
             reason: "no driver".into(),
         };
         assert_eq!(health_tone(&gone), Tone::Danger);
-        assert_eq!(health_label(&gone), "Unavailable: no driver");
-        assert_eq!(health_label(&CollectorHealth::Starting), "Starting...");
+        assert_eq!(health_label(&gone), "Not available: no driver");
+        assert_eq!(health_label(&CollectorHealth::Starting), "Starting");
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! View helpers shared by the settings sections.
 
-use iced::widget::{button, column, container, row, scrollable, text, text_input, toggler, Row};
+use iced::widget::{column, container, row, scrollable, text, text_input, toggler, Row};
 use iced::{Alignment, Element, Length};
 
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
 use crate::theme::{ButtonKind, Palette};
 
@@ -29,12 +30,12 @@ impl Save {
         };
     }
 
-    /// The "Applied" or "Failed" feedback line; empty while idle or pending.
+    /// The "Saved" or "Not saved" feedback line; empty while idle or pending.
     pub fn view<'a, M: 'a>(&self, done_label: &'a str, p: Palette) -> Element<'a, M> {
         match self {
             Save::Done => Badge::new(done_label).tone(Tone::Success).view(p),
             Save::Failed(message) => column![
-                Badge::new("Failed").tone(Tone::Danger).view(p),
+                Badge::new("Not saved").tone(Tone::Danger).view(p),
                 text(message.clone()).size(12).color(p.danger),
             ]
             .spacing(4)
@@ -102,7 +103,7 @@ pub fn action<'a, M: Clone + 'a>(
     kind: ButtonKind,
     p: Palette,
 ) -> Element<'a, M> {
-    button(text(label.to_owned()).size(13))
+    focus_button(p, text(label.to_owned()).size(13))
         .padding([5, 12])
         .on_press_maybe(message)
         .style(p.button(kind))

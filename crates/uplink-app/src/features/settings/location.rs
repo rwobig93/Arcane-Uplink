@@ -1,6 +1,6 @@
 //! Location tab: the home location that anchors the Network map's arcs.
 //!
-//! "Use current location" asks the operating system's location service; manual entry always
+//! "Use my current location" asks the operating system's location service; manual entry always
 //! works, including where that service is unavailable or denied.
 
 use iced::widget::{column, row};
@@ -77,7 +77,7 @@ impl State {
             Some(location) => {
                 Badge::new(format!("{:.3}, {:.3}", location.lat, location.lon)).tone(Tone::Success)
             }
-            None => Badge::new("Not set"),
+            None => Badge::new("No location set"),
         };
         let mut actions = row![
             current.view(p),
@@ -85,7 +85,7 @@ impl State {
                 if self.resolving {
                     "Locating..."
                 } else {
-                    "Use current location"
+                    crate::copy::USE_CURRENT_LOCATION
                 },
                 (!self.resolving).then_some(Message::Locate),
                 ButtonKind::Primary,
@@ -100,10 +100,9 @@ impl State {
 
         let mut body = column![
             hint(
-                "Used to draw connection arcs on the Network page's map. \"Use current location\" \
-                 asks your operating system's location service, which may use its own provider \
-                 (for example Wi-Fi lookups); this app itself sends no data to any external \
-                 service.",
+                "Your home location is used to draw connection lines on the Network map. \
+                 \"Use my current location\" asks your operating system, which may use Wi-Fi to \
+                 find you. Arcane Uplink itself does not send your location anywhere.",
                 p,
             ),
             actions,
@@ -113,27 +112,27 @@ impl State {
             body = body.push(error_line(error.as_str(), p));
         }
         body = body.push(hint(
-            "Enter coordinates manually (decimal degrees, degrees-minutes, or degrees-minutes-seconds)",
+            "Or type coordinates, for example 47.6062 and -122.3321",
             p,
         ));
         body = body.push(
             row![
                 text_field(
-                    "Latitude, e.g. 47.6062",
+                    "Latitude, for example 47.6062",
                     &self.lat_text,
                     Some(Message::Lat),
                     240,
                     p
                 ),
                 text_field(
-                    "Longitude, e.g. -122.3321",
+                    "Longitude, for example -122.3321",
                     &self.lon_text,
                     Some(Message::Lon),
                     240,
                     p
                 ),
                 action(
-                    "Set location",
+                    "Save location",
                     Some(Message::Submit),
                     ButtonKind::Primary,
                     p

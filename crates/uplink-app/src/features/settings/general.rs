@@ -24,9 +24,9 @@ pub fn view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
     let motion = choices(
         &[
-            (ReducedMotion::Auto, "Auto"),
-            (ReducedMotion::Reduce, "Reduce"),
-            (ReducedMotion::Full, "Full"),
+            (ReducedMotion::Auto, "Match system"),
+            (ReducedMotion::Reduce, "Off"),
+            (ReducedMotion::Full, "On"),
         ],
         ctx.config.reduced_motion,
         Message::ReducedMotion,
@@ -34,7 +34,7 @@ pub fn view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
     );
     let effects = choices(
         &[
-            (EffectsTier::Auto, "Auto"),
+            (EffectsTier::Auto, "Automatic"),
             (EffectsTier::Off, "Off"),
             (EffectsTier::Low, "Low"),
             (EffectsTier::High, "High"),
@@ -44,17 +44,17 @@ pub fn view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
         p,
     );
     panel(
-        "Display",
+        "Motion and effects",
         column![
             setting_row(
-                "Reduced motion",
-                "Auto follows the operating system. Reduce replaces animations with instant changes; Full always animates.",
+                "Animations",
+                "Match system follows your operating system's reduce-motion setting. Off replaces animations with instant changes.",
                 motion,
                 p,
             ),
             setting_row(
-                "Effects",
-                "Background effects such as rain or grids. Auto picks a level that suits the renderer.",
+                "Background effects",
+                "Animated backgrounds such as rain or grids. Automatic picks a level that suits your graphics hardware. Lower it if the app feels slow.",
                 effects,
                 p,
             ),

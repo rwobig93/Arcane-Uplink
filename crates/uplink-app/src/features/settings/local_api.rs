@@ -1,4 +1,4 @@
-//! Agent tab, local REST API half.
+//! Service tab, local API half.
 //!
 //! The token is write-only: a freshly minted token is shown once, held only in this state and
 //! dropped on dismiss. The agent has no command that returns a stored token and the view
@@ -11,7 +11,9 @@ use uplink_proto::agent::{LocalApiConfig, LocalApiToken, LocalApiView, DEFAULT_L
 
 use super::client::{Failure, SettingsClient};
 use super::form::{action, error_line, field, hint, panel, switch, text_field, Save};
-use super::validation::{parse_number, validate_local_api_port};
+use super::validation::{
+    parse_number, validate_local_api_port, MAX_LOCAL_API_PORT, MIN_LOCAL_API_PORT,
+};
 use crate::kit::badge::{Badge, Tone};
 use crate::shell::ctx::ViewCtx;
 use crate::theme::ButtonKind;
@@ -154,18 +156,18 @@ impl State {
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
         let mut body = column![hint(
-            "An optional read-only HTTP API for local scripts and dashboards. It binds 127.0.0.1 \
-             only, is never reachable from another machine, serves monitoring data only, and is \
-             disabled until you turn it on.",
+            "A read-only web address that scripts and dashboards on this computer can use to \
+             read your monitoring data. It is off by default and only reachable from this \
+             computer.",
             p,
         )]
         .spacing(12);
         if self.unavailable || (self.view.is_none() && !self.loading) {
             body = body.push(hint(
-                "Connect to the agent to view or change the local API settings.",
+                "Connect to the Arcane Uplink service to view or change the local API settings.",
                 p,
             ));
-            return panel("Local REST API", body, p);
+            return panel("Local API", body, p);
         }
 
         let view = self.view.as_ref();
@@ -173,24 +175,24 @@ impl State {
         let token_set = view.is_some_and(|v| v.token_set);
         body = body.push(
             row![
-                Badge::new(if listening {
-                    "Listening"
-                } else {
-                    "Not listening"
-                })
-                .tone(if listening {
-                    Tone::Success
-                } else {
-                    Tone::Neutral
-                })
-                .view(p),
-                Badge::new(if token_set { "Token set" } else { "No token" })
-                    .tone(if token_set {
+                Badge::new(if listening { "Running" } else { "Stopped" })
+                    .tone(if listening {
                         Tone::Success
                     } else {
-                        Tone::Warning
+                        Tone::Neutral
                     })
                     .view(p),
+                Badge::new(if token_set {
+                    "Access token created"
+                } else {
+                    "No access token"
+                })
+                .tone(if token_set {
+                    Tone::Success
+                } else {
+                    Tone::Warning
+                })
+                .view(p),
             ]
             .spacing(8),
         );
@@ -198,7 +200,7 @@ impl State {
             body = body.push(error_line(problem.as_str(), p));
         }
         body = body.push(switch(
-            "Enable the local REST API",
+            "Turn on the local API",
             self.enabled_value(),
             Some(Message::Enabled),
             p,
@@ -207,14 +209,16 @@ impl State {
         let port_text = self.port_text();
         let port_check = validate_local_api_port(parse_number(&port_text));
         body = body.push(field(
-            "Port",
+            format!(
+                "Port ({MIN_LOCAL_API_PORT}-{MAX_LOCAL_API_PORT}, default {DEFAULT_LOCAL_API_PORT})"
+            ),
             row![
                 text_field("9713", &port_text, Some(Message::Port), 120, p),
                 action(
                     if self.save.is_pending() {
-                        "Applying..."
+                        "Saving..."
                     } else {
-                        "Apply"
+                        "Save"
                     },
                     (port_check.is_ok() && !self.save.is_pending()).then_some(Message::Apply),
                     ButtonKind::Primary,
@@ -228,13 +232,13 @@ impl State {
         if let Err(error) = &port_check {
             body = body.push(error_line(error.clone(), p));
         }
-        body = body.push(self.save.view("Applied", p));
+        body = body.push(self.save.view("Saved", p));
 
         body = body.push(self.token_block(token_set, p));
 
         let example = example_request(self.saved_port());
         body = body.push(field(
-            "Example request",
+            "Example command",
             row![
                 text(example.clone()).size(12).color(p.text_secondary),
                 action("Copy", Some(Message::Copy(example)), ButtonKind::Ghost, p),
@@ -243,7 +247,7 @@ impl State {
             .align_y(Alignment::Center),
             p,
         ));
-        panel("Local REST API", body, p)
+        panel("Local API", body, p)
     }
 
     fn token_block<'a>(
@@ -255,8 +259,8 @@ impl State {
         if let Some(token) = &self.minted {
             block = block
                 .push(hint(
-                    "Copy this token now - it is shown once and cannot be retrieved again. \
-                     Generating a new one immediately stops the previous token working.",
+                    "Copy this access token now. It is shown only once. Creating a new token \
+                     stops the old one working straight away.",
                     p,
                 ))
                 .push(
@@ -275,14 +279,14 @@ impl State {
                 );
         } else {
             let note = if token_set {
-                "A token is set. It cannot be displayed again - generate a new one to replace it."
+                "An access token exists but cannot be shown again. Create a new one to replace it."
             } else {
-                "No token yet. Generate one before enabling the API."
+                "No access token yet. Create one before turning the API on."
             };
             let label = match (self.rotate.is_pending(), token_set) {
-                (true, _) => "Generating...",
-                (false, true) => "Generate new token",
-                (false, false) => "Generate token",
+                (true, _) => "Creating...",
+                (false, true) => "Create new access token",
+                (false, false) => "Create access token",
             };
             block = block.push(
                 row![
