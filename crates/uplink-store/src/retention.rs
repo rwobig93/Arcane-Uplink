@@ -3,8 +3,6 @@
 //! over its configured size cap) trims further, oldest-data-first.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
 
 use rusqlite::params;
 use uplink_core::time::Timestamp;
@@ -71,50 +69,34 @@ impl RetentionJob {
         let rollup_1m_cutoff_ms = to_unix_ms(now - self.rollup_1m_retention);
         let rollup_1h_cutoff_ms = to_unix_ms(now - self.rollup_1h_retention);
 
-        let raw_deleted = Arc::new(AtomicI64::new(0));
-        let rollup_1m_deleted = Arc::new(AtomicI64::new(0));
-        let rollup_1h_deleted = Arc::new(AtomicI64::new(0));
+        let mut stats = writer
+            .submit_returning(move |tx| {
+                let raw_deleted = tx.execute(
+                    "DELETE FROM samples_raw WHERE ts_unix_ms < ?1",
+                    params![raw_cutoff_ms],
+                )?;
+                let rollup_1m_deleted = tx.execute(
+                    "DELETE FROM rollup_1m WHERE bucket_start_unix_ms < ?1",
+                    params![rollup_1m_cutoff_ms],
+                )?;
+                let rollup_1h_deleted = tx.execute(
+                    "DELETE FROM rollup_1h WHERE bucket_start_unix_ms < ?1",
+                    params![rollup_1h_cutoff_ms],
+                )?;
 
-        {
-            let raw_deleted = raw_deleted.clone();
-            let rollup_1m_deleted = rollup_1m_deleted.clone();
-            let rollup_1h_deleted = rollup_1h_deleted.clone();
-            writer
-                .submit(move |tx| {
-                    let n = tx.execute(
-                        "DELETE FROM samples_raw WHERE ts_unix_ms < ?1",
-                        params![raw_cutoff_ms],
-                    )?;
-                    raw_deleted.store(n as i64, Ordering::Relaxed);
-
-                    let n = tx.execute(
-                        "DELETE FROM rollup_1m WHERE bucket_start_unix_ms < ?1",
-                        params![rollup_1m_cutoff_ms],
-                    )?;
-                    rollup_1m_deleted.store(n as i64, Ordering::Relaxed);
-
-                    let n = tx.execute(
-                        "DELETE FROM rollup_1h WHERE bucket_start_unix_ms < ?1",
-                        params![rollup_1h_cutoff_ms],
-                    )?;
-                    rollup_1h_deleted.store(n as i64, Ordering::Relaxed);
-
-                    // `auto_vacuum = INCREMENTAL` was set at db creation
-                    // (see migrations/0001_init.sql); this reclaims the
-                    // freelist pages the deletes above just produced.
-                    tx.execute("PRAGMA incremental_vacuum", [])?;
-                    Ok(())
+                // `auto_vacuum = INCREMENTAL` was set at db creation
+                // (see migrations/0001_init.sql); this reclaims the
+                // freelist pages the deletes above just produced.
+                tx.execute("PRAGMA incremental_vacuum", [])?;
+                Ok(RetentionStats {
+                    raw_deleted: raw_deleted as i64,
+                    rollup_1m_deleted: rollup_1m_deleted as i64,
+                    rollup_1h_deleted: rollup_1h_deleted as i64,
+                    ..Default::default()
                 })
-                .await?;
-        }
+            })
+            .await?;
         checkpoint(writer).await?;
-
-        let mut stats = RetentionStats {
-            raw_deleted: raw_deleted.load(Ordering::Relaxed),
-            rollup_1m_deleted: rollup_1m_deleted.load(Ordering::Relaxed),
-            rollup_1h_deleted: rollup_1h_deleted.load(Ordering::Relaxed),
-            ..Default::default()
-        };
 
         self.enforce_size_cap(writer, db_path, &mut stats).await?;
         Ok(stats)
@@ -147,25 +129,19 @@ impl RetentionJob {
                     return Ok(());
                 }
 
-                let deleted = Arc::new(AtomicI64::new(0));
-                {
-                    let deleted = deleted.clone();
-                    let sql = format!(
-                        "DELETE FROM {table} WHERE ({id_col}, {ts_col}) IN \
-                         (SELECT {id_col}, {ts_col} FROM {table} ORDER BY {ts_col} ASC LIMIT ?1)"
-                    );
-                    writer
-                        .submit(move |tx| {
-                            let n = tx.execute(&sql, params![CHUNK_ROWS])?;
-                            deleted.store(n as i64, Ordering::Relaxed);
-                            tx.execute("PRAGMA incremental_vacuum", [])?;
-                            Ok(())
-                        })
-                        .await?;
-                }
+                let sql = format!(
+                    "DELETE FROM {table} WHERE ({id_col}, {ts_col}) IN \
+                     (SELECT {id_col}, {ts_col} FROM {table} ORDER BY {ts_col} ASC LIMIT ?1)"
+                );
+                let n = writer
+                    .submit_returning(move |tx| {
+                        let n = tx.execute(&sql, params![CHUNK_ROWS])?;
+                        tx.execute("PRAGMA incremental_vacuum", [])?;
+                        Ok(n as i64)
+                    })
+                    .await?;
                 checkpoint(writer).await?;
 
-                let n = deleted.load(Ordering::Relaxed);
                 match table {
                     "samples_raw" => stats.size_cap_samples_raw_trimmed += n,
                     "rollup_1m" => stats.size_cap_rollup_1m_trimmed += n,

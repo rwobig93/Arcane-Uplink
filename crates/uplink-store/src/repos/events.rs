@@ -8,8 +8,6 @@
 //! single read for it.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
@@ -136,15 +134,9 @@ pub struct EventsRepo {
 impl EventsRepo {
     /// Records `event` and returns its id.
     pub async fn insert(&self, event: NewEvent) -> Result<i64, StoreError> {
-        let id = Arc::new(AtomicI64::new(0));
-        let written = id.clone();
         self.writer
-            .submit(move |tx| {
-                written.store(Self::insert_row(tx, &event)?, Ordering::Relaxed);
-                Ok(())
-            })
-            .await?;
-        Ok(id.load(Ordering::Relaxed))
+            .submit_returning(move |tx| Self::insert_row(tx, &event))
+            .await
     }
 
     /// Records `event` unless an event with the same `dedup_key` was recorded
@@ -175,10 +167,8 @@ impl EventsRepo {
         if events.is_empty() {
             return Ok(Vec::new());
         }
-        let ids = Arc::new(Mutex::new(Vec::with_capacity(events.len())));
-        let written = ids.clone();
         self.writer
-            .submit_rows(events.len(), move |tx| {
+            .submit_rows_returning(events.len(), move |tx| {
                 let mut out = Vec::with_capacity(events.len());
                 for event in &events {
                     if let Some(key) = &event.dedup_key {
@@ -195,12 +185,9 @@ impl EventsRepo {
                     }
                     out.push(Some(Self::insert_row(tx, event)?));
                 }
-                *written.lock().unwrap_or_else(PoisonError::into_inner) = out;
-                Ok(())
+                Ok(out)
             })
-            .await?;
-        let ids = std::mem::take(&mut *ids.lock().unwrap_or_else(PoisonError::into_inner));
-        Ok(ids)
+            .await
     }
 
     fn insert_row(tx: &Transaction<'_>, event: &NewEvent) -> rusqlite::Result<i64> {
@@ -366,21 +353,18 @@ impl EventsRepo {
         if self.watermark(user_key)?.is_some() {
             return Ok(false);
         }
-        let created = Arc::new(AtomicUsize::new(0));
-        let written = created.clone();
         let user_key = user_key.to_string();
-        self.writer
-            .submit(move |tx| {
-                let n = tx.execute(
+        let created = self
+            .writer
+            .submit_returning(move |tx| {
+                tx.execute(
                     "INSERT OR IGNORE INTO event_read_marks (user_key, up_to_id, updated_unix_ms)
                      VALUES (?1, (SELECT COALESCE(MAX(id), 0) FROM events), ?2)",
                     params![user_key, now_unix_ms],
-                )?;
-                written.store(n, Ordering::Relaxed);
-                Ok(())
+                )
             })
             .await?;
-        Ok(created.load(Ordering::Relaxed) > 0)
+        Ok(created > 0)
     }
 
     /// Marks `ids` read for `user_key` and returns how many changed from
@@ -395,11 +379,9 @@ impl EventsRepo {
         if ids.is_empty() {
             return Ok(0);
         }
-        let changed = Arc::new(AtomicUsize::new(0));
-        let written = changed.clone();
         let user_key = user_key.to_string();
         self.writer
-            .submit_rows(ids.len(), move |tx| {
+            .submit_rows_returning(ids.len(), move |tx| {
                 let mut stmt = tx.prepare_cached(
                     "INSERT OR IGNORE INTO event_reads (user_key, event_id, read_at_unix_ms)
                      SELECT ?1, e.id, ?3 FROM events e
@@ -410,11 +392,9 @@ impl EventsRepo {
                 for id in ids {
                     total += stmt.execute(params![user_key, id, now_unix_ms])?;
                 }
-                written.store(total, Ordering::Relaxed);
-                Ok(())
+                Ok(total)
             })
-            .await?;
-        Ok(changed.load(Ordering::Relaxed))
+            .await
     }
 
     /// Raises `user_key`'s watermark to `up_to_id` (capped at the newest
@@ -426,11 +406,10 @@ impl EventsRepo {
         up_to_id: i64,
         now_unix_ms: i64,
     ) -> Result<bool, StoreError> {
-        let moved = Arc::new(AtomicUsize::new(0));
-        let written = moved.clone();
         let user_key = user_key.to_string();
-        self.writer
-            .submit(move |tx| {
+        let moved = self
+            .writer
+            .submit_returning(move |tx| {
                 let n = tx.execute(
                     "INSERT INTO event_read_marks (user_key, up_to_id, updated_unix_ms)
                      VALUES (?1, MIN(?2, (SELECT COALESCE(MAX(id), 0) FROM events)), ?3)
@@ -444,11 +423,10 @@ impl EventsRepo {
                        AND event_id <= (SELECT up_to_id FROM event_read_marks WHERE user_key = ?1)",
                     params![user_key],
                 )?;
-                written.store(n, Ordering::Relaxed);
-                Ok(())
+                Ok(n)
             })
             .await?;
-        Ok(moved.load(Ordering::Relaxed) > 0)
+        Ok(moved > 0)
     }
 
     /// Deletes events recorded before `older_than_unix_ms`, then the oldest
@@ -459,45 +437,30 @@ impl EventsRepo {
         older_than_unix_ms: i64,
         max_rows: u64,
     ) -> Result<EventsPruneStats, StoreError> {
-        let aged_out = Arc::new(AtomicUsize::new(0));
-        let over_cap = Arc::new(AtomicUsize::new(0));
-        let orphaned = Arc::new(AtomicUsize::new(0));
-        let (aged_out_w, over_cap_w, orphaned_w) =
-            (aged_out.clone(), over_cap.clone(), orphaned.clone());
         let keep = i64::try_from(max_rows).unwrap_or(i64::MAX);
         self.writer
-            .submit(move |tx| {
-                aged_out_w.store(
-                    tx.execute(
-                        "DELETE FROM events WHERE ts_unix_ms < ?1",
-                        params![older_than_unix_ms],
-                    )?,
-                    Ordering::Relaxed,
-                );
-                over_cap_w.store(
-                    tx.execute(
-                        "DELETE FROM events WHERE id <=
-                             (SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?1)",
-                        params![keep],
-                    )?,
-                    Ordering::Relaxed,
-                );
-                orphaned_w.store(
-                    tx.execute(
-                        "DELETE FROM event_reads
-                         WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.id = event_reads.event_id)",
-                        [],
-                    )?,
-                    Ordering::Relaxed,
-                );
-                Ok(())
+            .submit_returning(move |tx| {
+                let aged_out = tx.execute(
+                    "DELETE FROM events WHERE ts_unix_ms < ?1",
+                    params![older_than_unix_ms],
+                )?;
+                let over_cap = tx.execute(
+                    "DELETE FROM events WHERE id <=
+                         (SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+                    params![keep],
+                )?;
+                let orphaned_reads = tx.execute(
+                    "DELETE FROM event_reads
+                     WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.id = event_reads.event_id)",
+                    [],
+                )?;
+                Ok(EventsPruneStats {
+                    aged_out,
+                    over_cap,
+                    orphaned_reads,
+                })
             })
-            .await?;
-        Ok(EventsPruneStats {
-            aged_out: aged_out.load(Ordering::Relaxed),
-            over_cap: over_cap.load(Ordering::Relaxed),
-            orphaned_reads: orphaned.load(Ordering::Relaxed),
-        })
+            .await
     }
 
     /// Maps one row; sets `bad_fields` when its `fields` JSON is unreadable

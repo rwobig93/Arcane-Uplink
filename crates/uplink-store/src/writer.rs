@@ -150,6 +150,37 @@ impl StoreWriter {
         self.submit_rows(1, op).await
     }
 
+    /// [`Self::submit`] for a write that produces a value, handed back once
+    /// its batch has committed. Shares `submit`'s batching and error
+    /// semantics; a value is never returned for a write whose batch failed.
+    pub async fn submit_returning<T, F>(&self, op: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> rusqlite::Result<T> + Send + 'static,
+    {
+        self.submit_rows_returning(1, op).await
+    }
+
+    /// [`Self::submit_returning`] declaring `rows` rows, as [`Self::submit_rows`].
+    pub(crate) async fn submit_rows_returning<T, F>(
+        &self,
+        rows: usize,
+        op: F,
+    ) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let (value_tx, value_rx) = oneshot::channel();
+        self.submit_rows(rows, move |tx| {
+            let value = op(tx)?;
+            let _ = value_tx.send(value);
+            Ok(())
+        })
+        .await?;
+        value_rx.await.map_err(|_| StoreError::WriterClosed)
+    }
+
     /// [`Self::submit`] for one write that inserts `rows` rows, so the batch
     /// it joins reaches [`BatchConfig::max_rows`] by the rows actually
     /// written. A write declaring at least `max_rows` rows flushes as soon as
@@ -435,6 +466,40 @@ mod tests {
             "a write declaring max_rows waited {:?} for the flush interval",
             queued_at.elapsed()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_returning_hands_back_the_closure_value() {
+        let writer = StoreWriter::spawn(test_conn(), BatchConfig::default());
+        let id = writer
+            .submit_returning(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (7)", [])?;
+                Ok(tx.last_insert_rowid())
+            })
+            .await
+            .expect("returning write");
+        assert_eq!(id, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_returning_surfaces_closure_errors() {
+        let writer = StoreWriter::spawn(test_conn(), BatchConfig::default());
+        let result: Result<i64, StoreError> = writer
+            .submit_returning(|tx| {
+                tx.execute("INSERT INTO missing (v) VALUES (1)", [])
+                    .map(|_| 1)
+            })
+            .await;
+        assert!(matches!(result, Err(StoreError::WriteFailed(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_returning_fails_when_the_writer_is_gone() {
+        let (sender, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let writer = StoreWriter { sender };
+        let result = writer.submit_returning(|_tx| Ok(1_i64)).await;
+        assert!(matches!(result, Err(StoreError::WriterClosed)));
     }
 
     #[tokio::test(start_paused = true)]
