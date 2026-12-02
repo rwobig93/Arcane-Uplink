@@ -1,6 +1,8 @@
 //! Events screen: the unified event log with filters, live updates and per-user read state.
 
 mod client;
+mod detail;
+mod fields;
 mod lib;
 pub mod types;
 pub mod unread;
@@ -10,18 +12,22 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use iced::futures::{stream, Stream, StreamExt};
-use iced::{Element, Subscription, Task};
+use iced::{keyboard, Element, Subscription, Task};
 use uplink_proto::events::{Criticality, Event, EventRecord, Topic};
 use uplink_proto::query::TimeRange;
 
 use self::client::{EventsClient, Failure, StreamMessage};
+use self::detail::Detail;
 pub use self::lib::{route_for, EventFilter, EventLog, KindGroup};
 use crate::features::Route;
+use crate::format::time::LocalOffset;
 use crate::kit::badge::Tone;
 use crate::kit::last_updated::now_ms;
+use crate::kit::modal;
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
 use crate::motion::{frames, Animate, Animated, Easing, MotionDuration};
+use crate::platform::reveal::{Reveal, RevealError};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 
@@ -52,7 +58,7 @@ pub struct State {
     has_more: bool,
     loading_more: bool,
     generation: u64,
-    expanded: Option<i64>,
+    detail: Option<Detail>,
     highlights: HashMap<i64, Animated>,
     stream_sub: Option<u64>,
     unread_sub: Option<u64>,
@@ -78,8 +84,19 @@ pub enum Message {
     },
     UnreadLoaded(Result<u32, Failure>),
     LoadMore,
-    ToggleRow(i64),
-    Open(Route),
+    /// Opens the detail dialog for an event.
+    Open(i64),
+    CloseDetail,
+    Escape,
+    PathChecked {
+        id: i64,
+        available: bool,
+    },
+    OpenDirectory,
+    DirectoryOpened(Result<(), RevealError>),
+    CopyPath,
+    CopyAll,
+    GoTo(Route),
     MarkAll,
     Marked(Result<(), Failure>),
 }
@@ -97,7 +114,7 @@ impl State {
             has_more: false,
             loading_more: false,
             generation: 0,
-            expanded: None,
+            detail: None,
             highlights: HashMap::new(),
             stream_sub: None,
             unread_sub: None,
@@ -167,8 +184,48 @@ impl State {
                 Task::none()
             }
             Message::LoadMore => self.load_more(),
-            Message::ToggleRow(id) => self.toggle_row(id),
-            Message::Open(route) => {
+            Message::Open(id) => self.open_detail(id),
+            Message::CloseDetail | Message::Escape => {
+                self.detail = None;
+                Task::none()
+            }
+            Message::PathChecked { id, available } => {
+                if let Some(open) = self.detail.as_mut().filter(|open| open.id == id) {
+                    open.path_available = available;
+                }
+                Task::none()
+            }
+            Message::OpenDirectory => match self.open_path() {
+                Some(path) => {
+                    Task::perform(Reveal::show_in_folder_async(path), Message::DirectoryOpened)
+                }
+                None => Task::none(),
+            },
+            Message::DirectoryOpened(result) => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "could not open the event directory");
+                    ctx.toast(
+                        ToastOptions::new(
+                            "Check that the folder still exists and try again.".to_owned(),
+                        )
+                        .title("Could not open the folder")
+                        .tone(Tone::Danger),
+                    );
+                }
+                Task::none()
+            }
+            Message::CopyPath => match self.open_path() {
+                Some(path) => iced::clipboard::write(path),
+                None => Task::none(),
+            },
+            Message::CopyAll => match self.open_record() {
+                Some(record) => {
+                    iced::clipboard::write(fields::copy_all(record, LocalOffset::current()))
+                }
+                None => Task::none(),
+            },
+            Message::GoTo(route) => {
+                self.detail = None;
                 ctx.navigate(route);
                 Task::none()
             }
@@ -206,10 +263,16 @@ impl State {
                     .values()
                     .map(|highlight| highlight as &dyn Animate),
             );
+        let escape = if self.detail.is_some() {
+            iced::event::listen_with(escape_pressed)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             Subscription::run_with(connected, connection_changes),
             ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
             frames(animating).map(Message::Frame),
+            escape,
         ])
     }
 
@@ -340,17 +403,36 @@ impl State {
         })
     }
 
-    /// Expands or collapses a row; expanding an unread row marks it read.
-    fn toggle_row(&mut self, id: i64) -> Task<Message> {
-        if self.expanded == Some(id) {
-            self.expanded = None;
+    /// Shows the detail dialog for a loaded event; an unread event is marked read.
+    fn open_detail(&mut self, id: i64) -> Task<Message> {
+        let Some(record) = self.log.get(id) else {
             return Task::none();
+        };
+        let path = record.path.clone();
+        self.detail = Some(Detail::new(id));
+        let mut tasks = Vec::new();
+        if let Some(path) = path {
+            tasks.push(Task::perform(
+                Reveal::is_available_async(path),
+                move |available| Message::PathChecked { id, available },
+            ));
         }
-        self.expanded = Some(id);
         if self.log.mark_read(id) {
-            return Task::perform(self.client.clone().mark_read(vec![id]), Message::Marked);
+            tasks.push(Task::perform(
+                self.client.clone().mark_read(vec![id]),
+                Message::Marked,
+            ));
         }
-        Task::none()
+        Task::batch(tasks)
+    }
+
+    fn open_record(&self) -> Option<&EventRecord> {
+        self.detail.as_ref().and_then(|open| self.log.get(open.id))
+    }
+
+    /// The path of the open event, if it has one.
+    fn open_path(&self) -> Option<String> {
+        self.open_record().and_then(|record| record.path.clone())
     }
 
     fn mark_all(&mut self) -> Task<Message> {
@@ -362,7 +444,137 @@ impl State {
     }
 }
 
+fn escape_pressed(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
+            if modal::is_escape(&key) =>
+        {
+            Some(Message::Escape)
+        }
+        _ => None,
+    }
+}
+
 /// Emits the connection state once when the subscription starts and again whenever it flips.
 fn connection_changes(connected: &bool) -> impl Stream<Item = Message> + use<> {
     stream::once(std::future::ready(Message::Connection(*connected))).chain(stream::pending())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::runtime::Runtime;
+    use uplink_proto::events::{EventKind, SourceRef};
+
+    use super::*;
+
+    fn record(id: i64, criticality: Criticality, source: Option<SourceRef>) -> EventRecord {
+        EventRecord {
+            id,
+            ts_unix_ms: 1_700_000_000_000,
+            kind: EventKind::InstallAdded,
+            criticality,
+            title: format!("Title {id}"),
+            summary: "Summary".into(),
+            details: None,
+            source_ref: source,
+            dedup_key: None,
+            read: false,
+            fields: Vec::new(),
+            path: None,
+        }
+    }
+
+    fn state_with(records: Vec<EventRecord>) -> (Runtime, AppCtx, State) {
+        let runtime = Runtime::new().expect("runtime");
+        let ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        state.log.replace(records);
+        state.log.set_unread(
+            state
+                .log
+                .records()
+                .iter()
+                .filter(|r| lib::is_unread(r))
+                .count() as u32,
+        );
+        (runtime, ctx, state)
+    }
+
+    #[test]
+    fn opening_and_closing_the_detail() {
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Log, None)]);
+        let _ = state.update(Message::Open(1), &mut ctx);
+        assert_eq!(state.detail.as_ref().map(|d| d.id), Some(1));
+        let _ = state.update(Message::CloseDetail, &mut ctx);
+        assert!(state.detail.is_none());
+        let _ = state.update(Message::Open(1), &mut ctx);
+        let _ = state.update(Message::Escape, &mut ctx);
+        assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn opening_an_unknown_event_does_nothing() {
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Log, None)]);
+        let _ = state.update(Message::Open(9), &mut ctx);
+        assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn opening_marks_the_event_read_once() {
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Event, None)]);
+        assert_eq!(state.log.unread(), 1);
+        let _ = state.update(Message::Open(1), &mut ctx);
+        assert_eq!(state.log.unread(), 0);
+        assert!(state.log.get(1).unwrap().read);
+        let _ = state.update(Message::Open(1), &mut ctx);
+        assert_eq!(state.log.unread(), 0);
+    }
+
+    #[test]
+    fn a_path_check_for_another_event_is_ignored() {
+        let (_rt, mut ctx, mut state) = state_with(vec![
+            record(1, Criticality::Log, None),
+            record(2, Criticality::Log, None),
+        ]);
+        let _ = state.update(Message::Open(1), &mut ctx);
+        let _ = state.update(
+            Message::PathChecked {
+                id: 2,
+                available: true,
+            },
+            &mut ctx,
+        );
+        assert!(!state.detail.as_ref().unwrap().path_available);
+        let _ = state.update(
+            Message::PathChecked {
+                id: 1,
+                available: true,
+            },
+            &mut ctx,
+        );
+        assert!(state.detail.as_ref().unwrap().path_available);
+    }
+
+    #[test]
+    fn go_to_closes_the_detail_and_navigates() {
+        let source = SourceRef::InstallPackage { key: "k".into() };
+        assert_eq!(route_for(&source), Some(Route::Installs));
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Log, Some(source))]);
+        let _ = state.update(Message::Open(1), &mut ctx);
+        let _ = state.update(Message::GoTo(Route::Installs), &mut ctx);
+        assert!(state.detail.is_none());
+        assert_eq!(ctx.take_route_request(), Some(Route::Installs));
+    }
+
+    #[test]
+    fn unroutable_events_have_no_go_to() {
+        let device = SourceRef::Device {
+            device_id: "d".into(),
+        };
+        assert_eq!(route_for(&device), None);
+    }
 }

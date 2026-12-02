@@ -402,6 +402,14 @@ pub mod field {
     pub const THRESHOLD_MBPS: &str = "threshold_mbps";
     pub const OBSERVED_MBPS: &str = "observed_mbps";
     pub const DIRECTION: &str = "direction";
+    pub const RULE_ID: &str = "rule_id";
+    pub const WAS: &str = "was";
+    pub const NOW: &str = "now";
+    pub const VERSION: &str = "version";
+    pub const CURRENT_VERSION: &str = "current_version";
+    pub const NOTES: &str = "notes";
+    /// Prefix of alert context entries (`detail.<key>`).
+    pub const DETAIL_PREFIX: &str = "detail.";
 }
 
 /// The feature entity an event points at, so the UI can open it.

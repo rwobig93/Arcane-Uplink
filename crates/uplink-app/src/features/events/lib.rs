@@ -96,15 +96,7 @@ pub fn kind_icon(kind: &EventKind) -> Icon {
     }
 }
 
-pub fn criticality_label(criticality: Criticality) -> &'static str {
-    match criticality {
-        Criticality::Log => "Log",
-        Criticality::Event => "Event",
-        Criticality::Alert => "Alert",
-    }
-}
-
-/// Where "Open" leads; devices have no screen of their own, so their details just expand.
+/// Where "Go to ..." leads; devices have no screen of their own.
 pub fn route_for(source: &SourceRef) -> Option<Route> {
     match source {
         SourceRef::InstallPackage { .. } => Some(Route::Installs),

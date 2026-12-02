@@ -4,11 +4,12 @@ use iced::widget::{button, column, container, row, scrollable, space, text, text
 use iced::{Alignment, Background, Border, Element, Length, Shadow, Theme};
 use uplink_proto::events::{Criticality, EventRecord};
 
-use super::lib::{criticality_label, is_unread, kind_icon, route_for, KindGroup};
-use super::{Availability, Message, State, LOG_TAB};
+use super::lib::{is_unread, kind_icon, KindGroup};
+use super::{detail, Availability, Message, State, LOG_TAB};
+use crate::copy::CriticalityLabels;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
-use crate::kit::last_updated::{format_absolute, format_relative_age, now_ms};
+use crate::kit::last_updated::{format_relative_age, now_ms};
 use crate::kit::tabs::Tabs;
 use crate::motion::MotionClock;
 use crate::shell::ctx::ViewCtx;
@@ -22,7 +23,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     } else {
         state.types.view(p).map(Message::Types)
     };
-    column![
+    let page = column![
         header(state, p),
         Tabs::new(&state.tab_items, &state.tabs, Message::Tab).view(p, ctx.clock),
         body,
@@ -30,8 +31,16 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     .spacing(12)
     .padding(16)
     .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    .height(Length::Fill);
+
+    let open = state
+        .detail
+        .as_ref()
+        .and_then(|open| state.log.get(open.id).map(|record| (record, open)));
+    match open {
+        Some((record, open)) => detail::view(page.into(), record, open, p),
+        None => page.into(),
+    }
 }
 
 fn header(state: &State, p: Palette) -> Element<'_, Message> {
@@ -154,7 +163,9 @@ fn log_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a
         Availability::Loading | Availability::Ready => {}
     }
 
-    let visible = state.log.visible(&state.filter, state.expanded);
+    let visible = state
+        .log
+        .visible(&state.filter, state.detail.as_ref().map(|d| d.id));
     if visible.is_empty() {
         let empty = if state.filter.is_active() {
             EmptyState::new("No events match the filters").action(
@@ -198,7 +209,7 @@ fn log_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a
         .into()
 }
 
-fn criticality_tone(criticality: Criticality) -> Tone {
+pub(super) fn criticality_tone(criticality: Criticality) -> Tone {
     match criticality {
         Criticality::Log => Tone::Neutral,
         Criticality::Event => Tone::Info,
@@ -214,7 +225,7 @@ fn event_row<'a>(
     now: u64,
 ) -> Element<'a, Message> {
     let unread = is_unread(record);
-    let expanded = state.expanded == Some(record.id);
+    let expanded = state.detail.as_ref().is_some_and(|d| d.id == record.id);
     let highlight = state
         .highlights
         .get(&record.id)
@@ -262,7 +273,7 @@ fn event_row<'a>(
     let line = row![
         dot,
         glyph,
-        Badge::new(criticality_label(record.criticality))
+        Badge::new(CriticalityLabels::name(record.criticality))
             .tone(tone)
             .view(p),
         text_column,
@@ -277,7 +288,7 @@ fn event_row<'a>(
     let row_button = button(line)
         .width(Length::Fill)
         .padding([8, 10])
-        .on_press(Message::ToggleRow(record.id))
+        .on_press(Message::Open(record.id))
         .style(move |_: &Theme, status| {
             let hover = if status == button::Status::Hovered {
                 0.08
@@ -298,48 +309,5 @@ fn event_row<'a>(
             }
         });
 
-    if !expanded {
-        return row_button.into();
-    }
-    column![row_button, details(record, p)].spacing(4).into()
-}
-
-fn details<'a>(record: &'a EventRecord, p: Palette) -> Element<'a, Message> {
-    let mut body = column![].spacing(6);
-    body = body.push(
-        text(record.details.as_deref().unwrap_or("No further details."))
-            .size(13)
-            .color(p.text),
-    );
-    let when = u64::try_from(record.ts_unix_ms).unwrap_or(0);
-    body = body.push(
-        text(format!(
-            "{}  |  {}",
-            format_absolute(when),
-            record.kind.id()
-        ))
-        .size(12)
-        .color(p.text_muted),
-    );
-    if let Some(route) = record.source_ref.as_ref().and_then(route_for) {
-        body = body.push(
-            button(text("Open").size(13))
-                .padding([4, 12])
-                .style(p.button(ButtonKind::Ghost))
-                .on_press(Message::Open(route)),
-        );
-    }
-    container(body)
-        .padding([8, 14])
-        .width(Length::Fill)
-        .style(move |_: &Theme| container::Style {
-            background: Some(Background::Color(with_alpha(p.base, 0.5))),
-            border: Border {
-                color: with_alpha(p.border, 0.3),
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
-        })
-        .into()
+    row_button.into()
 }

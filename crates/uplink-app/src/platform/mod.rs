@@ -4,6 +4,7 @@ pub mod autostart;
 pub mod icon;
 pub mod notifications;
 pub mod renderer;
+pub mod reveal;
 pub mod single_instance;
 pub mod tray;
 pub mod ui_thread;
