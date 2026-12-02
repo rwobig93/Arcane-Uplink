@@ -1,0 +1,381 @@
+//! Settings: a tabbed screen over the UI preferences (written to `ui.json` and applied live)
+//! and the agent-backed settings (loaded on entering a tab, saved through Configure commands).
+//!
+//! The Appearance tab is its own feature module. The Updates tab renders the shared updates
+//! state, which `Features` owns and routes [`Message::Updates`] to.
+
+mod agent;
+pub mod appearance;
+mod client;
+mod data;
+mod form;
+mod general;
+mod hardware;
+mod local_api;
+mod location;
+mod network;
+mod startup;
+#[cfg(test)]
+mod testing;
+pub mod validation;
+
+use std::time::Instant;
+
+use iced::futures::{stream, Stream, StreamExt};
+use iced::widget::{column, container, scrollable, text};
+use iced::{Element, Length, Subscription, Task};
+use uplink_proto::client::ConnectionStatus;
+
+use self::client::SettingsClient;
+use self::form::{action, hint, panel, scroll_page};
+use crate::features::{updates, Route};
+use crate::kit::tabs::{TabItem, Tabs, TabsState};
+use crate::motion::frames;
+use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::theme::ButtonKind;
+
+/// Narrower than the default so all ten tabs fit at the default window width.
+const SETTINGS_TAB_WIDTH: f32 = 96.0;
+
+/// The settings tabs, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Appearance,
+    General,
+    Data,
+    Location,
+    Resources,
+    Network,
+    Notifications,
+    Agent,
+    Startup,
+    Updates,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 10] = [
+        Tab::Appearance,
+        Tab::General,
+        Tab::Data,
+        Tab::Location,
+        Tab::Resources,
+        Tab::Network,
+        Tab::Notifications,
+        Tab::Agent,
+        Tab::Startup,
+        Tab::Updates,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Appearance => "Appearance",
+            Tab::General => "General",
+            Tab::Data => "Data",
+            Tab::Location => "Location",
+            Tab::Resources => "Resources",
+            Tab::Network => "Network",
+            Tab::Notifications => "Notifications",
+            Tab::Agent => "Agent",
+            Tab::Startup => "Startup and tray",
+            Tab::Updates => "Updates",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct State {
+    tab: Tab,
+    tabs: TabsState,
+    items: Vec<TabItem>,
+    client: SettingsClient,
+    appearance: appearance::State,
+    data: data::State,
+    location: location::State,
+    hardware: hardware::State,
+    network: network::State,
+    agent: agent::State,
+    local_api: local_api::State,
+    startup: startup::State,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// Settings was shown or the agent connection changed; reloads the visible tab.
+    Entered,
+    Tab(usize),
+    Frame(Instant),
+    Appearance(appearance::Message),
+    Updates(Box<updates::Message>),
+    General(general::Message),
+    Data(data::Message),
+    Location(location::Message),
+    Hardware(hardware::Message),
+    Network(network::Message),
+    Agent(agent::Message),
+    LocalApi(local_api::Message),
+    Startup(startup::Message),
+    OpenAlerts,
+}
+
+impl State {
+    pub fn new(ctx: &AppCtx) -> Self {
+        Self {
+            tab: Tab::Appearance,
+            tabs: TabsState::new(0),
+            items: Tab::ALL.iter().map(|t| TabItem::new(t.label())).collect(),
+            client: SettingsClient::new(ctx.host.clone()),
+            appearance: appearance::State::new(ctx),
+            data: data::State::default(),
+            location: location::State::default(),
+            hardware: hardware::State::default(),
+            network: network::State::default(),
+            agent: agent::State::default(),
+            local_api: local_api::State::default(),
+            startup: startup::State::new(ctx),
+        }
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
+        match message {
+            Message::Entered => return self.enter_tab(ctx),
+            Message::Tab(index) => {
+                if let Some(&tab) = Tab::ALL.get(index) {
+                    self.tab = tab;
+                    self.tabs.select(index, &ctx.clock);
+                    return self.enter_tab(ctx);
+                }
+            }
+            Message::Frame(_) => {}
+            Message::Appearance(m) => {
+                return self.appearance.update(m, ctx).map(Message::Appearance)
+            }
+            // Routed to the shared updates state by `Features` before it reaches here.
+            Message::Updates(_) => {}
+            Message::General(m) => general::update(m, ctx),
+            Message::Data(m) => self.data.update(m),
+            Message::Location(m) => return self.location.update(m, ctx).map(Message::Location),
+            Message::Hardware(m) => {
+                return self
+                    .hardware
+                    .update(m, ctx, &self.client)
+                    .map(Message::Hardware);
+            }
+            Message::Network(m) => {
+                return self
+                    .network
+                    .update(m, ctx, &self.client)
+                    .map(Message::Network);
+            }
+            Message::Agent(m) => return self.agent.update(m, &self.client).map(Message::Agent),
+            Message::LocalApi(m) => {
+                return self
+                    .local_api
+                    .update(m, &self.client)
+                    .map(Message::LocalApi);
+            }
+            Message::Startup(m) => self.startup.update(m, ctx),
+            Message::OpenAlerts => ctx.navigate(Route::Alerts),
+        }
+        Task::none()
+    }
+
+    /// Reloads whatever the visible tab shows from the agent or the OS.
+    fn enter_tab(&mut self, ctx: &AppCtx) -> Task<Message> {
+        match self.tab {
+            Tab::Resources => self.hardware.load(&self.client).map(Message::Hardware),
+            Tab::Network => Task::batch([
+                self.network.load(&self.client).map(Message::Network),
+                self.hardware.load(&self.client).map(Message::Hardware),
+            ]),
+            Tab::Agent => self.local_api.load(&self.client).map(Message::LocalApi),
+            Tab::Startup => {
+                self.startup.refresh(ctx);
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    pub fn view<'a>(&'a self, ctx: &ViewCtx, updates: &'a updates::State) -> Element<'a, Message> {
+        let p = ctx.palette;
+        let tabs = Tabs::new(&self.items, &self.tabs, Message::Tab)
+            .tab_width(SETTINGS_TAB_WIDTH)
+            .view(p, ctx.clock);
+        let tabs = scrollable(tabs)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            ))
+            .style(p.scrollable())
+            .width(Length::Fill);
+        let header = container(column![text("Settings").size(22).color(p.text), tabs].spacing(10))
+            .padding([14, 16]);
+
+        let body: Element<'a, Message> = match self.tab {
+            Tab::Appearance => self.appearance.view(ctx).map(Message::Appearance),
+            Tab::General => scroll_page(general::view(ctx).map(Message::General), p),
+            Tab::Data => scroll_page(self.data.view(ctx).map(Message::Data), p),
+            Tab::Location => scroll_page(self.location.view(ctx).map(Message::Location), p),
+            Tab::Resources => scroll_page(self.hardware.view_disk(ctx).map(Message::Hardware), p),
+            Tab::Network => scroll_page(
+                column![
+                    self.network.view_idle(ctx).map(Message::Network),
+                    self.network.view_unit(ctx).map(Message::Network),
+                    self.hardware.view_link_speed(ctx).map(Message::Hardware),
+                ]
+                .spacing(16),
+                p,
+            ),
+            Tab::Notifications => scroll_page(notifications_view(ctx), p),
+            Tab::Agent => scroll_page(
+                column![
+                    self.agent.view(ctx).map(Message::Agent),
+                    self.local_api.view(ctx).map(Message::LocalApi),
+                ]
+                .spacing(16),
+                p,
+            ),
+            Tab::Startup => self.startup.view(ctx).map(Message::Startup),
+            Tab::Updates => scroll_page(
+                updates
+                    .section_view(ctx)
+                    .map(|m| Message::Updates(Box::new(m))),
+                p,
+            ),
+        };
+        column![header, body].height(Length::Fill).into()
+    }
+
+    pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
+        let shown = ctx.route == Route::Settings;
+        let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
+        let mut subscriptions = vec![
+            Subscription::run_with((connected, shown), entered),
+            frames(shown && self.tabs.is_animating(&ctx.clock)).map(Message::Frame),
+        ];
+        if shown && self.tab == Tab::Appearance {
+            subscriptions.push(self.appearance.subscription(ctx).map(Message::Appearance));
+        }
+        Subscription::batch(subscriptions)
+    }
+}
+
+/// Emits [`Message::Entered`] when the subscription starts, i.e. whenever Settings is shown or
+/// the connection flips while it is.
+fn entered(key: &(bool, bool)) -> impl Stream<Item = Message> + use<> {
+    let shown = key.1;
+    let first = if shown {
+        stream::once(std::future::ready(Message::Entered)).left_stream()
+    } else {
+        stream::empty().right_stream()
+    };
+    first.chain(stream::pending())
+}
+
+fn notifications_view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
+    let p = ctx.palette;
+    panel(
+        "Notification channels",
+        column![
+            hint(
+                "Desktop toast, webhook, Discord, Slack, ntfy, Gotify and SMTP channels are \
+                 configured from the Alerts page.",
+                p,
+            ),
+            action(
+                "Go to Alerts > Channels",
+                Some(Message::OpenAlerts),
+                ButtonKind::Ghost,
+                p,
+            ),
+        ]
+        .spacing(10),
+        p,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::UiConfig;
+
+    fn fixture() -> (tokio::runtime::Runtime, AppCtx, State) {
+        let (runtime, ctx) = testing::ctx();
+        let _guard = runtime.enter();
+        let state = State::new(&ctx);
+        drop(_guard);
+        (runtime, ctx, state)
+    }
+
+    #[test]
+    fn tabs_cover_every_section_once() {
+        let mut seen = Tab::ALL.to_vec();
+        seen.dedup();
+        assert_eq!(seen.len(), 10);
+        assert_eq!(Tab::ALL[0], Tab::Appearance);
+    }
+
+    #[test]
+    fn selecting_a_tab_switches_the_content() {
+        let (rt, mut ctx, mut state) = fixture();
+        let _guard = rt.enter();
+        let _ = state.update(
+            Message::Tab(Tab::ALL.iter().position(|&t| t == Tab::Network).unwrap()),
+            &mut ctx,
+        );
+        assert_eq!(state.tab(), Tab::Network);
+        assert_eq!(
+            state.tabs.selected(),
+            Tab::ALL.iter().position(|&t| t == Tab::Network).unwrap()
+        );
+        let _ = state.update(Message::Tab(99), &mut ctx);
+        assert_eq!(state.tab(), Tab::Network);
+    }
+
+    #[test]
+    fn open_alerts_requests_navigation() {
+        let (rt, mut ctx, mut state) = fixture();
+        let _guard = rt.enter();
+        let _ = state.update(Message::OpenAlerts, &mut ctx);
+        assert_eq!(ctx.take_route_request(), Some(Route::Alerts));
+    }
+
+    #[test]
+    fn ui_controls_write_through_the_screen_messages() {
+        use crate::config::{ClickTarget, EffectsTier, NetworkRateUnit, ReducedMotion};
+        let (rt, mut ctx, mut state) = fixture();
+        let _guard = rt.enter();
+        let _ = state.update(
+            Message::General(general::Message::ReducedMotion(ReducedMotion::Reduce)),
+            &mut ctx,
+        );
+        let _ = state.update(
+            Message::General(general::Message::EffectsTier(EffectsTier::Low)),
+            &mut ctx,
+        );
+        let _ = state.update(
+            Message::Network(network::Message::Unit(NetworkRateUnit::Bytes)),
+            &mut ctx,
+        );
+        let _ = state.update(
+            Message::Hardware(hardware::Message::Disk(Some("D:".into()))),
+            &mut ctx,
+        );
+        let _ = state.update(
+            Message::Startup(startup::Message::ClickTarget(ClickTarget::LastView)),
+            &mut ctx,
+        );
+        let expected = UiConfig {
+            reduced_motion: ReducedMotion::Reduce,
+            effects_tier: EffectsTier::Low,
+            network_rate_unit: NetworkRateUnit::Bytes,
+            overview_disk: Some("D:".into()),
+            click_target: ClickTarget::LastView,
+            ..UiConfig::default()
+        };
+        assert_eq!(ctx.ui, expected);
+    }
+}

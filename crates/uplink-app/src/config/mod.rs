@@ -1,0 +1,198 @@
+//! Persisted UI configuration shared by every window.
+
+mod model;
+mod store;
+
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+pub use model::{
+    ClickTarget, EffectsTier, HomeLocation, NetworkRateUnit, ReducedMotion, Renderer, TitleBar,
+    UiConfig, CONFIG_VERSION,
+};
+pub use store::{ConfigStore, FILE_NAME};
+
+const WRITE_DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// Broadcast to every window after the configuration changes.
+#[derive(Debug, Clone)]
+pub struct ConfigChanged(pub Arc<UiConfig>);
+
+struct Shared {
+    config: Mutex<UiConfig>,
+    store: Option<ConfigStore>,
+    writer: Mutex<Option<Sender<()>>>,
+}
+
+/// Cheaply cloneable handle to the live configuration. Changes are written
+/// to disk by a background thread after a short quiet period.
+#[derive(Clone)]
+pub struct ConfigHandle {
+    shared: Arc<Shared>,
+}
+
+impl ConfigHandle {
+    /// Loads from the default location; falls back to an in-memory
+    /// configuration when no config directory exists.
+    pub fn load() -> Self {
+        match ConfigStore::default_location() {
+            Some(store) => Self::with_store(store, WRITE_DEBOUNCE),
+            None => Self::from_parts(UiConfig::default(), None, WRITE_DEBOUNCE),
+        }
+    }
+
+    pub fn with_store(store: ConfigStore, debounce: Duration) -> Self {
+        let config = store.load();
+        Self::from_parts(config, Some(store), debounce)
+    }
+
+    fn from_parts(config: UiConfig, store: Option<ConfigStore>, debounce: Duration) -> Self {
+        let has_store = store.is_some();
+        let shared = Arc::new(Shared {
+            config: Mutex::new(config),
+            store,
+            writer: Mutex::new(None),
+        });
+        if has_store {
+            let (tx, rx) = mpsc::channel::<()>();
+            *lock(&shared.writer) = Some(tx);
+            // Weak so the thread does not keep the config alive; it exits
+            // once every handle is dropped.
+            let weak = Arc::downgrade(&shared);
+            thread::spawn(move || {
+                while rx.recv().is_ok() {
+                    while rx.recv_timeout(debounce).is_ok() {}
+                    let Some(shared) = weak.upgrade() else { return };
+                    shared.write_now();
+                }
+            });
+        }
+        Self { shared }
+    }
+
+    pub fn get(&self) -> UiConfig {
+        lock(&self.shared.config).clone()
+    }
+
+    /// Applies `change`, schedules a write, and returns the message to
+    /// broadcast. Returns `None` when nothing changed.
+    pub fn update(&self, change: impl FnOnce(&mut UiConfig)) -> Option<ConfigChanged> {
+        let snapshot = {
+            let mut config = lock(&self.shared.config);
+            let before = config.clone();
+            change(&mut config);
+            if *config == before {
+                return None;
+            }
+            config.clone()
+        };
+        if let Some(tx) = lock(&self.shared.writer).as_ref() {
+            let _ = tx.send(());
+        }
+        Some(ConfigChanged(Arc::new(snapshot)))
+    }
+
+    /// Writes the current configuration immediately.
+    pub fn flush(&self) {
+        self.shared.write_now();
+    }
+}
+
+impl Shared {
+    fn write_now(&self) {
+        let Some(store) = &self.store else { return };
+        let snapshot = lock(&self.config).clone();
+        if let Err(err) = store.save(&snapshot) {
+            tracing::warn!(path = %store.path().display(), %err, "failed to save ui config");
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("uplink-config-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn defaults() {
+        let config = UiConfig::default();
+        assert_eq!(config.theme_id, "glass");
+        assert_eq!(config.title_bar, TitleBar::Themed);
+        assert_eq!(config.click_target, ClickTarget::Events);
+        assert_eq!(config.renderer, Renderer::Auto);
+    }
+
+    #[test]
+    fn missing_file_yields_defaults() {
+        let dir = scratch("missing");
+        let store = ConfigStore::new(dir.join(FILE_NAME));
+        assert_eq!(store.load(), UiConfig::default());
+    }
+
+    #[test]
+    fn corrupt_file_recovers_and_is_kept() {
+        let dir = scratch("corrupt");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, b"{ not json").unwrap();
+        let store = ConfigStore::new(path.clone());
+        assert_eq!(store.load(), UiConfig::default());
+        assert!(!path.exists());
+        assert_eq!(fs::read(dir.join("ui.json.bad")).unwrap(), b"{ not json");
+    }
+
+    #[test]
+    fn round_trip() {
+        let dir = scratch("roundtrip");
+        let store = ConfigStore::new(dir.join(FILE_NAME));
+        let config = UiConfig {
+            theme_id: "midnight".into(),
+            title_bar: TitleBar::System,
+            overview_disk: Some("C:\\".into()),
+            home_location: Some(HomeLocation {
+                lat: 1.5,
+                lon: -2.5,
+            }),
+            ..UiConfig::default()
+        };
+        store.save(&config).unwrap();
+        assert_eq!(store.load(), config);
+    }
+
+    #[test]
+    fn unknown_fields_ignored() {
+        let dir = scratch("unknown");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"theme_id":"x","future_field":{"a":1}}"#).unwrap();
+        let loaded = ConfigStore::new(path).load();
+        assert_eq!(loaded.theme_id, "x");
+        assert_eq!(loaded.title_bar, TitleBar::Themed);
+    }
+
+    #[test]
+    fn update_notifies_and_persists() {
+        let dir = scratch("update");
+        let store = ConfigStore::new(dir.join(FILE_NAME));
+        let handle = ConfigHandle::with_store(store.clone(), Duration::from_millis(10));
+        let changed = handle.update(|c| c.sidebar_collapsed = true).unwrap();
+        assert!(changed.0.sidebar_collapsed);
+        assert!(handle.update(|c| c.sidebar_collapsed = true).is_none());
+        handle.flush();
+        assert!(store.load().sidebar_collapsed);
+    }
+}

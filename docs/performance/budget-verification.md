@@ -4,6 +4,16 @@ Measured results for Arcane Uplink's stated performance budgets. Audience: agent
 maintainers. Date: 2026-09-16. Harness: `scripts/perf/` (see
 [`scripts/perf/README.md`](../../scripts/perf/README.md)).
 
+> Method change (2026-12-01): the desktop UI is now the iced app, a single process with no
+> WebView2 renderer subprocesses and no Chrome DevTools Protocol endpoint. Everything below that
+> mentions WebView2, CDP, `msedgewebview2.exe`, `Measure-UiPerf.ps1`, `Measure-EffectsFramePacing.ps1`,
+> `CdpDriver.psm1` or `ui/src-tauri` is a historical measurement of the retired Tauri app and
+> is kept as a record, not as the current method. The agent rows are unaffected. Widgets are now
+> measured by difference on the single `uplink-ui` process by `scripts/perf/Measure-WidgetPerf.ps1`
+> (see `scripts/perf/README.md`, "Measure widgets"); the figures in "Widget budget" predate it and
+> must be re-taken before they are quoted for the iced app. The UI visible/hidden budgets and
+> effects frame pacing have no harness yet (`BACKLOG.md`).
+
 Every number below was taken on an otherwise idle machine, was repeated at least three
 times, and is reported as median with spread. Numbers that could not be taken honestly
 are recorded as NOT MEASURED with the reason - none are estimated.

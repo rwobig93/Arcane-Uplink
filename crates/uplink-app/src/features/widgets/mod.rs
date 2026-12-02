@@ -1,0 +1,443 @@
+//! Widgets page: add, configure, open, close and remove desktop widgets.
+//!
+//! Every change goes through the host widget manager, which persists it to `widgets.json` and
+//! queues the window calls the widget runtime applies; the page re-reads the manager's overview
+//! whenever its revision moves.
+
+mod model;
+mod view;
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use iced::event::{self, Event};
+use iced::{mouse, Element, Subscription, Task};
+use tokio::sync::broadcast::error::TryRecvError;
+use tokio::sync::broadcast::Receiver;
+use uplink_host::widgets::{WidgetFeed, WidgetMode, WidgetsOverview};
+
+use self::model::{new_widget, TileEditor};
+use crate::features::Route;
+use crate::motion::Animate;
+use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::widgets::bodies::TilePreview;
+use crate::widgets::kind::WidgetKind;
+use crate::widgets::lib::example_snapshot::example_snapshot_for_tile;
+use crate::widgets::lib::feed::{FeedFrame, FeedState};
+use crate::widgets::lib::tiles::{build_tiles, ChartScale};
+
+/// How often the page looks for changes made elsewhere (a window closed by its own button,
+/// the tray's hide toggle) and for new feed frames.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+
+/// One edit of a widget's tile selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TileEdit {
+    Toggle(String),
+    MoveBy(String, isize),
+    Scale(ChartScale),
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Poll,
+    Frame,
+    PickKind(WidgetKind),
+    PickMode(WidgetMode),
+    Add,
+    SetOpen(String, bool),
+    SetMode(String, WidgetMode),
+    Remove(String),
+    KeepOpen(bool),
+    /// Expands or collapses a widget's tile editor.
+    ToggleTiles(String),
+    Tiles(String, TileEdit),
+    /// Pointer press on a tile's grip: `(widget, tile)`.
+    DragStart(String, String),
+    /// The pointer entered a tile row of the widget.
+    DragOver(String, String),
+    /// Pointer released anywhere; drops on the row last entered.
+    DragEnd,
+}
+
+/// A tile being dragged within one widget's list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Drag {
+    widget: String,
+    tile: String,
+    over: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct State {
+    overview: WidgetsOverview,
+    revision: u64,
+    add_kind: WidgetKind,
+    add_mode: WidgetMode,
+    error: Option<String>,
+    expanded: HashSet<String>,
+    drag: Option<Drag>,
+    feed: FeedState,
+    frames: Receiver<WidgetFeed>,
+    /// Per widget, one preview per selected tile (`None` where the example data has no such
+    /// tile, e.g. GPU tiles), in selection order.
+    previews: HashMap<String, Vec<Option<TilePreview>>>,
+}
+
+impl State {
+    pub fn new(ctx: &AppCtx) -> Self {
+        let (replay, frames) = ctx.feed_hub.subscribe();
+        let mut feed = FeedState::default();
+        for frame in replay {
+            feed.reduce_replay(&FeedFrame::decode(frame));
+        }
+        let mut state = Self {
+            overview: ctx.widgets.manager().overview(),
+            revision: ctx.widgets.revision(),
+            add_kind: WidgetKind::ALL[0],
+            add_mode: WidgetMode::AlwaysOnTop,
+            error: None,
+            expanded: HashSet::new(),
+            drag: None,
+            feed,
+            frames,
+            previews: HashMap::new(),
+        };
+        state.rebuild_previews(ctx);
+        state
+    }
+
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
+        match message {
+            Message::Poll => {
+                self.drain_feed();
+                if ctx.widgets.revision() != self.revision {
+                    self.refresh(ctx);
+                }
+            }
+            Message::Frame => {}
+            Message::PickKind(kind) => self.add_kind = kind,
+            Message::PickMode(mode) => {
+                if model::ModeChoices(&self.overview.modes).is_available(mode) {
+                    self.add_mode = mode;
+                }
+            }
+            Message::Add => {
+                let request = new_widget(self.add_kind, self.add_mode);
+                let result = ctx.widgets.manager().add(request).map(|_| ());
+                self.finish(result, ctx);
+            }
+            Message::SetOpen(id, open) => {
+                let result = ctx.widgets.manager().set_open(&id, open).map(|_| ());
+                self.finish(result, ctx);
+            }
+            Message::SetMode(id, mode) => {
+                if model::ModeChoices(&self.overview.modes).is_available(mode) {
+                    let result = ctx.widgets.manager().set_mode(&id, mode).map(|_| ());
+                    self.finish(result, ctx);
+                }
+            }
+            Message::Remove(id) => {
+                self.expanded.remove(&id);
+                let result = ctx.widgets.manager().remove(&id);
+                self.finish(result, ctx);
+            }
+            Message::KeepOpen(enabled) => {
+                ctx.widgets.manager().set_keep_open(enabled);
+                self.finish(Ok(()), ctx);
+            }
+            Message::ToggleTiles(id) => {
+                if !self.expanded.remove(&id) {
+                    self.expanded.insert(id);
+                }
+            }
+            Message::Tiles(id, edit) => self.edit_tiles(&id, &edit, ctx),
+            Message::DragStart(widget, tile) => {
+                self.drag = Some(Drag {
+                    widget,
+                    tile,
+                    over: None,
+                });
+            }
+            Message::DragOver(widget, tile) => {
+                if let Some(drag) = self.drag.as_mut().filter(|drag| drag.widget == widget) {
+                    drag.over = Some(tile);
+                }
+            }
+            Message::DragEnd => {
+                if let Some(drag) = self.drag.take() {
+                    self.drop_tile(&drag, ctx);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        view::page(self, ctx)
+    }
+
+    pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
+        let animating = ctx.clock.any_active(
+            self.previews
+                .values()
+                .flatten()
+                .flatten()
+                .map(|preview| preview as &dyn Animate),
+        );
+        Subscription::batch([
+            if ctx.route == Route::Widgets {
+                iced::time::every(POLL_INTERVAL).map(|_| Message::Poll)
+            } else {
+                Subscription::none()
+            },
+            if animating {
+                iced::time::every(FRAME_INTERVAL).map(|_| Message::Frame)
+            } else {
+                Subscription::none()
+            },
+            if self.drag.is_some() {
+                event::listen_with(drag_release)
+            } else {
+                Subscription::none()
+            },
+        ])
+    }
+
+    fn drain_feed(&mut self) {
+        loop {
+            match self.frames.try_recv() {
+                Ok(frame) => self.feed.reduce(&FeedFrame::decode(frame)),
+                Err(TryRecvError::Lagged(_)) => {}
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+    }
+
+    /// Records the outcome of a manager call and re-reads the overview.
+    fn finish(&mut self, result: Result<(), String>, ctx: &AppCtx) {
+        self.error = result.err();
+        self.refresh(ctx);
+    }
+
+    fn refresh(&mut self, ctx: &AppCtx) {
+        self.revision = ctx.widgets.revision();
+        self.overview = ctx.widgets.manager().overview();
+        self.expanded
+            .retain(|id| self.overview.widgets.iter().any(|w| &w.id == id));
+        self.rebuild_previews(ctx);
+    }
+
+    fn editor_for(&self, id: &str) -> Option<(WidgetKind, TileEditor)> {
+        let widget = self.overview.widgets.iter().find(|w| w.id == id)?;
+        let kind = WidgetKind::from_id(&widget.kind)?;
+        let editor = TileEditor::new(kind, &widget.settings, self.feed.snapshot.as_deref())?;
+        Some((kind, editor))
+    }
+
+    fn edit_tiles(&mut self, id: &str, edit: &TileEdit, ctx: &AppCtx) {
+        let Some((_, mut editor)) = self.editor_for(id) else {
+            return;
+        };
+        match edit {
+            TileEdit::Toggle(tile) => editor.toggle(tile),
+            TileEdit::MoveBy(tile, delta) => editor.move_by(tile, *delta),
+            TileEdit::Scale(scale) => editor.set_chart_scale(*scale),
+        }
+        self.save_tiles(id, &editor, ctx);
+    }
+
+    fn drop_tile(&mut self, drag: &Drag, ctx: &AppCtx) {
+        let Some((_, mut editor)) = self.editor_for(&drag.widget) else {
+            return;
+        };
+        let Some(target) = drag
+            .over
+            .as_ref()
+            .and_then(|over| editor.selected.iter().position(|tile| tile == over))
+        else {
+            return;
+        };
+        editor.move_to(&drag.tile, target);
+        self.save_tiles(&drag.widget, &editor, ctx);
+    }
+
+    fn save_tiles(&mut self, id: &str, editor: &TileEditor, ctx: &AppCtx) {
+        let result = ctx
+            .widgets
+            .manager()
+            .set_settings(id, editor.settings())
+            .map(|_| ());
+        self.finish(result, ctx);
+    }
+
+    /// One preview per selected tile, built from the fixed example snapshot so a preview never
+    /// tracks live data.
+    fn rebuild_previews(&mut self, ctx: &AppCtx) {
+        let unit = ctx.ui.network_rate_unit;
+        let mut previews = HashMap::new();
+        for widget in &self.overview.widgets {
+            let Some((kind, editor)) = self.editor_for(&widget.id) else {
+                continue;
+            };
+            let built = editor
+                .selected
+                .iter()
+                .map(|id| {
+                    let snapshot = example_snapshot_for_tile(id);
+                    let tile = build_tiles(Some(&snapshot), std::slice::from_ref(id), unit)
+                        .into_iter()
+                        .next()?;
+                    TilePreview::new(kind, tile, editor.chart_scale)
+                })
+                .collect();
+            previews.insert(widget.id.clone(), built);
+        }
+        self.previews = previews;
+    }
+}
+
+fn drag_release(
+    event: Event,
+    _status: event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::DragEnd),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::widgets::lib::tiles::TileSettings;
+
+    fn page(runtime: &tokio::runtime::Runtime, name: &str) -> (AppCtx, State) {
+        let _guard = runtime.enter();
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let dir =
+            std::env::temp_dir().join(format!("uplink-widgets-page-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        ctx.widgets = crate::widgets::WidgetsHandle::new(Some(dir), Arc::clone(&ctx.feed_hub));
+        let state = State::new(&ctx);
+        (ctx, state)
+    }
+
+    fn tiles_of(state: &State, index: usize) -> Vec<String> {
+        TileSettings::parse(&state.overview.widgets[index].settings)
+            .and_then(|s| s.tiles)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn adding_a_widget_lists_it_with_the_chosen_kind_and_mode() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "add");
+        let _ = state.update(Message::PickKind(WidgetKind::Gauges), &mut ctx);
+        let _ = state.update(Message::PickMode(WidgetMode::Window), &mut ctx);
+        let _ = state.update(Message::Add, &mut ctx);
+        assert_eq!(state.error, None);
+        assert_eq!(state.overview.widgets.len(), 1);
+        assert_eq!(state.overview.widgets[0].kind, "gauges");
+        assert_eq!(state.overview.widgets[0].mode, WidgetMode::Window);
+        let _ = state.update(
+            Message::Remove(state.overview.widgets[0].id.clone()),
+            &mut ctx,
+        );
+        assert!(state.overview.widgets.is_empty());
+    }
+
+    #[test]
+    fn tile_edits_persist_and_the_previews_follow() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "tiles");
+        let _ = state.update(Message::PickKind(WidgetKind::CompactHorizontal), &mut ctx);
+        let _ = state.update(Message::Add, &mut ctx);
+        let id = state.overview.widgets[0].id.clone();
+        assert_eq!(state.previews[&id].len(), 4);
+
+        let _ = state.update(
+            Message::Tiles(id.clone(), TileEdit::MoveBy("memory".into(), -1)),
+            &mut ctx,
+        );
+        assert_eq!(
+            tiles_of(&state, 0),
+            ["memory", "cpu-load", "gpu-load", "network-in"]
+        );
+        let _ = state.update(
+            Message::Tiles(id.clone(), TileEdit::Toggle("cpu-temp".into())),
+            &mut ctx,
+        );
+        assert_eq!(
+            tiles_of(&state, 0).last().map(String::as_str),
+            Some("cpu-temp")
+        );
+        assert_eq!(state.previews[&id].len(), 5);
+        // GPU tiles have no example data.
+        assert!(state.previews[&id][2].is_none());
+
+        let _ = state.update(
+            Message::Tiles(id.clone(), TileEdit::Scale(ChartScale::Dynamic)),
+            &mut ctx,
+        );
+        assert_eq!(
+            state.overview.widgets[0].settings["chartScale"],
+            json!("dynamic")
+        );
+    }
+
+    #[test]
+    fn a_drag_drops_on_the_last_row_entered_and_a_miss_changes_nothing() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "drag");
+        let _ = state.update(Message::PickKind(WidgetKind::CompactHorizontal), &mut ctx);
+        let _ = state.update(Message::Add, &mut ctx);
+        let id = state.overview.widgets[0].id.clone();
+
+        let _ = state.update(Message::DragStart(id.clone(), "cpu-load".into()), &mut ctx);
+        let _ = state.update(Message::DragEnd, &mut ctx);
+        assert_eq!(tiles_of(&state, 0).len(), 0);
+        assert!(state.drag.is_none());
+
+        let _ = state.update(Message::DragStart(id.clone(), "cpu-load".into()), &mut ctx);
+        let _ = state.update(Message::DragOver(id.clone(), "network-in".into()), &mut ctx);
+        let _ = state.update(Message::DragEnd, &mut ctx);
+        assert_eq!(
+            tiles_of(&state, 0),
+            ["memory", "gpu-load", "network-in", "cpu-load"]
+        );
+    }
+
+    #[test]
+    fn an_unavailable_mode_cannot_be_picked() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "mode");
+        let desktop = state
+            .overview
+            .modes
+            .iter_mut()
+            .find(|info| info.mode == WidgetMode::OnDesktop)
+            .unwrap();
+        desktop.available = false;
+        let _ = state.update(Message::PickMode(WidgetMode::Window), &mut ctx);
+        let _ = state.update(Message::PickMode(WidgetMode::OnDesktop), &mut ctx);
+        assert_eq!(state.add_mode, WidgetMode::Window);
+    }
+
+    #[test]
+    fn keep_open_is_stored_by_the_manager() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "keep");
+        let _ = state.update(Message::KeepOpen(false), &mut ctx);
+        assert!(!state.overview.keep_open_when_main_closed);
+        let _ = state.update(Message::KeepOpen(true), &mut ctx);
+        assert!(state.overview.keep_open_when_main_closed);
+    }
+}

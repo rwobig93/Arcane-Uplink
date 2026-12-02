@@ -147,6 +147,12 @@ impl ConsentPolicy {
         ("alerts", "AcknowledgeAlert", ConsentClass::LocalSetting),
         ("alerts", "SnoozeAlert", ConsentClass::LocalSetting),
         ("alerts", "UnsnoozeAlert", ConsentClass::LocalSetting),
+        // events: read state is per calling user; settings change only which
+        // events are recorded and which paths the watcher reports on. No
+        // socket, credential, egress or execution is involved.
+        ("events", "MarkRead", ConsentClass::LocalSetting),
+        ("events", "MarkAllRead", ConsentClass::LocalSetting),
+        ("events", "SetSettings", ConsentClass::LocalSetting),
         // reachability: a target is a probe destination; RunNow fires one now.
         // Any interactive user since item 20-13, bounded by `ProbeLimits`.
         ("reachability", "UpsertTarget", ConsentClass::Egress),
@@ -280,6 +286,19 @@ impl ConsentClassified for uplink_proto::alerts::ConfigureCommand {
                 ConsentPolicy::channel_class(&config.kind)
             }
             _ => ConsentPolicy::class_for(Self::PILLAR, self.command_name()),
+        }
+    }
+}
+
+impl ConsentClassified for uplink_proto::events::ConfigureCommand {
+    const PILLAR: &'static str = uplink_proto::events::PILLAR;
+
+    fn command_name(&self) -> &'static str {
+        use uplink_proto::events::ConfigureCommand as C;
+        match self {
+            C::MarkRead { .. } => "MarkRead",
+            C::MarkAllRead { .. } => "MarkAllRead",
+            C::SetSettings(_) => "SetSettings",
         }
     }
 }
@@ -593,6 +612,7 @@ mod tests {
     fn every_configure_command_is_classified() {
         use uplink_proto::agent as ag;
         use uplink_proto::alerts as a;
+        use uplink_proto::events as ev;
         use uplink_proto::reachability as r;
 
         let agent_commands: Vec<(ag::ConfigureCommand, ConsentClass)> = vec![
@@ -770,6 +790,29 @@ mod tests {
                 "alerts command '{name}' has no ConsentPolicy::TABLE row"
             );
             assert_eq!(command.consent_class(), *expected, "alerts '{name}'");
+            classified += 1;
+        }
+        let events: Vec<(ev::ConfigureCommand, ConsentClass)> = vec![
+            (
+                ev::ConfigureCommand::MarkRead { ids: vec![1] },
+                ConsentClass::LocalSetting,
+            ),
+            (
+                ev::ConfigureCommand::MarkAllRead { up_to_id: 1 },
+                ConsentClass::LocalSetting,
+            ),
+            (
+                ev::ConfigureCommand::SetSettings(ev::EventSettings::default()),
+                ConsentClass::LocalSetting,
+            ),
+        ];
+        for (command, expected) in &events {
+            let name = command.command_name();
+            assert!(
+                ConsentPolicy::is_classified(ev::PILLAR, name),
+                "events command '{name}' has no ConsentPolicy::TABLE row"
+            );
+            assert_eq!(command.consent_class(), *expected, "events '{name}'");
             classified += 1;
         }
         for (command, expected) in &reachability {

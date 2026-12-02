@@ -4,13 +4,9 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 
 /// Machine-readable reason a request or subscription was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "error/"))]
 pub enum ErrorCode {
     /// The client's authorised tier does not satisfy the tier the command
     /// requires.
@@ -45,8 +41,6 @@ impl fmt::Display for ErrorCode {
 
 /// Error payload carried by [`crate::envelope::Response::Error`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "error/"))]
 pub struct RemoteError {
     pub code: ErrorCode,
     pub message: String,

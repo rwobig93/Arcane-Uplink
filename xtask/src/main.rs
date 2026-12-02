@@ -1,10 +1,9 @@
 //! `cargo xtask` - the single cross-platform entry point for build, test,
-//! lint, typecheck, dev and release-support (license, checksums) commands.
+//! lint, dev and release-support (license, checksums) commands.
 //! Thin `scripts/*.ps1` / `scripts/*.sh` wrappers call into this so CI and
 //! developers on Windows and Linux run identical logic. See
 //! `CONTRIBUTING.md` "Parallel work rules".
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,6 +18,8 @@ use uplink_proto::transport::{
     Endpoint, PlatformTransport, ServerTrust, Transport, TransportOptions,
 };
 
+mod minisign_sign;
+mod notices;
 mod sign_artifacts;
 mod updater_manifest;
 mod version;
@@ -40,10 +41,6 @@ impl Xtask {
         Ok(Self { repo_root })
     }
 
-    fn ui_dir(&self) -> PathBuf {
-        self.repo_root.join("ui")
-    }
-
     /// Runs a command with inherited stdio, failing loudly (non-zero exit)
     /// if the command itself fails to spawn or exits non-zero.
     fn run(&self, program: &str, args: &[&str], cwd: &Path) -> Result<()> {
@@ -63,83 +60,41 @@ impl Xtask {
         self.run("cargo", args, &self.repo_root)
     }
 
-    fn pnpm(&self, args: &[&str]) -> Result<()> {
-        // On Windows, pnpm is installed as a `.cmd` shim; `Command::new`
-        // does not consult PATHEXT, so the plain name fails to spawn.
-        let program = if cfg!(target_os = "windows") {
-            "pnpm.cmd"
-        } else {
-            "pnpm"
-        };
-        self.run(program, args, &self.ui_dir())
-    }
-
-    /// `release`: also passes `--release` to the workspace build and, per
-    /// the 2026-09-15 user decision that HTTPS/TLS service checks ship
-    /// enabled, enables `uplink-agent`'s `https-checks` feature (which
-    /// forwards to `uplink-collectors/https-checks`) explicitly rather than
-    /// flipping either crate's default - a plain (non-release)
-    /// `cargo xtask build`/`cargo build` stays default-featured, so local
-    /// dev and CI keep working without a C toolchain (see
-    /// `crates/uplink-collectors/Cargo.toml`'s doc comment on the feature).
-    ///
-    /// After the usual `--workspace` compile check and frontend build, also
-    /// rebuilds `uplink-ui` alone with `tauri/custom-protocol` on, so
-    /// `cargo xtask build` never produces the "every window is an error
-    /// page" exe a plain `cargo build -p uplink-ui` does: without
-    /// `custom-protocol`, `tauri::generate_context!()` treats the build as
-    /// dev and the exe loads `build.devUrl` (`http://localhost:1420`,
-    /// `ui/src-tauri/tauri.conf.json`) instead of the embedded frontend - see
-    /// `tauri` 2.11.5's `build.rs` (`dev = !custom_protocol`) and
-    /// `tauri-build` 2.6.3's `is_dev()`. `ui/src-tauri/Cargo.toml` has no
-    /// project-level `custom-protocol = ["tauri/custom-protocol"]`
-    /// passthrough feature (the usual `create-tauri-app` scaffold's `DO NOT
-    /// REMOVE!!` feature), so the dependency's feature is named directly via
-    /// cargo's `<dep>/<feature>` command-line syntax instead. `pnpm build`
-    /// (into `ui/dist`) runs before this step because
-    /// `generate_context!()` embeds `frontendDist` into the binary at
-    /// compile time - building the frontend after would embed whatever
-    /// `ui/dist` happened to already contain, stale or missing, rather than
-    /// what was just built.
-    ///
-    /// This final step is a separate `-p uplink-ui` build - not folded into
-    /// the `--workspace` one above by just always passing
-    /// `--features tauri/custom-protocol` - because `xtask` is itself a
-    /// workspace member: `cargo xtask build` runs as `cargo run --package
-    /// xtask`, and a `--workspace` build with a feature set that differs
-    /// from the one `cargo run` just built `xtask`'s own exe with makes
-    /// cargo try to relink `target/{debug,release}/xtask.exe` while this
-    /// process is still running it, which fails on Windows with "Access is
-    /// denied" (the same reason `agent` runs its copy from
-    /// `target/dev-agent/`, not `target/debug/`, above). `-p uplink-ui`
-    /// excludes `xtask` from its unit graph entirely, so no such conflict is
-    /// possible regardless of which features differ.
+    /// Compiles the agent and the desktop app. Without `release` that is a
+    /// plain debug build of both. With `release`, packaging is delegated to
+    /// the same scripts CI runs, which compile the release binaries
+    /// themselves (the agent with its `https-checks` feature on where the
+    /// script enables it): `scripts/ci/Build-Windows.ps1` (NSIS installer
+    /// into `target/release/dist`) on Windows,
+    /// `packaging/linux/build-packages.sh` (deb, rpm, AppImage into
+    /// `target/release/bundle`) elsewhere. Those scripts need cargo-packager
+    /// (and cargo-generate-rpm on Linux); see `packaging/*/README.md`.
     fn build(&self, release: bool) -> Result<()> {
-        self.stage_sidecar(release, None)?;
-        let mut workspace_args: Vec<&str> = vec!["build", "--workspace"];
-        if release {
-            workspace_args.extend(["--release", "--features", "uplink-agent/https-checks"]);
+        if !release {
+            return self.cargo(&["build", "-p", "uplink-agent", "-p", "uplink-app"]);
         }
-        self.cargo(&workspace_args)?;
-        self.pnpm(&["install", "--frozen-lockfile"])?;
-        self.pnpm(&["build"])?;
-        // Every asset the emitted ui/dist bundle references must exist on
-        // disk - Tauri's asset protocol answers a missing path with
-        // `index.html` at HTTP 200 instead of a 404, so a missing bundled
-        // file is otherwise invisible at runtime (see
-        // ui/scripts/check-dist-assets.mjs's doc comment).
-        self.pnpm(&["run", "check-assets"])?;
-        let mut ui_args: Vec<&str> = vec![
-            "build",
-            "-p",
-            "uplink-ui",
-            "--features",
-            "tauri/custom-protocol",
-        ];
-        if release {
-            ui_args.push("--release");
+        if cfg!(target_os = "windows") {
+            let script = self.repo_root.join("scripts/ci/Build-Windows.ps1");
+            let powershell = self
+                .find_powershell()
+                .context("build --release needs PowerShell (pwsh or powershell.exe) on PATH")?;
+            self.run(
+                &powershell,
+                &[
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    &script.to_string_lossy(),
+                    "-DistDir",
+                    "target/release/dist",
+                ],
+                &self.repo_root,
+            )
+        } else {
+            let script = self.repo_root.join("packaging/linux/build-packages.sh");
+            self.run_bash_script(&script, &[])
         }
-        self.cargo(&ui_args)
     }
 
     /// `all_features`: additionally runs `cargo test --workspace
@@ -155,13 +110,10 @@ impl Xtask {
     /// `crates/uplink-collectors/tests/https_checks_capability.rs` and
     /// CONTRIBUTING.md "Building with/without https-checks".
     fn test(&self, all_features: bool) -> Result<()> {
-        self.stage_sidecar(false, None)?;
         self.cargo(&["test", "--workspace"])?;
         if all_features {
             self.cargo(&["test", "--workspace", "--all-features"])?;
         }
-        self.pnpm(&["install", "--frozen-lockfile"])?;
-        self.pnpm(&["test", "--", "--run"])?;
         self.test_perf_pester()
     }
 
@@ -230,7 +182,6 @@ impl Xtask {
     }
 
     fn lint(&self) -> Result<()> {
-        self.stage_sidecar(false, None)?;
         self.cargo(&["fmt", "--all", "--check"])?;
         self.cargo(&[
             "clippy",
@@ -243,405 +194,17 @@ impl Xtask {
         // Full `cargo deny check` (advisories, bans, licenses, sources) -
         // not just `license()`'s license-only check - see `deny.toml`.
         self.cargo(&["deny", "check"])?;
-        self.pnpm(&["install", "--frozen-lockfile"])?;
-        self.pnpm(&["lint"])?;
-        self.pnpm(&["format:check"])?;
-        self.pnpm(&["license:check"])
+        notices::NoticeGenerator::new(&self.repo_root).run(true)
     }
 
-    fn typecheck(&self) -> Result<()> {
-        self.pnpm(&["install", "--frozen-lockfile"])?;
-        self.pnpm(&["typecheck"])
-    }
-
+    /// Runs the desktop app from source. It connects to whichever agent is
+    /// listening on the default endpoint, so the hint names the dev agent
+    /// command for a second terminal.
     fn dev(&self) -> Result<()> {
-        self.stage_sidecar(false, None)?;
-        self.pnpm(&["install", "--frozen-lockfile"])?;
-        self.pnpm(&["tauri", "dev"])
-    }
-
-    /// Builds `uplink-agent` alone (before any workspace-wide `cargo`/`pnpm
-    /// tauri` command that would otherwise compile `uplink-ui`'s Tauri build
-    /// script first and fail its `externalBin` sidecar check - order
-    /// matters) and copies the result into `ui/src-tauri/binaries/` under
-    /// the `-<target-triple>[.exe]` suffix Tauri's sidecar mechanism expects
-    /// (`bundle.externalBin` in `ui/src-tauri/tauri.windows.conf.json`; see
-    /// `packaging/windows/README.md` "Local development"). `target` defaults
-    /// to the host triple (`rustc -vV`). Skips the copy - but still builds,
-    /// so behaviour stays predictable regardless of what already exists - if
-    /// the staged file is already newer than the freshly built agent binary.
-    ///
-    /// `release` also enables `uplink-agent`'s `https-checks` feature (item
-    /// 5-4 step 1, user decision 2026-09-15): the shipped sidecar binary
-    /// must carry the HTTP/TLS check kinds, while a plain (non-release)
-    /// sidecar build - what `dev`/`lint`/`test`/`build` use - stays
-    /// default-featured for local development without a C toolchain.
-    fn stage_sidecar(&self, release: bool, target: Option<&str>) -> Result<()> {
-        let triple = match target {
-            Some(triple) => triple.to_string(),
-            None => self.host_target_triple()?,
-        };
-
-        let mut build_args: Vec<&str> = vec!["build", "-p", "uplink-agent"];
-        if release {
-            build_args.extend(["--release", "--features", "https-checks"]);
-        }
-        self.cargo(&build_args)?;
-
-        let profile_dir = if release { "release" } else { "debug" };
-        let is_windows_target = triple.contains("windows");
-        let agent_exe_name = if is_windows_target {
-            "uplink-agent.exe"
-        } else {
-            "uplink-agent"
-        };
-        let agent_bin = self
-            .repo_root
-            .join("target")
-            .join(profile_dir)
-            .join(agent_exe_name);
-        if !agent_bin.is_file() {
-            bail!(
-                "stage-sidecar: built agent binary not found at '{}'",
-                agent_bin.display()
-            );
-        }
-
-        let sidecar_ext = if is_windows_target { ".exe" } else { "" };
-        let binaries_dir = self.ui_dir().join("src-tauri").join("binaries");
-        std::fs::create_dir_all(&binaries_dir)
-            .with_context(|| format!("creating '{}'", binaries_dir.display()))?;
-        let sidecar_path = binaries_dir.join(format!("uplink-agent-{triple}{sidecar_ext}"));
-
-        let needs_copy = match std::fs::metadata(&sidecar_path) {
-            Ok(sidecar_meta) => {
-                let agent_meta = std::fs::metadata(&agent_bin)
-                    .with_context(|| format!("reading metadata for '{}'", agent_bin.display()))?;
-                agent_meta.modified()? > sidecar_meta.modified()?
-            }
-            Err(_) => true,
-        };
-        if needs_copy {
-            std::fs::copy(&agent_bin, &sidecar_path).with_context(|| {
-                format!(
-                    "copying '{}' to '{}'",
-                    agent_bin.display(),
-                    sidecar_path.display()
-                )
-            })?;
-            eprintln!("stage-sidecar: staged '{}'", sidecar_path.display());
-        } else {
-            eprintln!(
-                "stage-sidecar: '{}' already up to date",
-                sidecar_path.display()
-            );
-        }
-        Ok(())
-    }
-
-    /// Detects the host's Rust target triple via `rustc -vV`'s `host:` line
-    /// (same source `rustc`/`cargo` themselves use), for `stage_sidecar`'s
-    /// default when no `--target` is given.
-    fn host_target_triple(&self) -> Result<String> {
-        let output = Command::new("rustc")
-            .arg("-vV")
-            .output()
-            .context("failed to spawn `rustc -vV` to detect the host target triple")?;
-        if !output.status.success() {
-            bail!("`rustc -vV` exited with {}", output.status);
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("host: "))
-            .map(str::to_string)
-            .context("`rustc -vV` output has no `host:` line")
-    }
-
-    /// Directory `gen-ts` writes into: 2-11 (UI IPC bridge) starts once this
-    /// exists and `gen-ts --check` passes.
-    fn generated_ts_dir(&self) -> PathBuf {
-        self.ui_dir()
-            .join("src")
-            .join("app")
-            .join("ipc")
-            .join("pillars")
-            .join("generated")
-    }
-
-    /// Generates TypeScript bindings for every `uplink-proto` pillar message
-    /// type into `ui/src/app/ipc/pillars/generated/` (one `.ts` file per
-    /// type, grouped in one subdirectory per proto module, mirroring
-    /// `ts-rs`'s own `#[ts(export_to = "<module>/")]` layout - see the
-    /// `#[cfg_attr(feature = "ts-export", ...)]` annotations in
-    /// `crates/uplink-proto/src/**`). `--check` regenerates into a scratch
-    /// directory and diffs it against the committed one instead of
-    /// overwriting it, exiting non-zero on any difference (including a
-    /// proto change that has not been regenerated yet).
-    fn gen_ts(&self, check: bool) -> Result<()> {
-        let generated_dir = self.generated_ts_dir();
-        if check {
-            let scratch = std::env::temp_dir().join(format!(
-                "arcane-uplink-xtask-gen-ts-check-{}",
-                std::process::id()
-            ));
-            if scratch.exists() {
-                std::fs::remove_dir_all(&scratch)
-                    .with_context(|| format!("clearing stale '{}'", scratch.display()))?;
-            }
-            std::fs::create_dir_all(&scratch)
-                .with_context(|| format!("creating '{}'", scratch.display()))?;
-            let result = self
-                .generate_ts_into(&scratch)
-                .and_then(|()| self.diff_ts_dirs(&generated_dir, &scratch));
-            let _ = std::fs::remove_dir_all(&scratch);
-            result
-        } else {
-            if generated_dir.exists() {
-                std::fs::remove_dir_all(&generated_dir)
-                    .with_context(|| format!("clearing stale '{}'", generated_dir.display()))?;
-            }
-            std::fs::create_dir_all(&generated_dir)
-                .with_context(|| format!("creating '{}'", generated_dir.display()))?;
-            self.generate_ts_into(&generated_dir)
-        }
-    }
-
-    /// Runs the `ts-rs`-derived `export_bindings_*` tests (gated behind the
-    /// `ts-export` feature so a plain `cargo test --workspace` never writes
-    /// these as a side effect), writes the deterministic `index.ts` barrel,
-    /// then formats everything with the UI's own prettier config so
-    /// `cargo xtask lint`'s `pnpm format:check` never fails on generated
-    /// output.
-    fn generate_ts_into(&self, dir: &Path) -> Result<()> {
         eprintln!(
-            "+ (cwd={}) TS_RS_EXPORT_DIR={} TS_RS_LARGE_INT=number cargo test -p uplink-proto --lib --features ts-export export_bindings",
-            self.repo_root.display(),
-            dir.display()
+            "dev: the app needs a running agent - start one in another terminal with `cargo xtask agent` (or `cargo xtask agent --privileged`)"
         );
-        // ts-rs defaults `i64`/`u64`/`i128`/`u128` to `bigint`, but the pillar
-        // bridge delivers plain JSON numbers - `TS_RS_LARGE_INT=number` is
-        // ts-rs 12's single central switch for that (one env var here beats
-        // annotating every field with `#[ts(type = "number")]`). JS's
-        // `number` only keeps integer precision up to 2^53; every large-int
-        // field this crate exports is a millisecond timestamp or a byte
-        // count, both far below that bound, so the loss is acceptable.
-        let status = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "uplink-proto",
-                "--lib",
-                "--features",
-                "ts-export",
-                "--quiet",
-                "export_bindings",
-            ])
-            .current_dir(&self.repo_root)
-            .env("TS_RS_EXPORT_DIR", dir)
-            .env("TS_RS_LARGE_INT", "number")
-            .status()
-            .context("failed to spawn `cargo test` for gen-ts")?;
-        if !status.success() {
-            bail!("`cargo test -p uplink-proto --features ts-export export_bindings` exited with {status}");
-        }
-        self.write_ts_index(dir)?;
-        self.format_ts(dir)?;
-        self.assert_no_bigint(dir)
-    }
-
-    /// Fails loudly if any generated `.ts` file still contains `bigint` -
-    /// the regression this guards against is `TS_RS_LARGE_INT=number` (see
-    /// [`Self::generate_ts_into`]) silently stopping being honoured, e.g. by
-    /// a `ts-rs` upgrade changing the env var's name or default.
-    fn assert_no_bigint(&self, dir: &Path) -> Result<()> {
-        let mut files = BTreeSet::new();
-        self.collect_all_files(dir, dir, &mut files)?;
-        let mut offenders = Vec::new();
-        for path in &files {
-            if path.extension().is_some_and(|ext| ext == "ts") {
-                let contents = std::fs::read_to_string(dir.join(path))
-                    .with_context(|| format!("reading '{}'", dir.join(path).display()))?;
-                if contents.contains("bigint") {
-                    offenders.push(path.display().to_string());
-                }
-            }
-        }
-        if offenders.is_empty() {
-            Ok(())
-        } else {
-            bail!(
-                "gen-ts: found `bigint` in generated output (TS_RS_LARGE_INT=number is not being \
-                 honoured) in: {}",
-                offenders.join(", ")
-            );
-        }
-    }
-
-    /// Writes one `index.ts` per proto module directory (re-exporting every
-    /// type in that directory by name) plus a top-level `index.ts` that
-    /// re-exports each module as a namespace (`export * as agent from
-    /// "./agent/index"`). Namespacing avoids collisions between the many
-    /// pillars that each define their own `Command`/`Response`/`Topic`/...
-    /// names, and sorted iteration keeps both files independent of `cargo
-    /// test`'s test-execution order.
-    fn write_ts_index(&self, dir: &Path) -> Result<()> {
-        let mut modules = BTreeSet::new();
-        for entry in std::fs::read_dir(dir)
-            .with_context(|| format!("reading directory '{}'", dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                self.write_ts_module_index(&path)?;
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .with_context(|| format!("non-UTF8 directory name '{}'", path.display()))?
-                    .to_string();
-                modules.insert(name);
-            }
-        }
-        let mut contents =
-            String::from("// Generated by `cargo xtask gen-ts`. Do not edit by hand.\n\n");
-        for module in &modules {
-            contents.push_str(&format!(
-                "export * as {module} from \"./{module}/index\";\n"
-            ));
-        }
-        std::fs::write(dir.join("index.ts"), contents)
-            .with_context(|| format!("writing '{}'", dir.join("index.ts").display()))
-    }
-
-    /// Writes `<module_dir>/index.ts`, re-exporting every `*.ts` type file
-    /// directly inside `module_dir` by name, sorted.
-    fn write_ts_module_index(&self, module_dir: &Path) -> Result<()> {
-        let mut type_names = BTreeSet::new();
-        for entry in std::fs::read_dir(module_dir)
-            .with_context(|| format!("reading directory '{}'", module_dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "ts")
-                && path.file_name() != Some(std::ffi::OsStr::new("index.ts"))
-            {
-                let type_name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .with_context(|| format!("non-UTF8 generated file name '{}'", path.display()))?
-                    .to_string();
-                type_names.insert(type_name);
-            }
-        }
-        let mut contents =
-            String::from("// Generated by `cargo xtask gen-ts`. Do not edit by hand.\n\n");
-        for type_name in &type_names {
-            contents.push_str(&format!(
-                "export type {{ {type_name} }} from \"./{type_name}\";\n"
-            ));
-        }
-        std::fs::write(module_dir.join("index.ts"), contents)
-            .with_context(|| format!("writing '{}'", module_dir.join("index.ts").display()))
-    }
-
-    /// Formats every file under `dir` with the UI's prettier config. `dir`
-    /// may be outside `ui/` (the `--check` scratch directory is), so the
-    /// config is passed explicitly rather than relying on prettier's
-    /// upward config search from `dir`.
-    fn format_ts(&self, dir: &Path) -> Result<()> {
-        let config = self.ui_dir().join(".prettierrc.json");
-        let program = if cfg!(target_os = "windows") {
-            "pnpm.cmd"
-        } else {
-            "pnpm"
-        };
-        self.run(
-            program,
-            &[
-                "exec",
-                "prettier",
-                "--config",
-                &config.to_string_lossy(),
-                "--write",
-                &dir.to_string_lossy(),
-            ],
-            &self.ui_dir(),
-        )
-    }
-
-    /// Compares `committed` (the tracked `generated/` directory) against
-    /// `fresh` (a just-regenerated scratch directory) file-by-file, failing
-    /// on any missing, stale (no longer generated) or differing file.
-    fn diff_ts_dirs(&self, committed: &Path, fresh: &Path) -> Result<()> {
-        let mut committed_files = BTreeSet::new();
-        if committed.exists() {
-            self.collect_all_files(committed, committed, &mut committed_files)?;
-        }
-        let mut fresh_files = BTreeSet::new();
-        self.collect_all_files(fresh, fresh, &mut fresh_files)?;
-
-        let mut problems = Vec::new();
-        for path in fresh_files.difference(&committed_files) {
-            problems.push(format!(
-                "missing from committed generated/: {}",
-                path.display()
-            ));
-        }
-        for path in committed_files.difference(&fresh_files) {
-            problems.push(format!(
-                "stale in committed generated/ (no longer produced): {}",
-                path.display()
-            ));
-        }
-        for path in fresh_files.intersection(&committed_files) {
-            let committed_bytes = std::fs::read(committed.join(path))?;
-            let fresh_bytes = std::fs::read(fresh.join(path))?;
-            if committed_bytes != fresh_bytes {
-                problems.push(format!(
-                    "content differs from regenerated output: {}",
-                    path.display()
-                ));
-            }
-        }
-
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            for problem in &problems {
-                eprintln!("gen-ts --check: {problem}");
-            }
-            bail!(
-                "gen-ts --check found {} difference(s); run `cargo xtask gen-ts` and commit the result",
-                problems.len()
-            );
-        }
-    }
-
-    /// Recursively collects every file under `dir` as a path relative to
-    /// `root` (used by [`Self::diff_ts_dirs`], unlike
-    /// [`Self::collect_ts_files`] this includes `index.ts`).
-    fn collect_all_files(
-        &self,
-        root: &Path,
-        dir: &Path,
-        out: &mut BTreeSet<PathBuf>,
-    ) -> Result<()> {
-        for entry in std::fs::read_dir(dir)
-            .with_context(|| format!("reading directory '{}'", dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                self.collect_all_files(root, &path, out)?;
-            } else {
-                out.insert(
-                    path.strip_prefix(root)
-                        .expect("path is under root")
-                        .to_path_buf(),
-                );
-            }
-        }
-        Ok(())
+        self.cargo(&["run", "-p", "uplink-app"])
     }
 
     /// Dev only (Windows, elevated prompt): builds the agent and installs +
@@ -694,9 +257,7 @@ impl Xtask {
     /// On Windows a running process locks its own exe, so an agent left
     /// running from `target/debug/uplink-agent.exe` (e.g. via `cargo run -p
     /// uplink-agent -- console`) blocks every later `cargo build -p
-    /// uplink-agent` - which `stage_sidecar` runs, and therefore so does
-    /// every xtask command that stages the sidecar (`dev`, `lint`, `test`,
-    /// `build`) - with "Access is denied (os error 5)" while removing the
+    /// uplink-agent` - with "Access is denied (os error 5)" while removing the
     /// old exe. Copying the freshly built binary to its own `dev-agent`
     /// directory and running *that* copy leaves `target/debug/` free for
     /// those builds to keep overwriting.
@@ -886,7 +447,7 @@ impl Xtask {
     /// Builds the agent, starts it in console mode against a fresh
     /// process-unique endpoint and a scratch data directory under this
     /// repo's `target/` (never the real per-user store), queries `agent`
-    /// status over real IPC (the same `uplink-proto` client the Tauri UI
+    /// status over real IPC (the same `uplink-proto` client the desktop app
     /// uses) and asserts every pillar collector is listed, then stops the
     /// agent. Depends on item 2-8 (agent runtime wiring): until every
     /// pillar's collectors are registered with `AgentHost`, this fails with
@@ -1311,17 +872,15 @@ impl Xtask {
         self.docker_cargo_in(&image, args)
     }
 
-    /// Same as `docker_cargo`, but in the `arcane-uplink-ui-linux` image
-    /// (`docker/ui-build/Dockerfile`), which layers the Tauri 2 Linux system
-    /// packages (webkit2gtk, gtk3, dbus, appindicator, rsvg) that
-    /// `uplink-ui` needs - `geolocation/geoclue*.rs` and
-    /// `widgets/desktop_linux.rs` - on top of the plain `docker-cargo` image.
+    /// Same as `docker_cargo`, but in the `arcane-uplink-app-linux` image
+    /// (`docker/ui-build/Dockerfile`), which layers the Linux system build
+    /// dependencies `uplink-app` needs on top of the plain `docker-cargo` image.
     /// Rebuilds the image first (cheap: cached unless the Dockerfile
     /// changed).
     fn docker_cargo_ui(&self, args: &[String]) -> Result<()> {
         let channel = self.toolchain_channel()?;
         let build_arg = format!("RUST_VERSION={channel}");
-        let image = "arcane-uplink-ui-linux:latest";
+        let image = "arcane-uplink-app-linux:latest";
         self.run(
             "docker",
             &[
@@ -1346,9 +905,9 @@ impl Xtask {
 
     /// Computes SHA-256 checksums for every file under `dir` (recursively;
     /// defaults to `target/release`), writing `<file>.sha256` next to each
-    /// one. Used by the release workflow before signing/attestation - Tauri
-    /// bundle output nests artifacts under per-format subdirectories (msi,
-    /// nsis, deb, appimage, ...), so this must recurse rather than only
+    /// one. Used by the release workflow before signing/attestation - packager
+    /// output nests artifacts under per-format subdirectories (nsis, deb,
+    /// rpm, appimage), so this must recurse rather than only
     /// scanning the top level.
     fn checksums(&self, dir: Option<&str>) -> Result<()> {
         let dir = match dir {
@@ -1505,20 +1064,18 @@ fn print_usage() {
     eprintln!(
         "cargo xtask <command>\n\n\
          Commands:\n  \
-         build [--release]    cargo build --workspace + pnpm --dir ui build + cargo build -p uplink-ui --features tauri/custom-protocol (embeds the frontend, so the exe never loads the dev server URL); --release also builds uplink-agent with its https-checks feature on\n  \
-         test [--all-features]   cargo test --workspace + pnpm --dir ui test; --all-features additionally runs `cargo test --workspace --all-features` (needs a C toolchain - see CONTRIBUTING.md)\n  \
-         lint         fmt --check, clippy -D warnings, cargo deny check (advisories/bans/licenses/sources), eslint, prettier --check, JS license check\n  \
-         typecheck    pnpm --dir ui typecheck (tsc --noEmit)\n  \
-         dev          pnpm --dir ui tauri dev\n  \
+         build [--release]    cargo build -p uplink-agent -p uplink-app; --release instead packages via scripts/ci/Build-Windows.ps1 (NSIS, target/release/dist) or packaging/linux/build-packages.sh (deb/rpm/AppImage, target/release/bundle)\n  \
+         test [--all-features]   cargo test --workspace + the scripts/perf Pester specs; --all-features additionally runs `cargo test --workspace --all-features` (needs a C toolchain - see CONTRIBUTING.md)\n  \
+         lint         fmt --check, clippy -D warnings, cargo deny check (advisories/bans/licenses/sources), notices --check\n  \
+         dev          cargo run -p uplink-app (start an agent separately with `agent`)\n  \
          license      cargo deny check licenses only\n  \
+         notices      regenerate THIRD_PARTY_NOTICES (--check: fail when stale)\n  \
          checksums [dir]   SHA-256 checksum files for release artifacts (default target/release)\n  \
          agent [args...]   build uplink-agent (debug) and run it from target/dev-agent/ (not target/debug/, which a running agent would lock) - defaults to `console`, passes any extra args (e.g. --data-dir) through; with --privileged (item 18-1's console flag), Windows-only: runs inline if this shell is already elevated, otherwise raises a UAC prompt and runs the agent elevated in its own console, printing the log directory before blocking\n  \
          agent-install     Windows dev (elevated): build + install + start the agent service\n  \
          agent-uninstall   Windows dev (elevated): stop + remove the agent service\n  \
          docker-cargo <args>  run `cargo <args>` in a Linux rust container (e.g. test -p uplink-agent)\n  \
-         docker-cargo-ui <args>  same, in a Linux container with Tauri's webkit2gtk/gtk3/dbus dev packages (uplink-ui, e.g. clippy -p uplink-ui --all-targets -- -D warnings)\n  \
-         gen-ts [--check]     generate ui/src/app/ipc/pillars/generated/ TS bindings from uplink-proto\n  \
-         stage-sidecar [--release] [--target <triple>]   build uplink-agent and copy it into ui/src-tauri/binaries/ as the Tauri externalBin sidecar\n  \
+         docker-cargo-ui <args>  same, in the ui-build Linux container with the iced desktop app's system dev packages (e.g. clippy -p uplink-app --all-targets -- -D warnings)\n  \
          smoke                build + start the agent against a scratch data dir, assert every pillar over real IPC, then stop it\n  \
          checkpoint-db <path>  PRAGMA wal_checkpoint(TRUNCATE) on a store.db and print size + row counts as JSON (scripts/perf DB-growth measurement)\n  \
          test-network-linux [mode]         item 2-5 Linux network collector tests in Docker (default: fixtures)\n  \
@@ -1526,7 +1083,8 @@ fn print_usage() {
          test-reachability-netns [scenario...]  item 2-6 netns drop-localisation lab in Docker\n  \
          build-ebpf            build crates/uplink-ebpf in Docker (nightly + bpf-linker)\n  \
          version <current|next|write <X.Y.Z>|check|lint <range>>   compute/stamp the semver from Conventional Commits (item 11-1)\n  \
-         sign-artifacts <dir>   sign every installer (*-setup.exe/*.deb/*.rpm/*.AppImage) in <dir> via `pnpm --dir ui exec tauri signer sign`; needs TAURI_SIGNING_PRIVATE_KEY(_PASSWORD) set (item 11-6)\n  \
+         sign-artifacts <dir>   sign every installer (*-setup.exe/*.deb/*.rpm/*.AppImage) in <dir> with minisign; needs TAURI_SIGNING_PRIVATE_KEY (and optional TAURI_SIGNING_PRIVATE_KEY_PASSWORD, historical names) set (item 11-6)\n  \
+         verify-signature <file> [--sig <path>] [--public-key <path>]   verify <file> against its .sig and the updater public key\n  \
          updater-manifest --version <X.Y.Z> --dir <dir> --base-url <url> --out <file> [--notes <text>]   write latest.json from <dir>'s signed installers (item 11-6)"
     );
 }
@@ -1540,9 +1098,10 @@ fn main() -> Result<()> {
         Some("build") => xtask.build(args.next().as_deref() == Some("--release")),
         Some("test") => xtask.test(args.next().as_deref() == Some("--all-features")),
         Some("lint") => xtask.lint(),
-        Some("typecheck") => xtask.typecheck(),
         Some("dev") => xtask.dev(),
         Some("license") => xtask.license(),
+        Some("notices") => notices::NoticeGenerator::new(&xtask.repo_root)
+            .run(args.next().as_deref() == Some("--check")),
         Some("checksums") => xtask.checksums(args.next().as_deref()),
         Some("agent") => {
             let rest: Vec<String> = args.collect();
@@ -1553,17 +1112,6 @@ fn main() -> Result<()> {
         Some("agent-uninstall") => xtask.agent_uninstall(),
         Some("docker-cargo") => xtask.docker_cargo(&args.collect::<Vec<_>>()),
         Some("docker-cargo-ui") => xtask.docker_cargo_ui(&args.collect::<Vec<_>>()),
-        Some("gen-ts") => xtask.gen_ts(args.next().as_deref() == Some("--check")),
-        Some("stage-sidecar") => {
-            let rest: Vec<String> = args.collect();
-            let release = rest.iter().any(|arg| arg == "--release");
-            let target = rest
-                .iter()
-                .position(|arg| arg == "--target")
-                .and_then(|i| rest.get(i + 1))
-                .cloned();
-            xtask.stage_sidecar(release, target.as_deref())
-        }
         Some("smoke") => xtask.smoke(),
         Some("checkpoint-db") => {
             let path = args
@@ -1583,6 +1131,11 @@ fn main() -> Result<()> {
         Some("sign-artifacts") => {
             let rest: Vec<String> = args.collect();
             let code = sign_artifacts::run(&xtask.repo_root, &rest)?;
+            std::process::exit(code);
+        }
+        Some("verify-signature") => {
+            let rest: Vec<String> = args.collect();
+            let code = minisign_sign::run_verify(&xtask.repo_root, &rest)?;
             std::process::exit(code);
         }
         Some("updater-manifest") => {

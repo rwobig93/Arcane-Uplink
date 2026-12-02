@@ -1,10 +1,10 @@
-# NSIS_HOOK_POSTINSTALL: registers the ArcaneUplinkAgent Windows Service,
+# UPLINK_HOOK_POSTINSTALL: registers the ArcaneUplinkAgent Windows Service,
 # secures ProgramData\ArcaneUplink, and opens the ICMP firewall rules needed
-# for traceroute/reachability probing (item 2-6). Runs after file copy, so
+# for traceroute/reachability probing. Runs after file copy, so
 # $InstallDir\<agent exe> already exists. Idempotent - safe to re-run on
-# upgrade (hooks.nsh invokes this on every install, not just fresh ones).
+# upgrade (installer.nsi invokes this on every install, not just fresh ones).
 #
-# Exit code is surfaced to the user via a MessageBox in hooks.nsh, so this
+# Exit code is surfaced to the user via a MessageBox in installer.nsi, so this
 # never throws past its own try/catch; it returns 1 on failure instead.
 
 param(
@@ -19,7 +19,7 @@ $exitCode = 0
 try {
     $agentExe = Join-Path $InstallDir $AgentExeName
     if (-not (Test-Path $agentExe)) {
-        throw "agent executable not found at '$agentExe' - check the externalBin naming in ui/src-tauri/tauri.windows.conf.json matches `$AgentExeName in common.ps1"
+        throw "agent executable not found at '$agentExe' - check the packager binaries in crates/uplink-app/Cargo.toml match `$AgentExeName in common.ps1"
     }
 
     # 1. ProgramData\ArcaneUplink, owned by Administrators with a protected

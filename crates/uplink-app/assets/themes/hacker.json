@@ -1,0 +1,29 @@
+{
+  "id": "hacker",
+  "name": "Hacker",
+  "extends": "glass",
+  "palette": {
+    "base": "#000000",
+    "raised": "#020903",
+    "panel": "#05130a",
+    "border": "#00ff6659",
+    "border_strong": "#00ff66b3",
+    "text": "#9dffb8",
+    "text_secondary": "#4fdc7c",
+    "text_muted": "#2fa957",
+    "text_inverse": "#000000",
+    "accent": "#00ff66",
+    "accent2": "#00ffd0",
+    "success": "#39ff14",
+    "warning": "#e6ff3d",
+    "danger": "#ff3b3b",
+    "info": "#00ffd0",
+    "glow": "#00ff66",
+    "glow2": "#00ffd0",
+    "focus_ring": "#b6ff3d"
+  },
+  "typography": { "family": "JetBrains Mono", "mono": "JetBrains Mono", "display": "JetBrains Mono", "scale": 0.96 },
+  "effects": { "scene": "code_rain", "params": { "density": 0.22, "trail": 12 }, "intensity": 1.1 },
+  "glass": { "enabled": false, "material": "blur", "tint_alpha": 0.9 },
+  "motion": { "transition_ms": 350, "speed": 1.0 }
+}

@@ -11,7 +11,7 @@
 #   3. maintainer scripts - scriptlet-upgrade-test.sh, which builds throwaway
 #      deb/rpm packages around the real postinst/prerm/%post/%preun/%postun
 #      and proves the install/upgrade/remove service-state contract against
-#      real dpkg and rpm (item 13-3). Needs no Tauri build output, which is
+#      real dpkg and rpm (item 13-3). Needs no package build output, which is
 #      why it belongs here rather than in test-matrix.sh.
 #
 # Prerequisites: node (18+) on PATH, docker.

@@ -23,8 +23,7 @@ allow = [
   "Unicode-3.0",
   "CC0-1.0",
   "MPL-2.0",
-  # LLVM's permissive Apache-2.0 variant (target-lexicon, via Tauri's Linux
-  # GTK/webkit2gtk build chain) - strictly more permissive than plain
+  # LLVM's permissive Apache-2.0 variant (target-lexicon) - strictly more permissive than plain
   # Apache-2.0 (adds a patent/relicensing exception), so allowed alongside it.
   "Apache-2.0 WITH LLVM-exception",
   # OSI-approved public-domain-equivalent permissive licence (quoted_printable,
@@ -35,6 +34,10 @@ allow = [
   # 1-3's SMTP notifier); not software code, no copyleft/attribution beyond
   # the licence text itself.
   "CDLA-Permissive-2.0",
+  # Boost Software Licence, permissive (clipboard-win, error-code via iced clipboard).
+  "BSL-1.0",
+  # Public-domain dedication (ksni, Linux tray backend).
+  "Unlicense",
 ]
 confidence-threshold = 0.8
 
@@ -64,25 +67,20 @@ allow-wildcard-paths = true
 version = 2
 yanked = "deny"
 ignore = [
-  # All rust-unic crates (https://github.com/open-i18n/rust-unic) are
-  # unmaintained; no safe upgrade exists. Pulled in transitively via
-  # urlpattern -> tauri-utils -> tauri (Tauri 2's own dependency tree), not
-  # something this workspace can swap out without forking Tauri.
-  { id = "RUSTSEC-2025-0098", reason = "unmaintained, no known vulnerability - unic-ucd-version via urlpattern -> tauri-utils -> tauri" },
-  { id = "RUSTSEC-2025-0081", reason = "unmaintained, no known vulnerability - unic-char-property via urlpattern -> tauri-utils -> tauri" },
-  { id = "RUSTSEC-2025-0075", reason = "unmaintained, no known vulnerability - unic-char-range via urlpattern -> tauri-utils -> tauri" },
-  { id = "RUSTSEC-2025-0080", reason = "unmaintained, no known vulnerability - unic-common via urlpattern -> tauri-utils -> tauri" },
-  { id = "RUSTSEC-2025-0100", reason = "unmaintained, no known vulnerability - unic-ucd-ident via urlpattern -> tauri-utils -> tauri" },
   # paste is unmaintained (archived upstream); no safe upgrade exists.
   # Pulled in via trippy-core/trippy-privilege (uplink-collectors'
   # reachability traceroute backend), which is already pinned to its latest
   # published version (0.13.0).
   { id = "RUSTSEC-2024-0436", reason = "unmaintained, no known vulnerability - paste via trippy-core/trippy-privilege (already on latest 0.13.0)" },
-  # proc-macro-error is unmaintained; no safe upgrade exists. Pulled in on
-  # Linux only via glib-macros/gtk3-macros -> gtk -> tray-icon -> tauri
-  # (Tauri 2's Linux tray icon backend), not something this workspace can
-  # swap out without forking Tauri.
-  { id = "RUSTSEC-2024-0370", reason = "unmaintained, no known vulnerability - proc-macro-error via glib/gtk3-macros -> gtk -> tray-icon -> tauri (Linux tray backend)" },
+  # Unmaintained notices with no patched release and no known vulnerability.
+  # rustybuzz/ttf-parser come from iced 0.14's text and svg stack; only bundled
+  # fonts and app-authored SVGs are processed, never user-supplied font files.
+  { id = "RUSTSEC-2026-0206", reason = "unmaintained - rustybuzz via iced 0.14 resvg/usvg; bundled fonts only; re-evaluate on iced 0.15" },
+  { id = "RUSTSEC-2026-0192", reason = "unmaintained - ttf-parser via iced 0.14 cosmic-text/fontdb; bundled fonts only; re-evaluate on iced 0.15" },
+  # zbus 5 is pulled by iced_winit (mundy), tray-icon (ksni) and keyring (secret-service).
+  { id = "RUSTSEC-2026-0370", reason = "unmaintained - zvariant via zbus 5 (iced_winit, tray-icon, keyring); no compatible release" },
+  { id = "RUSTSEC-2026-0371", reason = "unmaintained - zbus_names via zbus 5 (iced_winit, tray-icon, keyring); no compatible release" },
+  { id = "RUSTSEC-2026-0372", reason = "unmaintained - zvariant_derive via zbus 5 (iced_winit, tray-icon, keyring); no compatible release" },
 ]
 
 [sources]

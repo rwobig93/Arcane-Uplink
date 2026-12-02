@@ -10,15 +10,11 @@
 	  - rustup, and rustc/cargo on the rust-toolchain.toml channel with the
 	    x86_64-pc-windows-msvc target
 	  - MSVC link.exe (VS Build Tools VC.Tools.x86.x64, found via vswhere)
-	  - node on NODE_MAJOR (default 24) and corepack (pnpm is provisioned per
-	    job by Enter-WindowsCi.ps1)
 	  - %SystemRoot%\System32	ar.exe (cargo-deny archive extraction)
 	  - Pester 3.x/4.x as the highest installed version: scripts/perf/tests
 	    use Pester 3 syntax (`Should Be`), which Pester 5 rejects, and
 	    Run-PesterTests.ps1 imports the highest installed version.
-	Informational only: Windows PowerShell version, WebView2 runtime (not
-	needed to build/bundle - NSIS embeds the bootstrapper - or for
-	`cargo xtask test`; only a live app run needs it).
+	Informational only: Windows PowerShell version.
 
 .EXAMPLE
 	.\scripts\ci\Assert-WindowsRunner.ps1
@@ -28,11 +24,7 @@
 	Source: scripts/ci/Assert-WindowsRunner.ps1 (item 11-3)
 #>
 [CmdletBinding()]
-param(
-	[Parameter(Mandatory = $false)]
-	[ValidateRange(1, 99)]
-	[int]$NodeMajor = $(if ($env:NODE_MAJOR) { [int]$env:NODE_MAJOR } else { 24 })
-)
+param()
 
 #region Script Execution
 
@@ -42,7 +34,7 @@ try {
 	$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 	Set-Location $repoRoot
 
-	$check = [RunnerCheck]::new($repoRoot, $NodeMajor)
+	$check = [RunnerCheck]::new($repoRoot)
 	$check.Run()
 	if ($check.Failures.Count -gt 0) {
 		Write-CiLog "windows runner is missing required tooling:" -Level Failure
@@ -65,12 +57,10 @@ catch {
 
 class RunnerCheck {
 	[string]$RepoRoot
-	[int]$NodeMajor
 	[System.Collections.Generic.List[string]]$Failures
 
-	RunnerCheck([string]$RepoRoot, [int]$NodeMajor) {
+	RunnerCheck([string]$RepoRoot) {
 		$this.RepoRoot = $RepoRoot
-		$this.NodeMajor = $NodeMajor
 		$this.Failures = [System.Collections.Generic.List[string]]::new()
 	}
 
@@ -79,10 +69,8 @@ class RunnerCheck {
 		$this.CheckGit()
 		$this.CheckRust()
 		$this.CheckMsvc()
-		$this.CheckNode()
 		$this.CheckTar()
 		$this.CheckPester()
-		$this.ReportWebView2()
 	}
 
 	[void] Fail([string]$Message) {
@@ -158,22 +146,6 @@ class RunnerCheck {
 		Write-CiLog "link.exe: $(($linker -split "`n")[0])" -Level Debug
 	}
 
-	[void] CheckNode() {
-		$node = Get-CiNativeOutputOrNull node --version
-		if (-not $node) {
-			$this.Fail("node not found on PATH")
-		}
-		elseif ($node -notmatch "^v$($this.NodeMajor)\.") {
-			$this.Fail("node $node found, expected major $($this.NodeMajor)")
-		}
-		else {
-			Write-CiLog "node $node" -Level Debug
-		}
-		if (-not $this.HasCommand("corepack")) {
-			$this.Fail("corepack not found on PATH (ships with Node $($this.NodeMajor))")
-		}
-	}
-
 	[void] CheckTar() {
 		$tar = Join-Path $env:SystemRoot "System32\tar.exe"
 		if (-not (Test-Path $tar)) {
@@ -192,21 +164,6 @@ class RunnerCheck {
 			return
 		}
 		Write-CiLog "Pester $($pester.Version)" -Level Debug
-	}
-
-	[void] ReportWebView2() {
-		$keys = @(
-			"HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
-			"HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-		)
-		foreach ($key in $keys) {
-			$entry = Get-ItemProperty -Path $key -Name "pv" -ErrorAction SilentlyContinue
-			if ($entry -and $entry.pv -and $entry.pv -ne "0.0.0.0") {
-				Write-CiLog "info: WebView2 runtime $($entry.pv) present" -Level Debug
-				return
-			}
-		}
-		Write-CiLog "info: WebView2 runtime not found - fine for build/bundle/test, needed only for a live app run" -Level Debug
 	}
 }
 

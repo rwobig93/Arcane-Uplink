@@ -1,0 +1,746 @@
+//! Target create/edit form with per-kind service check fields and inline validation.
+//!
+//! Errors show for fields the user has edited, and for every field once a save is attempted;
+//! a form with errors never reaches the agent. An empty check URL keeps the stored one.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use iced::widget::{column, container, pick_list, row, scrollable, text, text_editor};
+use iced::{Alignment, Background, Border, Element, Length, Theme};
+use uplink_proto::reachability::{DnsRecordType, HttpMethod, ProbeModes, Target};
+
+use super::client::Failure;
+use super::model::check_form::{
+    dns_record_label, http_method_label, CheckField, CheckKindId, DNS_RECORD_TYPES, HTTP_METHODS,
+};
+use super::model::field_errors::FieldErrors;
+use super::model::limits::ProbeBounds;
+use super::model::target_form::{ProtocolKind, TargetField, TargetFormValues};
+use crate::kit::form::{
+    action_button, caption, error_text, field, input, muted_text, switch, warning_text,
+};
+use crate::theme::color::with_alpha;
+use crate::theme::{ButtonKind, Palette};
+
+const FORM_HEIGHT: f32 = 470.0;
+
+#[derive(Debug, Clone)]
+pub enum TargetEdit {
+    Name(String),
+    Host(String),
+    Protocol(ProtocolChoice),
+    Port(String),
+    Ipv4(bool),
+    Ipv6(bool),
+    PingInterval(String),
+    TraceInterval(String),
+    PingCount(String),
+    Timeout(String),
+    MaxHops(String),
+    ConsecutiveFailures(String),
+    LatencyMs(String),
+    LossPct(String),
+    Enabled(bool),
+    CheckKind(CheckKindId),
+    CheckUrl(String),
+    CheckMethod(MethodChoice),
+    CheckPort(String),
+    CheckRecord(RecordChoice),
+    Conditions(text_editor::Action),
+    AllowPrivateNetworks(bool),
+    AllowPlaintextHttp(bool),
+}
+
+/// A protocol option, labelled when the active probe modes cannot run it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolChoice {
+    pub kind: ProtocolKind,
+    pub available: bool,
+}
+
+impl fmt::Display for ProtocolChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.available {
+            f.write_str(self.kind.label())
+        } else {
+            write!(f, "{} (unavailable - ICMP only)", self.kind.label())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MethodChoice(pub HttpMethod);
+
+impl fmt::Display for MethodChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(http_method_label(self.0))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordChoice(pub DnsRecordType);
+
+impl fmt::Display for RecordChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(dns_record_label(self.0))
+    }
+}
+
+pub struct TargetEditor {
+    pub values: TargetFormValues,
+    conditions: text_editor::Content,
+    touched: HashSet<TargetField>,
+    check_touched: HashSet<CheckField>,
+    show_all: bool,
+    pub saving: bool,
+    pub error: Option<Failure>,
+}
+
+impl fmt::Debug for TargetEditor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TargetEditor")
+            .field("values", &self.values)
+            .field("saving", &self.saving)
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TargetEditor {
+    pub fn blank() -> Self {
+        Self::from_values(TargetFormValues::empty())
+    }
+
+    pub fn edit(target: &Target) -> Self {
+        Self::from_values(TargetFormValues::from_target(target))
+    }
+
+    fn from_values(values: TargetFormValues) -> Self {
+        Self {
+            conditions: text_editor::Content::with_text(&values.check.conditions),
+            values,
+            touched: HashSet::new(),
+            check_touched: HashSet::new(),
+            show_all: false,
+            saving: false,
+            error: None,
+        }
+    }
+
+    pub fn is_new(&self) -> bool {
+        self.values.is_new()
+    }
+
+    pub fn apply(&mut self, edit: TargetEdit) {
+        let v = &mut self.values;
+        let touched = match edit {
+            TargetEdit::Name(s) => {
+                v.name = s;
+                Some(TargetField::Name)
+            }
+            TargetEdit::Host(s) => {
+                v.host = s;
+                Some(TargetField::Host)
+            }
+            TargetEdit::Protocol(choice) => {
+                v.protocol = choice.kind;
+                Some(TargetField::Protocol)
+            }
+            TargetEdit::Port(s) => {
+                v.port = s;
+                Some(TargetField::Port)
+            }
+            TargetEdit::Ipv4(b) => {
+                v.ipv4 = b;
+                Some(TargetField::Ipv4)
+            }
+            TargetEdit::Ipv6(b) => {
+                v.ipv6 = b;
+                Some(TargetField::Ipv4)
+            }
+            TargetEdit::PingInterval(s) => {
+                v.ping_interval_secs = s;
+                Some(TargetField::PingIntervalSecs)
+            }
+            TargetEdit::TraceInterval(s) => {
+                v.trace_interval_secs = s;
+                Some(TargetField::TraceIntervalSecs)
+            }
+            TargetEdit::PingCount(s) => {
+                v.ping_count = s;
+                Some(TargetField::PingCount)
+            }
+            TargetEdit::Timeout(s) => {
+                v.timeout_ms = s;
+                Some(TargetField::TimeoutMs)
+            }
+            TargetEdit::MaxHops(s) => {
+                v.max_hops = s;
+                Some(TargetField::MaxHops)
+            }
+            TargetEdit::ConsecutiveFailures(s) => {
+                v.consecutive_failures = s;
+                Some(TargetField::ConsecutiveFailures)
+            }
+            TargetEdit::LatencyMs(s) => {
+                v.latency_ms = s;
+                Some(TargetField::LatencyMs)
+            }
+            TargetEdit::LossPct(s) => {
+                v.loss_pct = s;
+                Some(TargetField::LossPct)
+            }
+            TargetEdit::Enabled(b) => {
+                v.enabled = b;
+                None
+            }
+            TargetEdit::CheckKind(kind) => {
+                v.check.select_kind(kind);
+                self.conditions = text_editor::Content::with_text(&v.check.conditions);
+                None
+            }
+            TargetEdit::CheckUrl(s) => {
+                v.check.edit_url(s);
+                self.check_touched.insert(CheckField::Url);
+                None
+            }
+            TargetEdit::CheckMethod(choice) => {
+                v.check.method = choice.0;
+                None
+            }
+            TargetEdit::CheckPort(s) => {
+                v.check.port = s;
+                self.check_touched.insert(CheckField::Port);
+                None
+            }
+            TargetEdit::CheckRecord(choice) => {
+                v.check.record = choice.0;
+                None
+            }
+            TargetEdit::Conditions(action) => {
+                let edits = action.is_edit();
+                self.conditions.perform(action);
+                if edits {
+                    v.check.conditions = self.conditions.text();
+                    self.check_touched.insert(CheckField::Conditions);
+                }
+                None
+            }
+            TargetEdit::AllowPrivateNetworks(b) => {
+                v.check.allow_private_networks = b;
+                None
+            }
+            TargetEdit::AllowPlaintextHttp(b) => {
+                v.check.allow_plaintext_http = b;
+                self.check_touched.insert(CheckField::Url);
+                None
+            }
+        };
+        if let Some(field) = touched {
+            self.touched.insert(field);
+        }
+        self.error = None;
+    }
+
+    /// Form-level refusal that no single field owns.
+    pub fn capacity_error(&self, configured: usize) -> Option<String> {
+        ProbeBounds::DEFAULT.capacity_error(configured, self.is_new())
+    }
+
+    /// The target to save, or `None` with every error revealed.
+    pub fn submit(&mut self, modes: Option<&ProbeModes>, configured: usize) -> Option<Target> {
+        if self.saving {
+            return None;
+        }
+        let errors = self.values.validate(modes);
+        if !errors.is_empty() || self.capacity_error(configured).is_some() {
+            self.show_all = true;
+            return None;
+        }
+        self.saving = true;
+        self.error = None;
+        Some(self.values.to_target())
+    }
+
+    fn shown(&self, errors: &FieldErrors<TargetField>, field: TargetField) -> Option<String> {
+        (self.show_all || self.touched.contains(&field))
+            .then(|| errors.get(field).map(str::to_owned))
+            .flatten()
+    }
+
+    fn shown_check(&self, errors: &FieldErrors<CheckField>, field: CheckField) -> Option<String> {
+        (self.show_all || self.check_touched.contains(&field))
+            .then(|| errors.get(field).map(str::to_owned))
+            .flatten()
+    }
+
+    pub fn view<'a>(
+        &'a self,
+        p: Palette,
+        modes: Option<&ProbeModes>,
+        degraded_reason: Option<&str>,
+        configured: usize,
+    ) -> Element<'a, TargetEdit> {
+        let v = &self.values;
+        let errors = v.validate(modes);
+        let mut body = column![].spacing(12).width(Length::Fill);
+
+        if let Some(reason) = degraded_reason {
+            body = body.push(warning_text(
+                p,
+                format!("ICMP only in this mode ({reason})"),
+            ));
+        }
+
+        body = body.push(with_error(
+            p,
+            field(
+                p,
+                "Name",
+                None,
+                input(p, "Example", &v.name, TargetEdit::Name),
+            ),
+            self.shown(&errors, TargetField::Name),
+        ));
+        body = body.push(with_error(
+            p,
+            field(
+                p,
+                "Host",
+                Some("Hostname or IP address to probe"),
+                input(p, "example.com or 1.1.1.1", &v.host, TargetEdit::Host),
+            ),
+            self.shown(&errors, TargetField::Host),
+        ));
+
+        let choices: Vec<ProtocolChoice> = ProtocolKind::ALL
+            .into_iter()
+            .map(|kind| ProtocolChoice {
+                kind,
+                available: kind.is_available(modes),
+            })
+            .collect();
+        let selected = choices.iter().copied().find(|c| c.kind == v.protocol);
+        let protocol = pick_list(choices, selected, TargetEdit::Protocol)
+            .text_size(13)
+            .padding([6, 10])
+            .style(p.pick_list())
+            .menu_style(p.menu())
+            .width(Length::Fill);
+        let mut protocol_row = row![with_error(
+            p,
+            field(p, "Protocol", None, protocol),
+            self.shown(&errors, TargetField::Protocol)
+        )]
+        .spacing(12);
+        if v.protocol != ProtocolKind::Icmp {
+            protocol_row = protocol_row.push(with_error(
+                p,
+                field(p, "Port", None, input(p, "443", &v.port, TargetEdit::Port)),
+                self.shown(&errors, TargetField::Port),
+            ));
+        }
+        body = body.push(protocol_row);
+
+        body = body.push(with_error(
+            p,
+            column![
+                caption(p, "Address family", None),
+                row![
+                    switch(p, "IPv4", v.ipv4, TargetEdit::Ipv4),
+                    switch(p, "IPv6", v.ipv6, TargetEdit::Ipv6)
+                ]
+                .spacing(24),
+            ]
+            .spacing(6),
+            self.shown(&errors, TargetField::Ipv4),
+        ));
+
+        body = body.push(pair(
+            self.number(
+                p,
+                &errors,
+                "Ping interval (s)",
+                TargetField::PingIntervalSecs,
+                &v.ping_interval_secs,
+                TargetEdit::PingInterval,
+            ),
+            self.number(
+                p,
+                &errors,
+                "Trace interval (s)",
+                TargetField::TraceIntervalSecs,
+                &v.trace_interval_secs,
+                TargetEdit::TraceInterval,
+            ),
+        ));
+        body = body.push(pair(
+            self.number(
+                p,
+                &errors,
+                "Ping count",
+                TargetField::PingCount,
+                &v.ping_count,
+                TargetEdit::PingCount,
+            ),
+            self.number(
+                p,
+                &errors,
+                "Timeout (ms)",
+                TargetField::TimeoutMs,
+                &v.timeout_ms,
+                TargetEdit::Timeout,
+            ),
+        ));
+        body = body.push(pair(
+            self.number(
+                p,
+                &errors,
+                "Max hops",
+                TargetField::MaxHops,
+                &v.max_hops,
+                TargetEdit::MaxHops,
+            ),
+            self.number(
+                p,
+                &errors,
+                "Consecutive failures before alert",
+                TargetField::ConsecutiveFailures,
+                &v.consecutive_failures,
+                TargetEdit::ConsecutiveFailures,
+            ),
+        ));
+        body = body.push(pair(
+            self.number(
+                p,
+                &errors,
+                "Latency threshold (ms, optional)",
+                TargetField::LatencyMs,
+                &v.latency_ms,
+                TargetEdit::LatencyMs,
+            ),
+            self.number(
+                p,
+                &errors,
+                "Loss threshold (%, optional)",
+                TargetField::LossPct,
+                &v.loss_pct,
+                TargetEdit::LossPct,
+            ),
+        ));
+        body = body.push(switch(p, "Enabled", v.enabled, TargetEdit::Enabled));
+        body = body.push(self.check_section(p));
+
+        if let Some(message) = self.capacity_error(configured) {
+            body = body.push(error_text(p, message));
+        }
+        if let Some(failure) = &self.error {
+            body = body.push(error_text(p, failure.message().to_owned()));
+            if let Some(guidance) = failure.guidance() {
+                body = body.push(muted_text(p, guidance));
+            }
+        }
+
+        scrollable(container(body).padding([0, 12]))
+            .style(p.scrollable())
+            .height(Length::Fixed(FORM_HEIGHT))
+            .into()
+    }
+
+    fn number<'a>(
+        &'a self,
+        p: Palette,
+        errors: &FieldErrors<TargetField>,
+        label: &'static str,
+        target_field: TargetField,
+        value: &'a str,
+        on_input: fn(String) -> TargetEdit,
+    ) -> Element<'a, TargetEdit> {
+        with_error(
+            p,
+            field(p, label, None, input(p, "", value, on_input)),
+            self.shown(errors, target_field),
+        )
+    }
+
+    fn check_section<'a>(&'a self, p: Palette) -> Element<'a, TargetEdit> {
+        let check = &self.values.check;
+        let errors = check.validate();
+        let kinds = pick_list(CheckKindId::ALL, Some(check.kind), TargetEdit::CheckKind)
+            .text_size(13)
+            .padding([6, 10])
+            .style(p.pick_list())
+            .menu_style(p.menu())
+            .width(Length::Fill);
+        let mut section = column![
+            text("Service check").size(14).color(p.text),
+            field(p, "Check type", None, kinds),
+        ]
+        .spacing(10);
+
+        if check.kind == CheckKindId::None {
+            section = section.push(muted_text(
+                p,
+                "This target runs the standard ping/trace probe.",
+            ));
+            return fieldset(p, section.into());
+        }
+
+        if check.kind == CheckKindId::Http {
+            let placeholder = if check.stored_url.is_some() {
+                "Leave empty to keep the stored URL"
+            } else {
+                "https://example.com/health"
+            };
+            let mut url = column![field(
+                p,
+                "URL",
+                None,
+                input(p, placeholder, &check.url, TargetEdit::CheckUrl)
+            )]
+            .spacing(4);
+            if let Some(stored) = &check.stored_url {
+                let shown = if stored.is_empty() {
+                    "set"
+                } else {
+                    stored.as_str()
+                };
+                let note = if check.url_set {
+                    format!("Keeping the stored URL: {shown}")
+                } else {
+                    format!("Replacing the stored URL ({shown}); clear the field to keep it")
+                };
+                url = url.push(muted_text(p, note));
+                url = url.push(muted_text(
+                    p,
+                    "Credentials and query string are stored by the agent and never shown",
+                ));
+            }
+            section = section.push(with_error(
+                p,
+                url,
+                self.shown_check(&errors, CheckField::Url),
+            ));
+            let methods: Vec<MethodChoice> = HTTP_METHODS.into_iter().map(MethodChoice).collect();
+            section = section.push(field(
+                p,
+                "Method",
+                None,
+                pick_list(
+                    methods,
+                    Some(MethodChoice(check.method)),
+                    TargetEdit::CheckMethod,
+                )
+                .text_size(13)
+                .padding([6, 10])
+                .style(p.pick_list())
+                .menu_style(p.menu())
+                .width(Length::Fill),
+            ));
+        }
+        if check.kind == CheckKindId::Dns {
+            let records: Vec<RecordChoice> =
+                DNS_RECORD_TYPES.into_iter().map(RecordChoice).collect();
+            section = section.push(field(
+                p,
+                "Record type",
+                None,
+                pick_list(
+                    records,
+                    Some(RecordChoice(check.record)),
+                    TargetEdit::CheckRecord,
+                )
+                .text_size(13)
+                .padding([6, 10])
+                .style(p.pick_list())
+                .menu_style(p.menu())
+                .width(Length::Fill),
+            ));
+        }
+        if check.kind.needs_port() {
+            let hint = if check.kind == CheckKindId::Tls {
+                "443"
+            } else {
+                "5432"
+            };
+            section = section.push(with_error(
+                p,
+                field(
+                    p,
+                    "Port",
+                    None,
+                    input(p, hint, &check.port, TargetEdit::CheckPort),
+                ),
+                self.shown_check(&errors, CheckField::Port),
+            ));
+        }
+
+        let editor = text_editor(&self.conditions)
+            .on_action(TargetEdit::Conditions)
+            .size(13)
+            .padding([6, 10])
+            .height(Length::Fixed(96.0))
+            .style(editor_style(p));
+        section = section.push(with_error(
+            p,
+            column![
+                caption(
+                    p,
+                    "Conditions",
+                    Some("One per line, at most 16. The agent checks each one and names the part it cannot parse."),
+                ),
+                editor,
+                muted_text(p, format!("Available: {}", check.kind.placeholders().join(" "))),
+            ]
+            .spacing(4),
+            self.shown_check(&errors, CheckField::Conditions),
+        ));
+        section = section.push(switch(
+            p,
+            "Allow private/LAN addresses (checks run from the privileged agent)",
+            check.allow_private_networks,
+            TargetEdit::AllowPrivateNetworks,
+        ));
+        if check.kind == CheckKindId::Http {
+            section = section.push(switch(
+                p,
+                "Allow plaintext http://",
+                check.allow_plaintext_http,
+                TargetEdit::AllowPlaintextHttp,
+            ));
+        }
+        fieldset(p, section.into())
+    }
+
+    pub fn footer<'a, M: Clone + 'a>(&self, p: Palette, save: M, cancel: M) -> Element<'a, M> {
+        let label = if self.saving { "Saving..." } else { "Save" };
+        row![
+            iced::widget::space().width(Length::Fill),
+            action_button(
+                p,
+                "Cancel",
+                ButtonKind::Ghost,
+                (!self.saving).then_some(cancel)
+            ),
+            action_button(
+                p,
+                label,
+                ButtonKind::Primary,
+                (!self.saving).then_some(save)
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    }
+}
+
+fn with_error<'a>(
+    p: Palette,
+    content: impl Into<Element<'a, TargetEdit>>,
+    error: Option<String>,
+) -> Element<'a, TargetEdit> {
+    match error {
+        Some(message) => column![content.into(), error_text(p, message)]
+            .spacing(4)
+            .width(Length::Fill)
+            .into(),
+        None => content.into(),
+    }
+}
+
+fn pair<'a>(a: Element<'a, TargetEdit>, b: Element<'a, TargetEdit>) -> Element<'a, TargetEdit> {
+    row![a, b].spacing(12).into()
+}
+
+fn fieldset<'a>(p: Palette, content: Element<'a, TargetEdit>) -> Element<'a, TargetEdit> {
+    container(content)
+        .padding(12)
+        .width(Length::Fill)
+        .style(move |_: &Theme| container::Style {
+            border: Border {
+                color: with_alpha(p.border, 0.8),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            background: Some(Background::Color(with_alpha(p.base, 0.35))),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn editor_style(p: Palette) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    move |_, status| {
+        let edge = match status {
+            text_editor::Status::Active => with_alpha(p.accent, 0.4),
+            text_editor::Status::Hovered => with_alpha(p.accent, 0.75),
+            text_editor::Status::Focused { .. } => p.focus_ring,
+            text_editor::Status::Disabled => with_alpha(p.text_secondary, 0.3),
+        };
+        text_editor::Style {
+            background: Background::Color(p.base),
+            border: Border {
+                color: edge,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            placeholder: with_alpha(p.text_secondary, 0.7),
+            value: p.text,
+            selection: with_alpha(p.accent, 0.4),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_show_only_for_edited_fields_until_a_save_is_attempted() {
+        let mut editor = TargetEditor::blank();
+        let errors = editor.values.validate(None);
+        assert!(errors.get(TargetField::Name).is_some());
+        assert!(editor.shown(&errors, TargetField::Name).is_none());
+
+        editor.apply(TargetEdit::Host("bad host!".into()));
+        let errors = editor.values.validate(None);
+        assert!(editor.shown(&errors, TargetField::Host).is_some());
+
+        assert!(editor.submit(None, 0).is_none());
+        assert!(!editor.saving);
+        assert!(editor.shown(&errors, TargetField::Name).is_some());
+    }
+
+    #[test]
+    fn a_valid_form_submits_once() {
+        let mut editor = TargetEditor::blank();
+        editor.apply(TargetEdit::Name("Cloudflare".into()));
+        editor.apply(TargetEdit::Host("1.1.1.1".into()));
+        let target = editor.submit(None, 0).expect("valid");
+        assert_eq!(target.host, "1.1.1.1");
+        assert!(editor.saving);
+        assert!(editor.submit(None, 0).is_none(), "no double submit");
+    }
+
+    #[test]
+    fn a_new_target_is_refused_at_the_cap_but_an_edit_is_not() {
+        let mut editor = TargetEditor::blank();
+        editor.apply(TargetEdit::Name("a".into()));
+        editor.apply(TargetEdit::Host("a.example".into()));
+        let cap = ProbeBounds::DEFAULT.max_targets;
+        assert!(editor.submit(None, cap).is_none());
+
+        let existing = editor.values.to_target();
+        let mut edit = TargetEditor::edit(&existing);
+        assert!(edit.submit(None, cap).is_some());
+    }
+
+    #[test]
+    fn choosing_a_check_kind_seeds_the_conditions_editor() {
+        let mut editor = TargetEditor::blank();
+        editor.apply(TargetEdit::CheckKind(CheckKindId::TcpPort));
+        assert_eq!(editor.conditions.text(), "[CONNECTED] == true");
+        assert_eq!(editor.values.check.conditions, "[CONNECTED] == true");
+    }
+}

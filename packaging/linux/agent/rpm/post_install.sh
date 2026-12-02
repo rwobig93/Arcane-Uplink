@@ -1,11 +1,11 @@
 #!/bin/sh
-# RPM %post scriptlet (packaging: item 4-2). Tauri's rpm bundler
-# (bundle.linux.rpm.postInstallScript) embeds this file's contents directly
-# into the generated spec's %post section - rpm never ships it as a
-# separate on-disk file the way dpkg does with maintainer scripts, so unlike
-# the Debian scripts this cannot source a shared library from the package
-# itself; keep it self-contained (mirrors, rather than reuses,
-# agent/scripts/common.sh).
+# RPM %post scriptlet (packaging: item 4-2). cargo-generate-rpm
+# (post_install_script in crates/uplink-app/Cargo.toml) embeds this file's
+# contents directly into the package header's %post scriptlet - rpm never
+# ships it as a separate on-disk file the way dpkg does with maintainer
+# scripts, so unlike the Debian scripts this cannot source a shared library
+# from the package itself; keep it self-contained (mirrors, rather than
+# reuses, agent/scripts/common.sh).
 #
 # $1: 1 on a fresh install, 2+ on an upgrade (this is the *new* package's
 # %post, run after its files are in place) - see rpm(8) "Triggers".

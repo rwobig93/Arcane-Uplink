@@ -2,7 +2,7 @@
 //! driven over the real in-process IPC transport.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tempfile::TempDir;
@@ -573,6 +573,7 @@ async fn runtime_registers_every_pillar_persists_samples_fires_alerts_and_stops(
         collectors,
         [
             "alerts.fan_in",
+            "host_changes",
             "installs.fake",
             "network.fake",
             "reachability.fake",
@@ -815,4 +816,137 @@ async fn fired_alert_is_audited_with_rule_id_and_outcome() {
     );
     assert_eq!(entry.outcome, ActionOutcome::Succeeded);
     agent.running.shutdown().await.unwrap();
+}
+
+/// An event emitted through the runtime's sink is stored, listed and counted
+/// as unread for the calling user, so the sink, hub, pillar registration and
+/// store are all connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_pillar_answers_list_and_unread_count_for_sunk_events() {
+    use uplink_agent::events::EventDraft;
+    use uplink_proto::events::{self as ev, EventKind};
+
+    let agent = TestAgent::start("runtime-events").await;
+    let count = |conn: &Connection| {
+        let conn = conn.clone();
+        async move {
+            match conn
+                .request(&ev::Command::Read(ev::ReadCommand::UnreadCount))
+                .await
+                .unwrap()
+            {
+                ev::Response::UnreadCount(count) => count,
+                other => panic!("expected an unread count, got {other:?}"),
+            }
+        }
+    };
+    assert_eq!(count(&agent.conn).await, 0);
+
+    assert!(agent.running.event_sink().emit(EventDraft::new(
+        EventKind::InstallAdded,
+        1_000,
+        "Installed",
+        "an app was installed",
+    )));
+    tokio::time::timeout(TIMEOUT, async {
+        while count(&agent.conn).await == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the sunk event becomes unread");
+
+    let query = ev::EventListQuery::new(TimeRange::new(0, i64::MAX), 10);
+    let ev::Response::Events(events) = agent
+        .conn
+        .request(&ev::Command::Read(ev::ReadCommand::List(query)))
+        .await
+        .unwrap()
+    else {
+        panic!("expected events");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].title, "Installed");
+    assert!(!events[0].read);
+}
+
+/// [`factories`] whose network pillar hands its alert sink to the test, so
+/// the test can report activity once a client is connected.
+fn network_sink_factories(
+    slot: Arc<std::sync::Mutex<Option<uplink_collectors::service::AlertSink>>>,
+) -> PillarFactories {
+    PillarFactories {
+        network: Box::new(move |ctx: &PillarBuildContext, _| {
+            *slot.lock().unwrap() = Some(ctx.alerts.clone());
+            fake_parts("network.fake")
+        }),
+        ..factories()
+    }
+}
+
+fn first_seen_connection() -> alerts::AlertInput {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    alerts::AlertInput::Network(network::ActivityEvent::NewAppConnection {
+        app: network::AppRef {
+            app_identity_id: "app-1".into(),
+            display_name: "Curl".into(),
+            exe_path: None,
+            pid: None,
+            services: Vec::new(),
+            systemd_unit: None,
+        },
+        remote: network::RemoteEndpoint {
+            ip: "203.0.113.9".parse().unwrap(),
+            port: 443,
+            host: None,
+            host_source: network::HostSource::None,
+            geo: None,
+            asn: None,
+        },
+        transport: network::Transport::Tcp,
+        ts_unix_ms: now,
+    })
+}
+
+/// A network pillar's `NewAppConnection` reaches the event log through the
+/// alert fan-in: one stored `NetworkFirstSeen` row and an unread-count push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_seen_network_app_is_stored_as_one_event_and_counted_unread() {
+    use uplink_proto::events::{self as ev, EventKind};
+
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let agent = TestAgent::start_in(
+        "runtime-events-network",
+        tempfile::tempdir().unwrap(),
+        network_sink_factories(slot.clone()),
+    )
+    .await;
+    let mut unread = agent.conn.subscribe(&ev::Topic::UnreadCount).await.unwrap();
+    let first = unread.next().await.expect("stream open").expect("decodes");
+    assert_eq!(first, ev::Event::UnreadCount(0));
+
+    let sink = slot.lock().unwrap().clone().expect("network factory ran");
+    assert!(sink.emit(first_seen_connection()));
+    let next = tokio::time::timeout(TIMEOUT, unread.next())
+        .await
+        .expect("the unread count is published")
+        .expect("stream open")
+        .expect("decodes");
+    assert_eq!(next, ev::Event::UnreadCount(1));
+
+    let query = ev::EventListQuery::new(TimeRange::new(0, i64::MAX), 10);
+    let ev::Response::Events(events) = agent
+        .conn
+        .request(&ev::Command::Read(ev::ReadCommand::List(query)))
+        .await
+        .unwrap()
+    else {
+        panic!("expected events");
+    };
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].kind, EventKind::NetworkFirstSeen);
+    assert_eq!(events[0].title, "New network app: Curl");
 }

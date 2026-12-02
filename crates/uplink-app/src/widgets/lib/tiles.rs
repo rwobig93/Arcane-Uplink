@@ -1,0 +1,736 @@
+//! The tile catalogue: which tile ids exist, how a widget's settings pick them, and how each
+//! one reads its value out of a resources snapshot.
+//!
+//! Unknown readings render as [`UNKNOWN_VALUE`] with `raw: None`, never as a fabricated zero.
+//! Tiles for hardware the snapshot does not report (no GPU, an unplugged drive) are dropped
+//! rather than shown as unknown.
+
+use serde_json::Value;
+use uplink_proto::resources::{ResourceSnapshot, TemperatureReading};
+
+use crate::config::NetworkRateUnit;
+use crate::format::rate::format_network_rate;
+use crate::kit::chart::Tone;
+
+/// Shown for a reading that is not available.
+pub const UNKNOWN_VALUE: &str = "-";
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const DISK_PREFIX: &str = "disk:";
+/// Disk I/O utilisation tiles keep their own prefix so saved `disk:` (used-space) ids keep
+/// their original meaning.
+const DISK_BUSY_PREFIX: &str = "disk-busy:";
+
+/// Colour family of a tile: one accent per metric group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TileGroup {
+    Cpu,
+    Memory,
+    Gpu,
+    Network,
+    Disk,
+}
+
+impl TileGroup {
+    pub fn tone(self) -> Tone {
+        match self {
+            Self::Cpu => Tone::Accent,
+            Self::Memory => Tone::Accent2,
+            Self::Gpu => Tone::Success,
+            Self::Network => Tone::Info,
+            Self::Disk => Tone::Warning,
+        }
+    }
+}
+
+/// One tile's display state, rebuilt from each snapshot by [`build_tiles`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileValue {
+    pub id: String,
+    pub group: TileGroup,
+    pub label: String,
+    pub value: String,
+    /// The number behind `value` for the sparkline; `None` keeps the point out of the chart.
+    pub raw: Option<f64>,
+    /// Whether `raw` is a bounded 0-100 percentage (always [`is_percent_tile_id`]); memory and
+    /// VRAM are percent-shaped even though `value` reads "used / total GiB".
+    pub is_percent: bool,
+}
+
+/// Sparkline y-axis for percent-shaped tiles. Unset behaves like `Absolute`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartScale {
+    /// Percent tiles pinned to 0-100.
+    Absolute,
+    /// Every tile auto-scales.
+    Dynamic,
+}
+
+impl ChartScale {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Absolute => "absolute",
+            Self::Dynamic => "dynamic",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "absolute" => Some(Self::Absolute),
+            "dynamic" => Some(Self::Dynamic),
+            _ => None,
+        }
+    }
+}
+
+/// Every tile-based kind's settings: `{ "tiles": string[] | null, "chartScale"?: .. }`.
+/// `tiles: None` means the kind's own default set.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TileSettings {
+    pub tiles: Option<Vec<String>>,
+    pub chart_scale: Option<ChartScale>,
+}
+
+impl TileSettings {
+    /// `None` for settings that are not a valid tile settings object.
+    pub fn parse(settings: &Value) -> Option<Self> {
+        let object = settings.as_object()?;
+        let tiles = match object.get("tiles")? {
+            Value::Null => None,
+            Value::Array(items) => Some(
+                items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            _ => return None,
+        };
+        let chart_scale = match object.get("chartScale") {
+            None => None,
+            Some(value) => Some(ChartScale::from_id(value.as_str()?)?),
+        };
+        Some(Self { tiles, chart_scale })
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut object = serde_json::Map::new();
+        object.insert(
+            "tiles".into(),
+            self.tiles
+                .as_ref()
+                .map_or(Value::Null, |tiles| Value::from(tiles.clone())),
+        );
+        if let Some(scale) = self.chart_scale {
+            object.insert("chartScale".into(), Value::from(scale.id()));
+        }
+        Value::Object(object)
+    }
+}
+
+/// Static tile ids, independent of the hardware reported - the picker's base catalogue.
+pub const STATIC_TILE_IDS: [&str; 8] = [
+    "cpu-load",
+    "cpu-temp",
+    "memory",
+    "gpu-load",
+    "gpu-vram",
+    "gpu-temp",
+    "network-in",
+    "network-out",
+];
+
+/// Default order of the full strip; one I/O tile per drive is appended by
+/// [`resolve_tile_ids`].
+pub const FULL_DEFAULT_TILE_IDS: [&str; 8] = [
+    "gpu-vram",
+    "gpu-temp",
+    "gpu-load",
+    "cpu-temp",
+    "cpu-load",
+    "memory",
+    "network-in",
+    "network-out",
+];
+
+/// Default set of both compact layouts.
+pub const COMPACT_DEFAULT_TILE_IDS: [&str; 4] = ["cpu-load", "memory", "gpu-load", "network-in"];
+
+/// Default selection of the gauges kind.
+pub const GAUGE_DEFAULT_TILE_IDS: [&str; 3] = ["cpu-load", "memory", "gpu-load"];
+
+fn static_label(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "cpu-load" => "CPU",
+        "cpu-temp" => "CPU Temp",
+        "memory" => "Memory",
+        "gpu-load" => "GPU",
+        "gpu-vram" => "GPU VRAM",
+        "gpu-temp" => "GPU Temp",
+        "network-in" => "Network In",
+        "network-out" => "Network Out",
+        _ => return None,
+    })
+}
+
+pub fn disk_tile_id(disk: &str) -> String {
+    format!("{DISK_PREFIX}{disk}")
+}
+
+/// The drive a `disk:<name>` (used-space) id names; `None` for anything else, including a
+/// `disk-busy:` id.
+pub fn disk_name_from_tile_id(id: &str) -> Option<&str> {
+    id.strip_prefix(DISK_PREFIX)
+}
+
+pub fn disk_busy_tile_id(disk: &str) -> String {
+    format!("{DISK_BUSY_PREFIX}{disk}")
+}
+
+/// The drive a `disk-busy:<name>` (I/O utilisation) id names.
+pub fn disk_busy_name_from_tile_id(id: &str) -> Option<&str> {
+    id.strip_prefix(DISK_BUSY_PREFIX)
+}
+
+/// The widget's own tile order, or `defaults` (plus one I/O tile per reported drive when
+/// `include_disks`) when the settings carry no explicit list. An explicit empty list is kept.
+pub fn resolve_tile_ids(
+    defaults: &[&str],
+    settings: &Value,
+    snapshot: Option<&ResourceSnapshot>,
+    include_disks: bool,
+) -> Vec<String> {
+    if let Some(tiles) = TileSettings::parse(settings).and_then(|s| s.tiles) {
+        return tiles;
+    }
+    let mut ids: Vec<String> = defaults.iter().map(|id| (*id).to_owned()).collect();
+    if include_disks {
+        if let Some(snapshot) = snapshot {
+            ids.extend(snapshot.disks.iter().map(|d| disk_busy_tile_id(&d.name)));
+        }
+    }
+    ids
+}
+
+/// The widget's chart-scale choice; `None` when unset or the settings are malformed.
+pub fn resolve_chart_scale(settings: &Value) -> Option<ChartScale> {
+    TileSettings::parse(settings).and_then(|s| s.chart_scale)
+}
+
+/// Every tile id the picker offers: the static ids, then the I/O and used-space tile of each
+/// reported drive.
+pub fn available_tile_ids(snapshot: Option<&ResourceSnapshot>) -> Vec<String> {
+    let disks = snapshot.map(|s| s.disks.as_slice()).unwrap_or_default();
+    STATIC_TILE_IDS
+        .iter()
+        .map(|id| (*id).to_owned())
+        .chain(disks.iter().map(|d| disk_busy_tile_id(&d.name)))
+        .chain(disks.iter().map(|d| disk_tile_id(&d.name)))
+        .collect()
+}
+
+fn disk_display_name<'a>(snapshot: Option<&'a ResourceSnapshot>, name: &'a str) -> &'a str {
+    snapshot
+        .and_then(|s| s.disks.iter().find(|d| d.name == name))
+        .map_or(name, |d| d.mount_point.as_deref().unwrap_or(&d.name))
+}
+
+/// A tile id's picker label; drive tiles use the current mount point (or the raw drive name
+/// once it is no longer reported) with the same "(space)"/"(I/O)" suffix as the live tile.
+pub fn tile_label(id: &str, snapshot: Option<&ResourceSnapshot>) -> String {
+    if let Some(name) = disk_busy_name_from_tile_id(id) {
+        return format!("{} (I/O)", disk_display_name(snapshot, name));
+    }
+    if let Some(name) = disk_name_from_tile_id(id) {
+        return format!("{} (space)", disk_display_name(snapshot, name));
+    }
+    static_label(id).map_or_else(|| id.to_owned(), str::to_owned)
+}
+
+/// Whether a tile's reading is a bounded 0-100 percentage - the only shape a gauge ring can
+/// draw. Independent of whether the hardware is currently reported; unknown ids are `false`.
+pub fn is_percent_tile_id(id: &str) -> bool {
+    if disk_name_from_tile_id(id).is_some() || disk_busy_name_from_tile_id(id).is_some() {
+        return true;
+    }
+    matches!(id, "cpu-load" | "memory" | "gpu-load" | "gpu-vram")
+}
+
+fn finite(value: Option<f64>) -> Option<f64> {
+    value.filter(|v| v.is_finite())
+}
+
+fn percent(value: Option<f64>) -> String {
+    finite(value).map_or_else(|| UNKNOWN_VALUE.to_owned(), |v| format!("{}%", v.round()))
+}
+
+fn celsius(value: Option<f64>) -> String {
+    finite(value).map_or_else(|| UNKNOWN_VALUE.to_owned(), |v| format!("{}°C", v.round()))
+}
+
+/// A missing or zero total never renders as a fabricated "0.0 GiB".
+fn pair(used: Option<f64>, total: Option<f64>) -> String {
+    match (finite(used), total.filter(|t| *t > 0.0)) {
+        (Some(used), Some(total)) => format!("{:.1} / {:.1} GiB", used / GIB, total / GIB),
+        _ => UNKNOWN_VALUE.to_owned(),
+    }
+}
+
+fn ratio_pct(used: Option<f64>, total: Option<f64>) -> Option<f64> {
+    match (finite(used), total.filter(|t| *t > 0.0)) {
+        (Some(used), Some(total)) => Some(used / total * 100.0),
+        _ => None,
+    }
+}
+
+/// The CPU/board sensor the CPU temperature tile shows: the first whose label mentions "cpu",
+/// else the first reading. Shared with the sparkline seed so history reads the same sensor.
+pub fn cpu_temp_reading(snapshot: Option<&ResourceSnapshot>) -> Option<&TemperatureReading> {
+    let readings = snapshot
+        .map(|s| s.temperatures.as_slice())
+        .unwrap_or_default();
+    readings
+        .iter()
+        .find(|t| t.label.to_ascii_lowercase().contains("cpu"))
+        .or_else(|| readings.first())
+}
+
+fn tile(id: &str, group: TileGroup, label: String, value: String, raw: Option<f64>) -> TileValue {
+    TileValue {
+        id: id.to_owned(),
+        group,
+        label,
+        value,
+        raw: finite(raw),
+        is_percent: is_percent_tile_id(id),
+    }
+}
+
+fn cpu_load_tile(snapshot: Option<&ResourceSnapshot>) -> TileValue {
+    let cores = snapshot.map_or(0, |s| s.cpu.per_core_pct.len());
+    let label = if cores > 0 {
+        format!("CPU ({cores}c)")
+    } else {
+        "CPU".to_owned()
+    };
+    let raw = snapshot.map(|s| s.cpu.total_pct);
+    tile("cpu-load", TileGroup::Cpu, label, percent(raw), raw)
+}
+
+fn cpu_temp_tile(snapshot: Option<&ResourceSnapshot>) -> TileValue {
+    let raw = cpu_temp_reading(snapshot).map(|r| r.celsius);
+    tile(
+        "cpu-temp",
+        TileGroup::Cpu,
+        "CPU Temp".to_owned(),
+        celsius(raw),
+        raw,
+    )
+}
+
+fn memory_tile(snapshot: Option<&ResourceSnapshot>) -> TileValue {
+    let used = snapshot.map(|s| s.memory.used_bytes as f64);
+    let total = snapshot.map(|s| s.memory.total_bytes as f64);
+    tile(
+        "memory",
+        TileGroup::Memory,
+        "Memory".to_owned(),
+        pair(used, total),
+        ratio_pct(used, total),
+    )
+}
+
+fn gpu_tile(snapshot: Option<&ResourceSnapshot>, id: &str) -> Option<TileValue> {
+    let gpu = snapshot?.gpus.first()?;
+    Some(match id {
+        "gpu-load" => tile(
+            id,
+            TileGroup::Gpu,
+            "GPU".to_owned(),
+            percent(gpu.util_pct),
+            gpu.util_pct,
+        ),
+        "gpu-temp" => tile(
+            id,
+            TileGroup::Gpu,
+            "GPU Temp".to_owned(),
+            celsius(gpu.temperature_c),
+            gpu.temperature_c,
+        ),
+        _ => {
+            let used = gpu.memory_used_bytes.map(|v| v as f64);
+            let total = gpu.memory_total_bytes.map(|v| v as f64);
+            tile(
+                id,
+                TileGroup::Gpu,
+                "GPU VRAM".to_owned(),
+                pair(used, total),
+                ratio_pct(used, total),
+            )
+        }
+    })
+}
+
+fn network_tile(snapshot: Option<&ResourceSnapshot>, id: &str, unit: NetworkRateUnit) -> TileValue {
+    let inbound = id == "network-in";
+    let rates = snapshot
+        .map(|s| s.interfaces.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|i| if inbound { i.rx_bps } else { i.tx_bps })
+        .filter(|v| v.is_finite());
+    let total = rates.fold(None, |sum: Option<f64>, v| Some(sum.unwrap_or(0.0) + v));
+    let label = if inbound { "Network In" } else { "Network Out" };
+    tile(
+        id,
+        TileGroup::Network,
+        label.to_owned(),
+        if total.is_some() {
+            format_network_rate(total, unit)
+        } else {
+            UNKNOWN_VALUE.to_owned()
+        },
+        total,
+    )
+}
+
+/// Used-space percent of a drive; hidden once the drive is no longer reported.
+fn disk_tile(snapshot: Option<&ResourceSnapshot>, id: &str, name: &str) -> Option<TileValue> {
+    let disk = snapshot?.disks.iter().find(|d| d.name == name)?;
+    let raw = ratio_pct(Some(disk.used_bytes as f64), Some(disk.total_bytes as f64));
+    let shown = disk.mount_point.as_deref().unwrap_or(&disk.name);
+    Some(tile(
+        id,
+        TileGroup::Disk,
+        format!("{shown} (space)"),
+        percent(raw),
+        raw,
+    ))
+}
+
+/// I/O utilisation of a drive; an unreported `busy_pct` reads as unknown, never 0.
+fn disk_busy_tile(snapshot: Option<&ResourceSnapshot>, id: &str, name: &str) -> Option<TileValue> {
+    let disk = snapshot?.disks.iter().find(|d| d.name == name)?;
+    let shown = disk.mount_point.as_deref().unwrap_or(&disk.name);
+    Some(tile(
+        id,
+        TileGroup::Disk,
+        format!("{shown} (I/O)"),
+        percent(disk.busy_pct),
+        disk.busy_pct,
+    ))
+}
+
+fn compute_tile(
+    id: &str,
+    snapshot: Option<&ResourceSnapshot>,
+    unit: NetworkRateUnit,
+) -> Option<TileValue> {
+    if let Some(name) = disk_busy_name_from_tile_id(id) {
+        return disk_busy_tile(snapshot, id, name);
+    }
+    if let Some(name) = disk_name_from_tile_id(id) {
+        return disk_tile(snapshot, id, name);
+    }
+    match id {
+        "cpu-load" => Some(cpu_load_tile(snapshot)),
+        "cpu-temp" => Some(cpu_temp_tile(snapshot)),
+        "memory" => Some(memory_tile(snapshot)),
+        "gpu-load" | "gpu-vram" | "gpu-temp" => gpu_tile(snapshot, id),
+        "network-in" | "network-out" => Some(network_tile(snapshot, id, unit)),
+        _ => None,
+    }
+}
+
+/// Maps configured tile ids to their current display state, dropping unknown ids and
+/// unreported hardware.
+pub fn build_tiles(
+    snapshot: Option<&ResourceSnapshot>,
+    ids: &[String],
+    unit: NetworkRateUnit,
+) -> Vec<TileValue> {
+    ids.iter()
+        .filter_map(|id| compute_tile(id, snapshot, unit))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::fixtures::{disk, gpu, interface, snapshot, temperature, GIB};
+    use super::*;
+
+    const BITS: NetworkRateUnit = NetworkRateUnit::Bits;
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    fn find<'a>(tiles: &'a [TileValue], id: &str) -> &'a TileValue {
+        tiles.iter().find(|t| t.id == id).unwrap()
+    }
+
+    #[test]
+    fn maps_cpu_memory_gpu_and_network_fields_to_tile_values() {
+        let mut snap = snapshot();
+        snap.gpus = vec![gpu(55.0, 2 * GIB, 8 * GIB, 61.0)];
+        snap.interfaces = vec![interface("eth0", Some(1024.0), Some(512.0))];
+        snap.temperatures = vec![temperature("cpu/Package 0", 55.0)];
+        let all = ids(&STATIC_TILE_IDS);
+        let tiles = build_tiles(Some(&snap), &all, BITS);
+        assert_eq!(tiles.iter().map(|t| t.id.clone()).collect::<Vec<_>>(), all);
+        let cpu = find(&tiles, "cpu-load");
+        assert_eq!(
+            (cpu.label.as_str(), cpu.value.as_str()),
+            ("CPU (4c)", "42%")
+        );
+        assert_eq!(find(&tiles, "cpu-temp").value, "55°C");
+        assert_eq!(find(&tiles, "memory").value, "4.0 / 16.0 GiB");
+        assert_eq!(find(&tiles, "gpu-load").value, "55%");
+        assert_eq!(find(&tiles, "gpu-vram").value, "2.0 / 8.0 GiB");
+        assert_eq!(find(&tiles, "gpu-temp").value, "61°C");
+        // Bits are the default unit: 1024 B/s is 8192 bit/s.
+        assert_eq!(find(&tiles, "network-in").value, "8.2 Kbps");
+        assert_eq!(find(&tiles, "network-out").value, "4.1 Kbps");
+    }
+
+    #[test]
+    fn hides_gpu_and_drive_tiles_when_the_hardware_is_not_reported() {
+        let snap = snapshot();
+        let mut wanted = ids(&["cpu-load", "gpu-load", "gpu-vram", "gpu-temp"]);
+        wanted.push(disk_tile_id("C:"));
+        let tiles = build_tiles(Some(&snap), &wanted, BITS);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].id, "cpu-load");
+    }
+
+    #[test]
+    fn renders_one_tile_per_drive() {
+        let mut snap = snapshot();
+        snap.disks = vec![
+            disk("C:", Some("C:\\"), 100, 25),
+            disk("D:", Some("D:\\"), 200, 150),
+        ];
+        let tiles = build_tiles(Some(&snap), &[disk_tile_id("C:"), disk_tile_id("D:")], BITS);
+        let shown: Vec<_> = tiles
+            .iter()
+            .map(|t| (t.id.as_str(), t.label.as_str(), t.value.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("disk:C:", "C:\\ (space)", "25%"),
+                ("disk:D:", "D:\\ (space)", "75%")
+            ]
+        );
+    }
+
+    #[test]
+    fn renders_a_distinct_io_tile_per_drive() {
+        let mut snap = snapshot();
+        let mut c = disk("C:", Some("C:\\"), 100, 25);
+        c.busy_pct = Some(12.0);
+        snap.disks = vec![c];
+        let tiles = build_tiles(
+            Some(&snap),
+            &[disk_tile_id("C:"), disk_busy_tile_id("C:")],
+            BITS,
+        );
+        let shown: Vec<_> = tiles
+            .iter()
+            .map(|t| (t.id.as_str(), t.label.as_str(), t.value.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("disk:C:", "C:\\ (space)", "25%"),
+                ("disk-busy:C:", "C:\\ (I/O)", "12%")
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unreported_busy_pct_is_unknown_never_zero() {
+        let mut snap = snapshot();
+        snap.disks = vec![disk("C:", Some("C:\\"), 100, 25)];
+        let tiles = build_tiles(Some(&snap), &[disk_busy_tile_id("C:")], BITS);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].value, UNKNOWN_VALUE);
+        assert_eq!(tiles[0].raw, None);
+    }
+
+    #[test]
+    fn unknown_values_show_a_dash_never_zero() {
+        let wanted = ids(&[
+            "cpu-load",
+            "cpu-temp",
+            "memory",
+            "network-in",
+            "network-out",
+        ]);
+        let tiles = build_tiles(None, &wanted, BITS);
+        assert_eq!(tiles.len(), wanted.len());
+        for tile in tiles {
+            assert_eq!(tile.value, UNKNOWN_VALUE, "{}", tile.id);
+            assert_eq!(tile.raw, None);
+        }
+    }
+
+    #[test]
+    fn unknown_tile_ids_are_dropped() {
+        assert!(build_tiles(Some(&snapshot()), &ids(&["not-a-real-tile"]), BITS).is_empty());
+    }
+
+    #[test]
+    fn is_percent_follows_the_id_not_the_formatted_value() {
+        let mut snap = snapshot();
+        snap.gpus = vec![gpu(55.0, 2 * GIB, 8 * GIB, 61.0)];
+        let mut c = disk("C:", Some("C:\\"), 100, 25);
+        c.busy_pct = Some(12.0);
+        snap.disks = vec![c];
+        let mut wanted = ids(&STATIC_TILE_IDS);
+        wanted.extend([disk_tile_id("C:"), disk_busy_tile_id("C:")]);
+        let tiles = build_tiles(Some(&snap), &wanted, BITS);
+        for tile in &tiles {
+            assert_eq!(tile.is_percent, is_percent_tile_id(&tile.id));
+        }
+        for id in ["memory", "gpu-vram"] {
+            let tile = find(&tiles, id);
+            assert!(!tile.value.ends_with('%'));
+            assert!(tile.is_percent);
+        }
+    }
+
+    #[test]
+    fn resolve_falls_back_to_defaults_plus_current_drives() {
+        let mut snap = snapshot();
+        snap.disks = vec![disk("C:", None, 1, 1)];
+        let mut expected = ids(&FULL_DEFAULT_TILE_IDS);
+        expected.push("disk-busy:C:".into());
+        assert_eq!(
+            resolve_tile_ids(&FULL_DEFAULT_TILE_IDS, &Value::Null, Some(&snap), true),
+            expected
+        );
+        assert_eq!(
+            resolve_tile_ids(
+                &COMPACT_DEFAULT_TILE_IDS,
+                &json!({ "tiles": null }),
+                Some(&snap),
+                false
+            ),
+            ids(&COMPACT_DEFAULT_TILE_IDS)
+        );
+    }
+
+    #[test]
+    fn resolve_uses_the_explicit_order_including_an_empty_selection() {
+        assert_eq!(
+            resolve_tile_ids(
+                &FULL_DEFAULT_TILE_IDS,
+                &json!({ "tiles": ["memory", "cpu-load"] }),
+                None,
+                true
+            ),
+            ids(&["memory", "cpu-load"])
+        );
+        assert!(
+            resolve_tile_ids(&FULL_DEFAULT_TILE_IDS, &json!({ "tiles": [] }), None, true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_saved_disk_id_keeps_meaning_used_space() {
+        assert_eq!(
+            resolve_tile_ids(
+                &FULL_DEFAULT_TILE_IDS,
+                &json!({ "tiles": ["disk:C:"] }),
+                None,
+                true
+            ),
+            ids(&["disk:C:"])
+        );
+    }
+
+    #[test]
+    fn malformed_settings_are_ignored() {
+        for settings in [json!({ "tiles": "cpu-load" }), json!("nonsense")] {
+            assert_eq!(
+                resolve_tile_ids(&FULL_DEFAULT_TILE_IDS, &settings, None, false),
+                ids(&FULL_DEFAULT_TILE_IDS)
+            );
+        }
+    }
+
+    #[test]
+    fn chart_scale_accepts_unset_dynamic_and_absolute() {
+        assert_eq!(resolve_chart_scale(&json!({ "tiles": null })), None);
+        assert_eq!(
+            resolve_chart_scale(&json!({ "tiles": null, "chartScale": "dynamic" })),
+            Some(ChartScale::Dynamic)
+        );
+        assert_eq!(
+            resolve_chart_scale(&json!({ "tiles": null, "chartScale": "absolute" })),
+            Some(ChartScale::Absolute)
+        );
+    }
+
+    #[test]
+    fn chart_scale_rejects_malformed_values() {
+        for settings in [
+            json!({ "tiles": null, "chartScale": "bogus" }),
+            json!({ "tiles": null, "chartScale": 1 }),
+            Value::Null,
+            json!("nonsense"),
+        ] {
+            assert_eq!(resolve_chart_scale(&settings), None, "{settings}");
+        }
+    }
+
+    #[test]
+    fn tile_settings_round_trip() {
+        let settings = TileSettings {
+            tiles: Some(ids(&["memory"])),
+            chart_scale: Some(ChartScale::Dynamic),
+        };
+        assert_eq!(TileSettings::parse(&settings.to_value()), Some(settings));
+        assert_eq!(TileSettings::default().to_value(), json!({ "tiles": null }));
+    }
+
+    #[test]
+    fn available_ids_list_both_drive_tiles_per_current_drive() {
+        let mut snap = snapshot();
+        snap.disks = vec![disk("C:", Some("C:\\"), 1, 1)];
+        let available = available_tile_ids(Some(&snap));
+        assert!(available.contains(&"disk:C:".to_owned()));
+        assert!(available.contains(&"disk-busy:C:".to_owned()));
+        let bare = available_tile_ids(None);
+        assert!(!bare.contains(&"disk:C:".to_owned()));
+        assert!(!bare.contains(&"disk-busy:C:".to_owned()));
+    }
+
+    #[test]
+    fn drive_labels_fall_back_to_the_raw_name_once_gone() {
+        let mut snap = snapshot();
+        snap.disks = vec![disk("C:", Some("C:\\"), 1, 1)];
+        assert_eq!(tile_label("disk:C:", Some(&snap)), "C:\\ (space)");
+        assert_eq!(tile_label("disk:C:", None), "C: (space)");
+        assert_eq!(tile_label("disk-busy:C:", Some(&snap)), "C:\\ (I/O)");
+        assert_eq!(tile_label("disk-busy:C:", None), "C: (I/O)");
+        assert_eq!(tile_label("cpu-load", None), "CPU");
+    }
+
+    #[test]
+    fn percent_ids_are_exactly_the_bounded_readings() {
+        for id in ["cpu-load", "memory", "gpu-load", "gpu-vram"] {
+            assert!(is_percent_tile_id(id), "{id}");
+        }
+        for id in ["cpu-temp", "gpu-temp", "network-in", "network-out"] {
+            assert!(!is_percent_tile_id(id), "{id}");
+        }
+        assert!(is_percent_tile_id(&disk_tile_id("C:")));
+        assert!(is_percent_tile_id(&disk_busy_tile_id(
+            "some-drive-not-currently-plugged-in"
+        )));
+        assert!(!is_percent_tile_id("not-a-real-tile"));
+    }
+}

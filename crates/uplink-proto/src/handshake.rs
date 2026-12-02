@@ -16,8 +16,6 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 
 use crate::codec::{FrameCodec, FrameError};
 
@@ -31,8 +29,6 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[u16] = &[PROTOCOL_VERSION];
 pub const PROTOCOL_MAGIC: &str = "arcane-uplink/ipc";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "handshake/"))]
 pub struct ClientHello {
     pub magic: String,
     pub supported_versions: Vec<u16>,
@@ -51,8 +47,6 @@ impl ClientHello {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "handshake/"))]
 pub enum ServerHello {
     Accepted {
         version: u16,
@@ -65,8 +59,6 @@ pub enum ServerHello {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "handshake/"))]
 pub enum HandshakeRejection {
     /// The hello frame could not be decoded.
     Malformed,

@@ -178,6 +178,92 @@ impl<P: AlertsPersistence + ActionsAudit> AlertsPillar<P> {
     }
 }
 
+/// Rule id prefix of alerts the agent raises itself (no user rule behind
+/// them), e.g. `builtin:events:install_failed`.
+pub const BUILTIN_RULE_PREFIX: &str = "builtin:";
+
+/// Channel id a built-in alert's desktop toast is dispatched and audited
+/// under. Never registered with the user channel registry.
+pub const BUILTIN_DESKTOP_CHANNEL: &str = "builtin:desktop";
+
+/// Whether `rule_id` names a built-in alert rather than a user rule.
+pub fn is_builtin_rule(rule_id: &str) -> bool {
+    rule_id.starts_with(BUILTIN_RULE_PREFIX)
+}
+
+/// An alert raised by the agent itself rather than by a user rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuiltinAlert {
+    /// Starts with [`BUILTIN_RULE_PREFIX`].
+    pub rule_id: String,
+    /// Shown as the toast title.
+    pub name: String,
+    pub severity: uplink_proto::alerts::Severity,
+    pub summary: String,
+    pub details: std::collections::BTreeMap<String, String>,
+    pub dedup_key: String,
+    pub ts_unix_ms: UnixMs,
+}
+
+impl<P: AlertsPersistence + ActionsAudit> AlertsPillar<P> {
+    /// Records `alert` through the lifecycle manager (so quiet hours,
+    /// acknowledgement and snooze apply as for any fire-only rule) and
+    /// notifies `desktop` unless suppressed, auditing the attempt in `audit`.
+    /// It bypasses the rule engine and the pillar fan-in entirely, so it
+    /// cannot feed anything back into either.
+    pub async fn raise_builtin(
+        &self,
+        alert: BuiltinAlert,
+        desktop: Arc<dyn notify::Notifier>,
+        audit: Arc<P>,
+    ) -> Option<AlertEvent> {
+        use uplink_proto::alerts::RuleKind;
+
+        use engine::{Transition, TransitionKind};
+
+        // The lifecycle manager needs a `Rule`; this one is never handed to
+        // the engine, so its kind is inert.
+        let rule = Rule {
+            id: alert.rule_id.clone(),
+            name: alert.name,
+            enabled: true,
+            severity: alert.severity,
+            kind: RuleKind::InstallChange {
+                kinds: Vec::new(),
+                source: None,
+                exclude: Vec::new(),
+            },
+            channels: vec![BUILTIN_DESKTOP_CHANNEL.into()],
+            cooldown_secs: 0,
+        };
+        let transition = Transition {
+            rule_id: alert.rule_id,
+            severity: alert.severity,
+            kind: TransitionKind::Fired,
+            pairs_with_resolve: false,
+            dedup_key: alert.dedup_key,
+            summary: alert.summary,
+            details: alert.details,
+            ts_unix_ms: alert.ts_unix_ms,
+        };
+        match self.lifecycle.apply(&rule, transition).await {
+            Ok(Some(outcome)) => {
+                let channels = ChannelRegistry::new();
+                channels.insert(BUILTIN_DESKTOP_CHANNEL, desktop);
+                ActionDispatcher::new(Arc::new(channels), audit)
+                    .dispatch(Some(&rule.id), None, &outcome.event, &outcome.actions)
+                    .await;
+                Some(outcome.event)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::error!(error = %err, rule_id = %rule.id, "failed to persist a built-in alert");
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +324,63 @@ mod tests {
         assert!(!events[0].resolved);
         assert_eq!(persistence.alerts().len(), 1);
         assert_eq!(persistence.audited_actions().len(), 1);
+    }
+
+    #[derive(Default)]
+    struct RecordingSink(parking_lot::Mutex<Vec<uplink_proto::alerts::ToastNotification>>);
+    impl ToastSink for RecordingSink {
+        fn publish(&self, toast: uplink_proto::alerts::ToastNotification) -> bool {
+            self.0.lock().push(toast);
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_builtin_alert_is_recorded_toasted_and_audited_without_user_rules_or_channels() {
+        let persistence = Arc::new(InMemoryPersistence::default());
+        let pillar = AlertsPillar::build(
+            Vec::new(),
+            QuietHours::default(),
+            persistence.clone(),
+            Arc::new(ChannelRegistry::new()),
+            Arc::new(LocalClock::utc()),
+        );
+        let toasts = Arc::new(RecordingSink::default());
+        let alert = BuiltinAlert {
+            rule_id: "builtin:events:install_failed".into(),
+            name: "Install failed".into(),
+            severity: Severity::Warning,
+            summary: "Test App 1.0 failed (1603)".into(),
+            details: Default::default(),
+            dedup_key: "builtin:events:install_failed:7".into(),
+            ts_unix_ms: 5,
+        };
+
+        let event = pillar
+            .raise_builtin(
+                alert,
+                Arc::new(DesktopToastNotifier::new(toasts.clone())),
+                persistence.clone(),
+            )
+            .await
+            .expect("fired");
+
+        assert_eq!(event.rule_id, "builtin:events:install_failed");
+        assert!(is_builtin_rule(&event.rule_id));
+        assert!(!is_builtin_rule("cpu-high"));
+        let alerts = persistence.alerts();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].severity, Severity::Warning);
+        assert_eq!(alerts[0].context.summary, "Test App 1.0 failed (1603)");
+        let sent = toasts.0.lock().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].title, "Install failed");
+        let audited = persistence.audited_actions();
+        assert_eq!(audited.len(), 1);
+        assert_eq!(
+            audited[0].rule_id.as_deref(),
+            Some("builtin:events:install_failed")
+        );
+        assert!(pillar.rules().is_empty(), "the engine never sees the rule");
     }
 }

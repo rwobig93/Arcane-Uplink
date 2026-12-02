@@ -1,4 +1,4 @@
-//! IPC protocol exchanged between `uplink-agent` and the Tauri UI over the
+//! IPC protocol exchanged between `uplink-agent` and the `uplink-ui` app over the
 //! local named pipe (Windows) / Unix socket (Linux) transport.
 //!
 //! Protocol machinery (item 1-1):
@@ -27,12 +27,12 @@ pub mod error;
 pub mod handshake;
 pub mod pillar;
 pub mod transport;
-#[cfg(feature = "ts-export")]
-pub mod ts_shapes;
 
 // Pillar modules (append-only, one line per pillar).
 pub mod agent;
 pub mod alerts;
+pub mod events;
+pub mod host_changes;
 pub mod installs;
 pub mod network;
 pub mod query;

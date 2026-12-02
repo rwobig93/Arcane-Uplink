@@ -1,0 +1,571 @@
+//! Appearance settings tab: theme gallery, custom theme editor, import and export, title bar
+//! mode and renderer choice.
+
+mod draft;
+mod hsv;
+mod roles;
+mod store;
+mod view;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use iced::keyboard::Event as KeyEvent;
+use iced::{Element, Event, Subscription, Task};
+use serde_json::Value;
+
+use self::draft::{with_custom, without_custom, ParentIndex, ThemeDraft};
+use self::hsv::{Channel, Hsv};
+use self::roles::Role;
+use self::store::{to_pretty, ThemeStore};
+use crate::config::{Renderer, TitleBar};
+use crate::kit::badge::Tone;
+use crate::kit::modal;
+use crate::kit::toast::ToastOptions;
+use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::theme::color::{parse_hex, to_hex};
+use crate::theme::{Palette, ThemeIssue, ThemeSpec, DEFAULT_THEME_ID};
+
+/// How often the gallery re-reads the registry, which the directory watch swaps underneath it.
+const REFRESH: Duration = Duration::from_millis(750);
+
+/// One theme in the gallery.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Card {
+    pub id: String,
+    pub name: String,
+    pub palette: Palette,
+    pub custom: bool,
+}
+
+/// The theme being edited and the editor's transient input state.
+#[derive(Debug)]
+pub struct Editor {
+    draft: ThemeDraft,
+    /// What is on disk, for revert and the unsaved marker.
+    saved: Value,
+    /// The draft resolved against its parents; what the app currently previews.
+    spec: ThemeSpec,
+    selected: Option<Role>,
+    /// Hex text mid-edit, kept until the text parses or the role is changed another way.
+    hex: HashMap<Role, String>,
+    /// Slider position for the selected role, so hue survives passing through grey.
+    hsv: Option<(Role, Hsv)>,
+}
+
+impl Editor {
+    fn dirty(&self) -> bool {
+        self.draft.raw() != self.saved
+    }
+
+    fn hex_text(&self, role: Role) -> String {
+        self.hex
+            .get(&role)
+            .cloned()
+            .unwrap_or_else(|| to_hex(role.get(&self.spec.palette)))
+    }
+
+    fn hsv_for(&self, role: Role) -> Hsv {
+        let color = role.get(&self.spec.palette);
+        match self.hsv {
+            Some((r, hsv)) if r == role && to_hex(hsv.to_color()) == to_hex(color) => hsv,
+            _ => Hsv::from_color(color),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct State {
+    store: Option<ThemeStore>,
+    cards: Vec<Card>,
+    issues: Vec<ThemeIssue>,
+    editor: Option<Editor>,
+    confirm_delete: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Refresh,
+    Noop,
+    Select(String),
+    Duplicate(String),
+    Edit(String),
+    ExportResolved(String),
+    ExportDraft,
+    Exported(Result<Option<PathBuf>, String>),
+    Import,
+    ImportPicked(Option<PathBuf>),
+    SetName(String),
+    PickRole(Role),
+    HexInput(Role, String),
+    Hsv(Role, Channel, f32),
+    Intensity(f32),
+    TintAlpha(f32),
+    Save,
+    Revert,
+    CloseEditor,
+    AskDelete,
+    CancelDelete,
+    ConfirmDelete,
+    TitleBar(TitleBar),
+    Renderer(Renderer),
+}
+
+fn notify(ctx: &mut AppCtx, tone: Tone, message: impl Into<String>) {
+    ctx.toast(ToastOptions::new(message).tone(tone));
+}
+
+impl State {
+    pub fn new(ctx: &AppCtx) -> Self {
+        Self::with_store(ctx, ThemeStore::for_app())
+    }
+
+    fn with_store(ctx: &AppCtx, store: Option<ThemeStore>) -> Self {
+        let mut state = Self {
+            store,
+            cards: Vec::new(),
+            issues: Vec::new(),
+            editor: None,
+            confirm_delete: None,
+        };
+        state.sync_lists(ctx);
+        state
+    }
+
+    fn sync_lists(&mut self, ctx: &AppCtx) {
+        let registry = ctx.theme.registry();
+        self.cards = registry
+            .all()
+            .map(|spec| Card {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                palette: spec.palette,
+                custom: !registry.is_builtin(&spec.id),
+            })
+            .collect();
+        self.issues = registry.errors().to_vec();
+    }
+
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
+        match message {
+            Message::Noop => {}
+            Message::Refresh => self.refresh(ctx),
+            Message::Select(id) => {
+                if self.editor.as_ref().is_some_and(|e| e.draft.id() != id) {
+                    self.close_editor(ctx);
+                }
+                ctx.update_config(|c| c.theme_id = id);
+            }
+            Message::Duplicate(id) => self.duplicate(&id, ctx),
+            Message::Edit(id) => self.edit(&id, ctx),
+            Message::ExportResolved(id) => {
+                let spec = ctx.theme.registry().get(&id).clone();
+                return export_task(ParentIndex::flatten(&spec), spec.id);
+            }
+            Message::ExportDraft => {
+                if let Some(editor) = &self.editor {
+                    return export_task(editor.draft.raw(), editor.draft.id().to_owned());
+                }
+            }
+            Message::Exported(result) => match result {
+                Ok(Some(path)) => notify(
+                    ctx,
+                    Tone::Success,
+                    format!("Theme exported to {}", path.display()),
+                ),
+                Ok(None) => {}
+                Err(err) => notify(ctx, Tone::Danger, format!("Export failed: {err}")),
+            },
+            Message::Import => return Task::perform(pick_theme_file(), Message::ImportPicked),
+            Message::ImportPicked(path) => {
+                if let Some(path) = path {
+                    self.import(&path, ctx);
+                }
+            }
+            Message::SetName(name) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.draft.set_name(&name);
+                    self.preview(ctx);
+                }
+            }
+            Message::PickRole(role) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.selected = (editor.selected != Some(role)).then_some(role);
+                }
+            }
+            Message::HexInput(role, text) => {
+                if let Some(editor) = &mut self.editor {
+                    let parsed = parse_hex(text.trim());
+                    editor.hex.insert(role, text);
+                    if let Ok(color) = parsed {
+                        editor.draft.set_color(role, color);
+                        editor.hsv = None;
+                        self.preview(ctx);
+                    }
+                }
+            }
+            Message::Hsv(role, channel, value) => {
+                if let Some(editor) = &mut self.editor {
+                    let hsv = editor.hsv_for(role).with(channel, value);
+                    editor.hsv = Some((role, hsv));
+                    editor.hex.remove(&role);
+                    editor.draft.set_color(role, hsv.to_color());
+                    self.preview(ctx);
+                }
+            }
+            Message::Intensity(value) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.draft.set_intensity(value);
+                    self.preview(ctx);
+                }
+            }
+            Message::TintAlpha(value) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.draft.set_tint_alpha(value);
+                    self.preview(ctx);
+                }
+            }
+            Message::Save => self.save(ctx),
+            Message::Revert => {
+                if let Some(editor) = &mut self.editor {
+                    if let Some(draft) = ThemeDraft::from_raw(editor.saved.clone()) {
+                        editor.draft = draft;
+                        editor.hex.clear();
+                        editor.hsv = None;
+                        self.preview(ctx);
+                    }
+                }
+            }
+            Message::CloseEditor => self.close_editor(ctx),
+            Message::AskDelete => {
+                self.confirm_delete = self.editor.as_ref().map(|e| e.draft.id().to_owned());
+            }
+            Message::CancelDelete => self.confirm_delete = None,
+            Message::ConfirmDelete => self.delete(ctx),
+            Message::TitleBar(mode) => ctx.update_config(|c| c.title_bar = mode),
+            Message::Renderer(renderer) => ctx.update_config(|c| c.renderer = renderer),
+        }
+        Task::none()
+    }
+
+    pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        view::page(self, ctx)
+    }
+
+    pub fn subscription(&self, _ctx: &AppCtx) -> Subscription<Message> {
+        let mut subscriptions = vec![iced::time::every(REFRESH).map(|_| Message::Refresh)];
+        if self.confirm_delete.is_some() {
+            subscriptions.push(iced::event::listen_with(|event, _, _| match event {
+                Event::Keyboard(KeyEvent::KeyPressed { key, .. }) if modal::is_escape(&key) => {
+                    Some(Message::CancelDelete)
+                }
+                _ => None,
+            }));
+        }
+        Subscription::batch(subscriptions)
+    }
+
+    /// Re-reads the theme list, and puts the draft back on screen if a directory reload
+    /// replaced it with the file on disk.
+    fn refresh(&mut self, ctx: &mut AppCtx) {
+        self.sync_lists(ctx);
+        let showing_draft = self.editor.as_ref().is_some_and(|e| {
+            ctx.theme
+                .registry()
+                .custom()
+                .iter()
+                .find(|t| t.id == e.spec.id)
+                == Some(&e.spec)
+        });
+        if self.editor.is_some() && !showing_draft {
+            self.preview(ctx);
+        }
+    }
+
+    /// Resolves the draft and swaps it into the live registry so every window follows.
+    fn preview(&mut self, ctx: &mut AppCtx) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let parents = ParentIndex::from_registry(ctx.theme.registry());
+        match editor.draft.resolve(&parents) {
+            Ok(spec) => {
+                editor.spec = spec.clone();
+                let registry = with_custom(ctx.theme.registry(), spec);
+                ctx.theme.replace_registry(registry, ctx.clock.now());
+                self.sync_lists(ctx);
+            }
+            Err(err) => notify(ctx, Tone::Danger, format!("Theme is invalid: {err}")),
+        }
+    }
+
+    fn open_editor(&mut self, draft: ThemeDraft, ctx: &mut AppCtx) {
+        let parents = ParentIndex::from_registry(ctx.theme.registry());
+        let spec = match draft.resolve(&parents) {
+            Ok(spec) => spec,
+            Err(err) => {
+                notify(ctx, Tone::Danger, format!("Theme cannot be edited: {err}"));
+                return;
+            }
+        };
+        let id = draft.id().to_owned();
+        self.editor = Some(Editor {
+            saved: draft.raw(),
+            draft,
+            spec,
+            selected: None,
+            hex: HashMap::new(),
+            hsv: None,
+        });
+        self.preview(ctx);
+        ctx.update_config(|c| c.theme_id = id);
+    }
+
+    fn close_editor(&mut self, ctx: &mut AppCtx) {
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        self.confirm_delete = None;
+        let parents = ParentIndex::from_registry(ctx.theme.registry());
+        let registry = match parents.resolve(&editor.saved) {
+            Ok(saved) => with_custom(ctx.theme.registry(), saved.spec),
+            Err(_) => without_custom(ctx.theme.registry(), editor.draft.id()),
+        };
+        ctx.theme.replace_registry(registry, ctx.clock.now());
+        self.sync_lists(ctx);
+    }
+
+    fn duplicate(&mut self, source: &str, ctx: &mut AppCtx) {
+        let Some(store) = self.store.clone() else {
+            notify(ctx, Tone::Danger, "No config directory for custom themes");
+            return;
+        };
+        if self.editor.is_some() {
+            self.close_editor(ctx);
+        }
+        let registry = ctx.theme.registry();
+        let draft = ThemeDraft::duplicate(registry.get(source), &|id| {
+            registry.contains(id) || store.read_raw(id).is_some()
+        });
+        if let Err(err) = store.save(&draft.raw()) {
+            notify(ctx, Tone::Danger, format!("Could not create theme: {err}"));
+            return;
+        }
+        self.open_editor(draft, ctx);
+    }
+
+    fn edit(&mut self, id: &str, ctx: &mut AppCtx) {
+        if self.editor.as_ref().is_some_and(|e| e.draft.id() == id) {
+            return;
+        }
+        if self.editor.is_some() {
+            self.close_editor(ctx);
+        }
+        let draft = self
+            .store
+            .as_ref()
+            .and_then(|s| s.read_raw(id))
+            .and_then(ThemeDraft::from_raw);
+        match draft {
+            Some(draft) => self.open_editor(draft, ctx),
+            None => notify(ctx, Tone::Danger, "Theme file could not be read"),
+        }
+    }
+
+    fn save(&mut self, ctx: &mut AppCtx) {
+        let (Some(store), Some(editor)) = (&self.store, &mut self.editor) else {
+            return;
+        };
+        let raw = editor.draft.raw();
+        match store.save(&raw) {
+            Ok(_) => {
+                editor.saved = raw;
+                let name = editor.draft.name().to_owned();
+                notify(ctx, Tone::Success, format!("Saved {name}"));
+            }
+            Err(err) => notify(ctx, Tone::Danger, format!("Could not save theme: {err}")),
+        }
+    }
+
+    fn delete(&mut self, ctx: &mut AppCtx) {
+        let Some(id) = self.confirm_delete.take() else {
+            return;
+        };
+        if let Some(store) = &self.store {
+            if let Err(err) = store.delete(&id) {
+                notify(ctx, Tone::Danger, format!("Could not delete theme: {err}"));
+                return;
+            }
+        }
+        self.editor = None;
+        let registry = without_custom(ctx.theme.registry(), &id);
+        ctx.theme.replace_registry(registry, ctx.clock.now());
+        if ctx.ui.theme_id == id {
+            ctx.update_config(|c| c.theme_id = DEFAULT_THEME_ID.to_owned());
+        }
+        self.sync_lists(ctx);
+        notify(ctx, Tone::Neutral, "Theme deleted");
+    }
+
+    fn import(&mut self, path: &std::path::Path, ctx: &mut AppCtx) {
+        let Some(store) = &self.store else {
+            notify(ctx, Tone::Danger, "No config directory for custom themes");
+            return;
+        };
+        match store.import(path, ctx.theme.registry()) {
+            Ok(imported) => {
+                let parents = ParentIndex::from_registry(ctx.theme.registry());
+                let resolved = store
+                    .read_raw(&imported.id)
+                    .and_then(|raw| parents.resolve(&raw).ok());
+                if let Some(resolved) = resolved {
+                    let registry = with_custom(ctx.theme.registry(), resolved.spec);
+                    ctx.theme.replace_registry(registry, ctx.clock.now());
+                    self.sync_lists(ctx);
+                }
+                let message = match imported.renamed_from {
+                    Some(old) => format!("Imported as {} (id {old} was taken)", imported.id),
+                    None => format!("Imported {}", imported.id),
+                };
+                notify(ctx, Tone::Success, message);
+            }
+            Err(err) => notify(ctx, Tone::Danger, format!("Import failed: {err}")),
+        }
+    }
+}
+
+fn export_task(value: Value, id: String) -> Task<Message> {
+    Task::perform(save_theme_file(value, id), Message::Exported)
+}
+
+async fn pick_theme_file() -> Option<PathBuf> {
+    rfd::AsyncFileDialog::new()
+        .set_title("Import theme")
+        .add_filter("Theme", &["json"])
+        .pick_file()
+        .await
+        .map(|handle| handle.path().to_path_buf())
+}
+
+async fn save_theme_file(value: Value, id: String) -> Result<Option<PathBuf>, String> {
+    let Some(handle) = rfd::AsyncFileDialog::new()
+        .set_title("Export theme")
+        .set_file_name(format!("{id}.json"))
+        .add_filter("Theme", &["json"])
+        .save_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    handle
+        .write(to_pretty(&value).as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Some(handle.path().to_path_buf()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::store::ThemeStore;
+    use super::*;
+    use crate::theme::ThemeRegistry;
+
+    struct Fixture {
+        _runtime: tokio::runtime::Runtime,
+        dir: PathBuf,
+        ctx: AppCtx,
+        state: State,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "uplink-appearance-state-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let ctx = AppCtx::detached(runtime.handle().clone());
+            let state = State::with_store(&ctx, Some(ThemeStore::new(&dir)));
+            Self {
+                _runtime: runtime,
+                dir,
+                ctx,
+                state,
+            }
+        }
+
+        fn send(&mut self, message: Message) {
+            let _ = self.state.update(message, &mut self.ctx);
+            // The shell applies config changes after each update.
+            if let Some(changed) = self.ctx.take_config_change() {
+                self.ctx.theme.select(&changed.0.theme_id, Instant::now());
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn duplicate_opens_the_editor_on_an_applied_extends_theme() {
+        let mut f = Fixture::new("dup");
+        f.send(Message::Duplicate("glass".into()));
+        let editor = f.state.editor.as_ref().unwrap();
+        assert_eq!(editor.draft.id(), "glass-custom");
+        assert_eq!(f.ctx.ui.theme_id, "glass-custom");
+        assert_eq!(f.ctx.theme.id(), "glass-custom");
+        assert!(!editor.dirty());
+        assert!(f
+            .state
+            .cards
+            .iter()
+            .any(|c| c.id == "glass-custom" && c.custom));
+    }
+
+    #[test]
+    fn edits_apply_live_and_revert_restores_the_saved_theme() {
+        let mut f = Fixture::new("live");
+        f.send(Message::Duplicate("glass".into()));
+        f.send(Message::HexInput(Role::Accent, "#ff00aa".into()));
+        assert_eq!(to_hex(f.ctx.theme.spec().palette.accent), "#ff00aa");
+        assert!(f.state.editor.as_ref().unwrap().dirty());
+        f.send(Message::Revert);
+        let glass = ThemeRegistry::builtin().get("glass").palette.accent;
+        assert_eq!(f.ctx.theme.spec().palette.accent, glass);
+    }
+
+    #[test]
+    fn save_writes_the_edit_to_disk() {
+        let mut f = Fixture::new("save");
+        f.send(Message::Duplicate("glass".into()));
+        f.send(Message::Hsv(Role::Accent, Channel::Alpha, 0.5));
+        f.send(Message::Save);
+        let raw = ThemeStore::new(&f.dir).read_raw("glass-custom").unwrap();
+        assert_eq!(
+            raw["palette"]["accent"],
+            to_hex(f.ctx.theme.spec().palette.accent)
+        );
+        assert!(!f.state.editor.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    fn deleting_the_active_theme_switches_to_glass() {
+        let mut f = Fixture::new("delete");
+        f.send(Message::Duplicate("tron".into()));
+        assert_eq!(f.ctx.ui.theme_id, "tron-custom");
+        f.send(Message::AskDelete);
+        f.send(Message::ConfirmDelete);
+        assert_eq!(f.ctx.ui.theme_id, DEFAULT_THEME_ID);
+        assert_eq!(f.ctx.theme.id(), DEFAULT_THEME_ID);
+        assert!(f.state.editor.is_none());
+        assert!(f.state.cards.iter().all(|c| c.id != "tron-custom"));
+        assert!(ThemeStore::new(&f.dir).read_raw("tron-custom").is_none());
+    }
+}

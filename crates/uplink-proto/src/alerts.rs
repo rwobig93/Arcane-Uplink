@@ -18,12 +18,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 use uplink_core::action::{Action, ActionOutcome};
 use uplink_core::collector::CollectorHealth;
 use uplink_core::tier::PermissionTier;
 
+use crate::host_changes::HostChange;
 use crate::installs::{InstallChangeKind, InstallEvent, PackageSourceKind};
 use crate::network::{ActivityEvent, ActivityKind};
 use crate::pillar::{PillarCommand, PillarTopic};
@@ -33,16 +32,12 @@ use crate::reachability::{ReachabilityEvent, ReachabilityEventKind};
 pub const PILLAR: &str = "alerts";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum Command {
     Read(ReadCommand),
     Configure(ConfigureCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum ReadCommand {
     Rules,
     Channels,
@@ -58,8 +53,6 @@ pub enum ReadCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum ConfigureCommand {
     UpsertRule(Rule),
     DeleteRule {
@@ -94,8 +87,6 @@ pub enum ConfigureCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum Response {
     Rules(Vec<Rule>),
     Channels(Vec<ChannelView>),
@@ -106,19 +97,15 @@ pub enum Response {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum Topic {
     /// Alert fired/resolved lifecycle transitions.
     Lifecycle,
     /// Desktop toast requests; the UI shows them via
-    /// `tauri-plugin-notification` (services cannot show toasts).
+    /// native notifications (services cannot show toasts).
     Toasts,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum Event {
     Fired(AlertRecord),
     Resolved(AlertRecord),
@@ -128,8 +115,6 @@ pub enum Event {
 /// Everything the alert engine consumes, fed by every pillar through a
 /// bounded channel (`uplink_collectors::service::AlertSink`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum AlertInput {
     /// A metric sample; `series` is the store series name (e.g.
     /// `resources.cpu.total_pct`, see `resources::SeriesKey::series_name`).
@@ -144,15 +129,15 @@ pub enum AlertInput {
     /// Collector health transitions, so data gaps can be explained.
     CollectorHealth {
         collector: String,
-        #[cfg_attr(feature = "ts-export", ts(as = "crate::ts_shapes::TsCollectorHealth"))]
         health: CollectorHealth,
         ts_unix_ms: UnixMs,
     },
+    /// A device, hardware or system-file change. No rule kind matches it;
+    /// it only feeds the event log.
+    HostChange(HostChange),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum Severity {
     Info,
     Warning,
@@ -160,16 +145,12 @@ pub enum Severity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum Comparison {
     Above,
     Below,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum RuleKind {
     /// Fires after `series` stays past `threshold` for `for_ms`; resolves
     /// once it crosses back past `threshold -/+ hysteresis`.
@@ -212,8 +193,6 @@ pub enum RuleKind {
 /// The agent validates on `UpsertRule` that a rule only uses the pair valid
 /// for its `RuleKind` (item 20-16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum ExclusionField {
     Name,
     Path,
@@ -226,16 +205,12 @@ pub enum ExclusionField {
 /// `UpsertRule` rather than silently dropping it; compiled regexes are
 /// cached per rule id, never recompiled per event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub struct ExclusionPattern {
     pub field: ExclusionField,
     pub pattern: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub struct Rule {
     pub id: String,
     pub name: String,
@@ -249,8 +224,6 @@ pub struct Rule {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum SmtpTls {
     None,
     StartTls,
@@ -272,8 +245,6 @@ pub enum SmtpTls {
 ///   preserves it exactly. Send `false` with a new value to replace it.
 ///   Refused when nothing is stored to keep.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum ChannelKind {
     DesktopToast,
     /// URL is the secret.
@@ -312,8 +283,6 @@ pub enum ChannelKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub struct ChannelConfig {
     pub id: String,
     pub name: String,
@@ -322,8 +291,6 @@ pub struct ChannelConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub struct ChannelView {
     pub config: ChannelConfig,
     pub secret_set: bool,
@@ -331,8 +298,6 @@ pub struct ChannelView {
 
 /// Write-only secret value; `Debug` is redacted so it never reaches logs.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 #[serde(transparent)]
 pub struct Secret(pub String);
 
@@ -347,16 +312,12 @@ impl fmt::Debug for Secret {
 pub use crate::schedule::QuietHours;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub enum AlertState {
     Firing,
     Resolved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub struct AlertContext {
     pub summary: String,
     /// Rule + context identity used for dedup/cooldown.
@@ -365,8 +326,6 @@ pub struct AlertContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub struct AlertRecord {
     pub id: i64,
     pub rule_id: String,
@@ -389,22 +348,16 @@ pub struct AlertRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub struct ActionLogEntry {
     pub id: i64,
     pub rule_id: Option<String>,
     pub app_identity_id: Option<String>,
-    #[cfg_attr(feature = "ts-export", ts(as = "crate::ts_shapes::TsAction"))]
     pub action: Action,
-    #[cfg_attr(feature = "ts-export", ts(as = "crate::ts_shapes::TsActionOutcome"))]
     pub outcome: ActionOutcome,
     pub dispatched_unix_ms: UnixMs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 pub struct ToastNotification {
     pub alert_id: i64,
     pub title: String,

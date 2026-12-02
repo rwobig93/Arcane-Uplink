@@ -32,7 +32,7 @@ Audience: agents implementing phase 1-2 items in parallel. The contracts below a
 | Item | Owns (exclusive) |
 |---|---|
 | 1-3 alerts and notifiers | `crates/uplink-agent/src/alerts/**`, notifier code, `actions_log` store addition. `crates/uplink-proto/src/alerts.rs` is append-only |
-| 1-5 UI shell | `ui/src/app/**` (routes append-only), `ui/src-tauri` shell/tray/settings |
+| 1-5 UI shell | `crates/uplink-app/src/shell/**`, `crates/uplink-app/src/features/mod.rs` (routes append-only), `crates/uplink-host` tray/settings (see "iced app file ownership") |
 | 2-1 resources | `crates/uplink-collectors/src/resources/{windows,linux}/**`, `resources/service.rs`, `tests/fixtures/resources/**` |
 | 2-2 installs Windows | `crates/uplink-collectors/src/installs/windows/**`, `tests/fixtures/installs/windows/**` |
 | 2-3 installs Linux | `crates/uplink-collectors/src/installs/linux/**`, `tests/fixtures/installs/linux/**`, `scripts/test-installs-linux-containers.sh` |
@@ -63,7 +63,7 @@ Frozen after this step (no item edits them): `<pillar>/common/**` (except 2-6 ad
 - `crates/uplink-proto/src/{installs,network}.rs` - shared by two OS items. Prefer `PackageRecord::extra` (installs) and optional fields that already exist. When a new field is unavoidable, append it at the end of its struct with `#[serde(default)]`, or append a new enum variant at the end. Never reorder, rename or remove anything.
 - Other proto pillar files - the owning item may append in the same way. Existing names are a contract for UI items (phase 3).
 - `crates/uplink-collectors/src/reachability/common/mod.rs` - 2-6 appends `pub mod analysis;` and a re-export line only.
-- `ui/src/app/routes.tsx` - one route entry per UI item.
+- `crates/uplink-app/src/features/mod.rs` - the `Route` and `FeatureMessage` enums; one entry per feature.
 - Crate `Cargo.toml` files - OS items add dependencies only under `[target.'cfg(windows)'.dependencies]` or `[target.'cfg(target_os = "linux")'.dependencies]` in `crates/uplink-collectors/Cargo.toml`, appending lines only. Never edit the root `Cargo.toml`.
 
 ## Conventions every implementer must follow
@@ -81,4 +81,24 @@ Items 12-1 to 12-6 added `crates/uplink-proto/src/updates.rs` and `schedule.rs`.
 
 - `Command { Read(ReadCommand), Configure(ConfigureCommand) }` like every other pillar, still with no `Act` namespace. `ReadCommand { Status, Settings }`, `ConfigureCommand { CheckNow, SetSettings(UpdateSettings), Install { version } }`, `Topic::Status` -> `Event::Status(UpdateStatus)`.
 - `Install` is `Configure`-tier by decision (see `docs/security/privilege-boundary-review.md`, "In-app updates"). Its only input is a version. Never add a URL, path or package field to it.
-- `updates.rs` and `schedule.rs` are now append-only like the other proto pillar files. `QuietHours` keeps `export_to = "alerts/"`, so `alerts/QuietHours.ts` does not move.
+- `updates.rs` and `schedule.rs` are now append-only like the other proto pillar files.
+## iced app file ownership
+
+The desktop UI is `crates/uplink-app` (iced) over `crates/uplink-host` (framework-agnostic host logic emitting `HostEvent` through the `HostEvents` trait).
+
+- One directory per feature under `crates/uplink-app/src/features/<name>/`. A feature item owns its directory and nothing else; the exposed contract is `State`, `Message`, `State::new(&AppCtx)`, `update(&mut self, Message, &mut AppCtx) -> Task<Message>`, `view(&self, &ViewCtx) -> Element<Message>` and `subscription(&self, &AppCtx) -> Subscription<Message>`.
+- `features/mod.rs` (`Route`, `FeatureMessage`, module declarations) is append-only; the feature set is fixed, so feature items do not edit it.
+- Each `kit/*.rs`, `platform/*`, `effects/scenes/*` stub belongs to the item named in the migration plan; `kit/mod.rs` and `platform/mod.rs` already declare every module and are not edited.
+- `shell/app.rs` is owned by the shell item; lifecycle and chrome behaviour plug in through `shell/startup.rs` and `shell/chrome.rs`.
+- `Cargo.toml` of both crates: dependency tables are created up front; later additions append one line at the end of the relevant table. Never edit the root `[workspace.dependencies]`.
+- `uplink-host` modules (`ipc`, `hostlog`, `tray_settings`, `update_exit`, `startup`, `widgets`, `geolocation`, `paths`) are owned by the host extraction items; `events.rs` is shared and append-only (new `HostEvent` variants go last).
+
+## Sign-off: `host_changes` pillar (26-1)
+
+`crates/uplink-collectors/src/host_changes/` is a collectors module added after the original freeze. It owns `mod.rs`, `common/{mod,baseline,debounce,diff,source}.rs` and `service.rs`; these are frozen like the other `common` and `service` files. Wire types are `crates/uplink-proto/src/host_changes.rs` (append-only).
+
+- Sources implement, and never edit the files above: `InventorySource` (poll `scan() -> Vec<DeviceInfo>` for the `classes()` it covers, optional `attach(ScanWake)` for device-arrival wake-ups) in `windows/mod.rs` (`sources()`) and `linux/mod.rs` (`sources()`); `FileChangeSource` (`run(settings, ChangeEmitter, Shutdown)`) in `watch/mod.rs` (`source()`). `common/watch_list.rs` is the watcher's helper file.
+- The collector diffs each scan against a persisted baseline (`BaselineStore`, implemented in the agent over `device_baseline`). A class seen for the first time seeds silently. Plug-in classes (`Usb`, `Other`) yield `DeviceAdded`/`DeviceRemoved`; hardware classes yield `HostChange::HardwareChanged`. Device changes are held for 5 s so flapping devices cancel out; file changes are emitted at once.
+- Changes reach the agent as `AlertInput::HostChange`; no alert rule kind matches them. The agent's event adapter maps them to `DeviceAdded`, `DeviceRemoved`, `HardwareChanged(class)` and `SystemFileChanged`.
+- `uplink-collectors` still has no `uplink-store` dependency; the agent registers the pillar in `runtime/pillars.rs` (`PillarRegistrar::with_host_changes`) with the events hub's system-file watch receiver.
+- The pillar's only command is `Read::Inventory`.

@@ -7,14 +7,14 @@
 # why this isn't wired through `cargo xtask` (it's Linux/Docker-only, unlike
 # the cross-platform build/test/lint commands there).
 #
-# Arch and openSUSE Tumbleweed have no native deb/rpm target here (Tauri
-# does not produce pacman/zypper packages - see packaging/linux/README.md);
-# for those two this instead exercises the distro-agnostic standalone
-# tarball's install.sh/uninstall.sh.
+# Arch and openSUSE Tumbleweed have no native deb/rpm target here (no
+# pacman/zypper packages are built - see packaging/linux/README.md); for
+# those two this instead exercises the distro-agnostic standalone tarball's
+# install.sh/uninstall.sh.
 #
-# Prerequisites: deb/rpm bundles already built under target/release/bundle
-# (`pnpm --dir ui tauri build` after `cargo xtask build`) and the standalone
-# tarball built (`packaging/linux/tarball/build-agent-tarball.sh`).
+# Prerequisites: deb/rpm packages already built under target/release/bundle
+# (`packaging/linux/build-packages.sh`) and the standalone tarball built
+# (`packaging/linux/tarball/build-agent-tarball.sh`).
 #
 # Usage: packaging/linux/test-matrix.sh [distro ...]
 #   No arguments runs the full matrix. Distro names: debian12 debian13

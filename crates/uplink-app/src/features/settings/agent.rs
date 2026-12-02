@@ -1,0 +1,223 @@
+//! Agent tab, status half: connection and collector health, plus the agent log level.
+
+use iced::widget::{column, row, text};
+use iced::{Alignment, Element, Task};
+use uplink_core::collector::CollectorHealth;
+use uplink_proto::agent::{AgentStatus, LogLevel};
+
+use super::client::{Failure, SettingsClient};
+use super::form::{action, choices, field, hint, panel, Save};
+use crate::kit::badge::{Badge, Tone};
+use crate::kit::status_glyph::StatusGlyph;
+use crate::shell::ctx::ViewCtx;
+use crate::shell::degraded::{DegradedReason, Platform};
+use crate::theme::ButtonKind;
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Level(LogLevel),
+    Apply,
+    Applied(Result<(), Failure>),
+}
+
+#[derive(Debug)]
+pub struct State {
+    level: LogLevel,
+    save: Save,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            level: LogLevel::Info,
+            save: Save::Idle,
+        }
+    }
+}
+
+pub fn health_tone(health: &CollectorHealth) -> Tone {
+    match health {
+        CollectorHealth::Healthy => Tone::Success,
+        CollectorHealth::Starting => Tone::Info,
+        CollectorHealth::Degraded { .. } => Tone::Warning,
+        CollectorHealth::Unavailable { .. } => Tone::Danger,
+    }
+}
+
+pub fn health_label(health: &CollectorHealth) -> String {
+    match health {
+        CollectorHealth::Healthy => "Healthy".into(),
+        CollectorHealth::Starting => "Starting...".into(),
+        CollectorHealth::Degraded { reason } => format!("Degraded: {reason}"),
+        CollectorHealth::Unavailable { reason } => format!("Unavailable: {reason}"),
+    }
+}
+
+impl State {
+    pub fn update(&mut self, message: Message, client: &SettingsClient) -> Task<Message> {
+        match message {
+            Message::Level(level) => {
+                self.level = level;
+                self.save = Save::Idle;
+            }
+            Message::Apply => {
+                if self.save.is_pending() {
+                    return Task::none();
+                }
+                self.save = Save::Pending;
+                return Task::perform(client.clone().set_log_level(self.level), Message::Applied);
+            }
+            Message::Applied(result) => self.save.finish(&result),
+        }
+        Task::none()
+    }
+
+    pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        let p = ctx.palette;
+        if ctx.degraded.degraded {
+            let (title, detail) = match ctx.degraded.reason {
+                Some(DegradedReason::Connecting) => (
+                    "Connecting to the agent...",
+                    "Agent status and the settings that need the agent become available once connected."
+                        .to_owned(),
+                ),
+                _ => (
+                    "Agent not connected",
+                    Platform::current().agent_install_guidance().to_owned(),
+                ),
+            };
+            return panel(
+                "Agent",
+                column![text(title).size(14).color(p.text), hint(detail, p)].spacing(6),
+                p,
+            );
+        }
+
+        let mut body = column![].spacing(12);
+        let summary = match ctx.agent {
+            Some(status) => status_line(status),
+            None => String::new(),
+        };
+        body = body.push(
+            row![
+                Badge::new("Connected").tone(Tone::Success).view(p),
+                text(summary).size(13).color(p.text)
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+        if let Some(status) = ctx.agent {
+            let mut collectors = column![].spacing(6);
+            for collector in &status.collectors {
+                let mut glyph = StatusGlyph::new(health_tone(&collector.health)).label(format!(
+                    "{}: {}",
+                    collector.name,
+                    health_label(&collector.health)
+                ));
+                if collector.health == CollectorHealth::Starting {
+                    glyph = glyph.pulse(ctx.clock);
+                }
+                collectors = collectors.push(glyph.view(p));
+            }
+            body = body.push(collectors);
+        }
+
+        let levels = choices(
+            &[
+                (LogLevel::Error, "Error"),
+                (LogLevel::Warn, "Warn"),
+                (LogLevel::Info, "Info"),
+                (LogLevel::Debug, "Debug"),
+                (LogLevel::Trace, "Trace"),
+            ],
+            self.level,
+            Message::Level,
+            p,
+        );
+        body = body
+            .push(field(
+                "Agent log level",
+                row![
+                    levels,
+                    action(
+                        if self.save.is_pending() {
+                            "Applying..."
+                        } else {
+                            "Apply"
+                        },
+                        (!self.save.is_pending()).then_some(Message::Apply),
+                        ButtonKind::Primary,
+                        p,
+                    ),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                p,
+            ))
+            .push(self.save.view("Applied", p));
+        panel("Agent", body, p)
+    }
+}
+
+fn status_line(status: &AgentStatus) -> String {
+    format!(
+        "v{} - {:?} - uptime {}m",
+        status.agent_version,
+        status.privilege_mode,
+        status.uptime_secs / 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_maps_to_tone_and_label() {
+        assert_eq!(health_tone(&CollectorHealth::Healthy), Tone::Success);
+        assert_eq!(health_tone(&CollectorHealth::Starting), Tone::Info);
+        let degraded = CollectorHealth::Degraded {
+            reason: "slow".into(),
+        };
+        assert_eq!(health_tone(&degraded), Tone::Warning);
+        assert_eq!(health_label(&degraded), "Degraded: slow");
+        let gone = CollectorHealth::Unavailable {
+            reason: "no driver".into(),
+        };
+        assert_eq!(health_tone(&gone), Tone::Danger);
+        assert_eq!(health_label(&gone), "Unavailable: no driver");
+        assert_eq!(health_label(&CollectorHealth::Starting), "Starting...");
+    }
+
+    #[test]
+    fn choosing_a_level_clears_the_previous_result() {
+        let mut state = State {
+            save: Save::Done,
+            ..State::default()
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = crate::shell::ctx::AppCtx::detached(runtime.handle().clone());
+        let _guard = runtime.enter();
+        let client = SettingsClient::new(ctx.host.clone());
+        let _ = state.update(Message::Level(LogLevel::Debug), &client);
+        assert_eq!(state.level, LogLevel::Debug);
+        assert_eq!(state.save, Save::Idle);
+    }
+
+    #[test]
+    fn failed_apply_shows_the_elevation_guidance() {
+        let mut state = State::default();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = crate::shell::ctx::AppCtx::detached(runtime.handle().clone());
+        let _guard = runtime.enter();
+        let client = SettingsClient::new(ctx.host.clone());
+        let _ = state.update(
+            Message::Applied(Err(Failure::Denied("Refused.".into()))),
+            &client,
+        );
+        let Save::Failed(message) = &state.save else {
+            panic!("expected a failure");
+        };
+        assert!(message.contains("elevation"));
+    }
+}

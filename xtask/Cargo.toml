@@ -19,7 +19,7 @@ uplink-proto = { path = "../crates/uplink-proto" }
 uplink-core = { path = "../crates/uplink-core" }
 # Only for `checkpoint-db` (scripts/perf DB-growth measurement); "bundled"
 # matches uplink-store's rusqlite so no external sqlite3 install is needed.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # For `updater-manifest` (item 11-6): serialising latest.json.
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -29,6 +29,13 @@ time = { workspace = true }
 # Only for `updater-manifest`'s installer sha256 - same version as
 # crates/uplink-agent's updater verifier and crates/uplink-enrich.
 sha2 = "0.11"
+# Only for `sign-artifacts` / `verify-signature`: minisign signing (the `.sig`
+# format `crates/uplink-agent/src/updates/verify.rs` verifies) and verification.
+minisign = "0.10"
+minisign-verify = "0.2.5"
+base64 = "0.22"
 
 [dev-dependencies]
+# Golden test: the signer output must verify with the agent's own verifier.
+uplink-agent = { path = "../crates/uplink-agent" }
 tempfile = "3.27"

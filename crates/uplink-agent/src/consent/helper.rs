@@ -104,9 +104,10 @@ impl Default for AgentDispatch {
     fn default() -> Self {
         Self {
             endpoint: default_endpoint(),
-            // Mirrors `ui/src-tauri/src/ipc/mod.rs::server_trust` so a debug
-            // build can talk to a console-mode agent run as the developer's
-            // own user; release builds require a privileged server.
+            // Matches the desktop app's trust rule (`uplink_host::ipc::client`'s
+            // `server_trust`) so a debug build can talk to a console-mode agent
+            // run as the developer's own user; release builds require a
+            // privileged server.
             trust: if cfg!(debug_assertions) {
                 ServerTrust::PrivilegedOrCurrentUser
             } else {
@@ -213,10 +214,10 @@ impl<'a, D: ActionDispatch> ElevatedHelper<'a, D> {
     ///
     /// A request file that passed every check is deleted once it has been
     /// read, so one approval can never be replayed from a leftover file. It
-    /// is deliberately *not* deleted on a failure path: the app's own
-    /// `RequestFile::drop` removes it on every exit from the launch
-    /// (`ui/src-tauri/src/elevation/mod.rs`), so nothing leaks, and the
-    /// helper never destroys a file it has not first recognised as its own.
+    /// is deliberately *not* deleted on a failure path: the launching app is
+    /// expected to remove it on every exit from the launch, so nothing leaks,
+    /// and the helper never destroys a file it has not first recognised as its
+    /// own.
     pub fn run(&self, request_path: &Path, digest: &str) -> u8 {
         if let Err(error) = validate_request_path(request_path) {
             return self.refuse(error);
@@ -406,7 +407,7 @@ mod tests {
     /// the helper has positively recognised as the one the user approved. A
     /// digest mismatch means these bytes are *not* that file - possibly
     /// because they never were - so the helper leaves them alone and lets
-    /// the app's own `RequestFile::drop` clean up.
+    /// the launching app clean up.
     #[test]
     fn a_digest_mismatch_leaves_the_file_where_it_was() {
         let temp = tempfile::tempdir().expect("temp dir");

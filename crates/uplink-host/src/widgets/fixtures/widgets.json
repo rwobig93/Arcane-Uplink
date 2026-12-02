@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "keepOpenWhenMainClosed": false,
+  "widgets": [
+    {
+      "id": "lq3k9a0",
+      "kind": "summary",
+      "mode": "alwaysOnTop",
+      "open": true,
+      "geometry": {
+        "x": 120.0,
+        "y": 64.5,
+        "width": 780.0,
+        "height": 110.0
+      },
+      "minSize": {
+        "width": 780.0,
+        "height": 110.0
+      },
+      "settings": {
+        "chartScale": "dynamic",
+        "tiles": [
+          "cpu",
+          "memory"
+        ]
+      }
+    },
+    {
+      "id": "lq3k9a1",
+      "kind": "summary",
+      "mode": "onDesktop",
+      "open": false,
+      "geometry": {
+        "x": null,
+        "y": null,
+        "width": 320.0,
+        "height": 120.0
+      },
+      "minSize": null,
+      "settings": {
+        "tiles": null
+      }
+    }
+  ]
+}

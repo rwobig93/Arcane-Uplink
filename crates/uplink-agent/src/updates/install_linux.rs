@@ -60,7 +60,8 @@ use super::verify::{ExpectedPackage, UpdateVerifier, VerifyError};
 pub const UPDATE_UNIT: &str = "arcane-uplink-update.service";
 /// The agent's own unit, started again by the helper after installing.
 pub const AGENT_UNIT: &str = "arcane-uplink-agent.service";
-/// Package name the deb/rpm bundles use (`productName` in tauri.conf.json).
+/// Package name of the deb and rpm (`packageName` / `name` in the
+/// `uplink-app` crate's packager and generate-rpm metadata).
 pub const PACKAGE_NAME: &str = "arcane-uplink";
 /// The agent's `StateDirectory=` (owned by the service account, 0700).
 pub const STATE_DIR: &str = "/var/lib/arcane-uplink";
@@ -74,7 +75,7 @@ pub const REQUEST_FILE: &str = "install-request.json";
 pub const WORK_DIR: &str = "/var/cache/arcane-uplink-update";
 /// Largest request file the helper reads.
 pub const MAX_REQUEST_BYTES: u64 = 16 * 1024;
-/// Longest accepted signature (a tauri `.sig` is ~430 base64 characters).
+/// Longest accepted signature (a minisign `.sig` is ~430 base64 characters).
 pub const MAX_SIGNATURE_CHARS: usize = 4096;
 /// Longest the agent waits for the helper before reporting a failure.
 pub const HELPER_WAIT: Duration = Duration::from_secs(20 * 60);
@@ -2043,7 +2044,69 @@ mod tests {
 
     const UPDATE_UNIT_FILE: &str = include_str!("../../dist/linux/arcane-uplink-update.service");
     const RULES_FILE: &str = include_str!("../../dist/linux/50-arcane-uplink.rules");
-    const TAURI_LINUX_CONF: &str = include_str!("../../../../ui/src-tauri/tauri.linux.conf.json");
+    const APP_MANIFEST: &str = include_str!("../../../uplink-app/Cargo.toml");
+    const UPDATE_UNIT_SOURCE: &str =
+        "../../crates/uplink-agent/dist/linux/arcane-uplink-update.service";
+    const UPDATE_UNIT_DEST: &str = "/usr/lib/systemd/system/arcane-uplink-update.service";
+    const RULES_DEST: &str = "/usr/share/polkit-1/rules.d/50-arcane-uplink.rules";
+
+    /// The deb (cargo-packager) and rpm (cargo-generate-rpm) metadata in the
+    /// app crate's manifest, which both package formats are built from.
+    struct LinuxPackaging {
+        metadata: toml::Table,
+    }
+
+    impl LinuxPackaging {
+        fn load() -> Self {
+            let manifest: toml::Table = toml::from_str(APP_MANIFEST).unwrap();
+            let metadata = manifest["package"]["metadata"].as_table().unwrap().clone();
+            Self { metadata }
+        }
+
+        fn packager(&self) -> &toml::Table {
+            self.metadata["packager"].as_table().unwrap()
+        }
+
+        fn rpm(&self) -> &toml::Table {
+            self.metadata["generate-rpm"].as_table().unwrap()
+        }
+
+        /// `(source, dest)` pairs of the deb `files` map (source -> dest).
+        fn deb_files(&self) -> Vec<(String, String)> {
+            self.packager()["deb"]["files"]
+                .as_table()
+                .unwrap()
+                .iter()
+                .map(|(src, dest)| (src.clone(), dest.as_str().unwrap().to_owned()))
+                .collect()
+        }
+
+        fn rpm_assets(&self) -> Vec<(String, String)> {
+            self.rpm()["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|asset| {
+                    let field = |key: &str| asset[key].as_str().unwrap().to_owned();
+                    (field("source"), field("dest"))
+                })
+                .collect()
+        }
+
+        fn source_for(files: &[(String, String)], dest: &str) -> Option<String> {
+            files
+                .iter()
+                .find(|(_, d)| d == dest)
+                .map(|(src, _)| src.clone())
+        }
+
+        /// Paths in the metadata are relative to the app crate's directory.
+        fn resolve(relative: &str) -> std::path::PathBuf {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../uplink-app")
+                .join(relative)
+        }
+    }
 
     fn unit_values<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
         unit.lines()
@@ -2084,18 +2147,69 @@ mod tests {
     }
 
     #[test]
-    fn deb_and_rpm_ship_the_update_unit() {
-        let conf: serde_json::Value = serde_json::from_str(TAURI_LINUX_CONF).unwrap();
-        for format in ["deb", "rpm"] {
-            let files = &conf["bundle"]["linux"][format]["files"];
+    fn deb_and_rpm_ship_the_update_unit_and_polkit_rules() {
+        let packaging = LinuxPackaging::load();
+        for (format, files) in [
+            ("deb", packaging.deb_files()),
+            ("rpm", packaging.rpm_assets()),
+        ] {
             assert_eq!(
-                files["/usr/lib/systemd/system/arcane-uplink-update.service"],
-                "../../crates/uplink-agent/dist/linux/arcane-uplink-update.service",
+                LinuxPackaging::source_for(&files, UPDATE_UNIT_DEST).as_deref(),
+                Some(UPDATE_UNIT_SOURCE),
                 "{format}"
             );
-            assert!(
-                files["/usr/share/polkit-1/rules.d/50-arcane-uplink.rules"].is_string(),
+            let rules = LinuxPackaging::source_for(&files, RULES_DEST)
+                .unwrap_or_else(|| panic!("{format} does not install {RULES_DEST}"));
+            assert_eq!(
+                std::fs::read_to_string(LinuxPackaging::resolve(&rules)).unwrap(),
+                RULES_FILE,
                 "{format}"
+            );
+        }
+    }
+
+    #[test]
+    fn deb_and_rpm_use_the_package_name_and_install_the_agent_binary() {
+        let packaging = LinuxPackaging::load();
+        assert_eq!(
+            packaging.packager()["deb"]["packageName"].as_str(),
+            Some(PACKAGE_NAME)
+        );
+        assert_eq!(packaging.rpm()["name"].as_str(), Some(PACKAGE_NAME));
+        // cargo-packager installs every listed binary to /usr/bin.
+        let binaries = packaging.packager()["binaries"].as_array().unwrap();
+        assert!(binaries
+            .iter()
+            .any(|bin| bin["path"].as_str() == Some("uplink-agent")));
+        assert_eq!(
+            LinuxPackaging::source_for(&packaging.rpm_assets(), "/usr/bin/uplink-agent").as_deref(),
+            Some("target/release/uplink-agent")
+        );
+    }
+
+    #[test]
+    fn every_packaged_file_and_rpm_scriptlet_exists() {
+        let packaging = LinuxPackaging::load();
+        let mut sources: Vec<String> = packaging
+            .deb_files()
+            .into_iter()
+            .chain(packaging.rpm_assets())
+            .map(|(src, _)| src)
+            .filter(|src| !src.starts_with("target/"))
+            .collect();
+        // cargo-generate-rpm embeds a missing scriptlet path as the script
+        // text itself instead of failing.
+        for key in [
+            "post_install_script",
+            "pre_uninstall_script",
+            "post_uninstall_script",
+        ] {
+            sources.push(packaging.rpm()[key].as_str().unwrap().to_owned());
+        }
+        for source in sources {
+            assert!(
+                LinuxPackaging::resolve(&source).is_file(),
+                "{source} does not exist"
             );
         }
     }

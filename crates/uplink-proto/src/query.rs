@@ -7,8 +7,6 @@
 //! trivially consumable by the UI.
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 
 /// Unix epoch milliseconds (UTC).
 pub type UnixMs = i64;
@@ -26,8 +24,6 @@ pub const MAX_EVENTS_LIMIT: u32 = 5_000;
 
 /// Inclusive-start, exclusive-end time range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "query/"))]
 pub struct TimeRange {
     pub start_unix_ms: UnixMs,
     pub end_unix_ms: UnixMs,
@@ -58,8 +54,6 @@ impl TimeRange {
 /// Time-series history request: a range plus the maximum number of points
 /// the client wants back (the agent downsamples with LTTB to fit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "query/"))]
 pub struct HistoryQuery {
     pub range: TimeRange,
     pub max_points: u32,
@@ -84,8 +78,6 @@ impl HistoryQuery {
 
 /// Event/row list request: a range plus a row limit (newest first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "query/"))]
 pub struct EventQuery {
     pub range: TimeRange,
     pub limit: u32,
@@ -104,8 +96,6 @@ impl EventQuery {
 
 /// One (possibly downsampled) time-series point.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "query/"))]
 pub struct SeriesPoint {
     pub ts_unix_ms: UnixMs,
     pub value: f64,

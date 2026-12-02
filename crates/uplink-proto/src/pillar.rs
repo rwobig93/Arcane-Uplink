@@ -18,8 +18,6 @@
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 use uplink_core::tier::PermissionTier;
 
 /// A pillar's request type. One implementation per pillar.
@@ -54,8 +52,6 @@ pub trait PillarTopic: Serialize + DeserializeOwned + Send + Sync + 'static {
 /// Deserialising it always fails, so any subscribe attempt is rejected as a
 /// bad request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "pillar/"))]
 pub enum NoTopic {}
 
 /// Pillar name reported by [`NoTopic`]; matches no real pillar.

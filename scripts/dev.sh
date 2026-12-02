@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Thin wrapper around `cargo xtask dev` (pnpm --dir ui tauri dev).
+# Thin wrapper around `cargo xtask dev` (cargo run -p uplink-app).
 # See CONTRIBUTING.md "Scripts".
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

@@ -31,6 +31,7 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!(
                 "../migrations/0007_installs_last_updated_index.sql"
             )),
+            M::up(include_str!("../migrations/0008_events.sql")),
         ])
     })
 }
@@ -117,6 +118,10 @@ mod tests {
         "install_cursors",
         "reachability_events",
         "reliability_events",
+        "events",
+        "event_read_marks",
+        "event_reads",
+        "device_baseline",
     ];
 
     #[test]
@@ -634,6 +639,99 @@ mod tests {
                 .and_then(|e| e.country_code.as_deref()),
             Some("AU")
         );
+    }
+
+    /// A database at 0007 with existing rows upgrades to 0008 without losing
+    /// them, and the new event and baseline repositories work on it. Fails
+    /// if 0008 is removed from [`migrations`].
+    #[tokio::test]
+    async fn upgrading_a_0007_database_applies_0008() {
+        use crate::query::TimeRange;
+        use crate::repos::device_baseline::DeviceSighting;
+        use crate::repos::events::{EventCriticality, EventFilter, NewEvent};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        {
+            let mut conn = Connection::open(&db_path).expect("open fresh db");
+            apply_common_pragmas(&conn).expect("pragmas");
+            Migrations::new(vec![
+                M::up(include_str!("../migrations/0001_init.sql")),
+                M::up(include_str!(
+                    "../migrations/0002_actions_log_rule_outcome.sql"
+                )),
+                M::up(include_str!("../migrations/0003_pillar_repositories.sql")),
+                M::up(include_str!(
+                    "../migrations/0004_series_metadata_null_identity.sql"
+                )),
+                M::up(include_str!("../migrations/0005_phase3_backend_gaps.sql")),
+                M::up(include_str!("../migrations/0006_geo_asn_last_rtt.sql")),
+                M::up(include_str!(
+                    "../migrations/0007_installs_last_updated_index.sql"
+                )),
+            ])
+            .to_latest(&mut conn)
+            .expect("apply 0001..0007 only");
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at_unix_ms) VALUES ('events.settings', x'80', 1)",
+                [],
+            )
+            .expect("insert 0007-shaped row");
+        }
+
+        let store = crate::test_support::open_test_store_at(&db_path).await;
+        assert_eq!(
+            store
+                .settings()
+                .get("events.settings")
+                .expect("settings")
+                .map(|row| row.value),
+            Some(vec![0x80])
+        );
+
+        let events = store.events();
+        events.ensure_user("unix:1000", 1).await.expect("ensure");
+        let id = events
+            .insert(NewEvent {
+                ts_unix_ms: 2,
+                kind: "device_added".into(),
+                criticality: EventCriticality::Event,
+                title: "Device added".into(),
+                summary: "USB mouse".into(),
+                details: None,
+                source_ref: None,
+                dedup_key: None,
+            })
+            .await
+            .expect("insert event");
+        assert_eq!(events.unread_count("unix:1000").expect("count"), 1);
+        let rows = events
+            .list(
+                "unix:1000",
+                &EventFilter::new(TimeRange::from_unix_ms(0, 10), 10),
+            )
+            .expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+
+        store
+            .device_baseline()
+            .upsert_many(vec![DeviceSighting {
+                device_id: "usb:1".into(),
+                class: "usb".into(),
+                name: "Mouse".into(),
+                details: None,
+                seen_unix_ms: 3,
+            }])
+            .await
+            .expect("baseline");
+        assert_eq!(store.device_baseline().load_all().expect("load").len(), 1);
+
+        let version: i64 = store
+            .reader_for_test()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(version, 8);
     }
 
     #[test]

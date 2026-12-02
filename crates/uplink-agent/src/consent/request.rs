@@ -290,8 +290,7 @@ pub fn load_request(path: &Path, expected_digest: &str) -> Result<ElevatedReques
 }
 
 /// Length of the stem [`REQUEST_FILE_EXTENSION`] follows: 16 CSPRNG bytes in
-/// lowercase hex, exactly what `RequestFile::create` mints in
-/// `ui/src-tauri/src/elevation/mod.rs`.
+/// lowercase hex, which is what the launching app mints.
 pub const REQUEST_STEM_LEN: usize = 32;
 
 /// Extension of a single-use request file.
@@ -571,14 +570,9 @@ mod tests {
         ));
     }
 
-    /// The cross-crate contract. `uplink-ui` deliberately does not depend on
-    /// `uplink-agent`, so this literal is the shared artefact: it is the
-    /// exact output of `ui/src-tauri/src/elevation/mod.rs::build_request`,
-    /// pinned there by `the_request_shape_matches_the_helpers_contract`.
-    /// Change the envelope on either side without the other and one of the
-    /// two tests fails - which is the only automated protection against a
-    /// drift that would otherwise show up as the feature silently failing
-    /// closed on a real elevated run.
+    /// The envelope the helper accepts, pinned as a literal. The desktop app
+    /// that used to build this request no longer exists, so this test is the
+    /// only record of the wire shape: it fails if the envelope drifts.
     #[test]
     fn the_json_the_app_writes_is_the_contract_the_helper_parses() {
         const FROM_THE_APP: &str = concat!(
@@ -608,11 +602,17 @@ mod tests {
     fn only_the_apps_own_request_file_name_shape_is_accepted() {
         let stem = "0123456789abcdef0123456789ABCDEF";
         assert_eq!(stem.len(), REQUEST_STEM_LEN);
-        for accepted in [
-            format!(r"C:\Users\u\AppData\Local\Temp\arcane-uplink-consent\{stem}.json"),
+        let mut accepted_paths = vec![
             format!("{stem}.JSON"),
             format!("/tmp/arcane-uplink-consent/{stem}.json"),
-        ] {
+        ];
+        // A backslash is only a separator on Windows.
+        if cfg!(windows) {
+            accepted_paths.push(format!(
+                r"C:\Users\u\AppData\Local\Temp\arcane-uplink-consent\{stem}.json"
+            ));
+        }
+        for accepted in accepted_paths {
             validate_request_path(Path::new(&accepted))
                 .unwrap_or_else(|error| panic!("{accepted} must be accepted: {error}"));
         }

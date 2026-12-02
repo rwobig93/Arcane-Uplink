@@ -1,10 +1,9 @@
 <#
 .SYNOPSIS
 	Pester spec for [InstancePrecondition] (scripts/perf/Measure-WidgetPerf.ps1)
-	- the "another uplink-ui is already running" abort decision added to fix
-	the process-identity defect a 2026-09-19 diagnostic investigation found:
-	the old [WidgetProcessController]::StopUi force-killed every uplink-ui/
-	Arcane Uplink process on the machine regardless of who started it. Pure
+	- the "another uplink-ui is already running" abort decision added because
+	uplink-ui is single-instance, so a second launch would hand off to the
+	running one and the harness would measure the wrong process. Pure
 	decision over an already-fetched process list - no live process tree.
 #>
 

@@ -4,16 +4,11 @@
 $script:ServiceName = 'ArcaneUplinkAgent'
 $script:ProgramDataDir = Join-Path $env:ProgramData 'ArcaneUplink'
 
-# The on-disk file name of the installed agent binary - not plain
-# `uplink-agent.exe`. It is embedded as a Tauri `externalBin` sidecar (see
-# ui/src-tauri/tauri.windows.conf.json `bundle.externalBin:
-# ["binaries/uplink-agent"]`) purely to get it copied into the installer;
-# Tauri requires a `-<target-triple>` suffixed binary on disk for that.
-# Windows x64
-# (x86_64-pc-windows-msvc) is the only target this repo ships; if that ever
-# changes, this must be kept in sync with the CI staging step in
-# .github/workflows/release-windows.yml.
-$script:AgentExeName = 'uplink-agent-x86_64-pc-windows-msvc.exe'
+# The installed agent binary, next to uplink-ui.exe in the install directory
+# (`binaries` in the [package.metadata.packager] table of
+# crates/uplink-app/Cargo.toml). The agent relaunches the UI from its own
+# directory after an in-app update, so the two must stay side by side.
+$script:AgentExeName = 'uplink-agent.exe'
 
 # Full SDDL (owner + group + protected DACL) applied to ProgramData\ArcaneUplink
 # by postinstall.ps1. The DACL portion must be identical to

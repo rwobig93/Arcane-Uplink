@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
-use uplink_store::retention::RetentionJob;
+use uplink_store::retention::{EventsRetention, RetentionJob};
 use uplink_store::rollup::RollupJob;
 use uplink_store::Store;
 
@@ -36,6 +36,7 @@ impl StoreMaintenance {
         let interval = self.settings.retention_interval();
         tasks.spawn(async move {
             let job = RetentionJob::new(store.config());
+            let events = EventsRetention::default();
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
@@ -48,6 +49,13 @@ impl StoreMaintenance {
                         Ok(stats) => tracing::debug!(?stats, "store retention pass complete"),
                         Err(err) => tracing::warn!(%err, "store retention pass failed"),
                     },
+                }
+                match events
+                    .run_once(&store.events(), uplink_core::time::now())
+                    .await
+                {
+                    Ok(stats) => tracing::debug!(?stats, "event retention pass complete"),
+                    Err(err) => tracing::warn!(%err, "event retention pass failed"),
                 }
             }
         });

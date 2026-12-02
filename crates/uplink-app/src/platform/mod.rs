@@ -1,0 +1,13 @@
+//! Platform integrations.
+
+pub mod autostart;
+pub mod icon;
+pub mod notifications;
+pub mod renderer;
+pub mod single_instance;
+pub mod tray;
+pub mod ui_thread;
+
+/// Wayland app id / X11 class; must match `StartupWMClass` in `uplink-ui.desktop`.
+#[cfg(target_os = "linux")]
+pub const LINUX_APPLICATION_ID: &str = "uplink-ui";

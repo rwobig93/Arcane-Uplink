@@ -1,0 +1,29 @@
+{
+  "id": "bubblegum",
+  "name": "Bubblegum",
+  "extends": "glass",
+  "palette": {
+    "base": "#050107",
+    "raised": "#0c0312",
+    "panel": "#15061f",
+    "border": "#ff3fb473",
+    "border_strong": "#ff3fb4cc",
+    "text": "#fff0fa",
+    "text_secondary": "#f2a8dc",
+    "text_muted": "#b878a8",
+    "text_inverse": "#050107",
+    "accent": "#ff3fb4",
+    "accent2": "#2ef2e0",
+    "success": "#4dffb8",
+    "warning": "#ffd84d",
+    "danger": "#ff5470",
+    "info": "#b18cff",
+    "glow": "#ff3fb4",
+    "glow2": "#2ef2e0",
+    "focus_ring": "#2ef2e0"
+  },
+  "typography": { "family": "Inter", "mono": "JetBrains Mono", "display": "Orbitron", "scale": 1.0 },
+  "effects": { "scene": "bubbles", "params": { "density": 1.0 }, "intensity": 1.2 },
+  "glass": { "enabled": false, "material": "blur", "tint_alpha": 0.85 },
+  "motion": { "transition_ms": 350, "speed": 0.9 }
+}

@@ -5,7 +5,7 @@
 //! notification API from the agent process; instead it publishes
 //! `uplink_proto::alerts::{Topic::Toasts, Event::Toast}` over the existing
 //! IPC channel (item 1-1) so every connected UI process shows it via
-//! `tauri-plugin-notification` (see `uplink_proto::alerts`'s module docs and
+//! the UI host's native notifications (see `uplink_proto::alerts`'s module docs and
 //! `docs/architecture/contracts.md`'s alerts row). Do not attempt direct
 //! Windows toast APIs or `notify-send` here.
 //!

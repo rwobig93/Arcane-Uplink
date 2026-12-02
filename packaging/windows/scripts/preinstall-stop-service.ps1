@@ -1,4 +1,4 @@
-# NSIS_HOOK_PREINSTALL: stop a pre-existing ArcaneUplinkAgent service before
+# UPLINK_HOOK_PREINSTALL: stop a pre-existing ArcaneUplinkAgent service before
 # the installer overwrites its binary, so the upgrade doesn't fail with a
 # file-in-use error. No-op on a fresh install. Always exits 0 (a slow/failed
 # stop should not abort the install - the file copy will simply retry/fail

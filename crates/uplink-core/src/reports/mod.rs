@@ -3,7 +3,7 @@
 //! An [`IncidentReport`] renders one reachability incident as a
 //! self-contained HTML document: the hop table plus a **static** inline SVG
 //! snapshot of the path. Static is the requirement - a report is meant to be
-//! read outside the running app, so nothing here embeds the interactive React
+//! read outside the running app, so nothing here embeds the interactive
 //! path graph or loads anything over the network.
 //!
 //! [`IncidentReport::to_pdf`] renders the same model - not the HTML string -

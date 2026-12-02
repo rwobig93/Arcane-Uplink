@@ -1,0 +1,436 @@
+//! Pure models behind the Widgets page: mode choices, the budget text, new-widget requests
+//! and the tile editor's selection and ordering.
+
+use serde_json::Value;
+use uplink_host::widgets::manager::ModeInfo;
+use uplink_host::widgets::{NewWidget, WidgetMode, WidgetView};
+use uplink_proto::resources::ResourceSnapshot;
+
+use crate::widgets::kind::{TilePicker, WidgetKind};
+use crate::widgets::lib::budget::WidgetBudget;
+use crate::widgets::lib::tiles::{
+    available_tile_ids, is_percent_tile_id, resolve_chart_scale, resolve_tile_ids, ChartScale,
+    TileSettings, GAUGE_DEFAULT_TILE_IDS,
+};
+use crate::widgets::window::to_min_size;
+
+pub fn mode_label(mode: WidgetMode) -> &'static str {
+    match mode {
+        WidgetMode::Window => "Window",
+        WidgetMode::AlwaysOnTop => "Always on top",
+        WidgetMode::OnDesktop => "On desktop",
+    }
+}
+
+/// What the mode picker offers: every mode listed, unavailable ones disabled with the
+/// platform's reason, available ones optionally carrying a neutral note.
+#[derive(Debug, Clone, Copy)]
+pub struct ModeChoices<'a>(pub &'a [ModeInfo]);
+
+impl ModeChoices<'_> {
+    pub fn is_available(&self, mode: WidgetMode) -> bool {
+        self.0
+            .iter()
+            .find(|info| info.mode == mode)
+            .is_none_or(|info| info.available)
+    }
+
+    /// The option text: unavailable modes say so.
+    pub fn option_label(&self, mode: WidgetMode) -> String {
+        if self.is_available(mode) {
+            mode_label(mode).to_owned()
+        } else {
+            format!("{} (unavailable)", mode_label(mode))
+        }
+    }
+
+    /// Why an unavailable mode cannot be chosen, as "Mode: reason".
+    pub fn reasons(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|info| !info.available)
+            .filter_map(|info| {
+                let reason = info.reason.as_ref()?;
+                Some(format!("{}: {reason}", mode_label(info.mode)))
+            })
+            .collect()
+    }
+
+    /// Informational caveats of available modes, as "Mode: note". Never an error.
+    pub fn notes(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|info| info.available)
+            .filter_map(|info| {
+                let note = info.note.as_ref()?;
+                Some(format!("{}: {note}", mode_label(info.mode)))
+            })
+            .collect()
+    }
+}
+
+/// The wording of the resource budget panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetText {
+    pub summary: String,
+    pub per_widget: String,
+    /// Only once a widget is open: the shared feed starts with the first one.
+    pub shared_feed: Option<String>,
+}
+
+impl BudgetText {
+    pub fn new(open_widgets: usize) -> Self {
+        let estimate = WidgetBudget::estimate(i64::try_from(open_widgets).unwrap_or(i64::MAX));
+        let noun = if open_widgets == 1 {
+            "widget"
+        } else {
+            "widgets"
+        };
+        Self {
+            summary: format!(
+                "{open_widgets} open {noun}: estimated up to {} MB memory and {}% of one CPU core",
+                estimate.memory_mb, estimate.cpu_pct
+            ),
+            per_widget: format!(
+                "Each additional widget is its own window, budgeted at {} MB and {}% of one \
+                 core at a {}s update, separate from the main window",
+                WidgetBudget::MEMORY_MB_PER_WIDGET,
+                WidgetBudget::CPU_PCT_OF_ONE_CORE_PER_WIDGET,
+                WidgetBudget::UPDATE_INTERVAL_MS / 1_000
+            ),
+            shared_feed: (open_widgets > 0).then(|| {
+                "Opening the first widget also starts a shared live-data feed - a one-time \
+                 cost, not repeated per widget and not included in the estimate above"
+                    .to_owned()
+            }),
+        }
+    }
+}
+
+/// The request that adds a widget of `kind` at its default size and settings.
+pub fn new_widget(kind: WidgetKind, mode: WidgetMode) -> NewWidget {
+    let size = kind.default_size();
+    NewWidget {
+        kind: kind.id().to_owned(),
+        mode,
+        width: f64::from(size.width),
+        height: f64::from(size.height),
+        min_size: Some(to_min_size(kind.min_size())),
+        settings: kind.default_settings(),
+    }
+}
+
+/// The list label of the widget at `index`.
+pub fn widget_label(widget: &WidgetView, index: usize) -> String {
+    match WidgetKind::from_id(&widget.kind) {
+        Some(kind) => format!("{} {}", kind.label(), index + 1),
+        None => format!("Unknown type \"{}\"", widget.kind),
+    }
+}
+
+/// The tile set a kind starts with and whether it also gets one I/O tile per drive.
+fn tile_defaults(kind: WidgetKind) -> Option<(&'static [&'static str], bool)> {
+    match kind.strip() {
+        Some(spec) => Some((spec.defaults, spec.include_disks)),
+        None if kind == WidgetKind::Gauges => Some((&GAUGE_DEFAULT_TILE_IDS, false)),
+        None => None,
+    }
+}
+
+/// One tile-based widget's tile picker: the selected order, what can still be added and the
+/// chart scale. Every edit returns through [`TileEditor::settings`] in the persisted shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileEditor {
+    pub picker: TilePicker,
+    pub selected: Vec<String>,
+    pub addable: Vec<String>,
+    pub chart_scale: Option<ChartScale>,
+}
+
+impl TileEditor {
+    /// `None` for kinds without a tile picker, so the page shows no editor for them.
+    pub fn new(
+        kind: WidgetKind,
+        settings: &Value,
+        snapshot: Option<&ResourceSnapshot>,
+    ) -> Option<Self> {
+        let picker = kind.capabilities().tile_picker?;
+        let (defaults, include_disks) = tile_defaults(kind)?;
+        let selected = resolve_tile_ids(defaults, settings, snapshot, include_disks);
+        let addable = available_tile_ids(snapshot)
+            .into_iter()
+            .filter(|id| !picker.percent_tiles_only || is_percent_tile_id(id))
+            .filter(|id| !selected.contains(id))
+            .collect();
+        Some(Self {
+            picker,
+            selected,
+            addable,
+            chart_scale: resolve_chart_scale(settings),
+        })
+    }
+
+    /// Adds `id` at the end, or removes it when already selected.
+    pub fn toggle(&mut self, id: &str) {
+        match self.selected.iter().position(|selected| selected == id) {
+            Some(index) => {
+                self.selected.remove(index);
+            }
+            None => self.selected.push(id.to_owned()),
+        }
+    }
+
+    /// Moves `id` to `target`; out-of-range targets and unknown ids change nothing.
+    pub fn move_to(&mut self, id: &str, target: usize) {
+        let Some(index) = self.selected.iter().position(|selected| selected == id) else {
+            return;
+        };
+        if target >= self.selected.len() || target == index {
+            return;
+        }
+        let item = self.selected.remove(index);
+        self.selected.insert(target, item);
+    }
+
+    /// Moves `id` one step up (`-1`) or down (`1`); the ends stay put.
+    pub fn move_by(&mut self, id: &str, delta: isize) {
+        let Some(index) = self.selected.iter().position(|selected| selected == id) else {
+            return;
+        };
+        if let Some(target) = index.checked_add_signed(delta) {
+            self.move_to(id, target);
+        }
+    }
+
+    pub fn set_chart_scale(&mut self, scale: ChartScale) {
+        self.chart_scale = Some(scale);
+    }
+
+    /// The settings to persist.
+    pub fn settings(&self) -> Value {
+        TileSettings {
+            tiles: Some(self.selected.clone()),
+            chart_scale: self.chart_scale,
+        }
+        .to_value()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::widgets::lib::example_snapshot::example_snapshot;
+
+    fn info(
+        mode: WidgetMode,
+        available: bool,
+        reason: Option<&str>,
+        note: Option<&str>,
+    ) -> ModeInfo {
+        ModeInfo {
+            mode,
+            available,
+            reason: reason.map(str::to_owned),
+            note: note.map(str::to_owned),
+        }
+    }
+
+    fn all_available() -> Vec<ModeInfo> {
+        WidgetMode::ALL
+            .iter()
+            .map(|&mode| info(mode, true, None, None))
+            .collect()
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[test]
+    fn an_unavailable_mode_is_marked_and_explained() {
+        let mut modes = all_available();
+        modes[2] = info(
+            WidgetMode::OnDesktop,
+            false,
+            Some("not supported here"),
+            None,
+        );
+        let choices = ModeChoices(&modes);
+        assert!(!choices.is_available(WidgetMode::OnDesktop));
+        assert_eq!(
+            choices.option_label(WidgetMode::OnDesktop),
+            "On desktop (unavailable)"
+        );
+        assert_eq!(choices.reasons(), ["On desktop: not supported here"]);
+        assert!(choices.notes().is_empty());
+    }
+
+    #[test]
+    fn a_noted_mode_stays_available_and_is_not_an_error() {
+        let mut modes = all_available();
+        modes[2] = info(
+            WidgetMode::OnDesktop,
+            true,
+            None,
+            Some("behaves like a normal window here"),
+        );
+        let choices = ModeChoices(&modes);
+        assert!(choices.is_available(WidgetMode::OnDesktop));
+        assert_eq!(choices.option_label(WidgetMode::OnDesktop), "On desktop");
+        assert!(choices.reasons().is_empty());
+        assert_eq!(
+            choices.notes(),
+            ["On desktop: behaves like a normal window here"]
+        );
+    }
+
+    #[test]
+    fn plain_modes_add_no_text() {
+        let modes = all_available();
+        let choices = ModeChoices(&modes);
+        assert!(choices.reasons().is_empty() && choices.notes().is_empty());
+    }
+
+    #[test]
+    fn no_open_widget_mentions_no_shared_feed() {
+        let text = BudgetText::new(0);
+        assert!(text.summary.starts_with("0 open widgets:"));
+        assert_eq!(text.shared_feed, None);
+    }
+
+    #[test]
+    fn the_first_open_widget_notes_the_one_time_feed_cost() {
+        let text = BudgetText::new(1);
+        assert!(text.summary.starts_with("1 open widget:"));
+        assert!(text
+            .shared_feed
+            .unwrap()
+            .contains("shared live-data feed - a one-time cost"));
+    }
+
+    #[test]
+    fn the_budget_scales_with_the_open_count() {
+        assert_eq!(
+            BudgetText::new(3).summary,
+            "3 open widgets: estimated up to 240 MB memory and 3% of one CPU core"
+        );
+        assert!(BudgetText::new(2)
+            .per_widget
+            .contains("80 MB and 1% of one core at a 1s update"));
+    }
+
+    #[test]
+    fn a_new_widget_uses_the_kinds_size_minimum_and_settings() {
+        for kind in WidgetKind::ALL {
+            let request = new_widget(kind, WidgetMode::AlwaysOnTop);
+            assert_eq!(request.kind, kind.id());
+            assert_eq!(request.width, f64::from(kind.default_size().width));
+            assert_eq!(request.min_size, Some(to_min_size(kind.min_size())));
+            assert_eq!(request.settings, kind.default_settings());
+        }
+    }
+
+    #[test]
+    fn a_kind_without_a_tile_picker_has_no_editor() {
+        assert!(TileEditor::new(WidgetKind::PerCore, &Value::Null, None).is_none());
+        for kind in [
+            WidgetKind::Full,
+            WidgetKind::CompactHorizontal,
+            WidgetKind::CompactVertical,
+            WidgetKind::Gauges,
+        ] {
+            assert!(TileEditor::new(kind, &kind.default_settings(), None).is_some());
+        }
+    }
+
+    #[test]
+    fn the_editor_takes_its_affordances_from_the_capability_table() {
+        let gauges = TileEditor::new(WidgetKind::Gauges, &json!({ "tiles": null }), None).unwrap();
+        assert_eq!(
+            gauges.picker,
+            WidgetKind::Gauges.capabilities().tile_picker.unwrap()
+        );
+        assert_eq!(gauges.selected, ids(&["cpu-load", "memory", "gpu-load"]));
+        assert!(gauges.addable.iter().all(|id| is_percent_tile_id(id)));
+        assert!(!gauges.addable.contains(&"cpu-temp".to_owned()));
+
+        let full = TileEditor::new(
+            WidgetKind::CompactHorizontal,
+            &json!({ "tiles": null }),
+            None,
+        )
+        .unwrap();
+        assert!(full.addable.contains(&"cpu-temp".to_owned()));
+    }
+
+    #[test]
+    fn drives_are_offered_once_the_feed_reports_them() {
+        let snapshot = example_snapshot();
+        let editor = TileEditor::new(
+            WidgetKind::CompactHorizontal,
+            &json!({ "tiles": null }),
+            Some(&snapshot),
+        )
+        .unwrap();
+        assert!(editor.addable.contains(&"disk-busy:C:".to_owned()));
+        assert!(editor.addable.contains(&"disk:C:".to_owned()));
+    }
+
+    fn editor(tiles: &[&str]) -> TileEditor {
+        TileEditor::new(WidgetKind::Full, &json!({ "tiles": tiles }), None).unwrap()
+    }
+
+    #[test]
+    fn moving_by_keyboard_reorders_and_stops_at_the_ends() {
+        let mut editor = editor(&["cpu-load", "memory", "network-in"]);
+        editor.move_by("memory", -1);
+        assert_eq!(editor.selected, ids(&["memory", "cpu-load", "network-in"]));
+        editor.move_by("memory", -1);
+        assert_eq!(editor.selected, ids(&["memory", "cpu-load", "network-in"]));
+        editor.move_by("cpu-load", 1);
+        editor.move_by("cpu-load", 1);
+        assert_eq!(editor.selected, ids(&["memory", "network-in", "cpu-load"]));
+        editor.move_by("missing", 1);
+        assert_eq!(editor.selected, ids(&["memory", "network-in", "cpu-load"]));
+    }
+
+    #[test]
+    fn dragging_to_a_row_takes_its_place() {
+        let mut editor = editor(&["a", "b", "c", "d"]);
+        editor.move_to("a", 2);
+        assert_eq!(editor.selected, ids(&["b", "c", "a", "d"]));
+        editor.move_to("d", 0);
+        assert_eq!(editor.selected, ids(&["d", "b", "c", "a"]));
+        editor.move_to("b", 9);
+        assert_eq!(editor.selected, ids(&["d", "b", "c", "a"]));
+    }
+
+    #[test]
+    fn toggling_adds_at_the_end_or_removes() {
+        let mut editor = editor(&["cpu-load"]);
+        editor.toggle("memory");
+        assert_eq!(editor.selected, ids(&["cpu-load", "memory"]));
+        editor.toggle("cpu-load");
+        assert_eq!(editor.selected, ids(&["memory"]));
+    }
+
+    #[test]
+    fn settings_keep_the_persisted_shape() {
+        let mut editor = editor(&["cpu-load", "memory"]);
+        assert_eq!(
+            editor.settings(),
+            json!({ "tiles": ["cpu-load", "memory"] })
+        );
+        editor.set_chart_scale(ChartScale::Dynamic);
+        editor.move_by("memory", -1);
+        assert_eq!(
+            editor.settings(),
+            json!({ "tiles": ["memory", "cpu-load"], "chartScale": "dynamic" })
+        );
+        let reread = TileEditor::new(WidgetKind::Full, &editor.settings(), None).unwrap();
+        assert_eq!(reread.chart_scale, Some(ChartScale::Dynamic));
+        assert_eq!(reread.selected, editor.selected);
+    }
+}

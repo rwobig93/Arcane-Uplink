@@ -5,7 +5,7 @@
 //! Signature format (`temp/todo/11-9-contracts.md`): the manifest `signature`
 //! and `packaging/updater/updater.pub` are each single-line base64 around
 //! minisign text; signatures are prehashed Ed25519 (`RU`) from
-//! `tauri signer sign`, whose trusted comment carries `file:<asset name>`.
+//! `cargo xtask sign-artifacts` (minisign), whose trusted comment carries `file:<asset name>`.
 //! Legacy (non-prehashed) signatures are refused.
 
 use std::io::Read;
@@ -57,7 +57,7 @@ impl UpdateVerifier {
         Self::from_public_key_file(EMBEDDED_PUBLIC_KEY)
     }
 
-    /// `contents` is a tauri `.pub` file: base64 around minisign key text.
+    /// `contents` is a minisign `.pub` file: base64 around minisign key text.
     pub fn from_public_key_file(contents: &str) -> Result<Self, VerifyError> {
         let text = decode_wrapped(contents).map_err(VerifyError::InvalidPublicKey)?;
         let key = PublicKey::decode(&text)
@@ -141,7 +141,7 @@ impl UpdateVerifier {
     }
 }
 
-/// `file:` value of a tauri trusted comment (`timestamp:<n>\tfile:<name>`).
+/// `file:` value of the trusted comment (`timestamp:<n>\tfile:<name>`).
 pub fn signed_file_name(trusted_comment: &str) -> Option<&str> {
     trusted_comment
         .split('\t')

@@ -1,0 +1,487 @@
+//! Network screen: live per-app bandwidth, per-host aggregation, per-app history, the endpoint
+//! map and the "new app first seen" feed.
+
+mod client;
+mod grid;
+mod history;
+mod home;
+pub mod lib;
+pub mod map;
+mod new_apps;
+mod retained;
+mod rows;
+mod view;
+
+use std::time::Instant;
+
+use iced::event::Status;
+use iced::futures::stream::{self, Stream};
+use iced::futures::StreamExt;
+use iced::{Element, Event, Subscription, Task};
+use uplink_proto::network::{Event as NetworkEvent, NetworkCapabilities, Topic, TrafficHistory};
+use uplink_proto::query::TimeRange;
+
+pub use self::client::LIVE_INTERVAL_MS;
+use self::client::{Failure, NetworkClient, StreamMessage};
+use self::grid::Grid;
+use self::history::History;
+use self::home::HomeLocationPrompt;
+use self::lib::degraded_labels::NetworkDataAvailability;
+use self::new_apps::NewAppFeed;
+use self::retained::LiveFeed;
+use self::rows::{EndpointRow, HostRow, LiveRow};
+pub use self::view::AppChoice;
+use crate::config::{HomeLocation, NetworkRateUnit};
+use crate::features::Route;
+use crate::kit::last_updated::{now_ms, ticks};
+use crate::kit::range_picker::TimeRangePreset;
+use crate::kit::table::{TableKey, TableMessage};
+use crate::kit::tabs::{TabItem, TabsState};
+use crate::motion::{frames, Animate};
+use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::pillar::PillarEvent;
+
+const OWNER: &str = "network";
+const LIVE_TAB: usize = 0;
+const HOSTS_TAB: usize = 1;
+const HISTORY_TAB: usize = 2;
+const MAP_TAB: usize = 3;
+const NEW_APPS_TAB: usize = 4;
+const TABLE_HEIGHT: f32 = 360.0;
+const DETAIL_HEIGHT: f32 = 240.0;
+
+#[derive(Debug)]
+pub struct State {
+    client: NetworkClient,
+    tabs: TabsState,
+    tab_items: Vec<TabItem>,
+    feed: LiveFeed,
+    capabilities: Option<NetworkCapabilities>,
+    live_sub: Option<u64>,
+    activity_sub: Option<u64>,
+    unit: NetworkRateUnit,
+    live: Grid<LiveRow>,
+    live_detail: Grid<EndpointRow>,
+    hosts: Grid<HostRow>,
+    host_detail: Grid<EndpointRow>,
+    history: History,
+    new_apps: NewAppFeed,
+    home: HomeLocationPrompt,
+    map: map::State,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Pillar(PillarEvent),
+    /// Whether the screen is shown in a visible main window; subscriptions follow it.
+    Active(bool),
+    /// Animation frame while a chart or the tab indicator is moving.
+    Frame(Instant),
+    /// Once a second while the screen is shown: keeps relative ages fresh.
+    Tick(Instant),
+    Key(TableKey),
+    Tab(usize),
+    Live(TableMessage),
+    LiveDetail(TableMessage),
+    Hosts(TableMessage),
+    HostDetail(TableMessage),
+    CloseLiveDetail,
+    CloseHostDetail,
+    HistoryApp(AppChoice),
+    HistoryPreset(TimeRangePreset),
+    HistoryBrush(TimeRange),
+    HistoryLegend(usize),
+    HistoryLoaded {
+        generation: u64,
+        result: Result<TrafficHistory, Failure>,
+    },
+    HomeLocate,
+    HomeLocated(Result<HomeLocation, String>),
+    HomeIgnore,
+    HomeLat(String),
+    HomeLon(String),
+    HomeSubmit,
+    Map(map::Message),
+}
+
+impl State {
+    pub fn new(ctx: &AppCtx) -> Self {
+        let client = NetworkClient::new(ctx.host.clone());
+        Self {
+            client,
+            tabs: TabsState::new(LIVE_TAB),
+            tab_items: ["Live", "By host", "History", "Map", "New apps"]
+                .into_iter()
+                .map(TabItem::new)
+                .collect(),
+            feed: LiveFeed::default(),
+            capabilities: None,
+            live_sub: None,
+            activity_sub: None,
+            unit: ctx.ui.network_rate_unit,
+            live: Grid::new(
+                LiveRow::columns(),
+                LiveRow::key,
+                Message::Live,
+                TABLE_HEIGHT,
+                "No active app traffic",
+            ),
+            live_detail: Grid::new(
+                EndpointRow::columns(),
+                EndpointRow::key,
+                Message::LiveDetail,
+                DETAIL_HEIGHT,
+                "No endpoints",
+            ),
+            hosts: Grid::new(
+                HostRow::columns(),
+                HostRow::key,
+                Message::Hosts,
+                TABLE_HEIGHT,
+                "No active remote hosts",
+            ),
+            host_detail: Grid::new(
+                EndpointRow::columns(),
+                EndpointRow::key,
+                Message::HostDetail,
+                DETAIL_HEIGHT,
+                "No endpoints",
+            ),
+            history: History::default(),
+            new_apps: NewAppFeed::default(),
+            home: HomeLocationPrompt::default(),
+            map: map::State::new(),
+        }
+    }
+
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
+        match message {
+            Message::Pillar(event) => self.on_pillar(event, ctx),
+            Message::Active(active) => {
+                self.set_active(active, ctx);
+                Task::none()
+            }
+            Message::Frame(_) => Task::none(),
+            Message::Tick(_) => {
+                self.ensure_subscribed(ctx);
+                self.sync_unit(ctx);
+                Task::none()
+            }
+            Message::Key(key) => self.on_key(key, ctx),
+            Message::Tab(index) => {
+                self.tabs.select(index, &ctx.clock);
+                self.load_history_if_needed(ctx)
+            }
+            Message::Live(message) => {
+                let task = self.live.update(message);
+                self.rebuild_details(ctx);
+                task
+            }
+            Message::Hosts(message) => {
+                let task = self.hosts.update(message);
+                self.rebuild_details(ctx);
+                task
+            }
+            Message::LiveDetail(message) => self.live_detail.update(message),
+            Message::HostDetail(message) => self.host_detail.update(message),
+            Message::CloseLiveDetail => {
+                self.live.clear_selection();
+                self.rebuild_details(ctx);
+                Task::none()
+            }
+            Message::CloseHostDetail => {
+                self.hosts.clear_selection();
+                self.rebuild_details(ctx);
+                Task::none()
+            }
+            Message::HistoryApp(choice) => {
+                self.history.select_app(choice.id);
+                self.history.clear();
+                self.load_history_if_needed(ctx)
+            }
+            Message::HistoryPreset(preset) => {
+                self.history.select_preset(preset);
+                self.history.clear();
+                self.load_history_if_needed(ctx)
+            }
+            Message::HistoryBrush(window) => {
+                self.history.brush(window, &ctx.clock);
+                Task::none()
+            }
+            Message::HistoryLegend(index) => {
+                self.history.chart_mut().toggle_series(index, &ctx.clock);
+                Task::none()
+            }
+            Message::HistoryLoaded { generation, result } => {
+                self.history.on_loaded(
+                    generation,
+                    result,
+                    ctx.ui.network_rate_unit,
+                    now_unix_ms(),
+                    &ctx.clock,
+                );
+                Task::none()
+            }
+            Message::HomeLocate => self.home.locate(),
+            Message::HomeLocated(result) => {
+                self.home.located(result, ctx);
+                Task::none()
+            }
+            Message::HomeIgnore => {
+                self.home.ignore(ctx);
+                Task::none()
+            }
+            Message::HomeLat(text) => {
+                self.home.set_lat(text);
+                Task::none()
+            }
+            Message::HomeLon(text) => {
+                self.home.set_lon(text);
+                Task::none()
+            }
+            Message::HomeSubmit => {
+                self.home.submit(ctx);
+                Task::none()
+            }
+            Message::Map(message) => self.map.update(message, ctx).map(Message::Map),
+        }
+    }
+
+    pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        view::screen(self, ctx)
+    }
+
+    pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
+        let active = Self::feed_wanted(ctx);
+        let animating =
+            self.tabs.is_animating(&ctx.clock) || self.history.chart().is_animating(&ctx.clock);
+        Subscription::batch([
+            Subscription::run_with(active, activity_changes).map(Message::Active),
+            ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
+            frames(animating).map(Message::Frame),
+            if active {
+                Subscription::batch([
+                    ticks().map(Message::Tick),
+                    iced::event::listen_with(key_event),
+                ])
+            } else {
+                Subscription::none()
+            },
+            self.map.subscription(ctx).map(Message::Map),
+        ])
+    }
+
+    /// The live and activity topics only run while the screen is on show in a visible window.
+    fn feed_wanted(ctx: &AppCtx) -> bool {
+        wanted(ctx.route, ctx.main_visible)
+    }
+
+    /// Opens or closes the pillar subscriptions with the screen's visibility.
+    fn set_active(&mut self, active: bool, ctx: &AppCtx) {
+        if active {
+            self.ensure_subscribed(ctx);
+            return;
+        }
+        for id in [self.live_sub.take(), self.activity_sub.take()]
+            .into_iter()
+            .flatten()
+        {
+            self.client.unsubscribe(id);
+        }
+    }
+
+    fn availability(&self) -> NetworkDataAvailability {
+        NetworkDataAvailability::derive(self.capabilities.as_ref())
+    }
+
+    /// Opens whichever topics are not open yet; a failed attempt is retried on the next tick.
+    fn ensure_subscribed(&mut self, ctx: &AppCtx) {
+        let _guard = ctx.runtime.enter();
+        if self.live_sub.is_none() {
+            self.live_sub = self
+                .client
+                .subscribe(
+                    OWNER,
+                    &Topic::Live {
+                        interval_ms: LIVE_INTERVAL_MS,
+                    },
+                )
+                .ok();
+        }
+        if self.activity_sub.is_none() {
+            self.activity_sub = self.client.subscribe(OWNER, &Topic::Activity).ok();
+        }
+    }
+
+    fn on_pillar(&mut self, event: PillarEvent, ctx: &mut AppCtx) -> Task<Message> {
+        let is_live = Some(event.subscription) == self.live_sub;
+        let is_activity = Some(event.subscription) == self.activity_sub;
+        if !is_live && !is_activity {
+            return Task::none();
+        }
+        self.sync_unit(ctx);
+        match StreamMessage::parse(&event.data) {
+            StreamMessage::Event { source, event } => match *event {
+                NetworkEvent::Live(view) if is_live => {
+                    self.capabilities = Some(view.capabilities.clone());
+                    self.feed.on_event(source, view, now_ms());
+                    self.rebuild(ctx);
+                    self.load_history_if_needed(ctx)
+                }
+                NetworkEvent::Activity(activity) if is_activity => {
+                    self.new_apps.on_activity(&activity);
+                    Task::none()
+                }
+                NetworkEvent::CapabilitiesChanged(capabilities) => {
+                    self.capabilities = Some(capabilities);
+                    self.rebuild(ctx);
+                    Task::none()
+                }
+                NetworkEvent::Live(_) | NetworkEvent::Activity(_) => Task::none(),
+            },
+            StreamMessage::Ignored => Task::none(),
+            StreamMessage::Degraded(reason) => {
+                if is_live {
+                    self.feed.on_degraded(reason);
+                } else {
+                    self.new_apps.set_degraded(Some(reason));
+                }
+                Task::none()
+            }
+            StreamMessage::Error(failure) => {
+                if is_live {
+                    self.feed.on_error(failure.message().to_owned());
+                } else {
+                    self.new_apps
+                        .set_degraded(Some(failure.message().to_owned()));
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn on_key(&mut self, key: TableKey, ctx: &AppCtx) -> Task<Message> {
+        let task = match self.tabs.selected() {
+            LIVE_TAB => self.live.navigate(key),
+            HOSTS_TAB => self.hosts.navigate(key),
+            _ => return Task::none(),
+        };
+        self.rebuild_details(ctx);
+        task
+    }
+
+    /// Rebuilds every table when the rate unit setting changed, so the switch applies at once.
+    fn sync_unit(&mut self, ctx: &AppCtx) {
+        if ctx.ui.network_rate_unit == self.unit {
+            return;
+        }
+        self.rebuild(ctx);
+        self.history
+            .refresh_unit(self.unit, now_unix_ms(), &ctx.clock);
+    }
+
+    fn rebuild(&mut self, ctx: &AppCtx) {
+        self.unit = ctx.ui.network_rate_unit;
+        let availability = self.availability();
+        match self.feed.view() {
+            Some(view) => {
+                self.live.set_rows(LiveRow::build(
+                    &view.apps,
+                    &view.flows,
+                    &availability,
+                    self.unit,
+                ));
+                let hosts = lib::aggregate_by_host::aggregate_flows_by_host(&view.flows);
+                self.hosts.set_rows(HostRow::build(&hosts, &availability));
+            }
+            None => {
+                self.live.set_rows(Vec::new());
+                self.hosts.set_rows(Vec::new());
+            }
+        }
+        self.rebuild_details(ctx);
+    }
+
+    /// Endpoint detail tables for the selected app and the selected host.
+    fn rebuild_details(&mut self, ctx: &AppCtx) {
+        let unit = ctx.ui.network_rate_unit;
+        let availability = self.availability();
+        let flows = self
+            .feed
+            .view()
+            .map_or(&[][..], |view| view.flows.as_slice());
+
+        let app = self.live.selected_key();
+        self.live_detail.set_rows(EndpointRow::build(
+            flows
+                .iter()
+                .filter(|flow| app == Some(flow.app.app_identity_id.as_str())),
+            &availability,
+            unit,
+        ));
+        let host = self.hosts.selected_key();
+        self.host_detail.set_rows(EndpointRow::build(
+            flows
+                .iter()
+                .filter(|flow| host.is_some_and(|host| flow.remote.ip.to_string() == host)),
+            &availability,
+            unit,
+        ));
+    }
+
+    /// Loads the history chart when its tab is shown and it is not showing the effective app.
+    fn load_history_if_needed(&mut self, _ctx: &AppCtx) -> Task<Message> {
+        if self.tabs.selected() != HISTORY_TAB {
+            return Task::none();
+        }
+        let apps = self
+            .feed
+            .view()
+            .map_or(&[][..], |view| view.apps.as_slice());
+        let Some(app) = self.history.effective_app(apps) else {
+            return Task::none();
+        };
+        if !self.history.needs_load_for(&app.app_identity_id) {
+            return Task::none();
+        }
+        let id = app.app_identity_id.clone();
+        self.history.load(&self.client, &id, now_unix_ms())
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    i64::try_from(now_ms()).unwrap_or(i64::MAX)
+}
+
+fn key_event(event: Event, status: Status, _window: iced::window::Id) -> Option<Message> {
+    if status != Status::Ignored {
+        return None;
+    }
+    match event {
+        Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. }) => {
+            TableKey::from_key(&key).map(Message::Key)
+        }
+        _ => None,
+    }
+}
+
+fn activity_changes(active: &bool) -> impl Stream<Item = bool> + use<> {
+    stream::once(std::future::ready(*active)).chain(stream::pending())
+}
+
+/// Whether the Network screen needs its pillar subscriptions.
+fn wanted(route: Route, main_visible: bool) -> bool {
+    route == Route::Network && main_visible
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscriptions_follow_route_and_window_visibility() {
+        assert!(wanted(Route::Network, true));
+        assert!(!wanted(Route::Network, false));
+        assert!(!wanted(Route::Overview, true));
+    }
+}

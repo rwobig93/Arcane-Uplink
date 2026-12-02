@@ -8,8 +8,8 @@
 //! allow-list ([`request::ALLOWED_COMMANDS`]) is now empty and its class
 //! check admits only `Privileged` commands, none of which it can decode, so
 //! it performs nothing. The code is kept rather than deleted inside a
-//! security-boundary change; removing it (and the app side,
-//! `ui/src-tauri/src/elevation/`) is a `BACKLOG.md` item. The rest of this
+//! security-boundary change; removing it is a `BACKLOG.md` item (the app side
+//! was deleted with the old desktop host). The rest of this
 //! page describes the mechanism as built.
 //!
 //! # Why this exists
@@ -23,7 +23,7 @@
 //! an elevated token is for an *elevated process* to make the call.
 //!
 //! So the unelevated app asks Windows to launch this binary elevated
-//! (`ShellExecuteExW` + `runas`, `ui/src-tauri/src/elevation/`), the UAC
+//! (`ShellExecuteExW` + `runas`), the UAC
 //! prompt *is* the user's consent, and this helper performs exactly one
 //! allow-listed action and exits. It is the Windows equivalent of the polkit
 //! `auth_admin` prompt Linux already gets per request - which is why the

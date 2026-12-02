@@ -1,0 +1,372 @@
+//! Transient notifications: a FIFO queue showing at most [`MAX_VISIBLE`] at a time, each
+//! sliding and fading in and out.
+//!
+//! The host is plain state. Render [`ToastHost::view`] as the last child of the root `stack`,
+//! route [`ToastMessage`] into [`ToastHost::update`], and feed every tick from
+//! [`ToastHost::subscription`] into [`ToastHost::tick`].
+
+use std::time::{Duration, Instant};
+
+use iced::widget::{button, column, container, row, space, text};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Subscription, Theme};
+
+use super::badge::Tone;
+use crate::motion::{frames, Animate, Animated, Easing, MotionClock, MotionDuration};
+use crate::theme::color::with_alpha;
+use crate::theme::style::glow_shadow;
+use crate::theme::Palette;
+
+pub const MAX_VISIBLE: usize = 3;
+pub const DEFAULT_DURATION: Duration = Duration::from_secs(5);
+const WIDTH: f32 = 340.0;
+const SLIDE: f32 = 36.0;
+const EXPIRY_POLL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToastOptions {
+    pub tone: Tone,
+    pub title: Option<String>,
+    pub message: String,
+    /// Time on screen once visible; `None` keeps the toast until dismissed.
+    pub duration: Option<Duration>,
+}
+
+impl ToastOptions {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            tone: Tone::Neutral,
+            title: None,
+            message: message.into(),
+            duration: Some(DEFAULT_DURATION),
+        }
+    }
+
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn duration(mut self, duration: Option<Duration>) -> Self {
+        self.duration = duration;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastMessage {
+    Dismiss(u64),
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    id: u64,
+    options: ToastOptions,
+    /// Set when the toast leaves the queue and becomes visible; the timer starts here.
+    shown_at: Option<Instant>,
+    /// 0 hidden, 1 fully shown; drives slide and fade.
+    presence: Animated,
+    leaving: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToastHost {
+    entries: Vec<Entry>,
+    next_id: u64,
+}
+
+impl ToastHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queues a toast and returns its id.
+    pub fn push(&mut self, options: ToastOptions, clock: &MotionClock) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.entries.push(Entry {
+            id,
+            options,
+            shown_at: None,
+            presence: Animated::new(0.0, MotionDuration::Base, Easing::Standard),
+            leaving: false,
+        });
+        self.promote(clock);
+        id
+    }
+
+    /// Starts the exit of a visible toast, or drops a queued one outright.
+    pub fn dismiss(&mut self, id: u64, clock: &MotionClock) {
+        let Some(index) = self.entries.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let entry = &mut self.entries[index];
+        if entry.shown_at.is_none() {
+            self.entries.remove(index);
+            return;
+        }
+        entry.leaving = true;
+        entry.presence.set(0.0, clock);
+    }
+
+    pub fn update(&mut self, message: ToastMessage, clock: &MotionClock) {
+        match message {
+            ToastMessage::Dismiss(id) => self.dismiss(id, clock),
+        }
+    }
+
+    /// Expires timed-out toasts, drops finished exits and promotes queued toasts into free slots.
+    pub fn tick(&mut self, clock: &MotionClock) {
+        let now = clock.now();
+        for entry in &mut self.entries {
+            let expired = match (entry.shown_at, entry.options.duration) {
+                (Some(at), Some(duration)) => now.saturating_duration_since(at) >= duration,
+                _ => false,
+            };
+            if expired && !entry.leaving {
+                entry.leaving = true;
+                entry.presence.set(0.0, clock);
+            }
+        }
+        self.entries
+            .retain(|e| !(e.leaving && e.presence.value(clock) <= 0.0));
+        self.promote(clock);
+    }
+
+    fn promote(&mut self, clock: &MotionClock) {
+        for entry in self.entries.iter_mut().take(MAX_VISIBLE) {
+            if entry.shown_at.is_none() {
+                entry.shown_at = Some(clock.now());
+                entry.presence.set(1.0, clock);
+            }
+        }
+    }
+
+    /// Ids on screen (including ones still sliding out), oldest first.
+    pub fn visible_ids(&self) -> Vec<u64> {
+        self.entries
+            .iter()
+            .take(MAX_VISIBLE)
+            .filter(|e| e.shown_at.is_some())
+            .map(|e| e.id)
+            .collect()
+    }
+
+    pub fn queued_len(&self) -> usize {
+        self.entries.iter().skip(MAX_VISIBLE).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn is_animating(&self, clock: &MotionClock) -> bool {
+        self.entries.iter().any(|e| e.presence.is_animating(clock))
+    }
+
+    /// Frames while sliding plus a slow poll while any toast exists so timeouts fire.
+    pub fn subscription(&self, clock: &MotionClock) -> Subscription<Instant> {
+        let poll = if self.entries.is_empty() {
+            Subscription::none()
+        } else {
+            iced::time::every(EXPIRY_POLL)
+        };
+        Subscription::batch([frames(self.is_animating(clock)), poll])
+    }
+
+    /// Top-right stack of visible toasts; leave the rest of the layer transparent to input.
+    pub fn view(&self, p: Palette, clock: &MotionClock) -> Element<'_, ToastMessage> {
+        let mut stack = column![].spacing(8).align_x(Alignment::End);
+        for entry in self.entries.iter().take(MAX_VISIBLE) {
+            if entry.shown_at.is_some() {
+                stack = stack.push(toast_view(entry, p, entry.presence.value(clock)));
+            }
+        }
+        container(stack)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(16)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start)
+            .into()
+    }
+}
+
+fn fade(color: Color, t: f32) -> Color {
+    with_alpha(color, color.a * t)
+}
+
+fn toast_view(entry: &Entry, p: Palette, t: f32) -> Element<'_, ToastMessage> {
+    let accent = entry.options.tone.color(&p);
+    let mut body = column![].spacing(2).width(Length::Fill);
+    if let Some(title) = &entry.options.title {
+        body = body.push(text(title.clone()).size(14).color(fade(p.text, t)));
+    }
+    body = body.push(
+        text(entry.options.message.clone())
+            .size(13)
+            .color(fade(p.text_secondary, t)),
+    );
+
+    let dismiss = button(text("\u{00d7}").size(16).color(fade(p.text_secondary, t)))
+        .padding([0, 6])
+        .on_press(ToastMessage::Dismiss(entry.id))
+        .style(move |_: &Theme, status| button::Style {
+            background: Some(Background::Color(with_alpha(
+                p.accent,
+                if status == button::Status::Hovered {
+                    0.15 * t
+                } else {
+                    0.0
+                },
+            ))),
+            text_color: p.text_secondary,
+            border: Border {
+                radius: 6.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+    let card = container(
+        row![
+            container(space().width(3).height(Length::Fill)).style(move |_: &Theme| {
+                container::Style {
+                    background: Some(Background::Color(fade(accent, t))),
+                    border: Border {
+                        radius: 2.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }),
+            body,
+            dismiss,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .width(WIDTH)
+    .padding([10, 12])
+    .style(move |_: &Theme| container::Style {
+        text_color: Some(fade(p.text, t)),
+        background: Some(Background::Color(fade(p.panel, t))),
+        border: Border {
+            color: fade(with_alpha(accent, 0.6), t),
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        shadow: glow_shadow(accent, 0.25 * t, 16.0),
+        snap: false,
+    });
+
+    container(card)
+        .padding(Padding::default().left((1.0 - t) * SLIDE))
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clock(t0: Instant, ms: u64, reduced: bool) -> MotionClock {
+        MotionClock::new(t0 + Duration::from_millis(ms), reduced)
+    }
+
+    fn host_with(n: usize, t0: Instant) -> ToastHost {
+        let mut host = ToastHost::new();
+        for i in 0..n {
+            host.push(ToastOptions::new(format!("m{i}")), &clock(t0, 0, false));
+        }
+        host
+    }
+
+    #[test]
+    fn shows_three_in_arrival_order_and_queues_the_rest() {
+        let t0 = Instant::now();
+        let host = host_with(5, t0);
+        assert_eq!(host.visible_ids(), vec![0, 1, 2]);
+        assert_eq!(host.queued_len(), 2);
+    }
+
+    #[test]
+    fn dismissed_toast_frees_a_slot_for_the_next_in_line() {
+        let t0 = Instant::now();
+        let mut host = host_with(4, t0);
+        host.dismiss(0, &clock(t0, 100, false));
+        host.tick(&clock(t0, 150, false));
+        assert_eq!(host.visible_ids(), vec![0, 1, 2], "still sliding out");
+        host.tick(&clock(t0, 600, false));
+        assert_eq!(host.visible_ids(), vec![1, 2, 3]);
+        assert_eq!(host.queued_len(), 0);
+    }
+
+    #[test]
+    fn toast_expires_after_its_duration_and_then_leaves() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        host.push(
+            ToastOptions::new("hi").duration(Some(Duration::from_secs(2))),
+            &clock(t0, 0, false),
+        );
+        host.tick(&clock(t0, 1900, false));
+        assert_eq!(host.visible_ids(), vec![0]);
+        host.tick(&clock(t0, 2000, false));
+        host.tick(&clock(t0, 2050, false));
+        assert!(!host.is_empty(), "exit is eased");
+        host.tick(&clock(t0, 2600, false));
+        assert!(host.is_empty());
+    }
+
+    #[test]
+    fn queued_toast_timer_starts_when_it_becomes_visible() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        for _ in 0..3 {
+            host.push(ToastOptions::new("a").duration(None), &clock(t0, 0, false));
+        }
+        host.push(
+            ToastOptions::new("late").duration(Some(Duration::from_secs(1))),
+            &clock(t0, 0, false),
+        );
+        host.dismiss(0, &clock(t0, 10_000, false));
+        host.tick(&clock(t0, 10_600, false));
+        host.tick(&clock(t0, 11_000, false));
+        assert!(host.visible_ids().contains(&3), "not expired yet");
+        host.tick(&clock(t0, 11_700, false));
+        host.tick(&clock(t0, 12_400, false));
+        assert!(!host.visible_ids().contains(&3));
+    }
+
+    #[test]
+    fn sticky_toast_never_expires() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        host.push(ToastOptions::new("x").duration(None), &clock(t0, 0, false));
+        host.tick(&clock(t0, 3_600_000, false));
+        assert_eq!(host.visible_ids(), vec![0]);
+    }
+
+    #[test]
+    fn reduced_motion_removes_dismissed_toasts_immediately() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        let id = host.push(ToastOptions::new("x"), &clock(t0, 0, true));
+        host.update(ToastMessage::Dismiss(id), &clock(t0, 1, true));
+        host.tick(&clock(t0, 1, true));
+        assert!(host.is_empty());
+    }
+
+    #[test]
+    fn dismissing_a_queued_toast_drops_it() {
+        let t0 = Instant::now();
+        let mut host = host_with(4, t0);
+        host.dismiss(3, &clock(t0, 1, false));
+        assert_eq!(host.queued_len(), 0);
+        assert_eq!(host.visible_ids(), vec![0, 1, 2]);
+    }
+}

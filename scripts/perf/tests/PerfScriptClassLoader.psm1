@@ -2,7 +2,7 @@
 .SYNOPSIS
 	Loads the pure, unit-testable PowerShell classes out of a perf harness
 	`.ps1` (e.g. Measure-WidgetPerf.ps1's [WidgetCountsParser],
-	[RendererCostAnalyzer], [ExternalLoadAnalyzer]) without running that
+	[ExternalLoadAnalyzer]) without running that
 	script's live-process main body.
 
 .DESCRIPTION
@@ -20,21 +20,17 @@
 	script's `#region Classes` and `#endregion Classes` markers, prepends a
 	`using module` statement for the shared PerfCommon.psm1 types those
 	classes reference ([Logger], [ScriptControl], [UiProcessSampler],
-	[MachineState], [ProcessBreakdown]) - plus one for every *other* `using
-	module` statement the source script itself has at its own top (e.g.
-	item 10-4's `using module '.\CdpDriver.psm1'` in
-	Measure-WidgetPerf.ps1, needed because [WidgetProcessController] and
-	[WidgetRunPreflight] reference [WebViewDevTools] from within their own
-	method bodies) - and writes the result to a scratch `.ps1` file that a
+	[MachineState]) - plus one for every *other* `using module` statement the
+	source script itself has at its own top - and writes the result to a
+	scratch `.ps1` file that a
 	Pester spec dot-sources. Only class declarations run as a result - no
 	top-level executable code - so this is safe to do from a unit test with
 	no live app, agent or process tree.
 
 	Auto-detecting the source script's own `using module` lines (rather than
 	requiring every spec to list them all via a parameter) means a script
-	gaining a new module dependency - as Measure-WidgetPerf.ps1 did for
-	CdpDriver.psm1 - needs no change to any of the existing specs that
-	extract its classes; only this loader needed updating.
+	gaining a new module dependency needs no change to any of the existing
+	specs that extract its classes.
 
 	`using module` must be the first statement of the *file* it appears in
 	(see PerfCommon.psm1's own doc comment on why), which is why this

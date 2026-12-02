@@ -1,27 +1,25 @@
-//! `cargo xtask sign-artifacts` - runs `pnpm --dir ui exec tauri signer sign
-//! <file>` over every installer in a directory (item 11-6). See
-//! `temp/todo/11-9-contracts.md` "cargo xtask sign-artifacts /
-//! updater-manifest" for the binding CLI contract this module implements
-//! exactly; `packaging/updater/README.md` documents key custody.
+//! `cargo xtask sign-artifacts` - signs every installer in a directory with
+//! the in-process minisign signer ([`crate::minisign_sign`]), writing the
+//! `.sig` format the agent's updater verifies. `packaging/updater/README.md`
+//! documents key custody.
 //!
 //! Split the same way `version.rs` is: [`ArtifactDiscovery`] and
 //! [`ensure_signing_key_present`] are pure (no I/O, directly
-//! fixture/unit-testable); [`Signer`] is the one seam that talks to the
-//! outside world (a real `pnpm exec tauri signer sign` subprocess, or a fake
-//! in tests) so a unit test never has to actually invoke `pnpm`/`tauri`.
-
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+//! fixture/unit-testable); [`Signer`] is the one seam that writes signatures
+//! (the real minisign signer, or a fake in tests).
 
 use anyhow::{bail, Context, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
 
-/// The env var `sign_all`/`ensure_signing_key_present` refuse to sign
-/// without. `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` is also required by the
-/// `tauri signer sign` subprocess itself (it errors on its own if missing),
-/// but only this one is the binding contract's own refusal condition - see
-/// `temp/todo/11-9-contracts.md`.
+use crate::minisign_sign::MinisignSigner;
+
+/// Env vars holding the base64-wrapped minisign secret key and its password.
+/// The `TAURI_` prefix is historical (the names the CI variables already
+/// use); no Tauri tooling is involved any more. Only the key is a refusal
+/// condition here; the password may legitimately be empty.
 const SIGNING_KEY_ENV: &str = "TAURI_SIGNING_PRIVATE_KEY";
+const SIGNING_PASSWORD_ENV: &str = "TAURI_SIGNING_PRIVATE_KEY_PASSWORD";
 
 /// Finds installer artifacts to sign - pure filename matching, no I/O beyond
 /// the one directory listing.
@@ -85,7 +83,7 @@ fn ensure_signing_key_present(key: Option<&str>) -> Result<()> {
     }
 }
 
-/// The `.sig` path `tauri signer sign` writes next to an installer -
+/// The `.sig` path written next to an installer -
 /// appended to the whole file name (`foo-setup.exe.sig`), not
 /// `Path::with_extension` (which would replace `.exe`, not extend it).
 fn sig_path_for(installer: &Path) -> PathBuf {
@@ -94,44 +92,22 @@ fn sig_path_for(installer: &Path) -> PathBuf {
     PathBuf::from(sig)
 }
 
-/// One installer signed via `pnpm --dir ui exec tauri signer sign <file>` -
-/// abstracted so unit tests can inject a fake that never spawns a real
-/// process.
+/// One installer signed - abstracted so unit tests can inject a fake.
 pub trait Signer {
     fn sign(&self, installer: &Path) -> Result<()>;
 }
 
-/// The real signer: `pnpm --dir ui exec tauri signer sign <installer>`,
-/// relying on `TAURI_SIGNING_PRIVATE_KEY`/`_PASSWORD` already being set in
-/// the environment (the subprocess reads them itself; this never passes or
-/// prints the key).
-struct PnpmSigner<'a> {
-    repo_root: &'a Path,
+/// The real signer: decrypts the key once and writes `<installer>.sig`. Never
+/// prints the key or password.
+struct MinisignFileSigner {
+    signer: MinisignSigner,
 }
 
-impl Signer for PnpmSigner<'_> {
+impl Signer for MinisignFileSigner {
     fn sign(&self, installer: &Path) -> Result<()> {
-        let ui_dir = self.repo_root.join("ui");
-        // Same PATHEXT workaround as `Xtask::pnpm` in `main.rs`: on Windows
-        // `Command::new("pnpm")` does not consult PATHEXT, so the plain name
-        // fails to spawn against pnpm's `.cmd` shim.
-        let program = if cfg!(target_os = "windows") {
-            "pnpm.cmd"
-        } else {
-            "pnpm"
-        };
-        let installer_arg = installer.to_string_lossy().to_string();
-        let args = ["exec", "tauri", "signer", "sign", installer_arg.as_str()];
-        eprintln!("+ (cwd={}) {program} {}", ui_dir.display(), args.join(" "));
-        let status = Command::new(program)
-            .args(args)
-            .current_dir(&ui_dir)
-            .status()
-            .with_context(|| format!("failed to spawn `{program} exec tauri signer sign`"))?;
-        if !status.success() {
-            bail!("`{program} exec tauri signer sign {installer_arg}` exited with {status}");
-        }
-        Ok(())
+        let signature = self.signer.sign_file(installer)?;
+        let sig_path = sig_path_for(installer);
+        fs::write(&sig_path, signature).with_context(|| format!("writing '{}'", sig_path.display()))
     }
 }
 
@@ -156,7 +132,7 @@ fn sign_all(installers: &[PathBuf], signer: &impl Signer) -> Result<()> {
 const USAGE: &str = "usage: cargo xtask sign-artifacts <dir>";
 
 /// Entry point called from `main.rs`'s `Some("sign-artifacts") => ...` arm.
-pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
+pub fn run(_repo_root: &Path, args: &[String]) -> Result<i32> {
     let dir = args.first().context(USAGE)?;
     let dir = PathBuf::from(dir);
 
@@ -172,7 +148,11 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
         );
     }
 
-    sign_all(&installers, &PnpmSigner { repo_root })?;
+    let password = std::env::var(SIGNING_PASSWORD_ENV).unwrap_or_default();
+    let signer = MinisignFileSigner {
+        signer: MinisignSigner::from_wrapped(key.as_deref().unwrap_or_default(), &password)?,
+    };
+    sign_all(&installers, &signer)?;
     eprintln!(
         "sign-artifacts: signed {} installer(s) in '{}'",
         installers.len(),
@@ -255,7 +235,7 @@ mod tests {
         assert!(ArtifactDiscovery::find_installers(&file).is_err());
     }
 
-    // -- sign_all with a fake Signer (never spawns pnpm) ---------------------
+    // -- sign_all with a fake Signer (no key needed) ---------------------
 
     /// Writes a `.sig` file next to whatever it is asked to sign, counting
     /// calls - proves `sign_all` calls the signer once per installer without

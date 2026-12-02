@@ -1,0 +1,424 @@
+//! Installs screen: the package inventory and the install timeline.
+
+mod client;
+mod inventory;
+pub mod lib;
+mod timeline;
+mod view;
+
+use std::time::Instant;
+
+use iced::futures::{stream, Stream, StreamExt};
+use iced::keyboard;
+use iced::{Element, Subscription, Task};
+use uplink_proto::client::ConnectionStatus;
+use uplink_proto::installs::{
+    Event, InstallEvent, InstallsCapabilities, PackageRecord, PackageSourceKind, ReliabilityEvent,
+    Topic,
+};
+use uplink_proto::query::TimeRange;
+
+use self::client::{Failure, InstallsClient, StreamMessage};
+use self::inventory::InventoryState;
+use self::timeline::TimelineState;
+use crate::format::ExportFormat;
+use crate::kit::export::{save_export, ExportOutcome};
+use crate::kit::last_updated::now_ms;
+use crate::kit::range_picker::TimeRangePreset;
+use crate::kit::table::{TableKey, TableMessage};
+use crate::kit::tabs::{TabItem, TabsState};
+use crate::motion::{frames, Animate};
+use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::pillar::PillarEvent;
+
+const OWNER: &str = "installs";
+const INVENTORY_TAB: usize = 0;
+
+/// What the page can currently show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Availability {
+    Loading,
+    Ready,
+    /// The agent does not serve install tracking right now.
+    Unavailable(String),
+    Error(String),
+}
+
+/// Load state of one tab's data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Load {
+    Loading,
+    Ready,
+    Error(String),
+}
+
+impl Load {
+    fn from_failure(failure: &Failure) -> Self {
+        Load::Error(failure.message().to_owned())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportTarget {
+    Inventory,
+    Timeline,
+}
+
+impl ExportTarget {
+    fn base_name(self) -> &'static str {
+        match self {
+            Self::Inventory => "installs-inventory",
+            Self::Timeline => "installs-timeline",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct State {
+    client: InstallsClient,
+    tabs: TabsState,
+    tab_items: Vec<TabItem>,
+    availability: Availability,
+    capabilities: Option<InstallsCapabilities>,
+    inventory: InventoryState,
+    inventory_load: Load,
+    timeline: TimelineState,
+    timeline_load: Load,
+    inventory_generation: u64,
+    timeline_generation: u64,
+    subscription: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// The agent connection came up (`true`) or went away.
+    Connection(bool),
+    Pillar(PillarEvent),
+    Frame(Instant),
+    Tab(usize),
+    CapabilitiesLoaded(Result<InstallsCapabilities, Failure>),
+    InventoryLoaded {
+        generation: u64,
+        result: Result<Vec<PackageRecord>, Failure>,
+    },
+    EventsLoaded {
+        generation: u64,
+        result: Result<Vec<InstallEvent>, Failure>,
+    },
+    ReliabilityLoaded {
+        generation: u64,
+        result: Result<Vec<ReliabilityEvent>, Failure>,
+    },
+    Table(TableMessage),
+    TableKey(TableKey),
+    Search(String),
+    ToggleSource(PackageSourceKind),
+    DateFrom(String),
+    DateTo(String),
+    ClearFilters,
+    Range(TimeRangePreset),
+    ToggleReliability(bool),
+    Brushed(TimeRange),
+    ClearSelection,
+    ToggleSeries(usize),
+    Export(ExportTarget, ExportFormat),
+    Exported(ExportOutcome),
+}
+
+impl State {
+    pub fn new(ctx: &AppCtx) -> Self {
+        Self {
+            client: InstallsClient::new(ctx.host.clone()),
+            tabs: TabsState::new(INVENTORY_TAB),
+            tab_items: vec![TabItem::new("Inventory"), TabItem::new("Timeline")],
+            availability: Availability::Loading,
+            capabilities: None,
+            inventory: InventoryState::new(),
+            inventory_load: Load::Loading,
+            timeline: TimelineState::new(now()),
+            timeline_load: Load::Loading,
+            inventory_generation: 0,
+            timeline_generation: 0,
+            subscription: None,
+        }
+    }
+
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
+        match message {
+            Message::Connection(true) => self.on_connected(ctx),
+            Message::Connection(false) => {
+                self.subscription = None;
+                if self.capabilities.is_none() {
+                    self.availability =
+                        Availability::Unavailable("the agent is not connected".into());
+                }
+                Task::none()
+            }
+            Message::Pillar(event) => self.on_pillar(event),
+            Message::Frame(_) => Task::none(),
+            Message::Tab(index) => {
+                self.tabs.select(index, &ctx.clock);
+                Task::none()
+            }
+            Message::CapabilitiesLoaded(result) => self.on_capabilities(result, ctx),
+            Message::InventoryLoaded { generation, result } => {
+                if generation == self.inventory_generation {
+                    match result {
+                        Ok(records) => {
+                            self.inventory.set_records(records);
+                            self.inventory_load = Load::Ready;
+                        }
+                        Err(failure) => self.inventory_load = Load::from_failure(&failure),
+                    }
+                }
+                Task::none()
+            }
+            Message::EventsLoaded { generation, result } => {
+                if generation == self.timeline_generation {
+                    match result {
+                        Ok(events) => {
+                            self.timeline.set_events(events, &ctx.clock, &ctx.palette());
+                            self.timeline_load = Load::Ready;
+                        }
+                        Err(failure) => self.timeline_load = Load::from_failure(&failure),
+                    }
+                }
+                Task::none()
+            }
+            Message::ReliabilityLoaded { generation, result } => {
+                if generation == self.timeline_generation && self.timeline.show_reliability() {
+                    // The overlay is additive: a failed read leaves the base timeline intact.
+                    if let Ok(events) = result {
+                        self.timeline
+                            .set_reliability(events, &ctx.clock, &ctx.palette());
+                    }
+                }
+                Task::none()
+            }
+            Message::Table(message) => {
+                self.inventory.update_table(message);
+                self.inventory.scroll_task()
+            }
+            Message::TableKey(key) => {
+                if self.tabs.selected() == INVENTORY_TAB {
+                    self.inventory.navigate(key)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::Search(search) => {
+                self.inventory.set_search(search);
+                Task::none()
+            }
+            Message::ToggleSource(source) => {
+                self.inventory.toggle_source(source);
+                Task::none()
+            }
+            Message::DateFrom(input) => {
+                self.inventory.set_date_from(input);
+                Task::none()
+            }
+            Message::DateTo(input) => {
+                self.inventory.set_date_to(input);
+                Task::none()
+            }
+            Message::ClearFilters => {
+                self.inventory.clear_filters();
+                Task::none()
+            }
+            Message::Range(preset) => {
+                self.timeline.set_preset(preset, now());
+                self.load_timeline()
+            }
+            Message::ToggleReliability(show) => {
+                self.timeline
+                    .set_show_reliability(show, &ctx.clock, &ctx.palette());
+                if show {
+                    self.load_reliability()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::Brushed(range) => {
+                self.timeline.brush(range);
+                Task::none()
+            }
+            Message::ClearSelection => {
+                self.timeline.clear_selection();
+                Task::none()
+            }
+            Message::ToggleSeries(index) => {
+                self.timeline.chart_mut().toggle_series(index, &ctx.clock);
+                Task::none()
+            }
+            Message::Export(target, format) => {
+                let table = match target {
+                    ExportTarget::Inventory => self.inventory.export_table(),
+                    ExportTarget::Timeline => self.timeline.export_table(),
+                };
+                Task::perform(
+                    save_export(table, target.base_name().to_owned(), format),
+                    Message::Exported,
+                )
+            }
+            Message::Exported(outcome) => {
+                if let Some(toast) = outcome.toast() {
+                    ctx.toast(toast);
+                }
+                Task::none()
+            }
+        }
+    }
+
+    pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        view::screen(self, ctx)
+    }
+
+    pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
+        let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
+        let animating = self.tabs.is_animating(&ctx.clock)
+            || ctx
+                .clock
+                .any_active([self.timeline.chart() as &dyn Animate]);
+        let keys =
+            if self.availability == Availability::Ready && self.tabs.selected() == INVENTORY_TAB {
+                iced::event::listen_with(key_pressed)
+            } else {
+                Subscription::none()
+            };
+        Subscription::batch([
+            Subscription::run_with(connected, connection_changes),
+            ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
+            frames(animating).map(Message::Frame),
+            keys,
+        ])
+    }
+
+    fn on_connected(&mut self, ctx: &mut AppCtx) -> Task<Message> {
+        let _guard = ctx.runtime.enter();
+        if let Some(id) = self.subscription.take() {
+            self.client.unsubscribe(id);
+        }
+        self.subscription = self.client.subscribe(OWNER, &Topic::Events).ok();
+        self.reload_all()
+    }
+
+    fn on_pillar(&mut self, event: PillarEvent) -> Task<Message> {
+        if self.subscription != Some(event.subscription) {
+            return Task::none();
+        }
+        match StreamMessage::parse(&event.data) {
+            StreamMessage::Event(event) => match *event {
+                Event::Install(_) => self.reload_data(),
+                Event::CapabilitiesChanged(capabilities) => {
+                    self.capabilities = Some(capabilities);
+                    Task::none()
+                }
+            },
+            StreamMessage::Degraded(reason)
+            | StreamMessage::Error(Failure::Unavailable(reason)) => {
+                if self.capabilities.is_none() {
+                    self.availability = Availability::Unavailable(reason);
+                }
+                Task::none()
+            }
+            StreamMessage::Error(Failure::Failed(_)) | StreamMessage::Ignored => Task::none(),
+        }
+    }
+
+    fn on_capabilities(
+        &mut self,
+        result: Result<InstallsCapabilities, Failure>,
+        ctx: &AppCtx,
+    ) -> Task<Message> {
+        match result {
+            Ok(capabilities) => {
+                if !capabilities.reliability_available && self.timeline.show_reliability() {
+                    self.timeline
+                        .set_show_reliability(false, &ctx.clock, &ctx.palette());
+                }
+                self.capabilities = Some(capabilities);
+                self.availability = Availability::Ready;
+                self.reload_data()
+            }
+            Err(Failure::Unavailable(reason)) => {
+                self.availability = Availability::Unavailable(reason);
+                Task::none()
+            }
+            Err(Failure::Failed(message)) => {
+                self.availability = Availability::Error(message);
+                Task::none()
+            }
+        }
+    }
+
+    fn reliability_available(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|c| c.reliability_available)
+    }
+
+    /// Re-reads capabilities, which on success re-reads the data.
+    fn reload_all(&mut self) -> Task<Message> {
+        Task::perform(
+            self.client.clone().capabilities(),
+            Message::CapabilitiesLoaded,
+        )
+    }
+
+    fn reload_data(&mut self) -> Task<Message> {
+        self.inventory_generation += 1;
+        let generation = self.inventory_generation;
+        let inventory = Task::perform(self.client.clone().inventory(), move |result| {
+            Message::InventoryLoaded { generation, result }
+        });
+        self.timeline.refresh_range(now());
+        Task::batch([inventory, self.load_timeline()])
+    }
+
+    fn load_timeline(&mut self) -> Task<Message> {
+        self.timeline_generation += 1;
+        let generation = self.timeline_generation;
+        let range = self.timeline.range();
+        let events = Task::perform(self.client.clone().events(range), move |result| {
+            Message::EventsLoaded { generation, result }
+        });
+        Task::batch([events, self.load_reliability()])
+    }
+
+    fn load_reliability(&mut self) -> Task<Message> {
+        if !(self.reliability_available() && self.timeline.show_reliability()) {
+            return Task::none();
+        }
+        let generation = self.timeline_generation;
+        Task::perform(
+            self.client.clone().reliability(self.timeline.range()),
+            move |result| Message::ReliabilityLoaded { generation, result },
+        )
+    }
+}
+
+fn now() -> i64 {
+    i64::try_from(now_ms()).unwrap_or(i64::MAX)
+}
+
+fn key_pressed(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    if status == iced::event::Status::Captured {
+        return None;
+    }
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => {
+            TableKey::from_key(&key).map(Message::TableKey)
+        }
+        _ => None,
+    }
+}
+
+/// Emits the connection state once when the subscription starts and again whenever it flips.
+fn connection_changes(connected: &bool) -> impl Stream<Item = Message> + use<> {
+    stream::once(std::future::ready(Message::Connection(*connected))).chain(stream::pending())
+}

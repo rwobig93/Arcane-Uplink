@@ -1,0 +1,410 @@
+//! Live resource tabs: Overview (gauges and per-core grid), Temperatures and Pressure, all fed
+//! by one shared snapshot subscription.
+
+pub mod buffer;
+pub mod client;
+mod heatmap;
+mod hud;
+pub mod labels;
+pub mod metrics;
+mod pressure;
+mod temperatures;
+
+use iced::widget::{column, Row};
+use iced::{Element, Task};
+use uplink_proto::query::TimeRange;
+use uplink_proto::resources::{ResourceCapabilities, ResourceSnapshot, SeriesHistory, SeriesKey};
+
+use self::client::{Failure, ResourcesClient, StreamMessage};
+use self::hud::{Reading, Ring, RingKind};
+use crate::kit::empty_state::EmptyState;
+use crate::kit::heatgrid::HeatGridState;
+use crate::kit::last_updated::now_ms;
+use crate::motion::{Animate, MotionClock};
+use crate::shell::ctx::AppCtx;
+use crate::shell::pillar::PillarEvent;
+use crate::theme::Palette;
+
+pub(super) const OWNER: &str = "resources";
+const GAUGE_SPACING: f32 = 16.0;
+
+/// State of the snapshot feed itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Feed {
+    Loading,
+    Live,
+    Degraded(String),
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Pillar(PillarEvent),
+    Seeded {
+        kind: RingKind,
+        key: SeriesKey,
+        result: Result<SeriesHistory, Failure>,
+    },
+    ToggleCores,
+    OpenUrl(String),
+    Pressure(pressure::Message),
+}
+
+#[derive(Debug)]
+pub struct State {
+    client: ResourcesClient,
+    subscription: Option<u64>,
+    feed: Feed,
+    snapshot: Option<Box<ResourceSnapshot>>,
+    received_ms: Option<u64>,
+    rings: Vec<Ring>,
+    heat: HeatGridState,
+    cores_open: bool,
+    pressure: pressure::State,
+}
+
+impl State {
+    pub fn new(ctx: &AppCtx) -> Self {
+        Self {
+            client: ResourcesClient::new(ctx.host.clone()),
+            subscription: None,
+            feed: Feed::Loading,
+            snapshot: None,
+            received_ms: None,
+            rings: RingKind::ALL.into_iter().map(Ring::new).collect(),
+            heat: HeatGridState::new(),
+            cores_open: false,
+            pressure: pressure::State::new(),
+        }
+    }
+
+    pub fn client(&self) -> &ResourcesClient {
+        &self.client
+    }
+
+    pub fn snapshot(&self) -> Option<&ResourceSnapshot> {
+        self.snapshot.as_deref()
+    }
+
+    pub fn received_ms(&self) -> Option<u64> {
+        self.received_ms
+    }
+
+    pub fn capabilities(&self) -> Option<&ResourceCapabilities> {
+        self.snapshot().map(|s| &s.capabilities)
+    }
+
+    pub fn pressure_available(&self) -> bool {
+        self.capabilities().is_some_and(|c| c.pressure_available)
+    }
+
+    /// Opens or closes the snapshot subscription; the feed is only live while the screen is
+    /// visible and the agent is connected.
+    pub fn set_active(&mut self, active: bool, ctx: &AppCtx) {
+        if !active {
+            if let Some(id) = self.subscription.take() {
+                self.client.unsubscribe(id);
+            }
+            return;
+        }
+        if self.subscription.is_some() {
+            return;
+        }
+        let _guard = ctx.runtime.enter();
+        match self.client.subscribe_snapshots(OWNER) {
+            Ok(id) => {
+                self.subscription = Some(id);
+                for ring in &mut self.rings {
+                    ring.invalidate_seed();
+                }
+                if self.snapshot.is_none() {
+                    self.feed = Feed::Loading;
+                }
+            }
+            Err(failure) => self.fail(failure),
+        }
+    }
+
+    /// Loads the pressure history charts; called when the Pressure tab opens.
+    pub fn load_pressure(&mut self) -> Task<Message> {
+        self.pressure.load(&self.client).map(Message::Pressure)
+    }
+
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
+        match message {
+            Message::Pillar(event) => self.on_pillar(event, ctx),
+            Message::Seeded { kind, key, result } => {
+                self.on_seeded(kind, &key, result, &ctx.clock);
+                Task::none()
+            }
+            Message::ToggleCores => {
+                self.cores_open = !self.cores_open;
+                Task::none()
+            }
+            Message::OpenUrl(url) => {
+                if temperatures::is_openable(&url) {
+                    if let Err(error) = open::that_detached(&url) {
+                        tracing::warn!(%error, "could not open the link");
+                    }
+                }
+                Task::none()
+            }
+            Message::Pressure(message) => self
+                .pressure
+                .update(message, &self.client, &ctx.clock)
+                .map(Message::Pressure),
+        }
+    }
+
+    fn on_pillar(&mut self, event: PillarEvent, ctx: &AppCtx) -> Task<Message> {
+        if self.subscription != Some(event.subscription) {
+            return Task::none();
+        }
+        match StreamMessage::parse(&event.data) {
+            StreamMessage::Snapshot(snapshot) => self.ingest(snapshot, ctx),
+            StreamMessage::Degraded(reason) => {
+                self.snapshot = None;
+                self.feed = Feed::Degraded(reason);
+                Task::none()
+            }
+            StreamMessage::Error(failure) => {
+                self.fail(failure);
+                Task::none()
+            }
+            StreamMessage::Ignored => Task::none(),
+        }
+    }
+
+    fn fail(&mut self, failure: Failure) {
+        self.snapshot = None;
+        self.feed = match failure {
+            Failure::Unavailable(reason) => Feed::Degraded(reason),
+            Failure::Failed(message) => Feed::Failed(message),
+        };
+    }
+
+    fn ingest(&mut self, snapshot: Box<ResourceSnapshot>, ctx: &AppCtx) -> Task<Message> {
+        let clock = ctx.clock;
+        let disk = ctx.ui.overview_disk.as_deref();
+        for ring in &mut self.rings {
+            let reading = Reading::of(ring.kind(), &snapshot, disk);
+            ring.observe(reading, snapshot.ts_unix_ms, &clock);
+        }
+        self.heat
+            .set(&heatmap::loads(&snapshot.cpu.per_core_pct), &clock);
+        self.pressure.observe(snapshot.pressure.as_ref(), &clock);
+        self.received_ms = Some(now_ms());
+        self.feed = Feed::Live;
+        self.snapshot = Some(snapshot);
+        self.seed_requests()
+    }
+
+    /// History requests for rings whose series has not been fetched yet.
+    fn seed_requests(&mut self) -> Task<Message> {
+        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        let window = TimeRange::new(now - buffer::WINDOW_MS, now);
+        let mut tasks = Vec::new();
+        for ring in &mut self.rings {
+            let Some(key) = ring.take_seed_request() else {
+                continue;
+            };
+            let kind = ring.kind();
+            let request = key.clone();
+            tasks.push(Task::perform(
+                self.client.clone().history(request, window, 300),
+                move |result| Message::Seeded {
+                    kind,
+                    key: key.clone(),
+                    result,
+                },
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    fn on_seeded(
+        &mut self,
+        kind: RingKind,
+        key: &SeriesKey,
+        result: Result<SeriesHistory, Failure>,
+        clock: &MotionClock,
+    ) {
+        // A failed history request leaves the sparkline live-only.
+        let Ok(history) = result else { return };
+        let memory_total = self
+            .snapshot()
+            .map_or(0, |snapshot| snapshot.memory.total_bytes);
+        let points: Vec<(i64, f32)> = history
+            .points
+            .iter()
+            .filter_map(|point| {
+                let value = match kind {
+                    RingKind::Memory if memory_total > 0 => {
+                        point.value / memory_total as f64 * 100.0
+                    }
+                    RingKind::Memory => return None,
+                    _ => point.value,
+                };
+                value
+                    .is_finite()
+                    .then(|| (point.ts_unix_ms, value.clamp(0.0, 100.0) as f32))
+            })
+            .collect();
+        if let Some(ring) = self.rings.iter_mut().find(|ring| ring.kind() == kind) {
+            ring.apply_seed(key, &points, clock);
+        }
+    }
+
+    pub fn is_animating(&self, clock: &MotionClock) -> bool {
+        self.rings.iter().any(|ring| ring.is_animating(clock))
+            || self.heat.is_animating(clock)
+            || self.pressure.is_animating(clock)
+    }
+
+    pub fn overview<'a>(&'a self, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
+        if self.snapshot.is_none() {
+            return self.feed_empty_state("Live data", p);
+        }
+        let cards = self
+            .rings
+            .iter()
+            .filter(|ring| ring.visible())
+            .map(|ring| ring.view(p, clock));
+        let hud = Row::with_children(cards)
+            .spacing(GAUGE_SPACING)
+            .wrap()
+            .vertical_spacing(GAUGE_SPACING);
+        column![
+            hud,
+            heatmap::view(&self.heat, self.cores_open, Message::ToggleCores, p, clock),
+        ]
+        .spacing(16)
+        .into()
+    }
+
+    pub fn temperatures<'a>(&'a self, p: Palette) -> Element<'a, Message> {
+        match self.snapshot() {
+            Some(snapshot) => temperatures::view(
+                &snapshot.temperatures,
+                &snapshot.gpus,
+                &snapshot.capabilities,
+                Message::OpenUrl,
+                p,
+            ),
+            None => self.feed_empty_state("Capabilities", p),
+        }
+    }
+
+    pub fn pressure<'a>(&'a self, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
+        self.pressure.view(p, clock).map(Message::Pressure)
+    }
+
+    fn feed_empty_state<'a>(&self, what: &str, p: Palette) -> Element<'a, Message> {
+        match &self.feed {
+            Feed::Loading | Feed::Live => {
+                EmptyState::new(format!("Loading {}...", what.to_lowercase())).view(p)
+            }
+            Feed::Degraded(reason) | Feed::Failed(reason) => {
+                EmptyState::new(format!("{what} unavailable"))
+                    .description(reason.clone())
+                    .view(p)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::features::resources::live::metrics::tests::snapshot;
+
+    fn ctx() -> (tokio::runtime::Runtime, AppCtx) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = AppCtx::detached(runtime.handle().clone());
+        (runtime, ctx)
+    }
+
+    #[test]
+    fn a_snapshot_fills_the_gauges_and_requests_history_once() {
+        let (_rt, ctx) = ctx();
+        let mut state = State::new(&ctx);
+        state.subscription = Some(7);
+        let _ = state.ingest(Box::new(snapshot()), &ctx);
+        assert_eq!(state.feed, Feed::Live);
+        let cpu = state
+            .rings
+            .iter()
+            .find(|r| r.kind() == RingKind::Cpu)
+            .unwrap();
+        assert_eq!(cpu.value(), Some(10.0));
+        assert!(cpu.visible());
+        let gpu = state
+            .rings
+            .iter()
+            .find(|r| r.kind() == RingKind::Gpu)
+            .unwrap();
+        assert!(!gpu.visible());
+        assert!(state.received_ms().is_some());
+    }
+
+    #[test]
+    fn memory_history_is_converted_to_a_percentage() {
+        let (_rt, ctx) = ctx();
+        let clock = MotionClock::new(Instant::now(), true);
+        let mut state = State::new(&ctx);
+        state.subscription = Some(1);
+        let _ = state.ingest(Box::new(snapshot()), &ctx);
+        let key = SeriesKey::new(
+            uplink_proto::resources::ResourceMetric::MemoryUsedBytes,
+            None,
+        );
+        let history = SeriesHistory {
+            key: key.clone(),
+            points: vec![uplink_proto::query::SeriesPoint {
+                ts_unix_ms: -1000,
+                value: 500.0,
+            }],
+        };
+        state.on_seeded(RingKind::Memory, &key, Ok(history), &clock);
+        let memory = state
+            .rings
+            .iter()
+            .find(|r| r.kind() == RingKind::Memory)
+            .unwrap();
+        assert_eq!(memory.history(), vec![Some(50.0), Some(25.0)]);
+    }
+
+    #[test]
+    fn foreign_subscription_events_are_ignored() {
+        let (_rt, ctx) = ctx();
+        let mut state = State::new(&ctx);
+        state.subscription = Some(1);
+        let _ = state.on_pillar(
+            PillarEvent {
+                subscription: 2,
+                data: serde_json::json!({ "kind": "degraded", "reason": "x" }),
+            },
+            &ctx,
+        );
+        assert_eq!(state.feed, Feed::Loading);
+    }
+
+    #[test]
+    fn a_degraded_feed_drops_the_snapshot_instead_of_showing_stale_values() {
+        let (_rt, ctx) = ctx();
+        let mut state = State::new(&ctx);
+        state.subscription = Some(1);
+        let _ = state.ingest(Box::new(snapshot()), &ctx);
+        let _ = state.on_pillar(
+            PillarEvent {
+                subscription: 1,
+                data: serde_json::json!({ "kind": "degraded", "reason": "paused" }),
+            },
+            &ctx,
+        );
+        assert!(state.snapshot().is_none());
+        assert_eq!(state.feed, Feed::Degraded("paused".into()));
+    }
+}

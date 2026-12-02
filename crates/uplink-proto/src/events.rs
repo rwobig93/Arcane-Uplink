@@ -1,0 +1,971 @@
+//! `events` pillar: the unified event log - what changed on this machine
+//! (installs, first-seen network apps, devices, hardware, system files,
+//! agent versions), recorded once machine-wide with a per-kind enable flag
+//! and [`Criticality`].
+//!
+//! Read state is per user, never machine-wide: [`ReadCommand::UnreadCount`],
+//! [`EventListQuery::unread_only`], [`EventRecord::read`] and both mark
+//! commands always refer to the calling user, whom the agent identifies from
+//! the IPC peer's OS credentials. No message carries a user field, so a
+//! client cannot read or change another user's state. [`EventSettings`] are
+//! machine-wide.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use uplink_core::tier::PermissionTier;
+
+use crate::pillar::{PillarCommand, PillarTopic};
+use crate::query::{TimeRange, UnixMs, MAX_EVENTS_LIMIT};
+
+pub const PILLAR: &str = "events";
+
+/// Upper bound on ids in one [`ConfigureCommand::MarkRead`].
+pub const MAX_MARK_READ_IDS: usize = MAX_EVENTS_LIMIT as usize;
+
+/// Upper bound on entries in each [`SystemFileWatch`] list.
+pub const MAX_WATCH_PATHS: usize = 64;
+
+/// Upper bound on characters in one [`SystemFileWatch`] entry.
+pub const MAX_WATCH_PATH_CHARS: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    Read(ReadCommand),
+    Configure(ConfigureCommand),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadCommand {
+    /// Events newest first, with `read` filled in for the calling user.
+    List(EventListQuery),
+    /// Unread `Event`/`Alert` rows for the calling user.
+    UnreadCount,
+    Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConfigureCommand {
+    /// Marks these events read for the calling user only.
+    MarkRead { ids: Vec<i64> },
+    /// Marks every event with `id <= up_to_id` read for the calling user
+    /// only. The id is the newest one the user saw when they clicked, so
+    /// events appended after the click stay unread.
+    MarkAllRead { up_to_id: i64 },
+    /// Machine-wide; refused unless [`EventSettings::validate`] passes.
+    SetSettings(EventSettings),
+}
+
+impl ConfigureCommand {
+    /// Whether this command marks `record` read for the user who sends it.
+    pub fn marks_read(&self, record: &EventRecord) -> bool {
+        match self {
+            ConfigureCommand::MarkRead { ids } => ids.contains(&record.id),
+            ConfigureCommand::MarkAllRead { up_to_id } => record.id <= *up_to_id,
+            ConfigureCommand::SetSettings(_) => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Response {
+    Events(Vec<EventRecord>),
+    UnreadCount(u32),
+    Settings(EventSettings),
+    Ack,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Topic {
+    /// Every recorded event, plus [`Event::ReadStateChanged`] when the
+    /// subscriber's own user changes read state.
+    Stream,
+    /// The subscribing user's unread count: the current value on subscribe,
+    /// then each change.
+    UnreadCount,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Event {
+    Appended(EventRecord),
+    UnreadCount(u32),
+    /// The subscriber's user marked events read (possibly from another
+    /// session); listed rows' `read` flags may be stale.
+    ReadStateChanged,
+}
+
+/// [`ReadCommand::List`] filter. Empty `kinds` means every kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventListQuery {
+    pub range: TimeRange,
+    pub limit: u32,
+    #[serde(default)]
+    pub kinds: Vec<EventKind>,
+    #[serde(default)]
+    pub min_criticality: Option<Criticality>,
+    /// Only rows unread by the calling user (never `Log` rows).
+    #[serde(default)]
+    pub unread_only: bool,
+    /// Keyset paging: only rows with a smaller id.
+    #[serde(default)]
+    pub before_id: Option<i64>,
+}
+
+impl EventListQuery {
+    /// Every event in `range`, newest first, at most `limit` rows.
+    pub fn new(range: TimeRange, limit: u32) -> Self {
+        Self {
+            range,
+            limit,
+            kinds: Vec::new(),
+            min_criticality: None,
+            unread_only: false,
+            before_id: None,
+        }
+    }
+
+    /// `limit` clamped to `1..=MAX_EVENTS_LIMIT`.
+    pub fn effective_limit(&self) -> u32 {
+        self.limit.clamp(1, MAX_EVENTS_LIMIT)
+    }
+}
+
+/// What an event is about. Serialised as a stable string id (see
+/// [`EventKind::id`]) in every format, so it can key a JSON object and a
+/// store column alike; ids this build does not know decode as
+/// [`EventKind::Other`] instead of failing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EventKind {
+    NetworkFirstSeen,
+    InstallAdded,
+    InstallUpdated,
+    InstallRemoved,
+    InstallFailed,
+    AgentUpdateAvailable,
+    AgentVersionChanged,
+    SystemFileChanged,
+    DeviceAdded,
+    DeviceRemoved,
+    HardwareChanged(HardwareClass),
+    ReachabilityIncident,
+    AlertFired,
+    /// A kind from a newer agent or source, carried by its raw id.
+    Other(String),
+}
+
+/// Hardware class of an [`EventKind::HardwareChanged`] event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum HardwareClass {
+    Gpu,
+    Disk,
+    Nic,
+    Monitor,
+    Ram,
+}
+
+impl HardwareClass {
+    pub const ALL: [HardwareClass; 5] = [
+        HardwareClass::Gpu,
+        HardwareClass::Disk,
+        HardwareClass::Nic,
+        HardwareClass::Monitor,
+        HardwareClass::Ram,
+    ];
+
+    /// Stable lowercase id, the suffix of `hardware_changed.<class>`.
+    pub fn id(self) -> &'static str {
+        match self {
+            HardwareClass::Gpu => "gpu",
+            HardwareClass::Disk => "disk",
+            HardwareClass::Nic => "nic",
+            HardwareClass::Monitor => "monitor",
+            HardwareClass::Ram => "ram",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|class| class.id() == id)
+    }
+}
+
+const HARDWARE_CHANGED_PREFIX: &str = "hardware_changed.";
+
+impl EventKind {
+    /// Every kind this build defines (each hardware class separately), in
+    /// declaration order. Excludes [`EventKind::Other`].
+    pub fn known() -> Vec<EventKind> {
+        let mut kinds = vec![
+            EventKind::NetworkFirstSeen,
+            EventKind::InstallAdded,
+            EventKind::InstallUpdated,
+            EventKind::InstallRemoved,
+            EventKind::InstallFailed,
+            EventKind::AgentUpdateAvailable,
+            EventKind::AgentVersionChanged,
+            EventKind::SystemFileChanged,
+            EventKind::DeviceAdded,
+            EventKind::DeviceRemoved,
+        ];
+        kinds.extend(HardwareClass::ALL.map(EventKind::HardwareChanged));
+        kinds.extend([EventKind::ReachabilityIncident, EventKind::AlertFired]);
+        kinds
+    }
+
+    /// Stable wire and storage id. Never rename an existing id.
+    pub fn id(&self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            EventKind::NetworkFirstSeen => "network_first_seen",
+            EventKind::InstallAdded => "install_added",
+            EventKind::InstallUpdated => "install_updated",
+            EventKind::InstallRemoved => "install_removed",
+            EventKind::InstallFailed => "install_failed",
+            EventKind::AgentUpdateAvailable => "agent_update_available",
+            EventKind::AgentVersionChanged => "agent_version_changed",
+            EventKind::SystemFileChanged => "system_file_changed",
+            EventKind::DeviceAdded => "device_added",
+            EventKind::DeviceRemoved => "device_removed",
+            EventKind::HardwareChanged(class) => {
+                return Cow::Owned(format!("{HARDWARE_CHANGED_PREFIX}{}", class.id()))
+            }
+            EventKind::ReachabilityIncident => "reachability_incident",
+            EventKind::AlertFired => "alert_fired",
+            EventKind::Other(id) => return Cow::Owned(id.clone()),
+        })
+    }
+
+    /// Inverse of [`EventKind::id`]; unknown ids become [`EventKind::Other`],
+    /// and an `Other` carrying a known id decodes as that known kind.
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "network_first_seen" => EventKind::NetworkFirstSeen,
+            "install_added" => EventKind::InstallAdded,
+            "install_updated" => EventKind::InstallUpdated,
+            "install_removed" => EventKind::InstallRemoved,
+            "install_failed" => EventKind::InstallFailed,
+            "agent_update_available" => EventKind::AgentUpdateAvailable,
+            "agent_version_changed" => EventKind::AgentVersionChanged,
+            "system_file_changed" => EventKind::SystemFileChanged,
+            "device_added" => EventKind::DeviceAdded,
+            "device_removed" => EventKind::DeviceRemoved,
+            "reachability_incident" => EventKind::ReachabilityIncident,
+            "alert_fired" => EventKind::AlertFired,
+            other => other
+                .strip_prefix(HARDWARE_CHANGED_PREFIX)
+                .and_then(HardwareClass::from_id)
+                .map(EventKind::HardwareChanged)
+                .unwrap_or_else(|| EventKind::Other(other.to_string())),
+        }
+    }
+}
+
+impl fmt::Display for EventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.id())
+    }
+}
+
+impl Serialize for EventKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.id())
+    }
+}
+
+impl<'de> Deserialize<'de> for EventKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let id = Cow::<'de, str>::deserialize(deserializer)?;
+        Ok(EventKind::from_id(&id))
+    }
+}
+
+/// How loudly an event is surfaced. Ordered `Log < Event < Alert`.
+///
+/// - `Log`: recorded only; never unread.
+/// - `Event`: recorded, counts as unread, desktop notification.
+/// - `Alert`: recorded, counts as unread, raised as a built-in alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Criticality {
+    Log,
+    Event,
+    Alert,
+}
+
+impl Criticality {
+    /// Whether rows of this criticality can be unread.
+    pub fn tracks_read_state(self) -> bool {
+        self >= Criticality::Event
+    }
+}
+
+/// One recorded event. `read` is computed for the calling user and is always
+/// `true` for `Log` rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventRecord {
+    pub id: i64,
+    pub ts_unix_ms: UnixMs,
+    pub kind: EventKind,
+    pub criticality: Criticality,
+    pub title: String,
+    pub summary: String,
+    pub details: Option<String>,
+    pub source_ref: Option<SourceRef>,
+    pub dedup_key: Option<String>,
+    pub read: bool,
+}
+
+/// The feature entity an event points at, so the UI can open it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SourceRef {
+    /// `installs::PackageKey` of the package.
+    InstallPackage {
+        key: String,
+    },
+    /// App identity id of a network app.
+    NetworkApp {
+        app_identity_id: String,
+    },
+    ReachabilityTarget {
+        target_id: String,
+    },
+    Alert {
+        alert_id: i64,
+    },
+    Device {
+        device_id: String,
+    },
+}
+
+/// Per-kind switch and criticality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct KindSetting {
+    pub enabled: bool,
+    pub criticality: Criticality,
+}
+
+impl KindSetting {
+    pub const fn new(enabled: bool, criticality: Criticality) -> Self {
+        Self {
+            enabled,
+            criticality,
+        }
+    }
+
+    /// The shipped default for `kind`. Reachability incidents and alert
+    /// firings are `Log` because the alerts engine already notifies for
+    /// them; device removal is `Log` because unplugging is routine. Kinds
+    /// this build does not know are enabled as `Event` so they stay visible.
+    pub fn default_for(kind: &EventKind) -> Self {
+        let criticality = match kind {
+            EventKind::DeviceRemoved | EventKind::ReachabilityIncident | EventKind::AlertFired => {
+                Criticality::Log
+            }
+            EventKind::NetworkFirstSeen
+            | EventKind::InstallAdded
+            | EventKind::InstallUpdated
+            | EventKind::InstallRemoved
+            | EventKind::InstallFailed
+            | EventKind::AgentUpdateAvailable
+            | EventKind::AgentVersionChanged
+            | EventKind::SystemFileChanged
+            | EventKind::DeviceAdded
+            | EventKind::HardwareChanged(_)
+            | EventKind::Other(_) => Criticality::Event,
+        };
+        Self::new(true, criticality)
+    }
+}
+
+/// Machine-wide event log settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EventSettings {
+    pub kinds: BTreeMap<EventKind, KindSetting>,
+    pub system_files: SystemFileWatch,
+}
+
+impl Default for EventSettings {
+    fn default() -> Self {
+        Self {
+            kinds: EventKind::known()
+                .into_iter()
+                .map(|kind| {
+                    let setting = KindSetting::default_for(&kind);
+                    (kind, setting)
+                })
+                .collect(),
+            system_files: SystemFileWatch::default(),
+        }
+    }
+}
+
+impl EventSettings {
+    /// The setting for `kind`, or its default when it has no entry.
+    pub fn effective(&self, kind: &EventKind) -> KindSetting {
+        self.kinds
+            .get(kind)
+            .copied()
+            .unwrap_or_else(|| KindSetting::default_for(kind))
+    }
+
+    /// Checks the user-supplied watch lists against this host's path style.
+    pub fn validate(&self) -> Result<(), EventSettingsError> {
+        self.validate_for(PathStyle::native())
+    }
+
+    /// [`Self::validate`] for an explicit path style.
+    pub fn validate_for(&self, style: PathStyle) -> Result<(), EventSettingsError> {
+        let lists = [
+            (WatchList::ExtraPaths, &self.system_files.extra_paths),
+            (WatchList::IgnorePaths, &self.system_files.ignore_paths),
+        ];
+        for (list, entries) in lists {
+            if entries.len() > MAX_WATCH_PATHS {
+                return Err(EventSettingsError::TooManyEntries {
+                    list,
+                    count: entries.len(),
+                });
+            }
+            for (index, entry) in entries.iter().enumerate() {
+                if let Some(problem) = PathProblem::of(entry, style) {
+                    return Err(EventSettingsError::InvalidEntry {
+                        list,
+                        index,
+                        problem,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// User-configurable system-file watch. Entries are absolute paths; whether
+/// they exist is not checked. Ignore entries match by path-component prefix
+/// or, when they contain `*` or `?`, as globs (still absolute).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SystemFileWatch {
+    pub extra_paths: Vec<String>,
+    pub ignore_paths: Vec<String>,
+}
+
+/// Which absolute-path form [`EventSettings::validate_for`] accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathStyle {
+    /// Drive letter (`C:\`, `C:/`) or UNC (`\\server\share`, `//server/share`).
+    Windows,
+    /// Leading `/`.
+    Unix,
+}
+
+impl PathStyle {
+    pub const fn native() -> Self {
+        if cfg!(windows) {
+            PathStyle::Windows
+        } else {
+            PathStyle::Unix
+        }
+    }
+
+    pub fn is_absolute(self, path: &str) -> bool {
+        match self {
+            PathStyle::Unix => path.starts_with('/'),
+            PathStyle::Windows => {
+                let bytes = path.as_bytes();
+                let is_separator = |byte: u8| byte == b'\\' || byte == b'/';
+                let drive = bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && is_separator(bytes[2]);
+                let unc = bytes.len() >= 3
+                    && is_separator(bytes[0])
+                    && bytes[1] == bytes[0]
+                    && !is_separator(bytes[2]);
+                drive || unc
+            }
+        }
+    }
+}
+
+/// One of the two [`SystemFileWatch`] lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchList {
+    ExtraPaths,
+    IgnorePaths,
+}
+
+impl fmt::Display for WatchList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            WatchList::ExtraPaths => "system_files.extra_paths",
+            WatchList::IgnorePaths => "system_files.ignore_paths",
+        })
+    }
+}
+
+/// Why a watch-list entry was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathProblem {
+    Empty,
+    TooLong,
+    ContainsNul,
+    NotAbsolute,
+}
+
+impl PathProblem {
+    fn of(entry: &str, style: PathStyle) -> Option<Self> {
+        if entry.is_empty() {
+            Some(PathProblem::Empty)
+        } else if entry.chars().count() > MAX_WATCH_PATH_CHARS {
+            Some(PathProblem::TooLong)
+        } else if entry.contains('\0') {
+            Some(PathProblem::ContainsNul)
+        } else if !style.is_absolute(entry) {
+            Some(PathProblem::NotAbsolute)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for PathProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PathProblem::Empty => f.write_str("is empty"),
+            PathProblem::TooLong => write!(f, "is longer than {MAX_WATCH_PATH_CHARS} characters"),
+            PathProblem::ContainsNul => f.write_str("contains a NUL character"),
+            PathProblem::NotAbsolute => f.write_str("is not an absolute path"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EventSettingsError {
+    #[error("{list} has {count} entries; at most {MAX_WATCH_PATHS} are allowed")]
+    TooManyEntries { list: WatchList, count: usize },
+    #[error("{list} entry {index} {problem}")]
+    InvalidEntry {
+        list: WatchList,
+        index: usize,
+        problem: PathProblem,
+    },
+}
+
+impl PillarCommand for Command {
+    const PILLAR: &'static str = PILLAR;
+    type Response = Response;
+
+    fn tier(&self) -> PermissionTier {
+        match self {
+            Command::Read(_) => PermissionTier::Read,
+            Command::Configure(_) => PermissionTier::Configure,
+        }
+    }
+}
+
+impl PillarTopic for Topic {
+    const PILLAR: &'static str = PILLAR;
+    type Event = Event;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::envelope::Request;
+    use crate::query::test_support::assert_round_trip;
+
+    fn record(id: i64, kind: EventKind) -> EventRecord {
+        EventRecord {
+            id,
+            ts_unix_ms: 1_700_000_000_000,
+            kind,
+            criticality: Criticality::Event,
+            title: "Installed".into(),
+            summary: "Test App 1.0".into(),
+            details: Some("from msi".into()),
+            source_ref: Some(SourceRef::InstallPackage {
+                key: "msi:abc".into(),
+            }),
+            dedup_key: Some("install:msi:abc:1.0".into()),
+            read: false,
+        }
+    }
+
+    fn every_kind() -> Vec<EventKind> {
+        let mut kinds = EventKind::known();
+        kinds.push(EventKind::Other("usb_storage_mounted".into()));
+        kinds
+    }
+
+    #[test]
+    fn every_kind_round_trips_through_messagepack_and_json() {
+        for kind in every_kind() {
+            assert_round_trip(&kind);
+            let json = serde_json::to_string(&kind).expect("json encode");
+            assert_eq!(json, format!("\"{}\"", kind.id()));
+            let back: EventKind = serde_json::from_str(&json).expect("json decode");
+            assert_eq!(back, kind);
+        }
+    }
+
+    #[test]
+    fn kind_ids_are_stable() {
+        let expected = [
+            (EventKind::NetworkFirstSeen, "network_first_seen"),
+            (EventKind::InstallAdded, "install_added"),
+            (EventKind::InstallUpdated, "install_updated"),
+            (EventKind::InstallRemoved, "install_removed"),
+            (EventKind::InstallFailed, "install_failed"),
+            (EventKind::AgentUpdateAvailable, "agent_update_available"),
+            (EventKind::AgentVersionChanged, "agent_version_changed"),
+            (EventKind::SystemFileChanged, "system_file_changed"),
+            (EventKind::DeviceAdded, "device_added"),
+            (EventKind::DeviceRemoved, "device_removed"),
+            (
+                EventKind::HardwareChanged(HardwareClass::Gpu),
+                "hardware_changed.gpu",
+            ),
+            (
+                EventKind::HardwareChanged(HardwareClass::Disk),
+                "hardware_changed.disk",
+            ),
+            (
+                EventKind::HardwareChanged(HardwareClass::Nic),
+                "hardware_changed.nic",
+            ),
+            (
+                EventKind::HardwareChanged(HardwareClass::Monitor),
+                "hardware_changed.monitor",
+            ),
+            (
+                EventKind::HardwareChanged(HardwareClass::Ram),
+                "hardware_changed.ram",
+            ),
+            (EventKind::ReachabilityIncident, "reachability_incident"),
+            (EventKind::AlertFired, "alert_fired"),
+            (EventKind::Other("custom".into()), "custom"),
+        ];
+        assert_eq!(expected.len(), every_kind().len());
+        for (kind, id) in expected {
+            assert_eq!(kind.id(), id);
+            assert_eq!(EventKind::from_id(id), kind);
+        }
+        assert_eq!(
+            EventKind::from_id("hardware_changed.fpga"),
+            EventKind::Other("hardware_changed.fpga".into())
+        );
+        assert_eq!(
+            EventKind::from_id(&EventKind::Other("device_added".into()).id()),
+            EventKind::DeviceAdded
+        );
+    }
+
+    #[test]
+    fn default_table_matches_the_documented_kinds() {
+        let settings = EventSettings::default();
+        let log = [
+            EventKind::DeviceRemoved,
+            EventKind::ReachabilityIncident,
+            EventKind::AlertFired,
+        ];
+        assert_eq!(settings.kinds.len(), EventKind::known().len());
+        for kind in EventKind::known() {
+            let expected = if log.contains(&kind) {
+                Criticality::Log
+            } else {
+                Criticality::Event
+            };
+            assert_eq!(
+                settings.kinds.get(&kind),
+                Some(&KindSetting::new(true, expected)),
+                "{kind}"
+            );
+        }
+        assert_eq!(settings.system_files, SystemFileWatch::default());
+    }
+
+    #[test]
+    fn effective_falls_back_to_the_default_for_a_missing_key() {
+        let mut settings = EventSettings::default();
+        settings.kinds.clear();
+        settings.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(false, Criticality::Alert),
+        );
+
+        assert_eq!(
+            settings.effective(&EventKind::InstallAdded),
+            KindSetting::new(false, Criticality::Alert)
+        );
+        assert_eq!(
+            settings.effective(&EventKind::AlertFired),
+            KindSetting::new(true, Criticality::Log)
+        );
+        assert_eq!(
+            settings.effective(&EventKind::Other("from_the_future".into())),
+            KindSetting::new(true, Criticality::Event)
+        );
+    }
+
+    #[test]
+    fn settings_decode_missing_fields_as_defaults() {
+        let settings: EventSettings = serde_json::from_str("{}").expect("empty object");
+        assert_eq!(settings, EventSettings::default());
+        let settings: EventSettings = serde_json::from_str(
+            r#"{"kinds":{"device_added":{"enabled":false,"criticality":"Log"}}}"#,
+        )
+        .expect("kinds only");
+        assert_eq!(
+            settings.effective(&EventKind::DeviceAdded),
+            KindSetting::new(false, Criticality::Log)
+        );
+        assert_eq!(settings.system_files, SystemFileWatch::default());
+    }
+
+    #[test]
+    fn settings_round_trip_through_messagepack_and_json() {
+        let mut settings = EventSettings::default();
+        settings.kinds.insert(
+            EventKind::HardwareChanged(HardwareClass::Monitor),
+            KindSetting::new(false, Criticality::Alert),
+        );
+        settings.kinds.insert(
+            EventKind::Other("x".into()),
+            KindSetting::new(true, Criticality::Log),
+        );
+        settings.system_files.extra_paths.push("/etc/hosts".into());
+        settings.system_files.ignore_paths.push("/etc/*.bak".into());
+        assert_round_trip(&settings);
+        let json = serde_json::to_string(&settings).expect("json encode");
+        assert!(json.contains("\"hardware_changed.monitor\":"));
+        let back: EventSettings = serde_json::from_str(&json).expect("json decode");
+        assert_eq!(back, settings);
+    }
+
+    #[test]
+    fn validate_accepts_absolute_paths_and_globs() {
+        let mut settings = EventSettings::default();
+        settings.system_files.extra_paths = vec![r"C:\Windows\System32\drivers\etc\hosts".into()];
+        settings.system_files.ignore_paths =
+            vec![r"\\server\share\*.tmp".into(), "C:/Temp/?.log".into()];
+        assert_eq!(settings.validate_for(PathStyle::Windows), Ok(()));
+
+        settings.system_files.extra_paths = vec!["/etc/hosts".into()];
+        settings.system_files.ignore_paths = vec!["/etc/*.bak".into(), "/var/cache".into()];
+        assert_eq!(settings.validate_for(PathStyle::Unix), Ok(()));
+        assert_eq!(EventSettings::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_each_path_rule() {
+        let cases = [
+            (PathStyle::Unix, String::new(), PathProblem::Empty),
+            (
+                PathStyle::Unix,
+                format!("/{}", "a".repeat(MAX_WATCH_PATH_CHARS)),
+                PathProblem::TooLong,
+            ),
+            (
+                PathStyle::Unix,
+                "/etc/\0hosts".into(),
+                PathProblem::ContainsNul,
+            ),
+            (
+                PathStyle::Unix,
+                "etc/hosts".into(),
+                PathProblem::NotAbsolute,
+            ),
+            (PathStyle::Unix, "*.bak".into(), PathProblem::NotAbsolute),
+            (
+                PathStyle::Unix,
+                r"C:\Windows".into(),
+                PathProblem::NotAbsolute,
+            ),
+            (
+                PathStyle::Windows,
+                "/etc/hosts".into(),
+                PathProblem::NotAbsolute,
+            ),
+            (
+                PathStyle::Windows,
+                r"C:Windows".into(),
+                PathProblem::NotAbsolute,
+            ),
+            (
+                PathStyle::Windows,
+                r"Windows\System32".into(),
+                PathProblem::NotAbsolute,
+            ),
+            (
+                PathStyle::Windows,
+                r"\Windows".into(),
+                PathProblem::NotAbsolute,
+            ),
+            (
+                PathStyle::Windows,
+                r"\\\share".into(),
+                PathProblem::NotAbsolute,
+            ),
+        ];
+        for (style, entry, problem) in cases {
+            for list in [WatchList::ExtraPaths, WatchList::IgnorePaths] {
+                let mut settings = EventSettings::default();
+                let target = match list {
+                    WatchList::ExtraPaths => &mut settings.system_files.extra_paths,
+                    WatchList::IgnorePaths => &mut settings.system_files.ignore_paths,
+                };
+                *target = vec![if style == PathStyle::Unix {
+                    "/ok".into()
+                } else {
+                    r"C:\ok".into()
+                }];
+                target.push(entry.clone());
+                assert_eq!(
+                    settings.validate_for(style),
+                    Err(EventSettingsError::InvalidEntry {
+                        list,
+                        index: 1,
+                        problem
+                    }),
+                    "{style:?} {entry:?}"
+                );
+            }
+        }
+        let exactly_max = format!("/{}", "a".repeat(MAX_WATCH_PATH_CHARS - 1));
+        let mut settings = EventSettings::default();
+        settings.system_files.extra_paths = vec![exactly_max];
+        assert_eq!(settings.validate_for(PathStyle::Unix), Ok(()));
+    }
+
+    #[test]
+    fn validate_enforces_the_entry_count_limit() {
+        let mut settings = EventSettings::default();
+        settings.system_files.ignore_paths = vec!["/tmp".to_string(); MAX_WATCH_PATHS];
+        assert_eq!(settings.validate_for(PathStyle::Unix), Ok(()));
+        settings.system_files.ignore_paths.push("/tmp".into());
+        assert_eq!(
+            settings.validate_for(PathStyle::Unix),
+            Err(EventSettingsError::TooManyEntries {
+                list: WatchList::IgnorePaths,
+                count: MAX_WATCH_PATHS + 1
+            })
+        );
+        let mut settings = EventSettings::default();
+        settings.system_files.extra_paths = vec!["/tmp".to_string(); MAX_WATCH_PATHS + 1];
+        assert!(matches!(
+            settings.validate_for(PathStyle::Unix),
+            Err(EventSettingsError::TooManyEntries {
+                list: WatchList::ExtraPaths,
+                ..
+            })
+        ));
+    }
+
+    /// The UI sends the newest id it has shown; an event appended after the
+    /// click has a larger id and so stays unread.
+    #[test]
+    fn mark_all_read_covers_only_ids_up_to_the_clicked_watermark() {
+        let click = ConfigureCommand::MarkAllRead { up_to_id: 10 };
+        assert!(click.marks_read(&record(9, EventKind::InstallAdded)));
+        assert!(click.marks_read(&record(10, EventKind::InstallAdded)));
+        assert!(!click.marks_read(&record(11, EventKind::InstallAdded)));
+
+        let single = ConfigureCommand::MarkRead { ids: vec![3, 7] };
+        assert!(single.marks_read(&record(7, EventKind::DeviceAdded)));
+        assert!(!single.marks_read(&record(8, EventKind::DeviceAdded)));
+        assert!(!ConfigureCommand::SetSettings(EventSettings::default())
+            .marks_read(&record(1, EventKind::DeviceAdded)));
+    }
+
+    #[test]
+    fn criticality_orders_and_tracks_read_state() {
+        assert!(Criticality::Log < Criticality::Event);
+        assert!(Criticality::Event < Criticality::Alert);
+        assert!(!Criticality::Log.tracks_read_state());
+        assert!(Criticality::Event.tracks_read_state());
+        assert!(Criticality::Alert.tracks_read_state());
+    }
+
+    #[test]
+    fn tier_is_derived_from_the_namespace() {
+        let read = Request::from_command(&Command::Read(ReadCommand::UnreadCount)).unwrap();
+        assert_eq!(read.tier, PermissionTier::Read);
+        assert_eq!(read.pillar, PILLAR);
+        let configure = Request::from_command(&Command::Configure(ConfigureCommand::MarkAllRead {
+            up_to_id: 1,
+        }))
+        .unwrap();
+        assert_eq!(configure.tier, PermissionTier::Configure);
+    }
+
+    #[test]
+    fn messages_round_trip() {
+        let mut query = EventListQuery::new(TimeRange::new(0, 10), 50);
+        query.kinds = vec![
+            EventKind::HardwareChanged(HardwareClass::Ram),
+            EventKind::Other("x".into()),
+        ];
+        query.min_criticality = Some(Criticality::Event);
+        query.unread_only = true;
+        query.before_id = Some(99);
+        for command in [
+            Command::Read(ReadCommand::List(query)),
+            Command::Read(ReadCommand::UnreadCount),
+            Command::Read(ReadCommand::Settings),
+            Command::Configure(ConfigureCommand::MarkRead { ids: vec![1, 2] }),
+            Command::Configure(ConfigureCommand::MarkAllRead { up_to_id: 42 }),
+            Command::Configure(ConfigureCommand::SetSettings(EventSettings::default())),
+        ] {
+            assert_round_trip(&command);
+        }
+        let refs = [
+            SourceRef::InstallPackage { key: "k".into() },
+            SourceRef::NetworkApp {
+                app_identity_id: "app".into(),
+            },
+            SourceRef::ReachabilityTarget {
+                target_id: "t".into(),
+            },
+            SourceRef::Alert { alert_id: 5 },
+            SourceRef::Device {
+                device_id: "usb:1".into(),
+            },
+        ];
+        let records: Vec<_> = every_kind()
+            .into_iter()
+            .zip(refs.into_iter().cycle())
+            .enumerate()
+            .map(|(id, (kind, source_ref))| EventRecord {
+                source_ref: Some(source_ref),
+                ..record(id as i64, kind)
+            })
+            .collect();
+        for response in [
+            Response::Events(records.clone()),
+            Response::UnreadCount(3),
+            Response::Settings(EventSettings::default()),
+            Response::Ack,
+        ] {
+            assert_round_trip(&response);
+        }
+        let json = serde_json::to_string(&records).expect("json encode");
+        let back: Vec<EventRecord> = serde_json::from_str(&json).expect("json decode");
+        assert_eq!(back, records);
+        assert_round_trip(&Topic::Stream);
+        assert_round_trip(&Topic::UnreadCount);
+        assert_round_trip(&Event::Appended(records[0].clone()));
+        assert_round_trip(&Event::UnreadCount(0));
+        assert_round_trip(&Event::ReadStateChanged);
+    }
+
+    #[test]
+    fn list_limit_is_clamped() {
+        let range = TimeRange::new(0, 1);
+        assert_eq!(EventListQuery::new(range, 0).effective_limit(), 1);
+        assert_eq!(
+            EventListQuery::new(range, u32::MAX).effective_limit(),
+            MAX_EVENTS_LIMIT
+        );
+    }
+}

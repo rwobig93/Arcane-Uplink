@@ -17,7 +17,7 @@
 # Source and config the toolchain requires to be LF, pinned explicitly so a
 # clone with core.autocrlf=true still satisfies .rustfmt.toml's
 # newline_style = "Unix" (cargo fmt --check) and prettier's default endOfLine
-# lf (pnpm format:check) - both run by `cargo xtask lint`. text=auto alone
+# lf - both run by `cargo xtask lint`. text=auto alone
 # would check these out as CRLF on Windows.
 # Deliberately NOT listed: *.reg (Windows registry exports are CRLF by
 # convention), *.xml, *.txt and *.bin (binary-adjacent collector fixtures) -
@@ -61,6 +61,7 @@ packaging/linux/agent/debian/prerm text eol=lf
 .prettierignore text eol=lf
 .dockerignore text eol=lf
 LICENSE text eol=lf
+THIRD_PARTY_NOTICES text eol=lf
 Dockerfile text eol=lf
 packaging/linux/agent/debian/copyright text eol=lf
 

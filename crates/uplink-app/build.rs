@@ -1,0 +1,18 @@
+//! Embeds the Windows icon, version info and a DPI-aware manifest into `uplink-ui.exe`.
+
+fn main() {
+    println!("cargo:rerun-if-changed=resources");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon("resources/icon.ico")
+        .set_manifest_file("resources/uplink-ui.manifest")
+        .set("ProductName", "Arcane Uplink")
+        .set("FileDescription", "Arcane Uplink")
+        .set("OriginalFilename", "uplink-ui.exe");
+    if let Err(error) = res.compile() {
+        println!("cargo:warning=failed to embed Windows resources: {error}");
+        std::process::exit(1);
+    }
+}

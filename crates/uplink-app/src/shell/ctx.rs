@@ -1,0 +1,217 @@
+//! Contexts handed to features.
+//!
+//! [`AppCtx`] is the mutable side available to `update` and `subscription`; [`ViewCtx`] is a
+//! cheap read-only borrow built for each `view` call. Features never touch windows or the
+//! config file directly: they queue effects here and the shell applies them after the update.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use tokio::runtime::Handle;
+use uplink_host::ipc::HostHandle;
+use uplink_host::paths;
+use uplink_host::tray_settings::TraySettingsStore;
+use uplink_host::widgets::WidgetFeedHub;
+use uplink_proto::agent::AgentStatus;
+use uplink_proto::client::ConnectionStatus;
+
+use super::chrome::ChromeState;
+use super::degraded::DegradedMode;
+use super::pillar::PillarBus;
+use super::startup::StartupState;
+use super::theming::ThemeSource;
+use crate::config::{ConfigChanged, ConfigHandle, ConfigStore, ReducedMotion, UiConfig};
+use crate::features::Route;
+use crate::kit::toast::{ToastHost, ToastOptions};
+use crate::motion::{system_prefers_reduced_motion, MotionClock, MotionPreference};
+use crate::platform::{notifications, single_instance, tray};
+use crate::theme::{Palette, ThemeRuntime};
+use crate::widgets::WidgetsHandle;
+
+/// Footer and badge content the sidebar renders for features that own the data.
+#[derive(Debug, Clone, Default)]
+pub struct SidebarSlots {
+    /// Unread event count shown on the Events entry (0 hides the badge).
+    pub events_unread: u32,
+    /// One-line update status for the sidebar footer; `None` hides it.
+    pub update_label: Option<String>,
+}
+
+pub struct AppCtx {
+    pub host: Arc<HostHandle>,
+    pub runtime: Handle,
+    /// Persisted configuration. Change it through [`AppCtx::update_config`] so the shell reacts.
+    pub config: ConfigHandle,
+    /// Latest configuration, kept in sync with `config`.
+    pub ui: UiConfig,
+    pub theme: ThemeRuntime,
+    pub clock: MotionClock,
+    pub connection: ConnectionStatus,
+    pub agent: Option<AgentStatus>,
+    /// Whether pillar calls are currently served by the agent rather than the in-process fallback.
+    pub pillars_via_agent: bool,
+    pub route: Route,
+    pub toasts: ToastHost,
+    pub sidebar: SidebarSlots,
+    pub pillars: PillarBus,
+    /// Widget feed shared by every widget window; the shell routes its pillar events.
+    pub feed_hub: Arc<WidgetFeedHub>,
+    /// Widget manager (config, modes, visibility); the Widgets page manages widgets through it.
+    pub widgets: WidgetsHandle,
+    pub tray_settings: Option<Arc<TraySettingsStore>>,
+    pub main_visible: bool,
+    pub startup: StartupState,
+    pub chrome: ChromeState,
+    pub tray: tray::State,
+    pub notifications: notifications::State,
+    pub single_instance: single_instance::State,
+    pending_config: Option<ConfigChanged>,
+    pending_route: Option<Route>,
+}
+
+impl AppCtx {
+    /// Builds the context around an already started host. Must run inside the tokio runtime.
+    pub fn new(
+        host: Arc<HostHandle>,
+        runtime: Handle,
+        config: ConfigHandle,
+        themes: &ThemeSource,
+    ) -> Self {
+        let ui = config.get();
+        let now = Instant::now();
+        let mut clock = MotionClock::new(now, false);
+        let mut theme = ThemeRuntime::new(themes.registry(), &ui.theme_id, now);
+        apply_motion(&ui, &mut clock, &mut theme);
+        let feed_hub = Arc::new(WidgetFeedHub::new(host.clone(), runtime.clone()));
+        let widgets = WidgetsHandle::new(paths::app_config_dir(), Arc::clone(&feed_hub));
+        let tray_settings =
+            paths::app_config_dir().map(|dir| Arc::new(TraySettingsStore::in_dir(&dir)));
+        Self {
+            connection: host.connection_status(),
+            host,
+            runtime,
+            config,
+            ui,
+            theme,
+            clock,
+            agent: None,
+            pillars_via_agent: false,
+            route: Route::default(),
+            toasts: ToastHost::new(),
+            sidebar: SidebarSlots::default(),
+            pillars: PillarBus::new(),
+            feed_hub,
+            widgets,
+            tray_settings,
+            main_visible: false,
+            startup: StartupState::default(),
+            chrome: ChromeState::default(),
+            tray: tray::State::default(),
+            notifications: notifications::State::default(),
+            single_instance: single_instance::State::default(),
+            pending_config: None,
+            pending_route: None,
+        }
+    }
+
+    /// A context that talks to no real agent and keeps its configuration in a scratch
+    /// directory; for feature tests. Must run inside a tokio runtime.
+    pub fn detached(runtime: Handle) -> Self {
+        let _guard = runtime.enter();
+        let bridge = super::bridge::HostBridge::new();
+        let host = Arc::new(HostHandle::start(bridge.events));
+        let dir = std::env::temp_dir().join(format!("uplink-app-detached-{}", std::process::id()));
+        let config = ConfigHandle::with_store(
+            ConfigStore::new(dir.join(crate::config::FILE_NAME)),
+            std::time::Duration::from_millis(50),
+        );
+        let mut ctx = Self::new(host, runtime, config, &ThemeSource::detached());
+        ctx.widgets = WidgetsHandle::new(Some(dir), Arc::clone(&ctx.feed_hub));
+        ctx
+    }
+
+    /// Applies a configuration change and queues the shell's reaction to it.
+    pub fn update_config(&mut self, change: impl FnOnce(&mut UiConfig)) {
+        if let Some(changed) = self.config.update(change) {
+            self.ui = (*changed.0).clone();
+            self.pending_config = Some(changed);
+        }
+    }
+
+    /// Asks the shell to show `route`.
+    pub fn navigate(&mut self, route: Route) {
+        self.pending_route = Some(route);
+    }
+
+    pub fn toast(&mut self, options: ToastOptions) -> u64 {
+        self.toasts.push(options, &self.clock)
+    }
+
+    pub fn degraded(&self) -> DegradedMode {
+        DegradedMode::derive(&self.connection)
+    }
+
+    pub fn palette(&self) -> Palette {
+        self.theme.palette(self.clock.now())
+    }
+
+    pub fn take_config_change(&mut self) -> Option<ConfigChanged> {
+        self.pending_config.take()
+    }
+
+    pub fn take_route_request(&mut self) -> Option<Route> {
+        self.pending_route.take()
+    }
+
+    /// Re-resolves reduced motion from the setting and the OS preference.
+    pub fn refresh_motion(&mut self) {
+        apply_motion(&self.ui, &mut self.clock, &mut self.theme);
+    }
+}
+
+fn apply_motion(ui: &UiConfig, clock: &mut MotionClock, theme: &mut ThemeRuntime) {
+    let preference = match ui.reduced_motion {
+        ReducedMotion::Auto => MotionPreference::Auto,
+        ReducedMotion::Reduce => MotionPreference::Reduce,
+        ReducedMotion::Full => MotionPreference::Full,
+    };
+    let reduced = preference.resolve(system_prefers_reduced_motion());
+    clock.set_reduced(reduced);
+    theme.set_reduced_motion(reduced);
+}
+
+/// Read-only snapshot for one `view` call.
+pub struct ViewCtx<'a> {
+    pub palette: Palette,
+    pub clock: &'a MotionClock,
+    pub config: &'a UiConfig,
+    pub connection: &'a ConnectionStatus,
+    pub agent: Option<&'a AgentStatus>,
+    pub route: Route,
+    pub degraded: DegradedMode,
+    pub sidebar: &'a SidebarSlots,
+}
+
+impl<'a> ViewCtx<'a> {
+    pub fn new(ctx: &'a AppCtx) -> Self {
+        Self {
+            palette: ctx.palette(),
+            clock: &ctx.clock,
+            config: &ctx.ui,
+            connection: &ctx.connection,
+            agent: ctx.agent.as_ref(),
+            route: ctx.route,
+            degraded: ctx.degraded(),
+            sidebar: &ctx.sidebar,
+        }
+    }
+}
+
+impl std::fmt::Debug for AppCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppCtx")
+            .field("route", &self.route)
+            .field("connection", &self.connection)
+            .finish_non_exhaustive()
+    }
+}

@@ -1,0 +1,312 @@
+//! Updates: the sidebar footer, the Settings section and the allowed-hours form.
+//!
+//! The agent owns the whole update state machine (check, download, verify, install); this
+//! feature mirrors its `UpdateStatus` and sends `CheckNow`, `SetSettings` and `Install`.
+//! [`State::view`] is the sidebar footer, [`State::section_view`] the full Settings section and
+//! [`State::settings_view`] the form alone for the Settings screen to embed.
+
+mod client;
+mod footer;
+mod section;
+pub mod validation;
+
+use std::time::{Duration, Instant};
+
+use iced::futures::{stream, Stream, StreamExt};
+use iced::{Element, Subscription, Task};
+use uplink_proto::client::ConnectionStatus;
+use uplink_proto::updates::{UpdateSettings, UpdateStatus};
+
+use self::client::{Failure, StreamMessage, UpdatesClient};
+pub use self::footer::FooterState;
+use crate::format::quiet_hours::{minutes_to_time_input, time_input_to_minutes};
+use crate::motion::frames;
+use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::pillar::PillarEvent;
+
+const OWNER: &str = "updates";
+/// One sweep of the download progress bar.
+const SWEEP_PERIOD: Duration = Duration::from_millis(1600);
+
+#[derive(Debug)]
+pub struct State {
+    client: UpdatesClient,
+    status: Option<UpdateStatus>,
+    settings: Option<UpdateSettings>,
+    /// Why the agent cannot serve updates right now; `None` while it can.
+    unavailable: Option<String>,
+    subscription: Option<u64>,
+    check_pending: bool,
+    install_pending: bool,
+    save_pending: bool,
+    check_error: Option<String>,
+    install_error: Option<String>,
+    save_error: Option<String>,
+    start_edit: Option<String>,
+    end_edit: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// The agent connection came up (`true`) or went away.
+    Connection(bool),
+    Pillar(PillarEvent),
+    Frame(Instant),
+    StatusLoaded(Result<Box<UpdateStatus>, Failure>),
+    SettingsLoaded(Result<UpdateSettings, Failure>),
+    CheckNow,
+    Checked(Result<Box<UpdateStatus>, Failure>),
+    Install(String),
+    Installed(Result<Box<UpdateStatus>, Failure>),
+    SetCheckEnabled(bool),
+    SetAutoUpdate(bool),
+    StartEdited(String),
+    EndEdited(String),
+    SaveHours,
+    Saved(Result<UpdateSettings, Failure>),
+    OpenReleasePage(String),
+}
+
+impl State {
+    pub fn new(ctx: &AppCtx) -> Self {
+        Self {
+            client: UpdatesClient::new(ctx.host.clone()),
+            status: None,
+            settings: None,
+            unavailable: None,
+            subscription: None,
+            check_pending: false,
+            install_pending: false,
+            save_pending: false,
+            check_error: None,
+            install_error: None,
+            save_error: None,
+            start_edit: None,
+            end_edit: None,
+        }
+    }
+
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
+        let task = match message {
+            Message::Connection(true) => self.on_connected(ctx),
+            Message::Connection(false) => {
+                self.subscription = None;
+                self.unavailable = Some("the agent is not connected".into());
+                Task::none()
+            }
+            Message::Pillar(event) => {
+                self.on_pillar(&event);
+                Task::none()
+            }
+            Message::Frame(_) => Task::none(),
+            Message::StatusLoaded(result) => {
+                self.on_status(result);
+                Task::none()
+            }
+            Message::SettingsLoaded(result) => {
+                match result {
+                    Ok(settings) => {
+                        self.settings = Some(settings);
+                        self.unavailable = None;
+                    }
+                    Err(failure) => self.on_unavailable(&failure),
+                }
+                Task::none()
+            }
+            Message::CheckNow => {
+                self.check_pending = true;
+                self.check_error = None;
+                Task::perform(self.client.clone().check_now(), Message::Checked)
+            }
+            Message::Checked(result) => {
+                self.check_pending = false;
+                match result {
+                    Ok(status) => self.status = Some(*status),
+                    Err(failure) => self.check_error = Some(failure.message()),
+                }
+                Task::none()
+            }
+            Message::Install(version) => {
+                self.install_pending = true;
+                self.install_error = None;
+                Task::perform(self.client.clone().install(version), Message::Installed)
+            }
+            Message::Installed(result) => {
+                self.install_pending = false;
+                match result {
+                    Ok(status) => self.status = Some(*status),
+                    Err(failure) => self.install_error = Some(failure.message()),
+                }
+                Task::none()
+            }
+            Message::SetCheckEnabled(enabled) => self.save_with(|s| s.check_enabled = enabled),
+            Message::SetAutoUpdate(enabled) => self.save_with(|s| s.auto_update = enabled),
+            Message::StartEdited(value) => {
+                self.start_edit = Some(value);
+                Task::none()
+            }
+            Message::EndEdited(value) => {
+                self.end_edit = Some(value);
+                Task::none()
+            }
+            Message::SaveHours => self.save_hours(),
+            Message::Saved(result) => {
+                self.save_pending = false;
+                match result {
+                    Ok(settings) => {
+                        self.settings = Some(settings);
+                        self.start_edit = None;
+                        self.end_edit = None;
+                    }
+                    Err(failure) => self.save_error = Some(failure.message()),
+                }
+                Task::none()
+            }
+            Message::OpenReleasePage(url) => {
+                if let Err(error) = open::that_detached(&url) {
+                    tracing::warn!(%error, "could not open the release page");
+                }
+                Task::none()
+            }
+        };
+        ctx.sidebar.update_label = self.footer_state().label();
+        task
+    }
+
+    /// The sidebar footer; empty while there is nothing to update to.
+    pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        footer::view(self, ctx)
+    }
+
+    /// The full Settings > Updates section: version, last check, actions and the form.
+    pub fn section_view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        section::section(self, ctx)
+    }
+
+    /// Automatic-check and allowed-hours controls, without the surrounding panel.
+    pub fn settings_view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        section::form(self, ctx)
+    }
+
+    pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
+        let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
+        let sweeping =
+            matches!(self.footer_state(), FooterState::Downloading { .. }) && !ctx.clock.reduced();
+        Subscription::batch([
+            Subscription::run_with(connected, connection_changes),
+            ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
+            frames(sweeping).map(Message::Frame),
+        ])
+    }
+
+    /// What the footer shows for the latest agent status.
+    pub fn footer_state(&self) -> FooterState {
+        FooterState::from_status(self.status.as_ref())
+    }
+
+    fn on_connected(&mut self, ctx: &AppCtx) -> Task<Message> {
+        let _guard = ctx.runtime.enter();
+        if let Some(id) = self.subscription.take() {
+            self.client.unsubscribe(id);
+        }
+        self.subscription = self.client.subscribe(OWNER).ok();
+        Task::batch([
+            Task::perform(self.client.clone().status(), Message::StatusLoaded),
+            Task::perform(self.client.clone().settings(), Message::SettingsLoaded),
+        ])
+    }
+
+    fn on_pillar(&mut self, event: &PillarEvent) {
+        if self.subscription != Some(event.subscription) {
+            return;
+        }
+        match StreamMessage::parse(&event.data) {
+            StreamMessage::Status(status) => {
+                self.status = Some(*status);
+                self.unavailable = None;
+            }
+            StreamMessage::Degraded(reason) => self.unavailable = Some(reason),
+            StreamMessage::Ignored => {}
+        }
+    }
+
+    fn on_status(&mut self, result: Result<Box<UpdateStatus>, Failure>) {
+        match result {
+            Ok(status) => {
+                self.status = Some(*status);
+                self.unavailable = None;
+            }
+            Err(failure) => self.on_unavailable(&failure),
+        }
+    }
+
+    fn on_unavailable(&mut self, failure: &Failure) {
+        if let Failure::Unavailable(reason) = failure {
+            self.unavailable = Some(reason.clone());
+        }
+    }
+
+    fn save_with(&mut self, change: impl FnOnce(&mut UpdateSettings)) -> Task<Message> {
+        let Some(mut settings) = self.settings else {
+            return Task::none();
+        };
+        change(&mut settings);
+        self.save(settings)
+    }
+
+    fn save_hours(&mut self) -> Task<Message> {
+        let Some(mut settings) = self.settings else {
+            return Task::none();
+        };
+        let (start, end) = self.hours_text();
+        if !validation::validate_time_input(&start).valid
+            || !validation::validate_time_input(&end).valid
+        {
+            return Task::none();
+        }
+        settings.allowed_hours.start_minute_of_day = time_input_to_minutes(&start);
+        settings.allowed_hours.end_minute_of_day = time_input_to_minutes(&end);
+        self.save(settings)
+    }
+
+    fn save(&mut self, settings: UpdateSettings) -> Task<Message> {
+        self.save_pending = true;
+        self.save_error = None;
+        Task::perform(self.client.clone().set_settings(settings), Message::Saved)
+    }
+
+    /// Start and end text of the allowed-hours form: the user's edit, else the agent's value.
+    fn hours_text(&self) -> (String, String) {
+        let stored = |minute: fn(&UpdateSettings) -> u16| {
+            self.settings
+                .as_ref()
+                .map(|s| minutes_to_time_input(i32::from(minute(s))))
+                .unwrap_or_default()
+        };
+        (
+            self.start_edit
+                .clone()
+                .unwrap_or_else(|| stored(|s| s.allowed_hours.start_minute_of_day)),
+            self.end_edit
+                .clone()
+                .unwrap_or_else(|| stored(|s| s.allowed_hours.end_minute_of_day)),
+        )
+    }
+
+    /// Position of the download bar in 0..1: a repeating eased sweep, still under reduced motion.
+    fn sweep(&self, ctx: &ViewCtx) -> f32 {
+        let phase = crate::kit::spinner::loop_phase(ctx.clock, SWEEP_PERIOD);
+        phase * phase * (3.0 - 2.0 * phase)
+    }
+
+    fn install_in_progress(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|status| status.install.in_progress())
+    }
+}
+
+/// Emits the connection state once when the subscription starts and again whenever it flips.
+fn connection_changes(connected: &bool) -> impl Stream<Item = Message> + use<> {
+    stream::once(std::future::ready(Message::Connection(*connected))).chain(stream::pending())
+}

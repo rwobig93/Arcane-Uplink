@@ -36,13 +36,17 @@ use crate::alerts::local_clock::LocalClock;
 use crate::alerts::persistence::StoreAlertsPersistence;
 use crate::alerts::secrets::SecretStore;
 use crate::alerts::service::{AlertsHub, AlertsHubDeps, AlertsService};
+use crate::events::adapters_updates::AgentVersionEvents;
+use crate::events::sink::DEFAULT_EVENT_QUEUE;
+use crate::events::{EventSink, EventsHub, EventsHubDeps, EventsService};
 use crate::host::{AgentHostBuilder, RunningAgent};
 use crate::local_api::control::LocalApiControl;
 use crate::updates::{UpdatesDeps, UpdatesHub, UpdatesService};
 use enrich::EnrichmentAdapter;
 use maintenance::StoreMaintenance;
 use persistence::{
-    StoreFlowPersistence, StoreInstallsPersistence, StoreMetricSink, StoreProbePersistence,
+    StoreBaselineStore, StoreFlowPersistence, StoreInstallsPersistence, StoreMetricSink,
+    StoreProbePersistence,
 };
 use pillars::{PillarRegistrar, PillarStores};
 use settings::StoreSettingsStore;
@@ -102,7 +106,16 @@ impl Runtime {
         })
         .await
         .context("loading alert configuration")?;
+        let (events, event_drafts) = EventSink::channel(DEFAULT_EVENT_QUEUE);
+        let events_hub = EventsHub::load(EventsHubDeps::new(
+            self.store.events(),
+            self.settings.clone(),
+            hub.clone(),
+        ))
+        .await
+        .context("loading event settings")?;
         let (fan_in, alerts) = AlertFanIn::new(hub.clone(), mode, self.config.alert_queue_capacity);
+        let fan_in = fan_in.with_events(events.clone());
         let updates = UpdatesHub::load(
             UpdatesDeps::production(self.settings.clone(), self.clock.clone())
                 .context("wiring the updater")?,
@@ -112,6 +125,7 @@ impl Runtime {
             .privilege_mode(mode)
             .collector(Arc::new(fan_in))
             .pillar(AlertsService::new(hub))
+            .pillar(EventsService::new(events_hub.clone()))
             .pillar(UpdatesService::new(updates.clone()));
         let ctx = PillarBuildContext {
             privilege_mode: mode,
@@ -128,7 +142,12 @@ impl Runtime {
             )),
             probes: Arc::new(StoreProbePersistence::new(self.store.probes())),
         };
-        let (builder, backends) = PillarRegistrar::new(builder, ctx).register(factories, stores);
+        let (builder, backends) = PillarRegistrar::new(builder, ctx)
+            .with_host_changes(
+                Arc::new(StoreBaselineStore::new(self.store.device_baseline())),
+                events_hub.system_files(),
+            )
+            .register(factories, stores);
         // The local REST API reads through the very backends the dispatcher
         // serves - one read path, not two. It stays disabled unless the
         // persisted settings enable it *and* a strong token exists; a refusal
@@ -155,6 +174,11 @@ impl Runtime {
         let mut tasks = JoinSet::new();
         StoreMaintenance::new(self.store.clone(), self.maintenance_settings().await)
             .spawn(&mut tasks, self.shutdown.clone());
+        tasks.spawn(events_hub.clone().run(event_drafts, self.shutdown.clone()));
+        tasks.spawn(
+            AgentVersionEvents::new(self.settings.clone(), events.clone())
+                .run(updates.clone(), self.shutdown.clone()),
+        );
         tasks.spawn(
             self.clock
                 .clone()
@@ -173,6 +197,8 @@ impl Runtime {
             shutdown: self.shutdown,
             store: self.store,
             local_api,
+            events,
+            events_hub,
         })
     }
 
@@ -194,6 +220,8 @@ pub struct RunningRuntime {
     shutdown: CancellationToken,
     store: Arc<Store>,
     local_api: Arc<LocalApiService>,
+    events: EventSink,
+    events_hub: Arc<EventsHub>,
 }
 
 impl RunningRuntime {
@@ -209,6 +237,17 @@ impl RunningRuntime {
     /// its state. Exposes no way to read the token back.
     pub fn local_api(&self) -> &Arc<LocalApiService> {
         &self.local_api
+    }
+
+    /// A producer handle for the events pillar; clones share one queue.
+    pub fn event_sink(&self) -> EventSink {
+        self.events.clone()
+    }
+
+    /// The events hub, for sources that follow its settings (the system-file
+    /// watch list is `EventsHub::system_files`).
+    pub fn events_hub(&self) -> &Arc<EventsHub> {
+        &self.events_hub
     }
 
     pub async fn pause(&self) {

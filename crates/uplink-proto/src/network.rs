@@ -10,8 +10,6 @@
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 use uplink_core::tier::PermissionTier;
 
 use crate::pillar::{PillarCommand, PillarTopic};
@@ -31,16 +29,12 @@ pub const MIN_LIVE_IDLE_PRUNE_SECS: u32 = 5;
 pub const MAX_LIVE_IDLE_PRUNE_SECS: u32 = 300;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub enum Command {
     Read(ReadCommand),
     Configure(ConfigureCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub enum ReadCommand {
     /// Latest [`LiveView`].
     Live,
@@ -59,15 +53,11 @@ pub enum ReadCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub enum ConfigureCommand {
     SetSettings(NetworkSettings),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub enum Response {
     Live(LiveView),
     Flows(Vec<FlowRollup>),
@@ -78,8 +68,6 @@ pub enum Response {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub enum Topic {
     /// Periodic [`LiveView`] pushes.
     Live { interval_ms: u32 },
@@ -89,8 +77,6 @@ pub enum Topic {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub enum Event {
     Live(LiveView),
     Activity(ActivityEvent),
@@ -98,8 +84,6 @@ pub enum Event {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub enum Transport {
     Tcp,
     Udp,
@@ -115,8 +99,6 @@ impl Transport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub enum Direction {
     Outbound,
     Inbound,
@@ -124,8 +106,6 @@ pub enum Direction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub enum CollectionMode {
     /// ETW (Windows) / eBPF (Linux): all processes, byte counts.
     Full,
@@ -137,8 +117,6 @@ pub enum CollectionMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub struct NetworkCapabilities {
     pub mode: CollectionMode,
     pub byte_counts_available: bool,
@@ -167,8 +145,6 @@ impl NetworkCapabilities {
 
 /// App attribution carried on every flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub struct AppRef {
     pub app_identity_id: String,
     pub display_name: String,
@@ -181,8 +157,6 @@ pub struct AppRef {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub enum HostSource {
     /// Observed DNS answer (ETW DNS-Client / resolved varlink / port 53).
     DnsObserved,
@@ -200,8 +174,6 @@ pub enum HostSource {
 /// `None`, never `0.0` - `(0, 0)` is a real place in the Gulf of Guinea, so
 /// zero-filling would draw a false arc on the map.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 #[serde(default)]
 pub struct EndpointGeo {
     pub lat: Option<f64>,
@@ -234,8 +206,6 @@ impl EndpointGeo {
 
 /// Autonomous system owning a remote endpoint's address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub struct EndpointAsn {
     pub number: u32,
     pub org: Option<String>,
@@ -253,10 +223,7 @@ impl EndpointAsn {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub struct RemoteEndpoint {
-    #[cfg_attr(feature = "ts-export", ts(type = "string"))]
     pub ip: IpAddr,
     pub port: u16,
     pub host: Option<String>,
@@ -299,8 +266,6 @@ impl RemoteEndpoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub struct FlowStat {
     pub app: AppRef,
     pub transport: Transport,
@@ -324,8 +289,6 @@ pub struct FlowStat {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub struct AppTraffic {
     pub app: AppRef,
     pub tx_bps: Option<f64>,
@@ -336,8 +299,6 @@ pub struct AppTraffic {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub struct LiveView {
     pub ts_unix_ms: UnixMs,
     pub window_ms: u32,
@@ -348,8 +309,6 @@ pub struct LiveView {
 
 /// One persisted 1-minute bucket row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub struct FlowRollup {
     pub bucket_start_unix_ms: UnixMs,
     pub app_identity_id: String,
@@ -361,8 +320,6 @@ pub struct FlowRollup {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub struct TrafficHistory {
     pub app_identity_id: Option<String>,
     pub tx_bps: Vec<SeriesPoint>,
@@ -370,8 +327,6 @@ pub struct TrafficHistory {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub enum ActivityEvent {
     /// First connection ever observed for this app identity.
     NewAppConnection {
@@ -405,16 +360,12 @@ impl ActivityEvent {
 
 /// Payload-free discriminant of [`ActivityEvent`], used by alert rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub enum ActivityKind {
     NewAppConnection,
     BandwidthThresholdCrossed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 pub struct BandwidthThreshold {
     /// `None` applies to every app individually.
     pub app_identity_id: Option<String>,
@@ -423,8 +374,6 @@ pub struct BandwidthThreshold {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "network/"))]
 #[serde(default)]
 pub struct NetworkSettings {
     pub live_interval_ms: u32,

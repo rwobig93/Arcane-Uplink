@@ -88,9 +88,19 @@ ci_collect_one() {
 	ci_log "collected ${matches[0]} -> $dest"
 }
 
+# Runs `cargo xtask <args>`, or the prebuilt binary in $XTASK_BIN when set.
+ci_xtask() {
+	if [[ -n "${XTASK_BIN:-}" ]]; then
+		"$XTASK_BIN" "$@"
+	else
+		cargo xtask "$@"
+	fi
+}
+
 # Tripwire for every job except release:sign: the updater signing key must be
 # scoped to the release-signing environment (packaging/updater/README.md), so
-# it is never visible here. Fails without printing the value.
+# it is never visible here. Fails without printing the value. The TAURI_*
+# names are historical; they hold the minisign key used by xtask.
 ci_assert_no_signing_key() {
 	local name
 	for name in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
@@ -102,10 +112,5 @@ ci_assert_no_signing_key() {
 # before_script for every Linux job in the ui-build image. Runs in the job's
 # own shell, so it deliberately does not change shell options.
 ci_linux_setup() {
-	mkdir -p "$CI_PROJECT_DIR/.pnpm-store"
-	pnpm config set store-dir "$CI_PROJECT_DIR/.pnpm-store" >/dev/null
-	ci_log "rustc: $(rustc --version) | node: $(node --version) | pnpm: $(pnpm --version) | cargo-deny: $(cargo deny --version 2>/dev/null || echo missing)"
-	local node_major
-	node_major="$(node --version | sed -E 's/^v([0-9]+).*/\1/')"
-	[[ "$node_major" == "${NODE_MAJOR:-24}" ]] || ci_die "node major $node_major, expected ${NODE_MAJOR:-24} - rebuild the ui-build image"
+	ci_log "rustc: $(rustc --version) | cargo-deny: $(cargo deny --version 2>/dev/null || echo missing)"
 }

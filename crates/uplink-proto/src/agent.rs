@@ -2,8 +2,6 @@
 //! Also the reference example for how every other pillar module is shaped.
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 use uplink_core::collector::{CollectorHealth, PrivilegeMode};
 use uplink_core::tier::PermissionTier;
 
@@ -21,16 +19,12 @@ pub const DEFAULT_LOCAL_API_PORT: u16 = 9713;
 /// All agent commands, namespaced by permission tier. There is deliberately
 /// no `Act` namespace: no enforcement commands exist yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "agent/"))]
 pub enum Command {
     Read(ReadCommand),
     Configure(ConfigureCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "agent/"))]
 pub enum ReadCommand {
     /// Agent status including every registered collector's health.
     Status,
@@ -40,8 +34,6 @@ pub enum ReadCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "agent/"))]
 pub enum ConfigureCommand {
     /// Change the agent's runtime log verbosity.
     SetLogLevel { level: LogLevel },
@@ -55,8 +47,6 @@ pub enum ConfigureCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "agent/"))]
 pub enum LogLevel {
     Error,
     Warn,
@@ -66,8 +56,6 @@ pub enum LogLevel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "agent/"))]
 pub enum Response {
     Status(AgentStatus),
     Ack,
@@ -82,8 +70,6 @@ pub enum Response {
 /// a configurable bind address is how such surfaces end up on `0.0.0.0`
 /// (`docs/security/local-api-threat-model.md`, T1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "agent/"))]
 #[serde(default)]
 pub struct LocalApiConfig {
     pub enabled: bool,
@@ -103,8 +89,6 @@ impl Default for LocalApiConfig {
 /// [`crate::alerts::ChannelView`]'s write-only contract: the token is
 /// reported as a boolean, never as a value.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "agent/"))]
 #[serde(default)]
 pub struct LocalApiView {
     pub config: LocalApiConfig,
@@ -121,8 +105,6 @@ pub struct LocalApiView {
 /// Write-only token value; `Debug` is redacted so it never reaches a log,
 /// mirroring [`crate::alerts::Secret`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "agent/"))]
 #[serde(transparent)]
 pub struct LocalApiToken(pub String);
 
@@ -133,13 +115,10 @@ impl std::fmt::Debug for LocalApiToken {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "agent/"))]
 pub struct AgentStatus {
     pub agent_version: String,
     pub protocol_version: u16,
     pub uptime_secs: u64,
-    #[cfg_attr(feature = "ts-export", ts(as = "crate::ts_shapes::TsPrivilegeMode"))]
     pub privilege_mode: PrivilegeMode,
     /// `true` while the service manager has paused the agent.
     pub paused: bool,
@@ -147,25 +126,18 @@ pub struct AgentStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "agent/"))]
 pub struct CollectorStatus {
     pub name: String,
-    #[cfg_attr(feature = "ts-export", ts(as = "crate::ts_shapes::TsCollectorHealth"))]
     pub health: CollectorHealth,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "agent/"))]
 pub enum Topic {
     /// Periodic [`AgentStatus`] pushes (first push is immediate).
     Status { interval_ms: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "agent/"))]
 pub enum Event {
     Status(AgentStatus),
 }

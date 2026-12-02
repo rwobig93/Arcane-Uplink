@@ -1,0 +1,16 @@
+//! Pure installs logic: labels, filtering, bucketing, grouping and export row shaping.
+
+pub mod buckets;
+pub mod calendar;
+pub mod distinct_sources;
+pub mod inventory_export;
+pub mod inventory_filter;
+pub mod precision;
+pub mod reliability_labels;
+pub mod size;
+pub mod source_labels;
+pub mod timeline;
+pub mod timeline_export;
+
+#[cfg(test)]
+pub(crate) mod fixtures;

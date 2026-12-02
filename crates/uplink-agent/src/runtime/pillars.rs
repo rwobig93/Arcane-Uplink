@@ -4,12 +4,16 @@
 
 use std::sync::Arc;
 
+use tokio::sync::watch;
+use uplink_collectors::host_changes;
+use uplink_collectors::host_changes::common::BaselineStore;
 use uplink_collectors::installs::common::InstallsPersistence;
 use uplink_collectors::network::common::FlowPersistence;
 use uplink_collectors::reachability::common::ProbePersistence;
 use uplink_collectors::resources::common::MetricSink;
 use uplink_collectors::service::{BuildError, PillarBuildContext, PillarParts, SharedBackend};
 use uplink_collectors::{installs, network, reachability, resources};
+use uplink_proto::events::SystemFileWatch;
 use uplink_proto::pillar::{PillarCommand, PillarTopic};
 
 use super::backend_service::{BackendService, UnavailableBackend};
@@ -117,6 +121,19 @@ impl PillarRegistrar {
                 reachability,
             },
         )
+    }
+
+    /// Registers the host-changes pillar. It sits outside
+    /// [`PillarFactories`] because its inputs (the system-file watch
+    /// receiver) come from the events hub, which only exists at start.
+    pub fn with_host_changes(
+        self,
+        store: Arc<dyn BaselineStore>,
+        system_files: watch::Receiver<SystemFileWatch>,
+    ) -> Self {
+        let factory: PillarFactory<dyn BaselineStore, _, _> =
+            Box::new(move |ctx, store| host_changes::service::build(ctx, store, system_files));
+        self.add(factory, store).0
     }
 
     /// A failed build keeps the pillar registered, answering with the error.

@@ -10,6 +10,13 @@ unelevated local user or only by a local administrator, a `file:line` pointer, a
 fix. This review reports fixes as recommendations; it does not implement them. The only code added
 is a boundary test (`crates/uplink-agent/tests/act_tier_surface.rs`).
 
+Status note (2026-12-01): the desktop UI is now the iced app (`crates/uplink-app` over
+`crates/uplink-host`); the Tauri host it replaced (`ui/src-tauri`, the React frontend, its
+capability files and `command_acl.rs`) no longer exists. Pointers into `ui/` in the dated
+sections below are kept as the record of what was reviewed at the time and resolve only in git
+history. Where the boundary itself changed, the relevant section carries a status line. The
+agent-side findings are unaffected.
+
 ## Trust boundaries
 
 | # | Boundary | Who is on the low side | Enforced by | State |
@@ -515,6 +522,9 @@ XSS today; but with no CSP, a single future raw-HTML or markdown sink turns an a
 process name or DNS record into script execution inside the Tauri webview, which holds IPC
 capabilities (`ui/src-tauri/capabilities/default.json`).
 
+Status (2026-12-01): closed by removal. The iced app has no webview, no script engine and no
+markup sink; agent-sourced strings are drawn as text only.
+
 Recommendation: set a restrictive CSP (`default-src 'self'; script-src 'self'; object-src 'none'`,
 plus whatever `blob:`/`worker-src` the MapLibre/deck.gl map needs) before release.
 
@@ -570,11 +580,11 @@ Recommendation: log and skip malformed cursors/timestamps instead of defaulting.
 ### L4 (low, admin) No explicit DLL search-order hardening
 
 Neither the agent nor the UI calls `SetDefaultDllDirectories`/`SetDllDirectory`, and no
-`/DEPENDENTLOADFLAG` linker flag is set (grep across `crates`, `ui/src-tauri`, `packaging`,
+`/DEPENDENTLOADFLAG` linker flag is set (grep across `crates`, `packaging`,
 `.cargo/config.toml`: no hits). Mitigations already in place: the service ImagePath is quoted and
 escaped by `windows-service` 0.8.1 (`windows-service-0.8.1/src/service.rs:460`), the install
 directory is `%ProgramFiles%` under a perMachine NSIS install
-(`ui/src-tauri/tauri.windows.conf.json`), and `ProgramData\ArcaneUplink` is not writable by standard
+(`crates/uplink-app/Cargo.toml` `[package.metadata.packager.nsis]`), and `ProgramData\ArcaneUplink` is not writable by standard
 users (`packaging/windows/scripts/postinstall.ps1:35`). So the classic planting paths need
 administrator rights already. Recommendation: call
 `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | ..._DEFAULT_DIRS)` early in the agent's
@@ -631,9 +641,9 @@ into the `Configure` command enum rather than keeping an `Act` variant whose `ti
 pillar with no per-pillar exception to audit (`crates/uplink-agent/src/dispatch.rs`). The pillar
 re-checks the Windows token at the call (`TierGate::check(peer, Configure)` in
 `updates/service.rs`), so a non-interactive token is refused even behind a misconfigured
-authorizer. Widget windows cannot reach it: they are granted no pillar command at all
-(`ui/src-tauri/tests/command_acl.rs::widget_windows_cannot_reach_any_updates_command_path`) and
-`guard_caller` refuses `Configure` from widget labels at runtime.
+authorizer. Widget windows cannot reach it: the host refuses every non-`Read` command and topic from a widget caller
+(`crates/uplink-host/src/widgets/scope.rs::widget_windows_never_get_configure_or_act`) and
+`Caller::guard_command` applies the same policy at runtime.
 
 Linux is unchanged in strength: `Configure` requires polkit `dev.arcaneuplink.configure`, whose
 default is `auth_admin`, the same default as `dev.arcaneuplink.act`.
@@ -675,7 +685,7 @@ CI key custody: `TAURI_SIGNING_PRIVATE_KEY`/`_PASSWORD` are Protected and scoped
 `release-signing` environment, which only the release child pipeline's `release:sign` job declares
 (`action: prepare`). Build and check jobs, which run repo code (`build.rs`, npm lifecycle scripts)
 on runners MR jobs share, produce unsigned installers and never receive the key; `release:sign`
-runs in a digest-pinned image on a fresh `general` container, fetches a lockfile-pinned tauri CLI
+runs in a digest-pinned image on a fresh `general` container, signs with the prebuilt `xtask` binary
 without installing repo dependencies, and verifies every `.sig` against `updater.pub`
 (`scripts/ci/release-sign.sh`). `scripts/ci/check-gitlab-ci.py` fails if any other job references
 the key or the environment, and `release:version` fails while the key is still visible to it.
@@ -695,7 +705,7 @@ optional runner separation): `packaging/updater/README.md` "One-time GitLab setu
 - Launch: `<setup>.exe /S /UPDATE`, detached (breakaway from job, own process group); `/R` is not
   passed (it would run a user-context relaunch from session 0). A 15 min timeout kills a hung
   installer; a detached watchdog starts the service again if the installer leaves it stopped.
-  `hooks.nsh` dialogs carry `/SD` so a silent SYSTEM run can never block on an invisible session-0
+  `installer.nsi` dialogs carry `/SD` so a silent SYSTEM run can never block on an invisible session-0
   message box.
 - Relaunch: `relaunch.json` records `{session_id, user_sid}` only (`deny_unknown_fields`, 16 KiB
   cap, regular file, 1 h max age, deleted on read). `UiRelauncher` starts only
@@ -737,8 +747,8 @@ optional runner separation): `packaging/updater/README.md` "One-time GitLab setu
 caller refused; non-interactive token refused by the pillar; non-latest, not-newer and
 URL/path-shaped versions refused; `Act`-labelled install refused for every caller; auto-update
 elevation), `tests/act_tier_surface.rs` (no `Act` namespace anywhere, `updates` included),
-`authz::tests` (classification table, `TierGate`), `ui/src-tauri/tests/command_acl.rs` and
-`ipc/pillars/router.rs` tests (widget windows), plus the per-item suites from items 12-1 to 12-7.
+`authz::tests` (classification table, `TierGate`), `crates/uplink-host/src/widgets/scope.rs` tests and
+`uplink-host` router tests (widget windows), plus the per-item suites from items 12-1 to 12-7.
 
 ## In-the-moment elevation consent (item 19-8, 2026-09-26)
 
@@ -747,6 +757,10 @@ whole application elevated, which is what the user reported. This section record
 a user can approve one egress-capable action at the moment they take it, and the reasoning behind
 every part of it. Code: `crates/uplink-agent/src/consent/`, `ui/src-tauri/src/elevation/`,
 `ui/src/app/ipc/{elevation.ts,useInlineElevation.ts}`.
+
+**Status: the app side was deleted with the Tauri host (2026-12-01).** Nothing launches the helper
+any more; the agent half remains inert and is a `BACKLOG.md` removal item. The `ui/src-tauri` and
+`ui/src/app` pointers in this section describe the code as it was reviewed.
 
 **Status: inert since 2026-09-28 (item 20-13).** The helper's only use was reachability
 `UpsertTarget`, which item 20-13 moved to the `Egress` class that any interactive user may run
@@ -1042,7 +1056,7 @@ Each item below was reviewed and holds as designed.
   `RevertToSelf` fails (`transport/windows.rs:78`, `:175`).
 - **Client-side agent authentication.** Both transports verify the server's identity before use, and
   release builds of the UI use `ServerTrust::Privileged` (`transport/policy.rs:79`,
-  `transport/windows.rs:596`, `transport/unix.rs:216`, `ui/src-tauri/src/ipc/mod.rs:83`).
+  `transport/windows.rs:596`, `transport/unix.rs:216`, `crates/uplink-host/src/ipc/client.rs` `server_trust`).
 - **Elevated console agent (item 18-1, added 2026-09-25).** `console --privileged` lets a developer
   run a non-service agent with `PrivilegeMode::Privileged`, but only after refusing to start unless
   the process token is genuinely elevated (`crates/uplink-agent/src/elevation.rs`). The resulting
@@ -1090,10 +1104,10 @@ Each item below was reviewed and holds as designed.
   contains no `unsafe` (`crates/uplink-proto/src/codec.rs:70`, `:130`; agent-side at
   `dispatch.rs:97`). Envelope version mismatches close the connection (`session.rs:169`).
 - **UI is not trusted for authorisation.** The router's tier guard is explicitly a client-side UX
-  guard (`ui/src-tauri/src/ipc/pillars/router.rs:66`, `:152`, `:172`); the agent independently
+  guard (`crates/uplink-host/src/ipc/` router and `widgets/scope.rs`); the agent independently
   decodes, re-derives the tier and re-authorises every request and subscription
   (`dispatch.rs:241`). The degraded fallback runs unprivileged collectors in the UI process and
-  serves reads only, with no persistence (`ui/src-tauri/src/ipc/pillars/fallback.rs:1`).
+  serves reads only, with no persistence (`crates/uplink-host/src/ipc/` fallback).
 - **Secrets over IPC.** `Secret`'s `Debug` is redacted (`crates/uplink-proto/src/alerts.rs:270`),
   `ChannelView` reports only `secret_set` (`alerts.rs:262`, `alerts/service.rs:194`), `ChannelConfig`
   has no secret-carrying field, and the single secret-adjacent log site logs the channel id and the

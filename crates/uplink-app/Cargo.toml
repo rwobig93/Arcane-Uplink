@@ -1,0 +1,186 @@
+[package]
+name = "uplink-app"
+description = "Native iced desktop UI for Arcane Uplink."
+authors = ["Arcane Uplink contributors"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "uplink_app"
+
+[[bin]]
+name = "uplink-ui"
+path = "src/main.rs"
+
+[dependencies]
+iced = { version = "0.14", features = ["advanced", "canvas", "tokio", "image", "svg", "lazy"] }
+uplink-host = { path = "../uplink-host" }
+uplink-proto = { path = "../uplink-proto" }
+uplink-core = { path = "../uplink-core" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+regex = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+time = { workspace = true, features = ["local-offset"] }
+dirs = "6.0"
+raw-window-handle = "0.6"
+notify = "8.2"
+rfd = "0.18.0"
+geojson = "1.0.0"
+geo-types = "0.7.21"
+petgraph = "0.8.3"
+interprocess = { version = "2.4.11", features = ["tokio"] }
+auto-launch = "0.6.0"
+tray-icon = { version = "0.27", default-features = false }
+png = "0.18"
+open = "5.4"
+
+[build-dependencies]
+winresource = "0.1.34"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62", features = [
+  "Foundation",
+  "Win32_Foundation",
+  "Win32_Graphics_Dxgi",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+window-vibrancy = "0.8.1"
+tauri-winrt-notification = "0.8.1"
+
+[target."cfg(target_os = \"linux\")".dependencies]
+notify-rust = "4.19.0"
+tray-icon = { version = "0.27", default-features = false, features = ["ksni"] }
+
+# cargo-packager 0.11.8 (serde camelCase keys, unknown keys are rejected). Paths
+# are relative to this file. Binaries are read from the cargo profile dir, so
+# build both packages first (scripts/ci/Build-Windows.ps1 and
+# packaging/linux/build-packages.sh do).
+[package.metadata.packager]
+productName = "Arcane Uplink"
+identifier = "dev.arcaneuplink.app"
+# Only the deb control file uses this.
+longDescription = """
+Desktop UI for monitoring system resources, network activity and alerts,
+with the privileged uplink-agent service it reads from."""
+binaries = [
+  { path = "uplink-ui", main = true },
+  { path = "uplink-agent" },
+]
+# deb and AppImage install these as hicolor icons named after the main binary
+# (`uplink-ui`); NSIS ignores them and uses `installerIcon`.
+icons = ["../../packaging/linux/app/icons/*.png"]
+# Windows-only installer payload: the NSIS hooks run the scripts from
+# $INSTDIR\resources\scripts. cargo-packager has no per-format resources, so
+# the backslash separators are deliberate: Windows resolves these paths, on
+# Linux they name nothing and resolve as a glob with no matches, so deb and
+# AppImage carry no resources (packaging/linux/build-packages.sh fails if any
+# do). Linux ships the licence through the format sections below.
+resources = [
+  { src = '..\..\packaging\windows\scripts', target = "resources/scripts" },
+  { src = '..\..\LICENSE', target = "LICENSE" },
+  { src = '..\..\THIRD_PARTY_NOTICES', target = "THIRD_PARTY_NOTICES" },
+]
+
+[package.metadata.packager.nsis]
+template = "../../packaging/windows/installer.nsi"
+installMode = "perMachine"
+installerIcon = "resources/icon.ico"
+
+# `files` maps source (relative to this file) -> install path. cargo-packager
+# 0.11.8 cannot attach maintainer scripts, so packaging/linux/build-packages.sh
+# adds packaging/linux/agent/debian/{postinst,prerm,postrm} to the built deb.
+# Nothing generates shlibs dependencies, so `depends` lists glibc/libgcc, the
+# CA store the agent's HTTPS client refuses to start without and the
+# libraries the UI dlopens at runtime (winit, wgpu, rfd file dialogs).
+[package.metadata.packager.deb]
+packageName = "arcane-uplink"
+section = "admin"
+desktopTemplate = "../../packaging/linux/app/uplink-ui.desktop"
+depends = [
+  "libc6",
+  "ca-certificates",
+  "libgcc-s1",
+  "libdbus-1-3",
+  "libxkbcommon0",
+  "libxkbcommon-x11-0",
+  "libwayland-client0",
+  "libwayland-egl1",
+  "libx11-6",
+  "libx11-xcb1",
+  "libxcb1",
+  "libxcursor1",
+  "libxi6",
+  "libvulkan1 | libegl1",
+]
+
+[package.metadata.packager.deb.files]
+"../../crates/uplink-agent/dist/linux/arcane-uplink-agent.service" = "/usr/lib/systemd/system/arcane-uplink-agent.service"
+"../../crates/uplink-agent/dist/linux/arcane-uplink-update.service" = "/usr/lib/systemd/system/arcane-uplink-update.service"
+"../../crates/uplink-agent/dist/linux/dev.arcaneuplink.policy" = "/usr/share/polkit-1/actions/dev.arcaneuplink.policy"
+"../../crates/uplink-agent/dist/linux/50-arcane-uplink.rules" = "/usr/share/polkit-1/rules.d/50-arcane-uplink.rules"
+"../../packaging/linux/agent/sysusers.d/arcane-uplink.conf" = "/usr/lib/sysusers.d/arcane-uplink.conf"
+"../../packaging/linux/agent/tmpfiles.d/arcane-uplink.conf" = "/usr/lib/tmpfiles.d/arcane-uplink.conf"
+"../../packaging/linux/agent/scripts/common.sh" = "/usr/lib/arcane-uplink/packaging-common.sh"
+"../../packaging/linux/agent/debian/copyright" = "/usr/share/doc/arcane-uplink/copyright"
+"../../THIRD_PARTY_NOTICES" = "/usr/share/doc/arcane-uplink/THIRD_PARTY_NOTICES"
+
+# The AppImage carries the UI for users without the deb/rpm; the agent binary
+# rides along (packager binaries are shared by every format) but is never
+# installed or started from it - see AGENT-README.md.
+[package.metadata.packager.appimage.files]
+"../../packaging/linux/appimage/AGENT-README.md" = "/usr/share/doc/arcane-uplink/AGENT-README.md"
+"../../LICENSE" = "/usr/share/doc/arcane-uplink/LICENSE"
+"../../THIRD_PARTY_NOTICES" = "/usr/share/doc/arcane-uplink/THIRD_PARTY_NOTICES"
+
+# cargo-generate-rpm 0.21.1. Sources are relative to this file (or the
+# working directory when they exist there); `target/release/` follows
+# CARGO_TARGET_DIR. A scriptlet path that does not exist is embedded as the
+# literal script text, so install_linux.rs tests that every path resolves.
+[package.metadata.generate-rpm]
+name = "arcane-uplink"
+license = "MIT AND (MIT OR GPL-2.0-only)"
+summary = "Arcane Uplink system, network and alert monitor with its privileged agent"
+post_install_script = "../../packaging/linux/agent/rpm/post_install.sh"
+pre_uninstall_script = "../../packaging/linux/agent/rpm/pre_remove.sh"
+post_uninstall_script = "../../packaging/linux/agent/rpm/post_remove.sh"
+assets = [
+  { source = "target/release/uplink-ui", dest = "/usr/bin/uplink-ui", mode = "755" },
+  { source = "target/release/uplink-agent", dest = "/usr/bin/uplink-agent", mode = "755" },
+  { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-agent.service", dest = "/usr/lib/systemd/system/arcane-uplink-agent.service", mode = "644" },
+  { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-update.service", dest = "/usr/lib/systemd/system/arcane-uplink-update.service", mode = "644" },
+  { source = "../../crates/uplink-agent/dist/linux/dev.arcaneuplink.policy", dest = "/usr/share/polkit-1/actions/dev.arcaneuplink.policy", mode = "644" },
+  { source = "../../crates/uplink-agent/dist/linux/50-arcane-uplink.rules", dest = "/usr/share/polkit-1/rules.d/50-arcane-uplink.rules", mode = "644" },
+  { source = "../../packaging/linux/agent/sysusers.d/arcane-uplink.conf", dest = "/usr/lib/sysusers.d/arcane-uplink.conf", mode = "644" },
+  { source = "../../packaging/linux/agent/tmpfiles.d/arcane-uplink.conf", dest = "/usr/lib/tmpfiles.d/arcane-uplink.conf", mode = "644" },
+  { source = "../../packaging/linux/app/uplink-ui.desktop", dest = "/usr/share/applications/uplink-ui.desktop", mode = "644" },
+  { source = "../../packaging/linux/app/icons/32x32.png", dest = "/usr/share/icons/hicolor/32x32/apps/uplink-ui.png", mode = "644" },
+  { source = "../../packaging/linux/app/icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/uplink-ui.png", mode = "644" },
+  { source = "../../packaging/linux/app/icons/256x256.png", dest = "/usr/share/icons/hicolor/256x256/apps/uplink-ui.png", mode = "644" },
+  { source = "../../packaging/linux/app/icons/512x512.png", dest = "/usr/share/icons/hicolor/512x512/apps/uplink-ui.png", mode = "644" },
+  { source = "../../LICENSE", dest = "/usr/share/licenses/arcane-uplink/LICENSE", mode = "644", doc = true },
+  { source = "../../THIRD_PARTY_NOTICES", dest = "/usr/share/licenses/arcane-uplink/THIRD_PARTY_NOTICES", mode = "644", doc = true },
+]
+
+# The agent's CA store and the libraries the UI dlopens (winit, wgpu, rfd
+# file dialogs); auto-req only sees linked libraries.
+[package.metadata.generate-rpm.requires]
+ca-certificates = "*"
+dbus-libs = "*"
+libxkbcommon = "*"
+libxkbcommon-x11 = "*"
+libwayland-client = "*"
+libwayland-egl = "*"
+libX11 = "*"
+libX11-xcb = "*"
+libxcb = "*"
+libXcursor = "*"
+libXi = "*"
+"(vulkan-loader or libglvnd-egl)" = "*"

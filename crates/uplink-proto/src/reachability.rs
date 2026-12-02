@@ -9,8 +9,6 @@
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 use uplink_core::tier::PermissionTier;
 
 use crate::pillar::{PillarCommand, PillarTopic};
@@ -19,16 +17,12 @@ use crate::query::{EventQuery, HistoryQuery, SeriesPoint, UnixMs};
 pub const PILLAR: &str = "reachability";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum Command {
     Read(ReadCommand),
     Configure(ConfigureCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum ReadCommand {
     /// Every target with its current state and last run.
     Targets,
@@ -76,8 +70,6 @@ pub enum ReadCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum ConfigureCommand {
     /// Create or replace a target (matched by [`Target::id`]).
     UpsertTarget(Target),
@@ -91,8 +83,6 @@ pub enum ConfigureCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum Response {
     Targets(Vec<TargetStatus>),
     Target(Box<TargetStatus>),
@@ -109,16 +99,12 @@ pub enum Response {
 
 /// A persisted [`ReachabilityEvent`] with its incident summary text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct ReachabilityEventRecord {
     pub event: ReachabilityEvent,
     pub summary: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum Topic {
     /// Completed runs, for one target or all.
     Runs { target_id: Option<String> },
@@ -127,8 +113,6 @@ pub enum Topic {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum Event {
     Run(Box<ProbeRun>),
     /// Raw event without its summary text. Superseded by [`Event::Incident`],
@@ -142,8 +126,6 @@ pub enum Event {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum ProbeProtocol {
     Icmp,
     Tcp { port: u16 },
@@ -151,8 +133,6 @@ pub enum ProbeProtocol {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum AddressFamily {
     Any,
     PreferV4,
@@ -162,8 +142,6 @@ pub enum AddressFamily {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum TraceStrategy {
     Classic,
     /// ECMP-stable flow id (privileged only).
@@ -173,8 +151,6 @@ pub enum TraceStrategy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 #[serde(default)]
 pub struct ProbeThresholds {
     /// Consecutive failed runs before `EndpointDown` / `HopFailure`.
@@ -196,16 +172,12 @@ impl Default for ProbeThresholds {
 /// HTTP method a service check may issue. Read-only verbs only: checks
 /// observe, they never act (item 5-2 is monitoring scope).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum HttpMethod {
     Get,
     Head,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum DnsRecordType {
     A,
     Aaaa,
@@ -217,8 +189,6 @@ pub enum DnsRecordType {
 
 /// What a service check contacts (item 5-2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum CheckKind {
     /// Request `url` and expose `[STATUS]`, `[RESPONSE_TIME]`, `[BODY]`,
     /// `[IP]`. The URL is validated against the egress guard before use.
@@ -241,8 +211,6 @@ pub enum CheckKind {
 /// `EndpointDown`/`EndpointRecovered` events every existing alert rule
 /// already matches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct ServiceCheck {
     pub kind: CheckKind,
     /// Condition DSL sources; the check passes when every one passes.
@@ -286,8 +254,6 @@ impl ServiceCheck {
 
 /// A configured reachability target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct Target {
     pub id: String,
     pub name: String,
@@ -340,8 +306,6 @@ impl Target {
 
 /// Which probe modes the active prober supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct ProbeModes {
     pub icmp: bool,
     pub tcp: bool,
@@ -379,16 +343,12 @@ impl ProbeModes {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum ProbeMode {
     Privileged,
     Degraded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct ReachabilityCapabilities {
     pub mode: ProbeMode,
     pub probe_modes_available: ProbeModes,
@@ -403,8 +363,6 @@ pub struct ReachabilityCapabilities {
 /// unset for private/bogon addresses: those are classified without any
 /// lookup, so nothing is ever known about them.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct HopEnrichment {
     pub rdns: Option<String>,
     pub asn: Option<u32>,
@@ -422,12 +380,9 @@ pub struct HopEnrichment {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct HopStat {
     pub ttl: u8,
     /// `None` when no reply was received at this TTL.
-    #[cfg_attr(feature = "ts-export", ts(type = "string | null"))]
     pub address: Option<IpAddr>,
     pub sent: u32,
     pub received: u32,
@@ -445,8 +400,6 @@ pub struct HopStat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct PingSummary {
     pub sent: u32,
     pub received: u32,
@@ -458,8 +411,6 @@ pub struct PingSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum ProbeFailureKind {
     ResolveFailed,
     PermissionDenied,
@@ -469,21 +420,16 @@ pub enum ProbeFailureKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct ProbeFailure {
     pub kind: ProbeFailureKind,
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct ProbeRun {
     pub target_id: String,
     pub started_unix_ms: UnixMs,
     pub finished_unix_ms: UnixMs,
-    #[cfg_attr(feature = "ts-export", ts(type = "string | null"))]
     pub resolved_address: Option<IpAddr>,
     pub protocol: ProbeProtocol,
     pub mode: ProbeMode,
@@ -495,8 +441,6 @@ pub struct ProbeRun {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum TargetState {
     Unknown,
     Up,
@@ -505,8 +449,6 @@ pub enum TargetState {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct TargetStatus {
     pub target: Target,
     pub state: TargetState,
@@ -516,11 +458,8 @@ pub struct TargetStatus {
 
 /// A hop named in an event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct HopRef {
     pub ttl: u8,
-    #[cfg_attr(feature = "ts-export", ts(type = "string | null"))]
     pub address: Option<IpAddr>,
     pub enrichment: Option<HopEnrichment>,
 }
@@ -528,8 +467,6 @@ pub struct HopRef {
 /// Raw alert-worthy events emitted by the path engine; alert rules live in
 /// the alerts engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum ReachabilityEvent {
     EndpointDown {
         target_id: String,
@@ -558,9 +495,7 @@ pub enum ReachabilityEvent {
     },
     PathChanged {
         target_id: String,
-        #[cfg_attr(feature = "ts-export", ts(type = "(string | null)[]"))]
         baseline: Vec<Option<IpAddr>>,
-        #[cfg_attr(feature = "ts-export", ts(type = "(string | null)[]"))]
         observed: Vec<Option<IpAddr>>,
         ts_unix_ms: UnixMs,
     },
@@ -620,8 +555,6 @@ impl ReachabilityEvent {
 
 /// Payload-free discriminant of [`ReachabilityEvent`], used by alert rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum ReachabilityEventKind {
     EndpointDown,
     EndpointRecovered,
@@ -637,8 +570,6 @@ pub enum ReachabilityEventKind {
 /// Both formats are rendered from the *same* report model rather than one
 /// being converted from the other, so they cannot drift apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub enum ReportFormat {
     /// Self-contained HTML, including the static inline path snapshot.
     Html,
@@ -668,8 +599,6 @@ impl ReportFormat {
 /// caller, so a target id can never introduce a path separator into a
 /// suggested download name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "reachability/"))]
 pub struct IncidentReportDoc {
     pub format: ReportFormat,
     /// Suggested file name, e.g. `incident-t1-EndpointDown-1700000000000.pdf`.
@@ -679,7 +608,6 @@ pub struct IncidentReportDoc {
     /// The whole document. Binary on the wire (MessagePack `bin`), so a PDF
     /// survives the round trip without a text encoding mangling it.
     #[serde(with = "serde_bytes")]
-    #[cfg_attr(feature = "ts-export", ts(type = "number[]"))]
     pub bytes: Vec<u8>,
 }
 

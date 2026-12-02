@@ -1,0 +1,440 @@
+//! The notify-backed [`FileChangeSource`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::pending;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use notify::event::ModifyKind;
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{interval, sleep, MissedTickBehavior};
+use uplink_proto::events::SystemFileWatch;
+use uplink_proto::host_changes::FileChangeKind;
+use uplink_proto::query::UnixMs;
+
+use super::debounce::{PathDebouncer, FILE_DEBOUNCE};
+use crate::host_changes::common::watch_list::{
+    curated, native_case_insensitive, WatchEntry, WatchList,
+};
+use crate::host_changes::common::{ChangeEmitter, FileChangeSource, Shutdown};
+
+/// How often paths that could not be armed are tried again.
+const REARM_INTERVAL: Duration = Duration::from_secs(30);
+
+pub struct SystemFileWatcher {
+    curated: Vec<WatchEntry>,
+    window: Duration,
+    rearm: Duration,
+}
+
+impl SystemFileWatcher {
+    /// The curated list of this OS with production timings.
+    pub fn native() -> Self {
+        Self::new(curated(), FILE_DEBOUNCE, REARM_INTERVAL)
+    }
+
+    pub fn new(curated: Vec<WatchEntry>, window: Duration, rearm: Duration) -> Self {
+        Self {
+            curated,
+            window,
+            rearm,
+        }
+    }
+}
+
+#[async_trait]
+impl FileChangeSource for SystemFileWatcher {
+    fn name(&self) -> &'static str {
+        "system-files"
+    }
+
+    async fn run(
+        &self,
+        mut settings: watch::Receiver<SystemFileWatch>,
+        emitter: ChangeEmitter,
+        mut shutdown: Shutdown,
+    ) {
+        let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
+        let backend =
+            notify::recommended_watcher(move |result: notify::Result<Event>| match result {
+                Ok(event) => {
+                    let _ = events_tx.send(event);
+                }
+                Err(error) => tracing::warn!(%error, "system file watcher backend error"),
+            });
+        let mut armed = match backend {
+            Ok(backend) => Armed::new(backend),
+            Err(error) => {
+                tracing::warn!(%error, "system file watching is unavailable");
+                shutdown.wait().await;
+                return;
+            }
+        };
+
+        let case_insensitive = native_case_insensitive();
+        let mut list = WatchList::new(
+            self.curated.clone(),
+            &settings.borrow_and_update(),
+            case_insensitive,
+        );
+        armed.sync(&list);
+        let mut debounce = PathDebouncer::new(self.window);
+        let mut rearm = interval(self.rearm);
+        rearm.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        rearm.tick().await;
+        let mut settings_open = true;
+
+        loop {
+            let ready_in = debounce
+                .next_ready_in(now_ms())
+                .map(|ms| Duration::from_millis(ms.unsigned_abs()));
+            tokio::select! {
+                _ = shutdown.wait() => break,
+                changed = settings.changed(), if settings_open => {
+                    if changed.is_err() {
+                        settings_open = false;
+                        continue;
+                    }
+                    list = WatchList::new(
+                        self.curated.clone(),
+                        &settings.borrow_and_update(),
+                        case_insensitive,
+                    );
+                    armed.sync(&list);
+                }
+                Some(event) = events.recv() => {
+                    let now = now_ms();
+                    for (path, change) in classify(&event) {
+                        if list.accepts(&path, change) {
+                            debounce.push(&path, change, now);
+                        }
+                    }
+                }
+                _ = rearm.tick() => armed.sync(&list),
+                _ = async {
+                    match ready_in {
+                        Some(wait) => sleep(wait).await,
+                        None => pending().await,
+                    }
+                } => {
+                    for change in debounce.drain_ready(now_ms()) {
+                        emitter.emit(change);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn now_ms() -> UnixMs {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| UnixMs::try_from(elapsed.as_millis()).ok())
+        .unwrap_or_default()
+}
+
+/// The paths a backend event touched, with what happened to each. Reads
+/// (access) and unclassified events are not changes.
+fn classify(event: &Event) -> Vec<(PathBuf, FileChangeKind)> {
+    let change = match event.kind {
+        EventKind::Create(_) => FileChangeKind::Created,
+        EventKind::Remove(_) => FileChangeKind::Removed,
+        EventKind::Modify(ModifyKind::Name(_)) => FileChangeKind::Renamed,
+        EventKind::Modify(_) => FileChangeKind::Modified,
+        EventKind::Access(_) | EventKind::Any | EventKind::Other => return Vec::new(),
+    };
+    event
+        .paths
+        .iter()
+        .map(|path| (path.clone(), change))
+        .collect()
+}
+
+/// The directories registered with the backend, kept in step with a
+/// [`WatchList`].
+struct Armed {
+    backend: RecommendedWatcher,
+    registered: BTreeMap<PathBuf, bool>,
+    reported: BTreeSet<PathBuf>,
+}
+
+impl Armed {
+    fn new(backend: RecommendedWatcher) -> Self {
+        Self {
+            backend,
+            registered: BTreeMap::new(),
+            reported: BTreeSet::new(),
+        }
+    }
+
+    /// Adds, drops and re-arms registrations so they match `list` as the
+    /// file system is now. Each unwatchable path is reported once until it
+    /// recovers.
+    fn sync(&mut self, list: &WatchList) {
+        let registrations = list.registrations();
+
+        let stale: Vec<PathBuf> = self
+            .registered
+            .iter()
+            .filter(|(path, recursive)| {
+                !path.exists()
+                    || !registrations
+                        .wanted
+                        .iter()
+                        .any(|want| &want.path == *path && want.recursive == **recursive)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in stale {
+            let _ = self.backend.unwatch(&path);
+            self.registered.remove(&path);
+        }
+
+        let mut unarmed: BTreeSet<PathBuf> = registrations.missing.into_iter().collect();
+        for want in registrations.wanted {
+            if self.registered.contains_key(&want.path) {
+                continue;
+            }
+            let mode = if want.recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            };
+            match self.backend.watch(&want.path, mode) {
+                Ok(()) => {
+                    self.registered.insert(want.path, want.recursive);
+                }
+                Err(error) => {
+                    if !self.reported.contains(&want.path) {
+                        tracing::warn!(path = %want.path.display(), %error, "cannot watch system path");
+                    }
+                    unarmed.insert(want.path);
+                }
+            }
+        }
+
+        for path in &unarmed {
+            if self.reported.insert(path.clone()) {
+                tracing::info!(path = %path.display(), "system path not watched yet");
+            }
+        }
+        self.reported.retain(|path| unarmed.contains(path));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use tokio::sync::mpsc::Receiver;
+    use tokio::time::timeout;
+    use uplink_proto::alerts::AlertInput;
+    use uplink_proto::host_changes::HostChange;
+
+    use super::*;
+    use crate::host_changes::common::ShutdownTrigger;
+    use crate::service::AlertSink;
+
+    const WINDOW: Duration = Duration::from_millis(400);
+
+    struct Harness {
+        root: PathBuf,
+        settings: watch::Sender<SystemFileWatch>,
+        changes: Receiver<AlertInput>,
+        trigger: ShutdownTrigger,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Harness {
+        async fn start(name: &str, curated: impl FnOnce(&Path) -> Vec<WatchEntry>) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("uplink-file-watch-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let watcher =
+                SystemFileWatcher::new(curated(&root), WINDOW, Duration::from_millis(200));
+            let (settings, receiver) = watch::channel(SystemFileWatch::default());
+            let (tx, changes) = mpsc::channel(256);
+            let trigger = ShutdownTrigger::new();
+            let emitter = ChangeEmitter::new(AlertSink::new(tx));
+            let shutdown = trigger.shutdown();
+            let task = tokio::spawn(async move { watcher.run(receiver, emitter, shutdown).await });
+            sleep(Duration::from_millis(300)).await;
+            Self {
+                root,
+                settings,
+                changes,
+                trigger,
+                task,
+            }
+        }
+
+        fn set(&self, extra: &[&Path], ignore: &[&Path]) {
+            let text = |paths: &[&Path]| {
+                paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect()
+            };
+            self.settings.send_replace(SystemFileWatch {
+                extra_paths: text(extra),
+                ignore_paths: text(ignore),
+            });
+        }
+
+        /// Every change that arrives within `wait`.
+        async fn changes_within(&mut self, wait: Duration) -> Vec<(String, FileChangeKind)> {
+            let mut seen = Vec::new();
+            let deadline = tokio::time::Instant::now() + wait;
+            while let Ok(Some(input)) = timeout(
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                self.changes.recv(),
+            )
+            .await
+            {
+                if let AlertInput::HostChange(HostChange::FileChanged { path, change, .. }) = input
+                {
+                    seen.push((path, change));
+                }
+            }
+            seen
+        }
+
+        async fn stop(self) {
+            self.trigger.trigger();
+            let _ = self.task.await;
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn only(seen: &[(String, FileChangeKind)], name: &str) -> FileChangeKind {
+        assert_eq!(
+            seen.len(),
+            1,
+            "expected one change for {name}, got {seen:?}"
+        );
+        assert!(seen[0].0.ends_with(name), "{seen:?}");
+        seen[0].1
+    }
+
+    #[tokio::test]
+    async fn a_listed_file_reports_create_modify_remove_and_atomic_replace() {
+        let mut harness = Harness::start("lifecycle", |root| {
+            vec![WatchEntry::file(root.join("listed"))]
+        })
+        .await;
+        let listed = harness.root.join("listed");
+        let settle = WINDOW + Duration::from_millis(1_200);
+
+        std::fs::write(harness.root.join("sibling"), "x").unwrap();
+        std::fs::write(&listed, "one").unwrap();
+        let seen = harness.changes_within(settle).await;
+        assert_eq!(only(&seen, "listed"), FileChangeKind::Created);
+
+        std::fs::write(&listed, "two").unwrap();
+        let seen = harness.changes_within(settle).await;
+        assert_eq!(only(&seen, "listed"), FileChangeKind::Modified);
+
+        let temp = harness.root.join("listed.tmp");
+        std::fs::write(&temp, "three").unwrap();
+        std::fs::rename(&temp, &listed).unwrap();
+        let seen = harness.changes_within(settle).await;
+        assert!(
+            seen.iter().all(|(path, _)| path.ends_with("listed")),
+            "{seen:?}"
+        );
+        assert_eq!(seen.len(), 1, "{seen:?}");
+
+        std::fs::remove_file(&listed).unwrap();
+        let seen = harness.changes_within(settle).await;
+        assert_eq!(only(&seen, "listed"), FileChangeKind::Removed);
+
+        harness.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_writes_yields_one_change() {
+        let mut harness =
+            Harness::start("burst", |root| vec![WatchEntry::file(root.join("listed"))]).await;
+        let listed = harness.root.join("listed");
+        for step in 0..20 {
+            std::fs::write(&listed, format!("write {step}")).unwrap();
+        }
+        let seen = harness
+            .changes_within(WINDOW + Duration::from_millis(1_200))
+            .await;
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        harness.stop().await;
+    }
+
+    #[tokio::test]
+    async fn an_extra_path_is_watched_after_a_settings_update() {
+        let mut harness = Harness::start("extra", |_| Vec::new()).await;
+        let extra = harness.root.join("extra");
+        std::fs::create_dir(&extra).unwrap();
+        let nested = extra.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+
+        std::fs::write(extra.join("before"), "x").unwrap();
+        assert!(harness
+            .changes_within(WINDOW + Duration::from_millis(600))
+            .await
+            .is_empty());
+
+        harness.set(&[&extra], &[]);
+        sleep(Duration::from_millis(300)).await;
+        std::fs::write(nested.join("after"), "x").unwrap();
+        let seen = harness
+            .changes_within(WINDOW + Duration::from_millis(1_200))
+            .await;
+        assert_eq!(only(&seen, "after"), FileChangeKind::Created);
+
+        harness.set(&[], &[]);
+        sleep(Duration::from_millis(300)).await;
+        std::fs::write(nested.join("unwatched"), "x").unwrap();
+        assert!(harness
+            .changes_within(WINDOW + Duration::from_millis(600))
+            .await
+            .is_empty());
+        harness.stop().await;
+    }
+
+    #[tokio::test]
+    async fn an_extra_path_that_appears_later_is_picked_up() {
+        let mut harness = Harness::start("late", |_| Vec::new()).await;
+        let late = harness.root.join("late");
+        harness.set(&[&late], &[]);
+        sleep(Duration::from_millis(300)).await;
+
+        std::fs::create_dir(&late).unwrap();
+        sleep(Duration::from_millis(700)).await;
+        std::fs::write(late.join("file"), "x").unwrap();
+        let seen = harness
+            .changes_within(WINDOW + Duration::from_millis(1_200))
+            .await;
+        assert_eq!(only(&seen, "file"), FileChangeKind::Created);
+        harness.stop().await;
+    }
+
+    #[tokio::test]
+    async fn an_ignored_path_under_a_listed_directory_emits_nothing() {
+        let mut harness =
+            Harness::start("ignore", |root| vec![WatchEntry::dir(root.join("watched"))]).await;
+        let watched = harness.root.join("watched");
+        std::fs::create_dir(&watched).unwrap();
+        sleep(Duration::from_millis(700)).await;
+        harness.set(&[], &[&watched.join("skip*")]);
+        sleep(Duration::from_millis(300)).await;
+
+        std::fs::write(watched.join("skip-me"), "x").unwrap();
+        std::fs::write(watched.join("keep-me"), "x").unwrap();
+        let seen = harness
+            .changes_within(WINDOW + Duration::from_millis(1_200))
+            .await;
+        assert_eq!(only(&seen, "keep-me"), FileChangeKind::Created);
+        harness.stop().await;
+    }
+}

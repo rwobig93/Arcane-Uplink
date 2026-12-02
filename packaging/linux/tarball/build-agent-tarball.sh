@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Assembles the standalone arcane-uplink-agent tarball for AppImage users
 # (packaging: item 4-2, plan step 8). Run after the workspace has been built
-# in release mode (`cargo xtask build` / `cargo build --release -p
+# in release mode (`packaging/linux/build-packages.sh` / `cargo build --release -p
 # uplink-agent`) - this script only stages and archives already-built
 # artifacts, it does not build anything itself.
 #
@@ -15,7 +15,7 @@ cd "$repo_root"
 
 binary="target/release/uplink-agent"
 if [[ ! -f "$binary" ]]; then
-    echo "build-agent-tarball.sh: $binary not found - build it first (cargo xtask build)" >&2
+    echo "build-agent-tarball.sh: $binary not found - build it first (cargo build --release -p uplink-agent)" >&2
     exit 1
 fi
 

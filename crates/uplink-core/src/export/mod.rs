@@ -5,9 +5,9 @@
 //! deterministic - the same table always produces the same bytes - which is
 //! what the incident report's byte-stability rests on.
 //!
-//! The CSV dialect matches the UI's `ui/src/features/installs/lib/csv.ts`
+//! The CSV dialect matches the desktop app's `crates/uplink-app/src/format/export.rs`
 //! (CRLF rows, `"` doubling, quote only when needed) so a table exported by
-//! the agent and the same table exported by the UI agree.
+//! the agent and the same table exported by the app agree.
 //!
 //! Round-tripping: JSON preserves types and distinguishes `null` from `""`;
 //! CSV is untyped, so [`ExportTable::from_csv`] returns every cell as

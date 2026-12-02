@@ -1,0 +1,221 @@
+use iced::alignment::Vertical;
+use iced::widget::{button, column, container, mouse_area, row, scrollable, space, text};
+use iced::{mouse, Element, Length};
+
+use super::column::{Column, ColumnWidth, SortDirection};
+use super::state::{TableMessage, TableState};
+use super::tree::TreeInfo;
+use crate::theme::style::ButtonKind;
+use crate::theme::Palette;
+
+const CELL_PADDING: f32 = 8.0;
+const RESIZE_HANDLE: f32 = 6.0;
+const INDENT: f32 = 16.0;
+
+fn length(width: ColumnWidth) -> Length {
+    match width {
+        ColumnWidth::Fixed(w) => Length::Fixed(w),
+        ColumnWidth::Fill(p) => Length::FillPortion(p),
+    }
+}
+
+/// Builds the table: a sticky header above a virtualised scrollable body.
+///
+/// `rows` must be the slice last passed to [`TableState::apply`]. `tree` supplies the indent and
+/// chevron of the first column for flattened tree rows. `wrap` lifts table messages into the
+/// owner's message type; route them to [`TableState::update`].
+pub fn table<'a, R, M>(
+    state: &'a TableState,
+    rows: &'a [R],
+    columns: &'a [Column<R, M>],
+    palette: Palette,
+    tree: Option<fn(&R) -> TreeInfo>,
+    wrap: fn(TableMessage) -> M,
+) -> Element<'a, M>
+where
+    M: Clone + 'a,
+{
+    column![
+        header(state, columns, palette, wrap),
+        body(state, rows, columns, palette, tree, wrap),
+    ]
+    .into()
+}
+
+fn header<'a, R, M>(
+    state: &'a TableState,
+    columns: &'a [Column<R, M>],
+    palette: Palette,
+    wrap: fn(TableMessage) -> M,
+) -> Element<'a, M>
+where
+    M: Clone + 'a,
+{
+    let metrics = state.metrics();
+    let sort = state.sort();
+    let cells = columns.iter().map(|col| {
+        let width = state.width_of(col);
+        let mut label = row![text(col.title)
+            .size(metrics.text_size)
+            .color(palette.text_secondary)]
+        .spacing(4)
+        .align_y(Vertical::Center);
+        if let Some((_, dir)) = sort.filter(|(id, _)| *id == col.id) {
+            let arrow = match dir {
+                SortDirection::Ascending => "\u{25B2}",
+                SortDirection::Descending => "\u{25BC}",
+            };
+            label = label.push(
+                text(arrow)
+                    .size(metrics.text_size * 0.7)
+                    .color(palette.accent),
+            );
+        }
+
+        let title: Element<'a, M> = if col.sort.is_some() {
+            button(label)
+                .padding(0)
+                .style(palette.button(ButtonKind::Text))
+                .on_press(wrap(TableMessage::Sort(col.id)))
+                .into()
+        } else {
+            label.into()
+        };
+
+        let mut content = row![container(title)
+            .width(Length::Fill)
+            .padding([0.0, CELL_PADDING])]
+        .align_y(Vertical::Center);
+        if col.resizable && matches!(width, ColumnWidth::Fixed(_)) {
+            let handle = container(space().width(1).height(Length::Fill))
+                .width(RESIZE_HANDLE)
+                .height(Length::Fill)
+                .padding([6.0, 0.0])
+                .style(palette.fill(palette.border_strong, 0.0));
+            content = content.push(
+                mouse_area(handle)
+                    .interaction(mouse::Interaction::ResizingHorizontally)
+                    .on_press(wrap(TableMessage::ResizeBegin(col.id))),
+            );
+        }
+        container(content)
+            .width(length(width))
+            .height(Length::Fill)
+            .into()
+    });
+
+    let bar = container(row(cells))
+        .width(Length::Fill)
+        .height(metrics.header_height)
+        .style(palette.fill(palette.raised, 0.0));
+
+    let mut area = mouse_area(bar).on_release(wrap(TableMessage::ResizeEnd));
+    if state.is_resizing() {
+        area = area
+            .on_move(move |p| wrap(TableMessage::ResizeMove(p.x)))
+            .on_exit(wrap(TableMessage::ResizeEnd));
+    }
+    area.into()
+}
+
+fn body<'a, R, M>(
+    state: &'a TableState,
+    rows: &'a [R],
+    columns: &'a [Column<R, M>],
+    palette: Palette,
+    tree: Option<fn(&R) -> TreeInfo>,
+    wrap: fn(TableMessage) -> M,
+) -> Element<'a, M>
+where
+    M: Clone + 'a,
+{
+    let metrics = state.metrics();
+    let range = state.visible();
+    let total = state.len();
+    let top = range.start as f32 * metrics.row_height;
+    let bottom = (total - range.end) as f32 * metrics.row_height;
+
+    let mut lines = column![space().height(top)];
+    for &source in &state.order()[range] {
+        lines = lines.push(data_row(
+            state,
+            &rows[source],
+            source,
+            columns,
+            palette,
+            tree,
+            wrap,
+        ));
+    }
+    lines = lines.push(space().height(bottom));
+
+    scrollable(lines)
+        .id(state.scroll_id().clone())
+        .on_scroll(move |viewport| wrap(TableMessage::Scrolled(viewport)))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(palette.scrollable())
+        .into()
+}
+
+fn data_row<'a, R, M>(
+    state: &TableState,
+    item: &'a R,
+    source: usize,
+    columns: &'a [Column<R, M>],
+    palette: Palette,
+    tree: Option<fn(&R) -> TreeInfo>,
+    wrap: fn(TableMessage) -> M,
+) -> Element<'a, M>
+where
+    M: Clone + 'a,
+{
+    let metrics = state.metrics();
+    let cells = columns.iter().enumerate().map(|(index, col)| {
+        let mut content = row![].align_y(Vertical::Center);
+        if let (0, Some(info)) = (index, tree.map(|f| f(item))) {
+            content = content.push(space().width(INDENT * f32::from(info.depth)));
+            content = content.push(if info.has_children {
+                let glyph = if info.expanded {
+                    "\u{25BE}"
+                } else {
+                    "\u{25B8}"
+                };
+                Element::from(
+                    button(text(glyph).size(metrics.text_size).center())
+                        .padding(0)
+                        .width(INDENT)
+                        .style(palette.button(ButtonKind::Text))
+                        .on_press(wrap(TableMessage::Toggle(source))),
+                )
+            } else {
+                space().width(INDENT).into()
+            });
+        }
+        content = content.push(col.cell.render(item, palette));
+        container(content)
+            .width(length(state.width_of(col)))
+            .height(Length::Fill)
+            .padding([0.0, CELL_PADDING])
+            .align_y(Vertical::Center)
+            .clip(true)
+            .into()
+    });
+
+    let selected = state.selected() == Some(source);
+    let line = container(row(cells))
+        .width(Length::Fill)
+        .height(metrics.row_height)
+        .style(move |theme| {
+            if selected {
+                palette.selection()(theme)
+            } else {
+                iced::widget::container::Style::default()
+            }
+        });
+
+    mouse_area(line)
+        .on_press(wrap(TableMessage::Select(source)))
+        .on_double_click(wrap(TableMessage::Activate(source)))
+        .into()
+}

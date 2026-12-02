@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Arcane Uplink
+GenericName=System and Network Monitor
+Comment=Native desktop UI for Arcane Uplink
+Exec=uplink-ui
+Icon=uplink-ui
+Terminal=false
+Categories=System;Monitor;
+Keywords=network;monitor;resources;alerts;
+StartupNotify=true
+StartupWMClass=uplink-ui

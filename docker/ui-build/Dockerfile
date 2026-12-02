@@ -1,20 +1,23 @@
-# Build/test/clippy image for uplink-ui (Tauri 2 desktop shell) on Linux:
-# `ui/src-tauri/src/geolocation/geoclue*.rs` and
-# `ui/src-tauri/src/widgets/desktop_linux.rs` (GTK keep-below/skip-taskbar/
-# skip-pager, GDK backend detection) never compile on a Windows dev host and
-# need the Tauri 2 Linux system packages (webkit2gtk 4.1, gtk3, dbus,
-# appindicator, rsvg) that the plain `rust:<channel>` image used by
-# `cargo xtask docker-cargo` doesn't carry.
+# Build/test/clippy/package image for uplink-app (iced desktop UI) and the
+# agent on Linux: the plain `rust:<channel>` image used by
+# `cargo xtask docker-cargo` lacks the system development packages winit, wgpu,
+# rfd and the dbus-based crates need to compile, and the packaging tools.
+# No Node, pnpm or webview packages.
 #
-# Also the GitLab CI image for every `general` runner job (item 11-3):
+# Also the GitLab CI image for every `general` runner job:
 # `.gitlab/ci/image.yml` pushes it as `$CI_REGISTRY_IMAGE/ui-build:<tag>`, so
-# it additionally carries Node 24 + pnpm 10 (via corepack), a pinned
-# cargo-deny, the pinned toolchain's rustfmt/clippy/Windows std target (what
-# `rust-toolchain.toml` asks for), the AppImage bundler's helpers and a
-# docker CLI (the privileged suites reach the job's docker:dind service
-# through `cargo xtask test-*`). Changing anything in this directory changes
-# its git tree hash - update `UI_BUILD_TAG` in `.gitlab/ci/templates.yml`
+# it additionally carries a pinned cargo-deny, the pinned toolchain's
+# rustfmt/clippy/Windows std target (what `rust-toolchain.toml` asks for),
+# cargo-packager and cargo-generate-rpm (packaging/linux/build-packages.sh
+# checks the exact versions), the AppImage tools cargo-packager would
+# otherwise download unpinned, and a docker CLI (the privileged suites reach
+# the job's docker:dind service through `cargo xtask test-*`). Changing
+# anything in this directory changes its git tree hash - update
+# `UI_BUILD_TAG` in `.gitlab/ci/templates.yml`
 # (`python scripts/ci/check-gitlab-ci.py` prints the expected value).
+#
+# The directory and image name `ui-build` are kept for registry and
+# volume continuity.
 #
 # Deliberately `rust:${RUST_VERSION}` with no Debian codename suffix - the
 # exact tag `docker_cargo` in xtask uses - not `-bookworm` (unlike
@@ -26,16 +29,15 @@
 #
 # The repository is bind-mounted at run time (see run.sh), never copied.
 ARG RUST_VERSION=1.97.1
-ARG NODE_MAJOR=24
 ARG DOCKER_MAJOR=29
 
-FROM node:${NODE_MAJOR}-slim AS node
 FROM docker:${DOCKER_MAJOR}-cli AS dockercli
 
 FROM rust:${RUST_VERSION}
 
 ARG CARGO_DENY_VERSION=0.20.2
-ARG PNPM_MAJOR=10
+ARG CARGO_PACKAGER_VERSION=0.11.8
+ARG CARGO_GENERATE_RPM_VERSION=0.21.1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -46,15 +48,21 @@ RUN apt-get update \
         file \
         patchelf \
         xdg-utils \
-        libwebkit2gtk-4.1-dev \
-        libjavascriptcoregtk-4.1-dev \
-        libsoup-3.0-dev \
-        libgtk-3-dev \
-        libayatana-appindicator3-dev \
-        librsvg2-dev \
-        libdbus-1-dev \
-        libxdo-dev \
+        dpkg-dev \
         libssl-dev \
+        libdbus-1-dev \
+        libxkbcommon-dev \
+        libxkbcommon-x11-dev \
+        libwayland-dev \
+        libx11-dev \
+        libx11-xcb-dev \
+        libxcb1-dev \
+        libxcursor-dev \
+        libxi-dev \
+        libxrandr-dev \
+        libvulkan-dev \
+        libegl1-mesa-dev \
+        libfontconfig1-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Toolchain pieces rust-toolchain.toml requests, baked in so CI jobs never
@@ -62,18 +70,36 @@ RUN apt-get update \
 RUN rustup component add rustfmt clippy \
     && rustup target add x86_64-pc-windows-msvc
 
-# Node 24 (official build, glibc-compatible with this base) + corepack-managed
-# pnpm 10.
-COPY --from=node /usr/local/bin/node /usr/local/bin/node
-COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
-ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
-    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
-    && corepack enable \
-    && corepack prepare "pnpm@${PNPM_MAJOR}" --activate \
-    && node --version \
-    && pnpm --version
+# Packagers, pinned to the versions packaging/linux/build-packages.sh requires.
+RUN cargo install --locked --version "${CARGO_PACKAGER_VERSION}" cargo-packager \
+    && cargo install --locked --version "${CARGO_GENERATE_RPM_VERSION}" cargo-generate-rpm \
+    && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
+
+# cargo-packager reads its AppImage tools from <cache dir>/.cargo-packager/AppImage
+# and only downloads the missing ones (unpinned). Seed them here,
+# checksum-verified, and point the cache dir at the seeded location for every
+# user. The linuxdeploy appimage plugin is only published as a rolling
+# `continuous` release, so its checksum must be refreshed when upstream
+# rebuilds it.
+ENV XDG_CACHE_HOME=/opt/cache
+RUN set -eu; \
+    dir="${XDG_CACHE_HOME}/.cargo-packager/AppImage"; \
+    mkdir -p "$dir"; \
+    fetch() { \
+        curl -fsSL -o "$dir/$1" "$2"; \
+        echo "$3  $dir/$1" | sha256sum -c -; \
+        chmod 0755 "$dir/$1"; \
+    }; \
+    fetch AppRun-x86_64 \
+        https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64 \
+        f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f; \
+    fetch linuxdeploy-x86_64.AppImage \
+        https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy/linuxdeploy-x86_64.AppImage \
+        e762bea85c8eb0d4b3508d46e5c1f037f717d0f9303ae3b4aafc8b04991fa1ef; \
+    fetch linuxdeploy-plugin-appimage.AppImage \
+        https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage \
+        49d6a17160675a6bd1781699aae6bdf7692d98552e02a3671d2183d10547842e; \
+    chmod -R a+rX "$XDG_CACHE_HOME"
 
 # Pinned cargo-deny (prebuilt, checksum-verified) for `cargo xtask lint`.
 RUN set -eu; \

@@ -1,7 +1,7 @@
 #!/bin/sh
-# Debian postinst (packaging: item 4-2). Copied verbatim into the .deb by
-# Tauri's bundler (bundle.linux.deb.postInstallScript) and run by dpkg after
-# the package's files are unpacked. See debian-policy 6.5 for the standard
+# Debian postinst (packaging: item 4-2). Added verbatim to the .deb by
+# packaging/linux/build-packages.sh and run by dpkg after the package's
+# files are unpacked. See debian-policy 6.5 for the standard
 # `configure <most-recently-configured-version>` argument convention this
 # follows.
 set -e

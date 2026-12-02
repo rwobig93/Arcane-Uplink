@@ -1,6 +1,7 @@
 # Root update helper for Arcane Uplink (item 12-4). Installed to
 # /usr/lib/systemd/system/arcane-uplink-update.service by the deb/rpm (see
-# ui/src-tauri/tauri.linux.conf.json). Static: never enabled, only started -
+# packaging/linux/build-packages.sh and the packager metadata in
+# crates/uplink-app/Cargo.toml). Static: never enabled, only started -
 # by the unprivileged agent over the systemd D-Bus API, which polkit allows
 # for user `arcane-uplink` for exactly this unit and the `start` verb
 # (50-arcane-uplink.rules), or by an administrator.

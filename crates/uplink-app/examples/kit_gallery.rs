@@ -1,0 +1,398 @@
+//! Manual review surface: every basic kit component, with a theme switcher and a reduced-motion
+//! toggle. Run with `cargo run -p uplink-app --example kit_gallery`.
+
+use std::time::{Duration, Instant};
+
+use iced::widget::{button, column, container, row, scrollable, space, text, toggler};
+use iced::{keyboard, theme, Alignment, Element, Font, Length, Subscription, Theme};
+
+use uplink_app::kit::badge::{Badge, Tone};
+use uplink_app::kit::combobox::{Combobox, ComboboxMessage, ComboboxState};
+use uplink_app::kit::disclosure::Disclosure;
+use uplink_app::kit::empty_state::EmptyState;
+use uplink_app::kit::last_updated::{self, LastUpdated};
+use uplink_app::kit::modal::{self, DismissSource, Modal};
+use uplink_app::kit::panel::Panel;
+use uplink_app::kit::skeleton::Skeleton;
+use uplink_app::kit::spinner::{Spinner, SpinnerSize};
+use uplink_app::kit::stat_card::{StatCard, TrendDirection};
+use uplink_app::kit::status_glyph::StatusGlyph;
+use uplink_app::kit::tabs::{TabItem, Tabs, TabsState};
+use uplink_app::kit::toast::{ToastHost, ToastMessage, ToastOptions};
+use uplink_app::kit::tooltip::Tooltip;
+use uplink_app::motion::{frames, MotionClock};
+use uplink_app::theme::fonts;
+use uplink_app::theme::{ButtonKind, Palette, ThemeRegistry, ThemeRuntime, DEFAULT_THEME_ID};
+
+fn main() -> iced::Result {
+    let mut app = iced::application(Gallery::new, Gallery::update, Gallery::view)
+        .title("Arcane Uplink - Kit gallery")
+        .subscription(Gallery::subscription)
+        .theme(Gallery::theme)
+        .style(Gallery::style)
+        .default_font(Font::with_name("Inter"))
+        .antialiasing(true)
+        .window_size((1100.0, 820.0));
+    for font in fonts::bundled() {
+        app = app.font(font);
+    }
+    app.run()
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Frame(Instant),
+    Theme(String),
+    ReducedMotion(bool),
+    Tab(usize),
+    Key(keyboard::Key),
+    ToggleDisclosure,
+    OpenModal(bool),
+    CloseModal,
+    Toast(Tone),
+    Toasts(ToastMessage),
+    Combo(ComboboxMessage<String>),
+}
+
+struct Gallery {
+    theme: ThemeRuntime,
+    clock: MotionClock,
+    reduced: bool,
+    tabs: TabsState,
+    tab_items: Vec<TabItem>,
+    toasts: ToastHost,
+    combo: ComboboxState<String>,
+    disclosure_open: bool,
+    modal: Option<bool>,
+}
+
+impl Gallery {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            theme: ThemeRuntime::new(ThemeRegistry::builtin(), DEFAULT_THEME_ID, now),
+            clock: MotionClock::new(now, false),
+            reduced: false,
+            tabs: TabsState::new(0),
+            tab_items: vec![
+                TabItem::new("Overview"),
+                TabItem::new("Details"),
+                TabItem::new("Disabled").disabled(true),
+                TabItem::new("History"),
+            ],
+            toasts: ToastHost::new(),
+            combo: ComboboxState::new(
+                [
+                    "CPU total",
+                    "CPU core 0",
+                    "CPU core 1",
+                    "Memory used",
+                    "Network eth0 rx",
+                    "Network eth0 tx",
+                    "Disk read",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ),
+            disclosure_open: false,
+            modal: None,
+        }
+    }
+
+    fn palette(&self) -> Palette {
+        self.theme.palette(self.clock.now())
+    }
+
+    fn theme(&self) -> Theme {
+        self.palette().to_theme()
+    }
+
+    fn style(&self, _theme: &Theme) -> theme::Style {
+        let p = self.palette();
+        theme::Style {
+            background_color: p.base,
+            text_color: p.text,
+        }
+    }
+
+    fn animating(&self) -> bool {
+        let now = self.clock.now();
+        self.theme.is_animating(now)
+            || self.tabs.is_animating(&self.clock)
+            || self.toasts.is_animating(&self.clock)
+            || !self.clock.reduced()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch([
+            frames(self.animating()).map(Message::Frame),
+            self.toasts.subscription(&self.clock).map(Message::Frame),
+            iced::event::listen_with(key_pressed),
+        ])
+    }
+
+    fn update(&mut self, message: Message) {
+        match message {
+            Message::Frame(now) => {
+                self.clock.tick(now);
+                self.toasts.tick(&self.clock);
+            }
+            Message::Theme(id) => self.theme.select(&id, self.clock.now()),
+            Message::ReducedMotion(reduced) => {
+                self.reduced = reduced;
+                self.clock.set_reduced(reduced);
+                self.theme.set_reduced_motion(reduced);
+            }
+            Message::Tab(index) => self.tabs.select(index, &self.clock),
+            Message::Key(key) => {
+                if modal::is_escape(&key) {
+                    if let Some(dismissible) = self.modal {
+                        if modal::allows_dismiss(dismissible, DismissSource::Escape) {
+                            self.modal = None;
+                        }
+                    }
+                } else if let Some(index) = self.tabs.navigate(&self.tab_items, &key) {
+                    self.tabs.select(index, &self.clock);
+                }
+            }
+            Message::ToggleDisclosure => self.disclosure_open = !self.disclosure_open,
+            Message::OpenModal(dismissible) => self.modal = Some(dismissible),
+            Message::CloseModal => self.modal = None,
+            Message::Toast(tone) => {
+                let options = ToastOptions::new("Sample notification body")
+                    .title(format!("{tone:?}"))
+                    .tone(tone)
+                    .duration(Some(Duration::from_secs(6)));
+                self.toasts.push(options, &self.clock);
+            }
+            Message::Toasts(message) => self.toasts.update(message, &self.clock),
+            Message::Combo(message) => self.combo.update(message),
+        }
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let p = self.palette();
+        let clock = &self.clock;
+        let ghost = |label: &'static str, message: Message| {
+            button(text(label).size(13))
+                .padding([6, 12])
+                .on_press(message)
+                .style(p.button(ButtonKind::Ghost))
+        };
+
+        let mut themes = row![text("Theme").size(13).color(p.text_secondary)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        for spec in self.theme.registry().all() {
+            themes = themes.push(
+                button(text(spec.name.clone()).size(13))
+                    .padding([6, 12])
+                    .on_press(Message::Theme(spec.id.clone()))
+                    .style(p.button(if spec.id == self.theme.id() {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Ghost
+                    })),
+            );
+        }
+        themes = themes.push(space().width(Length::Fill)).push(
+            toggler(self.reduced)
+                .label("Reduced motion")
+                .on_toggle(Message::ReducedMotion)
+                .style(p.toggler()),
+        );
+
+        let badges = Tone::ALL.iter().fold(row![].spacing(8), |r, tone| {
+            r.push(Badge::new(format!("{tone:?}")).tone(*tone).view(p))
+        });
+        let glyphs = row![
+            StatusGlyph::new(Tone::Success).label("Healthy").view(p),
+            StatusGlyph::new(Tone::Warning).label("Degraded").view(p),
+            StatusGlyph::new(Tone::Danger)
+                .label("Failing")
+                .pulse(clock)
+                .view(p),
+            StatusGlyph::new(Tone::Info).pulse(clock).view(p),
+        ]
+        .spacing(18)
+        .align_y(Alignment::Center);
+        let spinners = row![
+            Spinner::new().size(SpinnerSize::Small).view(p, clock),
+            Spinner::new().view(p, clock),
+            Spinner::new().size(SpinnerSize::Large).view(p, clock),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center);
+
+        let intensity = self.theme.spec().effects.intensity;
+        let stats = row![
+            StatCard::new("CPU")
+                .value("42")
+                .unit("%")
+                .detail("8 cores")
+                .trend(TrendDirection::Up, Some("3% vs 1m".into()))
+                .glow(true)
+                .intensity(intensity)
+                .view(p, clock),
+            StatCard::new("Memory")
+                .value("11.2")
+                .unit("GiB")
+                .tone(Tone::Warning)
+                .detail("of 16 GiB")
+                .intensity(intensity)
+                .view(p, clock),
+            StatCard::new("Packet loss")
+                .value("0.4")
+                .unit("%")
+                .tone(Tone::Danger)
+                .trend(TrendDirection::Down, None)
+                .glow(true)
+                .intensity(intensity)
+                .view(p, clock),
+            StatCard::new("Latency").loading(true).view(p, clock),
+        ]
+        .spacing(12);
+
+        let tabs = Tabs::new(&self.tab_items, &self.tabs, Message::Tab).view(p, clock);
+        let tab_body = text(format!(
+            "Selected tab: {}",
+            self.tab_items[self.tabs.selected()].label
+        ))
+        .size(13)
+        .color(p.text_secondary);
+
+        let combo = Combobox::new(&self.combo, "Pick a series")
+            .view(p)
+            .map(Message::Combo);
+        let chosen = text(match self.combo.selected() {
+            Some(value) => format!("Selected: {value}"),
+            None => "Nothing selected".to_owned(),
+        })
+        .size(12)
+        .color(p.text_muted);
+
+        let now_ms = last_updated::now_ms();
+        let freshness = row![
+            LastUpdated::new(Some(now_ms.saturating_sub(4_000)), now_ms).view(p),
+            LastUpdated::new(Some(now_ms.saturating_sub(95_000)), now_ms).view(p),
+            LastUpdated::new(None, now_ms).view(p),
+        ]
+        .spacing(20);
+
+        let actions = row![
+            ghost("Open modal", Message::OpenModal(true)),
+            ghost("Open locked modal", Message::OpenModal(false)),
+            ghost("Neutral toast", Message::Toast(Tone::Neutral)),
+            ghost("Success toast", Message::Toast(Tone::Success)),
+            ghost("Warning toast", Message::Toast(Tone::Warning)),
+            ghost("Danger toast", Message::Toast(Tone::Danger)),
+            Tooltip::new(
+                ghost("Hover me", Message::Toast(Tone::Info)),
+                "Delayed themed tooltip"
+            )
+            .view(p),
+        ]
+        .spacing(8);
+
+        let page = column![
+            themes,
+            section(p, intensity, "Badge", badges.into()),
+            section(p, intensity, "Status glyph", glyphs.into()),
+            section(p, intensity, "Spinner", spinners.into()),
+            stats,
+            section(
+                p,
+                intensity,
+                "Tabs",
+                column![tabs, tab_body].spacing(10).into()
+            ),
+            section(
+                p,
+                intensity,
+                "Combobox",
+                column![combo, chosen].spacing(6).width(320).into()
+            ),
+            Disclosure::new(
+                "Disclosure",
+                self.disclosure_open,
+                Message::ToggleDisclosure,
+                text("Hidden details revealed.")
+                    .size(13)
+                    .color(p.text_secondary),
+            )
+            .view(p),
+            section(
+                p,
+                intensity,
+                "Skeleton",
+                column![
+                    Skeleton::text(3).view(p, clock),
+                    Skeleton::chart(60.0).view(p, clock),
+                    Skeleton::block(160, 20.0).view(p, clock),
+                ]
+                .spacing(10)
+                .into()
+            ),
+            section(
+                p,
+                intensity,
+                "Empty state",
+                EmptyState::new("No data yet")
+                    .description("Samples appear here once the agent reports.")
+                    .action(ghost("Retry", Message::Toast(Tone::Info)))
+                    .view(p)
+            ),
+            section(p, intensity, "Last updated", freshness.into()),
+            section(p, intensity, "Modal, toast, tooltip", actions.into()),
+        ]
+        .spacing(14)
+        .padding(20);
+
+        let base: Element<'_, Message> = container(scrollable(page).style(p.scrollable()))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+
+        let page: Element<'_, Message> = match self.modal {
+            Some(dismissible) => Modal::new(
+                base,
+                text("Escape, the scrim and the close button dismiss this dialog unless it is locked.")
+                    .size(13)
+                    .color(p.text_secondary),
+                Message::CloseModal,
+            )
+            .title(if dismissible { "Dismissible" } else { "Locked" })
+            .dismissible(dismissible)
+            .footer(
+                button(text("Done").size(13))
+                    .padding([6, 14])
+                    .on_press(Message::CloseModal)
+                    .style(p.button(ButtonKind::Primary)),
+            )
+            .view(p),
+            None => base,
+        };
+
+        iced::widget::stack![page, self.toasts.view(p, clock).map(Message::Toasts)].into()
+    }
+}
+
+fn section<'a>(
+    p: Palette,
+    intensity: f32,
+    title: &'static str,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    Panel::new(body).title(title).intensity(intensity).view(p)
+}
+
+fn key_pressed(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => Some(Message::Key(key)),
+        _ => None,
+    }
+}

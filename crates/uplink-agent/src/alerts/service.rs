@@ -3,7 +3,7 @@
 //! service.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -33,6 +33,8 @@ use super::secrets::SecretStore;
 use super::AlertsPillar;
 use crate::authz::{AuthzDecision, ConsentClass, ConsentClassified, ConsentGate, ConsentPolicy};
 use crate::dispatch::{PillarService, RequestContext};
+use crate::events::adapters::from_alert_record;
+use crate::events::EventSink;
 use crate::runtime::persistence::StoreBridge;
 
 const RULES: &str = "rules";
@@ -79,6 +81,9 @@ pub struct AlertsHub {
     sender: HttpSender,
     toasts: Arc<BroadcastToastSink>,
     lifecycle: broadcast::Sender<Event>,
+    /// Receives an event for every user alert that fires; unset until the
+    /// runtime attaches the event log.
+    events: OnceLock<EventSink>,
     config_lock: Mutex<()>,
 }
 
@@ -156,6 +161,7 @@ impl AlertsHub {
             sender,
             toasts,
             lifecycle: broadcast::channel(EVENT_BUFFER).0,
+            events: OnceLock::new(),
             config_lock: Mutex::new(()),
         };
         hub.restore_suppressions();
@@ -211,11 +217,19 @@ impl AlertsHub {
             .map_err(AlertsService::read_error)
     }
 
+    /// Reports user alerts that fire to `events`; the first attachment wins.
+    pub fn attach_events(&self, events: EventSink) {
+        let _ = self.events.set(events);
+    }
+
     /// Evaluates one pillar input and publishes the resulting lifecycle events.
     pub async fn handle_input(&self, input: &AlertInput) {
         for event in self.pillar.handle_input(input).await {
             match self.persistence.record(event.alert_id) {
                 Ok(Some(record)) => {
+                    if let (false, Some(events)) = (event.resolved, self.events.get()) {
+                        events.try_emit(from_alert_record(&record));
+                    }
                     let _ = self.lifecycle.send(if event.resolved {
                         Event::Resolved(record)
                     } else {
@@ -592,6 +606,32 @@ impl AlertsHub {
             ConfigureCommand::TestChannel { .. } => {}
         }
         Ok(())
+    }
+}
+
+impl AlertsHub {
+    /// Raises an agent-defined alert (see [`AlertsPillar::raise_builtin`]):
+    /// records it, toasts every connected UI and publishes `Event::Fired`.
+    /// It never passes through [`Self::handle_input`], so it cannot re-enter
+    /// anything tapping the pillar inputs.
+    pub async fn raise_builtin(&self, alert: super::BuiltinAlert) {
+        let desktop: Arc<dyn Notifier> = Arc::new(
+            super::notify::desktop::DesktopToastNotifier::new(self.toasts.clone()),
+        );
+        let Some(event) = self
+            .pillar
+            .raise_builtin(alert, desktop, self.persistence.clone())
+            .await
+        else {
+            return;
+        };
+        match self.persistence.record(event.alert_id) {
+            Ok(Some(record)) => {
+                let _ = self.lifecycle.send(Event::Fired(record));
+            }
+            Ok(None) => tracing::warn!(alert_id = event.alert_id, "alert row missing"),
+            Err(err) => tracing::warn!(alert_id = event.alert_id, %err, "failed to read alert row"),
+        }
     }
 }
 

@@ -14,6 +14,8 @@ use uplink_core::collector::{Collector, CollectorError, CollectorHealth, Privile
 use uplink_proto::alerts::AlertInput;
 
 use super::service::AlertsHub;
+use crate::events::adapters::from_alert_input;
+use crate::events::EventSink;
 
 pub const COLLECTOR_NAME: &str = "alerts.fan_in";
 
@@ -22,6 +24,7 @@ pub struct AlertFanIn {
     sink: AlertSink,
     privilege_mode: PrivilegeMode,
     inputs: Arc<AsyncMutex<mpsc::Receiver<AlertInput>>>,
+    events: EventSink,
     running: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
 }
 
@@ -39,9 +42,18 @@ impl AlertFanIn {
             sink: sink.clone(),
             privilege_mode,
             inputs: Arc::new(AsyncMutex::new(rx)),
+            events: EventSink::disconnected(),
             running: Mutex::new(None),
         };
         (fan_in, sink)
+    }
+
+    /// Also feeds the event log: pillar inputs that are events are tapped
+    /// before alert evaluation, and alerts that fire are reported to it.
+    pub fn with_events(mut self, events: EventSink) -> Self {
+        self.hub.attach_events(events.clone());
+        self.events = events;
+        self
     }
 }
 
@@ -65,13 +77,17 @@ impl Collector for AlertFanIn {
         }
         let token = CancellationToken::new();
         let (hub, inputs, stop) = (self.hub.clone(), self.inputs.clone(), token.clone());
+        let events = self.events.clone();
         let task = tokio::spawn(async move {
             let mut inputs = inputs.lock().await;
             loop {
                 tokio::select! {
                     _ = stop.cancelled() => break,
                     input = inputs.recv() => match input {
-                        Some(input) => hub.handle_input(&input).await,
+                        Some(input) => {
+                            events.try_emit(from_alert_input(&input));
+                            hub.handle_input(&input).await;
+                        }
                         None => break,
                     },
                 }

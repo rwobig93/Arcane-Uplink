@@ -1,5 +1,5 @@
 //! Runs the real `uplink-agent` binary in console mode and checks that the
-//! UI-side `ReconnectingClient` (the exact client the Tauri shell uses)
+//! UI-side `ReconnectingClient` (the exact client the `uplink-ui` app uses)
 //! reports degraded mode while the agent is absent and reconnects with
 //! backoff after the agent is killed and restarted.
 

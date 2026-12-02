@@ -7,7 +7,7 @@
 #   upgrade while the unit is stopped  -> unit is still stopped afterwards
 #   remove                             -> unit stopped
 #
-# Unlike test-matrix.sh this needs NO Tauri build output. It assembles
+# Unlike test-matrix.sh this needs NO package build output. It assembles
 # throwaway v1/v2/v3 packages *around the real maintainer scripts*
 # (packaging/linux/agent/debian/{postinst,prerm,postrm},
 # packaging/linux/agent/rpm/{post_install,pre_remove,post_remove}.sh and
@@ -28,8 +28,8 @@
 #     `active` (the real unit is Type=notify + watchdog and would never come
 #     up behind a stub). Every hardening directive is kept as shipped. Unit
 #     correctness itself is verify-units.sh's `systemd-analyze verify` job.
-#   * Tauri's bundler wiring these files into the right slots - asserted
-#     statically from ui/src-tauri/tauri.linux.conf.json instead, see
+#   * the package builders wiring these files into the right slots - asserted
+#     statically from build-packages.sh and crates/uplink-app/Cargo.toml, see
 #     assert_bundler_wiring below.
 #   * cross-distro coverage (debian:13 + fedora:latest only).
 #
@@ -61,27 +61,34 @@ assert_state() { docker_systemd_assert_state "$1" "$UNIT" "$2" "$3"; }
 cexec() { docker exec "$1" bash -euo pipefail -c "$2"; }
 
 # --- static check: the scripts are wired into the slots we reason about ---
-# Everything below assumes postInstallScript -> postinst/%post,
-# preRemoveScript -> prerm/%preun, postRemoveScript -> postrm/%postun. If
-# those are ever re-pointed in the Tauri config the container runs would
-# keep passing while the shipped package regressed, so pin it here.
+# Everything below assumes postinst/prerm/postrm land in the deb's control
+# slots of the same name (packaging/linux/build-packages.sh adds them, since
+# cargo-packager cannot) and post_install/pre_remove/post_remove.sh become
+# the rpm's %post/%preun/%postun (cargo-generate-rpm metadata in
+# crates/uplink-app/Cargo.toml). If those are ever re-pointed the container
+# runs would keep passing while the shipped package regressed, so pin it here.
 assert_bundler_wiring() {
-    local conf="ui/src-tauri/tauri.linux.conf.json" missing=0 pair fmt rest key path
-    echo "=== bundler wiring ($conf) ==="
+    local builder="packaging/linux/build-packages.sh" manifest="crates/uplink-app/Cargo.toml"
+    local missing=0 pair key path
+    echo "=== bundler wiring ($builder, $manifest) ==="
+    # shellcheck disable=SC2016 # the install line is matched literally
+    if grep -qxF 'readonly DEBIAN_SCRIPTS=(postinst prerm postrm)' "$builder" &&
+        grep -qF 'install -m 0755 "packaging/linux/agent/debian/$script" "$work/pkg/DEBIAN/$script"' "$builder"; then
+        ok "deb postinst/prerm/postrm -> packaging/linux/agent/debian/<same name>"
+    else
+        echo "  FAIL - $builder does not install debian/{postinst,prerm,postrm} into DEBIAN/" >&2
+        missing=1
+    fi
     for pair in \
-        'deb:postInstallScript:packaging/linux/agent/debian/postinst' \
-        'deb:preRemoveScript:packaging/linux/agent/debian/prerm' \
-        'deb:postRemoveScript:packaging/linux/agent/debian/postrm' \
-        'rpm:postInstallScript:packaging/linux/agent/rpm/post_install.sh' \
-        'rpm:preRemoveScript:packaging/linux/agent/rpm/pre_remove.sh' \
-        'rpm:postRemoveScript:packaging/linux/agent/rpm/post_remove.sh'
+        'post_install_script:packaging/linux/agent/rpm/post_install.sh' \
+        'pre_uninstall_script:packaging/linux/agent/rpm/pre_remove.sh' \
+        'post_uninstall_script:packaging/linux/agent/rpm/post_remove.sh'
     do
-        fmt="${pair%%:*}"; rest="${pair#*:}"
-        key="${rest%%:*}"; path="${rest#*:}"
-        if grep -qF "\"$key\": \"../../$path\"" "$conf"; then
-            ok "$fmt $key -> $path"
+        key="${pair%%:*}"; path="${pair#*:}"
+        if grep -qxF "$key = \"../../$path\"" "$manifest"; then
+            ok "rpm $key -> $path"
         else
-            echo "  FAIL - $fmt $key does not point at $path" >&2
+            echo "  FAIL - rpm $key does not point at $path" >&2
             missing=1
         fi
     done
@@ -151,10 +158,10 @@ build_rpm() {
     stub_unit  "$root/usr/lib/systemd/system/arcane-uplink-agent.service"
     stub_agent "$root/usr/bin/uplink-agent" "$v"
 
-    # Tauri writes these bodies straight into the rpm header, where no spec
-    # macro expansion happens. rpmbuild DOES expand macros, and our scripts
-    # legitimately contain %post/%preun/%postun in comments - double every
-    # % so rpmbuild emits the file verbatim instead of expanding them.
+    # cargo-generate-rpm writes these bodies straight into the rpm header,
+    # where no spec macro expansion happens. rpmbuild DOES expand macros, and
+    # our scripts legitimately contain %post/%preun/%postun in comments -
+    # double every % so rpmbuild emits the file verbatim instead.
     mkdir -p /tmp/spec
     {
         echo "Name:      arcane-uplink"

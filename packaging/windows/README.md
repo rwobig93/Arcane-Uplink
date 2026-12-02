@@ -1,60 +1,97 @@
-# Windows packaging (item 4-1)
+# Windows packaging
 
-Produces an unsigned NSIS installer for Arcane Uplink: the Tauri UI plus the
-`uplink-agent` Windows Service, with correct install/upgrade/uninstall
-lifecycle, ProgramData ACLs and ICMP firewall rules. This implements the plan
-from item 4-1.
+Developer reference for the unsigned NSIS installer of Arcane Uplink: the
+iced UI (`uplink-ui.exe`) plus the `uplink-agent` Windows Service, with
+install/upgrade/uninstall lifecycle, ProgramData ACLs, ICMP firewall rules and
+the Start Menu shortcut that Windows toasts need.
 
-## WiX vs NSIS
+## Build the installer
 
-**Decision: NSIS.** Tauri's bundler supports both WiX (MSI) and NSIS; this
-project uses NSIS because:
+```powershell
+.\scripts\ci\Build-Windows.ps1 -DistDir dist
+```
 
-- Tauri's NSIS support exposes `installerHooks` - a single `.nsh` file of
-  NSIS macros (`NSIS_HOOK_{PRE,POST}{INSTALL,UNINSTALL}`) spliced into the
-  bundler's generated installer script. This is enough to drive service
-  registration, ACLs and firewall rules from plain PowerShell without
-  hand-authoring a full custom `.wxs`/WiX-extension installer definition.
-- The service/ACL/firewall logic itself lives in PowerShell
-  (`scripts/*.ps1`), not NSIS or WiX XML, so the choice mostly comes down to
-  "which orchestrator", and NSIS's hook model is the lighter-weight one for
-  that shape of work.
+The script builds `uplink-app` and `uplink-agent` in release mode, provisions
+NSIS for cargo-packager, runs `cargo packager --formats nsis` and copies the
+result to `dist\arcane-uplink_<version>_windows_x86_64-setup.exe` with a
+`.sha256` next to it. It needs `cargo-packager` 0.11.8 on `PATH`:
 
-Do not mix WiX and NSIS. If a future need (e.g. enterprise MSI deployment
-via GPO) requires WiX, that should replace this NSIS setup, not run
-alongside it.
+```powershell
+cargo install cargo-packager --version 0.11.8 --locked
+```
+
+The raw cargo-packager output lands in `target\release\packager\`
+(`uplink-ui_<version>_x64-setup.exe`).
 
 ## How it fits together
 
-```
-ui/src-tauri/tauri.windows.conf.json   - bundle.windows.nsis config, points
-                                          at hooks.nsh; bundle.resources
-                                          stages scripts/*.ps1 into the
-                                          installer; bundle.externalBin
-                                          embeds the agent binary
-packaging/windows/hooks.nsh            - NSIS_HOOK_* macros; orchestrates,
-                                          owns the ProgramData-removal prompt
-packaging/windows/scripts/common.ps1   - shared constants (service name,
-                                          agent exe name, firewall rule
-                                          definitions, secure-directory SDDL)
-packaging/windows/scripts/
-  preinstall-stop-service.ps1          - PREINSTALL: stop existing service
-  postinstall.ps1                      - POSTINSTALL: ProgramData ACLs,
-                                          register/reconfigure service
-                                          (delayed-auto-start, failure
-                                          recovery), firewall rules
-  preuninstall.ps1                     - PREUNINSTALL: stop/remove service,
-                                          remove firewall rules
-packaging/windows/dev-keys/            - throwaway local minisign keypair
-                                          for updater testing (gitignored)
+| Path | Role |
+|---|---|
+| `crates/uplink-app/Cargo.toml` `[package.metadata.packager]` | Product name, identifier, binaries (`uplink-ui` main, `uplink-agent`), resources (`scripts/` -> `resources\scripts`, `LICENSE`), NSIS options (`perMachine`, icon, template) |
+| `packaging/windows/installer.nsi` | cargo-packager 0.11.8 default template plus the blocks marked `Arcane Uplink:` (service hooks, `/UPDATE`, `resources` cleanup) |
+| `packaging/windows/scripts/common.ps1` | Shared constants: service name, agent exe name, firewall rules, secure-directory SDDL |
+| `packaging/windows/scripts/preinstall-stop-service.ps1` | Stops an existing service before files are replaced |
+| `packaging/windows/scripts/postinstall.ps1` | ProgramData ACLs, registers or reconfigures the service (delayed auto-start, failure recovery), firewall rules |
+| `packaging/windows/scripts/preuninstall.ps1` | Stops and removes the service, removes the firewall rules |
+| `packaging/windows/dev-keys/` | Throwaway local minisign keypair for updater testing (gitignored) |
+| `scripts/ci/Build-Windows.ps1` | Build, NSIS provisioning, packaging, asset naming, checksum |
+
+Installed layout (`C:\Program Files\Arcane Uplink` by default):
+
+```text
+uplink-ui.exe
+uplink-agent.exe
+LICENSE
+THIRD_PARTY_NOTICES
+uninstall.exe
+resources\scripts\*.ps1
 ```
 
-At build time, Tauri's NSIS bundler places `bundle.resources` under
-`$INSTDIR\resources\...` and `bundle.externalBin` sidecars directly under
-`$INSTDIR\` (with a `-<target-triple>` suffix Tauri requires) - the two
-therefore end up in different subtrees of the install directory. Every
-script/hook path in this directory already accounts for that; keep it that
-way if either configuration changes.
+The agent relaunches the UI from its own directory after an in-app update
+(`crates/uplink-agent/src/updates/relaunch_windows.rs`), so both exes must stay
+side by side and the UI must keep the name `uplink-ui.exe`.
+
+### Why a custom template
+
+cargo-packager's NSIS config has no hook points apart from a section that runs
+before the install section, so the default template is copied and extended.
+The hook macros live inside the template because cargo-packager renders it
+with handlebars into an intermediates directory before compiling, which leaves
+no stable path for an `!include`. When bumping cargo-packager, diff its
+`src/package/nsis/installer.nsi` against this file and re-apply the
+`Arcane Uplink:` blocks.
+
+| Hook | Runs | Does |
+|---|---|---|
+| `UPLINK_HOOK_PREINSTALL` | Start of the install section, before the running UI is killed and files are copied | `preinstall-stop-service.ps1` |
+| `UPLINK_HOOK_POSTINSTALL` | End of the install section, after files, registry keys and shortcuts | `postinstall.ps1`; on error a `MessageBox` with `/SD IDOK` |
+| `UPLINK_HOOK_PREUNINSTALL` | Uninstall, after the running UI is killed and before any file is removed | `preuninstall.ps1`, then the ProgramData prompt (default No, `/SD IDNO`) |
+
+PowerShell is called as `$SYSDIR\WindowsPowerShell\v1.0\powershell.exe` so a
+`powershell.exe` planted next to the installer or in the working directory is
+never run elevated.
+
+### Start Menu shortcut and toasts
+
+The template creates `$SMPROGRAMS\Arcane Uplink\Arcane Uplink.lnk` (all users,
+`%ProgramData%\Microsoft\Windows\Start Menu\Programs`) and stamps it with the
+AppUserModelID `dev.arcaneuplink.app` through the NSIS ApplicationID plugin.
+Windows drops toasts for an id without such a shortcut; the UI looks for an
+`Arcane Uplink*.lnk` there before using the id
+(`crates/uplink-app/src/platform/notifications/windows.rs`). The shortcut is
+rewritten on every install, including silent updates.
+
+### NSIS toolchain
+
+cargo-packager 0.11.8 runs `%LOCALAPPDATA%\.cargo-packager\NSIS\makensis.exe`
+and, if that directory is missing or incomplete, downloads NSIS 3.09. NSIS
+before 3.11 is open to CVE-2025-43715 (local privilege escalation while an
+installer runs as SYSTEM, which the in-app updater does).
+`Build-Windows.ps1` therefore provisions that directory itself before
+packaging: NSIS 3.13 from tauri-apps/binary-releases plus the ApplicationID
+and nsis_tauri_utils 0.2.1 plugins cargo-packager expects, each pinned by
+SHA-256. After packaging it fails the build if makensis is older than 3.11
+(for example because cargo-packager replaced the directory).
 
 ## Service registration
 
@@ -106,17 +143,44 @@ scoped to the agent executable via `program=`:
 | ICMPv6 Time Exceeded | `icmpv6:3,any` |
 | ICMPv6 Destination Unreachable | `icmpv6:1,any` |
 
-These permit the replies traceroute/reachability probing (item 2-6) depends
-on. `postinstall.ps1` adds them (delete-then-add, so re-running on upgrade
+These permit the replies traceroute/reachability probing depends on.
+`postinstall.ps1` adds them (delete-then-add, so re-running on upgrade
 never duplicates); `preuninstall.ps1` removes them. LocalSystem already has
 the privileges needed for the underlying raw ICMP operations, so no
 "Performance Log Users" group membership is needed.
 
+## In-app update
+
+The agent service installs verified updates itself
+(`crates/uplink-agent/src/updates/install_windows.rs`):
+
+- Packages are staged in `%ProgramData%\ArcaneUplink\updates\` (SYSTEM +
+  Administrators only), re-hashed through a deny-write handle and launched
+  while that handle is held, as `<setup>.exe /S /UPDATE`, detached from the
+  service (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
+  CREATE_BREAKAWAY_FROM_JOB`)
+- `/S` skips every page, so the old uninstaller never runs and files are
+  overwritten in place; `/UPDATE` stops a silent run from re-creating the
+  desktop shortcut. `/R` is not used - the agent relaunches the UI into the
+  right user sessions itself
+- PREINSTALL stops the service (this ends the old agent), the template then
+  kills any `uplink-ui.exe` still running (the UI normally exits on its own
+  when the agent announces `Installing`), POSTINSTALL restarts the service
+- Every hook `MessageBox` carries `/SD`: without it NSIS shows the dialog
+  even in a silent run, which as SYSTEM in session 0 blocks the installer
+  forever
+- A detached PowerShell watchdog waits for the installer and starts the
+  service again if the installer ended with it stopped (aborted after
+  PREINSTALL)
+- Before announcing `Installing` the agent writes `relaunch.json` (session
+  ids + user SIDs, never a path) to the staging directory; the new agent
+  relaunches the installed `uplink-ui.exe` into those sessions for the same
+  user and deletes the marker. Markers older than 1 hour are ignored
+
 ## Unsigned builds
 
 **Decision (2026-09-13): builds are unsigned.** No code-signing budget
-exists yet. Consequences and mitigations, all shipped by this item or its CI
-workflow:
+exists yet. Consequences and mitigations:
 
 - Users see SmartScreen's "Windows protected your PC / unknown publisher"
   warning on first run of a freshly downloaded build. This is not a bug to
@@ -133,9 +197,9 @@ workflow:
   portal](https://www.microsoft.com/en-us/wdsi/filesubmission) - this is a
   manual, per-release step to run alongside publishing, not automated in CI.
 - Avoid packers/obfuscation (increases heuristic false-positive risk) and
-  keep the product name/publisher metadata stable across releases (Tauri's
-  `publisher` bundle config defaults to the second segment of the app
-  `identifier`, `dev.arcaneuplink.app` -> `arcaneuplink`; do not change the
+  keep the product name/publisher metadata stable across releases
+  (cargo-packager's publisher defaults to the second segment of the
+  identifier, `dev.arcaneuplink.app` -> `arcaneuplink`; do not change the
   identifier casually) so reputation, once it starts accruing, isn't reset.
 - Code signing remains deferred - no signing job exists yet in the GitLab CI
   pipeline. Do not wire real credentials until a signing option below is
@@ -158,69 +222,17 @@ nice-to-have, not a blocker.
 
 ## Updater signing (minisign)
 
-Independent of code signing: Tauri's updater signs its own update manifest
-with a free minisign keypair, unrelated to Authenticode. The GitLab CI release
-pipeline passes `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
-(from repo secrets) to `pnpm tauri build`. `packaging/windows/dev-keys/` holds
-a throwaway keypair for local updater testing only - CI never reads it and it
-is never a real release key (see its `.gitignore` comment).
-
-**Not yet functional** - flagged as a follow-up, not fixed by this item:
-the `TAURI_SIGNING_PRIVATE_KEY*` secrets do not exist yet, and
-`ui/src-tauri/tauri.conf.json` has no `plugins.updater` configuration or
-`tauri-plugin-updater` dependency at all, so there is currently no public key
-for the CLI to sign against. Wiring the updater plugin itself belongs to
-whichever item owns the app shell (`ui/src-tauri` per
-`docs/architecture/contracts.md` - item 1-5); once it exists, generate the
-real keypair (`pnpm tauri signer generate`), store the private key/password
-as the two secrets above, and put the printed public key in
-`plugins.updater.pubkey`.
-
-## In-app update (item 12-3)
-
-The agent service installs verified updates itself
-(`crates/uplink-agent/src/updates/install_windows.rs`):
-
-- Packages are staged in `%ProgramData%\ArcaneUplink\updates\` (SYSTEM +
-  Administrators only), re-hashed through a deny-write handle and launched
-  while that handle is held, as `<setup>.exe /S /UPDATE`, detached from the
-  service (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
-  CREATE_BREAKAWAY_FROM_JOB`)
-- `/S` skips every page, so the old uninstaller never runs and files are
-  overwritten in place; `/UPDATE` skips the WebView2 bootstrapper and the
-  desktop/start-menu shortcut re-creation. `/R` is not used - the agent
-  relaunches the UI into the right user sessions itself
-- PREINSTALL stops the service (this ends the old agent), the template then
-  kills any `uplink-ui.exe` still running (the UI normally exits on its own
-  when the agent announces `Installing`), POSTINSTALL restarts the service
-- Every hook `MessageBox` carries `/SD`: without it NSIS shows the dialog
-  even in a silent run, which as SYSTEM in session 0 blocks the installer
-  forever
-- A detached PowerShell watchdog waits for the installer and starts the
-  service again if the installer ended with it stopped (aborted after
-  PREINSTALL)
-- Before announcing `Installing` the agent writes `relaunch.json` (session
-  ids + user SIDs, never a path) to the staging directory; the new agent
-  relaunches the installed `uplink-ui.exe` into those sessions for the same
-  user and deletes the marker. Markers older than 1 hour are ignored
-
-## Local development
-
-Because `tauri.windows.conf.json` declares
-`bundle.externalBin: ["binaries/uplink-agent"]`, the Tauri CLI expects
-`ui/src-tauri/binaries/uplink-agent-x86_64-pc-windows-msvc.exe` to exist
-before it will run `tauri dev` or `tauri build` on Windows.
-`cargo xtask stage-sidecar` builds `uplink-agent` and copies it to that
-expected name (host triple by default; `--release`/`--target <triple>` for a
-release build or a different triple); `cargo xtask lint`/`test`/`dev`/`build`
-already call it first, so this only needs running by hand before a plain
-`pnpm tauri dev`/`pnpm tauri build` invoked directly from `ui/`.
+Independent of code signing: release installers are signed with a minisign
+keypair for the in-app updater by `cargo xtask sign-artifacts <dir>`
+(`scripts/ci/release-sign.sh`); `cargo xtask verify-signature <file>` checks
+a signature. `packaging/windows/dev-keys/` holds a throwaway keypair for local
+updater testing only - CI never reads it and it is never a real release key
+(see its `.gitignore` comment).
 
 ## Known follow-ups
 
-- The Tauri updater plugin/config is not wired up yet (see "Updater signing"
-  above) - the CI signing step is a no-op until it is.
-- The scripted clean-VM install/upgrade/uninstall test and the Defender
-  clean-scan check (plan success criteria) require an actual Windows VM/
-  elevated service install and have not been run in this session - see the
-  completion report.
+- The clean-VM install/upgrade/uninstall test and the Defender clean-scan
+  check require an actual Windows VM with an elevated service install and
+  have not been run yet.
+- Third-party notices (`THIRD_PARTY_NOTICES`, regenerated by `cargo xtask notices`) ship next to `LICENSE`;
+  nothing else is installed at the top level.

@@ -3,7 +3,7 @@
 //! Location choice: the transport (including the named pipe DACL, peer
 //! credential capture and the client-side anti-squatting check) lives here in
 //! `uplink-proto` rather than in `uplink-agent`, because both ends need it:
-//! the agent binds/accepts and the Tauri UI connects. *Authorisation
+//! the agent binds/accepts and the `uplink-ui` app connects. *Authorisation
 //! decisions* (mapping a peer to a permission tier, polkit) live in
 //! `uplink-agent::authz`, which only consumes the [`PeerCredentials`]
 //! captured here.

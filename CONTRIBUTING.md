@@ -19,14 +19,20 @@ that promise:
   message types in your own `crates/uplink-proto/src/<pillar>.rs` and append
   a single `pub mod <pillar>;` line - never edit another pillar's line or
   file.
-- **`ui/src/app/routes.tsx` is append-only.** Each phase-3 UI item adds or
-  adjusts only its own route entry, pointing at its own
-  `ui/src/features/<feature>/` module.
+- **`crates/uplink-app/src/features/mod.rs` is append-only.** It holds the
+  `Route` and `FeatureMessage` enums and the module declarations; the feature
+  set is fixed, so feature items normally do not edit it. Each feature owns
+  only its own `crates/uplink-app/src/features/<feature>/` directory.
 - **`crates/uplink-collectors/src/<pillar>/<os>/`** is owned exclusively by
   the item implementing that pillar/OS combination - no file overlap with
   other pillars or OSes.
-- **`ui/src/design/`** is owned exclusively by item 1-4 (design system) until
-  that item lands.
+- **`crates/uplink-app/src/kit/` and `crates/uplink-app/src/theme/`** (the
+  component kit and design tokens) are shared: add a new component in its own
+  file and append its `mod` line; do not change an existing component's
+  public API from a feature item. `platform/mod.rs` and `kit/mod.rs` already
+  declare every module. `crates/uplink-host/src/events.rs` is append-only
+  (new `HostEvent` variants go last). See `docs/architecture/contracts.md`,
+  "iced app file ownership".
 
 ## Conventional Commits
 
@@ -86,7 +92,7 @@ always enable it explicitly - see 2026-09-15 decision, item 5-4 step 1.
 
 ## Scripts
 
-All repeatable processes (build, test, lint, typecheck, dev) are implemented
+All repeatable processes (build, test, lint, dev) are implemented
 once in the `xtask` crate (`xtask/src/main.rs`) and invoked via
 `cargo xtask <command>` (aliased in `.cargo/config.toml`). This keeps
 Windows and Linux behaviour identical - no PowerShell/bash logic duplication.
@@ -98,22 +104,23 @@ same result:
 
 | Script | xtask command | What it runs |
 |---|---|---|
-| `scripts/build.{ps1,sh}` | `cargo xtask build` | `cargo build --workspace` + `pnpm --dir ui build` + `cargo build -p uplink-ui --features tauri/custom-protocol` (embeds the frontend, so the `uplink-ui` exe never loads the Vite dev server URL) |
-| `scripts/test.{ps1,sh}` | `cargo xtask test` | `cargo test --workspace` + `pnpm --dir ui test` |
-| `scripts/lint.{ps1,sh}` | `cargo xtask lint` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo deny check licenses`, `pnpm --dir ui lint`, `pnpm --dir ui format:check`, `pnpm --dir ui license:check` |
-| `scripts/typecheck.{ps1,sh}` | `cargo xtask typecheck` | `pnpm --dir ui typecheck` (`tsc --noEmit`) |
-| `scripts/dev.{ps1,sh}` | `cargo xtask dev` | `pnpm --dir ui tauri dev` |
+| `scripts/build.{ps1,sh}` | `cargo xtask build` | `cargo build -p uplink-agent -p uplink-app` (debug); with `--release`, packages the installers instead - `scripts/ci/Build-Windows.ps1` (NSIS) or `packaging/linux/build-packages.sh` (deb, rpm, AppImage) |
+| `scripts/test.{ps1,sh}` | `cargo xtask test` | `cargo test --workspace` + the `scripts/perf` Pester specs (skipped without PowerShell) |
+| `scripts/lint.{ps1,sh}` | `cargo xtask lint` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo deny check`, `cargo xtask notices --check` |
+| `scripts/dev.{ps1,sh}` | `cargo xtask dev` | `cargo run -p uplink-app` (start an agent first with `cargo xtask agent`) |
 
-`cargo xtask license` and `cargo xtask checksums [dir]` are additional
-release-support commands (Rust licence check only, and SHA-256 checksums for
-release artifacts respectively) used by the release workflow.
+`cargo xtask license` (licence check only), `cargo xtask notices [--check]`
+(regenerate or verify `THIRD_PARTY_NOTICES`) and `cargo xtask checksums [dir]`
+(SHA-256 files for release artifacts) are additional release-support
+commands. `cargo xtask sign-artifacts`, `verify-signature` and
+`updater-manifest` implement release signing (`packaging/updater/README.md`).
 
-Item 2-10's additional one-command-per-repeatable-process entries:
+More one-command-per-repeatable-process entries:
 
 | Command | What it runs |
 |---|---|
-| `cargo xtask gen-ts [--check]` | Generates `ui/src/app/ipc/pillars/generated/` TypeScript bindings from `uplink-proto`'s pillar message types (`ts-rs`); `--check` fails if the committed output is stale. |
-| `cargo xtask stage-sidecar [--release] [--target <triple>]` | Builds `uplink-agent` and stages it into `ui/src-tauri/binaries/` as the Tauri `externalBin` sidecar; `lint`/`test`/`dev`/`build` call it automatically when the staged file is missing or stale. |
+| `cargo xtask agent [--privileged]` | Builds the agent and runs it in console mode from `target/dev-agent/`; `--privileged` runs it elevated (Windows UAC prompt) for the privileged collectors. |
+| `cargo xtask docker-cargo[-ui] <cargo args>` | Runs cargo in a Linux container (`-ui`: the image with the iced app's system dev packages and packaging tools, e.g. `clippy -p uplink-app --all-targets -- -D warnings`). |
 | `cargo xtask smoke` | Builds and starts the agent in console mode against a scratch `target/smoke-<pid>` data directory (removed afterwards), queries `agent` status over real IPC and asserts every pillar is listed, then stops the agent. |
 | `cargo xtask test-network-linux [mode]` | Item 2-5's Linux network collector tests in Docker (`docker/ebpf-build/run.sh`; default mode `fixtures`). |
 | `cargo xtask test-installs-linux [distro...]` | Item 2-3's Linux install-tracker live tests in Docker (`scripts/test-installs-linux.sh`). |
@@ -125,24 +132,18 @@ Item 2-10's additional one-command-per-repeatable-process entries:
 location at a scratch directory instead of the real per-user or per-machine
 one - what `cargo xtask smoke` uses internally.
 
-## Toolchain versions (pinned at scaffold time, 2026-09-13)
+## Toolchain versions
 
 - Rust: pinned via `rust-toolchain.toml` (matches the CI/dev machine's
   installed toolchain).
-- Tauri: 2.11.x (CLI and core).
-- Vite 8.x, React 19.x, TypeScript 6.0.x (pinned below TypeScript 7.0
-  deliberately - see note below), Vitest 5.x, ESLint 10.x (flat config) with
-  `typescript-eslint` 8.x, react-router 8.x.
-- `cargo-deny` for Rust licence checking; `license-checker-rseidelsohn` for
-  JS licence checking (same allowlist as `deny.toml`).
-
-**Why TypeScript is pinned to `~6.0.3` instead of the newer 7.0.x line:**
-TypeScript 7.0 (the Go-based compiler rewrite) has no stable programmatic
-compiler API yet, so `typescript-eslint` (and therefore ESLint type-aware
-linting) cannot run on it. TypeScript 6.0 is the last release on the previous
-codebase and is what the rest of the toolchain (`typescript-eslint`, Vitest,
-Vite) currently supports. Revisit this pin once `typescript-eslint` ships
-TypeScript 7 support.
+- Desktop UI: iced 0.14 (`crates/uplink-app`), wgpu renderer with a tiny-skia
+  software fallback. iced 0.14 has no screen reader support and its buttons
+  are not Tab-focusable (see `BACKLOG.md`).
+- `cargo-deny` for dependency licence and advisory checking (`deny.toml`);
+  `cargo xtask notices` generates `THIRD_PARTY_NOTICES` from the same
+  dependency graph.
+- Packaging: `cargo-packager` 0.11.8 (NSIS, deb, AppImage) and
+  `cargo-generate-rpm` 0.21.1.
 
 ## Storage/time crate choice
 

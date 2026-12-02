@@ -1,0 +1,223 @@
+//! Owns every feature's state and dispatches the fixed feature contract to the right one.
+
+use iced::{Element, Subscription, Task};
+
+use super::ctx::{AppCtx, ViewCtx};
+use super::Message;
+use crate::features::{
+    about, alerts, events, installs, network, overview, reachability, resources, settings, updates,
+    widgets, FeatureMessage, Route,
+};
+
+pub struct Features {
+    overview: overview::State,
+    resources: resources::State,
+    installs: installs::State,
+    network: network::State,
+    reachability: reachability::State,
+    alerts: alerts::State,
+    events: events::State,
+    settings: settings::State,
+    updates: updates::State,
+    about: about::State,
+    widgets: widgets::State,
+}
+
+/// The feature a route renders and the feature a message belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureId {
+    Overview,
+    Resources,
+    Installs,
+    Network,
+    Reachability,
+    Alerts,
+    Events,
+    Settings,
+    Updates,
+    About,
+    Widgets,
+}
+
+impl FeatureId {
+    pub fn for_route(route: Route) -> Self {
+        match route {
+            Route::Overview => Self::Overview,
+            Route::Resources => Self::Resources,
+            Route::Installs => Self::Installs,
+            Route::Network => Self::Network,
+            Route::Reachability => Self::Reachability,
+            Route::Alerts => Self::Alerts,
+            Route::Events => Self::Events,
+            Route::Widgets => Self::Widgets,
+            Route::Settings => Self::Settings,
+            Route::About => Self::About,
+        }
+    }
+}
+
+impl Features {
+    pub fn new(ctx: &AppCtx) -> Self {
+        Self {
+            overview: overview::State::new(ctx),
+            resources: resources::State::new(ctx),
+            installs: installs::State::new(ctx),
+            network: network::State::new(ctx),
+            reachability: reachability::State::new(ctx),
+            alerts: alerts::State::new(ctx),
+            events: events::State::new(ctx),
+            settings: settings::State::new(ctx),
+            updates: updates::State::new(ctx),
+            about: about::State::new(ctx),
+            widgets: widgets::State::new(ctx),
+        }
+    }
+
+    pub fn update(&mut self, message: FeatureMessage, ctx: &mut AppCtx) -> Task<Message> {
+        match message {
+            FeatureMessage::Overview(m) => self
+                .overview
+                .update(m, ctx)
+                .map(|m| wrap(FeatureMessage::Overview(m))),
+            FeatureMessage::Resources(m) => self
+                .resources
+                .update(m, ctx)
+                .map(|m| wrap(FeatureMessage::Resources(m))),
+            FeatureMessage::Installs(m) => self
+                .installs
+                .update(m, ctx)
+                .map(|m| wrap(FeatureMessage::Installs(m))),
+            FeatureMessage::Network(m) => self
+                .network
+                .update(m, ctx)
+                .map(|m| wrap(FeatureMessage::Network(m))),
+            FeatureMessage::Reachability(m) => self
+                .reachability
+                .update(m, ctx)
+                .map(|m| wrap(FeatureMessage::Reachability(m))),
+            FeatureMessage::Alerts(m) => self
+                .alerts
+                .update(m, ctx)
+                .map(|m| wrap(FeatureMessage::Alerts(m))),
+            FeatureMessage::Events(m) => self
+                .events
+                .update(m, ctx)
+                .map(|m| wrap(FeatureMessage::Events(m))),
+            FeatureMessage::Settings(settings::Message::Updates(m)) => {
+                self.updates.update(*m, ctx).map(|m| {
+                    wrap(FeatureMessage::Settings(settings::Message::Updates(
+                        Box::new(m),
+                    )))
+                })
+            }
+            FeatureMessage::Settings(m) => self
+                .settings
+                .update(m, ctx)
+                .map(|m| wrap(FeatureMessage::Settings(m))),
+            FeatureMessage::Updates(m) => self
+                .updates
+                .update(m, ctx)
+                .map(|m| wrap(FeatureMessage::Updates(m))),
+            FeatureMessage::About(m) => self
+                .about
+                .update(m, ctx)
+                .map(|m| wrap(FeatureMessage::About(m))),
+            FeatureMessage::Widgets(m) => self
+                .widgets
+                .update(m, ctx)
+                .map(|m| wrap(FeatureMessage::Widgets(m))),
+        }
+    }
+
+    /// The screen for `route`.
+    pub fn view<'a>(&'a self, route: Route, ctx: &ViewCtx) -> Element<'a, Message> {
+        match route {
+            Route::Overview => self
+                .overview
+                .view(ctx)
+                .map(|m| wrap(FeatureMessage::Overview(m))),
+            Route::Resources => self
+                .resources
+                .view(ctx)
+                .map(|m| wrap(FeatureMessage::Resources(m))),
+            Route::Installs => self
+                .installs
+                .view(ctx)
+                .map(|m| wrap(FeatureMessage::Installs(m))),
+            Route::Network => self
+                .network
+                .view(ctx)
+                .map(|m| wrap(FeatureMessage::Network(m))),
+            Route::Reachability => self
+                .reachability
+                .view(ctx)
+                .map(|m| wrap(FeatureMessage::Reachability(m))),
+            Route::Alerts => self
+                .alerts
+                .view(ctx)
+                .map(|m| wrap(FeatureMessage::Alerts(m))),
+            Route::Events => self
+                .events
+                .view(ctx)
+                .map(|m| wrap(FeatureMessage::Events(m))),
+            Route::Widgets => self
+                .widgets
+                .view(ctx)
+                .map(|m| wrap(FeatureMessage::Widgets(m))),
+            Route::Settings => self
+                .settings
+                .view(ctx, &self.updates)
+                .map(|m| wrap(FeatureMessage::Settings(m))),
+            Route::About => self.about.view(ctx).map(|m| wrap(FeatureMessage::About(m))),
+        }
+    }
+
+    /// The updates feature's compact view for the sidebar footer.
+    pub fn footer<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        self.updates
+            .view(ctx)
+            .map(|m| wrap(FeatureMessage::Updates(m)))
+    }
+
+    pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
+        Subscription::batch([
+            self.overview
+                .subscription(ctx)
+                .map(|m| Message::Feature(FeatureMessage::Overview(m))),
+            self.resources
+                .subscription(ctx)
+                .map(|m| Message::Feature(FeatureMessage::Resources(m))),
+            self.installs
+                .subscription(ctx)
+                .map(|m| Message::Feature(FeatureMessage::Installs(m))),
+            self.network
+                .subscription(ctx)
+                .map(|m| Message::Feature(FeatureMessage::Network(m))),
+            self.reachability
+                .subscription(ctx)
+                .map(|m| Message::Feature(FeatureMessage::Reachability(m))),
+            self.alerts
+                .subscription(ctx)
+                .map(|m| Message::Feature(FeatureMessage::Alerts(m))),
+            self.events
+                .subscription(ctx)
+                .map(|m| Message::Feature(FeatureMessage::Events(m))),
+            self.settings
+                .subscription(ctx)
+                .map(|m| Message::Feature(FeatureMessage::Settings(m))),
+            self.updates
+                .subscription(ctx)
+                .map(|m| Message::Feature(FeatureMessage::Updates(m))),
+            self.about
+                .subscription(ctx)
+                .map(|m| Message::Feature(FeatureMessage::About(m))),
+            self.widgets
+                .subscription(ctx)
+                .map(|m| Message::Feature(FeatureMessage::Widgets(m))),
+        ])
+    }
+}
+
+fn wrap(message: FeatureMessage) -> Message {
+    Message::Feature(message)
+}

@@ -1,7 +1,7 @@
-# NSIS_HOOK_PREUNINSTALL: stops and removes the ArcaneUplinkAgent service and
-# its firewall rules before Tauri's own uninstaller deletes files, the
-# registry and shortcuts. Runs while $InstallDir\<agent exe> still exists.
-# ProgramData removal is handled separately in hooks.nsh (interactive
+# UPLINK_HOOK_PREUNINSTALL: stops and removes the ArcaneUplinkAgent service
+# and its firewall rules before the uninstaller deletes files, the registry
+# and shortcuts. Runs while $InstallDir\<agent exe> still exists.
+# ProgramData removal is handled separately in installer.nsi (interactive
 # prompt), not here.
 #
 # Best-effort: a failure here should not block the rest of the uninstall

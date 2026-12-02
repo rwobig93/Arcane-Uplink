@@ -37,8 +37,8 @@ const MARKER_FUTURE_SKEW: Duration = Duration::from_secs(5 * 60);
 const MARKER_MAX_BYTES: u64 = 16 * 1024;
 const MARKER_SCHEMA: u32 = 1;
 const MAX_SESSIONS: usize = 64;
-/// The Tauri main binary (no `mainBinaryName` override, so the cargo bin
-/// name `uplink-ui`), installed next to the agent sidecar in `$INSTDIR`.
+/// The UI main binary (the cargo bin name `uplink-ui`), installed next to the
+/// agent sidecar in `$INSTDIR`.
 pub const UI_EXE_NAME: &str = "uplink-ui.exe";
 
 /// One interactive session that had the UI running, and its user.

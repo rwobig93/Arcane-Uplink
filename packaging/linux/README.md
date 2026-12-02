@@ -1,12 +1,52 @@
 # Linux packaging (item 4-2)
 
-Produces deb, rpm and AppImage bundles of the UI (via Tauri's bundler,
-configured in `ui/src-tauri/tauri.linux.conf.json`) plus a standalone
-`arcane-uplink-agent` tarball for AppImage users. This implements the plan
-from item 4-2.
+Produces the deb, rpm and AppImage packages of the desktop UI and agent plus
+a standalone `arcane-uplink-agent` tarball for AppImage users.
+
+## Build
+
+Run on a Debian-based Linux host (the CI `build:linux` job runs it through
+`scripts/ci/build-linux.sh`, which also renames the packages to the release
+asset names):
+
+```bash
+packaging/linux/build-packages.sh
+```
+
+It builds `uplink-ui` and `uplink-agent` in release mode and writes
+`target/release/bundle/{deb,rpm,appimage}/`. Prerequisites: the pinned Rust
+toolchain, `cargo-packager` 0.11.8, `cargo-generate-rpm` 0.21.1 and
+`dpkg-deb`. The AppImage step downloads linuxdeploy, its AppImage plugin and
+AppRun from GitHub on first use (cargo-packager pins no version or checksum
+for them; the plugin comes from a `continuous` release).
+
+| Format | Tool | Configured in `crates/uplink-app/Cargo.toml` |
+|---|---|---|
+| deb | cargo-packager | `[package.metadata.packager]` + `.deb` |
+| AppImage | cargo-packager | `[package.metadata.packager]` + `.appimage` |
+| rpm | cargo-generate-rpm | `[package.metadata.generate-rpm]` |
+
+Why the script and not a bare `cargo packager`:
+
+- cargo-packager 0.11.8 cannot attach Debian maintainer scripts, so
+  `build-packages.sh` adds `agent/debian/{postinst,prerm,postrm}` to the
+  built deb with `dpkg-deb`. A deb built without the script never creates
+  the service account or enables the unit.
+- `binaries` and `resources` are shared by every cargo-packager format. The
+  Windows-only `resources` use backslash paths that resolve to nothing on
+  Linux (see the comment in `Cargo.toml`); the script fails if a deb or
+  AppImage would carry them. The agent binary is shared too, so the AppImage
+  contains an `uplink-agent` it never runs.
+
+cargo-packager names the desktop entry and icons after the main binary:
+`/usr/share/applications/uplink-ui.desktop` (from `app/uplink-ui.desktop`)
+and `/usr/share/icons/hicolor/<size>/apps/uplink-ui.png` (from `app/icons/`).
+The rpm installs the same files explicitly.
 
 ## Layout
 
+- `build-packages.sh` - builds all three packages (see above).
+- `app/` - desktop entry and hicolor icon set for the UI.
 - `agent/` - files bundled *inside* the deb/rpm packages alongside the UI:
   - `debian/{postinst,prerm,postrm,copyright}` - Debian maintainer scripts
     and copyright/licensing metadata.
@@ -31,32 +71,49 @@ from item 4-2.
 
 ## Signing
 
-Packages are unsigned for now (see `temp/todo/00-overview.md` decision 5 /
-`CONTRIBUTING.md`) - CI publishes SHA-256 checksums
-(`cargo xtask checksums`) and GitLab SLSA artifact metadata
-provenance attestations alongside every deb/rpm/AppImage/tarball artifact
-instead. A GPG-signed apt/rpm repository (so `apt`/`dnf` can verify packages
-and users get update notifications without re-downloading a whole new
-AppImage/tarball) is a free option to add later - it needs a GPG keypair and
-a static file host (e.g. GitHub Pages) serving `Release`/`repomd.xml`
-metadata, neither of which exist yet. Not required for this item.
+Packages carry no GPG signature. Release artifacts are signed with minisign
+(`cargo xtask sign-artifacts`, see `packaging/updater/README.md`), which is
+what the agent's updater verifies. CI also publishes SHA-256 checksums
+(`cargo xtask checksums`) and GitLab SLSA artifact metadata provenance
+attestations alongside every deb/rpm/AppImage/tarball artifact.
+
+A GPG-signed apt/rpm repository (so `apt`/`dnf` can verify packages and users
+get update notifications without re-downloading a whole new AppImage/tarball)
+is a free option to add later - it needs a GPG keypair and a static file host
+serving `Release`/`repomd.xml` metadata, neither of which exist yet. Fedora 45
+enforces rpm signatures, so an unsigned rpm installs there only with the
+signature check disabled; the updater falls back to `rpm -U` when `dnf`
+is absent (tracked in `BACKLOG.md`).
 
 ## Distro-specific runtime dependency names
 
-Tauri's bundler config (`tauri.linux.conf.json`) declares explicit
-`depends` for the webkit2gtk/appindicator runtime libraries per plan
-requirement, since package names differ by distro family:
+The UI loads its windowing, keyboard and GPU libraries with `dlopen` at
+runtime (winit, wgpu, rfd), so neither tool can detect them: the deb `depends`
+and rpm `requires` list them explicitly. The rpm additionally gets the
+linked libraries (glibc, libgcc) from cargo-generate-rpm's automatic
+requirements; the deb lists them by hand. The tray and notifications speak
+D-Bus natively and need only a session bus, which every desktop provides;
+file dialogs load `libdbus` (rfd).
 
-| Library | Debian/Ubuntu (deb) | Fedora (rpm) |
-|---|---|---|
-| WebKitGTK | `libwebkit2gtk-4.1-0` | `webkit2gtk4.1` |
-| GTK3 | `libgtk-3-0` | `gtk3` |
-| AppIndicator | `libayatana-appindicator3-1` | `libappindicator-gtk3` |
+| Library | Used for | Debian/Ubuntu (deb) | Fedora (rpm) |
+|---|---|---|---|
+| glibc, libgcc | linked | `libc6`, `libgcc-s1` | automatic |
+| CA certificates | agent HTTPS client - the agent does not start without them | `ca-certificates` | `ca-certificates` |
+| libxkbcommon (+ X11 variant) | keyboard input | `libxkbcommon0`, `libxkbcommon-x11-0` | `libxkbcommon`, `libxkbcommon-x11` |
+| Wayland client, Wayland EGL | Wayland windows | `libwayland-client0`, `libwayland-egl1` | `libwayland-client`, `libwayland-egl` |
+| Xlib, xcb, Xcursor, XInput | X11 windows | `libx11-6`, `libx11-xcb1`, `libxcb1`, `libxcursor1`, `libxi6` | `libX11`, `libX11-xcb`, `libxcb`, `libXcursor`, `libXi` |
+| Vulkan loader or EGL | GPU rendering | `libvulkan1 \| libegl1` | `(vulkan-loader or libglvnd-egl)` |
+| libdbus | file dialogs (xdg-desktop-portal) | `libdbus-1-3` | `dbus-libs` |
+
+Not declared, provided by the desktop: a GPU driver (Mesa or vendor
+Vulkan/EGL), a tray host implementing StatusNotifierItem, a notification
+daemon and `xdg-desktop-portal` for file dialogs. Without a working GPU
+driver the UI falls back to software rendering.
 
 The rpm names above are Fedora's; openSUSE/Arch build their own rpm/pkgbuild
-metadata independently of this file (Arch has no rpm/deb target at all -
-Tauri does not produce a native pacman package; see item 4-2's "Out of scope"
-section and the validation matrix note below).
+metadata independently of this file (Arch has no rpm/deb target at all - no
+native pacman package is built; see item 4-2's "Out of scope" section and
+the validation matrix note below).
 
 ## Validation
 
@@ -91,7 +148,7 @@ generated `start`-on-install/`restart`-on-upgrade split would start the unit
 on a fresh install, which this package deliberately must not do.
 
 `scriptlet-upgrade-test.sh` proves all four rows above against real dpkg and
-real rpm without needing any Tauri build output: it assembles throwaway
+real rpm without needing any package build output: it assembles throwaway
 v1/v2/v3 packages around the byte-for-byte real maintainer scripts and a
 stub binary/unit, then upgrades between them inside a systemd container. It
 runs as the third step of `verify-units.sh`.

@@ -5,6 +5,8 @@
 
 pub mod alerts;
 pub mod app_identity;
+pub mod device_baseline;
+pub mod events;
 pub mod installs;
 pub mod metrics;
 pub mod network;

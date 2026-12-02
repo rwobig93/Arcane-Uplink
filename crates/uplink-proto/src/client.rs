@@ -1,4 +1,4 @@
-//! Client side of the protocol, shared by the Tauri UI and tests:
+//! Client side of the protocol, shared by the `uplink-ui` app and tests:
 //!
 //! - [`Connection`]: one handshaken connection with typed request/response and
 //!   subscriptions, multiplexed by correlation id.
@@ -17,8 +17,6 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 
 use crate::codec::{FrameCodec, FrameError};
 use crate::envelope::{
@@ -503,8 +501,6 @@ impl Backoff {
 /// Connection state published by [`ReconnectingClient`], serialised for the
 /// UI as `{ "state": "connected", ... }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "client/"))]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum ConnectionStatus {
     /// Attempting to connect (`attempt` starts at 1).

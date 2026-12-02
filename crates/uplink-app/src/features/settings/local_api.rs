@@ -1,0 +1,401 @@
+//! Agent tab, local REST API half.
+//!
+//! The token is write-only: a freshly minted token is shown once, held only in this state and
+//! dropped on dismiss. The agent has no command that returns a stored token and the view
+//! reports only whether one is set, so nothing here can render a token that came from the
+//! agent's view. The example request always carries a placeholder.
+
+use iced::widget::{column, row, text};
+use iced::{Alignment, Element, Task};
+use uplink_proto::agent::{LocalApiConfig, LocalApiToken, LocalApiView, DEFAULT_LOCAL_API_PORT};
+
+use super::client::{Failure, SettingsClient};
+use super::form::{action, error_line, field, hint, panel, switch, text_field, Save};
+use super::validation::{parse_number, validate_local_api_port};
+use crate::kit::badge::{Badge, Tone};
+use crate::shell::ctx::ViewCtx;
+use crate::theme::ButtonKind;
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Load,
+    Loaded(Result<LocalApiView, Failure>),
+    Enabled(bool),
+    Port(String),
+    Apply,
+    Applied(Result<LocalApiView, Failure>),
+    Rotate,
+    Rotated(Result<LocalApiToken, Failure>),
+    Copy(String),
+    DismissToken,
+}
+
+#[derive(Debug, Default)]
+pub struct State {
+    view: Option<LocalApiView>,
+    unavailable: bool,
+    loading: bool,
+    /// `None` follows the agent's value until the user edits it.
+    enabled: Option<bool>,
+    port: Option<String>,
+    minted: Option<LocalApiToken>,
+    copied: bool,
+    save: Save,
+    rotate: Save,
+}
+
+/// A copy-pasteable example call with a placeholder in place of the token.
+pub fn example_request(port: u16) -> String {
+    format!(
+        "curl -H \"Authorization: Bearer <your token>\" http://127.0.0.1:{port}/v1/reachability"
+    )
+}
+
+impl State {
+    pub fn load(&mut self, client: &SettingsClient) -> Task<Message> {
+        self.loading = true;
+        Task::perform(client.clone().local_api(), Message::Loaded)
+    }
+
+    fn adopt(&mut self, view: LocalApiView) {
+        self.view = Some(view);
+        self.unavailable = false;
+    }
+
+    fn enabled_value(&self) -> bool {
+        self.enabled
+            .or(self.view.as_ref().map(|v| v.config.enabled))
+            .unwrap_or(false)
+    }
+
+    fn saved_port(&self) -> u16 {
+        self.view
+            .as_ref()
+            .map_or(DEFAULT_LOCAL_API_PORT, |v| v.config.port)
+    }
+
+    fn port_text(&self) -> String {
+        self.port
+            .clone()
+            .unwrap_or_else(|| self.saved_port().to_string())
+    }
+
+    pub fn update(&mut self, message: Message, client: &SettingsClient) -> Task<Message> {
+        match message {
+            Message::Load => return self.load(client),
+            Message::Loaded(result) => {
+                self.loading = false;
+                match result {
+                    Ok(view) => self.adopt(view),
+                    Err(failure) => self.unavailable = failure.is_unavailable(),
+                }
+            }
+            Message::Enabled(enabled) => {
+                self.enabled = Some(enabled);
+                self.save = Save::Idle;
+            }
+            Message::Port(text) => {
+                self.port = Some(text);
+                self.save = Save::Idle;
+            }
+            Message::Apply => {
+                let Ok(port) = validate_local_api_port(parse_number(&self.port_text())) else {
+                    return Task::none();
+                };
+                if self.save.is_pending() {
+                    return Task::none();
+                }
+                self.save = Save::Pending;
+                let config = LocalApiConfig {
+                    enabled: self.enabled_value(),
+                    port,
+                };
+                return Task::perform(client.clone().set_local_api(config), Message::Applied);
+            }
+            Message::Applied(result) => {
+                self.save.finish(&result);
+                if let Ok(view) = result {
+                    // The agent's own state is the source of truth from here on.
+                    self.enabled = None;
+                    self.port = None;
+                    self.adopt(view);
+                }
+            }
+            Message::Rotate => {
+                if self.rotate.is_pending() {
+                    return Task::none();
+                }
+                self.rotate = Save::Pending;
+                return Task::perform(client.clone().rotate_local_api_token(), Message::Rotated);
+            }
+            Message::Rotated(result) => {
+                self.rotate = match &result {
+                    Ok(_) => Save::Idle,
+                    Err(failure) => Save::Failed(failure.message()),
+                };
+                if let Ok(token) = result {
+                    self.minted = Some(token);
+                    self.copied = false;
+                    if let Some(view) = &mut self.view {
+                        view.token_set = true;
+                    }
+                    return self.load(client);
+                }
+            }
+            Message::Copy(value) => {
+                self.copied = true;
+                return iced::clipboard::write(value);
+            }
+            Message::DismissToken => self.minted = None,
+        }
+        Task::none()
+    }
+
+    pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        let p = ctx.palette;
+        let mut body = column![hint(
+            "An optional read-only HTTP API for local scripts and dashboards. It binds 127.0.0.1 \
+             only, is never reachable from another machine, serves monitoring data only, and is \
+             disabled until you turn it on.",
+            p,
+        )]
+        .spacing(12);
+        if self.unavailable || (self.view.is_none() && !self.loading) {
+            body = body.push(hint(
+                "Connect to the agent to view or change the local API settings.",
+                p,
+            ));
+            return panel("Local REST API", body, p);
+        }
+
+        let view = self.view.as_ref();
+        let listening = view.is_some_and(|v| v.listening);
+        let token_set = view.is_some_and(|v| v.token_set);
+        body = body.push(
+            row![
+                Badge::new(if listening {
+                    "Listening"
+                } else {
+                    "Not listening"
+                })
+                .tone(if listening {
+                    Tone::Success
+                } else {
+                    Tone::Neutral
+                })
+                .view(p),
+                Badge::new(if token_set { "Token set" } else { "No token" })
+                    .tone(if token_set {
+                        Tone::Success
+                    } else {
+                        Tone::Warning
+                    })
+                    .view(p),
+            ]
+            .spacing(8),
+        );
+        if let Some(problem) = view.and_then(|v| v.problem.as_ref()) {
+            body = body.push(error_line(problem.as_str(), p));
+        }
+        body = body.push(switch(
+            "Enable the local REST API",
+            self.enabled_value(),
+            Some(Message::Enabled),
+            p,
+        ));
+
+        let port_text = self.port_text();
+        let port_check = validate_local_api_port(parse_number(&port_text));
+        body = body.push(field(
+            "Port",
+            row![
+                text_field("9713", &port_text, Some(Message::Port), 120, p),
+                action(
+                    if self.save.is_pending() {
+                        "Applying..."
+                    } else {
+                        "Apply"
+                    },
+                    (port_check.is_ok() && !self.save.is_pending()).then_some(Message::Apply),
+                    ButtonKind::Primary,
+                    p,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            p,
+        ));
+        if let Err(error) = &port_check {
+            body = body.push(error_line(error.clone(), p));
+        }
+        body = body.push(self.save.view("Applied", p));
+
+        body = body.push(self.token_block(token_set, p));
+
+        let example = example_request(self.saved_port());
+        body = body.push(field(
+            "Example request",
+            row![
+                text(example.clone()).size(12).color(p.text_secondary),
+                action("Copy", Some(Message::Copy(example)), ButtonKind::Ghost, p),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            p,
+        ));
+        panel("Local REST API", body, p)
+    }
+
+    fn token_block<'a>(
+        &'a self,
+        token_set: bool,
+        p: crate::theme::Palette,
+    ) -> Element<'a, Message> {
+        let mut block = column![].spacing(6);
+        if let Some(token) = &self.minted {
+            block = block
+                .push(hint(
+                    "Copy this token now - it is shown once and cannot be retrieved again. \
+                     Generating a new one immediately stops the previous token working.",
+                    p,
+                ))
+                .push(
+                    row![
+                        text_field("", &token.0, None, 360, p),
+                        action(
+                            if self.copied { "Copied" } else { "Copy" },
+                            Some(Message::Copy(token.0.clone())),
+                            ButtonKind::Ghost,
+                            p,
+                        ),
+                        action("Done", Some(Message::DismissToken), ButtonKind::Primary, p),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+        } else {
+            let note = if token_set {
+                "A token is set. It cannot be displayed again - generate a new one to replace it."
+            } else {
+                "No token yet. Generate one before enabling the API."
+            };
+            let label = match (self.rotate.is_pending(), token_set) {
+                (true, _) => "Generating...",
+                (false, true) => "Generate new token",
+                (false, false) => "Generate token",
+            };
+            block = block.push(
+                row![
+                    text(note).size(12).color(p.text_secondary),
+                    action(
+                        label,
+                        (!self.rotate.is_pending()).then_some(Message::Rotate),
+                        ButtonKind::Ghost,
+                        p,
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+        if let Save::Failed(message) = &self.rotate {
+            block = block.push(error_line(message.as_str(), p));
+        }
+        field("Access token", block, p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::ctx::AppCtx;
+
+    fn fixture() -> (tokio::runtime::Runtime, SettingsClient) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = AppCtx::detached(runtime.handle().clone());
+        let client = SettingsClient::new(ctx.host.clone());
+        (runtime, client)
+    }
+
+    fn view(enabled: bool, port: u16) -> LocalApiView {
+        LocalApiView {
+            config: LocalApiConfig { enabled, port },
+            ..LocalApiView::default()
+        }
+    }
+
+    #[test]
+    fn fields_follow_the_agent_until_edited() {
+        let mut state = State::default();
+        assert!(!state.enabled_value());
+        assert_eq!(state.port_text(), DEFAULT_LOCAL_API_PORT.to_string());
+        state.adopt(view(true, 9999));
+        assert!(state.enabled_value());
+        assert_eq!(state.port_text(), "9999");
+        state.enabled = Some(false);
+        assert!(!state.enabled_value());
+    }
+
+    #[test]
+    fn an_invalid_port_is_not_sent() {
+        let (rt, client) = fixture();
+        let _guard = rt.enter();
+        let mut state = State::default();
+        for bad in ["80", "0", "70000", "abc", "9713.5"] {
+            let _ = state.update(Message::Port(bad.into()), &client);
+            let _ = state.update(Message::Apply, &client);
+            assert_eq!(state.save, Save::Idle, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_valid_port_starts_a_save_and_the_reply_resets_the_edits() {
+        let (rt, client) = fixture();
+        let _guard = rt.enter();
+        let mut state = State::default();
+        let _ = state.update(Message::Enabled(true), &client);
+        let _ = state.update(Message::Port("9800".into()), &client);
+        let _ = state.update(Message::Apply, &client);
+        assert_eq!(state.save, Save::Pending);
+        let _ = state.update(Message::Applied(Ok(view(true, 9800))), &client);
+        assert_eq!(state.save, Save::Done);
+        assert_eq!((state.enabled, state.port.clone()), (None, None));
+        assert_eq!(state.saved_port(), 9800);
+    }
+
+    #[test]
+    fn a_rejected_save_shows_the_agent_message_and_keeps_the_edits() {
+        let (rt, client) = fixture();
+        let _guard = rt.enter();
+        let mut state = State::default();
+        let _ = state.update(Message::Port("9800".into()), &client);
+        let _ = state.update(
+            Message::Applied(Err(Failure::Failed("port in use".into()))),
+            &client,
+        );
+        assert_eq!(state.save, Save::Failed("port in use".into()));
+        assert_eq!(state.port.as_deref(), Some("9800"));
+    }
+
+    #[test]
+    fn a_minted_token_is_held_once_and_dropped_on_dismiss() {
+        let (rt, client) = fixture();
+        let _guard = rt.enter();
+        let mut state = State::default();
+        let _ = state.update(
+            Message::Rotated(Ok(LocalApiToken("secret-value".into()))),
+            &client,
+        );
+        assert!(state.minted.is_some());
+        assert!(!format!("{state:?}").contains("secret-value"));
+        let _ = state.update(Message::DismissToken, &client);
+        assert!(state.minted.is_none());
+    }
+
+    #[test]
+    fn the_example_request_never_embeds_a_token() {
+        let example = example_request(9713);
+        assert!(example.contains("<your token>"));
+        assert!(example.contains("127.0.0.1:9713"));
+    }
+}

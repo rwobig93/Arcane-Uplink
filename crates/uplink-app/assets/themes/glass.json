@@ -1,0 +1,28 @@
+{
+  "id": "glass",
+  "name": "Glass",
+  "palette": {
+    "base": "#030406",
+    "raised": "#0a0e15",
+    "panel": "#0f141d",
+    "border": "#3fd0ff66",
+    "border_strong": "#3fd0ffb3",
+    "text": "#f4f8ff",
+    "text_secondary": "#b0bccf",
+    "text_muted": "#7d899c",
+    "text_inverse": "#030406",
+    "accent": "#3fd0ff",
+    "accent2": "#ff4fd8",
+    "success": "#4dff9a",
+    "warning": "#ffd24d",
+    "danger": "#ff5c8a",
+    "info": "#5ce1ff",
+    "glow": "#3fd0ff",
+    "glow2": "#ff4fd8",
+    "focus_ring": "#ff4fd8"
+  },
+  "typography": { "family": "Inter", "mono": "JetBrains Mono", "display": "Orbitron", "scale": 1.0 },
+  "effects": { "scene": "glass", "params": {}, "intensity": 1.0 },
+  "glass": { "enabled": true, "material": "mica", "tint_alpha": 0.7 },
+  "motion": { "transition_ms": 350, "speed": 1.0 }
+}

@@ -1,0 +1,431 @@
+//! History tab: one eased chart per stored series, grouped into collapsible sections that share
+//! a range picker. Brushing a chart zooms every chart to the chosen window and reloads it.
+//!
+//! Charts only load while their section is open and the tab is on screen.
+
+mod chart;
+mod groups;
+mod layout;
+
+use std::collections::HashMap;
+use std::fmt;
+
+use iced::widget::{column, row, scrollable, space, text};
+use iced::{Element, Length, Task};
+use uplink_proto::query::TimeRange;
+use uplink_proto::resources::{
+    Command, ReadCommand, Response, SeriesDescriptor, SeriesHistory, SeriesKey,
+};
+
+use self::chart::{MetricChart, Status};
+use self::groups::group_series;
+use self::layout::{Layout, Section};
+use super::live::client::{Failure, ResourcesClient};
+use crate::config::NetworkRateUnit;
+use crate::kit::chart::PointCountOptions;
+use crate::kit::disclosure::Disclosure;
+use crate::kit::empty_state::EmptyState;
+use crate::kit::last_updated::now_ms;
+use crate::kit::panel::Panel;
+use crate::kit::range_picker::{RangePicker, TimeRangePreset};
+use crate::motion::{Animate, MotionClock};
+use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::theme::Palette;
+
+/// Pixel width history requests are sized for: roughly half the screen, two charts per row.
+const ASSUMED_CHART_WIDTH_PX: f32 = 600.0;
+const CHART_HEIGHT: f32 = 120.0;
+const CHARTS_PER_ROW: usize = 2;
+const DEFAULT_RANGE: TimeRangePreset = TimeRangePreset::OneHour;
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Range(TimeRangePreset),
+    Brush(TimeRange),
+    SeriesLoaded(Result<Vec<SeriesDescriptor>, Failure>),
+    Loaded {
+        generation: u64,
+        chart: usize,
+        result: Result<SeriesHistory, Failure>,
+    },
+    /// Opens or closes a section; the flag is its default state.
+    Toggle(&'static str, bool),
+    Legend {
+        chart: usize,
+        index: usize,
+    },
+}
+
+/// The time window the charts show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Span {
+    Preset(TimeRangePreset),
+    /// A brushed window; no preset reads as active.
+    Custom(TimeRange),
+}
+
+impl Span {
+    fn window(self, now_ms: i64) -> TimeRange {
+        match self {
+            Self::Preset(preset) => preset.window_ending_at(now_ms),
+            Self::Custom(window) => window,
+        }
+    }
+
+    fn preset(self) -> Option<TimeRangePreset> {
+        match self {
+            Self::Preset(preset) => Some(preset),
+            Self::Custom(_) => None,
+        }
+    }
+
+    /// Smallest preset whose range covers the window; its rollup tier bounds the point count.
+    fn tier(self) -> TimeRangePreset {
+        match self {
+            Self::Preset(preset) => preset,
+            Self::Custom(window) => {
+                let span = window.end_unix_ms - window.start_unix_ms;
+                TimeRangePreset::ALL
+                    .iter()
+                    .copied()
+                    .find(|p| p.duration_ms() >= span)
+                    .unwrap_or(TimeRangePreset::OneYear)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SeriesList {
+    Loading,
+    Ready,
+    Unavailable(String),
+    Failed(String),
+}
+
+pub struct State {
+    client: ResourcesClient,
+    visible: bool,
+    span: Span,
+    /// Window of the current load generation.
+    window: TimeRange,
+    rate: NetworkRateUnit,
+    series: SeriesList,
+    layout: Layout,
+    charts: Vec<MetricChart>,
+    generation: u64,
+}
+
+impl fmt::Debug for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("State")
+            .field("visible", &self.visible)
+            .field("series", &self.series)
+            .field("charts", &self.charts.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl State {
+    pub fn new(ctx: &AppCtx) -> Self {
+        Self {
+            client: ResourcesClient::new(ctx.host.clone()),
+            visible: false,
+            span: Span::Preset(DEFAULT_RANGE),
+            window: TimeRange::new(0, 0),
+            rate: ctx.ui.network_rate_unit,
+            series: SeriesList::Loading,
+            layout: Layout::default(),
+            charts: Vec::new(),
+            generation: 0,
+        }
+    }
+
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
+        self.rate = ctx.ui.network_rate_unit;
+        match message {
+            Message::Range(preset) => {
+                self.span = Span::Preset(preset);
+                self.reload()
+            }
+            Message::Brush(window) => {
+                self.span = Span::Custom(window);
+                for chart in &mut self.charts {
+                    chart.chart_mut().set_window(Some(window), &ctx.clock);
+                }
+                self.reload()
+            }
+            Message::SeriesLoaded(Ok(descriptors)) => {
+                self.set_series(descriptors);
+                self.series = SeriesList::Ready;
+                self.reload()
+            }
+            Message::SeriesLoaded(Err(Failure::Unavailable(reason))) => {
+                self.series = SeriesList::Unavailable(reason);
+                Task::none()
+            }
+            Message::SeriesLoaded(Err(Failure::Failed(reason))) => {
+                self.series = SeriesList::Failed(reason);
+                Task::none()
+            }
+            Message::Loaded {
+                generation,
+                chart,
+                result,
+            } => {
+                if let Some(chart) = self.charts.get_mut(chart) {
+                    chart.apply(generation, result, self.window, self.rate, &ctx.clock);
+                }
+                Task::none()
+            }
+            Message::Toggle(key, default_open) => {
+                self.layout.toggle(key, default_open);
+                self.load_open()
+            }
+            Message::Legend { chart, index } => {
+                if let Some(chart) = self.charts.get_mut(chart) {
+                    chart.chart_mut().toggle_series(index, &ctx.clock);
+                }
+                Task::none()
+            }
+        }
+    }
+
+    pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        let p = ctx.palette;
+        match &self.series {
+            SeriesList::Unavailable(reason) | SeriesList::Failed(reason) => {
+                return EmptyState::new("History unavailable")
+                    .description(reason.as_str())
+                    .view(p);
+            }
+            SeriesList::Loading | SeriesList::Ready => {}
+        }
+
+        let picker =
+            RangePicker::new(TimeRangePreset::ALL, self.span.preset(), p, Message::Range).view();
+        let body: Element<'a, Message> = if self.series == SeriesList::Loading {
+            EmptyState::new("Loading available metrics...").view(p)
+        } else if self.layout.is_empty() {
+            EmptyState::new("No metrics reported yet").view(p)
+        } else {
+            let sections = self
+                .layout
+                .groups()
+                .iter()
+                .map(|group| {
+                    let mut content = column![].spacing(12);
+                    if self.layout.is_open(&group.section) {
+                        if !group.section.series.is_empty() {
+                            content = content.push(self.grid(&group.section, ctx));
+                        }
+                        if let Some(nested) = &group.nested {
+                            content = content.push(self.section(nested, ctx));
+                        }
+                    }
+                    self.disclosure(&group.section, content.into(), p)
+                })
+                .collect::<Vec<_>>();
+            scrollable(column(sections).spacing(12).padding([0, 12]))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(p.scrollable())
+                .into()
+        };
+        column![picker, body]
+            .spacing(12)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// Tells the tab whether it is on screen; showing it (re)loads the series list.
+    pub fn set_visible(&mut self, visible: bool) -> Task<Message> {
+        if self.visible == visible {
+            return Task::none();
+        }
+        self.visible = visible;
+        if visible {
+            Task::perform(fetch_series(self.client.clone()), Message::SeriesLoaded)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Whether a frame subscription is needed to keep the tab's animations moving.
+    pub fn is_animating(&self, clock: &MotionClock) -> bool {
+        self.visible && self.charts.iter().any(|c| c.is_animating(clock))
+    }
+
+    /// Rebuilds the charts for a new series list, keeping the ones whose series is still there.
+    fn set_series(&mut self, descriptors: Vec<SeriesDescriptor>) {
+        let flat = self.layout.replace(&group_series(&descriptors));
+        let mut previous: HashMap<SeriesKey, MetricChart> = std::mem::take(&mut self.charts)
+            .into_iter()
+            .map(|chart| (chart.key().clone(), chart))
+            .collect();
+        self.charts = flat
+            .iter()
+            .map(|descriptor| {
+                previous
+                    .remove(&descriptor.key)
+                    .unwrap_or_else(|| MetricChart::new(descriptor))
+            })
+            .collect();
+    }
+
+    /// Starts a new load generation over the current span.
+    fn reload(&mut self) -> Task<Message> {
+        self.generation += 1;
+        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        self.window = self.span.window(now);
+        self.load_open()
+    }
+
+    /// Requests every chart in an open section that has not been asked for in this generation.
+    fn load_open(&mut self) -> Task<Message> {
+        let generation = self.generation;
+        let points = self
+            .span
+            .tier()
+            .point_count(ASSUMED_CHART_WIDTH_PX, &PointCountOptions::default());
+        let mut tasks = Vec::new();
+        for index in self.layout.open_charts() {
+            let Some(chart) = self.charts.get_mut(index) else {
+                continue;
+            };
+            if !chart.needs_load(generation) {
+                continue;
+            }
+            chart.begin_load(generation);
+            tasks.push(Task::perform(
+                self.client
+                    .clone()
+                    .history(chart.key().clone(), self.window, points),
+                move |result| Message::Loaded {
+                    generation,
+                    chart: index,
+                    result,
+                },
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    fn disclosure<'a>(
+        &self,
+        section: &Section,
+        content: Element<'a, Message>,
+        p: Palette,
+    ) -> Element<'a, Message> {
+        Disclosure::new(
+            section.title,
+            self.layout.is_open(section),
+            Message::Toggle(section.key, section.default_open),
+            content,
+        )
+        .view(p)
+    }
+
+    /// A nested section: its own disclosure around a chart grid.
+    fn section<'a>(&'a self, section: &Section, ctx: &ViewCtx) -> Element<'a, Message> {
+        let content = if self.layout.is_open(section) {
+            self.grid(section, ctx)
+        } else {
+            space().into()
+        };
+        self.disclosure(section, content, ctx.palette)
+    }
+
+    fn grid<'a>(&'a self, section: &Section, ctx: &ViewCtx) -> Element<'a, Message> {
+        let rows = section.series.chunks(CHARTS_PER_ROW).map(|indices| {
+            let mut line = row![].spacing(12);
+            for &index in indices {
+                line = line.push(self.panel(index, ctx));
+            }
+            for _ in indices.len()..CHARTS_PER_ROW {
+                line = line.push(space().width(Length::FillPortion(1)));
+            }
+            Element::from(line)
+        });
+        column(rows).spacing(12).into()
+    }
+
+    fn panel<'a>(&'a self, index: usize, ctx: &ViewCtx) -> Element<'a, Message> {
+        let p = ctx.palette;
+        let Some(metric) = self.charts.get(index) else {
+            return space().into();
+        };
+        let muted = |label: &'a str| text(label).size(13).color(p.text_muted).into();
+        let body: Element<'a, Message> = match metric.status() {
+            Status::Ready if metric.has_points() => column![
+                Element::from(
+                    metric
+                        .chart()
+                        .view(ctx.clock, &p)
+                        .height(CHART_HEIGHT)
+                        .wheel_zoom(false)
+                        .on_select(Message::Brush)
+                ),
+                metric.chart().legend(p, move |series| Message::Legend {
+                    chart: index,
+                    index: series,
+                }),
+            ]
+            .spacing(6)
+            .into(),
+            Status::Ready => muted("No data"),
+            Status::Loading => muted("Loading..."),
+            Status::Unavailable(reason) => muted(reason.as_str()),
+            Status::Failed => muted("History unavailable"),
+        };
+        Panel::new(body)
+            .title(metric.panel_title())
+            .width(Length::FillPortion(1))
+            .view(p)
+    }
+}
+
+async fn fetch_series(client: ResourcesClient) -> Result<Vec<SeriesDescriptor>, Failure> {
+    match client.call(Command::Read(ReadCommand::ListSeries)).await? {
+        Response::Series(series) => Ok(series),
+        other => Err(Failure::Failed(format!("unexpected reply: {other:?}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_span_reports_its_preset_and_window() {
+        let span = Span::Preset(TimeRangePreset::OneHour);
+        assert_eq!(span.preset(), Some(TimeRangePreset::OneHour));
+        assert_eq!(span.window(5_000_000), TimeRange::new(1_400_000, 5_000_000));
+    }
+
+    #[test]
+    fn brushed_span_has_no_active_preset_and_keeps_its_window() {
+        let window = TimeRange::new(10, 20);
+        let span = Span::Custom(window);
+        assert_eq!(span.preset(), None);
+        assert_eq!(span.window(99), window);
+    }
+
+    #[test]
+    fn brushed_span_uses_the_smallest_covering_tier() {
+        let minute = 60_000;
+        assert_eq!(
+            Span::Custom(TimeRange::new(0, 2 * minute)).tier(),
+            TimeRangePreset::FiveMinutes
+        );
+        assert_eq!(
+            Span::Custom(TimeRange::new(0, 90 * minute)).tier(),
+            TimeRangePreset::OneDay
+        );
+        assert_eq!(
+            Span::Custom(TimeRange::new(0, 4000 * 24 * 60 * minute)).tier(),
+            TimeRangePreset::OneYear
+        );
+    }
+}

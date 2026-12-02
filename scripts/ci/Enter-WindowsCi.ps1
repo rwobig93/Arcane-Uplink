@@ -5,19 +5,15 @@
 
 .DESCRIPTION
 	`. .\scripts\ci\Enter-WindowsCi.ps1` - dot-sourced, so everything it sets
-	(ErrorActionPreference, PATH, COREPACK_HOME, the Invoke-CiNative helpers
+	(ErrorActionPreference, PATH, the Invoke-CiNative helpers
 	from CiCommon.ps1) stays in the job's PowerShell session.
 	  1. Line endings: sets core.autocrlf=false / core.eol=lf in the build
 	     directory's repo config and re-checks-out every file whose index copy
 	     is LF but whose working copy is CRLF (a host autocrlf=true clone),
 	     skipping eol=crlf attributes (*.ps1, *.cmd). Fails if any remain -
-	     cargo fmt --check (newline_style Unix) and prettier would otherwise
+	     cargo fmt --check (newline_style Unix) would otherwise
 	     fail on every file.
-	  2. Removes staged ui/src-tauri/binaries/uplink-agent-* sidecars so no
-	     job reuses another job's (possibly other-profile) agent binary.
-	  3. pnpm via corepack into a job-local directory (.ci-cache\bin, no
-	     global shims on the shared host), pinned to PNPM_MAJOR.
-	  4. cargo-deny CARGO_DENY_VERSION: downloaded once into
+	  2. cargo-deny CARGO_DENY_VERSION: downloaded once into
 	     .ci-cache\tools (checksum-verified), prepended to PATH.
 	Any failure exits the job with code 1.
 
@@ -43,8 +39,6 @@ try {
 	New-Item -ItemType Directory -Path $ciCacheDir -Force | Out-Null
 
 	[LineEndings]::Repair()
-	[WindowsJob]::CleanSidecars($ciRepoRoot)
-	[WindowsJob]::EnablePnpm($ciCacheDir, $(if ($env:PNPM_MAJOR) { $env:PNPM_MAJOR } else { "10" }))
 	[WindowsJob]::EnsureCargoDeny($ciCacheDir, $(if ($env:CARGO_DENY_VERSION) { $env:CARGO_DENY_VERSION } else { "0.20.2" }))
 	Write-CiLog "windows job session ready" -Level Success
 	$global:LASTEXITCODE = 0
@@ -120,34 +114,6 @@ class LineEndings {
 }
 
 class WindowsJob {
-	static [void] CleanSidecars([string]$RepoRoot) {
-		$binaries = Join-Path $RepoRoot "ui\src-tauri\binaries"
-		if (Test-Path $binaries) {
-			Get-ChildItem -Path $binaries -Filter "uplink-agent-*" -File | Remove-Item -Force
-		}
-	}
-
-	static [void] EnablePnpm([string]$CacheDir, [string]$PnpmMajor) {
-		$bin = Join-Path $CacheDir "bin"
-		New-Item -ItemType Directory -Path $bin -Force | Out-Null
-		$env:COREPACK_HOME = Join-Path $CacheDir "corepack"
-		$env:COREPACK_ENABLE_DOWNLOAD_PROMPT = "0"
-		Invoke-CiNative corepack enable --install-directory $bin pnpm
-		if (($env:Path -split ";") -notcontains $bin) {
-			$env:Path = "$bin;$env:Path"
-		}
-		Invoke-CiNative corepack prepare "pnpm@$PnpmMajor" --activate
-		$pnpmCmd = Join-Path $bin "pnpm.cmd"
-		if (-not (Test-Path $pnpmCmd)) {
-			throw "corepack did not create $pnpmCmd (xtask spawns pnpm.cmd on Windows)"
-		}
-		$version = Get-CiNativeOutput $pnpmCmd --version
-		if (-not $version.StartsWith("$PnpmMajor.")) {
-			throw "pnpm $version active, expected major $PnpmMajor"
-		}
-		Write-CiLog "pnpm $version (corepack, $bin)" -Level Debug
-	}
-
 	static [void] EnsureCargoDeny([string]$CacheDir, [string]$Version) {
 		$name = "cargo-deny-$Version-x86_64-pc-windows-msvc"
 		$tools = Join-Path $CacheDir "tools"

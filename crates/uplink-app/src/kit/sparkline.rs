@@ -1,0 +1,326 @@
+//! Compact filled line over a sliding window of recent samples.
+
+use std::time::Instant;
+
+use iced::mouse::Cursor;
+use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
+use iced::widget::Canvas;
+use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme};
+
+use crate::kit::chart::{
+    is_moving, EasedPoints, KeyedCache, NiceScale, CHART_DURATION, CHART_EASING,
+};
+use crate::motion::{Animate, Animated, MotionClock};
+use crate::theme::color::with_alpha;
+
+/// Vertical range of a sparkline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SparkRange {
+    Fixed {
+        min: f32,
+        max: f32,
+    },
+    /// Eased nice bounds around the samples, always including zero.
+    AutoFromZero,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SparkKey {
+    revision: u64,
+    moving: Option<Instant>,
+    color: Color,
+}
+
+/// Owned sparkline state.
+///
+/// Holds one sample more than `capacity` so the oldest point can slide out past the left edge
+/// instead of vanishing. A push slides the window one step left and grows the new point out of
+/// the previous last value; [`SparklineState::replace`] eases every point by index instead.
+#[derive(Debug)]
+pub struct SparklineState {
+    capacity: usize,
+    points: EasedPoints,
+    slide: Animated,
+    range: SparkRange,
+    lo: Animated,
+    hi: Animated,
+    revision: u64,
+    cache: KeyedCache<SparkKey>,
+}
+
+impl SparklineState {
+    pub fn new(capacity: usize, range: SparkRange) -> Self {
+        let duration = CHART_DURATION.as_duration();
+        let (lo, hi) = match range {
+            SparkRange::Fixed { min, max } => (min, max),
+            SparkRange::AutoFromZero => (0.0, 1.0),
+        };
+        Self {
+            capacity: capacity.max(2),
+            points: EasedPoints::new(duration, CHART_EASING),
+            slide: Animated::new(1.0, duration, CHART_EASING),
+            range,
+            lo: Animated::new(lo, duration, CHART_EASING),
+            hi: Animated::new(hi, duration, CHART_EASING),
+            revision: 0,
+            cache: KeyedCache::default(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    fn shown(&self, clock: &MotionClock) -> Vec<Option<f32>> {
+        self.points.shown(clock)
+    }
+
+    /// Appends a sample (`None` is a gap) and slides the window.
+    pub fn push(&mut self, value: Option<f32>, clock: &MotionClock) {
+        let value = value.filter(|v| v.is_finite());
+        let mut shown = self.shown(clock);
+        let previous_last = shown.last().copied().flatten();
+        let mut goals = self.points.goals();
+        goals.push(value);
+        shown.push(previous_last);
+        let excess = goals.len().saturating_sub(self.capacity + 1);
+        goals.drain(..excess);
+        shown.drain(..excess);
+        self.rebuild(&shown, &goals, clock);
+        self.slide.snap(0.0, clock.now());
+        self.slide.set(1.0, clock);
+    }
+
+    /// Replaces the whole series, easing each point from its value at the same index.
+    pub fn replace(&mut self, values: &[Option<f32>], clock: &MotionClock) {
+        let skip = values.len().saturating_sub(self.capacity + 1);
+        let goals: Vec<Option<f32>> = values[skip..]
+            .iter()
+            .map(|v| v.filter(|x| x.is_finite()))
+            .collect();
+        let shown = self.shown(clock);
+        self.rebuild(&shown, &goals, clock);
+    }
+
+    fn rebuild(&mut self, shown: &[Option<f32>], goals: &[Option<f32>], clock: &MotionClock) {
+        self.points.rebuild(shown, goals, clock);
+        if self.range == SparkRange::AutoFromZero {
+            let (lo, hi) = goals
+                .iter()
+                .flatten()
+                .fold((0.0_f32, 0.0_f32), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+            let nice = NiceScale::new(lo, hi, 4);
+            self.lo.set(nice.min, clock);
+            self.hi.set(nice.max, clock);
+        }
+        self.revision += 1;
+    }
+
+    pub fn view(&self, clock: &MotionClock, color: Color) -> Sparkline<'_> {
+        Sparkline {
+            state: self,
+            clock: *clock,
+            color,
+            height: Length::Fixed(28.0),
+        }
+    }
+}
+
+impl Animate for SparklineState {
+    fn is_animating(&self, clock: &MotionClock) -> bool {
+        self.points.is_animating(clock)
+            || is_moving(&self.slide, clock)
+            || is_moving(&self.lo, clock)
+            || is_moving(&self.hi, clock)
+    }
+}
+
+/// Canvas view of a [`SparklineState`].
+pub struct Sparkline<'a> {
+    state: &'a SparklineState,
+    clock: MotionClock,
+    color: Color,
+    height: Length,
+}
+
+impl Sparkline<'_> {
+    pub fn height(mut self, height: impl Into<Length>) -> Self {
+        self.height = height.into();
+        self
+    }
+
+    fn paint(&self, frame: &mut Frame) {
+        let size = frame.size();
+        let (w, h) = (size.width, size.height);
+        let state = self.state;
+        let values = state.shown(&self.clock);
+        let n = values.len();
+        if n == 0 {
+            return;
+        }
+        let (lo, hi) = (state.lo.value(&self.clock), state.hi.value(&self.clock));
+        let span = (hi - lo).max(f32::EPSILON);
+        let dx = w / (state.capacity - 1) as f32;
+        let slide = state.slide.value(&self.clock);
+        let point = |i: usize, v: f32| {
+            let x = w - (n - 1 - i) as f32 * dx + (1.0 - slide) * dx;
+            let y = h - 2.0 - (v - lo) / span * (h - 4.0);
+            Point::new(x, y.clamp(1.0, h - 1.0))
+        };
+
+        let mut runs: Vec<Vec<Point>> = vec![Vec::new()];
+        for (i, v) in values.iter().enumerate() {
+            match v {
+                Some(v) => runs
+                    .last_mut()
+                    .into_iter()
+                    .for_each(|r| r.push(point(i, *v))),
+                None => runs.push(Vec::new()),
+            }
+        }
+        let fill = with_alpha(self.color, self.color.a * 0.16);
+        let stroke = Stroke::default().with_color(self.color).with_width(1.6);
+        for run in runs {
+            let run = clip_to_width(&run, w);
+            let [first, .., last] = run.as_slice() else {
+                continue;
+            };
+            let area = Path::new(|b| {
+                b.move_to(Point::new(first.x, h));
+                for p in &run {
+                    b.line_to(*p);
+                }
+                b.line_to(Point::new(last.x, h));
+                b.close();
+            });
+            frame.fill(&area, fill);
+            let line = Path::new(|b| {
+                b.move_to(*first);
+                for p in &run[1..] {
+                    b.line_to(*p);
+                }
+            });
+            frame.stroke(&line, stroke);
+        }
+    }
+}
+
+/// Trims a left-to-right polyline to `0..=w`, interpolating the crossing points.
+fn clip_to_width(points: &[Point], w: f32) -> Vec<Point> {
+    let cross = |a: Point, b: Point, x: f32| {
+        let t = (x - a.x) / (b.x - a.x);
+        Point::new(x, a.y + (b.y - a.y) * t)
+    };
+    let mut out = Vec::with_capacity(points.len());
+    for (i, &p) in points.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|j| points[j]);
+        if (0.0..=w).contains(&p.x) {
+            if let Some(prev) = prev.filter(|q| q.x < 0.0) {
+                out.push(cross(prev, p, 0.0));
+            }
+            out.push(p);
+        } else if p.x > w {
+            if let Some(prev) = prev.filter(|q| q.x <= w) {
+                out.push(cross(prev, p, w.max(prev.x)));
+            }
+            break;
+        }
+    }
+    out
+}
+
+impl<M> canvas::Program<M> for Sparkline<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Vec<Geometry> {
+        let key = SparkKey {
+            revision: self.state.revision,
+            moving: self
+                .state
+                .is_animating(&self.clock)
+                .then(|| self.clock.now()),
+            color: self.color,
+        };
+        vec![self
+            .state
+            .cache
+            .draw(renderer, bounds.size(), key, |f| self.paint(f))]
+    }
+}
+
+impl<'a, M: 'a> From<Sparkline<'a>> for Element<'a, M> {
+    fn from(spark: Sparkline<'a>) -> Self {
+        let height = spark.height;
+        Canvas::new(spark).width(Length::Fill).height(height).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn push_grows_new_point_from_previous_last() {
+        let t0 = Instant::now();
+        let c0 = MotionClock::new(t0, false);
+        let mut s = SparklineState::new(
+            4,
+            SparkRange::Fixed {
+                min: 0.0,
+                max: 100.0,
+            },
+        );
+        s.push(Some(10.0), &c0);
+        s.push(Some(20.0), &c0);
+        let mid = MotionClock::new(t0 + Duration::from_millis(1), false);
+        let shown = s.shown(&mid);
+        assert_eq!(shown[0], Some(10.0));
+        assert!(shown[1].unwrap() > 10.0 && shown[1].unwrap() < 20.0);
+        let end = MotionClock::new(t0 + CHART_DURATION.as_duration(), false);
+        assert_eq!(s.shown(&end), vec![Some(10.0), Some(20.0)]);
+        assert!(!s.is_animating(&end));
+    }
+
+    #[test]
+    fn push_keeps_capacity_plus_one_and_gaps() {
+        let clock = MotionClock::new(Instant::now(), true);
+        let mut s = SparklineState::new(3, SparkRange::AutoFromZero);
+        for v in [Some(1.0), None, Some(3.0), Some(4.0), Some(5.0)] {
+            s.push(v, &clock);
+        }
+        assert_eq!(s.shown(&clock), vec![None, Some(3.0), Some(4.0), Some(5.0)]);
+        assert!(!s.is_animating(&clock));
+        assert_eq!(s.hi.target(), 6.0);
+    }
+
+    #[test]
+    fn clip_trims_both_edges() {
+        let pts = [
+            Point::new(-5.0, 0.0),
+            Point::new(5.0, 10.0),
+            Point::new(15.0, 0.0),
+        ];
+        let out = clip_to_width(&pts, 10.0);
+        assert_eq!(
+            out,
+            vec![
+                Point::new(0.0, 5.0),
+                Point::new(5.0, 10.0),
+                Point::new(10.0, 5.0)
+            ]
+        );
+    }
+}

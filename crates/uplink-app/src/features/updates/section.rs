@@ -1,0 +1,248 @@
+//! Settings > Updates: version and check status, install, and the automatic-update form.
+
+use iced::widget::{button, column, row, space, text, text_input, toggler};
+use iced::{Alignment, Element, Length};
+
+use super::validation::validate_time_input;
+use super::{FooterState, Message, State};
+use crate::kit::badge::{Badge, Tone};
+use crate::kit::last_updated::format_absolute;
+use crate::kit::panel::Panel;
+use crate::shell::ctx::ViewCtx;
+use crate::theme::ButtonKind;
+
+pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
+    let p = ctx.palette;
+    if let Some(reason) = state
+        .unavailable
+        .as_ref()
+        .filter(|_| state.status.is_none())
+    {
+        return Panel::new(
+            text(format!(
+                "Connect to the agent to view or change update settings ({reason})."
+            ))
+            .size(13)
+            .color(p.text_secondary),
+        )
+        .title("Updates")
+        .view(p);
+    }
+
+    let current = state.status.as_ref().map_or("-", |s| s.current.as_str());
+    let checked = state
+        .status
+        .as_ref()
+        .and_then(|s| s.checked_at_unix_ms)
+        .and_then(|ms| u64::try_from(ms).ok())
+        .map_or_else(|| "-".to_owned(), format_absolute);
+
+    let mut check = button(
+        text(if state.check_pending {
+            "Checking..."
+        } else {
+            "Check now"
+        })
+        .size(13),
+    )
+    .padding([6, 12])
+    .style(p.button(ButtonKind::Ghost));
+    if !state.check_pending {
+        check = check.on_press(Message::CheckNow);
+    }
+
+    let mut body = column![
+        text(format!("Current version: {current}")).size(13),
+        row![
+            text(format!("Last checked: {checked}"))
+                .size(13)
+                .width(Length::Fill),
+            check
+        ]
+        .align_y(Alignment::Center)
+        .spacing(10),
+    ]
+    .spacing(8);
+
+    if let Some(error) = state.status.as_ref().and_then(|s| s.error.as_ref()) {
+        body = body.push(
+            text(format!("Last check failed: {error}"))
+                .size(12)
+                .color(p.danger),
+        );
+    }
+    if let Some(error) = &state.check_error {
+        body = body.push(failure_line(error, p));
+    }
+    body = body.push(release_block(state, ctx));
+    body = body.push(form(state, ctx));
+    Panel::new(body).title("Updates").view(p)
+}
+
+/// The newer release, with its notes and the install or release-page action.
+fn release_block<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
+    let p = ctx.palette;
+    let Some(status) = state.status.as_ref() else {
+        return space().into();
+    };
+    let Some(latest) = status.latest.as_ref().filter(|l| l.update_available) else {
+        return space().into();
+    };
+    let mut block = column![row![
+        text(format!("Version {} is available", latest.version))
+            .size(13)
+            .color(p.text),
+        Badge::new("New").tone(Tone::Info).view(p),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)]
+    .spacing(6);
+    if !latest.notes.trim().is_empty() {
+        block = block.push(
+            text(latest.notes.trim().to_owned())
+                .size(12)
+                .color(p.text_secondary),
+        );
+    }
+
+    let footer = state.footer_state();
+    let mut actions = row![].spacing(8);
+    match footer {
+        FooterState::Downloading { .. } | FooterState::Installing { .. } => {
+            actions = actions.push(
+                text(footer.label().unwrap_or_default())
+                    .size(12)
+                    .color(p.text_secondary),
+            );
+        }
+        _ if status.install_supported && latest.asset.is_some() => {
+            let busy = state.install_pending || state.install_in_progress();
+            let label = if matches!(footer, FooterState::Failed { .. }) {
+                "Retry install"
+            } else {
+                "Install update"
+            };
+            let mut install = button(
+                text(if state.install_pending {
+                    "Starting..."
+                } else {
+                    label
+                })
+                .size(13),
+            )
+            .padding([6, 12])
+            .style(p.button(ButtonKind::Primary));
+            if !busy {
+                install = install.on_press(Message::Install(latest.version.clone()));
+            }
+            actions = actions.push(install);
+        }
+        _ => {}
+    }
+    if !latest.release_page_url.is_empty() {
+        actions = actions.push(
+            button(text("Release page").size(13))
+                .padding([6, 12])
+                .style(p.button(ButtonKind::Ghost))
+                .on_press(Message::OpenReleasePage(latest.release_page_url.clone())),
+        );
+    }
+    block = block.push(actions);
+    if let FooterState::Failed { reason, .. } = &footer {
+        block = block.push(failure_line(reason, p));
+    }
+    if let Some(error) = &state.install_error {
+        block = block.push(failure_line(error, p));
+    }
+    block.into()
+}
+
+/// Automatic-check and auto-install switches plus the "Auto Update Allowed Hours" window.
+pub fn form<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
+    let p = ctx.palette;
+    let editable = state.settings.is_some() && !state.save_pending;
+    let settings = state.settings.unwrap_or_default();
+
+    let check = toggler(settings.check_enabled)
+        .label("Check for updates automatically")
+        .size(18)
+        .text_size(13)
+        .style(p.toggler())
+        .on_toggle_maybe(editable.then_some(Message::SetCheckEnabled));
+    let auto = toggler(settings.auto_update)
+        .label("Install updates automatically")
+        .size(18)
+        .text_size(13)
+        .style(p.toggler())
+        .on_toggle_maybe(editable.then_some(Message::SetAutoUpdate));
+
+    let (start, end) = state.hours_text();
+    let start_check = validate_time_input(&start);
+    let end_check = validate_time_input(&end);
+    let hours_valid = start_check.valid && end_check.valid;
+
+    let time_field = |value: &str, on_input: fn(String) -> Message| {
+        let mut input = text_input("HH:MM", value)
+            .size(13)
+            .width(90)
+            .style(p.text_input());
+        if state.settings.is_some() {
+            input = input
+                .on_input(on_input)
+                .on_submit_maybe((hours_valid && editable).then_some(Message::SaveHours));
+        }
+        input
+    };
+    let mut save = button(
+        text(if state.save_pending {
+            "Saving..."
+        } else {
+            "Save allowed hours"
+        })
+        .size(13),
+    )
+    .padding([6, 12])
+    .style(p.button(ButtonKind::Primary));
+    if hours_valid && editable {
+        save = save.on_press(Message::SaveHours);
+    }
+
+    let mut form = column![
+        check,
+        auto,
+        text("Auto Update Allowed Hours")
+            .size(13)
+            .color(p.text_secondary),
+        row![
+            text("Start").size(13),
+            time_field(&start, Message::StartEdited),
+            text("End").size(13),
+            time_field(&end, Message::EndEdited),
+            save,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10);
+    if !hours_valid {
+        form = form.push(
+            text(start_check.error.or(end_check.error).unwrap_or_default())
+                .size(12)
+                .color(p.danger),
+        );
+    }
+    if let Some(error) = &state.save_error {
+        form = form.push(failure_line(error, p));
+    }
+    form.into()
+}
+
+fn failure_line<'a>(message: &str, p: crate::theme::Palette) -> Element<'a, Message> {
+    row![
+        Badge::new("Failed").tone(Tone::Danger).view(p),
+        text(message.to_owned()).size(12).color(p.danger),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}

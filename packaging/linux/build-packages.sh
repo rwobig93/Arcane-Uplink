@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Builds the Linux packages of the desktop app and agent from the metadata in
+# crates/uplink-app/Cargo.toml:
+#   deb, AppImage - cargo-packager ([package.metadata.packager] + .deb/.appimage)
+#   rpm           - cargo-generate-rpm ([package.metadata.generate-rpm])
+# cargo-packager cannot attach Debian maintainer scripts, so this script adds
+# packaging/linux/agent/debian/{postinst,prerm,postrm} to the built deb with
+# dpkg-deb. Always build through this script: a bare `cargo packager` deb
+# never creates the service account or enables the unit.
+#
+# Output layout (consumed by test-matrix.sh and scripts/ci/build-linux.sh):
+#   <out-dir>/deb/*.deb, <out-dir>/rpm/*.rpm,
+#   <out-dir>/appimage/*.AppImage
+#
+# Prerequisites: cargo-packager 0.11.8, cargo-generate-rpm 0.21.1, dpkg-deb.
+# Usage: packaging/linux/build-packages.sh [--skip-build] [out-dir]
+#   --skip-build  package the binaries already in the cargo release dir
+#   out-dir       defaults to target/release/bundle
+set -euo pipefail
+
+readonly PACKAGER_VERSION="0.11.8"
+readonly GENERATE_RPM_VERSION="0.21.1"
+readonly DEBIAN_SCRIPTS=(postinst prerm postrm)
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$repo_root"
+
+die() {
+	printf 'build-packages.sh: %s\n' "$*" >&2
+	exit 1
+}
+
+log() {
+	printf '== %s\n' "$*" >&2
+}
+
+skip_build=0
+if [[ "${1:-}" == "--skip-build" ]]; then
+	skip_build=1
+	shift
+fi
+out_dir="${1:-target/release/bundle}"
+mkdir -p "$out_dir"
+out_dir="$(cd "$out_dir" && pwd)"
+
+require_tool_version() {
+	local name="$1" expected="$2" actual
+	actual="$("$name" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)" ||
+		die "$name not found"
+	[[ "$actual" == "$expected" ]] || die "$name $expected required, found ${actual:-none}"
+}
+
+# A missing script must fail the build rather than ship a deb that never
+# provisions or enables the service.
+add_debian_maintainer_scripts() {
+	local deb="$1" work script
+	work="$(mktemp -d)"
+	dpkg-deb --raw-extract "$deb" "$work/pkg"
+	for script in "${DEBIAN_SCRIPTS[@]}"; do
+		[[ -f "packaging/linux/agent/debian/$script" ]] || die "missing debian/$script"
+		install -m 0755 "packaging/linux/agent/debian/$script" "$work/pkg/DEBIAN/$script"
+	done
+	dpkg-deb --root-owner-group --build "$work/pkg" "$deb" >/dev/null
+	rm -rf "$work"
+}
+
+assert_no_windows_resources() {
+	local what="$1" listing="$2"
+	if grep -qE '\.ps1$|/usr/lib/uplink-ui/' <<<"$listing"; then
+		die "$what carries the Windows installer resources (resources in crates/uplink-app/Cargo.toml)"
+	fi
+}
+
+require_tool_version cargo-packager "$PACKAGER_VERSION"
+require_tool_version cargo-generate-rpm "$GENERATE_RPM_VERSION"
+command -v dpkg-deb >/dev/null || die "dpkg-deb not found"
+
+if [[ $skip_build -eq 0 ]]; then
+	log "building uplink-ui and uplink-agent (release, https-checks)"
+	cargo build --release --locked -p uplink-app -p uplink-agent --features uplink-agent/https-checks
+fi
+
+rm -rf "$out_dir/deb" "$out_dir/rpm" "$out_dir/appimage" "$out_dir/packager"
+mkdir -p "$out_dir/deb" "$out_dir/rpm" "$out_dir/appimage"
+
+# cargo-packager globs **/packager.{toml,json} under the working directory
+# before reading Cargo.toml metadata; the app crate keeps that search small.
+# linuxdeploy runs its AppImage plugin as an AppImage too; without FUSE (CI
+# containers) that only works when every AppImage extracts itself first.
+log "cargo packager (deb, appimage)"
+(
+	export APPIMAGE_EXTRACT_AND_RUN=1
+	cd crates/uplink-app
+	cargo packager --release --formats deb,appimage --packages uplink-app --out-dir "$out_dir/packager"
+)
+
+shopt -s nullglob
+debs=("$out_dir"/packager/*.deb)
+appimages=("$out_dir"/packager/*.AppImage)
+shopt -u nullglob
+[[ ${#debs[@]} -eq 1 ]] || die "expected one deb from cargo-packager, found ${#debs[@]}"
+[[ ${#appimages[@]} -eq 1 ]] || die "expected one AppImage from cargo-packager, found ${#appimages[@]}"
+
+assert_no_windows_resources "deb" "$(dpkg-deb --contents "${debs[0]}")"
+assert_no_windows_resources "AppImage" \
+	"$(cd "$out_dir/packager/.cargo-packager/appimage_deb/data" && find . -printf '/%P\n')"
+
+add_debian_maintainer_scripts "${debs[0]}"
+mv "${debs[0]}" "$out_dir/deb/"
+mv "${appimages[0]}" "$out_dir/appimage/"
+rm -rf "$out_dir/packager"
+
+log "cargo generate-rpm"
+cargo generate-rpm -p crates/uplink-app -o "$out_dir/rpm/"
+
+log "packages:"
+ls -l "$out_dir"/deb "$out_dir"/rpm "$out_dir"/appimage >&2

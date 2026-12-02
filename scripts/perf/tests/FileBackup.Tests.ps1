@@ -2,11 +2,9 @@
 .SYNOPSIS
 	Pester spec for [FileBackupPlan]::RestoreAction (scripts/perf/Measure-WidgetPerf.ps1)
 	- the pure restore decision [FileBackup] uses for both widgets.json and
-	`<app config dir>/tray.json` (defect 1, 2026-09-20 investigation: enabling
-	close-to-tray over CDP now persists to tray.json, via
-	ui/src-tauri/src/tray_settings.rs, where it used to be a webview-only
-	localStorage preference this script's own change never touched - every
-	run was silently leaving the operator with close-to-tray enabled). Pure
+	`<app config dir>/tray.json` (the harness writes close-to-tray to tray.json, via
+	crates/uplink-host/src/tray_settings.rs, so a run must put the operator's
+	own file back). Pure
 	decision over two booleans - no live filesystem.
 #>
 

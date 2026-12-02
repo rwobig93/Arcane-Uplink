@@ -28,6 +28,7 @@ pub mod cli;
 pub mod consent;
 pub mod dispatch;
 pub mod elevation;
+pub mod events;
 pub mod host;
 pub mod local_api;
 pub mod local_clock;

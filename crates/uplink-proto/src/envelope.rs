@@ -1,8 +1,6 @@
 //! Versioned message envelope exchanged after a successful handshake.
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 use uplink_core::tier::PermissionTier;
 
 use crate::codec::{FrameCodec, FrameError};
@@ -17,8 +15,6 @@ pub type CorrelationId = u64;
 
 /// Identifies one server-push stream on a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "envelope/"))]
 #[serde(transparent)]
 pub struct SubscriptionId(pub u64);
 
@@ -48,8 +44,6 @@ pub struct SubscriptionId(pub u64);
 ///
 /// The small size overhead of field names is irrelevant for local IPC.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "envelope/"))]
 pub struct Envelope {
     /// Negotiated protocol version. A peer receiving any other value closes
     /// the connection.
@@ -76,8 +70,6 @@ impl Envelope {
 /// Message kind. `Request`, `Subscribe` and `Unsubscribe` flow client to
 /// agent; `Response` and `Event` flow agent to client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "envelope/"))]
 pub enum Message {
     Request(Request),
     Response(Response),
@@ -90,14 +82,10 @@ pub enum Message {
 /// command claims to belong to; the agent independently derives the tier
 /// from the decoded body and rejects the request if they differ.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "envelope/"))]
 pub struct Request {
-    #[cfg_attr(feature = "ts-export", ts(as = "crate::ts_shapes::TsPermissionTier"))]
     pub tier: PermissionTier,
     pub pillar: String,
     #[serde(with = "serde_bytes")]
-    #[cfg_attr(feature = "ts-export", ts(type = "Uint8Array"))]
     pub body: Vec<u8>,
 }
 
@@ -113,14 +101,10 @@ impl Request {
 
 /// Opens a server-push stream for one pillar topic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "envelope/"))]
 pub struct Subscribe {
-    #[cfg_attr(feature = "ts-export", ts(as = "crate::ts_shapes::TsPermissionTier"))]
     pub tier: PermissionTier,
     pub pillar: String,
     #[serde(with = "serde_bytes")]
-    #[cfg_attr(feature = "ts-export", ts(type = "Uint8Array"))]
     pub topic: Vec<u8>,
 }
 
@@ -136,8 +120,6 @@ impl Subscribe {
 
 /// Closes a server-push stream owned by the sending connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "envelope/"))]
 pub struct Unsubscribe {
     pub subscription: SubscriptionId,
 }
@@ -145,13 +127,10 @@ pub struct Unsubscribe {
 /// Reply to a `Request`, `Subscribe` or `Unsubscribe`, matched by
 /// [`Envelope::id`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "envelope/"))]
 pub enum Response {
     /// Successful `Request`; `body` is the pillar's encoded response.
     Ok {
         #[serde(with = "serde_bytes")]
-        #[cfg_attr(feature = "ts-export", ts(type = "Uint8Array"))]
         body: Vec<u8>,
     },
     /// Successful `Subscribe`. Events for the stream may follow immediately.
@@ -165,12 +144,9 @@ pub enum Response {
 
 /// One event pushed on an open subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "envelope/"))]
 pub struct EventPush {
     pub subscription: SubscriptionId,
     #[serde(with = "serde_bytes")]
-    #[cfg_attr(feature = "ts-export", ts(type = "Uint8Array"))]
     pub body: Vec<u8>,
 }
 

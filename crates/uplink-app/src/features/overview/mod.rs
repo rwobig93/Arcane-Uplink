@@ -1,0 +1,429 @@
+//! Overview screen: live summary tiles and the latest alerts and installs.
+
+mod client;
+mod recent;
+mod tile;
+mod tiles;
+mod view;
+
+use std::time::{Duration, Instant};
+
+use iced::futures::{stream, Stream, StreamExt};
+use iced::{Element, Subscription, Task};
+use uplink_proto::alerts::AlertRecord;
+use uplink_proto::client::ConnectionStatus;
+use uplink_proto::installs::InstallEvent;
+use uplink_proto::network::{self, LiveView};
+use uplink_proto::reachability::TargetStatus;
+use uplink_proto::resources::{self, ResourceSnapshot};
+
+use self::client::{Failure, OverviewClient, StreamMessage};
+use self::tile::{Tile, Visual};
+use self::tiles::Feed;
+use crate::features::Route;
+use crate::motion::{frames, Animate};
+use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::pillar::PillarEvent;
+
+const OWNER: &str = "overview";
+const NOT_CONNECTED: &str = "the agent is not connected";
+/// Minimum gap between target reloads triggered by probe runs.
+const TARGET_RELOAD_GAP: Duration = Duration::from_secs(5);
+
+/// Frame rate of the loading-skeleton pulse (4 Hz).
+const SLOW_PULSE: Duration = Duration::from_millis(250);
+
+/// How many frames the overview asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameDemand {
+    None,
+    /// Low-rate timer that only keeps a loading skeleton pulsing.
+    Slow,
+    Full,
+}
+
+impl FrameDemand {
+    fn decide(
+        visible: bool,
+        reduced: bool,
+        connected: bool,
+        loading: bool,
+        tiles_animating: bool,
+    ) -> Self {
+        if !visible || reduced {
+            Self::None
+        } else if tiles_animating {
+            Self::Full
+        } else if loading && connected {
+            Self::Slow
+        } else {
+            Self::None
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Subscriptions {
+    resources: Option<u64>,
+    network: Option<u64>,
+    runs: Option<u64>,
+    alerts: Option<u64>,
+    installs: Option<u64>,
+}
+
+impl Subscriptions {
+    fn ids(&mut self) -> [&mut Option<u64>; 5] {
+        [
+            &mut self.resources,
+            &mut self.network,
+            &mut self.runs,
+            &mut self.alerts,
+            &mut self.installs,
+        ]
+    }
+}
+
+#[derive(Debug)]
+pub struct State {
+    client: OverviewClient,
+    subs: Subscriptions,
+    resources: Feed<ResourceSnapshot>,
+    network: Feed<LiveView>,
+    targets: Feed<Vec<TargetStatus>>,
+    alerts: Feed<Vec<AlertRecord>>,
+    installs: Feed<Vec<InstallEvent>>,
+    targets_loaded: Option<Instant>,
+    cpu: Tile,
+    memory: Tile,
+    disk: Tile,
+    network_tile: Tile,
+    reachability: Tile,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// Whether the agent is connected and this screen is the one on show.
+    Mode {
+        connected: bool,
+        visible: bool,
+    },
+    Pillar(PillarEvent),
+    Frame(Instant),
+    Resources(Result<Box<ResourceSnapshot>, Failure>),
+    Network(Result<Box<LiveView>, Failure>),
+    Targets(Result<Vec<TargetStatus>, Failure>),
+    Alerts(Result<Vec<AlertRecord>, Failure>),
+    Installs(Result<Vec<InstallEvent>, Failure>),
+    Open(Route),
+}
+
+impl State {
+    pub fn new(ctx: &AppCtx) -> Self {
+        Self {
+            client: OverviewClient::new(ctx.host.clone()),
+            subs: Subscriptions::default(),
+            resources: Feed::default(),
+            network: Feed::default(),
+            targets: Feed::default(),
+            alerts: Feed::default(),
+            installs: Feed::default(),
+            targets_loaded: None,
+            cpu: Tile::new("CPU", Route::Resources, Visual::gauge()),
+            memory: Tile::new("Memory", Route::Resources, Visual::gauge()),
+            disk: Tile::new("Disk activity", Route::Resources, Visual::gauge()),
+            network_tile: Tile::new("Network", Route::Network, Visual::spark()),
+            reachability: Tile::new("Reachability", Route::Reachability, Visual::bar()),
+        }
+    }
+
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
+        match message {
+            Message::Mode { connected, visible } => self.on_mode(connected, visible, ctx),
+            Message::Pillar(event) => self.on_pillar(event, ctx),
+            Message::Frame(_) => Task::none(),
+            Message::Resources(result) => {
+                absorb(&mut self.resources, result.map(|boxed| *boxed));
+                self.refresh_resource_tiles(ctx);
+                Task::none()
+            }
+            Message::Network(result) => {
+                absorb(&mut self.network, result.map(|boxed| *boxed));
+                self.refresh_network_tile(ctx);
+                Task::none()
+            }
+            Message::Targets(result) => {
+                absorb(&mut self.targets, result);
+                self.refresh_reachability_tile(ctx);
+                Task::none()
+            }
+            Message::Alerts(result) => {
+                absorb(&mut self.alerts, result);
+                Task::none()
+            }
+            Message::Installs(result) => {
+                absorb(&mut self.installs, result);
+                Task::none()
+            }
+            Message::Open(route) => {
+                ctx.navigate(route);
+                Task::none()
+            }
+        }
+    }
+
+    pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        view::screen(self, ctx)
+    }
+
+    pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
+        let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
+        let visible = ctx.route == Route::Overview;
+        let demand = FrameDemand::decide(
+            visible,
+            ctx.clock.reduced(),
+            connected,
+            self.any_loading(),
+            ctx.clock
+                .any_active(self.tiles().map(|tile| tile as &dyn Animate)),
+        );
+        let frame_source = match demand {
+            FrameDemand::None => Subscription::none(),
+            FrameDemand::Slow => iced::time::every(SLOW_PULSE).map(Message::Frame),
+            FrameDemand::Full => frames(true).map(Message::Frame),
+        };
+        Subscription::batch([
+            Subscription::run_with((connected, visible), mode_changes),
+            ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
+            frame_source,
+        ])
+    }
+
+    fn tiles(&self) -> impl Iterator<Item = &Tile> {
+        [
+            &self.cpu,
+            &self.memory,
+            &self.disk,
+            &self.network_tile,
+            &self.reachability,
+        ]
+        .into_iter()
+    }
+
+    fn any_loading(&self) -> bool {
+        self.tiles().any(Tile::is_loading) || self.alerts.loading || self.installs.loading
+    }
+
+    fn on_mode(&mut self, connected: bool, visible: bool, ctx: &mut AppCtx) -> Task<Message> {
+        for slot in self.subs.ids() {
+            if let Some(id) = slot.take() {
+                self.client.unsubscribe(id);
+            }
+        }
+        if !connected {
+            self.network.degrade(NOT_CONNECTED);
+            self.resources.degrade(NOT_CONNECTED);
+            self.targets.degrade(NOT_CONNECTED);
+            self.alerts.degrade(NOT_CONNECTED);
+            self.installs.degrade(NOT_CONNECTED);
+            self.refresh_all_tiles(ctx);
+            return Task::none();
+        }
+        if !visible {
+            return Task::none();
+        }
+
+        let _guard = ctx.runtime.enter();
+        self.subs.resources = self.client.subscribe_resources(OWNER).ok();
+        self.subs.network = self.client.subscribe_network(OWNER).ok();
+        self.subs.runs = self.client.subscribe_runs(OWNER).ok();
+        self.subs.alerts = self.client.subscribe_alerts(OWNER).ok();
+        self.subs.installs = self.client.subscribe_installs(OWNER).ok();
+        Task::batch([
+            Task::perform(self.client.clone().resource_snapshot(), |result| {
+                Message::Resources(result.map(Box::new))
+            }),
+            Task::perform(self.client.clone().network_live(), |result| {
+                Message::Network(result.map(Box::new))
+            }),
+            self.reload_targets(),
+            self.reload_alerts(),
+            self.reload_installs(),
+        ])
+    }
+
+    fn on_pillar(&mut self, event: PillarEvent, ctx: &mut AppCtx) -> Task<Message> {
+        let id = Some(event.subscription);
+        if id == self.subs.resources {
+            match StreamMessage::<resources::Event>::parse(&event.data) {
+                StreamMessage::Event(resources::Event::Snapshot(snapshot)) => {
+                    self.resources.set(*snapshot);
+                }
+                other => absorb_stream(&mut self.resources, other),
+            }
+            self.refresh_resource_tiles(ctx);
+        } else if id == self.subs.network {
+            match StreamMessage::<network::Event>::parse(&event.data) {
+                StreamMessage::Event(network::Event::Live(live)) => self.network.set(live),
+                StreamMessage::Event(_) | StreamMessage::Ignored => {}
+                other => absorb_stream(&mut self.network, other),
+            }
+            self.refresh_network_tile(ctx);
+        } else if id == self.subs.runs {
+            let due = self
+                .targets_loaded
+                .is_none_or(|at| at.elapsed() >= TARGET_RELOAD_GAP);
+            if due
+                && matches!(
+                    StreamMessage::<serde::de::IgnoredAny>::parse(&event.data),
+                    StreamMessage::Event(_)
+                )
+            {
+                return self.reload_targets();
+            }
+        } else if id == self.subs.alerts {
+            if matches!(
+                StreamMessage::<serde::de::IgnoredAny>::parse(&event.data),
+                StreamMessage::Event(_)
+            ) {
+                return self.reload_alerts();
+            }
+        } else if id == self.subs.installs
+            && matches!(
+                StreamMessage::<serde::de::IgnoredAny>::parse(&event.data),
+                StreamMessage::Event(_)
+            )
+        {
+            return self.reload_installs();
+        }
+        Task::none()
+    }
+
+    fn reload_targets(&mut self) -> Task<Message> {
+        self.targets_loaded = Some(Instant::now());
+        Task::perform(self.client.clone().targets(), Message::Targets)
+    }
+
+    fn reload_alerts(&self) -> Task<Message> {
+        Task::perform(self.client.clone().alerts(), Message::Alerts)
+    }
+
+    fn reload_installs(&self) -> Task<Message> {
+        Task::perform(self.client.clone().install_events(), Message::Installs)
+    }
+
+    fn refresh_all_tiles(&mut self, ctx: &AppCtx) {
+        self.refresh_resource_tiles(ctx);
+        self.refresh_network_tile(ctx);
+        self.refresh_reachability_tile(ctx);
+    }
+
+    fn refresh_resource_tiles(&mut self, ctx: &AppCtx) {
+        let disk = ctx.ui.overview_disk.as_deref();
+        self.cpu.apply(tiles::cpu_tile(&self.resources), &ctx.clock);
+        self.memory
+            .apply(tiles::memory_tile(&self.resources), &ctx.clock);
+        self.disk
+            .apply(tiles::disk_tile(&self.resources, disk), &ctx.clock);
+    }
+
+    fn refresh_network_tile(&mut self, ctx: &AppCtx) {
+        self.network_tile.apply(
+            tiles::network_tile(&self.network, ctx.ui.network_rate_unit),
+            &ctx.clock,
+        );
+    }
+
+    fn refresh_reachability_tile(&mut self, ctx: &AppCtx) {
+        self.reachability
+            .apply(tiles::reachability_tile(&self.targets), &ctx.clock);
+    }
+}
+
+/// Folds a one-shot read into its feed.
+fn absorb<T>(feed: &mut Feed<T>, result: Result<T, Failure>) {
+    match result {
+        Ok(data) => feed.set(data),
+        Err(Failure::Unavailable(reason)) => feed.degrade(reason),
+        Err(Failure::Failed(message)) => feed.fail(message),
+    }
+}
+
+/// Folds a non-data stream message into its feed.
+fn absorb_stream<E, T>(feed: &mut Feed<T>, message: StreamMessage<E>) {
+    match message {
+        StreamMessage::Degraded(reason) | StreamMessage::Error(Failure::Unavailable(reason)) => {
+            feed.degrade(reason);
+        }
+        StreamMessage::Error(Failure::Failed(message)) => feed.fail(message),
+        StreamMessage::Event(_) | StreamMessage::Ignored => {}
+    }
+}
+
+/// Emits the mode once when the subscription starts and again whenever it changes.
+fn mode_changes(key: &(bool, bool)) -> impl Stream<Item = Message> + use<> {
+    let (connected, visible) = *key;
+    stream::once(std::future::ready(Message::Mode { connected, visible })).chain(stream::pending())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_fold_into_feeds() {
+        let mut feed: Feed<u8> = Feed::default();
+        absorb(&mut feed, Ok(3));
+        assert_eq!(feed.data, Some(3));
+        absorb(&mut feed, Err(Failure::Failed("boom".into())));
+        assert_eq!(feed.data, Some(3));
+        assert_eq!(feed.error.as_deref(), Some("boom"));
+        absorb(&mut feed, Err(Failure::Unavailable("away".into())));
+        assert_eq!(feed.data, None);
+        assert_eq!(feed.unknown_reason(), "away");
+    }
+
+    #[test]
+    fn loading_without_an_agent_requests_no_frames() {
+        assert_eq!(
+            FrameDemand::decide(true, false, false, true, false),
+            FrameDemand::None
+        );
+    }
+
+    #[test]
+    fn loading_with_an_agent_pulses_slowly() {
+        assert_eq!(
+            FrameDemand::decide(true, false, true, true, false),
+            FrameDemand::Slow
+        );
+        assert!(SLOW_PULSE >= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn reduced_motion_and_hidden_screens_request_no_frames() {
+        assert_eq!(
+            FrameDemand::decide(true, true, true, true, true),
+            FrameDemand::None
+        );
+        assert_eq!(
+            FrameDemand::decide(false, false, true, true, true),
+            FrameDemand::None
+        );
+    }
+
+    #[test]
+    fn moving_tiles_request_full_frames() {
+        assert_eq!(
+            FrameDemand::decide(true, false, true, false, true),
+            FrameDemand::Full
+        );
+    }
+
+    #[test]
+    fn stream_degradation_clears_the_feed() {
+        let mut feed = Feed::with_data(1_u8);
+        absorb_stream(&mut feed, StreamMessage::<u8>::Degraded("no agent".into()));
+        assert_eq!(feed.data, None);
+        assert_eq!(feed.degraded.as_deref(), Some("no agent"));
+    }
+}

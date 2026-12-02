@@ -1,0 +1,775 @@
+//! Alerts screen: active and historical alerts with acknowledge and snooze, the rule editor,
+//! write-only notification channels with test-send, and quiet hours.
+
+pub mod channel_form;
+pub mod channel_kinds;
+pub mod client;
+pub mod field_help;
+pub mod format;
+pub mod options;
+pub mod quiet_hours;
+pub mod rule_editor;
+pub mod rule_kinds;
+pub mod rule_preview;
+pub mod rule_validation;
+mod view;
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use iced::futures::{stream, Stream, StreamExt};
+use iced::{keyboard, Element, Subscription, Task};
+use uplink_proto::alerts::{AlertRecord, AlertState, ChannelView, Event, QuietHours, Rule};
+
+use self::channel_form::{ChannelEdit, ChannelForm};
+use self::client::{AlertsClient, Failure, StreamMessage};
+use self::format::{SnoozePreset, SNOOZE_PRESETS};
+use self::options::{Lookups, PickOption};
+use self::quiet_hours::{QuietHoursEdit, QuietHoursForm};
+use self::rule_editor::{RuleEdit, RuleEditor};
+use crate::kit::badge::Tone;
+use crate::kit::last_updated::now_ms;
+use crate::kit::modal;
+use crate::kit::tabs::{TabItem, TabsState};
+use crate::kit::toast::ToastOptions;
+use crate::motion::frames;
+use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::pillar::PillarEvent;
+
+const OWNER: &str = "alerts";
+const ALERTS_TAB: usize = 0;
+const RULES_TAB: usize = 1;
+const CHANNELS_TAB: usize = 2;
+const QUIET_HOURS_TAB: usize = 3;
+
+/// What the screen can currently show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Availability {
+    Loading,
+    Ready,
+    /// The agent does not serve alerts right now.
+    Unavailable(String),
+    Error(String),
+}
+
+#[derive(Debug)]
+pub struct State {
+    client: AlertsClient,
+    tabs: TabsState,
+    tab_items: Vec<TabItem>,
+    alert_tabs: TabsState,
+    alert_tab_items: Vec<TabItem>,
+    availability: Availability,
+    active: Vec<AlertRecord>,
+    history: Vec<AlertRecord>,
+    rules: Vec<Rule>,
+    channels: Vec<ChannelView>,
+    quiet_form: QuietHoursForm,
+    lookups: Lookups,
+    snooze_choices: HashMap<i64, SnoozePreset>,
+    pending_alert: Option<i64>,
+    rule_editor: Option<RuleEditor>,
+    channel_form: Option<ChannelForm>,
+    lifecycle_sub: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// The agent connection came up (`true`) or went away.
+    Connection(bool),
+    Pillar(PillarEvent),
+    Frame(Instant),
+    Escape,
+    /// Enter pressed while an editor is open.
+    Enter,
+    Tab(usize),
+    AlertTab(usize),
+
+    AlertsLoaded(Result<(Vec<AlertRecord>, Vec<AlertRecord>), Failure>),
+    RulesLoaded(Result<Vec<Rule>, Failure>),
+    ChannelsLoaded(Result<Vec<ChannelView>, Failure>),
+    QuietHoursLoaded(Result<QuietHours, Failure>),
+    SeriesLoaded(Result<Vec<PickOption>, Failure>),
+    AppsLoaded(Result<Vec<PickOption>, Failure>),
+    TargetsLoaded(Result<Vec<PickOption>, Failure>),
+
+    Acknowledge(i64),
+    Snooze(i64),
+    Unsnooze(i64),
+    SnoozeChoice(i64, SnoozePreset),
+    AlertActionDone(Result<(), Failure>),
+
+    AddRule,
+    EditRule(String),
+    DeleteRule(String),
+    Rule(RuleEdit),
+    SaveRule,
+    RuleSaved(Result<(), Failure>),
+    RuleDeleted(Result<(), Failure>),
+    CloseRuleEditor,
+
+    AddChannel,
+    EditChannel(String),
+    DeleteChannel(String),
+    Channel(ChannelEdit),
+    SaveChannel,
+    ChannelSaved(Result<(), Failure>),
+    SaveChannelSecret,
+    ChannelSecretSaved(Result<(), Failure>),
+    TestChannel,
+    ChannelTested(Result<(), Failure>),
+    ChannelDeleted(Result<(), Failure>),
+    CloseChannelForm,
+
+    QuietHours(QuietHoursEdit),
+    SaveQuietHours,
+    QuietHoursSaved(Result<(), Failure>),
+}
+
+impl State {
+    pub fn new(ctx: &AppCtx) -> Self {
+        Self {
+            client: AlertsClient::new(ctx.host.clone()),
+            tabs: TabsState::new(ALERTS_TAB),
+            tab_items: vec![
+                TabItem::new("Alerts"),
+                TabItem::new("Rules"),
+                TabItem::new("Channels"),
+                TabItem::new("Quiet hours"),
+            ],
+            alert_tabs: TabsState::new(0),
+            alert_tab_items: vec![TabItem::new("Active (0)"), TabItem::new("History")],
+            availability: Availability::Loading,
+            active: Vec::new(),
+            history: Vec::new(),
+            rules: Vec::new(),
+            channels: Vec::new(),
+            quiet_form: QuietHoursForm::new(QuietHours::default()),
+            lookups: Lookups::default(),
+            snooze_choices: HashMap::new(),
+            pending_alert: None,
+            rule_editor: None,
+            channel_form: None,
+            lifecycle_sub: None,
+        }
+    }
+
+    /// The snooze duration picked for an alert row, defaulting to the shortest.
+    pub fn snooze_choice(&self, alert_id: i64) -> SnoozePreset {
+        self.snooze_choices
+            .get(&alert_id)
+            .copied()
+            .unwrap_or(SNOOZE_PRESETS[0])
+    }
+
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
+        match message {
+            Message::Connection(true) => self.on_connected(ctx),
+            Message::Connection(false) => {
+                self.lifecycle_sub = None;
+                self.availability = Availability::Unavailable(
+                    "Not connected to the agent. Start the agent and try again.".into(),
+                );
+                Task::none()
+            }
+            Message::Pillar(event) => self.on_pillar(event),
+            Message::Frame(_) => Task::none(),
+            Message::Escape => {
+                self.close_editors();
+                Task::none()
+            }
+            Message::Enter => {
+                if let Some(editor) = &mut self.rule_editor {
+                    editor.submit(&self.lookups);
+                }
+                Task::none()
+            }
+            Message::Tab(index) => {
+                self.tabs.select(index, &ctx.clock);
+                Task::none()
+            }
+            Message::AlertTab(index) => {
+                self.alert_tabs.select(index, &ctx.clock);
+                Task::none()
+            }
+
+            Message::AlertsLoaded(result) => {
+                match result {
+                    Ok((active, history)) => {
+                        self.alert_tab_items[0] =
+                            TabItem::new(format!("Active ({})", active.len()));
+                        self.active = active;
+                        self.history = history;
+                    }
+                    Err(failure @ Failure::Failed(_)) => {
+                        failure_toast(ctx, "Could not load alerts", &failure);
+                    }
+                    Err(_) => {}
+                }
+                Task::none()
+            }
+            Message::RulesLoaded(result) => {
+                if let Some(rules) = self.accept(result) {
+                    self.rules = rules;
+                }
+                Task::none()
+            }
+            Message::ChannelsLoaded(result) => {
+                if let Some(channels) = self.accept(result) {
+                    self.channels = channels;
+                    self.refresh_channel_form();
+                }
+                Task::none()
+            }
+            Message::QuietHoursLoaded(result) => {
+                if let Some(quiet_hours) = self.accept(result) {
+                    self.quiet_form.reset_to(quiet_hours);
+                }
+                Task::none()
+            }
+            Message::SeriesLoaded(result) => {
+                self.lookups.series = result.ok();
+                self.sync_lookups();
+                Task::none()
+            }
+            Message::AppsLoaded(result) => {
+                self.lookups.apps = result.ok();
+                self.sync_lookups();
+                Task::none()
+            }
+            Message::TargetsLoaded(result) => {
+                self.lookups.targets = result.ok();
+                self.sync_lookups();
+                Task::none()
+            }
+
+            Message::Acknowledge(id) => {
+                self.pending_alert = Some(id);
+                Task::perform(
+                    self.client.clone().acknowledge(id),
+                    Message::AlertActionDone,
+                )
+            }
+            Message::Snooze(id) => {
+                self.pending_alert = Some(id);
+                let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+                let until = self.snooze_choice(id).until_unix_ms(now);
+                Task::perform(
+                    self.client.clone().snooze(id, until),
+                    Message::AlertActionDone,
+                )
+            }
+            Message::Unsnooze(id) => {
+                self.pending_alert = Some(id);
+                Task::perform(self.client.clone().unsnooze(id), Message::AlertActionDone)
+            }
+            Message::SnoozeChoice(id, preset) => {
+                self.snooze_choices.insert(id, preset);
+                Task::none()
+            }
+            Message::AlertActionDone(result) => {
+                self.pending_alert = None;
+                if let Err(failure) = result {
+                    failure_toast(ctx, "Action failed", &failure);
+                }
+                self.reload_alerts()
+            }
+
+            Message::AddRule => {
+                self.rule_editor = Some(RuleEditor::blank(&self.lookups));
+                self.reload_lookups()
+            }
+            Message::EditRule(id) => {
+                let Some(rule) = self.rules.iter().find(|rule| rule.id == id) else {
+                    return Task::none();
+                };
+                self.rule_editor = Some(RuleEditor::edit(rule, &self.lookups));
+                self.reload_lookups()
+            }
+            Message::DeleteRule(id) => {
+                Task::perform(self.client.clone().delete_rule(id), Message::RuleDeleted)
+            }
+            Message::Rule(edit) => {
+                if let Some(editor) = &mut self.rule_editor {
+                    editor.apply(edit, &self.lookups);
+                }
+                Task::none()
+            }
+            Message::SaveRule => self.save_rule(),
+            Message::RuleSaved(result) => {
+                match result {
+                    Ok(()) => {
+                        self.rule_editor = None;
+                        ctx.toast(ToastOptions::new("Rule saved").tone(Tone::Success));
+                        return Task::perform(self.client.clone().rules(), Message::RulesLoaded);
+                    }
+                    Err(failure) => {
+                        if let Some(editor) = &mut self.rule_editor {
+                            editor.saving = false;
+                            editor.error = Some(failure);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::RuleDeleted(result) => match result {
+                Ok(()) => {
+                    ctx.toast(ToastOptions::new("Rule deleted").tone(Tone::Success));
+                    Task::perform(self.client.clone().rules(), Message::RulesLoaded)
+                }
+                Err(failure) => {
+                    failure_toast(ctx, "Could not delete the rule", &failure);
+                    Task::none()
+                }
+            },
+            Message::CloseRuleEditor => {
+                if self.rule_editor.as_ref().is_some_and(|e| !e.saving) {
+                    self.rule_editor = None;
+                }
+                Task::none()
+            }
+
+            Message::AddChannel => {
+                self.channel_form = Some(ChannelForm::blank());
+                Task::none()
+            }
+            Message::EditChannel(id) => {
+                if let Some(view) = self.channels.iter().find(|view| view.config.id == id) {
+                    self.channel_form = Some(ChannelForm::edit(view));
+                }
+                Task::none()
+            }
+            Message::DeleteChannel(id) => Task::perform(
+                self.client.clone().delete_channel(id),
+                Message::ChannelDeleted,
+            ),
+            Message::Channel(edit) => {
+                if let Some(form) = &mut self.channel_form {
+                    form.apply(edit);
+                }
+                Task::none()
+            }
+            Message::SaveChannel => self.save_channel(),
+            Message::ChannelSaved(result) => self.on_channel_saved(result, ctx),
+            Message::SaveChannelSecret => self.save_channel_secret(),
+            Message::ChannelSecretSaved(result) => {
+                if let Some(form) = &mut self.channel_form {
+                    form.secret_saving = false;
+                    form.clear_secret_input();
+                    match result {
+                        Ok(()) => {
+                            form.secret_error = None;
+                            form.refresh_pending = true;
+                            form.apply(ChannelEdit::ReplaceSecret(false));
+                            ctx.toast(ToastOptions::new("Secret saved").tone(Tone::Success));
+                            return Task::perform(
+                                self.client.clone().channels(),
+                                Message::ChannelsLoaded,
+                            );
+                        }
+                        Err(failure) => form.secret_error = Some(failure),
+                    }
+                }
+                Task::none()
+            }
+            Message::TestChannel => {
+                let Some(form) = &mut self.channel_form else {
+                    return Task::none();
+                };
+                form.testing = true;
+                Task::perform(
+                    self.client.clone().test_channel(form.id().to_owned()),
+                    Message::ChannelTested,
+                )
+            }
+            Message::ChannelTested(result) => {
+                if let Some(form) = &mut self.channel_form {
+                    form.testing = false;
+                }
+                match result {
+                    Ok(()) => {
+                        ctx.toast(
+                            ToastOptions::new("The test notification was sent.")
+                                .title("Test sent")
+                                .tone(Tone::Success),
+                        );
+                    }
+                    Err(failure) => failure_toast(ctx, "Test failed", &failure),
+                }
+                Task::none()
+            }
+            Message::ChannelDeleted(result) => match result {
+                Ok(()) => {
+                    ctx.toast(ToastOptions::new("Channel deleted").tone(Tone::Success));
+                    Task::perform(self.client.clone().channels(), Message::ChannelsLoaded)
+                }
+                Err(failure) => {
+                    failure_toast(ctx, "Could not delete the channel", &failure);
+                    Task::none()
+                }
+            },
+            Message::CloseChannelForm => {
+                if self.channel_form.as_ref().is_some_and(|f| !f.saving) {
+                    self.channel_form = None;
+                }
+                Task::none()
+            }
+
+            Message::QuietHours(edit) => {
+                self.quiet_form.apply(edit);
+                Task::none()
+            }
+            Message::SaveQuietHours => {
+                let Some(value) = self.quiet_form.to_value() else {
+                    return Task::none();
+                };
+                self.quiet_form.saving = true;
+                self.quiet_form.error = None;
+                Task::perform(
+                    self.client.clone().set_quiet_hours(value),
+                    Message::QuietHoursSaved,
+                )
+            }
+            Message::QuietHoursSaved(result) => {
+                self.quiet_form.saving = false;
+                match result {
+                    Ok(()) => self.quiet_form.saved = true,
+                    Err(failure) => self.quiet_form.error = Some(failure),
+                }
+                Task::none()
+            }
+        }
+    }
+
+    pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        view::screen(self, ctx)
+    }
+
+    pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
+        let connected = matches!(
+            ctx.connection,
+            uplink_proto::client::ConnectionStatus::Connected { .. }
+        );
+        let animating =
+            self.tabs.is_animating(&ctx.clock) || self.alert_tabs.is_animating(&ctx.clock);
+        let escape = if self.rule_editor.is_some() || self.channel_form.is_some() {
+            iced::event::listen_with(editor_key_pressed)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([
+            Subscription::run_with(connected, connection_changes),
+            ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
+            frames(animating).map(Message::Frame),
+            escape,
+        ])
+    }
+
+    fn on_connected(&mut self, ctx: &mut AppCtx) -> Task<Message> {
+        let _guard = ctx.runtime.enter();
+        if let Some(id) = self.lifecycle_sub.take() {
+            self.client.unsubscribe(id);
+        }
+        self.lifecycle_sub = self.client.subscribe_lifecycle(OWNER).ok();
+        Task::batch([
+            self.reload_alerts(),
+            Task::perform(self.client.clone().rules(), Message::RulesLoaded),
+            Task::perform(self.client.clone().channels(), Message::ChannelsLoaded),
+            Task::perform(self.client.clone().quiet_hours(), Message::QuietHoursLoaded),
+        ])
+    }
+
+    fn on_pillar(&mut self, event: PillarEvent) -> Task<Message> {
+        if self.lifecycle_sub != Some(event.subscription) {
+            return Task::none();
+        }
+        match StreamMessage::parse(&event.data) {
+            StreamMessage::Event(Event::Fired(_) | Event::Resolved(_)) => self.reload_alerts(),
+            _ => Task::none(),
+        }
+    }
+
+    /// Records the outcome of a configuration read and returns its value.
+    fn accept<T>(&mut self, result: Result<T, Failure>) -> Option<T> {
+        match result {
+            Ok(value) => {
+                self.availability = Availability::Ready;
+                Some(value)
+            }
+            Err(Failure::Unavailable(reason) | Failure::Denied(reason)) => {
+                self.availability = Availability::Unavailable(reason);
+                None
+            }
+            Err(Failure::Failed(message)) => {
+                if self.availability != Availability::Ready {
+                    self.availability = Availability::Error(message);
+                }
+                None
+            }
+        }
+    }
+
+    fn reload_alerts(&self) -> Task<Message> {
+        let client = self.client.clone();
+        Task::perform(
+            async move {
+                let active = client.clone().alerts(Some(AlertState::Firing)).await?;
+                let history = client.alerts(None).await?;
+                Ok((active, history))
+            },
+            Message::AlertsLoaded,
+        )
+    }
+
+    fn reload_lookups(&self) -> Task<Message> {
+        Task::batch([
+            Task::perform(self.client.clone().series_options(), Message::SeriesLoaded),
+            Task::perform(self.client.clone().app_options(), Message::AppsLoaded),
+            Task::perform(self.client.clone().target_options(), Message::TargetsLoaded),
+        ])
+    }
+
+    fn sync_lookups(&mut self) {
+        if let Some(editor) = &mut self.rule_editor {
+            editor.sync_lookups(&self.lookups);
+        }
+    }
+
+    fn save_rule(&mut self) -> Task<Message> {
+        let Some(editor) = &mut self.rule_editor else {
+            return Task::none();
+        };
+        let Some(rule) = editor.to_rule() else {
+            return Task::none();
+        };
+        editor.saving = true;
+        editor.error = None;
+        Task::perform(self.client.clone().upsert_rule(rule), Message::RuleSaved)
+    }
+
+    fn save_channel(&mut self) -> Task<Message> {
+        let Some(form) = &mut self.channel_form else {
+            return Task::none();
+        };
+        if !form.can_save() {
+            return Task::none();
+        }
+        form.saving = true;
+        form.error = None;
+        Task::perform(
+            self.client.clone().upsert_channel(form.to_config()),
+            Message::ChannelSaved,
+        )
+    }
+
+    fn on_channel_saved(&mut self, result: Result<(), Failure>, ctx: &mut AppCtx) -> Task<Message> {
+        let Some(form) = &mut self.channel_form else {
+            return Task::none();
+        };
+        form.saving = false;
+        match result {
+            Ok(()) => {
+                let keep_open = form.is_new() && form.tag().has_secret();
+                if keep_open {
+                    form.mark_created();
+                    ctx.toast(
+                        ToastOptions::new("Set its secret to finish the setup.")
+                            .title("Channel created")
+                            .tone(Tone::Success),
+                    );
+                } else {
+                    self.channel_form = None;
+                    ctx.toast(ToastOptions::new("Channel saved").tone(Tone::Success));
+                }
+                Task::perform(self.client.clone().channels(), Message::ChannelsLoaded)
+            }
+            Err(failure) => {
+                form.error = Some(failure);
+                Task::none()
+            }
+        }
+    }
+
+    fn save_channel_secret(&mut self) -> Task<Message> {
+        let Some(form) = &mut self.channel_form else {
+            return Task::none();
+        };
+        let Some(command) = form.secret_command() else {
+            return Task::none();
+        };
+        form.secret_saving = true;
+        form.secret_error = None;
+        Task::perform(
+            self.client.clone().configure(command),
+            Message::ChannelSecretSaved,
+        )
+    }
+
+    /// Takes the stored-field display of an open channel form from a fresh channel list.
+    fn refresh_channel_form(&mut self) {
+        let Some(form) = &mut self.channel_form else {
+            return;
+        };
+        if !form.refresh_pending {
+            return;
+        }
+        if let Some(view) = self
+            .channels
+            .iter()
+            .find(|view| view.config.id == form.id())
+        {
+            form.refresh_from(view);
+        }
+    }
+
+    fn close_editors(&mut self) {
+        if self.rule_editor.as_ref().is_some_and(|e| !e.saving) {
+            self.rule_editor = None;
+        } else if self.channel_form.as_ref().is_some_and(|f| !f.saving) {
+            self.channel_form = None;
+        }
+    }
+}
+
+fn failure_toast(ctx: &mut AppCtx, title: &str, failure: &Failure) {
+    let mut message = failure.message().to_owned();
+    if let Some(guidance) = failure.guidance() {
+        message.push(' ');
+        message.push_str(guidance);
+    }
+    ctx.toast(ToastOptions::new(message).title(title).tone(Tone::Danger));
+}
+
+/// Escape closes the open editor; Enter commits typed picker text unless a widget already used it.
+fn editor_key_pressed(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
+            if modal::is_escape(&key) =>
+        {
+            Some(Message::Escape)
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            ..
+        }) if status == iced::event::Status::Ignored => Some(Message::Enter),
+        _ => None,
+    }
+}
+
+/// Emits the connection state once when the subscription starts and again whenever it flips.
+fn connection_changes(connected: &bool) -> impl Stream<Item = Message> + use<> {
+    stream::once(std::future::ready(Message::Connection(*connected))).chain(stream::pending())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::runtime::Runtime;
+
+    fn state() -> (Runtime, AppCtx, State) {
+        let runtime = Runtime::new().expect("runtime");
+        let ctx = AppCtx::detached(runtime.handle().clone());
+        let state = State::new(&ctx);
+        (runtime, ctx, state)
+    }
+
+    #[test]
+    fn the_screen_starts_loading_on_the_alerts_tab() {
+        let (_runtime, _ctx, state) = state();
+        assert_eq!(state.availability, Availability::Loading);
+        assert_eq!(state.tabs.selected(), ALERTS_TAB);
+        assert_eq!(state.snooze_choice(7), SNOOZE_PRESETS[0]);
+    }
+
+    #[test]
+    fn a_disconnect_makes_the_screen_unavailable() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(Message::Connection(false), &mut ctx);
+        assert!(matches!(state.availability, Availability::Unavailable(_)));
+    }
+
+    #[test]
+    fn a_successful_read_makes_the_screen_ready_and_a_refusal_makes_it_unavailable() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(Message::RulesLoaded(Ok(Vec::new())), &mut ctx);
+        assert_eq!(state.availability, Availability::Ready);
+        let _ = state.update(
+            Message::ChannelsLoaded(Err(Failure::Unavailable("degraded".into()))),
+            &mut ctx,
+        );
+        assert_eq!(
+            state.availability,
+            Availability::Unavailable("degraded".into())
+        );
+    }
+
+    #[test]
+    fn an_ordinary_failure_after_loading_keeps_the_screen_up() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(Message::RulesLoaded(Ok(Vec::new())), &mut ctx);
+        let _ = state.update(
+            Message::QuietHoursLoaded(Err(Failure::Failed("boom".into()))),
+            &mut ctx,
+        );
+        assert_eq!(state.availability, Availability::Ready);
+    }
+
+    #[test]
+    fn snooze_choices_are_remembered_per_alert() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(Message::SnoozeChoice(3, SNOOZE_PRESETS[2]), &mut ctx);
+        assert_eq!(state.snooze_choice(3), SNOOZE_PRESETS[2]);
+        assert_eq!(state.snooze_choice(4), SNOOZE_PRESETS[0]);
+    }
+
+    #[test]
+    fn escape_closes_the_open_editor_unless_it_is_saving() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(Message::AddChannel, &mut ctx);
+        assert!(state.channel_form.is_some());
+        state.channel_form.as_mut().unwrap().saving = true;
+        let _ = state.update(Message::Escape, &mut ctx);
+        assert!(state.channel_form.is_some());
+        state.channel_form.as_mut().unwrap().saving = false;
+        let _ = state.update(Message::Escape, &mut ctx);
+        assert!(state.channel_form.is_none());
+    }
+
+    #[test]
+    fn a_saved_new_channel_stays_open_for_its_secret() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(Message::AddChannel, &mut ctx);
+        let _ = state.update(
+            Message::Channel(ChannelEdit::Kind(channel_kinds::ChannelKindTag::Webhook)),
+            &mut ctx,
+        );
+        let _ = state.update(Message::ChannelSaved(Ok(())), &mut ctx);
+        let form = state.channel_form.as_ref().expect("form stays open");
+        assert!(!form.is_new());
+    }
+
+    #[test]
+    fn a_saved_desktop_toast_channel_closes_the_form() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(Message::AddChannel, &mut ctx);
+        let _ = state.update(Message::ChannelSaved(Ok(())), &mut ctx);
+        assert!(state.channel_form.is_none());
+    }
+
+    #[test]
+    fn a_failed_rule_save_keeps_the_editor_with_its_error() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(Message::AddRule, &mut ctx);
+        let _ = state.update(
+            Message::RuleSaved(Err(Failure::Denied("no".into()))),
+            &mut ctx,
+        );
+        let editor = state.rule_editor.as_ref().expect("editor stays open");
+        assert_eq!(editor.error, Some(Failure::Denied("no".into())));
+        assert!(!editor.saving);
+    }
+}

@@ -11,9 +11,14 @@
 # Signing key isolation: TAURI_SIGNING_PRIVATE_KEY/_PASSWORD are Protected
 # and scoped to the `release-signing` environment, which only release:sign
 # declares (action: prepare - no deployment is recorded). Builds stay
-# unsigned; release:sign signs in a digest-pinned image without building or
-# installing repo code. `python scripts/ci/check-gitlab-ci.py` fails if any
-# other job references the key or the environment.
+# unsigned; release:sign signs in a digest-pinned image with the xtask binary
+# that build:xtask compiled earlier, so the job holding the key never compiles
+# repo code. rpm packages are signed with the same updater key (detached .sig,
+# verified by the in-app updater), not with an rpm GPG key: Fedora 45 enforces
+# rpm package signatures on `dnf install ./file.rpm`, so release notes keep the
+# `dnf install --nogpgcheck` guidance until an rpm GPG signing key is
+# provisioned for the release-signing environment (none exists yet).
+# `python scripts/ci/check-gitlab-ci.py` fails if any other job references the key or the environment.
 
 stages:
   - check
@@ -26,9 +31,6 @@ variables:
   # Contract host path (11-9); release-manifest.sh fails if CI_PROJECT_URL differs.
   RELEASE_PROJECT_URL: "https://gitlab.wobig.tech/applications/arcane-uplink"
   RELEASE_PACKAGE_NAME: arcane-uplink
-  # Must equal @tauri-apps/cli in ui/pnpm-lock.yaml (release-sign.sh fails
-  # otherwise and checks the npm tarballs against the lockfile's sha512).
-  TAURI_CLI_VERSION: "2.11.4"
 
 include:
   - local: .gitlab/ci/templates.yml
@@ -53,8 +55,22 @@ release:version:
       - release.env
     expire_in: 90 days
 
+# Compiles the xtask binary that release:sign runs. Builds repo code, so it
+# never receives the signing key.
+build:xtask:
+  extends: [.linux, .release:rules]
+  stage: build
+  variables:
+    GIT_CLEAN_FLAGS: "-ffdx"
+  script:
+    - cargo build --release --locked -p xtask
+  artifacts:
+    paths:
+      - target/release/xtask
+    expire_in: 7 days
+
 # The only job that receives the signing key. Not `.linux`: no ui-build image,
-# no cargo/pnpm caches, no before_script. Fresh clone on the ephemeral
+# no cargo caches, no before_script. Fresh clone on the ephemeral
 # `general` container (never the persistent Windows shell host). The job
 # needs the build jobs directly, so dist/ arrives merged and unsigned.
 release:sign:
@@ -62,8 +78,9 @@ release:sign:
   stage: sign
   tags:
     - general
-  # node 24.21.0-bookworm-slim (multi-arch index digest, resolved 2026-09-21).
-  image: node:24.21.0-bookworm-slim@sha256:0e0ff40c39bc087845bfb27465a0df4ea419520094bc35842ff83dd8cbe6f9b6
+  # debian trixie-slim (index digest, resolved 2026-12-01); same glibc as the
+  # rust:1.97.1 (trixie) base of the image that builds xtask.
+  image: debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
   environment:
     name: release-signing
     action: prepare
@@ -71,10 +88,13 @@ release:sign:
     - job: release:version
     - job: build:windows
     - job: build:linux
+    - job: build:xtask
   variables:
     GIT_STRATEGY: clone
     GIT_DEPTH: "1"
+    XTASK_BIN: target/release/xtask
   script:
+    - chmod +x "$XTASK_BIN"
     - bash scripts/ci/release-sign.sh dist
   artifacts:
     paths:

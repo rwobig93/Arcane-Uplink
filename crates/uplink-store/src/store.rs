@@ -6,6 +6,8 @@ use crate::error::StoreError;
 use crate::pool::ReaderPool;
 use crate::repos::alerts::AlertsRepo;
 use crate::repos::app_identity::AppIdentityRepo;
+use crate::repos::device_baseline::DeviceBaselineRepo;
+use crate::repos::events::EventsRepo;
 use crate::repos::installs::InstallsRepo;
 use crate::repos::metrics::MetricsRepo;
 use crate::repos::network::NetworkRepo;
@@ -119,6 +121,20 @@ impl Store {
 
     pub fn settings(&self) -> SettingsRepo {
         SettingsRepo {
+            writer: self.writer.clone(),
+            pool: self.pool.clone(),
+        }
+    }
+
+    pub fn events(&self) -> EventsRepo {
+        EventsRepo {
+            writer: self.writer.clone(),
+            pool: self.pool.clone(),
+        }
+    }
+
+    pub fn device_baseline(&self) -> DeviceBaselineRepo {
+        DeviceBaselineRepo {
             writer: self.writer.clone(),
             pool: self.pool.clone(),
         }

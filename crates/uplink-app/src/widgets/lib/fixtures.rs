@@ -1,0 +1,82 @@
+//! Snapshot builders for the widget tests.
+
+use uplink_proto::resources::{
+    CpuStats, DiskStats, GpuStats, InterfaceStats, MemoryStats, ResourceCapabilities,
+    ResourceSnapshot, SystemStats, TemperatureReading,
+};
+
+pub const GIB: u64 = 1024 * 1024 * 1024;
+
+pub fn snapshot() -> ResourceSnapshot {
+    ResourceSnapshot {
+        ts_unix_ms: 1,
+        cpu: CpuStats {
+            total_pct: 42.4,
+            per_core_pct: vec![1.0, 2.0, 3.0, 4.0],
+            frequency_mhz: None,
+        },
+        memory: MemoryStats {
+            total_bytes: 16 * GIB,
+            used_bytes: 4 * GIB,
+            available_bytes: 0,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+        },
+        disks: Vec::new(),
+        interfaces: Vec::new(),
+        gpus: Vec::new(),
+        top_processes: Vec::new(),
+        system: SystemStats {
+            uptime_secs: 0,
+            load_average: None,
+        },
+        pressure: None,
+        temperatures: Vec::new(),
+        capabilities: ResourceCapabilities::default(),
+    }
+}
+
+pub fn disk(name: &str, mount: Option<&str>, total: u64, used: u64) -> DiskStats {
+    DiskStats {
+        name: name.to_owned(),
+        mount_point: mount.map(str::to_owned),
+        total_bytes: total,
+        used_bytes: used,
+        read_bps: None,
+        write_bps: None,
+        smart: None,
+        busy_pct: None,
+        is_system: false,
+    }
+}
+
+pub fn gpu(util: f64, used: u64, total: u64, temp: f64) -> GpuStats {
+    GpuStats {
+        index: 0,
+        name: "GPU 0".to_owned(),
+        util_pct: Some(util),
+        memory_used_bytes: Some(used),
+        memory_total_bytes: Some(total),
+        temperature_c: Some(temp),
+    }
+}
+
+pub fn interface(name: &str, rx: Option<f64>, tx: Option<f64>) -> InterfaceStats {
+    InterfaceStats {
+        name: name.to_owned(),
+        rx_bps: rx,
+        tx_bps: tx,
+        rx_total_bytes: 0,
+        tx_total_bytes: 0,
+        link_speed_bps: None,
+        is_primary: false,
+        effective_link_speed: None,
+    }
+}
+
+pub fn temperature(label: &str, celsius: f64) -> TemperatureReading {
+    TemperatureReading {
+        label: label.to_owned(),
+        celsius,
+    }
+}

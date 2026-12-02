@@ -11,8 +11,6 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 use uplink_core::tier::PermissionTier;
 
 use crate::pillar::{PillarCommand, PillarTopic};
@@ -21,16 +19,12 @@ use crate::query::{EventQuery, UnixMs};
 pub const PILLAR: &str = "installs";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum Command {
     Read(ReadCommand),
     Configure(ConfigureCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum ReadCommand {
     /// Current merged inventory, optionally limited to one source.
     Inventory {
@@ -51,8 +45,6 @@ pub enum ReadCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum ConfigureCommand {
     SetSettings(InstallsSettings),
     /// Re-read every source now and diff against the persisted inventory.
@@ -60,8 +52,6 @@ pub enum ConfigureCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum Response {
     Inventory(Vec<PackageRecord>),
     Events(Vec<InstallEvent>),
@@ -72,16 +62,12 @@ pub enum Response {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum Topic {
     /// Every new [`InstallEvent`] plus capability changes.
     Events,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum Event {
     Install(Box<InstallEvent>),
     CapabilitiesChanged(InstallsCapabilities),
@@ -89,8 +75,6 @@ pub enum Event {
 
 /// Where a package record or event came from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum PackageSourceKind {
     WindowsRegistry,
     Msi,
@@ -137,8 +121,6 @@ impl PackageSourceKind {
 /// Dedup/merge key for one logical install. Build it with the constructors
 /// so every source normalises the same way.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 #[serde(transparent)]
 pub struct PackageKey(pub String);
 
@@ -177,16 +159,12 @@ fn normalise(value: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum InstallScope {
     System,
     User { user: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub struct PackageRecord {
     pub key: PackageKey,
     pub name: String,
@@ -243,8 +221,6 @@ impl PackageRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum InstallEventKind {
     Installed,
     Updated {
@@ -270,8 +246,6 @@ impl InstallEventKind {
 
 /// Payload-free discriminant of [`InstallEventKind`], used by alert rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum InstallChangeKind {
     Installed,
     Updated,
@@ -280,8 +254,6 @@ pub enum InstallChangeKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum TimestampPrecision {
     /// Time taken from the source (log line, event log, transaction db).
     Exact,
@@ -292,8 +264,6 @@ pub enum TimestampPrecision {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub struct InstallEvent {
     /// Record state after the change (before it, for uninstalls).
     pub package: PackageRecord,
@@ -306,8 +276,6 @@ pub struct InstallEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum SourceAvailability {
     Available,
     Degraded { reason: String },
@@ -315,8 +283,6 @@ pub enum SourceAvailability {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub struct SourceStatus {
     pub source: PackageSourceKind,
     pub availability: SourceAvailability,
@@ -325,8 +291,6 @@ pub struct SourceStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub struct InstallsCapabilities {
     pub sources: Vec<SourceStatus>,
     /// Windows: other users' hives via `HKU` (agent only).
@@ -338,8 +302,6 @@ pub struct InstallsCapabilities {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub enum ReliabilityKind {
     Crash,
     Hang,
@@ -348,8 +310,6 @@ pub enum ReliabilityKind {
 
 /// One application reliability record (Windows Application log).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 pub struct ReliabilityEvent {
     pub kind: ReliabilityKind,
     /// Application or product name as reported by the source.
@@ -367,8 +327,6 @@ pub struct ReliabilityEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "installs/"))]
 #[serde(default)]
 pub struct InstallsSettings {
     pub disabled_sources: Vec<PackageSourceKind>,

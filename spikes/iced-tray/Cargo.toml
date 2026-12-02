@@ -1,0 +1,25 @@
+[workspace]
+# Standalone workspace root - deliberately NOT a member of the root repo
+# workspace (see root Cargo.toml `exclude`). Own Cargo.lock and target dir.
+
+[package]
+name = "iced-tray-spike"
+description = "Throwaway spike: tray icon, runtime unread badge and notification activation routed into an iced daemon. Disposable."
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "iced_tray_spike"
+
+[dependencies]
+iced = { version = "0.14", features = ["canvas", "tokio"] }
+tray-icon = { version = "0.27", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+notify-rust = "4.19"
+tray-icon = { version = "0.27", default-features = false, features = ["ksni"] }

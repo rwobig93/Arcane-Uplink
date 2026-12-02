@@ -6,12 +6,10 @@ variables:
   # <rust-toolchain.toml channel>-<first 12 chars of the git tree hash of
   # docker/ui-build/>. `python scripts/ci/check-gitlab-ci.py` and the
   # image:ui-build job both fail when this is stale.
-  UI_BUILD_TAG: "1.97.1-b6ac5a55f80f"
+  UI_BUILD_TAG: "1.97.1-94858cff8484"
   UI_BUILD_IMAGE: "$CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG"
   # Keep in sync with docker/ui-build/Dockerfile (Linux side).
   CARGO_DENY_VERSION: "0.20.2"
-  NODE_MAJOR: "24"
-  PNPM_MAJOR: "10"
 
 # MR pipelines and default-branch pipelines (the workflow already excludes
 # everything else; this keeps jobs out of the release child pipeline).
@@ -31,7 +29,7 @@ variables:
     CARGO_HOME: "$CI_PROJECT_DIR/.cargo-home"
     # Keep incremental state when the runner reuses the build volume; the
     # release builds override this with a full clean.
-    GIT_CLEAN_FLAGS: "-ffdx -e /target/ -e /.cargo-home/ -e /.pnpm-store/ -e /ui/node_modules/"
+    GIT_CLEAN_FLAGS: "-ffdx -e /target/ -e /.cargo-home/"
   cache:
     - key:
         prefix: cargo-registry
@@ -41,12 +39,6 @@ variables:
         - .cargo-home/registry/index/
         - .cargo-home/registry/cache/
         - .cargo-home/git/db/
-    - key:
-        prefix: pnpm-store
-        files:
-          - ui/pnpm-lock.yaml
-      paths:
-        - .pnpm-store/
   before_script:
     - . scripts/ci/lib.sh
     - ci_linux_setup
@@ -72,7 +64,7 @@ variables:
     GIT_CONFIG_VALUE_1: lf
     # Shell executor: target/ stays in the per-project build directory
     # (never a global CARGO_TARGET_DIR); release builds override with -ffdx.
-    GIT_CLEAN_FLAGS: "-ffdx -e /target/ -e /ui/node_modules/ -e /.ci-cache/"
+    GIT_CLEAN_FLAGS: "-ffdx -e /target/ -e /.ci-cache/"
   before_script:
     - '& .\scripts\ci\Assert-WindowsRunner.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
     # A dot-sourced script's `exit 1` does not end the session - check it.

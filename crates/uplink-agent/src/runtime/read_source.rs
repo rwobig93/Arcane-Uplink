@@ -161,6 +161,14 @@ mod tests {
         );
     }
 
+    /// Events carry host paths and device details, so like alerts they stay
+    /// off the local HTTP surface.
+    #[test]
+    fn events_and_alerts_are_not_exposed() {
+        assert!(!RESOURCES.contains(&"events"));
+        assert!(!RESOURCES.contains(&"alerts"));
+    }
+
     fn unimplemented<C: PillarCommand, T: PillarTopic>() -> SharedBackend<C, T> {
         Arc::new(UnimplementedBackend::<C, T>::default())
     }

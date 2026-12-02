@@ -14,18 +14,18 @@ tracing = { workspace = true }
 time = { workspace = true }
 # Bundled SQLite (statically linked) so the crate builds without a system
 # libsqlite3 - required on Windows, and keeps Linux builds reproducible too.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # Rust-defined + embedded-SQL migrations tracked via SQLite's `user_version`
 # (no extra migrations table, no macros, no async runtime coupling). Chosen
 # over `refinery` because the single-writer connection this crate already
 # owns is synchronous, so refinery's async-first, multi-backend surface
 # (postgres/mysql/tiberius support we'll never use) is unneeded complexity;
 # see the doc comment on `Store` for the full justification.
-rusqlite_migration = "2.6"
+rusqlite_migration = "2.7"
 # Read-only reader pool: WAL mode allows many concurrent readers alongside
 # the single writer connection.
 r2d2 = "0.8"
-r2d2_sqlite = "0.35"
+r2d2_sqlite = "0.36"
 # OS-appropriate per-user data directory for degraded (no-agent) mode.
 directories = "6.0"
 serde.workspace = true

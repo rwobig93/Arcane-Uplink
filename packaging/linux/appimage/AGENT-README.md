@@ -1,9 +1,10 @@
 # Arcane Uplink agent - AppImage users
 
-This AppImage bundles the Arcane Uplink UI only. AppImage's sandboxing model
+This AppImage runs the Arcane Uplink UI. AppImage's sandboxing model
 cannot ship, install or manage a system daemon, so the privileged
 `uplink-agent` (systemd service, polkit policy, `arcane-uplink` system
-user/group) is never installed by running this AppImage.
+user/group) is never installed by running this AppImage. The AppImage does
+carry an `uplink-agent` binary next to the UI, but never runs it.
 
 Without the agent installed and running, the UI operates in **degraded
 mode**: pillars that need elevated/kernel-level access (network flow
@@ -29,4 +30,4 @@ their postinstall scripts.
 
 This file is bundled into the AppImage at
 `/usr/share/doc/arcane-uplink/AGENT-README.md` (see
-`ui/src-tauri/tauri.linux.conf.json` `bundle.linux.appimage.files`).
+`[package.metadata.packager.appimage.files]` in `crates/uplink-app/Cargo.toml`).

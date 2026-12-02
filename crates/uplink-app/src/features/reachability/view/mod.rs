@@ -1,0 +1,146 @@
+//! Rendering for the reachability screen.
+
+mod history;
+mod incidents;
+mod path;
+mod status;
+mod targets;
+
+use iced::widget::{column, pick_list, row, space, text};
+use iced::{Alignment, Element, Length};
+use uplink_proto::reachability::ProbeMode;
+
+use super::{
+    Message, State, TargetChoice, HISTORY_TAB, INCIDENTS_TAB, PATH_TAB, STATUS_TAB, TARGETS_TAB,
+};
+use crate::kit::badge::{Badge, Tone};
+use crate::kit::form::{action_button, muted_text};
+use crate::kit::modal::Modal;
+use crate::kit::tabs::Tabs;
+use crate::shell::ctx::ViewCtx;
+use crate::theme::{ButtonKind, Palette};
+
+pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
+    let p = ctx.palette;
+    let mut title = row![text("Reachability").size(22).color(p.text)]
+        .spacing(12)
+        .align_y(Alignment::Center);
+    if let Some(capabilities) = state
+        .capabilities
+        .as_ref()
+        .filter(|c| c.mode == ProbeMode::Degraded)
+    {
+        let label = match &capabilities.degraded_reason {
+            Some(reason) => format!("ICMP only - {reason}"),
+            None => "ICMP only".to_owned(),
+        };
+        title = title.push(Badge::new(label).tone(Tone::Warning).view(p));
+    }
+    let body = match state.tabs.selected() {
+        STATUS_TAB => status::tab(state, p, ctx),
+        TARGETS_TAB => targets::tab(state, p),
+        PATH_TAB => path::tab(state, p, ctx),
+        HISTORY_TAB => history::tab(state, p, ctx),
+        INCIDENTS_TAB => incidents::tab(state, p),
+        _ => space().into(),
+    };
+    let page = column![
+        title,
+        Tabs::new(&state.tab_items, &state.tabs, Message::Tab).view(p, ctx.clock),
+        body,
+    ]
+    .spacing(12)
+    .padding(16)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into();
+    modals(state, p, page)
+}
+
+fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Element<'a, Message> {
+    if let Some(editor) = &state.editor {
+        let title = if editor.is_new() {
+            "Add target"
+        } else {
+            "Edit target"
+        };
+        let reason = state
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.degraded_reason.as_deref());
+        return Modal::new(
+            page,
+            editor
+                .view(p, state.probe_modes(), reason, state.configured_count())
+                .map(Message::Editor),
+            Message::CloseEditor,
+        )
+        .title(title)
+        .footer(editor.footer(p, Message::SaveTarget, Message::CloseEditor))
+        .dismissible(!editor.saving)
+        .max_width(640.0)
+        .view(p);
+    }
+    if let Some(choice) = &state.pending_delete {
+        let body = column![
+            text(format!("Delete target {}?", choice.name))
+                .size(14)
+                .color(p.text),
+            muted_text(
+                p,
+                "Its run history and incidents stay in the agent's store until they age out."
+            ),
+        ]
+        .spacing(8);
+        let footer = row![
+            space().width(Length::Fill),
+            action_button(
+                p,
+                "Cancel",
+                ButtonKind::Ghost,
+                (!state.deleting).then_some(Message::CancelDelete)
+            ),
+            action_button(
+                p,
+                if state.deleting {
+                    "Deleting..."
+                } else {
+                    "Delete"
+                },
+                ButtonKind::Danger,
+                (!state.deleting).then_some(Message::ConfirmDelete)
+            ),
+        ]
+        .spacing(8);
+        return Modal::new(page, body, Message::CancelDelete)
+            .title("Delete target")
+            .footer(footer)
+            .dismissible(!state.deleting)
+            .view(p);
+    }
+    page
+}
+
+/// Target picker shared by the path and history tabs.
+fn target_picker<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+    let selected = state
+        .selected
+        .as_ref()
+        .and_then(|id| state.target_choices.iter().find(|c| &c.id == id))
+        .cloned();
+    let picker = pick_list(
+        state.target_choices.as_slice(),
+        selected,
+        |choice: TargetChoice| Message::SelectChoice(choice),
+    )
+    .placeholder("Select a target")
+    .text_size(13)
+    .padding([6, 10])
+    .style(p.pick_list())
+    .menu_style(p.menu())
+    .width(Length::Fixed(260.0));
+    row![text("Target").size(13).color(p.text_secondary), picker]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+}

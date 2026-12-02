@@ -14,8 +14,6 @@
 //! `docs/security/privilege-boundary-review.md`, "In-app updates").
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 use uplink_core::tier::PermissionTier;
 
 use crate::pillar::{PillarCommand, PillarTopic};
@@ -32,16 +30,12 @@ pub const DEFAULT_ALLOWED_HOURS: QuietHours = QuietHours {
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "updates/"))]
 pub enum Command {
     Read(ReadCommand),
     Configure(ConfigureCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "updates/"))]
 pub enum ReadCommand {
     /// Current [`UpdateStatus`] (`updates_status`).
     Status,
@@ -50,8 +44,6 @@ pub enum ReadCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "updates/"))]
 pub enum ConfigureCommand {
     /// Checks the fixed release manifest now and answers with the resulting
     /// status (`updates_check_now`). Runs even when `check_enabled` is off.
@@ -67,8 +59,6 @@ pub enum ConfigureCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "updates/"))]
 pub enum Response {
     Status(Box<UpdateStatus>),
     Settings(UpdateSettings),
@@ -76,8 +66,6 @@ pub enum Response {
 
 /// Persisted update settings (agent settings key `updates.settings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "updates/"))]
 #[serde(default)]
 pub struct UpdateSettings {
     /// Check at startup and every 6 hours. Default `true`.
@@ -102,8 +90,6 @@ impl Default for UpdateSettings {
 
 /// What the agent knows about updates. `latest == None` means unknown.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "updates/"))]
 #[serde(default)]
 pub struct UpdateStatus {
     /// Running agent version.
@@ -121,8 +107,6 @@ pub struct UpdateStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "updates/"))]
 #[serde(default)]
 pub struct ReleaseInfo {
     pub version: String,
@@ -139,8 +123,6 @@ pub struct ReleaseInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "updates/"))]
 #[serde(default)]
 pub struct ReleaseAsset {
     /// Manifest platform key, e.g. `windows-x86_64-nsis`.
@@ -151,8 +133,6 @@ pub struct ReleaseAsset {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "updates/"))]
 pub enum InstallState {
     #[default]
     Idle,
@@ -172,16 +152,12 @@ impl InstallState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "updates/"))]
 pub enum Topic {
     /// Current status immediately, then every change.
     Status,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "updates/"))]
 pub enum Event {
     Status(UpdateStatus),
 }

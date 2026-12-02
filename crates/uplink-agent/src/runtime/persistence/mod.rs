@@ -1,6 +1,7 @@
 //! Collector persistence adapters over `uplink-store`, one file per pillar;
 //! proto enum labels are mapped in [`labels`].
 
+pub mod device_baseline;
 pub mod flows;
 pub mod installs;
 pub(crate) mod labels;
@@ -15,6 +16,7 @@ use uplink_core::time::Timestamp;
 use uplink_proto::query::{EventQuery, SeriesPoint, TimeRange as ProtoRange, UnixMs};
 use uplink_store::{Point, RowQuery, StoreError, TimeRange};
 
+pub use device_baseline::StoreBaselineStore;
 pub use flows::StoreFlowPersistence;
 pub use installs::StoreInstallsPersistence;
 pub use metrics::StoreMetricSink;

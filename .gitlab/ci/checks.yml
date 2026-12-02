@@ -13,29 +13,10 @@ lint:linux:
   script:
     - cargo xtask lint
 
-typecheck:linux:
-  extends: [.linux, .check]
-  script:
-    - cargo xtask typecheck
-
 test:linux:
   extends: [.linux, .check]
   script:
     - cargo xtask test
-
-gen-ts:check:
-  extends: [.linux, .check]
-  script:
-    # gen-ts formats with the UI's prettier, so node_modules must exist.
-    - pnpm --dir ui install --frozen-lockfile
-    - cargo xtask gen-ts --check
-
-dist-assets:check:
-  extends: [.linux, .check]
-  script:
-    - pnpm --dir ui install --frozen-lockfile
-    - pnpm --dir ui run build
-    - pnpm --dir ui run check-assets
 
 version:check:
   extends: [.linux, .check]
@@ -48,11 +29,6 @@ lint:windows:
   extends: [.windows, .check]
   script:
     - Invoke-CiStep cargo xtask lint
-
-typecheck:windows:
-  extends: [.windows, .check]
-  script:
-    - Invoke-CiStep cargo xtask typecheck
 
 test:windows:
   extends: [.windows, .check]

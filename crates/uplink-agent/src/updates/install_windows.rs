@@ -20,12 +20,12 @@
 //!    finish within [`INSTALL_TIMEOUT`], the install failed: the package is
 //!    deleted, the UIs are relaunched and the error is returned to the hub.
 //!
-//! Tauri NSIS template facts this relies on (tauri-bundler 2.9.x, used by
-//! tauri-cli 2.11.4, `installer.nsi` / `utils.nsh`):
+//! NSIS installer template facts this relies on (`packaging/windows/installer.nsi`,
+//! cargo-packager 0.11.8 default template plus the blocks marked `Arcane Uplink:`):
 //! - `/S`: no pages, so no reinstall/uninstall prompt; files are overwritten
 //!   in place (the old uninstaller never runs).
-//! - `/UPDATE`: skips the WebView2 bootstrapper and shortcut re-creation (a
-//!   silent run otherwise re-adds the desktop shortcut).
+//! - `/UPDATE`: skips re-creating the desktop shortcut (a silent run
+//!   otherwise re-adds one the user deleted).
 //! - A running `uplink-ui.exe` is killed after PREINSTALL in silent mode
 //!   (`CheckIfAppIsRunning` -> `KillProcess`); the UI exits on `Installing`
 //!   first so that is only a backstop.
@@ -59,7 +59,7 @@ use crate::service_windows::SERVICE_NAME;
 
 /// Manifest `platforms` key (contract 11-9).
 pub const MANIFEST_KEY: &str = "windows-x86_64-nsis";
-/// Silent in-place update of the Tauri NSIS installer.
+/// Silent in-place update of the NSIS installer.
 pub const INSTALLER_ARGS: [&str; 2] = ["/S", "/UPDATE"];
 /// Release asset suffix (`arcane-uplink_<V>_windows_x86_64-setup.exe`).
 const INSTALLER_SUFFIX: &str = "-setup.exe";

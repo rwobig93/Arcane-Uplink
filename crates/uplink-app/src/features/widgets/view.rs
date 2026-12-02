@@ -1,0 +1,368 @@
+//! Widgets page layout.
+
+use std::fmt;
+
+use iced::widget::{
+    button, column, container, mouse_area, pick_list, row, scrollable, text, toggler, Column,
+};
+use iced::{Alignment, Element, Length};
+use uplink_host::widgets::{WidgetMode, WidgetView};
+
+use super::model::{mode_label, widget_label, BudgetText, ModeChoices, TileEditor};
+use super::{Message, State, TileEdit};
+use crate::kit::badge::{Badge, Tone};
+use crate::kit::disclosure::Disclosure;
+use crate::kit::empty_state::EmptyState;
+use crate::kit::panel::Panel;
+use crate::shell::ctx::ViewCtx;
+use crate::theme::{ButtonKind, Palette};
+use crate::widgets::kind::WidgetKind;
+use crate::widgets::lib::tiles::{tile_label, ChartScale};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KindChoice(WidgetKind);
+
+impl fmt::Display for KindChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.label())
+    }
+}
+
+pub fn page<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
+    let p = ctx.palette;
+    let mut content = column![text("Widgets").size(24)].spacing(14);
+    if let Some(error) = &state.error {
+        content = content.push(text(error.clone()).size(13).color(p.danger));
+    }
+    content = content
+        .push(add_section(state, p))
+        .push(list_section(state, ctx))
+        .push(keep_open_section(state, p))
+        .push(budget_section(state, p))
+        .padding(20)
+        .width(Length::Fill);
+    scrollable(content).style(p.scrollable()).into()
+}
+
+fn hint<'a>(content: impl Into<String>, p: Palette) -> Element<'a, Message> {
+    text(content.into()).size(12).color(p.text_secondary).into()
+}
+
+fn small_button<'a>(
+    label: &str,
+    message: Option<Message>,
+    kind: ButtonKind,
+    p: Palette,
+) -> Element<'a, Message> {
+    button(text(label.to_owned()).size(13))
+        .padding([5, 12])
+        .on_press_maybe(message)
+        .style(p.button(kind))
+        .into()
+}
+
+/// The three modes as exclusive buttons; unavailable ones stay listed but cannot be pressed.
+fn mode_select<'a>(
+    current: WidgetMode,
+    choices: ModeChoices<'_>,
+    on_pick: impl Fn(WidgetMode) -> Message,
+    p: Palette,
+) -> Element<'a, Message> {
+    let mut buttons = row![].spacing(6).align_y(Alignment::Center);
+    for mode in WidgetMode::ALL {
+        let available = choices.is_available(mode);
+        let kind = if mode == current {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Ghost
+        };
+        buttons = buttons.push(small_button(
+            &choices.option_label(mode),
+            available.then(|| on_pick(mode)),
+            kind,
+            p,
+        ));
+    }
+    let mut notes = Column::new().spacing(2);
+    for line in choices.reasons().into_iter().chain(choices.notes()) {
+        notes = notes.push(hint(line, p));
+    }
+    column![buttons, notes].spacing(4).into()
+}
+
+fn add_section<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+    let kinds: Vec<KindChoice> = WidgetKind::ALL.into_iter().map(KindChoice).collect();
+    let picker = pick_list(kinds, Some(KindChoice(state.add_kind)), |choice| {
+        Message::PickKind(choice.0)
+    })
+    .text_size(13)
+    .padding([6, 10])
+    .style(p.pick_list())
+    .menu_style(p.menu());
+    let body = column![
+        row![
+            text("Type").size(13).color(p.text_secondary),
+            picker,
+            small_button("Add widget", Some(Message::Add), ButtonKind::Primary, p),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+        row![text("Mode").size(13).color(p.text_secondary)]
+            .push(mode_select(
+                state.add_mode,
+                ModeChoices(&state.overview.modes),
+                Message::PickMode,
+                p,
+            ))
+            .spacing(10),
+        hint(state.add_kind.description(), p),
+    ]
+    .spacing(10);
+    Panel::new(body).title("Add widget").view(p)
+}
+
+fn list_section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
+    let p = ctx.palette;
+    if state.overview.widgets.is_empty() {
+        let empty = EmptyState::new("No widgets yet")
+            .description("Add one above to place it on your desktop")
+            .view(p);
+        return Panel::new(empty).title("Your widgets").view(p);
+    }
+    let mut list = column![].spacing(12);
+    for (index, widget) in state.overview.widgets.iter().enumerate() {
+        list = list.push(widget_item(state, widget, index, ctx));
+    }
+    Panel::new(list).title("Your widgets").view(p)
+}
+
+fn widget_item<'a>(
+    state: &'a State,
+    widget: &'a WidgetView,
+    index: usize,
+    ctx: &ViewCtx,
+) -> Element<'a, Message> {
+    let p = ctx.palette;
+    let mut title = row![
+        text(widget_label(widget, index)).size(14),
+        Badge::new(if widget.open { "Open" } else { "Closed" })
+            .tone(if widget.open {
+                Tone::Success
+            } else {
+                Tone::Neutral
+            })
+            .view(p),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if let Some(effective) = widget.effective_mode.filter(|mode| *mode != widget.mode) {
+        title = title.push(
+            Badge::new(format!("Running as {}", mode_label(effective)))
+                .tone(Tone::Warning)
+                .view(p),
+        );
+    }
+    let mut item = column![title].spacing(8);
+    if let Some(note) = &widget.mode_note {
+        item = item.push(hint(note.clone(), p));
+    }
+    let id = widget.id.clone();
+    item = item.push(
+        row![
+            text("Mode").size(13).color(p.text_secondary),
+            mode_select(
+                widget.mode,
+                ModeChoices(&state.overview.modes),
+                {
+                    let id = id.clone();
+                    move |mode| Message::SetMode(id.clone(), mode)
+                },
+                p,
+            ),
+            small_button(
+                if widget.open { "Close" } else { "Open" },
+                Some(Message::SetOpen(id.clone(), !widget.open)),
+                ButtonKind::Ghost,
+                p,
+            ),
+            small_button(
+                "Remove",
+                Some(Message::Remove(id.clone())),
+                ButtonKind::Danger,
+                p,
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Start),
+    );
+    if let Some(editor) = tile_editor(state, widget, ctx) {
+        item = item.push(editor);
+    }
+    container(item)
+        .padding(12)
+        .width(Length::Fill)
+        .style(p.fill(p.raised, 10.0))
+        .into()
+}
+
+fn tile_editor<'a>(
+    state: &'a State,
+    widget: &'a WidgetView,
+    ctx: &ViewCtx,
+) -> Option<Element<'a, Message>> {
+    let p = ctx.palette;
+    let kind = WidgetKind::from_id(&widget.kind)?;
+    let editor = TileEditor::new(kind, &widget.settings, state.feed.snapshot.as_deref())?;
+    let snapshot = state.feed.snapshot.as_deref();
+    let id = widget.id.clone();
+    let open = state.expanded.contains(&widget.id);
+
+    let mut body = column![].spacing(8);
+    if editor.picker.chart_scale_applies {
+        let scale = editor.chart_scale.unwrap_or(ChartScale::Absolute);
+        let mut scale_row = row![text("Chart scale").size(13).color(p.text_secondary)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        for (option, label) in [
+            (ChartScale::Absolute, "Fixed 0-100%"),
+            (ChartScale::Dynamic, "Auto-scale"),
+        ] {
+            scale_row = scale_row.push(small_button(
+                label,
+                Some(Message::Tiles(id.clone(), TileEdit::Scale(option))),
+                if option == scale {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Ghost
+                },
+                p,
+            ));
+        }
+        body = body.push(scale_row);
+    }
+
+    let drag = state.drag.as_ref().filter(|drag| drag.widget == widget.id);
+    let previews = state.previews.get(&widget.id);
+    let last = editor.selected.len().saturating_sub(1);
+    for (index, tile) in editor.selected.iter().enumerate() {
+        let label = tile_label(tile, snapshot);
+        let preview_box: Element<'a, Message> = match previews
+            .and_then(|list| list.get(index))
+            .and_then(Option::as_ref)
+        {
+            Some(preview) => preview.view(&p, ctx.clock),
+            None => text(format!("{label} (not detected)"))
+                .size(11)
+                .color(p.text_muted)
+                .into(),
+        };
+        let size = editor.picker.preview_size;
+        let preview = container(preview_box)
+            .width(size.width)
+            .height(size.height)
+            .clip(true);
+        let grip = mouse_area(
+            container(text("\u{2630}").size(16).color(p.text_secondary)).padding([0, 6]),
+        )
+        .on_press(Message::DragStart(id.clone(), tile.clone()))
+        .interaction(iced::mouse::Interaction::Grab);
+        let dragging = drag.is_some_and(|d| &d.tile == tile);
+        let target =
+            drag.is_some_and(|d| d.over.as_deref() == Some(tile.as_str()) && &d.tile != tile);
+        let line = row![
+            grip,
+            preview,
+            toggler(true)
+                .label(label)
+                .size(18)
+                .text_size(13)
+                .style(p.toggler())
+                .on_toggle({
+                    let (id, tile) = (id.clone(), tile.clone());
+                    move |_| Message::Tiles(id.clone(), TileEdit::Toggle(tile.clone()))
+                })
+                .width(Length::Fill),
+            small_button(
+                "\u{2191}",
+                (index > 0).then(|| Message::Tiles(id.clone(), TileEdit::MoveBy(tile.clone(), -1))),
+                ButtonKind::Ghost,
+                p,
+            ),
+            small_button(
+                "\u{2193}",
+                (index < last)
+                    .then(|| Message::Tiles(id.clone(), TileEdit::MoveBy(tile.clone(), 1))),
+                ButtonKind::Ghost,
+                p,
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        let background = if target {
+            p.accent
+        } else if dragging {
+            p.border
+        } else {
+            p.raised
+        };
+        let framed = container(line).padding(4).width(Length::Fill).style(p.fill(
+            crate::theme::color::with_alpha(background, if target { 0.18 } else { 0.4 }),
+            8.0,
+        ));
+        body = body.push(mouse_area(framed).on_enter(Message::DragOver(id.clone(), tile.clone())));
+    }
+
+    if !editor.addable.is_empty() {
+        let mut addable = column![hint("Available tiles", p)].spacing(4);
+        for tile in &editor.addable {
+            addable = addable.push(
+                toggler(false)
+                    .label(tile_label(tile, snapshot))
+                    .size(18)
+                    .text_size(13)
+                    .style(p.toggler())
+                    .on_toggle({
+                        let (id, tile) = (id.clone(), tile.clone());
+                        move |_| Message::Tiles(id.clone(), TileEdit::Toggle(tile.clone()))
+                    }),
+            );
+        }
+        body = body.push(addable);
+    }
+
+    Some(Disclosure::new("Tiles", open, Message::ToggleTiles(id), body).view(p))
+}
+
+fn keep_open_section<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+    let mut body = column![
+        toggler(state.overview.keep_open_when_main_closed)
+            .label("Keep widgets open when the main window is closed")
+            .size(18)
+            .text_size(13)
+            .style(p.toggler())
+            .on_toggle(Message::KeepOpen),
+        hint(
+            "Applies when the main window is closed to the tray. When off, widgets hide with it \
+             and come back when it is shown. Quitting the app always closes widgets",
+            p,
+        ),
+    ]
+    .spacing(8);
+    if state.overview.hidden {
+        body = body.push(hint(
+            "Widgets are hidden from the tray menu (Show widgets)",
+            p,
+        ));
+    }
+    Panel::new(body).title("Behaviour").view(p)
+}
+
+fn budget_section<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+    let open = state.overview.widgets.iter().filter(|w| w.open).count();
+    let budget = BudgetText::new(open);
+    let mut body = column![text(budget.summary).size(13), hint(budget.per_widget, p),].spacing(6);
+    if let Some(feed) = budget.shared_feed {
+        body = body.push(hint(feed, p));
+    }
+    Panel::new(body).title("Resource budget").view(p)
+}

@@ -1,0 +1,943 @@
+//! Canvas path graph: the computed [`PathLayout`] drawn as rune-styled hop nodes joined by
+//! severity-coloured curves.
+//!
+//! Node colours, positions and appearance ease when a new run changes the layout (snapping
+//! under reduced motion). Drag pans, the wheel zooms around the cursor, right-click resets the
+//! view, and hovering a node shows its details. Danger edges carry a travelling pulse while
+//! motion is allowed.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use iced::alignment::Vertical;
+use iced::mouse::{self, Button, Cursor, ScrollDelta};
+use iced::widget::canvas::{self, Action, Event, Frame, Geometry, LineDash, Path, Stroke, Text};
+use iced::widget::text::Alignment as TextAlign;
+use iced::widget::Canvas;
+use iced::{Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
+
+use super::hop_format::{
+    asn_label, format_loss, format_ms, host_label, location_label, severity_tone,
+};
+use super::model::path_layout::{HopSeverity, PathLayout, PathNode};
+use crate::kit::chart::{is_moving, tooltip_origin, AnimatedTone, KeyedCache, Tone};
+use crate::kit::spinner::loop_phase;
+use crate::motion::{Animate, Animated, Easing, MotionClock, MotionDuration};
+use crate::theme::color::with_alpha;
+use crate::theme::Palette;
+
+const NODE_W: f32 = 176.0;
+const NODE_H: f32 = 76.0;
+const CLIP: f32 = 11.0;
+const MARGIN: f32 = 28.0;
+const MIN_FIT_SCALE: f32 = 0.55;
+const MIN_SCALE: f32 = 0.2;
+const MAX_SCALE: f32 = 2.0;
+/// Below this scale node text would be unreadable, so only shapes are drawn.
+const TEXT_MIN_SCALE: f32 = 0.35;
+const PULSE_PERIOD: Duration = Duration::from_millis(1600);
+const TIP_SIZE: f32 = 11.0;
+const TIP_CHAR_W: f32 = TIP_SIZE * 0.6;
+
+/// Eased presentation of one node.
+#[derive(Debug, Clone, Copy)]
+struct NodeMotion {
+    tone: AnimatedTone,
+    x: Animated,
+    y: Animated,
+    appear: Animated,
+}
+
+impl NodeMotion {
+    fn new(node: &PathNode, clock: &MotionClock, fade_in: bool) -> Self {
+        let duration = MotionDuration::Slow;
+        let mut appear = Animated::new(if fade_in { 0.0 } else { 1.0 }, duration, Easing::Standard);
+        if fade_in {
+            appear.set(1.0, clock);
+        }
+        Self {
+            tone: AnimatedTone::new(tone_of(node), duration, Easing::Standard),
+            x: Animated::new(node.x, duration, Easing::Standard),
+            y: Animated::new(node.y, duration, Easing::Standard),
+            appear,
+        }
+    }
+
+    fn retarget(&mut self, node: &PathNode, clock: &MotionClock) {
+        self.tone.set(tone_of(node), clock);
+        self.x.set(node.x, clock);
+        self.y.set(node.y, clock);
+    }
+
+    fn is_animating(&self, clock: &MotionClock) -> bool {
+        self.tone.is_animating(clock)
+            || is_moving(&self.x, clock)
+            || is_moving(&self.y, clock)
+            || is_moving(&self.appear, clock)
+    }
+}
+
+fn tone_of(node: &PathNode) -> Tone {
+    if node.is_origin() {
+        Tone::Accent
+    } else {
+        severity_tone(node.severity)
+    }
+}
+
+/// Everything the cached layer's picture depends on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GraphKey {
+    revision: u64,
+    moving: Option<Instant>,
+    size: Size,
+    scale: f32,
+    offset: Vector,
+    palette: Palette,
+}
+
+#[derive(Debug, Default)]
+pub struct PathGraph {
+    layout: PathLayout,
+    motion: HashMap<String, NodeMotion>,
+    revision: u64,
+    cache: KeyedCache<GraphKey>,
+}
+
+impl PathGraph {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn layout(&self) -> &PathLayout {
+        &self.layout
+    }
+
+    /// Replaces the layout; surviving nodes ease to their new colour and position, new ones
+    /// fade in. The first layout appears without a fade.
+    pub fn set_layout(&mut self, layout: PathLayout, clock: &MotionClock) {
+        if layout == self.layout {
+            return;
+        }
+        let fade_in = !self.motion.is_empty();
+        let mut previous = std::mem::take(&mut self.motion);
+        for node in &layout.nodes {
+            let motion = match previous.remove(&node.id) {
+                Some(mut motion) => {
+                    motion.retarget(node, clock);
+                    motion
+                }
+                None => NodeMotion::new(node, clock, fade_in),
+            };
+            self.motion.insert(node.id.clone(), motion);
+        }
+        self.layout = layout;
+        self.revision += 1;
+    }
+
+    /// Forgets the layout, so the next one appears without easing from the old target's path.
+    pub fn clear(&mut self) {
+        *self = Self {
+            revision: self.revision + 1,
+            ..Self::default()
+        };
+    }
+
+    pub fn has_danger_edges(&self) -> bool {
+        self.layout
+            .edges
+            .iter()
+            .any(|e| e.severity == HopSeverity::Danger)
+    }
+
+    /// Whether the graph needs animation frames: easing, or a danger pulse while motion is on.
+    pub fn needs_frames(&self, clock: &MotionClock) -> bool {
+        self.is_animating(clock) || (!clock.reduced() && self.has_danger_edges())
+    }
+
+    pub fn view<'a, M: 'a>(
+        &'a self,
+        palette: Palette,
+        clock: &MotionClock,
+        height: f32,
+    ) -> Element<'a, M> {
+        Canvas::new(GraphProgram {
+            graph: self,
+            palette,
+            clock: *clock,
+        })
+        .width(Length::Fill)
+        .height(height)
+        .into()
+    }
+
+    fn position(&self, node: &PathNode, clock: &MotionClock) -> Point {
+        self.motion
+            .get(&node.id)
+            .map_or(Point::new(node.x, node.y), |m| {
+                Point::new(m.x.value(clock), m.y.value(clock))
+            })
+    }
+
+    fn color(&self, node: &PathNode, palette: &Palette, clock: &MotionClock) -> Color {
+        self.motion.get(&node.id).map_or_else(
+            || tone_of(node).color(palette),
+            |m| m.tone.color(palette, clock),
+        )
+    }
+
+    fn appear(&self, id: &str, clock: &MotionClock) -> f32 {
+        self.motion
+            .get(id)
+            .map_or(1.0, |m| m.appear.value(clock).clamp(0.0, 1.0))
+    }
+
+    /// Target-position bounds, so fitting does not chase easing nodes.
+    fn content_bounds(&self) -> Rectangle {
+        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for node in &self.layout.nodes {
+            min_x = min_x.min(node.x);
+            max_x = max_x.max(node.x);
+            min_y = min_y.min(node.y);
+            max_y = max_y.max(node.y);
+        }
+        if !min_x.is_finite() {
+            return Rectangle::new(Point::ORIGIN, Size::new(1.0, 1.0));
+        }
+        Rectangle {
+            x: min_x - NODE_W / 2.0 - MARGIN,
+            y: min_y - NODE_H / 2.0 - MARGIN,
+            width: max_x - min_x + NODE_W + 2.0 * MARGIN,
+            height: max_y - min_y + NODE_H + 2.0 * MARGIN,
+        }
+    }
+}
+
+impl Animate for PathGraph {
+    fn is_animating(&self, clock: &MotionClock) -> bool {
+        self.motion.values().any(|m| m.is_animating(clock))
+    }
+}
+
+/// `screen = world * scale + offset`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Viewport {
+    scale: f32,
+    offset: Vector,
+}
+
+impl Viewport {
+    /// Fits the content, never below a readable scale nor above 1:1. Content that fits is
+    /// centred; wider content starts at the origin so "you" is always on screen first.
+    fn fit(size: Size, content: Rectangle) -> Self {
+        let fit = (size.width / content.width).min(size.height / content.height);
+        let scale = fit.clamp(MIN_FIT_SCALE, 1.0);
+        let width = content.width * scale;
+        let x = if width <= size.width {
+            (size.width - width) / 2.0
+        } else {
+            0.0
+        };
+        let y = (size.height - content.height * scale) / 2.0;
+        Self {
+            scale,
+            offset: Vector::new(x - content.x * scale, y - content.y * scale),
+        }
+    }
+
+    fn to_screen(self, p: Point) -> Point {
+        Point::new(
+            p.x * self.scale + self.offset.x,
+            p.y * self.scale + self.offset.y,
+        )
+    }
+
+    fn to_world(self, p: Point) -> Point {
+        Point::new(
+            (p.x - self.offset.x) / self.scale,
+            (p.y - self.offset.y) / self.scale,
+        )
+    }
+}
+
+/// Pan and zoom kept by the canvas between events.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewState {
+    zoom: f32,
+    pan: Vector,
+    drag: Option<(Point, Vector)>,
+    hover: Option<Point>,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan: Vector::ZERO,
+            drag: None,
+            hover: None,
+        }
+    }
+}
+
+struct GraphProgram<'a> {
+    graph: &'a PathGraph,
+    palette: Palette,
+    clock: MotionClock,
+}
+
+impl GraphProgram<'_> {
+    fn base(&self, size: Size) -> Viewport {
+        Viewport::fit(size, self.graph.content_bounds())
+    }
+
+    fn viewport(&self, size: Size, view: &ViewState) -> Viewport {
+        let base = self.base(size);
+        Viewport {
+            scale: base.scale * view.zoom,
+            offset: Vector::new(
+                base.offset.x * view.zoom + view.pan.x,
+                base.offset.y * view.zoom + view.pan.y,
+            ),
+        }
+    }
+
+    /// Topmost node whose eased rectangle contains `cursor`.
+    fn node_at(&self, vp: Viewport, cursor: Point) -> Option<&PathNode> {
+        let world = vp.to_world(cursor);
+        self.graph.layout.nodes.iter().rev().find(|node| {
+            let c = self.graph.position(node, &self.clock);
+            (world.x - c.x).abs() <= NODE_W / 2.0 && (world.y - c.y).abs() <= NODE_H / 2.0
+        })
+    }
+
+    fn edge_points(&self, vp: Viewport, source: &PathNode, target: &PathNode) -> [Point; 4] {
+        let s = vp.to_screen(self.graph.position(source, &self.clock));
+        let t = vp.to_screen(self.graph.position(target, &self.clock));
+        let half = NODE_W / 2.0 * vp.scale;
+        let from = Point::new(s.x + half, s.y);
+        let to = Point::new(t.x - half, t.y);
+        let dx = (to.x - from.x) / 2.0;
+        [
+            from,
+            Point::new(from.x + dx, from.y),
+            Point::new(to.x - dx, to.y),
+            to,
+        ]
+    }
+
+    fn draw_background(&self, frame: &mut Frame, size: Size, vp: Viewport) {
+        let step = 24.0 * vp.scale;
+        if step < 8.0 {
+            return;
+        }
+        let start_x = vp.offset.x.rem_euclid(step);
+        let start_y = vp.offset.y.rem_euclid(step);
+        let radius = (vp.scale).clamp(0.6, 1.2);
+        let dots = Path::new(|b| {
+            let mut x = start_x;
+            while x < size.width {
+                let mut y = start_y;
+                while y < size.height {
+                    b.circle(Point::new(x, y), radius);
+                    y += step;
+                }
+                x += step;
+            }
+        });
+        frame.fill(&dots, with_alpha(self.palette.text_muted, 0.18));
+    }
+
+    fn draw_edges(&self, frame: &mut Frame, vp: Viewport) {
+        let layout = &self.graph.layout;
+        let dash = [6.0 * vp.scale, 4.0 * vp.scale];
+        for edge in &layout.edges {
+            let (Some(source), Some(target)) =
+                (layout.node(&edge.source), layout.node(&edge.target))
+            else {
+                continue;
+            };
+            let [a, b, c, d] = self.edge_points(vp, source, target);
+            let path = Path::new(|p| {
+                p.move_to(a);
+                p.bezier_curve_to(b, c, d);
+            });
+            let alpha = self
+                .graph
+                .appear(&source.id, &self.clock)
+                .min(self.graph.appear(&target.id, &self.clock));
+            let color = self.graph.color(target, &self.palette, &self.clock);
+            let mut stroke = Stroke::default()
+                .with_color(with_alpha(color, 0.75 * alpha))
+                .with_width((1.6 * vp.scale).max(1.0));
+            if edge.severity == HopSeverity::Danger {
+                stroke.line_dash = LineDash {
+                    segments: &dash,
+                    offset: 0,
+                };
+            }
+            frame.stroke(&path, stroke);
+        }
+    }
+
+    fn draw_nodes(&self, frame: &mut Frame, vp: Viewport) {
+        for node in &self.graph.layout.nodes {
+            self.draw_node(frame, vp, node);
+        }
+    }
+
+    fn draw_node(&self, frame: &mut Frame, vp: Viewport, node: &PathNode) {
+        let p = &self.palette;
+        let s = vp.scale;
+        let centre = vp.to_screen(self.graph.position(node, &self.clock));
+        let alpha = self.graph.appear(&node.id, &self.clock);
+        let color = self.graph.color(node, p, &self.clock);
+        let size = Size::new(NODE_W * s, NODE_H * s);
+        let top_left = Point::new(centre.x - size.width / 2.0, centre.y - size.height / 2.0);
+        let shape = rune_frame(top_left, size, CLIP * s);
+
+        if node.blamed {
+            let halo = rune_frame(
+                Point::new(top_left.x - 3.0 * s, top_left.y - 3.0 * s),
+                Size::new(size.width + 6.0 * s, size.height + 6.0 * s),
+                (CLIP + 2.0) * s,
+            );
+            frame.stroke(
+                &halo,
+                Stroke::default()
+                    .with_color(with_alpha(p.danger, 0.35 * alpha))
+                    .with_width(5.0 * s),
+            );
+        }
+        frame.fill(&shape, with_alpha(p.raised, 0.94 * alpha));
+        frame.fill(&shape, with_alpha(color, 0.07 * alpha));
+        frame.stroke(
+            &shape,
+            Stroke::default()
+                .with_color(with_alpha(color, alpha))
+                .with_width(if node.blamed { 2.4 } else { 1.4 } * s.max(0.7)),
+        );
+
+        let sigil = Point::new(top_left.x + 15.0 * s, top_left.y + 16.0 * s);
+        draw_sigil(
+            frame,
+            sigil,
+            6.0 * s,
+            with_alpha(color, alpha),
+            node.severity,
+        );
+
+        if s < TEXT_MIN_SCALE {
+            return;
+        }
+        let left = top_left.x + 27.0 * s;
+        let title = if node.is_origin() {
+            "you".to_owned()
+        } else {
+            format!("Hop {}", node.ttl)
+        };
+        frame.fill_text(text_at(
+            title,
+            Point::new(left, top_left.y + 9.0 * s),
+            12.5 * s,
+            with_alpha(p.text, alpha),
+        ));
+
+        if let Some(hop) = &node.hop {
+            let readout = format!(
+                "{}  {}",
+                format_loss(hop.loss_pct),
+                format_ms(hop.rtt_avg_ms)
+            );
+            let mut t = text_at(
+                readout,
+                Point::new(top_left.x + size.width - 10.0 * s, top_left.y + 10.0 * s),
+                10.5 * s,
+                with_alpha(color, alpha),
+            );
+            t.align_x = TextAlign::Right;
+            frame.fill_text(t);
+        }
+
+        let address = if node.is_origin() {
+            "this device".to_owned()
+        } else {
+            node.address
+                .map_or_else(|| "unknown".to_owned(), |a| a.to_string())
+        };
+        let mut line = text_at(
+            address,
+            Point::new(left, top_left.y + 29.0 * s),
+            11.0 * s,
+            with_alpha(p.text_secondary, alpha),
+        );
+        line.font = Font::MONOSPACE;
+        frame.fill_text(line);
+
+        if let Some(name) = node
+            .hop
+            .as_ref()
+            .and_then(|h| h.enrichment.as_ref())
+            .and_then(|e| e.as_name.clone())
+        {
+            frame.fill_text(text_at(
+                truncate(&name, 24),
+                Point::new(left, top_left.y + 45.0 * s),
+                10.5 * s,
+                with_alpha(p.text_muted, alpha),
+            ));
+        }
+
+        let mut badges: Vec<(&str, Color)> = Vec::new();
+        if let Some(diff) = node.diff.filter(|d| d.label() != "unchanged") {
+            badges.push((diff.label(), p.info));
+        }
+        if node.blamed {
+            badges.push(("blamed", p.danger));
+        }
+        let mut right = top_left.x + size.width - 10.0 * s;
+        let y = top_left.y + size.height - 19.0 * s;
+        for (label, tone) in badges {
+            let width = (label.len() as f32 * 9.5 * 0.6 + 10.0) * s;
+            let rect = Path::rounded_rectangle(
+                Point::new(right - width, y),
+                Size::new(width, 14.0 * s),
+                (4.0 * s).into(),
+            );
+            frame.fill(&rect, with_alpha(tone, 0.2 * alpha));
+            frame.stroke(
+                &rect,
+                Stroke::default()
+                    .with_color(with_alpha(tone, 0.7 * alpha))
+                    .with_width(1.0),
+            );
+            let mut t = text_at(
+                label.to_owned(),
+                Point::new(right - width / 2.0, y + 7.0 * s),
+                9.5 * s,
+                with_alpha(tone, alpha),
+            );
+            t.align_x = TextAlign::Center;
+            t.align_y = Vertical::Center;
+            frame.fill_text(t);
+            right -= width + 4.0 * s;
+        }
+    }
+
+    fn draw_pulses(&self, frame: &mut Frame, vp: Viewport) {
+        if self.clock.reduced() {
+            return;
+        }
+        let t = loop_phase(&self.clock, PULSE_PERIOD);
+        let layout = &self.graph.layout;
+        for edge in layout
+            .edges
+            .iter()
+            .filter(|e| e.severity == HopSeverity::Danger)
+        {
+            let (Some(source), Some(target)) =
+                (layout.node(&edge.source), layout.node(&edge.target))
+            else {
+                continue;
+            };
+            let point = bezier_at(self.edge_points(vp, source, target), t);
+            let glow = Path::circle(point, 5.0 * vp.scale.max(0.6));
+            frame.fill(&glow, with_alpha(self.palette.danger, 0.25));
+            frame.fill(
+                &Path::circle(point, 2.5 * vp.scale.max(0.6)),
+                self.palette.danger,
+            );
+        }
+    }
+
+    fn draw_tooltip(&self, frame: &mut Frame, node: &PathNode, cursor: Point) {
+        let p = &self.palette;
+        let mut lines: Vec<(String, Color)> = Vec::new();
+        let color = self.graph.color(node, p, &self.clock);
+        if node.is_origin() {
+            lines.push(("This device".into(), p.text));
+            lines.push(("Where every trace starts".into(), p.text_secondary));
+        } else {
+            lines.push((format!("Hop {}", node.ttl), color));
+        }
+        if let Some(hop) = &node.hop {
+            let enrichment = hop.enrichment.as_ref();
+            lines.push((format!("Host     {}", host_label(hop)), p.text));
+            if let Some(address) = hop.address {
+                lines.push((format!("Address  {address}"), p.text_secondary));
+            }
+            lines.push((
+                format!("ASN      {}", asn_label(enrichment)),
+                p.text_secondary,
+            ));
+            if let Some(location) = location_label(enrichment) {
+                lines.push((format!("Location {location}"), p.text_secondary));
+            }
+            lines.push((
+                format!(
+                    "Loss     {} ({} of {} replied)",
+                    format_loss(hop.loss_pct),
+                    hop.received,
+                    hop.sent
+                ),
+                color,
+            ));
+            lines.push((
+                format!("Last     {}", format_ms(hop.last_rtt_ms)),
+                p.text_secondary,
+            ));
+            lines.push((
+                format!("Avg      {}", format_ms(hop.rtt_avg_ms)),
+                p.text_secondary,
+            ));
+            lines.push((
+                format!("Best     {}", format_ms(hop.rtt_min_ms)),
+                p.text_secondary,
+            ));
+            lines.push((
+                format!("Worst    {}", format_ms(hop.rtt_max_ms)),
+                p.text_secondary,
+            ));
+            lines.push((
+                format!("StDev    {}", format_ms(hop.jitter_ms)),
+                p.text_secondary,
+            ));
+        }
+        if let Some(diff) = node.diff {
+            lines.push((
+                format!("Path     {} since the last baseline", diff.label()),
+                p.info,
+            ));
+        }
+        if node.blamed {
+            lines.push(("Blamed for the latest incident".into(), p.danger));
+        }
+
+        let line_height = TIP_SIZE + 5.0;
+        let widest = lines
+            .iter()
+            .map(|(l, _)| l.chars().count())
+            .max()
+            .unwrap_or(0);
+        let size = Size::new(
+            widest as f32 * TIP_CHAR_W + 18.0,
+            lines.len() as f32 * line_height + 12.0,
+        );
+        let area = Rectangle::new(Point::ORIGIN, frame.size());
+        let origin = tooltip_origin(cursor, size, area);
+        let panel = Path::rounded_rectangle(origin, size, 6.0.into());
+        frame.fill(&panel, with_alpha(p.panel, 0.97));
+        frame.stroke(
+            &panel,
+            Stroke::default()
+                .with_color(p.border_strong)
+                .with_width(1.0),
+        );
+        for (row, (content, color)) in lines.into_iter().enumerate() {
+            let mut t = text_at(
+                content,
+                Point::new(origin.x + 9.0, origin.y + 6.0 + row as f32 * line_height),
+                TIP_SIZE,
+                color,
+            );
+            t.font = Font::MONOSPACE;
+            frame.fill_text(t);
+        }
+    }
+}
+
+impl<M> canvas::Program<M> for GraphProgram<'_> {
+    type State = ViewState;
+
+    fn update(
+        &self,
+        view: &mut ViewState,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> Option<Action<M>> {
+        let Event::Mouse(event) = event else {
+            return None;
+        };
+        let position = cursor.position_in(bounds);
+        match event {
+            mouse::Event::ButtonPressed(Button::Left) => {
+                let p = position?;
+                view.drag = Some((p, view.pan));
+                Some(Action::request_redraw().and_capture())
+            }
+            mouse::Event::ButtonReleased(Button::Left) => {
+                view.drag.take().map(|_| Action::request_redraw())
+            }
+            mouse::Event::ButtonPressed(Button::Right) => {
+                position?;
+                view.zoom = 1.0;
+                view.pan = Vector::ZERO;
+                Some(Action::request_redraw().and_capture())
+            }
+            mouse::Event::CursorMoved { .. } => {
+                if let Some((anchor, pan)) = view.drag {
+                    let p = cursor.position_in(bounds).or(cursor
+                        .position()
+                        .map(|g| Point::new(g.x - bounds.x, g.y - bounds.y)))?;
+                    view.pan = pan + (p - anchor);
+                    return Some(Action::request_redraw());
+                }
+                if position == view.hover {
+                    return None;
+                }
+                view.hover = position;
+                Some(Action::request_redraw())
+            }
+            mouse::Event::CursorLeft => {
+                view.drag = None;
+                view.hover.take().map(|_| Action::request_redraw())
+            }
+            mouse::Event::WheelScrolled { delta } => {
+                let p = position?;
+                let lines = match *delta {
+                    ScrollDelta::Lines { y, .. } => y,
+                    ScrollDelta::Pixels { y, .. } => y / 40.0,
+                };
+                if lines == 0.0 {
+                    return None;
+                }
+                let size = bounds.size();
+                let base = self.base(size);
+                let before = self.viewport(size, view);
+                let scale = (before.scale * 1.12_f32.powf(lines)).clamp(MIN_SCALE, MAX_SCALE);
+                let zoom = scale / base.scale;
+                // Keep the world point under the cursor fixed.
+                let world = before.to_world(p);
+                let offset = Vector::new(p.x - world.x * scale, p.y - world.y * scale);
+                view.zoom = zoom;
+                view.pan = Vector::new(
+                    offset.x - base.offset.x * zoom,
+                    offset.y - base.offset.y * zoom,
+                );
+                Some(Action::request_redraw().and_capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        view: &ViewState,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> Vec<Geometry> {
+        let size = bounds.size();
+        let vp = self.viewport(size, view);
+        let moving = self
+            .graph
+            .is_animating(&self.clock)
+            .then(|| self.clock.now());
+        let key = GraphKey {
+            revision: self.graph.revision,
+            moving,
+            size,
+            scale: vp.scale,
+            offset: vp.offset,
+            palette: self.palette,
+        };
+        let mut layers = vec![self.graph.cache.draw(renderer, size, key, |frame| {
+            self.draw_background(frame, size, vp);
+            self.draw_edges(frame, vp);
+            self.draw_nodes(frame, vp);
+        })];
+
+        let hovered = cursor
+            .position_in(bounds)
+            .filter(|_| view.drag.is_none())
+            .and_then(|p| self.node_at(vp, p).map(|n| (n, p)));
+        let pulses = !self.clock.reduced() && self.graph.has_danger_edges();
+        if pulses || hovered.is_some() {
+            let mut frame = Frame::new(renderer, size);
+            if pulses {
+                self.draw_pulses(&mut frame, vp);
+            }
+            if let Some((node, p)) = hovered {
+                self.draw_tooltip(&mut frame, node, p);
+            }
+            layers.push(frame.into_geometry());
+        }
+        layers
+    }
+
+    fn mouse_interaction(
+        &self,
+        view: &ViewState,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> mouse::Interaction {
+        if view.drag.is_some() {
+            mouse::Interaction::Grabbing
+        } else if cursor.is_over(bounds) {
+            mouse::Interaction::Grab
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+}
+
+/// Rectangle with clipped corners, the rune-frame silhouette.
+fn rune_frame(top_left: Point, size: Size, clip: f32) -> Path {
+    let (x0, y0) = (top_left.x, top_left.y);
+    let (x1, y1) = (x0 + size.width, y0 + size.height);
+    let c = clip.min(size.width / 3.0).min(size.height / 3.0);
+    Path::new(|b| {
+        b.move_to(Point::new(x0 + c, y0));
+        b.line_to(Point::new(x1 - c, y0));
+        b.line_to(Point::new(x1, y0 + c));
+        b.line_to(Point::new(x1, y1 - c));
+        b.line_to(Point::new(x1 - c, y1));
+        b.line_to(Point::new(x0 + c, y1));
+        b.line_to(Point::new(x0, y1 - c));
+        b.line_to(Point::new(x0, y0 + c));
+        b.close();
+    })
+}
+
+/// A small diamond rune whose inner mark reads the severity without relying on colour alone:
+/// a dot for ok, a bar for warning, a cross for danger, hollow for unknown.
+fn draw_sigil(frame: &mut Frame, centre: Point, r: f32, color: Color, severity: HopSeverity) {
+    let diamond = Path::new(|b| {
+        b.move_to(Point::new(centre.x, centre.y - r));
+        b.line_to(Point::new(centre.x + r, centre.y));
+        b.line_to(Point::new(centre.x, centre.y + r));
+        b.line_to(Point::new(centre.x - r, centre.y));
+        b.close();
+    });
+    let stroke = Stroke::default()
+        .with_color(color)
+        .with_width((r / 4.0).max(1.0));
+    frame.stroke(&diamond, stroke);
+    let k = r * 0.45;
+    match severity {
+        HopSeverity::Ok => frame.fill(&Path::circle(centre, r * 0.3), color),
+        HopSeverity::Warning => frame.stroke(
+            &Path::line(
+                Point::new(centre.x - k, centre.y),
+                Point::new(centre.x + k, centre.y),
+            ),
+            stroke,
+        ),
+        HopSeverity::Danger => {
+            frame.stroke(
+                &Path::line(
+                    Point::new(centre.x - k, centre.y - k),
+                    Point::new(centre.x + k, centre.y + k),
+                ),
+                stroke,
+            );
+            frame.stroke(
+                &Path::line(
+                    Point::new(centre.x - k, centre.y + k),
+                    Point::new(centre.x + k, centre.y - k),
+                ),
+                stroke,
+            );
+        }
+        HopSeverity::Unknown => {}
+    }
+}
+
+fn text_at(content: String, position: Point, size: f32, color: Color) -> Text {
+    Text {
+        content,
+        position,
+        color,
+        size: size.into(),
+        ..Text::default()
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+        out.push('\u{2026}');
+        out
+    }
+}
+
+fn bezier_at([a, b, c, d]: [Point; 4], t: f32) -> Point {
+    let u = 1.0 - t;
+    let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+    Point::new(
+        a.x * w0 + b.x * w1 + c.x * w2 + d.x * w3,
+        a.y * w0 + b.y * w1 + c.y * w2 + d.y * w3,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use uplink_proto::reachability::HopStat;
+
+    use super::*;
+    use crate::features::reachability::model::path_layout::compute_path_layout;
+
+    fn hop(ttl: u8, loss_pct: f64) -> HopStat {
+        HopStat {
+            ttl,
+            address: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, ttl))),
+            sent: 10,
+            received: 10,
+            loss_pct,
+            rtt_min_ms: Some(1.0),
+            rtt_avg_ms: Some(2.0),
+            rtt_max_ms: Some(3.0),
+            jitter_ms: Some(0.5),
+            last_rtt_ms: Some(2.0),
+            enrichment: None,
+        }
+    }
+
+    #[test]
+    fn the_first_layout_snaps_and_a_changed_severity_eases() {
+        let t0 = Instant::now();
+        let clock = MotionClock::new(t0, false);
+        let mut graph = PathGraph::new();
+        graph.set_layout(compute_path_layout(&[hop(1, 0.0)], None, None), &clock);
+        assert!(!graph.is_animating(&clock), "first layout appears at rest");
+
+        graph.set_layout(compute_path_layout(&[hop(1, 80.0)], None, None), &clock);
+        assert!(graph.is_animating(&clock));
+        assert!(graph.has_danger_edges());
+
+        let later = MotionClock::new(t0 + Duration::from_secs(2), false);
+        assert!(!graph.is_animating(&later));
+    }
+
+    #[test]
+    fn danger_pulses_need_frames_only_while_motion_is_allowed() {
+        let t0 = Instant::now();
+        let clock = MotionClock::new(t0, false);
+        let mut graph = PathGraph::new();
+        graph.set_layout(compute_path_layout(&[hop(1, 80.0)], None, None), &clock);
+        assert!(graph.needs_frames(&clock));
+        assert!(!graph.needs_frames(&MotionClock::new(t0, true)));
+    }
+
+    #[test]
+    fn fitting_keeps_a_readable_scale_and_starts_long_paths_at_the_origin() {
+        let content = Rectangle::new(Point::new(-100.0, -60.0), Size::new(6_800.0, 120.0));
+        let vp = Viewport::fit(Size::new(900.0, 340.0), content);
+        assert_eq!(vp.scale, MIN_FIT_SCALE);
+        assert!((vp.to_screen(Point::new(-100.0, 0.0)).x).abs() < 1e-3);
+
+        let small = Rectangle::new(Point::new(-100.0, -60.0), Size::new(400.0, 120.0));
+        let vp = Viewport::fit(Size::new(900.0, 340.0), small);
+        assert_eq!(vp.scale, 1.0);
+        let world = Point::new(10.0, 20.0);
+        let back = vp.to_world(vp.to_screen(world));
+        assert!((back.x - world.x).abs() < 1e-3 && (back.y - world.y).abs() < 1e-3);
+    }
+}

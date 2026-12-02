@@ -1,0 +1,638 @@
+//! [`EventsHub`]: turns [`EventDraft`]s into recorded events and owns the
+//! machine-wide event settings.
+//!
+//! Per draft: the kind's effective setting decides whether it is dropped
+//! (disabled kinds never reach the store) and its criticality; repeats of a
+//! `dedup_key` inside the dedup window are dropped atomically with the
+//! insert; the stored record is published on `Topic::Stream` and routed by
+//! criticality ([`EventRouter`]).
+//!
+//! Unread counts are per user, so the hub never publishes a count. It bumps
+//! a generation counter whenever any user's count may have changed (an
+//! unread-tracking append, or a mark command) and each `Topic::UnreadCount`
+//! subscription recomputes its own user's count from that.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
+use tokio_util::sync::CancellationToken;
+use uplink_collectors::error::PersistError;
+use uplink_collectors::service::{settings_key, SettingsStore};
+use uplink_proto::error::{ErrorCode, RemoteError};
+use uplink_proto::events::{
+    Criticality, EventKind, EventListQuery, EventRecord, EventSettings, SourceRef, SystemFileWatch,
+    PILLAR,
+};
+use uplink_store::repos::events::{EventCriticality, EventFilter, EventRow, EventsRepo, NewEvent};
+use uplink_store::{StoreError, TimeRange};
+
+use super::routing::{BuiltinAlerts, EventRouter};
+use super::sink::EventDraft;
+use super::UserKey;
+use crate::runtime::persistence::StoreBridge;
+
+/// Settings key name; the full key is `events.settings`.
+pub const SETTINGS_NAME: &str = "settings";
+
+/// Repeats of a `dedup_key` within this long are dropped.
+pub const DEFAULT_DEDUP_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+const STREAM_BUFFER: usize = 64;
+const DRAIN_BATCH: usize = 64;
+
+pub struct EventsHubDeps {
+    pub repo: EventsRepo,
+    pub settings: Arc<dyn SettingsStore>,
+    pub alerts: Arc<dyn BuiltinAlerts>,
+    pub dedup_window: Duration,
+}
+
+impl EventsHubDeps {
+    /// Deps with the default dedup window.
+    pub fn new(
+        repo: EventsRepo,
+        settings: Arc<dyn SettingsStore>,
+        alerts: Arc<dyn BuiltinAlerts>,
+    ) -> Self {
+        Self {
+            repo,
+            settings,
+            alerts,
+            dedup_window: DEFAULT_DEDUP_WINDOW,
+        }
+    }
+}
+
+pub struct EventsHub {
+    repo: EventsRepo,
+    settings_store: Arc<dyn SettingsStore>,
+    settings: RwLock<EventSettings>,
+    config_lock: AsyncMutex<()>,
+    system_files: watch::Sender<SystemFileWatch>,
+    router: EventRouter,
+    dedup_window_ms: i64,
+    stream: broadcast::Sender<EventRecord>,
+    read_changes: broadcast::Sender<UserKey>,
+    generation: watch::Sender<u64>,
+    known_users: Mutex<HashSet<UserKey>>,
+}
+
+impl EventsHub {
+    /// Loads the settings (defaults when none are stored).
+    pub async fn load(deps: EventsHubDeps) -> Result<Arc<Self>, PersistError> {
+        let settings: EventSettings = deps
+            .settings
+            .load_or_default(&settings_key(PILLAR, SETTINGS_NAME))
+            .await?;
+        Ok(Arc::new(Self {
+            repo: deps.repo,
+            settings_store: deps.settings,
+            system_files: watch::channel(settings.system_files.clone()).0,
+            settings: RwLock::new(settings),
+            config_lock: AsyncMutex::new(()),
+            router: EventRouter::new(deps.alerts),
+            dedup_window_ms: i64::try_from(deps.dedup_window.as_millis()).unwrap_or(i64::MAX),
+            stream: broadcast::channel(STREAM_BUFFER).0,
+            read_changes: broadcast::channel(STREAM_BUFFER).0,
+            generation: watch::channel(0).0,
+            known_users: Mutex::new(HashSet::new()),
+        }))
+    }
+
+    /// Records drafts from `drafts` until every sink is dropped or
+    /// `shutdown` fires. Queued drafts are taken in batches so a burst costs
+    /// one store write, not one per draft.
+    pub async fn run(
+        self: Arc<Self>,
+        mut drafts: mpsc::Receiver<EventDraft>,
+        shutdown: CancellationToken,
+    ) {
+        let mut batch = Vec::with_capacity(DRAIN_BATCH);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                received = drafts.recv_many(&mut batch, DRAIN_BATCH) => {
+                    if received == 0 {
+                        break;
+                    }
+                    self.record_batch(std::mem::take(&mut batch)).await;
+                }
+            }
+        }
+    }
+
+    /// Records one draft; `None` when disabled, a repeat, or not stored.
+    pub async fn record(&self, draft: EventDraft) -> Option<EventRecord> {
+        self.record_batch(vec![draft]).await.pop()
+    }
+
+    /// Records `drafts` in order and returns what was stored.
+    pub async fn record_batch(&self, drafts: Vec<EventDraft>) -> Vec<EventRecord> {
+        let accepted: Vec<(EventDraft, Criticality)> = {
+            let settings = self.settings.read();
+            drafts
+                .into_iter()
+                .filter_map(|draft| {
+                    let setting = settings.effective(&draft.kind);
+                    setting.enabled.then_some((draft, setting.criticality))
+                })
+                .collect()
+        };
+        if accepted.is_empty() {
+            return Vec::new();
+        }
+        let rows = accepted
+            .iter()
+            .map(|(draft, criticality)| EventCodec::new_event(draft, *criticality))
+            .collect();
+        let ids = match self
+            .repo
+            .insert_many_deduped(rows, self.dedup_window_ms)
+            .await
+        {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::warn!(%err, dropped = accepted.len(), "failed to record events");
+                return Vec::new();
+            }
+        };
+
+        let records: Vec<EventRecord> = accepted
+            .into_iter()
+            .zip(ids)
+            .filter_map(|((draft, criticality), id)| {
+                id.map(|id| EventCodec::appended(id, draft, criticality))
+            })
+            .collect();
+        if records
+            .iter()
+            .any(|record| record.criticality.tracks_read_state())
+        {
+            self.bump_generation();
+        }
+        for record in &records {
+            let _ = self.stream.send(record.clone());
+            self.router.route(record).await;
+        }
+        records
+    }
+
+    pub fn settings(&self) -> EventSettings {
+        self.settings.read().clone()
+    }
+
+    /// Validates, persists and applies machine-wide settings; invalid input
+    /// is refused, never adjusted.
+    pub async fn set_settings(
+        &self,
+        settings: EventSettings,
+    ) -> Result<EventSettings, RemoteError> {
+        settings
+            .validate()
+            .map_err(|err| RemoteError::new(ErrorCode::BadRequest, err.to_string()))?;
+        let _guard = self.config_lock.lock().await;
+        self.settings_store
+            .save_typed(&settings_key(PILLAR, SETTINGS_NAME), &settings)
+            .await?;
+        *self.settings.write() = settings.clone();
+        self.system_files.send_if_modified(|current| {
+            let changed = *current != settings.system_files;
+            if changed {
+                *current = settings.system_files.clone();
+            }
+            changed
+        });
+        Ok(settings)
+    }
+
+    /// The user-configured system-file watch, current value first.
+    pub fn system_files(&self) -> watch::Receiver<SystemFileWatch> {
+        self.system_files.subscribe()
+    }
+
+    /// Starts read state for a user on first contact (nothing unread).
+    pub async fn ensure_user(&self, user: &UserKey) -> Result<(), RemoteError> {
+        if self.known_users.lock().contains(user) {
+            return Ok(());
+        }
+        self.repo
+            .ensure_user(user.as_str(), StoreBridge::now_unix_ms())
+            .await
+            .map_err(Self::store_error)?;
+        self.known_users.lock().insert(user.clone());
+        Ok(())
+    }
+
+    pub fn list(
+        &self,
+        user: &UserKey,
+        query: &EventListQuery,
+    ) -> Result<Vec<EventRecord>, RemoteError> {
+        let filter = EventFilter {
+            range: TimeRange::from_unix_ms(query.range.start_unix_ms, query.range.end_unix_ms),
+            limit: query.effective_limit(),
+            kinds: query
+                .kinds
+                .iter()
+                .map(|kind| kind.id().into_owned())
+                .collect(),
+            min_criticality: query.min_criticality.map(EventCodec::stored_criticality),
+            unread_only: query.unread_only,
+            before_id: query.before_id,
+        };
+        let rows = self
+            .repo
+            .list(user.as_str(), &filter)
+            .map_err(Self::store_error)?;
+        Ok(rows.into_iter().map(EventCodec::record).collect())
+    }
+
+    pub fn unread_count(&self, user: &UserKey) -> Result<u32, RemoteError> {
+        self.repo
+            .unread_count(user.as_str())
+            .map_err(Self::store_error)
+    }
+
+    /// Marks `ids` read for `user` only.
+    pub async fn mark_read(&self, user: &UserKey, ids: Vec<i64>) -> Result<(), RemoteError> {
+        let changed = self
+            .repo
+            .mark_read(user.as_str(), ids, StoreBridge::now_unix_ms())
+            .await
+            .map_err(Self::store_error)?;
+        if changed > 0 {
+            self.read_state_changed(user);
+        }
+        Ok(())
+    }
+
+    /// Marks every event up to `up_to_id` read for `user` only.
+    pub async fn mark_all_read(&self, user: &UserKey, up_to_id: i64) -> Result<(), RemoteError> {
+        let moved = self
+            .repo
+            .mark_all_read(user.as_str(), up_to_id, StoreBridge::now_unix_ms())
+            .await
+            .map_err(Self::store_error)?;
+        if moved {
+            self.read_state_changed(user);
+        }
+        Ok(())
+    }
+
+    /// Every recorded event, as appended (`read` is the value for any user
+    /// at the time of appending).
+    pub fn subscribe_stream(&self) -> broadcast::Receiver<EventRecord> {
+        self.stream.subscribe()
+    }
+
+    /// Users whose read state changed.
+    pub fn subscribe_read_changes(&self) -> broadcast::Receiver<UserKey> {
+        self.read_changes.subscribe()
+    }
+
+    /// Changes whenever some user's unread count may have changed.
+    pub fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.generation.subscribe()
+    }
+
+    fn read_state_changed(&self, user: &UserKey) {
+        self.bump_generation();
+        let _ = self.read_changes.send(user.clone());
+    }
+
+    fn bump_generation(&self) {
+        self.generation
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    fn store_error(err: StoreError) -> RemoteError {
+        RemoteError::new(ErrorCode::Internal, err.to_string())
+    }
+}
+
+/// Mapping between wire event types and store rows.
+struct EventCodec;
+
+impl EventCodec {
+    fn stored_criticality(criticality: Criticality) -> EventCriticality {
+        match criticality {
+            Criticality::Log => EventCriticality::Log,
+            Criticality::Event => EventCriticality::Event,
+            Criticality::Alert => EventCriticality::Alert,
+        }
+    }
+
+    fn wire_criticality(criticality: EventCriticality) -> Criticality {
+        match criticality {
+            EventCriticality::Log => Criticality::Log,
+            EventCriticality::Event => Criticality::Event,
+            EventCriticality::Alert => Criticality::Alert,
+        }
+    }
+
+    fn new_event(draft: &EventDraft, criticality: Criticality) -> NewEvent {
+        NewEvent {
+            ts_unix_ms: draft.ts_unix_ms,
+            kind: draft.kind.id().into_owned(),
+            criticality: Self::stored_criticality(criticality),
+            title: draft.title.clone(),
+            summary: draft.summary.clone(),
+            details: draft.details.clone(),
+            source_ref: draft
+                .source_ref
+                .as_ref()
+                .and_then(|source| serde_json::to_string(source).ok()),
+            dedup_key: draft.dedup_key.clone(),
+        }
+    }
+
+    /// A just-stored event: unread for every user unless it is a `Log` row,
+    /// since no watermark can reach an id that did not exist yet.
+    fn appended(id: i64, draft: EventDraft, criticality: Criticality) -> EventRecord {
+        EventRecord {
+            id,
+            ts_unix_ms: draft.ts_unix_ms,
+            kind: draft.kind,
+            criticality,
+            title: draft.title,
+            summary: draft.summary,
+            details: draft.details,
+            source_ref: draft.source_ref,
+            dedup_key: draft.dedup_key,
+            read: !criticality.tracks_read_state(),
+        }
+    }
+
+    fn record(row: EventRow) -> EventRecord {
+        let source_ref = row.source_ref.as_deref().and_then(|text| {
+            serde_json::from_str::<SourceRef>(text)
+                .inspect_err(
+                    |err| tracing::debug!(id = row.id, %err, "unreadable event source_ref"),
+                )
+                .ok()
+        });
+        EventRecord {
+            id: row.id,
+            ts_unix_ms: row.ts_unix_ms,
+            kind: EventKind::from_id(&row.kind),
+            criticality: Self::wire_criticality(row.criticality),
+            title: row.title,
+            summary: row.summary,
+            details: row.details,
+            source_ref,
+            dedup_key: row.dedup_key,
+            read: row.read,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use uplink_collectors::service::MemorySettingsStore;
+
+    use super::super::routing::test_support::RecordingAlerts;
+    use super::*;
+    use crate::runtime::test_support::TempStore;
+
+    /// A hub over a temp store, in-memory settings and recorded built-in
+    /// alerts.
+    pub(crate) struct Fixture {
+        pub temp: TempStore,
+        pub settings: Arc<dyn SettingsStore>,
+        pub alerts: Arc<RecordingAlerts>,
+        pub hub: Arc<EventsHub>,
+    }
+
+    impl Fixture {
+        pub async fn open() -> Self {
+            let temp = TempStore::open().await;
+            let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+            let alerts = Arc::new(RecordingAlerts::default());
+            let hub = Self::hub(&temp, &settings, &alerts).await;
+            Self {
+                temp,
+                settings,
+                alerts,
+                hub,
+            }
+        }
+
+        pub async fn hub(
+            temp: &TempStore,
+            settings: &Arc<dyn SettingsStore>,
+            alerts: &Arc<RecordingAlerts>,
+        ) -> Arc<EventsHub> {
+            EventsHub::load(EventsHubDeps::new(
+                temp.store.events(),
+                settings.clone(),
+                alerts.clone(),
+            ))
+            .await
+            .expect("load hub")
+        }
+    }
+
+    pub(crate) fn draft(kind: EventKind) -> EventDraft {
+        EventDraft::new(kind, 1_000, "Title", "Summary")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uplink_proto::events::{HardwareClass, KindSetting};
+    use uplink_proto::query::TimeRange as WireRange;
+
+    use super::super::sink::EventSink;
+    use super::test_support::{draft, Fixture};
+    use super::*;
+
+    fn user(name: &str) -> UserKey {
+        UserKey(name.into())
+    }
+
+    fn everything() -> EventListQuery {
+        EventListQuery::new(WireRange::new(0, i64::MAX), 100)
+    }
+
+    #[tokio::test]
+    async fn a_disabled_kind_is_not_stored() {
+        let fixture = Fixture::open().await;
+        let mut settings = EventSettings::default();
+        settings.kinds.insert(
+            EventKind::DeviceAdded,
+            KindSetting::new(false, Criticality::Event),
+        );
+        fixture.hub.set_settings(settings).await.expect("settings");
+        let mut stream = fixture.hub.subscribe_stream();
+
+        assert_eq!(
+            fixture.hub.record(draft(EventKind::DeviceAdded)).await,
+            None
+        );
+        assert!(stream.try_recv().is_err());
+        let alice = user("win:alice");
+        assert!(fixture
+            .hub
+            .list(&alice, &everything())
+            .expect("list")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_log_row_never_counts_as_unread() {
+        let fixture = Fixture::open().await;
+        let alice = user("win:alice");
+        fixture.hub.ensure_user(&alice).await.expect("ensure");
+        let generation = fixture.hub.subscribe_generation();
+
+        let record = fixture
+            .hub
+            .record(draft(EventKind::AlertFired))
+            .await
+            .expect("stored");
+        assert_eq!(record.criticality, Criticality::Log);
+        assert!(record.read);
+        assert_eq!(fixture.hub.unread_count(&alice).expect("count"), 0);
+        assert!(
+            !generation.has_changed().expect("open"),
+            "a Log append changes nobody's count"
+        );
+        let listed = fixture.hub.list(&alice, &everything()).expect("list");
+        assert!(listed[0].read);
+    }
+
+    #[tokio::test]
+    async fn a_repeat_inside_the_dedup_window_is_dropped() {
+        let fixture = Fixture::open().await;
+        let keyed = |ts| EventDraft {
+            ts_unix_ms: ts,
+            ..draft(EventKind::NetworkFirstSeen).with_dedup_key("net:app-1")
+        };
+        assert!(fixture.hub.record(keyed(1_000)).await.is_some());
+        assert_eq!(fixture.hub.record(keyed(1_000 + 60_000)).await, None);
+        let window = i64::try_from(DEFAULT_DEDUP_WINDOW.as_millis()).unwrap();
+        assert!(fixture.hub.record(keyed(1_001 + window)).await.is_some());
+        assert_eq!(
+            fixture
+                .hub
+                .list(&user("unix:1"), &everything())
+                .expect("list")
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn alert_criticality_raises_one_builtin_alert() {
+        let fixture = Fixture::open().await;
+        let mut settings = EventSettings::default();
+        settings.kinds.insert(
+            EventKind::HardwareChanged(HardwareClass::Gpu),
+            KindSetting::new(true, Criticality::Alert),
+        );
+        fixture.hub.set_settings(settings).await.expect("settings");
+
+        fixture
+            .hub
+            .record(draft(EventKind::InstallAdded))
+            .await
+            .expect("event");
+        assert!(fixture.alerts.raised().is_empty());
+        let record = fixture
+            .hub
+            .record(draft(EventKind::HardwareChanged(HardwareClass::Gpu)))
+            .await
+            .expect("alert");
+
+        let raised = fixture.alerts.raised();
+        assert_eq!(raised.len(), 1);
+        assert_eq!(raised[0].rule_id, "builtin:events:hardware_changed.gpu");
+        assert_eq!(raised[0].details["event_id"], record.id.to_string());
+    }
+
+    #[tokio::test]
+    async fn records_round_trip_through_the_store() {
+        let fixture = Fixture::open().await;
+        let draft = draft(EventKind::Other("from_the_future".into()))
+            .with_details("d")
+            .with_source_ref(SourceRef::NetworkApp {
+                app_identity_id: "app-1".into(),
+            })
+            .with_dedup_key("k");
+        let appended = fixture.hub.record(draft).await.expect("stored");
+        assert!(!appended.read);
+        let listed = fixture
+            .hub
+            .list(&user("unix:1"), &everything())
+            .expect("list");
+        assert_eq!(listed, vec![appended]);
+    }
+
+    #[tokio::test]
+    async fn invalid_settings_are_refused_and_valid_ones_persist_and_publish() {
+        let fixture = Fixture::open().await;
+        let mut files = fixture.hub.system_files();
+        let mut bad = EventSettings::default();
+        bad.system_files.extra_paths.push("relative/path".into());
+        let err = fixture.hub.set_settings(bad).await.expect_err("refused");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(!files.has_changed().expect("open"));
+
+        let mut good = EventSettings::default();
+        let absolute = if cfg!(windows) {
+            r"C:\Windows\System32\drivers\etc\hosts"
+        } else {
+            "/etc/hosts"
+        };
+        good.system_files.extra_paths.push(absolute.into());
+        good.kinds.insert(
+            EventKind::DeviceRemoved,
+            KindSetting::new(false, Criticality::Log),
+        );
+        fixture
+            .hub
+            .set_settings(good.clone())
+            .await
+            .expect("stored");
+        assert!(files.has_changed().expect("open"));
+        assert_eq!(*files.borrow_and_update(), good.system_files);
+
+        let reloaded = Fixture::hub(&fixture.temp, &fixture.settings, &fixture.alerts).await;
+        assert_eq!(reloaded.settings(), good);
+        assert_eq!(*reloaded.system_files().borrow(), good.system_files);
+    }
+
+    #[tokio::test]
+    async fn run_drains_the_sink_until_shutdown() {
+        let fixture = Fixture::open().await;
+        let (sink, drafts) = EventSink::channel(16);
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(fixture.hub.clone().run(drafts, shutdown.clone()));
+        let mut stream = fixture.hub.subscribe_stream();
+
+        assert!(sink.emit(draft(EventKind::InstallAdded)));
+        assert!(sink.emit(draft(EventKind::InstallRemoved)));
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("in time")
+            .expect("appended");
+        let second = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("in time")
+            .expect("appended");
+        assert_eq!(
+            (first.kind, second.kind),
+            (EventKind::InstallAdded, EventKind::InstallRemoved)
+        );
+        assert!(first.id < second.id);
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("stops")
+            .expect("no panic");
+    }
+}

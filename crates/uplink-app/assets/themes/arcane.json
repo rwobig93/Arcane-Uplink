@@ -1,0 +1,31 @@
+{
+  "id": "arcane",
+  "name": "Arcane",
+  "extends": "glass",
+  "palette": {
+    "base": "#020005",
+    "raised": "#07030f",
+    "panel": "#0e0719",
+    "border": "#a45cff73",
+    "border_strong": "#a45cffcc",
+    "text": "#f6f0ff",
+    "text_secondary": "#c6b6e6",
+    "text_muted": "#8a7aa8",
+    "text_inverse": "#020005",
+    "accent": "#a45cff",
+    "accent2": "#19f0ff",
+    "success": "#4dff9a",
+    "warning": "#ffd24d",
+    "danger": "#ff3d7f",
+    "info": "#19f0ff",
+    "glow": "#ff2bd6",
+    "glow2": "#19f0ff",
+    "focus_ring": "#ff2bd6"
+  },
+  "effects": {
+    "scene": "runes",
+    "params": { "rings": 2, "rotation_speed": 0.04, "cycle_s": 8 },
+    "intensity": 1.2
+  },
+  "motion": { "speed": 1.0 }
+}

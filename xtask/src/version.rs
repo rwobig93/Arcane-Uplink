@@ -21,8 +21,7 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 
 /// A parsed `major.minor.patch` version. No pre-release/build metadata -
-/// every version field this project stamps (`Cargo.toml`, `package.json`,
-/// `tauri.conf.json`) is a plain `X.Y.Z`.
+/// every version field this project stamps (`Cargo.toml`) is a plain `X.Y.Z`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Version {
     pub major: u64,
@@ -310,22 +309,6 @@ fn locate_toml_version_value(line: &str) -> Option<(usize, usize)> {
     Some((quote_open, quote_open + 1 + quote_close_rel))
 }
 
-/// Same as [`locate_toml_version_value`] but for a JSON `"version": "..."`
-/// line.
-fn locate_json_version_value(line: &str) -> Option<(usize, usize)> {
-    let trimmed_start = line.trim_start();
-    let after_key = trimmed_start.strip_prefix("\"version\"")?;
-    let after_colon = after_key.trim_start().strip_prefix(':')?;
-    let after_colon_trimmed = after_colon.trim_start();
-    if !after_colon_trimmed.starts_with('"') {
-        return None;
-    }
-    let indent_len = line.len() - trimmed_start.len();
-    let quote_open = indent_len + (trimmed_start.len() - after_colon_trimmed.len());
-    let quote_close_rel = line[quote_open + 1..].find('"')?;
-    Some((quote_open, quote_open + 1 + quote_close_rel))
-}
-
 /// Replaces the first bare-key `version = "..."` value found inside the
 /// TOML section whose header line equals `section_header` exactly (e.g.
 /// `"[workspace.package]"`), leaving every other byte - indentation,
@@ -378,41 +361,6 @@ fn extract_toml_version(contents: &str, section_header: &str) -> Result<String> 
         }
     }
     bail!("no `version = \"...\"` key found in {section_header}")
-}
-
-/// Replaces the first `"version": "..."` value anywhere in a JSON file,
-/// same preservation guarantees as [`stamp_toml_version`].
-fn stamp_json_version(contents: &str, new_version: &str) -> Result<String> {
-    let mut out = String::with_capacity(contents.len());
-    let mut replaced = false;
-    for line in contents.split_inclusive('\n') {
-        if !replaced {
-            if let Some((open, close)) = locate_json_version_value(line) {
-                out.push_str(&line[..=open]);
-                out.push_str(new_version);
-                out.push_str(&line[close..]);
-                replaced = true;
-                continue;
-            }
-        }
-        out.push_str(line);
-    }
-    if replaced {
-        Ok(out)
-    } else {
-        bail!("no `\"version\": \"...\"` key found")
-    }
-}
-
-/// Reads (without modifying) the same value [`stamp_json_version`] would
-/// replace.
-fn extract_json_version(contents: &str) -> Result<String> {
-    for line in contents.split_inclusive('\n') {
-        if let Some((open, close)) = locate_json_version_value(line) {
-            return Ok(line[open + 1..close].to_string());
-        }
-    }
-    bail!("no `\"version\": \"...\"` key found")
 }
 
 /// Replaces the `version = "..."` line immediately following every
@@ -545,14 +493,6 @@ impl WorkspaceFiles<'_> {
         self.repo_root.join("crates/uplink-ebpf/Cargo.toml")
     }
 
-    fn package_json(&self) -> PathBuf {
-        self.repo_root.join("ui/package.json")
-    }
-
-    fn tauri_conf_json(&self) -> PathBuf {
-        self.repo_root.join("ui/src-tauri/tauri.conf.json")
-    }
-
     fn cargo_lock(&self) -> PathBuf {
         self.repo_root.join("Cargo.lock")
     }
@@ -567,7 +507,7 @@ impl WorkspaceFiles<'_> {
         Version::parse(&extract_toml_version(&contents, "[workspace.package]")?)
     }
 
-    /// `version check`: fails if the four declared versions disagree.
+    /// `version check`: fails if the declared versions disagree.
     fn check(&self) -> Result<Version> {
         let workspace = self.declared_version()?;
         let ebpf_path = self.ebpf_cargo_toml();
@@ -576,27 +516,12 @@ impl WorkspaceFiles<'_> {
                 .with_context(|| format!("reading '{}'", ebpf_path.display()))?,
             "[package]",
         )?;
-        let package_json_path = self.package_json();
-        let package_json = extract_json_version(
-            &fs::read_to_string(&package_json_path)
-                .with_context(|| format!("reading '{}'", package_json_path.display()))?,
-        )?;
-        let tauri_conf_path = self.tauri_conf_json();
-        let tauri_conf = extract_json_version(
-            &fs::read_to_string(&tauri_conf_path)
-                .with_context(|| format!("reading '{}'", tauri_conf_path.display()))?,
-        )?;
-
         let workspace_str = workspace.to_string();
-        let mismatched: Vec<String> = [
-            ("crates/uplink-ebpf/Cargo.toml", &ebpf),
-            ("ui/package.json", &package_json),
-            ("ui/src-tauri/tauri.conf.json", &tauri_conf),
-        ]
-        .into_iter()
-        .filter(|(_, value)| *value != &workspace_str)
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect();
+        let mismatched: Vec<String> = [("crates/uplink-ebpf/Cargo.toml", &ebpf)]
+            .into_iter()
+            .filter(|(_, value)| *value != &workspace_str)
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
 
         if mismatched.is_empty() {
             Ok(workspace)
@@ -687,12 +612,6 @@ impl WorkspaceFiles<'_> {
         Self::stamp_file(&self.ebpf_cargo_toml(), |contents| {
             stamp_toml_version(contents, "[package]", &new_version)
         })?;
-        Self::stamp_file(&self.package_json(), |contents| {
-            stamp_json_version(contents, &new_version)
-        })?;
-        Self::stamp_file(&self.tauri_conf_json(), |contents| {
-            stamp_json_version(contents, &new_version)
-        })?;
         let member_names = self.member_package_names()?;
         Self::stamp_file(&self.cargo_lock(), |contents| {
             stamp_cargo_lock(contents, &member_names, &new_version)
@@ -760,8 +679,7 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
             workspace.write_version(version)?;
             eprintln!(
                 "version write: stamped {version} into workspace Cargo.toml, \
-                 crates/uplink-ebpf/Cargo.toml, ui/package.json, \
-                 ui/src-tauri/tauri.conf.json and Cargo.lock"
+                 crates/uplink-ebpf/Cargo.toml and Cargo.lock"
             );
             Ok(0)
         }
@@ -1119,17 +1037,6 @@ mod tests {
     fn stamp_toml_version_errors_when_section_missing() {
         let fixture = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n";
         assert!(stamp_toml_version(fixture, "[workspace.package]", "9.9.9").is_err());
-    }
-
-    #[test]
-    fn stamp_json_version_round_trips_package_json() {
-        let fixture = "{\r\n  \"name\": \"uplink-ui\",\r\n  \"private\": true,\r\n  \"version\": \"0.1.0\",\r\n  \"type\": \"module\"\r\n}\r\n";
-        let updated = stamp_json_version(fixture, "3.2.1").unwrap();
-        assert_eq!(
-            updated,
-            fixture.replace("\"version\": \"0.1.0\"", "\"version\": \"3.2.1\"")
-        );
-        assert_eq!(extract_json_version(&updated).unwrap(), "3.2.1");
     }
 
     #[test]

@@ -3,16 +3,12 @@
 //! `alerts` re-exports [`QuietHours`], so its IPC shape is unchanged.
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 
 // The doc comment and `export_to = "alerts/"` are kept exactly as they were
 // before the move, so the generated `alerts/QuietHours.ts` stays byte-identical.
 /// Notification suppression window in agent-local time. `start == end`
 /// disables the window; `start > end` wraps past midnight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "alerts/"))]
 #[serde(default)]
 pub struct QuietHours {
     pub enabled: bool,

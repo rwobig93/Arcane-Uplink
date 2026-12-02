@@ -1,0 +1,104 @@
+use serde::{Deserialize, Serialize};
+
+pub const CONFIG_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleBar {
+    #[default]
+    Themed,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickTarget {
+    #[default]
+    Events,
+    Overview,
+    Alerts,
+    LastView,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReducedMotion {
+    #[default]
+    Auto,
+    Reduce,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Renderer {
+    #[default]
+    Auto,
+    Gpu,
+    Software,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectsTier {
+    #[default]
+    Auto,
+    Off,
+    Low,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkRateUnit {
+    #[default]
+    Bits,
+    Bytes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HomeLocation {
+    pub lat: f64,
+    pub lon: f64,
+}
+
+/// Per-user UI preferences shared by every window. Tray and widget
+/// settings live in their own host files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub version: u32,
+    pub theme_id: String,
+    pub title_bar: TitleBar,
+    pub click_target: ClickTarget,
+    pub reduced_motion: ReducedMotion,
+    pub renderer: Renderer,
+    pub effects_tier: EffectsTier,
+    pub network_rate_unit: NetworkRateUnit,
+    pub overview_disk: Option<String>,
+    pub sidebar_collapsed: bool,
+    pub tray_visible_confirmed: bool,
+    pub home_location: Option<HomeLocation>,
+    /// The user dismissed the "no home location" prompt.
+    pub home_banner_ignored: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            theme_id: "glass".to_owned(),
+            title_bar: TitleBar::default(),
+            click_target: ClickTarget::default(),
+            reduced_motion: ReducedMotion::default(),
+            renderer: Renderer::default(),
+            effects_tier: EffectsTier::default(),
+            network_rate_unit: NetworkRateUnit::default(),
+            overview_disk: None,
+            sidebar_collapsed: false,
+            tray_visible_confirmed: false,
+            home_location: None,
+            home_banner_ignored: false,
+        }
+    }
+}

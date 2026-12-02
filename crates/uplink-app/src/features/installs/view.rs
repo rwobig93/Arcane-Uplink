@@ -1,0 +1,349 @@
+//! Rendering for the installs screen.
+
+use iced::widget::{
+    button, column, container, row, scrollable, space, text, text_input, toggler, Column, Row,
+};
+use iced::{Alignment, Element, Length};
+
+use super::lib::calendar::{display_offset, format_short};
+use super::lib::source_labels::source_label;
+use super::timeline::{EventLine, ListItem, ReliabilityLine, LIST_LIMIT};
+use super::{Availability, ExportTarget, Load, Message, State, INVENTORY_TAB};
+use crate::kit::badge::{Badge, Tone};
+use crate::kit::empty_state::EmptyState;
+use crate::kit::export::ExportButtons;
+use crate::kit::panel::Panel;
+use crate::kit::range_picker::{RangePicker, TimeRangePreset};
+use crate::kit::skeleton::Skeleton;
+use crate::kit::table::table;
+use crate::kit::tabs::Tabs;
+use crate::motion::MotionClock;
+use crate::shell::ctx::ViewCtx;
+use crate::theme::{ButtonKind, Palette};
+
+const SKELETON_ROWS: usize = 6;
+
+pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
+    let p = ctx.palette;
+    let body: Element<'a, Message> = match &state.availability {
+        Availability::Loading => skeleton_page(p, ctx.clock),
+        Availability::Unavailable(reason) => EmptyState::new("Agent required")
+            .description(reason.clone())
+            .view(p),
+        Availability::Error(message) => EmptyState::new("Failed to load installs")
+            .description(message.clone())
+            .view(p),
+        Availability::Ready => {
+            let tab = if state.tabs.selected() == INVENTORY_TAB {
+                inventory_tab(state, p, ctx.clock)
+            } else {
+                timeline_tab(state, p, ctx.clock)
+            };
+            column![
+                Tabs::new(&state.tab_items, &state.tabs, Message::Tab).view(p, ctx.clock),
+                tab
+            ]
+            .spacing(12)
+            .height(Length::Fill)
+            .into()
+        }
+    };
+    column![text("Installs").size(22).color(p.text), body]
+        .spacing(12)
+        .padding(16)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+fn skeleton_page<'a>(p: Palette, clock: &MotionClock) -> Element<'a, Message> {
+    Skeleton::block(Length::Fill, 320.0).view(p, clock)
+}
+
+fn skeleton_rows<'a>(p: Palette, clock: &MotionClock) -> Element<'a, Message> {
+    let mut rows = Column::new().spacing(8);
+    for _ in 0..SKELETON_ROWS {
+        rows = rows.push(Skeleton::block(Length::Fill, 20.0).view(p, clock));
+    }
+    rows.into()
+}
+
+fn chip<'a>(label: String, selected: bool, message: Message, p: Palette) -> Element<'a, Message> {
+    let kind = if selected {
+        ButtonKind::Primary
+    } else {
+        ButtonKind::Ghost
+    };
+    button(text(label).size(12))
+        .padding([3, 10])
+        .style(p.button(kind))
+        .on_press(message)
+        .into()
+}
+
+fn inventory_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
+    let inventory = &state.inventory;
+    let content: Element<'a, Message> = match &state.inventory_load {
+        Load::Loading => skeleton_rows(p, clock),
+        Load::Error(message) => EmptyState::new("Failed to load inventory")
+            .description(message.clone())
+            .view(p),
+        Load::Ready => {
+            let list: Element<'a, Message> = if inventory.rows().is_empty() {
+                EmptyState::new("No packages match the current filters").view(p)
+            } else {
+                table(
+                    inventory.table(),
+                    inventory.rows(),
+                    inventory.columns(),
+                    p,
+                    None,
+                    Message::Table,
+                )
+            };
+            let count = format!("{} of {} packages", inventory.shown(), inventory.total());
+            let export =
+                ExportButtons::new(p, |format| Message::Export(ExportTarget::Inventory, format))
+                    .enabled(inventory.shown() > 0)
+                    .view();
+            column![
+                filter_bar(state, p),
+                container(list).height(Length::Fill),
+                row![
+                    text(count).size(12).color(p.text_secondary),
+                    space().width(Length::Fill),
+                    export
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10)
+            .height(Length::Fill)
+            .into()
+        }
+    };
+    Panel::new(content)
+        .title("Package inventory")
+        .height(Length::Fill)
+        .view(p)
+}
+
+fn filter_bar<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+    let inventory = &state.inventory;
+    let search = text_input("Name, publisher, version", &inventory.filters().search)
+        .on_input(Message::Search)
+        .size(13)
+        .padding([6, 10])
+        .width(260)
+        .style(p.text_input());
+    let date = |placeholder: &'static str, value: &'a str, on_input: fn(String) -> Message| {
+        text_input(placeholder, value)
+            .on_input(on_input)
+            .size(13)
+            .padding([6, 10])
+            .width(150)
+            .style(p.text_input())
+    };
+    let mut second = row![
+        search,
+        date("From YYYY-MM-DD", inventory.date_from(), Message::DateFrom),
+        date("To YYYY-MM-DD", inventory.date_to(), Message::DateTo),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if inventory.filters().is_active() {
+        second = second.push(
+            button(text("Clear filters").size(12))
+                .padding([3, 10])
+                .style(p.button(ButtonKind::Ghost))
+                .on_press(Message::ClearFilters),
+        );
+    }
+
+    let chips = inventory.source_choices().into_iter().map(|source| {
+        chip(
+            source_label(&source).to_owned(),
+            inventory.is_selected(&source),
+            Message::ToggleSource(source),
+            p,
+        )
+    });
+    let sources = Row::with_children(chips)
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .wrap();
+    column![second, sources].spacing(8).into()
+}
+
+fn timeline_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
+    let timeline = &state.timeline;
+    let reliability_available = state
+        .capabilities
+        .as_ref()
+        .is_some_and(|c| c.reliability_available);
+
+    let picker = RangePicker::new(
+        TimeRangePreset::UP_TO_30_DAYS,
+        Some(timeline.preset()),
+        p,
+        Message::Range,
+    )
+    .view();
+    let overlay: Element<'a, Message> = if reliability_available {
+        toggler(timeline.show_reliability())
+            .label("Show reliability/crash overlay")
+            .size(18)
+            .text_size(13)
+            .on_toggle(Message::ToggleReliability)
+            .style(p.toggler())
+            .into()
+    } else {
+        text(
+            "Reliability/crash overlay unavailable - Windows Application log \
+             crash/hang/installer-failure events could not be read on this system.",
+        )
+        .size(12)
+        .color(p.text_muted)
+        .into()
+    };
+    let controls = row![picker, overlay].spacing(18).align_y(Alignment::Center);
+
+    let body: Element<'a, Message> = match &state.timeline_load {
+        Load::Loading => column![
+            Skeleton::chart(220.0).view(p, clock),
+            Skeleton::text(2).view(p, clock)
+        ]
+        .spacing(12)
+        .into(),
+        Load::Error(message) => EmptyState::new("Failed to load install events")
+            .description(message.clone())
+            .view(p),
+        Load::Ready => timeline_body(state, p, clock),
+    };
+
+    let export = ExportButtons::new(p, |format| Message::Export(ExportTarget::Timeline, format))
+        .enabled(timeline.event_count() > 0)
+        .view();
+
+    let content = column![controls, body, export]
+        .spacing(12)
+        .height(Length::Fill);
+    Panel::new(content)
+        .title("Install timeline")
+        .height(Length::Fill)
+        .view(p)
+}
+
+fn timeline_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
+    let timeline = &state.timeline;
+    let chart = timeline
+        .chart()
+        .view(clock, &p)
+        .height(220)
+        .wheel_zoom(false)
+        .on_select(Message::Brushed);
+
+    let mut footer = row![].spacing(10).align_y(Alignment::Center);
+    if let Some(selection) = timeline.selection() {
+        footer = footer
+            .push(
+                text(format!(
+                    "{} - {}",
+                    format_short(selection.start_unix_ms, display_offset()),
+                    format_short(selection.end_unix_ms, display_offset())
+                ))
+                .size(12)
+                .color(p.text_secondary),
+            )
+            .push(
+                button(text("Clear selection").size(12))
+                    .padding([3, 10])
+                    .style(p.button(ButtonKind::Ghost))
+                    .on_press(Message::ClearSelection),
+            );
+    }
+    if timeline.show_reliability() && timeline.reliability_len() == 0 {
+        footer = footer.push(
+            text("No reliability events in this range")
+                .size(12)
+                .color(p.text_muted),
+        );
+    }
+
+    column![
+        chart,
+        timeline.chart().legend(p, Message::ToggleSeries),
+        footer,
+        details(state, p),
+    ]
+    .spacing(8)
+    .height(Length::Fill)
+    .into()
+}
+
+fn details<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+    let timeline = &state.timeline;
+    if timeline.list().is_empty() {
+        return EmptyState::new("No install activity in this range").view(p);
+    }
+    let mut list = Column::new().spacing(4).width(Length::Fill);
+    for item in timeline.list() {
+        list = list.push(match item {
+            ListItem::Day(label) => container(text(label.as_str()).size(14).color(p.text))
+                .padding([8, 0])
+                .into(),
+            ListItem::Event(line) => event_row(line, p),
+            ListItem::Reliability(line) => reliability_row(line, p),
+        });
+    }
+    if timeline.list_total() > LIST_LIMIT {
+        list = list.push(
+            text(format!(
+                "Showing the newest {LIST_LIMIT} of {} entries - brush the chart or pick a \
+                 shorter range to narrow the list",
+                timeline.list_total()
+            ))
+            .size(12)
+            .color(p.text_muted),
+        );
+    }
+    scrollable(container(list).padding([0, 12]))
+        .style(p.scrollable())
+        .height(Length::Fill)
+        .into()
+}
+
+fn event_row<'a>(line: &'a EventLine, p: Palette) -> Element<'a, Message> {
+    let time_color = if line.muted {
+        p.text_muted
+    } else {
+        p.text_secondary
+    };
+    let mut cells = row![
+        text(line.time.as_str()).size(12).color(time_color),
+        text(line.kind).size(13).color(p.text),
+        text(line.package.as_str()).size(13).color(p.text),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    if let Some(diff) = &line.diff {
+        cells = cells.push(text(diff.as_str()).size(12).color(p.accent));
+    }
+    cells
+        .push(Badge::new(line.precision).tone(line.precision_tone).view(p))
+        .push(text(line.via.as_str()).size(12).color(p.text_muted))
+        .into()
+}
+
+fn reliability_row<'a>(line: &'a ReliabilityLine, p: Palette) -> Element<'a, Message> {
+    let mut cells = row![
+        text(line.time.as_str()).size(12).color(p.text_secondary),
+        Badge::new(line.kind).tone(Tone::Danger).view(p),
+        text(line.app.as_str()).size(13).color(p.text),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    if let Some(message) = &line.message {
+        cells = cells.push(text(message.as_str()).size(12).color(p.text_muted));
+    }
+    cells.into()
+}

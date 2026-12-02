@@ -12,6 +12,7 @@
 pub mod error;
 pub mod service;
 
+pub mod host_changes;
 pub mod installs;
 pub mod network;
 pub mod reachability;

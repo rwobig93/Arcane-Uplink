@@ -8,17 +8,6 @@ temp/
 **/target/
 Cargo.lock.bak
 
-# Node / pnpm (ui/)
-node_modules/
-ui/dist/
-ui/dist-ssr/
-*.local
-npm-debug.log*
-pnpm-debug.log*
-
-# Tauri
-ui/src-tauri/gen/schemas
-
 # Editor / OS
 .vscode/*
 !.vscode/extensions.json
@@ -48,4 +37,3 @@ packaging/updater/*.key
 /release.env
 /.ci-cache/
 /.cargo-home/
-/.pnpm-store/

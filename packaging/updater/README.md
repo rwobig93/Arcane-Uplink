@@ -9,7 +9,7 @@ signing does **not** remove the SmartScreen "unknown publisher" warning
 ## Algorithm
 
 Ed25519, prehashed (BLAKE2b-512 over the file, then Ed25519 over the hash -
-minisign's `RU` signature prefix, produced by `tauri signer sign`). The key
+minisign's `RU` signature prefix, produced by `cargo xtask sign-artifacts`). The key
 id is `6C71D6EBF0FF83D3` - it appears in the public key file's comment and in
 every signature's trusted comment, so a signature can be matched to the
 correct key without parsing the raw bytes
@@ -20,8 +20,14 @@ Generate once, on a trusted machine, outside the repo (never inside a repo
 checkout, so it can never be accidentally committed):
 
 ```
-pnpm --dir ui exec tauri signer generate -w "$HOME/.arcane-uplink/updater.key"
+npx @tauri-apps/cli signer generate -w "$HOME/.arcane-uplink/updater.key"
 ```
+
+The repository no longer contains any Node tooling or Tauri code. The Tauri
+CLI is only a one-off key generator here: the key format it writes (a
+base64-wrapped, password-encrypted minisign key) is what `cargo xtask
+sign-artifacts` reads, and the `TAURI_SIGNING_*` variable names below are
+historical
 
 This prompts for a password interactively. For a non-interactive generate
 (e.g. scripting a rotation), pass `--ci -p <password>` instead
@@ -83,23 +89,22 @@ The release child pipeline (`.gitlab/ci/release-pipeline.yml`) signs in one
 dedicated job, so the key never reaches a job that builds or runs repo code:
 
 1. `build:windows` / `build:linux` build the installers into a flat `dist/`
-   (asset names: `temp/todo/11-9-contracts.md` "Release asset names") and
+   (asset names: `ci_release_installers` in `scripts/ci/lib.sh`) and
    write the `.sha256` files. They are always **unsigned** - they run
-   `build.rs` and npm lifecycle scripts, the Windows one on the persistent
-   shell host MR jobs share
+   `build.rs` and cargo-packager, the Windows one on the persistent
+   shell host MR jobs share. `build:xtask` compiles the `xtask` binary the
+   signing job runs and passes it on as an artifact
 2. `release:sign` is the only job with
    `environment: { name: release-signing, action: prepare }`, so it is the
    only job GitLab hands the two variables to (`prepare` records no
    deployment). It runs on the `general` runner in a fresh container from a
-   digest-pinned `node` image, with a fresh clone and no cache, and runs
-   `scripts/ci/release-sign.sh`, which:
+   digest-pinned `debian:trixie-slim` image, with a fresh clone and no cache,
+   and never compiles repo code - it uses the prebuilt `xtask` binary
+   (`XTASK_BIN`). It runs `scripts/ci/release-sign.sh`, which:
    - fails if either variable is missing, if a `.sha256` does not match, or
      if a build job already left a `.sig`
-   - fetches `@tauri-apps/cli` `TAURI_CLI_VERSION` (must equal
-     `ui/pnpm-lock.yaml`) with `npm pack`, refuses tarballs whose sha512
-     differs from the lockfile and extracts them without installing - no
-     cargo, no `pnpm install`, no lifecycle script
-   - runs `tauri signer sign <file>` once per installer
+   - runs `xtask sign-artifacts` once over the installers (in-process
+     minisign signing, no Node and no Tauri CLI)
    - verifies every `.sig` against `packaging/updater/updater.pub` (key id,
      prehashed Ed25519, `file:<asset name>` in the trusted comment), so a
      wrong key in the variables fails the release instead of shipping
@@ -112,14 +117,23 @@ dedicated job, so the key never reaches a job that builds or runs repo code:
 `TAURI_SIGNING_PRIVATE_KEY` or declares the `release-signing` environment,
 and `release:version` fails if the key is visible to it (scope still `*`)
 
-`cargo xtask sign-artifacts <dir>` stays for local signing only (it runs
-`pnpm --dir ui exec tauri signer sign` from the repo checkout, so CI no
-longer uses it): it refuses to run if `TAURI_SIGNING_PRIVATE_KEY` is unset or
-empty, if no installer is found, or if a signing call leaves no `.sig`
+`cargo xtask sign-artifacts <dir>` is the same command CI runs and also works
+for local signing (set `TAURI_SIGNING_PRIVATE_KEY` and optionally
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`): it refuses to run if the key is unset
+or empty, if no installer is found, or if a signing call leaves no `.sig`.
+`cargo xtask verify-signature <file> [--public-key <path>]` checks a result.
+Set `UPDATER_PUBLIC_KEY` to a throwaway public key for dry runs of
+`release-sign.sh`
 
-No `tauri-plugin-updater` dependency and no `createUpdaterArtifacts` bundler
-step are used - signing and manifest generation drive the `tauri signer` CLI
-and `xtask` directly
+Signing and manifest generation are entirely `xtask` (`sign_artifacts.rs`,
+`minisign_sign.rs`, `updater_manifest.rs`); there is no updater plugin and no
+bundler-generated updater artifact
+
+rpm packages are signed with this same updater key (a detached `.sig` the
+in-app updater verifies), not with an rpm GPG key. Fedora 45 enforces rpm
+signatures on `dnf install ./file.rpm`, so release notes keep the
+`--nogpgcheck` guidance until an rpm GPG key is provisioned for the
+`release-signing` environment (`BACKLOG.md`)
 
 Residual risk: `release:sign` signs whatever the build jobs produced, so a
 compromised build host can still get a tampered installer signed. Scoping

@@ -183,6 +183,38 @@ impl RetentionJob {
     }
 }
 
+/// Event log retention: events older than `max_age` go first, then the
+/// oldest beyond the newest `max_rows`. Separate from [`RetentionJob`]
+/// because the event log is bounded by row count rather than the database
+/// size cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventsRetention {
+    pub max_age: time::Duration,
+    pub max_rows: u64,
+}
+
+impl Default for EventsRetention {
+    fn default() -> Self {
+        Self {
+            max_age: time::Duration::days(90),
+            max_rows: 50_000,
+        }
+    }
+}
+
+impl EventsRetention {
+    /// Prunes once against `now` (a parameter so tests can use synthetic
+    /// time).
+    pub async fn run_once(
+        &self,
+        repo: &crate::repos::events::EventsRepo,
+        now: Timestamp,
+    ) -> Result<crate::repos::events::EventsPruneStats, StoreError> {
+        repo.prune(to_unix_ms(now - self.max_age), self.max_rows)
+            .await
+    }
+}
+
 fn std_to_time_duration(d: std::time::Duration) -> time::Duration {
     time::Duration::try_from(d).unwrap_or(time::Duration::MAX)
 }
@@ -294,6 +326,38 @@ mod tests {
             })
             .await
             .expect("insert rollup row");
+    }
+
+    #[tokio::test]
+    async fn events_retention_defaults_and_prunes_by_age() {
+        use crate::repos::events::{EventCriticality, NewEvent};
+
+        let policy = EventsRetention::default();
+        assert_eq!(policy.max_age, time::Duration::days(90));
+        assert_eq!(policy.max_rows, 50_000);
+
+        let store = crate::test_support::open_test_store().await;
+        let now = uplink_core::time::now();
+        for age in [time::Duration::days(91), time::Duration::days(1)] {
+            store
+                .events()
+                .insert(NewEvent {
+                    ts_unix_ms: crate::timeutil::to_unix_ms(now - age),
+                    kind: "install_added".into(),
+                    criticality: EventCriticality::Event,
+                    title: "t".into(),
+                    summary: "s".into(),
+                    details: None,
+                    source_ref: None,
+                    dedup_key: None,
+                })
+                .await
+                .expect("insert");
+        }
+        let stats = policy.run_once(&store.events(), now).await.expect("prune");
+        assert_eq!(stats.aged_out, 1);
+        assert_eq!(stats.over_cap, 0);
+        assert_eq!(store.events().max_id().expect("max"), 2);
     }
 
     #[tokio::test]

@@ -8,8 +8,6 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ts-export")]
-use ts_rs::TS;
 use uplink_core::tier::PermissionTier;
 
 use crate::pillar::{PillarCommand, PillarTopic};
@@ -41,16 +39,12 @@ pub const MAX_LINK_SPEED_OVERRIDES: usize = 256;
 pub const MAX_INTERFACE_ID_LEN: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub enum Command {
     Read(ReadCommand),
     Configure(ConfigureCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub enum ReadCommand {
     /// Latest [`ResourceSnapshot`].
     Snapshot,
@@ -70,15 +64,11 @@ pub enum ReadCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub enum ConfigureCommand {
     SetSettings(ResourceSettings),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub enum Response {
     Snapshot(Box<ResourceSnapshot>),
     Series(Vec<SeriesDescriptor>),
@@ -89,8 +79,6 @@ pub enum Response {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub enum Topic {
     /// Periodic snapshot pushes (first push is immediate).
     Snapshot {
@@ -112,8 +100,6 @@ const fn default_include_processes() -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub enum Event {
     Snapshot(Box<ResourceSnapshot>),
 }
@@ -121,8 +107,6 @@ pub enum Event {
 /// Stable metric identifiers. [`SeriesKey::series_name`] maps these to the
 /// `series_metadata.series_name` strings used by `uplink-store`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub enum ResourceMetric {
     CpuTotalPct,
     CpuCorePct,
@@ -207,8 +191,6 @@ impl ResourceMetric {
 /// One series: a metric plus an optional instance (core index, disk name,
 /// interface name, GPU index, sensor label).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct SeriesKey {
     pub metric: ResourceMetric,
     pub instance: Option<String>,
@@ -230,24 +212,18 @@ impl SeriesKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct SeriesDescriptor {
     pub key: SeriesKey,
     pub unit: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct SeriesHistory {
     pub key: SeriesKey,
     pub points: Vec<SeriesPoint>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub enum ProcessSort {
     Cpu,
     Memory,
@@ -258,8 +234,6 @@ pub enum ProcessSort {
 /// Which metric groups the active sampler can produce. `false` means the
 /// group is absent (hardware, OS or privilege) - never an error.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 #[serde(default)]
 pub struct ResourceCapabilities {
     pub cpu_frequency_available: bool,
@@ -282,8 +256,6 @@ pub struct ResourceCapabilities {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct ResourceSnapshot {
     pub ts_unix_ms: UnixMs,
     pub cpu: CpuStats,
@@ -299,8 +271,6 @@ pub struct ResourceSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct CpuStats {
     pub total_pct: f64,
     pub per_core_pct: Vec<f64>,
@@ -308,8 +278,6 @@ pub struct CpuStats {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct MemoryStats {
     pub total_bytes: u64,
     pub used_bytes: u64,
@@ -319,8 +287,6 @@ pub struct MemoryStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct DiskStats {
     pub name: String,
     pub mount_point: Option<String>,
@@ -342,20 +308,16 @@ pub struct DiskStats {
     /// `rmp_serde::to_vec_named`, so structs are field-name-keyed maps and a
     /// missing key is simply absent).
     #[serde(default)]
-    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
     pub busy_pct: Option<f64>,
     /// Whether this is the system disk: the `%SystemDrive%` volume on
     /// Windows, the disk mounted at `/` on Linux. At most one disk per
     /// snapshot carries `true`. Appended with `#[serde(default)]` like
     /// `busy_pct`, so an older payload decodes as `false`.
     #[serde(default)]
-    #[cfg_attr(feature = "ts-export", ts(as = "Option<bool>", optional))]
     pub is_system: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub enum SmartHealth {
     Passed,
     Failing,
@@ -363,8 +325,6 @@ pub enum SmartHealth {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct InterfaceStats {
     /// Interface id: the Windows interface alias (e.g. `Ethernet`) or the
     /// Linux kernel name (e.g. `eth0`). Both are stable across reboots, so
@@ -380,17 +340,14 @@ pub struct InterfaceStats {
     /// This and the fields below are appended with `#[serde(default)]` so a
     /// payload from an agent that predates them still decodes.
     #[serde(default)]
-    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
     pub link_speed_bps: Option<u64>,
     /// Whether this interface carries the default route (IPv4, lowest metric
     /// wins; IPv6 default route as the fallback). At most one per snapshot.
     #[serde(default)]
-    #[cfg_attr(feature = "ts-export", ts(as = "Option<bool>", optional))]
     pub is_primary: bool,
     /// The speed utilisation is measured against, and where it came from.
     /// `None` only from an agent that predates this field.
     #[serde(default)]
-    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
     pub effective_link_speed: Option<EffectiveLinkSpeed>,
 }
 
@@ -412,8 +369,6 @@ impl InterfaceStats {
 
 /// Where [`EffectiveLinkSpeed::bps`] came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub enum LinkSpeedSource {
     /// A [`ResourceSettings::link_speed_overrides`] entry.
     Override,
@@ -425,8 +380,6 @@ pub enum LinkSpeedSource {
 
 /// The link speed an interface's utilisation is measured against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct EffectiveLinkSpeed {
     /// Bits per second, never `0`.
     pub bps: u64,
@@ -458,8 +411,6 @@ impl EffectiveLinkSpeed {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct GpuStats {
     pub index: u32,
     pub name: String,
@@ -470,8 +421,6 @@ pub struct GpuStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct ProcessStats {
     pub pid: u32,
     pub start_time_ticks: u64,
@@ -489,16 +438,12 @@ pub struct ProcessStats {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct SystemStats {
     pub uptime_secs: u64,
     pub load_average: Option<LoadAverage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct LoadAverage {
     pub one: f64,
     pub five: f64,
@@ -507,8 +452,6 @@ pub struct LoadAverage {
 
 /// Linux PSI `some avg10` values (percent).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct PressureStats {
     pub cpu_some_avg10: f64,
     pub memory_some_avg10: f64,
@@ -516,16 +459,12 @@ pub struct PressureStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 pub struct TemperatureReading {
     pub label: String,
     pub celsius: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
-#[cfg_attr(feature = "ts-export", ts(export, export_to = "resources/"))]
 #[serde(default)]
 pub struct ResourceSettings {
     pub sample_interval_ms: u32,
@@ -541,10 +480,6 @@ pub struct ResourceSettings {
     /// interface returns. Checked by [`ResourceSettings::validate`].
     /// Appended; the struct-level `#[serde(default)]` decodes settings saved
     /// before it existed as "no overrides".
-    #[cfg_attr(
-        feature = "ts-export",
-        ts(as = "Option<BTreeMap<String, u64>>", optional)
-    )]
     pub link_speed_overrides: BTreeMap<String, u64>,
 }
 
