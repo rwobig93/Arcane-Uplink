@@ -10,8 +10,9 @@ Format: `path - what lives here / when to look here`.
 - `.claude/memories/repo/library-gotchas.md` - hard-won third-party library traps (iced 0.14, wgpu, Windows GPU/PDH APIs, trippy, systemd/dpkg/rpm, Docker systemd), each confirmed against the installed version.
 - `.claude/memories/repo/driving-the-app.md` - ordered steps to launch and observe the iced app (non-elevated console agent, debug vs release trust, window capture method, log/config locations, renderer env vars).
 - `.claude/memories/repo/build-notes.md` - build/test traps on this Windows clone (rustc crash under parallel `cargo test`, Cargo.lock pins, CRLF fmt noise, Linux checks via docker, packaging tool versions, classifier limits).
-- `.gitlab-ci.yml` + `.gitlab/ci/` - GitLab CI (modular `include:local`): `templates.yml` (runner tags `general` docker / `windows` shell), `image.yml` (ui-build CI image: iced system dev packages plus packaging tools; MR pipelines use `ui-build-mr`), `checks.yml` (lint/test both OSes, version check, privileged dind suites), `commits.yml` (Conventional Commits MR gate), `build.yml`, `release.yml` + `release-pipeline.yml` (every merge to `main`: child pipeline behind `resource_group: release` - version, builds, sign, manifest, publish, `glab release create`). Offline validator `scripts/ci/check-gitlab-ci.py`.
+- `.gitlab-ci.yml` + `.gitlab/ci/` - GitLab CI (modular `include:local`): `templates.yml` (runner tags `general` docker / `windows` shell), `image.yml` (ui-build CI image: iced system dev packages plus packaging tools; MR pipelines use `ui-build-mr`), `checks.yml` (lint/test both OSes, version check, privileged dind suites run locally via `cargo xtask verify --full`), `commits.yml` (Conventional Commits MR gate), `build.yml`, `release.yml` + `release-pipeline.yml` (every merge to `main`: child pipeline behind `resource_group: release` - version, builds, sign, manifest, publish, `glab release create`). Offline validator `scripts/ci/check-gitlab-ci.py`.
 - `scripts/ci/` - CI job logic (`*.sh` Linux, `*.ps1` Windows PowerShell 5.1): build, release steps, `Assert-WindowsRunner.ps1`, `Enter-WindowsCi.ps1` (forces LF checkout on the Windows runner), `nsis-3.13.sha256` (per-file NSIS toolset manifest `Build-Windows.ps1` verifies; regenerate with `-Action WriteNsisManifest`).
+- `scripts/ci/linux-runtime/` - Linux tray/notification/device runtime harness (Docker).
 - `xtask/src/version.rs` - `cargo xtask version current|next|write|check|lint` (Conventional Commits bump since latest `v*` tag; exit 3 = nothing to release); wrappers `scripts/version.{ps1,sh}`. `xtask/src/{sign_artifacts,minisign_sign,updater_manifest}.rs` - in-process minisign signing of installers and `latest.json`; `xtask/src/notices.rs` - `cargo xtask notices` generates `THIRD_PARTY_NOTICES` (also run by `cargo xtask lint`).
 - `assets/geoip/` - runtime location for downloaded mmdb files (never committed).
 - `cargo xtask checkpoint-db <path>` - WAL checkpoint helper used by the perf harness so row counts and file growth are readable.
@@ -58,6 +59,7 @@ Format: `path - what lives here / when to look here`.
 - `docker/ui-build/` - Linux image (iced system dev packages, cargo-packager, cargo-generate-rpm, AppImage tools, cargo-deny) for `cargo xtask docker-cargo-ui` and as the CI image.
 - `docs/user/` - end-user guide (index `README.md`; install, first run, screens, events, alerts, settings, updates, privacy, troubleshooting, FAQ); About > Documentation links to `docs/user/README.md`; screenshots in `docs/user/images/`.
 - `docs/architecture/contracts.md` - authoritative file ownership, frozen shared contracts, append-only rules for parallel work.
+- `docs/development/ui-text-style.md` - UI wording guide.
 - `docs/pawnio-licensing.md` - PawnIO licensing boundary (separate driver, user-downloaded LGPL modules, IOCTL-only).
 - `docs/performance/budget-verification.md` - 4-4 results table, machine state, diagnoses.
 - `docs/security/privilege-boundary-review.md` - privilege boundary review findings (severity, file:line, fix), item 4-3.
@@ -69,6 +71,7 @@ Format: `path - what lives here / when to look here`.
 - `packaging/windows/` - NSIS template `installer.nsi` (cargo-packager default plus `Arcane Uplink:` blocks), install/uninstall PowerShell (`scripts/`), `README.md` with known follow-ups.
 - `rust-toolchain.toml`, `.rustfmt.toml`, `.clippy.toml`, `deny.toml` - shared Rust toolchain/lint/licence config.
 - `scripts/` - thin ps1/sh wrappers over xtask plus geoip update scripts.
+- `scripts/docs/` - user-guide screenshot capture.
 - `scripts/perf/` - performance harnesses (`Measure-AgentPerf.ps1`, `Measure-AgentThreadCpu.ps1`, `Measure-WidgetPerf.ps1` by-difference widget cost on the single `uplink-ui` process, `.sh` equivalents); JSON results land in gitignored `target/perf/results/`; Pester specs in `tests/`. `Measure-UiPerf.ps1` (visible/hidden UI CPU and RSS) and `Measure-FramePacing.ps1` (redraw pacing via the in-app probe `crates/uplink-app/src/platform/frame_probe.rs`, `UPLINK_FRAME_PROBE=<path>`).
 - `spikes/` - standalone throwaway spikes (win-etw-net, linux-ebpf-net, iced-ui, iced-glass, iced-tray), not workspace members.
 - `spikes/iced-ui/` - iced 0.14 UI spike (shared neon theme/anim/mock lib, `main_menu`, `settings`, `widget_full` bins); README has run steps and findings.
@@ -77,15 +80,27 @@ Format: `path - what lives here / when to look here`.
 - `THIRD_PARTY_NOTICES` - generated by `cargo xtask notices`; shipped next to `LICENSE` by the installers, linked from About.
 - `crates/uplink-host/` - framework-agnostic desktop host: `ipc/` (agent client, pillar router, degraded fallback, tier checks), `startup.rs`, `tray_settings.rs` (`tray.json`), `hostlog.rs` (`uplink-ui.log`), `update_exit.rs`, `widgets/` (manager, `widgets.json`, scope, feed hub, desktop layer), `geolocation/`, `paths.rs`, `events.rs` (`HostEvents` seam, append-only `HostEvent`).
 - `crates/uplink-app/` - the iced desktop app (package `uplink-app`, binary `uplink-ui`); `build.rs`, `resources/` (icon, Windows manifest), `tests/`, `[package.metadata.packager]` for cargo-packager.
+- `crates/uplink-app/src/client/` - shared pillar client (request/stream/failure mapping).
 - `crates/uplink-app/src/shell/` - app shell: `app.rs` (update/view/subscriptions), `startup.rs` (visibility, close-to-tray, `--route`), `chrome.rs` (window/title bar), `sidebar.rs`, `degraded.rs`.
+- `crates/uplink-app/src/shell/events_feed.rs` - unread events feed for tray badge and notifications.
+- `crates/uplink-app/src/shell/popup.rs` - themed popup windows (tray menu).
 - `crates/uplink-app/src/features/<route>/` - one directory per screen (overview, resources, installs, network, reachability, alerts, events, widgets, settings incl. `appearance/`, about, updates); `features/mod.rs` holds `Route` and `FeatureMessage`.
 - `crates/uplink-app/src/kit/` - shared components: table (`table/`), charts (`chart/`), gauge, bar, sparkline, heatgrid, range picker, modal, tabs, toast, combobox, title bar, `form.rs`, `icon.rs`, `export.rs`; examples `kit_gallery`, `chart_gallery`, `table_bench` in `crates/uplink-app/examples/`.
+- `crates/uplink-app/src/kit/focus_button.rs` - focusable button wrapper (Tab stops).
+- `crates/uplink-app/src/kit/focus_reveal.rs` - scroll the focused field into view in modals.
+- `crates/uplink-app/src/kit/context_menu.rs` - right-click menus (widgets, tray popup).
+- `crates/uplink-app/src/kit/form_draft.rs` - form draft/save state.
 - `crates/uplink-app/src/{theme,motion,config}/` - palette/fonts/theme runtime, animation clock (`Animated*`), `ui.json` config handle.
+- `crates/uplink-app/src/motion/pace.rs` - per-window animation frame pacing.
+- `crates/uplink-app/src/copy.rs` - shared UI phrases.
 - `crates/uplink-app/src/effects/` - ambient scene host plus `scenes/` (glass, code rain, grid, bubbles, runes); `UPLINK_EFFECTS_SCENE`/`UPLINK_EFFECTS_TIER` diagnostics.
 - `crates/uplink-app/src/platform/` - tray, notifications, single instance, autostart, renderer selection, icon, UI-thread bridge.
+- `crates/uplink-app/src/platform/frame_probe.rs` - frame timing probe.
+- `crates/uplink-app/src/platform/reveal.rs` - "Open directory" (explorer /select).
 - `crates/uplink-app/src/widgets/` and `format/` - widget windows and bodies; rate/unit/time/quiet-hours/export formatters.
 - `crates/uplink-app/assets/` - `themes/`, `fonts/`, `icons/`, `map/`; every non-theme file must be claimed in `features/about/attribution.rs`.
-- `crates/uplink-agent/src/events/` - events pillar: `hub`, `sink`, `routing`, `service`, `adapters` (+ `adapters_updates`).
+- `crates/uplink-agent/src/events/` - events pillar: `hub`, `sink`, `routing`, `service`, `adapters` (+ `adapters_updates`), `names` (event names), `throughput` (throughput watch).
+- `crates/uplink-agent/src/http_clients.rs` - shared HTTPS clients.
 - `crates/uplink-proto/src/{events,host_changes}.rs` - events and host-change wire types.
 - `crates/uplink-store/{migrations/0008_events.sql,src/repos/{events,device_baseline}.rs}` - events table and device baseline repos; `crates/uplink-agent/src/runtime/persistence/device_baseline.rs` is the agent adapter.
 - `crates/uplink-collectors/src/host_changes/` - device and system-file change detection (`common/`, `windows/`, `linux/`, `watch/`); frozen files listed in `docs/architecture/contracts.md`.
@@ -95,3 +110,4 @@ Format: `path - what lives here / when to look here`.
 - `temp/human-review/upstream-watch.md` - work blocked on an upstream change (what we need, project/link, action when it lands); human audience.
 - `temp/deferred/` - one file per deliberately deferred item (`<short-title>.md`: context, why deferred, what un-defers it); agent audience.
 - `xtask/` - `cargo xtask` entry for build/test/lint/dev/license/notices/checksums/agent/agent-install/docker-cargo/docker-cargo-ui/smoke/test-network-linux/test-installs-linux/test-reachability-netns/build-ebpf/version/sign-artifacts/verify-signature/updater-manifest; `build --release` packages via `scripts/ci/Build-Windows.ps1` or `packaging/linux/build-packages.sh`.
+- `xtask/src/verify.rs` - `cargo xtask verify` full check sweep.
