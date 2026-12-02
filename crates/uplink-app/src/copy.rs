@@ -1,0 +1,184 @@
+//! Wording that more than one screen shows.
+//!
+//! Single-use text stays next to its view. Add a phrase here once two or more
+//! features need it, so the same concept always reads the same way. See
+//! `docs/development/ui-text-style.md`.
+
+use uplink_proto::events::{Criticality, EventKind, HardwareClass};
+use uplink_proto::reachability::ReachabilityEventKind;
+
+/// Shown for a connection-dependent screen when the service is unreachable.
+pub const SERVICE_NEEDED_ACTION: &str = "Start the service and reopen this page.";
+
+/// Button label for taking the current position from the operating system.
+pub const USE_CURRENT_LOCATION: &str = "Use my current location";
+
+/// Name of the rendering backend setting.
+pub const GRAPHICS_MODE: &str = "Graphics mode";
+
+/// Message when the app has no connection to the service.
+pub const NOT_CONNECTED: &str =
+    "Not connected to the Arcane Uplink service. Start it and try again.";
+
+/// Message when the service refuses a change for lack of permission.
+pub const PERMISSION_DENIED: &str =
+    "You do not have permission to do this. Run Arcane Uplink as administrator and try again.";
+
+/// Title for an empty or error state on a screen that needs the service.
+pub fn service_needed(feature: &str) -> String {
+    format!("{feature} need the Arcane Uplink service")
+}
+
+/// Message when the connected service does not offer a feature.
+pub fn feature_unsupported(feature: &str) -> String {
+    format!("This version of the service does not provide {feature}. Update the service.")
+}
+
+/// Display names for the event importance levels. Stored and wire values keep
+/// their `Log`, `Event` and `Alert` names.
+pub struct CriticalityLabels;
+
+impl CriticalityLabels {
+    pub const ALL: [Criticality; 3] = [Criticality::Log, Criticality::Event, Criticality::Alert];
+
+    pub fn name(criticality: Criticality) -> &'static str {
+        match criticality {
+            Criticality::Log => "Log only",
+            Criticality::Event => "Notify",
+            Criticality::Alert => "Alert",
+        }
+    }
+
+    pub fn help(criticality: Criticality) -> &'static str {
+        match criticality {
+            Criticality::Log => "Saved in the log only.",
+            Criticality::Event => "Saved, counted as unread and shown as a desktop notification.",
+            Criticality::Alert => {
+                "Saved, counted as unread and sent to your notification channels."
+            }
+        }
+    }
+}
+
+/// Readable name of a reachability event, used by alert rules and incident tables.
+pub fn reachability_event_label(kind: ReachabilityEventKind) -> &'static str {
+    match kind {
+        ReachabilityEventKind::EndpointDown => "Target went down",
+        ReachabilityEventKind::EndpointRecovered => "Target recovered",
+        ReachabilityEventKind::HighLatency => "High latency",
+        ReachabilityEventKind::PacketLoss => "Packet loss",
+        ReachabilityEventKind::PathChanged => "Route changed",
+        ReachabilityEventKind::HopFailure => "A hop on the route failed",
+        ReachabilityEventKind::HopsSilentDestinationReachable => {
+            "Route hops silent but target reachable"
+        }
+    }
+}
+
+/// Readable name of an event kind, used by the log, filters and detail view.
+pub fn event_kind_label(kind: &EventKind) -> String {
+    match kind {
+        EventKind::NetworkFirstSeen => "New app on the network".into(),
+        EventKind::InstallAdded => "Program installed".into(),
+        EventKind::InstallUpdated => "Program updated".into(),
+        EventKind::InstallRemoved => "Program removed".into(),
+        EventKind::InstallFailed => "Install failed".into(),
+        EventKind::AgentUpdateAvailable => "Arcane Uplink update available".into(),
+        EventKind::AgentVersionChanged => "Arcane Uplink updated".into(),
+        EventKind::SystemFileChanged => "System file changed".into(),
+        EventKind::DeviceAdded => "Device connected".into(),
+        EventKind::DeviceRemoved => "Device disconnected".into(),
+        EventKind::HardwareChanged(class) => {
+            format!("Hardware changed: {}", hardware_class_label(*class))
+        }
+        EventKind::ReachabilityIncident => "Target unreachable".into(),
+        EventKind::AlertFired => "Alert raised".into(),
+        EventKind::Other(id) => id.clone(),
+    }
+}
+
+fn hardware_class_label(class: HardwareClass) -> &'static str {
+    match class {
+        HardwareClass::Gpu => "GPU",
+        HardwareClass::Disk => "disk",
+        HardwareClass::Nic => "network adapter",
+        HardwareClass::Monitor => "monitor",
+        HardwareClass::Ram => "memory",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REACHABILITY_KINDS: [ReachabilityEventKind; 7] = [
+        ReachabilityEventKind::EndpointDown,
+        ReachabilityEventKind::EndpointRecovered,
+        ReachabilityEventKind::HighLatency,
+        ReachabilityEventKind::PacketLoss,
+        ReachabilityEventKind::PathChanged,
+        ReachabilityEventKind::HopFailure,
+        ReachabilityEventKind::HopsSilentDestinationReachable,
+    ];
+
+    fn event_kinds() -> Vec<EventKind> {
+        vec![
+            EventKind::NetworkFirstSeen,
+            EventKind::InstallAdded,
+            EventKind::InstallUpdated,
+            EventKind::InstallRemoved,
+            EventKind::InstallFailed,
+            EventKind::AgentUpdateAvailable,
+            EventKind::AgentVersionChanged,
+            EventKind::SystemFileChanged,
+            EventKind::DeviceAdded,
+            EventKind::DeviceRemoved,
+            EventKind::HardwareChanged(HardwareClass::Gpu),
+            EventKind::ReachabilityIncident,
+            EventKind::AlertFired,
+        ]
+    }
+
+    fn is_debug_name(label: &str) -> bool {
+        !label.contains(' ') && label.chars().skip(1).any(|c| c.is_uppercase())
+    }
+
+    #[test]
+    fn reachability_labels_are_not_debug_names() {
+        for kind in REACHABILITY_KINDS {
+            let label = reachability_event_label(kind);
+            assert!(!is_debug_name(label), "{label}");
+            assert_ne!(label, format!("{kind:?}"));
+        }
+    }
+
+    #[test]
+    fn event_kind_labels_are_not_debug_names_or_ids() {
+        for kind in event_kinds() {
+            let label = event_kind_label(&kind);
+            assert!(!is_debug_name(&label), "{label}");
+            assert!(!label.contains('_'), "{label}");
+            assert!(!label.contains(&format!("{kind:?}")), "{label}");
+        }
+    }
+
+    #[test]
+    fn criticality_names_use_the_decided_levels() {
+        let names: Vec<_> = CriticalityLabels::ALL
+            .into_iter()
+            .map(CriticalityLabels::name)
+            .collect();
+        assert_eq!(names, ["Log only", "Notify", "Alert"]);
+        for c in CriticalityLabels::ALL {
+            assert!(!CriticalityLabels::help(c).is_empty());
+        }
+    }
+
+    #[test]
+    fn service_needed_names_the_feature() {
+        assert_eq!(
+            service_needed("Events"),
+            "Events need the Arcane Uplink service"
+        );
+    }
+}

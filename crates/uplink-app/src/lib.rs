@@ -1,6 +1,7 @@
 //! Native iced desktop UI for Arcane Uplink.
 
 pub mod config;
+pub mod copy;
 pub mod effects;
 pub mod features;
 pub mod format;

@@ -155,6 +155,10 @@ More one-command-per-repeatable-process entries:
 location at a scratch directory instead of the real per-user or per-machine
 one - what `cargo xtask smoke` uses internally.
 
+## UI text
+
+Text that users read follows [docs/development/ui-text-style.md](docs/development/ui-text-style.md); shared phrases live in `crates/uplink-app/src/copy.rs`.
+
 ## Toolchain versions
 
 - Rust: pinned via `rust-toolchain.toml` (matches the CI/dev machine's
