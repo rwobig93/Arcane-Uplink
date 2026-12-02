@@ -140,7 +140,9 @@ impl<'a, M: Clone + 'a> Tabs<'a, M> {
                 text(item.label.clone())
                     .size(14)
                     .width(Length::Fill)
+                    .height(Length::Fill)
                     .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
                     .color(color),
             )
             .width(self.tab_width)

@@ -64,16 +64,22 @@ pub struct State {
 }
 
 impl State {
-    /// Rate-limits and raises `toast`.
-    pub fn notify(&mut self, toast: &Toast, now: Instant) {
+    /// Rate-limits and raises `toast`; does nothing, not even consuming the limiter, when
+    /// system notifications are off.
+    pub fn notify(&mut self, toast: &Toast, now: Instant, enabled: bool) {
+        if !enabled {
+            return;
+        }
         if self.limiter.admit(now) == Admission::Show {
             raise(toast);
         }
     }
 
-    fn flush_summary(&mut self, now: Instant) {
+    fn flush_summary(&mut self, now: Instant, enabled: bool) {
         if let Some(count) = self.limiter.take_summary(now) {
-            raise(&Toast::summary(count));
+            if enabled {
+                raise(&Toast::summary(count));
+            }
         }
     }
 }
@@ -152,7 +158,8 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
                 on_pillar_data(&event.data, ctx);
             } else if ctx.notifications.event_toasts.owns(event.subscription) {
                 if let Some(toast) = EventToasts::toast_for(&event.data) {
-                    ctx.notifications.notify(&toast, Instant::now());
+                    let enabled = ctx.ui.system_notifications;
+                    ctx.notifications.notify(&toast, Instant::now(), enabled);
                 }
             }
             Task::none()
@@ -164,7 +171,8 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
         }
         Message::Tick(now) => {
             subscribe(ctx);
-            ctx.notifications.flush_summary(now);
+            let enabled = ctx.ui.system_notifications;
+            ctx.notifications.flush_summary(now, enabled);
             Task::none()
         }
     }
@@ -172,8 +180,9 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
 
 fn on_pillar_data(data: &Value, ctx: &mut AppCtx) {
     if let Some(notification) = parse_notification(data) {
+        let enabled = ctx.ui.system_notifications;
         ctx.notifications
-            .notify(&Toast::alert(&notification), Instant::now());
+            .notify(&Toast::alert(&notification), Instant::now(), enabled);
     }
 }
 
@@ -185,6 +194,18 @@ fn activation_route(target: Option<Route>, click_target: ClickTarget, current: R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_notifications_do_not_consume_the_limiter() {
+        let mut state = State::default();
+        let now = Instant::now();
+        let toast = Toast::summary(1);
+        for _ in 0..(limiter::BURST_LIMIT * 2) {
+            state.notify(&toast, now, false);
+        }
+        assert!(!state.limiter.has_pending());
+        assert_eq!(state.limiter.admit(now), Admission::Show);
+    }
 
     #[test]
     fn activation_without_a_target_follows_the_click_target() {

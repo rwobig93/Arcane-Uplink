@@ -81,6 +81,8 @@ pub struct UiConfig {
     pub home_location: Option<HomeLocation>,
     /// The user dismissed the "no home location" prompt.
     pub home_banner_ignored: bool,
+    /// Raise OS desktop notifications for alerts and events.
+    pub system_notifications: bool,
 }
 
 impl Default for UiConfig {
@@ -99,6 +101,7 @@ impl Default for UiConfig {
             tray_visible_confirmed: false,
             home_location: None,
             home_banner_ignored: false,
+            system_notifications: true,
         }
     }
 }

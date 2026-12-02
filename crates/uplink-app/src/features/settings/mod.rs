@@ -27,7 +27,7 @@ use iced::{Element, Length, Subscription, Task};
 use uplink_proto::client::ConnectionStatus;
 
 use self::client::SettingsClient;
-use self::form::{action, hint, panel, scroll_page};
+use self::form::{action, hint, panel, scroll_page, switch};
 use crate::features::{updates, Route};
 use crate::kit::tabs::{TabItem, Tabs, TabsState};
 use crate::motion::frames;
@@ -48,7 +48,7 @@ pub enum Tab {
     Network,
     Notifications,
     Agent,
-    Startup,
+    Os,
     Updates,
 }
 
@@ -62,7 +62,7 @@ impl Tab {
         Tab::Network,
         Tab::Notifications,
         Tab::Agent,
-        Tab::Startup,
+        Tab::Os,
         Tab::Updates,
     ];
 
@@ -76,7 +76,7 @@ impl Tab {
             Tab::Network => "Network",
             Tab::Notifications => "Notifications",
             Tab::Agent => "Agent",
-            Tab::Startup => "Startup and tray",
+            Tab::Os => "OS",
             Tab::Updates => "Updates",
         }
     }
@@ -115,6 +115,7 @@ pub enum Message {
     LocalApi(local_api::Message),
     Startup(startup::Message),
     OpenAlerts,
+    SystemNotifications(bool),
 }
 
 impl State {
@@ -179,6 +180,9 @@ impl State {
             }
             Message::Startup(m) => self.startup.update(m, ctx),
             Message::OpenAlerts => ctx.navigate(Route::Alerts),
+            Message::SystemNotifications(enabled) => {
+                ctx.update_config(|c| c.system_notifications = enabled)
+            }
         }
         Task::none()
     }
@@ -192,7 +196,7 @@ impl State {
                 self.hardware.load(&self.client).map(Message::Hardware),
             ]),
             Tab::Agent => self.local_api.load(&self.client).map(Message::LocalApi),
-            Tab::Startup => {
+            Tab::Os => {
                 self.startup.refresh(ctx);
                 Task::none()
             }
@@ -238,7 +242,7 @@ impl State {
                 .spacing(16),
                 p,
             ),
-            Tab::Startup => self.startup.view(ctx).map(Message::Startup),
+            Tab::Os => self.startup.view(ctx).map(Message::Startup),
             Tab::Updates => scroll_page(
                 updates
                     .section_view(ctx)
@@ -277,7 +281,25 @@ fn entered(key: &(bool, bool)) -> impl Stream<Item = Message> + use<> {
 
 fn notifications_view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
-    panel(
+    let system = panel(
+        "System notifications",
+        column![
+            switch(
+                "Show system notifications",
+                ctx.config.system_notifications,
+                Some(Message::SystemNotifications),
+                p,
+            ),
+            hint(
+                "Desktop notifications for alerts and events. The unread badge and in-app \
+                 messages are not affected.",
+                p,
+            ),
+        ]
+        .spacing(10),
+        p,
+    );
+    let channels = panel(
         "Notification channels",
         column![
             hint(
@@ -294,7 +316,8 @@ fn notifications_view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
         ]
         .spacing(10),
         p,
-    )
+    );
+    column![system, channels].spacing(16).into()
 }
 
 #[cfg(test)]
@@ -316,6 +339,22 @@ mod tests {
         seen.dedup();
         assert_eq!(seen.len(), 10);
         assert_eq!(Tab::ALL[0], Tab::Appearance);
+    }
+
+    #[test]
+    fn the_os_tab_is_labelled_and_listed() {
+        assert_eq!(Tab::Os.label(), "OS");
+        assert!(Tab::ALL.contains(&Tab::Os));
+    }
+
+    #[test]
+    fn system_notifications_switch_writes_its_field() {
+        let (rt, mut ctx, mut state) = fixture();
+        let _guard = rt.enter();
+        let _ = state.update(Message::SystemNotifications(false), &mut ctx);
+        assert!(!ctx.ui.system_notifications);
+        let _ = state.update(Message::SystemNotifications(true), &mut ctx);
+        assert!(ctx.ui.system_notifications);
     }
 
     #[test]

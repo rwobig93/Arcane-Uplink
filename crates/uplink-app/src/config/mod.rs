@@ -164,6 +164,7 @@ mod tests {
             theme_id: "midnight".into(),
             title_bar: TitleBar::System,
             overview_disk: Some("C:\\".into()),
+            system_notifications: false,
             home_location: Some(HomeLocation {
                 lat: 1.5,
                 lon: -2.5,
@@ -182,6 +183,7 @@ mod tests {
         let loaded = ConfigStore::new(path).load();
         assert_eq!(loaded.theme_id, "x");
         assert_eq!(loaded.title_bar, TitleBar::Themed);
+        assert!(loaded.system_notifications);
     }
 
     #[test]

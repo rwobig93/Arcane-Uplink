@@ -1,4 +1,4 @@
-//! Startup and tray tab: launch at login, close to tray, the tray and notification click
+//! OS tab: launch at login, close to tray, the tray and notification click
 //! target, and clearing saved preferences.
 
 use std::path::{Path, PathBuf};
