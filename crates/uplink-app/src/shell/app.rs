@@ -396,8 +396,6 @@ impl App {
                     }
                 }
             }
-            // The feed hub's own broadcast already reaches widget windows.
-            HostEvent::WidgetFeed(_) => {}
             HostEvent::ExitForUpdate => return self.exit_for_update(),
         }
         Task::none()

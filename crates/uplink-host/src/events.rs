@@ -20,8 +20,6 @@ pub enum HostEvent {
         subscription: u64,
         data: Value,
     },
-    /// Widget feed broadcast (serialised feed payload).
-    WidgetFeed(Value),
     /// The agent started an update install; the app must exit cleanly.
     ExitForUpdate,
 }

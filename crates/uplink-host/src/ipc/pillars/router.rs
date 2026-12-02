@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Serialize;
@@ -16,6 +17,11 @@ use uplink_core::tier::PermissionTier;
 use super::catalog::PillarCatalog;
 use super::{PillarError, PillarMessage, PillarReply};
 use crate::hostlog::host_log;
+
+/// Delay before re-subscribing a stream that ended while still connected;
+/// doubles up to the maximum and resets on the first event.
+const RESUBSCRIBE_MIN_BACKOFF: Duration = Duration::from_millis(250);
+const RESUBSCRIBE_MAX_BACKOFF: Duration = Duration::from_secs(10);
 
 /// Where a call is served; serialised as `"agent"` / `"fallback"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -216,6 +222,7 @@ impl PillarRouter {
             routes: self.routes.clone(),
             connected: self.connected.clone(),
             sink: Box::new(sink),
+            backoff: RESUBSCRIBE_MIN_BACKOFF,
         };
         let registry = Arc::clone(&self.registry);
         // Held across the spawn so the task's own removal cannot run before the insert.
@@ -295,6 +302,17 @@ struct SubscriptionStream {
     routes: Routes,
     connected: watch::Receiver<bool>,
     sink: Box<dyn SubscriptionSink>,
+    backoff: Duration,
+}
+
+/// How a forwarded upstream stream finished.
+enum Forwarded {
+    /// The subscription is over.
+    Closed,
+    /// The connection mode changed; subscribe on the other route.
+    Reroute,
+    /// The upstream ended while the mode stayed the same.
+    Ended,
 }
 
 impl SubscriptionStream {
@@ -303,7 +321,13 @@ impl SubscriptionStream {
             let mode = RouteMode::from_connected(*self.connected.borrow_and_update());
             let route = Arc::clone(self.routes.get(mode));
             let open = match route.subscribe(&self.pillar, self.topic.clone()).await {
-                Ok(RouteSubscription::Stream(events)) => self.forward(events, mode).await,
+                Ok(RouteSubscription::Stream(events)) => {
+                    match self.forward(events, mode).await {
+                        Forwarded::Closed => false,
+                        Forwarded::Reroute => true,
+                        Forwarded::Ended => self.resubscribe_after_end().await,
+                    }
+                }
                 Ok(RouteSubscription::Degraded { reason }) => {
                     self.sink.send(PillarMessage::Degraded { reason })
                         && self.wait_for_switch(mode).await
@@ -320,27 +344,43 @@ impl SubscriptionStream {
         }
     }
 
-    /// `false` when the subscription should end, `true` to re-route.
-    async fn forward(&mut self, mut events: mpsc::Receiver<Value>, mode: RouteMode) -> bool {
+    async fn forward(&mut self, mut events: mpsc::Receiver<Value>, mode: RouteMode) -> Forwarded {
         loop {
             tokio::select! {
                 event = events.recv() => match event {
                     Some(data) => {
+                        self.backoff = RESUBSCRIBE_MIN_BACKOFF;
                         if !self.sink.send(PillarMessage::Event { source: mode, data }) {
-                            return false;
+                            return Forwarded::Closed;
                         }
                     }
-                    None => return self.wait_for_switch(mode).await,
+                    None => return Forwarded::Ended,
                 },
                 changed = self.connected.changed() => {
                     if changed.is_err() {
-                        return false;
+                        return Forwarded::Closed;
                     }
                     if RouteMode::from_connected(*self.connected.borrow_and_update()) != mode {
-                        return true;
+                        return Forwarded::Reroute;
                     }
                 }
             }
+        }
+    }
+
+    /// Tells the sink the stream died, then waits out the backoff (or a mode
+    /// switch) before the caller subscribes again. `false` ends the subscription.
+    async fn resubscribe_after_end(&mut self) -> bool {
+        if !self.sink.send(PillarMessage::Degraded {
+            reason: "subscription stream ended".into(),
+        }) {
+            return false;
+        }
+        let delay = self.backoff;
+        self.backoff = (delay * 2).min(RESUBSCRIBE_MAX_BACKOFF);
+        tokio::select! {
+            () = tokio::time::sleep(delay) => true,
+            changed = self.connected.changed() => changed.is_ok(),
         }
     }
 
@@ -704,7 +744,12 @@ mod tests {
         // Connection closed: the agent stream ends before the status flips.
         agent.stream(0).await;
         agent.streams.lock().unwrap().clear();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            recv(&mut rx).await,
+            PillarMessage::Degraded {
+                reason: "subscription stream ended".into()
+            }
+        );
         assert!(fallback.calls().is_empty());
 
         connected.send_replace(false);
@@ -719,6 +764,52 @@ mod tests {
         agent.stream(0).await;
         assert_eq!(agent.calls(), ["subscribe:installs", "subscribe:installs"]);
         assert_eq!(fallback.calls(), ["subscribe:installs"]);
+    }
+
+    #[tokio::test]
+    async fn streams_ending_while_connected_are_reported_and_resubscribed() {
+        let (router, agent, _fallback, _connected) = router(true);
+        let (sink, mut rx) = sink();
+        router
+            .subscribe("main", "resources", snapshot_topic(1_000), sink)
+            .unwrap();
+
+        agent.stream(0).await;
+        agent.streams.lock().unwrap().clear();
+        assert_eq!(
+            recv(&mut rx).await,
+            PillarMessage::Degraded {
+                reason: "subscription stream ended".into()
+            }
+        );
+
+        agent.stream(0).await.send(json!(7)).await.unwrap();
+        assert_eq!(
+            recv(&mut rx).await,
+            PillarMessage::Event {
+                source: RouteMode::Agent,
+                data: json!(7),
+            }
+        );
+        assert_eq!(agent.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_during_resubscribe_backoff_stops_the_subscription() {
+        let (router, agent, _fallback, _connected) = router(true);
+        let (sink, mut rx) = sink();
+        let id = router
+            .subscribe("main", "resources", snapshot_topic(1_000), sink)
+            .unwrap();
+
+        agent.stream(0).await;
+        agent.streams.lock().unwrap().clear();
+        recv(&mut rx).await;
+        assert!(router.unsubscribe(id));
+
+        tokio::time::sleep(RESUBSCRIBE_MIN_BACKOFF * 2).await;
+        assert_eq!(agent.calls().len(), 1);
+        assert_eq!(router.subscription_count(), 0);
     }
 
     #[tokio::test]
