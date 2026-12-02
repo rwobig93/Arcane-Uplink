@@ -29,13 +29,17 @@
 #
 # The repository is bind-mounted at run time (see run.sh), never copied.
 ARG RUST_VERSION=1.97.1
-ARG DOCKER_MAJOR=29
 
-FROM docker:${DOCKER_MAJOR}-cli AS dockercli
+# docker 29.10.1-cli, index digest resolved 2026-12-01 (re-pin with
+# `docker buildx imagetools inspect docker:<version>-cli`).
+FROM docker:29.10.1-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25 AS dockercli
 
 FROM rust:${RUST_VERSION}
 
 ARG CARGO_DENY_VERSION=0.20.2
+# SHA-256 of cargo-deny-<version>-x86_64-unknown-linux-musl.tar.gz, pinned here
+# rather than read from the .sha256 published next to the download.
+ARG CARGO_DENY_SHA256=9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
 ARG CARGO_PACKAGER_VERSION=0.11.8
 ARG CARGO_GENERATE_RPM_VERSION=0.21.1
 
@@ -106,8 +110,7 @@ RUN set -eu; \
     name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"; \
     base="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}"; \
     curl -fsSL -o "/tmp/${name}.tar.gz" "${base}/${name}.tar.gz"; \
-    expected="$(curl -fsSL "${base}/${name}.tar.gz.sha256" | cut -d' ' -f1)"; \
-    echo "${expected}  /tmp/${name}.tar.gz" | sha256sum -c -; \
+    echo "${CARGO_DENY_SHA256}  /tmp/${name}.tar.gz" | sha256sum -c -; \
     tar -xzf "/tmp/${name}.tar.gz" -C /tmp; \
     install -m755 "/tmp/${name}/cargo-deny" /usr/local/cargo/bin/cargo-deny; \
     rm -rf "/tmp/${name}" "/tmp/${name}.tar.gz"; \

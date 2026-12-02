@@ -61,17 +61,25 @@ ci_release_installers() {
 		"arcane-uplink_${v}_linux_x86_64.AppImage"
 }
 
-# Every file a release publishes for version $1: installers (+ .sha256, .sig),
-# the agent tarball (+ .sha256) and latest.json.
+# The standalone agent tarball for version $1 (not an updater asset).
+ci_release_tarball() {
+	printf '%s\n' "arcane-uplink-agent-${1}-linux-x86_64.tar.gz"
+}
+
+# Every file release:sign signs for version $1: installers and the tarball.
+ci_release_signed() {
+	ci_release_installers "$1"
+	ci_release_tarball "$1"
+}
+
+# Every file a release publishes for version $1: each signed file (+ .sha256,
+# .sig) and latest.json.
 ci_release_files() {
-	local v="$1" installer
-	while IFS= read -r installer; do
-		printf '%s\n' "$installer" "$installer.sha256" "$installer.sig"
-	done < <(ci_release_installers "$v")
-	printf '%s\n' \
-		"arcane-uplink-agent-${v}-linux-x86_64.tar.gz" \
-		"arcane-uplink-agent-${v}-linux-x86_64.tar.gz.sha256" \
-		"latest.json"
+	local v="$1" file
+	while IFS= read -r file; do
+		printf '%s\n' "$file" "$file.sha256" "$file.sig"
+	done < <(ci_release_signed "$v")
+	printf '%s\n' "latest.json"
 }
 
 # Moves exactly one file matching glob $2 (must contain version $3) to $1.

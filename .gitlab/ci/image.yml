@@ -1,5 +1,8 @@
 # CI image for every `general` job: docker/ui-build/ pushed as
-# $CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG. Runs in every MR and main
+# $UI_BUILD_IMAGE - $CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG on main,
+# $CI_REGISTRY_IMAGE/ui-build-mr:$UI_BUILD_TAG in MR pipelines (workflow
+# rules in .gitlab-ci.yml; build-ui-image.sh refuses any other pairing).
+# Runs in every MR and main
 # pipeline and only builds when the tag is missing from the registry (the
 # check takes seconds), so a tag removed by a registry cleanup policy is
 # rebuilt instead of failing every consumer's image pull. Consumers `needs:`

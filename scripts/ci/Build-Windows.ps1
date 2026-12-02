@@ -17,17 +17,31 @@
 	  4. Exactly one target/release/packager/*-setup.exe carrying the version
 	     -> dist/arcane-uplink_<V>_windows_x86_64-setup.exe.
 	  5. `cargo xtask checksums dist` (before release:sign adds the .sig).
-	  6. Fails if the makensis.exe cargo-packager used is older than 3.11
+	  6. Fails if the NSIS toolset makensis ran from no longer matches
+	     scripts/ci/nsis-3.13.sha256, or if makensis is older than 3.11
 	     (CVE-2025-43715: local privilege escalation while the installer runs
 	     as SYSTEM, which the in-app updater does).
 	This job runs repo code (build.rs) on a shared shell host, so it never
-	receives the updater signing key.
+	receives the updater signing key. MR jobs share that host, so the NSIS
+	toolset is verified file by file against the manifest before and after
+	every packaging run and re-provisioned from the pinned archives on any
+	mismatch.
 
 .PARAMETER DistDir
 	Output directory, relative to the repo root.
 
+.PARAMETER Action
+	Build (default) builds and packages. VerifyNsis only checks the
+	provisioned NSIS toolset against the manifest and exits non-zero listing
+	every mismatch (changes nothing). WriteNsisManifest downloads the pinned
+	NSIS archives and rewrites scripts/ci/nsis-3.13.sha256 - run it after
+	changing a pinned URL or hash.
+
 .EXAMPLE
 	.\scripts\ci\Build-Windows.ps1 -DistDir dist
+
+.EXAMPLE
+	.\scripts\ci\Build-Windows.ps1 -Action VerifyNsis
 
 .NOTES
 	Author: Rick Wobig
@@ -37,7 +51,11 @@
 param(
 	[Parameter(Mandatory = $false)]
 	[ValidateNotNullOrEmpty()]
-	[string]$DistDir = "dist"
+	[string]$DistDir = "dist",
+
+	[Parameter(Mandatory = $false)]
+	[ValidateSet("Build", "VerifyNsis", "WriteNsisManifest")]
+	[string]$Action = "Build"
 )
 
 #region Script Execution
@@ -47,6 +65,21 @@ try {
 	. (Join-Path $PSScriptRoot "CiCommon.ps1")
 	$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 	Set-Location $repoRoot
+
+	if ($Action -ne "Build") {
+		$nsis = [NsisToolset]::new([NsisToolset]::DefaultRoot(), (Join-Path $repoRoot "target\nsis-download"), [NsisToolset]::DefaultManifest($PSScriptRoot))
+		if ($Action -eq "WriteNsisManifest") {
+			$nsis.WriteManifest()
+			Exit 0
+		}
+		$problems = $nsis.Problems()
+		if ($problems.Count -gt 0) {
+			Write-CiLog "NSIS at $($nsis.Root) does not match $($nsis.ManifestPath): $($problems -join '; ')" -Level Failure
+			Exit 1
+		}
+		Write-CiLog "NSIS $($nsis.InstalledVersion()) at $($nsis.Root) matches $($nsis.ManifestPath)" -Level Success
+		Exit 0
+	}
 
 	if ($env:RELEASE_SKIP -eq "1") {
 		Write-CiLog "RELEASE_SKIP=1 - no release-worthy commits since the latest v* tag; nothing to do"
@@ -75,7 +108,7 @@ class WindowsBuild {
 	WindowsBuild([string]$RepoRoot, [string]$Dist) {
 		$this.RepoRoot = $RepoRoot
 		$this.Dist = $Dist
-		$this.Nsis = [NsisToolset]::new([NsisToolset]::DefaultRoot(), (Join-Path $RepoRoot "target\nsis-download"))
+		$this.Nsis = [NsisToolset]::new([NsisToolset]::DefaultRoot(), (Join-Path $RepoRoot "target\nsis-download"), [NsisToolset]::DefaultManifest((Join-Path $RepoRoot "scripts\ci")))
 	}
 
 	[string] InstallerName() {
@@ -89,9 +122,9 @@ class WindowsBuild {
 	[void] Run() {
 		$this.ResolveVersion()
 		$this.Compile()
+		$this.Nsis.AssertIntact()
 		$this.Collect()
 		Invoke-CiNative cargo xtask checksums $this.Dist
-		$this.Nsis.AssertVersion()
 		$this.Verify()
 	}
 
@@ -184,11 +217,14 @@ class WindowsBuild {
 # one of its required files, and then fetches NSIS 3.09, which is older than
 # the 3.11 floor. Ensure() therefore provisions a pinned newer NSIS plus the
 # two plugins cargo-packager expects (the nsis_tauri_utils build must match its
-# SHA-1 check), and AssertVersion() re-checks after packaging in case
-# cargo-packager replaced the directory.
+# SHA-1 check). The directory outlives the job on a shell host that MR jobs
+# share, so every file is checked against the manifest
+# (scripts/ci/nsis-3.13.sha256: every file of the pinned NSIS zip plus both
+# plugins) before makensis runs, re-provisioned from the pinned archives on
+# any mismatch, and checked again after packaging (AssertIntact()).
 class NsisToolset {
 	static [version]$Minimum = [version]"3.11"
-	# SHA-1 DB14F8AF2EA346B786C6AE19343F61AAF5E09B8E, as pinned by tauri-bundler.
+	# NSIS 3.13 as republished by tauri-apps/binary-releases, pinned by SHA-256.
 	static [string]$NsisUrl = "https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip"
 	static [string]$NsisSha256 = "BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8"
 	static [string]$NsisFolder = "nsis-3.13"
@@ -197,6 +233,7 @@ class NsisToolset {
 	# SHA-1 53A7CFAEB6A4A9653D6D5FBFF02A3C3B8720130A, as pinned by cargo-packager 0.11.8.
 	static [string]$UtilsUrl = "https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.2.1/nsis_tauri_utils.dll"
 	static [string]$UtilsSha256 = "0EED48313A7F904D7CC1977B70000AB3F11F18CADC8E6A69B807D288CA71F9DB"
+	# cargo-packager's NSIS_REQUIRED_FILES; the manifest must cover each one.
 	static [string[]]$RequiredFiles = @(
 		"makensis.exe",
 		"Bin\makensis.exe",
@@ -210,9 +247,11 @@ class NsisToolset {
 		"Include\nsDialogs.nsh",
 		"Include\WinMessages.nsh"
 	)
+	static [int]$ListLimit = 8
 
 	[string]$Root
 	[string]$Downloads
+	[string]$ManifestPath
 
 	# Where the files really live. Equals Root except when Root sits under
 	# %windir% (the LocalSystem profile): makensis is 32-bit, so WOW64 file
@@ -222,9 +261,10 @@ class NsisToolset {
 	[string]$Store
 	[string[]]$StoreSids = @("S-1-5-18", "S-1-5-32-544")
 
-	NsisToolset([string]$Root, [string]$Downloads) {
+	NsisToolset([string]$Root, [string]$Downloads, [string]$ManifestPath) {
 		$this.Root = $Root
 		$this.Downloads = $Downloads
+		$this.ManifestPath = $ManifestPath
 		$this.Store = $Root
 		if ([NsisToolset]::IsUnderWindir($Root, $env:windir)) {
 			$this.Store = Join-Path $env:ProgramData "arcane-uplink-ci\cargo-packager\NSIS"
@@ -235,6 +275,10 @@ class NsisToolset {
 		return Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) ".cargo-packager\NSIS"
 	}
 
+	static [string] DefaultManifest([string]$ScriptDir) {
+		return Join-Path $ScriptDir "$([NsisToolset]::NsisFolder).sha256"
+	}
+
 	static [bool] IsUnderWindir([string]$Path, [string]$Windir) {
 		if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($Windir)) {
 			return $false
@@ -242,6 +286,36 @@ class NsisToolset {
 		$full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\') + '\'
 		$base = [System.IO.Path]::GetFullPath($Windir).TrimEnd('\') + '\'
 		return $full.StartsWith($base, [System.StringComparison]::OrdinalIgnoreCase)
+	}
+
+	static [bool] IsReparsePoint([System.IO.FileSystemInfo]$Item) {
+		return ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+	}
+
+	# "<label>: a, b, c (+N more)" - keeps a badly damaged toolset from
+	# flooding the job log.
+	static [string] Summarise([string]$Label, [string[]]$Items) {
+		$shown = @($Items | Select-Object -First ([NsisToolset]::ListLimit))
+		$text = "${Label}: $($shown -join ', ')"
+		if ($Items.Count -gt $shown.Count) {
+			$text += " (+$($Items.Count - $shown.Count) more)"
+		}
+		return $text
+	}
+
+	# Deletes a directory; a junction is unlinked without touching its
+	# target (Remove-Item -Recurse in Windows PowerShell 5.1 would empty it).
+	static [void] RemoveDirectory([string]$Path) {
+		$item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+		if ($null -eq $item) {
+			return
+		}
+		if ([NsisToolset]::IsReparsePoint($item)) {
+			[System.IO.Directory]::Delete($Path, $false)
+		}
+		else {
+			Remove-Item -LiteralPath $Path -Recurse -Force
+		}
 	}
 
 	# Root plus, when Root is under %windir%\System32, the SysWOW64 path a
@@ -254,6 +328,11 @@ class NsisToolset {
 			$paths += (Join-Path (Join-Path $env:windir "SysWOW64") $full.Substring($system32.Length))
 		}
 		return $paths
+	}
+
+	[bool] IsLinkToStore([string]$Link) {
+		$item = Get-Item -LiteralPath $Link -Force -ErrorAction SilentlyContinue
+		return $null -ne $item -and [NsisToolset]::IsReparsePoint($item) -and $item.Target -contains $this.Store
 	}
 
 	[void] SecureStore() {
@@ -276,20 +355,10 @@ class NsisToolset {
 		}
 		$this.SecureStore()
 		foreach ($link in $this.LinkPaths()) {
-			$item = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
-			if ($null -ne $item) {
-				$isJunction = ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
-				if ($isJunction -and $item.Target -contains $this.Store) {
-					continue
-				}
-				if ($isJunction) {
-					# Directory.Delete removes only the link, never the target's contents.
-					[System.IO.Directory]::Delete($link, $false)
-				}
-				else {
-					Remove-Item -LiteralPath $link -Recurse -Force
-				}
+			if ($this.IsLinkToStore($link)) {
+				continue
 			}
+			[NsisToolset]::RemoveDirectory($link)
 			New-Item -ItemType Directory -Path (Split-Path -Parent $link) -Force | Out-Null
 			New-Item -ItemType Junction -Path $link -Target $this.Store | Out-Null
 			Write-CiLog "junction $link -> $($this.Store)"
@@ -298,6 +367,116 @@ class NsisToolset {
 
 	[string] MakeNsis() {
 		return Join-Path $this.Root "makensis.exe"
+	}
+
+	# Relative path (backslashes, case-insensitive keys) -> lowercase SHA-256
+	# of every file the toolset must hold. Throws on a malformed manifest or
+	# one that misses a file cargo-packager requires: re-provisioning cannot
+	# fix either.
+	[hashtable] ReadManifest() {
+		if (-not (Test-Path -LiteralPath $this.ManifestPath -PathType Leaf)) {
+			throw "NSIS manifest $($this.ManifestPath) not found"
+		}
+		$entries = @{}
+		$lineNumber = 0
+		foreach ($line in [System.IO.File]::ReadAllLines($this.ManifestPath)) {
+			$lineNumber++
+			$text = $line.Trim()
+			if ($text -eq "" -or $text.StartsWith("#")) {
+				continue
+			}
+			$match = [regex]::Match($text, "^([0-9a-f]{64}) [ *](.+)$")
+			if (-not $match.Success) {
+				throw "$($this.ManifestPath):${lineNumber}: expected '<lowercase sha256>  <relative path>'"
+			}
+			$relative = $match.Groups[2].Value.Replace("/", "\")
+			if ($relative.StartsWith("\") -or $relative.Contains(":") -or $relative -match "(^|\\)\.\.?(\\|$)") {
+				throw "$($this.ManifestPath):${lineNumber}: path '$relative' must be relative and normalised"
+			}
+			if ($entries.ContainsKey($relative)) {
+				throw "$($this.ManifestPath):${lineNumber}: '$relative' listed twice"
+			}
+			$entries[$relative] = $match.Groups[1].Value
+		}
+		$uncovered = @([NsisToolset]::RequiredFiles | Where-Object { -not $entries.ContainsKey($_) })
+		if ($uncovered.Count -gt 0) {
+			throw "NSIS manifest $($this.ManifestPath) lacks files cargo-packager requires: $($uncovered -join ', ')"
+		}
+		return $entries
+	}
+
+	# Root (and its SysWOW64 twin) must resolve to Store: a re-pointed
+	# junction would make makensis run files the manifest check never saw.
+	[string[]] LinkProblems() {
+		$problems = [System.Collections.Generic.List[string]]::new()
+		if ($this.Store -eq $this.Root) {
+			$item = Get-Item -LiteralPath $this.Root -Force -ErrorAction SilentlyContinue
+			if ($null -ne $item -and [NsisToolset]::IsReparsePoint($item)) {
+				$problems.Add("$($this.Root) is a reparse point")
+			}
+		}
+		else {
+			foreach ($link in $this.LinkPaths()) {
+				if (-not $this.IsLinkToStore($link)) {
+					$problems.Add("$link is not a junction to $($this.Store)")
+				}
+			}
+		}
+		return $problems.ToArray()
+	}
+
+	# Every difference between Store and the manifest: missing and changed
+	# files, unexpected files (a stray DLL beside makensis.exe would be loaded
+	# by it) and reparse points (could redirect a checked path later).
+	[string[]] ManifestProblems() {
+		$problems = [System.Collections.Generic.List[string]]::new()
+		$expected = $this.ReadManifest()
+		$storeItem = Get-Item -LiteralPath $this.Store -Force -ErrorAction SilentlyContinue
+		if ($null -eq $storeItem -or -not $storeItem.PSIsContainer) {
+			$problems.Add("$($this.Store) does not exist")
+			return $problems.ToArray()
+		}
+		if ([NsisToolset]::IsReparsePoint($storeItem)) {
+			$problems.Add("$($this.Store) is a reparse point")
+			return $problems.ToArray()
+		}
+		$prefix = $storeItem.FullName.TrimEnd('\').Length + 1
+		$seen = @{}
+		$changed = [System.Collections.Generic.List[string]]::new()
+		$unexpected = [System.Collections.Generic.List[string]]::new()
+		$links = [System.Collections.Generic.List[string]]::new()
+		foreach ($item in @(Get-ChildItem -LiteralPath $storeItem.FullName -Recurse -Force)) {
+			$relative = $item.FullName.Substring($prefix)
+			if ([NsisToolset]::IsReparsePoint($item)) {
+				$links.Add($relative)
+				continue
+			}
+			if ($item.PSIsContainer) {
+				continue
+			}
+			if (-not $expected.ContainsKey($relative)) {
+				$unexpected.Add($relative)
+				continue
+			}
+			$seen[$relative] = $true
+			if ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ne $expected[$relative]) {
+				$changed.Add($relative)
+			}
+		}
+		$missing = @($expected.Keys | Where-Object { -not $seen.ContainsKey($_) } | Sort-Object)
+		if ($missing.Count -gt 0) {
+			$problems.Add([NsisToolset]::Summarise("missing files", $missing))
+		}
+		if ($changed.Count -gt 0) {
+			$problems.Add([NsisToolset]::Summarise("files differing from the manifest", $changed.ToArray()))
+		}
+		if ($unexpected.Count -gt 0) {
+			$problems.Add([NsisToolset]::Summarise("files not in the manifest", $unexpected.ToArray()))
+		}
+		if ($links.Count -gt 0) {
+			$problems.Add([NsisToolset]::Summarise("reparse points", $links.ToArray()))
+		}
+		return $problems.ToArray()
 	}
 
 	# Raw `makensis /VERSION` text (stdout and stderr, exit code ignored), or
@@ -340,45 +519,54 @@ class NsisToolset {
 		return [version]"$($match.Groups[1].Value).$($match.Groups[2].Value)"
 	}
 
-	# Every reason the toolset at Root is unusable; empty when it is usable.
-	[string[]] Problems() {
-		$problems = [System.Collections.Generic.List[string]]::new()
-		$missing = @([NsisToolset]::RequiredFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $this.Root $_) -PathType Leaf) })
-		if ($missing.Count -gt 0) {
-			$problems.Add("missing files: $($missing -join ', ')")
-		}
-		$utils = Join-Path $this.Root "Plugins\x86-unicode\nsis_tauri_utils.dll"
-		if (Test-Path -LiteralPath $utils -PathType Leaf) {
-			$actual = (Get-FileHash -LiteralPath $utils -Algorithm SHA256).Hash
-			if ($actual -ne [NsisToolset]::UtilsSha256) {
-				$problems.Add("nsis_tauri_utils.dll SHA-256 $actual, expected $([NsisToolset]::UtilsSha256)")
-			}
-		}
+	[string[]] VersionProblems() {
 		$reported = $this.ReadVersionText()
 		$found = $this.InstalledVersion()
 		if ($null -eq $found) {
-			$problems.Add("makensis /VERSION unreadable, output: '$reported'")
+			return @("makensis /VERSION unreadable, output: '$reported'")
 		}
-		elseif ($found -lt [NsisToolset]::Minimum) {
-			$problems.Add("makensis $found is older than $([NsisToolset]::Minimum)")
+		if ($found -lt [NsisToolset]::Minimum) {
+			return @("makensis $found is older than $([NsisToolset]::Minimum)")
 		}
-		return $problems.ToArray()
+		return @()
 	}
 
-	[bool] IsUsable() {
-		return $this.Problems().Count -eq 0
+	# Every reason the toolset at Root is unusable; empty when it is usable.
+	# makensis.exe only runs (version check) once every file matched.
+	[string[]] Problems() {
+		$problems = @($this.LinkProblems()) + @($this.ManifestProblems())
+		if ($problems.Count -gt 0) {
+			return $problems
+		}
+		return @($this.VersionProblems())
 	}
 
 	[void] Ensure() {
 		$this.LinkRedirects()
-		if ($this.IsUsable()) {
-			Write-CiLog "NSIS $($this.InstalledVersion()) already provisioned at $($this.Root)"
+		$problems = $this.Problems()
+		if ($problems.Count -eq 0) {
+			Write-CiLog "NSIS $($this.InstalledVersion()) at $($this.Root) matches $($this.ManifestPath)"
 			return
 		}
-		Write-CiLog "provisioning NSIS for cargo-packager at $($this.Root)"
-		if (Test-Path $this.Downloads) {
-			Remove-Item -Path $this.Downloads -Recurse -Force
+		Write-CiLog "provisioning NSIS for cargo-packager at $($this.Root) ($($problems -join '; '))"
+		$staged = $this.Stage()
+		[NsisToolset]::RemoveDirectory($this.Store)
+		New-Item -ItemType Directory -Path (Split-Path -Parent $this.Store) -Force | Out-Null
+		Move-Item -LiteralPath $staged -Destination $this.Store
+		[NsisToolset]::RemoveDirectory($this.Downloads)
+		$this.LinkRedirects()
+
+		$problems = $this.Problems()
+		if ($problems.Count -gt 0) {
+			throw "provisioned NSIS at $($this.Root) is unusable: $($problems -join '; ')"
 		}
+		Write-CiLog "NSIS $($this.InstalledVersion()) provisioned at $($this.Root)" -Level Success
+	}
+
+	# Downloads the pinned archives into Downloads and lays them out the way
+	# cargo-packager expects; returns the staged toolset directory.
+	[string] Stage() {
+		[NsisToolset]::RemoveDirectory($this.Downloads)
 		New-Item -ItemType Directory -Path $this.Downloads -Force | Out-Null
 
 		$nsisZip = $this.Fetch([NsisToolset]::NsisUrl, "nsis.zip", [NsisToolset]::NsisSha256)
@@ -395,20 +583,7 @@ class NsisToolset {
 		New-Item -ItemType Directory -Path $plugins -Force | Out-Null
 		Copy-Item -LiteralPath (Join-Path $appIdDir "ReleaseUnicode\ApplicationID.dll") -Destination (Join-Path $plugins "ApplicationID.dll") -Force
 		Copy-Item -LiteralPath $utils -Destination (Join-Path $plugins "nsis_tauri_utils.dll") -Force
-
-		if (Test-Path -LiteralPath $this.Store) {
-			Remove-Item -LiteralPath $this.Store -Recurse -Force
-		}
-		New-Item -ItemType Directory -Path (Split-Path -Parent $this.Store) -Force | Out-Null
-		Move-Item -LiteralPath $staged -Destination $this.Store
-		Remove-Item -Path $this.Downloads -Recurse -Force
-		$this.LinkRedirects()
-
-		$problems = $this.Problems()
-		if ($problems.Count -gt 0) {
-			throw "provisioned NSIS at $($this.Root) is unusable: $($problems -join '; ')"
-		}
-		Write-CiLog "NSIS $($this.InstalledVersion()) provisioned at $($this.Root)" -Level Success
+		return $staged
 	}
 
 	[string] Fetch([string]$Url, [string]$Name, [string]$Sha256) {
@@ -421,7 +596,37 @@ class NsisToolset {
 		return $path
 	}
 
-	[void] AssertVersion() {
+	# Rewrites the manifest from a fresh Stage() of the pinned archives.
+	[void] WriteManifest() {
+		$staged = $this.Stage()
+		$base = (Get-Item -LiteralPath $staged).FullName.TrimEnd('\')
+		$entries = [System.Collections.Generic.SortedDictionary[string, string]]::new([System.StringComparer]::Ordinal)
+		foreach ($file in @(Get-ChildItem -LiteralPath $base -Recurse -File -Force)) {
+			$relative = $file.FullName.Substring($base.Length + 1).Replace("\", "/")
+			$entries[$relative] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+		}
+		$lines = [System.Collections.Generic.List[string]]::new()
+		$lines.Add("# SHA-256 of every file of the NSIS toolset Build-Windows.ps1 provisions:")
+		$lines.Add("# $([NsisToolset]::NsisUrl)")
+		$lines.Add("# plus Plugins/x86-unicode/ApplicationID.dll from $([NsisToolset]::AppIdUrl)")
+		$lines.Add("# and Plugins/x86-unicode/nsis_tauri_utils.dll from $([NsisToolset]::UtilsUrl)")
+		$lines.Add("# Regenerate: .\scripts\ci\Build-Windows.ps1 -Action WriteNsisManifest")
+		foreach ($entry in $entries.GetEnumerator()) {
+			$lines.Add("$($entry.Value)  $($entry.Key)")
+		}
+		[System.IO.File]::WriteAllText($this.ManifestPath, (($lines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+		[NsisToolset]::RemoveDirectory($this.Downloads)
+		$this.ReadManifest() | Out-Null
+		Write-CiLog "wrote $($entries.Count) entries to $($this.ManifestPath)" -Level Success
+	}
+
+	# After packaging: the toolset makensis ran from must still be the one
+	# Ensure() verified, or the installer may carry tampered stubs/plugins.
+	[void] AssertIntact() {
+		$problems = @($this.LinkProblems()) + @($this.ManifestProblems())
+		if ($problems.Count -gt 0) {
+			throw "NSIS toolset at $($this.Root) changed while packaging - not collecting the installer: $($problems -join '; ')"
+		}
 		$makensis = $this.MakeNsis()
 		$found = $this.InstalledVersion()
 		if ($null -eq $found) {
@@ -430,7 +635,7 @@ class NsisToolset {
 		if ($found -lt [NsisToolset]::Minimum) {
 			throw "makensis $found at $makensis is older than $([NsisToolset]::Minimum) (CVE-2025-43715, privilege escalation while the installer runs as SYSTEM) - cargo-packager replaced the provisioned NSIS; check NsisToolset.RequiredFiles against its NSIS_REQUIRED_FILES"
 		}
-		Write-CiLog "makensis $found ($makensis) >= $([NsisToolset]::Minimum)"
+		Write-CiLog "makensis $found ($makensis) >= $([NsisToolset]::Minimum), toolset matches $($this.ManifestPath)"
 	}
 }
 

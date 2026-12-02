@@ -2,7 +2,8 @@
 # CI image:ui-build, busybox sh in the kaniko debug image (no git, no docker
 # daemon: the `general` runners are unprivileged, so the image is built by
 # kaniko in the job container itself). Builds docker/ui-build/ and pushes
-# $UI_BUILD_IMAGE unless that tag already exists.
+# $UI_BUILD_IMAGE unless that tag already exists (ui-build on main, ui-build-mr
+# in MR pipelines).
 # Fails if UI_BUILD_TAG (.gitlab/ci/templates.yml) is not
 # <rust-toolchain channel>-<12-char git tree hash of docker/ui-build>, so a
 # changed Dockerfile can never be served under a stale tag.
@@ -45,12 +46,20 @@ image_exists() {
 	return 2
 }
 
-for name in UI_BUILD_TAG UI_BUILD_IMAGE CI_REGISTRY CI_REGISTRY_USER CI_REGISTRY_PASSWORD CI_PROJECT_DIR; do
+for name in UI_BUILD_TAG UI_BUILD_IMAGE CI_REGISTRY CI_REGISTRY_IMAGE CI_REGISTRY_USER CI_REGISTRY_PASSWORD CI_PROJECT_DIR; do
 	eval "value=\${$name:-}"
 	[ -n "$value" ] || die "required CI variable $name is not set"
 done
 [ -x "$KANIKO" ] || die "$KANIKO not found - this script runs in the kaniko debug image"
 cd "$CI_PROJECT_DIR"
+
+# MR pipelines push only to ui-build-mr, everything else only to ui-build
+# (UI_BUILD_IMAGE comes from the .gitlab-ci.yml workflow rules), so a main
+# or release job never pulls an image an MR pipeline built.
+repository=ui-build
+[ "${CI_PIPELINE_SOURCE:-}" != "merge_request_event" ] || repository=ui-build-mr
+[ "$UI_BUILD_IMAGE" = "$CI_REGISTRY_IMAGE/$repository:$UI_BUILD_TAG" ] ||
+	die "UI_BUILD_IMAGE is '$UI_BUILD_IMAGE' but a ${CI_PIPELINE_SOURCE:-unknown} pipeline must push '$CI_REGISTRY_IMAGE/$repository:$UI_BUILD_TAG' - check the workflow rules in .gitlab-ci.yml"
 
 channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
 [ -n "$channel" ] || die "no channel in rust-toolchain.toml"

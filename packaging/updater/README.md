@@ -1,4 +1,4 @@
-# Updater signing (item 11-6)
+# Updater signing
 
 Every release installer is signed with a minisign keypair so the agent can
 verify a downloaded update before installing it. This is entirely separate
@@ -79,7 +79,7 @@ reinstall carrying the new public key baked in
 
 `packaging/updater/updater.pub` is the only artifact this key pair puts in
 the repo. The agent embeds it at compile time via `include_str!` (see
-`crates/uplink-agent/src/updates/verify.rs`, items 12-3/12-4) and verifies
+`crates/uplink-agent/src/updates/verify.rs`) and verifies
 every downloaded update against it using the `minisign-verify` crate, which
 supports minisign's prehashed signature format
 
@@ -88,41 +88,51 @@ supports minisign's prehashed signature format
 The release child pipeline (`.gitlab/ci/release-pipeline.yml`) signs in one
 dedicated job, so the key never reaches a job that builds or runs repo code:
 
-1. `build:windows` / `build:linux` build the installers into a flat `dist/`
-   (asset names: `ci_release_installers` in `scripts/ci/lib.sh`) and
-   write the `.sha256` files. They are always **unsigned** - they run
-   `build.rs` and cargo-packager, the Windows one on the persistent
-   shell host MR jobs share. `build:xtask` compiles the `xtask` binary the
-   signing job runs and passes it on as an artifact
-2. `release:sign` is the only job with
+1. `build:windows` / `build:linux` build the installers and the standalone
+   agent tarball into a flat `dist/` (asset names: `ci_release_signed` in
+   `scripts/ci/lib.sh`) and write the `.sha256` files. They are always
+   **unsigned** - they run `build.rs` and cargo-packager, the Windows one on
+   the persistent shell host MR jobs share
+2. `build:xtask` compiles the `xtask` binary the signing job runs. It does
+   not use the registry-built CI image or any cache: a fresh clone, a
+   digest-pinned upstream `rust:<channel>-slim-trixie` image, a `CARGO_HOME`
+   inside the clone and `cargo build --release --locked -p xtask` (crates
+   checked against `Cargo.lock`). It publishes the binary plus its sha256 as
+   the dotenv variable `XTASK_SHA256`
+3. `release:sign` is the only job with
    `environment: { name: release-signing, action: prepare }`, so it is the
    only job GitLab hands the two variables to (`prepare` records no
    deployment). It runs on the `general` runner in a fresh container from a
    digest-pinned `debian:trixie-slim` image, with a fresh clone and no cache,
-   and never compiles repo code - it uses the prebuilt `xtask` binary
-   (`XTASK_BIN`). It runs `scripts/ci/release-sign.sh`, which:
+   and never compiles repo code. It runs `scripts/ci/release-sign.sh`, which:
+   - refuses to run `XTASK_BIN` unless its sha256 equals `XTASK_SHA256`, and
+     in CI refuses to fall back to `cargo xtask`
    - fails if either variable is missing, if a `.sha256` does not match, or
      if a build job already left a `.sig`
-   - runs `xtask sign-artifacts` once over the installers (in-process
-     minisign signing, no Node and no Tauri CLI)
+   - runs `xtask sign-artifacts` once over the installers and the agent
+     tarball (in-process minisign signing, no Node and no Tauri CLI)
    - verifies every `.sig` against `packaging/updater/updater.pub` (key id,
      prehashed Ed25519, `file:<asset name>` in the trusted comment), so a
      wrong key in the variables fails the release instead of shipping
      updates no client accepts
-3. `release:manifest` runs `cargo xtask updater-manifest --version <V> --dir
+4. `release:manifest` runs `cargo xtask updater-manifest --version <V> --dir
    <dir> --base-url <url> --out latest.json` on the signed `dist/` and
-   `release:publish` / `release:create` publish it
+   `release:publish` / `release:create` publish it with every `.sig`
 
 `python scripts/ci/check-gitlab-ci.py` fails if any other job references
-`TAURI_SIGNING_PRIVATE_KEY` or declares the `release-signing` environment,
-and `release:version` fails if the key is visible to it (scope still `*`)
+`TAURI_SIGNING_PRIVATE_KEY` or declares the `release-signing` environment, if
+`release:sign` stops depending on `build:xtask`'s verified binary, if
+`build:xtask` gains a cache, a non-upstream or unpinned image or drops
+`--locked`, if any release job uses a cache, or if an image or service other
+than the registry-built CI image is not pinned by digest.
+`release:version` fails if the key is visible to it (scope still `*`)
 
 `cargo xtask sign-artifacts <dir>` is the same command CI runs and also works
 for local signing (set `TAURI_SIGNING_PRIVATE_KEY` and optionally
 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`): it refuses to run if the key is unset
-or empty, if no installer is found, or if a signing call leaves no `.sig`.
-`cargo xtask verify-signature <file> [--public-key <path>]` checks a result.
-Set `UPDATER_PUBLIC_KEY` to a throwaway public key for dry runs of
+or empty, if no release artifact is found, or if a signing call leaves no
+`.sig`. `cargo xtask verify-signature <file> [--public-key <path>]` checks a
+result. Set `UPDATER_PUBLIC_KEY` to a throwaway public key for dry runs of
 `release-sign.sh`
 
 Signing and manifest generation are entirely `xtask` (`sign_artifacts.rs`,
@@ -135,9 +145,46 @@ signatures on `dnf install ./file.rpm`, so release notes keep the
 `--nogpgcheck` guidance until an rpm GPG key is provisioned for the
 `release-signing` environment (`BACKLOG.md`)
 
-Residual risk: `release:sign` signs whatever the build jobs produced, so a
-compromised build host can still get a tampered installer signed. Scoping
-the key stops it from being stolen, not from being used on bad input
+### What the key isolation protects, and what it does not
+
+Scoping the key to `release-signing` keeps it out of every job log and every
+other job. It does not stop code that runs inside `release:sign` from reading
+it, so the isolation is only as strong as the inputs of that job:
+
+- **The signer binary** comes from `build:xtask`, which shares nothing with
+  MR pipelines: no CI image built by an MR, no cache, no leftover build
+  directory. Its inputs are the `main` commit, the digest-pinned upstream
+  image and the crates `Cargo.lock` pins
+- **The CI image** (`ui-build`) is only built and pushed by `main`
+  pipelines; MR pipelines build and use `ui-build-mr`. A modified MR job
+  still holds a job token that can push to the project registry, so the
+  container registry protection rule on `ui-build` (see "One-time GitLab
+  setup") is what makes this boundary hold
+- **The artifacts it signs** come from the build jobs. A compromised build
+  host still gets a tampered installer signed. The Windows shell runner is
+  the weakest point: MR jobs run there as LocalSystem and can change
+  anything on the host, including the Rust toolchain and the cargo registry
+  cache. `Build-Windows.ps1` verifies the NSIS toolset file by file
+  (`scripts/ci/nsis-3.13.sha256`) before and after packaging, which closes
+  the cheapest persistent vector, but only a release-only runner closes the
+  rest
+
+## Verifying a download by hand
+
+Every installer and the agent tarball
+(`arcane-uplink-agent-<V>-linux-x86_64.tar.gz`, whose `install.sh` runs as
+root) has a `.sha256` and a `.sig`. The `.sig` and `updater.pub` are
+base64-wrapped minisign files, so decode them first:
+
+```
+sha256sum -c <file>.sha256
+base64 -d updater.pub > updater.minisign.pub
+base64 -d <file>.sig > <file>.minisig
+minisign -Vm <file> -x <file>.minisig -p updater.minisign.pub
+```
+
+The trusted comment printed on success names the file it was made for
+(`file:<asset name>`); it must match the file you downloaded
 
 ## One-time GitLab setup
 
@@ -149,7 +196,15 @@ the key stops it from being stolen, not from being used on bad input
    edit both variables and set **Environment scope** to `release-signing`. The
    environment itself is created by the first `release:sign` run; the scope
    can be typed in before it exists
-2. **Order queued releases (optional, not yet needed)** - The trigger job's
+2. **Protect the CI image repository** - Settings -> Packages and
+   registries -> Container registry -> Protected container repositories ->
+   Add protection rule: repository path pattern
+   `applications/arcane-uplink/ui-build`, minimum access level for push
+   **Maintainer**. Leave `ui-build-mr` unprotected (MR pipelines push
+   there). `main` pipelines run with the job token of whoever merged, so a
+   merge that changes `docker/ui-build/` must be made by a Maintainer, or its
+   `image:ui-build` job cannot push the new tag
+3. **Order queued releases (optional, not yet needed)** - The trigger job's
    `resource_group: release` starts in `unordered` mode, so merges landing
    close together might release newest first. However, `release:version`
    already skips a pipeline whose commit is already in a `v*` tag or whose
@@ -167,15 +222,14 @@ the key stops it from being stolen, not from being used on bad input
    ```
 
    Check with `GET .../resource_groups/release` (`"process_mode": "oldest_first"`)
-3. **Optional - keep MR jobs off the signing runner** - `release:sign` runs
-   on `general`, the same privileged docker runner that runs untrusted MR
-   jobs (dind suites). Each job gets a fresh container and a fresh clone, but
-   a privileged MR job can reach the host. To close that, register a
-   separate runner (or set the `general` runner to **Protected** so it only
-   takes jobs from protected branches) and give `release:sign` its tag. The
-   trade-off with only two runners: a protected `general` runner stops every
-   Linux MR job (checks, suites, builds) until a second, unprotected runner
-   takes over their `general` tag
+4. **Recommended - release-only runners** - `general` is an unprivileged
+   Docker runner, so an MR job cannot reach the host, but `build:windows`
+   shares the `windows` shell runner with MR jobs (see "What the key
+   isolation protects"). To close that, register a second Windows runner
+   that is **Protected** (takes jobs from protected branches only) with its
+   own tag, point the release pipeline's `build:windows` at that tag, and
+   keep the existing runner for MR jobs. The same applies to `general` if
+   it is ever made privileged again
 
 ## How the agent verifies
 

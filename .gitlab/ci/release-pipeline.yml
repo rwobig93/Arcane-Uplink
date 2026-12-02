@@ -1,4 +1,4 @@
-# Release child pipeline (item 11-7), triggered only by `release` in
+# Release child pipeline, triggered only by `release` in
 # .gitlab/ci/release.yml on main. Not included by the root .gitlab-ci.yml.
 #
 # release:version decides; RELEASE_SKIP=1 (xtask version next exit 3, nothing
@@ -8,17 +8,23 @@
 # Tag-only: nothing is committed back; release:create makes tag v<V> at
 # $CI_COMMIT_SHA through the Releases API.
 #
+# Clean builds: every job here sets `cache: []` (through .release:job or
+# .build), so no cache an MR pipeline could have written reaches a release.
+#
 # Signing key isolation: TAURI_SIGNING_PRIVATE_KEY/_PASSWORD are Protected
 # and scoped to the `release-signing` environment, which only release:sign
 # declares (action: prepare - no deployment is recorded). Builds stay
-# unsigned; release:sign signs in a digest-pinned image with the xtask binary
-# that build:xtask compiled earlier, so the job holding the key never compiles
-# repo code. rpm packages are signed with the same updater key (detached .sig,
-# verified by the in-app updater), not with an rpm GPG key: Fedora 45 enforces
-# rpm package signatures on `dnf install ./file.rpm`, so release notes keep the
-# `dnf install --nogpgcheck` guidance until an rpm GPG signing key is
-# provisioned for the release-signing environment (none exists yet).
-# `python scripts/ci/check-gitlab-ci.py` fails if any other job references the key or the environment.
+# unsigned. release:sign never compiles repo code: it runs the xtask binary
+# build:xtask compiled from a fresh clone in a digest-pinned upstream rust
+# image (no CI image, no cache, fresh CARGO_HOME, --locked), after checking
+# its sha256 against build:xtask's dotenv. Nothing an MR pipeline writes
+# (CI image, caches, build directories) reaches either job. rpm packages are signed with the same updater
+# key (detached .sig, verified by the in-app updater), not with an rpm GPG
+# key: Fedora 45 enforces rpm package signatures on `dnf install ./file.rpm`,
+# so release notes keep the `dnf install --nogpgcheck` guidance until an rpm
+# GPG signing key is provisioned for the release-signing environment (none
+# exists yet).
+# `python scripts/ci/check-gitlab-ci.py` enforces these properties.
 
 stages:
   - check
@@ -28,7 +34,7 @@ stages:
 
 variables:
   CARGO_TERM_COLOR: always
-  # Contract host path (11-9); release-manifest.sh fails if CI_PROJECT_URL differs.
+  # Contract host path; release-manifest.sh fails if CI_PROJECT_URL differs.
   RELEASE_PROJECT_URL: "https://gitlab.wobig.tech/applications/arcane-uplink"
   RELEASE_PACKAGE_NAME: arcane-uplink
 
@@ -36,12 +42,13 @@ include:
   - local: .gitlab/ci/templates.yml
   - local: .gitlab/ci/build.yml
 
-.release:rules:
+.release:job:
   rules:
     - if: $CI_PIPELINE_SOURCE == "parent_pipeline" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
+  cache: []
 
 release:version:
-  extends: [.linux, .release:rules]
+  extends: [.linux, .release:job]
   stage: check
   variables:
     # Full history and tags: version next walks <latest v* tag>..HEAD.
@@ -56,30 +63,51 @@ release:version:
     expire_in: 90 days
 
 # Compiles the xtask binary that release:sign runs. Builds repo code, so it
-# never receives the signing key.
+# never receives the signing key. Not `.linux`: the upstream rust image pinned
+# by digest instead of the registry-built CI image, no cache, a fresh clone
+# and a CARGO_HOME inside it (nothing from earlier jobs), --locked against
+# Cargo.lock's checksums. RUSTUP_TOOLCHAIN pins the image's toolchain so
+# rustup never downloads rust-toolchain.toml's extra components here; the
+# image tag and RUSTUP_TOOLCHAIN must equal its channel (checker-enforced).
 build:xtask:
-  extends: [.linux, .release:rules]
+  extends: .release:job
   stage: build
+  tags:
+    - general
+  # rust 1.97.1-slim-trixie (index digest, resolved 2026-12-01; re-pin with
+  # `docker buildx imagetools inspect rust:<channel>-slim-trixie`).
+  image: rust:1.97.1-slim-trixie@sha256:8e8cf8f7fd54a2d23d5a743b3a03f56e26b6c774276c33fa0595111704ebb15c
   variables:
-    GIT_CLEAN_FLAGS: "-ffdx"
+    GIT_STRATEGY: clone
+    GIT_DEPTH: "1"
+    CARGO_HOME: "$CI_PROJECT_DIR/.cargo-home"
+    CARGO_INCREMENTAL: "0"
+    RUSTUP_TOOLCHAIN: "1.97.1"
   script:
+    - 'if [ -e "$CARGO_HOME" ]; then echo "ERROR: $CARGO_HOME exists before the build - not a fresh clone" >&2; exit 1; fi'
+    - rustc --version
     - cargo build --release --locked -p xtask
+    - printf 'XTASK_SHA256=%s\n' "$(sha256sum target/release/xtask | cut -d' ' -f1)" > xtask.env
+    - cat xtask.env
   artifacts:
     paths:
       - target/release/xtask
+    reports:
+      dotenv: xtask.env
     expire_in: 7 days
 
 # The only job that receives the signing key. Not `.linux`: no ui-build image,
 # no cargo caches, no before_script. Fresh clone on the ephemeral
 # `general` container (never the persistent Windows shell host). The job
-# needs the build jobs directly, so dist/ arrives merged and unsigned.
+# needs the build jobs directly, so dist/ arrives merged and unsigned;
+# release-sign.sh refuses to run XTASK_BIN unless it matches XTASK_SHA256.
 release:sign:
-  extends: .release:rules
+  extends: .release:job
   stage: sign
   tags:
     - general
   # debian trixie-slim (index digest, resolved 2026-12-01); same glibc as the
-  # rust:1.97.1 (trixie) base of the image that builds xtask.
+  # rust:1.97.1-slim-trixie image that builds xtask.
   image: debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
   environment:
     name: release-signing
@@ -94,7 +122,6 @@ release:sign:
     GIT_DEPTH: "1"
     XTASK_BIN: target/release/xtask
   script:
-    - chmod +x "$XTASK_BIN"
     - bash scripts/ci/release-sign.sh dist
   artifacts:
     paths:
@@ -102,7 +129,7 @@ release:sign:
     expire_in: 90 days
 
 release:manifest:
-  extends: [.linux, .release:rules]
+  extends: [.linux, .release:job]
   stage: release
   needs:
     - job: release:version
@@ -115,7 +142,7 @@ release:manifest:
     expire_in: 90 days
 
 release:publish:
-  extends: [.linux, .release:rules]
+  extends: [.linux, .release:job]
   stage: release
   needs:
     - job: release:version
@@ -129,7 +156,7 @@ release:publish:
     expire_in: 90 days
 
 release:create:
-  extends: .release:rules
+  extends: .release:job
   stage: release
   tags:
     - general

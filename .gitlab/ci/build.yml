@@ -1,10 +1,11 @@
-# Production artifacts (item 11-5). Included by the root pipeline (manual MR
-# builds) and by the release child pipeline (main builds, versioned by
-# release:version's dotenv RELEASE_VERSION). Each job leaves a flat dist/
-# holding the contract asset names plus .sha256 - always UNSIGNED. These jobs
-# run repo code (build.rs, npm lifecycle scripts; Windows on the persistent
-# shell host MR jobs share), so they must never receive the updater signing
-# key: release:sign (release-pipeline.yml) is the only job that does.
+# Production artifacts. Included by the root pipeline (manual MR builds) and
+# by the release child pipeline (main builds, versioned by release:version's
+# dotenv RELEASE_VERSION). Each job leaves a flat dist/ holding the contract
+# asset names plus .sha256 - always UNSIGNED. These jobs run repo code
+# (build.rs; Windows on the persistent shell host MR jobs share), so they must
+# never receive the updater signing key: release:sign (release-pipeline.yml)
+# is the only job that does. No cache either: a release build must not
+# restore anything an MR pipeline could have written.
 
 .build:rules:
   rules:
@@ -20,6 +21,7 @@
     # Release artifacts never reuse incremental state from earlier jobs.
     GIT_CLEAN_FLAGS: "-ffdx"
     RUNNER_GENERATE_ARTIFACTS_METADATA: "true"
+  cache: []
   artifacts:
     paths:
       - dist/

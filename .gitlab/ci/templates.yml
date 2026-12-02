@@ -8,7 +8,10 @@ variables:
   # <rust-toolchain.toml channel>-<first 12 chars of the git tree hash of
   # docker/ui-build/>. `python scripts/ci/check-gitlab-ci.py` and the
   # image:ui-build job both fail when this is stale.
-  UI_BUILD_TAG: "1.97.1-154ce5688641"
+  UI_BUILD_TAG: "1.97.1-93c9bcb136f3"
+  # main and the release child pipeline. MR pipelines replace this with
+  # $CI_REGISTRY_IMAGE/ui-build-mr:$UI_BUILD_TAG (.gitlab-ci.yml workflow),
+  # so nothing an MR builds is ever pulled by a main or release job.
   UI_BUILD_IMAGE: "$CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG"
   # Keep in sync with docker/ui-build/Dockerfile (Linux side).
   CARGO_DENY_VERSION: "0.20.2"
@@ -53,7 +56,7 @@ variables:
     - . scripts/ci/lib.sh
     - ci_linux_setup
 
-# Line endings: since item 13-1 `.gitattributes` pins `text eol=lf` on every
+# Line endings: `.gitattributes` pins `text eol=lf` on every
 # source/config type the toolchain requires, so this block is belt-and-braces -
 # it still covers types the attributes do not yet name.
 # The host git may have core.autocrlf=true, which checks every
@@ -91,7 +94,8 @@ variables:
   tags:
     - $PRIVILEGED_RUNNER_TAG
   services:
-    - name: docker:29-dind
+    # docker 29.10.1-dind, index digest resolved 2026-12-01.
+    - name: docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679
       alias: docker
   variables:
     DOCKER_HOST: tcp://docker:2376

@@ -7,11 +7,17 @@ variable whose global default is one), every script file
 named in a job exists, `UI_BUILD_TAG` matches `docker/ui-build/` + `rust-toolchain.toml`, and every
 `scripts/ci/*.sh|*.ps1` parses (`bash -n` / Windows PowerShell's parser).
 
-Signing key isolation (review fix, items 11-6/11-7): `release:sign` must be the only job that references
-`TAURI_SIGNING_PRIVATE_KEY*` or declares the `release-signing` environment; it must use
-`environment: {name: release-signing, action: prepare}`, the `general` runner, a digest-pinned image and no
-cache/before_script/services, and live in a child pipeline. Every literal image in a child pipeline is
-digest-pinned. Only the allow-listed `scripts/ci` files may name the key.
+Signing key isolation: `release:sign` must be the only job that references `TAURI_SIGNING_PRIVATE_KEY*` or
+declares the `release-signing` environment; it must use `environment: {name: release-signing, action: prepare}`,
+the `general` runner, a digest-pinned image and no cache/before_script/services, live in a child pipeline, and
+run only the `build:xtask` binary (`XTASK_BIN`, sha256-checked by release-sign.sh). `build:xtask` must build
+`--locked` in a digest-pinned upstream `rust:<channel>` image with a fresh clone, a CARGO_HOME inside it, no
+cache and a sha256 dotenv. Every child-pipeline job runs without cache. Only the allow-listed `scripts/ci` files
+may name the key.
+
+Supply chain: every image and service that is not the registry-built CI image is digest-pinned (including
+`docker/ui-build/Dockerfile` FROM lines and its hardcoded cargo-deny checksum); MR pipelines use the separate
+`ui-build-mr` repository.
 
 Usage: python scripts/ci/check-gitlab-ci.py [--repo <dir>] [--skip-parse]
 Exit 0 when clean, 1 listing every problem otherwise.
@@ -48,7 +54,15 @@ RESERVED_KEYS: set[str] = {"default", "include", "stages", "variables", "workflo
 DEFAULT_STAGES: list[str] = [".pre", "build", "test", "deploy", ".post"]
 RULE_WHEN: set[str] = {"on_success", "on_failure", "always", "never", "manual", "delayed"}
 SIGNING_JOB = "release:sign"
+SIGNER_BUILD_JOB = "build:xtask"
+SIGNER_BUILD_COMMAND = "cargo build --release --locked -p xtask"
 SIGNING_ENVIRONMENT = "release-signing"
+# The registry-built CI image: the one image that cannot be digest-pinned in YAML. MR pipelines must use the
+# MR repository so nothing an MR builds is pulled by main or the release.
+CI_IMAGE_VARIABLE = "UI_BUILD_IMAGE"
+CI_IMAGE_MAIN_REPOSITORY = "/ui-build:"
+CI_IMAGE_MR_REPOSITORY = "/ui-build-mr:"
+DOCKERFILE = "docker/ui-build/Dockerfile"
 SIGNING_KEY_PATTERN = re.compile(r"TAURI_SIGNING_PRIVATE_KEY")
 # scripts/ci files allowed to name the signing key, and why.
 SIGNING_KEY_SCRIPTS: dict[str, str] = {
@@ -57,7 +71,9 @@ SIGNING_KEY_SCRIPTS: dict[str, str] = {
 	"scripts/ci/check-gitlab-ci.py": "this checker",
 }
 IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
+IMAGE_VARIABLE = re.compile(r"^\$\{?(\w+)\}?$")
 SCRIPT_PATH = re.compile(r"scripts[\\/][\w.\\/-]+\.(?:sh|ps1|py)")
+DOCKERFILE_FROM = re.compile(r"^\s*FROM\s+(?:--\S+\s+)*(\S+)", re.IGNORECASE | re.MULTILINE)
 
 # endregion
 
@@ -337,9 +353,6 @@ class CiConfigChecker:
 					self.error(f"{where}: declares environment '{SIGNING_ENVIRONMENT}' - only {SIGNING_JOB} may (it exposes the signing key)")
 				if any("release-sign.sh" in line for line in self.script_lines(job)):
 					self.error(f"{where}: runs scripts/ci/release-sign.sh - only {SIGNING_JOB} may")
-				image = self.image_name(job)
-				if pipeline is not self.pipelines[0] and image is not None and "$" not in image and not IMAGE_DIGEST.search(image):
-					self.error(f"{where}: image '{image}' is not pinned by digest (<name>:<tag>@sha256:<digest>)")
 		if len(signing_jobs) != 1:
 			self.error(f"expected exactly one '{SIGNING_JOB}' job across all pipelines, found {len(signing_jobs)}")
 		for pipeline, job in signing_jobs:
@@ -357,6 +370,16 @@ class CiConfigChecker:
 			for key in ("cache", "before_script", "services"):
 				if job.get(key):
 					self.error(f"{where}: must not use '{key}' (no shared state or extra code next to the key)")
+			needs = [need.get("job") if isinstance(need, dict) else need for need in job.get("needs", []) or []]
+			if SIGNER_BUILD_JOB not in needs:
+				self.error(f"{where}: must need '{SIGNER_BUILD_JOB}' (its xtask binary and XTASK_SHA256 dotenv)")
+			if not (job.get("variables") or {}).get("XTASK_BIN"):
+				self.error(f"{where}: must set XTASK_BIN to the {SIGNER_BUILD_JOB} binary (never compile repo code next to the key)")
+		sign_script = self.repo / "scripts" / "ci" / "release-sign.sh"
+		if sign_script.is_file():
+			text = sign_script.read_text(encoding="utf-8")
+			if "XTASK_SHA256" not in text or "sha256sum --check" not in text:
+				self.error("scripts/ci/release-sign.sh: must verify XTASK_BIN against XTASK_SHA256 before running it")
 		for script in sorted((self.repo / "scripts" / "ci").glob("*")):
 			relative = script.relative_to(self.repo).as_posix()
 			if not script.is_file() or relative in SIGNING_KEY_SCRIPTS:
@@ -364,18 +387,125 @@ class CiConfigChecker:
 			if SIGNING_KEY_PATTERN.search(script.read_text(encoding="utf-8", errors="replace")):
 				self.error(f"{relative}: names TAURI_SIGNING_PRIVATE_KEY - only {sorted(SIGNING_KEY_SCRIPTS)} may")
 
+	def toolchain_channel(self) -> str | None:
+		toolchain = (self.repo / "rust-toolchain.toml").read_text(encoding="utf-8")
+		match = re.search(r'^\s*channel\s*=\s*"([^"]+)"', toolchain, re.MULTILINE)
+		return match.group(1) if match else None
+
+	def check_signer_build(self) -> None:
+		"""`build:xtask` compiles the binary that receives the key: nothing an MR pipeline writes may reach it."""
+		found = [(pipeline, pipeline.resolved[SIGNER_BUILD_JOB]) for pipeline in self.pipelines if SIGNER_BUILD_JOB in pipeline.resolved]
+		if len(found) != 1:
+			self.error(f"expected exactly one '{SIGNER_BUILD_JOB}' job across all pipelines, found {len(found)}")
+			return
+		pipeline, job = found[0]
+		where = f"{pipeline.entry}: job '{SIGNER_BUILD_JOB}'"
+		if pipeline is self.pipelines[0]:
+			self.error(f"{where}: must live in the release child pipeline, not the root pipeline")
+		channel = self.toolchain_channel()
+		image = self.image_name(job) or ""
+		if "$" in image or not IMAGE_DIGEST.search(image) or not image.startswith(f"rust:{channel}-"):
+			self.error(f"{where}: image '{image}' must be the upstream rust:{channel}-<variant>@sha256:<digest> (rust-toolchain.toml channel)")
+		variables = job.get("variables") or {}
+		if str(variables.get("RUSTUP_TOOLCHAIN", "")) != channel:
+			self.error(f"{where}: RUSTUP_TOOLCHAIN must be '{channel}' (rust-toolchain.toml) so rustup downloads nothing")
+		if variables.get("GIT_STRATEGY") != "clone":
+			self.error(f"{where}: needs GIT_STRATEGY: clone (no build directory left by an earlier job)")
+		if not str(variables.get("CARGO_HOME", "")).startswith("$CI_PROJECT_DIR/"):
+			self.error(f"{where}: CARGO_HOME must live inside the fresh clone ($CI_PROJECT_DIR/...)")
+		if job.get("tags") != ["general"]:
+			self.error(f"{where}: must run on the ephemeral 'general' runner only, found tags {job.get('tags')!r}")
+		for key in ("cache", "before_script", "services"):
+			if job.get(key):
+				self.error(f"{where}: must not use '{key}'")
+		if not any(SIGNER_BUILD_COMMAND in line for line in self.script_lines(job)):
+			self.error(f"{where}: script must run '{SIGNER_BUILD_COMMAND}'")
+		reports = (job.get("artifacts") or {}).get("reports") or {}
+		if not reports.get("dotenv"):
+			self.error(f"{where}: must publish XTASK_SHA256 through artifacts:reports:dotenv")
+
+	def check_release_caches(self) -> None:
+		"""No release child-pipeline job restores a cache (an MR pipeline may have written it)."""
+		for pipeline in self.pipelines[1:]:
+			for name, job in pipeline.resolved.items():
+				if job.get("cache"):
+					self.error(f"{pipeline.entry}: job '{name}' uses a cache - release jobs need cache: []")
+
+	def resolve_image(self, pipeline: Pipeline, image: str) -> str:
+		match = IMAGE_VARIABLE.match(image)
+		if not match:
+			return image
+		value = pipeline.config.get("variables", {}).get(match.group(1), image)
+		if isinstance(value, dict):
+			value = value.get("value", image)
+		return str(value)
+
+	def check_image_pins(self) -> None:
+		"""Every image and service except the registry-built CI image is pinned by digest."""
+		for pipeline in self.pipelines:
+			for name, job in pipeline.resolved.items():
+				where = f"{pipeline.entry}: job '{name}'"
+				candidates: list[tuple[str, str]] = []
+				image = self.image_name(job)
+				if image is not None:
+					candidates.append(("image", image))
+				for service in job.get("services", []) or []:
+					service_name = service.get("name") if isinstance(service, dict) else service
+					if service_name is not None:
+						candidates.append(("service", str(service_name)))
+				for kind, value in candidates:
+					variable = IMAGE_VARIABLE.match(value)
+					if variable and variable.group(1) == CI_IMAGE_VARIABLE:
+						continue
+					resolved = self.resolve_image(pipeline, value)
+					if "$" in resolved or not IMAGE_DIGEST.search(resolved):
+						self.error(f"{where}: {kind} '{value}' is not pinned by digest (<name>:<tag>@sha256:<digest>)")
+
+	def check_ci_image_isolation(self) -> None:
+		"""Main uses ui-build, MR pipelines ui-build-mr (workflow rules:variables)."""
+		if not self.pipelines:
+			return
+		root = self.pipelines[0]
+		declared = str(root.config.get("variables", {}).get(CI_IMAGE_VARIABLE, ""))
+		if CI_IMAGE_MAIN_REPOSITORY not in declared:
+			self.error(f"{CI_IMAGE_VARIABLE} is '{declared}' - the global default must point at the main repository ({CI_IMAGE_MAIN_REPOSITORY})")
+		workflow = root.config.get("workflow") or {}
+		mr_rules = [rule for rule in workflow.get("rules", []) or [] if isinstance(rule, dict) and "merge_request_event" in str(rule.get("if", ""))]
+		if not mr_rules:
+			self.error(".gitlab-ci.yml: workflow has no merge_request_event rule")
+		for rule in mr_rules:
+			value = str((rule.get("variables") or {}).get(CI_IMAGE_VARIABLE, ""))
+			if CI_IMAGE_MR_REPOSITORY not in value:
+				self.error(f".gitlab-ci.yml: the merge_request_event workflow rule must set {CI_IMAGE_VARIABLE} to the MR repository ({CI_IMAGE_MR_REPOSITORY}), found '{value}'")
+
+	def check_dockerfile_pins(self) -> None:
+		path = self.repo / DOCKERFILE
+		if not path.is_file():
+			self.error(f"{DOCKERFILE}: file not found")
+			return
+		text = path.read_text(encoding="utf-8")
+		for image in DOCKERFILE_FROM.findall(text):
+			# `rust:${RUST_VERSION}` is the toolchain base the tag check versions; local stage names are not images.
+			if "$" in image or ":" not in image:
+				continue
+			if not IMAGE_DIGEST.search(image):
+				self.error(f"{DOCKERFILE}: FROM {image} is not pinned by digest")
+		if not re.search(r"^ARG CARGO_DENY_SHA256=[0-9a-f]{64}$", text, re.MULTILINE):
+			self.error(f"{DOCKERFILE}: needs a hardcoded ARG CARGO_DENY_SHA256=<sha256> (never the checksum from the download origin)")
+		if ".tar.gz.sha256" in text:
+			self.error(f"{DOCKERFILE}: downloads a .sha256 next to the artifact - hardcode the checksum instead")
+
 	def check_ui_build_tag(self) -> None:
 		variables = self.pipelines[0].config.get("variables", {}) if self.pipelines else {}
 		declared = str(variables.get("UI_BUILD_TAG", ""))
-		toolchain = (self.repo / "rust-toolchain.toml").read_text(encoding="utf-8")
-		match = re.search(r'^\s*channel\s*=\s*"([^"]+)"', toolchain, re.MULTILINE)
-		if not match:
+		channel = self.toolchain_channel()
+		if channel is None:
 			self.error("rust-toolchain.toml: no channel")
 			return
 		tree = self.working_tree_hash("docker/ui-build")
 		if tree is None:
 			return
-		expected = f"{match.group(1)}-{tree[:12]}"
+		expected = f"{channel}-{tree[:12]}"
 		if declared != expected:
 			self.error(f"UI_BUILD_TAG is '{declared}', docker/ui-build + rust-toolchain.toml give '{expected}' - update .gitlab/ci/templates.yml")
 
@@ -432,6 +562,11 @@ class CiConfigChecker:
 			index += 1
 		self.check_ui_build_tag()
 		self.check_signing_isolation()
+		self.check_signer_build()
+		self.check_release_caches()
+		self.check_image_pins()
+		self.check_ci_image_isolation()
+		self.check_dockerfile_pins()
 		if parse_scripts:
 			self.check_script_syntax()
 		for pipeline in self.pipelines:

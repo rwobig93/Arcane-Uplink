@@ -1,7 +1,7 @@
-//! `cargo xtask sign-artifacts` - signs every installer in a directory with
-//! the in-process minisign signer ([`crate::minisign_sign`]), writing the
-//! `.sig` format the agent's updater verifies. `packaging/updater/README.md`
-//! documents key custody.
+//! `cargo xtask sign-artifacts` - signs every installer and the standalone
+//! agent tarball in a directory with the in-process minisign signer
+//! ([`crate::minisign_sign`]), writing the `.sig` format the agent's updater
+//! verifies. `packaging/updater/README.md` documents key custody.
 //!
 //! Split the same way `version.rs` is: [`ArtifactDiscovery`] and
 //! [`ensure_signing_key_present`] are pure (no I/O, directly
@@ -21,7 +21,7 @@ use crate::minisign_sign::MinisignSigner;
 const SIGNING_KEY_ENV: &str = "TAURI_SIGNING_PRIVATE_KEY";
 const SIGNING_PASSWORD_ENV: &str = "TAURI_SIGNING_PRIVATE_KEY_PASSWORD";
 
-/// Finds installer artifacts to sign - pure filename matching, no I/O beyond
+/// Finds release artifacts to sign - pure filename matching, no I/O beyond
 /// the one directory listing.
 pub struct ArtifactDiscovery;
 
@@ -38,9 +38,21 @@ impl ArtifactDiscovery {
             || name.ends_with(".AppImage")
     }
 
-    /// Every installer directly inside `dir` (non-recursive, per the
+    /// The standalone agent tarball
+    /// (`arcane-uplink-agent-<V>-linux-x86_64.tar.gz`). Not an updater
+    /// asset, but users run its `install.sh` as root, so it is signed too.
+    pub fn is_agent_tarball_name(name: &str) -> bool {
+        name.starts_with("arcane-uplink-agent-") && name.ends_with("-linux-x86_64.tar.gz")
+    }
+
+    /// Whether `sign-artifacts` signs a file with this bare name.
+    pub fn is_signed_name(name: &str) -> bool {
+        Self::is_installer_name(name) || Self::is_agent_tarball_name(name)
+    }
+
+    /// Every artifact to sign directly inside `dir` (non-recursive, per the
     /// contract), sorted for deterministic output.
-    pub fn find_installers(dir: &Path) -> Result<Vec<PathBuf>> {
+    pub fn find_artifacts(dir: &Path) -> Result<Vec<PathBuf>> {
         if !dir.is_dir() {
             bail!("sign-artifacts: '{}' is not a directory", dir.display());
         }
@@ -54,7 +66,7 @@ impl ArtifactDiscovery {
                 && path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(Self::is_installer_name)
+                    .is_some_and(Self::is_signed_name)
             {
                 found.push(path);
             }
@@ -83,7 +95,7 @@ fn ensure_signing_key_present(key: Option<&str>) -> Result<()> {
     }
 }
 
-/// The `.sig` path written next to an installer -
+/// The `.sig` path written next to an artifact -
 /// appended to the whole file name (`foo-setup.exe.sig`), not
 /// `Path::with_extension` (which would replace `.exe`, not extend it).
 fn sig_path_for(installer: &Path) -> PathBuf {
@@ -111,7 +123,7 @@ impl Signer for MinisignFileSigner {
     }
 }
 
-/// Signs every installer with `signer`, failing if any signer call errors or
+/// Signs every artifact with `signer`, failing if any signer call errors or
 /// does not leave a `.sig` file behind. The shared logic between the real
 /// `run` and unit tests using a fake [`Signer`].
 fn sign_all(installers: &[PathBuf], signer: &impl Signer) -> Result<()> {
@@ -139,11 +151,11 @@ pub fn run(_repo_root: &Path, args: &[String]) -> Result<i32> {
     let key = std::env::var(SIGNING_KEY_ENV).ok();
     ensure_signing_key_present(key.as_deref())?;
 
-    let installers = ArtifactDiscovery::find_installers(&dir)?;
-    if installers.is_empty() {
+    let artifacts = ArtifactDiscovery::find_artifacts(&dir)?;
+    if artifacts.is_empty() {
         bail!(
-            "sign-artifacts: no installer artifacts (*-setup.exe, *.deb, *.rpm, *.AppImage) \
-             found in '{}'",
+            "sign-artifacts: no release artifacts (*-setup.exe, *.deb, *.rpm, *.AppImage, \
+             arcane-uplink-agent-*-linux-x86_64.tar.gz) found in '{}'",
             dir.display()
         );
     }
@@ -152,10 +164,10 @@ pub fn run(_repo_root: &Path, args: &[String]) -> Result<i32> {
     let signer = MinisignFileSigner {
         signer: MinisignSigner::from_wrapped(key.as_deref().unwrap_or_default(), &password)?,
     };
-    sign_all(&installers, &signer)?;
+    sign_all(&artifacts, &signer)?;
     eprintln!(
-        "sign-artifacts: signed {} installer(s) in '{}'",
-        installers.len(),
+        "sign-artifacts: signed {} artifact(s) in '{}'",
+        artifacts.len(),
         dir.display()
     );
     Ok(0)
@@ -210,29 +222,57 @@ mod tests {
     }
 
     #[test]
-    fn find_installers_is_non_recursive_and_sorted() {
+    fn signed_names_add_only_the_agent_tarball() {
+        for name in [
+            "arcane-uplink_1.2.3_windows_x86_64-setup.exe",
+            "arcane-uplink_1.2.3_linux_x86_64.rpm",
+            "arcane-uplink-agent-1.2.3-linux-x86_64.tar.gz",
+        ] {
+            assert!(
+                ArtifactDiscovery::is_signed_name(name),
+                "expected '{name}' to be signed"
+            );
+        }
+        for name in [
+            "arcane-uplink-agent-1.2.3-linux-x86_64.tar.gz.sha256",
+            "arcane-uplink-agent-1.2.3-linux-x86_64.tar.gz.sig",
+            "arcane-uplink-agent-1.2.3-linux-aarch64.tar.gz",
+            "other-1.2.3-linux-x86_64.tar.gz",
+            "latest.json",
+        ] {
+            assert!(
+                !ArtifactDiscovery::is_signed_name(name),
+                "expected '{name}' to not be signed"
+            );
+        }
+    }
+
+    #[test]
+    fn find_artifacts_is_non_recursive_and_sorted() {
         let dir = tempfile::tempdir().unwrap();
+        let tarball = "arcane-uplink-agent-1.2.3-linux-x86_64.tar.gz";
         fs::write(dir.path().join("z-setup.exe"), b"").unwrap();
         fs::write(dir.path().join("a_linux_amd64.deb"), b"").unwrap();
+        fs::write(dir.path().join(tarball), b"").unwrap();
         fs::write(dir.path().join("not-an-installer.txt"), b"").unwrap();
         let nested = dir.path().join("nested");
         fs::create_dir(&nested).unwrap();
         fs::write(nested.join("also-setup.exe"), b"").unwrap();
 
-        let found = ArtifactDiscovery::find_installers(dir.path()).unwrap();
+        let found = ArtifactDiscovery::find_artifacts(dir.path()).unwrap();
         let names: Vec<String> = found
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
             .collect();
-        assert_eq!(names, vec!["a_linux_amd64.deb", "z-setup.exe"]);
+        assert_eq!(names, vec!["a_linux_amd64.deb", tarball, "z-setup.exe"]);
     }
 
     #[test]
-    fn find_installers_rejects_a_non_directory() {
+    fn find_artifacts_rejects_a_non_directory() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("not-a-dir");
         fs::write(&file, b"").unwrap();
-        assert!(ArtifactDiscovery::find_installers(&file).is_err());
+        assert!(ArtifactDiscovery::find_artifacts(&file).is_err());
     }
 
     // -- sign_all with a fake Signer (no key needed) ---------------------
