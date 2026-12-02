@@ -22,10 +22,9 @@ use self::handle::TrayHandle;
 use self::menu::{MenuInputs, WidgetsState};
 use self::stats::{collector_counts, ConnState};
 use crate::config::ClickTarget;
-use crate::features::events::unread::{UnreadWatch, UNREAD_OWNER};
+use crate::features::events::unread::UnreadWatch;
 use crate::features::Route;
 use crate::shell::ctx::AppCtx;
-use crate::shell::pillar::PillarEvent;
 use crate::shell::popup::{Anchor, PopupKind, PopupRequest};
 use crate::shell::routing::click_route;
 
@@ -48,7 +47,6 @@ pub struct State {
     phase: Phase,
     unread_override: Option<u32>,
     widgets_hidden: bool,
-    unread_watch: UnreadWatch,
 }
 
 impl std::fmt::Debug for State {
@@ -82,14 +80,6 @@ impl State {
         self.unread_override = None;
     }
 
-    pub(crate) fn unread_watch(&self) -> &UnreadWatch {
-        &self.unread_watch
-    }
-
-    pub(crate) fn unread_watch_mut(&mut self) -> &mut UnreadWatch {
-        &mut self.unread_watch
-    }
-
     /// Whether the user chose to hide widget windows from the tray menu.
     pub fn widgets_hidden(&self) -> bool {
         self.widgets_hidden
@@ -101,25 +91,19 @@ pub enum Message {
     Bridge(BridgeEvent),
     WindowOpened,
     Sync,
-    Pillar(PillarEvent),
 }
 
 /// Runs once after the shell context exists.
-pub fn init(ctx: &mut AppCtx) -> Task<crate::shell::Message> {
-    UnreadWatch::ensure_subscribed(ctx);
+pub fn init(_ctx: &mut AppCtx) -> Task<crate::shell::Message> {
     Task::none()
 }
 
 pub fn subscription(ctx: &AppCtx) -> Subscription<Message> {
-    // The timer only retries what failed so far; once the tray exists and the unread stream is
-    // open, `refresh` keeps it in step after every shell update without waking an idle app.
-    let retrying =
-        matches!(ctx.tray.phase, Phase::Pending) || !ctx.tray.unread_watch().is_subscribed();
+    // The timer only retries creating the icon; once it exists, `refresh` keeps it in step after
+    // every shell update without waking an idle app.
+    let retrying = matches!(ctx.tray.phase, Phase::Pending);
     Subscription::batch([
         Bridge::subscription().map(Message::Bridge),
-        ctx.pillars
-            .subscription_for(UNREAD_OWNER)
-            .map(Message::Pillar),
         window::open_events().map(|_| Message::WindowOpened),
         if retrying {
             iced::time::every(SYNC_INTERVAL).map(|_| Message::Sync)
@@ -137,14 +121,7 @@ pub fn refresh(ctx: &mut AppCtx) {
 
 pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
     match message {
-        Message::Pillar(event) => {
-            if ctx.tray.unread_watch.owns(event.subscription) {
-                UnreadWatch::apply(&event.data, ctx);
-            }
-            Task::none()
-        }
         Message::WindowOpened | Message::Sync => {
-            UnreadWatch::ensure_subscribed(ctx);
             UnreadWatch::reconcile(ctx);
             ensure_created(ctx);
             sync(ctx);

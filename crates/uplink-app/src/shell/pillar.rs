@@ -4,6 +4,9 @@
 //! and return [`PillarBus::subscription_for`] with the same owner from their own `subscription`
 //! function, mapping it into their `Message`. The shell publishes each event to the owner that
 //! opened its subscription, so only that feature is woken; the feature still matches the id.
+//!
+//! A consumer that falls behind loses messages. It is told through a [`PillarEvent::resync`]
+//! event, which carries no real subscription id, so it can reload what it would have missed.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -21,6 +24,23 @@ const CAPACITY: usize = 1024;
 pub struct PillarEvent {
     pub subscription: u64,
     pub data: Value,
+}
+
+/// Subscription id of the synthetic event published after a lag; the host never issues it.
+const RESYNC_SUBSCRIPTION: u64 = u64::MAX;
+
+impl PillarEvent {
+    /// Reports that messages of the owner's subscriptions were lost.
+    pub fn resync() -> Self {
+        Self {
+            subscription: RESYNC_SUBSCRIPTION,
+            data: Value::Null,
+        }
+    }
+
+    pub fn is_resync(&self) -> bool {
+        self.subscription == RESYNC_SUBSCRIPTION
+    }
 }
 
 type Channels = Mutex<HashMap<&'static str, broadcast::Sender<PillarEvent>>>;
@@ -93,13 +113,11 @@ fn events(stream: &OwnerStream) -> impl Stream<Item = PillarEvent> {
     stream::unfold(
         stream.bus.sender_or_insert(stream.owner).subscribe(),
         |mut rx| async move {
-            loop {
-                match rx.recv().await {
-                    Ok(event) => return Some((event, rx)),
-                    // A slow consumer skips ahead; pillar streams are periodic snapshots.
-                    Err(RecvError::Lagged(_)) => continue,
-                    Err(RecvError::Closed) => return None,
-                }
+            match rx.recv().await {
+                Ok(event) => Some((event, rx)),
+                // Messages were dropped; the consumer decides what to reload.
+                Err(RecvError::Lagged(_)) => Some((PillarEvent::resync(), rx)),
+                Err(RecvError::Closed) => None,
             }
         },
     )
@@ -124,6 +142,18 @@ mod tests {
         bus.publish("network", event(3));
         assert_eq!(network.recv().await.unwrap().subscription, 3);
         assert!(alerts.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_lagging_receiver_is_told_to_resync() {
+        let bus = PillarBus::new();
+        let mut rx = bus.sender_or_insert("slow").subscribe();
+        for id in 0..(CAPACITY as u64 + 8) {
+            bus.publish("slow", event(id));
+        }
+        assert!(matches!(rx.recv().await, Err(RecvError::Lagged(_))));
+        assert!(PillarEvent::resync().is_resync());
+        assert!(!event(3).is_resync());
     }
 
     #[test]

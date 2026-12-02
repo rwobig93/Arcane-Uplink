@@ -9,6 +9,7 @@ pub mod bridge;
 pub mod chrome;
 pub mod ctx;
 pub mod degraded;
+pub mod events_feed;
 pub mod features;
 pub mod pillar;
 pub mod popup;

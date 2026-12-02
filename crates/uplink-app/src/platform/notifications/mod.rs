@@ -25,14 +25,12 @@ pub use self::toast::{parse_notification, Toast, ToastKind};
 
 use self::bridge::Bridge;
 use crate::config::ClickTarget;
-use crate::features::events::unread::{self, EventToasts};
 use crate::features::Route;
 use crate::shell::ctx::AppCtx;
 use crate::shell::pillar::PillarEvent;
 use crate::shell::routing;
 
 const OWNER: &str = "notifications";
-const EVENT_TOASTS_OWNER: &str = "events-toasts";
 /// Poll interval for retrying the subscription and for flushing the burst summary.
 const TICK: Duration = Duration::from_secs(5);
 
@@ -60,7 +58,6 @@ pub struct State {
     subscription: Option<u64>,
     failure_logged: bool,
     limiter: BurstLimiter,
-    event_toasts: EventToasts,
 }
 
 impl State {
@@ -104,14 +101,6 @@ pub fn init(ctx: &mut AppCtx) -> Task<crate::shell::Message> {
 }
 
 fn subscribe(ctx: &mut AppCtx) {
-    if !ctx.notifications.event_toasts.is_subscribed() {
-        let id = unread::subscribe(
-            ctx,
-            EVENT_TOASTS_OWNER,
-            &uplink_proto::events::Topic::Stream,
-        );
-        ctx.notifications.event_toasts.set_subscription(id);
-    }
     if ctx.notifications.subscription.is_some() {
         return;
     }
@@ -137,15 +126,9 @@ pub fn subscription(ctx: &AppCtx) -> Subscription<Message> {
     let state = &ctx.notifications;
     let mut subscriptions = vec![
         ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
-        ctx.pillars
-            .subscription_for(EVENT_TOASTS_OWNER)
-            .map(Message::Pillar),
         Bridge::subscription().map(|activation| Message::Activated(activation.target)),
     ];
-    if state.subscription.is_none()
-        || !state.event_toasts.is_subscribed()
-        || state.limiter.has_pending()
-    {
+    if state.subscription.is_none() || state.limiter.has_pending() {
         subscriptions.push(iced::time::every(TICK).map(Message::Tick));
     }
     Subscription::batch(subscriptions)
@@ -156,11 +139,6 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
         Message::Pillar(event) => {
             if ctx.notifications.subscription == Some(event.subscription) {
                 on_pillar_data(&event.data, ctx);
-            } else if ctx.notifications.event_toasts.owns(event.subscription) {
-                if let Some(toast) = EventToasts::toast_for(&event.data) {
-                    let enabled = ctx.ui.system_notifications;
-                    ctx.notifications.notify(&toast, Instant::now(), enabled);
-                }
             }
             Task::none()
         }

@@ -17,6 +17,7 @@ use uplink_proto::client::ConnectionStatus;
 
 use super::chrome::ChromeState;
 use super::degraded::DegradedMode;
+use super::events_feed::EventsFeed;
 use super::pillar::PillarBus;
 use super::startup::StartupState;
 use super::theming::ThemeSource;
@@ -54,6 +55,8 @@ pub struct AppCtx {
     pub toasts: ToastHost,
     pub sidebar: SidebarSlots,
     pub pillars: PillarBus,
+    /// Ids of the shared events subscriptions.
+    pub events_feed: EventsFeed,
     /// Widget feed shared by every widget window; the shell routes its pillar events.
     pub feed_hub: Arc<WidgetFeedHub>,
     /// Widget manager (config, modes, visibility); the Widgets page manages widgets through it.
@@ -100,6 +103,7 @@ impl AppCtx {
             toasts: ToastHost::new(),
             sidebar: SidebarSlots::default(),
             pillars: PillarBus::new(),
+            events_feed: EventsFeed::default(),
             feed_hub,
             widgets,
             tray_settings,

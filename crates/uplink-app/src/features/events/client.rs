@@ -6,7 +6,7 @@ use serde_json::Value;
 use uplink_host::ipc::{HostHandle, PillarError, PillarReply};
 use uplink_proto::events::{
     Command, ConfigureCommand, Event, EventListQuery, EventRecord, EventSettings, ReadCommand,
-    Response, Topic, PILLAR,
+    Response, PILLAR,
 };
 
 /// Why a pillar call produced no value.
@@ -161,16 +161,6 @@ impl EventsClient {
             Response::Ack => Ok(()),
             other => Err(unexpected(&other)),
         }
-    }
-
-    /// Opens a topic; the id identifies its [`StreamMessage`]s.
-    pub fn subscribe(&self, owner: &str, topic: &Topic) -> Result<u64, Failure> {
-        let value = serde_json::to_value(topic).map_err(|e| Failure::Failed(e.to_string()))?;
-        Ok(self.host.subscribe(owner, PILLAR, value)?)
-    }
-
-    pub fn unsubscribe(&self, id: u64) {
-        self.host.unsubscribe(id);
     }
 }
 

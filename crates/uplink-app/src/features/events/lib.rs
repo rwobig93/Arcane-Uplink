@@ -132,6 +132,15 @@ impl EventFilter {
     }
 
     pub fn matches(&self, record: &EventRecord) -> bool {
+        self.matches_needle(record, &self.needle())
+    }
+
+    /// The lowercased search text; compute it once per pass over many records.
+    pub fn needle(&self) -> String {
+        self.search.trim().to_lowercase()
+    }
+
+    pub fn matches_needle(&self, record: &EventRecord, needle: &str) -> bool {
         if !self.groups.is_empty()
             && !KindGroup::of(&record.kind).is_some_and(|group| self.groups.contains(&group))
         {
@@ -146,11 +155,10 @@ impl EventFilter {
         if self.unread_only && !is_unread(record) {
             return false;
         }
-        self.matches_search(record)
+        Self::matches_search(record, needle)
     }
 
-    fn matches_search(&self, record: &EventRecord) -> bool {
-        let needle = self.search.trim().to_lowercase();
+    fn matches_search(record: &EventRecord, needle: &str) -> bool {
         if needle.is_empty() {
             return true;
         }
@@ -161,8 +169,8 @@ impl EventFilter {
         ]
         .into_iter()
         .flatten()
-        .any(|field| field.to_lowercase().contains(&needle))
-            || record.kind.id().contains(&needle)
+        .any(|field| field.to_lowercase().contains(needle))
+            || record.kind.id().contains(needle)
     }
 
     /// The server-side part of the filter (everything but the text search).
@@ -181,9 +189,15 @@ impl EventFilter {
 pub struct EventLog {
     records: Vec<EventRecord>,
     unread: u32,
+    /// Bumped whenever the rows change, so derived views know when to rebuild.
+    revision: u64,
 }
 
 impl EventLog {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn records(&self) -> &[EventRecord] {
         &self.records
     }
@@ -221,10 +235,12 @@ impl EventLog {
         records.sort_by_key(|record| std::cmp::Reverse(record.id));
         records.dedup_by_key(|record| record.id);
         self.records = records;
+        self.revision += 1;
     }
 
     /// Appends an older page; returns how many rows were new.
     pub fn extend_older(&mut self, page: Vec<EventRecord>) -> usize {
+        self.revision += 1;
         let before = self.records.len();
         for record in page {
             if self.records.iter().all(|known| known.id != record.id) {
@@ -247,6 +263,7 @@ impl EventLog {
         }
         let at = self.records.partition_point(|known| known.id > record.id);
         self.records.insert(at, record);
+        self.revision += 1;
         true
     }
 
@@ -260,6 +277,7 @@ impl EventLog {
         }
         record.read = true;
         self.unread = self.unread.saturating_sub(1);
+        self.revision += 1;
         true
     }
 
@@ -274,6 +292,7 @@ impl EventLog {
 
     /// Marks every loaded row with `id <= up_to_id` read.
     pub fn mark_all_read(&mut self, up_to_id: i64) {
+        self.revision += 1;
         for record in self
             .records
             .iter_mut()
@@ -284,13 +303,49 @@ impl EventLog {
         self.unread = self.records.iter().filter(|r| is_unread(r)).count() as u32;
     }
 
-    /// Rows passing `filter`; `keep` stays listed even if it no longer
+    /// Positions of the rows passing `filter`; `keep` stays listed even if it no longer
     /// matches, so a row does not vanish under the cursor when it is read.
-    pub fn visible<'a>(&'a self, filter: &EventFilter, keep: Option<i64>) -> Vec<&'a EventRecord> {
+    fn visible_indices(&self, filter: &EventFilter, keep: Option<i64>) -> Vec<usize> {
+        let needle = filter.needle();
         self.records
             .iter()
-            .filter(|record| Some(record.id) == keep || filter.matches(record))
+            .enumerate()
+            .filter(|(_, record)| Some(record.id) == keep || filter.matches_needle(record, &needle))
+            .map(|(index, _)| index)
             .collect()
+    }
+}
+
+/// The filtered rows of an [`EventLog`], rebuilt only when the log, the filter or the pinned
+/// row changes so a redraw does not re-run the filter over every record.
+#[derive(Debug, Default)]
+pub struct VisibleRows {
+    indices: Vec<usize>,
+    revision: Option<u64>,
+    filter: EventFilter,
+    keep: Option<i64>,
+}
+
+impl VisibleRows {
+    pub fn refresh(&mut self, log: &EventLog, filter: &EventFilter, keep: Option<i64>) {
+        if self.revision == Some(log.revision) && self.keep == keep && self.filter == *filter {
+            return;
+        }
+        self.indices = log.visible_indices(filter, keep);
+        self.revision = Some(log.revision);
+        self.keep = keep;
+        self.filter = filter.clone();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    /// The rows in list order.
+    pub fn rows<'a>(&'a self, log: &'a EventLog) -> impl Iterator<Item = &'a EventRecord> {
+        self.indices
+            .iter()
+            .filter_map(|&index| log.records.get(index))
     }
 }
 
@@ -333,42 +388,41 @@ mod tests {
         log
     }
 
-    fn ids(rows: Vec<&EventRecord>) -> Vec<i64> {
-        rows.into_iter().map(|record| record.id).collect()
+    fn ids(log: &EventLog, filter: &EventFilter, keep: Option<i64>) -> Vec<i64> {
+        let mut rows = VisibleRows::default();
+        rows.refresh(log, filter, keep);
+        rows.rows(log).map(|record| record.id).collect()
     }
 
     #[test]
     fn filters_combine() {
         let log = sample();
-        assert_eq!(
-            ids(log.visible(&EventFilter::default(), None)),
-            [5, 4, 3, 2, 1]
-        );
+        assert_eq!(ids(&log, &EventFilter::default(), None), [5, 4, 3, 2, 1]);
 
         let mut filter = EventFilter::default();
         filter.toggle_group(KindGroup::Network);
         filter.toggle_group(KindGroup::Devices);
-        assert_eq!(ids(log.visible(&filter, None)), [4, 2]);
+        assert_eq!(ids(&log, &filter, None), [4, 2]);
 
         filter.min_criticality = Some(Criticality::Alert);
-        assert_eq!(ids(log.visible(&filter, None)), [4]);
+        assert_eq!(ids(&log, &filter, None), [4]);
 
         filter.min_criticality = None;
         filter.unread_only = true;
         filter.search = "TITLE 2".into();
-        assert_eq!(ids(log.visible(&filter, None)), [2]);
+        assert_eq!(ids(&log, &filter, None), [2]);
 
         filter.search = "network_first".into();
-        assert_eq!(ids(log.visible(&filter, None)), [2]);
+        assert_eq!(ids(&log, &filter, None), [2]);
     }
 
     #[test]
     fn unknown_kinds_only_show_without_a_group_filter() {
         let log = sample();
         let mut filter = EventFilter::default();
-        assert!(ids(log.visible(&filter, None)).contains(&5));
+        assert!(ids(&log, &filter, None).contains(&5));
         filter.toggle_group(KindGroup::Installs);
-        assert!(!ids(log.visible(&filter, None)).contains(&5));
+        assert!(!ids(&log, &filter, None).contains(&5));
     }
 
     #[test]
@@ -378,8 +432,8 @@ mod tests {
             ..Default::default()
         };
         let log = sample();
-        assert_eq!(ids(log.visible(&filter, None)), [5, 4, 2]);
-        assert_eq!(ids(log.visible(&filter, Some(3))), [5, 4, 3, 2]);
+        assert_eq!(ids(&log, &filter, None), [5, 4, 2]);
+        assert_eq!(ids(&log, &filter, Some(3)), [5, 4, 3, 2]);
     }
 
     #[test]

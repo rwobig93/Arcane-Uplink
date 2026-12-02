@@ -163,10 +163,7 @@ fn log_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a
         Availability::Loading | Availability::Ready => {}
     }
 
-    let visible = state
-        .log
-        .visible(&state.filter, state.detail.as_ref().map(|d| d.id));
-    if visible.is_empty() {
+    if state.visible.is_empty() {
         let empty = if state.filter.is_active() {
             EmptyState::new("No events match the filters").action(
                 button(text("Clear filters").size(13))
@@ -183,7 +180,7 @@ fn log_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a
 
     let now = now_ms();
     let mut list = column![].spacing(6).width(Length::Fill);
-    for record in visible {
+    for record in state.visible.rows(&state.log) {
         list = list.push(event_row(state, record, p, clock, now));
     }
     if state.has_more {

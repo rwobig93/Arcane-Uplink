@@ -64,6 +64,7 @@ pub enum Message {
     WidgetWindow(widgets::Message),
     Tray(tray::Message),
     Notifications(notifications::Message),
+    EventsFeed(super::events_feed::Message),
     SingleInstance(single_instance::Message),
     UiTask(crate::platform::ui_thread::UiTask),
     Chrome(chrome::ChromeMessage),
@@ -226,6 +227,7 @@ impl App {
         let hooks = Task::batch([
             tray::init(&mut ctx),
             notifications::init(&mut ctx),
+            super::events_feed::init(&mut ctx),
             single_instance::init(&mut ctx),
         ]);
         let applied_theme = ctx.ui.theme_id.clone();
@@ -293,6 +295,7 @@ impl App {
             self.features.subscription(ctx),
             tray::subscription(ctx).map(Message::Tray),
             notifications::subscription(ctx).map(Message::Notifications),
+            super::events_feed::subscription(ctx).map(Message::EventsFeed),
             single_instance::subscription(ctx).map(Message::SingleInstance),
             crate::platform::ui_thread::subscription().map(Message::UiTask),
             self.effects.subscription().map(Message::Effects),
@@ -362,6 +365,7 @@ impl App {
                 .map(Message::WidgetWindow),
             Message::Tray(message) => tray::update(message, &mut self.ctx),
             Message::Notifications(message) => notifications::update(message, &mut self.ctx),
+            Message::EventsFeed(message) => super::events_feed::update(message, &mut self.ctx),
             Message::SingleInstance(message) => single_instance::update(message, &mut self.ctx),
             Message::UiTask(task) => {
                 task.run();

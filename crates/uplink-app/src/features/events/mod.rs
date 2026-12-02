@@ -13,11 +13,12 @@ use std::time::Instant;
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{keyboard, Element, Subscription, Task};
-use uplink_proto::events::{Criticality, Event, EventRecord, Topic};
+use uplink_proto::events::{Criticality, Event, EventRecord};
 use uplink_proto::query::TimeRange;
 
-use self::client::{EventsClient, Failure, StreamMessage};
+pub use self::client::{EventsClient, Failure, StreamMessage};
 use self::detail::Detail;
+use self::lib::VisibleRows;
 pub use self::lib::{route_for, EventFilter, EventLog, KindGroup};
 use crate::features::Route;
 use crate::format::time::LocalOffset;
@@ -29,9 +30,8 @@ use crate::kit::toast::ToastOptions;
 use crate::motion::{frames, Animate, Animated, Easing, MotionDuration};
 use crate::platform::reveal::{Reveal, RevealError};
 use crate::shell::ctx::{AppCtx, ViewCtx};
-use crate::shell::pillar::PillarEvent;
+use crate::shell::events_feed::FeedEvent;
 
-const OWNER: &str = "events";
 const LOG_TAB: usize = 0;
 const TYPES_TAB: usize = 1;
 const DAY_MS: i64 = 86_400_000;
@@ -54,21 +54,21 @@ pub struct State {
     types: types::TypesState,
     log: EventLog,
     filter: EventFilter,
+    visible: VisibleRows,
     availability: Availability,
     has_more: bool,
     loading_more: bool,
     generation: u64,
     detail: Option<Detail>,
     highlights: HashMap<i64, Animated>,
-    stream_sub: Option<u64>,
-    unread_sub: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     /// The agent connection came up (`true`) or went away.
     Connection(bool),
-    Pillar(PillarEvent),
+    /// A message of the shell's shared events subscriptions.
+    Feed(FeedEvent),
     Frame(Instant),
     Tab(usize),
     Types(types::Message),
@@ -110,30 +110,27 @@ impl State {
             types: types::TypesState::new(),
             log: EventLog::default(),
             filter: EventFilter::default(),
+            visible: VisibleRows::default(),
             availability: Availability::Loading,
             has_more: false,
             loading_more: false,
             generation: 0,
             detail: None,
             highlights: HashMap::new(),
-            stream_sub: None,
-            unread_sub: None,
         }
     }
 
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
         let task = match message {
-            Message::Connection(true) => self.on_connected(ctx),
+            Message::Connection(true) => self.on_connected(),
             Message::Connection(false) => {
-                self.stream_sub = None;
-                self.unread_sub = None;
                 if self.log.is_empty() {
                     self.availability =
                         Availability::Unavailable("the agent is not connected".into());
                 }
                 Task::none()
             }
-            Message::Pillar(event) => self.on_pillar(event, ctx),
+            Message::Feed(event) => self.on_feed(event, ctx),
             Message::Frame(_) => {
                 let clock = ctx.clock;
                 self.highlights
@@ -245,6 +242,11 @@ impl State {
                 ])
             }
         };
+        self.visible.refresh(
+            &self.log,
+            &self.filter,
+            self.detail.as_ref().map(|open| open.id),
+        );
         task
     }
 
@@ -270,34 +272,35 @@ impl State {
         };
         Subscription::batch([
             Subscription::run_with(connected, connection_changes),
-            ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
             frames(animating).map(Message::Frame),
             escape,
         ])
     }
 
-    fn on_connected(&mut self, ctx: &mut AppCtx) -> Task<Message> {
-        let _guard = ctx.runtime.enter();
-        if let Some(id) = self.stream_sub.take() {
-            self.client.unsubscribe(id);
-        }
-        if let Some(id) = self.unread_sub.take() {
-            self.client.unsubscribe(id);
-        }
-        self.stream_sub = self.client.subscribe(OWNER, &Topic::Stream).ok();
-        self.unread_sub = self.client.subscribe(OWNER, &Topic::UnreadCount).ok();
+    /// Loads the page; the shell keeps the live subscriptions across reconnects.
+    fn on_connected(&mut self) -> Task<Message> {
+        self.resync()
+    }
+
+    /// Re-reads the rows and the unread count, e.g. after missed stream messages.
+    fn resync(&mut self) -> Task<Message> {
         Task::batch([
             self.reload(),
             Task::perform(self.client.clone().unread_count(), Message::UnreadLoaded),
         ])
     }
 
-    fn on_pillar(&mut self, event: PillarEvent, ctx: &AppCtx) -> Task<Message> {
-        let owned = [self.stream_sub, self.unread_sub].contains(&Some(event.subscription));
-        if !owned {
-            return Task::none();
+    fn on_feed(&mut self, event: FeedEvent, ctx: &AppCtx) -> Task<Message> {
+        match event {
+            FeedEvent::Resync => self.resync(),
+            FeedEvent::Stream(message) | FeedEvent::Unread(message) => {
+                self.on_stream_message(message, ctx)
+            }
         }
-        match StreamMessage::parse(&event.data) {
+    }
+
+    fn on_stream_message(&mut self, message: StreamMessage, ctx: &AppCtx) -> Task<Message> {
+        match message {
             StreamMessage::Event(Event::Appended(record)) => {
                 self.on_appended(record, ctx);
                 Task::none()
@@ -571,6 +574,192 @@ mod tests {
         let _ = state.update(Message::GoTo(Route::Installs), &mut ctx);
         assert!(state.detail.is_none());
         assert_eq!(ctx.take_route_request(), Some(Route::Installs));
+    }
+
+    fn feed(message: StreamMessage) -> Message {
+        Message::Feed(FeedEvent::Stream(message))
+    }
+
+    #[test]
+    fn an_appended_row_is_prepended_counted_and_highlighted() {
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Event, None)]);
+        let appended = record(2, Criticality::Event, None);
+        let _ = state.update(
+            feed(StreamMessage::Event(Event::Appended(appended.clone()))),
+            &mut ctx,
+        );
+        assert_eq!(state.log.newest_id(), Some(2));
+        assert_eq!(state.log.unread(), 2);
+        assert!(state.highlights.contains_key(&2));
+        assert_eq!(state.availability, Availability::Ready);
+        let _ = state.update(
+            feed(StreamMessage::Event(Event::Appended(appended))),
+            &mut ctx,
+        );
+        assert_eq!(state.log.len(), 2);
+        assert_eq!(state.log.unread(), 2);
+    }
+
+    #[test]
+    fn a_filtered_out_appended_row_is_not_highlighted() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        state.filter.min_criticality = Some(Criticality::Alert);
+        let _ = state.update(
+            feed(StreamMessage::Event(Event::Appended(record(
+                1,
+                Criticality::Log,
+                None,
+            )))),
+            &mut ctx,
+        );
+        assert!(state.highlights.is_empty());
+        assert!(state.visible.is_empty());
+    }
+
+    #[test]
+    fn unread_counts_update_the_log() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let _ = state.update(
+            Message::Feed(FeedEvent::Unread(StreamMessage::Event(Event::UnreadCount(
+                7,
+            )))),
+            &mut ctx,
+        );
+        assert_eq!(state.log.unread(), 7);
+    }
+
+    #[test]
+    fn a_read_state_change_and_a_resync_reload_the_page() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let before = state.generation;
+        let _ = state.update(
+            feed(StreamMessage::Event(Event::ReadStateChanged)),
+            &mut ctx,
+        );
+        assert_eq!(state.generation, before + 1);
+        let _ = state.update(Message::Feed(FeedEvent::Resync), &mut ctx);
+        assert_eq!(state.generation, before + 2);
+    }
+
+    #[test]
+    fn a_degraded_stream_only_marks_an_empty_page_unavailable() {
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Log, None)]);
+        let _ = state.update(feed(StreamMessage::Degraded("down".into())), &mut ctx);
+        assert_eq!(state.availability, Availability::Loading);
+        state.log.replace(Vec::new());
+        let _ = state.update(feed(StreamMessage::Degraded("down".into())), &mut ctx);
+        assert_eq!(state.availability, Availability::Unavailable("down".into()));
+    }
+
+    #[test]
+    fn a_stale_page_is_dropped_by_the_generation_guard() {
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Log, None)]);
+        let _ = state.reload();
+        let stale = state.generation - 1;
+        let _ = state.update(
+            Message::Loaded {
+                generation: stale,
+                more: false,
+                result: Ok(vec![record(9, Criticality::Log, None)]),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.log.newest_id(), Some(1));
+        let _ = state.update(
+            Message::Loaded {
+                generation: state.generation,
+                more: false,
+                result: Ok(vec![record(9, Criticality::Log, None)]),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.log.newest_id(), Some(9));
+        assert_eq!(state.availability, Availability::Ready);
+    }
+
+    #[test]
+    fn a_failed_page_reports_the_failure() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let generation = state.generation;
+        let _ = state.update(
+            Message::Loaded {
+                generation,
+                more: false,
+                result: Err(Failure::Failed("boom".into())),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.availability, Availability::Error("boom".into()));
+    }
+
+    #[test]
+    fn load_more_pages_back_from_the_oldest_row_once() {
+        let (_rt, mut ctx, mut state) = state_with(vec![
+            record(5, Criticality::Log, None),
+            record(4, Criticality::Log, None),
+        ]);
+        let _ = state.update(Message::LoadMore, &mut ctx);
+        assert!(state.loading_more);
+        let generation = state.generation;
+        let _ = state.update(Message::LoadMore, &mut ctx);
+        assert_eq!(state.generation, generation);
+        let page: Vec<EventRecord> = (1..=3)
+            .map(|id| record(id, Criticality::Log, None))
+            .collect();
+        let _ = state.update(
+            Message::Loaded {
+                generation,
+                more: true,
+                result: Ok(page),
+            },
+            &mut ctx,
+        );
+        assert!(!state.loading_more);
+        assert!(!state.has_more);
+        assert_eq!(state.log.len(), 5);
+        assert_eq!(state.log.oldest_id(), Some(1));
+    }
+
+    #[test]
+    fn a_full_page_keeps_paging_available() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let page: Vec<EventRecord> = (1..=i64::from(lib::PAGE_SIZE))
+            .map(|id| record(id, Criticality::Log, None))
+            .collect();
+        let generation = state.generation;
+        let _ = state.update(
+            Message::Loaded {
+                generation,
+                more: false,
+                result: Ok(page),
+            },
+            &mut ctx,
+        );
+        assert!(state.has_more);
+    }
+
+    #[test]
+    fn mark_all_read_clears_the_unread_count() {
+        let (_rt, mut ctx, mut state) = state_with(vec![
+            record(2, Criticality::Event, None),
+            record(1, Criticality::Event, None),
+        ]);
+        let _ = state.update(Message::MarkAll, &mut ctx);
+        assert_eq!(state.log.unread(), 0);
+        assert!(state.log.records().iter().all(|r| r.read));
+    }
+
+    #[test]
+    fn searching_narrows_the_cached_rows() {
+        let (_rt, mut ctx, mut state) = state_with(vec![
+            record(2, Criticality::Log, None),
+            record(1, Criticality::Log, None),
+        ]);
+        let _ = state.update(Message::Search("title 2".into()), &mut ctx);
+        let shown: Vec<i64> = state.visible.rows(&state.log).map(|r| r.id).collect();
+        assert_eq!(shown, [2]);
+        let _ = state.update(Message::ClearFilters, &mut ctx);
+        assert_eq!(state.visible.rows(&state.log).count(), 2);
     }
 
     #[test]
