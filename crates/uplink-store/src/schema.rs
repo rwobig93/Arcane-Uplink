@@ -33,6 +33,7 @@ fn migrations() -> &'static Migrations<'static> {
             )),
             M::up(include_str!("../migrations/0008_events.sql")),
             M::up(include_str!("../migrations/0009_event_details.sql")),
+            M::up(include_str!("../migrations/0010_unresolved_apps.sql")),
         ])
     })
 }
@@ -734,7 +735,7 @@ mod tests {
             .reader_for_test()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
     }
 
     /// A database at 0008 with an existing event row upgrades to 0009: the old

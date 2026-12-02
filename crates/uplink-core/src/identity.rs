@@ -9,6 +9,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::time::Timestamp;
 
+/// Executable path of the shared identity for processes whose image could
+/// not be read. Every such process maps to this one identity instead of one
+/// identity per pid.
+pub const UNKNOWN_PROCESS_EXE: &str = "unresolved";
+
+/// [`AppIdentity::derive_id`] of [`UNKNOWN_PROCESS_EXE`]. Store migrations
+/// write this literal, so it must never change.
+pub const UNKNOWN_PROCESS_ID: &str = "app-6fd57f9b19c62093";
+
+/// Display name of the shared unknown-process identity.
+pub const UNKNOWN_PROCESS_NAME: &str = "Unknown process";
+
 /// Uniquely identifies a running or previously observed OS process instance.
 /// `start_time` disambiguates PID re-use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -91,6 +103,18 @@ impl AppIdentity {
             .hash(&mut hasher);
         format!("app-{:016x}", hasher.finish())
     }
+
+    /// The shared identity for processes whose image could not be read.
+    pub fn unknown(seen_at: Timestamp) -> Self {
+        let mut identity = Self::new(UNKNOWN_PROCESS_EXE, None, None, seen_at);
+        identity.id = UNKNOWN_PROCESS_ID.to_string();
+        identity
+    }
+
+    /// `true` for [`UNKNOWN_PROCESS_ID`].
+    pub fn is_unknown_id(id: &str) -> bool {
+        id == UNKNOWN_PROCESS_ID
+    }
 }
 
 #[cfg(test)]
@@ -112,6 +136,18 @@ mod tests {
         let a = AppIdentity::derive_id("/usr/bin/app", None, Some("app.service"));
         let b = AppIdentity::derive_id("/usr/bin/app", None, Some("other.service"));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn the_unknown_process_id_is_derived_from_its_exe_path() {
+        assert_eq!(
+            AppIdentity::derive_id(UNKNOWN_PROCESS_EXE, None, None),
+            UNKNOWN_PROCESS_ID
+        );
+        let unknown = AppIdentity::unknown(crate::time::now());
+        assert_eq!(unknown.id, UNKNOWN_PROCESS_ID);
+        assert_eq!(unknown.exe_path, UNKNOWN_PROCESS_EXE);
+        assert!(AppIdentity::is_unknown_id(&unknown.id));
     }
 
     #[test]

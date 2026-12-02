@@ -292,12 +292,14 @@ impl NetworkRepo {
         })
     }
 
-    /// Every app identity id with recorded traffic, sorted.
+    /// Every persisted app identity id, sorted. A superset of the ids with
+    /// recorded traffic (`network_flows_1m` references `app_identity`), and
+    /// identities are upserted as soon as an app is attributed, so an app
+    /// first seen shortly before a restart is known even though its first
+    /// rollup was never flushed.
     pub fn known_app_ids(&self) -> Result<Vec<String>, StoreError> {
         let conn = self.pool.get()?;
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT app_identity_id FROM network_flows_1m ORDER BY app_identity_id",
-        )?;
+        let mut stmt = conn.prepare("SELECT id FROM app_identity ORDER BY id")?;
         let ids = stmt
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -389,6 +391,21 @@ mod tests {
         let mut expected_ids = vec![a, b];
         expected_ids.sort();
         assert_eq!(repo.known_app_ids().expect("ids"), expected_ids);
+    }
+
+    #[tokio::test]
+    async fn known_app_ids_include_identities_without_traffic_yet() {
+        let store = open_test_store().await;
+        let with_traffic = app(&store, "/usr/bin/a").await;
+        let attributed_only = app(&store, "/usr/bin/b").await;
+        store
+            .network()
+            .accumulate(vec![row(&with_traffic, 0, 443)])
+            .await
+            .expect("accumulate");
+        let mut expected = vec![with_traffic, attributed_only];
+        expected.sort();
+        assert_eq!(store.network().known_app_ids().expect("ids"), expected);
     }
 
     #[tokio::test]

@@ -24,10 +24,10 @@ use uplink_proto::network::{
 use uplink_proto::query::UnixMs;
 
 use super::super::common::{
-    DnsObservation, DnsObserver, FlowAggregator, FlowCounters, FlowEvent, FlowPersistence,
-    FlowSource, OpenFlows,
+    DnsObservation, DnsObserver, FlowAggregator, FlowBucket, FlowCounters, FlowEvent,
+    FlowPersistence, FlowSource, OpenFlows,
 };
-use super::attribution::{unresolved_app_ref, AppAttributor};
+use super::attribution::{unknown_app_ref, AppAttributor};
 use super::etw::{EtwDnsObserver, EtwFlowSource, EtwSession, SESSION_NAME};
 use super::events::unix_now_ms;
 use super::hosts::HostResolver;
@@ -341,6 +341,7 @@ impl Collector for WindowsNetworkMonitor {
             aggregator: FlowAggregator::default().with_open(carried),
             hosts: HostResolver::default(),
             attributor: Some(AppAttributor::windows(inner.options.resolve_signers)),
+            deferred: Vec::new(),
             detector: ActivityDetector::new(known),
             static_notes: notes,
             persist_errors: 0,
@@ -502,6 +503,9 @@ struct Pump {
     hosts: HostResolver,
     /// `None` only while moved into a blocking attribution call.
     attributor: Option<AppAttributor>,
+    /// Completed rollup buckets of keys whose attribution is still pending,
+    /// held back so their traffic lands on the resolved app.
+    deferred: Vec<FlowBucket>,
     detector: ActivityDetector,
     static_notes: Vec<String>,
     persist_errors: u64,
@@ -589,7 +593,7 @@ impl Pump {
             .as_ref()
             .and_then(|attributor| attributor.get(key))
             .map(|attribution| attribution.app.clone())
-            .unwrap_or_else(|| unresolved_app_ref(key))
+            .unwrap_or_else(|| unknown_app_ref(key))
     }
 
     /// Attributes unknown keys on a blocking thread and upserts new
@@ -731,16 +735,32 @@ impl Pump {
 
     async fn flush_rollups(&mut self, all: bool) {
         let now = unix_now_ms();
-        let buckets = if all {
-            self.aggregator.drain_all()
+        let mut buckets = std::mem::take(&mut self.deferred);
+        if all {
+            buckets.extend(self.aggregator.drain_all());
         } else {
-            self.aggregator.drain_completed(now)
-        };
+            buckets.extend(self.aggregator.drain_completed(now));
+        }
         if buckets.is_empty() {
             return;
         }
         self.attribute(buckets.iter().map(|bucket| bucket.key.process).collect())
             .await;
+        // Pending keys resolve or fall back to the unknown identity within
+        // the attributor's retry window, which bounds how long buckets wait.
+        // The final flush writes everything as currently attributed.
+        if !all {
+            if let Some(attributor) = &self.attributor {
+                let (pending, ready): (Vec<FlowBucket>, Vec<FlowBucket>) = buckets
+                    .into_iter()
+                    .partition(|bucket| attributor.is_pending(&bucket.key.process));
+                self.deferred = pending;
+                buckets = ready;
+            }
+            if buckets.is_empty() {
+                return;
+            }
+        }
         let bytes = read(&self.inner.state).capabilities.byte_counts_available;
         type RowKey = (UnixMs, String, Transport, IpAddr, u16);
         let mut merged: HashMap<RowKey, FlowCounters> = HashMap::new();
@@ -775,20 +795,31 @@ impl Pump {
                 },
             )
             .collect();
-        if let Err(err) = self.inner.store.record_rollups(rows).await {
-            self.note_persist_error(err);
-        }
+        // Identities go first: rows reference them, and a key that is still
+        // unattributed (pending at the final flush) maps to the unknown
+        // identity, which may not have been persisted yet.
         let seen_at = uplink_core::time::now();
         let identities: Vec<AppIdentity> = apps
-            .values()
-            .filter_map(|key| {
-                let mut identity = self.attributor.as_ref()?.get(key)?.identity.clone();
+            .iter()
+            .filter_map(|(app_id, key)| {
+                let attributed = self
+                    .attributor
+                    .as_ref()
+                    .and_then(|attributor| attributor.get(key));
+                let mut identity = match attributed {
+                    Some(attribution) => attribution.identity.clone(),
+                    None if AppIdentity::is_unknown_id(app_id) => AppIdentity::unknown(seen_at),
+                    None => return None,
+                };
                 identity.last_seen = seen_at;
                 Some(identity)
             })
             .collect();
         for identity in identities {
             self.persist_identity(identity).await;
+        }
+        if let Err(err) = self.inner.store.record_rollups(rows).await {
+            self.note_persist_error(err);
         }
     }
 }

@@ -1,11 +1,12 @@
 //! Flow aggregation: raw per-event observations from ETW/eBPF (or periodic
 //! connection-table polls) folded into per-flow counters.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::net::IpAddr;
 
-use uplink_core::identity::ProcessKey;
+use uplink_core::identity::{ProcessKey, UNKNOWN_PROCESS_ID};
 use uplink_proto::network::{Direction, Transport};
 use uplink_proto::query::UnixMs;
 
@@ -420,9 +421,11 @@ impl FlowAggregator {
     }
 }
 
-/// Tracks which keys (usually `AppIdentity::id`) have been seen, to emit
-/// `ActivityEvent::NewAppConnection` exactly once per key. Preload it from
-/// persistence on start so restarts do not re-announce known apps.
+/// Tracks which app identity ids have been seen, to emit
+/// `ActivityEvent::NewAppConnection` exactly once per id. Preload it from
+/// persistence on start so restarts do not re-announce known apps. The
+/// shared unknown-process identity ([`UNKNOWN_PROCESS_ID`]) is never
+/// reported: it stands for many unrelated processes, not one new app.
 #[derive(Debug, Clone)]
 pub struct FirstSeenTracker<K: Hash + Eq> {
     seen: HashSet<K>,
@@ -436,15 +439,19 @@ impl<K: Hash + Eq> Default for FirstSeenTracker<K> {
     }
 }
 
-impl<K: Hash + Eq> FirstSeenTracker<K> {
+impl<K: Hash + Eq + Borrow<str>> FirstSeenTracker<K> {
     pub fn new(known: impl IntoIterator<Item = K>) -> Self {
         Self {
             seen: known.into_iter().collect(),
         }
     }
 
-    /// `true` only the first time `key` is observed.
+    /// `true` only the first time `key` is observed; always `false` for
+    /// [`UNKNOWN_PROCESS_ID`].
     pub fn observe(&mut self, key: K) -> bool {
+        if key.borrow() == UNKNOWN_PROCESS_ID {
+            return false;
+        }
         self.seen.insert(key)
     }
 
@@ -690,5 +697,13 @@ mod tests {
         assert!(tracker.observe("new".to_string()));
         assert!(!tracker.observe("new".to_string()));
         assert_eq!(tracker.len(), 2);
+    }
+
+    #[test]
+    fn first_seen_tracker_never_reports_the_unknown_process() {
+        let mut tracker = FirstSeenTracker::<String>::new([]);
+        assert!(!tracker.observe(UNKNOWN_PROCESS_ID.to_string()));
+        assert!(!tracker.observe(UNKNOWN_PROCESS_ID.to_string()));
+        assert!(tracker.is_empty());
     }
 }
