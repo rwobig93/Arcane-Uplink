@@ -2,9 +2,9 @@
 //! the event log is fed without touching the collectors.
 
 use uplink_proto::alerts::{AlertInput, AlertRecord};
-use uplink_proto::events::{EventKind, SourceRef};
+use uplink_proto::events::{field, EventKind, SourceRef};
 use uplink_proto::host_changes::{DeviceInfo, FileChangeKind, HostChange};
-use uplink_proto::installs::{InstallEvent, InstallEventKind};
+use uplink_proto::installs::{InstallEvent, InstallEventKind, InstallScope, PackageRecord};
 use uplink_proto::network::ActivityEvent;
 use uplink_proto::reachability::ReachabilityEvent;
 
@@ -29,18 +29,42 @@ pub fn from_alert_record(record: &AlertRecord) -> Option<EventDraft> {
     if is_builtin_rule(&record.rule_id) {
         return None;
     }
-    Some(
-        EventDraft::new(
-            EventKind::AlertFired,
-            record.fired_unix_ms,
-            format!("Alert fired: {}", record.rule_id),
-            record.context.summary.clone(),
-        )
-        .with_source_ref(SourceRef::Alert {
-            alert_id: record.id,
-        })
-        .with_dedup_key(format!("alert:{}", record.id)),
+    let draft = EventDraft::new(
+        EventKind::AlertFired,
+        record.fired_unix_ms,
+        format!("Alert fired: {}", record.rule_id),
+        record.context.summary.clone(),
     )
+    .with_source_ref(SourceRef::Alert {
+        alert_id: record.id,
+    })
+    .with_dedup_key(format!("alert:{}", record.id))
+    .with_field(extra_key::RULE_ID, record.rule_id.clone())
+    .with_field(field::SEVERITY, format!("{:?}", record.severity))
+    .with_field(field::STATE, format!("{:?}", record.state));
+    Some(
+        record
+            .context
+            .details
+            .iter()
+            .fold(draft, |draft, (key, value)| {
+                draft.with_field(format!("{DETAIL_PREFIX}{key}"), value.clone())
+            }),
+    )
+}
+
+/// Prefix for alert context entries, so a rule's own keys cannot shadow the
+/// shared [`field`] keys.
+const DETAIL_PREFIX: &str = "detail.";
+
+/// Keys with no shared constant in [`field`].
+pub(super) mod extra_key {
+    pub const RULE_ID: &str = "rule_id";
+    pub const WAS: &str = "was";
+    pub const NOW: &str = "now";
+    pub const VERSION: &str = "version";
+    pub const CURRENT_VERSION: &str = "current_version";
+    pub const NOTES: &str = "notes";
 }
 
 fn from_install(event: &InstallEvent) -> Option<EventDraft> {
@@ -84,11 +108,107 @@ fn from_install(event: &InstallEvent) -> Option<EventDraft> {
         .with_source_ref(SourceRef::InstallPackage {
             key: package.key.0.clone(),
         })
-        .with_dedup_key(dedup);
+        .with_dedup_key(dedup)
+        .with_field(field::PACKAGE_SOURCE, package.source.label())
+        .with_field(field::DETECTED_BY, event.detected_by.label())
+        .with_field(field::SCOPE, scope_label(&package.scope));
+    if let Some(version) = version {
+        draft = draft.with_field(field::PACKAGE_VERSION, version);
+    }
     if let Some(publisher) = &package.publisher {
-        draft = draft.with_details(format!("Publisher: {publisher}"));
+        draft = draft.with_field(field::PUBLISHER, publisher.clone());
+    }
+    if let Some(location) = &package.install_location {
+        draft = draft.with_field(field::INSTALL_LOCATION, location.clone());
+    }
+    if let Some(size) = package.size_bytes {
+        draft = draft.with_field(field::SIZE_BYTES, size.to_string());
+    }
+    if let Some(id) = &package.app_identity_id {
+        draft = draft.with_field(field::APP_ID, id.clone());
+    }
+    for (extra, key) in [
+        ("uninstall_string", field::UNINSTALL_STRING),
+        ("arch", field::ARCH),
+        ("repository", field::REPOSITORY),
+    ] {
+        if let Some(value) = package.extra.get(extra) {
+            draft = draft.with_field(key, value.clone());
+        }
+    }
+    match &event.kind {
+        InstallEventKind::Updated {
+            from_version: Some(from),
+        } => draft = draft.with_field(field::FROM_VERSION, from.clone()),
+        InstallEventKind::Failed { reason } => {
+            draft = draft.with_field(field::FAILURE_REASON, reason.clone());
+        }
+        _ => {}
+    }
+    if let Some(path) = install_path(package) {
+        draft = draft.with_path(path);
     }
     Some(draft)
+}
+
+fn scope_label(scope: &InstallScope) -> String {
+    match scope {
+        InstallScope::System => "system".into(),
+        InstallScope::User { user } => format!("user:{user}"),
+    }
+}
+
+/// The install location when it is an absolute local path, otherwise the
+/// directory of the uninstaller executable. Existence is not checked.
+fn install_path(package: &PackageRecord) -> Option<String> {
+    package
+        .install_location
+        .as_deref()
+        .map(|location| location.trim().trim_matches('"'))
+        .filter(|location| is_local_absolute(location))
+        .map(str::to_owned)
+        .or_else(|| {
+            package
+                .extra
+                .get("uninstall_string")
+                .and_then(|command| uninstaller_dir(command))
+        })
+}
+
+/// A drive-letter path or a rooted Unix path; UNC and URL forms are not local.
+fn is_local_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    drive || (path.starts_with('/') && !path.starts_with("//"))
+}
+
+/// Directory of the executable named by an uninstall command line: the
+/// quoted part when quoted, else up to the first `.exe`, else the first
+/// token.
+fn uninstaller_dir(command: &str) -> Option<String> {
+    let command = command.trim();
+    let exe = if let Some(rest) = command.strip_prefix('"') {
+        rest.split('"').next()?
+    } else if let Some(end) = command.to_ascii_lowercase().find(".exe") {
+        &command[..end + ".exe".len()]
+    } else {
+        command.split_whitespace().next()?
+    };
+    if !is_local_absolute(exe) {
+        return None;
+    }
+    let split = exe.rfind(['\\', '/'])?;
+    let dir = &exe[..split];
+    // `C:\setup.exe` has the root `C:` as its directory.
+    let dir = if dir.ends_with(':') {
+        &exe[..=split]
+    } else {
+        dir
+    };
+    (!dir.is_empty()).then(|| dir.to_owned())
 }
 
 fn describe(name: &str, version: Option<&str>, what: &str) -> String {
@@ -126,8 +246,42 @@ fn from_network(event: &ActivityEvent) -> Option<EventDraft> {
         app_identity_id: app.app_identity_id.clone(),
     })
     .with_dedup_key(format!("net:{}", app.app_identity_id));
+    draft = draft
+        .with_field(field::APP_ID, app.app_identity_id.clone())
+        .with_field(field::TRANSPORT, transport.label())
+        .with_field(field::REMOTE_IP, remote.ip.to_string())
+        .with_field(field::REMOTE_PORT, remote.port.to_string())
+        .with_field(field::SERVICES, app.services.join(", "));
     if let Some(path) = &app.exe_path {
-        draft = draft.with_details(format!("Executable: {path}"));
+        draft = draft.with_field(field::EXE_PATH, path.clone());
+        if !app.app_identity_id.starts_with("unresolved") {
+            draft = draft.with_path(path.clone());
+        }
+    }
+    if let Some(pid) = app.pid {
+        draft = draft.with_field(field::PID, pid.to_string());
+    }
+    if let Some(unit) = &app.systemd_unit {
+        draft = draft.with_field(field::SYSTEMD_UNIT, unit.clone());
+    }
+    if let Some(host) = &remote.host {
+        draft = draft
+            .with_field(field::REMOTE_HOST, host.clone())
+            .with_field(field::HOST_SOURCE, format!("{:?}", remote.host_source));
+    }
+    if let Some(country) = remote
+        .geo
+        .as_ref()
+        .and_then(|geo| geo.country_code.as_deref())
+    {
+        draft = draft.with_field(field::COUNTRY, country);
+    }
+    if let Some(asn) = &remote.asn {
+        let value = match &asn.org {
+            Some(org) => format!("AS{} {org}", asn.number),
+            None => format!("AS{}", asn.number),
+        };
+        draft = draft.with_field(field::ASN, value);
     }
     Some(draft)
 }
@@ -137,12 +291,17 @@ fn from_network(event: &ActivityEvent) -> Option<EventDraft> {
 fn from_reachability(event: &ReachabilityEvent) -> Option<EventDraft> {
     let ReachabilityEvent::EndpointDown {
         target_id,
+        consecutive_failures,
+        blamed_hop,
         ts_unix_ms,
-        ..
     } = event
     else {
         return None;
     };
+    let blamed = blamed_hop.as_ref().map(|hop| match hop.address {
+        Some(address) => format!("hop {} ({address})", hop.ttl),
+        None => format!("hop {}", hop.ttl),
+    });
     Some(
         EventDraft::new(
             EventKind::ReachabilityIncident,
@@ -150,6 +309,12 @@ fn from_reachability(event: &ReachabilityEvent) -> Option<EventDraft> {
             format!("Endpoint down: {target_id}"),
             format!("{target_id} stopped responding"),
         )
+        .with_field(field::TARGET, target_id.clone())
+        .with_field(
+            field::CONSECUTIVE_FAILURES,
+            consecutive_failures.to_string(),
+        )
+        .with_field(field::BLAMED_HOP, blamed.unwrap_or_default())
         .with_source_ref(SourceRef::ReachabilityTarget {
             target_id: target_id.clone(),
         })
@@ -200,7 +365,9 @@ fn from_host_change(change: &HostChange) -> Option<EventDraft> {
                 device.name
             ));
             if let (Some(before), Some(after)) = (before, after) {
-                draft = draft.with_details(format!("Was: {}\nNow: {}", before.name, after.name));
+                draft = draft
+                    .with_field(extra_key::WAS, before.name.clone())
+                    .with_field(extra_key::NOW, after.name.clone());
             }
             Some(draft)
         }
@@ -215,15 +382,19 @@ fn from_host_change(change: &HostChange) -> Option<EventDraft> {
                 FileChangeKind::Removed => "removed",
                 FileChangeKind::Renamed => "renamed",
             };
-            Some(
-                EventDraft::new(
-                    EventKind::SystemFileChanged,
-                    *ts_unix_ms,
-                    format!("System file {verb}"),
-                    format!("{path} was {verb}"),
-                )
-                .with_dedup_key(format!("file:{path}:{verb}")),
+            let mut draft = EventDraft::new(
+                EventKind::SystemFileChanged,
+                *ts_unix_ms,
+                format!("System file {verb}"),
+                format!("{path} was {verb}"),
             )
+            .with_dedup_key(format!("file:{path}:{verb}"))
+            .with_field(field::FILE_PATH, path.clone())
+            .with_field(field::CHANGE, verb);
+            if is_local_absolute(path) {
+                draft = draft.with_path(path.clone());
+            }
+            Some(draft)
         }
     }
 }
@@ -244,7 +415,9 @@ fn device_draft(
     .with_source_ref(SourceRef::Device {
         device_id: device.id.clone(),
     })
-    .with_dedup_key(format!("device:{}:{}", kind.id(), device.id));
+    .with_dedup_key(format!("device:{}:{}", kind.id(), device.id))
+    .with_field(field::DEVICE_CLASS, device.class.id())
+    .with_field(field::DEVICE_ID, device.id.clone());
     if let Some(details) = &device.details {
         draft = draft.with_details(details.clone());
     }
@@ -260,6 +433,7 @@ mod tests {
     use uplink_proto::alerts::{AlertContext, AlertState, Severity};
     use uplink_proto::events::HardwareClass;
     use uplink_proto::host_changes::DeviceClass;
+    use uplink_proto::installs::{PackageKey, PackageSourceKind};
     use uplink_proto::network::{AppRef, Direction, HostSource, RemoteEndpoint, Transport};
 
     use super::*;
@@ -304,6 +478,228 @@ mod tests {
             acknowledged_by: None,
             snoozed_until_unix_ms: None,
         }
+    }
+
+    fn field_value<'a>(draft: &'a EventDraft, key: &str) -> Option<&'a str> {
+        draft
+            .fields
+            .iter()
+            .find(|field| field.key == key)
+            .map(|field| field.value.as_str())
+    }
+
+    fn install_draft(package: PackageRecord, kind: InstallEventKind) -> EventDraft {
+        from_install(&InstallEvent {
+            package,
+            kind,
+            ts_unix_ms: 1,
+            precision: uplink_proto::installs::TimestampPrecision::Exact,
+            detected_by: PackageSourceKind::WindowsRegistry,
+        })
+        .expect("draft")
+    }
+
+    #[test]
+    fn install_events_carry_every_package_detail() {
+        let mut package = PackageRecord::new(
+            PackageKey("msi:abc".into()),
+            "Editor",
+            PackageSourceKind::Msi,
+        );
+        package.version = Some("2.0".into());
+        package.publisher = Some("Contoso".into());
+        package.install_location = Some(r"C:\Program Files\Editor".into());
+        package.size_bytes = Some(1024);
+        package.app_identity_id = Some("app-9".into());
+        package.scope = InstallScope::User { user: "rick".into() };
+        package
+            .extra
+            .insert("uninstall_string".into(), r"C:\Editor\unins.exe /S".into());
+        package.extra.insert("arch".into(), "x64".into());
+        package.extra.insert("repository".into(), "main".into());
+
+        let draft = install_draft(
+            package,
+            InstallEventKind::Updated {
+                from_version: Some("1.0".into()),
+            },
+        );
+        for (key, expected) in [
+            (field::PACKAGE_VERSION, "2.0"),
+            (field::FROM_VERSION, "1.0"),
+            (field::PUBLISHER, "Contoso"),
+            (field::INSTALL_LOCATION, r"C:\Program Files\Editor"),
+            (field::PACKAGE_SOURCE, "msi"),
+            (field::DETECTED_BY, "registry"),
+            (field::SCOPE, "user:rick"),
+            (field::SIZE_BYTES, "1024"),
+            (field::APP_ID, "app-9"),
+            (field::UNINSTALL_STRING, r"C:\Editor\unins.exe /S"),
+            (field::ARCH, "x64"),
+            (field::REPOSITORY, "main"),
+        ] {
+            assert_eq!(field_value(&draft, key), Some(expected), "{key}");
+        }
+        assert_eq!(draft.path.as_deref(), Some(r"C:\Program Files\Editor"));
+        assert_eq!(draft.details, None);
+    }
+
+    #[test]
+    fn a_failed_install_records_the_reason() {
+        let package = PackageRecord::new(
+            PackageKey("msi:abc".into()),
+            "Editor",
+            PackageSourceKind::Msi,
+        );
+        let draft = install_draft(
+            package,
+            InstallEventKind::Failed {
+                reason: "1603".into(),
+            },
+        );
+        assert_eq!(field_value(&draft, field::FAILURE_REASON), Some("1603"));
+        assert_eq!(draft.path, None);
+    }
+
+    #[test]
+    fn a_missing_install_location_falls_back_to_the_uninstaller_directory() {
+        let cases = [
+            (
+                r#""C:\Program Files\Editor\unins000.exe" /SILENT"#,
+                Some(r"C:\Program Files\Editor"),
+            ),
+            (
+                r"C:\Program Files\Editor\unins000.exe /S",
+                Some(r"C:\Program Files\Editor"),
+            ),
+            ("C:\\setup.exe", Some("C:\\")),
+            (r"MsiExec.exe /X{ABC}", None),
+            (r"\\server\share\unins.exe", None),
+        ];
+        for (command, expected) in cases {
+            let mut package = PackageRecord::new(
+                PackageKey("np:x".into()),
+                "Editor",
+                PackageSourceKind::WindowsRegistry,
+            );
+            package.extra.insert("uninstall_string".into(), command.into());
+            let draft = install_draft(package.clone(), InstallEventKind::Installed);
+            assert_eq!(draft.path.as_deref(), expected, "{command}");
+
+            package.install_location = Some("https://example.test".into());
+            let draft = install_draft(package, InstallEventKind::Installed);
+            assert_eq!(draft.path.as_deref(), expected, "non-local {command}");
+        }
+    }
+
+    #[test]
+    fn network_events_carry_process_and_endpoint_details() {
+        let mut app = app();
+        app.services = vec!["Dnscache".into(), "Wcmsvc".into()];
+        app.systemd_unit = Some("curl.service".into());
+        let mut remote = remote();
+        remote.geo = Some(uplink_proto::network::EndpointGeo {
+            country_code: Some("SE".into()),
+            ..Default::default()
+        });
+        remote.asn = Some(uplink_proto::network::EndpointAsn {
+            number: 64500,
+            org: Some("Example".into()),
+        });
+        let draft = from_network(&ActivityEvent::NewAppConnection {
+            app,
+            remote,
+            transport: Transport::Udp,
+            ts_unix_ms: 1,
+        })
+        .expect("draft");
+        for (key, expected) in [
+            (field::EXE_PATH, "/usr/bin/curl"),
+            (field::PID, "7"),
+            (field::SERVICES, "Dnscache, Wcmsvc"),
+            (field::SYSTEMD_UNIT, "curl.service"),
+            (field::REMOTE_IP, "203.0.113.9"),
+            (field::REMOTE_PORT, "443"),
+            (field::REMOTE_HOST, "example.test"),
+            (field::HOST_SOURCE, "DnsObserved"),
+            (field::COUNTRY, "SE"),
+            (field::ASN, "AS64500 Example"),
+            (field::TRANSPORT, "udp"),
+            (field::APP_ID, "app-1"),
+        ] {
+            assert_eq!(field_value(&draft, key), Some(expected), "{key}");
+        }
+        assert_eq!(draft.path.as_deref(), Some("/usr/bin/curl"));
+        assert_eq!(draft.details, None);
+    }
+
+    #[test]
+    fn unresolved_network_apps_have_no_path() {
+        let mut app = app();
+        app.app_identity_id = "unresolved:pid=7".into();
+        let draft = from_network(&ActivityEvent::NewAppConnection {
+            app,
+            remote: remote(),
+            transport: Transport::Tcp,
+            ts_unix_ms: 1,
+        })
+        .expect("draft");
+        assert_eq!(draft.path, None);
+        assert_eq!(field_value(&draft, field::EXE_PATH), Some("/usr/bin/curl"));
+    }
+
+    #[test]
+    fn reachability_incidents_carry_target_failures_and_blamed_hop() {
+        let hop = uplink_proto::reachability::HopRef {
+            ttl: 4,
+            address: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            enrichment: None,
+        };
+        let draft = from_reachability(&ReachabilityEvent::EndpointDown {
+            target_id: "gw".into(),
+            consecutive_failures: 3,
+            blamed_hop: Some(hop),
+            ts_unix_ms: 9,
+        })
+        .expect("draft");
+        assert_eq!(field_value(&draft, field::TARGET), Some("gw"));
+        assert_eq!(field_value(&draft, field::CONSECUTIVE_FAILURES), Some("3"));
+        assert_eq!(
+            field_value(&draft, field::BLAMED_HOP),
+            Some("hop 4 (10.0.0.1)")
+        );
+        assert_eq!(draft.path, None);
+    }
+
+    #[test]
+    fn alerts_carry_severity_state_rule_and_sorted_context_details() {
+        let mut alert = record("cpu-hot");
+        alert.context.details.insert("threshold".into(), "90".into());
+        alert.context.details.insert("host".into(), "box".into());
+        let draft = from_alert_record(&alert).expect("draft");
+        assert_eq!(field_value(&draft, "rule_id"), Some("cpu-hot"));
+        assert_eq!(field_value(&draft, field::SEVERITY), Some("Warning"));
+        assert_eq!(field_value(&draft, field::STATE), Some("Firing"));
+        let keys: Vec<_> = draft.fields.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(
+            keys[3..],
+            ["detail.host", "detail.threshold"],
+            "context entries follow in key order"
+        );
+        assert_eq!(field_value(&draft, "detail.host"), Some("box"));
+    }
+
+    #[test]
+    fn system_file_events_record_the_path_and_change() {
+        let draft = from_alert_input(&AlertInput::HostChange(HostChange::FileChanged {
+            path: "/etc/hosts".into(),
+            change: FileChangeKind::Removed,
+            ts_unix_ms: 8,
+        }))
+        .expect("draft");
+        assert_eq!(field_value(&draft, field::FILE_PATH), Some("/etc/hosts"));
+        assert_eq!(field_value(&draft, field::CHANGE), Some("removed"));
+        assert_eq!(draft.path.as_deref(), Some("/etc/hosts"));
     }
 
     #[test]
@@ -468,10 +864,10 @@ mod tests {
             EventKind::HardwareChanged(HardwareClass::Monitor)
         );
         assert_eq!(changed.title, "Hardware changed: Dell 27");
-        assert_eq!(
-            changed.details.as_deref(),
-            Some("Was: Dell 24\nNow: Dell 27")
-        );
+        assert_eq!(field_value(&changed, "was"), Some("Dell 24"));
+        assert_eq!(field_value(&changed, "now"), Some("Dell 27"));
+        assert_eq!(field_value(&changed, field::DEVICE_CLASS), Some("monitor"));
+        assert_eq!(field_value(&changed, field::DEVICE_ID), Some("monitor:1"));
 
         let added = from_alert_input(&AlertInput::HostChange(HostChange::HardwareChanged {
             class: DeviceClass::Monitor,
