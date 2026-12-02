@@ -12,6 +12,7 @@ use time::OffsetDateTime;
 
 use crate::format::quiet_hours::{minute_of_day, minutes_to_time_input};
 use crate::format::time::LocalOffset;
+use crate::format::time_of_day::TimeOfDay;
 use crate::kit::panel::Panel;
 use crate::theme::{ButtonKind, Palette};
 
@@ -22,16 +23,10 @@ pub enum QuietHoursEdit {
     End(String),
 }
 
-/// `HH:MM` (or `H:MM`) as a minute of the day; `None` for anything else, so a half-typed time
-/// is flagged rather than read as midnight.
-pub fn parse_time(text: &str) -> Option<u16> {
-    let (hours, minutes) = text.trim().split_once(':')?;
-    if minutes.len() != 2 || hours.is_empty() || hours.len() > 2 {
-        return None;
-    }
-    let hours = hours.parse::<u16>().ok()?;
-    let minutes = minutes.parse::<u16>().ok()?;
-    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+/// `HH:MM` as a minute of the day; `None` for anything else, so a half-typed time is flagged
+/// rather than read as midnight.
+fn parse_time(text: &str) -> Option<u16> {
+    TimeOfDay::parse(text).map(TimeOfDay::minute_of_day)
 }
 
 /// The machine's local minute of the day, the clock the agent applies quiet hours in.
@@ -228,10 +223,9 @@ mod tests {
     #[test]
     fn times_parse_strictly() {
         assert_eq!(parse_time("22:00"), Some(1320));
-        assert_eq!(parse_time("7:05"), Some(425));
-        assert_eq!(parse_time(" 23:59 "), Some(1439));
+        assert_eq!(parse_time("07:05"), Some(425));
         for bad in [
-            "", "24:00", "12:60", "12:5", "1200", "ab:cd", "-1:00", "123:00",
+            "", "24:00", "12:60", "12:5", "1200", "ab:cd", "-1:00", "123:00", "7:05", " 23:59",
         ] {
             assert_eq!(parse_time(bad), None, "{bad}");
         }

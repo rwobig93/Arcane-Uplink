@@ -54,6 +54,8 @@ impl ConfigStore {
         let tmp = PathBuf::from(tmp);
         let json = serde_json::to_vec_pretty(config).map_err(io::Error::other)?;
         fs::write(&tmp, json)?;
-        fs::rename(&tmp, &self.path)
+        fs::rename(&tmp, &self.path).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
     }
 }

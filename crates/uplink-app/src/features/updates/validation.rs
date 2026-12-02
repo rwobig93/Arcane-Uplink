@@ -3,6 +3,8 @@
 
 use uplink_proto::updates::{MAX_CHECK_INTERVAL_HOURS, MIN_CHECK_INTERVAL_HOURS};
 
+use crate::format::time_of_day::TimeOfDay;
+
 pub const INVALID_TIME: &str = "Enter a valid time (HH:MM).";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,18 +31,11 @@ impl ValidationResult {
 
 /// Accepts exactly `HH:MM` with hours 00-23 and minutes 00-59.
 pub fn validate_time_input(value: &str) -> ValidationResult {
-    let bytes = value.as_bytes();
-    let digit = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
-    let shaped =
-        bytes.len() == 5 && digit(0) && digit(1) && bytes[2] == b':' && digit(3) && digit(4);
-    if shaped {
-        let hours = (bytes[0] - b'0') * 10 + (bytes[1] - b'0');
-        let minutes = (bytes[3] - b'0') * 10 + (bytes[4] - b'0');
-        if hours <= 23 && minutes <= 59 {
-            return ValidationResult::ok();
-        }
+    if TimeOfDay::parse(value).is_some() {
+        ValidationResult::ok()
+    } else {
+        ValidationResult::invalid(INVALID_TIME)
     }
-    ValidationResult::invalid(INVALID_TIME)
 }
 
 pub const INVALID_INTERVAL: &str = "Enter a whole number of hours from 1 to 168.";

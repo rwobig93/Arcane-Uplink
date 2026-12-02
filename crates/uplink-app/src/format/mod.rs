@@ -4,6 +4,7 @@ pub mod export;
 pub mod quiet_hours;
 pub mod rate;
 pub mod time;
+pub mod time_of_day;
 pub mod units;
 
 pub use export::{ExportCell, ExportFormat, ExportTable};

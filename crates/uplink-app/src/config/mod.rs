@@ -24,6 +24,7 @@ struct Shared {
     config: Mutex<UiConfig>,
     store: Option<ConfigStore>,
     writer: Mutex<Option<Sender<()>>>,
+    write: Mutex<()>,
 }
 
 /// Cheaply cloneable handle to the live configuration. Changes are written
@@ -54,6 +55,7 @@ impl ConfigHandle {
             config: Mutex::new(config),
             store,
             writer: Mutex::new(None),
+            write: Mutex::new(()),
         });
         if has_store {
             let (tx, rx) = mpsc::channel::<()>();
@@ -101,11 +103,14 @@ impl ConfigHandle {
 }
 
 impl Shared {
+    /// Snapshot and save happen under one lock, so concurrent writers land in order and the file
+    /// always holds the newest snapshot.
     fn write_now(&self) {
         let Some(store) = &self.store else { return };
+        let _writing = lock(&self.write);
         let snapshot = lock(&self.config).clone();
         if let Err(err) = store.save(&snapshot) {
-            tracing::warn!(path = %store.path().display(), %err, "failed to save ui config");
+            tracing::error!(path = %store.path().display(), %err, "failed to save ui config");
         }
     }
 }
@@ -196,5 +201,35 @@ mod tests {
         assert!(handle.update(|c| c.sidebar_collapsed = true).is_none());
         handle.flush();
         assert!(store.load().sidebar_collapsed);
+    }
+
+    #[test]
+    fn concurrent_writes_keep_the_last_snapshot_and_leave_no_temp_files() {
+        let dir = scratch("concurrent");
+        let store = ConfigStore::new(dir.join(FILE_NAME));
+        let handle = ConfigHandle::with_store(store.clone(), Duration::from_millis(1));
+        let workers: Vec<_> = (0..8)
+            .map(|worker| {
+                let handle = handle.clone();
+                thread::spawn(move || {
+                    for round in 0..25 {
+                        handle.update(|c| c.theme_id = format!("t{worker}-{round}"));
+                        handle.flush();
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        thread::sleep(Duration::from_millis(100));
+        handle.flush();
+        assert_eq!(store.load(), handle.get());
+        let stray: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name() != FILE_NAME)
+            .collect();
+        assert!(stray.is_empty(), "{stray:?}");
     }
 }

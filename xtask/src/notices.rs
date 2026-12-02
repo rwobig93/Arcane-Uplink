@@ -132,7 +132,8 @@ impl NoticeGenerator {
     }
 
     fn metadata(&self) -> Result<Value> {
-        let output = Command::new("cargo")
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let output = Command::new(cargo)
             .args(["metadata", "--format-version", "1", "--locked"])
             .current_dir(&self.repo_root)
             .output()

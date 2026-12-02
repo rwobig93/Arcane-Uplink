@@ -61,7 +61,8 @@ impl MinisignSigner {
     pub fn sign_reader(&self, reader: impl Read, file_name: &str) -> Result<String> {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
+            .map(|elapsed| elapsed.as_secs())
+            .context("system clock is before the Unix epoch; refusing to sign with a bogus timestamp")?;
         let trusted = format!("timestamp:{timestamp}\tfile:{file_name}");
         let signature = minisign::sign(None, &self.secret_key, reader, Some(&trusted), None)
             .map_err(|err| anyhow!("signing '{file_name}' failed: {err}"))?;

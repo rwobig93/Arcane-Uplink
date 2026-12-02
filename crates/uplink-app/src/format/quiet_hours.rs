@@ -3,6 +3,8 @@
 
 use uplink_proto::schedule::{QuietHours, MINUTES_PER_DAY};
 
+use super::time_of_day::TimeOfDay;
+
 /// `minute_of_day` as `HH:MM`, wrapping values outside one day.
 pub fn minutes_to_time_input(minute_of_day: i32) -> String {
     let clamped = minute_of_day.rem_euclid(i32::from(MINUTES_PER_DAY));
@@ -11,14 +13,7 @@ pub fn minutes_to_time_input(minute_of_day: i32) -> String {
 
 /// `HH:MM` as a minute of the day; anything unparseable reads as midnight.
 pub fn time_input_to_minutes(value: &str) -> u16 {
-    let mut parts = value.split(':');
-    let (Some(hours), Some(minutes)) = (parts.next(), parts.next()) else {
-        return 0;
-    };
-    match (hours.trim().parse::<u16>(), minutes.trim().parse::<u16>()) {
-        (Ok(hours), Ok(minutes)) => hours.saturating_mul(60).saturating_add(minutes),
-        _ => 0,
-    }
+    TimeOfDay::parse(value).map_or(0, TimeOfDay::minute_of_day)
 }
 
 pub fn minute_of_day(hour: u8, minute: u8) -> u16 {
