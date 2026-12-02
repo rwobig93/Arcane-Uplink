@@ -104,7 +104,7 @@ impl PillarRegistrar {
         let (this, installs) = this.add(factories.installs, stores.installs);
         let (this, network) = this.add(factories.network, stores.flows);
         // Reachability is wrapped so `ReadCommand::IncidentReport` is served
-        // from the pillar's own Read-tier data (item 5-4 step 6). Everything
+        // from the pillar's own Read-tier data. Everything
         // else passes through, and the dispatcher and the local REST API both
         // see the wrapped backend, so there is still exactly one read path.
         let (this, reachability) = this.add_wrapped(

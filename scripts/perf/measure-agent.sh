@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux counterpart of scripts/perf/Measure-AgentPerf.ps1 (item 4-4).
+# Linux counterpart of scripts/perf/Measure-AgentPerf.ps1.
 #
 # Starts uplink-agent in console mode against a scratch data directory, lets
 # its collectors reach steady state, then samples the agent process once per

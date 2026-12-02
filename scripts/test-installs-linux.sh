@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live container matrix for the installs pillar's Linux backends (item 2-3).
+# Live container matrix for the installs pillar's Linux backends.
 #
 # For each real distro image this:
 #   1. bootstraps that distro's native package manager + a C toolchain +

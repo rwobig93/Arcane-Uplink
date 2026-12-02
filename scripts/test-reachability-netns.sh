@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reachability drop-localisation lab (item 2-6): builds docker/reachability-lab
+# Reachability drop-localisation lab: builds docker/reachability-lab
 # and runs its network-namespace scenarios (tc netem loss, iptables drops) in a
 # privileged Linux container, asserting the blamed hop with both the
 # privileged trippy-core prober and the degraded ICMP datagram prober.

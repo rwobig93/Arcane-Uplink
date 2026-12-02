@@ -1,6 +1,6 @@
 //! [`EnrichmentService`]: the single public facade combining bogon
 //! classification, GeoIP/ASN lookup and reverse DNS, exposed as one
-//! batch-friendly call so the network (2-4/2-5) and reachability (2-6)
+//! batch-friendly call so the network and reachability
 //! collectors make one call per flush/poll cycle instead of one call per IP.
 
 use std::net::IpAddr;

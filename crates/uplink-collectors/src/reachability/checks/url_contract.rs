@@ -1,5 +1,5 @@
-//! [`WriteOnlyUrl`]: an HTTP service check's URL is write-only over IPC
-//! (item 4-6), the same contract `alerts::ChannelView::secret_set` gives a
+//! [`WriteOnlyUrl`]: an HTTP service check's URL is write-only over IPC,
+//! the same contract `alerts::ChannelView::secret_set` gives a
 //! notifier secret.
 //!
 //! A check URL may carry `user:password@` or a token in its query string, and

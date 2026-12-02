@@ -1,5 +1,5 @@
 //! Engine, backend and collector tests for the reachability pillar with a
-//! scripted prober (item 2-6).
+//! scripted prober.
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
@@ -258,8 +258,8 @@ fn harness_with(prober: Arc<ScriptedProber>, alerts: AlertSink, limits: ProbeLim
     }
 }
 
-/// An interactive Windows caller; `elevated` is the token's elevation. Since
-/// item 20-13 any interactive caller may make the agent probe, so this only
+/// An interactive Windows caller; `elevated` is the token's elevation. Any
+/// interactive caller may make the agent probe, so this only
 /// matters for `Privileged`-class commands. Deterministic on every platform -
 /// the gate reads the peer's own credentials, not the host OS.
 fn windows_caller(elevated: bool) -> BackendContext {
@@ -405,7 +405,7 @@ async fn engine_localises_an_outage_and_recovers() {
 
 /// The hop table and path graph read rolling per-hop stats over
 /// `ReadCommand::RollingHops` rather than only the latest run, so a noisy
-/// single run does not dominate the display (item 2-11).
+/// single run does not dominate the display.
 #[tokio::test]
 async fn rolling_hops_read_command_returns_the_analyzer_window() {
     let prober = ScriptedProber::new(ProbeModes::ICMP_ONLY, vec![reachable(); 3], reachable());
@@ -916,7 +916,7 @@ async fn an_out_of_range_persisted_target_never_reaches_the_prober() {
     assert_eq!(prober.traces(), 0, "no trace was sent");
 }
 
-/// Findings F3/F4 as revised by item 20-13: the commands that make the
+/// The commands that make the
 /// privileged agent probe are admitted for any interactive Windows user, with
 /// no elevation. A non-interactive token (service, network or batch logon)
 /// and an unidentified in-process caller are still refused. Linux is
@@ -1007,8 +1007,8 @@ async fn an_interactive_user_may_probe_but_a_non_interactive_token_may_not() {
     ));
 }
 
-/// Item 20-13 removed elevation from target creation, so `ProbeLimits` is
-/// now the only bound on what an interactive user can make the agent send.
+/// Target creation needs no elevation, so `ProbeLimits` is
+/// the only bound on what an interactive user can make the agent send.
 /// It must hold for that caller exactly as it does for an elevated one:
 /// refused with `BadRequest`, never clamped, and nothing persisted.
 #[tokio::test]
@@ -1098,7 +1098,7 @@ async fn next_event_of(
     .unwrap_or_else(|_| panic!("no {kind:?} event"))
 }
 
-/// Item 20-9: the incident path end to end through the *scheduler*, as the
+/// The incident path end to end through the *scheduler*, as the
 /// agent runs it - an unroutable target (every echo and every hop silent, as
 /// 192.0.2.1 behaves) opens `EndpointDown` after the default three
 /// consecutive failures, the incident is persisted and returned by the

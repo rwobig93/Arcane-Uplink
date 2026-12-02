@@ -1,4 +1,4 @@
-//! Network-namespace lab scenario (item 2-6). Driven by
+//! Network-namespace lab scenario. Driven by
 //! `scripts/test-reachability-netns.{sh,ps1}`, which runs
 //! `docker/reachability-lab/lab.sh` in a privileged Linux container with a
 //! `client - r1 - r2 - r3 - target` topology and injects the fault before

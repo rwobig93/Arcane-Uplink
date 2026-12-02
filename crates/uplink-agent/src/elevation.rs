@@ -1,4 +1,4 @@
-//! The guard behind `console --privileged` (item 18-1).
+//! The guard behind `console --privileged`.
 //!
 //! `PrivilegeMode` used to be a hardcoded literal per CLI entry point -
 //! `console` always passed `Degraded`, the service hosts always passed

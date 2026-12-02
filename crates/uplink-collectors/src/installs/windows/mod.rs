@@ -1,4 +1,4 @@
-//! Windows installs implementation (item 2-2): registry Uninstall inventory
+//! Windows installs implementation: registry Uninstall inventory
 //! (`registry`/`watcher`), MSI installer log correlation (`msi_log`),
 //! MSIX/Store tracking (`msix`), winget/Chocolatey/Scoop attribution
 //! (`attribution`), and the [`PillarBackend`]/[`Collector`] wiring

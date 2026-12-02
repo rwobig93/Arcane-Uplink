@@ -1,4 +1,4 @@
-//! Alert engine home (item 1-3): rule evaluation, lifecycle management
+//! Alert engine home: rule evaluation, lifecycle management
 //! (dedup/cooldown/quiet hours), notifiers and the action dispatcher/audit
 //! log.
 //!
@@ -33,7 +33,7 @@
 //!   channel fields that grant access (ntfy topic, server URL path, SMTP
 //!   username) are withheld at `Read` tier and kept on re-save.
 //! - [`channel_cipher`] - [`channel_cipher::ChannelFieldCipher`]: those same
-//!   fields are encrypted at rest in the settings store (item 4-15).
+//!   fields are encrypted at rest in the settings store.
 //!
 //! Outbound destinations are validated by `uplink_core::net_guard`, the guard
 //! shared with the collectors' service checks (review finding F2).
@@ -64,7 +64,7 @@ pub mod channel_contract;
 pub mod engine;
 pub mod fan_in;
 pub mod lifecycle;
-/// Shared with updates since item 12-2; re-exported so alerts paths are unchanged.
+/// Shared with updates; re-exported so alerts paths are unchanged.
 pub use crate::local_clock;
 pub mod notify;
 pub mod persistence;

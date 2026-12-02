@@ -51,7 +51,7 @@ ci_resolve_version() {
 	printf '%s\n' "$version"
 }
 
-# Contract (temp/todo/11-9): installer asset names for version $1.
+# Installer asset names for version $1.
 ci_release_installers() {
 	local v="$1"
 	printf '%s\n' \

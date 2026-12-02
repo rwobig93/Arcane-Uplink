@@ -1,4 +1,4 @@
-# Root update helper for Arcane Uplink (item 12-4). Installed to
+# Root update helper for Arcane Uplink. Installed to
 # /usr/lib/systemd/system/arcane-uplink-update.service by the deb/rpm (see
 # packaging/linux/build-packages.sh and the packager metadata in
 # crates/uplink-app/Cargo.toml). Static: never enabled, only started -

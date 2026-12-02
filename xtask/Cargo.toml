@@ -14,13 +14,13 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 tokio = { workspace = true }
 uplink-proto = { path = "../crates/uplink-proto" }
-# Only for `CollectorHealth::Starting` in `smoke` (item 4-10): matching the
+# Only for `CollectorHealth::Starting` in `smoke`: matching the
 # real variant instead of a rendered reason-string prefix.
 uplink-core = { path = "../crates/uplink-core" }
 # Only for `checkpoint-db` (scripts/perf DB-growth measurement); "bundled"
 # matches uplink-store's rusqlite so no external sqlite3 install is needed.
 rusqlite = { version = "0.41", features = ["bundled"] }
-# For `updater-manifest` (item 11-6): serialising latest.json.
+# For `updater-manifest`: serialising latest.json.
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Only for `updater-manifest`'s `pub_date` (RFC 3339 now) - the workspace's

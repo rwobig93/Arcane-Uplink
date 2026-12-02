@@ -1,6 +1,6 @@
 //! `alerts` / `actions_log` repository. This crate only stores alert
 //! lifecycle rows and action-audit rows - rule evaluation (deciding when an
-//! alert should fire) is out of scope here (see item 1-3).
+//! alert should fire) is out of scope here.
 
 use rusqlite::{params, OptionalExtension};
 use uplink_core::action::ActionOutcome;

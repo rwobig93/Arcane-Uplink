@@ -55,12 +55,12 @@ pub(crate) fn apply_common_pragmas(conn: &Connection) -> Result<(), StoreError> 
 ///
 /// `samples_raw` is clustered by `(series_id, ts)`, so every sample dirties
 /// its own series' leaf page: a commit of N samples across N series appends
-/// ~N pages to the WAL. Item 4-7 measured raising this threshold to 10,000
+/// ~N pages to the WAL. Measurements showed raising this threshold to 10,000
 /// pages, which cut writer CPU from ~7.2% to ~3.0% of one core by
 /// checkpointing less often - but it also widened the window of commits a
 /// power loss or OS crash can roll back (under `synchronous = NORMAL`) from
 /// ~20s to an estimated ~3 minutes of telemetry, and grew the `-wal` file to
-/// ~40 MB before it recycled. Item 4-12 restored the 1,000-page default: the
+/// ~40 MB before it recycled. The default was restored to the 1,000-page default: the
 /// user chose the ~20s power-loss window over the throughput gain, taking an
 /// 8 MB writer `cache_size` (see [`open_writer_connection`]) instead to claw
 /// back some of the CPU cost via fewer page-cache misses.
@@ -71,9 +71,9 @@ pub(crate) const WAL_AUTOCHECKPOINT_PAGES: u32 = 1_000;
 /// writer connection: `samples_raw` has ~2000 hot leaf pages under the
 /// product's default series count, more than fit in SQLite's ~2 MB default
 /// cache, so every commit re-reads pages evicted by the previous one. 8 MB
-/// holds all of them with headroom; item 4-7 measured this at 2.30% of one
+/// holds all of them with headroom; measurement put this at 2.30% of one
 /// core (paired with a 10,000-page checkpoint). Costs up to ~6 MB of agent
-/// RSS, accepted by the user against the 80 MB budget (item 4-12).
+/// RSS, accepted by the user against the 80 MB budget.
 pub(crate) const WRITER_CACHE_SIZE_KIB: i64 = -8 * 1024;
 
 /// Opens the single writer connection: sets WAL mode (persisted in the db

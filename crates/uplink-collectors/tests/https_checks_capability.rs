@@ -1,5 +1,5 @@
 //! Proves the `https-checks` feature actually gates the HTTP and TLS check
-//! kinds (item 5-4 step 1): release builds are expected to ship with this
+//! kinds: release builds are expected to ship with this
 //! feature on, so this must fail loudly if the feature is silently dropped
 //! from the build that is supposed to carry it, rather than shipping a
 //! binary that quietly falls back to "not compiled into this build" for

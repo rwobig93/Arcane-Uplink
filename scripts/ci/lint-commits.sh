@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CI commits:conventional (item 11-2): Conventional Commits gate for MRs.
+# CI commits:conventional: Conventional Commits gate for MRs.
 # Lints CI_MERGE_REQUEST_DIFF_BASE_SHA..CI_COMMIT_SHA (commits before the MR
 # base are exempt) plus the MR title, which is the squash commit subject on
 # main. A leading draft marker ("Draft:", "[Draft]", "(Draft)") is stripped

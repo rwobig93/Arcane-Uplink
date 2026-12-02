@@ -1,4 +1,4 @@
-//! Shared CSV/JSON export for any time-series or event table (item 5-2 step 9).
+//! Shared CSV/JSON export for any time-series or event table.
 //!
 //! One [`ExportTable`] carries headers plus typed [`Cell`]s and renders to
 //! either format, so no feature reimplements serialisation. Output is

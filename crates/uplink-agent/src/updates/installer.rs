@@ -69,7 +69,7 @@ pub fn platform_installer() -> Arc<dyn PlatformInstaller> {
         }
     }
     // deb/rpm via the root helper; AppImage / tarball / non-service runs
-    // stay notify-only (12-4).
+    // stay notify-only.
     #[cfg(target_os = "linux")]
     {
         if let Some(installer) = super::install_linux::platform_installer() {

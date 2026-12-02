@@ -11,7 +11,7 @@
 //! - [`runtime::Runtime`] - store, settings, enrichment, alerts and every
 //!   pillar, shared by all hosts.
 //! - [`local_api`] - optional loopback-only, token-authenticated, read-only
-//!   REST API, off by default (item 5-2; see
+//!   REST API, off by default (see
 //!   `docs/security/local-api-threat-model.md`).
 //! - [`updates`] - release checks, update settings and verified install
 //!   (items 12-1/12-2).

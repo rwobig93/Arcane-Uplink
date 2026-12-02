@@ -21,9 +21,9 @@ pub enum PrivilegeMode {
 }
 
 /// Health of a single collector, reported to the UI and used by the alert
-/// rules engine (item 1-3) to decide whether a data gap is expected.
+/// rules engine to decide whether a data gap is expected.
 ///
-/// Additive, serde-compatible with the pre-4-10 three-variant shape: adding a
+/// Additive, serde-compatible with the pre-change three-variant shape: adding a
 /// new unit variant to an externally-tagged enum does not change how the
 /// existing variants serialise, so older `Healthy`/`Degraded`/`Unavailable`
 /// payloads still deserialise unchanged (see `legacy_payloads_still_deserialise`
@@ -227,7 +227,7 @@ mod tests {
             .all(|(_, health)| matches!(health, CollectorHealth::Unavailable { .. })));
     }
 
-    /// Adding `Starting` (item 4-10) must not change how the three original
+    /// Adding `Starting` must not change how the three original
     /// variants serialise: an externally tagged enum's existing variants are
     /// unaffected by a new unit variant, so payloads written before this
     /// variant existed still deserialise. `Starting` itself round-trips too.
@@ -269,7 +269,7 @@ mod tests {
     /// `smoke_pending`). This test additionally proves nothing in the repo
     /// went back to recognising collector startup by matching a reason
     /// string - the old `STARTING_REASON` constant/value this variant
-    /// replaced (item 4-10).
+    /// replaced.
     #[test]
     fn nothing_in_the_repo_matches_startup_by_reason_string() {
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

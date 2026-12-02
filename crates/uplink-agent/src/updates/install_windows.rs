@@ -1,4 +1,4 @@
-//! [`WindowsInstaller`]: the NSIS install path (item 12-3).
+//! [`WindowsInstaller`]: the NSIS install path.
 //!
 //! Flow (the hub has already downloaded and verified the package into
 //! [`StagingDir`], `%ProgramData%\ArcaneUplink\updates`, SYSTEM +

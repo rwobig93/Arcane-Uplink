@@ -1,5 +1,5 @@
 #!/bin/sh
-# Debian postrm (packaging: item 4-2). Runs *after* dpkg has already deleted
+# Debian postrm. Runs *after* dpkg has already deleted
 # this package's shipped files (except conffiles), so - unlike
 # postinst/prerm - this script must be fully self-contained: it does not
 # source agent/scripts/common.sh (that file no longer exists on disk by the

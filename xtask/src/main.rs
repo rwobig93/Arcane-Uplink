@@ -99,7 +99,7 @@ impl Xtask {
     }
 
     /// `all_features`: additionally runs `cargo test --workspace
-    /// --all-features` (item 5-4 step 2), so the `https-checks` feature -
+    /// --all-features`, so the `https-checks` feature -
     /// and therefore the HTTP/TLS check kinds release builds ship with - has
     /// its own tests compiled *and* run, not just default-featured ones.
     /// Opt-in rather than the default because `--all-features` pulls in
@@ -269,7 +269,7 @@ impl Xtask {
     /// process's own exit code, so callers/CI observe exactly what the agent
     /// reported.
     ///
-    /// `--privileged` (item 18-1's `console` flag, item 18-2 here) is one of
+    /// `--privileged` (the agent's `console` flag) is one of
     /// `extra_args` like any other and is forwarded as-is; detecting it only
     /// changes how the process gets *launched* - see
     /// [`Self::agent_privileged`].
@@ -331,7 +331,7 @@ impl Xtask {
         Ok(status.code().unwrap_or(1))
     }
 
-    /// `agent --privileged` (item 18-2): the agent side (item 18-1) refuses
+    /// `agent --privileged`: the agent side refuses
     /// `console --privileged` unless the *agent process itself* is
     /// genuinely elevated (`elevation::require_privileged_elevation`), so
     /// this only has to get the agent running elevated - it does not, and
@@ -450,7 +450,7 @@ impl Xtask {
     /// repo's `target/` (never the real per-user store), queries `agent`
     /// status over real IPC (the same `uplink-proto` client the desktop app
     /// uses) and asserts every pillar collector is listed, then stops the
-    /// agent. Depends on item 2-8 (agent runtime wiring): until every
+    /// agent. Until every
     /// pillar's collectors are registered with `AgentHost`, this fails with
     /// a clear message naming the missing pillar(s) rather than passing
     /// silently.
@@ -460,7 +460,7 @@ impl Xtask {
     ///
     /// WAL mode preallocates and recycles the `-wal` file, so neither a raw
     /// file-size delta nor a read of `store.db` alone (leaving `-wal`
-    /// behind) reflects what actually landed (item 4-8). Checkpointing
+    /// behind) reflects what actually landed. Checkpointing
     /// first (`PRAGMA wal_checkpoint(TRUNCATE)`) flushes the WAL into the
     /// main file and truncates it, the same technique
     /// `uplink-store::retention` already uses to make its own on-disk size
@@ -578,7 +578,7 @@ impl Xtask {
 
     /// Names of the collectors that have started but have no first sample yet.
     ///
-    /// Matches the real `CollectorHealth::Starting` variant (item 4-10) -
+    /// Matches the real `CollectorHealth::Starting` variant -
     /// `uplink-proto`'s `agent::CollectorStatus::health` field is the actual
     /// `uplink_core::collector::CollectorHealth` type, so this is a
     /// compile-time-checked variant match, not a string comparison against a
@@ -597,7 +597,7 @@ impl Xtask {
     ///
     /// The agent starts every collector *before* it serves IPC, so smoke's
     /// first read lands inside the resources sampler's first tick - roughly
-    /// 2s on Windows. That startup state is honest health (item 4-9), but it
+    /// 2s on Windows. That startup state is honest health, but it
     /// is not steady-state health, and printing it as if it were is what made
     /// this run look broken. Wait for it to settle instead, and report any
     /// collector that never settles rather than passing its startup value off
@@ -658,7 +658,7 @@ impl Xtask {
             seen
         );
         // Names alone don't show a degraded/unavailable collector (e.g. a
-        // failed write marking resources Degraded per item 4-8) - print
+        // failed write marking resources Degraded) - print
         // health per pillar so that is visible in CI rather than silently
         // "fine". Not asserted on: some health states are expected in an
         // unelevated CI runner (e.g. network's ETW session needs Administrator).
@@ -684,7 +684,7 @@ impl Xtask {
             .collect();
         if !missing.is_empty() {
             bail!(
-                "smoke: agent runtime is not fully wired yet (item 2-8) - no collector registered for pillar(s): {}",
+                "smoke: agent runtime is not fully wired yet - no collector registered for pillar(s): {}",
                 missing.join(", ")
             );
         }
@@ -727,7 +727,7 @@ impl Xtask {
             "smoke: installs pillar reported {} event(s) from the startup reconcile; \
              skipping the second-cycle no-new-events assertion because the reconcile interval \
              has no settings/env override to shorten it for smoke (see uplink-collectors' \
-             RECONCILE_INTERVAL/POLL_INTERVAL constants) - report only, per item 2-8's follow-up",
+             RECONCILE_INTERVAL/POLL_INTERVAL constants) - report only",
             events.len()
         );
         Ok(())
@@ -1072,22 +1072,22 @@ fn print_usage() {
          license      cargo deny check licenses only\n  \
          notices      regenerate THIRD_PARTY_NOTICES (--check: fail when stale)\n  \
          checksums [dir]   SHA-256 checksum files for release artifacts (default target/release)\n  \
-         agent [args...]   build uplink-agent (debug) and run it from target/dev-agent/ (not target/debug/, which a running agent would lock) - defaults to `console`, passes any extra args (e.g. --data-dir) through; with --privileged (item 18-1's console flag), Windows-only: runs inline if this shell is already elevated, otherwise raises a UAC prompt and runs the agent elevated in its own console, printing the log directory before blocking\n  \
+         agent [args...]   build uplink-agent (debug) and run it from target/dev-agent/ (not target/debug/, which a running agent would lock) - defaults to `console`, passes any extra args (e.g. --data-dir) through; with --privileged, Windows-only: runs inline if this shell is already elevated, otherwise raises a UAC prompt and runs the agent elevated in its own console, printing the log directory before blocking\n  \
          agent-install     Windows dev (elevated): build + install + start the agent service\n  \
          agent-uninstall   Windows dev (elevated): stop + remove the agent service\n  \
          docker-cargo <args>  run `cargo <args>` in a Linux rust container (e.g. test -p uplink-agent)\n  \
          docker-cargo-ui <args>  same, in the ui-build Linux container with the iced desktop app's system dev packages (e.g. clippy -p uplink-app --all-targets -- -D warnings)\n  \
          smoke                build + start the agent against a scratch data dir, assert every pillar over real IPC, then stop it\n  \
          checkpoint-db <path>  PRAGMA wal_checkpoint(TRUNCATE) on a store.db and print size + row counts as JSON (scripts/perf DB-growth measurement)\n  \
-         test-network-linux [mode]         item 2-5 Linux network collector tests in Docker (default: fixtures)\n  \
-         test-installs-linux [distro...]   item 2-3 Linux install-tracker live tests in Docker\n  \
-         test-reachability-netns [scenario...]  item 2-6 netns drop-localisation lab in Docker\n  \
+         test-network-linux [mode]         Linux network collector tests in Docker (default: fixtures)\n  \
+         test-installs-linux [distro...]   Linux install-tracker live tests in Docker\n  \
+         test-reachability-netns [scenario...]  netns drop-localisation lab in Docker\n  \
          build-ebpf            build crates/uplink-ebpf in Docker (nightly + bpf-linker)\n  \
-         version <current|next|write <X.Y.Z>|check|notes [--version V]|lint <range>>   compute/stamp the semver from Conventional Commits (item 11-1)\n  \
-         sign-artifacts <dir>   sign every installer (*-setup.exe/*.deb/*.rpm/*.AppImage) in <dir> with minisign; needs TAURI_SIGNING_PRIVATE_KEY (and optional TAURI_SIGNING_PRIVATE_KEY_PASSWORD, historical names) set (item 11-6)\n  \
+         version <current|next|write <X.Y.Z>|check|notes [--version V]|lint <range>>   compute/stamp the semver from Conventional Commits\n  \
+         sign-artifacts <dir>   sign every installer (*-setup.exe/*.deb/*.rpm/*.AppImage) in <dir> with minisign; needs TAURI_SIGNING_PRIVATE_KEY (and optional TAURI_SIGNING_PRIVATE_KEY_PASSWORD, historical names) set\n  \
          verify-signature <file> [--sig <path>] [--public-key <path>]   verify <file> against its .sig and the updater public key\n  \
          verify [--quick | --full] [--only a,b] [--skip a,b] [--allow-skip]   run every repository check in order with one PASS/FAIL/SKIPPED summary (exit 1 on failure, 2 when --full skipped a step)\n  \
-         updater-manifest --version <X.Y.Z> --dir <dir> --base-url <url> --out <file> [--notes <text>]   write latest.json from <dir>'s signed installers (item 11-6)"
+         updater-manifest --version <X.Y.Z> --dir <dir> --base-url <url> --out <file> [--notes <text>]   write latest.json from <dir>'s signed installers"
     );
 }
 

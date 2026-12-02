@@ -9,8 +9,7 @@
 //! ) -> Result<PillarParts<Command, Topic>, BuildError>;
 //! ```
 //!
-//! from `network/windows/mod.rs` (item 2-4) and `network/linux/mod.rs`
-//! (item 2-5).
+//! from `network/windows/mod.rs` and `network/linux/mod.rs`.
 
 use std::sync::Arc;
 

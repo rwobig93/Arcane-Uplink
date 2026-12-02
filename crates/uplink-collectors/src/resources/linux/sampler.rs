@@ -49,7 +49,7 @@ pub struct LinuxResourceSampler {
     smart_enabled_capable: bool,
     proc_root: PathBuf,
     sys_root: PathBuf,
-    /// Link speed + primary interface, re-read on a slow cadence (20-1).
+    /// Link speed + primary interface, re-read on a slow cadence.
     links: LinkRefresher,
 }
 

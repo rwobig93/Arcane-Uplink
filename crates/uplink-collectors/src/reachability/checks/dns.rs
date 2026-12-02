@@ -1,4 +1,4 @@
-//! DNS resolution check executor (item 5-2 step 5).
+//! DNS resolution check executor.
 
 use std::net::IpAddr;
 use std::time::Instant;

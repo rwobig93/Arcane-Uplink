@@ -1,4 +1,4 @@
-# Live container matrix for the installs pillar's Linux backends (item 2-3).
+# Live container matrix for the installs pillar's Linux backends.
 # See scripts/test-installs-linux.sh for the full explanation; this is the
 # native PowerShell equivalent (both call the same `docker run` commands, so
 # either can be used from Windows - see CONTRIBUTING.md "Scripts").

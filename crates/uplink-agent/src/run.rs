@@ -34,7 +34,7 @@ pub fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 /// Foreground development mode: stdout + per-user log files, no service
 /// manager, stops on Ctrl+C (and SIGTERM on Unix).
 ///
-/// `--privileged` (item 18-1) requests `PrivilegeMode::Privileged` instead
+/// `--privileged` requests `PrivilegeMode::Privileged` instead
 /// of the default `Degraded`, so ETW network attribution, raw-socket
 /// reachability probing and Linux SMART are attempted from a developer
 /// console rather than only from an installed service. The request is

@@ -1,4 +1,4 @@
-//! HTTP(S) check executor (item 5-2 step 3), behind the `https-checks`
+//! HTTP(S) check executor, behind the `https-checks`
 //! feature.
 //!
 //! Redirects are followed **manually**. `reqwest`'s own redirect policy would

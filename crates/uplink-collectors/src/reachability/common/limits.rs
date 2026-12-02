@@ -7,7 +7,7 @@
 //! clamped, so a user who chose a number is told it was rejected instead of
 //! quietly getting a different one.
 //!
-//! What item 5-2 already covered: a target that *carries a service check* has
+//! Already covered: a target that *carries a service check* has
 //! its interval, timeout and condition count range-checked by
 //! `CheckPlan::compile` through `uplink_core::net_guard`. A plain
 //! ping-and-trace target was validated nowhere, and `ping_count`, `max_hops`
@@ -139,7 +139,7 @@ mod tests {
     use uplink_core::net_guard::{validate_interval_secs, validate_timeout_ms};
 
     /// The bounds a plain target is held to must be the ones a service-check
-    /// target is already held to (item 5-2), or the same number would mean
+    /// target is already held to, or the same number would mean
     /// two different things depending on the target's type.
     #[test]
     fn limits_agree_with_the_service_check_bounds() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Proves the deb/rpm maintainer-script *upgrade contract* (item 13-3):
+# Proves the deb/rpm maintainer-script *upgrade contract*:
 #
 #   fresh install                      -> unit enabled but NOT started
 #   upgrade of an admin-disabled unit  -> unit stays disabled

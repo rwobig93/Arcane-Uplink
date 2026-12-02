@@ -1,4 +1,4 @@
-//! Shareable incident reports (item 5-2 step 10, PDF added by item 5-4 step 5).
+//! Shareable incident reports (text, HTML and PDF).
 //!
 //! An [`IncidentReport`] renders one reachability incident as a
 //! self-contained HTML document: the hop table plus a **static** inline SVG

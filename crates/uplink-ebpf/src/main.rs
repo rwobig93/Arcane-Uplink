@@ -1,4 +1,4 @@
-//! eBPF programs for per-process network byte attribution (item 2-5).
+//! eBPF programs for per-process network byte attribution.
 //!
 //! Userspace (`uplink-collectors` `network::linux::ebpf`) polls and diffs
 //! [`FLOWS`] once per second; there is no per-packet event stream.

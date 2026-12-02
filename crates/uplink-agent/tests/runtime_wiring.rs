@@ -642,8 +642,8 @@ async fn a_failing_sampler_is_degraded_in_collector_health_and_persists_nothing(
     let reason = tokio::time::timeout(TIMEOUT, async {
         loop {
             // A collector that has started but not yet finished a tick is
-            // legitimately `CollectorHealth::Starting` (item 4-9, given a
-            // real variant in item 4-10) - a distinct variant, not a
+            // legitimately `CollectorHealth::Starting` (it has a
+            // real variant) - a distinct variant, not a
             // `Degraded` reason to filter out, so this loop simply never
             // matches it and keeps waiting for the tick's *own* outcome.
             if let CollectorHealth::Degraded { reason } =
@@ -743,7 +743,7 @@ async fn reachability_event_history_survives_a_runtime_restart() {
 }
 
 /// The runtime must register the reachability pillar *wrapped* in
-/// `IncidentReportBackend` (item 5-4 step 6). Unwrapped, the engine answers the
+/// `IncidentReportBackend`. Unwrapped, the engine answers the
 /// report command with `Unimplemented` - it renders no documents itself - so
 /// this asserts the decorator is actually in the dispatcher's path, which no
 /// unit test over the decorator alone can prove.

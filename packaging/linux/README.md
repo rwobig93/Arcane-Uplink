@@ -1,4 +1,4 @@
-# Linux packaging (item 4-2)
+# Linux packaging
 
 Produces the deb, rpm and AppImage packages of the desktop UI and agent plus
 a standalone `arcane-uplink-agent` tarball for AppImage users.
@@ -141,15 +141,13 @@ driver the UI falls back to software rendering.
 
 The rpm names above are Fedora's; openSUSE/Arch build their own rpm/pkgbuild
 metadata independently of this file (Arch has no rpm/deb target at all - no
-native pacman package is built; see item 4-2's "Out of scope" section and
-the validation matrix note below).
+native pacman package is built; see the validation matrix note below).
 
 ## Validation
 
 ### Service state across install / upgrade / remove
 
-One contract, implemented per format with that format's own idiom
-(item 13-3):
+One contract, implemented per format with that format's own idiom:
 
 | event | expected | deb | rpm |
 | --- | --- | --- | --- |
@@ -212,7 +210,7 @@ binary (new MainPID, `/proc/<pid>/exe` is B's agent; the agent has no
 `--version`), the data directory survives, and an admin-disabled unit stays
 disabled. A built set can also be fed to `test-matrix.sh --bundle-dir <dir>`.
 
-## In-app updates (item 12-4)
+## In-app updates
 
 deb/rpm installs update through a root oneshot the unprivileged agent can
 only *start*:
@@ -228,7 +226,7 @@ only *start*:
   `arcane-uplink-update.service` and verb `start`. polkit 0.105 (Ubuntu
   22.04) ignores `.rules` files, so there the start is refused and the
   update fails closed - install the new package manually.
-  Decision (item 13-7): stay on `.rules` and accept this gap rather than add
+  Decision: stay on `.rules` and accept this gap rather than add
   a second mechanism. A `.pkla` file for 0.105 would keep the same
   D-Bus start/wait/result path working, but it duplicates the authorization
   decision in a second, deprecated-upstream format that has to be kept in
@@ -245,7 +243,7 @@ only *start*:
   in `/var/cache/arcane-uplink-update/`), runs
   `apt-get install -y --no-install-recommends <pkg.deb>` or
   `dnf install -y <pkg.rpm>` (`rpm -U` without dnf), starts
-  `arcane-uplink-agent.service` again (belt and braces since item 13-3 - the
+  `arcane-uplink-agent.service` again (belt and braces - the
   package's own `postinst`/`%postun` already `try-restart` it, and the agent
   is running by definition when it drives its own update, so this `start` is
   normally an idempotent no-op) and deletes the request, the staged

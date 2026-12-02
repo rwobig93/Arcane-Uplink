@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# CI release:manifest (item 11-7): writes <dist>/latest.json via
-# `cargo xtask updater-manifest` (11-6) from the merged build:windows +
+# CI release:manifest: writes <dist>/latest.json via
+# `cargo xtask updater-manifest` from the merged build:windows +
 # build:linux dist artifacts. Installer URLs point at the release's
 # /-/releases/v<V>/downloads/<file> paths (direct_asset_path links).
 #

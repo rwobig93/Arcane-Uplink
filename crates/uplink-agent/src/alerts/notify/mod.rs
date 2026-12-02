@@ -1,5 +1,5 @@
 //! Shared [`Notifier`] interface, per-channel implementations, and the
-//! generic action dispatcher (item 1-3 steps 5-13a).
+//! generic action dispatcher.
 //!
 //! Every delivery channel (webhook, Discord, Slack, ntfy, Gotify, SMTP,
 //! desktop toast) implements [`Notifier`]. [`NotifyActionHandler`] adapts a
@@ -9,7 +9,7 @@
 //! comment. [`ActionDispatcher`] stays generic over `Action`'s variants
 //! (today only `Notify`) rather than hardcoding notification delivery, so a
 //! future enforcement variant plugs in as its own match arm without
-//! touching the audit plumbing (per item 1-3's step 13a brief).
+//! touching the audit plumbing.
 
 pub mod desktop;
 pub mod discord;
@@ -418,7 +418,7 @@ mod tests {
         assert!(!err.to_string().contains("127.0.0.1"), "{err}");
     }
 
-    /// F2 gap (4-14): the Gotify server URL must be refused on save even
+    /// F2 gap: the Gotify server URL must be refused on save even
     /// before a token is set, through the same guard the send path uses -
     /// not just once a token makes the channel "complete".
     #[tokio::test]

@@ -1,4 +1,4 @@
-//! Linux deb/rpm install path (item 12-4): the unprivileged agent stages a
+//! Linux deb/rpm install path: the unprivileged agent stages a
 //! verified package and asks systemd to run the root helper; the helper
 //! trusts nothing the agent wrote.
 //!

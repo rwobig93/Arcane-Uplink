@@ -16,7 +16,7 @@ Comment:
  plain MIT; this is the only exception. Not built as a distinct Debian
  binary package - its compiled BPF object is embedded in the
  network-linux-enabled `uplink-agent` binary shipped by this package once
- item 2-5 lands.
+ the eBPF network collector lands.
 
 License: MIT
  Permission is hereby granted, free of charge, to any person obtaining a

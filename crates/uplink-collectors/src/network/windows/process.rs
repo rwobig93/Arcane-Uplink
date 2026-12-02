@@ -129,7 +129,7 @@ pub fn lookup_image_in_order(
 }
 
 /// Win32 implementation. Some system processes deny
-/// `PROCESS_QUERY_LIMITED_INFORMATION` to unelevated callers (spike 0-3);
+/// `PROCESS_QUERY_LIMITED_INFORMATION` to unelevated callers;
 /// `start_time_ticks` and `image_path` then return `None`, while
 /// `lookup_image` falls back to `NtQuerySystemInformation`. `lookup_image`
 /// and `parent_name` consult [`ProcessLifecycle::global`] first, which the

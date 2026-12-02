@@ -1,7 +1,7 @@
 //! Collector-health accuracy for the resources pillar's shared sampler
-//! runtime (item 4-9).
+//! runtime.
 //!
-//! Item 4-8 made health meaningful per tick; this file pins the *lifecycle*
+//! Health is meaningful per tick; this file pins the *lifecycle*
 //! states around it. The defect these guard: health was a cached value only
 //! ever written by a completed tick, so it claimed
 //! `Unavailable { reason: "not started" }` for the whole first sampling
@@ -76,7 +76,7 @@ impl ResourceSampler for FastSampler {
 
 /// Records whether each sample was asked to gather processes, and only puts
 /// a process in `top_processes` when it was - so a test can tell demand
-/// gating (item 7-3) actually reached the sampler, not just a flag nobody
+/// gating actually reached the sampler, not just a flag nobody
 /// reads.
 struct RecordingSampler {
     gathered: Arc<Mutex<Vec<bool>>>,
@@ -246,7 +246,7 @@ async fn a_running_collector_never_reports_not_started_while_its_samples_persist
     collector.start().await.expect("the collector starts");
     // `start()` has returned, so the sampling loop exists and its samples are
     // on their way to the sink. Nothing may claim it has not started, and
-    // (item 4-10) this is the real `Starting` variant, not a `Degraded`
+    // this is the real `Starting` variant, not a `Degraded`
     // reason string a caller has to recognise by matching text.
     assert_eq!(
         collector.health(),
@@ -312,7 +312,7 @@ async fn a_stopped_collector_stops_reporting_healthy() {
     );
 }
 
-/// Item 7-3: the widget feed (and any other subscriber that only wants a
+/// The widget feed (and any other subscriber that only wants a
 /// subset of a `ResourceSnapshot`) must not cause `top_processes` to be
 /// enumerated when it opts out via `Topic::Snapshot::include_processes`. The
 /// sampling loop is shared by every subscriber of a pillar instance, so

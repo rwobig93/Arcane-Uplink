@@ -1,4 +1,4 @@
-//! `link_speed_overrides` through the resources pillar backend (item 20-1):
+//! `link_speed_overrides` through the resources pillar backend:
 //! a saved override round-trips through `SetSettings`/`Settings` (including
 //! one for an interface that is not present), reaches the sampler on its next
 //! tick, and an invalid override is refused with `BadRequest` without

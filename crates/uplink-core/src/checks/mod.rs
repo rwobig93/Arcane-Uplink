@@ -1,4 +1,4 @@
-//! Condition-based service checks (item 5-2).
+//! Condition-based service checks.
 //!
 //! - [`dsl`] - the Gatus-style condition DSL: lexer, typed AST,
 //!   recursive-descent parser and evaluator. No `eval`, no regex engine.

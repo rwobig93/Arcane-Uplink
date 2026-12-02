@@ -1,4 +1,4 @@
-//! Deterministic PDF output for reports (item 5-4 step 5).
+//! Deterministic PDF output for reports.
 //!
 //! [`PdfDocument`] is a small paginating text/table renderer built directly on
 //! `pdf-writer` (MIT OR Apache-2.0, pure Rust, no C dependency and no font

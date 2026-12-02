@@ -101,7 +101,7 @@ impl Authorizer for WindowsAuthorizer {
 ///
 /// Product decisions: 2026-09-15 made ordinary settings changes unprompted on
 /// Windows while the egress-capable subset needed an elevated token; on
-/// 2026-09-28 (item 20-13, "narrow" scope) the user moved that egress subset
+/// 2026-09-28 ("narrow" scope) the user moved that egress subset
 /// ([`ConsentClass::Egress`] - reachability targets and `RunNow`, remote
 /// alert channels, channel secrets, test-sends) to any *interactive* user,
 /// and kept elevation only for standing machine-wide changes to the
@@ -128,8 +128,8 @@ impl ConsentPolicy {
     const TABLE: &'static [(&'static str, &'static str, ConsentClass)] = &[
         // agent: log verbosity is agent-local, but the local REST API opens a
         // listening socket in the LocalSystem process and mints the only
-        // credential guarding it (item 5-4) - a standing machine-wide change,
-        // so it keeps elevation (item 20-13).
+        // credential guarding it - a standing machine-wide change,
+        // so it keeps elevation.
         ("agent", "SetLogLevel", ConsentClass::LocalSetting),
         ("agent", "SetLocalApi", ConsentClass::Privileged),
         ("agent", "RotateLocalApiToken", ConsentClass::Privileged),
@@ -157,17 +157,17 @@ impl ConsentPolicy {
         ("events", "MarkAllRead", ConsentClass::LocalSetting),
         ("events", "SetSettings", ConsentClass::LocalSetting),
         // reachability: a target is a probe destination; RunNow fires one now.
-        // Any interactive user since item 20-13, bounded by `ProbeLimits`.
+        // Any interactive user, bounded by `ProbeLimits`.
         ("reachability", "UpsertTarget", ConsentClass::Egress),
         ("reachability", "RemoveTarget", ConsentClass::LocalSetting),
         ("reachability", "RunNow", ConsentClass::Egress),
-        // updates (item 12-1/12-2): CheckNow fetches a compile-time constant
+        // updates: CheckNow fetches a compile-time constant
         // URL with no caller data - the request the agent makes on its check interval
         // anyway - so it is not a caller-steered egress. SetSettings is
         // refined by payload - see `update_settings_class`.
         ("updates", "CheckNow", ConsentClass::LocalSetting),
         ("updates", "SetSettings", ConsentClass::Privileged),
-        // Install (item 12-7) runs a SYSTEM installer, so it is not "local"
+        // Install runs a SYSTEM installer, so it is not "local"
         // in effect - but nothing about it is caller-steered: the request is
         // a version string that must equal the latest release from the fixed
         // manifest URL, be strictly newer than the running agent, and pass
@@ -201,7 +201,7 @@ impl ConsentPolicy {
     /// subscription and sends nothing, so creating or test-sending one is an
     /// ordinary settings change. Every kind with a remote destination is
     /// egress. `TestChannel` carries only an id, so `AlertsService::handle`
-    /// resolves the stored channel's kind before calling this (item 20-12);
+    /// resolves the stored channel's kind before calling this;
     /// an id with no stored channel is not passed here at all and stays
     /// `Egress` (fail closed).
     ///
@@ -224,7 +224,7 @@ impl ConsentPolicy {
 impl ConsentPolicy {
     /// Refines `SetSettings`: turning on (or keeping on) `auto_update` lets the
     /// LocalSystem agent run signed installers unattended - a standing
-    /// machine-wide policy, so it keeps elevation (item 20-13); any payload
+    /// machine-wide policy, so it keeps elevation; any payload
     /// with it off is a local setting.
     pub fn update_settings_class(settings: &uplink_proto::updates::UpdateSettings) -> ConsentClass {
         if settings.auto_update {
@@ -430,8 +430,8 @@ impl ConsentGate {
 
     /// Windows: [`ConsentClass::Privileged`] needs an elevated administrator
     /// (or SYSTEM) token, matching Linux's `auth_admin`;
-    /// [`ConsentClass::Egress`] needs an interactive, elevated or SYSTEM token
-    /// (item 20-13); [`ConsentClass::LocalSetting`] is allowed for any caller
+    /// [`ConsentClass::Egress`] needs an interactive, elevated or SYSTEM token;
+    /// [`ConsentClass::LocalSetting`] is allowed for any caller
     /// the tier check admitted.
     ///
     /// Linux: always allowed here - `Configure` already required the polkit
@@ -997,7 +997,7 @@ mod tests {
         // Item 5-4: enabling the local REST API opens a listening socket in
         // the LocalSystem agent, and rotating its token mints the only
         // credential guarding that socket, so both keep elevation on Windows
-        // (item 20-13 `Privileged`) - while changing the log level stays
+        // (`Privileged`) - while changing the log level stays
         // unprompted.
         use uplink_proto::agent::{
             ConfigureCommand as AgentCommand, LocalApiConfig, LogLevel as AgentLogLevel,

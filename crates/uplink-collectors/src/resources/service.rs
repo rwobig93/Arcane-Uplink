@@ -262,11 +262,11 @@ impl ResourceRuntime {
         // from here on the loop exists and its samples are on their way to
         // the sink, so the initial "not started" would be a lie - it was
         // read as one by `cargo xtask smoke` for the whole ~2s first tick of
-        // the Windows sampler (item 4-9). `Starting` rather than
+        // the Windows sampler. `Starting` rather than
         // `Unavailable` because the collector *is* running and will produce
         // data; it just has no reading yet, and rather than `Degraded`
         // because that transient state is not itself a limitation to
-        // recognise by matching a reason string (item 4-10). The first
+        // recognise by matching a reason string. The first
         // completed tick replaces this with that tick's own outcome.
         self.set_health(CollectorHealth::Starting);
         *task = Some(tokio::spawn(async move {

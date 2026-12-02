@@ -1,4 +1,4 @@
-//! Link speed and primary interface (item 20-1), the OS-agnostic half.
+//! Link speed and primary interface, the OS-agnostic half.
 //!
 //! Each OS reads a [`LinkTable`] through a [`LinkTableSource`]
 //! (`resources/windows/net_link.rs`: IP Helper; `resources/linux/net_link.rs`:

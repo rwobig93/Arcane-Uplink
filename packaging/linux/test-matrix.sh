@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Install/start/upgrade/remove matrix for the arcane-uplink-agent packaging
-# (packaging: item 4-2, plan step 9/success criteria). Runs each distro in a
+# Install/start/upgrade/remove matrix for the arcane-uplink-agent packaging. Runs each distro in a
 # privileged Docker container with systemd as PID 1 (required to actually
 # exercise `systemctl start`/`enable` and get a real `active (running)`
 # state, not just unpack the package) - see CONTRIBUTING.md "Scripts" for
@@ -81,7 +80,7 @@ test_deb_distro() {
     docker exec "$name" systemctl start "$UNIT"
     assert_unit "$name" active "manual first start"
 
-    # --- item 13-3 regression: upgrade with the service RUNNING ---
+    # --- regression: upgrade with the service RUNNING ---
     echo "=== $label: upgrade while running (reinstall over itself, surrogate for a version bump) ==="
     # No manual `systemctl start` anywhere below. prerm must leave the unit
     # alone on `upgrade` and postinst's try-restart must bring it back onto
@@ -89,7 +88,7 @@ test_deb_distro() {
     docker exec "$name" bash -lc "apt-get install -y --reinstall /workspace/$BUNDLE_DIR/deb/*.deb"
     assert_unit "$name" active "upgrade with service running leaves it running"
 
-    # --- item 13-3 guard: upgrade with the service DELIBERATELY STOPPED ---
+    # --- guard: upgrade with the service DELIBERATELY STOPPED ---
     echo "=== $label: upgrade while stopped ==="
     docker exec "$name" systemctl stop "$UNIT"
     assert_unit "$name" inactive "precondition: admin stopped the service"
@@ -129,7 +128,7 @@ test_rpm_distro() {
     docker exec "$name" systemctl start "$UNIT"
     assert_unit "$name" active "manual first start"
 
-    # --- item 13-3 regression: upgrade with the service RUNNING ---
+    # --- regression: upgrade with the service RUNNING ---
     echo "=== $label: upgrade while running (reinstall over itself, surrogate for a version bump) ==="
     # No manual `systemctl start` anywhere below. The restart has to come
     # from the OLD package's %postun (rpm runs it last on an upgrade:
@@ -144,7 +143,7 @@ test_rpm_distro() {
         || { echo "  FAIL - upgrade deleted /var/lib/arcane-uplink" >&2; return 1; }
     echo "  ok   - upgrade keeps /var/lib/arcane-uplink"
 
-    # --- item 13-3 guard: upgrade with the service DELIBERATELY STOPPED ---
+    # --- guard: upgrade with the service DELIBERATELY STOPPED ---
     echo "=== $label: upgrade while stopped ==="
     docker exec "$name" systemctl stop "$UNIT"
     assert_unit "$name" inactive "precondition: admin stopped the service"

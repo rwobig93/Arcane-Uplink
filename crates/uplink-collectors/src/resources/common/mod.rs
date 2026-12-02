@@ -1,4 +1,4 @@
-//! Cross-platform resources contracts for item 2-1 (`resources::windows`,
+//! Cross-platform resources contracts (`resources::windows`,
 //! `resources::linux`, `resources::service`).
 //!
 //! - [`sampler::ResourceSampler`] - per-OS snapshot producer.
@@ -7,7 +7,7 @@
 //! - [`rate::CounterRates`] - cumulative counter -> per-second rate.
 //! - [`persist::MetricSink`] - series storage and history queries.
 //! - [`net_link::LinkRefresher`] - slow-cadence link speed / primary
-//!   interface cache over a per-OS [`net_link::LinkTableSource`] (20-1).
+//!   interface cache over a per-OS [`net_link::LinkTableSource`].
 //!
 //! Wire types are defined once in `uplink_proto::resources` and re-exported.
 

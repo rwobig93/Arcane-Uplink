@@ -1,5 +1,5 @@
 #!/bin/sh
-# RPM %postun scriptlet (packaging: item 4-2). See post_install.sh's header
+# RPM %postun scriptlet. See post_install.sh's header
 # for why this duplicates rather than sources agent/scripts/common.sh.
 #
 # $1: 0 on final removal (uninstall) - the state/log directories are removed
@@ -12,7 +12,7 @@
 #     new %pre -> unpack new files -> new %post -> old %preun ->
 #     remove orphaned old files -> old %postun
 # which is why the upgrade restart belongs here and not in %post - see
-# pre_remove.sh/post_install.sh (item 13-3).
+# pre_remove.sh/post_install.sh.
 set -e
 
 UNIT_NAME="arcane-uplink-agent.service"

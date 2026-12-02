@@ -1,10 +1,10 @@
-//! Boundary test (item 4-3, privilege boundary review): the `Act` tier has no
+//! Boundary test (privilege boundary review): the `Act` tier has no
 //! callable surface anywhere in the protocol, and an `Act`-labelled envelope is
 //! refused by the authorisation middleware *before* any pillar lookup or body
 //! decode - for every pillar name and every caller tier.
 //!
 //! `updates` is covered like every other pillar: its Install command is
-//! `Configure`-tier (item 12-7, see `updates_pillar.rs`), not an `Act`
+//! `Configure`-tier (see `updates_pillar.rs`), not an `Act`
 //! exception.
 //!
 //! Complements `ipc_transport.rs`, which proves the same over a live transport

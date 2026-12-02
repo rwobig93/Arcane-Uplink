@@ -1,5 +1,5 @@
-//! Consent gate for `Configure`-tier commands (security review findings F3,
-//! F4 and item 20-13).
+//! Consent gate for `Configure`-tier commands (security review findings F3
+//! and F4).
 //!
 //! Windows admits any *interactive* token to `Configure`, while Linux gates
 //! the same tier behind polkit `auth_admin`. On top of the tier check, every
@@ -10,7 +10,7 @@
 //!   tier check admitted.
 //! - [`ConsentClass::Egress`] - makes the agent probe or send to a
 //!   caller-chosen destination (reachability targets, remote alert channels).
-//!   Product decision (user, 2026-09-28, item 20-13, "narrow" scope): the
+//!   Product decision (user, 2026-09-28, "narrow" scope): the
 //!   agent acts on behalf of the signed-in user, so an *interactive* token is
 //!   enough - no elevation. Non-interactive tokens (services, network and
 //!   batch logons) and unidentified callers are still refused. What bounds
@@ -54,7 +54,7 @@ pub enum ConsentClass {
     /// privileged effect outside the agent's own state.
     LocalSetting,
     /// Causes the agent to send or probe, or stores the destination it would
-    /// use. Windows: any interactive user (item 20-13), bounded by the
+    /// use. Windows: any interactive user, bounded by the
     /// pillars' own egress guards.
     Egress,
     /// A standing machine-wide change to the privileged agent. Windows:
@@ -98,7 +98,7 @@ impl ConsentPolicy {
     ];
 
     /// Commands that make the agent probe a caller-chosen host. Admitted for
-    /// any interactive Windows user (item 20-13); `ProbeLimits` bounds every
+    /// any interactive Windows user; `ProbeLimits` bounds every
     /// target's volume and the target count regardless of who asked.
     const EGRESS: &'static [&'static str] = &["UpsertTarget", "RunNow"];
 
@@ -236,7 +236,7 @@ mod tests {
         );
     }
 
-    /// Item 20-13: an interactive, unelevated Windows user may add a target
+    /// An interactive, unelevated Windows user may add a target
     /// and run it now - the agent acts on their behalf, bounded by
     /// `ProbeLimits`. A non-interactive token still may not.
     #[test]
@@ -263,7 +263,7 @@ mod tests {
         }
     }
 
-    /// `Privileged` keeps the pre-20-13 rule: an elevated administrator or
+    /// `Privileged` keeps the stricter rule: an elevated administrator or
     /// SYSTEM token, and nothing less - an interactive user is refused.
     #[test]
     fn windows_privileged_needs_an_elevated_token() {

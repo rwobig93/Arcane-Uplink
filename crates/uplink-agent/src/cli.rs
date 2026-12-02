@@ -58,7 +58,7 @@ pub enum CliCommand {
         start: bool,
     },
     Uninstall,
-    /// Linux root helper (`arcane-uplink-update.service`, item 12-4).
+    /// Linux root helper (`arcane-uplink-update.service`).
     UpdateHelper,
     Help,
 }

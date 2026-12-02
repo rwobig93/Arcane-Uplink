@@ -1,4 +1,4 @@
-//! Windows network implementation (item 2-4).
+//! Windows network implementation.
 //!
 //! - [`etw`] - privileged ETW session (`ArcaneUplink-Net`): Kernel-Network
 //!   flows + DNS-Client answers, `EventsLost` via `ControlTraceW`.

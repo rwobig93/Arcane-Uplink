@@ -1,9 +1,7 @@
 //! [`PathAnalyzer`]: signature only.
 //!
-//! The implementation is owned by item 2-6 and lives in
-//! `reachability/common/analysis.rs`, which does not exist yet. 2-6 creates
-//! it (appending `pub mod analysis;` to `common/mod.rs`) with fixture tests
-//! covering rate-limited intermediate hops, drop localisation, ECMP-tolerant
+//! The implementation lives in `reachability/common/analysis.rs`, with
+//! fixture tests covering rate-limited intermediate hops, drop localisation, ECMP-tolerant
 //! path changes and the "all hops silent, destination reachable" pattern.
 
 use uplink_proto::reachability::{ProbeRun, ReachabilityEvent, Target, TargetState};

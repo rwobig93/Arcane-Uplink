@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Lints the Linux files the deb/rpm ship from crates/uplink-agent/dist/linux/
-# (item 12-4):
+# Lints the Linux files the deb/rpm ship from
+# crates/uplink-agent/dist/linux/ in three steps:
 #   1. polkit rules - behaviour test with node (packaging/linux/tests/
 #      polkit-rules.test.mjs): the agent account may start exactly
 #      arcane-uplink-update.service and nothing else.
@@ -11,7 +11,7 @@
 #   3. maintainer scripts - scriptlet-upgrade-test.sh, which builds throwaway
 #      deb/rpm packages around the real postinst/prerm/%post/%preun/%postun
 #      and proves the install/upgrade/remove service-state contract against
-#      real dpkg and rpm (item 13-3). Needs no package build output, which is
+#      real dpkg and rpm. Needs no package build output, which is
 #      why it belongs here rather than in test-matrix.sh.
 #
 # Prerequisites: node (18+) on PATH, docker.

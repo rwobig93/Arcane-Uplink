@@ -53,7 +53,7 @@ windows = { version = "0.62", features = [
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
-  # Update install (item 12-3): process snapshot, WTS session tokens,
+  # Update install: process snapshot, WTS session tokens,
   # CreateProcessAsUserW + user environment block for the UI relaunch.
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Environment",
@@ -64,7 +64,7 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 sd-notify = "0.5"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-# `fs`: openat/unlinkat for the update helper's no-follow file handling (12-4).
+# `fs`: openat/unlinkat for the update helper's no-follow file handling.
 nix = { version = "0.31", features = ["user", "fs"] }
 
 [dev-dependencies]
@@ -75,7 +75,7 @@ tokio = { workspace = true, features = ["rt", "macros", "test-util", "process"] 
 wiremock = "0.6.5"
 
 [features]
-# Forwards to uplink-collectors' HTTP(S)/TLS service checks (item 5-2), off
+# Forwards to uplink-collectors' HTTP(S)/TLS service checks, off
 # by default so a plain `cargo build -p uplink-agent` still works without a
 # C toolchain (rustls' `aws-lc-sys` backend needs cmake) - see
 # `crates/uplink-collectors/Cargo.toml`. User decision 2026-09-15: release

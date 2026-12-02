@@ -1,6 +1,5 @@
 #!/bin/sh
-# Shared helpers for the Debian postinst/prerm maintainer scripts
-# (packaging: item 4-2). Installed to
+# Shared helpers for the Debian postinst/prerm maintainer scripts. Installed to
 # /usr/lib/arcane-uplink/packaging-common.sh by the deb package's `files`
 # mapping and sourced with an absolute path.
 #

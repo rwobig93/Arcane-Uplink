@@ -1,4 +1,4 @@
-# Pre-main checks (item 11-4): MR pipelines and every main pipeline (main
+# Pre-main checks: MR pipelines and every main pipeline (main
 # re-runs them before the release child pipeline starts).
 
 .check:

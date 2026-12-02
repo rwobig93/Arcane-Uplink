@@ -316,7 +316,7 @@ mod tests {
         resource_metric_exhaustiveness_guard(ResourceMetric::DiskBusyPct);
     }
 
-    /// Same contract for the overview network-utilisation series (20-1).
+    /// Same contract for the overview network-utilisation series.
     #[test]
     fn the_network_utilisation_label_round_trips_through_the_store() {
         assert_eq!(

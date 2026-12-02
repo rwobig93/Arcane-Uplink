@@ -1,4 +1,4 @@
-//! Installs pillar (items 2-2 Windows, 2-3 Linux). `common` holds
+//! Installs pillar. `common` holds
 //! cross-platform contracts; `windows` and `linux` hold OS-specific
 //! implementations, cfg-gated so each only compiles on its target OS;
 //! `service` is a frozen cfg-dispatch to the OS module's `build`.

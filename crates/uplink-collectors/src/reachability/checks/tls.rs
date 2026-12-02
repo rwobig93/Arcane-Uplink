@@ -1,4 +1,4 @@
-//! TLS certificate expiry check executor (item 5-2 step 4), behind the
+//! TLS certificate expiry check executor, behind the
 //! `https-checks` feature.
 //!
 //! Certificates are verified normally against the webpki root store. That is

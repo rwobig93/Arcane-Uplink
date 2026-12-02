@@ -1,4 +1,4 @@
-//! Gatus-style condition DSL for service checks (item 5-2): lexer, typed AST,
+//! Gatus-style condition DSL for service checks: lexer, typed AST,
 //! recursive-descent parser and evaluator.
 //!
 //! Grammar - exactly one comparison per condition, matching Gatus:

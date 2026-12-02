@@ -1,4 +1,4 @@
-//! Linux installs implementation (item 2-3): one [`PackageSource`] per
+//! Linux installs implementation: one [`PackageSource`] per
 //! backend (dpkg/apt, dnf5/dnf, pacman, zypper, snap, flatpak, PackageKit,
 //! AppImage, rpm-ostree), auto-detected at build time and driven by a small
 //! private engine that:

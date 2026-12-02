@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-	Decomposes uplink-agent idle CPU by OS thread, to attribute the item 4-4
-	agent-idle budget's cost without adding any instrumentation to the agent
-	itself (item 4-13).
+	Decomposes uplink-agent idle CPU by OS thread, to attribute the agent-idle
+	budget's cost without adding any instrumentation to the agent
+	itself.
 
 .DESCRIPTION
 	Measure-AgentPerf.ps1 reports only the process-wide CPU total. This
@@ -47,7 +47,7 @@
 
 .NOTES
 	Author: Arcane Uplink contributors
-	Source: scripts/perf/Measure-AgentThreadCpu.ps1 (item 4-13)
+	Source: scripts/perf/Measure-AgentThreadCpu.ps1
 
 	Run this only when no cargo/rustc/link/clippy-driver process is running
 	for the whole window - a concurrent build steals scheduler time from the
@@ -83,7 +83,7 @@ param(
 try {
 	$startTime = Get-Date
 	$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-	Write-Host "Arcane Uplink - agent idle CPU thread decomposition (item 4-13)" -ForegroundColor Cyan
+	Write-Host "Arcane Uplink - agent idle CPU thread decomposition" -ForegroundColor Cyan
 
 	if (-not $AgentExe) {
 		$AgentExe = Join-Path $repoRoot "target\release\uplink-agent.exe"

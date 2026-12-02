@@ -16,7 +16,7 @@
 //! rule exists (trippy's own Windows firewall guide). `ping.exe`/`tracert`
 //! and `IcmpSendEcho2` are unaffected - the stack matches those replies
 //! itself - so on Windows this prober only carries TCP/UDP and ICMP goes
-//! through `IcmpSendEcho2` (`windows/privileged.rs`, item 20-9).
+//! through `IcmpSendEcho2` (`windows/privileged.rs`).
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU16, Ordering};

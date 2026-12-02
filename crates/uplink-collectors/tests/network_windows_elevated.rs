@@ -1,4 +1,4 @@
-//! Privileged ETW tests for the Windows network collector (item 2-4).
+//! Privileged ETW tests for the Windows network collector.
 //!
 //! All tests are `#[ignore]`: they need an ETW real-time session, which
 //! requires Administrator (or "Performance Log Users"). Run from an elevated

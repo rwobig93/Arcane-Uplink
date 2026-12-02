@@ -1,12 +1,12 @@
 //! `updates` pillar: release checks, update settings and agent-driven install
-//! (items 12-1, 12-2; plan decision 4 option B - the agent installs).
+//! (the agent installs).
 //!
 //! Unknown is data, not a guess: [`UpdateStatus::latest`] is `None` whenever
 //! the last check failed or has not run, and "up to date" is only ever
 //! reported from a successfully parsed manifest
 //! ([`ReleaseInfo::update_available`] `== false`).
 //!
-//! There is no `Act` namespace (item 12-7): [`ConfigureCommand::Install`]
+//! There is no `Act` namespace: [`ConfigureCommand::Install`]
 //! carries only a version, and the agent installs nothing but the latest
 //! release from its fixed manifest URL, strictly newer than itself and
 //! sha256 + minisign-verified against the embedded key - so a caller

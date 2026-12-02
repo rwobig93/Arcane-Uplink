@@ -3,7 +3,7 @@
 //! tested against synthetic TDH property fixtures.
 //!
 //! Kernel-Network templates (manifest message order): `%1 PID, %2 size,
-//! %3 daddr, %4 saddr, %5 dport, %6 sport`. Per spike 0-3, `saddr:sport` is
+//! %3 daddr, %4 saddr, %5 dport, %6 sport`. `saddr:sport` is
 //! the local endpoint and `daddr:dport` the remote endpoint for both send and
 //! receive (UNVERIFIED until an elevated run). Addresses are raw 4/16 byte
 //! network-order buffers; ports are `win:Port` (network byte order).
@@ -105,7 +105,7 @@ impl std::fmt::Display for DecodeError {
 /// One decoded Kernel-Network event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelNetEvent {
-    /// From the event header, never from a `PID` property (spike 0-3).
+    /// From the event header, never from a `PID` property.
     pub pid: u32,
     pub transport: Transport,
     pub op: NetOp,

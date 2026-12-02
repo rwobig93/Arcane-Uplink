@@ -1,5 +1,4 @@
-//! cgroup id -> cgroup path -> systemd unit (adapted from spike 0-4
-//! `netspike/src/cgroup.rs`).
+//! cgroup id -> cgroup path -> systemd unit.
 //!
 //! cgroup v2 only: a cgroup id is the inode of its cgroupfs directory, so
 //! resolving an id is a find-by-inode walk under `/sys/fs/cgroup`. The agent

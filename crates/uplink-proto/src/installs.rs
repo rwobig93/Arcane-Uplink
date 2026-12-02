@@ -1,7 +1,7 @@
 //! `installs` pillar: install/update/uninstall tracking across Windows
-//! (registry, MSI, MSIX, winget/Chocolatey/Scoop attribution - item 2-2) and
+//! (registry, MSI, MSIX, winget/Chocolatey/Scoop attribution) and
 //! Linux (dpkg, dnf, pacman, zypper, snap, flatpak, PackageKit, AppImage,
-//! rpm-ostree - item 2-3).
+//! rpm-ostree).
 //!
 //! Shared by two OS items: add OS-specific fields to
 //! [`PackageRecord::extra`] rather than editing these types. If a new typed
@@ -192,7 +192,7 @@ pub struct PackageRecord {
     pub size_bytes: Option<u64>,
     /// Most recent install/update event timestamp for this package, or
     /// `None` when only the initial install is known (falls back to
-    /// `installed_at_unix_ms` in the UI's default sort - item 6-11).
+    /// `installed_at_unix_ms` in the UI's default sort).
     #[serde(default)]
     pub last_updated_unix_ms: Option<UnixMs>,
 }
@@ -467,7 +467,7 @@ mod tests {
         assert_round_trip(&Event::CapabilitiesChanged(capabilities));
     }
 
-    /// The pre-6-11 [`PackageRecord`], which had no `last_updated_unix_ms`.
+    /// The pre-change [`PackageRecord`], which had no `last_updated_unix_ms`.
     #[derive(Serialize)]
     struct LegacyPackageRecord {
         key: PackageKey,
@@ -486,7 +486,7 @@ mod tests {
         size_bytes: Option<u64>,
     }
 
-    /// Inventory rows saved before item 6-11 must still load, with the new
+    /// Inventory rows saved before that field existed must still load, with the new
     /// field defaulting to "unknown" rather than failing the whole record.
     #[test]
     fn packages_saved_before_last_updated_existed_still_deserialise() {

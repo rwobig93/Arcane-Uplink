@@ -1,6 +1,5 @@
 //! `reachability` pillar: scheduled ping series and path traces against
-//! configured targets, per-hop statistics and drop-localisation events
-//! (item 2-6).
+//! configured targets, per-hop statistics and drop-localisation events.
 //!
 //! Degraded mode (no agent) is ICMP-only on both OSes; check
 //! [`ReachabilityCapabilities::probe_modes_available`] before offering TCP/UDP
@@ -41,7 +40,7 @@ pub enum ReadCommand {
     },
     /// Per-hop loss/latency statistics aggregated over the analyzer's rolling
     /// window of recent traced runs, by TTL. Empty when the target has no
-    /// traced runs yet (item 2-11).
+    /// traced runs yet.
     RollingHops {
         target_id: String,
     },
@@ -51,7 +50,7 @@ pub enum ReadCommand {
         target_id: Option<String>,
         query: EventQuery,
     },
-    /// A rendered, shareable report for one incident (item 5-4 step 6).
+    /// A rendered, shareable report for one incident.
     ///
     /// The incident is named by the same (target, kind, timestamp) triple the
     /// incident log already keys its rows by. The agent renders it from its
@@ -88,12 +87,12 @@ pub enum Response {
     Target(Box<TargetStatus>),
     Runs(Vec<ProbeRun>),
     LatencyHistory(Vec<SeriesPoint>),
-    /// Rolling per-hop statistics, ordered by TTL (item 2-11).
+    /// Rolling per-hop statistics, ordered by TTL.
     RollingHops(Vec<HopStat>),
     Capabilities(ReachabilityCapabilities),
     Ack,
     Events(Vec<ReachabilityEventRecord>),
-    /// A rendered incident report (item 5-4 step 6).
+    /// A rendered incident report.
     IncidentReport(IncidentReportDoc),
 }
 
@@ -170,7 +169,7 @@ impl Default for ProbeThresholds {
 }
 
 /// HTTP method a service check may issue. Read-only verbs only: checks
-/// observe, they never act (item 5-2 is monitoring scope).
+/// observe, they never act.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HttpMethod {
     Get,
@@ -187,7 +186,7 @@ pub enum DnsRecordType {
     Txt,
 }
 
-/// What a service check contacts (item 5-2).
+/// What a service check contacts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckKind {
     /// Request `url` and expose `[STATUS]`, `[RESPONSE_TIME]`, `[BODY]`,
@@ -203,10 +202,10 @@ pub enum CheckKind {
     TcpPort { port: u16 },
 }
 
-/// A condition-based service check attached to a [`Target`] (item 5-2).
+/// A condition-based service check attached to a [`Target`].
 ///
 /// The check reuses its target's `ping_interval_secs` cadence and
-/// `timeout_ms`, so it shares item 2-6's scheduler rather than adding a
+/// `timeout_ms`, so it shares the target's scheduler rather than adding a
 /// second one, and its pass/fail transitions become the same
 /// `EndpointDown`/`EndpointRecovered` events every existing alert rule
 /// already matches.
@@ -223,7 +222,7 @@ pub struct ServiceCheck {
     /// Opt in to plaintext `http://` for an HTTP check.
     #[serde(default)]
     pub allow_plaintext_http: bool,
-    /// The write-only URL contract of an HTTP check (item 4-6), the same shape
+    /// The write-only URL contract of an HTTP check, the same shape
     /// as `alerts::ChannelView::secret_set`.
     ///
     /// - **Read tier:** `true` on every HTTP check. `CheckKind::Http::url` then
@@ -269,8 +268,8 @@ pub struct Target {
     pub max_hops: u8,
     pub thresholds: ProbeThresholds,
     pub enabled: bool,
-    /// When set, runs this service check instead of the ping/trace series
-    /// (item 5-2). Absent in targets written before 5-2.
+    /// When set, runs this service check instead of the ping/trace series.
+    /// Absent in targets written before service checks.
     #[serde(default)]
     pub check: Option<ServiceCheck>,
 }
@@ -565,7 +564,7 @@ pub enum ReachabilityEventKind {
     HopsSilentDestinationReachable,
 }
 
-/// Which rendering of an incident report a caller wants (item 5-4 step 6).
+/// Which rendering of an incident report a caller wants.
 ///
 /// Both formats are rendered from the *same* report model rather than one
 /// being converted from the other, so they cannot drift apart.
@@ -849,7 +848,7 @@ mod tests {
         }
     }
 
-    /// The pre-2-14 [`HopStat`], which had no `last_rtt_ms` field.
+    /// The pre-change [`HopStat`], which had no `last_rtt_ms` field.
     #[derive(Serialize)]
     struct LegacyHopStat {
         ttl: u8,
@@ -864,7 +863,7 @@ mod tests {
         enrichment: Option<LegacyHopEnrichment>,
     }
 
-    /// The pre-2-14 [`HopEnrichment`], which had no coordinates or city.
+    /// The pre-change [`HopEnrichment`], which had no coordinates or city.
     #[derive(Serialize)]
     struct LegacyHopEnrichment {
         rdns: Option<String>,
@@ -873,7 +872,7 @@ mod tests {
         country: Option<String>,
     }
 
-    /// Hops persisted before item 2-14 must still load, so the new fields
+    /// Hops persisted before the new fields must still load, so the new fields
     /// default to "unknown" rather than failing the whole run.
     #[test]
     fn hops_written_before_last_rtt_and_coordinates_still_deserialise() {
@@ -908,7 +907,7 @@ mod tests {
         assert_eq!(enrichment.as_name.as_deref(), Some("Comcast"));
     }
 
-    /// The pre-5-2 [`Target`], which had no `check` field at all.
+    /// The pre-change [`Target`], which had no `check` field at all.
     #[derive(Serialize)]
     struct LegacyTarget {
         id: String,
@@ -926,7 +925,7 @@ mod tests {
         enabled: bool,
     }
 
-    /// Targets persisted before item 5-2 must still load, so `check` defaults
+    /// Targets persisted before service checks must still load, so `check` defaults
     /// rather than failing the whole settings blob.
     #[test]
     fn targets_written_before_service_checks_still_deserialise() {
@@ -964,7 +963,7 @@ mod tests {
         }
     }
 
-    /// The pre-4-6 [`ServiceCheck`], which had no `url_set` field.
+    /// The pre-change [`ServiceCheck`], which had no `url_set` field.
     #[derive(Serialize)]
     struct LegacyServiceCheck {
         kind: CheckKind,
@@ -973,7 +972,7 @@ mod tests {
         allow_plaintext_http: bool,
     }
 
-    /// Checks persisted or sent before item 4-6 must still decode, and must
+    /// Checks persisted or sent before the write-only URL contract must still decode, and must
     /// decode as "replace with this URL", never as "keep a stored one".
     #[test]
     fn service_checks_written_before_url_set_still_deserialise() {
@@ -1004,7 +1003,7 @@ mod tests {
         assert_round_trip(&Target::new("t", "api.example.com").with_check(current));
     }
 
-    /// The pre-5-4 [`ReadCommand`], which had no `IncidentReport`.
+    /// The pre-change [`ReadCommand`], which had no `IncidentReport`.
     #[derive(Serialize)]
     enum LegacyReadCommand {
         Targets,
@@ -1014,7 +1013,7 @@ mod tests {
         },
     }
 
-    /// The pre-5-4 [`Response`], which had no `IncidentReport`.
+    /// The pre-change [`Response`], which had no `IncidentReport`.
     #[derive(Serialize)]
     enum LegacyResponse {
         Targets(Vec<TargetStatus>),
@@ -1024,10 +1023,10 @@ mod tests {
 
     /// The incident-report command and response are **appended**, which is
     /// what makes this an additive change: a variant added at the end never
-    /// shifts the ones before it, so every frame a pre-5-4 peer wrote still
-    /// decodes, and a pre-5-4 peer simply never asks for the new one.
+    /// shifts the ones before it, so every frame a pre-change peer wrote still
+    /// decodes, and a pre-change peer simply never asks for the new one.
     ///
-    /// This is the same property item 2-14's `last_rtt_ms` and item 5-2's
+    /// This is the same property `last_rtt_ms` and
     /// `Target::check` rely on, asserted here for the enum case rather than
     /// the `#[serde(default)]` field case.
     #[test]

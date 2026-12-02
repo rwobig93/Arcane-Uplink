@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# CI release:publish (item 11-7): uploads every release file (contract list,
-# temp/todo/11-9) to the generic package registry as
+# CI release:publish: uploads every release file (the installer
+# list) to the generic package registry as
 # <RELEASE_PACKAGE_NAME>/<V>/<file> with CI_JOB_TOKEN, then writes the inputs
 # release:create needs:
 #   <out>/assets-links.json  glab --assets-links (direct_asset_path /<file>)

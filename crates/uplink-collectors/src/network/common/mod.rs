@@ -1,11 +1,11 @@
-//! Cross-platform network contracts shared by `network::windows` (item 2-4,
-//! ETW / TCP-UDP tables) and `network::linux` (item 2-5, eBPF / sock_diag).
+//! Cross-platform network contracts shared by `network::windows`
+//! (ETW / TCP-UDP tables) and `network::linux` (eBPF / sock_diag).
 //! Frozen for OS items: implement these traits in your OS module; do not
 //! edit files in `common/`.
 //!
 //! - [`flow::FlowAggregator`] - OS-agnostic per-flow counters with a live
 //!   (1s) window, an open-connection set with idle pruning (the live view is
-//!   built from both, item 6-1) and 1-minute rollup buckets.
+//!   built from both) and 1-minute rollup buckets.
 //! - [`flow::FirstSeenTracker`] - "new app first connection" detection.
 //! - [`dns::DnsCache`] - IP -> observed DNS name with TTL.
 //! - [`source::FlowSource`] / [`source::DnsObserver`] - OS collection

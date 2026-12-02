@@ -1,6 +1,6 @@
 //! `network` pillar: per-app traffic and endpoints on Windows (ETW privileged,
-//! TCP/UDP table degraded - item 2-4) and Linux (eBPF privileged, sock_diag
-//! degraded - item 2-5).
+//! TCP/UDP table degraded) and Linux (eBPF privileged, sock_diag
+//! degraded).
 //!
 //! Degraded paths cannot always count bytes: check
 //! [`NetworkCapabilities::byte_counts_available`] (byte fields are then
@@ -173,7 +173,7 @@ pub enum HostSource {
 }
 
 /// Approximate geolocation of a remote endpoint, from the enrichment
-/// service's GeoIP database (item 2-7).
+/// service's GeoIP database.
 ///
 /// Every field is independently optional: a database may know an endpoint's
 /// country but neither its city nor its coordinates. An unknown position is
@@ -669,7 +669,7 @@ mod tests {
         assert_eq!((geo.lat, geo.lon), (None, None));
     }
 
-    /// The pre-2-14 [`RemoteEndpoint`], with no `geo`/`asn` fields at all.
+    /// The pre-change [`RemoteEndpoint`], with no `geo`/`asn` fields at all.
     #[derive(Serialize)]
     struct LegacyRemoteEndpoint {
         ip: IpAddr,
@@ -678,7 +678,7 @@ mod tests {
         host_source: HostSource,
     }
 
-    /// Flow rollups persisted before item 2-14 must still load, so `geo`
+    /// Flow rollups persisted before `geo` existed must still load, so `geo`
     /// and `asn` default rather than failing the whole row.
     #[test]
     fn endpoints_written_before_geo_and_asn_still_deserialise() {
@@ -696,7 +696,7 @@ mod tests {
         assert_eq!(endpoint.port, 853);
     }
 
-    /// The pre-6-1 [`NetworkSettings`], with no `live_idle_prune_secs`.
+    /// The pre-change [`NetworkSettings`], with no `live_idle_prune_secs`.
     #[derive(Serialize)]
     struct LegacyNetworkSettings {
         live_interval_ms: u32,
@@ -705,7 +705,7 @@ mod tests {
         bandwidth_thresholds: Vec<BandwidthThreshold>,
     }
 
-    /// Settings persisted before item 6-1 load with the default idle prune
+    /// Settings persisted before the idle prune setting load with the default idle prune
     /// threshold, and keep every value they did carry.
     #[test]
     fn settings_saved_before_idle_prune_still_deserialise() {
@@ -745,7 +745,7 @@ mod tests {
         );
     }
 
-    /// The pre-6-1 [`FlowStat`], with no `idle_secs`.
+    /// The pre-change [`FlowStat`], with no `idle_secs`.
     #[derive(Serialize)]
     struct LegacyFlowStat {
         app: AppRef,

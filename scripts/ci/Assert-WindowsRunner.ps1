@@ -21,7 +21,7 @@
 
 .NOTES
 	Author: Rick Wobig
-	Source: scripts/ci/Assert-WindowsRunner.ps1 (item 11-3)
+	Source: scripts/ci/Assert-WindowsRunner.ps1
 #>
 [CmdletBinding()]
 param()

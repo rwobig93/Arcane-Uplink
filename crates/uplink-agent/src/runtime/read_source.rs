@@ -18,8 +18,8 @@
 //! ("any new resource must expose Read-tier data only, and must not include
 //! secrets, full URLs with query strings, or raw response bodies") applies to
 //! every future addition here. `reachability` holds to it because the engine
-//! redacts every service check URL when it builds a `TargetStatus` (item 4-6,
-//! `tests/read_tier_url_redaction.rs`).
+//! redacts every service check URL when it builds a `TargetStatus`
+//! (see `tests/read_tier_url_redaction.rs`).
 
 use async_trait::async_trait;
 use serde::Serialize;

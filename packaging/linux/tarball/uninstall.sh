@@ -1,5 +1,5 @@
 #!/bin/sh
-# Standalone arcane-uplink-agent uninstaller (packaging: item 4-2), the
+# Standalone arcane-uplink-agent uninstaller, the
 # counterpart to install.sh for tarball (non-deb/rpm) installs. Run as root.
 # Usage: sudo ./uninstall.sh [--purge]
 #   --purge also removes /var/lib/arcane-uplink and /var/log/arcane-uplink

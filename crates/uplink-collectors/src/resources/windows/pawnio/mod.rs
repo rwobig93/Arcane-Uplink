@@ -1,4 +1,4 @@
-//! Windows CPU temperatures via PawnIO (item 5-1).
+//! Windows CPU temperatures via PawnIO.
 //!
 //! Windows has no user-mode API for CPU die temperatures; PawnIO is a signed,
 //! non-blocklisted kernel driver that executes signed Pawn modules. Arcane

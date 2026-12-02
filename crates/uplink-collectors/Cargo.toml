@@ -56,7 +56,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 
 [features]
 rusqlite = ["dep:rusqlite"]
-# HTTP(S) and TLS-expiry service checks (item 5-2). Off by default: the
+# HTTP(S) and TLS-expiry service checks. Off by default: the
 # rustls backend pulls `aws-lc-sys`, whose C/cmake build script breaks
 # `cargo check --target x86_64-unknown-linux-gnu -p uplink-collectors` from a
 # Windows host - the cross-compile invariant this crate is required to keep.

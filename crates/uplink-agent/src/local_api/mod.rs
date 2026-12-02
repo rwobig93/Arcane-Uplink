@@ -1,4 +1,4 @@
-//! Optional local read-only REST API (item 5-2 step 11).
+//! Optional local read-only REST API.
 //!
 //! Disabled unless explicitly enabled. When enabled it binds `127.0.0.1`
 //! only, requires a bearer token on every request, rate-limits, and serves

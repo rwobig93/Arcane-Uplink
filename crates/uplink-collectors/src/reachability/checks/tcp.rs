@@ -1,4 +1,4 @@
-//! TCP port-open check executor (item 5-2 step 6).
+//! TCP port-open check executor.
 
 use std::net::SocketAddr;
 use std::time::Instant;

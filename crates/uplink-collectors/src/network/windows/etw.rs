@@ -13,7 +13,7 @@
 //!   (logged once) and attribution falls back to `OpenProcess`.
 //! - `EventsLost`: ferrisetw 1.2 has no accessor, so
 //!   [`query_session_stats`] calls `ControlTraceW(EVENT_TRACE_CONTROL_QUERY)`
-//!   by name (spike 0-3).
+//!   by name.
 //! - Hot path: the callback returns early for ignored event ids, decodes
 //!   into a fixed-size [`FlowEvent`] and `try_send`s it; drops are counted.
 //!   A pid's start time comes from its recorded start event, else from a

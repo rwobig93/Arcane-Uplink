@@ -1,4 +1,4 @@
-//! Windows link speed and primary interface (item 20-1) via IP Helper.
+//! Windows link speed and primary interface via IP Helper.
 //!
 //! `GetIfTable2` gives every interface's alias - the same string sysinfo uses
 //! as the interface name, so the two correlate exactly - its

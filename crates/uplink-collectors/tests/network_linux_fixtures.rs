@@ -1,4 +1,4 @@
-//! Kernel-independent tests for the Linux network collector (item 2-5):
+//! Kernel-independent tests for the Linux network collector:
 //! cgroup/unit parsing, /proc parsing, /proc/net and sock_diag decoding,
 //! DNS/varlink parsing, BTF offsets, source selection, poll diffing and the
 //! attribution engine. Fixtures: `tests/fixtures/network/linux/`.

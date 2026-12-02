@@ -6,7 +6,7 @@
 /// - [`PermissionTier::Read`]: subscribe to / read collector data and alerts.
 /// - [`PermissionTier::Configure`]: change settings, thresholds, notification
 ///   channels, retention policy, and request an install of the latest signed
-///   release (`updates` `Install`, item 12-7 - the agent pins what it installs,
+///   release (`updates` `Install` - the agent pins what it installs,
 ///   so the caller only chooses *when*).
 /// - [`PermissionTier::Act`]: reserved for future enforcement actions (see
 ///   [`crate::action::Action`]); requires elevated authorisation (polkit

@@ -1,4 +1,4 @@
-//! Windows network collector tests (item 2-4). Runs unelevated.
+//! Windows network collector tests. Runs unelevated.
 //!
 //! - ETW decoding against synthetic TDH property fixtures (raw payload bytes
 //!   laid out as the Kernel-Network / DNS-Client templates define them).

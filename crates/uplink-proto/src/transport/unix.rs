@@ -5,8 +5,8 @@
 //!   `RuntimeDirectory=arcane-uplink` + `RuntimeDirectoryMode=0750` in the
 //!   agent unit (see `crates/uplink-agent/dist/linux/`). The directory mode
 //!   also closes the window between `bind()` and `chmod()` below.
-//! - The `arcane-uplink` system user/group is created by the install script
-//!   (item 4-2); desktop users who may use the UI are added to the group.
+//! - The `arcane-uplink` system user/group is created by the install script;
+//!   desktop users who may use the UI are added to the group.
 //!
 //! The socket is created with mode `0660` and group
 //! [`TransportOptions::unix_socket_group`].

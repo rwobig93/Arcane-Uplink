@@ -4,7 +4,7 @@
 //!
 //! - The bundled DB-IP Lite City and ASN databases (CC BY 4.0 - see
 //!   [`DBIP_ATTRIBUTION_TEXT`]/[`DBIP_ATTRIBUTION_HTML`] for the attribution
-//!   item 1-5 must surface on the About page). These are never checked into
+//!   the About page must surface). These are never checked into
 //!   the repository (see `assets/geoip/README.md`); [`crate::updater`] fetches
 //!   them at install/update time.
 //! - An optional user-supplied MaxMind GeoLite2 database, downloaded via the
@@ -23,8 +23,8 @@ use maxminddb::{geoip2, Reader};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Plain-text attribution DB-IP Lite's CC BY 4.0 licence requires. Item 1-5
-/// (app shell) surfaces this verbatim on the About page; this crate only
+/// Plain-text attribution DB-IP Lite's CC BY 4.0 licence requires. The
+/// app shell surfaces this verbatim on the About page; this crate only
 /// owns the string, not its placement.
 pub const DBIP_ATTRIBUTION_TEXT: &str = "IP Geolocation by DB-IP (https://db-ip.com), CC BY 4.0";
 

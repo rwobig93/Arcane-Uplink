@@ -1,6 +1,6 @@
-//! [`ChannelFieldCipher`]: the channel fields item 4-11 withholds at `Read`
+//! [`ChannelFieldCipher`]: the channel fields the settings API withholds at `Read`
 //! tier (ntfy topic, ntfy/Gotify server URL, SMTP username) are encrypted at
-//! rest in the settings store (item 4-15, review residual M1).
+//! rest in the settings store (review residual M1).
 //!
 //! - XChaCha20-Poly1305 (`chacha20poly1305`), a random 192-bit nonce per
 //!   write, and the channel id plus field name as associated data, so a value
@@ -289,7 +289,7 @@ impl ChannelFieldCipher {
     }
 }
 
-/// The fields item 4-11 classified as granting access.
+/// The fields classified as granting access.
 struct SensitiveFields;
 
 impl SensitiveFields {

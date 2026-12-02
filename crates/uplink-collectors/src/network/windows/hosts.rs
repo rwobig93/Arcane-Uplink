@@ -1,5 +1,5 @@
 //! Remote endpoint labelling: observed DNS answers first, then reverse DNS
-//! from the enrichment service (item 2-7), otherwise unlabeled. DoH/DoT
+//! from the enrichment service, otherwise unlabeled. DoH/DoT
 //! lookups never reach the DNS-Client provider and fall through to rDNS.
 
 use std::collections::HashMap;

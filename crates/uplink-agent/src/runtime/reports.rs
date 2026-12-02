@@ -1,10 +1,10 @@
 //! [`IncidentReportBackend`]: serves the reachability pillar's
-//! `ReadCommand::IncidentReport` (item 5-4 step 6).
+//! `ReadCommand::IncidentReport`.
 //!
 //! This is a *decorator* around the pillar's real backend rather than a change
 //! to it: the report command is answered here, and every other command and
 //! every subscription passes straight through. That keeps the reachability
-//! engine (item 2-6) untouched while still serving reports from the pillar's
+//! engine untouched while still serving reports from the pillar's
 //! own data.
 //!
 //! ## One read path, one model

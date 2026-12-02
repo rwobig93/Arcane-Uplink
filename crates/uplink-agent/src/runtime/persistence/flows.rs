@@ -283,8 +283,8 @@ mod tests {
     }
 
     /// A flow rollup persisted with full geo/ASN enrichment reads back
-    /// identically - the same detail live data carries (item 2-14) must not
-    /// be lost by a round trip through the store (item 2-15). A sibling
+    /// identically - the same detail live data carries must not
+    /// be lost by a round trip through the store. A sibling
     /// endpoint with no enrichment at all reads back `None`, never an
     /// empty-but-present record.
     #[tokio::test]

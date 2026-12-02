@@ -1,4 +1,4 @@
-//! Privileged Windows prober (item 20-9): ICMP through `IcmpSendEcho2`,
+//! Privileged Windows prober: ICMP through `IcmpSendEcho2`,
 //! TCP/UDP through trippy.
 //!
 //! trippy receives replies on a raw ICMP socket, and Windows Defender

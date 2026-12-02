@@ -1,4 +1,4 @@
-//! Live, manual verification for the Windows installs collector (item 2-2).
+//! Live, manual verification for the Windows installs collector.
 //! Everything here is `#[ignore]`: it touches the real registry/event log/
 //! WinRT package catalog (and, for the round-trip test, actually installs
 //! and uninstalls a real package), so it must never run as part of `cargo

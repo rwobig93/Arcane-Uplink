@@ -61,7 +61,7 @@ impl PillarService for UpdatesService {
                         Ok(Response::Settings(stored))
                     }
                     ConfigureCommand::Install { version } => {
-                        // Configure-tier by design (item 12-7): the hub only
+                        // Configure-tier by design: the hub only
                         // installs the latest, strictly newer, verified
                         // release. Re-checked here from the peer's own token,
                         // independent of the dispatcher's authorizer.

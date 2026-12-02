@@ -1,4 +1,4 @@
-//! Live kernel tests for the Linux network collector (item 2-5). No-ops
+//! Live kernel tests for the Linux network collector. No-ops
 //! unless `UPLINK_NET_LINUX_LIVE` is set; run via `docker/ebpf-build/run.sh`:
 //!
 //! - `live-ebpf`: `UPLINK_NET_LINUX_LIVE=ebpf`, privileged container with

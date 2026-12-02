@@ -1,5 +1,5 @@
 #!/bin/sh
-# Debian postinst (packaging: item 4-2). Added verbatim to the .deb by
+# Debian postinst. Added verbatim to the .deb by
 # packaging/linux/build-packages.sh and run by dpkg after the package's
 # files are unpacked. See debian-policy 6.5 for the standard
 # `configure <most-recently-configured-version>` argument convention this

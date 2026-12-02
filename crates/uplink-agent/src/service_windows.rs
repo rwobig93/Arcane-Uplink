@@ -193,8 +193,8 @@ fn serve(
             Duration::ZERO,
         )?;
         tracing::info!(%endpoint, "agent service running");
-        // After an update install: relaunch the UI where it was running
-        // (12-3). Off the async path; never fails the service.
+        // After an update install: relaunch the UI where it was running.
+        // Off the async path; never fails the service.
         tokio::task::spawn_blocking(
             crate::updates::install_windows::WindowsInstaller::on_service_start,
         );

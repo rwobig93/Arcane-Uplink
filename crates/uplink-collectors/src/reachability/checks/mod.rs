@@ -1,4 +1,4 @@
-//! Condition-based service checks over item 2-6's targets (item 5-2).
+//! Condition-based service checks over reachability targets.
 //!
 //! A [`CheckPlan`] is compiled from a `Target` at configuration time: every
 //! condition is parsed, the volume bounds are range-checked and the
@@ -15,7 +15,7 @@
 //! ordinary `ProbeRun`/analyzer path. That is deliberate: check failures then
 //! raise the same `EndpointDown`/`EndpointRecovered` events that every
 //! existing alert rule and notification channel already matches, with no
-//! change to the alert engine (plan step 8).
+//! change to the alert engine.
 //!
 //! Two rules protect a `Read`-tier caller (finding F1):
 //! - no third-party error string is ever stored - executors map failures onto
@@ -58,7 +58,7 @@ pub enum CheckConfigError {
     },
     #[error(transparent)]
     Guard(#[from] GuardError),
-    /// `url_set` asked to keep a stored URL that does not exist (item 4-6).
+    /// `url_set` asked to keep a stored URL that does not exist.
     #[error("there is no stored URL to keep for this check; enter the URL")]
     NoStoredUrl,
 }

@@ -98,7 +98,7 @@ test('other systemd actions are not granted', () => {
   }
 });
 
-test('the agent keeps the polkit check grant (item 4-2)', () => {
+test('the agent keeps the polkit check grant', () => {
   const decide = loadRules();
   assert.equal(decide('org.freedesktop.policykit.check', {}, AGENT), 'yes');
 });

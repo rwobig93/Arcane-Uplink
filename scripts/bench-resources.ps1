@@ -1,5 +1,5 @@
 # Measures the resources pillar sampler's CPU overhead at a 1s sampling
-# cadence for 60s (item 2-1 success criterion: <1% on an 8-core box).
+# cadence for 60s (target: <1% on an 8-core box).
 #
 # Unlike `scripts/*.ps1`'s thin `cargo xtask` wrappers (see
 # CONTRIBUTING.md), this is a standalone, one-off measurement script: it

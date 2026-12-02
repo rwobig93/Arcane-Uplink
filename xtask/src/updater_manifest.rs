@@ -1,8 +1,6 @@
 //! `cargo xtask updater-manifest` - writes `latest.json` from a directory of
-//! already-signed installers (item 11-6). See
-//! `temp/todo/11-9-contracts.md` "`latest.json` schema" and "cargo xtask
-//! sign-artifacts / updater-manifest" for the binding contract this module
-//! implements exactly.
+//! already-signed installers. Implements the
+//! `latest.json` schema and CLI contract exactly.
 //!
 //! Split the same way `version.rs` is: [`ManifestArgs::parse`],
 //! [`expected_assets`], [`ManifestBuilder::build`] and the small parsing
@@ -27,8 +25,7 @@ pub const PLATFORM_KEYS: [&str; 4] = [
     "linux-x86_64-appimage",
 ];
 
-/// One platform's expected installer file name for `version`, per
-/// `temp/todo/11-9-contracts.md` "Release asset names". Pure string
+/// One platform's expected installer file name for `version`. Pure string
 /// formatting - the exact name is also what makes a version mismatch surface
 /// as "missing installer" rather than silently picking up the wrong file.
 fn expected_assets(version: &str) -> [(&'static str, String); 4] {
@@ -158,8 +155,7 @@ impl InstallerDir<'_> {
     }
 }
 
-/// One platform's `latest.json` entry (`temp/todo/11-9-contracts.md`
-/// "`latest.json` schema").
+/// One platform's `latest.json` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlatformEntry {
     pub url: String,

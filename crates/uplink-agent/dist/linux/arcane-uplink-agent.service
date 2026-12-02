@@ -1,6 +1,6 @@
-# systemd unit for the Arcane Uplink agent (packaging: item 4-2 owns/hardens
-# this file; installed to /usr/lib/systemd/system/arcane-uplink-agent.service
-# by the arcane-uplink-agent deb/rpm - see packaging/linux/agent/).
+# systemd unit for the Arcane Uplink agent. Installed to
+# /usr/lib/systemd/system/arcane-uplink-agent.service by the
+# arcane-uplink-agent deb/rpm - see packaging/linux/agent/.
 # Requires: system user/group `arcane-uplink` created by sysusers.d (see
 # packaging/linux/agent/sysusers.d/arcane-uplink.conf); desktop users allowed
 # to use the UI are members of that group (postinstall prints/instructs
@@ -73,7 +73,7 @@ DeviceAllow=
 # syscall - they never JIT-compile machine code into user-space memory
 # themselves, so denying writable+executable mappings is safe here (checked
 # with `systemd-analyze security`; verify against the real collector binary
-# once item 2-5 lands per the caveat below on SystemCallFilter).
+# once the eBPF loader lands, per the caveat below on SystemCallFilter).
 MemoryDenyWriteExecute=yes
 
 # AF_NETLINK: NETLINK_SOCK_DIAG (uplink-collectors/network/linux/sockets) and
@@ -87,7 +87,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
 # added explicitly for the aya loader (uplink-collectors/network/linux/ebpf)
 # loading/attaching crates/uplink-ebpf's fentry/fexit/kprobe/BTF-tracepoint
 # programs and reading the per-CPU flow map. Coordinate further additions
-# with item 2-5 if the loader needs syscalls outside this set - an overly
+# if the loader needs syscalls outside this set - an overly
 # strict filter fails the eBPF collector silently (degraded mode) rather
 # than loudly, so always test with the real collector binary, not a stub.
 SystemCallFilter=@system-service bpf perf_event_open

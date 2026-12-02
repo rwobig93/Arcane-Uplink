@@ -1,6 +1,6 @@
 //! `alerts` pillar: rules, notification channels, quiet hours, alert
 //! lifecycle history, the actions audit log and desktop toast delivery to the
-//! UI (item 1-3).
+//! UI.
 //!
 //! Also defines [`AlertInput`], the single input contract every pillar feeds
 //! into the agent's alert engine (`uplink_agent::alerts`). It lives here
@@ -12,7 +12,7 @@
 //! and reported back only as [`ChannelView::secret_set`]. Configuration
 //! fields that also grant access to a channel (ntfy topic, server URL path,
 //! SMTP username) are withheld from `Read`-tier responses and reported by
-//! their own `*_set` flag on [`ChannelKind`] (item 4-11).
+//! their own `*_set` flag on [`ChannelKind`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -261,7 +261,7 @@ pub enum RuleKind {
         app_identity_id: Option<String>,
         kinds: Vec<ActivityKind>,
         /// Suppresses a fire when the app's name or exe path matches any
-        /// pattern (item 20-16). Persisted before this field existed decode
+        /// pattern. Persisted before this field existed decode
         /// as an empty list.
         #[serde(default)]
         exclude: Vec<ExclusionPattern>,
@@ -270,7 +270,7 @@ pub enum RuleKind {
         kinds: Vec<InstallChangeKind>,
         source: Option<PackageSourceKind>,
         /// Suppresses a fire when the package's name or publisher matches
-        /// any pattern (item 20-16). Persisted before this field existed
+        /// any pattern. Persisted before this field existed
         /// decode as an empty list.
         #[serde(default)]
         exclude: Vec<ExclusionPattern>,
@@ -281,7 +281,7 @@ pub enum RuleKind {
 /// `Name` (the app's display name) or `Path` (its exe path);
 /// `InstallChange` exclusions use `Name` (the package name) or `Publisher`.
 /// The agent validates on `UpsertRule` that a rule only uses the pair valid
-/// for its `RuleKind` (item 20-16).
+/// for its `RuleKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExclusionField {
     Name,
@@ -291,7 +291,7 @@ pub enum ExclusionField {
 
 /// One exclusion rule: `pattern` is a case-insensitive, unanchored (unless
 /// it starts with `^`/`$`) regular expression tested against `field`
-/// (decision 2026-09-28). The agent rejects an invalid pattern at
+/// The agent rejects an invalid pattern at
 /// `UpsertRule` rather than silently dropping it; compiled regexes are
 /// cached per rule id, never recompiled per event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,8 +322,8 @@ pub enum SmtpTls {
 
 /// Channel configuration outside the keyring secret.
 ///
-/// Each `*_set` flag is the write-only contract of the field before it (item
-/// 4-11), the same shape as [`ChannelView::secret_set`] and
+/// Each `*_set` flag is the write-only contract of the field before it, the
+/// same shape as [`ChannelView::secret_set`] and
 /// `reachability::ServiceCheck::url_set`:
 ///
 /// - **Read tier:** `true` when a value is stored. The field then holds only
@@ -397,7 +397,7 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// Notification suppression window; shared with updates since item 12-2 (see
+/// Notification suppression window; shared with updates (see
 /// [`crate::schedule`]), re-exported so the alerts IPC shape is unchanged.
 pub use crate::schedule::QuietHours;
 
@@ -718,7 +718,7 @@ mod tests {
         }
     }
 
-    /// The pre-20-16 `NetworkActivity`/`InstallChange` `RuleKind` shape,
+    /// The pre-change `NetworkActivity`/`InstallChange` `RuleKind` shape,
     /// which had no `exclude` field.
     #[derive(Serialize)]
     enum LegacyRuleKind {
@@ -732,7 +732,7 @@ mod tests {
         },
     }
 
-    /// Rules persisted before item 20-16 added exclusions must still decode,
+    /// Rules persisted before exclusions existed must still decode,
     /// with an empty `exclude` list rather than failing to deserialise.
     #[test]
     fn rules_written_before_exclusions_existed_still_deserialise_with_an_empty_list() {
@@ -785,7 +785,7 @@ mod tests {
         });
     }
 
-    /// The pre-4-11 [`ChannelKind`], which had no `*_set` flags.
+    /// The pre-change [`ChannelKind`], which had no `*_set` flags.
     #[derive(Serialize)]
     enum LegacyChannelKind {
         Ntfy {
@@ -805,7 +805,7 @@ mod tests {
         },
     }
 
-    /// Channels persisted or sent before item 4-11 must still decode, and
+    /// Channels persisted or sent before the `*_set` flags must still decode, and
     /// must decode as "use these values", never as "keep a stored one".
     #[test]
     fn channel_kinds_written_before_the_set_flags_still_deserialise() {

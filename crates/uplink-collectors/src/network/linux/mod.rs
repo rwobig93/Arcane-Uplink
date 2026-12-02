@@ -1,4 +1,4 @@
-//! Linux network implementation (item 2-5).
+//! Linux network implementation.
 //!
 //! - [`ebpf`] - aya loader for `crates/uplink-ebpf` (privileged, all
 //!   processes, byte counts);

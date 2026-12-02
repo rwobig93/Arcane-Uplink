@@ -1,8 +1,8 @@
-//! `StoreMetricSink` writes a whole sampling tick as one batched store write
-//! (item 4-7). These pin what batching must not cost: every sample still
+//! `StoreMetricSink` writes a whole sampling tick as one batched store write.
+//! These pin what batching must not cost: every sample still
 //! persists, samples keep their order, and a batch that fails is a failed
 //! tick - reported to the caller and, through the resources runtime, as a
-//! degraded collector (item 4-8) - never a silent partial or dropped write.
+//! degraded collector - never a silent partial or dropped write.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -1,5 +1,5 @@
-//! Cross-platform installs contracts shared by `installs::windows` (item
-//! 2-2) and `installs::linux` (item 2-3). Frozen for OS items: implement
+//! Cross-platform installs contracts shared by `installs::windows`
+//! and `installs::linux`. Frozen for OS items: implement
 //! these traits in your OS module; do not edit files in `common/`.
 //!
 //! - [`source::PackageSource`] - one implementation per backend (registry,

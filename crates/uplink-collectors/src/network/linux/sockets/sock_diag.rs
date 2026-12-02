@@ -1,7 +1,7 @@
 //! Hand-rolled `NETLINK_SOCK_DIAG` inet dump (`SOCK_DIAG_BY_FAMILY`,
 //! `INET_DIAG_INFO`) with pure request builders and response decoders.
 //!
-//! Spike 0-4 saw `bytes_received` stay near zero while `bytes_acked`
+//! An early spike saw `bytes_received` stay near zero while `bytes_acked`
 //! matched iperf3. Root cause: the spike dumped `AF_INET` only, but
 //! `iperf3 -s` listens on a dual-stack `::` socket, so the accepted
 //! (receiving) sockets are `AF_INET6` with v4-mapped addresses and never

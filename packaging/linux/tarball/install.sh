@@ -1,5 +1,5 @@
 #!/bin/sh
-# Standalone arcane-uplink-agent installer (packaging: item 4-2), for
+# Standalone arcane-uplink-agent installer, for
 # AppImage users who want full (non-degraded-mode) functionality without
 # installing a .deb/.rpm. Bundled inside
 # arcane-uplink-agent-<version>-linux-x86_64.tar.gz alongside this script -

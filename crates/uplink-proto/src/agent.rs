@@ -253,19 +253,19 @@ mod tests {
     use crate::codec::FrameCodec;
     use crate::envelope::Request;
 
-    /// The pre-5-4 `ReadCommand`, which had `Status` alone.
+    /// The pre-change `ReadCommand`, which had `Status` alone.
     #[derive(Serialize)]
     enum LegacyReadCommand {
         Status,
     }
 
-    /// The pre-5-4 `ConfigureCommand`, which had `SetLogLevel` alone.
+    /// The pre-change `ConfigureCommand`, which had `SetLogLevel` alone.
     #[derive(Serialize)]
     enum LegacyConfigureCommand {
         SetLogLevel { level: LogLevel },
     }
 
-    /// The pre-5-4 `Response`, which had no local API variants.
+    /// The pre-change `Response`, which had no local API variants.
     #[derive(Serialize)]
     enum LegacyResponse {
         Status(AgentStatus),
@@ -283,7 +283,7 @@ mod tests {
         }
     }
 
-    /// The local API commands are appended, so frames written by a pre-5-4
+    /// The local API commands are appended, so frames written by an older
     /// peer still decode: variants added at the end never shift the ones
     /// before them.
     #[test]

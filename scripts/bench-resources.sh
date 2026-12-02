@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Measures the resources pillar sampler's CPU overhead at a 1s sampling
-# cadence for 60s (item 2-1 success criterion: <1% on an 8-core box).
+# cadence for 60s (target: <1% on an 8-core box).
 #
 # Standalone measurement script (not a `cargo xtask` wrapper - see
 # CONTRIBUTING.md): builds and runs the `--ignored` `bench_resources_cpu`

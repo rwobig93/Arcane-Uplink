@@ -1,5 +1,5 @@
 //! `resources` pillar: CPU, memory, disk, network interface, GPU, process and
-//! system snapshots, metric history and sampler settings (item 2-1).
+//! system snapshots, metric history and sampler settings.
 //!
 //! Capability flags ([`ResourceCapabilities`]) tell the UI which metric
 //! groups are unavailable in the current privilege mode/hardware so it can
@@ -85,7 +85,7 @@ pub enum Topic {
         interval_ms: u32,
         /// Whether pushed snapshots should include `top_processes`. Enumerating
         /// processes is the most expensive part of a sample, so a subscriber
-        /// that only reads other fields (e.g. the widget feed, item 7-3) can
+        /// that only reads other fields (e.g. the widget feed) can
         /// opt out; the runtime skips the process table while every active
         /// subscription has this `false`. `#[serde(default)]` keeps legacy
         /// subscribers (no field on the wire) getting the process table they

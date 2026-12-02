@@ -1,4 +1,4 @@
-//! UI relaunch across a Windows update install (item 12-3).
+//! UI relaunch across a Windows update install.
 //!
 //! The update installer stops the agent and replaces the UI, and every UI
 //! exits (or is killed by the NSIS template) while it runs. So before the

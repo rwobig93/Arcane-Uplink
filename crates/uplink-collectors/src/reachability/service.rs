@@ -1,4 +1,4 @@
-//! Reachability pillar entry point (item 2-6). The agent integration step
+//! Reachability pillar entry point. The agent integration step
 //! calls [`build`]; the degraded UI can call it in-process.
 //!
 //! - [`ReachabilityEngine`] - targets (persisted under
@@ -8,7 +8,7 @@
 //! - [`ReachabilityBackend`] - `PillarBackend` over the engine.
 //! - [`ReachabilityCollector`] - owns the scheduler task lifecycle/health.
 //! - [`platform_prober`] - trippy-core when privileged (on Windows only for
-//!   TCP/UDP; ICMP uses `IcmpSendEcho2`, item 20-9), the OS ICMP-only prober
+//!   TCP/UDP; ICMP uses `IcmpSendEcho2`), the OS ICMP-only prober
 //!   when degraded.
 //!
 //! Each run is a ping series followed by a trace when the trace interval has
@@ -75,7 +75,7 @@ pub fn build(
 ///
 /// Privileged Windows sends ICMP through `IcmpSendEcho2` rather than trippy:
 /// the default firewall drops inbound ICMP to trippy's raw socket, which read
-/// as 100% loss on every ICMP target (item 20-9, `windows/privileged.rs`).
+/// as 100% loss on every ICMP target (`windows/privileged.rs`).
 #[cfg(target_os = "windows")]
 pub fn platform_prober(mode: PrivilegeMode) -> Result<Arc<dyn Prober>, BuildError> {
     use super::windows::{IcmpEchoProber, WindowsPrivilegedProber};
@@ -234,7 +234,7 @@ impl ReachabilityEngine {
                 "reachability targets need a non-empty id and host",
             ));
         }
-        // Read responses never carry a check's full URL (item 4-6), so an
+        // Read responses never carry a check's full URL, so an
         // edit that left it untouched says so with `url_set`, and the stored
         // URL is restored before anything validates or persists the target.
         if let Some(check) = &mut target.check {
@@ -253,7 +253,7 @@ impl ReachabilityEngine {
         // Refuse an unusable service check here rather than scheduling a
         // target that could never pass: bad conditions, an out-of-range
         // interval/timeout and a destination the egress guard rejects all
-        // become `BadRequest` (item 5-2, security review finding F3).
+        // become `BadRequest` (security review finding F3).
         CheckPlan::compile(&target)?;
         let targets = {
             let mut state = self.lock();
@@ -305,7 +305,7 @@ impl ReachabilityEngine {
 
     /// A target's `Read`-tier status. Its service check URL is redacted here,
     /// at the only place a status is built, so no reader - IPC, the local REST
-    /// API or an in-process consumer - can receive it in full (item 4-6).
+    /// API or an in-process consumer - can receive it in full.
     /// Execution reads the unredacted target through [`Self::target`].
     fn status_of(state: &EngineState, target: &Target) -> TargetStatus {
         let mut status = TargetStatus {
@@ -447,7 +447,7 @@ impl ReachabilityEngine {
         }
     }
 
-    /// Runs a service check in place of the ping/trace series (item 5-2).
+    /// Runs a service check in place of the ping/trace series.
     ///
     /// The synthesized [`PingSummary`] is the point of the design: a failed
     /// check then travels the same analyzer, threshold and event path as a
@@ -654,7 +654,7 @@ impl PillarBackend for ReachabilityBackend {
             Command::Configure(command) => {
                 // A second, narrower gate than the tier check: on Windows a
                 // command that makes the LocalSystem agent probe needs an
-                // interactive caller (findings F3/F4, item 20-13), and
+                // interactive caller (findings F3/F4), and
                 // `ProbeLimits` bounds what it can send. Linux already paid
                 // for it at the polkit prompt, and an unidentified in-process
                 // caller fails closed.

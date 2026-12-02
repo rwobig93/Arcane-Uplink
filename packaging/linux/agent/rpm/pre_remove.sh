@@ -1,5 +1,5 @@
 #!/bin/sh
-# RPM %preun scriptlet (packaging: item 4-2). See post_install.sh's header
+# RPM %preun scriptlet. See post_install.sh's header
 # for why this duplicates rather than sources agent/scripts/common.sh.
 #
 # $1: 0 on final removal (uninstall, or `dnf remove`), 1+ on an upgrade
@@ -12,7 +12,7 @@
 # so this scriptlet runs AFTER the new package's %post. Anything it stops
 # here can no longer be restarted by %post - which is why the upgrade
 # restart lives in the old package's %postun (post_remove.sh), the last
-# scriptlet in the transaction (item 13-3).
+# scriptlet in the transaction.
 set -e
 
 UNIT_NAME="arcane-uplink-agent.service"

@@ -1,4 +1,4 @@
-//! Windows reachability probers (items 2-6, 20-9).
+//! Windows reachability probers.
 //!
 //! - [`WindowsPrivilegedProber`] - privileged (agent as LocalSystem /
 //!   Administrator): ICMP through [`IcmpEchoProber`], TCP/UDP through

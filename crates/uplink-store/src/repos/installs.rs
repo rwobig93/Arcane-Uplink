@@ -45,7 +45,7 @@ pub struct PackageRow {
     /// `MAX(ts_unix_ms)` across this package's `installs_events`, computed
     /// at read time (never persisted in `package_json`) - `None` when the
     /// row was populated by `from_row` callers that don't compute it (only
-    /// `load_inventory` does, item 6-11).
+    /// `load_inventory` does).
     pub last_updated_unix_ms: Option<i64>,
 }
 
@@ -172,7 +172,7 @@ struct PackageDetails {
     managed: bool,
     hidden: bool,
     extra: BTreeMap<String, String>,
-    /// Absent from rows written before item 2-13.
+    /// Absent from rows written before the field existed.
     #[serde(default)]
     size_bytes: Option<u64>,
 }
@@ -327,7 +327,7 @@ impl InstallsRepo {
     /// (empty on first run). Each row's `last_updated_unix_ms` is the
     /// `MAX(ts_unix_ms)` across that package's `installs_events` - `None`
     /// when the package has no recorded event (e.g. reconciled at startup
-    /// before item 6-11, or the install itself predates event tracking).
+    /// before event tracking, or the install itself predates event tracking).
     pub fn load_inventory(&self, scan_source: &str) -> Result<Vec<PackageRow>, StoreError> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(

@@ -39,8 +39,7 @@
 
 .NOTES
 	Author: Arcane Uplink contributors
-	Source: scripts/perf/tests/PerfScriptClassLoader.psm1 (item 8-1/8-2
-	follow-up: widget perf harness methodology fixes, 2026-09-20)
+	Source: scripts/perf/tests/PerfScriptClassLoader.psm1
 #>
 
 function Import-PerfScriptClasses {

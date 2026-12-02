@@ -1,7 +1,7 @@
 //! IPC protocol exchanged between `uplink-agent` and the `uplink-ui` app over the
 //! local named pipe (Windows) / Unix socket (Linux) transport.
 //!
-//! Protocol machinery (item 1-1):
+//! Protocol machinery:
 //! - [`codec`] - `u32` LE length-prefixed MessagePack frames ([`codec::FrameCodec`]).
 //! - [`handshake`] - magic + protocol version negotiation before any envelope.
 //! - [`envelope`] - versioned [`envelope::Envelope`] with request / response /

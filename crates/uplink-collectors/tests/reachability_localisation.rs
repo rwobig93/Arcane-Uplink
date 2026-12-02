@@ -1,5 +1,5 @@
 //! Fixture-driven tests for drop localisation, ECMP-tolerant path changes and
-//! event emission (item 2-6). Every run in a fixture carries its exact
+//! event emission. Every run in a fixture carries its exact
 //! expected events, so any change to the analysis logic fails a fixture.
 //!
 //! Fixtures live in `tests/fixtures/reachability/*.trace`, one directive per

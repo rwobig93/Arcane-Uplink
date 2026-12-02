@@ -1,5 +1,5 @@
 #!/bin/sh
-# CI release:create (item 11-7), POSIX sh - runs in the glab image
+# CI release:create, POSIX sh - runs in the glab image
 # (registry.gitlab.com/gitlab-org/cli, pinned by digest in
 # .gitlab/ci/release-pipeline.yml). Creates release v<V> and, through the
 # Releases API `ref`, tag v<V> at $CI_COMMIT_SHA, linking every published file

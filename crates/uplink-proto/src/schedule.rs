@@ -1,5 +1,5 @@
 //! Shared agent-local daily windows, used by alerts (quiet hours) and updates
-//! (auto update allowed hours). Promoted out of `alerts` in item 12-2;
+//! (auto update allowed hours). Promoted out of `alerts`;
 //! `alerts` re-exports [`QuietHours`], so its IPC shape is unchanged.
 
 use serde::{Deserialize, Serialize};

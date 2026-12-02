@@ -42,7 +42,7 @@ pub struct WindowsResourceSampler {
     cpu_freq: Option<Box<dyn CpuFrequencySource>>,
     disk_busy: Option<Box<dyn DiskBusySource>>,
     temps: PawnIoTemperatureSource,
-    /// Link speed + primary interface, re-read on a slow cadence (20-1).
+    /// Link speed + primary interface, re-read on a slow cadence.
     links: LinkRefresher,
     /// `%SystemDrive%` as a [`logical_disk_instance`] key, resolved once.
     system_drive: Option<String>,
@@ -529,7 +529,7 @@ mod tests {
         );
     }
 
-    /// Item 20-1's live check, end to end through the real sampler: the
+    /// Live check, end to end through the real sampler: the
     /// default-route interface is listed by sysinfo, marked primary, carries
     /// a reported link speed, and its utilisation becomes the
     /// `network.util_pct` overview series once rates exist.

@@ -144,7 +144,7 @@ pub struct AlertEngine {
     /// the edge).
     bandwidth_state: RwLock<HashMap<String, bool>>,
     /// Compiled `NetworkActivity`/`InstallChange` exclusion patterns, keyed
-    /// by rule id (item 20-16) - rebuilt whenever the rule set changes,
+    /// by rule id - rebuilt whenever the rule set changes,
     /// never recompiled while evaluating an event.
     exclusions: RwLock<HashMap<String, Vec<CompiledExclusion>>>,
     /// Metric rule id -> (series it matched, timestamp of the latest matching

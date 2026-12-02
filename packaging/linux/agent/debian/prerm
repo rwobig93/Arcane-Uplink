@@ -1,5 +1,5 @@
 #!/bin/sh
-# Debian prerm (packaging: item 4-2). Runs before dpkg removes any of the
+# Debian prerm. Runs before dpkg removes any of the
 # package's files, so it can still rely on this package's own scripts/units
 # being present (unlike postrm - see debian/postrm and
 # agent/scripts/common.sh's header comment).
@@ -23,7 +23,7 @@ case "$1" in
         # whether the admin had the agent running, which is exactly what
         # `postinst configure`'s try-restart has to read
         # (agent/scripts/common.sh) - a stopped unit makes try-restart a
-        # no-op, so the agent would never come back up (item 13-3).
+        # no-op, so the agent would never come back up.
         #
         # Leaving the process running across the file swap is safe: dpkg
         # unpacks each file under a temporary name and rename(2)s it into

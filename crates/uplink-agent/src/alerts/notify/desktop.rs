@@ -4,7 +4,7 @@
 //! interactive session to draw into. This notifier does **not** call any OS
 //! notification API from the agent process; instead it publishes
 //! `uplink_proto::alerts::{Topic::Toasts, Event::Toast}` over the existing
-//! IPC channel (item 1-1) so every connected UI process shows it via
+//! IPC channel so every connected UI process shows it via
 //! the UI host's native notifications (see `uplink_proto::alerts`'s module docs and
 //! `docs/architecture/contracts.md`'s alerts row). Do not attempt direct
 //! Windows toast APIs or `notify-send` here.
@@ -24,8 +24,8 @@ use crate::alerts::lifecycle::AlertEvent;
 use crate::alerts::notify::{Notifier, NotifierError};
 
 /// Abstraction over however the agent's IPC layer fans events out to
-/// connected UI sessions (built in item 1-1, wired by the later integration
-/// step) - keeps this module testable without a real transport. A
+/// connected UI sessions (wired by the integration
+/// layer) - keeps this module testable without a real transport. A
 /// `tokio::sync::broadcast::Sender<Event>`-backed implementation (returning
 /// `true` only when `send` finds at least one receiver) is the expected
 /// production shape.

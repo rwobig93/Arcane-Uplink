@@ -1,4 +1,4 @@
-//! Probe scheduling (item 2-6).
+//! Probe scheduling.
 //!
 //! - [`ProbeScheduler`] - per-target ping/trace cadence. First runs are spread
 //!   over a jittered start window and every reschedule is jittered by

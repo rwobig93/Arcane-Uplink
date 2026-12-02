@@ -1,6 +1,6 @@
 //! Enrichment service: attaches GeoIP (DB-IP Lite mmdb, CC BY 4.0), ASN and
 //! reverse-DNS metadata to observed remote endpoints for the network
-//! (2-4/2-5) and reachability (2-6) collectors.
+//! and reachability collectors.
 //!
 //! - [`bogon`] - pure, no-lookup private/CGNAT/link-local/etc classification.
 //!   Always checked first; only [`bogon::AddressClass::Public`] addresses are

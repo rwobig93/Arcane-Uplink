@@ -1,5 +1,5 @@
-//! Manual CPU-overhead measurement for the resources sampler (item 2-1
-//! success criterion: collector CPU stays under 1% on an 8-core box at a 1s
+//! Manual CPU-overhead measurement for the resources sampler (success
+//! criterion: collector CPU stays under 1% on an 8-core box at a 1s
 //! sampling interval). Not part of the default test run - invoked via
 //! `scripts/bench-resources.ps1` / `scripts/bench-resources.sh`, which wrap
 //! `cargo test --release -p uplink-collectors --test bench_resources_cpu --

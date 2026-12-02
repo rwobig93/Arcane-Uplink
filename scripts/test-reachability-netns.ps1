@@ -5,7 +5,7 @@
 	Builds docker/reachability-lab and runs docker/reachability-lab/lab.sh, which creates a
 	client - r1 - r2 - r3 - target network-namespace topology, injects tc netem loss or
 	iptables drops at a chosen hop and asserts the blamed hop with both the privileged
-	trippy-core prober and the degraded ICMP datagram prober (item 2-6).
+	trippy-core prober and the degraded ICMP datagram prober.
 	Requires Docker Desktop with Linux containers.
 .PARAMETER Scenario
 	Scenarios to run; all when omitted.

@@ -1,4 +1,4 @@
-//! Live probes against public resolvers (items 2-6, 20-9). Ignored by default
+//! Live probes against public resolvers. Ignored by default
 //! because they need Internet access:
 //!
 //! `cargo test -p uplink-collectors --test reachability_live -- --ignored --nocapture`
@@ -6,7 +6,7 @@
 //! The `privileged_*` tests need an elevated process on Windows (the agent's
 //! LocalSystem/Administrator path) and `CAP_NET_RAW` on Linux. On Windows the
 //! privileged ICMP path is `IcmpSendEcho2`, not trippy - trippy's raw-socket
-//! ICMP receive is dropped by the default firewall (item 20-9).
+//! ICMP receive is dropped by the default firewall.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -92,7 +92,7 @@ fn assert_trace_completed(host: &str, ping: &PingSeries, hops: &[HopSeries]) {
     }
 }
 
-/// Item 20-9's symptom was 100% loss to 1.1.1.1 while `ping.exe` answered;
+/// The regression symptom was 100% loss to 1.1.1.1 while `ping.exe` answered;
 /// a healthy path loses at most one echo in four.
 fn assert_low_loss(host: &str, ping: &PingSeries) {
     let lost = ping.rtts_ms.iter().filter(|rtt| rtt.is_none()).count();

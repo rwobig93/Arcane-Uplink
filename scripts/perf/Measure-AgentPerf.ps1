@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-	Measures uplink-agent CPU, RSS and store growth against item 4-4's budgets.
+	Measures uplink-agent CPU, RSS and store growth against its resource budgets.
 
 .DESCRIPTION
 	Starts uplink-agent in console mode against a scratch data directory, lets
@@ -54,7 +54,7 @@
 
 .NOTES
 	Author: Arcane Uplink contributors
-	Source: scripts/perf/Measure-AgentPerf.ps1 (item 4-4)
+	Source: scripts/perf/Measure-AgentPerf.ps1
 
 	This script always starts the agent as plain `console`
 	(PrivilegeMode::Degraded, crates/uplink-agent/src/run.rs), which never
@@ -66,8 +66,7 @@
 	in the JSON, but that state does not mean the collector ran - do not
 	read any past result as a full-collector number on that basis. Getting
 	a full-collector number needs a separately started privileged agent
-	(`uplink-agent console --privileged` from a genuinely elevated shell,
-	item 18-1, or the installed service); this script does not start one.
+	(`uplink-agent console --privileged` from a genuinely elevated shell, or the installed service); this script does not start one.
 	The 1 Gbps network-attribution budget needs such a privileged agent
 	plus iperf3 against a second host and is out of this script's scope.
 #>
@@ -348,7 +347,7 @@ class AgentHarness {
 	# WAL-aware DB-growth reading: SQLite in WAL mode preallocates and
 	# recycles the `-wal` sidecar, so a raw file-size delta (or a read of
 	# store.db alone, leaving `-wal` behind) is not a valid measurement of
-	# what has actually landed (item 4-8). `cargo xtask
+	# what has actually landed. `cargo xtask
 	# checkpoint-db` runs `PRAGMA wal_checkpoint(TRUNCATE)` first (the same
 	# technique uplink-store's own retention job uses to make its on-disk
 	# size checks meaningful), then reports byte and row-count totals.

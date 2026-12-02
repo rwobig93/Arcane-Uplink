@@ -26,8 +26,8 @@ const SIGNING_PASSWORD_ENV: &str = "TAURI_SIGNING_PRIVATE_KEY_PASSWORD";
 pub struct ArtifactDiscovery;
 
 impl ArtifactDiscovery {
-    /// Whether a bare file name matches one of the release asset patterns
-    /// (`temp/todo/11-9-contracts.md` "Release asset names"): `*-setup.exe`,
+    /// Whether a bare file name matches one of the release asset patterns:
+    /// `*-setup.exe`,
     /// `*.deb`, `*.rpm`, `*.AppImage`. Case-sensitive suffix match - these are
     /// the exact extensions/suffixes the release job produces, not a
     /// case-insensitive glob.

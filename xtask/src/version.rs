@@ -1,7 +1,6 @@
 //! `cargo xtask version` - computes the next semver from Conventional
 //! Commits since the latest `v*` tag and stamps it into every version field
-//! (item 11-1). See `temp/todo/11-9-contracts.md` "cargo xtask version" for
-//! the binding CLI contract this module implements exactly.
+//! and implements the `cargo xtask version` CLI contract exactly.
 //!
 //! Split in two halves on purpose:
 //!   - [`VersionPlanner`] and the `stamp_*`/`extract_*`/`locate_*` free
@@ -242,7 +241,7 @@ impl VersionPlanner {
 
     /// Applies one impact to `current`, honouring the 0.x rule: while the
     /// major version is still 0, a breaking change bumps minor (not major)
-    /// instead - see `temp/todo/11-1-version-script.md`. Returns `None` for
+    /// instead. Returns `None` for
     /// [`ReleaseImpact::None`] (nothing to release).
     pub fn bump(current: Version, impact: ReleaseImpact) -> Option<Version> {
         match impact {
@@ -425,8 +424,7 @@ impl GitHistory<'_> {
     /// The latest `v*` tag reachable from `HEAD`
     /// (`git describe --tags --abbrev=0 --match "v[0-9]*"`), or `None` when
     /// no such tag exists yet (this is git's normal failure mode for that
-    /// exact command, not distinguished further from other git failures -
-    /// see `temp/todo/11-1-version-script.md` "No `v*` tag").
+    /// exact command, not distinguished further from other git failures).
     fn latest_tag(&self) -> Result<Option<String>> {
         let output = Command::new("git")
             .args(["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"])
@@ -443,8 +441,7 @@ impl GitHistory<'_> {
     /// Commits in `range` (e.g. `"v1.2.3..HEAD"`), merge commits excluded
     /// (`--no-merges`), as `(hash, subject, body)` triples. Uses ASCII
     /// record/unit separators (`\x1e`/`\x1f`) around `%H`/`%s`/`%b` so a
-    /// multi-line commit body can never be mistaken for a record boundary -
-    /// see `temp/todo/11-1-version-script.md`.
+    /// multi-line commit body can never be mistaken for a record boundary.
     fn commits(&self, range: &str) -> Result<Vec<(String, String, String)>> {
         const RS: char = '\u{1e}';
         const US: char = '\u{1f}';
@@ -481,8 +478,7 @@ impl GitHistory<'_> {
     }
 }
 
-/// The four files that independently declare a version, plus `Cargo.lock` -
-/// see `temp/todo/11-9-contracts.md` "cargo xtask version".
+/// The four files that independently declare a version, plus `Cargo.lock`.
 struct WorkspaceFiles<'a> {
     repo_root: &'a Path,
 }
@@ -637,7 +633,7 @@ impl WorkspaceFiles<'_> {
 /// process exit code to use on success (0 or `next`'s 3); any `Err` (bad
 /// usage, git/file failure, `lint` finding non-Conventional subjects) is
 /// propagated by the caller's `?`, which `fn main`'s `Result<()>` turns
-/// into exit code 1 - see `temp/todo/11-9-contracts.md`.
+/// into exit code 1.
 pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
     let workspace = WorkspaceFiles { repo_root };
     let git = GitHistory { repo_root };

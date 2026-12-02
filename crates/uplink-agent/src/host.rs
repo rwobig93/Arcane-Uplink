@@ -70,7 +70,7 @@ impl AgentHostBuilder {
 
     /// Wires the optional local REST API's control surface into the `agent`
     /// pillar. Left unset, the pillar reports it as unavailable and refuses
-    /// every change (item 5-4).
+    /// every change.
     pub fn local_api(mut self, local_api: Arc<dyn LocalApiControl>) -> Self {
         self.local_api = local_api;
         self

@@ -2,7 +2,7 @@
 <!DOCTYPE policyconfig PUBLIC
  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
-<!-- Install to /usr/share/polkit-1/actions/ (packaging: item 4-2). -->
+<!-- Install to /usr/share/polkit-1/actions/. -->
 <policyconfig>
   <vendor>Arcane Uplink</vendor>
 

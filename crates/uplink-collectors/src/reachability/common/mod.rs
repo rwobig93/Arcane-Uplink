@@ -1,4 +1,4 @@
-//! Cross-platform reachability contracts for item 2-6.
+//! Cross-platform reachability contracts.
 //!
 //! - [`prober::Prober`] - privileged (trippy-core) and degraded (ICMP-only:
 //!   `IcmpSendEcho2` on Windows, surge-ping datagram sockets on Linux)
@@ -10,9 +10,8 @@
 //! - [`stats`] - raw RTT series -> `PingSummary` / `HopStat`.
 //! - [`path::PathAnalyzer`] - signature only. Its implementation (per-hop
 //!   baselines, drop localisation, ECMP-tolerant `PathChanged`, the
-//!   "hops silent, destination reachable" pattern) belongs to item 2-6 in
-//!   `reachability/common/analysis.rs`. That file is intentionally absent;
-//!   2-6 creates it and appends `pub mod analysis;` below.
+//!   "hops silent, destination reachable" pattern) lives in
+//!   `reachability/common/analysis.rs`.
 //! - [`persist::ProbePersistence`] - run history storage.
 //!
 //! Wire types are defined once in `uplink_proto::reachability` and

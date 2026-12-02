@@ -1,4 +1,4 @@
-//! Linux link speed and primary interface (item 20-1).
+//! Linux link speed and primary interface.
 //!
 //! Speed: `/sys/class/net/<iface>/speed`, in Mbps; `-1`, `0` or a read error
 //! (a down link returns `EINVAL`; virtual interfaces have no file) is

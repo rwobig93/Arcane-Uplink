@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CI release:version (item 11-7): decides the release version for this main
+# CI release:version: decides the release version for this main
 # commit and writes it as a dotenv report for the rest of the release child
 # pipeline:
 #   RELEASE_VERSION=X.Y.Z  RELEASE_TAG=vX.Y.Z  RELEASE_SKIP=0|1

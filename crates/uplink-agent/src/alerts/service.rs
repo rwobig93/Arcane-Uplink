@@ -76,7 +76,7 @@ pub struct AlertsHub {
     secrets: Arc<dyn SecretStore>,
     channels: Arc<ChannelRegistry>,
     channel_configs: RwLock<Vec<ChannelConfig>>,
-    /// Stored channels whose encrypted fields cannot be read (item 4-15).
+    /// Stored channels whose encrypted fields cannot be read.
     unreadable: RwLock<Vec<UnreadableChannel>>,
     cipher: ChannelFieldCipher,
     sender: HttpSender,
@@ -287,7 +287,7 @@ impl AlertsHub {
 
     /// Rejects an `UpsertRule` whose `NetworkActivity`/`InstallChange`
     /// exclusions are invalid, rather than silently dropping or truncating
-    /// them (item 20-16): too many patterns, a pattern over the length cap,
+    /// them: too many patterns, a pattern over the length cap,
     /// a field not valid for this `RuleKind`, or a pattern that fails to
     /// compile as a regex.
     fn validate_rule(rule: &Rule) -> Result<(), RemoteError> {
@@ -371,7 +371,7 @@ impl AlertsHub {
     }
 
     /// The `Read`-tier form of every channel: fields that grant access are
-    /// withheld (item 4-11); notifiers keep using `channel_configs`.
+    /// withheld; notifiers keep using `channel_configs`.
     fn channel_views(&self) -> Vec<ChannelView> {
         let unreadable = self.unreadable.read();
         self.channel_configs
@@ -748,12 +748,12 @@ impl PillarService for AlertsService {
             Command::Configure(command) => {
                 // Second, narrower gate than the tier check (finding F4): on
                 // Windows the commands that make the LocalSystem agent send
-                // need an interactive caller (item 20-13), and the SSRF
+                // need an interactive caller, and the SSRF
                 // policy bounds where they go. `TestChannel` carries only
                 // an id, so the flat table can't see past it to a channel
                 // kind the way `UpsertChannel` can - resolve the *stored*
                 // channel's kind here and refine with the same
-                // `ConsentPolicy::channel_class` (item 20-12): a desktop
+                // `ConsentPolicy::channel_class`: a desktop
                 // toast has no egress surface, so test-sending one is an
                 // ordinary settings change. An id with no stored channel
                 // stays `Egress` (fail closed).
@@ -805,7 +805,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// An interactive Windows caller; `elevated` is the token's elevation.
-    /// Since item 20-13 any interactive caller may make the agent send.
+    /// Any interactive caller may make the agent send.
     fn ctx(elevated: bool) -> RequestContext {
         token_ctx(elevated, true)
     }
@@ -1291,7 +1291,7 @@ mod tests {
     }
 
     /// The stored channels, decrypted, after checking the raw stored bytes
-    /// hold none of the sensitive values (item 4-15).
+    /// hold none of the sensitive values.
     async fn persisted_channels(
         temp: &TempStore,
         settings: &Arc<dyn SettingsStore>,
@@ -1643,7 +1643,7 @@ mod tests {
         );
     }
 
-    /// F4 as revised by item 20-13: the commands that make the LocalSystem
+    /// The commands that make the LocalSystem
     /// agent send are admitted for any interactive Windows user, while a
     /// non-interactive token is refused; ordinary settings changes stay
     /// unprompted. An unknown `TestChannel` id stays `Egress` (fail closed).
@@ -1768,7 +1768,7 @@ mod tests {
     /// *stored* channel's kind (mirroring `UpsertChannel`) rather than by the
     /// flat table default. A desktop toast is a `LocalSetting` - even a
     /// non-interactive token may test-send it - while a webhook is `Egress`
-    /// and needs an interactive caller (item 20-13).
+    /// and needs an interactive caller.
     #[tokio::test]
     async fn test_channel_is_classified_by_the_stored_channel_kind() {
         let temp = TempStore::open().await;

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Assembles the standalone arcane-uplink-agent tarball for AppImage users
-# (packaging: item 4-2, plan step 8). Run after the workspace has been built
+# Assembles the standalone arcane-uplink-agent tarball for AppImage users. Run after the workspace has been built
 # in release mode (`packaging/linux/build-packages.sh` / `cargo build --release -p
 # uplink-agent`) - this script only stages and archives already-built
 # artifacts, it does not build anything itself.

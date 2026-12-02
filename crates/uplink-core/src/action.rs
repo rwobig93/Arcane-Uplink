@@ -2,7 +2,7 @@
 //! only for now: [`Action`] intentionally has a single implemented variant.
 //!
 //! Future variants (design notes only - do NOT add as enum variants until the
-//! corresponding item is scheduled, see `temp/todo/00-overview.md` item 5-3):
+//! corresponding feature is scheduled):
 //! - `BlockApp { identity: crate::identity::AppIdentity }` - deny an app's
 //!   network access via firewall rule.
 //! - `KillProcess { key: crate::identity::ProcessKey }` - terminate a process.
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 pub enum Action {
     /// Send a notification through a previously configured channel (e.g.
     /// desktop toast, webhook). `channel_id` is an opaque identifier owned by
-    /// the notifier configuration (see item 1-3).
+    /// the notifier configuration.
     Notify { channel_id: String },
 }
 

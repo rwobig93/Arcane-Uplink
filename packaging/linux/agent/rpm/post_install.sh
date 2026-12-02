@@ -1,5 +1,5 @@
 #!/bin/sh
-# RPM %post scriptlet (packaging: item 4-2). cargo-generate-rpm
+# RPM %post scriptlet. cargo-generate-rpm
 # (post_install_script in crates/uplink-app/Cargo.toml) embeds this file's
 # contents directly into the package header's %post scriptlet - rpm never
 # ships it as a separate on-disk file the way dpkg does with maintainer
@@ -47,7 +47,7 @@ fi
 # old package's %preun does next. It lives in the old package's %postun
 # (post_remove.sh), the last scriptlet to run - matching
 # %systemd_postun_with_restart's `if [ $1 -ge 1 ]` placement in systemd's
-# macros.systemd.in (item 13-3).
+# macros.systemd.in.
 
 invoking_user="${SUDO_USER:-}"
 if [ -z "$invoking_user" ]; then

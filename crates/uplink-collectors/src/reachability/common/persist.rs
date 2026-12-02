@@ -1,6 +1,6 @@
 //! [`ProbePersistence`]: storage seam for the reachability pillar,
-//! implemented over `uplink_store::repos::probes::ProbesRepo` (plus 2-6's
-//! additive `probe_runs`/`hops` migration) by the agent integration step.
+//! implemented over `uplink_store::repos::probes::ProbesRepo` (plus the additive
+//! `probe_runs`/`hops` migration) by the agent integration step.
 //! Target configuration is stored through `service::SettingsStore`.
 
 use async_trait::async_trait;

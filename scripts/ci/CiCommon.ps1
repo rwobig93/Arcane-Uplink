@@ -20,7 +20,7 @@
 
 .NOTES
 	Author: Rick Wobig
-	Source: scripts/ci/CiCommon.ps1 (item 11-3)
+	Source: scripts/ci/CiCommon.ps1
 #>
 [CmdletBinding()]
 param()

@@ -1,9 +1,9 @@
 //! svchost.exe service attribution via
 //! `EnumServicesStatusExW(SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE)`
-//! keyed by hosting PID (spike 0-3). Needs only `SC_MANAGER_ENUMERATE_SERVICE`,
+//! keyed by hosting PID. Needs only `SC_MANAGER_ENUMERATE_SERVICE`,
 //! so it works unelevated.
 //!
-//! Limitation (spike 0-3): a shared `svchost -k` group returns every service
+//! Limitation: a shared `svchost -k` group returns every service
 //! in that process, not the one owning a connection. The undocumented
 //! `I_QueryTagInformation` tag lookup is not used.
 

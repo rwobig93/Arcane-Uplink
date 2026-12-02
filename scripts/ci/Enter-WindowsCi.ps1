@@ -22,7 +22,7 @@
 
 .NOTES
 	Author: Rick Wobig
-	Source: scripts/ci/Enter-WindowsCi.ps1 (item 11-3)
+	Source: scripts/ci/Enter-WindowsCi.ps1
 #>
 [CmdletBinding()]
 param()
@@ -52,7 +52,7 @@ catch {
 
 #region Classes
 
-# Belt-and-braces since item 13-1: `.gitattributes` now pins `text eol=lf` on
+# Belt-and-braces: `.gitattributes` now pins `text eol=lf` on
 # every source/config type the toolchain requires, so a fresh clone no longer
 # drifts. This class is kept to cover types the attributes do not yet name.
 class LineEndings {

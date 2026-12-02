@@ -39,13 +39,13 @@
 //! Each simulated second is one `MetricsRepo::insert_samples` call carrying
 //! that second's 2000 samples, awaited to its commit - the same shape the
 //! agent's `StoreMetricSink::record` uses for one sampling tick. Earlier
-//! revisions enqueued one closure per row instead; item 4-7 moved both the
+//! revisions enqueued one closure per row instead; a later change moved both the
 //! agent and this benchmark to the batched path.
 //!
-//! ## Where the time goes (item 4-7, measured)
+//! ## Where the time goes (measured)
 //!
 //! Neither the writer's per-write machinery nor fsync latency alone is the
-//! cost. Timed separately on the 4-4 reference machine: the boxed closure,
+//! cost. Timed separately on the reference machine: the boxed closure,
 //! mpsc send and oneshot ack cost ~0.15us per write; re-preparing the insert
 //! per row (`execute` vs `prepare_cached`) ~3us; the same inserts against an
 //! in-memory database ~1us in total. The rest was disk: with SQLite's default

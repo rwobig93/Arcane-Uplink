@@ -1,4 +1,4 @@
-//! Linux reachability probers (item 2-6).
+//! Linux reachability probers.
 //!
 //! - [`TrippyProber`] - privileged (agent with `CAP_NET_RAW`): ICMP/UDP/TCP,
 //!   Paris/Dublin. `windows/mod.rs` includes the same file.

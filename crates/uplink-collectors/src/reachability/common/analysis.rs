@@ -1,4 +1,4 @@
-//! [`HopPathAnalyzer`]: the [`PathAnalyzer`] implementation (item 2-6).
+//! [`HopPathAnalyzer`]: the [`PathAnalyzer`] implementation.
 //!
 //! Per target it keeps rolling per-hop statistics, a baseline path, the
 //! current failure streak and a pending route-change candidate, and turns

@@ -1,8 +1,8 @@
 //! [`WriteOnlyChannelFields`]: the configuration fields that grant access to
-//! a notification channel are write-only over IPC (item 4-11), the same
+//! a notification channel are write-only over IPC, the same
 //! contract [`ChannelView::secret_set`](uplink_proto::alerts::ChannelView)
 //! gives the keyring secret and `reachability::ServiceCheck::url_set` gives a
-//! check URL (item 4-6).
+//! check URL.
 //!
 //! `ReadCommand::Channels` is `Read` tier, so every admitted client sees it.
 //! Classification of each `ChannelKind` field:

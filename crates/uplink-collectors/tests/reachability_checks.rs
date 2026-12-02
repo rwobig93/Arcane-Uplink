@@ -1,4 +1,4 @@
-//! End-to-end tests for condition-based service checks (item 5-2): a failing
+//! End-to-end tests for condition-based service checks: a failing
 //! check must drive the *existing* reachability event and alert path, with no
 //! new event types and no change to the alert engine.
 
