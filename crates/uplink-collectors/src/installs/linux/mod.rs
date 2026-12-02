@@ -34,6 +34,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use tokio::sync::{broadcast, mpsc, watch as watch_channel, Notify};
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
+use uplink_core::time::now_unix_ms;
 use uplink_proto::error::RemoteError;
 use uplink_proto::installs::{
     Command, ConfigureCommand, Event, InstallsCapabilities, InstallsSettings, PackageSourceKind,
@@ -146,11 +147,6 @@ impl Shared {
             reliability_available: false,
         }
     }
-}
-
-fn now_unix_ms() -> uplink_proto::query::UnixMs {
-    let now = uplink_core::time::now();
-    now.unix_timestamp() * 1000 + i64::from(now.millisecond())
 }
 
 async fn reconcile_snapshot(source: &Arc<dyn PackageSource>, shared: &Shared) {

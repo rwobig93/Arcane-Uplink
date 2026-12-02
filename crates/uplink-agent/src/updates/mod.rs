@@ -44,7 +44,7 @@ pub struct SystemWallClock;
 
 impl WallClock for SystemWallClock {
     fn now_unix_ms(&self) -> UnixMs {
-        jiff::Timestamp::now().as_millisecond()
+        uplink_core::time::now_unix_ms()
     }
 }
 

@@ -25,8 +25,8 @@ pub mod sockets;
 
 use std::sync::Arc;
 
+pub(crate) use uplink_core::time::now_unix_ms;
 use uplink_proto::network::{Command, Topic};
-use uplink_proto::query::UnixMs;
 
 use super::common::FlowPersistence;
 use crate::service::{BuildError, PillarBuildContext, PillarParts};
@@ -40,11 +40,4 @@ pub fn build(
         PillarParts::new(backend::LinuxNetworkBackend::new(shared.clone()))
             .with_collector(Arc::new(backend::LinuxNetworkCollector::new(shared))),
     )
-}
-
-pub(crate) fn now_unix_ms() -> UnixMs {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as UnixMs)
-        .unwrap_or(0)
 }

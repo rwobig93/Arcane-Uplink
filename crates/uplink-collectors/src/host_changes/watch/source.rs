@@ -5,13 +5,14 @@ use std::future::pending;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::{interval, sleep, MissedTickBehavior};
+use uplink_core::time::now_unix_ms;
 use uplink_proto::events::{PathStyle, SystemFileWatch};
 use uplink_proto::host_changes::FileChangeKind;
 use uplink_proto::query::UnixMs;
@@ -61,7 +62,7 @@ impl Overflow {
 /// queue is full.
 fn forward(events: &mpsc::Sender<Event>, overflow: &Overflow, event: Event) {
     if events.try_send(event).is_err() {
-        overflow.record(now_ms());
+        overflow.record(now_unix_ms());
     }
 }
 
@@ -130,7 +131,7 @@ impl FileChangeSource for SystemFileWatcher {
 
         loop {
             let ready_in = debounce
-                .next_ready_in(now_ms())
+                .next_ready_in(now_unix_ms())
                 .map(|ms| Duration::from_millis(ms.unsigned_abs()));
             tokio::select! {
                 _ = shutdown.wait() => break,
@@ -160,7 +161,7 @@ impl FileChangeSource for SystemFileWatcher {
                         let found = tokio::task::spawn_blocking(move || rescan(&rescan_list, since))
                             .await
                             .unwrap_or_default();
-                        let now = now_ms();
+                        let now = now_unix_ms();
                         for path in found {
                             debounce.push(&path, FileChangeKind::Modified, now);
                         }
@@ -178,7 +179,7 @@ impl FileChangeSource for SystemFileWatcher {
                         None => pending().await,
                     }
                 } => {
-                    for change in debounce.drain_ready(now_ms()) {
+                    for change in debounce.drain_ready(now_unix_ms()) {
                         emitter.emit(change);
                     }
                 }
@@ -187,16 +188,8 @@ impl FileChangeSource for SystemFileWatcher {
     }
 }
 
-fn now_ms() -> UnixMs {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| UnixMs::try_from(elapsed.as_millis()).ok())
-        .unwrap_or_default()
-}
-
 fn accept(list: &WatchList, debounce: &mut PathDebouncer, event: &Event) {
-    let now = now_ms();
+    let now = now_unix_ms();
     for (path, change) in classify(event) {
         if list.accepts(&path, change) {
             debounce.push(&path, change, now);
@@ -389,6 +382,7 @@ mod tests {
     use super::*;
     use crate::host_changes::common::ShutdownTrigger;
     use crate::service::AlertSink;
+    use std::time::SystemTime;
 
     const WINDOW: Duration = Duration::from_millis(400);
 
@@ -506,7 +500,7 @@ mod tests {
             &SystemFileWatch::default(),
             PathStyle::native(),
         );
-        let since = now_ms() - 60_000;
+        let since = now_unix_ms() - 60_000;
         let mut found = rescan(&list, since);
         found.sort();
         assert_eq!(found, vec![nested.join("new"), root.join("new")]);

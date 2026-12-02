@@ -25,9 +25,9 @@ use async_trait::async_trait;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
+use uplink_core::time::now_unix_ms;
 use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::{ErrorCode, RemoteError};
-use uplink_proto::query::UnixMs;
 use uplink_proto::reachability::{
     Command, ConfigureCommand, Event, HopEnrichment, HopStat, PingSummary, ProbeRun,
     ReachabilityCapabilities, ReachabilityEvent, ReachabilityEventRecord, ReadCommand, Response,
@@ -155,11 +155,6 @@ pub struct ReachabilityEngine {
     wake: Notify,
     scheduler_running: AtomicBool,
     persist_failures: AtomicU64,
-}
-
-fn now_unix_ms() -> UnixMs {
-    let nanos = uplink_core::time::now().unix_timestamp_nanos();
-    UnixMs::try_from(nanos / 1_000_000).unwrap_or(UnixMs::MAX)
 }
 
 fn unknown_target(target_id: &str) -> RemoteError {

@@ -8,7 +8,7 @@
 //! `-- --reduced` starts with reduced motion.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use iced::widget::{button, checkbox, column, container, row, scrollable, text, Column, Row};
 use iced::{time, window, Alignment, Element, Length, Subscription, Task, Theme};
@@ -20,6 +20,7 @@ use uplink_app::kit::range_picker::{RangePicker, TimeRangePreset};
 use uplink_app::kit::sparkline::{SparkRange, SparklineState};
 use uplink_app::motion::{self, Animate, MotionClock};
 use uplink_app::theme::{ButtonKind, Palette, ThemeRegistry, ThemeRuntime, DEFAULT_THEME_ID};
+use uplink_core::time::now_unix_ms;
 use uplink_proto::query::TimeRange;
 
 const LIVE_POINTS: usize = 300;
@@ -54,12 +55,6 @@ impl Rng {
     fn walk(&mut self, from: f32, step: f32, lo: f32, hi: f32) -> f32 {
         (from + (self.unit() - 0.5) * 2.0 * step).clamp(lo, hi)
     }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
 }
 
 #[derive(Debug, Clone)]
@@ -148,7 +143,7 @@ impl Gallery {
         gallery.seed_live();
         gallery.seed_sparks();
         gallery.tick_heat();
-        gallery.load_history(TimeRangePreset::OneHour.window_ending_at(now_ms()));
+        gallery.load_history(TimeRangePreset::OneHour.window_ending_at(now_unix_ms()));
         gallery.shuffle();
         gallery
     }
@@ -171,7 +166,7 @@ impl Gallery {
     }
 
     fn seed_live(&mut self) {
-        let end = now_ms() / 1_000 * 1_000;
+        let end = now_unix_ms() / 1_000 * 1_000;
         let (mut cpu, mut mem) = (35.0, 55.0);
         for i in 0..LIVE_POINTS {
             cpu = self.rng.walk(cpu, 6.0, 0.0, 100.0);
@@ -210,7 +205,7 @@ impl Gallery {
             .copied()
             .unwrap_or(40.0);
         let last_mem = self.live_mem.back().copied().flatten().unwrap_or(50.0);
-        let next_x = self.live_xs.back().copied().unwrap_or_else(now_ms) + 1_000;
+        let next_x = self.live_xs.back().copied().unwrap_or_else(now_unix_ms) + 1_000;
         let cpu = self.rng.walk(last_cpu, 18.0, 0.0, 100.0);
         let mem = self.rng.walk(last_mem, 4.0, 0.0, 100.0);
         self.live_xs.push_back(next_x);
@@ -291,7 +286,7 @@ impl Gallery {
             bar.set(v, Tone::for_threshold(v, 0.6, 0.85), &self.clock);
         }
         let day = 86_400_000;
-        let end = now_ms() / day * day;
+        let end = now_unix_ms() / day * day;
         let xs: Vec<i64> = (0..14).map(|i| end - (13 - i) * day).collect();
         let mut series = |label: &str, scale: f32| {
             let values = (0..14)
@@ -325,7 +320,7 @@ impl Gallery {
             Message::Shuffle => self.shuffle(),
             Message::Preset(preset) => {
                 self.preset = Some(preset);
-                self.load_history(preset.window_ending_at(now_ms()));
+                self.load_history(preset.window_ending_at(now_unix_ms()));
             }
             Message::Selected(range) => {
                 self.preset = None;

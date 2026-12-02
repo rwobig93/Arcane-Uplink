@@ -10,13 +10,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
+use uplink_core::time::now_unix_ms;
 use uplink_proto::error::RemoteError;
 use uplink_proto::events::SystemFileWatch;
 use uplink_proto::host_changes::{Command, DeviceClass, DeviceInfo, ReadCommand, Response, Topic};
@@ -77,13 +78,6 @@ fn platform_sources() -> Vec<Arc<dyn InventorySource>> {
     return super::linux::sources();
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     return Vec::new();
-}
-
-fn now_unix_ms() -> UnixMs {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| UnixMs::try_from(elapsed.as_millis()).unwrap_or(UnixMs::MAX))
-        .unwrap_or(0)
 }
 
 /// The devices seen by the latest scan of each class.

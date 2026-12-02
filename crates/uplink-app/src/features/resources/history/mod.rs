@@ -25,12 +25,12 @@ use crate::config::NetworkRateUnit;
 use crate::kit::chart::PointCountOptions;
 use crate::kit::disclosure::Disclosure;
 use crate::kit::empty_state::EmptyState;
-use crate::kit::last_updated::now_ms;
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::motion::{Animate, MotionClock};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::Palette;
+use uplink_core::time::now_unix_ms;
 
 /// Pixel width history requests are sized for: roughly half the screen, two charts per row.
 const ASSUMED_CHART_WIDTH_PX: f32 = 600.0;
@@ -277,7 +277,7 @@ impl State {
     /// Starts a new load generation over the current span.
     fn reload(&mut self) -> Task<Message> {
         self.generation += 1;
-        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        let now = now_unix_ms();
         self.window = self.span.window(now);
         self.load_open()
     }

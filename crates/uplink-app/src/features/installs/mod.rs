@@ -23,13 +23,13 @@ use self::inventory::InventoryState;
 use self::timeline::TimelineState;
 use crate::format::ExportFormat;
 use crate::kit::export::{save_export, ExportOutcome};
-use crate::kit::last_updated::now_ms;
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::table::{TableKey, TableMessage};
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::motion::{frames, Animate};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
+use uplink_core::time::now_unix_ms;
 
 const OWNER: &str = "installs";
 const INVENTORY_TAB: usize = 0;
@@ -402,7 +402,7 @@ impl State {
 }
 
 fn now() -> i64 {
-    i64::try_from(now_ms()).unwrap_or(i64::MAX)
+    now_unix_ms()
 }
 
 fn key_pressed(

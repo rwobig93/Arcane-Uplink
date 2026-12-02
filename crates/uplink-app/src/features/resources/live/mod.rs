@@ -26,6 +26,7 @@ use crate::motion::{Animate, MotionClock};
 use crate::shell::ctx::AppCtx;
 use crate::shell::pillar::PillarEvent;
 use crate::theme::Palette;
+use uplink_core::time::now_unix_ms;
 
 pub(super) const OWNER: &str = "resources";
 const GAUGE_SPACING: f32 = 16.0;
@@ -203,7 +204,7 @@ impl State {
 
     /// History requests for rings whose series has not been fetched yet.
     fn seed_requests(&mut self) -> Task<Message> {
-        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        let now = now_unix_ms();
         let window = TimeRange::new(now - buffer::WINDOW_MS, now);
         let mut tasks = Vec::new();
         for ring in &mut self.rings {

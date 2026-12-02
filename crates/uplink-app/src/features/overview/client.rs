@@ -14,7 +14,7 @@ use uplink_proto::resources::{self, ResourceSnapshot};
 use super::recent::{RECENT_INSTALLS_LIMIT, RECENT_INSTALLS_LOOKBACK_MS};
 use crate::client::PillarClient;
 pub use crate::client::{Failure, StreamMessage};
-use crate::kit::last_updated::now_ms;
+use uplink_core::time::now_unix_ms;
 
 pub const LIVE_INTERVAL_MS: u32 = 1000;
 const ALERT_LOOKBACK_MS: i64 = 90 * 24 * 60 * 60 * 1000;
@@ -132,7 +132,7 @@ impl std::fmt::Debug for OverviewClient {
 }
 
 fn now_i64() -> i64 {
-    i64::try_from(now_ms()).unwrap_or(i64::MAX)
+    now_unix_ms()
 }
 
 #[cfg(test)]

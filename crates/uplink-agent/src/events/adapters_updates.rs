@@ -12,7 +12,6 @@ use uplink_proto::events::{field, EventKind, PILLAR};
 use uplink_proto::updates::UpdateStatus;
 
 use super::{EventDraft, EventSink};
-use crate::runtime::persistence::StoreBridge;
 use crate::updates::UpdatesHub;
 
 const LAST_AGENT_VERSION: &str = "last_agent_version";
@@ -31,12 +30,12 @@ impl AgentVersionEvents {
     /// Reports the startup version change, then every newly available
     /// release until `shutdown`.
     pub async fn run(self, updates: Arc<UpdatesHub>, shutdown: CancellationToken) {
-        self.record_version(env!("CARGO_PKG_VERSION"), StoreBridge::now_unix_ms())
+        self.record_version(env!("CARGO_PKG_VERSION"), uplink_core::time::now_unix_ms())
             .await;
         let mut status = updates.subscribe();
         loop {
             let current = status.borrow_and_update().clone();
-            self.announce_update(&current, StoreBridge::now_unix_ms())
+            self.announce_update(&current, uplink_core::time::now_unix_ms())
                 .await;
             tokio::select! {
                 _ = shutdown.cancelled() => break,

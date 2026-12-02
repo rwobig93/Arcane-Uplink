@@ -6,13 +6,13 @@
 //! is always `None` on Windows (see [`ResourceCapabilities::load_average_available`]).
 
 use std::collections::HashMap;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use sysinfo::{
     CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind,
     ProcessesToUpdate, RefreshKind, System,
 };
-use uplink_proto::query::UnixMs;
+use uplink_core::time::now_unix_ms;
 use uplink_proto::resources::{
     CpuStats, DiskStats, InterfaceStats, MemoryStats, ProcessSort, ProcessStats,
     ResourceCapabilities, ResourceSettings, ResourceSnapshot, SystemStats,
@@ -419,13 +419,6 @@ fn mark_system_disk(disks: &mut [DiskStats], system_drive: Option<&str>) {
     }) {
         disk.is_system = true;
     }
-}
-
-fn now_unix_ms() -> UnixMs {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as UnixMs)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -9,13 +9,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use sysinfo::{
     CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind,
     ProcessesToUpdate, RefreshKind, System,
 };
 use uplink_core::collector::PrivilegeMode;
+use uplink_core::time::now_unix_ms;
 use uplink_proto::query::UnixMs;
 use uplink_proto::resources::{
     CpuStats, DiskStats, InterfaceStats, LoadAverage, MemoryStats, PressureStats, ProcessSort,
@@ -458,13 +459,6 @@ fn mark_system_disk(disks: &mut [DiskStats]) {
     {
         disk.is_system = true;
     }
-}
-
-fn now_unix_ms() -> UnixMs {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as UnixMs)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

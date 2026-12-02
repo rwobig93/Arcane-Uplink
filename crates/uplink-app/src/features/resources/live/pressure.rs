@@ -11,11 +11,11 @@ use crate::kit::bar::BarState;
 use crate::kit::chart::{
     ChartData, ChartKind, ChartState, PointCountOptions, Series, Tone, ValueFormat, YAxis,
 };
-use crate::kit::last_updated::now_ms;
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::motion::{Animate, MotionClock};
 use crate::theme::Palette;
+use uplink_core::time::now_unix_ms;
 
 /// Pixel width history requests are sized for; the chart fills whatever the window gives it.
 const CHART_WIDTH_PX: f32 = 900.0;
@@ -110,7 +110,7 @@ impl State {
     pub fn load(&mut self, client: &ResourcesClient) -> Task<Message> {
         self.generation += 1;
         let generation = self.generation;
-        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        let now = now_unix_ms();
         let range = self.range.window_ending_at(now);
         let points = self
             .range
@@ -163,7 +163,7 @@ impl State {
         if generation != self.generation {
             return;
         }
-        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        let now = now_unix_ms();
         let window = self.range.window_ending_at(now);
         let Some(gauge) = self.gauges.get_mut(index) else {
             return;

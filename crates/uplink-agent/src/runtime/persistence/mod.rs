@@ -35,10 +35,6 @@ impl StoreBridge {
             .map_err(|err| PersistError(format!("timestamp {ms} out of range: {err}")))
     }
 
-    pub(crate) fn now_unix_ms() -> UnixMs {
-        (uplink_core::time::now().unix_timestamp_nanos() / 1_000_000) as UnixMs
-    }
-
     /// Clamps unrepresentable bounds.
     pub(crate) fn range(range: ProtoRange) -> TimeRange {
         TimeRange::from_unix_ms(range.start_unix_ms, range.end_unix_ms)

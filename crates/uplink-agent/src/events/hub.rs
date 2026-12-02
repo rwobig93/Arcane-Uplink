@@ -35,7 +35,6 @@ use super::routing::{BuiltinAlerts, EventRouter};
 use super::sink::{DropLog, EventDraft};
 use super::throughput::ThroughputWatchFeed;
 use super::UserKey;
-use crate::runtime::persistence::StoreBridge;
 
 /// Settings key name; the full key is `events.settings`.
 pub const SETTINGS_NAME: &str = "settings";
@@ -315,7 +314,7 @@ impl EventsHub {
             return Ok(());
         }
         self.repo
-            .ensure_user(user.as_str(), StoreBridge::now_unix_ms())
+            .ensure_user(user.as_str(), uplink_core::time::now_unix_ms())
             .await
             .map_err(Self::store_error)?;
         self.known_users.lock().insert(user.clone());
@@ -366,7 +365,7 @@ impl EventsHub {
     pub async fn mark_read(&self, user: &UserKey, ids: Vec<i64>) -> Result<(), RemoteError> {
         let changed = self
             .repo
-            .mark_read(user.as_str(), ids, StoreBridge::now_unix_ms())
+            .mark_read(user.as_str(), ids, uplink_core::time::now_unix_ms())
             .await
             .map_err(Self::store_error)?;
         if changed > 0 {
@@ -379,7 +378,7 @@ impl EventsHub {
     pub async fn mark_all_read(&self, user: &UserKey, up_to_id: i64) -> Result<(), RemoteError> {
         let moved = self
             .repo
-            .mark_all_read(user.as_str(), up_to_id, StoreBridge::now_unix_ms())
+            .mark_all_read(user.as_str(), up_to_id, uplink_core::time::now_unix_ms())
             .await
             .map_err(Self::store_error)?;
         if moved {

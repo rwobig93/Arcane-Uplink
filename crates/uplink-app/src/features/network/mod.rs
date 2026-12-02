@@ -43,6 +43,7 @@ use crate::kit::tabs::{TabItem, TabsState};
 use crate::motion::{frames, Animate};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
+use uplink_core::time::now_unix_ms;
 
 const OWNER: &str = "network";
 const LIVE_TAB: usize = 0;
@@ -475,10 +476,6 @@ impl State {
         }
         self.history.load(&self.client, now_unix_ms())
     }
-}
-
-fn now_unix_ms() -> i64 {
-    i64::try_from(now_ms()).unwrap_or(i64::MAX)
 }
 
 fn key_event(event: Event, status: Status, _window: iced::window::Id) -> Option<Message> {

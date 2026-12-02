@@ -18,7 +18,7 @@ use super::options::{
 };
 pub use crate::client::Failure;
 use crate::client::PillarClient;
-use crate::kit::last_updated::now_ms;
+use uplink_core::time::now_unix_ms;
 
 const HISTORY_LOOKBACK_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 const HISTORY_LIMIT: u32 = 200;
@@ -79,7 +79,7 @@ impl AlertsClient {
 
     /// Alerts newest first; `state` narrows to firing or resolved ones.
     pub async fn alerts(self, state: Option<AlertState>) -> Result<Vec<AlertRecord>, Failure> {
-        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        let now = now_unix_ms();
         let command = ReadCommand::Alerts {
             query: history_query(now),
             state,

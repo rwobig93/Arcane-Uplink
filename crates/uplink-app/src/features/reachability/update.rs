@@ -1,7 +1,7 @@
 //! State transitions: the message handler and the loads, selection and chart refreshes behind it.
 
 use iced::Task;
-use uplink_proto::query::{SeriesPoint, UnixMs};
+use uplink_proto::query::SeriesPoint;
 use uplink_proto::reachability::TargetStatus;
 
 use super::client::{fetch_and_save_report, Failure};
@@ -21,10 +21,10 @@ use crate::format::{ExportFormat, ExportTable};
 use crate::kit::badge::Tone;
 use crate::kit::chart::{ChartData, ChartState, PointCountOptions, Series};
 use crate::kit::export::{save_export, ExportOutcome};
-use crate::kit::last_updated::now_ms;
 use crate::kit::toast::ToastOptions;
 use crate::motion::MotionClock;
 use crate::shell::ctx::AppCtx;
+use uplink_core::time::now_unix_ms;
 
 impl State {
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
@@ -424,7 +424,7 @@ impl State {
         if matches!(self.rolling_hops, Loadable::Idle) {
             self.rolling_hops = Loadable::Loading;
         }
-        let now = now_ms_i64();
+        let now = now_unix_ms();
         let rolling_id = target_id.clone();
         let context_id = target_id.clone();
         Task::batch([
@@ -475,7 +475,7 @@ impl State {
         let Some(key) = self.history_key() else {
             return Task::none();
         };
-        let window = key.range.window_ending_at(now_ms_i64());
+        let window = key.range.window_ending_at(now_unix_ms());
         let options = PointCountOptions {
             max_points: Some(HISTORY_MAX_POINTS),
             ..PointCountOptions::default()
@@ -522,7 +522,7 @@ impl State {
     }
 
     pub(super) fn refresh_history_charts(&mut self, clock: &MotionClock) {
-        let window = self.history_range.window_ending_at(now_ms_i64());
+        let window = self.history_range.window_ending_at(now_unix_ms());
         let empty: &[SeriesPoint] = &[];
         let latency = self.latency.ready().map_or(empty, Vec::as_slice);
         set_series(&mut self.latency_chart, "RTT (ms)", latency, window, clock);
@@ -559,7 +559,7 @@ impl State {
         Task::perform(
             self.client
                 .clone()
-                .events(None, range.window_ending_at(now_ms_i64())),
+                .events(None, range.window_ending_at(now_unix_ms())),
             move |r| Message::IncidentsLoaded(range, r),
         )
     }
@@ -579,10 +579,6 @@ fn set_series(
         clock,
     );
     chart.set_window(Some(window), clock);
-}
-
-fn now_ms_i64() -> UnixMs {
-    i64::try_from(now_ms()).unwrap_or(i64::MAX)
 }
 
 fn export(table: ExportTable, base: String, format: ExportFormat) -> Task<Message> {

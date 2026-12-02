@@ -37,7 +37,6 @@ use crate::authz::{AuthzDecision, ConsentClass, ConsentClassified, ConsentGate, 
 use crate::dispatch::{PillarService, RequestContext};
 use crate::events::adapters::from_alert_record;
 use crate::events::EventSink;
-use crate::runtime::persistence::StoreBridge;
 
 const RULES: &str = "rules";
 const CHANNELS: &str = "channels";
@@ -177,7 +176,7 @@ impl AlertsHub {
     /// Re-applies acknowledgements and unexpired snoozes persisted before a
     /// restart.
     fn restore_suppressions(&self) {
-        let now = StoreBridge::now_unix_ms();
+        let now = uplink_core::time::now_unix_ms();
         let records = match self.persistence.suppressions(now) {
             Ok(records) => records,
             Err(err) => {
@@ -586,7 +585,7 @@ impl AlertsHub {
                         "That alert has already cleared.",
                     ));
                 }
-                let now = StoreBridge::now_unix_ms();
+                let now = uplink_core::time::now_unix_ms();
                 self.persistence
                     .acknowledge(alert_id, now, actor.clone())
                     .await
@@ -601,7 +600,7 @@ impl AlertsHub {
                 until_unix_ms,
             } => {
                 let record = self.suppression_target(alert_id)?;
-                let now = StoreBridge::now_unix_ms();
+                let now = uplink_core::time::now_unix_ms();
                 if until_unix_ms <= now {
                     return Err(RemoteError::new(
                         ErrorCode::BadRequest,
@@ -621,7 +620,7 @@ impl AlertsHub {
             }
             ConfigureCommand::UnsnoozeAlert { alert_id } => {
                 let record = self.suppression_target(alert_id)?;
-                let now = StoreBridge::now_unix_ms();
+                let now = uplink_core::time::now_unix_ms();
                 self.persistence
                     .snooze(alert_id, None)
                     .await
@@ -793,6 +792,7 @@ mod tests {
     use crate::alerts::notify::gotify::TOKEN_HEADER;
     use crate::alerts::notify::webhook::WebhookNotifier;
     use crate::alerts::secrets::FileSecretStore;
+    use crate::runtime::persistence::StoreBridge;
     use crate::runtime::test_support::TempStore;
     use uplink_collectors::service::MemorySettingsStore;
     use uplink_core::action::ActionOutcome;
@@ -1145,7 +1145,7 @@ mod tests {
             hub.configure(past, None).await.unwrap_err().code,
             ErrorCode::BadRequest
         );
-        let until_unix_ms = StoreBridge::now_unix_ms() + 3_600_000;
+        let until_unix_ms = uplink_core::time::now_unix_ms() + 3_600_000;
         hub.configure(
             ConfigureCommand::SnoozeAlert {
                 alert_id: record.id,

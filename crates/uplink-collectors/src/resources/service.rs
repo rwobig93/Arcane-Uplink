@@ -19,9 +19,9 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
+use uplink_core::time::now_unix_ms;
 use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::{ErrorCode, RemoteError};
-use uplink_proto::query::UnixMs;
 use uplink_proto::resources::{
     Command, ConfigureCommand, Event, ReadCommand, ResourceSettings, ResourceSnapshot, Response,
     SeriesHistory, Topic, MAX_PROCESS_LIMIT, MIN_SAMPLE_INTERVAL_MS, PILLAR,
@@ -32,14 +32,6 @@ use crate::service::{
     settings_key, AlertSink, BackendContext, BuildError, PillarBackend, PillarBuildContext,
     PillarParts, SettingsStore,
 };
-
-fn now_unix_ms() -> UnixMs {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as UnixMs)
-        .unwrap_or(0)
-}
 
 /// Builds the resources pillar's [`PillarParts`] around an OS-specific
 /// sampler. `collector_name` should be e.g. `"resources.windows"` /

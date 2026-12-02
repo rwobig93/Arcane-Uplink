@@ -15,12 +15,12 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use async_trait::async_trait;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
+use uplink_core::time::now_unix_ms;
 use uplink_proto::error::RemoteError;
 use uplink_proto::installs::{
     Command, ConfigureCommand, Event, InstallsCapabilities, InstallsSettings, PackageSourceKind,
     ReadCommand, Response, SourceAvailability, SourceStatus, TimestampPrecision, Topic, PILLAR,
 };
-use uplink_proto::query::UnixMs;
 
 use crate::error::SourceError;
 use crate::installs::common::{InstallsPersistence, InventoryDiff, PackageSource};
@@ -266,10 +266,6 @@ fn attribution_status(kind: PackageSourceKind, present: bool) -> SourceStatus {
         },
         live_changes: false,
     }
-}
-
-fn now_unix_ms() -> UnixMs {
-    (uplink_core::time::now().unix_timestamp_nanos() / 1_000_000) as i64
 }
 
 /// Runs until `stop_rx` reports a stop request: startup reconciliation, then

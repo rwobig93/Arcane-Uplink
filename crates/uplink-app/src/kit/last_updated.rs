@@ -1,6 +1,6 @@
 //! "Updated 12s ago" readout with a stale style and an absolute-time tooltip.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use super::tooltip::Tooltip;
 use crate::format::time::{format_absolute_at, LocalOffset};
@@ -15,11 +15,7 @@ pub const UNKNOWN_LABEL: &str = "Unknown";
 pub const DEFAULT_STALE_AFTER: Duration = Duration::from_secs(30);
 
 /// Wall-clock milliseconds since the Unix epoch.
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
+pub use uplink_core::time::now_unix_ms_u64 as now_ms;
 
 /// Once-a-second tick that keeps relative ages fresh; feed the result to `LastUpdated::new`.
 pub fn ticks() -> Subscription<Instant> {

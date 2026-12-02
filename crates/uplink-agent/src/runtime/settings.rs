@@ -58,7 +58,7 @@ impl SettingsStore for StoreSettingsStore {
 
     async fn save(&self, key: &str, value: Vec<u8>) -> Result<(), PersistError> {
         self.repo
-            .set(key, value, StoreBridge::now_unix_ms())
+            .set(key, value, uplink_core::time::now_unix_ms())
             .await
             .map_err(StoreBridge::error)
     }
