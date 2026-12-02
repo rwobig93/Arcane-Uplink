@@ -350,7 +350,7 @@ impl Collector for LinuxNetworkCollector {
         let known = shared.store.known_app_ids().await.unwrap_or_default();
 
         let object_available = object::embedded()
-            || std::env::var_os(object::OBJECT_ENV).is_some()
+            || (cfg!(debug_assertions) && std::env::var_os(object::OBJECT_ENV).is_some())
             || std::path::Path::new(object::INSTALLED_OBJECT).exists();
         let probe = EnvProbe::gather(&shared.proc, object_available);
         let plan = SourcePlan::select(&probe, shared.ctx.privilege_mode);
