@@ -30,13 +30,13 @@ impl ChannelKindTag {
 
     pub fn label(self) -> &'static str {
         match self {
-            ChannelKindTag::DesktopToast => "Desktop toast",
+            ChannelKindTag::DesktopToast => "Desktop notification",
             ChannelKindTag::Webhook => "Webhook",
             ChannelKindTag::Discord => "Discord",
             ChannelKindTag::Slack => "Slack",
             ChannelKindTag::Ntfy => "ntfy",
             ChannelKindTag::Gotify => "Gotify",
-            ChannelKindTag::Smtp => "Email (SMTP)",
+            ChannelKindTag::Smtp => "Email",
         }
     }
 
@@ -52,7 +52,7 @@ impl ChannelKindTag {
         }
     }
 
-    /// Every kind but the desktop toast carries a write-only secret set through
+    /// Every kind but the desktop notification carries a write-only credential set through
     /// `SetChannelSecret`.
     pub fn has_secret(self) -> bool {
         self != ChannelKindTag::DesktopToast
@@ -60,13 +60,25 @@ impl ChannelKindTag {
 
     pub fn secret_label(self) -> &'static str {
         match self {
-            ChannelKindTag::Webhook => "Webhook URL",
-            ChannelKindTag::Discord => "Discord webhook URL",
-            ChannelKindTag::Slack => "Slack webhook URL",
+            ChannelKindTag::Webhook => "Webhook address",
+            ChannelKindTag::Discord => "Discord webhook address",
+            ChannelKindTag::Slack => "Slack webhook address",
             ChannelKindTag::Ntfy => "Access token (optional)",
-            ChannelKindTag::Gotify => "Application token",
+            ChannelKindTag::Gotify => "Access token",
             ChannelKindTag::Smtp => "Password",
-            ChannelKindTag::DesktopToast => "Secret",
+            ChannelKindTag::DesktopToast => "Credentials",
+        }
+    }
+
+    /// What the stored credential is called in sentences and button text.
+    pub fn secret_noun(self) -> &'static str {
+        match self {
+            ChannelKindTag::Webhook | ChannelKindTag::Discord | ChannelKindTag::Slack => {
+                "webhook address"
+            }
+            ChannelKindTag::Ntfy | ChannelKindTag::Gotify => "access token",
+            ChannelKindTag::Smtp => "password",
+            ChannelKindTag::DesktopToast => "credentials",
         }
     }
 
@@ -108,8 +120,8 @@ impl fmt::Display for ChannelKindTag {
 
 pub const SMTP_TLS_OPTIONS: &[Choice<SmtpTls>] = &[
     Choice::new(SmtpTls::None, "None"),
-    Choice::new(SmtpTls::StartTls, "STARTTLS"),
-    Choice::new(SmtpTls::Implicit, "Implicit TLS"),
+    Choice::new(SmtpTls::StartTls, "STARTTLS (upgrades after connecting)"),
+    Choice::new(SmtpTls::Implicit, "SSL/TLS (encrypted from the start)"),
 ];
 
 /// What may be shown of each value the agent withheld at Read tier, or `None` when nothing is
@@ -300,6 +312,17 @@ mod tests {
         };
         assert_eq!(username, None);
         assert!(username_set);
+    }
+
+    #[test]
+    fn credentials_are_named_plainly_and_never_secret() {
+        for tag in ChannelKindTag::ALL {
+            assert!(!tag.secret_noun().contains("secret"));
+            assert!(!tag.secret_label().to_lowercase().contains("secret"));
+            assert!(!tag.label().contains("toast") && !tag.label().contains("SMTP"));
+        }
+        assert_eq!(ChannelKindTag::Smtp.secret_noun(), "password");
+        assert_eq!(ChannelKindTag::Ntfy.secret_noun(), "access token");
     }
 
     #[test]

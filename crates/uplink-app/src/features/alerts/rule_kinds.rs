@@ -47,7 +47,7 @@ pub const COMPARISONS: &[Choice<Comparison>] = &[
 /// same `Name` tag means an app name for network rules and a package name for install rules.
 pub const NETWORK_EXCLUSION_FIELDS: &[Choice<ExclusionField>] = &[
     Choice::new(ExclusionField::Name, "App name"),
-    Choice::new(ExclusionField::Path, "Exe path"),
+    Choice::new(ExclusionField::Path, "Program path"),
 ];
 
 pub const INSTALL_EXCLUSION_FIELDS: &[Choice<ExclusionField>] = &[
@@ -98,16 +98,42 @@ pub fn named_package_sources() -> Vec<PackageSourceKind> {
     ]
 }
 
-/// Name of a payload-free event kind as the agent spells it.
-pub fn kind_name(kind: &impl fmt::Debug) -> String {
-    format!("{kind:?}")
+pub fn activity_kind_label(kind: ActivityKind) -> &'static str {
+    match kind {
+        ActivityKind::NewAppConnection => "New app connected to the network",
+        ActivityKind::BandwidthThresholdCrossed => "App exceeded its bandwidth limit",
+    }
+}
+
+pub fn install_kind_label(kind: InstallChangeKind) -> &'static str {
+    match kind {
+        InstallChangeKind::Installed => "Installed",
+        InstallChangeKind::Updated => "Updated",
+        InstallChangeKind::Uninstalled => "Removed",
+        InstallChangeKind::Failed => "Install failed",
+    }
 }
 
 pub fn package_source_name(source: &PackageSourceKind) -> String {
-    match source {
-        PackageSourceKind::Other(label) => label.clone(),
-        named => format!("{named:?}"),
-    }
+    let name = match source {
+        PackageSourceKind::Other(label) => return label.clone(),
+        PackageSourceKind::WindowsRegistry => "Windows registry",
+        PackageSourceKind::Msi => "MSI",
+        PackageSourceKind::Msix => "MSIX",
+        PackageSourceKind::Winget => "Winget",
+        PackageSourceKind::Chocolatey => "Chocolatey",
+        PackageSourceKind::Scoop => "Scoop",
+        PackageSourceKind::Dpkg => "dpkg",
+        PackageSourceKind::Dnf => "DNF",
+        PackageSourceKind::Pacman => "Pacman",
+        PackageSourceKind::Zypper => "Zypper",
+        PackageSourceKind::Snap => "Snap",
+        PackageSourceKind::Flatpak => "Flatpak",
+        PackageSourceKind::PackageKit => "PackageKit",
+        PackageSourceKind::AppImage => "AppImage",
+        PackageSourceKind::RpmOstree => "rpm-ostree",
+    };
+    name.to_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,10 +154,10 @@ impl RuleKindTag {
 
     pub fn label(self) -> &'static str {
         match self {
-            RuleKindTag::MetricThreshold => "Metric threshold",
-            RuleKindTag::Reachability => "Reachability event",
-            RuleKindTag::NetworkActivity => "Network activity",
-            RuleKindTag::InstallChange => "Install event",
+            RuleKindTag::MetricThreshold => "Resource limit",
+            RuleKindTag::Reachability => "Target problem",
+            RuleKindTag::NetworkActivity => "App network activity",
+            RuleKindTag::InstallChange => "Install change",
         }
     }
 
@@ -272,6 +298,40 @@ mod tests {
         assert!(!looks_like_valid_pattern("abc\\"));
         assert!(!looks_like_valid_pattern("a{2,1}"));
         assert!(!looks_like_valid_pattern("*a"));
+    }
+
+    fn is_debug_name(label: &str) -> bool {
+        !label.contains(' ') && label.chars().skip(1).any(|c| c.is_uppercase())
+    }
+
+    #[test]
+    fn kind_labels_are_not_debug_names() {
+        for kind in REACHABILITY_EVENT_KINDS {
+            let label = crate::copy::reachability_event_label(kind);
+            assert!(
+                !is_debug_name(label) && label != format!("{kind:?}"),
+                "{label}"
+            );
+        }
+        for kind in ACTIVITY_KINDS {
+            let label = activity_kind_label(kind);
+            assert!(
+                !is_debug_name(label) && label != format!("{kind:?}"),
+                "{label}"
+            );
+        }
+        for kind in INSTALL_CHANGE_KINDS {
+            let label = install_kind_label(kind);
+            assert!(!label.contains("Uninstalled"), "{label}");
+        }
+        assert_eq!(
+            install_kind_label(InstallChangeKind::Uninstalled),
+            "Removed"
+        );
+        for source in named_package_sources() {
+            let label = package_source_name(&source);
+            assert!(!matches!(label.as_str(), "WindowsRegistry" | "RpmOstree"));
+        }
     }
 
     #[test]

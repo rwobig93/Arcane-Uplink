@@ -3,7 +3,10 @@
 //! Secrets and the fields the agent withholds at Read tier (ntfy topic, server URLs, SMTP
 //! username) are write-only. They start blank, are never filled from what the agent returned,
 //! and are only sent when the user deliberately replaces them; an untouched field is kept by its
-//! `*_set` flag on save, and a secret travels only through its own "Save secret" action.
+//! `*_set` flag on save, and a secret travels only through its own save action.
+
+/// Shown when the mail server port is outside 1-65535.
+pub const PORT_INVALID: &str = "Port must be a number from 1 to 65535.";
 
 use uplink_proto::alerts::{
     ChannelConfig, ChannelKind, ChannelView, ConfigureCommand, Secret, SmtpTls,
@@ -164,7 +167,10 @@ impl ChannelForm {
     }
 
     pub fn port_is_valid(&self) -> bool {
-        self.port_text.trim().parse::<u16>().is_ok()
+        self.port_text
+            .trim()
+            .parse::<u16>()
+            .is_ok_and(|port| port != 0)
     }
 
     pub fn can_save(&self) -> bool {
@@ -183,7 +189,13 @@ impl ChannelForm {
             ..
         } = &mut config.kind
         {
-            if let Ok(parsed) = self.port_text.trim().parse::<u16>() {
+            if let Some(parsed) = self
+                .port_text
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+            {
                 *port = parsed;
             }
             *username = if *username_set {

@@ -30,13 +30,13 @@ use self::options::{Lookups, PickOption};
 use self::quiet_hours::{QuietHoursEdit, QuietHoursForm};
 use self::rule_editor::{RuleEdit, RuleEditor};
 use crate::kit::badge::Tone;
-use crate::kit::last_updated::now_ms;
 use crate::kit::modal;
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
 use crate::motion::frames;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
+use uplink_core::time::now_unix_ms;
 
 const OWNER: &str = "alerts";
 const ALERTS_TAB: usize = 0;
@@ -267,7 +267,7 @@ impl State {
             }
             Message::Snooze(id) => {
                 self.pending_alert = Some(id);
-                let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+                let now = now_unix_ms();
                 let until = self.snooze_choice(id).until_unix_ms(now);
                 Task::perform(
                     self.client.clone().snooze(id, until),
@@ -285,7 +285,7 @@ impl State {
             Message::AlertActionDone(result) => {
                 self.pending_alert = None;
                 if let Err(failure) = result {
-                    failure_toast(ctx, "Action failed", &failure);
+                    failure_toast(ctx, "Could not update the alert", &failure);
                 }
                 self.reload_alerts()
             }
@@ -375,7 +375,7 @@ impl State {
                             form.secret_error = None;
                             form.refresh_pending = true;
                             form.apply(ChannelEdit::ReplaceSecret(false));
-                            ctx.toast(ToastOptions::new("Secret saved").tone(Tone::Success));
+                            ctx.toast(ToastOptions::new("Credentials saved").tone(Tone::Success));
                             return Task::perform(
                                 self.client.clone().channels(),
                                 Message::ChannelsLoaded,
@@ -403,7 +403,7 @@ impl State {
                 match result {
                     Ok(()) => {
                         ctx.toast(
-                            ToastOptions::new("The test notification was sent.")
+                            ToastOptions::new("Check the channel for the test notification.")
                                 .title("Test sent")
                                 .tone(Tone::Success),
                         );
@@ -610,9 +610,12 @@ impl State {
                 if keep_open {
                     form.mark_created();
                     ctx.toast(
-                        ToastOptions::new("Set its secret to finish the setup.")
-                            .title("Channel created")
-                            .tone(Tone::Success),
+                        ToastOptions::new(format!(
+                            "Add its {} to finish the setup.",
+                            form.tag().secret_noun()
+                        ))
+                        .title("Channel created")
+                        .tone(Tone::Success),
                     );
                 } else {
                     self.channel_form = None;

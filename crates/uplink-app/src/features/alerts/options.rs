@@ -75,6 +75,23 @@ impl Lookups {
                 .as_ref()
                 .is_some_and(|known| !known.iter().any(|option| option.value == target_id))
     }
+
+    /// Name of a monitored target, when the target list is loaded and knows it.
+    pub fn target_name(&self, target_id: &str) -> Option<&str> {
+        label_of(self.targets.as_deref(), target_id)
+    }
+
+    /// Name of a network app, when the app list is loaded and knows it.
+    pub fn app_name(&self, app_id: &str) -> Option<&str> {
+        label_of(self.apps.as_deref(), app_id)
+    }
+}
+
+fn label_of<'a>(options: Option<&'a [PickOption]>, value: &str) -> Option<&'a str> {
+    options?
+        .iter()
+        .find(|option| option.value == value)
+        .map(|option| option.label.as_str())
 }
 
 /// Human label per metric, independent of the raw series name shown as secondary text. The
@@ -89,18 +106,81 @@ pub fn metric_label(metric: ResourceMetric) -> &'static str {
         ResourceMetric::DiskUsedBytes => "Disk used",
         ResourceMetric::DiskReadBps => "Disk read",
         ResourceMetric::DiskWriteBps => "Disk write",
-        ResourceMetric::DiskBusyPct => "Disk busy",
+        ResourceMetric::DiskBusyPct => "Disk activity",
         ResourceMetric::NetRxBps => "Network in",
         ResourceMetric::NetTxBps => "Network out",
-        ResourceMetric::NetworkUtilPct => "Network link utilization",
+        ResourceMetric::NetworkUtilPct => "Network usage (% of link speed)",
         ResourceMetric::GpuUtilPct => "GPU utilization",
         ResourceMetric::GpuMemoryUsedBytes => "GPU memory used",
-        ResourceMetric::LoadAverage1m => "Load average (1m)",
-        ResourceMetric::PressureCpuSomeAvg10 => "CPU pressure (some, 10s avg)",
-        ResourceMetric::PressureMemorySomeAvg10 => "Memory pressure (some, 10s avg)",
-        ResourceMetric::PressureIoSomeAvg10 => "IO pressure (some, 10s avg)",
+        ResourceMetric::LoadAverage1m => "System load (1 minute average)",
+        ResourceMetric::PressureCpuSomeAvg10 => "CPU waiting (10 s average)",
+        ResourceMetric::PressureMemorySomeAvg10 => "Memory waiting (10 s average)",
+        ResourceMetric::PressureIoSomeAvg10 => "Disk waiting (10 s average)",
         ResourceMetric::TemperatureCelsius => "Temperature",
     }
+}
+
+/// Unit a metric's limit is entered in; empty when the reading has none.
+pub fn metric_unit(metric: ResourceMetric) -> &'static str {
+    match metric {
+        ResourceMetric::CpuTotalPct
+        | ResourceMetric::CpuCorePct
+        | ResourceMetric::GpuUtilPct
+        | ResourceMetric::DiskBusyPct
+        | ResourceMetric::NetworkUtilPct
+        | ResourceMetric::PressureCpuSomeAvg10
+        | ResourceMetric::PressureMemorySomeAvg10
+        | ResourceMetric::PressureIoSomeAvg10 => "%",
+        ResourceMetric::CpuFrequencyMhz => "MHz",
+        ResourceMetric::MemoryUsedBytes
+        | ResourceMetric::SwapUsedBytes
+        | ResourceMetric::DiskUsedBytes
+        | ResourceMetric::GpuMemoryUsedBytes => "bytes",
+        ResourceMetric::DiskReadBps
+        | ResourceMetric::DiskWriteBps
+        | ResourceMetric::NetRxBps
+        | ResourceMetric::NetTxBps => "bytes per second",
+        ResourceMetric::LoadAverage1m => "",
+        ResourceMetric::TemperatureCelsius => "\u{b0}C",
+    }
+}
+
+const ALL_METRICS: [ResourceMetric; 19] = [
+    ResourceMetric::CpuTotalPct,
+    ResourceMetric::CpuCorePct,
+    ResourceMetric::CpuFrequencyMhz,
+    ResourceMetric::MemoryUsedBytes,
+    ResourceMetric::SwapUsedBytes,
+    ResourceMetric::DiskUsedBytes,
+    ResourceMetric::DiskReadBps,
+    ResourceMetric::DiskWriteBps,
+    ResourceMetric::DiskBusyPct,
+    ResourceMetric::NetRxBps,
+    ResourceMetric::NetTxBps,
+    ResourceMetric::NetworkUtilPct,
+    ResourceMetric::GpuUtilPct,
+    ResourceMetric::GpuMemoryUsedBytes,
+    ResourceMetric::LoadAverage1m,
+    ResourceMetric::PressureCpuSomeAvg10,
+    ResourceMetric::PressureMemorySomeAvg10,
+    ResourceMetric::PressureIoSomeAvg10,
+    ResourceMetric::TemperatureCelsius,
+];
+
+/// The series a stored series name refers to, when it is one of the known resource readings.
+pub fn parse_series(series: &str) -> Option<SeriesKey> {
+    let rest = series.trim().strip_prefix("resources.")?;
+    let (path, instance) = match rest.split_once('[') {
+        Some((path, label)) => (path, Some(label.strip_suffix(']')?.to_owned())),
+        None => (rest, None),
+    };
+    let metric = ALL_METRICS.into_iter().find(|m| m.name() == path)?;
+    Some(SeriesKey::new(metric, instance))
+}
+
+/// Readable name of a stored series name, or `None` for a name this app does not know.
+pub fn series_label(series: &str) -> Option<String> {
+    parse_series(series).map(|key| series_option_label(&key))
 }
 
 fn series_option_label(key: &SeriesKey) -> String {
@@ -210,6 +290,54 @@ mod tests {
         assert!(!lookups.series_not_reporting(" resources.cpu.total_pct "));
         assert!(lookups.series_not_reporting("resources.cpu.totl_pct"));
         assert!(!lookups.series_not_reporting("  "));
+    }
+
+    #[test]
+    fn stored_series_names_map_back_to_a_reading_and_unit() {
+        let key = parse_series(" resources.disk.read_bps[sda] ").expect("known reading");
+        assert_eq!(key.metric, ResourceMetric::DiskReadBps);
+        assert_eq!(key.instance.as_deref(), Some("sda"));
+        assert_eq!(metric_unit(key.metric), "bytes per second");
+        assert_eq!(
+            series_label("resources.disk.read_bps[sda]").as_deref(),
+            Some("Disk read (sda)")
+        );
+        assert!(parse_series("resources.nothing.here").is_none());
+        assert!(parse_series("cpu").is_none());
+        for metric in ALL_METRICS {
+            let name = SeriesKey::new(metric, None).series_name();
+            assert_eq!(parse_series(&name).map(|k| k.metric), Some(metric));
+        }
+    }
+
+    #[test]
+    fn metric_labels_match_the_resources_screen() {
+        assert_eq!(
+            metric_label(ResourceMetric::NetworkUtilPct),
+            "Network usage (% of link speed)"
+        );
+        assert_eq!(
+            metric_label(ResourceMetric::LoadAverage1m),
+            "System load (1 minute average)"
+        );
+        assert_eq!(
+            metric_label(ResourceMetric::PressureIoSomeAvg10),
+            "Disk waiting (10 s average)"
+        );
+        assert_eq!(metric_label(ResourceMetric::DiskBusyPct), "Disk activity");
+    }
+
+    #[test]
+    fn names_come_from_the_loaded_lists() {
+        let lookups = Lookups {
+            targets: Some(vec![PickOption::new("t1", "Router")]),
+            apps: Some(vec![PickOption::new("a1", "Chrome")]),
+            ..Lookups::default()
+        };
+        assert_eq!(lookups.target_name("t1"), Some("Router"));
+        assert_eq!(lookups.app_name("a1"), Some("Chrome"));
+        assert_eq!(lookups.target_name("t2"), None);
+        assert_eq!(Lookups::default().app_name("a1"), None);
     }
 
     #[test]

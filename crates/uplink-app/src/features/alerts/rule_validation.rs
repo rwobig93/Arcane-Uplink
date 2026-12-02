@@ -4,15 +4,15 @@ use uplink_proto::alerts::{Rule, RuleKind, SeriesName};
 
 pub const NAME_REQUIRED: &str = "Name is required.";
 pub const SERIES_INVALID: &str = "Reading name is not valid. Pick one from the list.";
-pub const CHANNELS_REQUIRED: &str = "Select at least one notification channel.";
-pub const COOLDOWN_INVALID: &str = "Cooldown must be zero or greater.";
-pub const SERIES_REQUIRED: &str = "Metric series is required.";
-pub const THRESHOLD_INVALID: &str = "Threshold must be a number.";
-pub const HYSTERESIS_INVALID: &str = "Hysteresis must be zero or greater.";
-pub const DURATION_INVALID: &str = "Duration must be zero or greater.";
-pub const REACHABILITY_KINDS_REQUIRED: &str = "Select at least one reachability event.";
-pub const NETWORK_KINDS_REQUIRED: &str = "Select at least one network activity event.";
-pub const INSTALL_KINDS_REQUIRED: &str = "Select at least one install event.";
+pub const CHANNELS_REQUIRED: &str = "Pick at least one channel to notify.";
+pub const COOLDOWN_INVALID: &str = "Enter 0 or more seconds to wait between alerts.";
+pub const SERIES_REQUIRED: &str = "Pick the reading to watch.";
+pub const THRESHOLD_INVALID: &str = "Limit must be a number.";
+pub const HYSTERESIS_INVALID: &str = "Recovery margin must be 0 or more.";
+pub const DURATION_INVALID: &str = "Enter 0 or more whole seconds.";
+pub const REACHABILITY_KINDS_REQUIRED: &str = "Pick at least one target event.";
+pub const NETWORK_KINDS_REQUIRED: &str = "Pick at least one app network event.";
+pub const INSTALL_KINDS_REQUIRED: &str = "Pick at least one install change.";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuleValidationErrors {

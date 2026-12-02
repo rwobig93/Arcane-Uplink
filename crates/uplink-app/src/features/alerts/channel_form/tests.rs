@@ -174,6 +174,27 @@ fn smtp_text_fields_are_parsed_when_the_config_is_built() {
 }
 
 #[test]
+fn the_port_must_be_between_1_and_65535() {
+    let mut form = ChannelForm::edit(&stored_smtp());
+    for (text, valid) in [
+        ("1", true),
+        ("65535", true),
+        (" 587 ", true),
+        ("0", false),
+        ("65536", false),
+        ("-1", false),
+        ("", false),
+    ] {
+        form.apply(ChannelEdit::SmtpPort(text.into()));
+        assert_eq!(form.port_is_valid(), valid, "{text:?}");
+    }
+    assert_eq!(
+        super::PORT_INVALID,
+        "Port must be a number from 1 to 65535."
+    );
+}
+
+#[test]
 fn only_a_new_channel_can_change_kind() {
     let mut existing = ChannelForm::edit(&webhook(false));
     existing.apply(ChannelEdit::Kind(ChannelKindTag::Slack));

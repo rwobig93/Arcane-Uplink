@@ -104,17 +104,15 @@ impl QuietHoursForm {
             end_minute_of_day: end,
         } = self.value;
         if !enabled {
-            "Quiet hours are disabled - notifications are never suppressed by time of day."
-                .to_owned()
+            "Quiet hours are off. You are notified at any time.".to_owned()
         } else if start == end {
-            "Start and end are the same, so no time is quiet and notifications are never \
-             suppressed."
+            "Start and end are the same, so no time is quiet and you are notified at any time."
                 .to_owned()
         } else {
             let wraps = if start > end { " (overnight)" } else { "" };
             format!(
-                "Notifications are suppressed every day from {} to {}{wraps}, in the agent's \
-                 local time.",
+                "No notifications from {} to {}{wraps} every day, using this computer's time. \
+                 Alerts are still recorded.",
                 minutes_to_time_input(i32::from(start)),
                 minutes_to_time_input(i32::from(end)),
             )
@@ -131,9 +129,9 @@ impl QuietHoursForm {
         if !enabled || start == end {
             None
         } else if self.value.contains(minute_of_day) {
-            Some("Active right now - notifications are being suppressed.")
+            Some("Quiet hours are active now.")
         } else {
-            Some("Not active right now.")
+            Some("Quiet hours are not active now.")
         }
     }
 
@@ -150,14 +148,14 @@ impl QuietHoursForm {
                 if !valid {
                     stack = stack.push(crate::kit::form::error_text(
                         p,
-                        "Use the 24-hour HH:MM format.",
+                        "Enter the time as 24-hour HH:MM, for example 22:30.",
                     ));
                 }
                 stack
             };
         let mut body = column![
             row![
-                crate::kit::form::switch(p, "Enabled", self.value.enabled, |v| {
+                crate::kit::form::switch(p, "Quiet hours are on", self.value.enabled, |v| {
                     Message::QuietHours(QuietHoursEdit::Enabled(v))
                 }),
                 time_field(
@@ -262,10 +260,10 @@ mod tests {
     fn the_summary_describes_each_state() {
         assert!(QuietHoursForm::new(window(false, 60, 120))
             .summary()
-            .contains("disabled"));
+            .contains("are off"));
         assert!(QuietHoursForm::new(window(true, 60, 60))
             .summary()
-            .contains("never suppressed"));
+            .contains("notified at any time"));
         let overnight = QuietHoursForm::new(window(true, 1320, 420)).summary();
         assert!(overnight.contains("22:00 to 07:00") && overnight.contains("overnight"));
     }
@@ -273,8 +271,14 @@ mod tests {
     #[test]
     fn active_now_line_follows_the_window() {
         let form = QuietHoursForm::new(window(true, 22 * 60, 7 * 60));
-        assert!(form.active_now_line(23 * 60).unwrap().starts_with("Active"));
-        assert_eq!(form.active_now_line(12 * 60), Some("Not active right now."));
+        assert_eq!(
+            form.active_now_line(23 * 60),
+            Some("Quiet hours are active now.")
+        );
+        assert_eq!(
+            form.active_now_line(12 * 60),
+            Some("Quiet hours are not active now.")
+        );
         assert_eq!(
             QuietHoursForm::new(window(false, 0, 60)).active_now_line(30),
             None

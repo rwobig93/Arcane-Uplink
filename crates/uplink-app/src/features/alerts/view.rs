@@ -8,19 +8,21 @@ use super::format::{
     format_date_time, is_alert_snoozed, severity_label, severity_tone, SnoozePreset,
     SNOOZE_PRESETS, UNKNOWN_VALUE,
 };
+use super::options::Lookups;
 use super::rule_kinds::RuleKindTag;
 use super::rule_preview::describe_rule;
 use super::{Availability, Message, State, ALERTS_TAB, CHANNELS_TAB, QUIET_HOURS_TAB, RULES_TAB};
+use crate::copy;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, caption, card, cell, small_button};
-use crate::kit::last_updated::now_ms;
 use crate::kit::modal::Modal;
 use crate::kit::status_glyph::StatusGlyph;
 use crate::kit::tabs::Tabs;
 use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
+use uplink_core::time::now_unix_ms;
 
 use super::channel_kinds::ChannelKindTag;
 
@@ -34,7 +36,7 @@ const NO_DATA_HELP: &str =
 pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
     let body = match &state.availability {
-        Availability::Unavailable(reason) => EmptyState::new("Alerts unavailable")
+        Availability::Unavailable(reason) => EmptyState::new(copy::service_needed("Alerts"))
             .description(reason.clone())
             .view(p),
         Availability::Error(message) => EmptyState::new("Could not load alerts")
@@ -128,15 +130,23 @@ fn header_row<'a>(p: Palette, columns: Vec<(Length, &'static str)>) -> Element<'
 }
 
 fn alerts_tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
-    let (records, empty) = if state.alert_tabs.selected() == 0 {
-        (&state.active, "No active alerts")
+    let (records, empty, empty_help) = if state.alert_tabs.selected() == 0 {
+        (
+            &state.active,
+            "No active alerts",
+            "Everything is within your rules.",
+        )
     } else {
-        (&state.history, "No alert history yet")
+        (
+            &state.history,
+            "No alert history yet",
+            "Alerts that have cleared appear here.",
+        )
     };
     let list: Element<'a, Message> = if records.is_empty() {
-        EmptyState::new(empty).view(p)
+        EmptyState::new(empty).description(empty_help).view(p)
     } else {
-        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        let now = now_unix_ms();
         let rows = records
             .iter()
             .map(|record| alert_row(state, record, p, now))
@@ -147,8 +157,8 @@ fn alerts_tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Me
                 vec![
                     (Length::Fixed(BADGE_WIDTH), "Severity"),
                     (Length::FillPortion(3), "Alert"),
-                    (Length::Fixed(STATE_WIDTH), "State"),
-                    (Length::Fixed(DATE_WIDTH), "Fired"),
+                    (Length::Fixed(STATE_WIDTH), "Status"),
+                    (Length::Fixed(DATE_WIDTH), "Started"),
                     (Length::FillPortion(2), "Acknowledged"),
                     (Length::Fixed(DATE_WIDTH), "Snoozed until"),
                     (Length::FillPortion(3), "Actions"),
@@ -180,7 +190,7 @@ fn alert_row<'a>(
     let snoozed = is_alert_snoozed(record, now);
     let firing = record.state == AlertState::Firing;
     let state_tone = if firing { Tone::Danger } else { Tone::Success };
-    let state_label = if firing { "Firing" } else { "Resolved" };
+    let state_label = if firing { "Active" } else { "Cleared" };
 
     let acknowledged_text = match record.acknowledged_at_unix_ms {
         Some(at) => format!(
@@ -204,7 +214,7 @@ fn alert_row<'a>(
     let snooze_control: Element<'a, Message> = if snoozed {
         small_button(
             p,
-            "Unsnooze",
+            "Cancel snooze",
             ButtonKind::Ghost,
             (!pending).then_some(Message::Unsnooze(record.id)),
         )
@@ -284,22 +294,25 @@ fn toolbar<'a>(p: Palette, label: &'static str, message: Message) -> Element<'a,
 
 fn rules_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     let list: Element<'a, Message> = if state.rules.is_empty() {
-        EmptyState::new("No rules configured yet").view(p)
+        EmptyState::new("No rules yet")
+            .description("Add a rule to be told when something needs attention.")
+            .action_button("Add rule", ButtonKind::Primary, Message::AddRule)
+            .view(p)
     } else {
         let rows = state
             .rules
             .iter()
-            .map(|rule| rule_row(rule, state.rule_has_no_data(rule), p))
+            .map(|rule| rule_row(rule, state.rule_has_no_data(rule), &state.lookups, p))
             .collect();
         column![
             header_row(
                 p,
                 vec![
                     (Length::FillPortion(2), "Name"),
-                    (Length::FillPortion(2), "Kind"),
+                    (Length::FillPortion(2), "Type"),
                     (Length::Fixed(BADGE_WIDTH), "Severity"),
-                    (Length::Fixed(BADGE_WIDTH), "Enabled"),
-                    (Length::FillPortion(4), "Fires when"),
+                    (Length::Fixed(BADGE_WIDTH), "Status"),
+                    (Length::FillPortion(4), "Alerts when"),
                     (Length::Fixed(130.0), "Actions"),
                 ]
             ),
@@ -317,13 +330,18 @@ fn rules_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
 
 fn enabled_badge<'a>(p: Palette, enabled: bool) -> Element<'a, Message> {
     if enabled {
-        badge(p, "Enabled", Tone::Success)
+        badge(p, "On", Tone::Success)
     } else {
-        badge(p, "Disabled", Tone::Neutral)
+        badge(p, "Off", Tone::Neutral)
     }
 }
 
-fn rule_row<'a>(rule: &'a Rule, no_data: bool, p: Palette) -> Element<'a, Message> {
+fn rule_row<'a>(
+    rule: &'a Rule,
+    no_data: bool,
+    lookups: &Lookups,
+    p: Palette,
+) -> Element<'a, Message> {
     card(
         p,
         row![
@@ -347,7 +365,9 @@ fn rule_row<'a>(rule: &'a Rule, no_data: bool, p: Palette) -> Element<'a, Messag
             ),
             cell(Length::Fixed(BADGE_WIDTH), enabled_badge(p, rule.enabled)),
             cell(Length::FillPortion(4), {
-                let description = text(describe_rule(rule)).size(12).color(p.text_secondary);
+                let description = text(describe_rule(rule, lookups))
+                    .size(12)
+                    .color(p.text_secondary);
                 let mut fires_when = column![description].spacing(4);
                 if no_data {
                     fires_when = fires_when.push(
@@ -382,7 +402,10 @@ fn rule_row<'a>(rule: &'a Rule, no_data: bool, p: Palette) -> Element<'a, Messag
 
 fn channels_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     let list: Element<'a, Message> = if state.channels.is_empty() {
-        EmptyState::new("No notification channels configured yet").view(p)
+        EmptyState::new("No channels yet")
+            .description("Add a channel to choose where alerts are sent.")
+            .action_button("Add channel", ButtonKind::Primary, Message::AddChannel)
+            .view(p)
     } else {
         let rows = state
             .channels
@@ -395,8 +418,8 @@ fn channels_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
                 vec![
                     (Length::FillPortion(3), "Name"),
                     (Length::FillPortion(2), "Type"),
-                    (Length::Fixed(BADGE_WIDTH), "Enabled"),
-                    (Length::Fixed(BADGE_WIDTH), "Secret"),
+                    (Length::Fixed(BADGE_WIDTH), "Status"),
+                    (Length::Fixed(BADGE_WIDTH), "Credentials"),
                     (Length::Fixed(130.0), "Actions"),
                 ]
             ),
@@ -417,9 +440,9 @@ fn channel_row<'a>(channel: &'a ChannelView, p: Palette) -> Element<'a, Message>
     let secret: Element<'a, Message> = if !tag.has_secret() {
         text(UNKNOWN_VALUE).size(12).color(p.text_muted).into()
     } else if channel.secret_set {
-        badge(p, "Set", Tone::Success)
+        badge(p, "Saved", Tone::Success)
     } else {
-        badge(p, "Not set", Tone::Warning)
+        badge(p, "Missing", Tone::Warning)
     };
     card(
         p,

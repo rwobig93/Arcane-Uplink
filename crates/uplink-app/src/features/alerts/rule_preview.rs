@@ -1,41 +1,60 @@
-//! Plain-language description of when a rule fires, computed from the editor's current state.
+//! Plain-language description of when a rule alerts, computed from the editor's current state.
 
 use uplink_proto::alerts::{Comparison, Rule, RuleKind};
 
-use super::rule_kinds::{kind_name, package_source_name};
+use super::options::{metric_unit, parse_series, series_label, Lookups};
+use super::rule_kinds::{
+    activity_kind_label, install_kind_label, package_source_name, ACTIVITY_KINDS,
+};
+use crate::copy;
 
-fn format_duration(ms: u64) -> String {
-    if ms == 0 {
-        return "0s".to_owned();
+fn plural(count: u64, unit: &str) -> String {
+    if count == 1 {
+        format!("{count} {unit}")
+    } else {
+        format!("{count} {unit}s")
     }
-    let total_seconds = (ms + 500) / 1000;
+}
+
+/// A duration in words, rounded to whole seconds: "1 hour 2 minutes 5 seconds".
+pub fn spoken_duration(ms: u64) -> String {
+    let total_seconds = ms.saturating_add(500) / 1000;
     let hours = total_seconds / 3600;
     let minutes = (total_seconds % 3600) / 60;
     let seconds = total_seconds % 60;
     let mut parts = Vec::new();
     if hours > 0 {
-        parts.push(format!("{hours}h"));
+        parts.push(plural(hours, "hour"));
     }
     if minutes > 0 {
-        parts.push(format!("{minutes}m"));
+        parts.push(plural(minutes, "minute"));
     }
     if seconds > 0 || parts.is_empty() {
-        parts.push(format!("{seconds}s"));
+        parts.push(plural(seconds, "second"));
     }
     parts.join(" ")
 }
 
-fn join_kinds<T: std::fmt::Debug>(kinds: &[T], fallback: &str) -> String {
-    if kinds.is_empty() {
-        fallback.to_owned()
-    } else {
-        kinds.iter().map(kind_name).collect::<Vec<_>>().join(", ")
+fn with_unit(value: f64, unit: &str) -> String {
+    match unit {
+        "" => value.to_string(),
+        "%" | "\u{b0}C" => format!("{value}{unit}"),
+        _ => format!("{value} {unit}"),
     }
 }
 
-/// Describes the rule without needing it saved. Reachability, network and install rules only
-/// name the selected event kinds; incident wording belongs to a fired alert's own summary.
-pub fn describe_rule(rule: &Rule) -> String {
+fn join_labels(labels: impl Iterator<Item = String>, fallback: &str) -> String {
+    let labels: Vec<String> = labels.collect();
+    if labels.is_empty() {
+        fallback.to_owned()
+    } else {
+        labels.join(", ")
+    }
+}
+
+/// Describes the rule without needing it saved. Names come from the loaded lookups and fall back
+/// to a generic phrase, so no id is ever shown.
+pub fn describe_rule(rule: &Rule, lookups: &Lookups) -> String {
     match &rule.kind {
         RuleKind::MetricThreshold {
             series,
@@ -44,61 +63,87 @@ pub fn describe_rule(rule: &Rule) -> String {
             for_ms,
             ..
         } => {
-            let series = match series.trim() {
-                "" => "the metric",
-                trimmed => trimmed,
+            let (metric, unit) = match series.trim() {
+                "" => ("the reading".to_owned(), ""),
+                trimmed => match (series_label(trimmed), parse_series(trimmed)) {
+                    (Some(label), Some(key)) => (label, metric_unit(key.metric)),
+                    _ => ("the selected reading".to_owned(), ""),
+                },
             };
             let word = match comparison {
                 Comparison::Above => "above",
                 Comparison::Below => "below",
             };
-            format!(
-                "Alert when {series} is {word} {threshold} for {}.",
-                format_duration(*for_ms)
-            )
+            let limit = with_unit(*threshold, unit);
+            if *for_ms == 0 {
+                format!("Alert when {metric} is {word} {limit}.")
+            } else {
+                format!(
+                    "Alert when {metric} is {word} {limit} for {}.",
+                    spoken_duration(*for_ms)
+                )
+            }
         }
         RuleKind::Reachability { target_id, kinds } => {
-            let target = match target_id {
-                Some(id) if !id.is_empty() => format!("target {id}"),
-                _ => "any monitored target".to_owned(),
+            let target = match target_id.as_deref().filter(|id| !id.is_empty()) {
+                Some(id) => format!(
+                    "'{}'",
+                    lookups.target_name(id).unwrap_or("the selected target")
+                ),
+                None => "any monitored target".to_owned(),
             };
-            format!(
-                "Alert on {} for {target}.",
-                join_kinds(kinds, "any reachability event")
-            )
+            let events = join_labels(
+                kinds
+                    .iter()
+                    .map(|kind| copy::reachability_event_label(*kind).to_owned()),
+                "any target problem",
+            );
+            format!("Alert for {target} on: {events}.")
         }
         RuleKind::NetworkActivity {
             app_identity_id,
             kinds,
             ..
         } => {
-            let app = match app_identity_id {
-                Some(id) if !id.is_empty() => format!("app {id}"),
-                _ => "any app".to_owned(),
+            let app = match app_identity_id.as_deref().filter(|id| !id.is_empty()) {
+                Some(id) => lookups
+                    .app_name(id)
+                    .unwrap_or("the selected app")
+                    .to_owned(),
+                None => "any app".to_owned(),
             };
-            format!(
-                "Alert on {} for {app}.",
-                join_kinds(kinds, "any network activity event")
-            )
+            let events = join_labels(
+                ACTIVITY_KINDS
+                    .iter()
+                    .filter(|kind| kinds.contains(kind))
+                    .map(|kind| activity_kind_label(*kind).to_owned()),
+                "any network activity",
+            );
+            format!("Alert for {app} on: {events}.")
         }
         RuleKind::InstallChange { kinds, source, .. } => {
             let source = match source {
                 Some(source) => format!("from {}", package_source_name(source)),
                 None => "from any source".to_owned(),
             };
-            format!(
-                "Alert on {} {source}.",
-                join_kinds(kinds, "any install event")
-            )
+            let changes = join_labels(
+                kinds
+                    .iter()
+                    .map(|kind| install_kind_label(*kind).to_owned()),
+                "any install change",
+            );
+            format!("Alert on: {changes} {source}.")
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::options::PickOption;
     use super::*;
     use uplink_proto::alerts::Severity;
     use uplink_proto::installs::{InstallChangeKind, PackageSourceKind};
+    use uplink_proto::network::ActivityKind;
     use uplink_proto::reachability::ReachabilityEventKind;
 
     fn rule(kind: RuleKind) -> Rule {
@@ -113,57 +158,142 @@ mod tests {
         }
     }
 
+    fn lookups() -> Lookups {
+        Lookups {
+            series: None,
+            apps: Some(vec![PickOption::new("app-1", "Chrome")]),
+            targets: Some(vec![PickOption::new("t1", "Router")]),
+        }
+    }
+
     #[test]
-    fn describes_a_metric_threshold_with_its_duration() {
-        let text = describe_rule(&rule(RuleKind::MetricThreshold {
-            series: " resources.cpu.total_pct ".into(),
-            comparison: Comparison::Above,
-            threshold: 90.0,
-            hysteresis: 5.0,
-            for_ms: 3_725_000,
-        }));
+    fn describes_a_metric_limit_with_its_unit_and_spoken_duration() {
+        let text = describe_rule(
+            &rule(RuleKind::MetricThreshold {
+                series: " resources.cpu.total_pct ".into(),
+                comparison: Comparison::Above,
+                threshold: 90.0,
+                hysteresis: 5.0,
+                for_ms: 3_725_000,
+            }),
+            &lookups(),
+        );
         assert_eq!(
             text,
-            "Alert when resources.cpu.total_pct is above 90 for 1h 2m 5s."
+            "Alert when CPU total is above 90% for 1 hour 2 minutes 5 seconds."
         );
     }
 
     #[test]
-    fn an_unnamed_metric_and_zero_duration_read_naturally() {
-        let text = describe_rule(&rule(RuleKind::MetricThreshold {
-            series: String::new(),
-            comparison: Comparison::Below,
-            threshold: 0.5,
-            hysteresis: 0.0,
-            for_ms: 0,
-        }));
-        assert_eq!(text, "Alert when the metric is below 0.5 for 0s.");
+    fn rates_carry_their_unit_and_an_instant_rule_has_no_duration() {
+        let text = describe_rule(
+            &rule(RuleKind::MetricThreshold {
+                series: "resources.disk.read_bps[sda]".into(),
+                comparison: Comparison::Below,
+                threshold: 0.5,
+                hysteresis: 0.0,
+                for_ms: 0,
+            }),
+            &lookups(),
+        );
+        assert_eq!(
+            text,
+            "Alert when Disk read (sda) is below 0.5 bytes per second."
+        );
     }
 
     #[test]
-    fn event_rules_name_their_kinds_and_scope() {
-        let reachability = describe_rule(&rule(RuleKind::Reachability {
-            target_id: Some("t1".into()),
-            kinds: vec![
-                ReachabilityEventKind::EndpointDown,
-                ReachabilityEventKind::PacketLoss,
-            ],
-        }));
+    fn an_unnamed_or_unknown_reading_never_shows_a_raw_name() {
+        let metric = |series: &str| {
+            describe_rule(
+                &rule(RuleKind::MetricThreshold {
+                    series: series.into(),
+                    comparison: Comparison::Below,
+                    threshold: 1.0,
+                    hysteresis: 0.0,
+                    for_ms: 60_000,
+                }),
+                &lookups(),
+            )
+        };
+        assert_eq!(
+            metric(""),
+            "Alert when the reading is below 1 for 1 minute."
+        );
+        assert_eq!(
+            metric("resources.gpu.fan_rpm"),
+            "Alert when the selected reading is below 1 for 1 minute."
+        );
+    }
+
+    #[test]
+    fn reachability_rules_name_the_target_and_events() {
+        let reachability = describe_rule(
+            &rule(RuleKind::Reachability {
+                target_id: Some("t1".into()),
+                kinds: vec![
+                    ReachabilityEventKind::EndpointDown,
+                    ReachabilityEventKind::PacketLoss,
+                ],
+            }),
+            &lookups(),
+        );
         assert_eq!(
             reachability,
-            "Alert on EndpointDown, PacketLoss for target t1."
+            "Alert for 'Router' on: Target went down, Packet loss."
         );
-        let install = describe_rule(&rule(RuleKind::InstallChange {
-            kinds: vec![InstallChangeKind::Installed],
-            source: Some(PackageSourceKind::Winget),
-            exclude: Vec::new(),
-        }));
-        assert_eq!(install, "Alert on Installed from Winget.");
-        let any = describe_rule(&rule(RuleKind::NetworkActivity {
-            app_identity_id: None,
-            kinds: Vec::new(),
-            exclude: Vec::new(),
-        }));
-        assert_eq!(any, "Alert on any network activity event for any app.");
+        assert!(!reachability.contains("t1"));
+        let unknown = describe_rule(
+            &rule(RuleKind::Reachability {
+                target_id: Some("t9".into()),
+                kinds: Vec::new(),
+            }),
+            &lookups(),
+        );
+        assert_eq!(
+            unknown,
+            "Alert for 'the selected target' on: any target problem."
+        );
+    }
+
+    #[test]
+    fn network_and_install_rules_use_readable_names() {
+        let network = describe_rule(
+            &rule(RuleKind::NetworkActivity {
+                app_identity_id: Some("app-1".into()),
+                kinds: vec![ActivityKind::NewAppConnection],
+                exclude: Vec::new(),
+            }),
+            &lookups(),
+        );
+        assert_eq!(
+            network,
+            "Alert for Chrome on: New app connected to the network."
+        );
+        let any = describe_rule(
+            &rule(RuleKind::NetworkActivity {
+                app_identity_id: None,
+                kinds: Vec::new(),
+                exclude: Vec::new(),
+            }),
+            &lookups(),
+        );
+        assert_eq!(any, "Alert for any app on: any network activity.");
+        let install = describe_rule(
+            &rule(RuleKind::InstallChange {
+                kinds: vec![InstallChangeKind::Uninstalled],
+                source: Some(PackageSourceKind::Winget),
+                exclude: Vec::new(),
+            }),
+            &lookups(),
+        );
+        assert_eq!(install, "Alert on: Removed from Winget.");
+    }
+
+    #[test]
+    fn durations_are_spoken_with_plurals() {
+        assert_eq!(spoken_duration(0), "0 seconds");
+        assert_eq!(spoken_duration(1_000), "1 second");
+        assert_eq!(spoken_duration(120_000), "2 minutes");
     }
 }

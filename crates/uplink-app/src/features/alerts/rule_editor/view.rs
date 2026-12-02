@@ -9,16 +9,17 @@ use uplink_proto::installs::PackageSourceKind;
 
 use super::super::channel_form::error_block;
 use super::super::field_help;
-use super::super::options::Lookups;
+use super::super::options::{metric_unit, parse_series, series_label, Lookups};
 use super::super::rule_kinds::{
-    kind_name, looks_like_valid_pattern, named_package_sources, package_source_name, Choice,
-    RuleKindTag, ACTIVITY_KINDS, COMPARISONS, INSTALL_CHANGE_KINDS, INSTALL_EXCLUSION_FIELDS,
-    NETWORK_EXCLUSION_FIELDS, REACHABILITY_EVENT_KINDS, SEVERITIES,
+    activity_kind_label, install_kind_label, looks_like_valid_pattern, named_package_sources,
+    package_source_name, Choice, RuleKindTag, ACTIVITY_KINDS, COMPARISONS, INSTALL_CHANGE_KINDS,
+    INSTALL_EXCLUSION_FIELDS, NETWORK_EXCLUSION_FIELDS, REACHABILITY_EVENT_KINDS, SEVERITIES,
 };
 use super::super::rule_preview::describe_rule;
 use super::super::rule_validation::RuleValidationErrors;
 use super::super::Message;
 use super::{RuleEdit, RuleEditor};
+use crate::copy;
 use crate::kit::combobox::Combobox;
 use crate::kit::form::{
     action_button, caption, chip, error_text, field, input, muted_text, small_button, switch,
@@ -27,13 +28,29 @@ use crate::kit::form::{
 use crate::kit::panel::Panel;
 use crate::theme::{ButtonKind, Palette};
 
-/// Actions a rule can take. Only notification exists today; the rest are reserved.
-const RESERVED_ACTIONS: &[&str] = &[
-    "Block app (not yet available)",
-    "Kill process (not yet available)",
-    "Throttle (not yet available)",
-    "Run script (not yet available)",
-];
+/// Caption for the limit field, naming the unit of the chosen reading.
+fn limit_label(unit: &str) -> &'static str {
+    match unit {
+        "%" => "Limit (%)",
+        "MHz" => "Limit (MHz)",
+        "bytes" => "Limit (bytes)",
+        "bytes per second" => "Limit (bytes per second)",
+        "\u{b0}C" => "Limit (\u{b0}C)",
+        _ => "Limit",
+    }
+}
+
+/// Caption for the recovery margin field, in the same unit as the limit.
+fn margin_label(unit: &str) -> &'static str {
+    match unit {
+        "%" => "Recovery margin (%)",
+        "MHz" => "Recovery margin (MHz)",
+        "bytes" => "Recovery margin (bytes)",
+        "bytes per second" => "Recovery margin (bytes per second)",
+        "\u{b0}C" => "Recovery margin (\u{b0}C)",
+        _ => "Recovery margin",
+    }
+}
 
 /// A package source choice; `None` means any source.
 #[derive(Debug, Clone)]
@@ -101,7 +118,7 @@ impl RuleEditor {
         .menu_style(p.menu());
         let mut cooldown = column![field(
             p,
-            "Cooldown (seconds)",
+            "Wait between alerts (seconds)",
             Some(field_help::COOLDOWN),
             input(p, "300", &self.cooldown_text, |v| Message::Rule(
                 RuleEdit::Cooldown(v)
@@ -113,7 +130,7 @@ impl RuleEditor {
         }
         body = body.push(
             row![
-                container(switch(p, "Enabled", self.form.draft().enabled, |v| {
+                container(switch(p, "Rule is on", self.form.draft().enabled, |v| {
                     Message::Rule(RuleEdit::Enabled(v))
                 }))
                 .padding(iced::Padding::ZERO.top(18)),
@@ -135,7 +152,7 @@ impl RuleEditor {
         .menu_style(p.menu());
         body = body.push(field(
             p,
-            "Rule kind",
+            "Rule type",
             Some(field_help::RULE_KIND),
             kind_picker,
         ));
@@ -147,7 +164,7 @@ impl RuleEditor {
         }
         body = body.push(
             Panel::new(
-                text(describe_rule(self.form.draft()))
+                text(describe_rule(self.form.draft(), lookups))
                     .size(13)
                     .color(p.text),
             )
@@ -202,23 +219,21 @@ impl RuleEditor {
             RuleKind::MetricThreshold {
                 series, comparison, ..
             } => {
+                let unit = parse_series(series).map_or("", |key| metric_unit(key.metric));
                 let mut series_field = column![
-                    caption(p, "Metric series", Some(field_help::SERIES)),
-                    Combobox::new(
-                        &self.series_picker,
-                        "Search or type a series, e.g. resources.cpu.total_pct"
-                    )
-                    .view(p)
-                    .map(|m| Message::Rule(RuleEdit::SeriesPicker(m))),
+                    caption(p, "What to watch", Some(field_help::SERIES)),
+                    Combobox::new(&self.series_picker, "Search, for example CPU total")
+                        .view(p)
+                        .map(|m| Message::Rule(RuleEdit::SeriesPicker(m))),
                 ]
                 .spacing(4);
                 if lookups.series_not_reporting(series) {
+                    let name = series_label(series).unwrap_or_else(|| series.trim().to_owned());
                     series_field = series_field.push(warning_text(
                         p,
                         format!(
-                            "The series \"{}\" is not currently reporting - entering it is still \
-                             allowed.",
-                            series.trim()
+                            "'{name}' is not reporting data right now. The rule is still saved \
+                             and will work when it appears."
                         ),
                     ));
                 }
@@ -240,13 +255,13 @@ impl RuleEditor {
                     row![
                         field(
                             p,
-                            "Comparison",
+                            "Alert when value is",
                             Some(field_help::COMPARISON),
                             comparison_picker
                         ),
                         self.number_field(
                             p,
-                            "Threshold",
+                            limit_label(unit),
                             field_help::THRESHOLD,
                             &self.threshold_text,
                             |v| Message::Rule(RuleEdit::Threshold(v)),
@@ -259,7 +274,7 @@ impl RuleEditor {
                     row![
                         self.number_field(
                             p,
-                            "Hysteresis",
+                            margin_label(unit),
                             field_help::HYSTERESIS,
                             &self.hysteresis_text,
                             |v| Message::Rule(RuleEdit::Hysteresis(v)),
@@ -267,7 +282,7 @@ impl RuleEditor {
                         ),
                         self.number_field(
                             p,
-                            "For (seconds)",
+                            "Must last for (seconds)",
                             field_help::FOR_SECONDS,
                             &self.for_seconds_text,
                             |v| Message::Rule(RuleEdit::ForSeconds(v)),
@@ -290,23 +305,20 @@ impl RuleEditor {
                 if lookups.target_not_configured(target_id.as_deref().unwrap_or_default()) {
                     target = target.push(warning_text(
                         p,
-                        format!(
-                            "The target \"{}\" is not currently configured - keeping it is still \
-                             allowed.",
-                            target_id.as_deref().unwrap_or_default()
-                        ),
+                        "The selected target is not monitored right now. The rule is still saved \
+                         and will work when it appears.",
                     ));
                 }
                 fields = fields.push(target);
                 fields = fields.push(
                     self.kind_chips(
                         p,
-                        "Reachability events",
+                        "Target events",
                         REACHABILITY_EVENT_KINDS
                             .iter()
                             .map(|k| {
                                 (
-                                    kind_name(k),
+                                    copy::reachability_event_label(*k).to_owned(),
                                     kinds.contains(k),
                                     RuleEdit::ToggleReachability(*k),
                                 )
@@ -333,23 +345,20 @@ impl RuleEditor {
                 if lookups.app_not_reporting(app_identity_id.as_deref().unwrap_or_default()) {
                     app = app.push(warning_text(
                         p,
-                        format!(
-                            "The app \"{}\" is not currently reporting - keeping it is still \
-                             allowed.",
-                            app_identity_id.as_deref().unwrap_or_default()
-                        ),
+                        "The selected app is not reporting network activity right now. The rule \
+                         is still saved and will work when it appears.",
                     ));
                 }
                 fields = fields.push(app);
                 fields = fields.push(
                     self.kind_chips(
                         p,
-                        "Network activity events",
+                        "App network events",
                         ACTIVITY_KINDS
                             .iter()
                             .map(|k| {
                                 (
-                                    kind_name(k),
+                                    activity_kind_label(*k).to_owned(),
                                     kinds.contains(k),
                                     RuleEdit::ToggleActivity(*k),
                                 )
@@ -367,17 +376,23 @@ impl RuleEditor {
             } => {
                 fields = fields.push(field(
                     p,
-                    "Source (optional - blank means any source)",
+                    "Source (leave blank for any)",
                     None,
                     self.source_picker(p, source),
                 ));
                 fields = fields.push(
                     self.kind_chips(
                         p,
-                        "Install events",
+                        "Install changes",
                         INSTALL_CHANGE_KINDS
                             .iter()
-                            .map(|k| (kind_name(k), kinds.contains(k), RuleEdit::ToggleInstall(*k)))
+                            .map(|k| {
+                                (
+                                    install_kind_label(*k).to_owned(),
+                                    kinds.contains(k),
+                                    RuleEdit::ToggleInstall(*k),
+                                )
+                            })
                             .collect(),
                         errors.kinds,
                     ),
@@ -453,9 +468,12 @@ impl RuleEditor {
     }
 
     fn actions_list<'a>(&'a self, p: Palette, channels: &'a [ChannelView]) -> Element<'a, Message> {
-        let mut notify = column![text("Notify").size(13).color(p.text)].spacing(6);
+        let mut notify = column![].spacing(6);
         if channels.is_empty() {
-            notify = notify.push(muted_text(p, "No notification channels configured yet."));
+            notify = notify.push(muted_text(
+                p,
+                "No channels yet. Add one on the Channels tab.",
+            ));
         } else {
             let chips = channels.iter().map(|view| {
                 chip(
@@ -467,11 +485,12 @@ impl RuleEditor {
             });
             notify = notify.push(row(chips).spacing(6).wrap().vertical_spacing(6));
         }
-        let mut list = column![caption(p, "Actions", Some(field_help::ACTIONS)), notify].spacing(6);
-        for label in RESERVED_ACTIONS {
-            list = list.push(muted_text(p, *label));
-        }
-        list.into()
+        column![
+            caption(p, "Notify these channels", Some(field_help::ACTIONS)),
+            notify
+        ]
+        .spacing(6)
+        .into()
     }
 }
 
@@ -481,7 +500,7 @@ fn exclusions_editor<'a>(
     exclude: &'a [uplink_proto::alerts::ExclusionPattern],
     fields: &'static [Choice<ExclusionField>],
 ) -> Element<'a, Message> {
-    let mut group = column![caption(p, "Exclusions", None)].spacing(6);
+    let mut group = column![caption(p, "Skip these", None)].spacing(6);
     for (index, entry) in exclude.iter().enumerate() {
         let field_picker = pick_list(
             fields,
@@ -498,7 +517,7 @@ fn exclusions_editor<'a>(
             field_picker,
             input(
                 p,
-                "Regular expression (case-insensitive)",
+                "Pattern to skip (not case-sensitive, e.g. ^chrome)",
                 &entry.pattern,
                 move |v| Message::Rule(RuleEdit::ExclusionPattern(index, v))
             )
@@ -516,7 +535,7 @@ fn exclusions_editor<'a>(
         if !looks_like_valid_pattern(&entry.pattern) {
             line = line.push(error_text(
                 p,
-                format!("\"{}\" is not a valid regular expression.", entry.pattern),
+                format!("'{}' is not a valid pattern.", entry.pattern),
             ));
         }
         group = group.push(line);
@@ -524,7 +543,7 @@ fn exclusions_editor<'a>(
     group
         .push(small_button(
             p,
-            "Add exclusion",
+            "Add pattern to skip",
             ButtonKind::Ghost,
             Some(Message::Rule(RuleEdit::AddExclusion)),
         ))

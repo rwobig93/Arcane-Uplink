@@ -7,6 +7,7 @@ use uplink_proto::alerts::{ChannelKind, SmtpTls};
 use super::super::channel_kinds::{ChannelKindTag, SMTP_TLS_OPTIONS};
 use super::super::client::Failure;
 use super::super::rule_kinds::Choice;
+use super::PORT_INVALID;
 use super::{ChannelEdit, ChannelForm};
 use crate::kit::form::{action_button, error_text, field, input, muted_text, small_button, switch};
 use crate::theme::{ButtonKind, Palette};
@@ -30,9 +31,9 @@ impl ChannelForm {
                 )
             ),
             row![
-                switch(p, "Enabled", self.channel.draft().enabled, move |v| wrap(
-                    ChannelEdit::Enabled(v)
-                )),
+                switch(p, "Channel is on", self.channel.draft().enabled, move |v| {
+                    wrap(ChannelEdit::Enabled(v))
+                }),
                 self.kind_picker(p, wrap),
             ]
             .spacing(24)
@@ -49,8 +50,8 @@ impl ChannelForm {
             } => body
                 .push(write_only_field(
                     p,
-                    "Server URL",
-                    "server URL",
+                    "Server address",
+                    "server address",
                     *server_url_set,
                     self.stored.server_url.as_deref(),
                     server_url,
@@ -72,8 +73,8 @@ impl ChannelForm {
                 server_url_set,
             } => body.push(write_only_field(
                 p,
-                "Server URL",
-                "server URL",
+                "Server address",
+                "server address",
                 *server_url_set,
                 self.stored.server_url.as_deref(),
                 server_url,
@@ -91,7 +92,7 @@ impl ChannelForm {
                     row![
                         field(
                             p,
-                            "Host",
+                            "Mail server",
                             None,
                             input(p, "smtp.example.com", host, move |v| wrap(
                                 ChannelEdit::SmtpHost(v)
@@ -99,7 +100,7 @@ impl ChannelForm {
                         ),
                         container(field(
                             p,
-                            "Port",
+                            "Port (usually 587)",
                             None,
                             input(p, "587", &self.port_text, move |v| wrap(
                                 ChannelEdit::SmtpPort(v)
@@ -108,7 +109,7 @@ impl ChannelForm {
                         .width(90),
                         container(field(
                             p,
-                            "TLS",
+                            "Encryption",
                             None,
                             pick_list(
                                 SMTP_TLS_OPTIONS,
@@ -120,7 +121,7 @@ impl ChannelForm {
                             .style(p.pick_list())
                             .menu_style(p.menu())
                         ))
-                        .width(150),
+                        .width(260),
                     ]
                     .spacing(12),
                 )
@@ -136,7 +137,7 @@ impl ChannelForm {
                 ))
                 .push(field(
                     p,
-                    "From address",
+                    "Send from",
                     None,
                     input(p, "uplink@example.com", from, move |v| {
                         wrap(ChannelEdit::SmtpFrom(v))
@@ -144,7 +145,7 @@ impl ChannelForm {
                 ))
                 .push(field(
                     p,
-                    "To addresses (comma-separated)",
+                    "Send to (separate several with commas)",
                     None,
                     input(p, "me@example.com", &self.to_text, move |v| {
                         wrap(ChannelEdit::SmtpTo(v))
@@ -153,7 +154,7 @@ impl ChannelForm {
             _ => body,
         };
         if self.tag() == ChannelKindTag::Smtp && !self.port_is_valid() {
-            body = body.push(error_text(p, "Port must be a number from 0 to 65535."));
+            body = body.push(error_text(p, PORT_INVALID));
         }
         if self.tag().has_secret() {
             body = body.push(self.secret_section(p, wrap));
@@ -200,14 +201,24 @@ impl ChannelForm {
     ) -> Element<'a, super::super::Message> {
         let label = self.tag().secret_label();
         let control: Element<'a, super::super::Message> = if self.is_new {
-            muted_text(p, "Save the channel first, then set its secret.")
+            muted_text(
+                p,
+                format!(
+                    "Save the channel first, then add its {}.",
+                    self.tag().secret_noun()
+                ),
+            )
         } else if !self.replacing_secret {
             row![
-                text(if self.secret_set {
-                    "Secret: set"
-                } else {
-                    "Secret: not set"
-                })
+                text(format!(
+                    "{}: {}",
+                    capitalize(self.tag().secret_noun()),
+                    if self.secret_set {
+                        "saved"
+                    } else {
+                        "not saved yet"
+                    }
+                ))
                 .size(13)
                 .color(p.text),
                 small_button(
@@ -222,9 +233,9 @@ impl ChannelForm {
             .into()
         } else {
             let save_label = if self.secret_saving {
-                "Saving..."
+                "Saving...".to_owned()
             } else {
-                "Save secret"
+                format!("Save {}", self.tag().secret_noun())
             };
             let can_save = !self.secret_saving && !self.secret_input_is_empty();
             let mut line = row![
@@ -270,7 +281,7 @@ impl ChannelForm {
             let test_label = if self.testing {
                 "Sending test..."
             } else {
-                "Send test"
+                "Send test notification"
             };
             actions = actions.push(action_button(
                 p,
@@ -298,6 +309,14 @@ impl ChannelForm {
     }
 }
 
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 pub fn error_block<'a>(p: Palette, failure: &Failure) -> Element<'a, super::super::Message> {
     column![error_text(p, failure.message())].spacing(2).into()
 }
@@ -318,13 +337,13 @@ fn write_only_field<'a>(
     if kept {
         let shown = match stored {
             Some(text) if !text.is_empty() => text.to_owned(),
-            _ => "set".to_owned(),
+            _ => "saved".to_owned(),
         };
         return row![
             text(format!("{label}: {shown}")).size(13).color(p.text),
             small_button(
                 p,
-                format!("Replace {name}"),
+                format!("Replace saved {name}"),
                 ButtonKind::Ghost,
                 Some(on_kept(false))
             ),
@@ -339,7 +358,7 @@ fn write_only_field<'a>(
             entry,
             small_button(
                 p,
-                format!("Keep stored {name}"),
+                format!("Keep saved {name}"),
                 ButtonKind::Ghost,
                 Some(on_kept(true))
             ),
