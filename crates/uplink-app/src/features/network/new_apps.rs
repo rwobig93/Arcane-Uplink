@@ -199,7 +199,10 @@ mod tests {
             }),
             dedup_key: None,
             read: true,
-            fields: fields.iter().map(|(k, v)| EventField::new(*k, *v)).collect(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| EventField::new(*k, *v))
+                .collect(),
             path: None,
         }
     }
