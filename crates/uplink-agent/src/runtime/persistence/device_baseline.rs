@@ -19,6 +19,19 @@ impl StoreBaselineStore {
     }
 }
 
+fn sightings(devices: &[DeviceInfo], seen_unix_ms: i64) -> Vec<DeviceSighting> {
+    devices
+        .iter()
+        .map(|device| DeviceSighting {
+            device_id: device.id.clone(),
+            class: device.class.id().to_string(),
+            name: device.name.clone(),
+            details: device.details.clone(),
+            seen_unix_ms,
+        })
+        .collect()
+}
+
 #[async_trait]
 impl BaselineStore for StoreBaselineStore {
     async fn load(&self) -> Result<Vec<BaselineEntry>, PersistError> {
@@ -40,19 +53,22 @@ impl BaselineStore for StoreBaselineStore {
     }
 
     async fn upsert(&self, devices: &[DeviceInfo], seen_unix_ms: i64) -> Result<(), PersistError> {
-        let sightings = devices
-            .iter()
-            .map(|device| DeviceSighting {
-                device_id: device.id.clone(),
-                class: device.class.id().to_string(),
-                name: device.name.clone(),
-                details: device.details.clone(),
-                seen_unix_ms,
-            })
-            .collect();
         self.repo
-            .upsert_many(sightings)
+            .upsert_many(sightings(devices, seen_unix_ms))
             .await
+            .map_err(StoreBridge::error)
+    }
+
+    async fn commit(
+        &self,
+        devices: &[DeviceInfo],
+        seen_unix_ms: i64,
+        absent: &[String],
+    ) -> Result<(), PersistError> {
+        self.repo
+            .apply_scan(sightings(devices, seen_unix_ms), absent.to_vec())
+            .await
+            .map(|_| ())
             .map_err(StoreBridge::error)
     }
 

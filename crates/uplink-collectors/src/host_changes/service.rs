@@ -150,8 +150,9 @@ impl Scanner {
         }
         let baseline = self.baseline.as_mut().expect("baseline loaded above");
         let result = InventoryDiff::diff(baseline, &snapshot, now_ms);
-        self.store.upsert(&result.upserts, now_ms).await?;
-        self.store.mark_absent(&result.absent).await?;
+        self.store
+            .commit(&result.upserts, now_ms, &result.absent)
+            .await?;
         baseline.apply(&result);
         self.cache.replace(&snapshot);
         for change in result.changes {
@@ -241,17 +242,21 @@ impl HostChangesCollector {
         }
     }
 
+    /// Scans, then waits for the next scan - the poll interval, or a wake
+    /// from a source - flushing settled changes as they come due without
+    /// scanning again. `min_gap` separates one scan from the next.
     async fn scan_loop(
         mut scanner: Scanner,
         wake: ScanWake,
         mut shutdown: Shutdown,
         config: ScanConfig,
         health: Arc<Mutex<CollectorHealth>>,
+        clock: impl Fn() -> UnixMs,
     ) {
         loop {
-            let now = now_unix_ms();
-            let outcome = scanner.scan(now).await;
-            scanner.flush(now_unix_ms());
+            let scan_started = tokio::time::Instant::now();
+            let outcome = scanner.scan(clock()).await;
+            scanner.flush(clock());
             *health.lock() = match outcome {
                 Ok(()) => CollectorHealth::Healthy,
                 Err(err) => {
@@ -265,14 +270,22 @@ impl HostChangesCollector {
                 () = shutdown.wait() => return,
                 () = tokio::time::sleep(config.min_gap) => {}
             }
-            let wait = match scanner.next_flush_in(now_unix_ms()) {
-                Some(ms) => Duration::from_millis(ms.max(0) as u64).min(config.poll_interval),
-                None => config.poll_interval,
-            };
-            tokio::select! {
-                () = shutdown.wait() => return,
-                () = wake.notified() => {}
-                () = tokio::time::sleep(wait) => {}
+            let next_scan = scan_started + config.poll_interval;
+            loop {
+                let until_scan = next_scan.saturating_duration_since(tokio::time::Instant::now());
+                let wait = match scanner.next_flush_in(clock()) {
+                    Some(ms) => Duration::from_millis(ms.max(0) as u64).min(until_scan),
+                    None => until_scan,
+                };
+                tokio::select! {
+                    () = shutdown.wait() => return,
+                    () = wake.notified() => break,
+                    () = tokio::time::sleep(wait) => {}
+                }
+                scanner.flush(clock());
+                if tokio::time::Instant::now() >= next_scan {
+                    break;
+                }
             }
         }
     }
@@ -323,6 +336,7 @@ impl Collector for HostChangesCollector {
                 self.shutdown.shutdown(),
                 self.config,
                 Arc::clone(&self.health),
+                now_unix_ms,
             )));
         }
         if let Some(files) = &self.files {
@@ -399,7 +413,7 @@ impl PillarBackend for HostChangesBackend {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use uplink_proto::alerts::AlertInput;
     use uplink_proto::host_changes::HostChange;
@@ -451,6 +465,7 @@ mod tests {
     struct FakeSource {
         devices: Mutex<Vec<DeviceInfo>>,
         fail: AtomicBool,
+        scans: AtomicUsize,
     }
 
     impl FakeSource {
@@ -458,6 +473,7 @@ mod tests {
             Arc::new(Self {
                 devices: Mutex::new(devices),
                 fail: AtomicBool::new(false),
+                scans: AtomicUsize::new(0),
             })
         }
     }
@@ -473,6 +489,7 @@ mod tests {
         }
 
         async fn scan(&self) -> Result<Vec<DeviceInfo>, SourceError> {
+            self.scans.fetch_add(1, Ordering::Relaxed);
             if self.fail.load(Ordering::Relaxed) {
                 return Err(SourceError("boom".into()));
             }
@@ -613,6 +630,90 @@ mod tests {
             .await
             .expect("inventory");
         assert_eq!(response, Response::Inventory(vec![usb("u1"), usb("u2")]));
+    }
+
+    /// Wall-clock milliseconds that follow tokio's (pausable) clock.
+    fn virtual_clock() -> impl Fn() -> UnixMs {
+        let origin = tokio::time::Instant::now();
+        move || origin.elapsed().as_millis() as UnixMs
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_settled_change_is_flushed_without_another_scan() {
+        let mut f = fixture(vec![usb("u1")]);
+        let wake = ScanWake::default();
+        let trigger = ShutdownTrigger::new();
+        let config = ScanConfig {
+            poll_interval: Duration::from_secs(30),
+            min_gap: Duration::from_secs(1),
+            debounce: DEFAULT_DEBOUNCE,
+        };
+        let health = Arc::new(Mutex::new(CollectorHealth::Starting));
+        let task = tokio::spawn(HostChangesCollector::scan_loop(
+            f.scanner,
+            wake.clone(),
+            trigger.shutdown(),
+            config,
+            health,
+            virtual_clock(),
+        ));
+        let scans = || f.source.scans.load(Ordering::Relaxed);
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(scans(), 1);
+
+        f.source.devices.lock().push(usb("u2"));
+        wake.notify();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(scans(), 2);
+        assert!(drain(&mut f.rx).is_empty(), "held inside the window");
+
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(scans(), 2, "the due flush did not rescan");
+        assert_eq!(drain(&mut f.rx).len(), 1);
+
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(scans(), 3, "the poll interval still rescans");
+
+        trigger.trigger();
+        task.await.expect("loop ends");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wakes_are_spaced_by_the_minimum_gap() {
+        let f = fixture(vec![usb("u1")]);
+        let wake = ScanWake::default();
+        let trigger = ShutdownTrigger::new();
+        let task = tokio::spawn(HostChangesCollector::scan_loop(
+            f.scanner,
+            wake.clone(),
+            trigger.shutdown(),
+            ScanConfig::default(),
+            Arc::new(Mutex::new(CollectorHealth::Starting)),
+            virtual_clock(),
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for _ in 0..5 {
+            wake.notify();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(f.source.scans.load(Ordering::Relaxed), 1);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(f.source.scans.load(Ordering::Relaxed), 2);
+        trigger.trigger();
+        task.await.expect("loop ends");
+    }
+
+    #[tokio::test]
+    async fn a_failed_commit_keeps_the_previous_baseline() {
+        let mut f = fixture(vec![usb("u1")]);
+        f.scanner.scan(0).await.expect("seed");
+        f.source.devices.lock().push(usb("u2"));
+        f.store.failing.store(true, Ordering::Relaxed);
+        assert!(f.scanner.scan(10_000).await.is_err());
+        let rows = f.store.rows.lock();
+        assert!(!rows.contains_key("u2"));
+        assert!(rows["u1"].present);
     }
 
     #[tokio::test]

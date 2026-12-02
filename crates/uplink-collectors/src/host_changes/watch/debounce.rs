@@ -1,13 +1,13 @@
 //! Collapses the many file-system notifications one edit produces into a
 //! single change per path.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
 use uplink_proto::host_changes::{FileChangeKind, HostChange};
 use uplink_proto::query::UnixMs;
 
+use crate::host_changes::common::debounce::KeyedDebouncer;
 use crate::host_changes::common::watch_list::native_case_insensitive;
 
 /// How long one path's changes are gathered into one event.
@@ -17,22 +17,19 @@ pub const FILE_DEBOUNCE: Duration = Duration::from_secs(60);
 struct Held {
     path: String,
     change: FileChangeKind,
-    first_ms: UnixMs,
 }
 
 /// Holds the changes to a path for `window` from the first one, then yields
 /// one change for it. Time is passed in, never read.
 #[derive(Debug)]
 pub struct PathDebouncer {
-    window_ms: UnixMs,
-    pending: BTreeMap<String, Held>,
+    held: KeyedDebouncer<Held>,
 }
 
 impl PathDebouncer {
     pub fn new(window: Duration) -> Self {
         Self {
-            window_ms: UnixMs::try_from(window.as_millis()).unwrap_or(UnixMs::MAX),
-            pending: BTreeMap::new(),
+            held: KeyedDebouncer::new(window),
         }
     }
 
@@ -43,45 +40,28 @@ impl PathDebouncer {
         } else {
             text.clone()
         };
-        match self.pending.get_mut(&key) {
-            Some(held) => {
+        self.held.update(key, now_ms, |held| match held {
+            Some(mut held) => {
                 // Writing to a file that was created in the window is still
                 // a creation.
                 if !(held.change == FileChangeKind::Created && change == FileChangeKind::Modified) {
                     held.change = change;
                 }
+                Some(held)
             }
-            None => {
-                self.pending.insert(
-                    key,
-                    Held {
-                        path: text,
-                        change,
-                        first_ms: now_ms,
-                    },
-                );
-            }
-        }
+            None => Some(Held { path: text, change }),
+        });
     }
 
     /// The changes whose window has passed, oldest first.
     pub fn drain_ready(&mut self, now_ms: UnixMs) -> Vec<HostChange> {
-        let ready: Vec<String> = self
-            .pending
-            .iter()
-            .filter(|(_, held)| now_ms.saturating_sub(held.first_ms) >= self.window_ms)
-            .map(|(key, _)| key.clone())
-            .collect();
-        let mut held: Vec<Held> = ready
+        self.held
+            .drain_ready(now_ms)
             .into_iter()
-            .filter_map(|key| self.pending.remove(&key))
-            .collect();
-        held.sort_by_key(|held| held.first_ms);
-        held.into_iter()
-            .map(|held| HostChange::FileChanged {
+            .map(|(first_ms, held)| HostChange::FileChanged {
                 path: held.path,
                 change: held.change,
-                ts_unix_ms: held.first_ms,
+                ts_unix_ms: first_ms,
             })
             .collect()
     }
@@ -89,10 +69,7 @@ impl PathDebouncer {
     /// Milliseconds until the next held change is ready, `None` if nothing
     /// is held.
     pub fn next_ready_in(&self, now_ms: UnixMs) -> Option<UnixMs> {
-        self.pending
-            .values()
-            .map(|held| (held.first_ms + self.window_ms - now_ms).max(0))
-            .min()
+        self.held.next_ready_in(now_ms)
     }
 }
 

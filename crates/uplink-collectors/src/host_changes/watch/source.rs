@@ -2,13 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::pending;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::{interval, sleep, MissedTickBehavior};
 use uplink_proto::events::{PathStyle, SystemFileWatch};
 use uplink_proto::host_changes::FileChangeKind;
@@ -20,6 +22,48 @@ use crate::host_changes::common::{ChangeEmitter, FileChangeSource, Shutdown};
 
 /// How often paths that could not be armed are tried again.
 const REARM_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Raw backend events held between the backend thread and the loop. Past
+/// this the events are dropped and the watched paths are rescanned instead.
+const EVENT_QUEUE: usize = 4096;
+
+/// Most directory entries one overflow rescan looks at.
+const RESCAN_ENTRY_LIMIT: usize = 50_000;
+
+/// What the bounded event queue could not take.
+#[derive(Debug, Default)]
+struct Overflow {
+    dropped: AtomicU64,
+    first_ms: AtomicI64,
+    wake: Notify,
+}
+
+impl Overflow {
+    /// Called from the backend thread for each event that did not fit.
+    fn record(&self, now: UnixMs) {
+        let _ = self
+            .first_ms
+            .compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+        self.dropped.fetch_add(1, Ordering::AcqRel);
+        self.wake.notify_one();
+    }
+
+    /// The number of events dropped and when the first was, once per
+    /// overflow; `None` when nothing was dropped since the last call.
+    fn take(&self) -> Option<(u64, UnixMs)> {
+        let dropped = self.dropped.swap(0, Ordering::AcqRel);
+        let first = self.first_ms.swap(0, Ordering::AcqRel);
+        (dropped > 0).then_some((dropped, first))
+    }
+}
+
+/// Hands a backend event to the loop, or counts it as dropped when the
+/// queue is full.
+fn forward(events: &mpsc::Sender<Event>, overflow: &Overflow, event: Event) {
+    if events.try_send(event).is_err() {
+        overflow.record(now_ms());
+    }
+}
 
 pub struct SystemFileWatcher {
     curated: Vec<WatchEntry>,
@@ -54,15 +98,16 @@ impl FileChangeSource for SystemFileWatcher {
         emitter: ChangeEmitter,
         mut shutdown: Shutdown,
     ) {
-        let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
-        let backend =
+        let (events_tx, mut events) = mpsc::channel::<Event>(EVENT_QUEUE);
+        let overflow = Arc::new(Overflow::default());
+        let backend = {
+            let overflow = Arc::clone(&overflow);
             notify::recommended_watcher(move |result: notify::Result<Event>| match result {
-                Ok(event) => {
-                    let _ = events_tx.send(event);
-                }
+                Ok(event) => forward(&events_tx, &overflow, event),
                 Err(error) => tracing::warn!(%error, "system file watcher backend error"),
-            });
-        let mut armed = match backend {
+            })
+        };
+        let armed = match backend {
             Ok(backend) => Armed::new(backend),
             Err(error) => {
                 tracing::warn!(%error, "system file watching is unavailable");
@@ -73,7 +118,10 @@ impl FileChangeSource for SystemFileWatcher {
 
         let style = PathStyle::native();
         let mut list = WatchList::new(self.curated.clone(), &settings.borrow_and_update(), style);
-        armed.sync(&list);
+        let Some(mut armed) = sync_blocking(armed, &list).await else {
+            shutdown.wait().await;
+            return;
+        };
         let mut debounce = PathDebouncer::new(self.window);
         let mut rearm = interval(self.rearm);
         rearm.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -96,17 +144,34 @@ impl FileChangeSource for SystemFileWatcher {
                         &settings.borrow_and_update(),
                         style,
                     );
-                    armed.sync(&list);
+                    armed = match sync_blocking(armed, &list).await {
+                        Some(armed) => armed,
+                        None => break,
+                    };
                 }
-                Some(event) = events.recv() => {
-                    let now = now_ms();
-                    for (path, change) in classify(&event) {
-                        if list.accepts(&path, change) {
-                            debounce.push(&path, change, now);
+                Some(event) = events.recv() => accept(&list, &mut debounce, &event),
+                () = overflow.wake.notified() => {
+                    while let Ok(event) = events.try_recv() {
+                        accept(&list, &mut debounce, &event);
+                    }
+                    if let Some((dropped, since)) = overflow.take() {
+                        tracing::warn!(dropped, "system file events overflowed, rescanning watched paths");
+                        let rescan_list = list.clone();
+                        let found = tokio::task::spawn_blocking(move || rescan(&rescan_list, since))
+                            .await
+                            .unwrap_or_default();
+                        let now = now_ms();
+                        for path in found {
+                            debounce.push(&path, FileChangeKind::Modified, now);
                         }
                     }
                 }
-                _ = rearm.tick() => armed.sync(&list),
+                _ = rearm.tick() => {
+                    armed = match sync_blocking(armed, &list).await {
+                        Some(armed) => armed,
+                        None => break,
+                    };
+                }
                 _ = async {
                     match ready_in {
                         Some(wait) => sleep(wait).await,
@@ -128,6 +193,85 @@ fn now_ms() -> UnixMs {
         .ok()
         .and_then(|elapsed| UnixMs::try_from(elapsed.as_millis()).ok())
         .unwrap_or_default()
+}
+
+fn accept(list: &WatchList, debounce: &mut PathDebouncer, event: &Event) {
+    let now = now_ms();
+    for (path, change) in classify(event) {
+        if list.accepts(&path, change) {
+            debounce.push(&path, change, now);
+        }
+    }
+}
+
+/// [`Armed::sync`] off the async loop: it checks and registers paths with
+/// blocking file system calls. `None` if the task died, which leaves nothing
+/// to watch with.
+async fn sync_blocking(armed: Armed, list: &WatchList) -> Option<Armed> {
+    let list = list.clone();
+    let synced = tokio::task::spawn_blocking(move || {
+        let mut armed = armed;
+        armed.sync(&list);
+        armed
+    })
+    .await;
+    match synced {
+        Ok(armed) => Some(armed),
+        Err(error) => {
+            tracing::warn!(%error, "system file watching stopped");
+            None
+        }
+    }
+}
+
+/// Files under the watched roots modified at or after `since_ms` that the
+/// list accepts, for when events were dropped and what changed is unknown.
+/// Removals cannot be seen this way. Links are not followed.
+fn rescan(list: &WatchList, since_ms: UnixMs) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut budget = RESCAN_ENTRY_LIMIT;
+    let mut stack: Vec<(PathBuf, bool)> = list
+        .registrations()
+        .wanted
+        .into_iter()
+        .map(|root| (root.path, root.recursive))
+        .collect();
+    while let Some((dir, recursive)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if budget == 0 {
+                tracing::warn!("overflow rescan stopped at its entry limit");
+                return found;
+            }
+            budget -= 1;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if recursive {
+                    stack.push((path, true));
+                }
+            } else if kind.is_file()
+                && modified_since(&path, since_ms)
+                && list.accepts(&path, FileChangeKind::Modified)
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn modified_since(path: &Path, since_ms: UnixMs) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|elapsed| UnixMs::try_from(elapsed.as_millis()).ok())
+        .is_some_and(|modified| modified >= since_ms)
 }
 
 /// The paths a backend event touched, with what happened to each. Reads
@@ -316,6 +460,57 @@ mod tests {
             let _ = self.task.await;
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_counts_the_dropped_events_once_and_wakes_the_loop() {
+        let (tx, mut rx) = mpsc::channel::<Event>(2);
+        let overflow = Overflow::default();
+        for _ in 0..5 {
+            forward(&tx, &overflow, Event::new(EventKind::Any));
+        }
+        timeout(Duration::from_millis(50), overflow.wake.notified())
+            .await
+            .expect("the loop is woken");
+        let (dropped, first) = overflow.take().expect("overflowed");
+        assert_eq!(dropped, 3);
+        assert!(first > 0);
+        assert_eq!(overflow.take(), None, "one rescan per overflow");
+        assert!(rx.try_recv().is_ok() && rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+
+        forward(&tx, &overflow, Event::new(EventKind::Any));
+        assert_eq!(overflow.take(), None, "a queue with room drops nothing");
+    }
+
+    #[test]
+    fn a_rescan_finds_only_accepted_files_modified_since_the_overflow() {
+        let root = std::env::temp_dir().join(format!("uplink-file-rescan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let old = root.join("old");
+        std::fs::write(&old, "x").unwrap();
+        let aged = SystemTime::now() - Duration::from_secs(3_600);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+        std::fs::write(nested.join("new"), "x").unwrap();
+        std::fs::write(root.join("new"), "x").unwrap();
+
+        let list = WatchList::new(
+            vec![WatchEntry::auto(&root)],
+            &SystemFileWatch::default(),
+            PathStyle::native(),
+        );
+        let since = now_ms() - 60_000;
+        let mut found = rescan(&list, since);
+        found.sort();
+        assert_eq!(found, vec![nested.join("new"), root.join("new")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn only(seen: &[(String, FileChangeKind)], name: &str) -> FileChangeKind {

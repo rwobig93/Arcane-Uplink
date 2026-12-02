@@ -68,3 +68,6 @@ https-checks = [
   "dep:webpki-roots",
   "dep:x509-parser",
 ]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -2,7 +2,7 @@
 //! machine, so a later inventory can be diffed against it across restarts.
 //! `class` and `details` are opaque to the store.
 
-use rusqlite::params;
+use rusqlite::{params, Transaction};
 
 use crate::error::StoreError;
 use crate::pool::ReaderPool;
@@ -69,27 +69,27 @@ impl DeviceBaselineRepo {
         }
         self.writer
             .submit_rows(sightings.len(), move |tx| {
-                let mut stmt = tx.prepare_cached(
-                    "INSERT INTO device_baseline
-                         (device_id, class, name, details, first_seen_unix_ms, last_seen_unix_ms, present)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1)
-                     ON CONFLICT(device_id) DO UPDATE SET
-                         class = excluded.class,
-                         name = excluded.name,
-                         details = excluded.details,
-                         last_seen_unix_ms = excluded.last_seen_unix_ms,
-                         present = 1",
-                )?;
-                for sighting in sightings {
-                    stmt.execute(params![
-                        sighting.device_id,
-                        sighting.class,
-                        sighting.name,
-                        sighting.details,
-                        sighting.seen_unix_ms
-                    ])?;
-                }
+                upsert_sightings(tx, sightings)?;
                 Ok(())
+            })
+            .await
+    }
+
+    /// One scan's result in a single transaction: records `sightings` as
+    /// present, then flags `absent_ids` as gone. Either both apply or, on
+    /// failure, neither does. Returns the number of rows flagged absent.
+    pub async fn apply_scan(
+        &self,
+        sightings: Vec<DeviceSighting>,
+        absent_ids: Vec<String>,
+    ) -> Result<usize, StoreError> {
+        if sightings.is_empty() && absent_ids.is_empty() {
+            return Ok(0);
+        }
+        self.writer
+            .submit_rows_returning(sightings.len() + absent_ids.len(), move |tx| {
+                upsert_sightings(tx, sightings)?;
+                flag_absent(tx, absent_ids)
             })
             .await
     }
@@ -102,16 +102,45 @@ impl DeviceBaselineRepo {
         }
         self.writer
             .submit_rows(device_ids.len(), move |tx| {
-                let mut stmt = tx.prepare_cached(
-                    "UPDATE device_baseline SET present = 0 WHERE device_id = ?1",
-                )?;
-                for device_id in device_ids {
-                    stmt.execute(params![device_id])?;
-                }
+                flag_absent(tx, device_ids)?;
                 Ok(())
             })
             .await
     }
+}
+
+fn upsert_sightings(tx: &Transaction<'_>, sightings: Vec<DeviceSighting>) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO device_baseline
+             (device_id, class, name, details, first_seen_unix_ms, last_seen_unix_ms, present)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1)
+         ON CONFLICT(device_id) DO UPDATE SET
+             class = excluded.class,
+             name = excluded.name,
+             details = excluded.details,
+             last_seen_unix_ms = excluded.last_seen_unix_ms,
+             present = 1",
+    )?;
+    for sighting in sightings {
+        stmt.execute(params![
+            sighting.device_id,
+            sighting.class,
+            sighting.name,
+            sighting.details,
+            sighting.seen_unix_ms
+        ])?;
+    }
+    Ok(())
+}
+
+fn flag_absent(tx: &Transaction<'_>, device_ids: Vec<String>) -> rusqlite::Result<usize> {
+    let mut stmt =
+        tx.prepare_cached("UPDATE device_baseline SET present = 0 WHERE device_id = ?1")?;
+    let mut flagged = 0;
+    for device_id in device_ids {
+        flagged += stmt.execute(params![device_id])?;
+    }
+    Ok(flagged)
 }
 
 #[cfg(test)]
@@ -180,5 +209,56 @@ mod tests {
         assert!(back[1].present);
         assert_eq!(back[1].first_seen_unix_ms, 100);
         assert_eq!(back[1].last_seen_unix_ms, 300);
+    }
+
+    #[tokio::test]
+    async fn apply_scan_records_sightings_and_absences_together() {
+        let store = open_test_store().await;
+        let repo = store.device_baseline();
+        repo.upsert_many(vec![sighting("usb:1", "Mouse", 100)])
+            .await
+            .expect("seed");
+
+        let flagged = repo
+            .apply_scan(
+                vec![sighting("usb:2", "Key", 200)],
+                vec!["usb:1".into(), "usb:missing".into()],
+            )
+            .await
+            .expect("apply");
+        assert_eq!(flagged, 1);
+
+        let rows = repo.load_all().expect("load");
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[0].present);
+        assert!(rows[1].present);
+    }
+
+    #[tokio::test]
+    async fn a_failed_apply_scan_leaves_the_previous_baseline() {
+        let store = open_test_store().await;
+        let repo = store.device_baseline();
+        repo.upsert_many(vec![sighting("usb:1", "Mouse", 100)])
+            .await
+            .expect("seed");
+        repo.writer
+            .submit(|tx| {
+                tx.execute_batch(
+                    "CREATE TRIGGER refuse_absent BEFORE UPDATE OF present ON device_baseline
+                     WHEN NEW.present = 0 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                )
+            })
+            .await
+            .expect("trigger");
+
+        let result = repo
+            .apply_scan(vec![sighting("usb:2", "Key", 200)], vec!["usb:1".into()])
+            .await;
+        assert!(result.is_err());
+
+        let rows = repo.load_all().expect("load");
+        assert_eq!(rows.len(), 1, "the new sighting was not kept");
+        assert_eq!(rows[0].device_id, "usb:1");
+        assert!(rows[0].present);
     }
 }

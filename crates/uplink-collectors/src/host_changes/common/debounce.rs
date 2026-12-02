@@ -1,5 +1,6 @@
-//! Suppresses devices that flap: a plug and unplug (or the reverse) inside
-//! the window cancels out and reports nothing.
+//! Holds changes for a window. [`KeyedDebouncer`] is the generic window;
+//! [`Debouncer`] suppresses devices that flap: a plug and unplug (or the
+//! reverse) inside the window cancels out and reports nothing.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -11,13 +12,85 @@ use super::diff::InventoryDiff;
 
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_secs(5);
 
+/// Holds one value per key for `window` from the key's first arrival. Time
+/// is passed in, never read, so behaviour is deterministic.
+#[derive(Debug)]
+pub struct KeyedDebouncer<V> {
+    window_ms: UnixMs,
+    pending: BTreeMap<String, Slot<V>>,
+}
+
+#[derive(Debug)]
+struct Slot<V> {
+    first_ms: UnixMs,
+    value: V,
+}
+
+impl<V> KeyedDebouncer<V> {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window_ms: UnixMs::try_from(window.as_millis()).unwrap_or(UnixMs::MAX),
+            pending: BTreeMap::new(),
+        }
+    }
+
+    /// Replaces what is held for `key` with `merge(held)`. A key with
+    /// nothing held starts its window at `now_ms`; a held one keeps its
+    /// window start. Returning `None` drops the key.
+    pub fn update(
+        &mut self,
+        key: String,
+        now_ms: UnixMs,
+        merge: impl FnOnce(Option<V>) -> Option<V>,
+    ) {
+        let (first_ms, held) = match self.pending.remove(&key) {
+            Some(slot) => (slot.first_ms, Some(slot.value)),
+            None => (now_ms, None),
+        };
+        if let Some(value) = merge(held) {
+            self.pending.insert(key, Slot { first_ms, value });
+        }
+    }
+
+    /// The values whose window has passed with the start of that window,
+    /// oldest first.
+    pub fn drain_ready(&mut self, now_ms: UnixMs) -> Vec<(UnixMs, V)> {
+        let ready: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, slot)| now_ms.saturating_sub(slot.first_ms) >= self.window_ms)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut held: Vec<Slot<V>> = ready
+            .into_iter()
+            .filter_map(|key| self.pending.remove(&key))
+            .collect();
+        held.sort_by_key(|slot| slot.first_ms);
+        held.into_iter()
+            .map(|slot| (slot.first_ms, slot.value))
+            .collect()
+    }
+
+    /// Milliseconds until the next held value is ready, `None` if nothing
+    /// is held.
+    pub fn next_ready_in(&self, now_ms: UnixMs) -> Option<UnixMs> {
+        self.pending
+            .values()
+            .map(|slot| (slot.first_ms + self.window_ms - now_ms).max(0))
+            .min()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
 /// The device-side view of a pending change: what the device was before the
 /// first change in the window and what it is after the latest.
 #[derive(Debug, Clone)]
 struct Pending {
     before: Option<DeviceInfo>,
     after: Option<DeviceInfo>,
-    first_ms: UnixMs,
     ts_unix_ms: UnixMs,
 }
 
@@ -44,18 +117,15 @@ impl Pending {
 }
 
 /// Holds device changes for `window` so flapping devices cancel out.
-/// Time is passed in, never read, so behaviour is deterministic.
 #[derive(Debug)]
 pub struct Debouncer {
-    window_ms: UnixMs,
-    pending: BTreeMap<String, Pending>,
+    held: KeyedDebouncer<Pending>,
 }
 
 impl Debouncer {
     pub fn new(window: Duration) -> Self {
         Self {
-            window_ms: UnixMs::try_from(window.as_millis()).unwrap_or(UnixMs::MAX),
-            pending: BTreeMap::new(),
+            held: KeyedDebouncer::new(window),
         }
     }
 
@@ -74,60 +144,41 @@ impl Debouncer {
             other @ HostChange::FileChanged { .. } => return Some(other),
         };
         let id = after.as_ref().or(before.as_ref())?.id.clone();
-        match self.pending.remove(&id) {
-            None => {
-                self.pending.insert(
-                    id,
-                    Pending {
-                        before,
-                        after,
-                        first_ms: now_ms,
-                        ts_unix_ms,
-                    },
-                );
-            }
+        self.held.update(id, now_ms, |held| match held {
+            None => Some(Pending {
+                before,
+                after,
+                ts_unix_ms,
+            }),
             Some(held) => {
                 let merged = Pending {
                     before: held.before,
                     after,
-                    first_ms: held.first_ms,
                     ts_unix_ms,
                 };
-                if merged.change().is_some() {
-                    self.pending.insert(id, merged);
-                }
+                merged.change().is_some().then_some(merged)
             }
-        }
+        });
         None
     }
 
     /// The held changes that have waited out the window, oldest first.
     pub fn drain_ready(&mut self, now_ms: UnixMs) -> Vec<HostChange> {
-        let ready: Vec<String> = self
-            .pending
-            .iter()
-            .filter(|(_, held)| now_ms.saturating_sub(held.first_ms) >= self.window_ms)
-            .map(|(id, _)| id.clone())
-            .collect();
-        let mut held: Vec<Pending> = ready
+        self.held
+            .drain_ready(now_ms)
             .into_iter()
-            .filter_map(|id| self.pending.remove(&id))
-            .collect();
-        held.sort_by_key(|held| held.first_ms);
-        held.iter().filter_map(Pending::change).collect()
+            .filter_map(|(_, held)| held.change())
+            .collect()
     }
 
     /// Milliseconds until the next held change is ready, `None` if nothing
     /// is held.
     pub fn next_ready_in(&self, now_ms: UnixMs) -> Option<UnixMs> {
-        self.pending
-            .values()
-            .map(|held| (held.first_ms + self.window_ms - now_ms).max(0))
-            .min()
+        self.held.next_ready_in(now_ms)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.held.is_empty()
     }
 }
 
@@ -152,6 +203,34 @@ mod tests {
 
     fn debouncer() -> Debouncer {
         Debouncer::new(DEFAULT_DEBOUNCE)
+    }
+
+    #[test]
+    fn a_keyed_window_starts_at_the_first_arrival_and_is_not_extended() {
+        let mut keyed = KeyedDebouncer::<u32>::new(Duration::from_secs(10));
+        keyed.update("a".into(), 1_000, |_| Some(1));
+        keyed.update("a".into(), 9_000, |held| held.map(|value| value + 1));
+        keyed.update("b".into(), 5_000, |_| Some(7));
+        assert_eq!(keyed.next_ready_in(2_000), Some(9_000));
+        assert!(keyed.drain_ready(10_999).is_empty());
+        assert_eq!(keyed.drain_ready(11_000), vec![(1_000, 2)]);
+        assert_eq!(keyed.next_ready_in(11_000), Some(4_000));
+        assert_eq!(keyed.drain_ready(15_000), vec![(5_000, 7)]);
+        assert!(keyed.is_empty());
+        assert_eq!(keyed.next_ready_in(15_000), None);
+    }
+
+    #[test]
+    fn a_keyed_merge_returning_nothing_drops_the_key() {
+        let mut keyed = KeyedDebouncer::<u32>::new(Duration::from_secs(10));
+        keyed.update("a".into(), 0, |_| Some(1));
+        keyed.update("a".into(), 1, |_| None);
+        assert!(keyed.is_empty());
+        keyed.update("a".into(), 20_000, |held| {
+            assert!(held.is_none(), "a dropped key starts afresh");
+            Some(2)
+        });
+        assert_eq!(keyed.drain_ready(30_000), vec![(20_000, 2)]);
     }
 
     #[test]

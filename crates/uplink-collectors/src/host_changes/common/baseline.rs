@@ -33,6 +33,20 @@ pub trait BaselineStore: Send + Sync {
 
     /// Flags these ids as no longer present.
     async fn mark_absent(&self, ids: &[String]) -> Result<(), PersistError>;
+
+    /// One scan's result: `devices` recorded as present and `absent` flagged
+    /// gone. Stores that can should apply both in one transaction so a
+    /// failure leaves the previous baseline; this default applies them in
+    /// turn.
+    async fn commit(
+        &self,
+        devices: &[DeviceInfo],
+        seen_unix_ms: i64,
+        absent: &[String],
+    ) -> Result<(), PersistError> {
+        self.upsert(devices, seen_unix_ms).await?;
+        self.mark_absent(absent).await
+    }
 }
 
 /// The in-memory baseline the diff reads, kept in step with the store.
