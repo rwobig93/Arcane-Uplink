@@ -87,6 +87,9 @@ pub enum Topic {
     UnreadCount,
 }
 
+/// Boxing `Appended` would change every construction and match site for a
+/// message that is allocated once per recorded event.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Appended(EventRecord),
@@ -312,6 +315,88 @@ pub struct EventRecord {
     pub source_ref: Option<SourceRef>,
     pub dedup_key: Option<String>,
     pub read: bool,
+    /// Structured troubleshooting facts, keyed by [`field`] constants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<EventField>,
+    /// Absolute local path of the file or directory the event concerns;
+    /// never a URL or UNC path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// One labelled fact on an event. Keys are the stable snake_case [`field`]
+/// constants; the UI maps them to labels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventField {
+    pub key: String,
+    pub value: String,
+}
+
+impl EventField {
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+}
+
+/// Limits on [`EventRecord::fields`] and [`EventRecord::path`], enforced
+/// where events are built.
+pub mod limits {
+    /// Most fields one event carries; extras are dropped.
+    pub const MAX_FIELDS: usize = 32;
+    /// Longest field key in bytes; longer keys are dropped with their field.
+    pub const MAX_FIELD_KEY_BYTES: usize = 48;
+    /// Longest field value in bytes; longer values are cut on a character
+    /// boundary and end in `...`.
+    pub const MAX_FIELD_VALUE_BYTES: usize = 2048;
+    /// Longest path in bytes; longer paths are dropped.
+    pub const MAX_PATH_BYTES: usize = 4096;
+}
+
+/// Stable [`EventField::key`] values shared by the agent adapters and the UI.
+pub mod field {
+    pub const EXE_PATH: &str = "exe_path";
+    pub const PID: &str = "pid";
+    pub const PARENT: &str = "parent";
+    pub const SERVICES: &str = "services";
+    pub const SYSTEMD_UNIT: &str = "systemd_unit";
+    pub const REMOTE_IP: &str = "remote_ip";
+    pub const REMOTE_PORT: &str = "remote_port";
+    pub const REMOTE_HOST: &str = "remote_host";
+    pub const HOST_SOURCE: &str = "host_source";
+    pub const COUNTRY: &str = "country";
+    pub const ASN: &str = "asn";
+    pub const TRANSPORT: &str = "transport";
+    pub const APP_ID: &str = "app_id";
+    pub const PACKAGE_VERSION: &str = "package_version";
+    pub const FROM_VERSION: &str = "from_version";
+    pub const PUBLISHER: &str = "publisher";
+    pub const INSTALL_LOCATION: &str = "install_location";
+    pub const PACKAGE_SOURCE: &str = "package_source";
+    pub const SCOPE: &str = "scope";
+    pub const SIZE_BYTES: &str = "size_bytes";
+    pub const ARCH: &str = "arch";
+    pub const UNINSTALL_STRING: &str = "uninstall_string";
+    pub const REPOSITORY: &str = "repository";
+    pub const DETECTED_BY: &str = "detected_by";
+    pub const FAILURE_REASON: &str = "failure_reason";
+    pub const TARGET: &str = "target";
+    pub const CONSECUTIVE_FAILURES: &str = "consecutive_failures";
+    pub const BLAMED_HOP: &str = "blamed_hop";
+    pub const SEVERITY: &str = "severity";
+    pub const STATE: &str = "state";
+    pub const DEVICE_CLASS: &str = "device_class";
+    pub const DEVICE_ID: &str = "device_id";
+    pub const FILE_PATH: &str = "file_path";
+    pub const CHANGE: &str = "change";
+    pub const RELEASE_URL: &str = "release_url";
+    pub const PUB_DATE: &str = "pub_date";
+    pub const ASSET: &str = "asset";
+    pub const THRESHOLD_MBPS: &str = "threshold_mbps";
+    pub const OBSERVED_MBPS: &str = "observed_mbps";
+    pub const DIRECTION: &str = "direction";
 }
 
 /// The feature entity an event points at, so the UI can open it.
@@ -589,7 +674,28 @@ mod tests {
             }),
             dedup_key: Some("install:msi:abc:1.0".into()),
             read: false,
+            fields: vec![EventField::new(field::PUBLISHER, "Contoso")],
+            path: Some("C:\\Program Files\\Test App".into()),
         }
+    }
+
+    #[test]
+    fn detail_fields_and_path_round_trip_and_old_payloads_decode_with_defaults() {
+        assert_round_trip(&record(1, EventKind::InstallAdded));
+
+        let plain = EventRecord {
+            fields: Vec::new(),
+            path: None,
+            ..record(2, EventKind::InstallAdded)
+        };
+        assert_round_trip(&plain);
+        let bytes = rmp_serde::to_vec_named(&plain).expect("encode");
+        assert!(
+            !bytes.windows(6).any(|w| w == b"fields") && !bytes.windows(4).any(|w| w == b"path"),
+            "empty detail fields are not written"
+        );
+        let back: EventRecord = rmp_serde::from_slice(&bytes).expect("decode without the new keys");
+        assert!(back.fields.is_empty() && back.path.is_none());
     }
 
     fn every_kind() -> Vec<EventKind> {

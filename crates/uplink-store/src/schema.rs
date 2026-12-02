@@ -32,6 +32,7 @@ fn migrations() -> &'static Migrations<'static> {
                 "../migrations/0007_installs_last_updated_index.sql"
             )),
             M::up(include_str!("../migrations/0008_events.sql")),
+            M::up(include_str!("../migrations/0009_event_details.sql")),
         ])
     })
 }
@@ -701,6 +702,8 @@ mod tests {
                 details: None,
                 source_ref: None,
                 dedup_key: None,
+                fields: Vec::new(),
+                path: None,
             })
             .await
             .expect("insert event");
@@ -731,7 +734,79 @@ mod tests {
             .reader_for_test()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
+    }
+
+    /// A database at 0008 with an existing event row upgrades to 0009: the old
+    /// row reads with no fields or path and new rows store both.
+    #[tokio::test]
+    async fn upgrading_a_0008_database_adds_event_detail_columns() {
+        use crate::query::TimeRange;
+        use crate::repos::events::{EventCriticality, EventFilter, NewEvent};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        {
+            let mut conn = Connection::open(&db_path).expect("open fresh db");
+            apply_common_pragmas(&conn).expect("pragmas");
+            Migrations::new(vec![
+                M::up(include_str!("../migrations/0001_init.sql")),
+                M::up(include_str!(
+                    "../migrations/0002_actions_log_rule_outcome.sql"
+                )),
+                M::up(include_str!("../migrations/0003_pillar_repositories.sql")),
+                M::up(include_str!(
+                    "../migrations/0004_series_metadata_null_identity.sql"
+                )),
+                M::up(include_str!("../migrations/0005_phase3_backend_gaps.sql")),
+                M::up(include_str!("../migrations/0006_geo_asn_last_rtt.sql")),
+                M::up(include_str!(
+                    "../migrations/0007_installs_last_updated_index.sql"
+                )),
+                M::up(include_str!("../migrations/0008_events.sql")),
+            ])
+            .to_latest(&mut conn)
+            .expect("apply 0001..0008 only");
+            conn.execute(
+                "INSERT INTO events (ts_unix_ms, kind, criticality, title, summary)
+                 VALUES (1, 'device_added', 1, 'Device added', 'USB mouse')",
+                [],
+            )
+            .expect("insert 0008-shaped row");
+        }
+
+        let store = crate::test_support::open_test_store_at(&db_path).await;
+        let events = store.events();
+        let new_id = events
+            .insert(NewEvent {
+                ts_unix_ms: 2,
+                kind: "device_added".into(),
+                criticality: EventCriticality::Event,
+                title: "Device added".into(),
+                summary: "USB keyboard".into(),
+                details: None,
+                source_ref: None,
+                dedup_key: None,
+                fields: vec![("device_id".into(), "usb:2".into())],
+                path: Some("/dev/input/event3".into()),
+            })
+            .await
+            .expect("insert event");
+        let rows = events
+            .list(
+                "unix:1000",
+                &EventFilter::new(TimeRange::from_unix_ms(0, 10), 10),
+            )
+            .expect("list");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, new_id);
+        assert_eq!(
+            rows[0].fields,
+            vec![("device_id".to_string(), "usb:2".to_string())]
+        );
+        assert_eq!(rows[0].path.as_deref(), Some("/dev/input/event3"));
+        assert!(rows[1].fields.is_empty());
+        assert_eq!(rows[1].path, None);
     }
 
     #[test]

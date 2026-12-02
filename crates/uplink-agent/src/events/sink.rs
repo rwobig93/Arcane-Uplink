@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
-use uplink_proto::events::{EventKind, SourceRef};
+use uplink_proto::events::{limits, EventField, EventKind, SourceRef};
 use uplink_proto::query::UnixMs;
 
 /// Default queue depth between sources and the hub.
@@ -23,6 +23,11 @@ pub struct EventDraft {
     pub source_ref: Option<SourceRef>,
     /// Repeats with the same key inside the hub's dedup window are dropped.
     pub dedup_key: Option<String>,
+    /// Structured facts; filled through [`EventDraft::with_field`], which
+    /// enforces the [`limits`].
+    pub fields: Vec<EventField>,
+    /// Absolute local path the event concerns; see [`EventDraft::with_path`].
+    pub path: Option<String>,
 }
 
 impl EventDraft {
@@ -40,7 +45,58 @@ impl EventDraft {
             details: None,
             source_ref: None,
             dedup_key: None,
+            fields: Vec::new(),
+            path: None,
         }
+    }
+
+    /// Adds one field. Empty values, keys that are empty or longer than
+    /// [`limits::MAX_FIELD_KEY_BYTES`], and fields past
+    /// [`limits::MAX_FIELDS`] are skipped; values over
+    /// [`limits::MAX_FIELD_VALUE_BYTES`] are cut on a character boundary and
+    /// end in `...`.
+    pub fn with_field(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let key = key.into();
+        let mut value = value.into();
+        if value.is_empty()
+            || key.is_empty()
+            || key.len() > limits::MAX_FIELD_KEY_BYTES
+            || self.fields.len() >= limits::MAX_FIELDS
+        {
+            return self;
+        }
+        if value.len() > limits::MAX_FIELD_VALUE_BYTES {
+            const ELLIPSIS: &str = "...";
+            let mut end = limits::MAX_FIELD_VALUE_BYTES - ELLIPSIS.len();
+            while !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            value.truncate(end);
+            value.push_str(ELLIPSIS);
+        }
+        self.fields.push(EventField { key, value });
+        self
+    }
+
+    /// [`Self::with_field`] for each pair.
+    pub fn with_fields<K, V>(self, fields: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        fields
+            .into_iter()
+            .fold(self, |draft, (key, value)| draft.with_field(key, value))
+    }
+
+    /// Sets the local path. Empty paths and paths longer than
+    /// [`limits::MAX_PATH_BYTES`] are ignored.
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        let path = path.into();
+        if !path.is_empty() && path.len() <= limits::MAX_PATH_BYTES {
+            self.path = Some(path);
+        }
+        self
     }
 
     pub fn with_details(mut self, details: impl Into<String>) -> Self {
@@ -154,5 +210,53 @@ mod tests {
         assert_eq!(draft.details.as_deref(), Some("vid 046d"));
         assert_eq!(draft.dedup_key.as_deref(), Some("device:usb:1"));
         assert!(draft.source_ref.is_some());
+    }
+
+    #[test]
+    fn fields_skip_empty_values_and_cap_the_count() {
+        let filtered = draft()
+            .with_field("exe_path", "")
+            .with_field("", "x")
+            .with_field("k".repeat(limits::MAX_FIELD_KEY_BYTES + 1), "x")
+            .with_field("pid", "42");
+        assert_eq!(filtered.fields, vec![EventField::new("pid", "42")]);
+
+        let many = draft().with_fields((0..40).map(|i| (format!("k{i}"), "v")));
+        assert_eq!(many.fields.len(), limits::MAX_FIELDS);
+        assert_eq!(many.fields[0].key, "k0");
+    }
+
+    #[test]
+    fn long_values_are_cut_on_a_char_boundary_with_an_ellipsis() {
+        let value = "é".repeat(limits::MAX_FIELD_VALUE_BYTES);
+        let draft = draft().with_field("x", value);
+        let stored = &draft.fields[0].value;
+        assert!(stored.len() <= limits::MAX_FIELD_VALUE_BYTES);
+        assert!(stored.ends_with("..."));
+        assert!(stored.starts_with('é'));
+
+        let exact = "a".repeat(limits::MAX_FIELD_VALUE_BYTES);
+        assert_eq!(
+            draft_with(&exact).fields[0].value,
+            exact,
+            "a value at the limit is kept whole"
+        );
+    }
+
+    fn draft_with(value: &str) -> EventDraft {
+        draft().with_field("x", value)
+    }
+
+    #[test]
+    fn path_is_kept_unless_empty_or_too_long() {
+        assert_eq!(
+            draft().with_path("/opt/app").path.as_deref(),
+            Some("/opt/app")
+        );
+        assert!(draft().with_path("").path.is_none());
+        assert!(draft()
+            .with_path("p".repeat(limits::MAX_PATH_BYTES + 1))
+            .path
+            .is_none());
     }
 }

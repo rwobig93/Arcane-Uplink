@@ -142,6 +142,8 @@ mod tests {
             source_ref: None,
             dedup_key: None,
             read: false,
+            fields: Vec::new(),
+            path: None,
         };
         json!({"kind": "event", "data": Event::Appended(record)})
     }

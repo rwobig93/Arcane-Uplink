@@ -318,6 +318,8 @@ mod tests {
             source_ref: None,
             dedup_key: None,
             read,
+            fields: Vec::new(),
+            path: None,
         }
     }
 

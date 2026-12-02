@@ -350,6 +350,8 @@ mod tests {
                     details: None,
                     source_ref: None,
                     dedup_key: None,
+                    fields: Vec::new(),
+                    path: None,
                 })
                 .await
                 .expect("insert");

@@ -7,11 +7,13 @@
 //! or higher), its id is above the user's watermark, and the user has no
 //! single read for it.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
 use crate::pool::ReaderPool;
@@ -52,6 +54,16 @@ pub struct NewEvent {
     pub details: Option<String>,
     pub source_ref: Option<String>,
     pub dedup_key: Option<String>,
+    /// `(key, value)` pairs, stored as a JSON array.
+    pub fields: Vec<(String, String)>,
+    pub path: Option<String>,
+}
+
+/// JSON shape of one stored field.
+#[derive(Serialize, Deserialize)]
+struct StoredField {
+    key: String,
+    value: String,
 }
 
 /// A stored event with `read` resolved for one user.
@@ -67,6 +79,8 @@ pub struct EventRow {
     pub source_ref: Option<String>,
     pub dedup_key: Option<String>,
     pub read: bool,
+    pub fields: Vec<(String, String)>,
+    pub path: Option<String>,
 }
 
 /// [`EventsRepo::list`] filter. Empty `kinds` means every kind.
@@ -104,7 +118,10 @@ pub struct EventsPruneStats {
 }
 
 const EVENT_COLUMNS: &str =
-    "e.id, e.ts_unix_ms, e.kind, e.criticality, e.title, e.summary, e.details, e.source_ref, e.dedup_key";
+    "e.id, e.ts_unix_ms, e.kind, e.criticality, e.title, e.summary, e.details, e.source_ref, e.dedup_key, e.fields, e.path";
+
+/// Column index of the computed `read` value that follows [`EVENT_COLUMNS`].
+const READ_COLUMN: usize = 11;
 
 /// SQL for "the user bound to `?1` has a single read for `e`".
 const HAS_SINGLE_READ: &str =
@@ -188,8 +205,8 @@ impl EventsRepo {
 
     fn insert_row(tx: &Transaction<'_>, event: &NewEvent) -> rusqlite::Result<i64> {
         tx.execute(
-            "INSERT INTO events (ts_unix_ms, kind, criticality, title, summary, details, source_ref, dedup_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO events (ts_unix_ms, kind, criticality, title, summary, details, source_ref, dedup_key, fields, path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 event.ts_unix_ms,
                 event.kind,
@@ -198,26 +215,52 @@ impl EventsRepo {
                 event.summary,
                 event.details,
                 event.source_ref,
-                event.dedup_key
+                event.dedup_key,
+                Self::encode_fields(&event.fields),
+                event.path
             ],
         )?;
         Ok(tx.last_insert_rowid())
+    }
+
+    /// `None` for no fields so plain events keep a NULL column.
+    fn encode_fields(fields: &[(String, String)]) -> Option<String> {
+        if fields.is_empty() {
+            return None;
+        }
+        let stored: Vec<StoredField> = fields
+            .iter()
+            .map(|(key, value)| StoredField {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        serde_json::to_string(&stored).ok()
     }
 
     /// One event with `read` resolved for `user_key`.
     pub fn get(&self, user_key: &str, id: i64) -> Result<Option<EventRow>, StoreError> {
         let conn = self.pool.get()?;
         let watermark = Self::watermark_on(&conn, user_key)?;
-        conn.query_row(
-            &format!(
-                "SELECT {EVENT_COLUMNS}, (e.criticality < 1 OR e.id <= ?2 OR {HAS_SINGLE_READ})
-                 FROM events e WHERE e.id = ?3"
-            ),
-            params![user_key, watermark, id],
-            Self::from_row,
-        )
-        .optional()
-        .map_err(StoreError::from)
+        let bad_fields = Cell::new(false);
+        let row = conn
+            .query_row(
+                &format!(
+                    "SELECT {EVENT_COLUMNS}, (e.criticality < 1 OR e.id <= ?2 OR {HAS_SINGLE_READ})
+                     FROM events e WHERE e.id = ?3"
+                ),
+                params![user_key, watermark, id],
+                |row| Self::from_row(row, &bad_fields),
+            )
+            .optional()?;
+        Self::warn_bad_fields(&bad_fields);
+        Ok(row)
+    }
+
+    fn warn_bad_fields(bad_fields: &Cell<bool>) {
+        if bad_fields.get() {
+            tracing::warn!("event rows with unreadable detail fields were read as having none");
+        }
     }
 
     /// Events matching `filter`, newest (highest id) first, with `read`
@@ -260,10 +303,14 @@ impl EventsRepo {
         args.push(Value::Integer(i64::from(filter.limit)));
         sql.push_str(&format!(" ORDER BY e.id DESC LIMIT ?{}", args.len()));
 
+        let bad_fields = Cell::new(false);
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params_from_iter(args), Self::from_row)?
+            .query_map(params_from_iter(args), |row| {
+                Self::from_row(row, &bad_fields)
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        Self::warn_bad_fields(&bad_fields);
         Ok(rows)
     }
 
@@ -453,7 +500,22 @@ impl EventsRepo {
         })
     }
 
-    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
+    /// Maps one row; sets `bad_fields` when its `fields` JSON is unreadable
+    /// (the row then reads with no fields) so the caller can warn once.
+    fn from_row(row: &rusqlite::Row<'_>, bad_fields: &Cell<bool>) -> rusqlite::Result<EventRow> {
+        let fields = match row.get::<_, Option<String>>(9)? {
+            None => Vec::new(),
+            Some(text) => match serde_json::from_str::<Vec<StoredField>>(&text) {
+                Ok(stored) => stored
+                    .into_iter()
+                    .map(|field| (field.key, field.value))
+                    .collect(),
+                Err(_) => {
+                    bad_fields.set(true);
+                    Vec::new()
+                }
+            },
+        };
         Ok(EventRow {
             id: row.get(0)?,
             ts_unix_ms: row.get(1)?,
@@ -464,7 +526,9 @@ impl EventsRepo {
             details: row.get(6)?,
             source_ref: row.get(7)?,
             dedup_key: row.get(8)?,
-            read: row.get(9)?,
+            read: row.get(READ_COLUMN)?,
+            fields,
+            path: row.get(10)?,
         })
     }
 }
@@ -487,7 +551,46 @@ mod tests {
             details: None,
             source_ref: Some(r#"{"InstallPackage":{"key":"msi:abc"}}"#.into()),
             dedup_key: None,
+            fields: Vec::new(),
+            path: None,
         }
+    }
+
+    #[tokio::test]
+    async fn fields_and_path_round_trip_and_bad_json_reads_as_empty() {
+        let store = open_test_store().await;
+        let repo = store.events();
+        let mut detailed = event(1, EventCriticality::Event);
+        detailed.fields = vec![
+            ("exe_path".into(), "C:\\app.exe".into()),
+            ("pid".into(), "42".into()),
+        ];
+        detailed.path = Some("C:\\Program Files\\App".into());
+        let ids = insert_all(&repo, vec![detailed.clone(), event(2, EventCriticality::Event)]).await;
+        let corrupt = ids[1];
+        repo.writer
+            .submit(move |tx| {
+                tx.execute(
+                    "UPDATE events SET fields = 'not json' WHERE id = ?1",
+                    [corrupt],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("corrupt");
+
+        let rows = repo.list(ALICE, &all()).expect("list");
+        assert!(rows[0].fields.is_empty(), "unparsable JSON reads as empty");
+        assert_eq!(rows[1].fields, detailed.fields);
+        assert_eq!(rows[1].path, detailed.path);
+        assert_eq!(
+            repo.get(ALICE, ids[1]).expect("get").expect("row").fields,
+            Vec::new()
+        );
+        assert_eq!(
+            repo.get(ALICE, ids[0]).expect("get").expect("row").fields,
+            detailed.fields
+        );
     }
 
     fn all() -> EventFilter {
@@ -532,6 +635,8 @@ mod tests {
                 source_ref: first.source_ref,
                 dedup_key: first.dedup_key,
                 read: false,
+                fields: first.fields,
+                path: first.path,
             }
         );
         assert!(rows[0].read, "Log rows are always read");

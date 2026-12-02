@@ -23,8 +23,8 @@ use uplink_collectors::error::PersistError;
 use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::events::{
-    Criticality, EventKind, EventListQuery, EventRecord, EventSettings, SourceRef, SystemFileWatch,
-    PILLAR,
+    Criticality, EventField, EventKind, EventListQuery, EventRecord, EventSettings, SourceRef,
+    SystemFileWatch, PILLAR,
 };
 use uplink_store::repos::events::{EventCriticality, EventFilter, EventRow, EventsRepo, NewEvent};
 use uplink_store::{StoreError, TimeRange};
@@ -346,6 +346,12 @@ impl EventCodec {
                 .as_ref()
                 .and_then(|source| serde_json::to_string(source).ok()),
             dedup_key: draft.dedup_key.clone(),
+            fields: draft
+                .fields
+                .iter()
+                .map(|field| (field.key.clone(), field.value.clone()))
+                .collect(),
+            path: draft.path.clone(),
         }
     }
 
@@ -363,6 +369,8 @@ impl EventCodec {
             source_ref: draft.source_ref,
             dedup_key: draft.dedup_key,
             read: !criticality.tracks_read_state(),
+            fields: draft.fields,
+            path: draft.path,
         }
     }
 
@@ -385,6 +393,12 @@ impl EventCodec {
             source_ref,
             dedup_key: row.dedup_key,
             read: row.read,
+            fields: row
+                .fields
+                .into_iter()
+                .map(|(key, value)| EventField { key, value })
+                .collect(),
+            path: row.path,
         }
     }
 }
@@ -502,6 +516,30 @@ mod tests {
         );
         let listed = fixture.hub.list(&alice, &everything()).expect("list");
         assert!(listed[0].read);
+    }
+
+    #[tokio::test]
+    async fn fields_and_path_survive_storage() {
+        let fixture = Fixture::open().await;
+        let appended = fixture
+            .hub
+            .record(
+                draft(EventKind::InstallAdded)
+                    .with_field("publisher", "Contoso")
+                    .with_path("/opt/contoso"),
+            )
+            .await
+            .expect("stored");
+        let listed = fixture
+            .hub
+            .list(&user("unix:1"), &everything())
+            .expect("list");
+        assert_eq!(listed[0].fields, appended.fields);
+        assert_eq!(
+            listed[0].fields,
+            vec![EventField::new("publisher", "Contoso")]
+        );
+        assert_eq!(listed[0].path.as_deref(), Some("/opt/contoso"));
     }
 
     #[tokio::test]
