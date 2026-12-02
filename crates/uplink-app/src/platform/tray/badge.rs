@@ -485,11 +485,20 @@ mod tests {
             for count in 1..=12 {
                 let label = badge_label(count).expect("label");
                 let m = Metrics::for_size(size, label);
-                assert!(m.badge_w <= size && m.badge_h <= size, "size {size} {label}");
+                assert!(
+                    m.badge_w <= size && m.badge_h <= size,
+                    "size {size} {label}"
+                );
                 let (bx, by, bw, bh) = badge_bounds(size, label);
                 assert_eq!((bx + bw, by + bh), (size, size));
-                assert!(m.text_w + 2 * m.ring <= bw, "text overflows at {size} {label}");
-                assert!(m.text_h + 2 * m.ring <= bh, "text overflows at {size} {label}");
+                assert!(
+                    m.text_w + 2 * m.ring <= bw,
+                    "text overflows at {size} {label}"
+                );
+                assert!(
+                    m.text_h + 2 * m.ring <= bh,
+                    "text overflows at {size} {label}"
+                );
             }
         }
     }
@@ -556,7 +565,10 @@ mod tests {
             let band = cell + GAP * ZOOM;
             let sheet_h = band * 2;
             let mut sheet = vec![0u8; (sheet_w * sheet_h * 4) as usize];
-            for (row, bg) in [[0x20u8, 0x20, 0x20], [0xE8, 0xE8, 0xE8]].iter().enumerate() {
+            for (row, bg) in [[0x20u8, 0x20, 0x20], [0xE8, 0xE8, 0xE8]]
+                .iter()
+                .enumerate()
+            {
                 for y in row as u32 * band..(row as u32 + 1) * band {
                     for x in 0..sheet_w {
                         let d = ((y * sheet_w + x) * 4) as usize;
@@ -577,8 +589,8 @@ mod tests {
                             let a = f32::from(img.pixels[s + 3]) / 255.0;
                             let d = (((oy + y) * sheet_w + ox + x) * 4) as usize;
                             for c in 0..3 {
-                                let v = f32::from(img.pixels[s + c]) * a
-                                    + f32::from(bg[c]) * (1.0 - a);
+                                let v =
+                                    f32::from(img.pixels[s + c]) * a + f32::from(bg[c]) * (1.0 - a);
                                 sheet[d + c] = v.round() as u8;
                             }
                             sheet[d + 3] = 255;
@@ -586,8 +598,8 @@ mod tests {
                     }
                 }
             }
-            let file = std::fs::File::create(dir.join(format!("badge-{size}.png")))
-                .expect("create png");
+            let file =
+                std::fs::File::create(dir.join(format!("badge-{size}.png"))).expect("create png");
             let mut enc = png::Encoder::new(std::io::BufWriter::new(file), sheet_w, sheet_h);
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);

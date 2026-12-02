@@ -566,7 +566,11 @@ mod tests {
             ("pid".into(), "42".into()),
         ];
         detailed.path = Some("C:\\Program Files\\App".into());
-        let ids = insert_all(&repo, vec![detailed.clone(), event(2, EventCriticality::Event)]).await;
+        let ids = insert_all(
+            &repo,
+            vec![detailed.clone(), event(2, EventCriticality::Event)],
+        )
+        .await;
         let corrupt = ids[1];
         repo.writer
             .submit(move |tx| {
