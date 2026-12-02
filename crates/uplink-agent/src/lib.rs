@@ -30,6 +30,7 @@ pub mod dispatch;
 pub mod elevation;
 pub mod events;
 pub mod host;
+pub mod http_clients;
 pub mod local_api;
 pub mod local_clock;
 pub mod logging;

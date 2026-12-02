@@ -112,7 +112,7 @@ impl Harness {
             settings: Arc::new(MemorySettingsStore::default()),
             fetcher: manifest.clone(),
             endpoints: ReleaseEndpoints::production(),
-            downloader: Arc::new(PackageDownloader::new(Arc::new(verifier), true).unwrap()),
+            downloader: Arc::new(PackageDownloader::new(Arc::new(verifier), true)),
             installer,
             clock: Arc::new(SystemWallClock),
             local_clock: Arc::new(LocalClock::utc()),

@@ -42,6 +42,7 @@ use crate::events::adapters_updates::AgentVersionEvents;
 use crate::events::sink::DEFAULT_EVENT_QUEUE;
 use crate::events::{EventSink, EventsHub, EventsHubDeps, EventsService};
 use crate::host::{AgentHostBuilder, RunningAgent};
+use crate::http_clients::HttpClients;
 use crate::local_api::control::LocalApiControl;
 use crate::updates::{UpdatesDeps, UpdatesHub, UpdatesService};
 use enrich::EnrichmentAdapter;
@@ -118,13 +119,15 @@ impl Runtime {
         .context("loading event settings")?;
         let (fan_in, alerts) = AlertFanIn::new(hub.clone(), mode, self.config.alert_queue_capacity);
         let fan_in = fan_in.with_events(events.clone());
+        let https = HttpClients::system();
         let updates = UpdatesHub::load(
-            UpdatesDeps::production(self.settings.clone(), self.clock.clone())
+            UpdatesDeps::production(self.settings.clone(), self.clock.clone(), &https)
                 .context("wiring the updater")?,
         )
         .await;
         let builder = builder
             .privilege_mode(mode)
+            .collector(https.health_collector(mode))
             .collector(Arc::new(fan_in))
             .pillar(AlertsService::new(hub))
             .pillar(EventsService::new(events_hub.clone()))

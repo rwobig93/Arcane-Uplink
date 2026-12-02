@@ -16,6 +16,7 @@ use uplink_proto::query::UnixMs;
 use uplink_proto::updates::{ReleaseAsset, ReleaseInfo};
 
 use super::verify::ExpectedPackage;
+use crate::http_clients::{HttpClients, LazyClient, TLS_FIX};
 
 /// `latest.json` of the newest GitLab release.
 pub const MANIFEST_URL: &str = "https://gitlab.wobig.tech/applications/arcane-uplink/-/releases/permalink/latest/downloads/latest.json";
@@ -53,6 +54,8 @@ pub fn asset_file_name(platform_key: &str, version: &semver::Version) -> Option<
 pub enum CheckError {
     #[error("release server unreachable: {0}")]
     Unreachable(String),
+    #[error("Update checks need the system certificate store. {TLS_FIX}")]
+    TlsUnavailable,
     #[error("release manifest request timed out")]
     TimedOut,
     #[error("release manifest unavailable (HTTP {0})")]
@@ -110,33 +113,41 @@ pub trait ManifestFetcher: Send + Sync + 'static {
 
 /// rustls `reqwest` fetch with a total timeout and a body cap.
 pub struct HttpManifestFetcher {
-    client: reqwest::Client,
+    client: LazyClient,
     url: String,
     max_bytes: usize,
 }
 
 impl HttpManifestFetcher {
-    pub fn new(endpoints: &ReleaseEndpoints) -> Result<Self, CheckError> {
-        Self::with_limits(endpoints, FETCH_TIMEOUT, MAX_MANIFEST_BYTES)
+    pub fn new(endpoints: &ReleaseEndpoints) -> Self {
+        Self::with_clients(endpoints, &HttpClients::system())
     }
 
+    pub fn with_clients(endpoints: &ReleaseEndpoints, clients: &HttpClients) -> Self {
+        Self::with_limits(endpoints, clients, FETCH_TIMEOUT, MAX_MANIFEST_BYTES)
+    }
+
+    /// The client is built on the first fetch, so a missing certificate store
+    /// surfaces as [`CheckError::TlsUnavailable`] instead of failing startup.
     pub fn with_limits(
         endpoints: &ReleaseEndpoints,
+        clients: &HttpClients,
         timeout: Duration,
         max_bytes: usize,
-    ) -> Result<Self, CheckError> {
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .https_only(endpoints.require_https)
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .user_agent(concat!("arcane-uplink-agent/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|err| CheckError::Unreachable(err.without_url().to_string()))?;
-        Ok(Self {
+    ) -> Self {
+        let require_https = endpoints.require_https;
+        let client = clients.lazy(move |builder| {
+            builder
+                .timeout(timeout)
+                .https_only(require_https)
+                .redirect(reqwest::redirect::Policy::limited(5))
+                .user_agent(concat!("arcane-uplink-agent/", env!("CARGO_PKG_VERSION")))
+        });
+        Self {
             client,
             url: endpoints.manifest_url.clone(),
             max_bytes,
-        })
+        }
     }
 
     fn transport(err: reqwest::Error) -> CheckError {
@@ -153,6 +164,8 @@ impl ManifestFetcher for HttpManifestFetcher {
     async fn fetch(&self) -> Result<Vec<u8>, CheckError> {
         let mut response = self
             .client
+            .get()
+            .map_err(|_| CheckError::TlsUnavailable)?
             .get(&self.url)
             .send()
             .await
@@ -547,8 +560,12 @@ mod tests {
             .mount(&server)
             .await;
         let endpoints = ReleaseEndpoints::custom(&server.uri());
-        let fetcher =
-            HttpManifestFetcher::with_limits(&endpoints, Duration::from_millis(300), 1024).unwrap();
+        let fetcher = HttpManifestFetcher::with_limits(
+            &endpoints,
+            &HttpClients::system(),
+            Duration::from_millis(300),
+            1024,
+        );
         (server, fetcher)
     }
 
@@ -611,16 +628,24 @@ mod tests {
             let _ = socket.shutdown().await;
         });
         let endpoints = ReleaseEndpoints::custom(&format!("http://{addr}"));
-        let fetcher =
-            HttpManifestFetcher::with_limits(&endpoints, Duration::from_secs(5), 1024).unwrap();
+        let fetcher = HttpManifestFetcher::with_limits(
+            &endpoints,
+            &HttpClients::system(),
+            Duration::from_secs(5),
+            1024,
+        );
         assert_eq!(fetcher.fetch().await, Err(CheckError::TooLarge));
     }
 
     #[tokio::test]
     async fn http_unreachable_is_an_error() {
         let endpoints = ReleaseEndpoints::custom("http://127.0.0.1:9");
-        let fetcher =
-            HttpManifestFetcher::with_limits(&endpoints, Duration::from_millis(500), 1024).unwrap();
+        let fetcher = HttpManifestFetcher::with_limits(
+            &endpoints,
+            &HttpClients::system(),
+            Duration::from_millis(500),
+            1024,
+        );
         assert!(matches!(
             fetcher.fetch().await,
             Err(CheckError::Unreachable(_) | CheckError::TimedOut)
@@ -634,7 +659,7 @@ mod tests {
             require_https: true,
             ..ReleaseEndpoints::custom(&server.uri())
         };
-        let fetcher = HttpManifestFetcher::new(&endpoints).unwrap();
+        let fetcher = HttpManifestFetcher::new(&endpoints);
         assert!(matches!(
             fetcher.fetch().await,
             Err(CheckError::Unreachable(_))

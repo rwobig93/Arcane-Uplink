@@ -51,6 +51,11 @@ pub enum NotifierError {
     /// SSRF oracle (finding F2).
     #[error("remote endpoint returned HTTP {status}")]
     RemoteRejected { status: u16 },
+    #[error(
+        "Notifications over HTTPS need the system certificate store. {}",
+        crate::http_clients::TLS_FIX
+    )]
+    TlsUnavailable,
     #[error("refused to send: {0}")]
     Destination(#[from] GuardError),
 }

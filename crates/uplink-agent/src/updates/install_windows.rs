@@ -770,7 +770,7 @@ mod tests {
             .mount(&server)
             .await;
         let verifier = UpdateVerifier::from_public_key_file(fixtures::PUBLIC_KEY).unwrap();
-        let downloader = PackageDownloader::new(Arc::new(verifier), false).unwrap();
+        let downloader = PackageDownloader::new(Arc::new(verifier), false);
         let source = PackageSource {
             platform_key: MANIFEST_KEY,
             url: format!("{}/{}", server.uri(), fixtures::NAME),

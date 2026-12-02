@@ -1921,7 +1921,6 @@ mod tests {
             },
         };
         let package = PackageDownloader::new(Arc::new(verifier), false)
-            .unwrap()
             .download(&source, &semver::Version::new(9, 9, 9), staging)
             .await
             .unwrap();

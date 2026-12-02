@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::checker::PackageSource;
 use super::verify::{UpdateVerifier, VerifyError};
+use crate::http_clients::{HttpClients, LazyClient, TLS_FIX};
 
 /// Largest package accepted (installers are well below this).
 pub const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
@@ -25,6 +26,8 @@ pub enum DownloadError {
     UnsafeFileName(String),
     #[error("package download failed: {0}")]
     Transport(String),
+    #[error("Installing updates needs the system certificate store. {TLS_FIX}")]
+    TlsUnavailable,
     #[error("package download failed (HTTP {0})")]
     HttpStatus(u16),
     #[error("package exceeds {0} bytes")]
@@ -94,26 +97,37 @@ impl Drop for Cleanup {
 }
 
 pub struct PackageDownloader {
-    client: reqwest::Client,
+    client: LazyClient,
     verifier: Arc<UpdateVerifier>,
     max_bytes: u64,
 }
 
 impl PackageDownloader {
-    pub fn new(verifier: Arc<UpdateVerifier>, require_https: bool) -> Result<Self, DownloadError> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .https_only(require_https)
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .user_agent(concat!("arcane-uplink-agent/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|err| DownloadError::Transport(err.without_url().to_string()))?;
-        Ok(Self {
+    pub fn new(verifier: Arc<UpdateVerifier>, require_https: bool) -> Self {
+        Self::with_clients(verifier, require_https, &HttpClients::system())
+    }
+
+    /// The client is built on the first download, so a missing certificate
+    /// store surfaces as [`DownloadError::TlsUnavailable`] instead of failing
+    /// startup.
+    pub fn with_clients(
+        verifier: Arc<UpdateVerifier>,
+        require_https: bool,
+        clients: &HttpClients,
+    ) -> Self {
+        let client = clients.lazy(move |builder| {
+            builder
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .https_only(require_https)
+                .redirect(reqwest::redirect::Policy::limited(5))
+                .user_agent(concat!("arcane-uplink-agent/", env!("CARGO_PKG_VERSION")))
+        });
+        Self {
             client,
             verifier,
             max_bytes: MAX_PACKAGE_BYTES,
-        })
+        }
     }
 
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
@@ -164,7 +178,11 @@ impl PackageDownloader {
         let transport =
             |err: reqwest::Error| DownloadError::Transport(err.without_url().to_string());
         let io = |err: std::io::Error| DownloadError::Io(err.to_string());
-        let mut response = self.client.get(url).send().await.map_err(transport)?;
+        let client = self
+            .client
+            .get()
+            .map_err(|_| DownloadError::TlsUnavailable)?;
+        let mut response = client.get(url).send().await.map_err(transport)?;
         let status = response.status();
         if !status.is_success() {
             return Err(DownloadError::HttpStatus(status.as_u16()));
@@ -215,7 +233,7 @@ mod tests {
 
     fn downloader() -> PackageDownloader {
         let verifier = UpdateVerifier::from_public_key_file(fixtures::PUBLIC_KEY).unwrap();
-        PackageDownloader::new(Arc::new(verifier), false).unwrap()
+        PackageDownloader::new(Arc::new(verifier), false)
     }
 
     fn version() -> semver::Version {

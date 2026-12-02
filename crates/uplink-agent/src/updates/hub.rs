@@ -22,6 +22,7 @@ use super::installer::{InstallError, PlatformInstaller};
 use super::settings::UpdateSettingsRepo;
 use super::verify::UpdateVerifier;
 use super::{SystemWallClock, WallClock};
+use crate::http_clients::HttpClients;
 use crate::local_clock::LocalClock;
 
 /// How often [`UpdatesHub::run`] ticks (checks follow `check_interval_hours`).
@@ -51,16 +52,18 @@ impl UpdatesDeps {
     pub fn production(
         settings: Arc<dyn SettingsStore>,
         local_clock: Arc<LocalClock>,
+        clients: &HttpClients,
     ) -> anyhow::Result<Self> {
         let endpoints = ReleaseEndpoints::production();
         let verifier = UpdateVerifier::embedded()?;
         Ok(Self {
             settings,
-            fetcher: Arc::new(HttpManifestFetcher::new(&endpoints)?),
-            downloader: Arc::new(PackageDownloader::new(
+            fetcher: Arc::new(HttpManifestFetcher::with_clients(&endpoints, clients)),
+            downloader: Arc::new(PackageDownloader::with_clients(
                 Arc::new(verifier),
                 endpoints.require_https,
-            )?),
+                clients,
+            )),
             endpoints,
             installer: super::installer::platform_installer(),
             clock: Arc::new(SystemWallClock),
@@ -358,7 +361,7 @@ pub(crate) mod test_support {
         UpdatesDeps {
             settings: Arc::new(MemorySettingsStore::default()),
             fetcher: Arc::new(StaticFetcher::new(fetch)),
-            downloader: Arc::new(PackageDownloader::new(Arc::new(verifier), false).unwrap()),
+            downloader: Arc::new(PackageDownloader::new(Arc::new(verifier), false)),
             endpoints,
             installer,
             clock,
@@ -383,6 +386,7 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicI64;
+    use uplink_core::collector::{CollectorHealth, PrivilegeMode};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -400,6 +404,7 @@ mod tests {
             CheckError::TooLarge,
             CheckError::Malformed("x".into()),
             CheckError::Unreachable("x".into()),
+            CheckError::TlsUnavailable,
         ] {
             let hub = UpdatesHub::load(deps(
                 Err(err.clone()),
@@ -414,6 +419,28 @@ mod tests {
             assert_eq!(status.checked_at_unix_ms, Some(1_000_000));
             assert_eq!(hub.latest_release(), None);
         }
+    }
+
+    #[tokio::test]
+    async fn a_check_without_a_certificate_store_reports_the_fix_and_degrades_health() {
+        let clients = HttpClients::with_builder(|_| Err("no roots".to_string()));
+        let health = clients.health_collector(PrivilegeMode::Degraded);
+        let mut deps = deps(
+            Ok(Vec::new()),
+            notify_only(),
+            ReleaseEndpoints::production(),
+            clock(),
+        );
+        deps.fetcher = Arc::new(HttpManifestFetcher::with_clients(&deps.endpoints, &clients));
+        let hub = UpdatesHub::load(deps).await;
+
+        let status = hub.check_now().await;
+
+        assert_eq!(status.latest, None);
+        let error = status.error.expect("a check error");
+        assert!(error.contains("system certificate store"), "{error}");
+        assert!(error.contains("ca-certificates"), "{error}");
+        assert!(matches!(health.health(), CollectorHealth::Degraded { .. }));
     }
 
     #[tokio::test]

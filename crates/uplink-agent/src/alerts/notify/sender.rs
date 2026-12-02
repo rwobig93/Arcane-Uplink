@@ -15,6 +15,7 @@ use serde::Serialize;
 use uplink_core::net_guard::{CheckedDestination, NetGuard};
 
 use crate::alerts::notify::NotifierError;
+use crate::http_clients::HttpClients;
 
 /// Header name/value pairs applied to an outbound request.
 pub type Headers = [(&'static str, String)];
@@ -23,6 +24,7 @@ pub type Headers = [(&'static str, String)];
 #[derive(Clone, Debug)]
 pub struct HttpSender {
     guard: Arc<NetGuard>,
+    clients: HttpClients,
 }
 
 impl HttpSender {
@@ -40,6 +42,14 @@ impl HttpSender {
     /// ignored: this client cannot re-validate a hop before connecting to it,
     /// so a non-zero cap here would be a silent bypass.
     pub fn with_guard(guard: NetGuard) -> Result<Self, NotifierError> {
+        Self::with_guard_and_clients(guard, HttpClients::system())
+    }
+
+    /// [`Self::with_guard`] with the HTTPS clients chosen by the caller.
+    pub fn with_guard_and_clients(
+        guard: NetGuard,
+        clients: HttpClients,
+    ) -> Result<Self, NotifierError> {
         if guard.policy().max_redirects() != 0 {
             return Err(NotifierError::Config(
                 "notifier destinations must be checked with a guard that follows no redirects"
@@ -48,6 +58,7 @@ impl HttpSender {
         }
         Ok(Self {
             guard: Arc::new(guard),
+            clients,
         })
     }
 
@@ -116,9 +127,9 @@ impl HttpSender {
         if let Some(connect_timeout) = policy.connect_timeout() {
             builder = builder.connect_timeout(connect_timeout);
         }
-        builder
-            .build()
-            .map_err(|err| NotifierError::Config(err.without_url().to_string()))
+        self.clients
+            .build(builder)
+            .map_err(|_| NotifierError::TlsUnavailable)
     }
 
     /// Test-only sender: production transport policy (no redirects, same
@@ -206,6 +217,28 @@ mod tests {
             classify("169.254.169.254".parse().unwrap()),
             AddressClass::LinkLocal
         );
+    }
+
+    #[tokio::test]
+    async fn a_send_without_a_certificate_store_reports_the_fix() {
+        let server = MockServer::start().await;
+        let sender = HttpSender::with_guard_and_clients(
+            NetGuard::new(
+                GuardPolicy::strict()
+                    .with_plaintext_http()
+                    .with_private_networks(),
+            ),
+            HttpClients::with_builder(|_| Err("no roots".to_string())),
+        )
+        .expect("build sender");
+
+        let err = sender
+            .post_json(&server.uri(), &"{}", &[])
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, NotifierError::TlsUnavailable), "{err}");
+        assert!(err.to_string().contains("ca-certificates"), "{err}");
     }
 
     /// The cap is enforced at construction, not ignored at send time.
