@@ -49,8 +49,10 @@ mod tests {
     use super::*;
 
     fn settings(enabled: bool, threshold_mbps: u32) -> EventSettings {
-        let mut settings = EventSettings::default();
-        settings.network_throughput = ThroughputWatch { threshold_mbps };
+        let mut settings = EventSettings {
+            network_throughput: ThroughputWatch { threshold_mbps },
+            ..EventSettings::default()
+        };
         settings.kinds.insert(
             EventKind::NetworkThroughput,
             KindSetting::new(enabled, Criticality::Event),
