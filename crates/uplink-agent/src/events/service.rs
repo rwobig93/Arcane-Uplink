@@ -632,14 +632,30 @@ mod tests {
 
     impl Captured {
         fn install(&self) -> tracing::subscriber::DefaultGuard {
+            // With a single live dispatcher, tracing computes a new callsite's interest from the
+            // registering thread's own default, so a parallel test without a subscriber caches
+            // this callsite as disabled. A second permanent dispatcher forces it to consult
+            // every dispatcher instead.
+            static ANCHOR: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+            ANCHOR.get_or_init(|| {
+                tracing::Dispatch::new(
+                    tracing_subscriber::fmt()
+                        .with_writer(std::io::sink)
+                        .with_max_level(tracing::Level::INFO)
+                        .finish(),
+                )
+            });
             let writer = self.clone();
-            tracing::subscriber::set_default(
+            let guard = tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
                     .with_writer(move || writer.clone())
                     .with_ansi(false)
                     .with_max_level(tracing::Level::INFO)
                     .finish(),
-            )
+            );
+            // Another test may have cached this callsite as disabled while no subscriber was set.
+            tracing::callsite::rebuild_interest_cache();
+            guard
         }
 
         fn lines(&self) -> Vec<String> {
