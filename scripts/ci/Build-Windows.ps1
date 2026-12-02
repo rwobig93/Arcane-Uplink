@@ -200,13 +200,86 @@ class NsisToolset {
 	[string]$Root
 	[string]$Downloads
 
+	# Where the files really live. Equals Root except when Root sits under
+	# %windir% (the LocalSystem profile): makensis is 32-bit, so WOW64 file
+	# system redirection would send its System32 accesses to SysWOW64. Then
+	# Store is a locked-down directory outside %windir% and Root (plus its
+	# SysWOW64 twin) are junctions to it.
+	[string]$Store
+	[string[]]$StoreSids = @("S-1-5-18", "S-1-5-32-544")
+
 	NsisToolset([string]$Root, [string]$Downloads) {
 		$this.Root = $Root
 		$this.Downloads = $Downloads
+		$this.Store = $Root
+		if ([NsisToolset]::IsUnderWindir($Root, $env:windir)) {
+			$this.Store = Join-Path $env:ProgramData "arcane-uplink-ci\cargo-packager\NSIS"
+		}
 	}
 
 	static [string] DefaultRoot() {
 		return Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) ".cargo-packager\NSIS"
+	}
+
+	static [bool] IsUnderWindir([string]$Path, [string]$Windir) {
+		if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($Windir)) {
+			return $false
+		}
+		$full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\') + '\'
+		$base = [System.IO.Path]::GetFullPath($Windir).TrimEnd('\') + '\'
+		return $full.StartsWith($base, [System.StringComparison]::OrdinalIgnoreCase)
+	}
+
+	# Root plus, when Root is under %windir%\System32, the SysWOW64 path a
+	# 32-bit process is redirected to.
+	[string[]] LinkPaths() {
+		$paths = @($this.Root)
+		$system32 = (Join-Path $env:windir "System32") + '\'
+		$full = [System.IO.Path]::GetFullPath($this.Root)
+		if ($full.StartsWith($system32, [System.StringComparison]::OrdinalIgnoreCase)) {
+			$paths += (Join-Path (Join-Path $env:windir "SysWOW64") $full.Substring($system32.Length))
+		}
+		return $paths
+	}
+
+	[void] SecureStore() {
+		$base = Join-Path $env:ProgramData "arcane-uplink-ci"
+		New-Item -ItemType Directory -Path $this.Store -Force | Out-Null
+		$security = [System.Security.AccessControl.DirectorySecurity]::new()
+		$security.SetAccessRuleProtection($true, $false)
+		$inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit"
+		foreach ($sid in $this.StoreSids) {
+			$identity = [System.Security.Principal.SecurityIdentifier]::new($sid)
+			$security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($identity, "FullControl", $inherit, "None", "Allow"))
+		}
+		# Writes only the DACL; Set-Acl would also touch the SACL and need SeSecurityPrivilege.
+		[System.IO.DirectoryInfo]::new($base).SetAccessControl($security)
+	}
+
+	[void] LinkRedirects() {
+		if ($this.Store -eq $this.Root) {
+			return
+		}
+		$this.SecureStore()
+		foreach ($link in $this.LinkPaths()) {
+			$item = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+			if ($null -ne $item) {
+				$isJunction = ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+				if ($isJunction -and $item.Target -contains $this.Store) {
+					continue
+				}
+				if ($isJunction) {
+					# Directory.Delete removes only the link, never the target's contents.
+					[System.IO.Directory]::Delete($link, $false)
+				}
+				else {
+					Remove-Item -LiteralPath $link -Recurse -Force
+				}
+			}
+			New-Item -ItemType Directory -Path (Split-Path -Parent $link) -Force | Out-Null
+			New-Item -ItemType Junction -Path $link -Target $this.Store | Out-Null
+			Write-CiLog "junction $link -> $($this.Store)"
+		}
 	}
 
 	[string] MakeNsis() {
@@ -283,6 +356,7 @@ class NsisToolset {
 	}
 
 	[void] Ensure() {
+		$this.LinkRedirects()
 		if ($this.IsUsable()) {
 			Write-CiLog "NSIS $($this.InstalledVersion()) already provisioned at $($this.Root)"
 			return
@@ -308,12 +382,13 @@ class NsisToolset {
 		Copy-Item -LiteralPath (Join-Path $appIdDir "ReleaseUnicode\ApplicationID.dll") -Destination (Join-Path $plugins "ApplicationID.dll") -Force
 		Copy-Item -LiteralPath $utils -Destination (Join-Path $plugins "nsis_tauri_utils.dll") -Force
 
-		if (Test-Path $this.Root) {
-			Remove-Item -Path $this.Root -Recurse -Force
+		if (Test-Path -LiteralPath $this.Store) {
+			Remove-Item -LiteralPath $this.Store -Recurse -Force
 		}
-		New-Item -ItemType Directory -Path (Split-Path -Parent $this.Root) -Force | Out-Null
-		Move-Item -LiteralPath $staged -Destination $this.Root
+		New-Item -ItemType Directory -Path (Split-Path -Parent $this.Store) -Force | Out-Null
+		Move-Item -LiteralPath $staged -Destination $this.Store
 		Remove-Item -Path $this.Downloads -Recurse -Force
+		$this.LinkRedirects()
 
 		$problems = $this.Problems()
 		if ($problems.Count -gt 0) {
