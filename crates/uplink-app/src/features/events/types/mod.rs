@@ -45,6 +45,8 @@ pub enum Message {
     Remove(WatchList, usize),
     Browse(WatchList, Browse),
     Picked(WatchList, Option<String>),
+    Threshold(String),
+    ResetThreshold,
     Flush(u64),
     Saved(u64, Result<(), Failure>),
 }
@@ -63,6 +65,8 @@ pub struct TypesState {
     revision: u64,
     pub(super) inputs: [String; 2],
     pub(super) input_errors: [Option<String>; 2],
+    pub(super) threshold_input: String,
+    pub(super) threshold_error: Option<String>,
 }
 
 impl Default for TypesState {
@@ -87,6 +91,8 @@ impl TypesState {
             revision: 0,
             inputs: Default::default(),
             input_errors: Default::default(),
+            threshold_input: Draft::default().threshold_mbps().to_string(),
+            threshold_error: None,
         }
     }
 
@@ -124,6 +130,7 @@ impl TypesState {
             }
             Message::Picked(list, Some(path)) => self.add_path(list, &path),
             Message::Picked(_, None) => Task::none(),
+            Message::Threshold(text) => self.edit_threshold(text),
             edit => self.apply_edit(edit),
         }
     }
@@ -151,6 +158,30 @@ impl TypesState {
                 self.load = Load::ReadOnly(failure.message().to_owned());
             }
         }
+        self.sync_threshold_input();
+    }
+
+    fn sync_threshold_input(&mut self) {
+        self.threshold_input = self.draft.threshold_mbps().to_string();
+        self.threshold_error = None;
+    }
+
+    fn edit_threshold(&mut self, text: String) -> Task<Message> {
+        if !self.editable() {
+            return Task::none();
+        }
+        let result = self.draft.set_threshold_text(&text);
+        self.threshold_input = text;
+        match result {
+            Ok(()) => {
+                self.threshold_error = None;
+                self.changed()
+            }
+            Err(error) => {
+                self.threshold_error = Some(error);
+                Task::none()
+            }
+        }
     }
 
     fn on_saved(&mut self, revision: u64, result: Result<(), Failure>) {
@@ -171,7 +202,14 @@ impl TypesState {
             Message::Toggle(kind, enabled) => self.draft.set_enabled(&kind, enabled),
             Message::Level(kind, level) => self.draft.set_criticality(&kind, level),
             Message::ResetKind(kind) => self.draft.reset_kind(&kind),
-            Message::ResetAll => self.draft.reset_all(),
+            Message::ResetAll => {
+                self.draft.reset_all();
+                self.sync_threshold_input();
+            }
+            Message::ResetThreshold => {
+                self.draft.reset_threshold();
+                self.sync_threshold_input();
+            }
             Message::Remove(list, index) => self.draft.remove_path(list, index),
             Message::Add(list) => {
                 let text = std::mem::take(&mut self.inputs[slot(list)]);
@@ -218,7 +256,7 @@ impl TypesState {
                 })
             }
             Err(error) => {
-                self.save = Save::Failed(error.to_string());
+                self.save = Save::Failed(model::error_message(&error));
                 Task::none()
             }
         }
@@ -237,6 +275,13 @@ async fn pick_path(mode: Browse) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
 
     fn state() -> TypesState {
         let mut state = TypesState::new();
@@ -280,5 +325,49 @@ mod tests {
         assert_eq!(state.inputs[0], "relative/path");
         assert!(state.input_errors[0].is_some());
         assert_eq!(state.revision, 0);
+    }
+
+    #[test]
+    fn an_invalid_threshold_shows_an_error_and_schedules_no_save() {
+        let mut state = state();
+        for bad in ["0", "100001", "text"] {
+            let _ = state.edit_threshold(bad.into());
+            assert!(state.threshold_error.is_some(), "{bad}");
+            assert_eq!(state.threshold_input, bad);
+            assert_eq!(state.revision, 0);
+            assert_eq!(state.draft.threshold_mbps(), 500);
+        }
+    }
+
+    #[test]
+    fn a_valid_threshold_is_saved_in_the_payload() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let mut state = state();
+        let _ = state.edit_threshold("750".into());
+        assert!(state.threshold_error.is_none());
+        assert_eq!(state.revision, 1);
+        assert_eq!(
+            state
+                .draft
+                .payload()
+                .unwrap()
+                .network_throughput
+                .threshold_mbps,
+            750
+        );
+    }
+
+    #[test]
+    fn resetting_the_threshold_restores_the_default_and_clears_the_error() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let mut state = state();
+        let _ = state.edit_threshold("750".into());
+        let _ = state.edit_threshold("0".into());
+        let _ = state.apply_edit(Message::ResetThreshold);
+        assert_eq!(state.draft.threshold_mbps(), 500);
+        assert_eq!(state.threshold_input, "500");
+        assert!(state.threshold_error.is_none());
     }
 }

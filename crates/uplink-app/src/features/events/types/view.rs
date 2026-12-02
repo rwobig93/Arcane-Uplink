@@ -2,7 +2,9 @@
 
 use iced::widget::{button, column, row, scrollable, space, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
-use uplink_proto::events::{Criticality, WatchList};
+use uplink_proto::events::{
+    Criticality, WatchList, DEFAULT_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS, MIN_THROUGHPUT_MBPS,
+};
 
 use super::model::{
     criticality_help, criticality_name, curated_paths, kind_description, kind_label, list_label,
@@ -49,6 +51,9 @@ pub fn tab(state: &TypesState, p: Palette) -> Element<'_, Message> {
         let mut section = column![].spacing(6);
         for row in rows.iter().filter(|row| row.group == group) {
             section = section.push(kind_row(row, editable, p));
+        }
+        if group == TypeGroup::Network {
+            section = section.push(throughput_threshold(state, editable, p));
         }
         if group == TypeGroup::SystemFiles {
             section = section.push(system_files(state, editable, p));
@@ -184,6 +189,38 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
     .spacing(12)
     .align_y(Alignment::Center)
     .into()
+}
+
+fn throughput_threshold(state: &TypesState, editable: bool, p: Palette) -> Element<'_, Message> {
+    let input = text_input("500", &state.threshold_input)
+        .on_input_maybe(editable.then_some(Message::Threshold))
+        .size(13)
+        .padding([6, 10])
+        .width(120)
+        .style(p.text_input());
+    let reset = button(text("Reset").size(12))
+        .padding([5, 10])
+        .style(p.button(ButtonKind::Ghost))
+        .on_press_maybe(
+            (editable && !state.draft.threshold_is_default()).then_some(Message::ResetThreshold),
+        );
+    let mut block = column![
+        text("Throughput threshold (Mbps)").size(13).color(p.text),
+        text(format!(
+            "High network throughput is recorded when an app's upload and download together \
+             exceed this speed. Default {DEFAULT_THROUGHPUT_MBPS}, from {MIN_THROUGHPUT_MBPS} \
+             to {MAX_THROUGHPUT_MBPS}. Needs full network monitoring, which requires the \
+             Arcane Uplink service or elevated access."
+        ))
+        .size(12)
+        .color(p.text_secondary),
+        row![input, reset].spacing(6).align_y(Alignment::Center),
+    ]
+    .spacing(6);
+    if let Some(error) = &state.threshold_error {
+        block = block.push(text(error).size(12).color(p.danger));
+    }
+    Panel::new(block).view(p)
 }
 
 fn system_files(state: &TypesState, editable: bool, p: Palette) -> Element<'_, Message> {

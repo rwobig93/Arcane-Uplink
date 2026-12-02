@@ -2,7 +2,8 @@
 
 use uplink_proto::events::{
     Criticality, EventKind, EventSettings, EventSettingsError, HardwareClass, KindSetting,
-    PathStyle, WatchList, MAX_WATCH_PATHS,
+    PathStyle, ThroughputWatch, WatchList, MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS,
+    MIN_THROUGHPUT_MBPS,
 };
 
 /// Section of the settings list.
@@ -94,7 +95,9 @@ fn class_label(class: HardwareClass) -> &'static str {
 pub fn kind_description(kind: &EventKind) -> &'static str {
     match kind {
         EventKind::NetworkFirstSeen => "A program makes its first network connection",
-        EventKind::NetworkThroughput => "One program moves data faster than the configured speed",
+        EventKind::NetworkThroughput => {
+            "An app's combined upload and download speed is above the threshold"
+        }
         EventKind::InstallAdded => "A new program or package appears",
         EventKind::InstallUpdated => "An installed program changes version",
         EventKind::InstallRemoved => "A program or package disappears",
@@ -238,10 +241,11 @@ impl Draft {
         self.settings
             .kinds
             .retain(|kind, _| matches!(kind, EventKind::Other(_)));
+        self.reset_threshold();
     }
 
     pub fn all_default(&self) -> bool {
-        self.rows().iter().all(Row::is_default)
+        self.rows().iter().all(Row::is_default) && self.threshold_is_default()
     }
 
     pub fn paths(&self, list: WatchList) -> &[String] {
@@ -292,11 +296,30 @@ impl Draft {
                 return Err(format!("This path {problem}"));
             }
             Err(error) => {
-                return Err(error.to_string());
+                return Err(error_message(&error));
             }
         }
         self.paths_mut(list).push(entry.to_owned());
         Ok(())
+    }
+
+    pub fn threshold_mbps(&self) -> u32 {
+        self.settings.network_throughput.threshold_mbps
+    }
+
+    /// Stores a threshold typed by the user; the draft is unchanged when the text is not valid.
+    pub fn set_threshold_text(&mut self, raw: &str) -> Result<(), String> {
+        let mbps = parse_threshold(raw)?;
+        self.settings.network_throughput.threshold_mbps = mbps;
+        Ok(())
+    }
+
+    pub fn reset_threshold(&mut self) {
+        self.settings.network_throughput = ThroughputWatch::default();
+    }
+
+    pub fn threshold_is_default(&self) -> bool {
+        self.settings.network_throughput == ThroughputWatch::default()
     }
 
     pub fn remove_path(&mut self, list: WatchList, index: usize) {
@@ -310,6 +333,29 @@ impl Draft {
     pub fn payload(&self) -> Result<EventSettings, EventSettingsError> {
         self.settings.validate()?;
         Ok(self.settings.clone())
+    }
+}
+
+fn threshold_problem() -> String {
+    format!(
+        "Throughput threshold must be a whole number from {MIN_THROUGHPUT_MBPS} to \
+         {MAX_THROUGHPUT_MBPS} Mbps."
+    )
+}
+
+/// Parses the threshold text with the same bounds the service enforces.
+pub fn parse_threshold(raw: &str) -> Result<u32, String> {
+    match raw.trim().parse::<u32>() {
+        Ok(mbps) if (MIN_THROUGHPUT_MBPS..=MAX_THROUGHPUT_MBPS).contains(&mbps) => Ok(mbps),
+        _ => Err(threshold_problem()),
+    }
+}
+
+/// Plain-language text for a settings validation failure.
+pub fn error_message(error: &EventSettingsError) -> String {
+    match error {
+        EventSettingsError::ThroughputOutOfRange { .. } => threshold_problem(),
+        other => other.to_string(),
     }
 }
 
@@ -408,6 +454,46 @@ mod tests {
         }
         assert!(unix(&mut draft, WatchList::ExtraPaths, "/p/last").is_err());
         assert_eq!(draft.paths(WatchList::ExtraPaths).len(), MAX_WATCH_PATHS);
+    }
+
+    #[test]
+    fn rows_include_the_throughput_kind_in_the_network_group() {
+        let rows = effective_rows(&EventSettings::default());
+        let row = rows
+            .iter()
+            .find(|row| row.kind == EventKind::NetworkThroughput)
+            .unwrap();
+        assert_eq!(row.group, TypeGroup::Network);
+    }
+
+    #[test]
+    fn invalid_thresholds_are_rejected_and_leave_the_draft_alone() {
+        let mut draft = Draft::default();
+        for bad in ["0", "100001", "abc", "", "-5", "1.5"] {
+            assert!(draft.set_threshold_text(bad).is_err(), "{bad}");
+        }
+        assert_eq!(draft.threshold_mbps(), 500);
+    }
+
+    #[test]
+    fn the_payload_carries_the_threshold_and_reset_restores_it() {
+        let mut draft = Draft::default();
+        draft.set_threshold_text(" 100000 ").unwrap();
+        assert_eq!(
+            draft.payload().unwrap().network_throughput.threshold_mbps,
+            100_000
+        );
+        assert!(!draft.all_default());
+        draft.set_threshold_text("1").unwrap();
+        draft.reset_threshold();
+        assert_eq!(draft.threshold_mbps(), 500);
+        assert!(draft.all_default());
+    }
+
+    #[test]
+    fn the_range_error_is_plain_text() {
+        let message = error_message(&EventSettingsError::ThroughputOutOfRange { mbps: 0 });
+        assert!(message.contains("Mbps") && !message.contains("Mb/s"));
     }
 
     #[test]
