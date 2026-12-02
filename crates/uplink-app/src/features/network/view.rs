@@ -242,7 +242,11 @@ fn new_apps_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
             .description(format!("This feed needs the privileged agent ({reason})."))
             .view(p)
     } else if feed.is_empty() {
-        EmptyState::new("No new apps seen yet").view(p)
+        let mut empty = EmptyState::new(feed.empty_title());
+        if let Some(description) = feed.empty_description() {
+            empty = empty.description(description);
+        }
+        empty.view(p)
     } else {
         let mut list = column![].spacing(8);
         for entry in feed.entries() {
@@ -252,10 +256,11 @@ fn new_apps_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
                         .tone(Tone::Info)
                         .view(p),
                     text(entry.app.as_str()).size(13).color(p.text),
-                    text(format!(
-                        "connected to {} ({})",
-                        entry.remote, entry.transport
-                    ))
+                    text(if entry.transport.is_empty() {
+                        format!("connected to {}", entry.remote)
+                    } else {
+                        format!("connected to {} ({})", entry.remote, entry.transport)
+                    })
                     .size(13)
                     .color(p.text_secondary),
                 ]

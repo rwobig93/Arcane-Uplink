@@ -22,12 +22,12 @@ use uplink_proto::network::{Event as NetworkEvent, NetworkCapabilities, Topic, T
 use uplink_proto::query::TimeRange;
 
 pub use self::client::LIVE_INTERVAL_MS;
-use self::client::{Failure, NetworkClient, StreamMessage};
+use self::client::{Failure, FirstSeenHistory, NetworkClient, StreamMessage};
 use self::grid::Grid;
 use self::history::History;
 use self::home::HomeLocationPrompt;
 use self::lib::degraded_labels::NetworkDataAvailability;
-use self::new_apps::NewAppFeed;
+use self::new_apps::{NewAppFeed, HISTORY_LIMIT};
 use self::retained::LiveFeed;
 use self::rows::{EndpointRow, HostRow, LiveRow};
 pub use self::view::AppChoice;
@@ -102,6 +102,7 @@ pub enum Message {
     HomeLon(String),
     HomeSubmit,
     Map(map::Message),
+    NewAppsLoaded(Result<FirstSeenHistory, Failure>),
 }
 
 impl State {
@@ -157,20 +158,22 @@ impl State {
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
         match message {
             Message::Pillar(event) => self.on_pillar(event, ctx),
-            Message::Active(active) => {
-                self.set_active(active, ctx);
-                Task::none()
-            }
+            Message::Active(active) => self.set_active(active, ctx),
             Message::Frame(_) => Task::none(),
             Message::Tick(_) => {
-                self.ensure_subscribed(ctx);
+                let load = self.ensure_subscribed(ctx);
                 self.sync_unit(ctx);
-                Task::none()
+                load
             }
             Message::Key(key) => self.on_key(key, ctx),
             Message::Tab(index) => {
                 self.tabs.select(index, &ctx.clock);
-                self.load_history_if_needed(ctx)
+                let new_apps = if index == NEW_APPS_TAB {
+                    self.load_new_apps()
+                } else {
+                    Task::none()
+                };
+                Task::batch([self.load_history_if_needed(ctx), new_apps])
             }
             Message::Live(message) => {
                 let task = self.live.update(message);
@@ -244,6 +247,12 @@ impl State {
                 Task::none()
             }
             Message::Map(message) => self.map.update(message, ctx).map(Message::Map),
+            Message::NewAppsLoaded(result) => {
+                if let Ok(history) = result {
+                    self.new_apps.on_history(&history.records, history.recorded);
+                }
+                Task::none()
+            }
         }
     }
 
@@ -277,10 +286,9 @@ impl State {
     }
 
     /// Opens or closes the pillar subscriptions with the screen's visibility.
-    fn set_active(&mut self, active: bool, ctx: &AppCtx) {
+    fn set_active(&mut self, active: bool, ctx: &AppCtx) -> Task<Message> {
         if active {
-            self.ensure_subscribed(ctx);
-            return;
+            return self.ensure_subscribed(ctx);
         }
         for id in [self.live_sub.take(), self.activity_sub.take()]
             .into_iter()
@@ -288,6 +296,15 @@ impl State {
         {
             self.client.unsubscribe(id);
         }
+        Task::none()
+    }
+
+    /// Loads recorded first-seen events; a failure leaves the live entries as they are.
+    fn load_new_apps(&self) -> Task<Message> {
+        Task::perform(
+            self.client.clone().first_seen_history(HISTORY_LIMIT),
+            Message::NewAppsLoaded,
+        )
     }
 
     fn availability(&self) -> NetworkDataAvailability {
@@ -295,7 +312,8 @@ impl State {
     }
 
     /// Opens whichever topics are not open yet; a failed attempt is retried on the next tick.
-    fn ensure_subscribed(&mut self, ctx: &AppCtx) {
+    /// Reloads the first-seen history whenever the activity topic is newly opened.
+    fn ensure_subscribed(&mut self, ctx: &AppCtx) -> Task<Message> {
         let _guard = ctx.runtime.enter();
         if self.live_sub.is_none() {
             self.live_sub = self
@@ -310,7 +328,11 @@ impl State {
         }
         if self.activity_sub.is_none() {
             self.activity_sub = self.client.subscribe(OWNER, &Topic::Activity).ok();
+            if self.activity_sub.is_some() {
+                return self.load_new_apps();
+            }
         }
+        Task::none()
     }
 
     fn on_pillar(&mut self, event: PillarEvent, ctx: &mut AppCtx) -> Task<Message> {

@@ -4,6 +4,10 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use uplink_host::ipc::{HostHandle, PillarError, PillarReply, RouteMode};
+use uplink_proto::events::{
+    Command as EventsCommand, EventKind, EventListQuery, EventRecord, ReadCommand as EventsRead,
+    Response as EventsResponse, PILLAR as EVENTS_PILLAR,
+};
 use uplink_proto::network::{Command, Event, ReadCommand, Response, Topic, TrafficHistory, PILLAR};
 use uplink_proto::query::{HistoryQuery, TimeRange};
 
@@ -108,6 +112,14 @@ impl StreamMessage {
     }
 }
 
+/// First-seen events from the event log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FirstSeenHistory {
+    pub records: Vec<EventRecord>,
+    /// `false` when the event kind is switched off in the event settings.
+    pub recorded: bool,
+}
+
 #[derive(Clone)]
 pub struct NetworkClient {
     host: Arc<HostHandle>,
@@ -133,6 +145,39 @@ impl NetworkClient {
         match decode_reply(self.host.request(PILLAR, value).await)? {
             Response::TrafficHistory(history) => Ok(history),
             other => Err(Failure::Failed(format!("unexpected reply: {other:?}"))),
+        }
+    }
+
+    /// The most recent first-seen events and whether that event kind is recorded at all.
+    pub async fn first_seen_history(self, limit: u32) -> Result<FirstSeenHistory, Failure> {
+        let mut query = EventListQuery::new(TimeRange::new(0, i64::MAX), limit);
+        query.kinds = vec![EventKind::NetworkFirstSeen];
+        let records = match self
+            .events_call(EventsCommand::Read(EventsRead::List(query)))
+            .await?
+        {
+            EventsResponse::Events(records) => records,
+            other => return Err(Failure::Failed(format!("unexpected reply: {other:?}"))),
+        };
+        let recorded = match self
+            .events_call(EventsCommand::Read(EventsRead::Settings))
+            .await
+        {
+            Ok(EventsResponse::Settings(settings)) => {
+                settings.effective(&EventKind::NetworkFirstSeen).enabled
+            }
+            _ => true,
+        };
+        Ok(FirstSeenHistory { records, recorded })
+    }
+
+    async fn events_call(&self, command: EventsCommand) -> Result<EventsResponse, Failure> {
+        let value = serde_json::to_value(&command).map_err(|e| Failure::Failed(e.to_string()))?;
+        match self.host.request(EVENTS_PILLAR, value).await? {
+            PillarReply::Ok { data, .. } => {
+                serde_json::from_value(data).map_err(|e| Failure::Failed(e.to_string()))
+            }
+            PillarReply::Degraded { reason } => Err(Failure::Unavailable(reason)),
         }
     }
 
