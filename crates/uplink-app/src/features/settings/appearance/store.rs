@@ -10,6 +10,8 @@ use crate::theme::{ThemeLoader, ThemeRegistry};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Imported {
     pub id: String,
+    /// The display name of the stored theme.
+    pub name: String,
     pub path: PathBuf,
     /// The id the file carried when it clashed with an existing theme.
     pub renamed_from: Option<String>,
@@ -74,7 +76,7 @@ impl ThemeStore {
             Some((path, _)) => std::fs::remove_file(path),
             None => Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "theme file not found",
+                "That theme file was not found.",
             )),
         }
     }
@@ -82,14 +84,25 @@ impl ThemeStore {
     /// Validates the theme file at `source` against `registry` and copies it into the themes
     /// directory, renaming its id when a theme with that id already exists.
     pub fn import(&self, source: &Path, registry: &ThemeRegistry) -> Result<Imported, String> {
-        let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
-        let mut raw: Value =
-            serde_json::from_str(&text).map_err(|e| format!("not a theme file: {e}"))?;
+        let text = std::fs::read_to_string(source).map_err(|e| {
+            tracing::warn!(error = %e, "theme file could not be read");
+            "Could not read that theme file.".to_owned()
+        })?;
+        let mut raw: Value = serde_json::from_str(&text).map_err(|e| {
+            tracing::warn!(error = %e, "theme file is not valid JSON");
+            NOT_A_THEME.to_owned()
+        })?;
         if !raw.is_object() {
-            return Err("not a theme file: expected a JSON object".into());
+            return Err(NOT_A_THEME.into());
         }
         let parents = ParentIndex::from_registry(registry);
-        let spec = parents.resolve(&raw).map_err(|e| e.to_string())?.spec;
+        let spec = parents
+            .resolve(&raw)
+            .map_err(|e| {
+                tracing::warn!(error = %e, "theme file is not valid");
+                "This theme file is not valid. Check the file and try again.".to_owned()
+            })?
+            .spec;
         let original = spec.id.clone();
         let taken = |id: &str| registry.contains(id) || self.find(id).is_some();
         let mut renamed_from = None;
@@ -102,14 +115,25 @@ impl ThemeStore {
             renamed_from = Some(original);
         }
         let id = raw["id"].as_str().unwrap_or_default().to_owned();
-        let path = self.save(&raw).map_err(|e| e.to_string())?;
+        let name = raw
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&id)
+            .to_owned();
+        let path = self.save(&raw).map_err(|e| {
+            tracing::warn!(error = %e, "imported theme could not be stored");
+            "Could not save the imported theme. Check the themes folder and try again.".to_owned()
+        })?;
         Ok(Imported {
             id,
+            name,
             path,
             renamed_from,
         })
     }
 }
+
+const NOT_A_THEME: &str = "This file is not a theme.";
 
 /// Pretty JSON with a trailing newline.
 pub fn to_pretty(value: &Value) -> String {

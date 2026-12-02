@@ -10,6 +10,7 @@ use super::roles::{Role, GROUPS};
 use super::{Card, Editor, Message, State};
 use crate::config::{Renderer, TitleBar};
 use crate::kit::badge::Badge;
+use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
 use crate::kit::modal::Modal;
 use crate::kit::panel::Panel;
@@ -51,9 +52,9 @@ pub(super) fn page<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> 
             ]
             .spacing(8);
             let note = if &ctx.config.theme_id == id {
-                "This theme is active; the app falls back to Glass."
+                "You are using this theme. Arcane Uplink will switch to Glass."
             } else {
-                "The theme file is removed from disk."
+                "The theme file will be deleted. This cannot be undone."
             };
             Modal::new(
                 base,
@@ -90,7 +91,7 @@ fn maybe_action<'a>(
             .into(),
         None => text_label.into(),
     };
-    button(content)
+    focus_button(p, content)
         .padding([5, 12])
         .on_press_maybe(message)
         .style(p.button(kind))
@@ -116,11 +117,11 @@ fn gallery<'a>(state: &'a State, active: &str, p: Palette) -> Element<'a, Messag
         .map(|card| card_view(card, card.id == active, p))
         .collect();
     let toolbar = row![
-        text("Click a theme to apply it everywhere.")
+        text("Click a theme to use it. To change a built-in theme, duplicate it first.")
             .size(13)
             .color(p.text_secondary),
         space().width(Length::Fill),
-        action("Import theme", Message::Import, ButtonKind::Ghost, p),
+        action("Import theme...", Message::Import, ButtonKind::Ghost, p),
     ]
     .align_y(Alignment::Center);
     let mut body = column![toolbar, Row::with_children(cards).spacing(14).wrap()].spacing(12);
@@ -205,7 +206,7 @@ fn card_view<'a>(card: &'a Card, active: bool, p: Palette) -> Element<'a, Messag
     }
     let body = column![mini_preview(&card.palette), title].spacing(8);
     let accent = card.palette.accent;
-    let select = button(body)
+    let select = focus_button(p, body)
         .padding(8)
         .width(Length::Fixed(CARD_WIDTH))
         .on_press(Message::Select(card.id.clone()))
@@ -298,14 +299,17 @@ fn setting_row<'a>(
 
 fn window_panel<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
     let title_bar = choices(
-        &[(TitleBar::Themed, "Themed"), (TitleBar::System, "System")],
+        &[
+            (TitleBar::Themed, "Match theme"),
+            (TitleBar::System, "System"),
+        ],
         ctx.config.title_bar,
         Message::TitleBar,
         p,
     );
     let renderer = choices(
         &[
-            (Renderer::Auto, "Auto"),
+            (Renderer::Auto, "Automatic"),
             (Renderer::Gpu, "GPU"),
             (Renderer::Software, "Software"),
         ],
@@ -315,14 +319,14 @@ fn window_panel<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
     );
     let info = RendererInfo::current();
     let running = format!(
-        "Renderer changes require a restart. Running on {}.",
+        "Software is slower but works on any computer. Changing this needs a restart. Currently using {}.",
         info.backend_label()
     );
     Panel::new(
         column![
             setting_row(
-                "Title bar",
-                "Themed draws the title bar in the app theme; System uses the native frame. Applies immediately.",
+                "Window frame",
+                "Match theme draws the window frame in the app theme; System uses the native frame. Applies immediately.",
                 title_bar,
                 p
             ),
@@ -334,7 +338,7 @@ fn window_panel<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
             ),
             column![
                 row![
-                    text("Renderer").size(14).color(p.text),
+                    text(crate::copy::GRAPHICS_MODE).size(14).color(p.text),
                     Badge::new("Requires restart").view(p),
                 ]
                 .spacing(8)
@@ -375,14 +379,14 @@ fn issues_panel<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
         .collect();
     Panel::new(
         column![
-            text("These files in the themes folder were skipped.")
+            text("These theme files could not be loaded:")
                 .size(12)
                 .color(p.text_secondary),
             iced::widget::Column::with_children(rows).spacing(6),
         ]
         .spacing(8),
     )
-    .title("Theme file problems")
+    .title("Themes that could not be loaded")
     .view(p)
 }
 
@@ -400,9 +404,9 @@ fn editor_panel<'a>(editor: &'a Editor, p: Palette) -> Element<'a, Message> {
             .width(Length::Fixed(260.0)),
         space().width(Length::Fill),
         if dirty {
-            text("Unsaved changes").size(12).color(p.warning)
+            text("You have unsaved changes").size(12).color(p.warning)
         } else {
-            text("Saved").size(12).color(p.text_secondary)
+            text("All changes saved").size(12).color(p.text_secondary)
         },
     ]
     .spacing(10)
@@ -418,15 +422,15 @@ fn editor_panel<'a>(editor: &'a Editor, p: Palette) -> Element<'a, Message> {
     }
 
     let tint_note = if RendererInfo::current().glass_capable {
-        "Opacity of the tint drawn over the blurred backdrop."
+        "How strongly the theme tints the blurred background."
     } else {
-        "Unavailable: real glass needs the GPU renderer."
+        "Not available: the blur effect needs graphics-card rendering (see Graphics mode)."
     };
     let effects = column![
         text("Effects").size(13).color(p.text_secondary),
         value_slider(
-            "Effect intensity",
-            "Glow and scene strength.",
+            "Effect strength",
+            "How strong glows and background animations are.",
             editor.spec.effects.intensity,
             2.0,
             Some(Message::Intensity),
@@ -475,7 +479,7 @@ fn role_row<'a>(editor: &'a Editor, role: Role, p: Palette) -> Element<'a, Messa
     let selected = editor.selected == Some(role);
     let hex = editor.hex_text(role);
     let valid = parse_hex(hex.trim()).is_ok();
-    let swatch = button(space())
+    let swatch = focus_button(p, space())
         .width(Length::Fixed(34.0))
         .height(Length::Fixed(22.0))
         .on_press(Message::PickRole(role))

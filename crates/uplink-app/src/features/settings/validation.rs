@@ -71,10 +71,10 @@ pub fn seconds_text(ms: u32) -> String {
 }
 
 pub fn validate_local_api_port(value: f64) -> Result<u16, String> {
-    whole(value, "Port must be a whole number.")?;
+    whole(value, "Enter a whole number for the port.")?;
     if value < f64::from(MIN_LOCAL_API_PORT) || value > f64::from(MAX_LOCAL_API_PORT) {
         return Err(format!(
-            "Port must be between {MIN_LOCAL_API_PORT} and {MAX_LOCAL_API_PORT}."
+            "Enter a port from {MIN_LOCAL_API_PORT} to {MAX_LOCAL_API_PORT}."
         ));
     }
     Ok(value as u16)
@@ -87,15 +87,15 @@ pub fn validate_override_mbps(text: &str) -> Result<u64, String> {
     }
     let mbps = parse_number(text);
     if !mbps.is_finite() || mbps <= 0.0 {
-        return Err("Must be a positive number of Mbps.".into());
+        return Err("Enter a speed above 0 Mbps.".into());
     }
     let bps = (mbps * BPS_PER_MBPS).round();
     if bps < 1.0 {
-        return Err("Must be at least 1 bit per second.".into());
+        return Err("Enter a larger speed in Mbps.".into());
     }
     if bps > MAX_LINK_SPEED_OVERRIDE_BPS as f64 {
         return Err(format!(
-            "Must be at most {} Mbps.",
+            "Enter no more than {} Mbps.",
             MAX_LINK_SPEED_OVERRIDE_BPS / 1_000_000
         ));
     }
@@ -182,7 +182,7 @@ mod tests {
         for text in ["0", "-5", "abc", "NaN"] {
             assert_eq!(
                 validate_override_mbps(text),
-                Err("Must be a positive number of Mbps.".into()),
+                Err("Enter a speed above 0 Mbps.".into()),
                 "{text}"
             );
         }

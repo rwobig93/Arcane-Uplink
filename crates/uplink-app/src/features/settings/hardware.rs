@@ -10,11 +10,12 @@ use iced::{Alignment, Element, Length, Task};
 use uplink_proto::resources::{DiskStats, InterfaceStats, LinkSpeedSource, ResourceSettings};
 
 use super::client::{Failure, HardwareView, SettingsClient};
-use super::form::{action, error_line, hint, panel, Save};
+use super::form::{error_line, hint, panel, Save};
 use super::validation::{
     bps_to_mbps_text, format_mbps_number, validate_override_mbps, BPS_PER_MBPS,
 };
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::form::action_button;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::{ButtonKind, Palette};
 
@@ -122,8 +123,8 @@ fn format_mbps(bps: u64) -> String {
 
 fn source_label(source: LinkSpeedSource) -> &'static str {
     match source {
-        LinkSpeedSource::Override => "override",
-        LinkSpeedSource::Reported => "reported",
+        LinkSpeedSource::Override => "your setting",
+        LinkSpeedSource::Reported => "detected",
         LinkSpeedSource::Default => "default",
     }
 }
@@ -240,12 +241,12 @@ impl State {
     pub fn view_disk<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
         let mut body = column![hint(
-            "The Overview page's disk activity (I/O busy %) and disk space tiles both show this disk. Defaults to the system disk.",
+            "Choose which disk the Overview page measures for disk activity and disk space. Default: your system disk.",
             p,
         )]
         .spacing(10);
         if self.unavailable.is_some() || (self.hardware.is_none() && !self.loading) {
-            body = body.push(hint("Connect to the agent to change this setting.", p));
+            body = body.push(hint(crate::copy::NOT_CONNECTED, p));
         } else {
             let disks = self.hardware.as_ref().map_or(&[][..], |h| &h.disks[..]);
             let selected = ctx.config.overview_disk.as_deref();
@@ -264,26 +265,23 @@ impl State {
                 .menu_style(p.menu()),
             );
         }
-        panel("Overview disk", body, p)
+        panel("Disk shown on Overview", body, p)
     }
 
     pub fn view_link_speed<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
         let mut body = column![hint(
-            "Overrides the link speed the Overview network ring and history measure utilisation \
-             against. Clearing an override reverts to the reported speed, then the 1 Gbps default.",
+            "Used to work out how busy each network connection is. Enter a speed if the detected \
+             one is wrong. Clear it to go back to the detected speed (or 1 Gbps if none was detected).",
             p,
         )]
         .spacing(10);
         match (&self.hardware, &self.settings) {
             _ if self.unavailable.is_some() => {
-                body = body.push(hint(
-                    "Connect to the agent to change link speed overrides.",
-                    p,
-                ));
+                body = body.push(hint(crate::copy::NOT_CONNECTED, p));
             }
             (Some(hardware), Some(_)) if hardware.interfaces.is_empty() => {
-                body = body.push(hint("No network interfaces reported.", p));
+                body = body.push(hint("No network adapters found.", p));
             }
             (Some(hardware), Some(_)) => {
                 body = body.push(header_row(p));
@@ -293,7 +291,7 @@ impl State {
             }
             _ => body = body.push(hint("Loading...", p)),
         }
-        panel("Link speed", body, p)
+        panel("Network adapter speed", body, p)
     }
 
     fn interface_row<'a>(&'a self, iface: &'a InterfaceStats, p: Palette) -> Element<'a, Message> {
@@ -315,7 +313,7 @@ impl State {
         }
         let reported = iface
             .link_speed_bps
-            .map_or_else(|| "not reported".to_owned(), format_mbps);
+            .map_or_else(|| "not detected".to_owned(), format_mbps);
         let effective = iface.effective_link_speed.map_or_else(
             || "unknown".to_owned(),
             |speed| {
@@ -338,25 +336,25 @@ impl State {
             });
         let mut controls = row![
             input,
-            action(
-                if result == Some(&Save::Pending) {
-                    "Applying..."
-                } else {
-                    "Apply"
-                },
-                (check.is_ok() && !busy).then(|| Message::Apply(name.clone())),
-                ButtonKind::Primary,
+            action_button(
                 p,
+                if result == Some(&Save::Pending) {
+                    "Saving..."
+                } else {
+                    "Save"
+                },
+                ButtonKind::Primary,
+                (check.is_ok() && !busy).then(|| Message::Apply(name.clone())),
             ),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
         if has_override {
-            controls = controls.push(action(
-                "Clear",
-                (!busy).then(|| Message::Clear(name.clone())),
-                ButtonKind::Ghost,
+            controls = controls.push(action_button(
                 p,
+                "Clear",
+                ButtonKind::Ghost,
+                (!busy).then(|| Message::Clear(name.clone())),
             ));
         }
 
@@ -394,10 +392,10 @@ fn header_row<'a>(p: Palette) -> Element<'a, Message> {
             .width(Length::FillPortion(portion))
     };
     row![
-        head("Interface", 3),
-        head("Reported", 2),
-        head("Override (Mbps)", 5),
-        head("Effective", 3),
+        head("Adapter", 3),
+        head("Detected", 2),
+        head("Your setting (Mbps)", 5),
+        head("Used", 3),
     ]
     .spacing(10)
     .into()

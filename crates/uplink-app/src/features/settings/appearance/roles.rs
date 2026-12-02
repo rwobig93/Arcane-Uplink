@@ -57,20 +57,20 @@ impl Role {
             Self::Raised => "Raised",
             Self::Panel => "Panel",
             Self::Border => "Border",
-            Self::BorderStrong => "Border strong",
+            Self::BorderStrong => "Strong border",
             Self::Text => "Text",
-            Self::TextSecondary => "Text secondary",
-            Self::TextMuted => "Text muted",
-            Self::TextInverse => "Text inverse",
+            Self::TextSecondary => "Secondary text",
+            Self::TextMuted => "Dimmed text",
+            Self::TextInverse => "Text on accent",
             Self::Accent => "Accent",
-            Self::Accent2 => "Accent 2",
+            Self::Accent2 => "Second accent",
             Self::Success => "Success",
             Self::Warning => "Warning",
             Self::Danger => "Danger",
             Self::Info => "Info",
             Self::Glow => "Glow",
-            Self::Glow2 => "Glow 2",
-            Self::FocusRing => "Focus ring",
+            Self::Glow2 => "Second glow",
+            Self::FocusRing => "Keyboard focus outline",
         }
     }
 
@@ -135,7 +135,7 @@ pub const GROUPS: &[RoleGroup] = &[
         roles: &[Role::Glow, Role::Glow2],
     },
     RoleGroup {
-        label: "Focus ring",
+        label: "Focus",
         roles: &[Role::FocusRing],
     },
 ];

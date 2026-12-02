@@ -12,10 +12,11 @@ use uplink_proto::network::{
 };
 
 use super::client::{Failure, SettingsClient};
-use super::form::{action, choices, error_line, field, hint, panel, text_field, Save};
+use super::form::{error_line, field, hint, panel, text_field, Save};
 use super::validation::parse_number;
 use crate::config::NetworkRateUnit;
 use crate::features::network::lib::live_activity::validate_idle_prune_secs;
+use crate::kit::form::{action_button, chip};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::ButtonKind;
 
@@ -106,32 +107,33 @@ impl State {
     pub fn view_idle<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
         let mut body = column![hint(
-            "Open connections that stop moving data stay listed on the Network page with how long \
-             they have been idle. Once idle for longer than this, they are removed from the live view.",
+            format!(
+                "Connections that stop sending data stay on the Live tab and show how long they have \
+                 been idle. After this time they are hidden. Allowed: {MIN_LIVE_IDLE_PRUNE_SECS} to \
+                 {MAX_LIVE_IDLE_PRUNE_SECS}."
+            ),
             p,
         )]
         .spacing(10);
         if self.unavailable || (self.settings.is_none() && !self.loading) {
-            body = body.push(hint("Connect to the agent to change this setting.", p));
+            body = body.push(hint(crate::copy::NOT_CONNECTED, p));
             return panel("Network live view", body, p);
         }
         let text = self.idle_text();
         let check = validate_idle_prune_secs(parse_number(&text));
-        let label = format!(
-            "Remove idle connections after (seconds, {MIN_LIVE_IDLE_PRUNE_SECS} to {MAX_LIVE_IDLE_PRUNE_SECS})"
-        );
+        let label = "Hide idle connections after (seconds)";
         let controls = row![
             text_field("15", &text, Some(Message::IdleInput), 120, p),
-            action(
+            action_button(
+                p,
                 if self.save.is_pending() {
-                    "Applying..."
+                    "Saving..."
                 } else {
-                    "Apply"
+                    "Save"
                 },
+                ButtonKind::Primary,
                 (check.is_ok() && self.settings.is_some() && !self.save.is_pending())
                     .then_some(Message::ApplyIdle),
-                ButtonKind::Primary,
-                p,
             ),
         ]
         .spacing(8)
@@ -140,34 +142,35 @@ impl State {
         if let Err(error) = check {
             body = body.push(error_line(error, p));
         }
-        body = body.push(self.save.view("Applied", p));
+        body = body.push(self.save.view("Saved", p));
         panel("Network live view", body, p)
     }
 
     pub fn view_unit<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
-        let unit = choices(
-            &[
-                (
-                    NetworkRateUnit::Bits,
-                    "Bits per second (Kbps / Mbps / Gbps)",
-                ),
-                (
-                    NetworkRateUnit::Bytes,
-                    "Bytes per second (KiB/s / MiB/s / GiB/s)",
-                ),
-            ],
-            ctx.config.network_rate_unit,
-            Message::Unit,
-            p,
-        );
+        let current = ctx.config.network_rate_unit;
+        let unit = row![
+            chip(
+                p,
+                "Bits per second (Kbps, Mbps, Gbps)",
+                current == NetworkRateUnit::Bits,
+                Message::Unit(NetworkRateUnit::Bits),
+            ),
+            chip(
+                p,
+                "Bytes per second (KiB/s, MiB/s, GiB/s)",
+                current == NetworkRateUnit::Bytes,
+                Message::Unit(NetworkRateUnit::Bytes),
+            ),
+        ]
+        .spacing(8);
         panel(
-            "Network rate unit",
+            "Network speed units",
             column![
-                field("Throughput display", unit, p),
+                field("Show network speeds in", unit, p),
                 hint(
-                    "Applies to network throughput only (Network In/Out, the live view, endpoints, \
-                     host view and history charts) - byte totals and disk readings are unaffected.",
+                    "Used for network speeds throughout the app. Byte units are binary (1 MiB/s is \
+                     1,048,576 bytes per second). Data totals and disk speeds are not affected.",
                     p,
                 ),
             ]

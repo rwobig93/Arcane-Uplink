@@ -112,6 +112,8 @@ pub enum Message {
     Renderer(Renderer),
 }
 
+const NO_THEME_FOLDER: &str = "Could not find a folder to store custom themes.";
+
 fn notify(ctx: &mut AppCtx, tone: Tone, message: impl Into<String>) {
     ctx.toast(ToastOptions::new(message).tone(tone));
 }
@@ -175,7 +177,14 @@ impl State {
                     format!("Theme exported to {}", path.display()),
                 ),
                 Ok(None) => {}
-                Err(err) => notify(ctx, Tone::Danger, format!("Export failed: {err}")),
+                Err(err) => {
+                    tracing::warn!(error = %err, "theme export failed");
+                    notify(
+                        ctx,
+                        Tone::Danger,
+                        "Could not export the theme. Check the destination and try again.",
+                    );
+                }
             },
             Message::Import => return Task::perform(pick_theme_file(), Message::ImportPicked),
             Message::ImportPicked(path) => {
@@ -296,7 +305,14 @@ impl State {
                 ctx.theme.replace_registry(registry, ctx.clock.now());
                 self.sync_lists(ctx);
             }
-            Err(err) => notify(ctx, Tone::Danger, format!("Theme is invalid: {err}")),
+            Err(err) => {
+                tracing::warn!(error = %err, "theme is not valid");
+                notify(
+                    ctx,
+                    Tone::Danger,
+                    "This theme is not valid. Check the theme file and try again.",
+                );
+            }
         }
     }
 
@@ -305,7 +321,12 @@ impl State {
         let spec = match draft.resolve(&parents) {
             Ok(spec) => spec,
             Err(err) => {
-                notify(ctx, Tone::Danger, format!("Theme cannot be edited: {err}"));
+                tracing::warn!(error = %err, "theme cannot be edited");
+                notify(
+                    ctx,
+                    Tone::Danger,
+                    "This theme cannot be edited. Check the theme file and try again.",
+                );
                 return;
             }
         };
@@ -338,7 +359,7 @@ impl State {
 
     fn duplicate(&mut self, source: &str, ctx: &mut AppCtx) {
         let Some(store) = self.store.clone() else {
-            notify(ctx, Tone::Danger, "No config directory for custom themes");
+            notify(ctx, Tone::Danger, NO_THEME_FOLDER);
             return;
         };
         if self.editor.is_some() {
@@ -349,7 +370,12 @@ impl State {
             registry.contains(id) || store.read_raw(id).is_some()
         });
         if let Err(err) = store.save(&draft.raw()) {
-            notify(ctx, Tone::Danger, format!("Could not create theme: {err}"));
+            tracing::warn!(error = %err, "theme copy could not be stored");
+            notify(
+                ctx,
+                Tone::Danger,
+                "Could not make a copy of the theme. Check the themes folder and try again.",
+            );
             return;
         }
         self.open_editor(draft, ctx);
@@ -369,7 +395,7 @@ impl State {
             .and_then(ThemeDraft::from_raw);
         match draft {
             Some(draft) => self.open_editor(draft, ctx),
-            None => notify(ctx, Tone::Danger, "Theme file could not be read"),
+            None => notify(ctx, Tone::Danger, "Could not read that theme file."),
         }
     }
 
@@ -384,7 +410,14 @@ impl State {
                 let name = editor.draft.name().to_owned();
                 notify(ctx, Tone::Success, format!("Saved {name}"));
             }
-            Err(err) => notify(ctx, Tone::Danger, format!("Could not save theme: {err}")),
+            Err(err) => {
+                tracing::warn!(error = %err, "theme could not be saved");
+                notify(
+                    ctx,
+                    Tone::Danger,
+                    "Could not save the theme. Check the themes folder and try again.",
+                );
+            }
         }
     }
 
@@ -394,7 +427,12 @@ impl State {
         };
         if let Some(store) = &self.store {
             if let Err(err) = store.delete(&id) {
-                notify(ctx, Tone::Danger, format!("Could not delete theme: {err}"));
+                tracing::warn!(error = %err, "theme could not be deleted");
+                notify(
+                    ctx,
+                    Tone::Danger,
+                    "Could not delete the theme. Check the themes folder and try again.",
+                );
                 return;
             }
         }
@@ -410,7 +448,7 @@ impl State {
 
     fn import(&mut self, path: &std::path::Path, ctx: &mut AppCtx) {
         let Some(store) = &self.store else {
-            notify(ctx, Tone::Danger, "No config directory for custom themes");
+            notify(ctx, Tone::Danger, NO_THEME_FOLDER);
             return;
         };
         match store.import(path, ctx.theme.registry()) {
@@ -425,12 +463,15 @@ impl State {
                     self.sync_lists(ctx);
                 }
                 let message = match imported.renamed_from {
-                    Some(old) => format!("Imported as {} (id {old} was taken)", imported.id),
-                    None => format!("Imported {}", imported.id),
+                    Some(_) => format!(
+                        "Imported as '{}' (a theme with that name already existed).",
+                        imported.name
+                    ),
+                    None => format!("Imported '{}'.", imported.name),
                 };
                 notify(ctx, Tone::Success, message);
             }
-            Err(err) => notify(ctx, Tone::Danger, format!("Import failed: {err}")),
+            Err(message) => notify(ctx, Tone::Danger, message),
         }
     }
 }
