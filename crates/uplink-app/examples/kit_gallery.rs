@@ -8,8 +8,10 @@ use iced::{keyboard, theme, Alignment, Element, Font, Length, Subscription, Them
 
 use uplink_app::kit::badge::{Badge, Tone};
 use uplink_app::kit::combobox::{Combobox, ComboboxMessage, ComboboxState};
+use uplink_app::kit::context_menu::{ContextMenu, MenuItem, MenuKey, MenuMessage};
 use uplink_app::kit::disclosure::Disclosure;
 use uplink_app::kit::empty_state::EmptyState;
+use uplink_app::kit::icon::Icon;
 use uplink_app::kit::last_updated::{self, LastUpdated};
 use uplink_app::kit::modal::{self, DismissSource, Modal};
 use uplink_app::kit::panel::Panel;
@@ -52,6 +54,7 @@ enum Message {
     Toast(Tone),
     Toasts(ToastMessage),
     Combo(ComboboxMessage<String>),
+    Menu(MenuMessage),
 }
 
 struct Gallery {
@@ -64,6 +67,9 @@ struct Gallery {
     combo: ComboboxState<String>,
     disclosure_open: bool,
     modal: Option<bool>,
+    menu: ContextMenu<&'static str>,
+    menu_hovered: Option<usize>,
+    menu_picked: Option<&'static str>,
 }
 
 impl Gallery {
@@ -96,6 +102,9 @@ impl Gallery {
             ),
             disclosure_open: false,
             modal: None,
+            menu: sample_menu(),
+            menu_hovered: None,
+            menu_picked: None,
         }
     }
 
@@ -154,6 +163,16 @@ impl Gallery {
                 } else if let Some(index) = self.tabs.navigate(&self.tab_items, &key) {
                     self.tabs.select(index, &self.clock);
                 }
+                match self.menu.nav().on_key(self.menu_hovered, &key) {
+                    MenuKey::Move(index) => self.menu_hovered = Some(index),
+                    MenuKey::Activate(index) => self.menu_picked = self.menu.action(index).copied(),
+                    MenuKey::Dismiss => self.menu_hovered = None,
+                    MenuKey::Ignored => {}
+                }
+            }
+            Message::Menu(MenuMessage::Hover(index)) => self.menu_hovered = Some(index),
+            Message::Menu(MenuMessage::Select(index)) => {
+                self.menu_picked = self.menu.action(index).copied();
             }
             Message::ToggleDisclosure => self.disclosure_open = !self.disclosure_open,
             Message::OpenModal(dismissible) => self.modal = Some(dismissible),
@@ -294,8 +313,21 @@ impl Gallery {
         ]
         .spacing(8);
 
+        let context_menu = row![
+            self.menu.view(p, self.menu_hovered).map(Message::Menu),
+            text(match self.menu_picked {
+                Some(action) =>
+                    format!("Picked: {action}. Up, Down, Enter and Escape drive the menu."),
+                None => "Hover or use Up, Down and Enter to pick an item.".to_owned(),
+            })
+            .size(12)
+            .color(p.text_muted),
+        ]
+        .spacing(20);
+
         let page = column![
             themes,
+            section(p, intensity, "Context menu", context_menu.into()),
             section(p, intensity, "Badge", badges.into()),
             section(p, intensity, "Status glyph", glyphs.into()),
             section(p, intensity, "Spinner", spinners.into()),
@@ -375,6 +407,25 @@ impl Gallery {
 
         iced::widget::stack![page, self.toasts.view(p, clock).map(Message::Toasts)].into()
     }
+}
+
+fn sample_menu() -> ContextMenu<&'static str> {
+    ContextMenu::new()
+        .header("CPU 12%  Memory 41%\nDown 1.2 MiB/s  Up 220 KiB/s")
+        .item(MenuItem::new("Show Arcane Uplink", "show").icon(Icon::LayoutDashboard))
+        .item(MenuItem::new("Events (3 unread)", "events").icon(Icon::Bell))
+        .item(
+            MenuItem::new("Show widgets", "widgets")
+                .icon(Icon::LayoutGrid)
+                .enabled(false)
+                .hint("No widgets yet"),
+        )
+        .separator()
+        .item(MenuItem::new("Always on top", "on-top").checked(true))
+        .item(MenuItem::new("Click-through", "click-through").checked(false))
+        .item(MenuItem::new("Refresh now", "refresh").shortcut_hint("F5"))
+        .separator()
+        .item(MenuItem::new("Quit", "quit").icon(Icon::X).danger(true))
 }
 
 fn section<'a>(

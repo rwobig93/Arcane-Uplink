@@ -17,6 +17,7 @@ use super::chrome;
 use super::ctx::{AppCtx, ViewCtx};
 use super::degraded::{self, Platform};
 use super::features::Features;
+use super::popup::{PopupEnv, PopupHost, PopupMessage};
 use super::sidebar::{self, SidebarState};
 use super::startup::{self, CloseDecision};
 use super::theming::ThemeSource;
@@ -39,6 +40,8 @@ const APP_TITLE: &str = "Arcane Uplink";
 pub enum WindowKind {
     Main,
     Widget(String),
+    /// The context menu window owned by [`PopupHost`].
+    Popup,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +69,7 @@ pub enum Message {
     Chrome(chrome::ChromeMessage),
     Effects(EffectsMessage),
     Glass(GlassEvent),
+    Popup(PopupMessage),
 }
 
 /// Everything created before iced starts.
@@ -87,6 +91,7 @@ pub struct App {
     effects: EffectsHost,
     widgets: widgets::Runtime,
     glass: GlassState,
+    popup: PopupHost,
 }
 
 /// Starts the host, builds the shell and runs the iced daemon until exit.
@@ -215,6 +220,7 @@ impl App {
             effects,
             widgets,
             glass,
+            popup: PopupHost::new(),
         };
         (
             app,
@@ -225,6 +231,7 @@ impl App {
     fn title(&self, id: window::Id) -> String {
         match self.windows.get(&id) {
             Some(WindowKind::Widget(_)) => format!("{APP_TITLE} widget"),
+            Some(WindowKind::Popup) => format!("{APP_TITLE} menu"),
             _ => APP_TITLE.to_owned(),
         }
     }
@@ -264,6 +271,7 @@ impl App {
             crate::platform::ui_thread::subscription().map(Message::UiTask),
             self.effects.subscription().map(Message::Effects),
             self.widgets.subscription(ctx).map(Message::WidgetWindow),
+            self.popup.subscription(),
         ])
     }
 
@@ -330,6 +338,13 @@ impl App {
                 .update(message, self.main)
                 .map(Message::Effects),
             Message::Glass(event) => self.glass.update(self.main, event).map(Message::Glass),
+            Message::Popup(message) => self.popup.update(
+                message,
+                PopupEnv {
+                    main: self.main,
+                    windows: &mut self.windows,
+                },
+            ),
         }
     }
 
@@ -449,10 +464,11 @@ impl App {
 
     fn on_window_closed(&mut self, id: window::Id) -> Task<Message> {
         let kind = self.windows.remove(&id);
+        let popup = self.popup.on_window_closed(id);
         if kind == Some(WindowKind::Main) {
             return self.shutdown();
         }
-        Task::none()
+        popup
     }
 
     fn on_close_requested(&mut self, id: window::Id) -> Task<Message> {
@@ -466,13 +482,19 @@ impl App {
     }
 
     fn view(&self, id: window::Id) -> Element<'_, Message> {
-        match self.windows.get(&id) {
+        let content = match self.windows.get(&id) {
             Some(WindowKind::Main) => self.view_main(),
             Some(WindowKind::Widget(widget)) => self
                 .widgets
                 .view(widget, &ViewCtx::new(&self.ctx))
                 .map(Message::WidgetWindow),
+            Some(WindowKind::Popup) => self.popup.view(id, self.ctx.palette()),
             None => space().into(),
+        };
+        // A menu that could not get its own window is drawn over its owner.
+        match self.popup.overlay(id, self.ctx.palette()) {
+            Some(menu) => stack![content, menu].into(),
+            None => content,
         }
     }
 
@@ -549,6 +571,36 @@ mod tests {
         let app = app(&runtime);
         assert_eq!(app.windows.get(&app.main), Some(&WindowKind::Main));
         assert!(!app.ctx.main_visible);
+    }
+
+    #[test]
+    fn a_popup_registers_its_window_and_forgets_it_once_closed() {
+        use super::super::popup::{Anchor, PopupKind, PopupRequest};
+        use crate::kit::context_menu::{ContextMenu, MenuItem};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = app(&runtime);
+        let menu = ContextMenu::new().item(MenuItem::new("Show", Message::ShowMain));
+        let request = PopupRequest::new(
+            PopupKind::Tray,
+            menu,
+            Anchor::Pointer {
+                local: iced::Point::ORIGIN,
+            },
+        );
+        let _ = app.update(request.into_message());
+        assert!(app.popup.is_open());
+        let popups: Vec<window::Id> = app
+            .windows
+            .iter()
+            .filter(|(_, kind)| **kind == WindowKind::Popup)
+            .map(|(id, _)| *id)
+            .collect();
+        if let Some(window) = app.popup.window() {
+            assert_eq!(popups, vec![window]);
+            let _ = app.update(Message::WindowClosed(window));
+            assert!(!app.popup.is_open());
+            assert!(!app.windows.contains_key(&window));
+        }
     }
 
     #[test]

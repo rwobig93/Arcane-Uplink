@@ -11,6 +11,7 @@ pub mod ctx;
 pub mod degraded;
 pub mod features;
 pub mod pillar;
+pub mod popup;
 pub mod routing;
 pub mod sidebar;
 pub mod startup;
