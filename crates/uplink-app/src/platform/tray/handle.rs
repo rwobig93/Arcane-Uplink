@@ -1,6 +1,8 @@
 //! Owner of the OS tray icon. Windows draws the menu itself (see `menu.rs`); other platforms
 //! get a native menu mapped from the same model.
 
+use std::time::{Duration, Instant};
+
 #[cfg(not(windows))]
 use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -13,6 +15,33 @@ use super::menu::MenuInputs;
 use crate::theme::Palette;
 
 const TOOLTIP: &str = "Arcane Uplink";
+
+/// Minimum gap between two logged icon failures.
+const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Lets the first failure through, then at most one per interval with the number suppressed
+/// since the last one.
+#[derive(Debug, Default)]
+struct FailureLimiter {
+    last: Option<Instant>,
+    suppressed: u32,
+}
+
+impl FailureLimiter {
+    /// Returns the suppressed count to log with, or `None` while the failure is held back.
+    fn admit(&mut self, now: Instant) -> Option<u32> {
+        let due = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= FAILURE_LOG_INTERVAL);
+        if due {
+            self.last = Some(now);
+            Some(std::mem::take(&mut self.suppressed))
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
 
 /// Edge length of the tray slot when the platform cannot report one.
 const FALLBACK_SLOT_SIZE: u32 = 32;
@@ -63,6 +92,7 @@ pub struct TrayHandle {
     /// Inputs of the native menu last installed; `None` until the first sync.
     #[cfg_attr(windows, allow(dead_code))]
     menu: Option<MenuInputs>,
+    failures: FailureLimiter,
 }
 
 impl TrayHandle {
@@ -87,6 +117,7 @@ impl TrayHandle {
             icon,
             rendered,
             menu: None,
+            failures: FailureLimiter::default(),
         })
     }
 
@@ -109,6 +140,12 @@ impl TrayHandle {
             .map_err(|e| e.to_string())?;
         self.rendered = next;
         Ok(())
+    }
+
+    /// Counts a failed update; returns the number of earlier failures held back when this one
+    /// should be logged.
+    pub fn note_failure(&mut self, now: Instant) -> Option<u32> {
+        self.failures.admit(now)
     }
 
     /// Replaces the native menu when its inputs changed.
@@ -142,5 +179,21 @@ impl TrayHandle {
             None => base,
         };
         Icon::from_rgba(img.pixels, img.size, img.size).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_log_is_limited_to_one_per_interval_with_a_count() {
+        let mut limiter = FailureLimiter::default();
+        let t0 = Instant::now();
+        assert_eq!(limiter.admit(t0), Some(0));
+        assert_eq!(limiter.admit(t0 + Duration::from_secs(1)), None);
+        assert_eq!(limiter.admit(t0 + Duration::from_secs(30)), None);
+        assert_eq!(limiter.admit(t0 + FAILURE_LOG_INTERVAL), Some(2));
+        assert_eq!(limiter.admit(t0 + FAILURE_LOG_INTERVAL), None);
     }
 }

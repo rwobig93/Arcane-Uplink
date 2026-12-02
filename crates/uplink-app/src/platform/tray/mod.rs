@@ -260,12 +260,17 @@ fn sync(ctx: &mut AppCtx) {
         return;
     }
     let count = unread(ctx);
-    let palette = ctx.palette();
+    // The settled palette, so a theme cross-fade does not rebuild the icon every frame.
+    let palette = ctx.theme.spec().palette;
     #[cfg(not(windows))]
     let inputs = menu_inputs(ctx);
     if let Phase::Created(handle) = &mut ctx.tray.phase {
         if let Err(err) = handle.render(count, &palette) {
-            HostLog::record(format_args!("tray: icon update failed ({err})"));
+            if let Some(held_back) = handle.note_failure(std::time::Instant::now()) {
+                HostLog::record(format_args!(
+                    "tray: icon update failed ({err}); {held_back} earlier failures not logged"
+                ));
+            }
         }
         #[cfg(not(windows))]
         handle.set_menu(inputs);

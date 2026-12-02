@@ -305,6 +305,8 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         // Animations started by this message must begin now, not at the last frame.
         self.ctx.clock.tick(Instant::now());
+        // Animation ticks change no tray or window-material input.
+        let animation_only = is_animation_tick(&message);
         let mut task = self.handle(message);
         self.ctx.toasts.tick(&self.ctx.clock);
         task = Task::batch([task, self.drain_requests()]);
@@ -314,6 +316,9 @@ impl App {
             .map(Message::WidgetWindow);
         task = Task::batch([task, widget_windows]);
         self.effects.sync(&EffectsInputs::from_ctx(&self.ctx));
+        if animation_only {
+            return task;
+        }
         tray::refresh(&mut self.ctx);
         let glass = self
             .glass
@@ -569,6 +574,11 @@ impl App {
     }
 }
 
+/// Frame and toast ticks only advance animations, so the tray and glass sync can skip them.
+fn is_animation_tick(message: &Message) -> bool {
+    matches!(message, Message::Frame(_) | Message::ToastTick(_))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::features::FeatureId;
@@ -585,6 +595,13 @@ mod tests {
             host_events: bridge.slot,
         });
         app
+    }
+
+    #[test]
+    fn only_animation_ticks_skip_the_tray_and_glass_sync() {
+        assert!(is_animation_tick(&Message::Frame(Instant::now())));
+        assert!(is_animation_tick(&Message::ToastTick(Instant::now())));
+        assert!(!is_animation_tick(&Message::ShowMain));
     }
 
     #[test]

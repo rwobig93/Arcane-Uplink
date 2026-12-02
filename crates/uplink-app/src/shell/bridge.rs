@@ -50,7 +50,11 @@ impl<T: Send + 'static> ReceiverSlot<T> {
 }
 
 fn drain<T: Send + 'static>(slot: &ReceiverSlot<T>) -> impl Stream<Item = T> {
-    stream::unfold(slot.take(), |receiver| async move {
+    let receiver = slot.take();
+    if receiver.is_none() {
+        tracing::warn!("receiver slot already taken; this subscription will stay silent");
+    }
+    stream::unfold(receiver, |receiver| async move {
         let mut receiver = receiver?;
         let item = receiver.recv().await?;
         Some((item, Some(receiver)))
