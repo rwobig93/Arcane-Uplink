@@ -3,16 +3,20 @@
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use iced::futures::stream::{self, Stream};
+use std::pin::Pin;
+
+use iced::futures::stream::{self, Stream, StreamExt};
 use iced::Subscription;
 use tokio::sync::mpsc::UnboundedReceiver;
 use uplink_host::events::{ChannelEvents, HostEvent, HostEvents};
+
+type BoxedStream<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
 
 /// A receiver that can be handed to a subscription exactly once. Iced rebuilds subscriptions
 /// from data on every evaluation, so the receiver lives behind a shared slot and the
 /// subscription is identified by the slot's address.
 pub struct ReceiverSlot<T> {
-    inner: Arc<Mutex<Option<UnboundedReceiver<T>>>>,
+    inner: Arc<Mutex<Option<BoxedStream<T>>>>,
 }
 
 impl<T> Clone for ReceiverSlot<T> {
@@ -31,12 +35,19 @@ impl<T> Hash for ReceiverSlot<T> {
 
 impl<T: Send + 'static> ReceiverSlot<T> {
     pub fn new(receiver: UnboundedReceiver<T>) -> Self {
+        Self::from_stream(stream::unfold(receiver, |mut receiver| async move {
+            let item = receiver.recv().await?;
+            Some((item, receiver))
+        }))
+    }
+
+    pub fn from_stream(source: impl Stream<Item = T> + Send + 'static) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Some(receiver))),
+            inner: Arc::new(Mutex::new(Some(Box::pin(source)))),
         }
     }
 
-    fn take(&self) -> Option<UnboundedReceiver<T>> {
+    fn take(&self) -> Option<BoxedStream<T>> {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -54,11 +65,7 @@ fn drain<T: Send + 'static>(slot: &ReceiverSlot<T>) -> impl Stream<Item = T> {
     if receiver.is_none() {
         tracing::warn!("receiver slot already taken; this subscription will stay silent");
     }
-    stream::unfold(receiver, |receiver| async move {
-        let mut receiver = receiver?;
-        let item = receiver.recv().await?;
-        Some((item, Some(receiver)))
-    })
+    stream::iter(receiver).flatten()
 }
 
 /// The host side of the channel: hand [`HostBridge::events`] to `HostHandle::start` and
@@ -73,7 +80,10 @@ impl HostBridge {
         let (events, receiver) = ChannelEvents::new();
         Self {
             events: Arc::new(events),
-            slot: ReceiverSlot::new(receiver),
+            slot: ReceiverSlot::from_stream(stream::unfold(receiver, |mut receiver| async move {
+                let event = receiver.recv().await?;
+                Some((event, receiver))
+            })),
         }
     }
 }

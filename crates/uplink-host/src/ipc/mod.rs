@@ -30,11 +30,17 @@ use crate::events::{HostEvent, HostEvents};
 struct EventSink {
     subscription: u64,
     events: Arc<dyn HostEvents>,
+    /// Each message supersedes the previous one, so a backlog may keep only the latest.
+    snapshot: bool,
 }
 
 impl SubscriptionSink for EventSink {
     fn send(&self, message: PillarMessage) -> bool {
         match serde_json::to_value(&message) {
+            Ok(data) if self.snapshot => {
+                self.events.emit_snapshot(self.subscription, data);
+                true
+            }
             Ok(data) => {
                 self.events.emit(HostEvent::Pillar {
                     subscription: self.subscription,
@@ -45,6 +51,16 @@ impl SubscriptionSink for EventSink {
             Err(_) => false,
         }
     }
+}
+
+/// Periodic or current-value topics, as opposed to ordered event streams.
+fn is_snapshot_topic(topic: &Value) -> bool {
+    let name = match topic {
+        Value::String(name) => name.as_str(),
+        Value::Object(map) => map.keys().next().map_or("", String::as_str),
+        _ => "",
+    };
+    matches!(name, "Snapshot" | "Live" | "UnreadCount" | "Status")
 }
 
 /// Everything the UI needs from the host core: agent calls, pillar requests
@@ -113,10 +129,12 @@ impl HostHandle {
     /// groups subscriptions for [`Self::close_owner`].
     pub fn subscribe(&self, owner: &str, pillar: &str, topic: Value) -> Result<u64, PillarError> {
         let events = Arc::clone(&self.events);
+        let snapshot = is_snapshot_topic(&topic);
         self.router
             .subscribe_with(owner, pillar, topic, |subscription| EventSink {
                 subscription,
                 events,
+                snapshot,
             })
     }
 
@@ -138,5 +156,30 @@ impl HostHandle {
     /// Current route (also pushed as [`HostEvent::PillarMode`]).
     pub fn mode(&self) -> RouteMode {
         self.router.mode()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn only_periodic_and_current_value_topics_coalesce() {
+        assert!(is_snapshot_topic(
+            &json!({ "Snapshot": { "interval_ms": 1000 } })
+        ));
+        assert!(is_snapshot_topic(
+            &json!({ "Live": { "interval_ms": 1000 } })
+        ));
+        assert!(is_snapshot_topic(&json!("UnreadCount")));
+        assert!(is_snapshot_topic(&json!("Status")));
+        assert!(!is_snapshot_topic(&json!("Stream")));
+        assert!(!is_snapshot_topic(&json!("Activity")));
+        assert!(!is_snapshot_topic(&json!("Events")));
+        assert!(!is_snapshot_topic(
+            &json!({ "Runs": { "target_id": null } })
+        ));
     }
 }

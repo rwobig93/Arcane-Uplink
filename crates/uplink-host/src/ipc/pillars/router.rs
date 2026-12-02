@@ -159,8 +159,20 @@ impl PillarRouter {
     pub async fn request(&self, pillar: &str, command: Value) -> Result<PillarReply, PillarError> {
         let tier = self.catalog.get(pillar)?.command_tier(&command)?;
         let mode = self.mode();
+        // Only a read on the agent route can be retried on the fallback; every other
+        // command is moved into its single attempt.
+        if mode != RouteMode::Agent || !tier_allowed(tier, RouteMode::Fallback) {
+            let result = self.request_via(mode, tier, pillar, command).await;
+            if mode == RouteMode::Agent && matches!(result, Err(PillarError::NotConnected)) {
+                return Err(PillarError::TierNotAllowed {
+                    tier,
+                    mode: RouteMode::Fallback,
+                });
+            }
+            return result;
+        }
         let result = self.request_via(mode, tier, pillar, command.clone()).await;
-        if mode == RouteMode::Agent && matches!(result, Err(PillarError::NotConnected)) {
+        if matches!(result, Err(PillarError::NotConnected)) {
             return self
                 .request_via(RouteMode::Fallback, tier, pillar, command)
                 .await;
@@ -687,6 +699,25 @@ mod tests {
                 data: json!({ "route": "fallback" }),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn configure_dropped_by_the_agent_is_not_retried() {
+        let agent = FakeRoute {
+            request_error: Some(PillarError::NotConnected),
+            ..FakeRoute::new("agent")
+        };
+        let (router, agent, fallback, _connected) =
+            router_with(agent, FakeRoute::new("fallback"), true);
+        assert_eq!(
+            router.request("resources", configure_settings()).await,
+            Err(PillarError::TierNotAllowed {
+                tier: PermissionTier::Configure,
+                mode: RouteMode::Fallback,
+            })
+        );
+        assert_eq!(agent.calls(), ["request:resources"]);
+        assert!(fallback.calls().is_empty());
     }
 
     #[tokio::test]

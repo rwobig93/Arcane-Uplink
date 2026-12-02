@@ -457,6 +457,13 @@ impl App {
                     }
                 }
             }
+            HostEvent::PillarLagged { subscription } => {
+                if let Some(owner) = self.ctx.host.subscription_owner(subscription) {
+                    self.ctx
+                        .pillars
+                        .publish(&owner, super::pillar::PillarEvent::resync());
+                }
+            }
             HostEvent::ExitForUpdate => return self.exit_for_update(),
         }
         Task::none()
