@@ -20,9 +20,18 @@ pub const GRAPHICS_MODE: &str = "Graphics mode";
 pub const NOT_CONNECTED: &str =
     "Not connected to the Arcane Uplink service. Start it and try again.";
 
-/// Message when the service refuses a change for lack of permission.
-pub const PERMISSION_DENIED: &str =
-    "You do not have permission to do this. Run Arcane Uplink as administrator and try again.";
+/// Message when the service refuses a change for lack of permission. On
+/// Windows the refused changes need an elevated app; on Linux they need
+/// socket-group membership and, for service-wide settings, an approved
+/// polkit prompt.
+pub fn permission_denied() -> &'static str {
+    if cfg!(windows) {
+        "You do not have permission to do this. Run Arcane Uplink as administrator and try again."
+    } else {
+        "You do not have permission to do this. Check that your account is in the arcane-uplink \
+         group, approve the system prompt if one appears, and try again."
+    }
+}
 
 /// Title for an empty or error state on a screen that needs the service.
 pub fn service_needed(feature: &str) -> String {

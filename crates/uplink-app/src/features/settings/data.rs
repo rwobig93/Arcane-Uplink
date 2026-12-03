@@ -23,8 +23,16 @@ use crate::kit::modal::Modal;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
 
-const DENIED: &str =
-    "Changing how long history is kept needs Arcane Uplink started as administrator.";
+/// Storage and sampling settings are service-wide: on Linux they need an
+/// administrator to approve the polkit prompt.
+fn denied() -> &'static str {
+    if cfg!(windows) {
+        "Changing how long history is kept needs Arcane Uplink started as administrator."
+    } else {
+        "Changing how long history is kept needs administrator authorization."
+    }
+}
+
 const LOAD_FAILED: &str = "Could not load the data storage settings from the Arcane Uplink \
                            service. If the service is an older version, update it and reopen \
                            this page.";
@@ -450,7 +458,7 @@ fn load_problem_text(failure: &Failure) -> String {
 
 fn failure_text(failure: &Failure) -> &'static str {
     match failure {
-        Failure::Denied => DENIED,
+        Failure::Denied => denied(),
         failure if failure.is_unavailable() => UNAVAILABLE,
         _ => FAILED,
     }
@@ -602,9 +610,8 @@ mod tests {
         let mut state = ready();
         let _ = state.update(Message::Minute("60".into()), &client);
         let _ = state.update(Message::Save, &client);
-        let denied = Failure::Denied;
-        let _ = state.update(Message::Saved(Err(denied)), &client);
-        assert_eq!(state.save, Save::Failed(DENIED.into()));
+        let _ = state.update(Message::Saved(Err(Failure::Denied)), &client);
+        assert_eq!(state.save, Save::Failed(denied().into()));
         assert_eq!(state.loaded.as_ref().unwrap().0.minute_history_days, 30);
     }
 

@@ -42,7 +42,7 @@ impl Failure {
         match self {
             Failure::NotConnected => copy::NOT_CONNECTED.to_owned(),
             Failure::Unsupported { feature } => copy::feature_unsupported(feature),
-            Failure::Denied => copy::PERMISSION_DENIED.to_owned(),
+            Failure::Denied => copy::permission_denied().to_owned(),
             Failure::Rejected { message, .. } if !message.trim().is_empty() => message.clone(),
             Failure::Rejected { .. } | Failure::Failed(_) => FAILED.to_owned(),
             Failure::UnexpectedReply => UNEXPECTED_REPLY.to_owned(),

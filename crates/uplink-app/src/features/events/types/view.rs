@@ -109,14 +109,15 @@ fn save_status(state: &TypesState, p: Palette) -> Element<'_, Message> {
 }
 
 /// Shown when the service refuses a change that needs elevation; the draft
-/// has already been put back.
+/// has already been put back. On Linux every event settings change asks for
+/// administrator authorization, because the service can only weigh the change
+/// against the stored settings after polkit has been asked.
 fn denied_notice() -> &'static str {
     if cfg!(windows) {
         "Not saved: changing watched paths, turning off event types or lowering their importance \
          needs Arcane Uplink started as administrator."
     } else {
-        "Not saved: changing watched paths, turning off event types or lowering their importance \
-         needs administrator authorization."
+        "Not saved: changing event settings needs administrator authorization."
     }
 }
 

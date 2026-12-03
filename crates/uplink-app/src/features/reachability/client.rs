@@ -236,7 +236,13 @@ mod tests {
             message: "nope".into(),
         }));
         assert_eq!(denied, Err(Failure::Denied));
-        assert!(Failure::Denied.message().contains("administrator"));
+        assert_eq!(Failure::Denied.message(), crate::copy::permission_denied());
+        let remedy = if cfg!(windows) {
+            "administrator"
+        } else {
+            "arcane-uplink group"
+        };
+        assert!(Failure::Denied.message().contains(remedy));
     }
 
     #[test]
