@@ -25,11 +25,12 @@ use crate::config::NetworkRateUnit;
 use crate::kit::chart::PointCountOptions;
 use crate::kit::disclosure::Disclosure;
 use crate::kit::empty_state::EmptyState;
+use crate::kit::form::small_button;
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::motion::{Animate, MotionClock};
 use crate::shell::ctx::{AppCtx, ViewCtx};
-use crate::theme::Palette;
+use crate::theme::{ButtonKind, Palette};
 use uplink_core::time::now_unix_ms;
 
 /// Pixel width history requests are sized for: roughly half the screen, two charts per row.
@@ -50,6 +51,8 @@ pub enum Message {
     },
     /// Opens or closes a section; the flag is its default state.
     Toggle(&'static str, bool),
+    /// Opens or closes every section.
+    SetAll(bool),
     Legend {
         chart: usize,
         index: usize,
@@ -182,6 +185,10 @@ impl State {
                 self.layout.toggle(key, default_open);
                 self.load_open()
             }
+            Message::SetAll(open) => {
+                self.layout.set_all(open);
+                self.load_open()
+            }
             Message::Legend { chart, index } => {
                 if let Some(chart) = self.charts.get_mut(chart) {
                     chart.chart_mut().toggle_series(index, &ctx.clock);
@@ -204,6 +211,24 @@ impl State {
 
         let picker =
             RangePicker::new(TimeRangePreset::ALL, self.span.preset(), p, Message::Range).view();
+        let picker = row![
+            picker,
+            space().width(Length::Fill),
+            small_button(
+                p,
+                "Expand all",
+                ButtonKind::Ghost,
+                Some(Message::SetAll(true))
+            ),
+            small_button(
+                p,
+                "Collapse all",
+                ButtonKind::Ghost,
+                Some(Message::SetAll(false))
+            ),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
         let body: Element<'a, Message> = if self.series == SeriesList::Loading {
             EmptyState::new("Loading available metrics...").view(p)
         } else if self.layout.is_empty() {

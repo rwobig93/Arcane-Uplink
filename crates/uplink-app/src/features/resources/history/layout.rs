@@ -82,6 +82,16 @@ impl Layout {
         self.open.insert(key, !open);
     }
 
+    /// Opens or closes every section, nested ones included.
+    pub fn set_all(&mut self, open: bool) {
+        for group in &self.groups {
+            self.open.insert(group.section.key, open);
+            if let Some(nested) = &group.nested {
+                self.open.insert(nested.key, open);
+            }
+        }
+    }
+
     /// Charts whose section, and every section above it, is open.
     pub fn open_charts(&self) -> Vec<usize> {
         let mut charts = Vec::new();
@@ -148,6 +158,15 @@ mod tests {
         layout.toggle("cpu.cores", false);
         layout.toggle("cpu", true);
         assert_eq!(layout.open_charts(), [3]);
+    }
+
+    #[test]
+    fn set_all_opens_and_closes_every_section() {
+        let (mut layout, _) = layout();
+        layout.set_all(true);
+        assert_eq!(layout.open_charts(), [0, 1, 2, 3]);
+        layout.set_all(false);
+        assert!(layout.open_charts().is_empty());
     }
 
     #[test]
