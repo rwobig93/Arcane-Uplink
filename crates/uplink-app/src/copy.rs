@@ -53,25 +53,26 @@ pub fn widget_mode_label(mode: uplink_host::widgets::WidgetMode) -> &'static str
     }
 }
 
-/// Display names for the event importance levels. Stored and wire values keep
-/// their `Log`, `Event` and `Alert` names.
+/// Display names for the event criticality levels, lowest first.
 pub struct CriticalityLabels;
 
 impl CriticalityLabels {
-    pub const ALL: [Criticality; 3] = [Criticality::Log, Criticality::Event, Criticality::Alert];
+    pub const ALL: [Criticality; 4] = Criticality::ALL;
 
     pub fn name(criticality: Criticality) -> &'static str {
         match criticality {
-            Criticality::Log => "Log only",
-            Criticality::Event => "Notify",
+            Criticality::Log => "Log",
+            Criticality::Event => "Event",
+            Criticality::Notify => "Notify",
             Criticality::Alert => "Alert",
         }
     }
 
     pub fn help(criticality: Criticality) -> &'static str {
         match criticality {
-            Criticality::Log => "Saved in the log only.",
-            Criticality::Event => "Saved, counted as unread and shown as a desktop notification.",
+            Criticality::Log => "Saved in the log only. It never counts as unread.",
+            Criticality::Event => "Saved and counted as unread, with no desktop notification.",
+            Criticality::Notify => "Saved, counted as unread and shown as a desktop notification.",
             Criticality::Alert => {
                 "Saved, counted as unread and sent to your notification channels."
             }
@@ -189,7 +190,7 @@ mod tests {
             .into_iter()
             .map(CriticalityLabels::name)
             .collect();
-        assert_eq!(names, ["Log only", "Notify", "Alert"]);
+        assert_eq!(names, ["Log", "Event", "Notify", "Alert"]);
         for c in CriticalityLabels::ALL {
             assert!(!CriticalityLabels::help(c).is_empty());
         }

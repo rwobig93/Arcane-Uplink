@@ -18,12 +18,15 @@ use crate::pool::ReaderPool;
 use crate::query::TimeRange;
 use crate::writer::StoreWriter;
 
-/// Stored criticality. The discriminant is the `events.criticality` value.
+/// Stored criticality. The discriminant is the `events.criticality` value;
+/// the SQL below compares against `Event` (1) as the lowest level that
+/// tracks read state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EventCriticality {
     Log = 0,
     Event = 1,
-    Alert = 2,
+    Notify = 2,
+    Alert = 3,
 }
 
 impl EventCriticality {
@@ -35,7 +38,8 @@ impl EventCriticality {
         match value {
             0 => Ok(EventCriticality::Log),
             1 => Ok(EventCriticality::Event),
-            2 => Ok(EventCriticality::Alert),
+            2 => Ok(EventCriticality::Notify),
+            3 => Ok(EventCriticality::Alert),
             other => Err(rusqlite::Error::IntegralValueOutOfRange(idx, other)),
         }
     }
@@ -622,11 +626,17 @@ mod tests {
                 event(1, EventCriticality::Log),
                 event(2, EventCriticality::Event),
                 event(3, EventCriticality::Alert),
-                event(4, EventCriticality::Event),
+                event(4, EventCriticality::Notify),
             ],
         )
         .await;
         assert_eq!(repo.unread_count(ALICE).expect("count"), 3);
+        assert_eq!(
+            repo.get(ALICE, ids[3])
+                .expect("get")
+                .map(|row| row.criticality),
+            Some(EventCriticality::Notify)
+        );
 
         assert_eq!(
             repo.mark_read(ALICE, vec![ids[0], ids[1], 9_999], 10)
@@ -804,6 +814,10 @@ mod tests {
         assert_eq!(ids_of(&filter), vec![ids[1], ids[0]]);
         filter.min_criticality = Some(EventCriticality::Event);
         assert_eq!(ids_of(&filter), vec![ids[1]]);
+
+        let mut filter = all();
+        filter.min_criticality = Some(EventCriticality::Notify);
+        assert_eq!(ids_of(&filter), vec![ids[2]]);
 
         let mut filter = all();
         filter.before_id = Some(ids[2]);

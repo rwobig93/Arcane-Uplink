@@ -1214,7 +1214,7 @@ mod tests {
             edit(&mut requested);
             ConsentPolicy::event_settings_class(&current, &requested)
         };
-        let privileged: [Case; 4] = [
+        let privileged: [Case; 5] = [
             ("extra path added", &|s| {
                 s.system_files.extra_paths.push(r"C:\Data".into())
             }),
@@ -1224,7 +1224,7 @@ mod tests {
             ("kind turned off", &|s| {
                 s.kinds.insert(
                     EventKind::InstallAdded,
-                    KindSetting::new(false, Criticality::Event),
+                    KindSetting::new(false, Criticality::Notify),
                 );
             }),
             ("criticality lowered", &|s| {
@@ -1233,17 +1233,29 @@ mod tests {
                     KindSetting::new(true, Criticality::Log),
                 );
             }),
+            ("notification taken away (Notify to Event)", &|s| {
+                s.kinds.insert(
+                    EventKind::InstallAdded,
+                    KindSetting::new(true, Criticality::Event),
+                );
+            }),
         ];
         for (name, edit) in privileged {
             assert_eq!(class(edit), ConsentClass::Privileged, "{name}");
         }
 
-        let local: [Case; 4] = [
+        let local: [Case; 5] = [
             ("nothing changed", &|_| {}),
             ("criticality raised", &|s| {
                 s.kinds.insert(
                     EventKind::InstallAdded,
                     KindSetting::new(true, Criticality::Alert),
+                );
+            }),
+            ("notification added (Event to Notify)", &|s| {
+                s.kinds.insert(
+                    EventKind::ReachabilityIncident,
+                    KindSetting::new(true, Criticality::Notify),
                 );
             }),
             ("threshold changed", &|s| {
@@ -1260,13 +1272,13 @@ mod tests {
         let mut off = EventSettings::default();
         off.kinds.insert(
             EventKind::InstallAdded,
-            KindSetting::new(false, Criticality::Event),
+            KindSetting::new(false, Criticality::Notify),
         );
         off.system_files.extra_paths.push(r"C:\Data".into());
         let mut back_on = off.clone();
         back_on.kinds.insert(
             EventKind::InstallAdded,
-            KindSetting::new(true, Criticality::Event),
+            KindSetting::new(true, Criticality::Notify),
         );
         assert_eq!(
             ConsentPolicy::event_settings_class(&off, &back_on),

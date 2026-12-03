@@ -1,7 +1,7 @@
 //! Labels and display values for the structured facts on an event, and the plain-text copy.
 
 use time::UtcOffset;
-use uplink_proto::events::{field, Criticality, EventRecord};
+use uplink_proto::events::{field, EventRecord};
 
 use crate::copy::{event_kind_label, CriticalityLabels};
 use crate::format::time::format_absolute_at;
@@ -151,16 +151,15 @@ fn both_times(ts_unix_ms: i64, local: UtcOffset) -> String {
     }
 }
 
-fn importance(criticality: Criticality) -> &'static str {
-    CriticalityLabels::name(criticality)
-}
-
 /// A plain-text block with everything the detail view shows, for support tickets.
 pub fn copy_all(record: &EventRecord, local: UtcOffset) -> String {
     let mut lines = vec![
         record.title.clone(),
         format!("Type: {}", event_kind_label(&record.kind)),
-        format!("Importance: {}", importance(record.criticality)),
+        format!(
+            "Criticality: {}",
+            CriticalityLabels::name(record.criticality)
+        ),
         format!("Time: {}", both_times(record.ts_unix_ms, local)),
         format!("Summary: {}", record.summary),
     ];
@@ -178,7 +177,7 @@ pub fn copy_all(record: &EventRecord, local: UtcOffset) -> String {
 
 #[cfg(test)]
 mod tests {
-    use uplink_proto::events::{EventField, EventKind};
+    use uplink_proto::events::{Criticality, EventField, EventKind};
 
     use super::*;
 
@@ -187,7 +186,7 @@ mod tests {
             id: 1,
             ts_unix_ms: 0,
             kind: EventKind::InstallAdded,
-            criticality: Criticality::Event,
+            criticality: Criticality::Notify,
             title: "Installed: Tool".into(),
             summary: "Tool 1.0 was installed".into(),
             details: None,
@@ -264,7 +263,7 @@ mod tests {
             copy_all(&event, local),
             "Installed: Tool\n\
              Type: Program installed\n\
-             Importance: Notify\n\
+             Criticality: Notify\n\
              Time: 1970-01-01 02:00:00 UTC+02:00 (1970-01-01 00:00:00 UTC)\n\
              Summary: Tool 1.0 was installed\n\
              Details: More text\n\

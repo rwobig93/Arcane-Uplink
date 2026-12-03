@@ -50,14 +50,15 @@ The service runs with elevated rights so it can see network activity per app, wa
 - Installing, updating and uninstalling needs an administrator (UAC prompt)
 - The service runs as the local system account. The app talks to it over a local pipe, available to signed-in interactive users
 - Most settings changes need no extra rights for a normal user
-- These changes need Arcane Uplink started as administrator ("Run as administrator"): turning the local API on or off, changing its port or creating its token; changing how long history is kept or how often readings are taken; turning on "Install updates automatically"; and, in the event settings, changing watched paths, turning event types off or lowering their importance. The app puts your old values back and tells you when a change is refused
+- These changes need Arcane Uplink started as administrator ("Run as administrator"): turning the local API on or off, changing its port or creating its token; changing how long history is kept or how often readings are taken; turning on "Install updates automatically"; and, in the event settings, changing watched paths, turning event types off or lowering their criticality. The app puts your old values back and tells you when a change is refused
 - CPU temperature needs the optional PawnIO driver, which you install yourself ([Screens](screens.md#resources))
 
 ### Linux
 
 - The deb and rpm install a system service `arcane-uplink-agent` that runs as the unprivileged `arcane-uplink` account with only the network and performance capabilities it needs
 - To use the app without limited mode, your user must be in the `arcane-uplink` group. The deb and rpm add the account that installed them; for any other account use `sudo usermod -aG arcane-uplink "$USER"` and sign in again
-- Changing anything the service stores (rules, channels, targets, storage, update settings, event settings) is a protected action: the system asks an administrator to authorize it through polkit
+- Members of the `arcane-uplink` group, signed in at the computer, can change targets, alert rules, channels and quiet hours, mark events read, check for updates and install the offered update without a prompt. From a remote session, such as SSH, these changes are refused
+- Protected settings ask an administrator to authorize the change through polkit: how long history is kept and how often readings are taken, the local API, turning on "Install updates automatically", the Network settings and all event settings
 - Installing an update through the app starts a root helper, allowed by a polkit rule that covers only that one unit
 
 ### Windows Firewall rules

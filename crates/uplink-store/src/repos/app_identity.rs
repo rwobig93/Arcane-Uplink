@@ -216,11 +216,11 @@ mod tests {
             .expect("insert 0009-shaped rows");
         }
 
-        let conn = crate::schema::open_writer_connection(&db_path).expect("upgrade to 0010");
+        let conn = crate::schema::open_writer_connection(&db_path).expect("upgrade to latest");
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 10);
+        assert!(version >= 10);
 
         let ids: Vec<String> = conn
             .prepare("SELECT id FROM app_identity ORDER BY id")

@@ -34,6 +34,9 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!("../migrations/0008_events.sql")),
             M::up(include_str!("../migrations/0009_event_details.sql")),
             M::up(include_str!("../migrations/0010_unresolved_apps.sql")),
+            M::up(include_str!(
+                "../migrations/0011_event_criticality_notify.sql"
+            )),
         ])
     })
 }
@@ -735,7 +738,7 @@ mod tests {
             .reader_for_test()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
     }
 
     /// A database at 0008 with an existing event row upgrades to 0009: the old
@@ -808,6 +811,182 @@ mod tests {
         assert_eq!(rows[0].path.as_deref(), Some("/dev/input/event3"));
         assert!(rows[1].fields.is_empty());
         assert_eq!(rows[1].path, None);
+        assert_eq!(
+            rows[1].criticality,
+            EventCriticality::Notify,
+            "an old Event row (which notified) reads as Notify"
+        );
+    }
+
+    /// A database at 0010 holding events at every old level, read state and
+    /// detail columns upgrades to 0011: levels map Log -> Log, Event ->
+    /// Notify, Alert -> Alert; ids, columns, indexes and read state survive;
+    /// and an id freed before the upgrade is never handed out again. Fails if
+    /// 0011 is removed from [`migrations`].
+    #[tokio::test]
+    async fn upgrading_a_0010_database_maps_event_criticality_to_four_levels() {
+        use crate::query::TimeRange;
+        use crate::repos::events::{EventCriticality, EventFilter, NewEvent};
+
+        const ALICE: &str = "unix:1000";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        {
+            let mut conn = Connection::open(&db_path).expect("open fresh db");
+            apply_common_pragmas(&conn).expect("pragmas");
+            Migrations::new(vec![
+                M::up(include_str!("../migrations/0001_init.sql")),
+                M::up(include_str!(
+                    "../migrations/0002_actions_log_rule_outcome.sql"
+                )),
+                M::up(include_str!("../migrations/0003_pillar_repositories.sql")),
+                M::up(include_str!(
+                    "../migrations/0004_series_metadata_null_identity.sql"
+                )),
+                M::up(include_str!("../migrations/0005_phase3_backend_gaps.sql")),
+                M::up(include_str!("../migrations/0006_geo_asn_last_rtt.sql")),
+                M::up(include_str!(
+                    "../migrations/0007_installs_last_updated_index.sql"
+                )),
+                M::up(include_str!("../migrations/0008_events.sql")),
+                M::up(include_str!("../migrations/0009_event_details.sql")),
+                M::up(include_str!("../migrations/0010_unresolved_apps.sql")),
+            ])
+            .to_latest(&mut conn)
+            .expect("apply 0001..0010 only");
+            conn.execute_batch(
+                r#"INSERT INTO events (ts_unix_ms, kind, criticality, title, summary, details, source_ref, dedup_key, fields, path)
+                   VALUES (1, 'device_removed', 0, 'Log row', 's1', 'd1', NULL, NULL, NULL, NULL),
+                          (2, 'install_added', 1, 'Event row', 's2', NULL, '{"InstallPackage":{"key":"msi:a"}}', 'install:a',
+                           '[{"key":"publisher","value":"Contoso"}]', 'C:\Program Files\A'),
+                          (3, 'device_added', 2, 'Alert row', 's3', NULL, NULL, 'dev:1', NULL, NULL),
+                          (4, 'install_added', 1, 'Read Event row', 's4', NULL, NULL, NULL, NULL, NULL),
+                          (5, 'install_added', 1, 'Pruned row', 's5', NULL, NULL, NULL, NULL, NULL);
+                   DELETE FROM events WHERE id = 5;
+                   INSERT INTO event_read_marks (user_key, up_to_id, updated_unix_ms) VALUES ('unix:1000', 0, 1);
+                   INSERT INTO event_reads (user_key, event_id, read_at_unix_ms) VALUES ('unix:1000', 4, 1);"#,
+            )
+            .expect("insert 0010-shaped rows");
+        }
+
+        let store = crate::test_support::open_test_store_at(&db_path).await;
+        let conn = store.reader_for_test();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(version, 11);
+
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('events') ORDER BY cid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            [
+                "id",
+                "ts_unix_ms",
+                "kind",
+                "criticality",
+                "title",
+                "summary",
+                "details",
+                "source_ref",
+                "dedup_key",
+                "fields",
+                "path"
+            ]
+        );
+        let indexes: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'events' \
+                 AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            indexes,
+            [
+                "idx_events_criticality",
+                "idx_events_dedup",
+                "idx_events_kind",
+                "idx_events_ts"
+            ]
+        );
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'events_new'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("leftover");
+        assert_eq!(leftover, 0);
+        drop(conn);
+
+        let events = store.events();
+        let rows = events
+            .list(ALICE, &EventFilter::new(TimeRange::from_unix_ms(0, 10), 10))
+            .expect("list");
+        let summary: Vec<_> = rows
+            .iter()
+            .map(|row| (row.id, row.criticality, row.read))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (4, EventCriticality::Notify, true),
+                (3, EventCriticality::Alert, false),
+                (2, EventCriticality::Notify, false),
+                (1, EventCriticality::Log, true),
+            ]
+        );
+        let detailed = &rows[2];
+        assert_eq!(detailed.title, "Event row");
+        assert_eq!(
+            detailed.source_ref.as_deref(),
+            Some(r#"{"InstallPackage":{"key":"msi:a"}}"#)
+        );
+        assert_eq!(detailed.dedup_key.as_deref(), Some("install:a"));
+        assert_eq!(
+            detailed.fields,
+            vec![("publisher".to_string(), "Contoso".to_string())]
+        );
+        assert_eq!(detailed.path.as_deref(), Some(r"C:\Program Files\A"));
+        assert_eq!(rows[3].details.as_deref(), Some("d1"));
+        assert_eq!(events.unread_count(ALICE).expect("count"), 2);
+
+        let next = events
+            .insert(NewEvent {
+                ts_unix_ms: 6,
+                kind: "install_added".into(),
+                criticality: EventCriticality::Notify,
+                title: "After upgrade".into(),
+                summary: "s6".into(),
+                details: None,
+                source_ref: None,
+                dedup_key: None,
+                fields: Vec::new(),
+                path: None,
+            })
+            .await
+            .expect("insert after upgrade");
+        assert_eq!(next, 6, "id 5 was handed out before the upgrade");
+
+        let raw = Connection::open(&db_path).expect("open raw connection");
+        apply_common_pragmas(&raw).expect("pragmas");
+        let insert = |level: i64| {
+            raw.execute(
+                "INSERT INTO events (ts_unix_ms, kind, criticality, title, summary) VALUES (7, 'x', ?1, 't', 's')",
+                [level],
+            )
+        };
+        assert!(insert(3).is_ok(), "Alert is stored as 3");
+        assert!(insert(4).is_err(), "the CHECK refuses levels above Alert");
     }
 
     #[test]

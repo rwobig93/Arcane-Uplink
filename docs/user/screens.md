@@ -81,7 +81,7 @@ Active and past alerts, the rules that raise them, the channels that deliver the
 
 ## Events
 
-The activity log of what changed on the machine. See [Events and importance levels](events-and-criticality.md).
+The activity log of what changed on the machine. See [Events and criticality levels](events-and-criticality.md).
 
 ## Widgets
 
@@ -99,5 +99,5 @@ The app version, the service version, the graphics mode in use, the license, and
 
 ## Next steps
 
-- [Events and importance levels](events-and-criticality.md)
+- [Events and criticality levels](events-and-criticality.md)
 - [Settings](settings.md)

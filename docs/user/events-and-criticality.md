@@ -1,4 +1,4 @@
-# Events and importance levels
+# Events and criticality levels
 
 Audience: people who read the activity log or tune what Arcane Uplink tells them about.
 
@@ -6,19 +6,22 @@ An event is a record that something changed on your machine: a program was insta
 
 ![The Events log](images/events-log.png)
 
-## Importance levels
+## Criticality levels
 
-Every type of event has one of three importance levels:
+Every type of event has one of four criticality levels, from quietest to loudest:
 
 | Level | What happens |
 |---|---|
-| Log only | Saved in the log only. It never counts as unread |
+| Log | Saved and listed in the log. It never counts as unread |
+| Event | Saved and counted as unread, with no desktop notification |
 | Notify | Saved, counted as unread and shown as a desktop notification |
 | Alert | Saved, counted as unread and sent to your notification channels |
 
-The Events filter uses the same levels: **All**, **Notify and above** and **Alerts only**.
+The Events filter uses the same levels: **All**, **Event and above**, **Notify and above** and **Alerts only**.
 
 An event type set to Alert adds an extra alert. Your own alert rules keep working separately.
+
+Updating from a version with three levels keeps what you chose: types that showed a desktop notification are set to Notify.
 
 ## Event types
 
@@ -32,13 +35,13 @@ An event type set to Alert adds an extra alert. Your own alert rules keep workin
 | Reachability | Target unreachable |
 | Alerts | Alert raised |
 
-Most types are on and set to Notify by default. Device disconnected, Target unreachable and Alert raised default to Log only, because unplugging is routine and your alert rules already notify you about the other two.
+Most types are on and set to Notify by default. Target unreachable and Alert raised default to Event, because your alert rules already notify you about them.
 
 ## Read the log
 
 Open **Events** and stay on the **Log** tab.
 
-- Filter by importance with **Show**, search with "Search events", switch on "Unread only", and choose "Clear filters" to reset
+- Filter by criticality with **Show**, search with "Search events", switch on "Unread only", and choose "Clear filters" to reset
 - Select an event to open its details
 - **Mark all as read** marks everything up to the newest event you have seen. Events that arrive later stay unread
 - **Load more** pages further back in time
@@ -48,7 +51,7 @@ Read and unread state is kept per user. Another account on the same machine has 
 
 ## Event details
 
-Selecting an event opens a dialog with the title, the type, the importance level, when it happened (hover for the UTC time) and whether you have read it. Below that are the summary, extra details and the recorded fields.
+Selecting an event opens a dialog with the title, the type, the criticality level, when it happened (hover for the UTC time) and whether you have read it. Below that are the summary, extra details and the recorded fields.
 
 ![An event detail dialog](images/events-detail.png)
 
@@ -67,7 +70,7 @@ Open the **Event types** tab to change each type. See [Event types settings](#ev
 
 ### Event types settings
 
-For each type you can switch it on or off and choose Log only, Notify or Alert. "Default: ..." shows the shipped value and **Reset to default** restores it. **Reset all to defaults** restores every type.
+For each type you can switch it on or off and choose Log, Event, Notify or Alert. "Default: ..." shows the shipped value and **Reset to default** restores it. **Reset all to defaults** restores every type.
 
 Extra options:
 
@@ -76,12 +79,10 @@ Extra options:
 
 ### Changes that need administrator rights
 
-Event settings apply to the whole machine, so some changes need elevation: changing watched paths, turning off event types and lowering their importance. If you try without it, the app puts your old values back and shows a message:
+Event settings apply to the whole machine, so changes can need administrator rights. If a change is refused, the app puts your old values back and shows a message.
 
-- Windows: close Arcane Uplink and start it again as administrator ("Run as administrator"), then repeat the change
-- Linux: the system asks an administrator to authorize the change
-
-Turning types on, raising importance and changing the throughput threshold do not need it.
+- Windows: changing watched paths, turning off event types and lowering their criticality (for example from Notify to Event) need Arcane Uplink started as administrator ("Run as administrator"). Close it, start it again that way, then repeat the change. Turning types on, raising criticality and changing the throughput threshold do not need it
+- Linux: every event settings change asks an administrator to authorize it through polkit
 
 ## Next steps
 

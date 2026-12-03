@@ -6,10 +6,11 @@ use uplink_proto::events::{
     Criticality, WatchList, DEFAULT_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS, MIN_THROUGHPUT_MBPS,
 };
 
+use super::super::view::criticality_tone as tone;
 use super::model::{curated_paths, kind_description, list_label, Row, TypeGroup};
 use super::{slot, Browse, Load, Message, Save, TypesState};
 use crate::copy::{event_kind_label, CriticalityLabels};
-use crate::kit::badge::{Badge, Tone};
+use crate::kit::badge::Badge;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
@@ -21,14 +22,6 @@ const PATH_PLACEHOLDER: &str = if cfg!(windows) {
 } else {
     "Full path, for example /home/..."
 };
-
-fn tone(criticality: Criticality) -> Tone {
-    match criticality {
-        Criticality::Log => Tone::Neutral,
-        Criticality::Event => Tone::Info,
-        Criticality::Alert => Tone::Danger,
-    }
-}
 
 pub fn tab(state: &TypesState, p: Palette) -> Element<'_, Message> {
     if matches!(state.load, Load::Idle | Load::Loading) {
@@ -90,9 +83,7 @@ fn levels_panel(p: Palette) -> Element<'static, Message> {
             .align_y(Alignment::Center),
         );
     }
-    Panel::new(legend)
-        .title("How important is each event?")
-        .view(p)
+    Panel::new(legend).title("Criticality levels").view(p)
 }
 
 fn save_status(state: &TypesState, p: Palette) -> Element<'_, Message> {
@@ -114,7 +105,7 @@ fn save_status(state: &TypesState, p: Palette) -> Element<'_, Message> {
 /// against the stored settings after polkit has been asked.
 fn denied_notice() -> &'static str {
     if cfg!(windows) {
-        "Not saved: changing watched paths, turning off event types or lowering their importance \
+        "Not saved: changing watched paths, turning off event types or lowering their criticality \
          needs Arcane Uplink started as administrator."
     } else {
         "Not saved: changing event settings needs administrator authorization."

@@ -1,5 +1,5 @@
 //! App-level event wiring that runs whether or not the Events page is open: the per-user unread
-//! count behind the tray and sidebar badges, and desktop toasts for `Criticality::Event` rows.
+//! count behind the tray and sidebar badges, and desktop toasts for `Criticality::Notify` rows.
 
 use uplink_proto::client::ConnectionStatus;
 use uplink_proto::events::{Criticality, Event, EventRecord, Topic};
@@ -68,8 +68,9 @@ fn is_connected(ctx: &AppCtx) -> bool {
     matches!(ctx.connection, ConnectionStatus::Connected { .. })
 }
 
-/// The desktop toast for one event stream message. Alert rows are excluded because the agent
-/// already toasts them through the alerts pillar.
+/// The desktop toast for one event stream message. Only `Notify` rows toast: `Log` and `Event`
+/// rows are quiet by definition, and the agent already toasts `Alert` rows through the alerts
+/// pillar.
 pub fn event_toast(message: &StreamMessage) -> Option<Toast> {
     match message {
         StreamMessage::Event(Event::Appended(record)) => toast_for_record(record),
@@ -78,7 +79,7 @@ pub fn event_toast(message: &StreamMessage) -> Option<Toast> {
 }
 
 fn toast_for_record(record: &EventRecord) -> Option<Toast> {
-    (record.criticality == Criticality::Event).then(|| Toast {
+    (record.criticality == Criticality::Notify).then(|| Toast {
         title: record.title.clone(),
         body: record.summary.clone(),
         kind: ToastKind::Event,
@@ -121,11 +122,15 @@ mod tests {
     }
 
     #[test]
-    fn event_rows_toast_once_and_alert_rows_never() {
-        let toast = event_toast(&appended(Criticality::Event)).expect("toast");
+    fn notify_rows_toast_and_other_levels_never() {
+        let toast = event_toast(&appended(Criticality::Notify)).expect("toast");
         assert_eq!(toast.kind, ToastKind::Event);
         assert_eq!(toast.target, Some(Route::Events));
         assert_eq!(toast.title, "USB drive connected");
+        assert!(
+            event_toast(&appended(Criticality::Event)).is_none(),
+            "Event rows count as unread without a toast"
+        );
         assert!(event_toast(&appended(Criticality::Alert)).is_none());
         assert!(event_toast(&appended(Criticality::Log)).is_none());
     }

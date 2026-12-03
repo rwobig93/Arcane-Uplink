@@ -18,8 +18,8 @@ Use one term per concept.
 |---|---|---|
 | Background program | "the Arcane Uplink service" in sentences; "Service" in the tray and Settings | agent, privileged agent, pillar, collector |
 | Desktop mini-windows | "Widgets"; their contents are "items" | "tiles" (stays on Overview only) |
-| Activity log vs problems | "Events" is the activity log, "Alerts" are rule-triggered problems | calling an Events level "Event" |
-| Event importance | "Log only", "Notify", "Alert"; filter "All / Notify and above / Alerts only" | Criticality, Minimum, Event+ |
+| Activity log vs problems | "Events" is the activity log, "Alerts" are rule-triggered problems | - |
+| Event level | "Criticality": "Log", "Event", "Notify", "Alert"; filter "All / Event and above / Notify and above / Alerts only" | Importance, "Log only", Minimum, Event+ |
 | Alert importance | "Severity": Info, Warning, Critical | - |
 | Monitored destination | "Target", always shown by name | endpoint, raw target id |
 | Alert state | "Active" and "Cleared" | Firing, Fired, Resolved, Unsnooze |
@@ -66,11 +66,11 @@ Badges carry text as well as colour. A control that shows only a symbol (a "!" b
 
 Text built in the UI is safe to change. Text built by the service is stored (events, alert history) or sent to channels, so a change only affects new records and old history keeps the old wording. Export column names and values are a file format: change them deliberately.
 
-Stored and wire values do not follow display names. The event importance levels display as "Log only", "Notify" and "Alert", while the stored values stay `Log`, `Event` and `Alert`.
+Stored and wire values do not follow display names. The event criticality levels happen to display with their wire names (`Log`, `Event`, `Notify`, `Alert`), but a display change must not rename the wire or stored values.
 
 ## Shared wording
 
-Text that two or more features show lives in `crates/uplink-app/src/copy.rs`: the "needs the service" messages, connection and permission messages, event kind and reachability event labels, importance level names, "Use my current location" and "Graphics mode".
+Text that two or more features show lives in `crates/uplink-app/src/copy.rs`: the "needs the service" messages, connection and permission messages, event kind and reachability event labels, criticality level names, "Use my current location" and "Graphics mode".
 
 To add a shared phrase:
 

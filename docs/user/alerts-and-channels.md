@@ -76,9 +76,9 @@ If Start and End are the same, no time is quiet.
 
 ## Notifications from events
 
-Events at the Notify level show as desktop notifications without any rule, and events at the Alert level go to your channels. See [Events and importance levels](events-and-criticality.md). To turn desktop notifications off, use **Settings > Notifications** ([Settings](settings.md#notifications)).
+Events at the Notify level show as desktop notifications without any rule, and events at the Alert level go to your channels. Events at the Log and Event levels never show a notification. See [Events and criticality levels](events-and-criticality.md). To turn desktop notifications off, use **Settings > Notifications** ([Settings](settings.md#notifications)).
 
 ## Next steps
 
-- [Events and importance levels](events-and-criticality.md)
+- [Events and criticality levels](events-and-criticality.md)
 - [Tray icon](tray.md)

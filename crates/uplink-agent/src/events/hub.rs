@@ -1,6 +1,10 @@
 //! [`EventsHub`]: turns [`EventDraft`]s into recorded events and owns the
 //! machine-wide event settings.
 //!
+//! Settings saved on the older three-level criticality scale are upgraded
+//! as they decode (see [`EventSettings`]); the stored copy is rewritten on
+//! the next save.
+//!
 //! Per draft: the kind's effective setting decides whether it is dropped
 //! (disabled kinds never reach the store) and its criticality; repeats of a
 //! `dedup_key` inside the dedup window are dropped atomically with the
@@ -426,6 +430,7 @@ impl EventCodec {
         match criticality {
             Criticality::Log => EventCriticality::Log,
             Criticality::Event => EventCriticality::Event,
+            Criticality::Notify => EventCriticality::Notify,
             Criticality::Alert => EventCriticality::Alert,
         }
     }
@@ -434,6 +439,7 @@ impl EventCodec {
         match criticality {
             EventCriticality::Log => Criticality::Log,
             EventCriticality::Event => Criticality::Event,
+            EventCriticality::Notify => Criticality::Notify,
             EventCriticality::Alert => Criticality::Alert,
         }
     }
@@ -604,6 +610,12 @@ mod tests {
     #[tokio::test]
     async fn a_log_row_never_counts_as_unread() {
         let fixture = Fixture::open().await;
+        let mut settings = EventSettings::default();
+        settings.kinds.insert(
+            EventKind::AlertFired,
+            KindSetting::new(true, Criticality::Log),
+        );
+        fixture.hub.set_settings(settings).await.expect("settings");
         let alice = user("win:alice");
         fixture.hub.ensure_user(&alice).await.expect("ensure");
         let generation = fixture.hub.subscribe_generation();
@@ -622,6 +634,129 @@ mod tests {
         );
         let listed = fixture.hub.list(&alice, &everything()).await.expect("list");
         assert!(listed[0].read);
+    }
+
+    #[tokio::test]
+    async fn event_and_notify_rows_count_as_unread_and_raise_no_alert() {
+        let fixture = Fixture::open().await;
+        let alice = user("win:alice");
+        fixture.hub.ensure_user(&alice).await.expect("ensure");
+
+        let event = fixture
+            .hub
+            .record(draft(EventKind::AlertFired))
+            .await
+            .expect("stored");
+        assert_eq!(event.criticality, Criticality::Event, "the default");
+        assert!(!event.read);
+        let notify = fixture
+            .hub
+            .record(draft(EventKind::DeviceRemoved))
+            .await
+            .expect("stored");
+        assert_eq!(notify.criticality, Criticality::Notify, "the default");
+        assert!(!notify.read);
+
+        assert_eq!(fixture.hub.unread_count(&alice).await.expect("count"), 2);
+        let listed = fixture.hub.list(&alice, &everything()).await.expect("list");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|record| record.criticality)
+                .collect::<Vec<_>>(),
+            vec![Criticality::Notify, Criticality::Event]
+        );
+        let mut notify_and_above = everything();
+        notify_and_above.min_criticality = Some(Criticality::Notify);
+        let listed = fixture
+            .hub
+            .list(&alice, &notify_and_above)
+            .await
+            .expect("list");
+        assert_eq!(listed, vec![notify]);
+        assert!(fixture.alerts.raised().is_empty());
+    }
+
+    /// Settings saved before `Notify` existed (no schema marker) load on the
+    /// four-level scale: old `Event` notified, so it becomes `Notify`, and
+    /// kinds left at the old default take the new default.
+    #[tokio::test]
+    async fn settings_saved_on_the_three_level_scale_load_upgraded() {
+        #[derive(serde::Serialize)]
+        struct ThreeLevel {
+            kinds: std::collections::BTreeMap<EventKind, KindSetting>,
+        }
+        let fixture = Fixture::open().await;
+        let legacy = ThreeLevel {
+            kinds: [
+                (
+                    EventKind::InstallAdded,
+                    KindSetting::new(true, Criticality::Event),
+                ),
+                (
+                    EventKind::ReachabilityIncident,
+                    KindSetting::new(true, Criticality::Log),
+                ),
+                (
+                    EventKind::AlertFired,
+                    KindSetting::new(true, Criticality::Event),
+                ),
+                (
+                    EventKind::SystemFileChanged,
+                    KindSetting::new(false, Criticality::Log),
+                ),
+                (
+                    EventKind::DeviceAdded,
+                    KindSetting::new(true, Criticality::Alert),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        fixture
+            .settings
+            .save_typed(&settings_key(PILLAR, SETTINGS_NAME), &legacy)
+            .await
+            .expect("save legacy");
+
+        let hub = Fixture::hub(&fixture.temp, &fixture.settings, &fixture.alerts).await;
+        let settings = hub.settings();
+        assert_eq!(
+            settings.schema_version,
+            uplink_proto::events::EVENT_SETTINGS_SCHEMA
+        );
+        let level = |kind: EventKind| settings.effective(&kind);
+        assert_eq!(
+            level(EventKind::InstallAdded),
+            KindSetting::new(true, Criticality::Notify)
+        );
+        assert_eq!(
+            level(EventKind::ReachabilityIncident),
+            KindSetting::new(true, Criticality::Event)
+        );
+        assert_eq!(
+            level(EventKind::AlertFired),
+            KindSetting::new(true, Criticality::Notify)
+        );
+        assert_eq!(
+            level(EventKind::SystemFileChanged),
+            KindSetting::new(false, Criticality::Log)
+        );
+        assert_eq!(
+            level(EventKind::DeviceAdded),
+            KindSetting::new(true, Criticality::Alert)
+        );
+        assert_eq!(
+            level(EventKind::DeviceRemoved),
+            KindSetting::new(true, Criticality::Notify),
+            "a kind with no saved entry takes the new default"
+        );
+
+        let record = hub
+            .record(draft(EventKind::InstallAdded))
+            .await
+            .expect("stored");
+        assert_eq!(record.criticality, Criticality::Notify);
     }
 
     #[tokio::test]

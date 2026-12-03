@@ -104,7 +104,8 @@ fn filters(state: &State, p: Palette) -> Element<'_, Message> {
 
     let levels = [
         ("All", None),
-        ("Notify and above", Some(Criticality::Event)),
+        ("Event and above", Some(Criticality::Event)),
+        ("Notify and above", Some(Criticality::Notify)),
         ("Alerts only", Some(Criticality::Alert)),
     ];
     let mut criticality = row![text("Show").size(12).color(p.text_secondary)]
@@ -207,10 +208,13 @@ fn log_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a
         .into()
 }
 
+/// Badge and icon tone per level, rising with the level so the four stay
+/// apart; the badge text carries the name.
 pub(super) fn criticality_tone(criticality: Criticality) -> Tone {
     match criticality {
         Criticality::Log => Tone::Neutral,
         Criticality::Event => Tone::Info,
+        Criticality::Notify => Tone::Warning,
         Criticality::Alert => Tone::Danger,
     }
 }

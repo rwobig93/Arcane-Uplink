@@ -11,7 +11,7 @@ See more screenshots in the [screens tour](docs/user/screens.md)
 - Live and historical CPU, memory, disk, GPU, temperature and process views
 - Per-app network activity, remote servers and a world map of connections
 - Reachability monitoring: ping, route and service checks for servers you choose
-- An event log of installs, new network apps, device and hardware changes and watched system files, with the importance levels Log only, Notify and Alert
+- An event log of installs, new network apps, device and hardware changes and watched system files, with the criticality levels Log, Event, Notify and Alert
 - Alerts from your own rules, delivered to the desktop, email, Discord, Slack, ntfy, Gotify or a webhook, with quiet hours
 - Desktop widgets, a tray icon with unread count, and custom themes
 - Signed in-app updates

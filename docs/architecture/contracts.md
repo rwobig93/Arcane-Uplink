@@ -111,6 +111,16 @@ The desktop UI is `crates/uplink-app` (iced) over `crates/uplink-host` (framewor
 - `path` is the absolute local path of the file or directory the event concerns. It is never a URL or a UNC path.
 - Unreadable `fields` JSON in a stored row reads as no fields and logs one warning per list call.
 
+## Event criticality (protocol version 2)
+
+This changed the frozen `uplink_proto::events::Criticality` contract, so `PROTOCOL_VERSION` is 2 and version 1 is no longer offered: app and agent ship together, and a version 1 peer is refused at the handshake.
+
+- `Criticality` is ordered `Log < Event < Notify < Alert` (`Criticality::ALL`). `Log`: stored and listed, never unread. `Event`: unread, no toast. `Notify`: unread and toasted by the app from `Topic::Stream`. `Alert`: unread plus a built-in alert `builtin:events:<kind id>` (which brings its own notification), so the app does not toast it again. Under version 1, `Event` meant what `Notify` means now.
+- The wire and `EventSettings` encode the variant name. The store keeps the discriminant: `events.criticality` 0 = Log, 1 = Event, 2 = Notify, 3 = Alert (`EventCriticality`). Rows at 1 or above track read state. Migration 0011 rebuilt `events` with the new CHECK, mapped old rows 1 -> 2 and 2 -> 3, kept every column and index from 0008/0009, and carried the AUTOINCREMENT high-water mark over so ids are never reused.
+- `KindSetting::default_for`: `ReachabilityIncident` and `AlertFired` are `Event` (the alerts engine already notifies); every other kind, including unknown ones, is `Notify`.
+- `EventSettings.schema_version` (`EVENT_SETTINGS_SCHEMA` = 2) records the scale `kinds` is written in. Decoding a payload with no marker (schema 1) upgrades it: a kind at its old default takes the new default, any other `Event` becomes `Notify`, `Log` and `Alert` stay. A missing `kinds` map decodes as the current defaults. The upgraded value is written back on the next `SetSettings`.
+- Consent: lowering any kind's level, `Notify` -> `Event` included, is `ConsentClass::Privileged` on Windows (`ConsentPolicy::event_settings_class`); raising stays `LocalSetting`. On Linux every events `SetSettings` stays `Privileged`.
+
 ## Storage settings
 
 - `agent` pillar: `ReadCommand::Storage`, `ConfigureCommand::SetStorage(StorageSettings)` and `Response::Storage(StorageSettings)`, appended after the existing variants. Persisted under `settings_key("agent", "storage")`.
@@ -120,7 +130,7 @@ The desktop UI is `crates/uplink-app` (iced) over `crates/uplink-host` (framewor
 
 ## Throughput watch
 
-- `EventKind::NetworkThroughput` (id `network_throughput`, enabled, criticality Event) fires when one app's combined transmit plus receive rate rises above `EventSettings.network_throughput.threshold_mbps`. Only the upward crossing is an event.
+- `EventKind::NetworkThroughput` (id `network_throughput`, enabled, criticality Notify) fires when one app's combined transmit plus receive rate rises above `EventSettings.network_throughput.threshold_mbps`. Only the upward crossing is an event.
 - Unit: the setting is megabits per second (10^6 bits), default 500, bounds 1-100000; `validate()` refuses values outside and never clamps. `AppTraffic` rates and `BandwidthThreshold.bps` are bytes per second, so `ThroughputWatch::bytes_per_sec()` is `mbps * 125_000`. Event fields `observed_mbps` and `threshold_mbps` carry one decimal.
 - `BandwidthThreshold.source` and `ActivityEvent::BandwidthThresholdCrossed.source` are a `ThresholdSource` (`Rule`, the default, or `EventWatch`; older payloads decode as `Rule`). The alert engine ignores `EventWatch` crossings and the events adapter ignores `Rule` crossings, so the two consumers never see each other's thresholds.
 - Dedup key `thr:<app identity id>` with the hub's default 10 minute window.

@@ -41,7 +41,7 @@ pub enum Command {
 pub enum ReadCommand {
     /// Events newest first, with `read` filled in for the calling user.
     List(EventListQuery),
-    /// Unread `Event`/`Alert` rows for the calling user.
+    /// Unread rows at [`Criticality::Event`] or above for the calling user.
     UnreadCount,
     Settings,
 }
@@ -287,19 +287,34 @@ impl<'de> Deserialize<'de> for EventKind {
     }
 }
 
-/// How loudly an event is surfaced. Ordered `Log < Event < Alert`.
+/// How loudly an event is surfaced. Ordered `Log < Event < Notify < Alert`.
 ///
 /// - `Log`: recorded only; never unread.
-/// - `Event`: recorded, counts as unread, desktop notification.
-/// - `Alert`: recorded, counts as unread, raised as a built-in alert.
+/// - `Event`: recorded, counts as unread.
+/// - `Notify`: recorded, counts as unread, desktop notification.
+/// - `Alert`: recorded, counts as unread, raised as a built-in alert (which
+///   brings its own desktop notification).
+///
+/// The wire and stored settings carry the variant name; the store keeps the
+/// discriminant. Protocol version 2 added `Notify`: before it, `Event` also
+/// meant a desktop notification (see [`EventSettings::schema_version`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Criticality {
-    Log,
-    Event,
-    Alert,
+    Log = 0,
+    Event = 1,
+    Notify = 2,
+    Alert = 3,
 }
 
 impl Criticality {
+    /// Every level, lowest first.
+    pub const ALL: [Criticality; 4] = [
+        Criticality::Log,
+        Criticality::Event,
+        Criticality::Notify,
+        Criticality::Alert,
+    ];
+
     /// Whether rows of this criticality can be unread.
     pub fn tracks_read_state(self) -> bool {
         self >= Criticality::Event
@@ -450,14 +465,12 @@ impl KindSetting {
     }
 
     /// The shipped default for `kind`. Reachability incidents and alert
-    /// firings are `Log` because the alerts engine already notifies for
-    /// them; device removal is `Log` because unplugging is routine. Kinds
-    /// this build does not know are enabled as `Event` so they stay visible.
+    /// firings are `Event` (unread, no desktop notification) because the
+    /// alerts engine already notifies for them. Every other kind, including
+    /// kinds this build does not know, is `Notify`.
     pub fn default_for(kind: &EventKind) -> Self {
         let criticality = match kind {
-            EventKind::DeviceRemoved | EventKind::ReachabilityIncident | EventKind::AlertFired => {
-                Criticality::Log
-            }
+            EventKind::ReachabilityIncident | EventKind::AlertFired => Criticality::Event,
             EventKind::NetworkFirstSeen
             | EventKind::NetworkThroughput
             | EventKind::InstallAdded
@@ -468,17 +481,56 @@ impl KindSetting {
             | EventKind::AgentVersionChanged
             | EventKind::SystemFileChanged
             | EventKind::DeviceAdded
+            | EventKind::DeviceRemoved
             | EventKind::HardwareChanged(_)
-            | EventKind::Other(_) => Criticality::Event,
+            | EventKind::Other(_) => Criticality::Notify,
         };
         Self::new(true, criticality)
     }
+
+    /// The default `kind` had on the three-level scale (settings schema 1).
+    fn three_level_default(kind: &EventKind) -> Criticality {
+        match kind {
+            EventKind::DeviceRemoved | EventKind::ReachabilityIncident | EventKind::AlertFired => {
+                Criticality::Log
+            }
+            _ => Criticality::Event,
+        }
+    }
+
+    /// Maps a setting saved on the three-level scale: a value equal to the
+    /// old default takes the current default, `Event` (which then also
+    /// notified) becomes `Notify`, and `Log` and `Alert` keep their meaning.
+    fn from_three_level(kind: &EventKind, saved: KindSetting) -> Self {
+        let criticality = if saved.criticality == Self::three_level_default(kind) {
+            Self::default_for(kind).criticality
+        } else if saved.criticality == Criticality::Event {
+            Criticality::Notify
+        } else {
+            saved.criticality
+        };
+        Self::new(saved.enabled, criticality)
+    }
 }
 
+/// [`EventSettings::schema_version`] written by this build.
+pub const EVENT_SETTINGS_SCHEMA: u32 = 2;
+
+/// Schema assumed when `schema_version` is missing: settings saved before
+/// the marker existed used the three-level `Log`/`Event`/`Alert` scale.
+const THREE_LEVEL_SCHEMA: u32 = 1;
+
 /// Machine-wide event log settings.
+///
+/// Decoding upgrades older settings: a payload whose `schema_version` is
+/// below [`EVENT_SETTINGS_SCHEMA`] (or missing) has its saved kind levels
+/// mapped to the current scale and decodes as the current schema, so
+/// settings in memory always use the current scale.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "StoredEventSettings")]
 pub struct EventSettings {
+    /// The criticality scale `kinds` is written in.
+    pub schema_version: u32,
     pub kinds: BTreeMap<EventKind, KindSetting>,
     pub system_files: SystemFileWatch,
     pub network_throughput: ThroughputWatch,
@@ -487,20 +539,60 @@ pub struct EventSettings {
 impl Default for EventSettings {
     fn default() -> Self {
         Self {
-            kinds: EventKind::known()
-                .into_iter()
-                .map(|kind| {
-                    let setting = KindSetting::default_for(&kind);
-                    (kind, setting)
-                })
-                .collect(),
+            schema_version: EVENT_SETTINGS_SCHEMA,
+            kinds: Self::default_kinds(),
             system_files: SystemFileWatch::default(),
             network_throughput: ThroughputWatch::default(),
         }
     }
 }
 
+/// Decoding shape of [`EventSettings`]. Every field is optional; a missing
+/// `kinds` map means every kind at its current default, while a saved map
+/// may need upgrading.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StoredEventSettings {
+    schema_version: Option<u32>,
+    kinds: Option<BTreeMap<EventKind, KindSetting>>,
+    system_files: SystemFileWatch,
+    network_throughput: ThroughputWatch,
+}
+
+impl From<StoredEventSettings> for EventSettings {
+    fn from(stored: StoredEventSettings) -> Self {
+        let version = stored.schema_version.unwrap_or(THREE_LEVEL_SCHEMA);
+        let kinds = match stored.kinds {
+            None => Self::default_kinds(),
+            Some(kinds) if version < EVENT_SETTINGS_SCHEMA => kinds
+                .into_iter()
+                .map(|(kind, saved)| {
+                    let setting = KindSetting::from_three_level(&kind, saved);
+                    (kind, setting)
+                })
+                .collect(),
+            Some(kinds) => kinds,
+        };
+        Self {
+            schema_version: version.max(EVENT_SETTINGS_SCHEMA),
+            kinds,
+            system_files: stored.system_files,
+            network_throughput: stored.network_throughput,
+        }
+    }
+}
+
 impl EventSettings {
+    fn default_kinds() -> BTreeMap<EventKind, KindSetting> {
+        EventKind::known()
+            .into_iter()
+            .map(|kind| {
+                let setting = KindSetting::default_for(&kind);
+                (kind, setting)
+            })
+            .collect()
+    }
+
     /// The setting for `kind`, or its default when it has no entry.
     pub fn effective(&self, kind: &EventKind) -> KindSetting {
         self.kinds
@@ -899,17 +991,14 @@ mod tests {
     #[test]
     fn default_table_matches_the_documented_kinds() {
         let settings = EventSettings::default();
-        let log = [
-            EventKind::DeviceRemoved,
-            EventKind::ReachabilityIncident,
-            EventKind::AlertFired,
-        ];
+        assert_eq!(settings.schema_version, EVENT_SETTINGS_SCHEMA);
+        let quiet = [EventKind::ReachabilityIncident, EventKind::AlertFired];
         assert_eq!(settings.kinds.len(), EventKind::known().len());
         for kind in EventKind::known() {
-            let expected = if log.contains(&kind) {
-                Criticality::Log
-            } else {
+            let expected = if quiet.contains(&kind) {
                 Criticality::Event
+            } else {
+                Criticality::Notify
             };
             assert_eq!(
                 settings.kinds.get(&kind),
@@ -959,11 +1048,11 @@ mod tests {
         );
         assert_eq!(
             settings.effective(&EventKind::AlertFired),
-            KindSetting::new(true, Criticality::Log)
+            KindSetting::new(true, Criticality::Event)
         );
         assert_eq!(
             settings.effective(&EventKind::Other("from_the_future".into())),
-            KindSetting::new(true, Criticality::Event)
+            KindSetting::new(true, Criticality::Notify)
         );
     }
 
@@ -980,6 +1069,127 @@ mod tests {
             KindSetting::new(false, Criticality::Log)
         );
         assert_eq!(settings.system_files, SystemFileWatch::default());
+    }
+
+    /// The settings shape saved before `Notify` existed, encoded the way the
+    /// settings table holds it.
+    #[derive(Serialize)]
+    struct ThreeLevelSettings {
+        kinds: BTreeMap<EventKind, KindSetting>,
+        system_files: SystemFileWatch,
+        network_throughput: ThroughputWatch,
+    }
+
+    #[test]
+    fn three_level_settings_upgrade_to_the_current_scale() {
+        let mut kinds = BTreeMap::new();
+        let saved = [
+            // Old default `Event` (which notified) takes the new default.
+            (
+                EventKind::InstallAdded,
+                true,
+                Criticality::Event,
+                Criticality::Notify,
+            ),
+            // Old default `Log` takes the new default, whatever it is.
+            (
+                EventKind::DeviceRemoved,
+                true,
+                Criticality::Log,
+                Criticality::Notify,
+            ),
+            (
+                EventKind::ReachabilityIncident,
+                true,
+                Criticality::Log,
+                Criticality::Event,
+            ),
+            (
+                EventKind::AlertFired,
+                false,
+                Criticality::Log,
+                Criticality::Event,
+            ),
+            // A raised `Event` still notifies.
+            (
+                EventKind::ReachabilityIncident,
+                true,
+                Criticality::Event,
+                Criticality::Notify,
+            ),
+            // `Log` below the old default and `Alert` keep their meaning.
+            (
+                EventKind::SystemFileChanged,
+                true,
+                Criticality::Log,
+                Criticality::Log,
+            ),
+            (
+                EventKind::DeviceAdded,
+                true,
+                Criticality::Alert,
+                Criticality::Alert,
+            ),
+            (
+                EventKind::Other("future".into()),
+                false,
+                Criticality::Event,
+                Criticality::Notify,
+            ),
+        ];
+        for (kind, enabled, old, new) in saved {
+            kinds.insert(kind.clone(), KindSetting::new(enabled, old));
+            let legacy = ThreeLevelSettings {
+                kinds: kinds.clone(),
+                system_files: SystemFileWatch {
+                    extra_paths: vec!["/etc/hosts".into()],
+                    ignore_paths: Vec::new(),
+                },
+                network_throughput: ThroughputWatch { threshold_mbps: 42 },
+            };
+            let bytes = rmp_serde::to_vec_named(&legacy).expect("encode");
+            let upgraded: EventSettings = rmp_serde::from_slice(&bytes).expect("decode");
+            assert_eq!(upgraded.schema_version, EVENT_SETTINGS_SCHEMA);
+            assert_eq!(
+                upgraded.kinds.get(&kind),
+                Some(&KindSetting::new(enabled, new)),
+                "{kind} saved as {old:?}"
+            );
+            assert_eq!(upgraded.kinds.len(), kinds.len(), "no entries are added");
+            assert_eq!(upgraded.system_files, legacy.system_files);
+            assert_eq!(upgraded.network_throughput.threshold_mbps, 42);
+
+            // Re-encoding writes the marker, so a second load is a no-op.
+            let again: EventSettings =
+                rmp_serde::from_slice(&rmp_serde::to_vec_named(&upgraded).expect("encode"))
+                    .expect("decode");
+            assert_eq!(again, upgraded);
+        }
+
+        let json = r#"{"kinds":{"install_added":{"enabled":true,"criticality":"Event"}}}"#;
+        let upgraded: EventSettings = serde_json::from_str(json).expect("json");
+        assert_eq!(
+            upgraded.effective(&EventKind::InstallAdded),
+            KindSetting::new(true, Criticality::Notify)
+        );
+    }
+
+    #[test]
+    fn current_schema_settings_decode_unchanged() {
+        let mut settings = EventSettings::default();
+        settings.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(true, Criticality::Event),
+        );
+        settings.kinds.insert(
+            EventKind::DeviceRemoved,
+            KindSetting::new(true, Criticality::Log),
+        );
+        assert_round_trip(&settings);
+        let json = serde_json::to_string(&settings).expect("json encode");
+        assert!(json.contains("\"schema_version\":2"));
+        let back: EventSettings = serde_json::from_str(&json).expect("json decode");
+        assert_eq!(back, settings);
     }
 
     #[test]
@@ -1266,10 +1476,24 @@ mod tests {
     #[test]
     fn criticality_orders_and_tracks_read_state() {
         assert!(Criticality::Log < Criticality::Event);
-        assert!(Criticality::Event < Criticality::Alert);
+        assert!(Criticality::Event < Criticality::Notify);
+        assert!(Criticality::Notify < Criticality::Alert);
+        assert!(Criticality::ALL.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(!Criticality::Log.tracks_read_state());
         assert!(Criticality::Event.tracks_read_state());
+        assert!(Criticality::Notify.tracks_read_state());
         assert!(Criticality::Alert.tracks_read_state());
+    }
+
+    #[test]
+    fn criticality_is_encoded_by_name() {
+        for level in Criticality::ALL {
+            assert_round_trip(&level);
+            let json = serde_json::to_string(&level).expect("json");
+            assert_eq!(json, format!("\"{level:?}\""));
+        }
+        let bytes = rmp_serde::to_vec_named(&Criticality::Notify).expect("encode");
+        assert!(bytes.windows(6).any(|w| w == b"Notify"));
     }
 
     #[test]
@@ -1291,7 +1515,7 @@ mod tests {
             EventKind::HardwareChanged(HardwareClass::Ram),
             EventKind::Other("x".into()),
         ];
-        query.min_criticality = Some(Criticality::Event);
+        query.min_criticality = Some(Criticality::Notify);
         query.unread_only = true;
         query.before_id = Some(99);
         for command in [

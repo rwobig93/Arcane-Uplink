@@ -22,7 +22,7 @@ Everything is stored on your computer. See [Privacy and permissions](privacy-and
 | [Screens](screens.md) | One section per page of the app |
 | [Themes](themes.md) | Switching, duplicating, editing, importing and exporting themes |
 | [Widgets](widgets.md) | Desktop widgets, window modes, click-through |
-| [Events and importance levels](events-and-criticality.md) | The event log, "Log only", "Notify" and "Alert" |
+| [Events and criticality levels](events-and-criticality.md) | The event log and its levels: "Log", "Event", "Notify" and "Alert" |
 | [Alerts and channels](alerts-and-channels.md) | Rules, notification channels, quiet hours, acknowledging and snoozing |
 | [Tray icon](tray.md) | Tray menu, closing to the tray, start at sign-in |
 | [Settings](settings.md) | Every Settings tab |

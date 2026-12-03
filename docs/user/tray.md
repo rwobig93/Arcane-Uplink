@@ -2,7 +2,7 @@
 
 Audience: people who want Arcane Uplink to keep running in the background.
 
-The tray icon (system tray on Windows, status area on Linux) lets Arcane Uplink keep running with its window closed. It shows the unread count of your [events](events-and-criticality.md) as a badge on the icon.
+The tray icon (system tray on Windows, status area on Linux) lets Arcane Uplink keep running with its window closed. It shows the unread count of your [events](events-and-criticality.md) as a badge on the icon. Events at the Event, Notify and Alert levels count; Log events never do.
 
 ## Tray menu
 

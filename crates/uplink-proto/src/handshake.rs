@@ -19,8 +19,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::codec::{FrameCodec, FrameError};
 
-/// Current protocol version.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Current protocol version. 2 added `events::Criticality::Notify`; under 1,
+/// `Event` meant what `Notify` means now. App and agent ship together, so
+/// version 1 is not offered.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Every protocol version this build can speak, oldest first.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[u16] = &[PROTOCOL_VERSION];
@@ -187,18 +189,35 @@ mod tests {
     #[test]
     fn hello_with_wrong_magic_or_versions_is_rejected() {
         let mut hello = ClientHello::new("test");
-        assert_eq!(evaluate_client_hello(&hello, &[1]), Ok(1));
+        assert_eq!(
+            evaluate_client_hello(&hello, SUPPORTED_PROTOCOL_VERSIONS),
+            Ok(PROTOCOL_VERSION)
+        );
 
         hello.supported_versions = vec![99];
         assert_eq!(
-            evaluate_client_hello(&hello, &[1]),
+            evaluate_client_hello(&hello, SUPPORTED_PROTOCOL_VERSIONS),
             Err(HandshakeRejection::VersionMismatch)
         );
 
         hello.magic = "http/1.1".into();
         assert_eq!(
-            evaluate_client_hello(&hello, &[1]),
+            evaluate_client_hello(&hello, SUPPORTED_PROTOCOL_VERSIONS),
             Err(HandshakeRejection::BadMagic)
+        );
+    }
+
+    /// A version 1 client (three-level criticality) cannot connect to this
+    /// build, and this build never offers version 1.
+    #[test]
+    fn protocol_one_peers_are_refused() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+        assert!(!SUPPORTED_PROTOCOL_VERSIONS.contains(&1));
+        let mut old = ClientHello::new("v1-client");
+        old.supported_versions = vec![1];
+        assert_eq!(
+            evaluate_client_hello(&old, SUPPORTED_PROTOCOL_VERSIONS),
+            Err(HandshakeRejection::VersionMismatch)
         );
     }
 

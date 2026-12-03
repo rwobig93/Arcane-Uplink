@@ -1,7 +1,7 @@
 //! What a recorded event's criticality does beyond its stored row.
 //!
-//! - `Log`: nothing.
-//! - `Event`: nothing agent-side; the UI toasts it from `Topic::Stream`.
+//! - `Log` and `Event`: nothing (`Event` only counts as unread).
+//! - `Notify`: nothing agent-side; the UI toasts it from `Topic::Stream`.
 //! - `Alert`: a built-in alert through [`BuiltinAlerts`], rule id
 //!   `builtin:events:<kind>`, severity Warning, notified on the desktop. It
 //!   is not cross-deduplicated with user rules that match the same signal.
@@ -41,7 +41,7 @@ impl EventRouter {
 
     pub async fn route(&self, record: &EventRecord) {
         match record.criticality {
-            Criticality::Log | Criticality::Event => {}
+            Criticality::Log | Criticality::Event | Criticality::Notify => {}
             Criticality::Alert => self.alerts.raise_builtin(Self::builtin_alert(record)).await,
         }
     }
@@ -131,6 +131,7 @@ mod tests {
         let router = EventRouter::new(alerts.clone());
         router.route(&record(Criticality::Log)).await;
         router.route(&record(Criticality::Event)).await;
+        router.route(&record(Criticality::Notify)).await;
         assert!(alerts.raised().is_empty());
 
         router.route(&record(Criticality::Alert)).await;

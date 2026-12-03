@@ -12,7 +12,7 @@ The installers are not signed with a code-signing certificate. Select More info,
 
 ## Do I need administrator rights?
 
-To install, yes. To use the app, mostly no. A few service settings need the app started as administrator on Windows, and on Linux changes to service settings ask an administrator to authorize them. See [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights).
+To install, yes. To use the app, mostly no. A few service settings need the app started as administrator on Windows. On Linux, members of the `arcane-uplink` group change targets, alert rules, channels and everyday settings without a prompt, while a few protected settings, such as storage, the local API, automatic updates and event settings, ask an administrator to authorize them. See [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights).
 
 ## What is the "service"?
 
@@ -24,7 +24,7 @@ The service is not running or not reachable. See [First run](first-run.md#limite
 
 ## What is the difference between an event and an alert?
 
-Events are the activity log of what changed. Alerts are problems raised by your rules. Events have the levels Log only, Notify and Alert. See [Events and importance levels](events-and-criticality.md).
+Events are the activity log of what changed. Alerts are problems raised by your rules. Events have the criticality levels Log, Event, Notify and Alert. See [Events and criticality levels](events-and-criticality.md).
 
 ## Does it work with a screen reader?
 

@@ -345,7 +345,12 @@ mod tests {
             .iter()
             .find(|row| row.kind == EventKind::DeviceRemoved)
             .unwrap();
-        assert_eq!(removed.setting, KindSetting::new(true, Criticality::Log));
+        assert_eq!(removed.setting, KindSetting::new(true, Criticality::Notify));
+        let fired = rows
+            .iter()
+            .find(|row| row.kind == EventKind::AlertFired)
+            .unwrap();
+        assert_eq!(fired.setting, KindSetting::new(true, Criticality::Event));
     }
 
     #[test]
@@ -380,7 +385,7 @@ mod tests {
         );
         assert_eq!(
             payload.kinds[&EventKind::NetworkFirstSeen],
-            KindSetting::new(false, Criticality::Event)
+            KindSetting::new(false, Criticality::Notify)
         );
     }
 

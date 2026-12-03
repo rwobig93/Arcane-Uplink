@@ -674,16 +674,27 @@ mod tests {
         let mut disabled = EventSettings::default();
         disabled.kinds.insert(
             EventKind::InstallAdded,
-            KindSetting::new(false, Criticality::Event),
+            KindSetting::new(false, Criticality::Notify),
         );
         let mut lowered = EventSettings::default();
         lowered.kinds.insert(
             EventKind::SystemFileChanged,
             KindSetting::new(true, Criticality::Log),
         );
+        let mut unnotified = EventSettings::default();
+        unnotified.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(true, Criticality::Event),
+        );
         let mut ignored = EventSettings::default();
         ignored.system_files.ignore_paths.push(native_path("Data"));
-        for settings in [with_extra_path("Data"), disabled, lowered, ignored] {
+        for settings in [
+            with_extra_path("Data"),
+            disabled,
+            lowered,
+            unnotified,
+            ignored,
+        ] {
             let err = configure(&service, &standard, ConfigureCommand::SetSettings(settings))
                 .await
                 .expect_err("needs elevation");
@@ -730,6 +741,10 @@ mod tests {
         louder.kinds.insert(
             EventKind::InstallAdded,
             KindSetting::new(true, Criticality::Alert),
+        );
+        louder.kinds.insert(
+            EventKind::AlertFired,
+            KindSetting::new(true, Criticality::Notify),
         );
         louder.network_throughput.threshold_mbps = 900;
         configure(
@@ -831,7 +846,7 @@ mod tests {
         assert!(line.contains("extra_paths changed (1 entries)"), "{line}");
         assert!(line.contains("disabled [install_added]"), "{line}");
         assert!(
-            line.contains("criticality lowered [install_added Event->Log]"),
+            line.contains("criticality lowered [install_added Notify->Log]"),
             "{line}"
         );
         assert!(!line.contains("Secret-Folder-Name"), "{line}");
@@ -857,7 +872,7 @@ mod tests {
         assert!(change.disabled.is_empty() && change.lowered.is_empty());
         assert_eq!(
             change.to_string(),
-            "ignore_paths changed (2 entries); criticality raised [device_removed Log->Alert]; \
+            "ignore_paths changed (2 entries); criticality raised [device_removed Notify->Alert]; \
              throughput threshold 500->750 Mbps"
         );
     }
