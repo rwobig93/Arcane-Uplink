@@ -2195,6 +2195,8 @@ mod tests {
             .chain(packaging.rpm_assets())
             .map(|(src, _)| src)
             .filter(|src| !src.starts_with("target/"))
+            // Staged by packaging/linux/build-ebpf.sh and build-packages.sh.
+            .filter(|src| !src.split('/').any(|part| part == "generated"))
             .collect();
         // cargo-generate-rpm embeds a missing scriptlet path as the script
         // text itself instead of failing.
