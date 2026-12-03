@@ -465,7 +465,7 @@ impl Gallery {
             None => base,
         };
 
-        iced::widget::stack![page, self.toasts.view(p, clock).map(Message::Toasts)].into()
+        iced::widget::stack![page, self.toasts.view(p, clock, 0.0).map(Message::Toasts)].into()
     }
 }
 
