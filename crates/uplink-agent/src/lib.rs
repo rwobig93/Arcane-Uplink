@@ -27,6 +27,8 @@ pub mod elevation;
 pub mod events;
 pub mod host;
 pub mod http_clients;
+#[cfg(target_os = "linux")]
+mod instance_lock;
 pub mod local_api;
 pub mod local_clock;
 pub mod logging;
@@ -40,8 +42,6 @@ pub mod server;
 #[cfg(windows)]
 pub mod service_windows;
 pub mod session;
-#[cfg(target_os = "linux")]
-mod instance_lock;
 #[cfg(target_os = "linux")]
 mod systemd;
 pub mod updates;
