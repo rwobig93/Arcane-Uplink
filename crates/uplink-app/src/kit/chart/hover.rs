@@ -35,7 +35,7 @@ pub fn in_window(xs: &[UnixMs], window: TimeRange) -> Range<usize> {
 /// Places a tooltip box beside the cursor, flipping to the other side and clamping so it
 /// stays inside `area`.
 pub fn tooltip_origin(cursor: Point, size: Size, area: Rectangle) -> Point {
-    const OFFSET: f32 = 12.0;
+    const OFFSET: f32 = 14.0;
     let mut x = cursor.x + OFFSET;
     if x + size.width > area.x + area.width {
         x = cursor.x - OFFSET - size.width;
@@ -91,9 +91,9 @@ mod tests {
         let size = Size::new(80.0, 40.0);
         assert_eq!(
             tooltip_origin(Point::new(10.0, 10.0), size, area),
-            Point::new(22.0, 22.0)
+            Point::new(24.0, 24.0)
         );
         let flipped = tooltip_origin(Point::new(190.0, 90.0), size, area);
-        assert_eq!(flipped, Point::new(98.0, 38.0));
+        assert_eq!(flipped, Point::new(96.0, 36.0));
     }
 }
