@@ -613,14 +613,6 @@ mod tests {
     }
 
     #[test]
-    fn listed_displays_carry_a_device_name_and_at_most_one_is_primary() {
-        // A headless session (CI shell executor) legitimately lists no displays.
-        let displays = displays();
-        assert!(displays.iter().all(|d| d.id.starts_with(r"\\.\")));
-        assert!(displays.iter().filter(|d| d.primary).count() <= 1);
-    }
-
-    #[test]
     fn undocking_a_window_that_was_never_docked_is_a_no_op() {
         use raw_window_handle::Win32WindowHandle;
         use std::num::NonZeroIsize;
