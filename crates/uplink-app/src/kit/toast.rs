@@ -18,6 +18,7 @@ use crate::theme::Palette;
 
 pub const MAX_VISIBLE: usize = 3;
 pub const DEFAULT_DURATION: Duration = Duration::from_secs(5);
+pub const ERROR_DURATION: Duration = Duration::from_secs(6);
 const WIDTH: f32 = 340.0;
 const SLIDE: f32 = 36.0;
 const EXPIRY_POLL: Duration = Duration::from_millis(250);
@@ -29,6 +30,13 @@ pub struct ToastOptions {
     pub message: String,
     /// Time on screen once visible; `None` keeps the toast until dismissed.
     pub duration: Option<Duration>,
+    pub placement: Placement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    TopRight,
+    TopCentre,
 }
 
 impl ToastOptions {
@@ -38,7 +46,21 @@ impl ToastOptions {
             title: None,
             message: message.into(),
             duration: Some(DEFAULT_DURATION),
+            placement: Placement::TopRight,
         }
+    }
+
+    /// A failure notice that stays long enough to read, top-centre.
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::new(message)
+            .tone(Tone::Danger)
+            .duration(Some(ERROR_DURATION))
+            .placement(Placement::TopCentre)
+    }
+
+    pub fn placement(mut self, placement: Placement) -> Self {
+        self.placement = placement;
+        self
     }
 
     pub fn tone(mut self, tone: Tone) -> Self {
@@ -156,6 +178,11 @@ impl ToastHost {
             .collect()
     }
 
+    /// Options of every toast still held, shown or queued, oldest first.
+    pub fn options(&self) -> impl Iterator<Item = &ToastOptions> {
+        self.entries.iter().map(|e| &e.options)
+    }
+
     pub fn queued_len(&self) -> usize {
         self.entries.iter().skip(MAX_VISIBLE).count()
     }
@@ -178,21 +205,40 @@ impl ToastHost {
         Subscription::batch([frames(self.is_animating(clock)), poll])
     }
 
-    /// Top-right stack of visible toasts; leave the rest of the layer transparent to input.
-    pub fn view(&self, p: Palette, clock: &MotionClock) -> Element<'_, ToastMessage> {
-        let mut stack = column![].spacing(8).align_x(Alignment::End);
-        for entry in self.entries.iter().take(MAX_VISIBLE) {
-            if entry.shown_at.is_some() {
-                stack = stack.push(toast_view(entry, p, entry.presence.value(clock)));
+    /// Visible toasts stacked per placement; leave the rest of the layer transparent to input.
+    /// `top_inset` keeps the stacks clear of window chrome drawn above the content.
+    pub fn view(
+        &self,
+        p: Palette,
+        clock: &MotionClock,
+        top_inset: f32,
+    ) -> Element<'_, ToastMessage> {
+        let mut layers: Vec<Element<'_, ToastMessage>> = Vec::new();
+        for (placement, align) in [
+            (Placement::TopRight, Alignment::End),
+            (Placement::TopCentre, Alignment::Center),
+        ] {
+            let mut stack = column![].spacing(8).align_x(align);
+            let mut any = false;
+            for entry in self.entries.iter().take(MAX_VISIBLE) {
+                if entry.shown_at.is_some() && entry.options.placement == placement {
+                    stack = stack.push(toast_view(entry, p, entry.presence.value(clock)));
+                    any = true;
+                }
+            }
+            if any {
+                layers.push(
+                    container(stack)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding(Padding::new(16.0).top(16.0 + top_inset))
+                        .align_x(align)
+                        .align_y(Alignment::Start)
+                        .into(),
+                );
             }
         }
-        container(stack)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(16)
-            .align_x(Alignment::End)
-            .align_y(Alignment::Start)
-            .into()
+        iced::widget::Stack::with_children(layers).into()
     }
 }
 
@@ -340,6 +386,14 @@ mod tests {
         host.tick(&clock(t0, 11_700, false));
         host.tick(&clock(t0, 12_400, false));
         assert!(!host.visible_ids().contains(&3));
+    }
+
+    #[test]
+    fn error_preset_is_danger_six_seconds_top_centre() {
+        let options = ToastOptions::error("nope");
+        assert_eq!(options.tone, Tone::Danger);
+        assert_eq!(options.duration, Some(Duration::from_secs(6)));
+        assert_eq!(options.placement, Placement::TopCentre);
     }
 
     #[test]

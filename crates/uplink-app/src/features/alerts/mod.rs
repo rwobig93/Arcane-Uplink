@@ -320,6 +320,7 @@ impl State {
                     }
                     Err(failure) => {
                         if let Some(editor) = &mut self.rule_editor {
+                            ctx.toast(ToastOptions::error(failure.message()));
                             editor.on_save_failed(failure);
                         }
                     }
@@ -623,7 +624,10 @@ impl State {
                 }
                 Task::perform(self.client.clone().channels(), Message::ChannelsLoaded)
             }
-            Err(_) => Task::none(),
+            Err(failure) => {
+                ctx.toast(ToastOptions::error(failure.message()));
+                Task::none()
+            }
         }
     }
 

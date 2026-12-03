@@ -66,6 +66,15 @@ fn wants_native(config: &UiConfig) -> bool {
     config.title_bar == TitleBarMode::System
 }
 
+/// Height the themed title bar takes from the top of the main window; zero with the native frame.
+pub fn title_bar_inset(config: &UiConfig) -> f32 {
+    if wants_native(config) {
+        0.0
+    } else {
+        crate::kit::title_bar::HEIGHT
+    }
+}
+
 /// Adjusts the main window's creation settings (decorations, transparency).
 pub fn configure_main_window(settings: &mut window::Settings, config: &UiConfig) {
     let native = wants_native(config);

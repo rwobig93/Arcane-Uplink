@@ -594,11 +594,7 @@ impl App {
                 .width(Length::Fill)
                 .height(Length::Fill),
         ];
-        let layered = stack![
-            body,
-            self.ctx.toasts.view(p, &self.ctx.clock).map(Message::Toast)
-        ]
-        .push_under(self.effects.view(p).map(Message::Effects));
+        let layered = stack![body].push_under(self.effects.view(p).map(Message::Effects));
         let layered: Element<'_, Message> = if self.guidance_open && ctx.degraded.degraded {
             degraded::guidance_modal(
                 layered.into(),
@@ -609,7 +605,14 @@ impl App {
         } else {
             layered.into()
         };
-        chrome::wrap_main_view(layered, &ctx)
+        let framed = chrome::wrap_main_view(layered, &ctx);
+        // Outermost layer so toasts stay readable over modal backdrops.
+        let toasts = self
+            .ctx
+            .toasts
+            .view(p, &self.ctx.clock, chrome::title_bar_inset(ctx.config))
+            .map(Message::Toast);
+        stack![framed, toasts].into()
     }
 }
 

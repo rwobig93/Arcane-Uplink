@@ -230,6 +230,7 @@ impl State {
                         self.reload_targets()
                     }
                     Err(failure) => {
+                        ctx.toast(ToastOptions::error(failure.message()));
                         editor.on_failed(failure);
                         Task::none()
                     }
