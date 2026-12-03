@@ -2,7 +2,7 @@
 //! and F4).
 //!
 //! Windows admits any *interactive* token to `Configure`, while Linux gates
-//! the same tier behind polkit `auth_admin`. On top of the tier check, every
+//! the same tier behind polkit (see below). On top of the tier check, every
 //! `Configure` command carries a [`ConsentClass`] that decides which Windows
 //! tokens may run it:
 //!
@@ -22,8 +22,10 @@
 //!   token, matching Linux's `auth_admin`. **The default for anything
 //!   unclassified**, so a new command fails closed at the strictest class.
 //!
-//! Linux is unchanged for every class: `Configure` already required polkit
-//! `auth_admin` per request.
+//! Linux applies the same classes through polkit, in the agent dispatcher:
+//! `LocalSetting` and `Egress` need `dev.arcaneuplink.configure-egress`
+//! (`allow_active=yes`), `Privileged` keeps `dev.arcaneuplink.configure`
+//! (`auth_admin`). This gate then allows a Unix peer.
 //!
 //! # Why the rule lives in this crate
 //!
@@ -149,10 +151,10 @@ impl ConsentGate {
     /// even if the tier check were misconfigured); [`ConsentClass::Privileged`]
     /// for an elevated administrator or SYSTEM token only.
     ///
-    /// Linux: always allowed here - `Configure` already required the polkit
-    /// action `dev.arcaneuplink.configure` (default `auth_admin`), evaluated
-    /// per request against the pinned (pid, start-time) subject, so a second
-    /// prompt would add nothing.
+    /// Linux: always allowed here - the agent dispatcher already required the
+    /// polkit action for the command's class, evaluated per request against
+    /// the pinned (pid, start-time) subject, so a second check would add
+    /// nothing.
     ///
     /// No peer at all (`None`, i.e. an in-process backend) fails closed for
     /// everything but `LocalSetting`: nothing identified the caller. The

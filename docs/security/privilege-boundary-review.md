@@ -240,10 +240,33 @@ compile error) and an unlisted name falling to `Privileged`, so a new command fa
 strictest class. `UpsertChannel` and `TestChannel` are refined by channel kind
 (`ConsentPolicy::channel_class`), `SetSettings` by payload (`ConsentPolicy::update_settings_class`).
 Enforced at every `Configure` boundary: `AlertsService::handle`, `AgentPillarService::handle`,
-`UpdatesService::handle` and `ReachabilityBackend::handle`. Linux is unchanged for every class:
-`Configure` already costs polkit `auth_admin` per request, so `ConsentGate::check` allows a Unix
-peer, and a caller with no peer credentials (`peer: None`, an in-process backend) is refused for
-everything but `LocalSetting`.
+`UpdatesService::handle` and `ReachabilityBackend::handle`. A caller with no peer credentials
+(`peer: None`, an in-process backend) is refused for everything but `LocalSetting`.
+
+**Linux (2026-12-02).** The same classes pick the polkit action, per request, in the dispatcher
+(`Dispatcher::authorize` -> `ConsentPolicy::request_class` -> `Authorizer::authorize_command`;
+`LinuxAuthorizer` maps the class with `polkit_action_for_class` in
+`crates/uplink-agent/src/authz.rs`):
+
+| Class | polkit action | Default (`dev.arcaneuplink.policy`) |
+|---|---|---|
+| `LocalSetting`, `Egress` | `dev.arcaneuplink.configure-egress` | `allow_active=yes`, `allow_inactive=no`, `allow_any=no` |
+| `Privileged`, and any command the dispatcher cannot classify | `dev.arcaneuplink.configure` | `allow_active=auth_admin` (unchanged) |
+
+The class is the same `ConsentClassified::consent_class` the pillars enforce, so it is never weaker
+than their own gate. It fails closed to `Privileged` for a `Configure` command of a pillar with no
+`ConsentPolicy::TABLE` rows (installs, network and resources settings, installs `Rescan`) and for
+events `SetSettings`, which the events pillar can only weigh against the stored settings after the
+dispatcher has asked polkit - so on Linux every events settings change still needs `auth_admin`.
+`ConsentGate::check` keeps allowing a Unix peer, because the dispatcher's polkit check already
+covered the class. The defaults are used deliberately rather than a `.rules` grant, because polkit
+0.105 (Ubuntu 22.04) ignores `.rules` files; `50-arcane-uplink.rules` grants nothing on the
+agent's actions. Tests: `authz::tests::polkit_action_follows_the_consent_class_only_for_configure`,
+`linux_member_runs_local_and_egress_commands_but_privileged_needs_auth_admin`,
+`linux_egress_action_still_needs_admission_and_an_identifiable_process`,
+`windows_tier_check_ignores_the_class`, `request_class_matches_the_pillars_own_classification`,
+`dispatch::tests::configure_commands_carry_their_consent_class_to_the_authorizer`, and
+`packaging/linux/tests/polkit-rules.test.mjs` (policy defaults and action ids match the agent).
 
 **User decision (2026-09-28, item 20-13, "narrow" scope).** The user asked that adding a
 reachability target, running it now, adding a remote alert channel, setting its secret and
@@ -265,7 +288,12 @@ token they required before. Tests: `authz::tests::windows_egress_is_admitted_for
 signed-in standard user on a shared or multi-user host, and any code running in such a user's
 session - can make the SYSTEM agent probe, or send an alert notification to, a host of their
 choosing, with no prompt. This is the asymmetry F4 originally reported, re-opened on purpose for
-the egress subset: on Linux the same commands still cost `auth_admin`. What bounds it is not
+the egress subset. Since 2026-12-02 (user decision D2, option A) Linux matches it: any member of
+the `arcane-uplink` socket group, from an active local session, can run the `LocalSetting` and
+`Egress` commands with no prompt - including updates `Install` of the pinned, verified release,
+which starts the root update helper. Linux bounds the caller set more tightly than Windows: only
+root, the agent user and socket-group members are admitted at all, and an inactive or remote
+(SSH) session is refused rather than prompted. What bounds it is not
 consent but the pillars' own guards, all unchanged and all applied to an unelevated caller:
 `ProbeLimits` (at most 64 targets, bounded ping count, hop count, intervals and timeouts, refused
 never clamped - F3), the `net_guard` SSRF policy on every channel destination, checked on save and
@@ -645,8 +673,11 @@ authorizer. Widget windows cannot reach it: the host refuses every non-`Read` co
 (`crates/uplink-host/src/widgets/scope.rs::widget_windows_never_get_configure_or_act`) and
 `Caller::guard_command` applies the same policy at runtime.
 
-Linux is unchanged in strength: `Configure` requires polkit `dev.arcaneuplink.configure`, whose
-default is `auth_admin`, the same default as `dev.arcaneuplink.act`.
+Linux: `Install` is `LocalSetting`, so since 2026-12-02 it needs polkit
+`dev.arcaneuplink.configure-egress` (`allow_active=yes`) rather than `auth_admin` - any socket-group
+member in an active session can trigger it, as an interactive user can on Windows (see F4).
+`SetSettings` enabling `auto_update` is `Privileged` and keeps `dev.arcaneuplink.configure`
+(`auth_admin`).
 
 Residual effects an unelevated Windows user can now cause, all accepted:
 
@@ -1190,7 +1221,7 @@ Each item below was reviewed and holds as designed.
 
 The host-change watcher runs as LocalSystem (root on Linux) and opens every `system_files.extra_paths` entry with that token, so the events `SetSettings` command decides what the agent reads and, on Windows, which host it authenticates to. Its ignores, per-kind switches and criticality decide what the event log shows
 
-- **Consent class (Windows).** `ConsentPolicy::event_settings_class` compares the request with the stored settings. Changing `extra_paths` or `ignore_paths`, turning any kind off, or lowering any kind's criticality is `Privileged` (elevated administrator or SYSTEM). Turning kinds on, raising criticality, the throughput threshold and an unchanged payload stay `LocalSetting`. `EventsService` classifies and stores under one lock, so a request is judged against the settings it replaces; `MarkRead`/`MarkAllRead` go through `ConsentGate` as `LocalSetting`. Without the stored settings to compare against, `SetSettings` classifies as `Privileged`. Linux is unchanged: `Configure` already requires polkit `auth_admin`
+- **Consent class (Windows).** `ConsentPolicy::event_settings_class` compares the request with the stored settings. Changing `extra_paths` or `ignore_paths`, turning any kind off, or lowering any kind's criticality is `Privileged` (elevated administrator or SYSTEM). Turning kinds on, raising criticality, the throughput threshold and an unchanged payload stay `LocalSetting`. `EventsService` classifies and stores under one lock, so a request is judged against the settings it replaces; `MarkRead`/`MarkAllRead` go through `ConsentGate` as `LocalSetting`. Without the stored settings to compare against, `SetSettings` classifies as `Privileged`. Linux: the dispatcher picks the polkit action before the pillar sees the stored settings, so `SetSettings` stays `Privileged` there and every change needs polkit `auth_admin`; `MarkRead`/`MarkAllRead` use the `allow_active=yes` action (see F4)
 - **Path rules.** `PathStyle::problem` (applied by `EventSettings::validate_for`, so refusals are `BadRequest`): Windows accepts drive-letter paths only and refuses UNC (`\host\share`, `\host@80\x`, `//host`), device (`\.\`), verbatim (`\?\`) and NT (`\??\`) forms; Linux refuses relative paths and anything under `/proc`, `/sys` or `/dev`; both refuse `.` and `..` components
 - **Watcher checks.** `WatchList` drops stored entries that fail the same rules (settings saved before them), and `UserPathGuard` walks each user path one prefix at a time before arming, reading each symbolic link or junction without following it. A link whose target fails the rules, a rooted target without a drive (possibly an NT path), an unreadable link or more than 16 links leaves the path unarmed with a warning. The file system can still change between the check and arming; only an elevated administrator can choose the paths
 - **Curated entries cannot be ignored.** `WatchList::accepts` matches the curated list before applying the user's ignores, so `hosts`, drivers, scheduled tasks, the all-users StartUp folder and the Linux equivalents always report

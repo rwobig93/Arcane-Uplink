@@ -1,7 +1,9 @@
 // Behaviour test for crates/uplink-agent/dist/linux/50-arcane-uplink.rules
 // (items 4-2, 12-4). Evaluates the rules file with a stand-in `polkit`
 // object - the same addRule/lookup surface polkitd gives it - and asserts
-// what the `arcane-uplink` account may and may not do.
+// what the `arcane-uplink` account may and may not do. Also checks the
+// defaults in dev.arcaneuplink.policy, which are all polkit 0.105 honours,
+// against the action ids the agent asks for (crates/uplink-agent/src/authz.rs).
 // Run: node --test packaging/linux/tests/polkit-rules.test.mjs
 // (packaging/linux/verify-units.sh runs it).
 import assert from 'node:assert/strict';
@@ -13,6 +15,10 @@ import vm from 'node:vm';
 const RULES = fileURLToPath(
   new URL('../../../crates/uplink-agent/dist/linux/50-arcane-uplink.rules', import.meta.url),
 );
+const POLICY = fileURLToPath(
+  new URL('../../../crates/uplink-agent/dist/linux/dev.arcaneuplink.policy', import.meta.url),
+);
+const AUTHZ = fileURLToPath(new URL('../../../crates/uplink-agent/src/authz.rs', import.meta.url));
 const MANAGE_UNITS = 'org.freedesktop.systemd1.manage-units';
 const UPDATE_UNIT = 'arcane-uplink-update.service';
 const AGENT = 'arcane-uplink';
@@ -101,4 +107,73 @@ test('other systemd actions are not granted', () => {
 test('the agent keeps the polkit check grant', () => {
   const decide = loadRules();
   assert.equal(decide('org.freedesktop.policykit.check', {}, AGENT), 'yes');
+});
+
+/** Parses each `<action id>` into its `{ allow_any, allow_inactive, allow_active }`. */
+function loadPolicyDefaults() {
+  const xml = readFileSync(POLICY, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+  const actions = new Map();
+  for (const [, id, body] of xml.matchAll(/<action id="([^"]+)">([\s\S]*?)<\/action>/g)) {
+    const defaults = {};
+    for (const key of ['allow_any', 'allow_inactive', 'allow_active']) {
+      const match = body.match(new RegExp(`<${key}>\\s*([^<\\s]+)\\s*</${key}>`));
+      defaults[key] = match ? match[1] : undefined;
+    }
+    actions.set(id, defaults);
+  }
+  return actions;
+}
+
+/** The agent's `POLKIT_ACTION_*` constants, by name. */
+function agentActionIds() {
+  const source = readFileSync(AUTHZ, 'utf8');
+  return Object.fromEntries(
+    [...source.matchAll(/pub const (POLKIT_ACTION_\w+): &str = "([^"]+)";/g)].map(
+      ([, name, id]) => [name, id],
+    ),
+  );
+}
+
+test('every action the agent asks for is declared in the policy', () => {
+  const actions = loadPolicyDefaults();
+  const ids = agentActionIds();
+  assert.deepEqual(Object.keys(ids).sort(), [
+    'POLKIT_ACTION_ACT',
+    'POLKIT_ACTION_CONFIGURE',
+    'POLKIT_ACTION_CONFIGURE_EGRESS',
+  ]);
+  for (const [name, id] of Object.entries(ids)) {
+    assert.ok(actions.has(id), `${name} (${id}) is not in dev.arcaneuplink.policy`);
+  }
+  assert.equal(actions.size, Object.keys(ids).length, 'the policy declares no unused actions');
+});
+
+test('everyday changes need only an active session', () => {
+  const ids = agentActionIds();
+  assert.deepEqual(loadPolicyDefaults().get(ids.POLKIT_ACTION_CONFIGURE_EGRESS), {
+    allow_any: 'no',
+    allow_inactive: 'no',
+    allow_active: 'yes',
+  });
+});
+
+test('privileged changes and Act keep auth_admin', () => {
+  const actions = loadPolicyDefaults();
+  const ids = agentActionIds();
+  for (const name of ['POLKIT_ACTION_CONFIGURE', 'POLKIT_ACTION_ACT']) {
+    assert.deepEqual(
+      actions.get(ids[name]),
+      { allow_any: 'no', allow_inactive: 'no', allow_active: 'auth_admin' },
+      name,
+    );
+  }
+});
+
+test('the rules file leaves every agent action to the policy defaults', () => {
+  const decide = loadRules();
+  for (const id of Object.values(agentActionIds())) {
+    for (const user of [AGENT, 'root', 'alice', undefined]) {
+      assert.equal(decide(id, {}, user), undefined, `${id} for ${user}`);
+    }
+  }
 });

@@ -6,13 +6,31 @@
 <policyconfig>
   <vendor>Arcane Uplink</vendor>
 
+  <!-- Machine-wide service settings: the local API and its token, data
+       retention, turning on automatic updates, and any command not
+       explicitly classified. -->
   <action id="dev.arcaneuplink.configure">
-    <description>Change Arcane Uplink monitoring settings</description>
-    <message>Authentication is required to change Arcane Uplink settings, targets, rules or notification channels</message>
+    <description>Change Arcane Uplink service settings</description>
+    <message>Authentication is required to change Arcane Uplink service settings</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
       <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <!-- Everyday changes: targets, rules, notification channels and their
+       test-sends, quiet hours, checking for and installing the latest
+       signed update, the log level. Only members of the
+       arcane-uplink group can reach the agent socket at all; this lets them
+       make these changes from their active session without a prompt. -->
+  <action id="dev.arcaneuplink.configure-egress">
+    <description>Change Arcane Uplink targets, rules and notification channels</description>
+    <message>Authentication is required to change Arcane Uplink targets, rules or notification channels</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
     </defaults>
   </action>
 

@@ -32,7 +32,7 @@ use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::pillar::{PillarCommand, PillarTopic, NO_TOPIC_PILLAR};
 use uplink_proto::transport::PeerCredentials;
 
-use crate::authz::{Authorizer, AuthzDecision};
+use crate::authz::{Authorizer, AuthzDecision, ConsentPolicy};
 
 /// Per-connection context handed to services.
 #[derive(Debug, Clone)]
@@ -241,7 +241,10 @@ impl Dispatcher {
     ///    tier (`TierMismatch`), so a client cannot smuggle a `Configure`
     ///    command under a `Read` label.
     /// 4. Derived `Act` (only possible once `Act` commands exist) -> step 1.
-    /// 5. Authorizer check for the derived tier -> `PermissionDenied`.
+    /// 5. Authorizer check for the derived tier -> `PermissionDenied`. A
+    ///    `Configure` command also passes its [`ConsentClass`](crate::authz::ConsentClass)
+    ///    ([`ConsentPolicy::request_class`]), which picks the polkit action on
+    ///    Linux; topics and `Read` commands are checked by tier alone.
     ///
     /// No pillar has an `Act` namespace. Item 12-1 briefly added an opt-in
     /// for `updates` Install; 12-7 moved Install to `Configure` (the agent
@@ -278,10 +281,21 @@ impl Dispatcher {
         if derived == PermissionTier::Act {
             return Err(self.refuse_act(pillar_name, ctx).await);
         }
-        match self.authorizer.authorize(&ctx.peer, derived).await {
+        let (decision, class) = match kind {
+            BodyKind::Command if derived == PermissionTier::Configure => {
+                let class = ConsentPolicy::request_class(pillar_name, body);
+                let decision = self
+                    .authorizer
+                    .authorize_command(&ctx.peer, derived, class)
+                    .await;
+                (decision, Some(class))
+            }
+            _ => (self.authorizer.authorize(&ctx.peer, derived).await, None),
+        };
+        match decision {
             AuthzDecision::Allow => Ok(pillar),
             AuthzDecision::Deny { reason } => {
-                tracing::warn!(peer = %ctx.peer, pillar = pillar_name, tier = ?derived, %reason, "request denied");
+                tracing::warn!(peer = %ctx.peer, pillar = pillar_name, tier = ?derived, ?class, %reason, "request denied");
                 Err(RemoteError::new(ErrorCode::PermissionDenied, reason))
             }
         }
@@ -409,6 +423,79 @@ mod tests {
             d.handle_request(&configure_request(), &ctx()).await,
             Response::Ok { .. }
         ));
+    }
+
+    /// Admits only `LocalSetting`/`Egress` Configure commands, the shape of a
+    /// Linux socket-group member who cannot pass `auth_admin`, and records
+    /// which entry point each check used.
+    #[derive(Default)]
+    struct ClassRecorder {
+        calls: std::sync::Mutex<Vec<(PermissionTier, Option<crate::authz::ConsentClass>)>>,
+    }
+
+    #[async_trait]
+    impl Authorizer for ClassRecorder {
+        async fn admit(&self, _peer: &PeerCredentials) -> AuthzDecision {
+            AuthzDecision::Allow
+        }
+        async fn authorize(
+            &self,
+            _peer: &PeerCredentials,
+            required: PermissionTier,
+        ) -> AuthzDecision {
+            self.calls.lock().unwrap().push((required, None));
+            if required == PermissionTier::Read {
+                AuthzDecision::Allow
+            } else {
+                AuthzDecision::deny("auth_admin")
+            }
+        }
+        async fn authorize_command(
+            &self,
+            _peer: &PeerCredentials,
+            required: PermissionTier,
+            class: crate::authz::ConsentClass,
+        ) -> AuthzDecision {
+            self.calls.lock().unwrap().push((required, Some(class)));
+            match class {
+                crate::authz::ConsentClass::Privileged => AuthzDecision::deny("auth_admin"),
+                _ => AuthzDecision::Allow,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn configure_commands_carry_their_consent_class_to_the_authorizer() {
+        use crate::authz::ConsentClass;
+
+        let recorder = Arc::new(ClassRecorder::default());
+        let mut d = Dispatcher::new(Arc::clone(&recorder) as Arc<dyn Authorizer>);
+        d.register(EchoAgent).unwrap();
+
+        assert!(matches!(
+            d.handle_request(&read_request(), &ctx()).await,
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            d.handle_request(&configure_request(), &ctx()).await,
+            Response::Ok { .. }
+        ));
+        let privileged = Request::from_command(&agent::Command::Configure(
+            agent::ConfigureCommand::RotateLocalApiToken,
+        ))
+        .unwrap();
+        assert_eq!(
+            error_code(d.handle_request(&privileged, &ctx()).await),
+            Some(ErrorCode::PermissionDenied)
+        );
+        assert_eq!(
+            *recorder.calls.lock().unwrap(),
+            vec![
+                (PermissionTier::Read, None),
+                (PermissionTier::Configure, Some(ConsentClass::LocalSetting)),
+                (PermissionTier::Configure, Some(ConsentClass::Privileged)),
+            ]
+        );
     }
 
     #[tokio::test]

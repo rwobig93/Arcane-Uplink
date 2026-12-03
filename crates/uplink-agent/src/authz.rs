@@ -5,8 +5,10 @@
 //!   anything else the pipe DACL let through => `Read`.
 //! - Linux ([`LinuxAuthorizer`]): admission requires root, the agent's own
 //!   uid, or membership of the socket group (`SO_PEERCRED` + NSS group
-//!   lookup); `Configure` and `Act` additionally require the polkit actions
-//!   [`POLKIT_ACTION_CONFIGURE`] and [`POLKIT_ACTION_ACT`] respectively.
+//!   lookup); `Configure` and `Act` additionally require a polkit action
+//!   chosen by [`polkit_action_for_class`]: [`POLKIT_ACTION_CONFIGURE_EGRESS`]
+//!   for `LocalSetting` and `Egress` commands, [`POLKIT_ACTION_CONFIGURE`]
+//!   for `Privileged` and unclassified ones, [`POLKIT_ACTION_ACT`] for `Act`.
 //!
 //! Every decision function here is pure apart from the injected
 //! [`GroupMembership`]/[`PolkitAuthority`] traits, so it is unit tested on all
@@ -15,10 +17,18 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::de::DeserializeOwned;
 use uplink_core::tier::PermissionTier;
+use uplink_proto::codec::FrameCodec;
 use uplink_proto::transport::{PeerCredentials, UnixPeer, WindowsPeer};
 
+/// `auth_admin` by default: `Privileged` and unclassified `Configure`
+/// commands.
 pub const POLKIT_ACTION_CONFIGURE: &str = "dev.arcaneuplink.configure";
+/// `allow_active=yes` by default: `LocalSetting` and `Egress` commands from a
+/// caller in an active local session. Socket admission has already limited
+/// callers to root, the agent user and the socket group.
+pub const POLKIT_ACTION_CONFIGURE_EGRESS: &str = "dev.arcaneuplink.configure-egress";
 pub const POLKIT_ACTION_ACT: &str = "dev.arcaneuplink.act";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +58,19 @@ pub trait Authorizer: Send + Sync + 'static {
     /// Whether `peer` may invoke an operation requiring `required`. Called
     /// for every request and subscription.
     async fn authorize(&self, peer: &PeerCredentials, required: PermissionTier) -> AuthzDecision;
+
+    /// [`Authorizer::authorize`] for a command whose [`ConsentClass`] the
+    /// dispatcher has derived. The default ignores the class: `authorize`
+    /// alone is never weaker than honouring it, and on Windows the class is
+    /// enforced later by [`ConsentGate`].
+    async fn authorize_command(
+        &self,
+        peer: &PeerCredentials,
+        required: PermissionTier,
+        _class: ConsentClass,
+    ) -> AuthzDecision {
+        self.authorize(peer, required).await
+    }
 }
 
 /// Windows tier policy (see module docs).
@@ -106,8 +129,11 @@ impl Authorizer for WindowsAuthorizer {
 /// alert channels, channel secrets, test-sends) to any *interactive* user,
 /// and kept elevation only for standing machine-wide changes to the
 /// LocalSystem agent ([`ConsentClass::Privileged`] - the local REST API, its
-/// token, enabling auto-update). Linux keeps its polkit behaviour unchanged.
-/// The classes are declared as data in [`ConsentPolicy::TABLE`] rather than
+/// token, enabling auto-update). Linux follows the same split through polkit
+/// (2026-12-02): `LocalSetting` and `Egress` use
+/// [`POLKIT_ACTION_CONFIGURE_EGRESS`] (no prompt for an active session of a
+/// socket-group member), `Privileged` keeps [`POLKIT_ACTION_CONFIGURE`]
+/// (`auth_admin`). The classes are declared as data in [`ConsentPolicy::TABLE`] rather than
 /// as scattered `if` checks, and anything unclassified is treated as
 /// [`ConsentClass::Privileged`] so a new command fails closed.
 ///
@@ -194,6 +220,55 @@ impl ConsentPolicy {
         Self::TABLE
             .iter()
             .any(|(p, c, _)| *p == pillar && *c == command)
+    }
+
+    /// The class of an encoded request `body` routed to `pillar`, derived by
+    /// the dispatcher before the pillar runs, so the Linux authorizer can pick
+    /// the polkit action.
+    ///
+    /// It is the same [`ConsentClassified::consent_class`] the pillars enforce,
+    /// so it can never be weaker than their own gate. Fails closed to
+    /// [`ConsentClass::Privileged`] for a pillar with no classified commands
+    /// (installs, network, resources), a `Read` command and a body that does
+    /// not decode as `pillar`'s command. Events `SetSettings` is refined
+    /// against the stored settings inside the pillar, which this cannot see,
+    /// so here it stays `Privileged`.
+    pub fn request_class(pillar: &str, body: &[u8]) -> ConsentClass {
+        use uplink_proto::{agent, alerts, events, reachability, updates};
+
+        fn decoded<C: DeserializeOwned>(
+            body: &[u8],
+            configure_class: impl FnOnce(C) -> Option<ConsentClass>,
+        ) -> ConsentClass {
+            FrameCodec::decode::<C>(body)
+                .ok()
+                .and_then(configure_class)
+                .unwrap_or(ConsentClass::Privileged)
+        }
+
+        match pillar {
+            agent::PILLAR => decoded(body, |command: agent::Command| match command {
+                agent::Command::Configure(c) => Some(c.consent_class()),
+                agent::Command::Read(_) => None,
+            }),
+            alerts::PILLAR => decoded(body, |command: alerts::Command| match command {
+                alerts::Command::Configure(c) => Some(c.consent_class()),
+                alerts::Command::Read(_) => None,
+            }),
+            events::PILLAR => decoded(body, |command: events::Command| match command {
+                events::Command::Configure(c) => Some(c.consent_class()),
+                events::Command::Read(_) => None,
+            }),
+            reachability::PILLAR => decoded(body, |command: reachability::Command| match command {
+                reachability::Command::Configure(c) => Some(c.consent_class()),
+                reachability::Command::Read(_) => None,
+            }),
+            updates::PILLAR => decoded(body, |command: updates::Command| match command {
+                updates::Command::Configure(c) => Some(c.consent_class()),
+                updates::Command::Read(_) => None,
+            }),
+            _ => ConsentClass::Privileged,
+        }
     }
 
     /// Refines `UpsertChannel` and `TestChannel` by channel kind: a
@@ -434,10 +509,10 @@ impl ConsentGate {
     /// [`ConsentClass::LocalSetting`] is allowed for any caller
     /// the tier check admitted.
     ///
-    /// Linux: always allowed here - `Configure` already required the polkit
-    /// action `dev.arcaneuplink.configure` (default `auth_admin`), evaluated
-    /// per request against the pinned (pid, start-time) subject, so a second
-    /// prompt would add nothing.
+    /// Linux: always allowed here - the dispatcher already required the
+    /// polkit action for this command's class ([`polkit_action_for_class`]),
+    /// evaluated per request against the pinned (pid, start-time) subject, so
+    /// a second check would add nothing.
     ///
     /// The rule itself is `uplink_collectors::reachability::consent`'s; this
     /// only adapts its refusal to [`AuthzDecision`].
@@ -451,12 +526,23 @@ impl ConsentGate {
     }
 }
 
-/// polkit action guarding a tier, if any.
+/// polkit action guarding a tier when the command's class is not known: the
+/// strictest action for that tier.
 pub fn polkit_action_for(tier: PermissionTier) -> Option<&'static str> {
-    match tier {
-        PermissionTier::Read => None,
-        PermissionTier::Configure => Some(POLKIT_ACTION_CONFIGURE),
-        PermissionTier::Act => Some(POLKIT_ACTION_ACT),
+    polkit_action_for_class(tier, ConsentClass::Privileged)
+}
+
+/// polkit action guarding a command of `class` at `tier`, if any. Only
+/// `Configure` depends on the class, and the match on it is exhaustive so a
+/// new class needs an explicit decision here.
+pub fn polkit_action_for_class(tier: PermissionTier, class: ConsentClass) -> Option<&'static str> {
+    match (tier, class) {
+        (PermissionTier::Read, _) => None,
+        (PermissionTier::Configure, ConsentClass::LocalSetting | ConsentClass::Egress) => {
+            Some(POLKIT_ACTION_CONFIGURE_EGRESS)
+        }
+        (PermissionTier::Configure, ConsentClass::Privileged) => Some(POLKIT_ACTION_CONFIGURE),
+        (PermissionTier::Act, _) => Some(POLKIT_ACTION_ACT),
     }
 }
 
@@ -518,6 +604,28 @@ impl LinuxAuthorizer {
             )),
         }
     }
+
+    /// Admission first, then `action` (if any) for the pinned subject.
+    async fn check(&self, peer: &PeerCredentials, action: Option<&'static str>) -> AuthzDecision {
+        let PeerCredentials::Unix(peer) = peer else {
+            return AuthzDecision::deny("non-Unix peer credentials");
+        };
+        let admitted = self.admission(peer);
+        if !admitted.is_allowed() {
+            return admitted;
+        }
+        let Some(action) = action else {
+            return AuthzDecision::Allow;
+        };
+        if peer.pid.is_none() || peer.process_start_time.is_none() {
+            return AuthzDecision::deny("peer process cannot be identified for polkit");
+        }
+        match self.polkit.check_authorization(action, peer).await {
+            Ok(true) => AuthzDecision::Allow,
+            Ok(false) => AuthzDecision::deny(format!("polkit denied {action}")),
+            Err(err) => AuthzDecision::deny(format!("polkit check for {action} failed: {err}")),
+        }
+    }
 }
 
 #[async_trait]
@@ -530,24 +638,17 @@ impl Authorizer for LinuxAuthorizer {
     }
 
     async fn authorize(&self, peer: &PeerCredentials, required: PermissionTier) -> AuthzDecision {
-        let PeerCredentials::Unix(peer) = peer else {
-            return AuthzDecision::deny("non-Unix peer credentials");
-        };
-        let admitted = self.admission(peer);
-        if !admitted.is_allowed() {
-            return admitted;
-        }
-        let Some(action) = polkit_action_for(required) else {
-            return AuthzDecision::Allow;
-        };
-        if peer.pid.is_none() || peer.process_start_time.is_none() {
-            return AuthzDecision::deny("peer process cannot be identified for polkit");
-        }
-        match self.polkit.check_authorization(action, peer).await {
-            Ok(true) => AuthzDecision::Allow,
-            Ok(false) => AuthzDecision::deny(format!("polkit denied {action}")),
-            Err(err) => AuthzDecision::deny(format!("polkit check for {action} failed: {err}")),
-        }
+        self.check(peer, polkit_action_for(required)).await
+    }
+
+    async fn authorize_command(
+        &self,
+        peer: &PeerCredentials,
+        required: PermissionTier,
+        class: ConsentClass,
+    ) -> AuthzDecision {
+        self.check(peer, polkit_action_for_class(required, class))
+            .await
     }
 }
 
@@ -1198,7 +1299,7 @@ mod tests {
         assert!(ConsentGate::check(&elevated, ConsentClass::Privileged).is_allowed());
         assert!(
             ConsentGate::check(&unix_peer(1000, 1000), ConsentClass::Privileged).is_allowed(),
-            "Linux keeps its polkit gate at the tier check"
+            "Linux applies its polkit gate in the dispatcher"
         );
     }
 
@@ -1206,8 +1307,8 @@ mod tests {
     fn linux_consent_defers_to_polkit() {
         use uplink_proto::alerts::ConfigureCommand;
 
-        // Configure already required `dev.arcaneuplink.configure`
-        // (auth_admin) for this peer, so no second gate is applied.
+        // The dispatcher already required the class's polkit action for this
+        // peer, so no second gate is applied.
         assert!(ConsentGate::check_command(
             &unix_peer(1000, 1000),
             &ConfigureCommand::TestChannel {
@@ -1363,5 +1464,273 @@ mod tests {
             .is_allowed());
         assert!(!WindowsAuthorizer.admit(&unix_peer(0, 0)).await.is_allowed());
         assert!(!DenyAllAuthorizer.admit(&unix_peer(0, 0)).await.is_allowed());
+    }
+
+    #[test]
+    fn polkit_action_follows_the_consent_class_only_for_configure() {
+        use ConsentClass::{Egress, LocalSetting, Privileged};
+        for class in [LocalSetting, Egress, Privileged] {
+            assert_eq!(polkit_action_for_class(PermissionTier::Read, class), None);
+            assert_eq!(
+                polkit_action_for_class(PermissionTier::Act, class),
+                Some(POLKIT_ACTION_ACT)
+            );
+        }
+        assert_eq!(
+            polkit_action_for_class(PermissionTier::Configure, LocalSetting),
+            Some(POLKIT_ACTION_CONFIGURE_EGRESS)
+        );
+        assert_eq!(
+            polkit_action_for_class(PermissionTier::Configure, Egress),
+            Some(POLKIT_ACTION_CONFIGURE_EGRESS)
+        );
+        assert_eq!(
+            polkit_action_for_class(PermissionTier::Configure, Privileged),
+            Some(POLKIT_ACTION_CONFIGURE),
+            "Privileged keeps the auth_admin action"
+        );
+        assert_eq!(
+            polkit_action_for(PermissionTier::Configure),
+            Some(POLKIT_ACTION_CONFIGURE),
+            "a command of unknown class gets the strictest action"
+        );
+        assert_ne!(POLKIT_ACTION_CONFIGURE_EGRESS, POLKIT_ACTION_CONFIGURE);
+    }
+
+    /// A socket-group member in an active session holds the
+    /// `allow_active=yes` action but cannot pass `auth_admin`.
+    #[tokio::test]
+    async fn linux_member_runs_local_and_egress_commands_but_privileged_needs_auth_admin() {
+        let polkit = Arc::new(MockPolkit {
+            allowed: vec![POLKIT_ACTION_CONFIGURE_EGRESS],
+            ..Default::default()
+        });
+        let authz = linux(Arc::clone(&polkit));
+        let member = unix_peer(1000, 1000);
+        let configure = PermissionTier::Configure;
+
+        assert!(authz
+            .authorize_command(&member, configure, ConsentClass::Egress)
+            .await
+            .is_allowed());
+        assert!(authz
+            .authorize_command(&member, configure, ConsentClass::LocalSetting)
+            .await
+            .is_allowed());
+        assert_eq!(
+            authz
+                .authorize_command(&member, configure, ConsentClass::Privileged)
+                .await,
+            AuthzDecision::deny(format!("polkit denied {POLKIT_ACTION_CONFIGURE}"))
+        );
+        assert!(
+            !authz.authorize(&member, configure).await.is_allowed(),
+            "the class-less path stays on auth_admin"
+        );
+        assert_eq!(
+            *polkit.calls.lock().unwrap(),
+            vec![
+                POLKIT_ACTION_CONFIGURE_EGRESS.to_string(),
+                POLKIT_ACTION_CONFIGURE_EGRESS.to_string(),
+                POLKIT_ACTION_CONFIGURE.to_string(),
+                POLKIT_ACTION_CONFIGURE.to_string(),
+            ]
+        );
+
+        // Act ignores the class.
+        assert!(!authz
+            .authorize_command(&member, PermissionTier::Act, ConsentClass::LocalSetting)
+            .await
+            .is_allowed());
+        assert_eq!(
+            polkit.calls.lock().unwrap().last().map(String::as_str),
+            Some(POLKIT_ACTION_ACT)
+        );
+    }
+
+    #[tokio::test]
+    async fn linux_egress_action_still_needs_admission_and_an_identifiable_process() {
+        let polkit = Arc::new(MockPolkit {
+            allowed: vec![POLKIT_ACTION_CONFIGURE_EGRESS],
+            ..Default::default()
+        });
+        let authz = linux(Arc::clone(&polkit));
+        assert!(!authz
+            .authorize_command(
+                &unix_peer(1002, 1002),
+                PermissionTier::Configure,
+                ConsentClass::Egress
+            )
+            .await
+            .is_allowed());
+        let no_start_time = PeerCredentials::Unix(UnixPeer {
+            pid: Some(1),
+            uid: 1000,
+            gid: 1000,
+            process_start_time: None,
+        });
+        assert!(!authz
+            .authorize_command(
+                &no_start_time,
+                PermissionTier::Configure,
+                ConsentClass::LocalSetting
+            )
+            .await
+            .is_allowed());
+        assert!(
+            polkit.calls.lock().unwrap().is_empty(),
+            "refused before polkit is asked"
+        );
+
+        let failing = linux(Arc::new(MockPolkit {
+            allowed: vec![POLKIT_ACTION_CONFIGURE_EGRESS],
+            fail: true,
+            ..Default::default()
+        }));
+        assert!(!failing
+            .authorize_command(
+                &unix_peer(1000, 1000),
+                PermissionTier::Configure,
+                ConsentClass::Egress
+            )
+            .await
+            .is_allowed());
+    }
+
+    #[tokio::test]
+    async fn windows_tier_check_ignores_the_class() {
+        let interactive = windows_peer(false, false, true);
+        let non_interactive = windows_peer(false, false, false);
+        for class in [
+            ConsentClass::LocalSetting,
+            ConsentClass::Egress,
+            ConsentClass::Privileged,
+        ] {
+            for peer in [&interactive, &non_interactive] {
+                assert_eq!(
+                    WindowsAuthorizer
+                        .authorize_command(peer, PermissionTier::Configure, class)
+                        .await,
+                    WindowsAuthorizer
+                        .authorize(peer, PermissionTier::Configure)
+                        .await,
+                    "{class:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn request_class_matches_the_pillars_own_classification() {
+        use uplink_proto::envelope::Request;
+        use uplink_proto::pillar::PillarCommand;
+        use uplink_proto::updates as u;
+        use uplink_proto::{agent as ag, alerts as a, events as ev, reachability as r};
+
+        fn class_of<C: PillarCommand>(command: &C) -> ConsentClass {
+            let request = Request::from_command(command).unwrap();
+            ConsentPolicy::request_class(&request.pillar, &request.body)
+        }
+
+        assert_eq!(
+            class_of(&r::Command::Configure(r::ConfigureCommand::UpsertTarget(
+                r::Target::new("t1", "1.1.1.1")
+            ))),
+            ConsentClass::Egress
+        );
+        assert_eq!(
+            class_of(&r::Command::Configure(r::ConfigureCommand::RunNow {
+                target_id: "t1".into()
+            })),
+            ConsentClass::Egress
+        );
+        assert_eq!(
+            class_of(&r::Command::Configure(r::ConfigureCommand::RemoveTarget {
+                target_id: "t1".into()
+            })),
+            ConsentClass::LocalSetting
+        );
+        assert_eq!(
+            class_of(&a::Command::Configure(
+                a::ConfigureCommand::SetChannelSecret {
+                    channel_id: "c".into(),
+                    secret: a::Secret("s".into()),
+                }
+            )),
+            ConsentClass::Egress
+        );
+        assert_eq!(
+            class_of(&a::Command::Configure(a::ConfigureCommand::TestChannel {
+                channel_id: "c".into(),
+            })),
+            ConsentClass::Egress
+        );
+        assert_eq!(
+            class_of(&ag::Command::Configure(ag::ConfigureCommand::SetLogLevel {
+                level: ag::LogLevel::Info,
+            })),
+            ConsentClass::LocalSetting
+        );
+        assert_eq!(
+            class_of(&u::Command::Configure(u::ConfigureCommand::CheckNow)),
+            ConsentClass::LocalSetting
+        );
+        assert_eq!(
+            class_of(&ev::Command::Configure(ev::ConfigureCommand::MarkAllRead {
+                up_to_id: 1
+            })),
+            ConsentClass::LocalSetting
+        );
+
+        // Privileged commands keep the auth_admin action.
+        for privileged in [
+            class_of(&ag::Command::Configure(ag::ConfigureCommand::SetLocalApi(
+                ag::LocalApiConfig::default(),
+            ))),
+            class_of(&ag::Command::Configure(
+                ag::ConfigureCommand::RotateLocalApiToken,
+            )),
+            class_of(&ag::Command::Configure(ag::ConfigureCommand::SetStorage(
+                ag::StorageSettings::default(),
+            ))),
+            class_of(&u::Command::Configure(u::ConfigureCommand::SetSettings(
+                u::UpdateSettings {
+                    auto_update: true,
+                    ..u::UpdateSettings::default()
+                },
+            ))),
+            // Refined against stored settings only inside the pillar.
+            class_of(&ev::Command::Configure(ev::ConfigureCommand::SetSettings(
+                ev::EventSettings::default(),
+            ))),
+        ] {
+            assert_eq!(privileged, ConsentClass::Privileged);
+        }
+
+        // Fail closed: Read commands, pillars with no classified commands,
+        // and bodies that are not the named pillar's command.
+        assert_eq!(
+            class_of(&ag::Command::Read(ag::ReadCommand::Status)),
+            ConsentClass::Privileged
+        );
+        let egress = Request::from_command(&r::Command::Configure(
+            r::ConfigureCommand::UpsertTarget(r::Target::new("t1", "1.1.1.1")),
+        ))
+        .unwrap();
+        for pillar in ["network", "resources", "installs", "unknown"] {
+            assert_eq!(
+                ConsentPolicy::request_class(pillar, &egress.body),
+                ConsentClass::Privileged,
+                "{pillar}"
+            );
+        }
+        assert_eq!(
+            ConsentPolicy::request_class(r::PILLAR, b"\xc1 not msgpack"),
+            ConsentClass::Privileged
+        );
+        assert_eq!(
+            ConsentPolicy::request_class(r::PILLAR, &[]),
+            ConsentClass::Privileged
+        );
     }
 }
