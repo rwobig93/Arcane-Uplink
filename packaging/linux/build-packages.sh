@@ -74,7 +74,7 @@ add_debian_maintainer_scripts() {
 
 assert_no_windows_resources() {
 	local what="$1" listing="$2"
-	if grep -qE '\.ps1$|/usr/lib/uplink-ui/' <<<"$listing"; then
+	if grep -qE '\.ps1$|(^|[[:space:]/])usr/lib/uplink-ui/' <<<"$listing"; then
 		die "$what carries the Windows installer resources (resources in crates/uplink-app/Cargo.toml)"
 	fi
 }
@@ -83,7 +83,9 @@ assert_no_windows_resources() {
 # sock_diag/procfs sources, so a listing that lacks it fails the build.
 assert_ebpf_object() {
 	local what="$1" listing="$2"
-	grep -q '/usr/lib/arcane-uplink/uplink-ebpf\.bpf\.o$' <<<"$listing" ||
+	# `dpkg-deb --contents` prints `usr/lib/...` without a leading slash and
+	# `rpm -qlp` prints `/usr/lib/...`, so accept both.
+	grep -qE '(^|[[:space:]/])usr/lib/arcane-uplink/uplink-ebpf\.bpf\.o$' <<<"$listing" ||
 		die "$what does not install /usr/lib/arcane-uplink/uplink-ebpf.bpf.o (packager tables in crates/uplink-app/Cargo.toml)"
 }
 
