@@ -30,6 +30,7 @@ Window behavior:
 | Window | An ordinary window |
 | Always on top | Stays above other windows. Not available on Wayland, where the option is disabled; see [Always on top on Wayland](#always-on-top-on-wayland) |
 | On desktop | Sits on the desktop behind other windows. Not available on some desktops, such as Wayland, where the option is disabled |
+| Docked at top | Spans the full width of the top of a display you choose, and other windows and maximized apps stay below it. Not available on Wayland unless XWayland is turned on; see [Dock a widget at the top of a display](#dock-a-widget-at-the-top-of-a-display) |
 
 Widgets use the active [theme](themes.md).
 
@@ -39,6 +40,7 @@ The "Your widgets" list shows each widget as Open or Closed and the mode it runs
 
 - Open or close it, or remove it
 - Change its window behavior
+- Choose the display a docked widget spans
 - Turn on "Let clicks pass through to windows below" (click-through)
 - Choose which items it shows under "Items to show": switch items on or off, reorder them with the arrow buttons or by dragging, and pick a chart scale (Fixed 0-100% or Automatic) where it applies
 
@@ -49,8 +51,8 @@ The Resource budget panel shows a plain estimate of what your open widgets cost.
 Right-click a widget to open its menu:
 
 - Refresh now
-- Mode: Window, Always on top or On desktop (unavailable modes are greyed out)
-- Fit to screen width / Restore width, for the Full strip layout
+- Mode: Window, Always on top, On desktop or Docked at top (unavailable modes are greyed out)
+- Fit to screen width / Restore width, for the Full strip layout when it is not docked
 - Click-through
 - Widget settings...
 - Close widget
@@ -63,6 +65,23 @@ Wayland does not let apps keep a window above the others, so the Always on top o
 
 - Ask the window manager. In KDE Plasma open **System Settings > Window Management > Window Rules**, add a rule, set the window class to `uplink-ui` and add the "Keep above" property with the value Force. Other desktops have similar window rules
 - Turn on "Use XWayland so widgets can stay on top" in the Behavior panel on the Widgets page, then restart Arcane Uplink. The whole app then runs through XWayland, so widgets can stay on top and be positioned, but fractional scaling may look blurry and input methods may behave differently. The switch is only offered on a Wayland session, and needs XWayland to be running
+
+## Dock a widget at the top of a display
+
+Docked at top turns a widget into a bar across the top of one display, like a taskbar. Other windows, including maximized apps, stay out of that strip.
+
+1. On the Widgets page, set the widget's window behavior to **Docked at top**
+2. Pick a display under **Display**. **Main display** follows whichever display is your main one
+
+The widget keeps its own height and spans the display's full width. While it is docked you cannot drag or resize it; switch to another mode to move it again, and it returns to where it was before. If the chosen display is not connected, the widget docks on the main display and the display stays listed as "not connected" until it is back.
+
+| Platform | Notes |
+|---|---|
+| Windows | The space is given back when you change the mode, close or remove the widget, hide widgets or quit the app. A full-screen app covers the bar while it runs |
+| Linux (X11) | The desktop reserves the strip for as long as the widget is shown. If another display sits directly above the chosen one, the strip is also kept free on that display, because X11 measures reserved space from the edge of the whole screen |
+| Linux (Wayland) | Not available: Wayland does not let apps reserve space at the edge of the screen. Turn on "Use XWayland so widgets can stay on top" in the Behavior panel and restart the app to dock widgets |
+
+If the app stops unexpectedly on Windows, the reserved strip is normally released within a few seconds. If it stays empty, restart Windows Explorer or sign out and back in.
 
 ## Click-through
 
