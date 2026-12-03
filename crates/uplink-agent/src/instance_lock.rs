@@ -13,7 +13,6 @@ pub const SERVICE_LOCK_PATH: &str = "/run/arcane-uplink/agent.lock";
 #[derive(Debug)]
 pub struct InstanceLock {
     _lock: Flock<File>,
-    path: PathBuf,
 }
 
 #[derive(Debug)]
@@ -48,17 +47,10 @@ impl InstanceLock {
             .open(path)
             .map_err(|err| LockError::Io(path.to_path_buf(), err))?;
         match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
-            Ok(lock) => Ok(Self {
-                _lock: lock,
-                path: path.to_path_buf(),
-            }),
+            Ok(lock) => Ok(Self { _lock: lock }),
             Err((_, Errno::EWOULDBLOCK)) => Err(LockError::Held(path.to_path_buf())),
             Err((_, errno)) => Err(LockError::Io(path.to_path_buf(), errno.into())),
         }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 }
 
@@ -71,7 +63,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent.lock");
         let first = InstanceLock::acquire(&path).unwrap();
-        assert_eq!(first.path(), path);
         let err = InstanceLock::acquire(&path).unwrap_err();
         assert!(matches!(err, LockError::Held(_)));
         assert!(err.to_string().contains("already holds"));
