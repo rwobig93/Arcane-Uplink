@@ -73,6 +73,6 @@ mod tests {
         let tip = Tooltip::<()>::new(text("x"), "label");
         assert_eq!(tip.position, Position::Right);
         assert_eq!(MAX_WIDTH, 300.0);
-        assert!(GAP >= 12.0);
+        assert_eq!(GAP, 12.0);
     }
 }

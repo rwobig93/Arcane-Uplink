@@ -1,6 +1,6 @@
 //! Collapsible sidebar with an eased width, a sliding selection indicator and per-entry hover.
 
-use iced::widget::{button, column, container, mouse_area, row, space, stack, text};
+use iced::widget::{column, container, mouse_area, row, space, stack, text};
 use iced::{Alignment, Element, Length};
 
 use super::ctx::{AppCtx, ViewCtx};
@@ -8,6 +8,7 @@ use super::routing::{self, ROUTES};
 use super::Message as ShellMessage;
 use crate::features::Route;
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
 use crate::kit::tooltip::{Position as TooltipPosition, Tooltip};
 use crate::motion::{Animate, Animated, AnimatedVec, Easing, MotionClock, MotionDuration};
@@ -128,11 +129,12 @@ impl SidebarState {
                 }
                 line.into()
             };
-            let entry = button(content)
+            let entry = focus_button(p, content)
                 .width(Length::Fill)
                 .height(ITEM_HEIGHT)
                 .padding([0, 12])
                 .style(p.nav_item(amount))
+                .ring_radius(8.0)
                 .on_press(ShellMessage::Navigate(*route));
             let hovered: Element<'a, ShellMessage> = mouse_area(entry)
                 .on_enter(ShellMessage::Sidebar(Message::HoverEnter(index)))
@@ -155,7 +157,8 @@ impl SidebarState {
                 .style(p.selection()),
         ];
 
-        let toggle = button(
+        let toggle = focus_button(
+            p,
             if ctx.config.sidebar_collapsed {
                 Icon::ChevronsRight
             } else {

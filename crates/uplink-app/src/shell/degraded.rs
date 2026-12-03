@@ -1,11 +1,12 @@
 //! Degraded-mode derivation and the banner shown above every route while no agent is connected.
 
-use iced::widget::{button, column, container, row, space, text};
+use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 use uplink_proto::client::ConnectionStatus;
 
 use super::Message;
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::focus_button::focus_button;
 use crate::kit::modal::Modal;
 use crate::theme::color::with_alpha;
 use crate::theme::{ButtonKind, Palette};
@@ -109,7 +110,7 @@ pub fn guidance_modal<'a>(
     .spacing(10);
     let footer = row![
         space().width(Length::Fill),
-        button(text("Close").size(13))
+        focus_button(p, text("Close").size(13))
             .padding([5, 14])
             .style(p.button(ButtonKind::Ghost))
             .on_press(close.clone()),
@@ -173,7 +174,7 @@ pub fn banner<'a>(info: &DegradedMode, p: Palette) -> Option<Element<'a, Message
     let mut content = row![badge, body].spacing(12).align_y(Alignment::Center);
     if !connecting {
         content = content.push(
-            button(text("How to fix this").size(12))
+            focus_button(p, text("How to fix this").size(12))
                 .padding([4, 10])
                 .style(p.button(ButtonKind::Ghost))
                 .on_press(Message::Guidance(true)),
