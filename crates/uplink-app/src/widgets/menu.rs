@@ -50,6 +50,8 @@ pub struct WidgetMenu<'a> {
     pub modes: &'a [ModeInfo],
     /// A full strip currently stretched to the display width.
     pub expanded: bool,
+    /// The session lets a window be positioned, so fitting to the screen width is offered.
+    pub can_fit_width: bool,
     /// Click-through was already confirmed this session, so turning it on asks nothing.
     pub confirmed: bool,
     /// A tray icon exists to undo click-through from.
@@ -86,7 +88,10 @@ impl WidgetMenu<'_> {
             menu = menu.item(item);
         }
         menu = menu.separator();
-        if WidgetKind::from_id(&self.view.kind).is_some_and(WidgetKind::expands_to_display_width) {
+        if self.can_fit_width
+            && WidgetKind::from_id(&self.view.kind)
+                .is_some_and(WidgetKind::expands_to_display_width)
+        {
             let label = if self.expanded {
                 RESTORE_WIDTH
             } else {
@@ -190,6 +195,7 @@ mod tests {
             view,
             modes,
             expanded: false,
+            can_fit_width: true,
             confirmed,
             tray: true,
             local: Point::new(12.0, 8.0),
@@ -223,6 +229,24 @@ mod tests {
             };
             assert_eq!(last.label, CLOSE);
         }
+    }
+
+    #[test]
+    fn fitting_to_the_screen_width_is_hidden_where_windows_cannot_be_positioned() {
+        let view = view("full", WidgetMode::Window, false);
+        let modes = modes(true);
+        let menu = WidgetMenu {
+            view: &view,
+            modes: &modes,
+            expanded: false,
+            can_fit_width: false,
+            confirmed: false,
+            tray: true,
+            local: Point::new(12.0, 8.0),
+        }
+        .build();
+        assert!(item(&menu, FIT_WIDTH).is_none());
+        assert!(item(&menu, CLOSE).is_some());
     }
 
     #[test]

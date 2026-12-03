@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::futures::stream::{self, Stream};
 use iced::window::{self, Mode};
@@ -18,7 +18,7 @@ use super::host::{HostCommand, WidgetsHandle};
 use super::lib::feed::FeedFrame;
 use super::menu::{confirm_click_through, WidgetMenu};
 use super::window::{
-    chain, creation_settings, destroy, level_for, min_size_for, passthrough, relayer, to_min_size,
+    can_fit_width, chain, creation_settings, destroy, level_for, min_size_for, passthrough, relayer, to_min_size,
     WidgetWindow,
 };
 use super::{MenuRequest, Message, WindowEvent};
@@ -299,8 +299,8 @@ impl Runtime {
             Message::Window(window_id, event) => self.on_window_event(window_id, event),
             Message::Drag(id) => self
                 .windows
-                .get(&id)
-                .map_or_else(Task::none, |entry| window::drag(entry.window)),
+                .get_mut(&id)
+                .map_or_else(Task::none, |entry| entry.drag(Instant::now())),
             Message::Resize(id, direction) => {
                 self.windows.get(&id).map_or_else(Task::none, |entry| {
                     window::drag_resize(entry.window, direction)
@@ -422,6 +422,7 @@ impl Runtime {
                     view,
                     modes: &overview.modes,
                     expanded: entry.expanded(),
+                    can_fit_width: can_fit_width(),
                     confirmed: self.click_through_confirmed,
                     tray,
                     local,

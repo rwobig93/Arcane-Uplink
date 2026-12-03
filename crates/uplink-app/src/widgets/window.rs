@@ -1,12 +1,13 @@
 //! One widget window: its creation settings, layering, geometry and frame.
 //!
-//! The whole frame is the drag handle, eight invisible edges resize it, a close button appears
-//! while the pointer is over the widget and a right press opens the widget's menu. Closing only
-//! closes the window; the widget stays on the Widgets page.
+//! The whole frame is the drag handle, eight invisible edges resize it and a right press opens
+//! the widget's menu, which also closes it. Closing only closes the window; the widget stays on
+//! the Widgets page.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use iced::widget::{button, container, hover, mouse_area, stack, text};
+use iced::widget::{container, mouse_area, stack, text};
 use iced::window::{self, Direction, Level};
 use iced::{Background, Border, Color, Element, Length, Point, Rectangle, Size, Task};
 use serde_json::Value;
@@ -25,13 +26,29 @@ use crate::kit::resize_edges::ResizeEdges;
 use crate::motion::{FramePace, MotionClock};
 use crate::platform::icon;
 use crate::theme::color::with_alpha;
-use crate::theme::{ButtonKind, Palette};
+use crate::theme::Palette;
 
 /// Resize zone thickness; thin because the full strip is only 48 px tall.
 const GRIP: f32 = 5.0;
 /// Positions at or beyond this are where Windows parks minimised windows; never persisted.
 const PARKED_COORDINATE: f32 = -30_000.0;
 const REFRESHED: &str = "Refreshed";
+/// Two presses closer than this are a double-click, so the second must not start a window drag.
+const DOUBLE_CLICK: Duration = Duration::from_millis(300);
+
+/// Whether the session lets an app read and set a window's position, which fitting to the
+/// screen width needs. Wayland does neither.
+pub fn can_fit_width() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use uplink_host::widgets::desktop_linux::SessionType;
+        SessionType::detect() == SessionType::X11
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
 
 /// The window level a widget mode asks for. "On desktop" is a level only where the platform
 /// layer says so (X11); on Windows it is a native subclass applied after creation.
@@ -173,6 +190,24 @@ pub struct WorkArea {
 }
 
 impl WorkArea {
+    /// Where a window of `window_height` at `position` goes to span the display width, and the
+    /// size it gets. A known area pulls the rectangle back inside it; an estimated one only
+    /// offers the width and the guessed left edge.
+    pub fn expanded(&self, position: Point, window_height: f32, min_width: f32) -> Rectangle {
+        let width = self.rect.width.max(min_width);
+        let mut left = self.left(position.x);
+        let mut top = position.y;
+        if self.origin_known {
+            left = left
+                .min(self.rect.x + self.rect.width - width)
+                .max(self.rect.x);
+            top = top
+                .min(self.rect.y + self.rect.height - window_height)
+                .max(self.rect.y);
+        }
+        Rectangle::new(Point::new(left, top), Size::new(width, window_height))
+    }
+
     /// Left edge of the display width the window expands to.
     pub fn left(&self, window_x: f32) -> f32 {
         if self.origin_known || self.rect.width <= 0.0 {
@@ -360,6 +395,7 @@ pub struct WidgetWindow {
     pub position: Option<Point>,
     pub min_size: Size,
     expanded_from: Option<(Point, Size)>,
+    last_press: Option<Instant>,
     pub feed: FeedState,
     body: Body,
     /// Passthrough as last applied to the window.
@@ -391,6 +427,7 @@ impl WidgetWindow {
                 .map(|(x, y)| Point::new(x as f32, y as f32)),
             min_size,
             expanded_from: None,
+            last_press: None,
             feed: FeedState::default(),
             body: Body::new(&config.kind, &config.settings),
             click_through: config.click_through,
@@ -489,6 +526,20 @@ impl WidgetWindow {
         true
     }
 
+    /// Starts a window drag on a press. The second press of a double-click starts none, so the
+    /// drag cannot fight the resize the double-click triggers.
+    pub fn drag(&mut self, now: Instant) -> Task<Message> {
+        let repeated = self
+            .last_press
+            .is_some_and(|last| now.saturating_duration_since(last) <= DOUBLE_CLICK);
+        self.last_press = Some(now);
+        if repeated {
+            Task::none()
+        } else {
+            window::drag(self.window)
+        }
+    }
+
     /// Double-click on a full strip: back to the size it had before expanding, or out to the
     /// display width.
     pub fn toggle_expand(&mut self) -> Task<Message> {
@@ -513,14 +564,14 @@ impl WidgetWindow {
         })
     }
 
-    /// Expands to the display width the work-area lookup found, keeping the height. A window
-    /// already that wide (expanded in an earlier session, so there is nothing to return to)
-    /// collapses to its live minimum width instead.
+    /// Expands to the display width the work-area lookup found, keeping the height. Does
+    /// nothing when the window's position could not be read, as the result would land wherever
+    /// the compositor puts it. A window already that wide (expanded in an earlier session, so
+    /// there is nothing to return to) collapses to its live minimum width instead.
     pub fn expand(&mut self, position: Option<Point>, area: Option<WorkArea>) -> Task<Message> {
-        let Some(area) = area else {
+        let (Some(position), Some(area)) = (position, area) else {
             return Task::none();
         };
-        let position = position.or(self.position).unwrap_or(Point::ORIGIN);
         if self.size.width + 1.0 >= area.rect.width {
             return window::resize(
                 self.window,
@@ -528,11 +579,10 @@ impl WidgetWindow {
             );
         }
         self.expanded_from = Some((position, self.size));
-        let left = area.left(position.x);
-        let width = area.rect.width.max(self.min_size.width);
+        let target = area.expanded(position, self.size.height, self.min_size.width);
         chain(vec![
-            window::move_to(self.window, Point::new(left, position.y)),
-            window::resize(self.window, Size::new(width, self.size.height)),
+            window::move_to(self.window, target.position()),
+            window::resize(self.window, target.size()),
         ])
     }
 
@@ -548,7 +598,7 @@ impl WidgetWindow {
         if self.kind.is_some_and(WidgetKind::expands_to_display_width) {
             handle = handle.on_double_click(Message::ToggleExpand(id.clone()));
         }
-        // Resize edges and the close button sit above this layer and take presses over them.
+        // The resize edges sit above this layer and take presses over it.
         let menu_id = id.clone();
         let handle = ContextArea::new(handle, move |local| {
             Message::Menu(MenuRequest::Open {
@@ -575,20 +625,11 @@ impl WidgetWindow {
         } else if self.refreshed.is_some() {
             base = base.push(status_badge(REFRESHED, p.success, &p));
         }
-        let close = container(
-            button(text("×").size(12).color(p.text_secondary))
-                .padding([0, 5])
-                .style(p.button(ButtonKind::Ghost))
-                .on_press(Message::Close(id.clone())),
-        )
-        .padding([GRIP + 1.0, GRIP + 2.0])
-        .align_right(Length::Fill)
-        .align_top(Length::Fill);
         let edges =
             ResizeEdges::new(move |direction: Direction| Message::Resize(id.clone(), direction))
                 .grip(GRIP)
                 .view();
-        stack![hover(base, close), edges].into()
+        stack![base, edges].into()
     }
 }
 
@@ -724,5 +765,78 @@ mod tests {
             origin_known: true,
         };
         assert_eq!(known.left(-500.0), -1280.0);
+    }
+
+    fn strip() -> WidgetWindow {
+        let config = WidgetConfig {
+            id: "a".into(),
+            kind: "full".into(),
+            mode: WidgetMode::Window,
+            open: true,
+            geometry: geometry(Some(100.0), Some(50.0)),
+            min_size: None,
+            settings: Value::Null,
+            click_through: false,
+        };
+        WidgetWindow::new(
+            &config,
+            window::Id::unique(),
+            WidgetMode::Window,
+            true,
+            Size::new(940.0, 48.0),
+            Size::new(204.0, 48.0),
+        )
+    }
+
+    fn known_area() -> WorkArea {
+        WorkArea {
+            rect: Rectangle::new(Point::new(0.0, 0.0), Size::new(1920.0, 1040.0)),
+            origin_known: true,
+        }
+    }
+
+    #[test]
+    fn expanding_without_a_readable_position_does_nothing() {
+        let mut window = strip();
+        let _ = window.expand(None, Some(known_area()));
+        assert!(!window.expanded());
+        let _ = window.expand(Some(Point::new(100.0, 50.0)), Some(known_area()));
+        assert!(window.expanded());
+    }
+
+    #[test]
+    fn the_expanded_rectangle_stays_inside_a_known_area() {
+        let area = WorkArea {
+            rect: Rectangle::new(Point::new(-1280.0, 0.0), Size::new(1280.0, 1000.0)),
+            origin_known: true,
+        };
+        let target = area.expanded(Point::new(-300.0, 990.0), 48.0, 204.0);
+        assert_eq!(target.x, -1280.0);
+        assert_eq!(target.width, 1280.0);
+        assert_eq!(target.y, 952.0);
+        let off_top = area.expanded(Point::new(-300.0, -40.0), 48.0, 204.0);
+        assert_eq!(off_top.y, 0.0);
+        // A minimum wider than the area cannot fit; it starts at the area's left edge.
+        let wide = area.expanded(Point::new(-300.0, 10.0), 48.0, 1500.0);
+        assert_eq!((wide.x, wide.width), (-1280.0, 1500.0));
+    }
+
+    #[test]
+    fn an_estimated_area_keeps_the_guessed_left_edge() {
+        let estimated = WorkArea {
+            rect: Rectangle::new(Point::ORIGIN, Size::new(1920.0, 1040.0)),
+            origin_known: false,
+        };
+        let target = estimated.expanded(Point::new(2500.0, 30.0), 48.0, 204.0);
+        assert_eq!((target.x, target.y, target.width), (1920.0, 30.0, 1920.0));
+    }
+
+    #[test]
+    fn the_second_press_of_a_double_click_starts_no_drag() {
+        let mut window = strip();
+        let start = Instant::now();
+        assert_eq!(window.drag(start).units(), 1);
+        assert_eq!(window.drag(start + Duration::from_millis(100)).units(), 0);
+        assert_eq!(window.drag(start + Duration::from_millis(900)).units(), 1);
     }
 }
