@@ -30,7 +30,7 @@ readonly EBPF_OBJECT="packaging/linux/agent/generated/uplink-ebpf.bpf.o"
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
-# Where split_debug_symbols leaves the <name>.debug files (CI artifact path).
+# Where split_debug_symbols leaves the <name>.debug files (kept out of the CI artifacts, which have a size limit).
 DEBUG_SYMBOLS_DIR="${DEBUG_SYMBOLS_DIR:-$repo_root/debug-symbols}"
 
 die() {
