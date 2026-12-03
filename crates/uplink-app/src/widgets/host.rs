@@ -84,6 +84,10 @@ impl WidgetWindowHost for QueuedWindowHost {
         self.desktop.always_on_top_availability()
     }
 
+    fn dock_availability(&self) -> ModeAvailability {
+        self.desktop.dock_availability()
+    }
+
     fn open(&self, widget: &WidgetConfig) -> Result<(), String> {
         self.queue.push(HostCommand::Open(widget.clone()));
         Ok(())

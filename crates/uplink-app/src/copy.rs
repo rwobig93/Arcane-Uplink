@@ -50,6 +50,7 @@ pub fn widget_mode_label(mode: uplink_host::widgets::WidgetMode) -> &'static str
         WidgetMode::Window => "Window",
         WidgetMode::AlwaysOnTop => "Always on top",
         WidgetMode::OnDesktop => "On desktop",
+        WidgetMode::Dock => "Docked at top",
     }
 }
 
@@ -194,6 +195,18 @@ mod tests {
         for c in CriticalityLabels::ALL {
             assert!(!CriticalityLabels::help(c).is_empty());
         }
+    }
+
+    #[test]
+    fn widget_mode_labels_are_phrases_not_ids() {
+        let labels: Vec<_> = uplink_host::widgets::WidgetMode::ALL
+            .into_iter()
+            .map(widget_mode_label)
+            .collect();
+        assert_eq!(
+            labels,
+            ["Window", "Always on top", "On desktop", "Docked at top"]
+        );
     }
 
     #[test]

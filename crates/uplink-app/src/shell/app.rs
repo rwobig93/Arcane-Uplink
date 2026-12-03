@@ -176,6 +176,9 @@ pub fn run() -> iced::Result {
         daemon = daemon.font(font);
     }
     let result = daemon.run();
+    // Every normal exit returns here (a panic is covered by the host panic hook); a docked
+    // widget must not keep its strip of the screen.
+    uplink_host::widgets::desktop::release_dock_reservations();
 
     config.flush();
     // Leaving the runtime to its destructor waits on blocking tasks without a

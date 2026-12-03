@@ -8,7 +8,9 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 use uplink_host::widgets::{WidgetMode, WidgetView};
 
-use super::model::{mode_label, widget_label, BudgetText, ModeChoices, TileEditor, XWaylandOffer};
+use super::model::{
+    mode_label, widget_label, BudgetText, DisplayChoice, ModeChoices, TileEditor, XWaylandOffer,
+};
 use super::{Message, State, TileEdit};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::disclosure::Disclosure;
@@ -63,7 +65,7 @@ fn small_button<'a>(
         .into()
 }
 
-/// The three modes as exclusive buttons; unavailable ones stay listed but cannot be pressed.
+/// The modes as exclusive buttons; unavailable ones stay listed but cannot be pressed.
 fn mode_select<'a>(
     current: WidgetMode,
     choices: ModeChoices<'_>,
@@ -185,6 +187,11 @@ fn widget_item<'a>(
         .spacing(10)
         .align_y(Alignment::Start),
     );
+    if widget.mode == WidgetMode::Dock
+        && ModeChoices(&state.overview.modes).is_available(WidgetMode::Dock)
+    {
+        item = item.push(display_picker(state, widget, p));
+    }
     item = item.push(widget_actions(widget, p));
     item = item.push(click_through_toggle(widget, p));
     if let Some(editor) = tile_editor(state, widget, ctx) {
@@ -195,6 +202,33 @@ fn widget_item<'a>(
         .width(Length::Fill)
         .style(p.fill(p.raised, 10.0))
         .into()
+}
+
+/// Where a docked widget goes. A display that is no longer connected stays listed, and the
+/// widget docks on the main display until it is back.
+fn display_picker<'a>(state: &State, widget: &WidgetView, p: Palette) -> Element<'a, Message> {
+    let options = DisplayChoice::options(&state.displays, widget.monitor.as_deref());
+    let selected = DisplayChoice::selected(&options, widget.monitor.as_deref());
+    let id = widget.id.clone();
+    let picker = pick_list(options, selected, move |choice: DisplayChoice| {
+        Message::SetMonitor(id.clone(), choice.id)
+    })
+    .text_size(13)
+    .padding([6, 10])
+    .style(p.pick_list())
+    .menu_style(p.menu());
+    column![
+        row![text("Display").size(13).color(p.text_secondary), picker]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        hint(
+            "The widget spans the top of this display and other windows stay below it. A \
+             display that is not connected uses the main display",
+            p,
+        ),
+    ]
+    .spacing(4)
+    .into()
 }
 
 /// Open/Close and Remove on their own line, so a narrow window can never push Remove out of

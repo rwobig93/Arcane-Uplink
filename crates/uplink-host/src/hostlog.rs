@@ -72,7 +72,8 @@ impl HostLog {
     /// Records every panic (thread, message, location, backtrace) before the
     /// previous hook runs. Release builds use `panic = "abort"`, so a panic on
     /// any thread ends the process right after the hook returns and this line
-    /// is the only trace of it in the log file.
+    /// is the only trace of it in the log file. It also gives back the screen
+    /// strip any docked widget reserved.
     fn install_panic_hook(log: &'static HostLog) {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -91,6 +92,9 @@ impl HostLog {
                 "host: PANIC on thread '{}': {message} at {location}\n{backtrace}",
                 thread.name().unwrap_or("<unnamed>")
             ));
+            // Under `panic = "abort"` no exit path runs, so a docked widget's reserved strip
+            // is given back here.
+            crate::widgets::desktop::release_dock_reservations();
             previous(info);
         }));
     }

@@ -7374,6 +7374,7 @@ dependencies = [
  "uplink-proto",
  "windows 0.62.2",
  "windows-registry 0.100.0",
+ "x11rb",
  "zbus 5.19.0",
 ]
 

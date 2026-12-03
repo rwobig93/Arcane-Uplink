@@ -18,8 +18,8 @@ use super::host::{HostCommand, WidgetsHandle};
 use super::lib::feed::FeedFrame;
 use super::menu::{confirm_click_through, WidgetMenu};
 use super::window::{
-    can_fit_width, chain, creation_settings, destroy, level_for, min_size_for, passthrough, relayer, to_min_size,
-    WidgetWindow,
+    can_fit_width, chain, creation_settings, destroy, level_for, min_size_for, passthrough,
+    relayer, to_min_size, Placement, WidgetWindow,
 };
 use super::{MenuRequest, Message, WindowEvent};
 use crate::features::Route;
@@ -172,9 +172,11 @@ impl Runtime {
                     open.layer = to;
                     return None;
                 }
+                let placement = self.placement(&id)?;
                 let entry = self.windows.get_mut(&id)?;
                 entry.layer = to;
-                Some(relayer(&id, entry.window, from, to, &desktop))
+                entry.monitor = placement.monitor.clone();
+                Some(relayer(&id, entry.window, from, to, &desktop, &placement))
             }
             HostCommand::SetVisible { id, visible } => {
                 if let Some(open) = pending.iter_mut().find(|p| p.config.id == id) {
@@ -200,12 +202,32 @@ impl Runtime {
                 if let Some(open) = pending.iter_mut().find(|p| p.config.id == view.id) {
                     open.config.settings = view.settings;
                     open.config.click_through = view.click_through;
+                    open.config.monitor = view.monitor;
                     return None;
                 }
                 let entry = self.windows.get_mut(&view.id)?;
                 entry.set_settings(&view.settings, unit, &ctx.clock);
                 follow_min_size(self.handle.manager(), entry);
-                entry.set_click_through(view.click_through)
+                let passthrough = entry.set_click_through(view.click_through);
+                let redock = (entry.docked() && entry.monitor != view.monitor).then(|| {
+                    entry.monitor = view.monitor.clone();
+                    let placement = Placement {
+                        monitor: view.monitor.clone(),
+                        geometry: view.geometry,
+                    };
+                    relayer(
+                        &view.id,
+                        entry.window,
+                        WidgetMode::Dock,
+                        WidgetMode::Dock,
+                        &desktop,
+                        &placement,
+                    )
+                });
+                match (passthrough, redock) {
+                    (None, None) => None,
+                    (one, other) => Some(chain(one.into_iter().chain(other).collect())),
+                }
             }
             HostCommand::SetMinSize { id, min_size } => {
                 if let Some(open) = pending.iter_mut().find(|p| p.config.id == id) {
@@ -218,6 +240,15 @@ impl Runtime {
             }
             HostCommand::Changed => None,
         }
+    }
+
+    /// Where widget `id` docks and returns to, from its saved config.
+    fn placement(&self, id: &str) -> Option<Placement> {
+        let view = self.handle.manager().view(id).ok()?;
+        Some(Placement {
+            monitor: view.monitor,
+            geometry: view.geometry,
+        })
     }
 
     fn open(
@@ -268,13 +299,14 @@ impl Runtime {
         self.windows.insert(config.id.clone(), entry);
 
         let mut steps = vec![opened.discard()];
-        if layer == WidgetMode::OnDesktop {
+        if matches!(layer, WidgetMode::OnDesktop | WidgetMode::Dock) {
             steps.push(relayer(
                 &config.id,
                 window_id,
                 WidgetMode::Window,
-                WidgetMode::OnDesktop,
+                layer,
                 &desktop,
+                &Placement::of(&config),
             ));
         }
         if config.click_through {
@@ -301,11 +333,13 @@ impl Runtime {
                 .windows
                 .get_mut(&id)
                 .map_or_else(Task::none, |entry| entry.drag(Instant::now())),
-            Message::Resize(id, direction) => {
-                self.windows.get(&id).map_or_else(Task::none, |entry| {
+            Message::Resize(id, direction) => self
+                .windows
+                .get(&id)
+                .filter(|entry| !entry.docked())
+                .map_or_else(Task::none, |entry| {
                     window::drag_resize(entry.window, direction)
-                })
-            }
+                }),
             Message::Close(id) => {
                 let Some(entry) = self.windows.remove(&id) else {
                     return Task::none();
@@ -329,7 +363,7 @@ impl Runtime {
                     return Task::none();
                 };
                 HostLog::record(format_args!(
-                    "widget: 'widget-{id}' could not go on the desktop layer: {reason}"
+                    "widget: 'widget-{id}' could not change its layer: {reason}"
                 ));
                 ctx.toast(
                     ToastOptions::new(format!(
@@ -338,7 +372,28 @@ impl Runtime {
                     .tone(Tone::Warning),
                 );
                 self.handle.manager().layer_failed(&id, &reason);
+                let placement = self.placement(&id);
                 match self.windows.get_mut(&id) {
+                    Some(entry) if entry.docked() => {
+                        entry.layer = WidgetMode::Window;
+                        let placement = placement.unwrap_or_else(|| Placement {
+                            monitor: entry.monitor.clone(),
+                            geometry: uplink_host::widgets::config::WidgetGeometry::sized(
+                                f64::from(entry.size.width),
+                                f64::from(entry.size.height),
+                                None,
+                            ),
+                        });
+                        let desktop = Arc::clone(self.handle.desktop());
+                        relayer(
+                            &id,
+                            entry.window,
+                            WidgetMode::Dock,
+                            WidgetMode::Window,
+                            &desktop,
+                            &placement,
+                        )
+                    }
                     Some(entry) => {
                         entry.layer = WidgetMode::Window;
                         window::set_level(entry.window, window::Level::Normal)
@@ -453,8 +508,9 @@ impl Runtime {
         let manager = Arc::clone(self.handle.manager());
         match event {
             WindowEvent::Moved(position) => {
+                // A docked window is placed by the dock; its saved floating position stays.
                 if let Some(entry) = self.windows.get_mut(&id) {
-                    if entry.moved(position) {
+                    if entry.moved(position) && !entry.docked() {
                         manager.record_position(&id, f64::from(position.x), f64::from(position.y));
                     }
                 }
@@ -462,7 +518,7 @@ impl Runtime {
             }
             WindowEvent::Resized(size) => {
                 if let Some(entry) = self.windows.get_mut(&id) {
-                    if entry.resized(size) {
+                    if entry.resized(size) && !entry.docked() {
                         manager.record_size(&id, f64::from(size.width), f64::from(size.height));
                     }
                 }
@@ -477,7 +533,7 @@ impl Runtime {
                     "widget: window 'widget-{id}' closed by the user"
                 ));
                 manager.on_user_closed(&id);
-                if entry.layer == WidgetMode::OnDesktop {
+                if matches!(entry.layer, WidgetMode::OnDesktop | WidgetMode::Dock) {
                     return destroy(entry.window, entry.layer, self.handle.desktop());
                 }
                 Task::none()
@@ -608,6 +664,77 @@ mod tests {
             }),
             settings: json!({ "tiles": null }),
         }
+    }
+
+    /// A desktop layer that can dock, so the runtime's dock handling runs on any platform.
+    struct DockingLayer;
+
+    impl uplink_host::widgets::DesktopLayer for DockingLayer {
+        fn availability(&self) -> uplink_host::widgets::ModeAvailability {
+            uplink_host::widgets::ModeAvailability::available()
+        }
+
+        fn attach(&self, _window: raw_window_handle::RawWindowHandle) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn detach(&self, _window: raw_window_handle::RawWindowHandle) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn dock_availability(&self) -> uplink_host::widgets::ModeAvailability {
+            uplink_host::widgets::ModeAvailability::available()
+        }
+    }
+
+    #[test]
+    fn a_docked_window_keeps_its_saved_floating_geometry() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let mut ctx = scratch_ctx(&runtime, "docked");
+        let dir = std::env::temp_dir().join(format!(
+            "uplink-app-widget-runtime-docked-layer-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        ctx.widgets = WidgetsHandle::with_desktop(
+            Some(dir),
+            Arc::clone(&ctx.feed_hub),
+            Arc::new(DockingLayer),
+        );
+        let mut widgets = Runtime::new(&ctx);
+        let mut shell = HashMap::new();
+        let view = ctx
+            .widgets
+            .manager()
+            .add(NewWidget {
+                mode: WidgetMode::Dock,
+                ..full_widget()
+            })
+            .unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        let entry = &widgets.windows[&view.id];
+        assert!(entry.docked());
+        let window = entry.window;
+
+        let _ = widgets.update(
+            Message::Window(window, WindowEvent::Moved(iced::Point::new(0.0, 0.0))),
+            &mut ctx,
+        );
+        let _ = widgets.update(
+            Message::Window(window, WindowEvent::Resized(Size::new(2560.0, 48.0))),
+            &mut ctx,
+        );
+        let saved = ctx.widgets.manager().view(&view.id).unwrap().geometry;
+        assert_eq!(saved.width, 940.0, "the docked width is not saved");
+        assert_eq!(saved.x, None, "the docked position is not saved");
+
+        ctx.widgets
+            .manager()
+            .set_mode(&view.id, WidgetMode::Window)
+            .unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert!(!widgets.windows[&view.id].docked());
     }
 
     #[test]

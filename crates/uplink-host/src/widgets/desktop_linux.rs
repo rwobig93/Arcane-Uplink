@@ -8,6 +8,10 @@
 //!   order, so the mode is reported unavailable with a reason the UI shows next
 //!   to the disabled option, and the widget runs as a normal window.
 //!
+//! Dock mode (`dock_x11.rs`) follows the same split: available on X11, and
+//! reported unavailable on Wayland, where reserving screen space needs the
+//! layer-shell protocol the toolkit cannot use.
+//!
 //! The session type is read from the environment (`WAYLAND_DISPLAY`,
 //! `XDG_SESSION_TYPE`). An app moved onto XWayland with [`force_xwayland`] counts as X11,
 //! where stacking levels work.
@@ -17,7 +21,7 @@ use std::sync::Arc;
 
 use raw_window_handle::RawWindowHandle;
 
-use super::desktop::{DesktopLayer, DesktopStacking, ModeAvailability};
+use super::desktop::{DesktopLayer, DesktopStacking, DisplayInfo, DockRequest, ModeAvailability};
 
 /// Shown next to the disabled mode on Wayland.
 pub const WAYLAND_REASON: &str = "Wayland does not let apps place a window below every \
@@ -27,6 +31,10 @@ application, so widgets run as normal windows on this session";
 pub const WAYLAND_ALWAYS_ON_TOP_REASON: &str = "Wayland does not let apps keep a window above \
 the others. In KDE, add a window rule for the app id uplink-ui with \"Keep above\" set to Force, \
 or turn on XWayland for widgets";
+
+/// Shown next to the disabled dock mode on Wayland.
+pub const WAYLAND_DOCK_REASON: &str = "Wayland does not let apps reserve space at the edge of the \
+screen. Turn on XWayland for widgets to dock them";
 
 static XWAYLAND_FORCED: AtomicBool = AtomicBool::new(false);
 
@@ -140,6 +148,58 @@ impl DesktopLayer for LinuxDesktopLayer {
     fn detach(&self, _window: RawWindowHandle) -> Result<(), String> {
         Ok(())
     }
+
+    fn dock_availability(&self) -> ModeAvailability {
+        match self.session {
+            SessionType::X11 => ModeAvailability::available(),
+            SessionType::Wayland => ModeAvailability::unavailable(WAYLAND_DOCK_REASON),
+        }
+    }
+
+    fn displays(&self) -> Vec<DisplayInfo> {
+        match self.session {
+            SessionType::X11 => x11::displays(),
+            SessionType::Wayland => Vec::new(),
+        }
+    }
+
+    fn dock(&self, window: RawWindowHandle, request: &DockRequest) -> Result<(), String> {
+        match self.session {
+            SessionType::X11 => x11::dock(window, request),
+            SessionType::Wayland => Err(WAYLAND_DOCK_REASON.to_string()),
+        }
+    }
+
+    fn undock(&self, window: RawWindowHandle) -> Result<(), String> {
+        match self.session {
+            SessionType::X11 => x11::undock(window),
+            SessionType::Wayland => Ok(()),
+        }
+    }
+}
+
+/// The X11 dock on Linux; elsewhere (where this module is only built for its tests) docking
+/// reports itself unsupported.
+#[cfg(target_os = "linux")]
+use super::dock_x11 as x11;
+
+#[cfg(not(target_os = "linux"))]
+mod x11 {
+    use raw_window_handle::RawWindowHandle;
+
+    use super::super::desktop::{DisplayInfo, DockRequest, DOCK_NOT_SUPPORTED};
+
+    pub fn displays() -> Vec<DisplayInfo> {
+        Vec::new()
+    }
+
+    pub fn dock(_window: RawWindowHandle, _request: &DockRequest) -> Result<(), String> {
+        Err(DOCK_NOT_SUPPORTED.to_string())
+    }
+
+    pub fn undock(_window: RawWindowHandle) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -207,6 +267,31 @@ mod tests {
         assert_eq!(layer.stacking(), DesktopStacking::AlwaysOnBottom);
         assert!(layer.attach(handle()).is_ok());
         assert!(layer.detach(handle()).is_ok());
+    }
+
+    #[test]
+    fn docking_is_unavailable_on_wayland_with_the_xwayland_hint() {
+        let layer = LinuxDesktopLayer::new(SessionType::Wayland);
+        let availability = layer.dock_availability();
+        assert!(!availability.available);
+        assert!(availability.reason.unwrap().contains("XWayland"));
+        assert!(layer.displays().is_empty());
+        let request = DockRequest {
+            monitor: None,
+            height: 48.0,
+            scale: 1.0,
+        };
+        assert!(layer.dock(handle(), &request).is_err());
+        assert!(layer.undock(handle()).is_ok());
+    }
+
+    #[test]
+    fn docking_is_available_on_x11() {
+        assert!(
+            LinuxDesktopLayer::new(SessionType::X11)
+                .dock_availability()
+                .available
+        );
     }
 
     #[test]

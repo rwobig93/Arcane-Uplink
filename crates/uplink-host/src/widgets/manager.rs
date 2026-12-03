@@ -35,18 +35,38 @@ pub struct EffectiveMode {
     pub note: Option<String>,
 }
 
+/// Whether each layered mode can be used right now, as the window host reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerAvailability {
+    pub desktop: ModeAvailability,
+    pub always_on_top: ModeAvailability,
+    pub dock: ModeAvailability,
+}
+
+impl LayerAvailability {
+    fn of(host: &dyn WidgetWindowHost) -> Self {
+        Self {
+            desktop: host.desktop_availability(),
+            always_on_top: host.always_on_top_availability(),
+            dock: host.dock_availability(),
+        }
+    }
+
+    /// The availability of `mode`; plain windows are always available.
+    pub fn get(&self, mode: WidgetMode) -> Option<&ModeAvailability> {
+        match mode {
+            WidgetMode::OnDesktop => Some(&self.desktop),
+            WidgetMode::AlwaysOnTop => Some(&self.always_on_top),
+            WidgetMode::Dock => Some(&self.dock),
+            WidgetMode::Window => None,
+        }
+    }
+}
+
 /// Falls back to `Window` (with the platform's reason) when the requested layer ("on
-/// desktop" or "always on top") is not available.
-pub fn resolve_mode(
-    requested: WidgetMode,
-    desktop: &ModeAvailability,
-    always_on_top: &ModeAvailability,
-) -> EffectiveMode {
-    let layer = match requested {
-        WidgetMode::OnDesktop => Some(desktop),
-        WidgetMode::AlwaysOnTop => Some(always_on_top),
-        WidgetMode::Window => None,
-    };
+/// desktop", "always on top" or "dock") is not available.
+pub fn resolve_mode(requested: WidgetMode, layers: &LayerAvailability) -> EffectiveMode {
+    let layer = layers.get(requested);
     if let Some(layer) = layer.filter(|layer| !layer.available) {
         return EffectiveMode {
             mode: WidgetMode::Window,
@@ -76,6 +96,8 @@ pub struct WidgetView {
     pub settings: Value,
     /// Pointer input passes through the window.
     pub click_through: bool,
+    /// The display a docked widget spans; `None` for the primary display.
+    pub monitor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -139,6 +161,7 @@ impl ManagerState {
             geometry: widget.geometry,
             settings: widget.settings.clone(),
             click_through: widget.click_through,
+            monitor: widget.monitor.clone(),
         }
     }
 
@@ -289,11 +312,7 @@ impl WidgetManager {
     }
 
     fn apply_layer(&self, id: &str, from: WidgetMode, requested: WidgetMode) -> EffectiveMode {
-        let resolved = resolve_mode(
-            requested,
-            &self.host.desktop_availability(),
-            &self.host.always_on_top_availability(),
-        );
+        let resolved = resolve_mode(requested, &LayerAvailability::of(self.host.as_ref()));
         if resolved.mode == from {
             return resolved;
         }
@@ -337,8 +356,7 @@ impl WidgetManager {
     }
 
     pub fn overview(&self) -> WidgetsOverview {
-        let desktop = self.host.desktop_availability();
-        let always_on_top = self.host.always_on_top_availability();
+        let layers = LayerAvailability::of(self.host.as_ref());
         let state = self.lock();
         WidgetsOverview {
             keep_open_when_main_closed: state.file.keep_open_when_main_closed,
@@ -346,20 +364,14 @@ impl WidgetManager {
             widgets: state.file.widgets.iter().map(|w| state.view(w)).collect(),
             modes: WidgetMode::ALL
                 .iter()
-                .map(|&mode| match mode {
-                    WidgetMode::OnDesktop => ModeInfo {
+                .map(|&mode| match layers.get(mode) {
+                    Some(layer) => ModeInfo {
                         mode,
-                        available: desktop.available,
-                        reason: desktop.reason.clone(),
-                        note: desktop.note.clone(),
+                        available: layer.available,
+                        reason: layer.reason.clone(),
+                        note: layer.note.clone(),
                     },
-                    WidgetMode::AlwaysOnTop => ModeInfo {
-                        mode,
-                        available: always_on_top.available,
-                        reason: always_on_top.reason.clone(),
-                        note: always_on_top.note.clone(),
-                    },
-                    WidgetMode::Window => ModeInfo {
+                    None => ModeInfo {
                         mode,
                         available: true,
                         reason: None,
@@ -393,6 +405,7 @@ impl WidgetManager {
                 min_size: new.min_size,
                 settings: new.settings,
                 click_through: false,
+                monitor: None,
             };
             state.file.widgets.push(widget.clone());
             let saved = self.save(&mut state);
@@ -540,6 +553,24 @@ impl WidgetManager {
                 return state.view_of(id);
             }
             widget.click_through = enabled;
+            let saved = self.save(&mut state);
+            (state.view_of(id)?, saved)
+        };
+        self.host.push_config(&view);
+        self.changed();
+        saved.map(|()| view)
+    }
+
+    /// Chooses the display a docked widget spans (`None` for the primary display) and pushes
+    /// it to its window, which docks there again when it is docked.
+    pub fn set_monitor(&self, id: &str, monitor: Option<String>) -> Result<WidgetView, String> {
+        let (view, saved) = {
+            let mut state = self.lock();
+            let widget = state.file.get_mut(id).ok_or_else(|| unknown(id))?;
+            if widget.monitor == monitor {
+                return state.view_of(id);
+            }
+            widget.monitor = monitor;
             let saved = self.save(&mut state);
             (state.view_of(id)?, saved)
         };
@@ -748,6 +779,7 @@ mod tests {
     struct FakeHost {
         desktop_available: bool,
         always_on_top_blocked: bool,
+        dock_available: bool,
         /// When set, `desktop_availability` reports available-with-note
         /// (Wayland-style, see `desktop_linux.rs` `WAYLAND_NOTE`) instead of
         /// plain available/unavailable.
@@ -773,6 +805,14 @@ mod tests {
                 ModeAvailability::unavailable("no stacking here")
             } else {
                 ModeAvailability::available()
+            }
+        }
+
+        fn dock_availability(&self) -> ModeAvailability {
+            if self.dock_available {
+                ModeAvailability::available()
+            } else {
+                ModeAvailability::unavailable("no docking here")
             }
         }
 
@@ -1146,6 +1186,60 @@ mod tests {
             on_desktop.note.as_deref(),
             Some("On desktop behaves like a normal window on Wayland")
         );
+    }
+
+    #[test]
+    fn dock_falls_back_to_window_when_unavailable() {
+        let h = harness("dock-unavailable", FakeHost::default(), None);
+        let view = h.manager.add(new_widget(WidgetMode::Dock)).unwrap();
+        assert_eq!(view.mode, WidgetMode::Dock);
+        assert_eq!(view.effective_mode, Some(WidgetMode::Window));
+        assert_eq!(view.mode_note.as_deref(), Some("no docking here"));
+        let overview = h.manager.overview();
+        let dock = overview
+            .modes
+            .iter()
+            .find(|m| m.mode == WidgetMode::Dock)
+            .unwrap();
+        assert!(!dock.available);
+        assert_eq!(dock.reason.as_deref(), Some("no docking here"));
+    }
+
+    #[test]
+    fn a_docked_widget_moves_to_another_display_through_its_config() {
+        let host = FakeHost {
+            dock_available: true,
+            ..FakeHost::default()
+        };
+        let h = harness("dock-monitor", host, None);
+        let view = h.manager.add(new_widget(WidgetMode::Dock)).unwrap();
+        assert_eq!(view.effective_mode, Some(WidgetMode::Dock));
+        assert_eq!(view.monitor, None);
+        let layer = format!("layer:{}:Window->Dock", view.id);
+        assert!(h.host.log().contains(&layer));
+
+        let pushes = || {
+            h.host
+                .log()
+                .iter()
+                .filter(|e| **e == format!("config:{}", view.id))
+                .count()
+        };
+        let moved = h
+            .manager
+            .set_monitor(&view.id, Some("HDMI-1".to_string()))
+            .unwrap();
+        assert_eq!(moved.monitor.as_deref(), Some("HDMI-1"));
+        assert_eq!(pushes(), 1);
+        h.manager
+            .set_monitor(&view.id, Some("HDMI-1".to_string()))
+            .unwrap();
+        assert_eq!(pushes(), 1, "the same display neither saves nor pushes");
+        assert_eq!(
+            h.store.load().get(&view.id).unwrap().monitor.as_deref(),
+            Some("HDMI-1")
+        );
+        assert!(h.manager.set_monitor("missing", None).is_err());
     }
 
     #[test]

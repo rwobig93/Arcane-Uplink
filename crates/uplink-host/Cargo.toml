@@ -25,6 +25,8 @@ windows = { version = "0.62", features = [
   "Foundation",
   "Devices_Geolocation",
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_HiDpi",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
@@ -32,3 +34,4 @@ windows-registry = "0.100.0"
 
 [target."cfg(target_os = \"linux\")".dependencies]
 zbus = { version = "5", default-features = false, features = ["tokio"] }
+x11rb = { version = "0.13", default-features = false, features = ["randr"] }

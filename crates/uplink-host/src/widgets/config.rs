@@ -5,6 +5,11 @@
 //! fields are ignored and missing ones take their defaults, so older and newer
 //! builds can share one file. A file that cannot be parsed is moved aside to
 //! `widgets.json.bad` and replaced by the defaults rather than failing startup.
+//!
+//! Versions: 1 had the `window`, `alwaysOnTop` and `onDesktop` modes; 2 adds the `dock` mode
+//! and the per-widget `monitor`. A version 1 file loads unchanged and is written back as
+//! version 2. A build older than version 2 cannot read the `dock` mode and resets a file that
+//! uses it; this build loads a mode it does not know as `window` instead.
 
 use std::fs;
 use std::io;
@@ -14,27 +19,40 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const CONFIG_FILE_NAME: &str = "widgets.json";
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 
 /// How a widget window is layered against other windows.
 ///
-/// `OnDesktop` (always below every application window) is served by the
-/// platform [`super::desktop::DesktopLayer`]; where it is unavailable, widgets
-/// asking for it run in `Window` mode.
+/// `OnDesktop` (always below every application window) and `Dock` (spans the
+/// top of a display and reserves that space) are served by the platform
+/// [`super::desktop::DesktopLayer`]; where they are unavailable, widgets asking
+/// for them run in `Window` mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WidgetMode {
     Window,
     AlwaysOnTop,
     OnDesktop,
+    Dock,
 }
 
 impl WidgetMode {
-    pub const ALL: [WidgetMode; 3] = [
+    pub const ALL: [WidgetMode; 4] = [
         WidgetMode::Window,
         WidgetMode::AlwaysOnTop,
         WidgetMode::OnDesktop,
+        WidgetMode::Dock,
     ];
+}
+
+/// Reads a widget's mode, taking a mode written by a newer build as `Window`
+/// so one unknown value never resets the whole file.
+fn mode_or_window<'de, D>(deserializer: D) -> Result<WidgetMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or(WidgetMode::Window))
 }
 
 /// A per-widget minimum size, chosen by the widget type (it knows
@@ -118,6 +136,7 @@ impl WidgetGeometry {
 pub struct WidgetConfig {
     pub id: String,
     pub kind: String,
+    #[serde(deserialize_with = "mode_or_window")]
     pub mode: WidgetMode,
     /// `false` once the user closed the window; kept so its settings survive.
     #[serde(default = "default_true")]
@@ -135,6 +154,10 @@ pub struct WidgetConfig {
     /// Left out of the file while off, so files without it stay byte-identical.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub click_through: bool,
+    /// The display a docked widget spans, as the platform names it (see
+    /// [`super::desktop::DisplayInfo::id`]); `None` means the primary display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -167,6 +190,15 @@ impl WidgetsFile {
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut WidgetConfig> {
         self.widgets.iter_mut().find(|w| w.id == id)
+    }
+
+    /// Brings a file from an older version to [`CONFIG_VERSION`]. Version 2 only added
+    /// optional fields, so the widgets carry over as they are. A file from a newer build
+    /// keeps its version.
+    pub fn migrate(&mut self) {
+        if self.version < CONFIG_VERSION {
+            self.version = CONFIG_VERSION;
+        }
     }
 }
 
@@ -212,6 +244,7 @@ impl ConfigStore {
         };
         match serde_json::from_str::<WidgetsFile>(&text) {
             Ok(mut file) => {
+                file.migrate();
                 for widget in &mut file.widgets {
                     widget.geometry = widget.geometry.clamped(widget.min_size);
                 }
@@ -274,6 +307,7 @@ pub(crate) mod tests {
             min_size: None,
             settings: json!({ "tiles": ["cpu", "memory"] }),
             click_through: false,
+            monitor: None,
         }
     }
 
@@ -322,6 +356,84 @@ pub(crate) mod tests {
         // never a fabricated `0`, which would wrongly become a floor.
         assert_eq!(file.widgets[0].min_size, None);
         assert!(!file.widgets[0].click_through);
+        assert_eq!(file.widgets[0].monitor, None);
+    }
+
+    #[test]
+    fn a_version_1_file_loads_unchanged_and_is_written_back_as_the_current_version() {
+        let store = ConfigStore::in_dir(&scratch_dir("migrate-v1"));
+        let v1 = json!({
+            "version": 1,
+            "keepOpenWhenMainClosed": true,
+            "widgets": [{
+                "id": "a",
+                "kind": "full",
+                "mode": "onDesktop",
+                "open": true,
+                "geometry": { "x": 5.0, "y": 6.0, "width": 940.0, "height": 48.0 },
+                "clickThrough": true
+            }]
+        });
+        fs::write(store.path(), serde_json::to_vec(&v1).unwrap()).unwrap();
+
+        let file = store.load();
+        assert_eq!(file.version, CONFIG_VERSION);
+        let widget = &file.widgets[0];
+        assert_eq!(widget.mode, WidgetMode::OnDesktop);
+        assert_eq!(widget.monitor, None);
+        assert!(widget.click_through);
+        assert_eq!(widget.geometry.x, Some(5.0));
+
+        store.save(&file).unwrap();
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
+        assert_eq!(written["version"], json!(CONFIG_VERSION));
+        assert!(written["widgets"][0].get("monitor").is_none());
+    }
+
+    #[test]
+    fn a_newer_file_keeps_its_version_and_an_unknown_mode_runs_as_a_window() {
+        let store = ConfigStore::in_dir(&scratch_dir("newer"));
+        let newer = json!({
+            "version": CONFIG_VERSION + 1,
+            "widgets": [
+                {
+                    "id": "a",
+                    "kind": "full",
+                    "mode": "somewhereNew",
+                    "geometry": { "width": 940.0, "height": 48.0 }
+                },
+                {
+                    "id": "b",
+                    "kind": "full",
+                    "mode": "dock",
+                    "geometry": { "width": 940.0, "height": 48.0 },
+                    "monitor": "HDMI-1"
+                }
+            ]
+        });
+        fs::write(store.path(), serde_json::to_vec(&newer).unwrap()).unwrap();
+
+        let file = store.load();
+        assert_eq!(file.version, CONFIG_VERSION + 1);
+        assert_eq!(file.widgets.len(), 2, "the file was not reset");
+        assert_eq!(file.widgets[0].mode, WidgetMode::Window);
+        assert_eq!(file.widgets[1].mode, WidgetMode::Dock);
+        assert_eq!(file.widgets[1].monitor.as_deref(), Some("HDMI-1"));
+        assert!(!store.path().with_extension("json.bad").exists());
+    }
+
+    #[test]
+    fn a_docked_widget_round_trips_with_its_display() {
+        let docked = WidgetConfig {
+            monitor: Some(r"\\.\DISPLAY2".to_string()),
+            ..sample_widget("a", WidgetMode::Dock)
+        };
+        let value = serde_json::to_value(&docked).unwrap();
+        assert_eq!(value["mode"], json!("dock"));
+        assert_eq!(value["monitor"], json!(r"\\.\DISPLAY2"));
+        let back: WidgetConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(back, docked);
     }
 
     #[test]
@@ -452,6 +564,10 @@ pub(crate) mod tests {
         assert_eq!(
             serde_json::to_value(WidgetMode::OnDesktop).unwrap(),
             json!("onDesktop")
+        );
+        assert_eq!(
+            serde_json::to_value(WidgetMode::Dock).unwrap(),
+            json!("dock")
         );
     }
 }

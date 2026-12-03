@@ -1,9 +1,11 @@
-//! Pure models behind the Widgets page: mode choices, the budget text, new-widget requests
-//! and the tile editor's selection and ordering.
+//! Pure models behind the Widgets page: mode choices, the display picker, the budget text,
+//! new-widget requests and the tile editor's selection and ordering.
+
+use std::fmt;
 
 use serde_json::Value;
 use uplink_host::widgets::manager::ModeInfo;
-use uplink_host::widgets::{NewWidget, WidgetMode, WidgetView};
+use uplink_host::widgets::{DisplayInfo, NewWidget, WidgetMode, WidgetView};
 use uplink_proto::resources::ResourceSnapshot;
 
 use crate::widgets::kind::{TilePicker, WidgetKind};
@@ -16,6 +18,68 @@ use crate::widgets::window::to_min_size;
 
 pub fn mode_label(mode: WidgetMode) -> &'static str {
     crate::copy::widget_mode_label(mode)
+}
+
+/// One option of a docked widget's display picker: the main display, or a named one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayChoice {
+    /// The saved `monitor`; `None` follows whichever display is the main one.
+    pub id: Option<String>,
+    pub label: String,
+}
+
+impl fmt::Display for DisplayChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+impl DisplayChoice {
+    const MAIN: &str = "Main display";
+
+    /// "Main display", every connected display, and a saved display that is not connected
+    /// (so the current choice stays visible).
+    pub fn options(displays: &[DisplayInfo], saved: Option<&str>) -> Vec<DisplayChoice> {
+        let mut options = vec![DisplayChoice {
+            id: None,
+            label: Self::MAIN.to_owned(),
+        }];
+        for display in displays {
+            let size = format!("{} x {}", display.bounds.width, display.bounds.height);
+            let detail = if display.primary {
+                format!("{size}, main")
+            } else {
+                size
+            };
+            options.push(DisplayChoice {
+                id: Some(display.id.clone()),
+                label: format!("{} ({detail})", Self::name(&display.id)),
+            });
+        }
+        if let Some(saved) = saved.filter(|id| !displays.iter().any(|d| d.id == *id)) {
+            options.push(DisplayChoice {
+                id: Some(saved.to_owned()),
+                label: format!("{} (not connected)", Self::name(saved)),
+            });
+        }
+        options
+    }
+
+    /// The option for a widget's saved display.
+    pub fn selected(options: &[DisplayChoice], saved: Option<&str>) -> Option<DisplayChoice> {
+        options
+            .iter()
+            .find(|option| option.id.as_deref() == saved)
+            .cloned()
+    }
+
+    /// Windows names displays `\\.\DISPLAY2`, which reads as "Display 2". Other names (X11
+    /// `HDMI-1`) are already readable.
+    fn name(id: &str) -> String {
+        id.strip_prefix(r"\\.\DISPLAY")
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .map_or_else(|| id.to_owned(), |n| format!("Display {n}"))
+    }
 }
 
 /// What the mode picker offers: every mode listed, unavailable ones disabled with the
@@ -279,6 +343,63 @@ mod tests {
         assert_eq!(
             choices.notes(),
             ["On desktop: behaves like a normal window here"]
+        );
+    }
+
+    #[test]
+    fn the_display_picker_lists_main_then_each_display_and_a_missing_saved_one() {
+        use uplink_host::widgets::desktop::DisplayRect;
+
+        let displays = vec![
+            DisplayInfo {
+                id: r"\\.\DISPLAY1".into(),
+                primary: true,
+                bounds: DisplayRect {
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                },
+            },
+            DisplayInfo {
+                id: "HDMI-1".into(),
+                primary: false,
+                bounds: DisplayRect {
+                    x: 2560,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            },
+        ];
+        let labels = |saved| {
+            DisplayChoice::options(&displays, saved)
+                .into_iter()
+                .map(|c| c.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(None),
+            [
+                "Main display",
+                "Display 1 (2560 x 1440, main)",
+                "HDMI-1 (1920 x 1080)"
+            ]
+        );
+        assert_eq!(
+            labels(Some(r"\\.\DISPLAY3")).last().unwrap(),
+            "Display 3 (not connected)"
+        );
+        let options = DisplayChoice::options(&displays, Some("HDMI-1"));
+        assert_eq!(
+            DisplayChoice::selected(&options, Some("HDMI-1"))
+                .unwrap()
+                .label,
+            "HDMI-1 (1920 x 1080)"
+        );
+        assert_eq!(
+            DisplayChoice::selected(&options, None).unwrap().label,
+            "Main display"
         );
     }
 

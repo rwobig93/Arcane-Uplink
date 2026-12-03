@@ -52,14 +52,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
-use super::desktop::{DesktopLayer, ModeAvailability};
+use super::desktop::{DesktopLayer, DisplayInfo, DockRequest, ModeAvailability};
+use super::dock_windows;
 
 pub fn layer() -> Arc<dyn DesktopLayer> {
     Arc::new(WindowsDesktopLayer)
 }
 
-/// [`DesktopLayer`] for Windows. Stateless: the per-window state is kept in
-/// a property on the window itself.
+/// [`DesktopLayer`] for Windows. The bottom layer keeps its per-window state
+/// in a property on the window itself; docking is in [`dock_windows`].
 pub struct WindowsDesktopLayer;
 
 impl DesktopLayer for WindowsDesktopLayer {
@@ -73,6 +74,22 @@ impl DesktopLayer for WindowsDesktopLayer {
 
     fn detach(&self, window: RawWindowHandle) -> Result<(), String> {
         BottomLayerWindow::from_handle(window)?.detach()
+    }
+
+    fn dock_availability(&self) -> ModeAvailability {
+        ModeAvailability::available()
+    }
+
+    fn displays(&self) -> Vec<DisplayInfo> {
+        dock_windows::displays()
+    }
+
+    fn dock(&self, window: RawWindowHandle, request: &DockRequest) -> Result<(), String> {
+        dock_windows::dock(window, request)
+    }
+
+    fn undock(&self, window: RawWindowHandle) -> Result<(), String> {
+        dock_windows::undock(window)
     }
 }
 

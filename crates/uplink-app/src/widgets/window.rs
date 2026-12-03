@@ -13,7 +13,7 @@ use iced::{Background, Border, Color, Element, Length, Point, Rectangle, Size, T
 use serde_json::Value;
 use uplink_host::widgets::config::{WidgetConfig, WidgetGeometry, WidgetMinSize, WidgetMode};
 use uplink_host::widgets::window_host::{position_on_screen, ScreenRect};
-use uplink_host::widgets::{DesktopLayer, DesktopStacking};
+use uplink_host::widgets::{DesktopLayer, DesktopStacking, DockRequest};
 
 use super::bodies::Body;
 use super::kind::WidgetKind;
@@ -51,10 +51,11 @@ pub fn can_fit_width() -> bool {
 }
 
 /// The window level a widget mode asks for. "On desktop" is a level only where the platform
-/// layer says so (X11); on Windows it is a native subclass applied after creation.
+/// layer says so (X11); on Windows it is a native subclass applied after creation. A docked
+/// widget stays above other windows, like a taskbar.
 pub fn level_for(mode: WidgetMode, stacking: DesktopStacking) -> Level {
     match (mode, stacking) {
-        (WidgetMode::AlwaysOnTop, _) => Level::AlwaysOnTop,
+        (WidgetMode::AlwaysOnTop | WidgetMode::Dock, _) => Level::AlwaysOnTop,
         (WidgetMode::OnDesktop, DesktopStacking::AlwaysOnBottom) => Level::AlwaysOnBottom,
         _ => Level::Normal,
     }
@@ -305,62 +306,142 @@ mod monitor {
     }
 }
 
+/// Where a widget docks, and where it goes back to when it leaves the dock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placement {
+    pub monitor: Option<String>,
+    /// The saved floating geometry; its height is also the docked height.
+    pub geometry: WidgetGeometry,
+}
+
+impl Placement {
+    pub fn of(config: &WidgetConfig) -> Self {
+        Self {
+            monitor: config.monitor.clone(),
+            geometry: config.geometry,
+        }
+    }
+}
+
+/// One desktop-layer call.
+#[derive(Debug, Clone)]
+enum LayerCall {
+    Attach,
+    Detach,
+    Dock(DockRequest),
+    Undock,
+}
+
 /// Runs a desktop-layer call on the window's own thread, as the layer requires.
 fn on_window_thread(
     id: window::Id,
     desktop: Arc<dyn DesktopLayer>,
-    attach: bool,
+    call: LayerCall,
 ) -> Task<Result<(), String>> {
     window::run(id, move |handle| {
         let raw = handle
             .window_handle()
             .map_err(|error| format!("window handle unavailable: {error}"))?
             .as_raw();
-        if attach {
-            desktop.attach(raw)
-        } else {
-            desktop.detach(raw)
+        match &call {
+            LayerCall::Attach => desktop.attach(raw),
+            LayerCall::Detach => desktop.detach(raw),
+            LayerCall::Dock(request) => desktop.dock(raw, request),
+            LayerCall::Undock => desktop.undock(raw),
         }
     })
 }
 
-/// The tasks that move an open window from layer `from` to `to`. Attaching reports back
-/// through [`Message::LayerApplied`].
+/// Docks the window at its current scale factor, which X11 uses for the docked height.
+fn dock_window(
+    id: window::Id,
+    desktop: &Arc<dyn DesktopLayer>,
+    placement: &Placement,
+) -> Task<Result<(), String>> {
+    let desktop = Arc::clone(desktop);
+    let monitor = placement.monitor.clone();
+    let height = placement.geometry.height;
+    window::scale_factor(id).then(move |scale| {
+        let request = DockRequest {
+            monitor: monitor.clone(),
+            height,
+            scale: f64::from(scale),
+        };
+        on_window_thread(id, Arc::clone(&desktop), LayerCall::Dock(request))
+    })
+}
+
+/// Leaves the dock and puts the window back at its saved floating geometry.
+fn undock_window(
+    id: window::Id,
+    desktop: &Arc<dyn DesktopLayer>,
+    placement: &Placement,
+) -> Task<Message> {
+    let geometry = placement.geometry;
+    let mut steps = vec![on_window_thread(id, Arc::clone(desktop), LayerCall::Undock).discard()];
+    if let (Some(x), Some(y)) = (geometry.x, geometry.y) {
+        steps.push(window::move_to(id, Point::new(x as f32, y as f32)));
+    }
+    steps.push(window::resize(
+        id,
+        Size::new(geometry.width as f32, geometry.height as f32),
+    ));
+    chain(steps)
+}
+
+fn applied(widget: &str, task: Task<Result<(), String>>) -> Task<Message> {
+    let widget = widget.to_owned();
+    task.map(move |result| Message::LayerApplied {
+        id: widget.clone(),
+        result,
+    })
+}
+
+/// The tasks that move an open window from layer `from` to `to`. Attaching and docking
+/// report back through [`Message::LayerApplied`]; docking again from `Dock` applies a new
+/// display.
 pub fn relayer(
     widget: &str,
     id: window::Id,
     from: WidgetMode,
     to: WidgetMode,
     desktop: &Arc<dyn DesktopLayer>,
+    placement: &Placement,
 ) -> Task<Message> {
     let mut steps = Vec::new();
     if from == WidgetMode::OnDesktop && to != WidgetMode::OnDesktop {
-        steps.push(on_window_thread(id, Arc::clone(desktop), false).discard());
+        steps.push(on_window_thread(id, Arc::clone(desktop), LayerCall::Detach).discard());
+    }
+    if from == WidgetMode::Dock && to != WidgetMode::Dock {
+        steps.push(undock_window(id, desktop, placement));
     }
     steps.push(window::set_level(id, level_for(to, desktop.stacking())));
-    if to == WidgetMode::OnDesktop {
-        let widget = widget.to_owned();
-        steps.push(
-            on_window_thread(id, Arc::clone(desktop), true).map(move |result| {
-                Message::LayerApplied {
-                    id: widget.clone(),
-                    result,
-                }
-            }),
-        );
+    match to {
+        WidgetMode::OnDesktop => steps.push(applied(
+            widget,
+            on_window_thread(id, Arc::clone(desktop), LayerCall::Attach),
+        )),
+        WidgetMode::Dock => steps.push(applied(widget, dock_window(id, desktop, placement))),
+        WidgetMode::Window | WidgetMode::AlwaysOnTop => {}
     }
     chain(steps)
 }
 
-/// Detaches (when on the desktop layer) and closes the window.
+/// Detaches or undocks (when on such a layer) and closes the window.
 pub fn destroy(
     id: window::Id,
     layer: WidgetMode,
     desktop: &Arc<dyn DesktopLayer>,
 ) -> Task<Message> {
     let mut steps = Vec::new();
-    if layer == WidgetMode::OnDesktop {
-        steps.push(on_window_thread(id, Arc::clone(desktop), false).discard());
+    match layer {
+        WidgetMode::OnDesktop => {
+            steps.push(on_window_thread(id, Arc::clone(desktop), LayerCall::Detach).discard());
+        }
+        WidgetMode::Dock => {
+            steps.push(on_window_thread(id, Arc::clone(desktop), LayerCall::Undock).discard());
+        }
+        WidgetMode::Window | WidgetMode::AlwaysOnTop => {}
     }
     steps.push(window::close(id));
     chain(steps)
@@ -390,6 +471,8 @@ pub struct WidgetWindow {
     pub window: window::Id,
     kind: Option<WidgetKind>,
     pub layer: WidgetMode,
+    /// The display it docks to, as last applied.
+    pub monitor: Option<String>,
     pub visible: bool,
     pub size: Size,
     pub position: Option<Point>,
@@ -418,6 +501,7 @@ impl WidgetWindow {
             window,
             kind: WidgetKind::from_id(&config.kind),
             layer,
+            monitor: config.monitor.clone(),
             visible,
             size,
             position: config
@@ -437,6 +521,11 @@ impl WidgetWindow {
 
     pub fn kind(&self) -> Option<WidgetKind> {
         self.kind
+    }
+
+    /// Docked windows are placed by the dock: no dragging, resizing or fitting to width.
+    pub fn docked(&self) -> bool {
+        self.layer == WidgetMode::Dock
     }
 
     /// Whether a full strip is stretched to the display width and can go back.
@@ -529,6 +618,9 @@ impl WidgetWindow {
     /// Starts a window drag on a press. The second press of a double-click starts none, so the
     /// drag cannot fight the resize the double-click triggers.
     pub fn drag(&mut self, now: Instant) -> Task<Message> {
+        if self.docked() {
+            return Task::none();
+        }
         let repeated = self
             .last_press
             .is_some_and(|last| now.saturating_duration_since(last) <= DOUBLE_CLICK);
@@ -543,7 +635,7 @@ impl WidgetWindow {
     /// Double-click on a full strip: back to the size it had before expanding, or out to the
     /// display width.
     pub fn toggle_expand(&mut self) -> Task<Message> {
-        if !self.kind.is_some_and(WidgetKind::expands_to_display_width) {
+        if self.docked() || !self.kind.is_some_and(WidgetKind::expands_to_display_width) {
             return Task::none();
         }
         if let Some((position, size)) = self.expanded_from.take() {
@@ -595,7 +687,7 @@ impl WidgetWindow {
             .height(Length::Fill)
             .clip(true);
         let mut handle = mouse_area(body).on_press(Message::Drag(id.clone()));
-        if self.kind.is_some_and(WidgetKind::expands_to_display_width) {
+        if !self.docked() && self.kind.is_some_and(WidgetKind::expands_to_display_width) {
             handle = handle.on_double_click(Message::ToggleExpand(id.clone()));
         }
         // The resize edges sit above this layer and take presses over it.
@@ -624,6 +716,9 @@ impl WidgetWindow {
             base = base.push(status_badge(problem, p.warning, &p));
         } else if self.refreshed.is_some() {
             base = base.push(status_badge(REFRESHED, p.success, &p));
+        }
+        if self.docked() {
+            return base.into();
         }
         let edges =
             ResizeEdges::new(move |direction: Direction| Message::Resize(id.clone(), direction))
@@ -693,6 +788,10 @@ mod tests {
             Level::AlwaysOnTop
         );
         assert_eq!(
+            level_for(WidgetMode::Dock, DesktopStacking::AlwaysOnBottom),
+            Level::AlwaysOnTop
+        );
+        assert_eq!(
             level_for(WidgetMode::OnDesktop, DesktopStacking::AlwaysOnBottom),
             Level::AlwaysOnBottom
         );
@@ -737,6 +836,7 @@ mod tests {
             }),
             settings: Value::Null,
             click_through: false,
+            monitor: None,
         };
         assert_eq!(min_size_for(&config), Size::new(300.0, 90.0));
         let full = WidgetConfig {
@@ -777,6 +877,7 @@ mod tests {
             min_size: None,
             settings: Value::Null,
             click_through: false,
+            monitor: None,
         };
         WidgetWindow::new(
             &config,

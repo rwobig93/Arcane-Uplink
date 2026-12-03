@@ -89,6 +89,7 @@ impl WidgetMenu<'_> {
         }
         menu = menu.separator();
         if self.can_fit_width
+            && self.view.effective_mode != Some(WidgetMode::Dock)
             && WidgetKind::from_id(&self.view.kind)
                 .is_some_and(WidgetKind::expands_to_display_width)
         {
@@ -175,6 +176,7 @@ mod tests {
             geometry: WidgetGeometry::sized(300.0, 120.0, None),
             settings: Value::Null,
             click_through,
+            monitor: None,
         }
     }
 
@@ -247,6 +249,16 @@ mod tests {
         .build();
         assert!(item(&menu, FIT_WIDTH).is_none());
         assert!(item(&menu, CLOSE).is_some());
+    }
+
+    #[test]
+    fn a_docked_strip_offers_the_dock_mode_but_not_fitting_to_width() {
+        let view = view("full", WidgetMode::Dock, false);
+        let modes = modes(true);
+        let menu = menu_for(&view, &modes, false);
+        let dock = item(&menu, widget_mode_label(WidgetMode::Dock)).unwrap();
+        assert_eq!(dock.checked, Some(true));
+        assert!(item(&menu, FIT_WIDTH).is_none());
     }
 
     #[test]

@@ -13,6 +13,10 @@ pub trait WidgetWindowHost: Send + Sync {
     fn always_on_top_availability(&self) -> ModeAvailability {
         ModeAvailability::available()
     }
+    /// Whether "dock" can be used; unavailable unless the host says otherwise.
+    fn dock_availability(&self) -> ModeAvailability {
+        ModeAvailability::unavailable(super::desktop::DOCK_NOT_SUPPORTED)
+    }
     /// Creates the window hidden, in plain `Window` layering. The manager
     /// then applies the mode and visibility.
     fn open(&self, widget: &WidgetConfig) -> Result<(), String>;

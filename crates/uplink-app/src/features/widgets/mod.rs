@@ -15,7 +15,7 @@ use iced::{mouse, Element, Subscription, Task};
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::Receiver;
 use uplink_host::hostlog::HostLog;
-use uplink_host::widgets::{WidgetFeed, WidgetMode, WidgetsOverview};
+use uplink_host::widgets::{DisplayInfo, WidgetFeed, WidgetMode, WidgetsOverview};
 
 use self::model::{new_widget, TileEditor};
 use crate::features::Route;
@@ -52,6 +52,8 @@ pub enum Message {
     SetOpen(String, bool),
     SetMode(String, WidgetMode),
     SetClickThrough(String, bool),
+    /// The display a docked widget spans; `None` for the main display.
+    SetMonitor(String, Option<String>),
     Remove(String),
     KeepOpen(bool),
     /// Runs the app through XWayland on a Wayland session; applies after a restart.
@@ -79,6 +81,8 @@ struct Drag {
 pub struct State {
     overview: WidgetsOverview,
     revision: u64,
+    /// Displays a docked widget can span, read with the overview.
+    displays: Vec<DisplayInfo>,
     add_kind: WidgetKind,
     add_mode: WidgetMode,
     error: Option<String>,
@@ -100,6 +104,7 @@ impl State {
         }
         let mut state = Self {
             overview: ctx.widgets.manager().overview(),
+            displays: ctx.widgets.desktop().displays(),
             revision: ctx.widgets.revision(),
             add_kind: WidgetKind::ALL[0],
             add_mode: WidgetMode::AlwaysOnTop,
@@ -153,6 +158,10 @@ impl State {
                     .manager()
                     .set_click_through(&id, enabled)
                     .map(|_| ());
+                self.finish(result, ctx);
+            }
+            Message::SetMonitor(id, monitor) => {
+                let result = ctx.widgets.manager().set_monitor(&id, monitor).map(|_| ());
                 self.finish(result, ctx);
             }
             Message::Remove(id) => {
@@ -252,6 +261,7 @@ impl State {
     fn refresh(&mut self, ctx: &AppCtx) {
         self.revision = ctx.widgets.revision();
         self.overview = ctx.widgets.manager().overview();
+        self.displays = ctx.widgets.desktop().displays();
         self.expanded
             .retain(|id| self.overview.widgets.iter().any(|w| &w.id == id));
         self.rebuild_previews(ctx);
