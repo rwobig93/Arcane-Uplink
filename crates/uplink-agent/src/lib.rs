@@ -41,5 +41,7 @@ pub mod server;
 pub mod service_windows;
 pub mod session;
 #[cfg(target_os = "linux")]
+mod instance_lock;
+#[cfg(target_os = "linux")]
 mod systemd;
 pub mod updates;

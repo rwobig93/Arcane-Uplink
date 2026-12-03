@@ -795,8 +795,8 @@ before and after the sampling window, diff by thread ID.
 
 This cannot name a thread after the async task it happened to run - the
 agent's tokio runtime is `Builder::new_multi_thread()` with a single shared
-`thread_name("uplink-agent")` for every worker and `spawn_blocking` thread
-(`crates/uplink-agent/src/run.rs:26`), and the scheduler work-steals across
+`thread_name("uplink-agent-rt")` for every worker and `spawn_blocking` thread
+(`crates/uplink-agent/src/run.rs:26`; measured when the name was `uplink-agent`), and the scheduler work-steals across
 all of them. What it measures honestly is the *shape* of where CPU-seconds
 land - and that shape was extremely consistent and informative:
 

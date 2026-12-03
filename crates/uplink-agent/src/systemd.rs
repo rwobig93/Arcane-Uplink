@@ -1,6 +1,7 @@
 //! systemd daemon host (`Type=notify`): READY after the socket is bound,
 //! watchdog pings when `WatchdogSec=` is set, STOPPING on SIGTERM.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use sd_notify::NotifyState;
@@ -13,6 +14,7 @@ use crate::alerts::secrets::default_secret_store;
 use crate::authz::platform_authorizer;
 use crate::cli::RunOptions;
 use crate::host::AgentHost;
+use crate::instance_lock::{InstanceLock, LockError, SERVICE_LOCK_PATH};
 use crate::logging::{self, LoggingConfig};
 use crate::run::{endpoint, runtime, wait_for_termination};
 use crate::runtime::{PillarFactories, Runtime, RuntimeConfig};
@@ -35,6 +37,20 @@ pub fn run(options: RunOptions) -> anyhow::Result<()> {
         log_dir: Some(log_dir),
         level: options.log_level.unwrap_or(LogLevel::Info),
     })?;
+
+    // A missing run directory (unit without RuntimeDirectory=) only disables
+    // the guard; a held lock means a second service agent and is fatal.
+    let _instance_lock = match InstanceLock::acquire(Path::new(SERVICE_LOCK_PATH)) {
+        Ok(lock) => Some(lock),
+        Err(err @ LockError::Held(_)) => {
+            tracing::error!("{err}; exiting");
+            return Err(err.into());
+        }
+        Err(err) => {
+            tracing::warn!("{err}; running without the single-instance lock");
+            None
+        }
+    };
 
     runtime()?.block_on(async {
         let socket_group = options

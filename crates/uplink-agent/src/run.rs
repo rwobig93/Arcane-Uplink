@@ -26,7 +26,7 @@ pub fn endpoint(options: &RunOptions) -> Endpoint {
 pub fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_name("uplink-agent")
+        .thread_name("uplink-agent-rt")
         .build()
         .context("building tokio runtime")
 }
