@@ -55,7 +55,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-proto/` - IPC envelope, MessagePack framing, handshake, tier-namespaced pillar commands; `src/transport/` named pipe + Unix socket with DACL/peer-cred checks.
 - `crates/uplink-proto/src/client.rs` - reconnecting IPC client, `ConnectionStatus` (incl. `access_denied`), `ClientError::is_access_denied`
 - `crates/uplink-store/` - SQLite store: migrations, batched single writer, rollup/retention jobs, LTTB queries, per-pillar repos in `src/repos/` (settings, metrics, installs, network, probes, alerts).
-- `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0008 events); never edit applied migrations.
+- `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0011 event criticality); never edit applied migrations.
 - `docker/ebpf-build/` - eBPF build and Linux network test harness.
 - `docker/reachability-lab/` - netns lab for reachability hop-blame tests.
 - `docker/ui-build/` - Linux image (iced system dev packages, cargo-packager, cargo-generate-rpm, AppImage tools, cargo-deny, git-cliff) for `cargo xtask docker-cargo-ui` and as the CI image.
@@ -106,7 +106,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/assets/` - `themes/` (incl. `haze.json`, sixth builtin theme with the bokeh scene), `fonts/`, `icons/`, `map/`; every non-theme file must be claimed in `features/about/attribution.rs`.
 - `crates/uplink-agent/src/events/` - events pillar: `hub`, `sink`, `routing`, `service`, `adapters` (+ `adapters_updates`), `names` (event names), `throughput` (throughput watch).
 - `crates/uplink-agent/src/http_clients.rs` - shared HTTPS clients.
-- `crates/uplink-proto/src/{events,host_changes}.rs` - events and host-change wire types.
+- `crates/uplink-proto/src/{events,host_changes}.rs` - events and host-change wire types; `Criticality` (Log/Event/Notify/Alert) and `EventSettings` with `schema_version` (old three-level scale upgraded during decoding); `PROTOCOL_VERSION` 2 in `handshake.rs`.
 - `crates/uplink-store/{migrations/0008_events.sql,src/repos/{events,device_baseline}.rs}` - events table and device baseline repos; `crates/uplink-agent/src/runtime/persistence/device_baseline.rs` is the agent adapter.
 - `crates/uplink-collectors/src/host_changes/` - device and system-file change detection (`common/`, `windows/`, `linux/`, `watch/`); frozen files listed in `docs/architecture/contracts.md`.
 - `packaging/linux/app/` - desktop entry `uplink-ui.desktop` and hicolor icons packaged by `build-packages.sh`.
