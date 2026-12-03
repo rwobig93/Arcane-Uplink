@@ -1,8 +1,0 @@
-# The eBPF crate builds for the BPF bytecode target, not the host - this is
-# scoped to this crate's own `.cargo/config.toml` (not the repo root) so it
-# never affects `cargo build --workspace` on the host workspace.
-[build]
-target = "bpfel-unknown-none"
-
-[unstable]
-build-std = ["core"]
