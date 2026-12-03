@@ -369,7 +369,7 @@ fn extract_toml_version(contents: &str, section_header: &str) -> Result<String> 
 /// `name = "<pkg>"` line in a `Cargo.lock`, for every `pkg` in
 /// `target_names` - i.e. the workspace member packages that inherit
 /// `version.workspace = true` (`uplink-ebpf` is excluded from the root
-/// workspace so it never appears in `Cargo.lock` at all - see
+/// workspace so it only appears in its own `Cargo.lock` - see
 /// `CONTRIBUTING.md` "eBPF crate"). Errors if fewer matches were found than
 /// `target_names` has entries, so a lockfile shape change (or a stale/wrong
 /// target set) fails loudly instead of silently under-stamping.
@@ -412,6 +412,25 @@ fn stamp_cargo_lock(
             replaced_names.len()
         );
     }
+}
+
+/// Reads the `version` of the `[[package]]` entry named `package` in a
+/// `Cargo.lock`; the read-only counterpart of [`stamp_cargo_lock`].
+fn extract_cargo_lock_version(contents: &str, package: &str) -> Result<String> {
+    let name_line = format!("name = \"{package}\"");
+    let mut awaiting_version = false;
+    for line in contents.split_inclusive('\n') {
+        if awaiting_version {
+            if let Some((open, close)) = locate_toml_version_value(line) {
+                return Ok(line[open + 1..close].to_string());
+            }
+            awaiting_version = false;
+        }
+        if line.trim() == name_line {
+            awaiting_version = true;
+        }
+    }
+    bail!("Cargo.lock: no version found for package '{package}'")
 }
 
 /// Runs `git log`/`git describe` against a repo root, converting their
@@ -492,6 +511,12 @@ impl WorkspaceFiles<'_> {
         self.repo_root.join("crates/uplink-ebpf/Cargo.toml")
     }
 
+    /// The eBPF crate's own lockfile (the crate is excluded from the
+    /// workspace, so `--locked` builds there need this file stamped too).
+    fn ebpf_cargo_lock(&self) -> PathBuf {
+        self.repo_root.join("crates/uplink-ebpf/Cargo.lock")
+    }
+
     fn cargo_lock(&self) -> PathBuf {
         self.repo_root.join("Cargo.lock")
     }
@@ -515,12 +540,21 @@ impl WorkspaceFiles<'_> {
                 .with_context(|| format!("reading '{}'", ebpf_path.display()))?,
             "[package]",
         )?;
+        let ebpf_lock_path = self.ebpf_cargo_lock();
+        let ebpf_lock = extract_cargo_lock_version(
+            &fs::read_to_string(&ebpf_lock_path)
+                .with_context(|| format!("reading '{}'", ebpf_lock_path.display()))?,
+            "uplink-ebpf",
+        )?;
         let workspace_str = workspace.to_string();
-        let mismatched: Vec<String> = [("crates/uplink-ebpf/Cargo.toml", &ebpf)]
-            .into_iter()
-            .filter(|(_, value)| *value != &workspace_str)
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect();
+        let mismatched: Vec<String> = [
+            ("crates/uplink-ebpf/Cargo.toml", &ebpf),
+            ("crates/uplink-ebpf/Cargo.lock", &ebpf_lock),
+        ]
+        .into_iter()
+        .filter(|(_, value)| *value != &workspace_str)
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
 
         if mismatched.is_empty() {
             Ok(workspace)
@@ -600,9 +634,8 @@ impl WorkspaceFiles<'_> {
     }
 
     /// `version write X.Y.Z`: stamps every declared-version file plus
-    /// `Cargo.lock`'s workspace member entries. Never touches
-    /// `crates/uplink-ebpf` beyond its own `Cargo.toml` (it is excluded
-    /// from the workspace and has no `Cargo.lock` entry to update).
+    /// `Cargo.lock`'s workspace member entries, and the `uplink-ebpf` entry
+    /// in `crates/uplink-ebpf/Cargo.lock`.
     fn write_version(&self, new_version: Version) -> Result<()> {
         let new_version = new_version.to_string();
         Self::stamp_file(&self.workspace_cargo_toml(), |contents| {
@@ -614,6 +647,10 @@ impl WorkspaceFiles<'_> {
         let member_names = self.member_package_names()?;
         Self::stamp_file(&self.cargo_lock(), |contents| {
             stamp_cargo_lock(contents, &member_names, &new_version)
+        })?;
+        let ebpf_names = BTreeSet::from(["uplink-ebpf".to_string()]);
+        Self::stamp_file(&self.ebpf_cargo_lock(), |contents| {
+            stamp_cargo_lock(contents, &ebpf_names, &new_version)
         })?;
         Ok(())
     }
@@ -678,7 +715,7 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
             workspace.write_version(version)?;
             eprintln!(
                 "version write: stamped {version} into workspace Cargo.toml, \
-                 crates/uplink-ebpf/Cargo.toml and Cargo.lock"
+                 crates/uplink-ebpf/Cargo.toml and both Cargo.lock files"
             );
             Ok(0)
         }
@@ -1054,6 +1091,34 @@ mod tests {
         assert!(updated.contains("name = \"anyhow\"\nversion = \"1.0.100\""));
         assert!(updated.contains("name = \"uplink-core\"\nversion = \"5.6.7\""));
         assert!(updated.contains("name = \"xtask\"\nversion = \"5.6.7\""));
+    }
+
+    #[test]
+    fn stamp_cargo_lock_stamps_ebpf_lockfile_entry_and_keeps_crlf() {
+        let fixture = "[[package]]\r\nname = \"aya-ebpf\"\r\nversion = \"0.1.1\"\r\n\r\n[[package]]\r\nname = \"uplink-ebpf\"\r\nversion = \"0.1.0\"\r\ndependencies = [\r\n \"aya-ebpf\",\r\n]\r\n";
+        let targets = BTreeSet::from(["uplink-ebpf".to_string()]);
+        let updated = stamp_cargo_lock(fixture, &targets, "0.1.2").unwrap();
+        assert_eq!(
+            updated,
+            fixture.replace(
+                "name = \"uplink-ebpf\"\r\nversion = \"0.1.0\"",
+                "name = \"uplink-ebpf\"\r\nversion = \"0.1.2\""
+            )
+        );
+        assert_eq!(
+            extract_cargo_lock_version(&updated, "uplink-ebpf").unwrap(),
+            "0.1.2"
+        );
+        assert_eq!(
+            extract_cargo_lock_version(&updated, "aya-ebpf").unwrap(),
+            "0.1.1"
+        );
+    }
+
+    #[test]
+    fn extract_cargo_lock_version_errors_for_unknown_package() {
+        let fixture = "[[package]]\nname = \"xtask\"\nversion = \"0.1.0\"\n";
+        assert!(extract_cargo_lock_version(fixture, "uplink-ebpf").is_err());
     }
 
     #[test]
