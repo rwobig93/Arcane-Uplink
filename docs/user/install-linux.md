@@ -57,17 +57,21 @@ dnf skips the signature check for local files by default. To make it refuse an u
 
 ## Start the service and allow your user
 
-A fresh install enables the service but does not start it. Start it, then add your user to the `arcane-uplink` group so the app can talk to it:
+A fresh install enables and starts the service, and adds the account that ran the install (`sudo` or the graphical authorization prompt) to the `arcane-uplink` group so the app can talk to it. The install output says which account was added. Group changes apply to new sign-ins, so log out and back in (or reboot), then open Arcane Uplink from your application menu.
+
+To use the app right away without signing out, start it with the new group:
 
 ```bash
-sudo systemctl start arcane-uplink-agent
+sg arcane-uplink -c uplink-ui
 ```
+
+If the install did not name an account (for example it ran as root with no `sudo`), add yours:
 
 ```bash
 sudo usermod -aG arcane-uplink "$USER"
 ```
 
-Log out and back in (or reboot) for the group change to take effect. Then open Arcane Uplink from your application menu.
+An upgrade keeps the service as it was: running stays running, and a service you stopped stays stopped.
 
 ## Install the AppImage
 

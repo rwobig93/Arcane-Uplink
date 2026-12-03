@@ -74,11 +74,8 @@ test_deb_distro() {
     echo "=== $label ($image): fresh install ==="
     start_systemd_container "$name" "$image" "$APT_BOOTSTRAP"
     docker exec "$name" bash -lc "apt-get update -y && apt-get install -y /workspace/$BUNDLE_DIR/deb/*.deb"
-    # A fresh install enables but deliberately does NOT start the unit, so
-    # admins control the first start (agent/scripts/common.sh).
-    assert_unit "$name" inactive "fresh install does not auto-start"
-    docker exec "$name" systemctl start "$UNIT"
-    assert_unit "$name" active "manual first start"
+    # A fresh install enables and starts the unit (agent/scripts/common.sh).
+    assert_unit "$name" active "fresh install starts the service"
 
     # --- regression: upgrade with the service RUNNING ---
     echo "=== $label: upgrade while running (reinstall over itself, surrogate for a version bump) ==="
@@ -124,9 +121,7 @@ test_rpm_distro() {
     echo "=== $label ($image): fresh install ==="
     start_systemd_container "$name" "$image" "$DNF_BOOTSTRAP"
     docker exec "$name" bash -lc "dnf install -y /workspace/$BUNDLE_DIR/rpm/*.rpm"
-    assert_unit "$name" inactive "fresh install does not auto-start"
-    docker exec "$name" systemctl start "$UNIT"
-    assert_unit "$name" active "manual first start"
+    assert_unit "$name" active "fresh install starts the service"
 
     # --- regression: upgrade with the service RUNNING ---
     echo "=== $label: upgrade while running (reinstall over itself, surrogate for a version bump) ==="

@@ -58,15 +58,16 @@ uplink_should_enable() {
     [ "${1:-}" = "install" ]
 }
 
-# Reloads unit files and, on a first install only, enables (but does not
-# start) the service, so admins control the first start explicitly (e.g.
-# after confirming group membership below).
+# Reloads unit files and, on a first install only, enables and starts the
+# service so the UI can connect right away. An upgrade never starts it: the
+# restart contract below keeps whatever state the administrator left.
 # $1: "install" or "upgrade" (see uplink_should_enable).
 arcane_uplink_enable_service() {
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl daemon-reload || true
         if uplink_should_enable "${1:-upgrade}"; then
             systemctl enable "$UNIT_NAME" || true
+            systemctl start "$UNIT_NAME" || echo "Arcane Uplink: the service did not start; see 'systemctl status $UNIT_NAME'" >&2
         fi
     fi
 }
@@ -82,15 +83,13 @@ arcane_uplink_enable_service() {
 # state the admin left it in, so
 #   - running before the upgrade  -> restarted onto the new binary/unit,
 #   - deliberately stopped        -> stays stopped,
-#   - fresh install (never run)   -> stays stopped, preserving the
-#     "admins control the first start" choice in
-#     arcane_uplink_enable_service above.
+#   - fresh install              -> already started by
+#     arcane_uplink_enable_service, so postinst skips this call on a first
+#     install rather than restarting the unit it just started.
 #
-# Note this is deliberately *not* dh_installsystemd's generated
-# `start`-on-install / `restart`-on-upgrade split: that would start the unit
-# on a fresh install, which this package must not do. `try-restart` alone
-# gives the correct behaviour in all three cases, so postinst calls it
-# unconditionally on `configure` rather than gating on "$2".
+# This is deliberately *not* dh_installsystemd's generated
+# `start`-on-install / `restart`-on-upgrade split: `try-restart` alone gives
+# the correct behaviour for an upgrade of a running or stopped unit.
 arcane_uplink_try_restart_service() {
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl try-restart "$UNIT_NAME" >/dev/null 2>&1 || true
@@ -114,24 +113,50 @@ arcane_uplink_stop_service() {
     fi
 }
 
-# Prints (never auto-runs, since group changes need a re-login to take
-# effect and postinst may run unattended/non-interactively) the command the
-# invoking human needs to run to use the UI without falling back to degraded
-# mode. Best-effort guess at "the invoking human": SUDO_USER when the
-# package was installed via `sudo apt install`/`sudo dpkg -i`, falling back
-# to `logname`, falling back to a generic placeholder.
+# Adds the human who ran the installer to the `arcane-uplink` group so the UI
+# can reach the agent socket (0660, group arcane-uplink). The user comes from
+# SUDO_USER, or from PKEXEC_UID mapped to a name. Root is never added, and
+# nothing happens when neither variable identifies an existing user. Sets
+# ARCANE_UPLINK_GROUP_USER to the member (empty when nobody was added). The
+# membership applies to new login sessions only.
+arcane_uplink_add_invoking_user() {
+    ARCANE_UPLINK_GROUP_USER=""
+    group_user="${SUDO_USER:-}"
+    if [ -z "$group_user" ] && [ -n "${PKEXEC_UID:-}" ]; then
+        group_user="$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1)" || group_user=""
+        if [ -z "$group_user" ]; then
+            group_user="$(id -nu "$PKEXEC_UID" 2>/dev/null)" || group_user=""
+        fi
+    fi
+    if [ -z "$group_user" ] || [ "$group_user" = "root" ]; then
+        return 0
+    fi
+    if ! getent passwd "$group_user" >/dev/null 2>&1; then
+        return 0
+    fi
+    if usermod -aG arcane-uplink "$group_user"; then
+        echo "Arcane Uplink: added $group_user to the 'arcane-uplink' group."
+        ARCANE_UPLINK_GROUP_USER="$group_user"
+    else
+        echo "Arcane Uplink: could not add $group_user to the 'arcane-uplink' group." >&2
+    fi
+}
+
+# Tells the installing human what to do next. Never auto-runs anything: the
+# group change needs a new login session and postinst may run unattended.
+# Call after arcane_uplink_add_invoking_user.
 arcane_uplink_print_group_hint() {
-    invoking_user="${SUDO_USER:-}"
-    if [ -z "$invoking_user" ]; then
-        invoking_user="$(logname 2>/dev/null || true)"
-    fi
-    if [ -z "$invoking_user" ] || [ "$invoking_user" = "root" ]; then
-        invoking_user="<your-username>"
-    fi
     echo ""
-    echo "Arcane Uplink: to use the UI without degraded mode, add your user to"
-    echo "the 'arcane-uplink' group and log out/in (or reboot) for it to take effect:"
-    echo ""
-    echo "    sudo usermod -aG arcane-uplink $invoking_user"
+    if [ -n "${ARCANE_UPLINK_GROUP_USER:-}" ]; then
+        echo "Arcane Uplink: the service is running. Log out and back in so the"
+        echo "'arcane-uplink' group applies to $ARCANE_UPLINK_GROUP_USER, or start the UI now with:"
+        echo ""
+        echo "    sg arcane-uplink -c uplink-ui"
+    else
+        echo "Arcane Uplink: to use the UI without limited mode, add your user to"
+        echo "the 'arcane-uplink' group and log out/in (or reboot) for it to take effect:"
+        echo ""
+        echo "    sudo usermod -aG arcane-uplink <your-username>"
+    fi
     echo ""
 }

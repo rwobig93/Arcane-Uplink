@@ -11,7 +11,7 @@
 #           version files and target dir are never touched.
 #   test    for Debian (deb) and Fedora (rpm) in privileged systemd
 #           containers:
-#             - A installs enabled but not started; starting it reaches
+#             - A installs enabled and started; the unit reaches
 #               `active` (Type=notify, so only after the agent sent READY=1)
 #             - upgrading to B while running restarts the unit onto the new
 #               binary: new MainPID, /proc/<pid>/exe is B's agent, package
@@ -176,10 +176,8 @@ test_kind() {
 
     pkg_install "$kind" "$name" "$PKGS_A"
     check "A is the installed version" test "$(pkg_version "$kind" "$name")" = "$ver_a"
-    docker_systemd_assert_state "$name" "$UNIT" inactive "fresh install does not auto-start"
-    check "fresh install enabled the unit" test "$(docker exec "$name" systemctl is-enabled "$UNIT")" = enabled
-    docker exec "$name" systemctl start "$UNIT"
     wait_active "$name"
+    check "fresh install enabled the unit" test "$(docker exec "$name" systemctl is-enabled "$UNIT")" = enabled
     ok "agent A reached READY=1 (unit active)"
     local pid_a sha_a
     pid_a="$(main_pid "$name")"

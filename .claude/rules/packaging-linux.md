@@ -8,6 +8,6 @@ Maintainer-script changes (deb `preinst`/`postinst`/`prerm`/`postrm`, rpm `%pre`
 
 Two ordering facts make this necessary: deb runs old `prerm` -> unpack -> new `postinst configure`; rpm runs new `%post` -> old `%preun` -> old `%postun` on upgrade. Note that `systemctl try-restart` is a documented no-op on an inactive unit - this is load-bearing to the restart contract.
 
-The standing behavioural contract these scripts must keep: a FRESH install must NOT start the service (admins control the first start), and an UPGRADE must leave it running if and only if it was running before.
+The standing behavioural contract these scripts must keep: a FRESH install must enable and start the service and add the installing user (SUDO_USER or PKEXEC_UID, never root) to the `arcane-uplink` group, and an UPGRADE must leave it running if and only if it was running before.
 
 Item 13-3's correction record is the worked example: syntax checks alone (`bash -n`/`sh -n`/shellcheck) passed on a build that still had both the ordering defect and the `try-restart` no-op semantics above - only a real upgrade run in a privileged container caught them.

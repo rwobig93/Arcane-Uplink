@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Proves the deb/rpm maintainer-script *upgrade contract*:
 #
-#   fresh install                      -> unit enabled but NOT started
+#   fresh install                      -> unit enabled and started
 #   upgrade of an admin-disabled unit  -> unit stays disabled
 #   upgrade while the unit is running  -> unit is running afterwards,
 #                                         on the NEW files (MainPID changes)
@@ -203,9 +203,9 @@ run_upgrade_contract() {
     local name="$1" install_v1="$2" upgrade_v2="$3" upgrade_v3="$4" remove_cmd="$5"
     local before after
 
-    echo "--- 1. fresh install must NOT auto-start ---"
+    echo "--- 1. fresh install must enable and start ---"
     cexec "$name" "$install_v1"
-    assert_state "$name" inactive "fresh install does not auto-start"
+    assert_state "$name" active "fresh install starts the service"
     if docker exec "$name" systemctl is-enabled "$UNIT" >/dev/null 2>&1; then
         ok "fresh install enables the unit"
     else

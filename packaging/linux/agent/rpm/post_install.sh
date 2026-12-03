@@ -32,11 +32,18 @@ if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create "$TMPFILES_CONF"
 fi
 
+fresh_install=0
+if [ "${1:-1}" -eq 1 ]; then
+    fresh_install=1
+fi
+
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
-    # First install only: an upgrade keeps the administrator's enablement.
-    if [ "${1:-1}" -eq 1 ]; then
+    # First install only: enable and start so the UI can connect right away.
+    # An upgrade keeps the administrator's enablement and run state.
+    if [ "$fresh_install" -eq 1 ]; then
         systemctl enable "$UNIT_NAME" || true
+        systemctl start "$UNIT_NAME" || echo "Arcane Uplink: the service did not start; see 'systemctl status $UNIT_NAME'" >&2
     fi
 fi
 
@@ -49,18 +56,44 @@ fi
 # %systemd_postun_with_restart's `if [ $1 -ge 1 ]` placement in systemd's
 # macros.systemd.in.
 
-invoking_user="${SUDO_USER:-}"
-if [ -z "$invoking_user" ]; then
-    invoking_user="$(logname 2>/dev/null || true)"
+# First install only: add the installing user (SUDO_USER, or PKEXEC_UID mapped
+# to a name) to the arcane-uplink group so the UI can reach the agent socket.
+# Root is never added; nothing happens when no user is identified. Mirrors
+# arcane_uplink_add_invoking_user in agent/scripts/common.sh.
+group_user=""
+if [ "$fresh_install" -eq 1 ]; then
+    group_user="${SUDO_USER:-}"
+    if [ -z "$group_user" ] && [ -n "${PKEXEC_UID:-}" ]; then
+        group_user="$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1)" || group_user=""
+        if [ -z "$group_user" ]; then
+            group_user="$(id -nu "$PKEXEC_UID" 2>/dev/null)" || group_user=""
+        fi
+    fi
+    if [ "$group_user" = "root" ] || { [ -n "$group_user" ] && ! getent passwd "$group_user" >/dev/null 2>&1; }; then
+        group_user=""
+    fi
+    if [ -n "$group_user" ]; then
+        if usermod -aG arcane-uplink "$group_user"; then
+            echo "Arcane Uplink: added $group_user to the 'arcane-uplink' group."
+        else
+            echo "Arcane Uplink: could not add $group_user to the 'arcane-uplink' group." >&2
+            group_user=""
+        fi
+    fi
 fi
-if [ -z "$invoking_user" ] || [ "$invoking_user" = "root" ]; then
-    invoking_user="<your-username>"
+
+echo ""
+if [ -n "$group_user" ]; then
+    echo "Arcane Uplink: the service is running. Log out and back in so the"
+    echo "'arcane-uplink' group applies to $group_user, or start the UI now with:"
+    echo ""
+    echo "    sg arcane-uplink -c uplink-ui"
+else
+    echo "Arcane Uplink: to use the UI without limited mode, add your user to"
+    echo "the 'arcane-uplink' group and log out/in (or reboot) for it to take effect:"
+    echo ""
+    echo "    sudo usermod -aG arcane-uplink <your-username>"
 fi
-echo ""
-echo "Arcane Uplink: to use the UI without degraded mode, add your user to"
-echo "the 'arcane-uplink' group and log out/in (or reboot) for it to take effect:"
-echo ""
-echo "    sudo usermod -aG arcane-uplink $invoking_user"
 echo ""
 
 exit 0
