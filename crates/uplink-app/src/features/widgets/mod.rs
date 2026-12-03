@@ -54,6 +54,8 @@ pub enum Message {
     SetClickThrough(String, bool),
     Remove(String),
     KeepOpen(bool),
+    /// Runs the app through XWayland on a Wayland session; applies after a restart.
+    UseXWayland(bool),
     /// Expands or collapses a widget's tile editor.
     ToggleTiles(String),
     Tiles(String, TileEdit),
@@ -108,6 +110,9 @@ impl State {
             frames,
             previews: HashMap::new(),
         };
+        if !model::ModeChoices(&state.overview.modes).is_available(state.add_mode) {
+            state.add_mode = WidgetMode::Window;
+        }
         state.rebuild_previews(ctx);
         state
     }
@@ -162,6 +167,7 @@ impl State {
                 ctx.widgets.manager().set_keep_open(enabled);
                 self.finish(Ok(()), ctx);
             }
+            Message::UseXWayland(enabled) => ctx.update_config(|c| c.use_xwayland = enabled),
             Message::ToggleTiles(id) => {
                 if !self.expanded.remove(&id) {
                     self.expanded.insert(id);

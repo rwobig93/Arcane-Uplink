@@ -28,7 +28,7 @@ Window behavior:
 | Mode | Behavior |
 |---|---|
 | Window | An ordinary window |
-| Always on top | Stays above other windows |
+| Always on top | Stays above other windows. Not available on Wayland, where the option is disabled; see [Always on top on Wayland](#always-on-top-on-wayland) |
 | On desktop | Sits on the desktop behind other windows. Not available on some desktops, such as Wayland, where the option is disabled |
 
 Widgets use the active [theme](themes.md).
@@ -56,6 +56,13 @@ Right-click a widget to open its menu:
 - Close widget
 
 ![The widget menu](images/widget-menu.png)
+
+## Always on top on Wayland
+
+Wayland does not let apps keep a window above the others, so the Always on top option is disabled there. Two ways to get it:
+
+- Ask the window manager. In KDE Plasma open **System Settings > Window Management > Window Rules**, add a rule, set the window class to `uplink-ui` and add the "Keep above" property with the value Force. Other desktops have similar window rules
+- Turn on "Use XWayland so widgets can stay on top" in the Behavior panel on the Widgets page, then restart Arcane Uplink. The whole app then runs through XWayland, so widgets can stay on top and be positioned, but fractional scaling may look blurry and input methods may behave differently. The switch is only offered on a Wayland session, and needs XWayland to be running
 
 ## Click-through
 

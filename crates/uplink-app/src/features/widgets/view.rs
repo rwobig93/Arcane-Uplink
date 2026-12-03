@@ -8,13 +8,14 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 use uplink_host::widgets::{WidgetMode, WidgetView};
 
-use super::model::{mode_label, widget_label, BudgetText, ModeChoices, TileEditor};
+use super::model::{mode_label, widget_label, BudgetText, ModeChoices, TileEditor, XWaylandOffer};
 use super::{Message, State, TileEdit};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::disclosure::Disclosure;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
+use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
 use crate::widgets::kind::WidgetKind;
@@ -38,7 +39,7 @@ pub fn page<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     content = content
         .push(add_section(state, p))
         .push(list_section(state, ctx))
-        .push(keep_open_section(state, p))
+        .push(keep_open_section(state, ctx, p))
         .push(budget_section(state, p))
         .padding(20)
         .width(Length::Fill);
@@ -237,6 +238,34 @@ fn click_through_toggle<'a>(widget: &WidgetView, p: Palette) -> Element<'a, Mess
     .into()
 }
 
+const XWAYLAND_TIP: &str = "Widgets can stay on top and be positioned, but fractional scaling may look blurry and input methods may behave differently.";
+
+/// The switch that runs the app through XWayland, with its trade-off in a tooltip and the
+/// restart it needs.
+fn xwayland_option<'a>(offer: XWaylandOffer, p: Palette) -> Element<'a, Message> {
+    let switch = toggler(offer.enabled)
+        .label("Use XWayland so widgets can stay on top")
+        .size(18)
+        .text_size(13)
+        .style(p.toggler())
+        .on_toggle_maybe(offer.can_toggle().then_some(Message::UseXWayland));
+    let mut option = column![Tooltip::new(switch, XWAYLAND_TIP).view(p)].spacing(4);
+    if !offer.available {
+        option = option.push(hint(
+            "XWayland is not available in this session, so this cannot be turned on",
+            p,
+        ));
+    }
+    if offer.restart_needed {
+        option = option.push(
+            text("Restart Arcane Uplink to apply this change")
+                .size(12)
+                .color(p.warning),
+        );
+    }
+    option.into()
+}
+
 fn tile_editor<'a>(
     state: &'a State,
     widget: &'a WidgetView,
@@ -365,7 +394,7 @@ fn tile_editor<'a>(
     Some(Disclosure::new("Items to show", open, Message::ToggleTiles(id), body).view(p))
 }
 
-fn keep_open_section<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+fn keep_open_section<'a>(state: &'a State, ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
     let mut body = column![
         toggler(state.overview.keep_open_when_main_closed)
             .label("Keep widgets open while the app is in the tray")
@@ -386,6 +415,10 @@ fn keep_open_section<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
             "Widgets are hidden. Choose Show widgets in the tray menu to bring them back",
             p,
         ));
+    }
+    let offer = XWaylandOffer::current(ctx.config.use_xwayland);
+    if offer.visible {
+        body = body.push(xwayland_option(offer, p));
     }
     Panel::new(body).title("Behavior").view(p)
 }

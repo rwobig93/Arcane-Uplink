@@ -70,6 +70,11 @@ pub enum DesktopStacking {
 pub trait DesktopLayer: Send + Sync {
     fn availability(&self) -> ModeAvailability;
 
+    /// Whether "always on top" can be honoured; the toolkit ignores the level on Wayland.
+    fn always_on_top_availability(&self) -> ModeAvailability {
+        ModeAvailability::available()
+    }
+
     /// The level the window should be created with while in "on desktop".
     fn stacking(&self) -> DesktopStacking {
         DesktopStacking::Normal

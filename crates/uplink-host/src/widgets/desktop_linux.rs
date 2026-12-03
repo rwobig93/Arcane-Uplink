@@ -9,9 +9,10 @@
 //!   to the disabled option, and the widget runs as a normal window.
 //!
 //! The session type is read from the environment (`WAYLAND_DISPLAY`,
-//! `XDG_SESSION_TYPE`); an app forced onto XWayland is expected to clear
-//! `WAYLAND_DISPLAY` and so counts as X11.
+//! `XDG_SESSION_TYPE`). An app moved onto XWayland with [`force_xwayland`] counts as X11,
+//! where stacking levels work.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use raw_window_handle::RawWindowHandle;
@@ -22,6 +23,46 @@ use super::desktop::{DesktopLayer, DesktopStacking, ModeAvailability};
 pub const WAYLAND_REASON: &str = "Wayland does not let apps place a window below every \
 application, so widgets run as normal windows on this session";
 
+/// Shown next to "Always on top" on Wayland.
+pub const WAYLAND_ALWAYS_ON_TOP_REASON: &str = "Wayland does not let apps keep a window above \
+the others. In KDE, add a window rule for the app id uplink-ui with \"Keep above\" set to Force, \
+or turn on XWayland for widgets";
+
+static XWAYLAND_FORCED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process was moved onto XWayland by [`force_xwayland`].
+pub fn xwayland_forced() -> bool {
+    XWAYLAND_FORCED.load(Ordering::Relaxed)
+}
+
+/// Whether the desktop session is Wayland, counting a process moved onto XWayland.
+pub fn wayland_session() -> bool {
+    xwayland_forced() || SessionType::detect() == SessionType::Wayland
+}
+
+/// Whether an X server (XWayland on a Wayland session) can be reached: `DISPLAY` is set.
+pub fn xwayland_available() -> bool {
+    display_is_set(std::env::var("DISPLAY").ok().as_deref())
+}
+
+fn display_is_set(display: Option<&str>) -> bool {
+    display.is_some_and(|value| !value.is_empty())
+}
+
+/// Makes the toolkit connect through XWayland instead of Wayland by clearing the Wayland
+/// variables it reads. Does nothing and returns `false` when no X display is reachable.
+///
+/// Call it before the toolkit starts and before any other thread can read the environment.
+pub fn force_xwayland() -> bool {
+    if !xwayland_available() {
+        return false;
+    }
+    std::env::remove_var("WAYLAND_DISPLAY");
+    std::env::remove_var("WAYLAND_SOCKET");
+    XWAYLAND_FORCED.store(true, Ordering::Relaxed);
+    true
+}
+
 /// How the current graphical session talks to the compositor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionType {
@@ -31,6 +72,9 @@ pub enum SessionType {
 
 impl SessionType {
     pub fn detect() -> Self {
+        if xwayland_forced() {
+            return Self::X11;
+        }
         Self::from_env(
             std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
             std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
@@ -69,6 +113,13 @@ impl DesktopLayer for LinuxDesktopLayer {
         match self.session {
             SessionType::X11 => ModeAvailability::available(),
             SessionType::Wayland => ModeAvailability::unavailable(WAYLAND_REASON),
+        }
+    }
+
+    fn always_on_top_availability(&self) -> ModeAvailability {
+        match self.session {
+            SessionType::X11 => ModeAvailability::available(),
+            SessionType::Wayland => ModeAvailability::unavailable(WAYLAND_ALWAYS_ON_TOP_REASON),
         }
     }
 
@@ -125,6 +176,28 @@ mod tests {
             SessionType::X11
         );
         assert_eq!(SessionType::from_env(None, None), SessionType::X11);
+    }
+
+    #[test]
+    fn always_on_top_is_unavailable_on_wayland_with_the_kwin_rule_hint() {
+        let availability =
+            LinuxDesktopLayer::new(SessionType::Wayland).always_on_top_availability();
+        assert!(!availability.available);
+        let reason = availability.reason.unwrap();
+        assert!(reason.contains("uplink-ui") && reason.contains("Keep above"));
+    }
+
+    #[test]
+    fn always_on_top_is_available_on_x11() {
+        let layer = LinuxDesktopLayer::new(SessionType::X11);
+        assert!(layer.always_on_top_availability().available);
+    }
+
+    #[test]
+    fn xwayland_needs_a_non_empty_display() {
+        assert!(display_is_set(Some(":0")));
+        assert!(!display_is_set(Some("")));
+        assert!(!display_is_set(None));
     }
 
     #[test]

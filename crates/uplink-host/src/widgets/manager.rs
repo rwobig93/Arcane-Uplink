@@ -35,13 +35,22 @@ pub struct EffectiveMode {
     pub note: Option<String>,
 }
 
-/// Falls back to `Window` (with the platform's reason) when "on desktop" is
-/// not available.
-pub fn resolve_mode(requested: WidgetMode, desktop: &ModeAvailability) -> EffectiveMode {
-    if requested == WidgetMode::OnDesktop && !desktop.available {
+/// Falls back to `Window` (with the platform's reason) when the requested layer ("on
+/// desktop" or "always on top") is not available.
+pub fn resolve_mode(
+    requested: WidgetMode,
+    desktop: &ModeAvailability,
+    always_on_top: &ModeAvailability,
+) -> EffectiveMode {
+    let layer = match requested {
+        WidgetMode::OnDesktop => Some(desktop),
+        WidgetMode::AlwaysOnTop => Some(always_on_top),
+        WidgetMode::Window => None,
+    };
+    if let Some(layer) = layer.filter(|layer| !layer.available) {
         return EffectiveMode {
             mode: WidgetMode::Window,
-            note: desktop.reason.clone(),
+            note: layer.reason.clone(),
         };
     }
     EffectiveMode {
@@ -280,7 +289,11 @@ impl WidgetManager {
     }
 
     fn apply_layer(&self, id: &str, from: WidgetMode, requested: WidgetMode) -> EffectiveMode {
-        let resolved = resolve_mode(requested, &self.host.desktop_availability());
+        let resolved = resolve_mode(
+            requested,
+            &self.host.desktop_availability(),
+            &self.host.always_on_top_availability(),
+        );
         if resolved.mode == from {
             return resolved;
         }
@@ -325,6 +338,7 @@ impl WidgetManager {
 
     pub fn overview(&self) -> WidgetsOverview {
         let desktop = self.host.desktop_availability();
+        let always_on_top = self.host.always_on_top_availability();
         let state = self.lock();
         WidgetsOverview {
             keep_open_when_main_closed: state.file.keep_open_when_main_closed,
@@ -339,7 +353,13 @@ impl WidgetManager {
                         reason: desktop.reason.clone(),
                         note: desktop.note.clone(),
                     },
-                    _ => ModeInfo {
+                    WidgetMode::AlwaysOnTop => ModeInfo {
+                        mode,
+                        available: always_on_top.available,
+                        reason: always_on_top.reason.clone(),
+                        note: always_on_top.note.clone(),
+                    },
+                    WidgetMode::Window => ModeInfo {
                         mode,
                         available: true,
                         reason: None,
@@ -727,6 +747,7 @@ mod tests {
     #[derive(Default)]
     struct FakeHost {
         desktop_available: bool,
+        always_on_top_blocked: bool,
         /// When set, `desktop_availability` reports available-with-note
         /// (Wayland-style, see `desktop_linux.rs` `WAYLAND_NOTE`) instead of
         /// plain available/unavailable.
@@ -747,6 +768,14 @@ mod tests {
     }
 
     impl WidgetWindowHost for FakeHost {
+        fn always_on_top_availability(&self) -> ModeAvailability {
+            if self.always_on_top_blocked {
+                ModeAvailability::unavailable("no stacking here")
+            } else {
+                ModeAvailability::available()
+            }
+        }
+
         fn desktop_availability(&self) -> ModeAvailability {
             if let Some(note) = self.desktop_note {
                 ModeAvailability::available_with_note(note)
@@ -1117,6 +1146,26 @@ mod tests {
             on_desktop.note.as_deref(),
             Some("On desktop behaves like a normal window on Wayland")
         );
+    }
+
+    #[test]
+    fn always_on_top_falls_back_to_window_when_unavailable() {
+        let host = FakeHost {
+            always_on_top_blocked: true,
+            ..FakeHost::default()
+        };
+        let h = harness("top-unavailable", host, None);
+        let view = h.manager.add(new_widget(WidgetMode::AlwaysOnTop)).unwrap();
+        assert_eq!(view.effective_mode, Some(WidgetMode::Window));
+        assert_eq!(view.mode_note.as_deref(), Some("no stacking here"));
+        let overview = h.manager.overview();
+        let top = overview
+            .modes
+            .iter()
+            .find(|m| m.mode == WidgetMode::AlwaysOnTop)
+            .unwrap();
+        assert!(!top.available);
+        assert_eq!(top.reason.as_deref(), Some("no stacking here"));
     }
 
     #[test]

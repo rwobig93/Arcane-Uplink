@@ -10,6 +10,9 @@ use super::manager::WidgetView;
 /// must not call back into the manager synchronously.
 pub trait WidgetWindowHost: Send + Sync {
     fn desktop_availability(&self) -> ModeAvailability;
+    fn always_on_top_availability(&self) -> ModeAvailability {
+        ModeAvailability::available()
+    }
     /// Creates the window hidden, in plain `Window` layering. The manager
     /// then applies the mode and visibility.
     fn open(&self, widget: &WidgetConfig) -> Result<(), String>;

@@ -430,3 +430,73 @@ mod tests {
         assert_eq!(reread.selected, editor.selected);
     }
 }
+
+/// What the Widgets page shows for the XWayland opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XWaylandOffer {
+    /// The session is Wayland, the only place the choice matters.
+    pub visible: bool,
+    /// An X display is reachable, so turning it on can work.
+    pub available: bool,
+    pub enabled: bool,
+    /// The saved choice differs from how this run started.
+    pub restart_needed: bool,
+}
+
+impl XWaylandOffer {
+    pub fn new(wayland: bool, display: bool, running_on_xwayland: bool, enabled: bool) -> Self {
+        Self {
+            visible: wayland,
+            available: display,
+            enabled,
+            restart_needed: wayland && enabled != running_on_xwayland,
+        }
+    }
+
+    /// The offer for this session; hidden everywhere but a Linux Wayland session.
+    pub fn current(enabled: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            use uplink_host::widgets::desktop_linux as session;
+            Self::new(
+                session::wayland_session(),
+                session::xwayland_available(),
+                session::xwayland_forced(),
+                enabled,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::new(false, false, false, enabled)
+        }
+    }
+
+    /// Whether the switch can be changed: turning it off always works.
+    pub fn can_toggle(&self) -> bool {
+        self.available || self.enabled
+    }
+}
+
+#[cfg(test)]
+mod xwayland_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_outside_wayland() {
+        assert!(!XWaylandOffer::new(false, true, false, false).visible);
+    }
+
+    #[test]
+    fn a_changed_choice_asks_for_a_restart() {
+        assert!(XWaylandOffer::new(true, true, false, true).restart_needed);
+        assert!(XWaylandOffer::new(true, true, true, false).restart_needed);
+        assert!(!XWaylandOffer::new(true, true, true, true).restart_needed);
+        assert!(!XWaylandOffer::new(true, true, false, false).restart_needed);
+    }
+
+    #[test]
+    fn without_a_display_it_can_only_be_turned_off() {
+        assert!(!XWaylandOffer::new(true, false, false, false).can_toggle());
+        assert!(XWaylandOffer::new(true, false, false, true).can_toggle());
+    }
+}

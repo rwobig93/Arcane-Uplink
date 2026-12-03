@@ -83,6 +83,8 @@ pub struct UiConfig {
     pub home_banner_ignored: bool,
     /// Raise OS desktop notifications for alerts and events.
     pub system_notifications: bool,
+    /// Linux: run the app through XWayland so widget window levels work. Needs a restart.
+    pub use_xwayland: bool,
 }
 
 impl Default for UiConfig {
@@ -102,6 +104,7 @@ impl Default for UiConfig {
             home_location: None,
             home_banner_ignored: false,
             system_notifications: true,
+            use_xwayland: false,
         }
     }
 }
