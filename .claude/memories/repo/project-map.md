@@ -59,7 +59,7 @@ Format: `path - what lives here / when to look here`.
 - `docker/ui-build/` - Linux image (iced system dev packages, cargo-packager, cargo-generate-rpm, AppImage tools, cargo-deny, git-cliff) for `cargo xtask docker-cargo-ui` and as the CI image.
 - `docs/user/` - end-user guide (index `README.md`; install, first run, screens, events, alerts, settings, updates, privacy, troubleshooting, FAQ); About > Documentation links to `docs/user/README.md`; screenshots in `docs/user/images/`.
 - `docs/architecture/contracts.md` - authoritative file ownership, frozen shared contracts, append-only rules for parallel work.
-- `docs/development/ui-text-style.md` - UI wording guide.
+- `docs/development/` - developer docs: `quick-start.md` (clone, build, run, data/log paths), `building.md` (release packages, Linux build packages), `testing.md` (lint, test, smoke, verify), `ui-text-style.md` (UI wording guide).
 - `docs/pawnio-licensing.md` - PawnIO licensing boundary (separate driver, user-downloaded LGPL modules, IOCTL-only).
 - `docs/performance/budget-verification.md` - 4-4 results table, machine state, diagnoses.
 - `docs/security/privilege-boundary-review.md` - privilege boundary review findings (severity, file:line, fix), item 4-3.
@@ -106,7 +106,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-collectors/src/host_changes/` - device and system-file change detection (`common/`, `windows/`, `linux/`, `watch/`); frozen files listed in `docs/architecture/contracts.md`.
 - `packaging/linux/app/` - desktop entry `uplink-ui.desktop` and hicolor icons packaged by `build-packages.sh`.
 - `temp/finished/` - completed plan items land here; gitignored and intentionally untracked. Contents are disposable and periodically purged - losing them is expected, not a defect.
-- `temp/todo/` - active plan items; start at `30-0-overview-v0.1.0.md` (v0.1.0 plan, phases 30-36). Research in `temp/iced-migration/research/`.
+- `temp/todo/` - active plan items; start at `37-0-overview-post-v0.1.0.md` (post-v0.1.0 fixes, phases 37-42).
 - `temp/human-review/upstream-watch.md` - work blocked on an upstream change (what we need, project/link, action when it lands); human audience.
 - `temp/deferred/` - one file per deliberately deferred item (`<short-title>.md`: context, why deferred, what un-defers it); agent audience.
 - `xtask/` - `cargo xtask` entry for build/test/lint/dev/license/notices/checksums/agent/agent-install/docker-cargo/docker-cargo-ui/smoke/test-network-linux/test-installs-linux/test-reachability-netns/build-ebpf/version/changelog/sign-artifacts/verify-signature/updater-manifest; `build --release` packages via `scripts/ci/Build-Windows.ps1` or `packaging/linux/build-packages.sh`.
