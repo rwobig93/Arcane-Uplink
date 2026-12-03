@@ -190,3 +190,28 @@ fn a_report_failure_is_shown_next_to_its_row() {
         Some(Failure::NotConnected.message().as_str())
     );
 }
+
+#[test]
+fn the_filter_narrows_targets_by_name_or_host_and_resets_on_tab_change() {
+    let (_rt, mut ctx, mut state) = state();
+    let mut web = status("web", None);
+    web.target.name = "Web server".into();
+    web.target.host = "10.0.0.5".into();
+    let mut dns = status("dns", None);
+    dns.target.name = "Resolver".into();
+    dns.target.host = "1.1.1.1".into();
+    let _ = state.update(Message::TargetsLoaded(Ok(vec![web, dns])), &mut ctx);
+    assert_eq!(state.filtered_targets().len(), 2);
+
+    let _ = state.update(Message::Filter("web 10.0".into()), &mut ctx);
+    let shown = state.filtered_targets();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].target.id, "web");
+
+    let _ = state.update(Message::Filter("nothing".into()), &mut ctx);
+    assert!(state.filtered_targets().is_empty());
+
+    let _ = state.update(Message::Tab(1), &mut ctx);
+    assert!(state.filter.is_empty());
+    assert_eq!(state.filtered_targets().len(), 2);
+}

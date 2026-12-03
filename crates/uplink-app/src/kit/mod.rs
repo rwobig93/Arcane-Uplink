@@ -22,6 +22,7 @@ pub mod modal;
 pub mod panel;
 pub mod range_picker;
 pub mod resize_edges;
+pub mod search_field;
 pub mod skeleton;
 pub mod sparkline;
 pub mod spinner;

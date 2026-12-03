@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use iced::event::{self, Event, Status as EventStatus};
 use iced::keyboard;
-use iced::widget::{column, container, row, space, text, text_input};
+use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use uplink_proto::resources::{
     Command, ProcessSort, ProcessStats, ReadCommand, Response, MAX_PROCESS_LIMIT, PILLAR,
@@ -24,6 +24,7 @@ use self::listing::Listing;
 use super::live::client::{Failure, ResourcesClient};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{chip, small_button};
+use crate::kit::search_field::SearchField;
 use crate::kit::table::{table, Column, Outcome, TableKey, TableMessage, TableState, TreeInfo};
 use crate::motion::MotionClock;
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -158,12 +159,13 @@ impl State {
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
 
-        let search = text_input("Filter by name or location", &self.listing.search)
-            .on_input(Message::Search)
-            .size(13)
-            .padding([6, 10])
-            .width(280)
-            .style(p.text_input());
+        let search = SearchField::new(
+            "Filter by name or location",
+            &self.listing.search,
+            Message::Search,
+        )
+        .width(280)
+        .view(p);
         let sorts = row(SORTS
             .iter()
             .map(|&(sort, label)| chip(p, label, self.listing.sort == sort, Message::Sort(sort))))
@@ -238,6 +240,10 @@ impl State {
             return Task::none();
         }
         self.visible = visible;
+        if !visible && !self.listing.search.is_empty() {
+            self.listing.search.clear();
+            self.rebuild();
+        }
         if visible {
             self.request()
         } else {

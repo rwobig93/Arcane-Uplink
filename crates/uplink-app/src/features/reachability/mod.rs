@@ -41,6 +41,7 @@ use crate::format::{ExportFormat, ExportTable};
 use crate::kit::chart::{ChartKind, ChartState, ValueFormat, YAxis};
 use crate::kit::export::ExportOutcome;
 use crate::kit::range_picker::TimeRangePreset;
+use crate::kit::search_field::matches;
 use crate::kit::table::{Column, TableMessage, TableState};
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -185,6 +186,8 @@ pub struct State {
     running: HashSet<String>,
     pending_delete: Option<TargetChoice>,
     deleting: bool,
+    /// Filter query of the Status and Targets tabs; cleared when the tab changes.
+    filter: String,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +200,7 @@ pub enum Message {
     Frame(Instant),
     Escape,
     Tab(usize),
+    Filter(String),
     Select(String),
     SelectChoice(TargetChoice),
 
@@ -316,6 +320,7 @@ impl State {
             running: HashSet::new(),
             pending_delete: None,
             deleting: false,
+            filter: String::new(),
         }
     }
 
@@ -335,6 +340,24 @@ impl State {
 
     fn configured_count(&self) -> usize {
         self.targets.ready().map_or(0, Vec::len)
+    }
+
+    /// The targets whose name or host match the filter, in list order.
+    fn filtered_targets(&self) -> Vec<&TargetStatus> {
+        self.targets
+            .ready()
+            .map(|targets| {
+                targets
+                    .iter()
+                    .filter(|s| {
+                        matches(
+                            &self.filter,
+                            &format!("{} {}", s.target.name, s.target.host),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn probe_modes(&self) -> Option<&ProbeModes> {

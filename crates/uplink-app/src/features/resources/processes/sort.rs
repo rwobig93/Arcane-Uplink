@@ -2,6 +2,8 @@
 
 use uplink_proto::resources::{ProcessSort, ProcessStats};
 
+use crate::kit::search_field::matches;
+
 fn key(process: &ProcessStats, sort: ProcessSort) -> f64 {
     match sort {
         ProcessSort::Cpu => process.cpu_pct,
@@ -20,20 +22,16 @@ pub fn sort_processes(processes: &[ProcessStats], sort: ProcessSort) -> Vec<Proc
     sorted
 }
 
-/// Case-insensitive substring match against the process name or executable path; a blank query
-/// matches everything.
+/// Matches the query terms (see `kit::search_field::matches`) against the process name and
+/// executable path together; a blank query matches everything.
 pub fn filter_processes(processes: &[ProcessStats], query: &str) -> Vec<ProcessStats> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return processes.to_vec();
-    }
     processes
         .iter()
         .filter(|p| {
-            p.name.to_lowercase().contains(&needle)
-                || p.exe_path
-                    .as_deref()
-                    .is_some_and(|path| path.to_lowercase().contains(&needle))
+            matches(
+                query,
+                &format!("{} {}", p.name, p.exe_path.as_deref().unwrap_or("")),
+            )
         })
         .cloned()
         .collect()
@@ -151,6 +149,12 @@ pub(crate) mod tests {
     #[test]
     fn filter_matches_executable_path() {
         assert_eq!(pids(&filter_processes(&named(), "Program Files")), [1]);
+    }
+
+    #[test]
+    fn filter_combines_terms_across_name_and_path() {
+        assert_eq!(pids(&filter_processes(&named(), "program chrome")), [1]);
+        assert!(filter_processes(&named(), "program svchost").is_empty());
     }
 
     #[test]

@@ -134,6 +134,13 @@ fn no_targets<'a>(p: Palette, on_targets_tab: bool) -> Element<'a, Message> {
     EmptyState::new("No targets yet").description(hint).view(p)
 }
 
+/// Empty state for a filter that hides every target.
+fn no_matches<'a>(p: Palette) -> Element<'a, Message> {
+    EmptyState::new("No matches")
+        .description("No target matches the filter.")
+        .view(p)
+}
+
 /// Empty state shared by every tab when the service does not offer reachability.
 fn needs_service<'a>(p: Palette, feature: &str, reason: &str) -> Element<'a, Message> {
     EmptyState::new(crate::copy::service_needed(feature))

@@ -41,10 +41,15 @@ impl State {
                 Task::none()
             }
             Message::Tab(index) => {
+                self.filter.clear();
                 self.tabs.select(index, &ctx.clock);
                 if index == HISTORY_TAB {
                     return self.load_history();
                 }
+                Task::none()
+            }
+            Message::Filter(query) => {
+                self.filter = query;
                 Task::none()
             }
             Message::Select(id) => self.select(Some(id), ctx),

@@ -19,7 +19,7 @@ use uplink_proto::resources::{
 
 use self::chart::{MetricChart, Status};
 use self::groups::group_series;
-use self::layout::{Layout, Section};
+use self::layout::{GroupSections, Layout, Section};
 use super::live::client::{Failure, ResourcesClient};
 use crate::config::NetworkRateUnit;
 use crate::kit::chart::PointCountOptions;
@@ -28,6 +28,7 @@ use crate::kit::empty_state::EmptyState;
 use crate::kit::form::small_button;
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
+use crate::kit::search_field::SearchField;
 use crate::motion::{Animate, MotionClock};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::{ButtonKind, Palette};
@@ -57,6 +58,7 @@ pub enum Message {
         chart: usize,
         index: usize,
     },
+    Filter(String),
 }
 
 /// The time window the charts show.
@@ -117,6 +119,7 @@ pub struct State {
     layout: Layout,
     charts: Vec<MetricChart>,
     generation: u64,
+    filter: String,
 }
 
 impl fmt::Debug for State {
@@ -141,6 +144,7 @@ impl State {
             layout: Layout::default(),
             charts: Vec::new(),
             generation: 0,
+            filter: String::new(),
         }
     }
 
@@ -195,6 +199,10 @@ impl State {
                 }
                 Task::none()
             }
+            Message::Filter(query) => {
+                self.filter = query;
+                self.load_open()
+            }
         }
     }
 
@@ -229,26 +237,31 @@ impl State {
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
+        let search = SearchField::new("Filter charts", &self.filter, Message::Filter).view(p);
+        let groups = self.visible_groups();
+        let force = self.filtering();
         let body: Element<'a, Message> = if self.series == SeriesList::Loading {
             EmptyState::new("Loading available metrics...").view(p)
         } else if self.layout.is_empty() {
             EmptyState::new("No metrics reported yet").view(p)
+        } else if groups.is_empty() {
+            EmptyState::new("No matches")
+                .description("No chart matches the filter.")
+                .view(p)
         } else {
-            let sections = self
-                .layout
-                .groups()
+            let sections = groups
                 .iter()
                 .map(|group| {
                     let mut content = column![].spacing(12);
-                    if self.layout.is_open(&group.section) {
+                    if force || self.layout.is_open(&group.section) {
                         if !group.section.series.is_empty() {
                             content = content.push(self.grid(&group.section, ctx));
                         }
                         if let Some(nested) = &group.nested {
-                            content = content.push(self.section(nested, ctx));
+                            content = content.push(self.section(nested, force, ctx));
                         }
                     }
-                    self.disclosure(&group.section, content.into(), p)
+                    self.disclosure(&group.section, content.into(), force, p)
                 })
                 .collect::<Vec<_>>();
             scrollable(column(sections).spacing(12).padding([0, 12]))
@@ -257,7 +270,7 @@ impl State {
                 .style(p.scrollable())
                 .into()
         };
-        column![picker, body]
+        column![picker, search, body]
             .spacing(12)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -270,6 +283,7 @@ impl State {
             return Task::none();
         }
         self.visible = visible;
+        self.filter.clear();
         if visible {
             Task::perform(fetch_series(self.client.clone()), Message::SeriesLoaded)
         } else {
@@ -299,6 +313,20 @@ impl State {
             .collect();
     }
 
+    fn filtering(&self) -> bool {
+        !self.filter.trim().is_empty()
+    }
+
+    /// The sections and charts left by the filter; every one counts as open while it is set.
+    fn visible_groups(&self) -> Vec<GroupSections> {
+        self.layout.matching(&self.filter, |i| {
+            self.charts
+                .get(i)
+                .map(MetricChart::panel_title)
+                .unwrap_or_default()
+        })
+    }
+
     /// Starts a new load generation over the current span.
     fn reload(&mut self) -> Task<Message> {
         self.generation += 1;
@@ -315,7 +343,10 @@ impl State {
             .tier()
             .point_count(ASSUMED_CHART_WIDTH_PX, &PointCountOptions::default());
         let mut tasks = Vec::new();
-        for index in self.layout.open_charts() {
+        for index in self
+            .layout
+            .open_charts_in(&self.visible_groups(), self.filtering())
+        {
             let Some(chart) = self.charts.get_mut(index) else {
                 continue;
             };
@@ -341,11 +372,12 @@ impl State {
         &self,
         section: &Section,
         content: Element<'a, Message>,
+        force: bool,
         p: Palette,
     ) -> Element<'a, Message> {
         Disclosure::new(
             section.title,
-            self.layout.is_open(section),
+            force || self.layout.is_open(section),
             Message::Toggle(section.key, section.default_open),
             content,
         )
@@ -353,13 +385,18 @@ impl State {
     }
 
     /// A nested section: its own disclosure around a chart grid.
-    fn section<'a>(&'a self, section: &Section, ctx: &ViewCtx) -> Element<'a, Message> {
-        let content = if self.layout.is_open(section) {
+    fn section<'a>(
+        &'a self,
+        section: &Section,
+        force: bool,
+        ctx: &ViewCtx,
+    ) -> Element<'a, Message> {
+        let content = if force || self.layout.is_open(section) {
             self.grid(section, ctx)
         } else {
             space().into()
         };
-        self.disclosure(section, content, ctx.palette)
+        self.disclosure(section, content, force, ctx.palette)
     }
 
     fn grid<'a>(&'a self, section: &Section, ctx: &ViewCtx) -> Element<'a, Message> {

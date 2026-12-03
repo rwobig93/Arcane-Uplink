@@ -10,6 +10,7 @@ use super::super::{Loadable, Message, State};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
+use crate::kit::search_field::SearchField;
 use crate::kit::status_glyph::StatusGlyph;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::color::with_alpha;
@@ -19,8 +20,9 @@ use crate::theme::Palette;
 const CARD_WIDTH: f32 = 300.0;
 
 pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
-    let targets = match &state.targets {
-        Loadable::Ready(targets) => targets,
+    match &state.targets {
+        Loadable::Ready(targets) if targets.is_empty() => return super::no_targets(p, false),
+        Loadable::Ready(_) => {}
         Loadable::Unavailable(reason) => {
             return super::needs_service(p, "Targets", reason);
         }
@@ -31,18 +33,24 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
         }
         Loadable::Idle | Loadable::Loading => return EmptyState::new("Loading targets...").view(p),
     };
-    if targets.is_empty() {
-        return super::no_targets(p, false);
+    let search = SearchField::new("Filter by name or host", &state.filter, Message::Filter).view(p);
+    let shown = state.filtered_targets();
+    if shown.is_empty() {
+        return column![search, super::no_matches(p)].spacing(12).into();
     }
     let modes = state.probe_modes();
-    let cards = targets.iter().map(|status| {
+    let cards = shown.into_iter().map(|status| {
         let selected = state.selected.as_deref() == Some(status.target.id.as_str());
         card(status, selected, modes, p, ctx)
     });
-    scrollable(Row::with_children(cards).spacing(12).wrap())
-        .style(p.scrollable())
-        .height(Length::Fill)
-        .into()
+    column![
+        search,
+        scrollable(Row::with_children(cards).spacing(12).wrap())
+            .style(p.scrollable())
+            .height(Length::Fill),
+    ]
+    .spacing(12)
+    .into()
 }
 
 fn state_tone(state: TargetState) -> Tone {

@@ -21,6 +21,7 @@ use crate::kit::focus_button::focus_button;
 use crate::kit::last_updated::{now_ms, LastUpdated};
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
+use crate::kit::search_field::{matches, SearchField};
 use crate::kit::tabs::Tabs;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
@@ -126,7 +127,11 @@ fn live_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
 }
 
 fn hosts_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
-    let mut tab = column![state.hosts.view(p)].spacing(12);
+    let mut tab = column![
+        SearchField::new("Filter by host", &state.filter, Message::Filter).view(p),
+        state.hosts.view(p)
+    ]
+    .spacing(12);
     if let Some(selected) = state.hosts.selected_row() {
         tab = tab.push(detail(
             format!("Apps connected to {}", selected.host),
@@ -236,6 +241,15 @@ fn history_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
 
 fn new_apps_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     let feed = &state.new_apps;
+    let shown: Vec<_> = feed
+        .entries()
+        .filter(|e| {
+            matches(
+                &state.filter,
+                &format!("{} {} {}", e.app, e.remote, e.transport),
+            )
+        })
+        .collect();
     let body: Element<'a, Message> = if let Some(reason) = feed.degraded() {
         EmptyState::new("Needs the Arcane Uplink service")
             .description(format!(
@@ -248,9 +262,13 @@ fn new_apps_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
             empty = empty.description(description);
         }
         empty.view(p)
+    } else if shown.is_empty() {
+        EmptyState::new("No matches")
+            .description("No new app matches the filter.")
+            .view(p)
     } else {
         let mut list = column![].spacing(8);
-        for entry in feed.entries() {
+        for entry in shown {
             list = list.push(
                 row![
                     Badge::new(format_time_of_day(entry.ts_unix_ms))
@@ -271,8 +289,14 @@ fn new_apps_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
         }
         list.into()
     };
-    Panel::new(body)
+    let search =
+        SearchField::new("Filter by app or server", &state.filter, Message::Filter).view(p);
+    let panel = Panel::new(body)
         .title("New apps")
         .width(Length::Fill)
-        .view(p)
+        .view(p);
+    if feed.degraded().is_some() || feed.is_empty() {
+        return panel;
+    }
+    column![search, panel].spacing(12).into()
 }

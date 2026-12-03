@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use uplink_proto::resources::SeriesDescriptor;
 
 use super::groups::Group;
+use crate::kit::search_field::matches;
 
 /// A collapsible block holding indices into the tab's chart list.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +31,7 @@ pub struct Layout {
 }
 
 impl Layout {
+    #[cfg(test)]
     pub fn groups(&self) -> &[GroupSections] {
         &self.groups
     }
@@ -93,18 +95,67 @@ impl Layout {
     }
 
     /// Charts whose section, and every section above it, is open.
+    #[cfg(test)]
     pub fn open_charts(&self) -> Vec<usize> {
+        self.open_charts_in(&self.groups, false)
+    }
+
+    /// Like `open_charts` over a subset of the groups; `force_open` treats every section as open.
+    pub fn open_charts_in(&self, groups: &[GroupSections], force_open: bool) -> Vec<usize> {
+        let open = |section: &Section| force_open || self.is_open(section);
         let mut charts = Vec::new();
-        for group in &self.groups {
-            if !self.is_open(&group.section) {
+        for group in groups {
+            if !open(&group.section) {
                 continue;
             }
             charts.extend(&group.section.series);
-            if let Some(nested) = group.nested.as_ref().filter(|n| self.is_open(n)) {
+            if let Some(nested) = group.nested.as_ref().filter(|n| open(n)) {
                 charts.extend(&nested.series);
             }
         }
         charts
+    }
+
+    /// The groups left by a filter query. A chart stays when the query matches its section title
+    /// together with its own title; sections left without charts disappear. An empty query keeps
+    /// everything.
+    pub fn matching(
+        &self,
+        query: &str,
+        chart_title: impl Fn(usize) -> String,
+    ) -> Vec<GroupSections> {
+        if query.trim().is_empty() {
+            return self.groups.clone();
+        }
+        let keep = |section: &Section| -> Option<Section> {
+            let series: Vec<usize> = section
+                .series
+                .iter()
+                .copied()
+                .filter(|&i| matches(query, &format!("{} {}", section.title, chart_title(i))))
+                .collect();
+            (!series.is_empty()).then(|| Section {
+                series,
+                ..section.clone()
+            })
+        };
+        self.groups
+            .iter()
+            .filter_map(|group| {
+                let top = keep(&group.section);
+                let nested = group.nested.as_ref().and_then(keep);
+                if top.is_none() && nested.is_none() {
+                    return None;
+                }
+                Some(GroupSections {
+                    section: top.unwrap_or_else(|| Section {
+                        series: Vec::new(),
+                        ..group.section.clone()
+                    }),
+                    nested,
+                })
+            })
+            .collect()
     }
 }
 
@@ -167,6 +218,32 @@ mod tests {
         assert_eq!(layout.open_charts(), [0, 1, 2, 3]);
         layout.set_all(false);
         assert!(layout.open_charts().is_empty());
+    }
+
+    fn titles(flat: &[SeriesDescriptor]) -> impl Fn(usize) -> String + '_ {
+        move |i| format!("{:?}", flat[i].key.metric)
+    }
+
+    #[test]
+    fn filter_keeps_matching_charts_and_opens_collapsed_sections() {
+        let (layout, flat) = layout();
+        let groups = layout.matching("memory", titles(&flat));
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].section.series, [3]);
+        let groups = layout.matching("core", titles(&flat));
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].section.series.is_empty());
+        assert_eq!(groups[0].nested.as_ref().unwrap().series, [1, 2]);
+        // The cores section is closed by default but a filter match counts as open.
+        assert!(layout.open_charts_in(&groups, false).is_empty());
+        assert_eq!(layout.open_charts_in(&groups, true), [1, 2]);
+    }
+
+    #[test]
+    fn filter_without_matches_is_empty_and_blank_keeps_all() {
+        let (layout, flat) = layout();
+        assert!(layout.matching("zzz", titles(&flat)).is_empty());
+        assert_eq!(layout.matching("  ", titles(&flat)).len(), 2);
     }
 
     #[test]

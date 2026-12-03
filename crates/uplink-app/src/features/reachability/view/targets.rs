@@ -10,6 +10,7 @@ use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
 use crate::kit::form::{action_button, card, small_button};
+use crate::kit::search_field::SearchField;
 use crate::theme::{ButtonKind, Palette};
 
 pub fn tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
@@ -33,14 +34,27 @@ pub fn tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
 
     let body: Element<'a, Message> = match &state.targets {
         Loadable::Ready(targets) if targets.is_empty() => super::no_targets(p, true),
-        Loadable::Ready(targets) => scrollable(
-            column(targets.iter().map(|status| target_row(state, status, p)))
-                .spacing(6)
-                .padding([0, 12]),
-        )
-        .style(p.scrollable())
-        .height(Length::Fill)
-        .into(),
+        Loadable::Ready(_) => {
+            let shown = state.filtered_targets();
+            let list: Element<'a, Message> = if shown.is_empty() {
+                super::no_matches(p)
+            } else {
+                scrollable(
+                    column(shown.into_iter().map(|status| target_row(state, status, p)))
+                        .spacing(6)
+                        .padding([0, 12]),
+                )
+                .style(p.scrollable())
+                .height(Length::Fill)
+                .into()
+            };
+            column![
+                SearchField::new("Filter by name or host", &state.filter, Message::Filter).view(p),
+                list
+            ]
+            .spacing(12)
+            .into()
+        }
         Loadable::Unavailable(reason) => super::needs_service(p, "Targets", reason),
         Loadable::Failed(message) => EmptyState::new("Could not load targets")
             .description(message.clone())

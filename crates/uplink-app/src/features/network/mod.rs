@@ -38,6 +38,7 @@ use crate::features::Route;
 use crate::kit::combobox::ComboboxMessage;
 use crate::kit::last_updated::{now_ms, ticks};
 use crate::kit::range_picker::TimeRangePreset;
+use crate::kit::search_field::matches;
 use crate::kit::table::{TableKey, TableMessage};
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::motion::{frames, Animate};
@@ -72,6 +73,8 @@ pub struct State {
     new_apps: NewAppFeed,
     home: HomeLocationPrompt,
     map: map::State,
+    /// Filter query of the Remote servers and New apps tabs; cleared when the tab changes.
+    filter: String,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +88,7 @@ pub enum Message {
     Tick(Instant),
     Key(TableKey),
     Tab(usize),
+    Filter(String),
     Live(TableMessage),
     LiveDetail(TableMessage),
     Hosts(TableMessage),
@@ -160,6 +164,7 @@ impl State {
             new_apps: NewAppFeed::default(),
             home: HomeLocationPrompt::default(),
             map: map::State::new(),
+            filter: String::new(),
         }
     }
 
@@ -176,6 +181,10 @@ impl State {
             Message::Key(key) => self.on_key(key, ctx),
             Message::Tab(index) => {
                 self.tabs.select(index, &ctx.clock);
+                if !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.rebuild(ctx);
+                }
                 let new_apps = if index == NEW_APPS_TAB {
                     self.load_new_apps()
                 } else {
@@ -187,6 +196,11 @@ impl State {
                     Task::none()
                 };
                 Task::batch([self.load_history_if_needed(ctx), new_apps, apps])
+            }
+            Message::Filter(query) => {
+                self.filter = query;
+                self.rebuild(ctx);
+                Task::none()
             }
             Message::Live(message) => {
                 let task = self.live.update(message);
@@ -429,7 +443,9 @@ impl State {
                     self.unit,
                 ));
                 let hosts = lib::aggregate_by_host::aggregate_flows_by_host(&view.flows);
-                self.hosts.set_rows(HostRow::build(&hosts, &availability));
+                let mut rows = HostRow::build(&hosts, &availability);
+                rows.retain(|row| matches(&self.filter, &row.host));
+                self.hosts.set_rows(rows);
             }
             None => {
                 self.live.set_rows(Vec::new());
@@ -508,5 +524,16 @@ mod tests {
         assert!(wanted(Route::Network, true));
         assert!(!wanted(Route::Network, false));
         assert!(!wanted(Route::Overview, true));
+    }
+
+    #[test]
+    fn the_filter_is_cleared_when_the_tab_changes() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        let _ = state.update(Message::Filter("example".into()), &mut ctx);
+        assert_eq!(state.filter, "example");
+        let _ = state.update(Message::Tab(HOSTS_TAB), &mut ctx);
+        assert!(state.filter.is_empty());
     }
 }
