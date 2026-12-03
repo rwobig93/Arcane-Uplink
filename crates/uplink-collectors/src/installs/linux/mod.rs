@@ -28,7 +28,7 @@ mod watch;
 mod zypper;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -59,6 +59,10 @@ use crate::service::{
 
 /// How often each source is re-checked even without a change signal.
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Journal sources only re-read their full inventory this often when
+/// nothing signalled a change, since listing every package is expensive.
+const INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 pub fn build(
     ctx: &PillarBuildContext,
@@ -171,12 +175,24 @@ async fn reconcile_snapshot(source: &Arc<dyn PackageSource>, shared: &Shared) {
     let _ = shared.store.save_inventory(&kind, current).await;
 }
 
-async fn reconcile_journal(source: &Arc<dyn PackageSource>, shared: &Shared) {
+/// Stores a fresh full inventory for `source` so the inventory read has data
+/// even when the change journal never produces a snapshot diff.
+async fn refresh_inventory(source: &Arc<dyn PackageSource>, shared: &Shared) {
+    if let Ok(current) = source.inventory().await {
+        let _ = shared.store.save_inventory(&source.kind(), current).await;
+    }
+}
+
+/// Returns true when the journal delivered events, meaning the stored
+/// inventory is now stale.
+async fn reconcile_journal(source: &Arc<dyn PackageSource>, shared: &Shared) -> bool {
     let kind = source.kind();
+    let mut changed = false;
     let cursor = shared.store.load_cursor(&kind).await.ok().flatten();
     match source.read_journal(cursor.as_deref()).await {
         Ok(batch) => {
             if !batch.events.is_empty() {
+                changed = true;
                 let _ = shared.store.record_events(batch.events.clone()).await;
                 for event in batch.events {
                     let _ = shared.events_tx.send(Event::Install(Box::new(event)));
@@ -192,11 +208,28 @@ async fn reconcile_journal(source: &Arc<dyn PackageSource>, shared: &Shared) {
         Err(SourceError::Unsupported) => reconcile_snapshot(source, shared).await,
         Err(_) => { /* transient failure; retried on the next tick */ }
     }
+    changed
 }
 
-async fn reconcile(source: &Arc<dyn PackageSource>, shared: &Shared) {
+/// Reconciles one source. `force_inventory` requests a stored inventory
+/// refresh for journal sources (first run, change signal, rescan); otherwise
+/// it is refreshed after journal events or once `INVENTORY_REFRESH_INTERVAL`
+/// has passed.
+async fn reconcile(
+    source: &Arc<dyn PackageSource>,
+    shared: &Shared,
+    last_refresh: &mut Option<Instant>,
+    force_inventory: bool,
+) {
     match source.strategy() {
-        ChangeStrategy::Journal => reconcile_journal(source, shared).await,
+        ChangeStrategy::Journal => {
+            let changed = reconcile_journal(source, shared).await;
+            let stale = last_refresh.is_none_or(|at| at.elapsed() >= INVENTORY_REFRESH_INTERVAL);
+            if changed || force_inventory || stale {
+                refresh_inventory(source, shared).await;
+                *last_refresh = Some(Instant::now());
+            }
+        }
         ChangeStrategy::Snapshot => reconcile_snapshot(source, shared).await,
     }
 }
@@ -206,12 +239,15 @@ async fn run_source_loop(
     shared: Arc<Shared>,
     mut stop_rx: watch_channel::Receiver<bool>,
 ) {
+    let mut last_refresh: Option<Instant> = None;
+    let mut force_inventory = true;
     loop {
-        reconcile(&source, &shared).await;
+        reconcile(&source, &shared, &mut last_refresh, force_inventory).await;
+        force_inventory = false;
         let own_signal = source.change_signal();
         tokio::select! {
-            _ = wait_for(own_signal.as_ref()) => {}
-            _ = shared.global_rescan.notified() => {}
+            _ = wait_for(own_signal.as_ref()) => { force_inventory = true; }
+            _ = shared.global_rescan.notified() => { force_inventory = true; }
             _ = tokio::time::sleep(POLL_INTERVAL) => {}
             result = stop_rx.changed() => {
                 if result.is_err() || *stop_rx.borrow() {
@@ -460,6 +496,18 @@ mod tests {
         async fn inventory(&self) -> Result<Vec<PackageRecord>, SourceError> {
             Ok(self.inventory.lock().await.clone())
         }
+        async fn read_journal(
+            &self,
+            _cursor: Option<&str>,
+        ) -> Result<crate::installs::common::JournalBatch, SourceError> {
+            if self.strategy == ChangeStrategy::Journal {
+                return Ok(crate::installs::common::JournalBatch {
+                    events: Vec::new(),
+                    cursor: None,
+                });
+            }
+            Err(SourceError::Unsupported)
+        }
         fn change_signal(&self) -> Option<Arc<Notify>> {
             Some(self.signal.clone())
         }
@@ -541,7 +589,7 @@ mod tests {
         };
 
         // First reconcile: nothing installed yet -> no events.
-        reconcile(&source, &shared).await;
+        reconcile(&source, &shared, &mut None, false).await;
         assert!(store.events.lock().await.is_empty());
 
         // Simulate an install appearing in the next poll.
@@ -551,13 +599,48 @@ mod tests {
             PackageSourceKind::Flatpak,
         ));
 
-        reconcile(&source, &shared).await;
+        reconcile(&source, &shared, &mut None, false).await;
         assert_eq!(store.events.lock().await.len(), 1);
         let received = rx.try_recv().unwrap();
         match received {
             Event::Install(event) => assert_eq!(event.kind, InstallEventKind::Installed),
             _ => panic!("expected an install event"),
         }
+    }
+
+    #[tokio::test]
+    async fn journal_reconcile_stores_the_inventory_until_a_rescan() {
+        let concrete = FakeSource::new(PackageSourceKind::Dpkg, ChangeStrategy::Journal);
+        concrete.inventory.lock().await.push(PackageRecord::new(
+            PackageKey::source_name(&PackageSourceKind::Dpkg, "curl"),
+            "curl",
+            PackageSourceKind::Dpkg,
+        ));
+        let source: Arc<dyn PackageSource> = concrete.clone();
+        let store = Arc::new(MemoryStore::default());
+        let shared = Shared {
+            sources: vec![source.clone()],
+            packagekit: Arc::new(PackageKitSource::new()),
+            store: store.clone(),
+            diff: InventoryDiff::new(),
+            events_tx: broadcast::channel(4).0,
+            global_rescan: Arc::new(Notify::new()),
+        };
+        let dpkg = PackageSourceKind::Dpkg;
+        let mut last_refresh = None;
+
+        reconcile(&source, &shared, &mut last_refresh, false).await;
+        assert_eq!(store.load_inventory(&dpkg).await.unwrap().len(), 1);
+        assert!(last_refresh.is_some());
+
+        // A recent refresh without a change signal leaves the store alone.
+        concrete.inventory.lock().await.clear();
+        reconcile(&source, &shared, &mut last_refresh, false).await;
+        assert_eq!(store.load_inventory(&dpkg).await.unwrap().len(), 1);
+
+        // An explicit rescan refreshes it.
+        reconcile(&source, &shared, &mut last_refresh, true).await;
+        assert!(store.load_inventory(&dpkg).await.unwrap().is_empty());
     }
 
     #[tokio::test]
