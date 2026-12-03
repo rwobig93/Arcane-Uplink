@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
 use uplink_core::time::now_unix_ms;
+use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::RemoteError;
 use uplink_proto::installs::{
     Command, ConfigureCommand, Event, InstallsCapabilities, InstallsSettings, PackageSourceKind,
@@ -25,7 +26,8 @@ use uplink_proto::installs::{
 use crate::error::SourceError;
 use crate::installs::common::{InstallsPersistence, InventoryDiff, PackageSource};
 use crate::service::{
-    settings_key, BackendContext, BuildError, PillarBackend, PillarBuildContext, PillarParts,
+    settings_key, AlertSink, BackendContext, BuildError, PillarBackend, PillarBuildContext,
+    PillarParts,
 };
 
 use super::attribution;
@@ -70,6 +72,7 @@ pub fn build(
         stop_tx,
         task: StdMutex::new(None),
         started: AtomicBool::new(false),
+        baselined: AtomicBool::new(false),
     });
 
     let backend: Arc<dyn PillarBackend<Command = Command, Topic = Topic>> = inner.clone();
@@ -97,6 +100,25 @@ struct Inner {
     stop_tx: watch::Sender<bool>,
     task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     started: AtomicBool,
+    /// Set after the first cycle; that cycle diffs against an empty store and
+    /// would report every installed program as new.
+    baselined: AtomicBool,
+}
+
+/// Sends changes to live subscribers and, unless they are a first-run
+/// baseline, to the alert engine.
+fn publish_events(
+    events_tx: &broadcast::Sender<Event>,
+    alerts: &AlertSink,
+    events: &[uplink_proto::installs::InstallEvent],
+    baseline: bool,
+) {
+    for event in events {
+        if !baseline {
+            alerts.emit(AlertInput::Install(Box::new(event.clone())));
+        }
+        let _ = events_tx.send(Event::Install(Box::new(event.clone())));
+    }
 }
 
 impl Inner {
@@ -107,6 +129,7 @@ impl Inner {
         detected_by: PackageSourceKind,
     ) -> Result<Vec<uplink_proto::installs::InstallEvent>, SourceError> {
         let mut previous_all = Vec::new();
+        let first_cycle = !self.baselined.swap(true, Ordering::AcqRel);
         let mut per_source_current = Vec::new();
         for source in &self.sources {
             let kind = source.kind();
@@ -170,9 +193,8 @@ impl Inner {
         for (kind, records) in per_source_current {
             let _ = self.store.save_inventory(&kind, records).await;
         }
-        for event in &events {
-            let _ = self.events_tx.send(Event::Install(Box::new(event.clone())));
-        }
+        let baseline = first_cycle && previous_all.is_empty();
+        publish_events(&self.events_tx, &self.ctx.alerts, &events, baseline);
         self.sync_reliability().await;
         Ok(events)
     }
@@ -457,5 +479,41 @@ impl Collector for WindowsInstallsCollector {
                 reason: "running in degraded (unprivileged) mode".into(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uplink_proto::installs::{InstallEvent, InstallEventKind, PackageKey, PackageRecord};
+
+    fn installed() -> InstallEvent {
+        let source = PackageSourceKind::WindowsRegistry;
+        InstallEvent {
+            package: PackageRecord::new(
+                PackageKey::source_name(&source, "Example"),
+                "Example",
+                source.clone(),
+            ),
+            kind: InstallEventKind::Installed,
+            ts_unix_ms: 1,
+            precision: TimestampPrecision::Detected,
+            detected_by: source,
+        }
+    }
+
+    #[test]
+    fn baseline_reaches_subscribers_but_not_the_alert_sink() {
+        let (events_tx, mut subscriber) = broadcast::channel(4);
+        let (tx, mut alerts) = mpsc::channel(4);
+        let sink = AlertSink::new(tx);
+
+        publish_events(&events_tx, &sink, &[installed()], true);
+        assert!(subscriber.try_recv().is_ok());
+        assert!(alerts.try_recv().is_err());
+
+        publish_events(&events_tx, &sink, &[installed()], false);
+        assert!(subscriber.try_recv().is_ok());
+        assert!(matches!(alerts.try_recv().unwrap(), AlertInput::Install(_)));
     }
 }

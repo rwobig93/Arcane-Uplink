@@ -31,14 +31,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, watch as watch_channel, Notify};
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
 use uplink_core::time::now_unix_ms;
+use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::RemoteError;
 use uplink_proto::installs::{
-    Command, ConfigureCommand, Event, InstallsCapabilities, InstallsSettings, PackageSourceKind,
-    ReadCommand, Response, SourceAvailability, SourceStatus, TimestampPrecision, Topic, PILLAR,
+    Command, ConfigureCommand, Event, InstallEvent, InstallsCapabilities, InstallsSettings,
+    PackageSourceKind, ReadCommand, Response, SourceAvailability, SourceStatus, TimestampPrecision,
+    Topic, PILLAR,
 };
 
 use self::appimage::AppImageSource;
@@ -54,7 +56,8 @@ use self::zypper::ZypperSource;
 use super::common::{ChangeStrategy, InstallsPersistence, InventoryDiff, PackageSource};
 use crate::error::SourceError;
 use crate::service::{
-    settings_key, BackendContext, BuildError, PillarBackend, PillarBuildContext, PillarParts,
+    settings_key, AlertSink, BackendContext, BuildError, PillarBackend, PillarBuildContext,
+    PillarParts,
 };
 
 /// How often each source is re-checked even without a change signal.
@@ -101,6 +104,8 @@ pub fn build(
         store,
         diff: InventoryDiff::new(),
         events_tx,
+        alerts: ctx.alerts.clone(),
+        snapshot_seen: Mutex::new(Vec::new()),
         global_rescan: Arc::new(Notify::new()),
     });
 
@@ -127,12 +132,39 @@ struct Shared {
     store: Arc<dyn InstallsPersistence>,
     diff: InventoryDiff,
     events_tx: broadcast::Sender<Event>,
+    alerts: AlertSink,
+    /// Snapshot sources already reconciled by this process; an empty stored
+    /// inventory only marks a first run before the first reconcile.
+    snapshot_seen: Mutex<Vec<PackageSourceKind>>,
     /// Notified by the PackageKit watcher; wakes every other source's loop
     /// for an immediate re-check instead of waiting for `POLL_INTERVAL`.
     global_rescan: Arc<Notify>,
 }
 
 impl Shared {
+    /// Publishes detected changes to live subscribers and, unless they are a
+    /// first-run baseline (history replay), to the alert engine.
+    fn publish(&self, events: Vec<InstallEvent>, baseline: bool) {
+        for event in events {
+            if !baseline {
+                self.alerts
+                    .emit(AlertInput::Install(Box::new(event.clone())));
+            }
+            let _ = self.events_tx.send(Event::Install(Box::new(event)));
+        }
+    }
+
+    /// True the first time this process reconciles `kind` when nothing was
+    /// stored before.
+    fn first_snapshot(&self, kind: &PackageSourceKind, stored_empty: bool) -> bool {
+        let mut seen = self.snapshot_seen.lock();
+        if seen.contains(kind) {
+            return false;
+        }
+        seen.push(kind.clone());
+        stored_empty
+    }
+
     fn matching_sources<'a>(
         &'a self,
         filter: Option<&'a PackageSourceKind>,
@@ -156,6 +188,7 @@ impl Shared {
 async fn reconcile_snapshot(source: &Arc<dyn PackageSource>, shared: &Shared) {
     let kind = source.kind();
     let previous = shared.store.load_inventory(&kind).await.unwrap_or_default();
+    let baseline = shared.first_snapshot(&kind, previous.is_empty());
     let Ok(current) = source.inventory().await else {
         return;
     };
@@ -168,9 +201,7 @@ async fn reconcile_snapshot(source: &Arc<dyn PackageSource>, shared: &Shared) {
     );
     if !events.is_empty() {
         let _ = shared.store.record_events(events.clone()).await;
-        for event in events {
-            let _ = shared.events_tx.send(Event::Install(Box::new(event)));
-        }
+        shared.publish(events, baseline);
     }
     let _ = shared.store.save_inventory(&kind, current).await;
 }
@@ -189,14 +220,15 @@ async fn reconcile_journal(source: &Arc<dyn PackageSource>, shared: &Shared) -> 
     let kind = source.kind();
     let mut changed = false;
     let cursor = shared.store.load_cursor(&kind).await.ok().flatten();
+    // Without a stored cursor the journal replays history from before the
+    // agent first ran.
+    let baseline = cursor.is_none();
     match source.read_journal(cursor.as_deref()).await {
         Ok(batch) => {
             if !batch.events.is_empty() {
                 changed = true;
                 let _ = shared.store.record_events(batch.events.clone()).await;
-                for event in batch.events {
-                    let _ = shared.events_tx.send(Event::Install(Box::new(event)));
-                }
+                shared.publish(batch.events, baseline);
             }
             if let Some(cursor) = batch.cursor {
                 let _ = shared.store.save_cursor(&kind, cursor).await;
@@ -464,6 +496,7 @@ mod tests {
         kind: PackageSourceKind,
         strategy: ChangeStrategy,
         inventory: AsyncMutex<Vec<PackageRecord>>,
+        journal: AsyncMutex<Vec<InstallEvent>>,
         signal: Arc<Notify>,
     }
 
@@ -473,6 +506,7 @@ mod tests {
                 kind,
                 strategy,
                 inventory: AsyncMutex::new(Vec::new()),
+                journal: AsyncMutex::new(Vec::new()),
                 signal: Arc::new(Notify::new()),
             })
         }
@@ -502,8 +536,8 @@ mod tests {
         ) -> Result<crate::installs::common::JournalBatch, SourceError> {
             if self.strategy == ChangeStrategy::Journal {
                 return Ok(crate::installs::common::JournalBatch {
-                    events: Vec::new(),
-                    cursor: None,
+                    events: std::mem::take(&mut *self.journal.lock().await),
+                    cursor: Some("cursor".into()),
                 });
             }
             Err(SourceError::Unsupported)
@@ -517,6 +551,7 @@ mod tests {
     struct MemoryStore {
         inventories: AsyncMutex<HashMap<String, Vec<PackageRecord>>>,
         events: AsyncMutex<Vec<InstallEvent>>,
+        cursor: AsyncMutex<Option<String>>,
     }
 
     #[async_trait]
@@ -562,13 +597,14 @@ mod tests {
             &self,
             _source: &PackageSourceKind,
         ) -> Result<Option<String>, crate::error::PersistError> {
-            Ok(None)
+            Ok(self.cursor.lock().await.clone())
         }
         async fn save_cursor(
             &self,
             _source: &PackageSourceKind,
-            _cursor: String,
+            cursor: String,
         ) -> Result<(), crate::error::PersistError> {
+            *self.cursor.lock().await = Some(cursor);
             Ok(())
         }
     }
@@ -585,6 +621,8 @@ mod tests {
             store: store.clone(),
             diff: InventoryDiff::new(),
             events_tx,
+            alerts: AlertSink::disconnected(),
+            snapshot_seen: Mutex::new(Vec::new()),
             global_rescan: Arc::new(Notify::new()),
         };
 
@@ -624,6 +662,8 @@ mod tests {
             store: store.clone(),
             diff: InventoryDiff::new(),
             events_tx: broadcast::channel(4).0,
+            alerts: AlertSink::disconnected(),
+            snapshot_seen: Mutex::new(Vec::new()),
             global_rescan: Arc::new(Notify::new()),
         };
         let dpkg = PackageSourceKind::Dpkg;
@@ -643,6 +683,83 @@ mod tests {
         assert!(store.load_inventory(&dpkg).await.unwrap().is_empty());
     }
 
+    fn shared_with_alerts(
+        source: &Arc<dyn PackageSource>,
+        store: Arc<MemoryStore>,
+    ) -> (Shared, mpsc::Receiver<AlertInput>) {
+        let (tx, rx) = mpsc::channel(16);
+        let shared = Shared {
+            sources: vec![source.clone()],
+            packagekit: Arc::new(PackageKitSource::new()),
+            store,
+            diff: InventoryDiff::new(),
+            events_tx: broadcast::channel(16).0,
+            alerts: AlertSink::new(tx),
+            snapshot_seen: Mutex::new(Vec::new()),
+            global_rescan: Arc::new(Notify::new()),
+        };
+        (shared, rx)
+    }
+
+    fn installed(name: &str) -> InstallEvent {
+        InstallEvent {
+            package: PackageRecord::new(
+                PackageKey::source_name(&PackageSourceKind::Dpkg, name),
+                name,
+                PackageSourceKind::Dpkg,
+            ),
+            kind: InstallEventKind::Installed,
+            ts_unix_ms: 1,
+            precision: TimestampPrecision::Exact,
+            detected_by: PackageSourceKind::Dpkg,
+        }
+    }
+
+    #[tokio::test]
+    async fn journal_history_replay_is_recorded_without_alert_inputs() {
+        let concrete = FakeSource::new(PackageSourceKind::Dpkg, ChangeStrategy::Journal);
+        concrete.journal.lock().await.push(installed("old"));
+        let source: Arc<dyn PackageSource> = concrete.clone();
+        let store = Arc::new(MemoryStore::default());
+        let (shared, mut alerts) = shared_with_alerts(&source, store.clone());
+
+        reconcile(&source, &shared, &mut None, false).await;
+        assert_eq!(store.events.lock().await.len(), 1);
+        assert!(alerts.try_recv().is_err());
+
+        concrete.journal.lock().await.push(installed("new"));
+        reconcile(&source, &shared, &mut None, false).await;
+        assert_eq!(store.events.lock().await.len(), 2);
+        match alerts.try_recv().unwrap() {
+            AlertInput::Install(event) => assert_eq!(event.package.name, "new"),
+            _ => panic!("expected an install alert input"),
+        }
+        assert!(alerts.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn snapshot_baseline_is_silent_and_later_changes_reach_the_alert_sink() {
+        let concrete = FakeSource::new(PackageSourceKind::Flatpak, ChangeStrategy::Snapshot);
+        let record = |name: &str| {
+            PackageRecord::new(
+                PackageKey::source_name(&PackageSourceKind::Flatpak, name),
+                name,
+                PackageSourceKind::Flatpak,
+            )
+        };
+        concrete.inventory.lock().await.push(record("first"));
+        let source: Arc<dyn PackageSource> = concrete.clone();
+        let store = Arc::new(MemoryStore::default());
+        let (shared, mut alerts) = shared_with_alerts(&source, store.clone());
+
+        reconcile(&source, &shared, &mut None, false).await;
+        assert!(alerts.try_recv().is_err());
+
+        concrete.inventory.lock().await.push(record("second"));
+        reconcile(&source, &shared, &mut None, false).await;
+        assert!(matches!(alerts.try_recv().unwrap(), AlertInput::Install(_)));
+    }
+
     #[tokio::test]
     async fn capabilities_include_packagekit_alongside_detected_sources() {
         let source: Arc<dyn PackageSource> =
@@ -653,6 +770,8 @@ mod tests {
             store: Arc::new(MemoryStore::default()),
             diff: InventoryDiff::new(),
             events_tx: broadcast::channel(4).0,
+            alerts: AlertSink::disconnected(),
+            snapshot_seen: Mutex::new(Vec::new()),
             global_rescan: Arc::new(Notify::new()),
         };
         let capabilities = shared.capabilities();
@@ -672,6 +791,8 @@ mod tests {
             store: Arc::new(MemoryStore::default()),
             diff: InventoryDiff::new(),
             events_tx: broadcast::channel(4).0,
+            alerts: AlertSink::disconnected(),
+            snapshot_seen: Mutex::new(Vec::new()),
             global_rescan: Arc::new(Notify::new()),
         });
         let backend = LinuxInstallsBackend {
