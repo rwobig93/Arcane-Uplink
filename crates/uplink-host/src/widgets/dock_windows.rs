@@ -613,9 +613,9 @@ mod tests {
     }
 
     #[test]
-    fn this_machine_lists_at_least_one_display_with_a_device_name() {
+    fn listed_displays_carry_a_device_name_and_at_most_one_is_primary() {
+        // A headless session (CI shell executor) legitimately lists no displays.
         let displays = displays();
-        assert!(!displays.is_empty());
         assert!(displays.iter().all(|d| d.id.starts_with(r"\\.\")));
         assert!(displays.iter().filter(|d| d.primary).count() <= 1);
     }
