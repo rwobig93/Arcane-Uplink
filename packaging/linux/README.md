@@ -51,6 +51,19 @@ script fills `@VERSION@` and `@DATE@`, validates the result with
 `app/generated/`; the deb, rpm and AppImage install it to
 `/usr/share/metainfo/`.
 
+The agent's per-app network attribution loads an eBPF object from
+`/usr/lib/arcane-uplink/uplink-ebpf.bpf.o`; without it the Network page falls
+back to the sock_diag/procfs sources. `build-ebpf.sh` builds
+`crates/uplink-ebpf` (nightly with `rust-src` plus `bpf-linker`, both in the
+`docker/ui-build` image) and stages it at the git-ignored
+`agent/generated/uplink-ebpf.bpf.o`; set `UPLINK_EBPF_OBJECT` to stage a
+prebuilt object (for example from `cargo xtask build-ebpf`) instead.
+`build-packages.sh` runs it, installs the object in the deb and rpm (the
+agent tarball carries it too) and fails the build when the deb or rpm listing
+lacks it. The AppImage never runs the agent, so it does not carry it. When the
+agent cannot use eBPF it logs each reason at `warn`
+(`journalctl -u arcane-uplink-agent`).
+
 Install a local deb with `sudo apt install ./<file>.deb`; it is the
 recommended route, since apt resolves the dependencies and reads the package
 metadata. A software center may still show a filename-derived placeholder

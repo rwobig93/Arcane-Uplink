@@ -45,6 +45,7 @@ __pycache__/
 
 # Metainfo rendered by packaging/linux/build-packages.sh
 /packaging/linux/app/generated/
+/packaging/linux/agent/generated/
 
 # Local-only spikes and root backlog (not part of the repository)
 /spikes/

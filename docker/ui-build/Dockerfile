@@ -48,6 +48,10 @@ ARG GIT_CLIFF_VERSION=2.14.2
 ARG GIT_CLIFF_SHA256=fa21e2fc70046fcfd0e43e5e4613873ab799aff3d9dc8559c00d31b270e417d0
 ARG CARGO_PACKAGER_VERSION=0.11.8
 ARG CARGO_GENERATE_RPM_VERSION=0.21.1
+# bpf-linker links crates/uplink-ebpf (the eBPF object the Linux packages ship).
+# SHA-256 of bpf-linker-x86_64-unknown-linux-musl.tar.zst for the release tag.
+ARG BPF_LINKER_VERSION=0.13.0
+ARG BPF_LINKER_SHA256=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -58,6 +62,7 @@ RUN apt-get update \
         file \
         patchelf \
         xdg-utils \
+        zstd \
         dpkg-dev \
         appstream \
         libssl-dev \
@@ -122,6 +127,20 @@ RUN set -eu; \
     install -m755 "/tmp/${name}/cargo-deny" /usr/local/cargo/bin/cargo-deny; \
     rm -rf "/tmp/${name}" "/tmp/${name}.tar.gz"; \
     cargo deny --version
+
+# Nightly + rust-src and bpf-linker for `packaging/linux/build-ebpf.sh`:
+# crates/uplink-ebpf builds with `-Z build-std=core` on bpfel-unknown-none under
+# its own rust-toolchain.toml (nightly), so the toolchain is baked in rather
+# than downloaded per job. bpf-linker is the prebuilt musl binary (bundles its
+# own LLVM), checksum-verified.
+RUN set -eu; \
+    asset="bpf-linker-x86_64-unknown-linux-musl.tar.zst"; \
+    curl -fsSL -o "/tmp/${asset}" "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/${asset}"; \
+    echo "${BPF_LINKER_SHA256}  /tmp/${asset}" | sha256sum -c -; \
+    tar --zstd -xf "/tmp/${asset}" -C /usr/local/bin; \
+    rm "/tmp/${asset}"; \
+    bpf-linker --version; \
+    rustup toolchain install nightly --profile minimal --component rust-src
 
 # Pinned git-cliff (prebuilt static musl build, checksum-verified) for
 # `cargo xtask changelog` and `cargo xtask version notes`.

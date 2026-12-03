@@ -2,7 +2,8 @@
 # Assembles the standalone arcane-uplink-agent tarball for AppImage users. Run after the workspace has been built
 # in release mode (`packaging/linux/build-packages.sh` / `cargo build --release -p
 # uplink-agent`) - this script only stages and archives already-built
-# artifacts, it does not build anything itself.
+# artifacts, it does not build anything itself. The eBPF object must already
+# be staged by packaging/linux/build-ebpf.sh (build-packages.sh does that).
 #
 # Usage: packaging/linux/tarball/build-agent-tarball.sh [version] [output-dir]
 #   version     defaults to the uplink-agent crate version from Cargo.toml
@@ -43,6 +44,12 @@ install -m644 packaging/linux/agent/sysusers.d/arcane-uplink.conf \
     "$stage_dir/sysusers.d/arcane-uplink.conf"
 install -m644 packaging/linux/agent/tmpfiles.d/arcane-uplink.conf \
     "$stage_dir/tmpfiles.d/arcane-uplink.conf"
+ebpf_object="packaging/linux/agent/generated/uplink-ebpf.bpf.o"
+if [[ ! -f "$ebpf_object" ]]; then
+    echo "build-agent-tarball.sh: $ebpf_object not found - run packaging/linux/build-ebpf.sh first" >&2
+    exit 1
+fi
+install -m644 "$ebpf_object" "$stage_dir/uplink-ebpf.bpf.o"
 install -m755 packaging/linux/tarball/install.sh "$stage_dir/install.sh"
 install -m755 packaging/linux/tarball/uninstall.sh "$stage_dir/uninstall.sh"
 

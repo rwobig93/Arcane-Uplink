@@ -82,7 +82,7 @@ CI_IMAGE_MAIN_REPOSITORY = "/ui-build:"
 CI_IMAGE_MR_REPOSITORY = "/ui-build-mr:"
 DOCKERFILE = "docker/ui-build/Dockerfile"
 # Prebuilt tool downloads in the Dockerfile, each verified against a hardcoded SHA-256.
-DOCKERFILE_CHECKSUM_ARGS: tuple[str, ...] = ("CARGO_DENY_SHA256", "GIT_CLIFF_SHA256")
+DOCKERFILE_CHECKSUM_ARGS: tuple[str, ...] = ("CARGO_DENY_SHA256", "GIT_CLIFF_SHA256", "BPF_LINKER_SHA256")
 # scripts/ci entry points that read <v* tag>..HEAD (version next, git-cliff notes): a job running one needs
 # GIT_DEPTH "0". Every script calling ci_require_release_history must be listed here or be called by one that is.
 FULL_HISTORY_SCRIPTS: dict[str, str] = {

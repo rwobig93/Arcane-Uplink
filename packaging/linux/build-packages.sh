@@ -13,15 +13,20 @@
 #   <out-dir>/appimage/*.AppImage
 #
 # Prerequisites: cargo-packager 0.11.8, cargo-generate-rpm 0.21.1, dpkg-deb,
-# appstreamcli (validates the AppStream metainfo).
+# appstreamcli (validates the AppStream metainfo), and for the eBPF object
+# nightly + rust-src + bpf-linker (or UPLINK_EBPF_OBJECT=<prebuilt object>).
 # Usage: packaging/linux/build-packages.sh [--skip-build] [out-dir]
-#   --skip-build  package the binaries already in the cargo release dir
+#   --skip-build  package the binaries already in the cargo release dir and
+#                 the eBPF object already staged by build-ebpf.sh
 #   out-dir       defaults to target/release/bundle
 set -euo pipefail
 
 readonly PACKAGER_VERSION="0.11.8"
 readonly GENERATE_RPM_VERSION="0.21.1"
 readonly DEBIAN_SCRIPTS=(postinst prerm postrm)
+# Staged by packaging/linux/build-ebpf.sh; the packager tables install it to
+# /usr/lib/arcane-uplink/uplink-ebpf.bpf.o, where the agent loads it from.
+readonly EBPF_OBJECT="packaging/linux/agent/generated/uplink-ebpf.bpf.o"
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
@@ -72,6 +77,14 @@ assert_no_windows_resources() {
 	fi
 }
 
+# A package without the object silently degrades the Network page to the
+# sock_diag/procfs sources, so a listing that lacks it fails the build.
+assert_ebpf_object() {
+	local what="$1" listing="$2"
+	grep -q '/usr/lib/arcane-uplink/uplink-ebpf\.bpf\.o$' <<<"$listing" ||
+		die "$what does not install /usr/lib/arcane-uplink/uplink-ebpf.bpf.o (packager tables in crates/uplink-app/Cargo.toml)"
+}
+
 # Renders the metainfo template (release version from the workspace manifest,
 # date from SOURCE_DATE_EPOCH when set) into the generated/ path the packager
 # tables in crates/uplink-app/Cargo.toml install from, then validates it.
@@ -101,6 +114,12 @@ fi
 log "AppStream metainfo"
 render_metainfo
 
+log "eBPF object"
+if [[ $skip_build -eq 0 ]]; then
+	bash packaging/linux/build-ebpf.sh || die "building the eBPF object failed"
+fi
+[[ -f "$EBPF_OBJECT" ]] || die "$EBPF_OBJECT missing - run packaging/linux/build-ebpf.sh first"
+
 rm -rf "$out_dir/deb" "$out_dir/rpm" "$out_dir/appimage" "$out_dir/packager"
 mkdir -p "$out_dir/deb" "$out_dir/rpm" "$out_dir/appimage"
 
@@ -126,6 +145,8 @@ assert_no_windows_resources "deb" "$(dpkg-deb --contents "${debs[0]}")"
 assert_no_windows_resources "AppImage" \
 	"$(cd "$out_dir/packager/.cargo-packager/appimage_deb/data" && find . -printf '/%P\n')"
 
+assert_ebpf_object "deb" "$(dpkg-deb --contents "${debs[0]}")"
+
 add_debian_maintainer_scripts "${debs[0]}"
 mv "${debs[0]}" "$out_dir/deb/"
 mv "${appimages[0]}" "$out_dir/appimage/"
@@ -133,6 +154,11 @@ rm -rf "$out_dir/packager"
 
 log "cargo generate-rpm"
 cargo generate-rpm -p crates/uplink-app -o "$out_dir/rpm/"
+if command -v rpm >/dev/null; then
+	for rpm_file in "$out_dir"/rpm/*.rpm; do
+		assert_ebpf_object "rpm" "$(rpm -qlp "$rpm_file")"
+	done
+fi
 
 log "packages:"
 ls -l "$out_dir"/deb "$out_dir"/rpm "$out_dir"/appimage >&2

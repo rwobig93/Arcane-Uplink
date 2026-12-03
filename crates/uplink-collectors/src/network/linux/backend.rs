@@ -354,6 +354,9 @@ impl Collector for LinuxNetworkCollector {
             || std::path::Path::new(object::INSTALLED_OBJECT).exists();
         let probe = EnvProbe::gather(&shared.proc, object_available);
         let plan = SourcePlan::select(&probe, shared.ctx.privilege_mode);
+        for blocker in &plan.ebpf_blockers {
+            tracing::warn!(%blocker, "eBPF network source not used");
+        }
 
         let (flow_tx, flow_rx) = mpsc::channel(16_384);
         let (flow, failures) = shared.start_flow_source(&plan, &probe, &flow_tx).await;

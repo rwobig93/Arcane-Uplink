@@ -25,6 +25,8 @@ rm -f /usr/lib/tmpfiles.d/arcane-uplink.conf
 rm -f /usr/share/polkit-1/actions/dev.arcaneuplink.policy
 rm -f /usr/share/polkit-1/rules.d/50-arcane-uplink.rules
 rm -f "$prefix/bin/uplink-agent"
+rm -f /usr/lib/arcane-uplink/uplink-ebpf.bpf.o
+rmdir /usr/lib/arcane-uplink 2>/dev/null || true
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
