@@ -80,7 +80,8 @@ fn inventory_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Eleme
             .view(p),
         Load::Ready => {
             let list: Element<'a, Message> = if inventory.rows().is_empty() {
-                EmptyState::new("No packages match the current filters").view(p)
+                let (title, description) = empty_inventory_text(inventory.total());
+                EmptyState::new(title).description(description).view(p)
             } else {
                 table(
                     inventory.table(),
@@ -115,6 +116,22 @@ fn inventory_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Eleme
         .title("Package inventory")
         .height(Length::Fill)
         .view(p)
+}
+
+/// Title and description for an empty package list: nothing collected yet
+/// versus everything hidden by the filters.
+fn empty_inventory_text(total: usize) -> (&'static str, &'static str) {
+    if total == 0 {
+        (
+            "No packages found yet",
+            "The package list fills in after the first scan of this device finishes.",
+        )
+    } else {
+        (
+            "No packages match the current filters",
+            "Change or clear the filters to see more packages.",
+        )
+    }
 }
 
 fn filter_bar<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
@@ -347,4 +364,21 @@ fn reliability_row<'a>(line: &'a ReliabilityLine, p: Palette) -> Element<'a, Mes
         cells = cells.push(text(message.as_str()).size(12).color(p.text_muted));
     }
     cells.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_inventory_is_not_blamed_on_filters() {
+        let (title, _) = empty_inventory_text(0);
+        assert_eq!(title, "No packages found yet");
+    }
+
+    #[test]
+    fn filtered_out_packages_mention_the_filters() {
+        let (title, _) = empty_inventory_text(12);
+        assert_eq!(title, "No packages match the current filters");
+    }
 }
