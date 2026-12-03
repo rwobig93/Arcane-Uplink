@@ -7,7 +7,7 @@ use crate::format::UNKNOWN;
 pub const BYTE_COUNTS_UNAVAILABLE_LABEL: &str =
     "Showing connections only - data amounts need the Arcane Uplink service";
 pub const PARTIAL_VISIBILITY_LABEL: &str =
-    "Some connections cannot be matched to an app without the service";
+    "Connections from other accounts are hidden because full network monitoring is unavailable. See Troubleshooting";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetworkDataAvailability {

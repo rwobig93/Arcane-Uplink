@@ -24,15 +24,20 @@ If one of these files is damaged, the app renames it to `<name>.bad` (for exampl
 
 ## The app says it is not connected or shows limited mode
 
-Cause: the Arcane Uplink service is not running, or the app is not allowed to talk to it.
+Cause: the Arcane Uplink service is not running, or your account is not allowed to talk to it. The banner says which: "Not connected" means the service is stopped or missing, and "No access" means it runs but your account is not in the `arcane-uplink` group.
 
 Fix:
 
 - Windows: start "Arcane Uplink Agent" in Services, or run `Start-Service ArcaneUplinkAgent` in PowerShell as administrator. If it is not listed, run the installer again
-- Linux: run `sudo systemctl enable --now arcane-uplink-agent`. If the service exists and runs but the app is still limited, add your user to the group and sign in again:
+- Linux, "Not connected": run `sudo systemctl enable --now arcane-uplink-agent`
+- Linux, "No access": add your user to the group, then open the app with the new group (or sign out and back in):
 
 ```bash
 sudo usermod -aG arcane-uplink "$USER"
+```
+
+```bash
+sg arcane-uplink -c uplink-ui
 ```
 
 - Linux AppImage: the AppImage has no service. Install the agent tarball ([Install on Linux](install-linux.md))
@@ -99,6 +104,10 @@ If it is empty, run the installer again. ICMP traces do not need the rules.
 ## An app shows as Unknown process
 
 The service groups every process it cannot identify under one app called "Unknown process", instead of one entry per process. A process can be unidentified when its program file cannot be read or when it has not been identified yet. If many apps show this way, make sure the service is running: it identifies processes with elevated rights, and the app on its own cannot.
+
+## Network hides connections from other accounts
+
+On Linux, full network monitoring needs the optional kernel component (eBPF) that ships with the service. When it cannot load on your system, the service falls back to reading socket tables, which only covers the service's own connections. The Network page then shows the notice "Connections from other accounts are hidden because full network monitoring is unavailable". Other apps are missing from the tables until the kernel component loads. Check that your kernel allows eBPF and restart the service, then see the service log for the reason.
 
 ## The app is slow or the window is blank
 
