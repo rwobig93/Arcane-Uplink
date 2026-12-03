@@ -180,22 +180,11 @@ fn widget_item<'a>(
                 },
                 p,
             ),
-            small_button(
-                if widget.open { "Close" } else { "Open" },
-                Some(Message::SetOpen(id.clone(), !widget.open)),
-                ButtonKind::Ghost,
-                p,
-            ),
-            small_button(
-                "Remove",
-                Some(Message::Remove(id.clone())),
-                ButtonKind::Danger,
-                p,
-            ),
         ]
         .spacing(10)
         .align_y(Alignment::Start),
     );
+    item = item.push(widget_actions(widget, p));
     item = item.push(click_through_toggle(widget, p));
     if let Some(editor) = tile_editor(state, widget, ctx) {
         item = item.push(editor);
@@ -205,6 +194,28 @@ fn widget_item<'a>(
         .width(Length::Fill)
         .style(p.fill(p.raised, 10.0))
         .into()
+}
+
+/// Open/Close and Remove on their own line, so a narrow window can never push Remove out of
+/// view behind the three mode buttons.
+fn widget_actions<'a>(widget: &WidgetView, p: Palette) -> Element<'a, Message> {
+    row![
+        small_button(
+            if widget.open { "Close" } else { "Open" },
+            Some(Message::SetOpen(widget.id.clone(), !widget.open)),
+            ButtonKind::Ghost,
+            p,
+        ),
+        small_button(
+            "Remove",
+            Some(Message::Remove(widget.id.clone())),
+            ButtonKind::Danger,
+            p,
+        ),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// Click-through is also undone here, because the widget itself no longer takes a right-click.

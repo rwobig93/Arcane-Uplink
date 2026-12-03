@@ -245,13 +245,20 @@ impl WidgetManager {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn save(&self, state: &mut ManagerState) {
+    /// Writes `widgets.json`. A failure is logged and returned so the caller can tell the
+    /// user the change will not survive a restart.
+    fn save(&self, state: &mut ManagerState) -> Result<(), String> {
         match self.store.save(&state.file) {
-            Ok(()) => state.dirty = false,
-            Err(err) => eprintln!(
-                "uplink-host widgets: saving {} failed: {err}",
-                self.store.path().display()
-            ),
+            Ok(()) => {
+                state.dirty = false;
+                Ok(())
+            }
+            Err(err) => {
+                let path = self.store.path().display();
+                host_log!("widget: saving {path} failed: {err}");
+                eprintln!("uplink-host widgets: saving {path} failed: {err}");
+                Err(format!("could not save the widget settings ({err})"))
+            }
         }
     }
 
@@ -354,7 +361,7 @@ impl WidgetManager {
     pub fn add(&self, new: NewWidget) -> Result<WidgetView, String> {
         validate_kind(&new.kind)?;
         validate_settings(&new.settings)?;
-        let (widget, visible) = {
+        let (widget, visible, saved) = {
             let mut state = self.lock();
             let id = self.ids.next(|id| state.file.get(id).is_some());
             let widget = WidgetConfig {
@@ -368,8 +375,8 @@ impl WidgetManager {
                 click_through: false,
             };
             state.file.widgets.push(widget.clone());
-            self.save(&mut state);
-            (widget, state.visible())
+            let saved = self.save(&mut state);
+            (widget, state.visible(), saved)
         };
         let opened = self.open_window(&widget, visible);
         let view = {
@@ -383,7 +390,7 @@ impl WidgetManager {
                     if let Some(w) = state.file.get_mut(&widget.id) {
                         w.open = false;
                     }
-                    self.save(&mut state);
+                    let _ = self.save(&mut state);
                     drop(state);
                     self.changed();
                     return Err(format!("could not open the widget window: {err}"));
@@ -392,9 +399,11 @@ impl WidgetManager {
             state.view_of(&widget.id)?
         };
         self.changed();
-        Ok(view)
+        saved.map(|()| view)
     }
 
+    /// Removes the widget and closes its window. When `widgets.json` cannot be written the
+    /// widget and its window stay, so what is on screen matches what a restart brings back.
     pub fn remove(&self, id: &str) -> Result<(), String> {
         let current = {
             let mut state = self.lock();
@@ -404,25 +413,39 @@ impl WidgetManager {
                 .iter()
                 .position(|w| w.id == id)
                 .ok_or_else(|| unknown(id))?;
-            state.file.widgets.remove(index);
-            self.save(&mut state);
+            let widget = state.file.widgets.remove(index);
+            if let Err(err) = self.save(&mut state) {
+                state.file.widgets.insert(index, widget);
+                host_log!("widget: remove of '{id}' refused: {err}");
+                return Err(err);
+            }
+            host_log!("widget: '{id}' removed from the saved settings");
             state.effective.remove(id)
         };
-        if let Some(effective) = current {
-            self.host.destroy(id, effective.mode);
+        match current {
+            Some(effective) => {
+                host_log!("widget: close of window 'widget-{id}' requested");
+                self.host.destroy(id, effective.mode);
+            }
+            None => host_log!("widget: '{id}' had no open window to close"),
         }
         self.changed();
         Ok(())
     }
 
     pub fn set_open(&self, id: &str, open: bool) -> Result<WidgetView, String> {
-        let (widget, current, visible) = {
+        let (widget, current, visible, saved) = {
             let mut state = self.lock();
             let widget = state.file.get_mut(id).ok_or_else(|| unknown(id))?;
             widget.open = open;
             let widget = widget.clone();
-            self.save(&mut state);
-            (widget, state.effective.get(id).cloned(), state.visible())
+            let saved = self.save(&mut state);
+            (
+                widget,
+                state.effective.get(id).cloned(),
+                state.visible(),
+                saved,
+            )
         };
         match (open, current) {
             (true, None) => {
@@ -436,7 +459,7 @@ impl WidgetManager {
                         if let Some(w) = state.file.get_mut(id) {
                             w.open = false;
                         }
-                        self.save(&mut state);
+                        let _ = self.save(&mut state);
                         drop(state);
                         self.changed();
                         return Err(format!("could not open the widget window: {err}"));
@@ -450,17 +473,18 @@ impl WidgetManager {
             _ => {}
         }
         self.changed();
+        saved?;
         self.view(id)
     }
 
     /// Switches layering at runtime without re-creating the window.
     pub fn set_mode(&self, id: &str, mode: WidgetMode) -> Result<WidgetView, String> {
-        let current = {
+        let (current, saved) = {
             let mut state = self.lock();
             let widget = state.file.get_mut(id).ok_or_else(|| unknown(id))?;
             widget.mode = mode;
-            self.save(&mut state);
-            state.effective.get(id).cloned()
+            let saved = self.save(&mut state);
+            (state.effective.get(id).cloned(), saved)
         };
         if let Some(current) = current {
             let effective = self.apply_layer(id, current.mode, mode);
@@ -469,39 +493,39 @@ impl WidgetManager {
         let view = self.view(id)?;
         self.host.push_config(&view);
         self.changed();
-        Ok(view)
+        saved.map(|()| view)
     }
 
     /// Replaces the widget's type-specific settings (e.g. the tile list)
     /// and pushes them to its window.
     pub fn set_settings(&self, id: &str, settings: Value) -> Result<WidgetView, String> {
         validate_settings(&settings)?;
-        let view = {
+        let (view, saved) = {
             let mut state = self.lock();
             state.file.get_mut(id).ok_or_else(|| unknown(id))?.settings = settings;
-            self.save(&mut state);
-            state.view_of(id)?
+            let saved = self.save(&mut state);
+            (state.view_of(id)?, saved)
         };
         self.host.push_config(&view);
         self.changed();
-        Ok(view)
+        saved.map(|()| view)
     }
 
     /// Turns click-through on or off for one widget and pushes it to its window.
     pub fn set_click_through(&self, id: &str, enabled: bool) -> Result<WidgetView, String> {
-        let view = {
+        let (view, saved) = {
             let mut state = self.lock();
             let widget = state.file.get_mut(id).ok_or_else(|| unknown(id))?;
             if widget.click_through == enabled {
                 return state.view_of(id);
             }
             widget.click_through = enabled;
-            self.save(&mut state);
-            state.view_of(id)?
+            let saved = self.save(&mut state);
+            (state.view_of(id)?, saved)
         };
         self.host.push_config(&view);
         self.changed();
-        Ok(view)
+        saved.map(|()| view)
     }
 
     /// Makes every click-through widget interactive again; the way back for windows that no
@@ -517,7 +541,7 @@ impl WidgetManager {
             if ids.is_empty() {
                 return 0;
             }
-            self.save(&mut state);
+            let _ = self.save(&mut state);
             ids.iter()
                 .filter_map(|id| state.view_of(id).ok())
                 .collect::<Vec<_>>()
@@ -543,26 +567,26 @@ impl WidgetManager {
     /// [`super::window_host::WidgetWindowHost::set_min_size`]. `settings` stays
     /// untouched and opaque; only the plain numeric floor changes.
     pub fn set_min_size(&self, id: &str, min_size: WidgetMinSize) -> Result<WidgetView, String> {
-        let (view, is_open) = {
+        let (view, is_open, saved) = {
             let mut state = self.lock();
             let widget = state.file.get_mut(id).ok_or_else(|| unknown(id))?;
             widget.min_size = Some(min_size);
             widget.geometry = widget.geometry.clamped(Some(min_size));
-            self.save(&mut state);
+            let saved = self.save(&mut state);
             let is_open = state.effective.contains_key(id);
-            (state.view_of(id)?, is_open)
+            (state.view_of(id)?, is_open, saved)
         };
         if is_open {
             self.host.set_min_size(id, min_size);
         }
-        Ok(view)
+        saved.map(|()| view)
     }
 
     pub fn set_keep_open(&self, enabled: bool) {
         {
             let mut state = self.lock();
             state.file.keep_open_when_main_closed = enabled;
-            self.save(&mut state);
+            let _ = self.save(&mut state);
         }
         self.changed();
     }
@@ -594,7 +618,7 @@ impl WidgetManager {
                 Some(widget) => widget.open = false,
                 None => return,
             }
-            self.save(&mut state);
+            let _ = self.save(&mut state);
         }
         self.changed();
     }
@@ -639,7 +663,7 @@ impl WidgetManager {
     pub fn flush(&self) {
         let mut state = self.lock();
         if state.dirty {
-            self.save(&mut state);
+            let _ = self.save(&mut state);
         }
     }
 
@@ -1149,6 +1173,23 @@ mod tests {
             .log()
             .contains(&format!("destroy:{}:Window", view.id)));
         assert!(h.manager.remove(&view.id).is_err());
+    }
+
+    #[test]
+    fn remove_fails_and_keeps_the_widget_when_the_config_cannot_be_written() {
+        let h = harness("remove-unwritable", FakeHost::default(), None);
+        let view = h.manager.add(new_widget(WidgetMode::Window)).unwrap();
+        // A directory where the temp file goes makes every later write fail.
+        std::fs::create_dir(h.store.path().with_extension("json.tmp")).unwrap();
+
+        let err = h.manager.remove(&view.id).unwrap_err();
+        assert!(err.contains("could not save"), "unexpected error: {err}");
+        assert!(h.manager.view(&view.id).is_ok());
+        assert!(!h
+            .host
+            .log()
+            .contains(&format!("destroy:{}:Window", view.id)));
+        assert!(h.store.load().get(&view.id).is_some());
     }
 
     #[test]

@@ -14,10 +14,13 @@ use iced::event::{self, Event};
 use iced::{mouse, Element, Subscription, Task};
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::Receiver;
+use uplink_host::hostlog::HostLog;
 use uplink_host::widgets::{WidgetFeed, WidgetMode, WidgetsOverview};
 
 use self::model::{new_widget, TileEditor};
 use crate::features::Route;
+use crate::kit::badge::Tone;
+use crate::kit::toast::ToastOptions;
 use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::widgets::bodies::TilePreview;
@@ -148,8 +151,11 @@ impl State {
                 self.finish(result, ctx);
             }
             Message::Remove(id) => {
-                self.expanded.remove(&id);
+                HostLog::record(format_args!("widget: remove of '{id}' requested"));
                 let result = ctx.widgets.manager().remove(&id);
+                if result.is_ok() {
+                    self.expanded.remove(&id);
+                }
                 self.finish(result, ctx);
             }
             Message::KeepOpen(enabled) => {
@@ -225,8 +231,15 @@ impl State {
     }
 
     /// Records the outcome of a manager call and re-reads the overview.
-    fn finish(&mut self, result: Result<(), String>, ctx: &AppCtx) {
+    fn finish(&mut self, result: Result<(), String>, ctx: &mut AppCtx) {
         self.error = result.err();
+        if let Some(error) = &self.error {
+            ctx.toast(
+                ToastOptions::new(error.clone())
+                    .title("Widget change failed")
+                    .tone(Tone::Danger),
+            );
+        }
         self.refresh(ctx);
     }
 
@@ -245,7 +258,7 @@ impl State {
         Some((kind, editor))
     }
 
-    fn edit_tiles(&mut self, id: &str, edit: &TileEdit, ctx: &AppCtx) {
+    fn edit_tiles(&mut self, id: &str, edit: &TileEdit, ctx: &mut AppCtx) {
         let Some((_, mut editor)) = self.editor_for(id) else {
             return;
         };
@@ -257,7 +270,7 @@ impl State {
         self.save_tiles(id, &editor, ctx);
     }
 
-    fn drop_tile(&mut self, drag: &Drag, ctx: &AppCtx) {
+    fn drop_tile(&mut self, drag: &Drag, ctx: &mut AppCtx) {
         let Some((_, mut editor)) = self.editor_for(&drag.widget) else {
             return;
         };
@@ -272,7 +285,7 @@ impl State {
         self.save_tiles(&drag.widget, &editor, ctx);
     }
 
-    fn save_tiles(&mut self, id: &str, editor: &TileEditor, ctx: &AppCtx) {
+    fn save_tiles(&mut self, id: &str, editor: &TileEditor, ctx: &mut AppCtx) {
         let result = ctx
             .widgets
             .manager()
@@ -361,6 +374,27 @@ mod tests {
             &mut ctx,
         );
         assert!(state.overview.widgets.is_empty());
+    }
+
+    #[test]
+    fn a_remove_that_cannot_be_saved_keeps_the_widget_and_shows_the_error() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "remove-fails");
+        let _ = state.update(Message::PickMode(WidgetMode::Window), &mut ctx);
+        let _ = state.update(Message::Add, &mut ctx);
+        let id = state.overview.widgets[0].id.clone();
+        let dir = std::env::temp_dir().join(format!(
+            "uplink-widgets-page-remove-fails-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(dir.join("widgets.json.tmp")).unwrap();
+
+        let _ = state.update(Message::Remove(id), &mut ctx);
+        assert_eq!(state.overview.widgets.len(), 1);
+        assert!(state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("could not save")));
     }
 
     #[test]
