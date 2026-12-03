@@ -8,7 +8,7 @@ A theme sets the colors, glow and background effects of the app. Open **Settings
 
 ## Switch theme
 
-The Theme panel shows a card for each theme. Click a card to use it right away. Arcane Uplink ships five themes: Glass (the default), Hacker, Tron, Bubblegum and Arcane.
+The Theme panel shows a card for each theme. Click a card to use it right away. Arcane Uplink ships six themes: Glass (the default), Hacker, Tron, Bubblegum, Arcane and Haze.
 
 ![The Overview page in the Hacker theme](images/overview-hacker.png)
 

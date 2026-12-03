@@ -1,12 +1,13 @@
-//! The Hacker, Tron and Bubblegum builtins resolve, read well on black and name real scenes.
+//! The Hacker, Tron, Bubblegum and Haze builtins resolve, read well on black and name real scenes.
 
 use uplink_app::effects::SceneRegistry;
 use uplink_app::theme::{Palette, ThemeRegistry};
 
-const THEMES: [(&str, &str); 3] = [
+const THEMES: [(&str, &str); 4] = [
     ("hacker", "code_rain"),
     ("tron", "grid"),
     ("bubblegum", "bubbles"),
+    ("haze", "bokeh"),
 ];
 
 fn luminance(c: iced::Color) -> f32 {

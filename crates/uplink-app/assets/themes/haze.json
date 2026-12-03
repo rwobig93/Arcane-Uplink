@@ -1,0 +1,27 @@
+{
+  "id": "haze",
+  "name": "Haze",
+  "extends": "glass",
+  "palette": {
+    "base": "#040506",
+    "raised": "#0b0f10",
+    "panel": "#101516",
+    "border": "#8fd6c066",
+    "border_strong": "#8fd6c0b3",
+    "text": "#f3f8f6",
+    "text_secondary": "#b4c4be",
+    "text_muted": "#85978f",
+    "text_inverse": "#040506",
+    "accent": "#8fd6c0",
+    "accent2": "#c3a6ff",
+    "success": "#7fe0a4",
+    "warning": "#f0d28a",
+    "danger": "#f08fa6",
+    "info": "#8fc8e8",
+    "glow": "#8fd6c0",
+    "glow2": "#c3a6ff",
+    "focus_ring": "#c3a6ff"
+  },
+  "effects": { "scene": "bokeh", "params": {}, "intensity": 1.0 },
+  "glass": { "enabled": true, "material": "mica", "tint_alpha": 0.7 }
+}

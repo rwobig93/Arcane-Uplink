@@ -22,7 +22,7 @@
     "focus_ring": "#ff4fd8"
   },
   "typography": { "family": "Inter", "mono": "JetBrains Mono", "display": "Orbitron", "scale": 1.0 },
-  "effects": { "scene": "glass", "params": {}, "intensity": 1.0 },
+  "effects": { "scene": "aurora", "params": {}, "intensity": 1.0 },
   "glass": { "enabled": true, "material": "mica", "tint_alpha": 0.7 },
   "motion": { "transition_ms": 350, "speed": 1.0 }
 }
