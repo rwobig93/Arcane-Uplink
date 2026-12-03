@@ -107,15 +107,16 @@ render_metainfo() {
 # (published as a CI artifact, never packaged) and strips the binary in place,
 # keeping a debuglink so gdb finds the file next to a core dump.
 split_debug_symbols() {
-	local name bin
+	local name bin release_dir="${CARGO_TARGET_DIR:-target}/release"
 	command -v objcopy >/dev/null || die "objcopy not found (install binutils)"
 	mkdir -p "$DEBUG_SYMBOLS_DIR"
 	for name in uplink-ui uplink-agent; do
-		bin="target/release/$name"
+		bin="$release_dir/$name"
 		[[ -f "$bin" ]] || die "$bin missing after the release build"
 		objcopy --only-keep-debug "$bin" "$DEBUG_SYMBOLS_DIR/$name.debug"
 		strip --strip-all "$bin"
-		(cd "$DEBUG_SYMBOLS_DIR" && objcopy --add-gnu-debuglink="$name.debug" "$repo_root/$bin")
+		bin="$(realpath "$bin")"
+		(cd "$DEBUG_SYMBOLS_DIR" && objcopy --add-gnu-debuglink="$name.debug" "$bin")
 	done
 }
 
