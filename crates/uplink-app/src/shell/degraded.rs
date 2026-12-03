@@ -27,6 +27,8 @@ pub struct DegradedMode {
     pub reason: Option<DegradedReason>,
     /// Present only when disconnected and the client reported why.
     pub last_error: Option<String>,
+    /// The service runs but the operating system refused this account access to it.
+    pub access_denied: bool,
 }
 
 impl DegradedMode {
@@ -36,19 +38,44 @@ impl DegradedMode {
                 degraded: false,
                 reason: None,
                 last_error: None,
+                access_denied: false,
             },
             ConnectionStatus::Connecting { .. } => Self {
                 degraded: true,
                 reason: Some(DegradedReason::Connecting),
                 last_error: None,
+                access_denied: false,
             },
-            ConnectionStatus::Disconnected { last_error, .. } => Self {
+            ConnectionStatus::Disconnected {
+                last_error,
+                access_denied,
+                ..
+            } => Self {
                 degraded: true,
                 reason: Some(DegradedReason::Disconnected),
                 last_error: last_error.clone(),
+                access_denied: *access_denied,
             },
         }
     }
+
+    /// Which steps explain the failure.
+    pub fn guidance_kind(&self) -> GuidanceKind {
+        if self.access_denied {
+            GuidanceKind::NoAccess
+        } else {
+            GuidanceKind::NotRunning
+        }
+    }
+}
+
+/// Why the app cannot use the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuidanceKind {
+    /// The service is stopped or not installed.
+    NotRunning,
+    /// The service runs but this account may not use it.
+    NoAccess,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +118,34 @@ impl Platform {
             },
         }
     }
+
+    /// OS-specific steps when the service runs but this account cannot reach it.
+    pub fn agent_access_guidance(self) -> Guidance {
+        match self {
+            Self::Linux => Guidance {
+                prose: "The service is running, but your account is not in the arcane-uplink \
+                        group. Run the first command to add your account. Then run the second \
+                        command to open Arcane Uplink with the new access, or log out and back \
+                        in.",
+                commands: &[
+                    "sudo usermod -aG arcane-uplink $USER",
+                    "sg arcane-uplink -c uplink-ui",
+                ],
+            },
+            Self::Windows | Self::MacOs | Self::Unknown => Guidance {
+                prose: "The service is running, but your account is not allowed to use it. Ask \
+                        an administrator to give your account access, then reopen Arcane Uplink.",
+                commands: &[],
+            },
+        }
+    }
+
+    fn guidance(self, kind: GuidanceKind) -> Guidance {
+        match kind {
+            GuidanceKind::NotRunning => self.agent_install_guidance(),
+            GuidanceKind::NoAccess => self.agent_access_guidance(),
+        }
+    }
 }
 
 /// Steps to fix a missing service: a paragraph, then commands to run in order.
@@ -104,27 +159,44 @@ pub struct Guidance {
 /// A command block message tagged with the block's position in [`GuidanceBlocks`].
 pub type GuidanceMessage = (usize, command_block::Message);
 
-/// Copy-ready command blocks for one [`Guidance`].
+/// Copy-ready command blocks for both [`GuidanceKind`]s. The blocks sit in one list, the
+/// not-running commands first, so a [`GuidanceMessage`] index is unique across kinds.
 #[derive(Debug)]
 pub struct GuidanceBlocks {
-    guidance: Guidance,
+    not_running: Guidance,
+    no_access: Guidance,
     blocks: Vec<CommandBlock>,
 }
 
 impl GuidanceBlocks {
-    pub fn new(guidance: Guidance) -> Self {
+    pub fn for_platform(platform: Platform) -> Self {
+        let not_running = platform.guidance(GuidanceKind::NotRunning);
+        let no_access = platform.guidance(GuidanceKind::NoAccess);
         Self {
-            guidance,
-            blocks: guidance
+            not_running,
+            no_access,
+            blocks: not_running
                 .commands
                 .iter()
+                .chain(no_access.commands)
                 .map(|command| CommandBlock::new(command))
                 .collect(),
         }
     }
 
-    pub fn for_platform(platform: Platform) -> Self {
-        Self::new(platform.agent_install_guidance())
+    fn guidance(&self, kind: GuidanceKind) -> Guidance {
+        match kind {
+            GuidanceKind::NotRunning => self.not_running,
+            GuidanceKind::NoAccess => self.no_access,
+        }
+    }
+
+    /// Position of the first block of `kind` in the shared list.
+    fn first_block(&self, kind: GuidanceKind) -> usize {
+        match kind {
+            GuidanceKind::NotRunning => 0,
+            GuidanceKind::NoAccess => self.not_running.commands.len(),
+        }
     }
 
     /// Writes a copied command to the clipboard and confirms it with a toast.
@@ -144,11 +216,23 @@ impl GuidanceBlocks {
         copied.write()
     }
 
-    /// The prose in `prose_color`, then one block per command.
-    pub fn view<'a>(&'a self, prose_color: Color, p: Palette) -> Element<'a, GuidanceMessage> {
-        let mut body = column![text(self.guidance.prose).size(13).color(prose_color)].spacing(8);
-        for (index, block) in self.blocks.iter().enumerate() {
-            body = body.push(block.view(p).map(move |message| (index, message)));
+    /// The prose for `kind` in `prose_color`, then one block per command.
+    pub fn view<'a>(
+        &'a self,
+        kind: GuidanceKind,
+        prose_color: Color,
+        p: Palette,
+    ) -> Element<'a, GuidanceMessage> {
+        let guidance = self.guidance(kind);
+        let first = self.first_block(kind);
+        let mut body = column![text(guidance.prose).size(13).color(prose_color)].spacing(8);
+        for offset in 0..guidance.commands.len() {
+            let index = first + offset;
+            body = body.push(
+                self.blocks[index]
+                    .view(p)
+                    .map(move |message| (index, message)),
+            );
         }
         body.into()
     }
@@ -157,20 +241,27 @@ impl GuidanceBlocks {
 /// Title of the dialog that explains how to start the service.
 pub const GUIDANCE_TITLE: &str = "How to fix this";
 
-/// Dialog over `base` with the steps in `blocks`; `close` is sent when it is dismissed and
+/// Dialog over `base` with the steps in `blocks` for `kind`; `close` is sent when it is dismissed and
 /// `on_block` wraps the command block messages.
 pub fn guidance_modal<'a>(
     base: Element<'a, Message>,
     blocks: &'a GuidanceBlocks,
+    kind: GuidanceKind,
     on_block: fn(GuidanceMessage) -> Message,
     close: Message,
     p: Palette,
 ) -> Element<'a, Message> {
+    let summary = match kind {
+        GuidanceKind::NotRunning => {
+            "The Arcane Uplink service is not running, so the app shows limited data."
+        }
+        GuidanceKind::NoAccess => {
+            "The app cannot use the Arcane Uplink service, so it shows limited data."
+        }
+    };
     let body = column![
-        text("The Arcane Uplink service is not running, so the app shows limited data.")
-            .size(13)
-            .color(p.text),
-        blocks.view(p.text_secondary, p).map(on_block),
+        text(summary).size(13).color(p.text),
+        blocks.view(kind, p.text_secondary, p).map(on_block),
     ]
     .spacing(10);
     let footer = row![
@@ -208,13 +299,18 @@ pub fn banner<'a>(info: &DegradedMode, p: Palette) -> Option<Element<'a, Message
     } else {
         Tone::Warning
     };
+    let no_access = !connecting && info.access_denied;
     let headline = if connecting {
         "Connecting to the Arcane Uplink service..."
+    } else if no_access {
+        "No access to the Arcane Uplink service"
     } else {
         "Not connected to the Arcane Uplink service"
     };
     let detail = if connecting {
         "Showing limited data until the connection is established."
+    } else if no_access {
+        "Limited mode: only basic data is shown until your account has access."
     } else {
         "Limited mode: only basic data is shown until the service is running."
     };
@@ -225,7 +321,7 @@ pub fn banner<'a>(info: &DegradedMode, p: Palette) -> Option<Element<'a, Message
     ]
     .spacing(2)
     .width(Length::Fill);
-    if let Some(error) = &info.last_error {
+    if let Some(error) = info.last_error.as_deref().filter(|_| !no_access) {
         body = body.push(text(plain_reason(error)).size(12).color(p.text_muted));
     }
 
@@ -279,7 +375,8 @@ mod tests {
             DegradedMode {
                 degraded: false,
                 reason: None,
-                last_error: None
+                last_error: None,
+                access_denied: false
             }
         );
     }
@@ -296,6 +393,7 @@ mod tests {
     fn degraded_when_disconnected_surfaces_last_error() {
         let info = DegradedMode::derive(&ConnectionStatus::Disconnected {
             last_error: Some("connection closed".into()),
+            access_denied: false,
             retry_in_ms: 1000,
         });
         assert!(info.degraded);
@@ -307,6 +405,7 @@ mod tests {
     fn degraded_when_disconnected_without_prior_error() {
         let info = DegradedMode::derive(&ConnectionStatus::Disconnected {
             last_error: None,
+            access_denied: false,
             retry_in_ms: 500,
         });
         assert!(info.degraded);
@@ -351,16 +450,57 @@ mod tests {
     }
 
     #[test]
-    fn one_block_is_built_per_command() {
+    fn one_block_is_built_per_command_of_each_kind() {
         let blocks = GuidanceBlocks::for_platform(Platform::Linux);
-        assert_eq!(blocks.blocks.len(), 1);
+        assert_eq!(blocks.blocks.len(), 3);
         assert_eq!(
             blocks.blocks[0].command(),
             "sudo systemctl enable --now arcane-uplink-agent"
         );
+        assert_eq!(
+            blocks.blocks[1].command(),
+            "sudo usermod -aG arcane-uplink $USER"
+        );
+        assert_eq!(blocks.blocks[2].command(), "sg arcane-uplink -c uplink-ui");
+        assert_eq!(blocks.first_block(GuidanceKind::NotRunning), 0);
+        assert_eq!(blocks.first_block(GuidanceKind::NoAccess), 1);
         assert!(GuidanceBlocks::for_platform(Platform::MacOs)
             .blocks
             .is_empty());
+    }
+
+    #[test]
+    fn no_access_guidance_names_the_group_and_orders_the_commands() {
+        let linux = Platform::Linux.agent_access_guidance();
+        assert!(linux.prose.contains("arcane-uplink group"));
+        assert_eq!(
+            linux.commands,
+            [
+                "sudo usermod -aG arcane-uplink $USER",
+                "sg arcane-uplink -c uplink-ui"
+            ]
+        );
+        assert!(Platform::Windows
+            .agent_access_guidance()
+            .commands
+            .is_empty());
+    }
+
+    #[test]
+    fn access_denied_picks_the_no_access_guidance() {
+        let denied = DegradedMode::derive(&ConnectionStatus::Disconnected {
+            last_error: Some("transport error: Permission denied (os error 13)".into()),
+            access_denied: true,
+            retry_in_ms: 500,
+        });
+        assert!(denied.access_denied);
+        assert_eq!(denied.guidance_kind(), GuidanceKind::NoAccess);
+        let refused = DegradedMode::derive(&ConnectionStatus::Disconnected {
+            last_error: Some("transport error: Connection refused (os error 111)".into()),
+            access_denied: false,
+            retry_in_ms: 500,
+        });
+        assert_eq!(refused.guidance_kind(), GuidanceKind::NotRunning);
     }
 
     #[test]
@@ -371,10 +511,15 @@ mod tests {
             Platform::MacOs,
             Platform::Unknown,
         ] {
-            let guidance = platform.agent_install_guidance();
-            let text = format!("{} {}", guidance.prose, guidance.commands.join(" ")).to_lowercase();
-            for word in ["polkit", "crates/", "unprivileged", "degraded"] {
-                assert!(!text.contains(word), "{word}");
+            for guidance in [
+                platform.agent_install_guidance(),
+                platform.agent_access_guidance(),
+            ] {
+                let text =
+                    format!("{} {}", guidance.prose, guidance.commands.join(" ")).to_lowercase();
+                for word in ["polkit", "crates/", "unprivileged", "degraded"] {
+                    assert!(!text.contains(word), "{word}");
+                }
             }
         }
     }

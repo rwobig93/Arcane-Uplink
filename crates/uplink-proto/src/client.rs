@@ -55,6 +55,19 @@ impl ClientError {
             _ => None,
         }
     }
+
+    /// True when the operating system refused the connection (EACCES on a
+    /// Unix socket, access denied on a named pipe): the agent is running but
+    /// this account may not use it. A refusal raised by the client's own
+    /// server-trust check has no OS error code and does not count.
+    pub fn is_access_denied(&self) -> bool {
+        matches!(
+            self,
+            ClientError::Io(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && err.raw_os_error().is_some()
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -515,6 +528,10 @@ pub enum ConnectionStatus {
     #[serde(rename_all = "camelCase")]
     Disconnected {
         last_error: Option<String>,
+        /// The last attempt was refused by the operating system's access
+        /// check, so the agent is running but this account cannot reach it.
+        #[serde(default)]
+        access_denied: bool,
         retry_in_ms: u64,
     },
 }
@@ -579,6 +596,7 @@ impl ReconnectingClient {
             }
             .await;
 
+            let mut access_denied = false;
             let last_error = match result {
                 Ok(connection) => {
                     attempt = 0;
@@ -595,6 +613,7 @@ impl ReconnectingClient {
                 }
                 Err(err) => {
                     tracing::debug!(%endpoint, %err, "agent connection attempt failed");
+                    access_denied = err.is_access_denied();
                     Some(err.to_string())
                 }
             };
@@ -606,6 +625,7 @@ impl ReconnectingClient {
             // observe a stale `Connected` status right after.
             status_tx.send_replace(ConnectionStatus::Disconnected {
                 last_error,
+                access_denied,
                 retry_in_ms: delay.as_millis() as u64,
             });
             connection_tx.send_replace(None);
@@ -695,9 +715,27 @@ mod tests {
     fn connection_status_serialises_for_the_ui() {
         let json = serde_json_like(&ConnectionStatus::Disconnected {
             last_error: None,
+            access_denied: false,
             retry_in_ms: 200,
         });
         assert!(json.contains("disconnected"));
+    }
+
+    #[test]
+    fn connect_errors_split_no_access_from_not_running() {
+        use std::io::{Error, ErrorKind};
+        let denied = ClientError::Io(Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 }));
+        assert!(denied.is_access_denied());
+        let missing = ClientError::Io(Error::from_raw_os_error(2));
+        assert!(!missing.is_access_denied());
+        let refused = ClientError::Io(Error::from(ErrorKind::ConnectionRefused));
+        assert!(!refused.is_access_denied());
+        let not_found = ClientError::Io(Error::from(ErrorKind::NotFound));
+        assert!(!not_found.is_access_denied());
+        // The client's own server-trust refusal has no OS error code.
+        let untrusted = ClientError::Io(Error::new(ErrorKind::PermissionDenied, "untrusted"));
+        assert!(!untrusted.is_access_denied());
+        assert!(!ClientError::Timeout.is_access_denied());
     }
 
     fn serde_json_like(status: &ConnectionStatus) -> String {

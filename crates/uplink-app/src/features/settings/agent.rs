@@ -97,7 +97,7 @@ impl State {
                 _ => column![
                     heading("Not connected to the service"),
                     self.guidance
-                        .view(p.text_secondary, p)
+                        .view(ctx.degraded.guidance_kind(), p.text_secondary, p)
                         .map(Message::Command),
                 ]
                 .spacing(6)
@@ -235,6 +235,6 @@ mod tests {
         let Save::Failed(message) = &state.save else {
             panic!("expected a failure");
         };
-        assert_eq!(message, crate::copy::PERMISSION_DENIED);
+        assert_eq!(message, crate::copy::permission_denied());
     }
 }
