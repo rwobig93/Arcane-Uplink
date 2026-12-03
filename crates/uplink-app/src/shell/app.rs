@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iced::widget::{column, container, row, space, stack};
 use iced::{event, keyboard, theme, window, Element, Length, Size, Subscription, Task, Theme};
@@ -127,6 +127,9 @@ pub struct App {
     guidance: GuidanceBlocks,
 }
 
+/// Longest the exit waits for runtime worker threads to wind down.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Starts the host, builds the shell and runs the iced daemon until exit.
 pub fn run() -> iced::Result {
     crate::format::time::LocalOffset::init();
@@ -143,7 +146,7 @@ pub fn run() -> iced::Result {
         .thread_name("uplink-app")
         .build()
         .map_err(iced::Error::ExecutorCreationFailed)?;
-    let _guard = runtime.enter();
+    let guard = runtime.enter();
 
     let HostBridge { events, slot } = HostBridge::new();
     let host = Arc::new(HostHandle::start(events));
@@ -175,6 +178,10 @@ pub fn run() -> iced::Result {
     let result = daemon.run();
 
     config.flush();
+    // Leaving the runtime to its destructor waits on blocking tasks without a
+    // limit; bound it so a stuck worker cannot delay or abort the exit.
+    drop(guard);
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     result
 }
 
@@ -608,6 +615,7 @@ impl App {
             degraded::guidance_modal(
                 layered.into(),
                 &self.guidance,
+                ctx.degraded.guidance_kind(),
                 Message::GuidanceBlock,
                 Message::Guidance(false),
                 p,
@@ -757,6 +765,7 @@ mod tests {
         let _ = app.update(Message::Host(HostEvent::Connection(
             ConnectionStatus::Disconnected {
                 last_error: None,
+                access_denied: false,
                 retry_in_ms: 10,
             },
         )));

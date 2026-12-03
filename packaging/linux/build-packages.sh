@@ -30,6 +30,8 @@ readonly EBPF_OBJECT="packaging/linux/agent/generated/uplink-ebpf.bpf.o"
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
+# Where split_debug_symbols leaves the <name>.debug files (CI artifact path).
+DEBUG_SYMBOLS_DIR="${DEBUG_SYMBOLS_DIR:-$repo_root/debug-symbols}"
 
 die() {
 	printf 'build-packages.sh: %s\n' "$*" >&2
@@ -101,6 +103,22 @@ render_metainfo() {
 		die "AppStream metainfo failed validation"
 }
 
+# Moves the debug info of each release binary into $DEBUG_SYMBOLS_DIR/<name>.debug
+# (published as a CI artifact, never packaged) and strips the binary in place,
+# keeping a debuglink so gdb finds the file next to a core dump.
+split_debug_symbols() {
+	local name bin
+	command -v objcopy >/dev/null || die "objcopy not found (install binutils)"
+	mkdir -p "$DEBUG_SYMBOLS_DIR"
+	for name in uplink-ui uplink-agent; do
+		bin="target/release/$name"
+		[[ -f "$bin" ]] || die "$bin missing after the release build"
+		objcopy --only-keep-debug "$bin" "$DEBUG_SYMBOLS_DIR/$name.debug"
+		strip --strip-all "$bin"
+		(cd "$DEBUG_SYMBOLS_DIR" && objcopy --add-gnu-debuglink="$name.debug" "$repo_root/$bin")
+	done
+}
+
 require_tool_version cargo-packager "$PACKAGER_VERSION"
 require_tool_version cargo-generate-rpm "$GENERATE_RPM_VERSION"
 command -v dpkg-deb >/dev/null || die "dpkg-deb not found"
@@ -108,7 +126,11 @@ command -v appstreamcli >/dev/null || die "appstreamcli not found (install the a
 
 if [[ $skip_build -eq 0 ]]; then
 	log "building uplink-ui and uplink-agent (release, https-checks)"
-	cargo build --release --locked -p uplink-app -p uplink-agent --features uplink-agent/https-checks
+	# Line tables survive the build so the symbols can be split off below; the
+	# shipped binaries are stripped again before any package is assembled.
+	CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+		cargo build --release --locked -p uplink-app -p uplink-agent --features uplink-agent/https-checks
+	split_debug_symbols
 fi
 
 log "AppStream metainfo"

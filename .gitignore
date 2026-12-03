@@ -50,3 +50,4 @@ __pycache__/
 # Local-only spikes and root backlog (not part of the repository)
 /spikes/
 /BACKLOG.md
+/debug-symbols/

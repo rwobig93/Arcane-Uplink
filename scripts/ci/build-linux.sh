@@ -29,7 +29,7 @@ if [[ -n "${RELEASE_VERSION:-}" ]]; then
 fi
 
 bundle="target/release/bundle"
-rm -rf "$bundle" "$dist"
+rm -rf "$bundle" "$dist" "$repo_root/debug-symbols"
 mkdir -p "$dist"
 
 # Builds uplink-ui + uplink-agent (https-checks) and packages them per the

@@ -44,5 +44,12 @@ build:linux:
   variables:
     # linuxdeploy (AppImage) is itself an AppImage; no FUSE in the container.
     APPIMAGE_EXTRACT_AND_RUN: "1"
+  # Stripped release binaries ship; their split debug files are for crash
+  # symbolication only and stay out of dist/ (and so out of the release).
+  artifacts:
+    paths:
+      - dist/
+      - debug-symbols/
+    expire_in: 7 days
   script:
     - bash scripts/ci/build-linux.sh dist

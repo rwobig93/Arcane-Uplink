@@ -65,7 +65,34 @@ impl HostLog {
                 env!("CARGO_PKG_VERSION"),
                 std::process::id()
             ));
+            Self::install_panic_hook(log);
         }
+    }
+
+    /// Records every panic (thread, message, location, backtrace) before the
+    /// previous hook runs. Release builds use `panic = "abort"`, so a panic on
+    /// any thread ends the process right after the hook returns and this line
+    /// is the only trace of it in the log file.
+    fn install_panic_hook(log: &'static HostLog) {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string payload");
+            let location = info
+                .location()
+                .map_or_else(|| "unknown location".to_owned(), ToString::to_string);
+            let backtrace = std::backtrace::Backtrace::force_capture();
+            log.write(format_args!(
+                "host: PANIC on thread '{}': {message} at {location}\n{backtrace}",
+                thread.name().unwrap_or("<unnamed>")
+            ));
+            previous(info);
+        }));
     }
 
     /// Where the log lives: the same per-user directory the agent's
@@ -214,6 +241,24 @@ mod tests {
             std::fs::read_to_string(dir.join(FILE_NAME)).expect("read log"),
             "new\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panic_on_a_worker_thread_is_written_to_the_log() {
+        let dir = scratch("panic");
+        let log: &'static HostLog = Box::leak(Box::new(HostLog {
+            sink: Mutex::new(Some(Sink::open(dir.clone()).expect("open sink"))),
+        }));
+        HostLog::install_panic_hook(log);
+        let joined = std::thread::Builder::new()
+            .name("crash-probe".to_owned())
+            .spawn(|| panic!("worker went down"))
+            .expect("spawn")
+            .join();
+        assert!(joined.is_err());
+        let contents = std::fs::read_to_string(dir.join(FILE_NAME)).expect("read log");
+        assert!(contents.contains("PANIC on thread 'crash-probe': worker went down"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

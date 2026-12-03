@@ -1,7 +1,7 @@
 //! Funnels tray and menu callbacks (arbitrary threads) into one channel that an iced
 //! `Subscription` drains on the daemon loop.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::shell::popup::{ScreenPoint, ScreenRect};
 use iced::futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
@@ -105,7 +105,11 @@ impl Bridge {
     }
 
     fn stream() -> impl Stream<Item = BridgeEvent> {
-        let rx = channel().rx.lock().expect("bridge receiver lock").take();
+        let rx = channel()
+            .rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         iced::futures::stream::iter(rx).flatten()
     }
 }
