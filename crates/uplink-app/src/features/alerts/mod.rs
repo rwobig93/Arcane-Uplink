@@ -367,26 +367,7 @@ impl State {
             Message::SaveChannel => self.save_channel(),
             Message::ChannelSaved(result) => self.on_channel_saved(result, ctx),
             Message::SaveChannelSecret => self.save_channel_secret(),
-            Message::ChannelSecretSaved(result) => {
-                if let Some(form) = &mut self.channel_form {
-                    form.secret_saving = false;
-                    form.clear_secret_input();
-                    match result {
-                        Ok(()) => {
-                            form.secret_error = None;
-                            form.refresh_pending = true;
-                            form.apply(ChannelEdit::ReplaceSecret(false));
-                            ctx.toast(ToastOptions::new("Credentials saved").tone(Tone::Success));
-                            return Task::perform(
-                                self.client.clone().channels(),
-                                Message::ChannelsLoaded,
-                            );
-                        }
-                        Err(failure) => form.secret_error = Some(failure),
-                    }
-                }
-                Task::none()
-            }
+            Message::ChannelSecretSaved(result) => self.on_channel_secret_saved(result, ctx),
             Message::TestChannel => {
                 let Some(form) = &mut self.channel_form else {
                     return Task::none();
@@ -604,31 +585,66 @@ impl State {
         let Some(form) = &mut self.channel_form else {
             return Task::none();
         };
+        let was_new = form.is_new();
         form.finish_save(result.clone());
         match result {
             Ok(()) => {
-                let keep_open = form.is_new() && form.tag().has_secret();
-                if keep_open {
-                    form.mark_created();
-                    ctx.toast(
-                        ToastOptions::new(format!(
-                            "Add its {} to finish the setup.",
-                            form.tag().secret_noun()
-                        ))
-                        .title("Channel created")
-                        .tone(Tone::Success),
-                    );
-                } else {
+                let reload = Task::perform(self.client.clone().channels(), Message::ChannelsLoaded);
+                let Some(command) = form.secret_command().filter(|_| was_new) else {
                     self.channel_form = None;
                     ctx.toast(ToastOptions::new("Channel saved").tone(Tone::Success));
-                }
-                Task::perform(self.client.clone().channels(), Message::ChannelsLoaded)
+                    return reload;
+                };
+                // The agent only accepts a secret for a channel that exists, so it follows the
+                // create; the dialog closes once both have succeeded.
+                form.mark_created();
+                form.completing_create = true;
+                form.secret_saving = true;
+                form.secret_error = None;
+                Task::batch([
+                    reload,
+                    Task::perform(
+                        self.client.clone().configure(command),
+                        Message::ChannelSecretSaved,
+                    ),
+                ])
             }
             Err(failure) => {
                 ctx.toast(ToastOptions::error(failure.message()));
                 Task::none()
             }
         }
+    }
+
+    fn on_channel_secret_saved(
+        &mut self,
+        result: Result<(), Failure>,
+        ctx: &mut AppCtx,
+    ) -> Task<Message> {
+        let Some(form) = &mut self.channel_form else {
+            return Task::none();
+        };
+        form.secret_saving = false;
+        form.clear_secret_input();
+        let completing = std::mem::take(&mut form.completing_create);
+        match result {
+            Ok(()) if completing => {
+                self.channel_form = None;
+                ctx.toast(ToastOptions::new("Channel saved").tone(Tone::Success));
+            }
+            Ok(()) => {
+                form.secret_error = None;
+                form.refresh_pending = true;
+                form.apply(ChannelEdit::ReplaceSecret(false));
+                ctx.toast(ToastOptions::new("Credentials saved").tone(Tone::Success));
+            }
+            Err(failure) => {
+                ctx.toast(ToastOptions::error(failure.message()));
+                form.secret_error = Some(failure);
+                return Task::none();
+            }
+        }
+        Task::perform(self.client.clone().channels(), Message::ChannelsLoaded)
     }
 
     fn save_channel_secret(&mut self) -> Task<Message> {
@@ -828,16 +844,44 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_new_channel_stays_open_for_its_secret() {
+    fn a_new_channel_with_a_secret_closes_once_the_secret_is_stored() {
         let (_runtime, mut ctx, mut state) = state();
-        let _ = state.update(Message::AddChannel, &mut ctx);
-        let _ = state.update(
-            Message::Channel(ChannelEdit::Kind(channel_kinds::ChannelKindTag::Webhook)),
-            &mut ctx,
-        );
+        new_webhook_form(&mut state, &mut ctx);
+        let _ = state.update(Message::SaveChannel, &mut ctx);
         let _ = state.update(Message::ChannelSaved(Ok(())), &mut ctx);
+        let form = state
+            .channel_form
+            .as_ref()
+            .expect("open until the secret is stored");
+        assert!(!form.is_new());
+        assert!(form.secret_saving);
+        let _ = state.update(Message::ChannelSecretSaved(Ok(())), &mut ctx);
+        assert!(state.channel_form.is_none());
+    }
+
+    #[test]
+    fn a_failed_secret_keeps_the_created_channel_open_in_edit_mode() {
+        let (_runtime, mut ctx, mut state) = state();
+        new_webhook_form(&mut state, &mut ctx);
+        let _ = state.update(Message::SaveChannel, &mut ctx);
+        let _ = state.update(Message::ChannelSaved(Ok(())), &mut ctx);
+        let _ = state.update(Message::ChannelSecretSaved(Err(Failure::Denied)), &mut ctx);
         let form = state.channel_form.as_ref().expect("form stays open");
         assert!(!form.is_new());
+        assert!(!form.secret_saving);
+        assert_eq!(form.secret_error, Some(Failure::Denied));
+    }
+
+    fn new_webhook_form(state: &mut State, ctx: &mut AppCtx) {
+        let _ = state.update(Message::AddChannel, ctx);
+        let _ = state.update(
+            Message::Channel(ChannelEdit::Kind(channel_kinds::ChannelKindTag::Webhook)),
+            ctx,
+        );
+        let _ = state.update(
+            Message::Channel(ChannelEdit::SecretInput("https://example.com/hook".into())),
+            ctx,
+        );
     }
 
     #[test]

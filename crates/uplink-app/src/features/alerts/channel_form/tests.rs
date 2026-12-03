@@ -205,3 +205,28 @@ fn only_a_new_channel_can_change_kind() {
     assert_eq!(fresh.tag(), ChannelKindTag::Slack);
     assert!(fresh.is_new());
 }
+
+#[test]
+fn a_new_address_channel_cannot_save_without_its_address() {
+    for tag in [
+        ChannelKindTag::Webhook,
+        ChannelKindTag::Discord,
+        ChannelKindTag::Slack,
+    ] {
+        let mut form = ChannelForm::blank();
+        form.apply(ChannelEdit::Kind(tag));
+        assert!(!form.can_save());
+        form.apply(ChannelEdit::SecretInput("https://example.com/hook".into()));
+        assert!(form.can_save());
+    }
+}
+
+#[test]
+fn optional_credentials_and_existing_channels_save_without_a_secret() {
+    for tag in [ChannelKindTag::Ntfy, ChannelKindTag::Gotify] {
+        let mut form = ChannelForm::blank();
+        form.apply(ChannelEdit::Kind(tag));
+        assert!(form.can_save());
+    }
+    assert!(ChannelForm::edit(&webhook(true)).can_save());
+}

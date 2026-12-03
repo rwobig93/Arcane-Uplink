@@ -9,7 +9,7 @@ use super::super::client::Failure;
 use super::super::rule_kinds::Choice;
 use super::PORT_INVALID;
 use super::{ChannelEdit, ChannelForm};
-use crate::kit::form::{action_button, error_text, field, input, muted_text, small_button, switch};
+use crate::kit::form::{action_button, error_text, field, input, small_button, switch};
 use crate::theme::{ButtonKind, Palette};
 
 impl ChannelForm {
@@ -202,13 +202,11 @@ impl ChannelForm {
     ) -> Element<'a, super::super::Message> {
         let label = self.tag().secret_label();
         let control: Element<'a, super::super::Message> = if self.is_new {
-            muted_text(
-                p,
-                format!(
-                    "Save the channel first, then add its {}.",
-                    self.tag().secret_noun()
-                ),
-            )
+            input(p, label, &self.secret_input, move |v| {
+                wrap(ChannelEdit::SecretInput(v))
+            })
+            .secure(true)
+            .into()
         } else if !self.replacing_secret {
             row![
                 text(format!(

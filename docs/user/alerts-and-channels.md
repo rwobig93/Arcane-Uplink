@@ -60,7 +60,7 @@ A channel is a destination. Types:
 | Gotify | A Gotify server | Server address, access token |
 | Webhook | Any web address, as an HTTP request | Webhook address |
 
-Each channel has a name and a "Channel is on" switch. Save the channel first, then add its password, access token or webhook address; the list shows whether the credential is Saved or Missing. Credentials can be replaced but are never shown again, not even to you. They are kept by the service: in the Windows Credential Manager on Windows and in a file only the service can read on Linux.
+Each channel has a name and a "Channel is on" switch. Enter the password, access token or webhook address in the same dialog; Discord, Slack and webhook channels need it before they can be saved. If storing it fails, the channel is still created and the dialog stays open so you can try the credential again. The list shows whether the credential is Saved or Missing. Credentials can be replaced but are never shown again, not even to you. They are kept by the service: in the Windows Credential Manager on Windows and in a file only the service can read on Linux.
 
 Email, Discord, Slack, ntfy, Gotify and webhook channels send from the service. If the service has no system certificate store (a Linux system without `ca-certificates`), those channels report an error asking you to install the `ca-certificates` package and restart the service. Other features keep running.
 

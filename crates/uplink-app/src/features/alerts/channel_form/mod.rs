@@ -3,7 +3,8 @@
 //! Secrets and the fields the agent withholds at Read tier (ntfy topic, server URLs, SMTP
 //! username) are write-only. They start blank, are never filled from what the agent returned,
 //! and are only sent when the user deliberately replaces them; an untouched field is kept by its
-//! `*_set` flag on save, and a secret travels only through its own save action.
+//! `*_set` flag on save. A secret travels as its own command: right after a new channel is created,
+//! or through its own save action for an existing one.
 
 /// Shown when the mail server port is outside 1-65535.
 pub const PORT_INVALID: &str = "Port must be a number from 1 to 65535.";
@@ -53,6 +54,9 @@ pub struct ChannelForm {
     secret_input: String,
     replacing_secret: bool,
     pub secret_saving: bool,
+    /// The create step succeeded and the typed secret is being stored; the dialog closes once it
+    /// is.
+    pub completing_create: bool,
     pub testing: bool,
     pub secret_error: Option<Failure>,
     /// The next channel list should refresh the stored-field display from the agent.
@@ -107,6 +111,7 @@ impl ChannelForm {
             secret_input: String::new(),
             replacing_secret: is_new,
             secret_saving: false,
+            completing_create: false,
             testing: false,
             secret_error: None,
             refresh_pending: false,
@@ -173,8 +178,21 @@ impl ChannelForm {
             .is_ok_and(|port| port != 0)
     }
 
+    /// Whether a new channel of this kind is unusable without its secret: the secret is the
+    /// destination address.
+    fn secret_required(&self) -> bool {
+        self.is_new
+            && matches!(
+                self.tag(),
+                ChannelKindTag::Webhook | ChannelKindTag::Discord | ChannelKindTag::Slack
+            )
+    }
+
     pub fn can_save(&self) -> bool {
-        !self.is_saving() && (self.tag() != ChannelKindTag::Smtp || self.port_is_valid())
+        !self.is_saving()
+            && !self.secret_saving
+            && (self.tag() != ChannelKindTag::Smtp || self.port_is_valid())
+            && (!self.secret_required() || !self.secret_input.is_empty())
     }
 
     /// The configuration to save. Fields kept by their `*_set` flag carry no value; the agent
