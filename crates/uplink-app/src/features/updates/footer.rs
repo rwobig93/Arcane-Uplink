@@ -58,6 +58,25 @@ impl FooterState {
     }
 }
 
+/// Plain wording for an install failure. The agent's reason is raw error text and is already
+/// in the service log, so it is mapped to a known cause instead of being shown.
+pub fn plain_failure(reason: &str) -> &'static str {
+    let reason = reason.to_ascii_lowercase();
+    if ["sha256", "signature", "checksum", "verif"]
+        .iter()
+        .any(|k| reason.contains(k))
+    {
+        "The download did not pass verification."
+    } else if ["download", "network", "connect", "timed out", "dns"]
+        .iter()
+        .any(|k| reason.contains(k))
+    {
+        "The download did not finish."
+    } else {
+        "The service could not install the update."
+    }
+}
+
 pub fn view<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
     let footer = state.footer_state();
@@ -103,9 +122,12 @@ pub fn view<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         FooterState::Failed { version, reason } => {
             if !collapsed {
                 body = body.push(
-                    text(format!("Update to v{version} failed. {reason} Try again."))
-                        .size(11)
-                        .color(p.danger),
+                    text(format!(
+                        "Update to v{version} failed. {} Try again.",
+                        plain_failure(reason)
+                    ))
+                    .size(11)
+                    .color(p.danger),
                 );
             }
             let retry = focus_button(
@@ -172,6 +194,22 @@ mod tests {
             }
         );
         assert_eq!(footer.label().as_deref(), Some("Update to v1.1.0"));
+    }
+
+    #[test]
+    fn failure_reasons_are_mapped_to_plain_wording() {
+        assert_eq!(
+            plain_failure("sha256 mismatch for pkg"),
+            "The download did not pass verification."
+        );
+        assert_eq!(
+            plain_failure("download error: connection reset"),
+            "The download did not finish."
+        );
+        assert_eq!(
+            plain_failure("helper exited with code 3"),
+            "The service could not install the update."
+        );
     }
 
     #[test]

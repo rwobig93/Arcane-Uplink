@@ -20,11 +20,9 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .filter(|_| state.status.is_none())
     {
         return Panel::new(
-            text(format!(
-                "Connect to the Arcane Uplink service to view or change update settings ({reason})."
-            ))
-            .size(13)
-            .color(p.text_secondary),
+            text(unavailable_text(reason))
+                .size(13)
+                .color(p.text_secondary),
         )
         .title("Updates")
         .view(p);
@@ -75,6 +73,10 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     body = body.push(release_block(state, ctx));
     body = body.push(form(state, ctx));
     Panel::new(body).title("Updates").view(p)
+}
+
+fn unavailable_text(reason: &str) -> String {
+    format!("Update settings are unavailable. {reason}")
 }
 
 /// The newer release, with its notes and the install or release-page action.
@@ -143,7 +145,10 @@ fn release_block<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     }
     block = block.push(actions);
     if let FooterState::Failed { reason, .. } = &footer {
-        block = block.push(failure_line(reason, p));
+        block = block.push(failure_line(
+            &format!("{} Try again.", super::footer::plain_failure(reason)),
+            p,
+        ));
     }
     if let Some(error) = &state.install_error {
         block = block.push(failure_line(error, p));
@@ -276,4 +281,19 @@ fn failure_line<'a>(message: &str, p: crate::theme::Palette) -> Element<'a, Mess
     .spacing(8)
     .align_y(Alignment::Center)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_text_has_no_brackets() {
+        let text = unavailable_text(crate::copy::NOT_CONNECTED);
+        assert_eq!(
+            text,
+            "Update settings are unavailable. Not connected to the Arcane Uplink service. Start it and try again."
+        );
+        assert!(!text.contains('('));
+    }
 }
