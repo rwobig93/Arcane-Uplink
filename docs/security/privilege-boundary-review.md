@@ -33,7 +33,7 @@ agent-side findings are unaffected.
 | B10 | Release package -> code the agent runs as SYSTEM / root | whoever can publish a release | sha256 + minisign against the embedded key `packaging/updater/updater.pub` (`updates/verify.rs`), signed file name must name the expected asset | added 2026-09-21, see "In-app updates" |
 | B11 | Windows: verified package -> SYSTEM-launched NSIS installer -> relaunched UI per session | any interactive user (may request the install, item 12-7) | SYSTEM/Administrators-only staging dir, locked handle + re-hash before launch, UI relaunch only as the recorded session's own user (`updates/install_windows.rs`, `updates/relaunch_windows.rs`) | added 2026-09-21, see "In-app updates" |
 | B12 | Linux: agent account -> root update helper | the `arcane-uplink` service account | polkit rule scoped to start of one unit, helper re-verifies everything it installs (`updates/install_linux.rs`, `dist/linux/50-arcane-uplink.rules`) | added 2026-09-21; fails closed on Ubuntu 22.04, see "In-app updates" |
-| B13 | Windows: unelevated app -> elevated consent helper (`uplink-agent elevated-consent`) | any process running as the interactive user | a fixed allow-list, the sha256 of the approved request pinned on the elevated child's command line, a 120 s freshness window, an elevation self-check and a name-shape check on the `--request` argument, all inside the elevated process (`crates/uplink-agent/src/consent/`) | added 2026-09-26, item 19-8; inert since 2026-09-28 (item 20-13: empty allow-list, performs nothing), removal in `BACKLOG.md`; see "In-the-moment elevation consent" |
+| B13 | Windows: unelevated app -> elevated consent helper (`uplink-agent elevated-consent`) | any process running as the interactive user | a fixed allow-list, the sha256 of the approved request pinned on the elevated child's command line, a 120 s freshness window, an elevation self-check and a name-shape check on the `--request` argument, all inside the elevated process (`crates/uplink-agent/src/consent/`) | added 2026-09-26, item 19-8; inert since 2026-09-28 (item 20-13: empty allow-list, performs nothing), removal planned; see "In-the-moment elevation consent" |
 
 ## Findings
 
@@ -759,7 +759,7 @@ every part of it. Code: `crates/uplink-agent/src/consent/`, `ui/src-tauri/src/el
 `ui/src/app/ipc/{elevation.ts,useInlineElevation.ts}`.
 
 **Status: the app side was deleted with the Tauri host (2026-12-01).** Nothing launches the helper
-any more; the agent half remains inert and is a `BACKLOG.md` removal item. The `ui/src-tauri` and
+any more; the agent half remains inert and is planned for removal. The `ui/src-tauri` and
 `ui/src/app` pointers in this section describe the code as it was reviewed.
 
 **Status: inert since 2026-09-28 (item 20-13).** The helper's only use was reachability
@@ -772,7 +772,7 @@ frontend half is gone: `useInlineElevation.ts` is deleted, `elevation.ts` keeps 
 `elevationGuidance()` (the relaunch-as-administrator copy still shown for a `Privileged` refusal),
 and the reachability form no longer offers "Approve with Windows and save". The helper, the app-side
 command and this section's mechanism are kept rather than deleted inside a security-boundary change;
-removing them is an open `BACKLOG.md` item. The rest of this section describes the mechanism as
+removing them is planned. The rest of this section describes the mechanism as
 built and is historical where it names the one-row allow-list.
 
 ### What did not change

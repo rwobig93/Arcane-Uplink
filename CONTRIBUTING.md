@@ -214,7 +214,7 @@ Text that users read follows [docs/development/ui-text-style.md](docs/developmen
   installed toolchain).
 - Desktop UI: iced 0.14 (`crates/uplink-app`), wgpu renderer with a tiny-skia
   software fallback. iced 0.14 has no screen reader support and its buttons
-  are not Tab-focusable (see `BACKLOG.md`).
+  are not Tab-focusable.
 - `cargo-deny` for dependency licence and advisory checking (`deny.toml`);
   `cargo xtask notices` generates `THIRD_PARTY_NOTICES` from the same
   dependency graph.

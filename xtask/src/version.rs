@@ -536,7 +536,7 @@ impl WorkspaceFiles<'_> {
     /// `version.workspace = true` (the set [`stamp_cargo_lock`] updates).
     /// Read from root `Cargo.toml`'s `members` list rather than hardcoded,
     /// so this stays correct if a member is ever added/removed. Globs
-    /// (`spikes/*`) and members whose manifest can't be read are skipped -
+    /// (`foo/*`) and members whose manifest can't be read are skipped -
     /// none of today's members are globs, but `exclude` proves the syntax
     /// exists.
     fn member_package_names(&self) -> Result<BTreeSet<String>> {
