@@ -165,7 +165,12 @@ impl State {
                     .update(m, ctx, &self.client)
                     .map(Message::Network);
             }
-            Message::Agent(m) => return self.agent.update(m, &self.client).map(Message::Agent),
+            Message::Agent(m) => {
+                return self
+                    .agent
+                    .update(m, &self.client, ctx)
+                    .map(Message::Agent);
+            }
             Message::LocalApi(m) => {
                 return self
                     .local_api

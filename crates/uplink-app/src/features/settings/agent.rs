@@ -9,8 +9,8 @@ use super::client::{Failure, SettingsClient};
 use super::form::{action, choices, field, hint, panel, Save};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::status_glyph::StatusGlyph;
-use crate::shell::ctx::ViewCtx;
-use crate::shell::degraded::{DegradedReason, Platform};
+use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::degraded::{DegradedReason, GuidanceBlocks, GuidanceMessage, Platform};
 use crate::theme::ButtonKind;
 
 #[derive(Debug, Clone)]
@@ -18,12 +18,14 @@ pub enum Message {
     Level(LogLevel),
     Apply,
     Applied(Result<(), Failure>),
+    Command(GuidanceMessage),
 }
 
 #[derive(Debug)]
 pub struct State {
     level: LogLevel,
     save: Save,
+    guidance: GuidanceBlocks,
 }
 
 impl Default for State {
@@ -31,6 +33,7 @@ impl Default for State {
         Self {
             level: LogLevel::Info,
             save: Save::Idle,
+            guidance: GuidanceBlocks::for_platform(Platform::current()),
         }
     }
 }
@@ -54,7 +57,12 @@ pub fn health_label(health: &CollectorHealth) -> String {
 }
 
 impl State {
-    pub fn update(&mut self, message: Message, client: &SettingsClient) -> Task<Message> {
+    pub fn update(
+        &mut self,
+        message: Message,
+        client: &SettingsClient,
+        ctx: &mut AppCtx,
+    ) -> Task<Message> {
         match message {
             Message::Level(level) => {
                 self.level = level;
@@ -68,6 +76,9 @@ impl State {
                 return Task::perform(client.clone().set_log_level(self.level), Message::Applied);
             }
             Message::Applied(result) => self.save.finish(&result),
+            Message::Command(message) => {
+                return self.guidance.update(message, ctx).map(Message::Command);
+            }
         }
         Task::none()
     }
@@ -75,21 +86,24 @@ impl State {
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
         if ctx.degraded.degraded {
-            let (title, detail) = match ctx.degraded.reason {
-                Some(DegradedReason::Connecting) => (
-                    "Connecting to the Arcane Uplink service...",
-                    "Service status and some settings appear once connected.".to_owned(),
-                ),
-                _ => (
-                    "Not connected to the service",
-                    Platform::current().agent_install_guidance().to_owned(),
-                ),
+            let heading = |title| text(title).size(14).color(p.text);
+            let body: Element<'a, Message> = match ctx.degraded.reason {
+                Some(DegradedReason::Connecting) => column![
+                    heading("Connecting to the Arcane Uplink service..."),
+                    hint("Service status and some settings appear once connected.", p),
+                ]
+                .spacing(6)
+                .into(),
+                _ => column![
+                    heading("Not connected to the service"),
+                    self.guidance
+                        .view(p.text_secondary, p)
+                        .map(Message::Command),
+                ]
+                .spacing(6)
+                .into(),
             };
-            return panel(
-                "Service",
-                column![text(title).size(14).color(p.text), hint(detail, p)].spacing(6),
-                p,
-            );
+            return panel("Service", body, p);
         }
 
         let mut body = column![].spacing(12);
@@ -202,10 +216,10 @@ mod tests {
             ..State::default()
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ctx = crate::shell::ctx::AppCtx::detached(runtime.handle().clone());
+        let mut ctx = crate::shell::ctx::AppCtx::detached(runtime.handle().clone());
         let _guard = runtime.enter();
         let client = SettingsClient::new(ctx.host.clone());
-        let _ = state.update(Message::Level(LogLevel::Debug), &client);
+        let _ = state.update(Message::Level(LogLevel::Debug), &client, &mut ctx);
         assert_eq!(state.level, LogLevel::Debug);
         assert_eq!(state.save, Save::Idle);
     }
@@ -214,10 +228,10 @@ mod tests {
     fn a_denied_apply_shows_the_permission_text() {
         let mut state = State::default();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ctx = crate::shell::ctx::AppCtx::detached(runtime.handle().clone());
+        let mut ctx = crate::shell::ctx::AppCtx::detached(runtime.handle().clone());
         let _guard = runtime.enter();
         let client = SettingsClient::new(ctx.host.clone());
-        let _ = state.update(Message::Applied(Err(Failure::Denied)), &client);
+        let _ = state.update(Message::Applied(Err(Failure::Denied)), &client, &mut ctx);
         let Save::Failed(message) = &state.save else {
             panic!("expected a failure");
         };

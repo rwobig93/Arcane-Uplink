@@ -15,7 +15,7 @@ use uplink_host::update_exit::UpdateExit;
 use super::bridge::{HostBridge, ReceiverSlot};
 use super::chrome;
 use super::ctx::{AppCtx, ViewCtx};
-use super::degraded::{self, Platform};
+use super::degraded::{self, GuidanceBlocks, GuidanceMessage, Platform};
 use super::features::Features;
 use super::popup::{PopupEnv, PopupHost, PopupMessage};
 use super::sidebar::{self, SidebarState};
@@ -27,7 +27,7 @@ use crate::features::{FeatureMessage, Route};
 use crate::kit::badge::Tone;
 use crate::kit::toast::{ToastMessage, ToastOptions};
 use crate::motion::frames;
-use crate::platform::{icon, notifications, renderer, single_instance, tray};
+use crate::platform::{display_server, icon, notifications, renderer, single_instance, tray};
 use crate::theme::fonts;
 use crate::theme::glass::{GlassEvent, GlassPlatform, GlassState, SurfaceAlphaProbe};
 use crate::widgets;
@@ -75,6 +75,8 @@ pub enum Message {
     FocusMove(bool),
     /// Show or hide the "How to fix this" dialog of the limited-mode banner.
     Guidance(bool),
+    /// A command block action inside the "How to fix this" dialog.
+    GuidanceBlock(GuidanceMessage),
 }
 
 /// Maps an unhandled Tab / Shift+Tab press to a focus move. A widget that already used the key
@@ -122,6 +124,7 @@ pub struct App {
     glass: GlassState,
     popup: PopupHost,
     guidance_open: bool,
+    guidance: GuidanceBlocks,
 }
 
 /// Starts the host, builds the shell and runs the iced daemon until exit.
@@ -132,6 +135,7 @@ pub fn run() -> iced::Result {
     crate::platform::frame_probe::start();
 
     let config = ConfigHandle::load();
+    display_server::apply_before_boot(&config.get());
     renderer::apply_before_boot(&config.get());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -254,6 +258,7 @@ impl App {
             glass,
             popup: PopupHost::new(),
             guidance_open: false,
+            guidance: GuidanceBlocks::for_platform(Platform::current()),
         };
         (
             app,
@@ -400,6 +405,10 @@ impl App {
                 self.guidance_open = open;
                 Task::none()
             }
+            Message::GuidanceBlock(message) => self
+                .guidance
+                .update(message, &mut self.ctx)
+                .map(Message::GuidanceBlock),
             Message::FocusMove(backwards) => {
                 let moved = if backwards {
                     iced::widget::operation::focus_previous()
@@ -598,7 +607,8 @@ impl App {
         let layered: Element<'_, Message> = if self.guidance_open && ctx.degraded.degraded {
             degraded::guidance_modal(
                 layered.into(),
-                Platform::current(),
+                &self.guidance,
+                Message::GuidanceBlock,
                 Message::Guidance(false),
                 p,
             )

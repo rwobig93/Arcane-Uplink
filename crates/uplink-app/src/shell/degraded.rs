@@ -1,11 +1,13 @@
 //! Degraded-mode derivation and the banner shown above every route while no agent is connected.
 
 use iced::widget::{column, container, row, space, text};
-use iced::{Alignment, Background, Border, Element, Length, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Length, Task, Theme};
 use uplink_proto::client::ConnectionStatus;
 
+use super::ctx::AppCtx;
 use super::Message;
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::command_block::{self, CommandBlock};
 use crate::kit::focus_button::focus_button;
 use crate::kit::modal::Modal;
 use crate::theme::color::with_alpha;
@@ -68,34 +70,99 @@ impl Platform {
     }
 
     /// OS-specific steps to start the Arcane Uplink service.
-    pub fn agent_install_guidance(self) -> &'static str {
+    pub fn agent_install_guidance(self) -> Guidance {
         match self {
-            Self::Windows => {
-                "Open the Start menu, search for Services, find \"Arcane Uplink Agent\" and \
-                 choose Start. Or open PowerShell as administrator and run \
-                 `Start-Service ArcaneUplinkAgent`. If the service is not listed, install \
-                 Arcane Uplink again and keep the service option selected."
-            }
-            Self::Linux => {
-                "Open a terminal and run `sudo systemctl enable --now arcane-uplink-agent`. If \
-                 the system says the service does not exist, install the Arcane Uplink package \
-                 again."
-            }
-            Self::MacOs | Self::Unknown => {
-                "Install and start the Arcane Uplink service for your system, then reopen \
-                 Arcane Uplink."
-            }
+            Self::Windows => Guidance {
+                prose: "Open the Start menu, search for Services, find \"Arcane Uplink Agent\" \
+                        and choose Start. Or open PowerShell as administrator and run the \
+                        command below. If the service is not listed, install Arcane Uplink again \
+                        and keep the service option selected.",
+                commands: &["Start-Service ArcaneUplinkAgent"],
+            },
+            Self::Linux => Guidance {
+                prose: "Open a terminal and run the command below. If the system says the \
+                        service does not exist, install the Arcane Uplink package again.",
+                commands: &["sudo systemctl enable --now arcane-uplink-agent"],
+            },
+            Self::MacOs | Self::Unknown => Guidance {
+                prose: "Install and start the Arcane Uplink service for your system, then \
+                        reopen Arcane Uplink.",
+                commands: &[],
+            },
         }
+    }
+}
+
+/// Steps to fix a missing service: a paragraph, then commands to run in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Guidance {
+    pub prose: &'static str,
+    /// One selectable block per command.
+    pub commands: &'static [&'static str],
+}
+
+/// A command block message tagged with the block's position in [`GuidanceBlocks`].
+pub type GuidanceMessage = (usize, command_block::Message);
+
+/// Copy-ready command blocks for one [`Guidance`].
+#[derive(Debug)]
+pub struct GuidanceBlocks {
+    guidance: Guidance,
+    blocks: Vec<CommandBlock>,
+}
+
+impl GuidanceBlocks {
+    pub fn new(guidance: Guidance) -> Self {
+        Self {
+            guidance,
+            blocks: guidance
+                .commands
+                .iter()
+                .map(|command| CommandBlock::new(command))
+                .collect(),
+        }
+    }
+
+    pub fn for_platform(platform: Platform) -> Self {
+        Self::new(platform.agent_install_guidance())
+    }
+
+    /// Writes a copied command to the clipboard and confirms it with a toast.
+    pub fn update(
+        &mut self,
+        (index, message): GuidanceMessage,
+        ctx: &mut AppCtx,
+    ) -> Task<GuidanceMessage> {
+        let Some(copied) = self
+            .blocks
+            .get_mut(index)
+            .and_then(|block| block.update(message))
+        else {
+            return Task::none();
+        };
+        ctx.toast(copied.toast());
+        copied.write()
+    }
+
+    /// The prose in `prose_color`, then one block per command.
+    pub fn view<'a>(&'a self, prose_color: Color, p: Palette) -> Element<'a, GuidanceMessage> {
+        let mut body = column![text(self.guidance.prose).size(13).color(prose_color)].spacing(8);
+        for (index, block) in self.blocks.iter().enumerate() {
+            body = body.push(block.view(p).map(move |message| (index, message)));
+        }
+        body.into()
     }
 }
 
 /// Title of the dialog that explains how to start the service.
 pub const GUIDANCE_TITLE: &str = "How to fix this";
 
-/// Dialog over `base` with the steps for `platform`; `close` is sent when it is dismissed.
+/// Dialog over `base` with the steps in `blocks`; `close` is sent when it is dismissed and
+/// `on_block` wraps the command block messages.
 pub fn guidance_modal<'a>(
     base: Element<'a, Message>,
-    platform: Platform,
+    blocks: &'a GuidanceBlocks,
+    on_block: fn(GuidanceMessage) -> Message,
     close: Message,
     p: Palette,
 ) -> Element<'a, Message> {
@@ -103,9 +170,7 @@ pub fn guidance_modal<'a>(
         text("The Arcane Uplink service is not running, so the app shows limited data.")
             .size(13)
             .color(p.text),
-        text(platform.agent_install_guidance())
-            .size(13)
-            .color(p.text_secondary),
+        blocks.view(p.text_secondary, p).map(on_block),
     ]
     .spacing(10);
     let footer = row![
@@ -268,13 +333,34 @@ mod tests {
     }
 
     #[test]
-    fn guidance_names_the_service_and_command_per_os() {
+    fn guidance_splits_prose_and_commands_per_os() {
         let windows = Platform::Windows.agent_install_guidance();
-        assert!(windows.contains("Arcane Uplink Agent"));
-        assert!(windows.contains("Start-Service ArcaneUplinkAgent"));
+        assert!(windows.prose.contains("Arcane Uplink Agent"));
+        assert_eq!(windows.commands, ["Start-Service ArcaneUplinkAgent"]);
         let linux = Platform::Linux.agent_install_guidance();
-        assert!(linux.contains("sudo systemctl enable --now arcane-uplink-agent"));
-        assert!(!Platform::Unknown.agent_install_guidance().is_empty());
+        assert_eq!(
+            linux.commands,
+            ["sudo systemctl enable --now arcane-uplink-agent"]
+        );
+        for guidance in [windows, linux] {
+            assert!(!guidance.prose.contains('`'));
+        }
+        let unknown = Platform::Unknown.agent_install_guidance();
+        assert!(!unknown.prose.is_empty());
+        assert!(unknown.commands.is_empty());
+    }
+
+    #[test]
+    fn one_block_is_built_per_command() {
+        let blocks = GuidanceBlocks::for_platform(Platform::Linux);
+        assert_eq!(blocks.blocks.len(), 1);
+        assert_eq!(
+            blocks.blocks[0].command(),
+            "sudo systemctl enable --now arcane-uplink-agent"
+        );
+        assert!(GuidanceBlocks::for_platform(Platform::MacOs)
+            .blocks
+            .is_empty());
     }
 
     #[test]
@@ -285,7 +371,8 @@ mod tests {
             Platform::MacOs,
             Platform::Unknown,
         ] {
-            let text = platform.agent_install_guidance().to_lowercase();
+            let guidance = platform.agent_install_guidance();
+            let text = format!("{} {}", guidance.prose, guidance.commands.join(" ")).to_lowercase();
             for word in ["polkit", "crates/", "unprivileged", "degraded"] {
                 assert!(!text.contains(word), "{word}");
             }
