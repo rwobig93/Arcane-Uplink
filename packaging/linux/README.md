@@ -177,7 +177,7 @@ One contract, implemented per format with that format's own idiom:
 
 | event | expected | deb | rpm |
 | --- | --- | --- | --- |
-| fresh install | enabled, **not** started - admins control the first start | `postinst configure` enables only | `%post` enables only |
+| fresh install | enabled and started when systemd is running (`/run/systemd/system`); the installing account is added to the `arcane-uplink` group | `postinst configure` runs `systemctl enable` + `start`, then adds the user | `%post` (`$1 = 1`) runs `systemctl enable` + `start`, then adds the user |
 | upgrade, was running | running, on the new files | `prerm` does **not** stop on `upgrade`; `postinst configure` runs `systemctl try-restart` | old `%preun` does **not** stop when `$1 >= 1`; old `%postun` runs `daemon-reload` + `try-restart` when `$1 >= 1` |
 | upgrade, admin had stopped it | still stopped | `try-restart` is a no-op on an inactive unit | same |
 | remove | stopped and disabled | `prerm remove` | `%preun` when `$1 = 0` |
@@ -197,8 +197,18 @@ real dpkg/rpm (see `scriptlet-upgrade-test.sh`):
 
 `try-restart` (rather than `restart`) is the primitive in both, because it
 is the one verb that means "only if it was running" - `dh_installsystemd`'s
-generated `start`-on-install/`restart`-on-upgrade split would start the unit
-on a fresh install, which this package deliberately must not do.
+generated `start`-on-install/`restart`-on-upgrade split could restart a unit
+the admin had stopped; here the fresh-install `start` is explicit and an
+upgrade never starts or enables the unit (running stays running, stopped or
+disabled stays so).
+
+The installing account comes from `SUDO_USER`, else `PKEXEC_UID` mapped to a
+name via `getent passwd` / `id -nu`; root is never added and nothing happens
+when no user is identified. Both scripts print what was done. Group
+membership applies to new login sessions only, so until the user signs in
+again `sg arcane-uplink -c uplink-ui` starts the UI with the group applied.
+The deb logic lives in `agent/scripts/common.sh`; the rpm `%post` mirrors it
+because rpm scriptlets cannot source shipped files.
 
 `scriptlet-upgrade-test.sh` proves all four rows above against real dpkg and
 real rpm without needing any package build output: it assembles throwaway
@@ -230,8 +240,8 @@ packaging/linux/cross-version-upgrade.sh         # both; optional second argumen
 
 `build` works on a throwaway export of HEAD (`ARCANE_SOURCE=worktree` for uncommitted changes) in the `ui-build`
 image and stamps B with `cargo xtask version write`, so the repo is never
-modified (two release builds, long). `test` asserts: install does not start
-the unit, the agent reaches `READY=1`, the upgrade restarts it onto the new
+modified (two release builds, long). `test` asserts: a fresh install enables and
+starts the unit on its own (no manual start), the agent reaches `READY=1`, the upgrade restarts it onto the new
 binary (new MainPID, `/proc/<pid>/exe` is B's agent; the agent has no
 `--version`), the data directory survives, and an admin-disabled unit stays
 disabled. A built set can also be fed to `test-matrix.sh --bundle-dir <dir>`.
