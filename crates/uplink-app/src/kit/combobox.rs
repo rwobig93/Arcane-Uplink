@@ -12,9 +12,10 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::text::Renderer as TextRenderer;
 use iced::advanced::widget::{tree, Operation, Tree};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Shell, Widget};
-use iced::widget::{button, column, combo_box, text as text_widget, text_input};
+use iced::widget::{column, combo_box, text as text_widget, text_input};
 use iced::{keyboard, Element, Event, Length, Rectangle, Size, Vector};
 
+use crate::kit::focus_button::focus_button;
 use crate::theme::{ButtonKind, Palette};
 
 fn is_tab_press(event: &Event) -> bool {
@@ -309,7 +310,7 @@ impl<'a, T: Display + Clone + PartialEq + 'static> Combobox<'a, T> {
         if self.state.offers_custom_value() {
             let text = self.state.query.trim().to_owned();
             body = body.push(
-                button(text_widget(format!("Use \"{text}\" as typed")).size(12))
+                focus_button(p, text_widget(format!("Use \"{text}\" as typed")).size(12))
                     .padding([3, 10])
                     .style(p.button(ButtonKind::Ghost))
                     .on_press(ComboboxMessage::Custom(text)),

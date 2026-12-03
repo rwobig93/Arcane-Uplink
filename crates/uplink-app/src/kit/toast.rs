@@ -11,6 +11,7 @@ use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Subscription, Theme};
 
 use super::badge::Tone;
+use super::focus_button::focus_button;
 use crate::motion::{frames, Animate, Animated, Easing, MotionClock, MotionDuration};
 use crate::theme::color::with_alpha;
 use crate::theme::style::glow_shadow;
@@ -258,25 +259,29 @@ fn toast_view(entry: &Entry, p: Palette, t: f32) -> Element<'_, ToastMessage> {
             .color(fade(p.text_secondary, t)),
     );
 
-    let dismiss = button(text("\u{00d7}").size(16).color(fade(p.text_secondary, t)))
-        .padding([0, 6])
-        .on_press(ToastMessage::Dismiss(entry.id))
-        .style(move |_: &Theme, status| button::Style {
-            background: Some(Background::Color(with_alpha(
-                p.accent,
-                if status == button::Status::Hovered {
-                    0.15 * t
-                } else {
-                    0.0
-                },
-            ))),
-            text_color: p.text_secondary,
-            border: Border {
-                radius: 6.0.into(),
-                ..Default::default()
+    let dismiss = focus_button(
+        p,
+        text("\u{00d7}").size(16).color(fade(p.text_secondary, t)),
+    )
+    .padding([0, 6])
+    .ring_radius(6.0)
+    .on_press(ToastMessage::Dismiss(entry.id))
+    .style(move |_: &Theme, status| button::Style {
+        background: Some(Background::Color(with_alpha(
+            p.accent,
+            if status == button::Status::Hovered {
+                0.15 * t
+            } else {
+                0.0
             },
+        ))),
+        text_color: p.text_secondary,
+        border: Border {
+            radius: 6.0.into(),
             ..Default::default()
-        });
+        },
+        ..Default::default()
+    });
 
     let card = container(
         row![

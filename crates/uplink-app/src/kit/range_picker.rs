@@ -1,10 +1,11 @@
 //! Shared history time-range presets and the segmented picker that selects them.
 
-use iced::widget::{button, text, Row};
+use iced::widget::{text, Row};
 use iced::Element;
 use uplink_proto::query::{TimeRange, UnixMs};
 
 use crate::kit::chart::PointCountOptions;
+use crate::kit::focus_button::focus_button;
 use crate::theme::{ButtonKind, Palette};
 
 const SECOND: i64 = 1_000;
@@ -143,7 +144,7 @@ impl<'a, M: Clone + 'a> RangePicker<'a, M> {
             } else {
                 ButtonKind::Ghost
             };
-            button(text(preset.label()).size(12))
+            focus_button(self.palette, text(preset.label()).size(12))
                 .padding([3, 10])
                 .style(self.palette.button(kind))
                 .on_press((self.on_select)(preset))

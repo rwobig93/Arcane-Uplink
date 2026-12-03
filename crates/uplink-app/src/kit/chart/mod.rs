@@ -22,7 +22,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iced::widget::{button, container, row, text, Row};
+use iced::widget::{container, row, text, Row};
 use iced::{Alignment, Element};
 use uplink_proto::query::TimeRange;
 
@@ -39,6 +39,7 @@ pub(crate) use style::mix;
 
 use self::easing::EasedSeries;
 use self::program::{GridKey, SeriesKey};
+use crate::kit::focus_button::focus_button;
 use crate::motion::{Animate, Animated, Easing, MotionClock, MotionDuration};
 use crate::theme::{ButtonKind, Palette};
 
@@ -280,11 +281,14 @@ impl ChartState {
             } else {
                 palette.text_secondary
             });
-            button(row![swatch, label].spacing(6).align_y(Alignment::Center))
-                .padding([2, 8])
-                .style(palette.button(ButtonKind::Ghost))
-                .on_press(on_toggle(i))
-                .into()
+            focus_button(
+                palette,
+                row![swatch, label].spacing(6).align_y(Alignment::Center),
+            )
+            .padding([2, 8])
+            .style(palette.button(ButtonKind::Ghost))
+            .on_press(on_toggle(i))
+            .into()
         });
         Row::with_children(entries).spacing(6).wrap().into()
     }

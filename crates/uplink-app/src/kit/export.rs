@@ -5,10 +5,11 @@
 
 use std::path::PathBuf;
 
-use iced::widget::{button, row, text, Row};
+use iced::widget::{row, text, Row};
 use iced::{Alignment, Element};
 
 use super::badge::Tone;
+use super::focus_button::focus_button;
 use super::icon::Icon;
 use super::toast::ToastOptions;
 use crate::format::{ExportFormat, ExportTable};
@@ -43,13 +44,11 @@ impl<'a, M: Clone + 'a> ExportButtons<'a, M> {
             ]
             .spacing(5)
             .align_y(Alignment::Center);
-            let mut b = button(label)
+            focus_button(self.palette, label)
                 .padding([3, 10])
-                .style(self.palette.button(ButtonKind::Ghost));
-            if self.enabled {
-                b = b.on_press((self.on_export)(format));
-            }
-            b.into()
+                .style(self.palette.button(ButtonKind::Ghost))
+                .on_press_maybe(self.enabled.then(|| (self.on_export)(format)))
+                .into()
         });
         Row::with_children(buttons).spacing(4).into()
     }

@@ -1,7 +1,8 @@
 use iced::alignment::Vertical;
-use iced::widget::{button, column, container, mouse_area, row, scrollable, space, text};
+use iced::widget::{column, container, mouse_area, row, scrollable, space, text};
 use iced::{mouse, Element, Length};
 
+use super::super::focus_button::focus_button;
 use super::column::{Column, ColumnWidth, SortDirection};
 use super::state::{TableMessage, TableState};
 use super::tree::TreeInfo;
@@ -73,7 +74,7 @@ where
         }
 
         let title: Element<'a, M> = if col.sort.is_some() {
-            button(label)
+            focus_button(palette, label)
                 .padding(0)
                 .style(palette.button(ButtonKind::Text))
                 .on_press(wrap(TableMessage::Sort(col.id)))
@@ -182,7 +183,7 @@ where
                     "\u{25B8}"
                 };
                 Element::from(
-                    button(text(glyph).size(metrics.text_size).center())
+                    focus_button(palette, text(glyph).size(metrics.text_size).center())
                         .padding(0)
                         .width(INDENT)
                         .style(palette.button(ButtonKind::Text))

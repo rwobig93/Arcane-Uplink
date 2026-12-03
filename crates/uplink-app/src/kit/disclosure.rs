@@ -3,6 +3,7 @@
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 
+use crate::kit::focus_button::focus_button;
 use crate::theme::color::with_alpha;
 use crate::theme::Palette;
 
@@ -31,7 +32,8 @@ impl<'a, M: Clone + 'a> Disclosure<'a, M> {
 
     pub fn view(self, p: Palette) -> Element<'a, M> {
         let marker = if self.open { "\u{2212}" } else { "+" };
-        let header = button(
+        let header = focus_button(
+            p,
             row![
                 text(marker).size(14).color(p.accent).width(14),
                 text(self.title).size(14).color(p.text),
@@ -41,6 +43,7 @@ impl<'a, M: Clone + 'a> Disclosure<'a, M> {
         )
         .width(Length::Fill)
         .padding([8, 12])
+        .ring_radius(8.0)
         .on_press(self.on_toggle)
         .style(move |_: &Theme, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
