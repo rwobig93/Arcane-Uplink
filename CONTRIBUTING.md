@@ -84,7 +84,7 @@ not committed:
 
 Commits are grouped as Features (`feat`), Bug Fixes (`fix`), Performance
 (`perf`), Refactoring (`refactor`) and Reverts (`revert`), each line
-`- *(scope)* Message`, sorted by scope with unscoped lines last. `docs`,
+`- *(scope)* Message`, sorted by scope, then message, with unscoped lines last. `docs`,
 `chore`, `ci`, `test`, `build` and `style` commits are left out unless they
 are breaking; a breaking commit of any type is kept, marked `[**breaking**]`
 and followed by its `BREAKING CHANGE:` text. Commits that are not
