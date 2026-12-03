@@ -202,7 +202,7 @@ test_kind() {
     echo "=== $kind: admin-disabled unit stays disabled across the upgrade ==="
     docker_systemd_start "$name" "$image" "$bootstrap"
     pkg_install "$kind" "$name" "$PKGS_A"
-    docker exec "$name" systemctl disable "$UNIT" >/dev/null 2>&1
+    docker exec "$name" systemctl disable --now "$UNIT" >/dev/null 2>&1
     pkg_install "$kind" "$name" "$PKGS_B"
     check "B is the installed version" test "$(pkg_version "$kind" "$name")" = "$ver_b"
     check "unit still disabled" test "$(docker exec "$name" systemctl is-enabled "$UNIT" 2>/dev/null || true)" = disabled
