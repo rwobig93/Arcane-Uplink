@@ -77,6 +77,32 @@ pub fn plain_failure(reason: &str) -> &'static str {
     }
 }
 
+/// Plain wording for a failed update check, mapped from the agent's raw error text.
+pub fn plain_check_error(reason: &str) -> &'static str {
+    let reason = reason.to_ascii_lowercase();
+    if ["signature", "verif", "sha256", "checksum"]
+        .iter()
+        .any(|k| reason.contains(k))
+    {
+        "The update information did not pass verification."
+    } else if [
+        "network",
+        "dns",
+        "timed out",
+        "timeout",
+        "connect",
+        "resolve",
+        "unreachable",
+    ]
+    .iter()
+    .any(|k| reason.contains(k))
+    {
+        "Could not reach the update server."
+    } else {
+        "The update check did not finish."
+    }
+}
+
 pub fn view<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
     let footer = state.footer_state();
@@ -209,6 +235,26 @@ mod tests {
         assert_eq!(
             plain_failure("helper exited with code 3"),
             "The service could not install the update."
+        );
+    }
+
+    #[test]
+    fn check_errors_are_mapped_to_plain_wording() {
+        assert_eq!(
+            plain_check_error("error sending request: dns error: failed to lookup"),
+            "Could not reach the update server."
+        );
+        assert_eq!(
+            plain_check_error("operation timed out"),
+            "Could not reach the update server."
+        );
+        assert_eq!(
+            plain_check_error("manifest signature invalid"),
+            "The update information did not pass verification."
+        );
+        assert_eq!(
+            plain_check_error("unexpected status 500"),
+            "The update check did not finish."
         );
     }
 

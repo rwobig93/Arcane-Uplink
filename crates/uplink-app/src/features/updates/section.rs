@@ -62,9 +62,12 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
 
     if let Some(error) = state.status.as_ref().and_then(|s| s.error.as_ref()) {
         body = body.push(
-            text(format!("The last update check failed. {error}"))
-                .size(12)
-                .color(p.danger),
+            text(format!(
+                "{} Try again later.",
+                super::footer::plain_check_error(error)
+            ))
+            .size(12)
+            .color(p.danger),
         );
     }
     if let Some(error) = &state.check_error {
