@@ -137,6 +137,7 @@ depends = [
 "../../packaging/linux/agent/scripts/common.sh" = "/usr/lib/arcane-uplink/packaging-common.sh"
 "../../packaging/linux/agent/debian/copyright" = "/usr/share/doc/arcane-uplink/copyright"
 "../../THIRD_PARTY_NOTICES" = "/usr/share/doc/arcane-uplink/THIRD_PARTY_NOTICES"
+"../../packaging/linux/app/generated/dev.arcaneuplink.app.metainfo.xml" = "/usr/share/metainfo/dev.arcaneuplink.app.metainfo.xml"
 
 # The AppImage carries the UI for users without the deb/rpm; the agent binary
 # rides along (packager binaries are shared by every format) but is never
@@ -145,6 +146,7 @@ depends = [
 "../../packaging/linux/appimage/AGENT-README.md" = "/usr/share/doc/arcane-uplink/AGENT-README.md"
 "../../LICENSE" = "/usr/share/doc/arcane-uplink/LICENSE"
 "../../THIRD_PARTY_NOTICES" = "/usr/share/doc/arcane-uplink/THIRD_PARTY_NOTICES"
+"../../packaging/linux/app/generated/dev.arcaneuplink.app.metainfo.xml" = "/usr/share/metainfo/dev.arcaneuplink.app.metainfo.xml"
 
 # cargo-generate-rpm 0.21.1. Sources are relative to this file (or the
 # working directory when they exist there); `target/release/` follows
@@ -167,6 +169,7 @@ assets = [
   { source = "../../packaging/linux/agent/sysusers.d/arcane-uplink.conf", dest = "/usr/lib/sysusers.d/arcane-uplink.conf", mode = "644" },
   { source = "../../packaging/linux/agent/tmpfiles.d/arcane-uplink.conf", dest = "/usr/lib/tmpfiles.d/arcane-uplink.conf", mode = "644" },
   { source = "../../packaging/linux/app/uplink-ui.desktop", dest = "/usr/share/applications/uplink-ui.desktop", mode = "644" },
+  { source = "../../packaging/linux/app/generated/dev.arcaneuplink.app.metainfo.xml", dest = "/usr/share/metainfo/dev.arcaneuplink.app.metainfo.xml", mode = "644" },
   { source = "../../packaging/linux/app/icons/32x32.png", dest = "/usr/share/icons/hicolor/32x32/apps/uplink-ui.png", mode = "644" },
   { source = "../../packaging/linux/app/icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/uplink-ui.png", mode = "644" },
   { source = "../../packaging/linux/app/icons/256x256.png", dest = "/usr/share/icons/hicolor/256x256/apps/uplink-ui.png", mode = "644" },

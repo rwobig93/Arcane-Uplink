@@ -43,6 +43,19 @@ cargo-packager names the desktop entry and icons after the main binary:
 and `/usr/share/icons/hicolor/<size>/apps/uplink-ui.png` (from `app/icons/`).
 The rpm installs the same files explicitly.
 
+`app/dev.arcaneuplink.app.metainfo.xml` is the AppStream metainfo that gives
+software centers (Discover, GNOME Software) the app name, description and
+icon. Its `<launchable>` bridges the component id to `uplink-ui.desktop`. The
+script fills `@VERSION@` and `@DATE@`, validates the result with
+`appstreamcli validate --no-net` and writes it to the git-ignored
+`app/generated/`; the deb, rpm and AppImage install it to
+`/usr/share/metainfo/`.
+
+Install a local deb with `sudo apt install ./<file>.deb`; it is the
+recommended route, since apt resolves the dependencies and reads the package
+metadata. A software center may still show a filename-derived placeholder
+name for a deb that is not installed yet.
+
 ## Layout
 
 - `build-packages.sh` - builds all three packages (see above).

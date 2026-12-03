@@ -59,6 +59,7 @@ RUN apt-get update \
         patchelf \
         xdg-utils \
         dpkg-dev \
+        appstream \
         libssl-dev \
         libdbus-1-dev \
         libxkbcommon-dev \

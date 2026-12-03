@@ -12,7 +12,8 @@
 #   <out-dir>/deb/*.deb, <out-dir>/rpm/*.rpm,
 #   <out-dir>/appimage/*.AppImage
 #
-# Prerequisites: cargo-packager 0.11.8, cargo-generate-rpm 0.21.1, dpkg-deb.
+# Prerequisites: cargo-packager 0.11.8, cargo-generate-rpm 0.21.1, dpkg-deb,
+# appstreamcli (validates the AppStream metainfo).
 # Usage: packaging/linux/build-packages.sh [--skip-build] [out-dir]
 #   --skip-build  package the binaries already in the cargo release dir
 #   out-dir       defaults to target/release/bundle
@@ -71,14 +72,34 @@ assert_no_windows_resources() {
 	fi
 }
 
+# Renders the metainfo template (release version from the workspace manifest,
+# date from SOURCE_DATE_EPOCH when set) into the generated/ path the packager
+# tables in crates/uplink-app/Cargo.toml install from, then validates it.
+render_metainfo() {
+	local src="packaging/linux/app/dev.arcaneuplink.app.metainfo.xml"
+	local dest_dir="packaging/linux/app/generated"
+	local version date
+	version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' Cargo.toml | head -n1)"
+	[[ -n "$version" ]] || die "cannot read the workspace version from Cargo.toml"
+	date="$(date -u -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%F)"
+	mkdir -p "$dest_dir"
+	sed -e "s/@VERSION@/$version/" -e "s/@DATE@/$date/" "$src" >"$dest_dir/dev.arcaneuplink.app.metainfo.xml"
+	appstreamcli validate --no-net "$dest_dir/dev.arcaneuplink.app.metainfo.xml" >&2 ||
+		die "AppStream metainfo failed validation"
+}
+
 require_tool_version cargo-packager "$PACKAGER_VERSION"
 require_tool_version cargo-generate-rpm "$GENERATE_RPM_VERSION"
 command -v dpkg-deb >/dev/null || die "dpkg-deb not found"
+command -v appstreamcli >/dev/null || die "appstreamcli not found (install the appstream package)"
 
 if [[ $skip_build -eq 0 ]]; then
 	log "building uplink-ui and uplink-agent (release, https-checks)"
 	cargo build --release --locked -p uplink-app -p uplink-agent --features uplink-agent/https-checks
 fi
+
+log "AppStream metainfo"
+render_metainfo
 
 rm -rf "$out_dir/deb" "$out_dir/rpm" "$out_dir/appimage" "$out_dir/packager"
 mkdir -p "$out_dir/deb" "$out_dir/rpm" "$out_dir/appimage"
