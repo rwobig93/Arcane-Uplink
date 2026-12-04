@@ -1,19 +1,20 @@
 //! Status tab: one card per target with its current state.
 
-use iced::widget::{button, column, container, row, scrollable, text, Row};
-use iced::{Alignment, Background, Border, Element, Length, Theme};
+use iced::widget::{column, container, mouse_area, row, scrollable, text, Row};
+use iced::{mouse, Alignment, Background, Border, Element, Length, Theme};
 use uplink_proto::reachability::{ProbeModes, TargetState, TargetStatus};
 
 use super::super::hop_format::{format_loss, format_ms, protocol_label};
+use super::super::model::status_detail::status_detail;
 use super::super::model::target_form::ProtocolKind;
 use super::super::{Loadable, Message, State};
+use crate::format::time::LocalOffset;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
-use crate::kit::focus_button::focus_button;
 use crate::kit::search_field::SearchField;
 use crate::kit::status_glyph::StatusGlyph;
+use crate::kit::tooltip::{Position, Tooltip};
 use crate::shell::ctx::ViewCtx;
-use crate::theme::color::with_alpha;
 use crate::theme::style::glow_shadow;
 use crate::theme::Palette;
 
@@ -131,35 +132,39 @@ fn card<'a>(
     .spacing(8);
 
     let accent = tone.color(&p);
-    focus_button(p, container(content).padding(12).width(Length::Fill))
+    let body = container(content)
+        .padding(12)
         .width(CARD_WIDTH)
-        .padding(0)
-        .ring_radius(10.0)
-        .on_press(Message::Select(target.id.clone()))
-        .style(move |_: &Theme, state| {
-            let hovered = matches!(state, button::Status::Hovered | button::Status::Pressed);
-            let edge = if selected {
-                p.accent
-            } else if hovered {
-                with_alpha(p.accent, 0.6)
-            } else {
-                p.border
-            };
-            button::Style {
-                background: Some(Background::Color(p.raised)),
-                text_color: p.text,
-                border: Border {
-                    color: edge,
-                    width: if selected { 1.5 } else { 1.0 },
-                    radius: 10.0.into(),
-                },
-                shadow: glow_shadow(
-                    accent,
-                    if selected { 0.25 } else { 0.08 },
-                    if selected { 14.0 } else { 8.0 },
-                ),
-                ..button::Style::default()
-            }
-        })
-        .into()
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(p.raised)),
+            text_color: Some(p.text),
+            border: Border {
+                color: if selected { p.accent } else { p.border },
+                width: if selected { 1.5 } else { 1.0 },
+                radius: 10.0.into(),
+            },
+            shadow: glow_shadow(
+                accent,
+                if selected { 0.25 } else { 0.08 },
+                if selected { 14.0 } else { 8.0 },
+            ),
+            ..container::Style::default()
+        });
+    let area = mouse_area(body)
+        .interaction(mouse::Interaction::Pointer)
+        .on_press(press_message(&target.id))
+        .on_double_click(double_click_message(&target.id));
+    Tooltip::new(area, status_detail(status, LocalOffset::current()))
+        .position(Position::Bottom)
+        .view(p)
+}
+
+/// A single press selects the target.
+pub(in crate::features::reachability) fn press_message(id: &str) -> Message {
+    Message::Select(id.to_owned())
+}
+
+/// A double-click opens the target editor.
+pub(in crate::features::reachability) fn double_click_message(id: &str) -> Message {
+    Message::EditTarget(id.to_owned())
 }

@@ -3,7 +3,7 @@
 mod history;
 mod incidents;
 mod path;
-mod status;
+pub(super) mod status;
 mod targets;
 
 use iced::widget::{column, pick_list, row, space, text};

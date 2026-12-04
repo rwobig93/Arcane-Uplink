@@ -9,4 +9,5 @@ pub mod incident_report;
 pub mod limits;
 pub mod path_layout;
 pub mod runs_history;
+pub mod status_detail;
 pub mod target_form;
