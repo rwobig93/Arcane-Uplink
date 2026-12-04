@@ -7,8 +7,9 @@ mod chart;
 mod groups;
 mod layout;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::time::Duration;
 
 use iced::widget::{column, row, scrollable, space, text};
 use iced::{Element, Length, Task};
@@ -39,6 +40,8 @@ const ASSUMED_CHART_WIDTH_PX: f32 = 600.0;
 const CHART_HEIGHT: f32 = 120.0;
 const CHARTS_PER_ROW: usize = 2;
 const DEFAULT_RANGE: TimeRangePreset = TimeRangePreset::OneHour;
+/// Quiet time after the last keystroke before the filter is applied.
+const FILTER_DEBOUNCE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -58,7 +61,28 @@ pub enum Message {
         chart: usize,
         index: usize,
     },
+    /// Raw search text as typed; applied once typing pauses.
     Filter(String),
+    /// A keystroke's debounce timer elapsed; ignored when a newer keystroke superseded it.
+    FilterSettled(u64),
+}
+
+/// Tags each keystroke so only the timer of the latest one applies the filter.
+#[derive(Debug, Default)]
+struct FilterDebounce {
+    generation: u64,
+}
+
+impl FilterDebounce {
+    /// Registers a keystroke and returns the tag its timer must carry.
+    fn bump(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
 }
 
 /// The time window the charts show.
@@ -119,7 +143,13 @@ pub struct State {
     layout: Layout,
     charts: Vec<MetricChart>,
     generation: u64,
+    /// Search text as typed, shown in the field.
+    filter_input: String,
+    /// Search text the charts are filtered by.
     filter: String,
+    debounce: FilterDebounce,
+    /// Charts first requested because the filter revealed them; their data snaps in.
+    snap_on_load: HashSet<usize>,
 }
 
 impl fmt::Debug for State {
@@ -144,7 +174,10 @@ impl State {
             layout: Layout::default(),
             charts: Vec::new(),
             generation: 0,
+            filter_input: String::new(),
             filter: String::new(),
+            debounce: FilterDebounce::default(),
+            snap_on_load: HashSet::new(),
         }
     }
 
@@ -180,8 +213,14 @@ impl State {
                 chart,
                 result,
             } => {
+                let snap = self.snap_on_load.remove(&chart);
                 if let Some(chart) = self.charts.get_mut(chart) {
-                    chart.apply(generation, result, self.window, self.rate, &ctx.clock);
+                    if snap {
+                        let still = MotionClock::new(ctx.clock.now(), true);
+                        chart.apply(generation, result, self.window, self.rate, &still);
+                    } else {
+                        chart.apply(generation, result, self.window, self.rate, &ctx.clock);
+                    }
                 }
                 Task::none()
             }
@@ -200,8 +239,18 @@ impl State {
                 Task::none()
             }
             Message::Filter(query) => {
-                self.filter = query;
-                self.load_open()
+                self.filter_input = query;
+                let generation = self.debounce.bump();
+                Task::perform(tokio::time::sleep(FILTER_DEBOUNCE), move |()| {
+                    Message::FilterSettled(generation)
+                })
+            }
+            Message::FilterSettled(generation) => {
+                if !self.debounce.is_current(generation) || self.filter == self.filter_input {
+                    return Task::none();
+                }
+                self.filter = self.filter_input.clone();
+                self.request_open(true)
             }
         }
     }
@@ -237,7 +286,7 @@ impl State {
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
-        let search = SearchField::new("Filter charts", &self.filter, Message::Filter).view(p);
+        let search = SearchField::new("Filter charts", &self.filter_input, Message::Filter).view(p);
         let groups = self.visible_groups();
         let force = self.filtering();
         let body: Element<'a, Message> = if self.series == SeriesList::Loading {
@@ -284,6 +333,9 @@ impl State {
         }
         self.visible = visible;
         self.filter.clear();
+        self.filter_input.clear();
+        self.debounce.bump();
+        self.snap_on_load.clear();
         if visible {
             Task::perform(fetch_series(self.client.clone()), Message::SeriesLoaded)
         } else {
@@ -337,6 +389,11 @@ impl State {
 
     /// Requests every chart in an open section that has not been asked for in this generation.
     fn load_open(&mut self) -> Task<Message> {
+        self.request_open(false)
+    }
+
+    /// Requests the open charts; with `snap`, their replies are shown without easing.
+    fn request_open(&mut self, snap: bool) -> Task<Message> {
         let generation = self.generation;
         let points = self
             .span
@@ -354,6 +411,11 @@ impl State {
                 continue;
             }
             chart.begin_load(generation);
+            if snap {
+                self.snap_on_load.insert(index);
+            } else {
+                self.snap_on_load.remove(&index);
+            }
             tasks.push(Task::perform(
                 self.client
                     .clone()
@@ -457,7 +519,57 @@ async fn fetch_series(client: ResourcesClient) -> Result<Vec<SeriesDescriptor>, 
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
+    use uplink_proto::query::SeriesPoint;
+    use uplink_proto::resources::ResourceMetric;
+
     use super::*;
+
+    #[test]
+    fn keystrokes_inside_the_window_leave_one_current_generation() {
+        let mut debounce = FilterDebounce::default();
+        let tags: Vec<u64> = (0..5).map(|_| debounce.bump()).collect();
+        let applied = tags.iter().filter(|g| debounce.is_current(**g)).count();
+        assert_eq!(applied, 1);
+        assert!(debounce.is_current(*tags.last().unwrap()));
+    }
+
+    #[test]
+    fn stale_generation_is_ignored() {
+        let mut debounce = FilterDebounce::default();
+        let first = debounce.bump();
+        let second = debounce.bump();
+        assert!(!debounce.is_current(first));
+        assert!(debounce.is_current(second));
+    }
+
+    #[test]
+    fn data_for_a_revealed_chart_applies_without_easing() {
+        let descriptor = SeriesDescriptor {
+            key: SeriesKey::new(ResourceMetric::CpuTotalPct, None),
+            unit: "%".into(),
+        };
+        let history = |value: f64| SeriesHistory {
+            key: descriptor.key.clone(),
+            points: (0..3)
+                .map(|i| SeriesPoint {
+                    ts_unix_ms: i * 1000,
+                    value,
+                })
+                .collect(),
+        };
+        let window = TimeRange::new(0, 3000);
+        let rate = NetworkRateUnit::default();
+        let mut chart = MetricChart::new(&descriptor);
+        let live = MotionClock::new(Instant::now(), false);
+        chart.begin_load(1);
+        chart.apply(1, Ok(history(10.0)), window, rate, &live);
+        chart.begin_load(2);
+        let still = MotionClock::new(Instant::now(), true);
+        chart.apply(2, Ok(history(90.0)), window, rate, &still);
+        assert!(!chart.is_animating(&still));
+    }
 
     #[test]
     fn preset_span_reports_its_preset_and_window() {
