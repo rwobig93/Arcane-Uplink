@@ -338,14 +338,21 @@ impl Palette {
         }
     }
 
-    /// Nav/tab entry text button; `hover` (0..1) is the eased hover amount.
-    pub fn nav_item(self, hover: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
-        move |_, _| button::Style {
-            background: Some(Background::Color(with_alpha(self.accent, 0.12 * hover))),
-            text_color: self.text,
-            border: border(with_alpha(self.accent, 0.5 * hover), 1.0, 8.0),
-            shadow: Shadow::default(),
-            snap: false,
+    /// Nav/tab entry text button; the hover tint comes from the button status.
+    pub fn nav_item(self) -> impl Fn(&Theme, button::Status) -> button::Style {
+        move |_, status| {
+            let amount = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                1.0
+            } else {
+                0.0
+            };
+            button::Style {
+                background: Some(Background::Color(with_alpha(self.accent, 0.12 * amount))),
+                text_color: self.text,
+                border: border(with_alpha(self.accent, 0.5 * amount), 1.0, 8.0),
+                shadow: Shadow::default(),
+                snap: false,
+            }
         }
     }
 
@@ -568,6 +575,15 @@ mod tests {
         assert_ne!(idle.background, sel.background);
         assert_ne!(idle.background, hover.background);
         assert_ne!(idle.border.color, sel.border.color);
+    }
+
+    #[test]
+    fn nav_item_tints_on_hover() {
+        let p = Palette::default();
+        let idle = p.nav_item()(&Theme::Dark, button::Status::Active);
+        let hover = p.nav_item()(&Theme::Dark, button::Status::Hovered);
+        assert_ne!(idle.background, hover.background);
+        assert_ne!(idle.border.color, hover.border.color);
     }
 
     #[test]

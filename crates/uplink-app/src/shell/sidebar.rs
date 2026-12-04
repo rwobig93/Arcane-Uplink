@@ -1,6 +1,6 @@
-//! Collapsible sidebar with an eased width, a sliding selection indicator and per-entry hover.
+//! Collapsible sidebar with an eased width and a sliding selection indicator.
 
-use iced::widget::{column, container, mouse_area, row, space, stack, text};
+use iced::widget::{column, container, row, space, stack, text};
 use iced::{Alignment, Element, Length};
 
 use super::ctx::{AppCtx, ViewCtx};
@@ -11,7 +11,7 @@ use crate::kit::badge::{Badge, Tone};
 use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
 use crate::kit::tooltip::{Position as TooltipPosition, Tooltip};
-use crate::motion::{Animate, Animated, AnimatedVec, Easing, MotionClock, MotionDuration};
+use crate::motion::{Animate, Animated, Easing, MotionClock, MotionDuration};
 
 const ITEM_HEIGHT: f32 = 40.0;
 const ITEM_GAP: f32 = 4.0;
@@ -23,16 +23,12 @@ const LABEL_THRESHOLD: f32 = 150.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Message {
     Toggle,
-    HoverEnter(usize),
-    HoverExit(usize),
 }
 
 #[derive(Debug)]
 pub struct SidebarState {
     width: Animated,
     indicator: Animated,
-    hover: AnimatedVec,
-    hover_targets: [f32; ROUTES.len()],
 }
 
 fn indicator_offset(route: Route) -> f32 {
@@ -54,14 +50,7 @@ impl SidebarState {
         width.snap(width_for(ctx.ui.sidebar_collapsed), now);
         let mut indicator = Animated::new(0.0, MotionDuration::Base, Easing::Standard);
         indicator.snap(indicator_offset(ctx.route), now);
-        let mut hover = AnimatedVec::new(MotionDuration::Fast, Easing::Standard);
-        hover.set(&[0.0; ROUTES.len()], &ctx.clock);
-        Self {
-            width,
-            indicator,
-            hover,
-            hover_targets: [0.0; ROUTES.len()],
-        }
+        Self { width, indicator }
     }
 
     pub fn set_route(&mut self, route: Route, clock: &MotionClock) {
@@ -78,22 +67,11 @@ impl SidebarState {
                 let collapsed = !ctx.ui.sidebar_collapsed;
                 ctx.update_config(|config| config.sidebar_collapsed = collapsed);
             }
-            Message::HoverEnter(index) => self.set_hover(index, 1.0, &ctx.clock),
-            Message::HoverExit(index) => self.set_hover(index, 0.0, &ctx.clock),
-        }
-    }
-
-    fn set_hover(&mut self, index: usize, target: f32, clock: &MotionClock) {
-        if let Some(slot) = self.hover_targets.get_mut(index) {
-            *slot = target;
-            self.hover.set(&self.hover_targets, clock);
         }
     }
 
     pub fn is_animating(&self, clock: &MotionClock) -> bool {
-        self.width.is_animating(clock)
-            || self.indicator.is_animating(clock)
-            || self.hover.is_animating(clock)
+        self.width.is_animating(clock) || self.indicator.is_animating(clock)
     }
 
     pub fn view<'a>(
@@ -104,11 +82,9 @@ impl SidebarState {
         let p = ctx.palette;
         let width = self.width.value(ctx.clock);
         let compact = width < LABEL_THRESHOLD;
-        let hover = self.hover.values(ctx.clock);
 
-        let items = ROUTES.iter().enumerate().map(|(index, route)| {
+        let items = ROUTES.iter().map(|route| {
             let label = routing::label(*route);
-            let amount = hover.get(index).copied().unwrap_or(0.0);
             let icon = routing::icon(*route).view(18.0, p.text);
             let content: Element<'a, ShellMessage> = if compact {
                 container(icon)
@@ -133,18 +109,15 @@ impl SidebarState {
                 .width(Length::Fill)
                 .height(ITEM_HEIGHT)
                 .padding([0, 12])
-                .style(p.nav_item(amount))
+                .style(p.nav_item())
                 .ring_radius(8.0)
                 .on_press(ShellMessage::Navigate(*route));
-            let hovered: Element<'a, ShellMessage> = mouse_area(entry)
-                .on_enter(ShellMessage::Sidebar(Message::HoverEnter(index)))
-                .on_exit(ShellMessage::Sidebar(Message::HoverExit(index)))
-                .into();
+            let entry: Element<'a, ShellMessage> = entry.into();
             match routing::tooltip(*route, ctx.sidebar.events_unread, compact) {
-                Some(tip) => Tooltip::new(hovered, tip)
+                Some(tip) => Tooltip::new(entry, tip)
                     .position(TooltipPosition::Right)
                     .view(p),
-                None => hovered,
+                None => entry,
             }
         });
         let entries = column(items).spacing(ITEM_GAP).width(Length::Fill);
