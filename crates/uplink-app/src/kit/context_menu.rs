@@ -282,20 +282,22 @@ impl<A> ContextMenu<A> {
             MenuFrame::Inline => (RADIUS, glow_shadow(p.glow, 0.25, 18.0)),
             MenuFrame::Window => (0.0, Shadow::default()),
         };
+        let card = p.card();
         container(rows)
             .padding(PADDING)
             .width(Length::Fixed(size.width))
             .height(Length::Fixed(size.height))
-            .style(move |_: &Theme| container::Style {
-                text_color: Some(p.text),
-                background: Some(Background::Color(p.raised)),
-                border: Border {
-                    color: p.border_strong,
-                    width: 1.0,
-                    radius: radius.into(),
-                },
-                shadow,
-                snap: false,
+            .style(move |theme: &Theme| {
+                let base = card(theme);
+                container::Style {
+                    border: Border {
+                        color: p.border_strong,
+                        radius: radius.into(),
+                        ..base.border
+                    },
+                    shadow,
+                    ..base
+                }
             })
             .into()
     }

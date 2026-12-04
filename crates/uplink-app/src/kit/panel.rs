@@ -86,18 +86,16 @@ impl<'a, M: 'a> Panel<'a, M> {
             .padding(self.padding)
             .width(self.width)
             .height(self.height)
-            .style(move |_: &Theme| container::Style {
-                text_color: Some(p.text),
-                background: Some(Background::Color(p.raised)),
-                border: Border {
-                    color: p.border,
-                    width: 1.0,
-                    radius: 10.0.into(),
-                },
-                shadow,
-                snap: false,
-            })
+            .style(panel_style(p, shadow))
             .into()
+    }
+}
+
+fn panel_style(p: Palette, shadow: Shadow) -> impl Fn(&Theme) -> container::Style {
+    let card = p.card();
+    move |theme| container::Style {
+        shadow,
+        ..card(theme)
     }
 }
 
@@ -173,6 +171,16 @@ impl<'a, M: 'a> Section<'a, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_card_and_panel_share_background_and_border() {
+        let p = Palette::default();
+        let theme = Theme::Dark;
+        let form = crate::kit::form::card_style(p)(&theme);
+        let panel = panel_style(p, Shadow::default())(&theme);
+        assert_eq!(form.background, panel.background);
+        assert_eq!(form.border, panel.border);
+    }
 
     #[test]
     fn section_builds_with_and_without_header() {

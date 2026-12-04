@@ -8,14 +8,11 @@
 use iced::keyboard::key::Named;
 use iced::keyboard::Key;
 use iced::widget::scrollable::{Direction, Scrollbar};
-use iced::widget::{
-    button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
-};
+use iced::widget::{column, container, mouse_area, opaque, row, scrollable, space, stack, text};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 
 use crate::kit::focus_button::{focus_button, inert};
 use crate::kit::focus_reveal::MODAL_BODY;
-use crate::theme::color::with_alpha;
 use crate::theme::style::glow_shadow;
 use crate::theme::Palette;
 
@@ -164,22 +161,7 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
                         .padding([0, 8])
                         .ring_radius(6.0)
                         .on_press(close)
-                        .style(move |_: &Theme, status| button::Style {
-                            background: Some(Background::Color(with_alpha(
-                                p.accent,
-                                if status == button::Status::Hovered {
-                                    0.15
-                                } else {
-                                    0.0
-                                },
-                            ))),
-                            text_color: p.text_secondary,
-                            border: Border {
-                                radius: 6.0.into(),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        }),
+                        .style(p.text_hover_button()),
                 );
             }
             dialog = dialog.push(header);
@@ -268,7 +250,8 @@ mod tests {
             assert_eq!(size.width_for(2000.0), max);
             assert_eq!(size.width_for(100.0), min);
         }
-        assert_eq!(ModalSize::Wide.width_for(700.0), 560.0);
+        assert_eq!(ModalSize::Wide.width_for(700.0), 604.0);
+        assert_eq!(ModalSize::Narrow.width_for(700.0), 440.0);
         assert_eq!(ModalSize::Standard.width_for(700.0), 604.0);
     }
 

@@ -2,7 +2,7 @@
 //! and buttons.
 
 use iced::widget::{column, container, row, space, text, text_input, toggler};
-use iced::{Alignment, Background, Border, Element, Length, Theme};
+use iced::{Alignment, Border, Element, Length, Theme};
 
 use crate::kit::focus_button::focus_button;
 use crate::kit::tooltip::Tooltip;
@@ -164,16 +164,12 @@ pub fn card<'a, M: 'a>(p: Palette, content: impl Into<Element<'a, M>>) -> Elemen
     container(content)
         .padding([8, 12])
         .width(Length::Fill)
-        .style(move |_: &Theme| container::Style {
-            background: Some(Background::Color(with_alpha(p.raised, 0.8))),
-            border: Border {
-                color: with_alpha(p.border, 0.5),
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
-        })
+        .style(card_style(p))
         .into()
+}
+
+pub(crate) fn card_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
+    p.card()
 }
 
 /// A list cell of a fixed or proportional width, vertically centred.
