@@ -16,7 +16,7 @@ use super::{
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, muted_text};
-use crate::kit::modal::Modal;
+use crate::kit::modal::{Modal, ModalSize};
 use crate::kit::tabs::Tabs;
 use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
@@ -80,7 +80,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
         .title(title)
         .footer(editor.footer(p, Message::SaveTarget, Message::CloseEditor))
         .dismissible(!editor.is_saving())
-        .max_width(640.0)
+        .size(ModalSize::Wide)
         .view(p);
     }
     if let Some(choice) = &state.pending_delete {

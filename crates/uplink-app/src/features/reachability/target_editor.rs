@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use iced::widget::{column, container, pick_list, row, scrollable, text, text_editor};
+use iced::widget::{column, pick_list, row, text_editor};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 use uplink_proto::reachability::{DnsRecordType, HttpMethod, ProbeModes, Target};
 
@@ -21,10 +21,10 @@ use crate::kit::form::{
     action_button, caption, error_slot, error_text, field, input, muted_text, switch, warning_text,
 };
 use crate::kit::form_draft::FormDraft;
+use crate::kit::modal;
+use crate::kit::panel::Section;
 use crate::theme::color::with_alpha;
 use crate::theme::{ButtonKind, Palette};
-
-const FORM_HEIGHT: f32 = 370.0;
 
 /// A numeric form field with its explanation and the default a new target starts with.
 struct NumberField<'a> {
@@ -508,11 +508,7 @@ impl TargetEditor {
             body = body.push(error_text(p, failure.message()));
         }
 
-        scrollable(container(body).padding([0, 12]))
-            .id(crate::kit::focus_reveal::MODAL_BODY)
-            .style(p.scrollable())
-            .height(Length::Fixed(FORM_HEIGHT))
-            .into()
+        modal::body(p, body)
     }
 
     fn number<'a>(
@@ -548,18 +544,14 @@ impl TargetEditor {
             .style(p.pick_list())
             .menu_style(p.menu())
             .width(Length::Fill);
-        let mut section = column![
-            text("Service check").size(14).color(p.text),
-            field(p, "Check type", None, kinds),
-        ]
-        .spacing(10);
+        let mut section = column![field(p, "Check type", None, kinds)].spacing(10);
 
         if check.kind == CheckKindId::None {
             section = section.push(muted_text(
                 p,
                 "This target uses only the standard ping and route check.",
             ));
-            return fieldset(p, section.into());
+            return Section::new("Service check", section).view(p);
         }
 
         if check.kind == CheckKindId::Http {
@@ -696,7 +688,7 @@ impl TargetEditor {
                 "Unencrypted addresses can be read by anyone on the network path. Default: off.",
             ));
         }
-        fieldset(p, section.into())
+        Section::new("Service check", section).view(p)
     }
 
     pub fn footer<'a, M: Clone + 'a>(&self, p: Palette, save: M, cancel: M) -> Element<'a, M> {
@@ -738,22 +730,6 @@ fn with_error<'a>(
 
 fn pair<'a>(a: Element<'a, TargetEdit>, b: Element<'a, TargetEdit>) -> Element<'a, TargetEdit> {
     row![a, b].spacing(12).into()
-}
-
-fn fieldset<'a>(p: Palette, content: Element<'a, TargetEdit>) -> Element<'a, TargetEdit> {
-    container(content)
-        .padding(12)
-        .width(Length::Fill)
-        .style(move |_: &Theme| container::Style {
-            border: Border {
-                color: with_alpha(p.border, 0.8),
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            background: Some(Background::Color(with_alpha(p.base, 0.35))),
-            ..container::Style::default()
-        })
-        .into()
 }
 
 fn editor_style(p: Palette) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
@@ -812,6 +788,27 @@ mod tests {
             (children, field_children)
         };
         assert_eq!(shape(None), shape(Some("Enter a host".into())));
+    }
+
+    #[test]
+    fn the_editor_dialog_builds_at_small_and_large_windows() {
+        use crate::kit::modal::{Modal, ModalSize};
+
+        let p = Palette::default();
+        for editor in [TargetEditor::blank(), {
+            let mut e = TargetEditor::blank();
+            e.apply(TargetEdit::CheckKind(CheckKindId::Http));
+            e
+        }] {
+            for width in [600.0, 1600.0] {
+                let body = editor.view(p, None, Some("ICMP only"), 0);
+                let dialog = Modal::new(iced::widget::space(), body, TargetEdit::Enabled(false))
+                    .size(ModalSize::Wide)
+                    .window_width(width)
+                    .view(p);
+                assert!(!dialog.as_widget().children().is_empty());
+            }
+        }
     }
 
     #[test]
