@@ -114,9 +114,9 @@ Format: `path - what lives here / when to look here`.
 - `packaging/linux/app/` - desktop entry `uplink-ui.desktop` and hicolor icons packaged by `build-packages.sh`.
 - `packaging/linux/app/dev.arcaneuplink.app.metainfo.xml` - AppStream metainfo template (version and date filled by `build-packages.sh` into the git-ignored `app/generated/`)
 - `temp/finished/` - completed plan items land here; gitignored and intentionally untracked. Contents are disposable and periodically purged - losing them is expected, not a defect.
-- `temp/todo/` - active plan items; start at `37-0-overview-post-v0.1.0.md` (post-v0.1.0 fixes, phases 37-42).
+- `temp/todo/` - active plan items, each paired with an overview; empty when no plan is in flight
 - `temp/human-review/upstream-watch.md` - work blocked on an upstream change (what we need, project/link, action when it lands); human audience.
-- `temp/deferred/` - one file per deliberately deferred item (`<short-title>.md`: context, why deferred, what un-defers it); agent audience.
+- `temp/backlog.md` - deferred and extensive follow-ups, one line each with the why; `temp/human-review/kubuntu-evidence.md` - open Kubuntu manual checks and evidence requests
 - `xtask/` - `cargo xtask` entry for build/test/lint/dev/license/notices/checksums/agent/agent-install/docker-cargo/docker-cargo-ui/smoke/test-network-linux/test-installs-linux/test-reachability-netns/build-ebpf/version/changelog/sign-artifacts/verify-signature/updater-manifest; `build --release` packages via `scripts/ci/Build-Windows.ps1` or `packaging/linux/build-packages.sh`.
 - `xtask/src/verify.rs` - `cargo xtask verify` full check sweep.
 - `cliff.toml` + `xtask/src/changelog.rs` - git-cliff (2.14.2, pinned in `docker/ui-build/Dockerfile`) config and runner: `cargo xtask changelog` renders the uncommitted `CHANGELOG.md`, `cargo xtask version notes [--summary]` one release's notes for the release page and `latest.json`.
