@@ -13,6 +13,10 @@ use crate::features::Route;
 pub const AUTOSTART_ARG: &str = "--autostart";
 /// Argument naming the route a launch wants to land on (`--route <name>` or `--route=<name>`).
 pub const ROUTE_ARG: &str = "--route";
+/// Argument naming the pid of a running instance this launch takes over from.
+pub const REPLACE_PID_ARG: &str = "--replace-pid";
+/// Argument that forbids this launch from relaunching itself elevated.
+pub const NO_ELEVATE_ARG: &str = "--no-elevate";
 
 const ROUTES: [Route; 10] = [
     Route::Overview,
@@ -32,6 +36,9 @@ const ROUTES: [Route; 10] = [
 pub struct LaunchArgs {
     pub autostart: bool,
     pub route: Option<Route>,
+    /// The instance to take over from instead of forwarding to it.
+    pub replace_pid: Option<u32>,
+    pub no_elevate: bool,
 }
 
 impl LaunchArgs {
@@ -47,21 +54,65 @@ impl LaunchArgs {
             let arg = arg.as_ref();
             if arg == AUTOSTART_ARG {
                 parsed.autostart = true;
-            } else if arg == ROUTE_ARG {
-                parsed.route = args.next().and_then(|name| route_from_name(name.as_ref()));
-            } else if let Some(name) = arg
-                .strip_prefix(ROUTE_ARG)
-                .and_then(|rest| rest.strip_prefix('='))
-            {
-                parsed.route = route_from_name(name);
+            } else if arg == NO_ELEVATE_ARG {
+                parsed.no_elevate = true;
+            } else if let Some(value) = option_value(arg, ROUTE_ARG, &mut args) {
+                parsed.route = value.as_deref().and_then(route_from_name);
+            } else if let Some(value) = option_value(arg, REPLACE_PID_ARG, &mut args) {
+                parsed.replace_pid = value
+                    .and_then(|pid| pid.trim().parse().ok())
+                    .filter(|pid| *pid != 0);
             }
         }
         parsed
     }
 
+    /// Arguments for an elevated relaunch that takes over from the process `replace_pid`.
+    pub fn handover(route: Option<Route>, replace_pid: u32) -> Self {
+        Self {
+            route,
+            replace_pid: Some(replace_pid),
+            no_elevate: true,
+            ..Self::default()
+        }
+    }
+
+    /// The command line that parses back to these arguments.
+    pub fn to_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.autostart {
+            args.push(AUTOSTART_ARG.to_owned());
+        }
+        if let Some(route) = self.route {
+            args.extend([ROUTE_ARG.to_owned(), route_name(route).to_owned()]);
+        }
+        if let Some(pid) = self.replace_pid {
+            args.extend([REPLACE_PID_ARG.to_owned(), pid.to_string()]);
+        }
+        if self.no_elevate {
+            args.push(NO_ELEVATE_ARG.to_owned());
+        }
+        args
+    }
+
     pub fn from_env() -> Self {
         Self::parse(std::env::args().skip(1))
     }
+}
+
+/// The value of `arg` when it is the option `name`, given as `name <value>` or `name=<value>`;
+/// the inner `None` is a trailing option without a value.
+fn option_value<S: AsRef<str>>(
+    arg: &str,
+    name: &str,
+    rest: &mut impl Iterator<Item = S>,
+) -> Option<Option<String>> {
+    if arg == name {
+        return Some(rest.next().map(|value| value.as_ref().to_owned()));
+    }
+    arg.strip_prefix(name)
+        .and_then(|tail| tail.strip_prefix('='))
+        .map(|value| Some(value.to_owned()))
 }
 
 /// Stable lowercase name of a route as used on the command line and over the instance socket.
@@ -219,6 +270,48 @@ mod tests {
             LaunchArgs::parse(["--route=nope", "x"]),
             LaunchArgs::default()
         );
+    }
+
+    #[test]
+    fn parses_replace_pid_and_no_elevate() {
+        let args = LaunchArgs::parse(["--replace-pid", "4242", "--no-elevate"]);
+        assert_eq!(args.replace_pid, Some(4242));
+        assert!(args.no_elevate);
+        assert_eq!(
+            LaunchArgs::parse(["--replace-pid=17"]).replace_pid,
+            Some(17)
+        );
+        for bad in [
+            &["--replace-pid", "abc"][..],
+            &["--replace-pid=0"],
+            &["--replace-pid=-3"],
+            &["--replace-pid"],
+        ] {
+            assert_eq!(LaunchArgs::parse(bad), LaunchArgs::default(), "{bad:?}");
+        }
+        assert!(!LaunchArgs::parse(["--route", "alerts"]).no_elevate);
+    }
+
+    #[test]
+    fn handover_args_round_trip_through_the_parser() {
+        let handover = LaunchArgs::handover(Some(Route::Settings), 1234);
+        assert_eq!(
+            handover.to_args(),
+            [
+                "--route",
+                "settings",
+                "--replace-pid",
+                "1234",
+                "--no-elevate"
+            ]
+        );
+        assert_eq!(LaunchArgs::parse(handover.to_args()), handover);
+        let autostart = LaunchArgs {
+            autostart: true,
+            ..LaunchArgs::handover(None, 7)
+        };
+        assert_eq!(LaunchArgs::parse(autostart.to_args()), autostart);
+        assert!(LaunchArgs::default().to_args().is_empty());
     }
 
     #[test]

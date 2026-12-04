@@ -2,8 +2,12 @@
 //!
 //! The first instance listens on a per-user local socket. A later launch sends it a
 //! [`Request`] (show the window, optionally on a route) and exits.
+//!
+//! A launch with `--replace-pid` takes over instead: the running instance releases the socket
+//! ([`State::release_for_replacement`]) and exits, while the new launch waits to claim it.
 
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::time::Duration;
 
@@ -12,7 +16,7 @@ use interprocess::local_socket::tokio::{Listener, Stream};
 use interprocess::local_socket::traits::tokio::{Listener as _, Stream as _};
 use interprocess::local_socket::{ListenerOptions, Name};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uplink_host::hostlog::HostLog;
 
 use crate::features::Route;
@@ -23,6 +27,9 @@ use crate::shell::startup::{route_from_name, route_name};
 const SOCKET_STEM: &str = "dev.arcaneuplink.app";
 const MAX_LINE: u64 = 256;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a replacement launch waits for the previous instance to hand over and exit.
+const REPLACE_LIMIT: Duration = Duration::from_secs(10);
+const REPLACE_POLL: Duration = Duration::from_millis(200);
 
 /// What a later launch asks the running instance to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,13 +60,29 @@ impl Request {
 #[derive(Default)]
 pub struct State {
     requests: Option<ReceiverSlot<Request>>,
+    release: Option<oneshot::Sender<()>>,
 }
 
 impl fmt::Debug for State {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("State")
-            .field("listening", &self.requests.is_some())
+            .field("listening", &self.release.is_some())
             .finish()
+    }
+}
+
+impl State {
+    /// Stops listening so a launch started with `--replace-pid` can claim the socket. Call it
+    /// only once that launch has started and this instance is about to exit: until then later
+    /// launches are no longer redirected here. Returns whether a socket was held.
+    pub fn release_for_replacement(&mut self) -> bool {
+        let released = self.release.take().is_some_and(|tx| tx.send(()).is_ok());
+        if released {
+            HostLog::record(format_args!(
+                "single-instance: releasing the socket for a replacement"
+            ));
+        }
+        released
     }
 }
 
@@ -138,6 +161,10 @@ mod os {
     /// The listener side relies on the 0600 socket permissions as well.
     pub fn accept_peer_ok(stream: &Stream, user: &str) -> bool {
         same_user(stream, user)
+    }
+
+    pub fn process_alive(pid: u32) -> bool {
+        std::path::Path::new("/proc").join(pid.to_string()).exists()
     }
 }
 
@@ -260,6 +287,23 @@ mod os {
     pub fn accept_peer_ok(_stream: &Stream, _user: &str) -> bool {
         true
     }
+
+    /// A process that cannot be opened for lack of access still exists.
+    pub fn process_alive(pid: u32) -> bool {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};
+
+        // SAFETY: plain handle open; closed by `Handle`.
+        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+            Ok(process) => {
+                let process = Handle(process);
+                // SAFETY: `process` is a valid handle opened with SYNCHRONIZE.
+                let state = unsafe { WaitForSingleObject(process.0, 0) };
+                state == WAIT_TIMEOUT
+            }
+            Err(err) => err.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
 }
 
 fn socket_name() -> io::Result<Name<'static>> {
@@ -271,10 +315,83 @@ fn listen(name: Name<'_>, overwrite: bool) -> io::Result<Listener> {
     os::restrict(options, &os::user_key()?)?.create_tokio()
 }
 
-enum Role {
-    First(Listener),
+enum Role<L = Listener> {
+    First(L),
     /// Another live instance owns the socket.
     Second,
+}
+
+/// What a replacement launch ends up with.
+#[derive(Debug, PartialEq, Eq)]
+enum Takeover<L> {
+    /// This launch owns the socket.
+    Claimed(L),
+    /// Another live instance keeps the socket; forward to it and exit.
+    Defer,
+}
+
+impl<L> From<Role<L>> for Takeover<L> {
+    fn from(role: Role<L>) -> Self {
+        match role {
+            Role::First(listener) => Self::Claimed(listener),
+            Role::Second => Self::Defer,
+        }
+    }
+}
+
+/// Bounded wait of a replacement launch for the previous instance to release the socket.
+#[derive(Debug, Clone, Copy)]
+struct ReplaceWait {
+    limit: Duration,
+    poll: Duration,
+}
+
+impl ReplaceWait {
+    const DEFAULT: Self = Self {
+        limit: REPLACE_LIMIT,
+        poll: REPLACE_POLL,
+    };
+
+    /// Polls `claim` until it owns the socket, then waits for the previous instance to finish
+    /// exiting so its tray icon, docked widgets and saved state are gone before this launch
+    /// builds its own. Defers when the socket is still held after the limit, or right away when
+    /// it is held although the previous instance had already exited. A claim error that persists
+    /// past the limit is returned.
+    async fn run<L, C, CF, A, P, PF>(
+        self,
+        mut claim: C,
+        mut previous_alive: A,
+        mut pause: P,
+    ) -> io::Result<Takeover<L>>
+    where
+        C: FnMut() -> CF,
+        CF: Future<Output = io::Result<Role<L>>>,
+        A: FnMut() -> bool,
+        P: FnMut(Duration) -> PF,
+        PF: Future<Output = ()>,
+    {
+        let mut waited = Duration::ZERO;
+        loop {
+            // Sampled before claiming: an owner that exits mid-claim is not mistaken for a
+            // third instance.
+            let alive = previous_alive();
+            let expired = waited >= self.limit;
+            match claim().await {
+                Ok(Role::First(listener)) => {
+                    while waited < self.limit && previous_alive() {
+                        pause(self.poll).await;
+                        waited += self.poll;
+                    }
+                    return Ok(Takeover::Claimed(listener));
+                }
+                Ok(Role::Second) if !alive || expired => return Ok(Takeover::Defer),
+                Err(err) if expired => return Err(err),
+                Ok(Role::Second) | Err(_) => {}
+            }
+            pause(self.poll).await;
+            waited += self.poll;
+        }
+    }
 }
 
 /// Whether creating the listener failed because another listener already holds the name.
@@ -327,12 +444,22 @@ async fn send_to(name: Name<'static>, request: Request) -> io::Result<()> {
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
-async fn accept_loop(listener: Listener, requests: mpsc::UnboundedSender<Request>) {
+/// Serves requests until `release` fires or its sender is dropped, then drops the listener so
+/// the socket name is free.
+async fn accept_loop(
+    listener: Listener,
+    requests: mpsc::UnboundedSender<Request>,
+    mut release: oneshot::Receiver<()>,
+) {
     let Ok(user) = os::user_key() else {
         return;
     };
     loop {
-        let stream = match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = &mut release => return,
+        };
+        let stream = match accepted {
             Ok(stream) => stream,
             Err(err) => {
                 HostLog::record(format_args!("single-instance: accept failed: {err}"));
@@ -369,13 +496,27 @@ pub fn init(ctx: &mut AppCtx) -> Task<crate::shell::Message> {
         return Task::none();
     }
     let launch = ctx.startup.args();
-    match ctx.runtime.block_on(claim()) {
-        Ok(Role::First(listener)) => {
-            let (tx, rx) = mpsc::unbounded_channel();
-            ctx.runtime.spawn(accept_loop(listener, tx));
-            ctx.single_instance.requests = Some(ReceiverSlot::new(rx));
+    let previous = launch.replace_pid.filter(|pid| *pid != std::process::id());
+    let takeover = match previous {
+        Some(pid) => {
+            HostLog::record(format_args!("single-instance: taking over from pid {pid}"));
+            ctx.runtime.block_on(ReplaceWait::DEFAULT.run(
+                claim,
+                || os::process_alive(pid),
+                tokio::time::sleep,
+            ))
         }
-        Ok(Role::Second) => {
+        None => ctx.runtime.block_on(claim()).map(Takeover::from),
+    };
+    match takeover {
+        Ok(Takeover::Claimed(listener)) => {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (release, released) = oneshot::channel();
+            ctx.runtime.spawn(accept_loop(listener, tx, released));
+            ctx.single_instance.requests = Some(ReceiverSlot::new(rx));
+            ctx.single_instance.release = Some(release);
+        }
+        Ok(Takeover::Defer) => {
             let request = Request::Show(launch.route);
             let sent = ctx.runtime.block_on(send(request));
             HostLog::record(format_args!(
@@ -416,6 +557,8 @@ pub fn update(message: Message, _ctx: &mut AppCtx) -> Task<crate::shell::Message
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use interprocess::local_socket::{
         GenericFilePath, GenericNamespaced, NameType, ToFsName, ToNsName,
     };
@@ -476,7 +619,8 @@ mod tests {
             panic!("expected to own the socket");
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
-        tokio::spawn(accept_loop(listener, tx));
+        let (_release, released) = oneshot::channel();
+        tokio::spawn(accept_loop(listener, tx, released));
 
         assert!(matches!(
             claim_name(name).await.expect("second claim"),
@@ -488,5 +632,159 @@ mod tests {
             .expect("forward");
         let received = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
         assert_eq!(received.expect("request in time"), Some(request));
+    }
+
+    #[test]
+    fn a_normal_second_launch_defers_and_forwards_its_route() {
+        let launch = crate::shell::startup::LaunchArgs::parse(["--route", "network"]);
+        assert_eq!(launch.replace_pid, None);
+        assert_eq!(Takeover::from(Role::<()>::Second), Takeover::Defer);
+        assert_eq!(Takeover::from(Role::First(())), Takeover::Claimed(()));
+        assert_eq!(
+            Request::Show(launch.route).encode(),
+            "show network\n".to_owned()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_succeeds_once_the_owner_releases_for_replacement() {
+        let name = || unique_name("replace");
+        let Role::First(listener) = claim_name(name).await.expect("first claim") else {
+            panic!("expected to own the socket");
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (release, released) = oneshot::channel();
+        let owner = tokio::spawn(accept_loop(listener, tx, released));
+        let mut state = State {
+            requests: None,
+            release: Some(release),
+        };
+
+        assert!(matches!(
+            claim_name(name).await.expect("claim while held"),
+            Role::Second
+        ));
+        assert!(state.release_for_replacement());
+        assert!(!state.release_for_replacement());
+        tokio::time::timeout(Duration::from_secs(5), owner)
+            .await
+            .expect("accept loop stops")
+            .expect("accept loop task");
+
+        let wait = ReplaceWait {
+            limit: Duration::from_secs(5),
+            poll: Duration::from_millis(50),
+        };
+        // The owner counts as alive until the claim lands, so a briefly lingering pipe instance
+        // is retried rather than deferred to.
+        let claimed = &Cell::new(false);
+        let takeover = wait
+            .run(
+                || async move {
+                    let role = claim_name(name).await;
+                    claimed.set(matches!(role, Ok(Role::First(_))));
+                    role
+                },
+                || !claimed.get(),
+                tokio::time::sleep,
+            )
+            .await
+            .expect("claim after release");
+        assert!(matches!(takeover, Takeover::Claimed(_)));
+    }
+
+    /// Fake clock and owner for [`ReplaceWait`]: the owner holds the socket until
+    /// `released_after` pauses and its process exits after `exits_after` pauses.
+    struct FakeOwner {
+        pauses: Cell<u32>,
+        claims: Cell<u32>,
+        released_after: u32,
+        exits_after: u32,
+        fail_claims: bool,
+    }
+
+    impl FakeOwner {
+        const WAIT: ReplaceWait = ReplaceWait {
+            limit: Duration::from_secs(10),
+            poll: Duration::from_millis(200),
+        };
+
+        fn new(released_after: u32, exits_after: u32) -> Self {
+            Self {
+                pauses: Cell::new(0),
+                claims: Cell::new(0),
+                released_after,
+                exits_after,
+                fail_claims: false,
+            }
+        }
+
+        async fn run(&self) -> io::Result<Takeover<()>> {
+            Self::WAIT
+                .run(
+                    || {
+                        self.claims.set(self.claims.get() + 1);
+                        std::future::ready(if self.fail_claims {
+                            Err(io::ErrorKind::PermissionDenied.into())
+                        } else if self.pauses.get() >= self.released_after {
+                            Ok(Role::First(()))
+                        } else {
+                            Ok(Role::Second)
+                        })
+                    },
+                    || self.pauses.get() < self.exits_after,
+                    |_| {
+                        self.pauses.set(self.pauses.get() + 1);
+                        std::future::ready(())
+                    },
+                )
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_replacement_claims_after_release_and_waits_for_the_owner_to_exit() {
+        let owner = FakeOwner::new(3, 5);
+        assert_eq!(owner.run().await.expect("takeover"), Takeover::Claimed(()));
+        assert_eq!(owner.claims.get(), 4);
+        assert_eq!(owner.pauses.get(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_held_socket_defers_after_the_limit() {
+        let owner = FakeOwner::new(u32::MAX, u32::MAX);
+        assert_eq!(owner.run().await.expect("takeover"), Takeover::Defer);
+        assert_eq!(owner.pauses.get(), 50);
+        assert_eq!(owner.claims.get(), 51);
+    }
+
+    #[tokio::test]
+    async fn a_socket_held_after_the_owner_exited_defers_at_once() {
+        let owner = FakeOwner::new(u32::MAX, 0);
+        assert_eq!(owner.run().await.expect("takeover"), Takeover::Defer);
+        assert_eq!(owner.pauses.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_owner_that_never_exits_does_not_block_a_claimed_takeover() {
+        let owner = FakeOwner::new(0, u32::MAX);
+        assert_eq!(owner.run().await.expect("takeover"), Takeover::Claimed(()));
+        assert_eq!(owner.pauses.get(), 50);
+    }
+
+    #[tokio::test]
+    async fn a_persistent_claim_error_is_returned_after_the_limit() {
+        let owner = FakeOwner {
+            fail_claims: true,
+            ..FakeOwner::new(0, u32::MAX)
+        };
+        let err = owner.run().await.expect_err("claim keeps failing");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(owner.pauses.get(), 50);
+    }
+
+    #[test]
+    fn this_process_is_alive() {
+        assert!(os::process_alive(std::process::id()));
     }
 }
