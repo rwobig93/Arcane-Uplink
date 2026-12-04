@@ -28,6 +28,7 @@ use crate::dispatch::{Dispatcher, PillarService, RegistrationError};
 use crate::local_api::control::{LocalApiControl, UnavailableLocalApi};
 use crate::server::AgentServer;
 use crate::session::SessionConfig;
+use crate::shutdown::ShutdownControl;
 
 type PillarRegistration = Box<dyn FnOnce(&mut Dispatcher) -> Result<(), RegistrationError> + Send>;
 
@@ -38,6 +39,7 @@ pub struct AgentHostBuilder {
     log_control: Arc<dyn LogControl>,
     local_api: Arc<dyn LocalApiControl>,
     storage: Arc<dyn StorageControl>,
+    shutdown: Option<Arc<dyn ShutdownControl>>,
     session: SessionConfig,
     pillars: Vec<PillarRegistration>,
 }
@@ -83,6 +85,13 @@ impl AgentHostBuilder {
         self
     }
 
+    /// Lets the `agent` pillar's `Restart` ask the host to stop. Left unset,
+    /// `Restart` is refused.
+    pub fn shutdown(mut self, shutdown: Arc<dyn ShutdownControl>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
     pub fn privilege_mode(mut self, mode: PrivilegeMode) -> Self {
         self.privilege_mode = mode;
         self
@@ -100,11 +109,13 @@ impl AgentHostBuilder {
         ));
         let authorizer = self.authorizer.unwrap_or_else(|| platform_authorizer(None));
         let mut dispatcher = Dispatcher::new(authorizer);
-        dispatcher.register(
-            AgentPillarService::new(Arc::clone(&state), self.log_control)
-                .with_local_api(self.local_api)
-                .with_storage(self.storage),
-        )?;
+        let mut agent_pillar = AgentPillarService::new(Arc::clone(&state), self.log_control)
+            .with_local_api(self.local_api)
+            .with_storage(self.storage);
+        if let Some(shutdown) = self.shutdown {
+            agent_pillar = agent_pillar.with_shutdown(shutdown);
+        }
+        dispatcher.register(agent_pillar)?;
         for register in self.pillars {
             register(&mut dispatcher)?;
         }
@@ -129,6 +140,7 @@ impl AgentHost {
             log_control: Arc::new(NoLogControl),
             local_api: Arc::new(UnavailableLocalApi),
             storage: Arc::new(UnavailableStorage),
+            shutdown: None,
             session: SessionConfig::default(),
             pillars: Vec::new(),
         }

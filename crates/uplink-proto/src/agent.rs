@@ -51,6 +51,10 @@ pub enum ConfigureCommand {
     /// shorter window deletes every user's history, so it is `Privileged`.
     /// Out-of-range or mis-ordered values are refused, never clamped.
     SetStorage(StorageSettings),
+    /// Replies [`Response::Ack`], then stops the agent in an orderly way with
+    /// a restart exit status so its service manager starts it again. The
+    /// connection drops shortly after the reply.
+    Restart,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +347,34 @@ mod tests {
         assert_eq!(format!("{token:?}"), "LocalApiToken(<redacted>)");
         let response = Response::LocalApiToken(token);
         assert!(!format!("{response:?}").contains("super-secret-token-value"));
+    }
+
+    #[test]
+    fn restart_round_trips_is_configure_tier_and_is_appended() {
+        let command = Command::Configure(ConfigureCommand::Restart);
+        let encoded = FrameCodec::encode(&command).expect("encodes");
+        assert_eq!(FrameCodec::decode::<Command>(&encoded).unwrap(), command);
+        let request = Request::from_command(&command).unwrap();
+        assert_eq!(request.tier, PermissionTier::Configure);
+        assert_eq!(request.pillar, PILLAR);
+
+        // Earlier variants keep their positions.
+        let settings = StorageSettings::default();
+        let encoded = FrameCodec::encode(&ConfigureCommand::SetStorage(settings)).unwrap();
+        assert_eq!(
+            FrameCodec::decode::<ConfigureCommand>(&encoded).unwrap(),
+            ConfigureCommand::SetStorage(settings)
+        );
+        let encoded = FrameCodec::encode(&LegacyConfigureCommand::SetLogLevel {
+            level: LogLevel::Warn,
+        })
+        .unwrap();
+        assert_eq!(
+            FrameCodec::decode::<ConfigureCommand>(&encoded).unwrap(),
+            ConfigureCommand::SetLogLevel {
+                level: LogLevel::Warn
+            }
+        );
     }
 
     #[test]

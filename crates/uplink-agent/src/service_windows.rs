@@ -33,6 +33,7 @@ use crate::logging::{self, LoggingConfig};
 use crate::run::{endpoint, runtime};
 use crate::runtime::{PillarFactories, Runtime, RuntimeConfig};
 use crate::secure_dir;
+use crate::shutdown::{ShutdownSignal, StopReason};
 
 pub const SERVICE_NAME: &str = "ArcaneUplinkAgent";
 pub const SERVICE_DISPLAY_NAME: &str = "Arcane Uplink Agent";
@@ -114,18 +115,25 @@ fn run_service(options: RunOptions) -> anyhow::Result<()> {
     )?;
 
     let result = serve(&handle, options, &mut control_rx);
-    let exit_code = match &result {
-        Ok(()) => ServiceExitCode::Win32(0),
-        Err(_) => ServiceExitCode::ServiceSpecific(1),
-    };
     set_status(
         &handle,
         ServiceState::Stopped,
         ServiceControlAccept::empty(),
-        exit_code,
+        stopped_exit_code(&result),
         Duration::ZERO,
     )?;
-    result
+    result.map(|_| ())
+}
+
+/// The exit code reported with `Stopped`. Any non-zero code is a failure the
+/// SCM recovery actions can restart, which is how a restart request comes
+/// back.
+fn stopped_exit_code(result: &anyhow::Result<StopReason>) -> ServiceExitCode {
+    match result {
+        Ok(StopReason::Terminated) => ServiceExitCode::Win32(0),
+        Ok(reason) => ServiceExitCode::ServiceSpecific(u32::from(reason.exit_code())),
+        Err(_) => ServiceExitCode::ServiceSpecific(1),
+    }
 }
 
 fn secure_log_dir(options: &RunOptions) -> anyhow::Result<PathBuf> {
@@ -149,7 +157,7 @@ fn serve(
     handle: &ServiceStatusHandle,
     options: RunOptions,
     control_rx: &mut mpsc::UnboundedReceiver<Control>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<StopReason> {
     // Refuse to run with file logging in an insecure location.
     let log_dir = secure_log_dir(&options)?;
     debug_assert_eq!(
@@ -176,9 +184,11 @@ fn serve(
             default_secret_store()?,
         )
         .await?;
+        let stop = ShutdownSignal::new();
         let builder = AgentHost::builder()
             .authorizer(platform_authorizer(None))
-            .log_control(Arc::clone(&log_control));
+            .log_control(Arc::clone(&log_control))
+            .shutdown(Arc::new(stop.clone()));
         let running = agent_runtime
             .start(builder, PillarFactories::platform(), &transport, &endpoint)
             .await?;
@@ -199,8 +209,15 @@ fn serve(
             crate::updates::install_windows::WindowsInstaller::on_service_start,
         );
 
-        loop {
-            match control_rx.recv().await {
+        let reason = loop {
+            let control = tokio::select! {
+                control = control_rx.recv() => control,
+                reason = stop.wait() => {
+                    tracing::info!(?reason, "agent stop requested");
+                    break reason;
+                }
+            };
+            match control {
                 Some(Control::Pause) => {
                     running.pause().await;
                     set_status(
@@ -223,9 +240,9 @@ fn serve(
                     )?;
                     tracing::info!("agent service resumed");
                 }
-                Some(Control::Stop) | None => break,
+                Some(Control::Stop) | None => break StopReason::Terminated,
             }
-        }
+        };
 
         set_status(
             handle,
@@ -234,7 +251,8 @@ fn serve(
             ServiceExitCode::Win32(0),
             Duration::from_secs(10),
         )?;
-        running.shutdown().await
+        running.shutdown().await?;
+        Ok(reason)
     })
 }
 
@@ -328,4 +346,25 @@ pub fn uninstall() -> anyhow::Result<()> {
     service.delete().context("deleting the service")?;
     println!("uninstalled service {SERVICE_NAME}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_request_reports_service_specific_75() {
+        assert_eq!(
+            stopped_exit_code(&Ok(StopReason::Restart)),
+            ServiceExitCode::ServiceSpecific(75)
+        );
+        assert_eq!(
+            stopped_exit_code(&Ok(StopReason::Terminated)),
+            ServiceExitCode::Win32(0)
+        );
+        assert_eq!(
+            stopped_exit_code(&Err(anyhow::anyhow!("bind failed"))),
+            ServiceExitCode::ServiceSpecific(1)
+        );
+    }
 }

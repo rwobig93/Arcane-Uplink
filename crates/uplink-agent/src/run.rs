@@ -14,6 +14,7 @@ use crate::elevation;
 use crate::host::AgentHost;
 use crate::logging::{self, LoggingConfig};
 use crate::runtime::{PillarFactories, Runtime, RuntimeConfig};
+use crate::shutdown::{ShutdownSignal, StopReason};
 
 pub fn endpoint(options: &RunOptions) -> Endpoint {
     options
@@ -32,7 +33,8 @@ pub fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 }
 
 /// Foreground development mode: stdout + per-user log files, no service
-/// manager, stops on Ctrl+C (and SIGTERM on Unix).
+/// manager, stops on Ctrl+C (and SIGTERM on Unix) or when the agent asks to
+/// restart, which exits with [`StopReason::exit_code`] and is not restarted.
 ///
 /// `--privileged` requests `PrivilegeMode::Privileged` instead
 /// of the default `Degraded`, so ETW network attribution, raw-socket
@@ -46,7 +48,7 @@ pub fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 /// bind's `FILE_FLAG_FIRST_PIPE_INSTANCE` check (`uplink_proto::transport`)
 /// makes the second process to start fail loudly rather than silently
 /// double-serving the same endpoint.
-pub fn console(options: RunOptions) -> anyhow::Result<()> {
+pub fn console(options: RunOptions) -> anyhow::Result<StopReason> {
     let privilege_mode = if options.privileged {
         elevation::require_privileged_elevation(elevation::is_process_elevated)?;
         PrivilegeMode::Privileged
@@ -92,16 +94,30 @@ pub fn console(options: RunOptions) -> anyhow::Result<()> {
             default_secret_store()?,
         )
         .await?;
+        let stop = ShutdownSignal::new();
         let builder = AgentHost::builder()
             .authorizer(platform_authorizer(options.socket_group.as_deref()))
-            .log_control(Arc::clone(&log_control));
+            .log_control(Arc::clone(&log_control))
+            .shutdown(Arc::new(stop.clone()));
         let running = agent_runtime
             .start(builder, PillarFactories::platform(), &transport, &endpoint)
             .await?;
         tracing::info!(%endpoint, "agent running in console mode; press Ctrl+C to stop");
-        wait_for_termination().await?;
-        running.shutdown().await
+        let reason = wait_for_stop(&stop).await?;
+        running.shutdown().await?;
+        Ok(reason)
     })
+}
+
+/// Waits for an OS termination signal or an agent-requested stop.
+pub(crate) async fn wait_for_stop(stop: &ShutdownSignal) -> anyhow::Result<StopReason> {
+    tokio::select! {
+        result = wait_for_termination() => result.map(|()| StopReason::Terminated),
+        reason = stop.wait() => {
+            tracing::info!(?reason, "agent stop requested");
+            Ok(reason)
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -121,11 +137,12 @@ pub(crate) async fn wait_for_termination() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Service-manager mode.
-pub fn service(options: RunOptions) -> anyhow::Result<()> {
+/// Service-manager mode. On Windows the stop reason reaches the SCM as the
+/// reported service exit code, so the process itself exits 0.
+pub fn service(options: RunOptions) -> anyhow::Result<StopReason> {
     #[cfg(windows)]
     {
-        crate::service_windows::run(options)
+        crate::service_windows::run(options).map(|()| StopReason::Terminated)
     }
     #[cfg(target_os = "linux")]
     {

@@ -162,6 +162,10 @@ impl ConsentPolicy {
         // A shorter retention window or smaller size cap deletes every user's
         // history, so it keeps elevation.
         ("agent", "SetStorage", ConsentClass::Privileged),
+        // An orderly stop that the service manager turns into a restart. It
+        // changes no setting, and `updates` `Install` already lets any
+        // interactive user restart the agent.
+        ("agent", "Restart", ConsentClass::LocalSetting),
         // alerts: channel destinations and secrets drive outbound delivery on
         // the signed-in user's behalf - any interactive user since item
         // 20-13, bounded by the `net_guard` SSRF policy.
@@ -364,6 +368,7 @@ impl ConsentClassified for uplink_proto::agent::ConfigureCommand {
             C::SetLocalApi(_) => "SetLocalApi",
             C::RotateLocalApiToken => "RotateLocalApiToken",
             C::SetStorage(_) => "SetStorage",
+            C::Restart => "Restart",
         }
     }
 }
@@ -781,6 +786,7 @@ mod tests {
                 ag::ConfigureCommand::SetStorage(ag::StorageSettings::default()),
                 ConsentClass::Privileged,
             ),
+            (ag::ConfigureCommand::Restart, ConsentClass::LocalSetting),
         ];
 
         let rule = a::Rule {

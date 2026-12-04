@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use uplink_agent::cli::{self, CliCommand, USAGE};
 use uplink_agent::logging;
 use uplink_agent::run;
+use uplink_agent::shutdown::StopReason;
 
 fn main() -> ExitCode {
     if let Err(error) = uplink_core::dll_search::harden() {
@@ -25,18 +26,18 @@ fn main() -> ExitCode {
     // that run would have used.
     let log_dir = fatal_log_dir(&command);
     let result = match command {
-        CliCommand::Console(options) => run::console(options),
-        CliCommand::Service(options) => run::service(options),
-        CliCommand::Install { start } => run::install(start),
-        CliCommand::Uninstall => run::uninstall(),
-        CliCommand::UpdateHelper => update_helper(),
+        CliCommand::Console(options) => run::console(options).map(StopReason::exit_code),
+        CliCommand::Service(options) => run::service(options).map(StopReason::exit_code),
+        CliCommand::Install { start } => run::install(start).map(|()| 0),
+        CliCommand::Uninstall => run::uninstall().map(|()| 0),
+        CliCommand::UpdateHelper => update_helper().map(|()| 0),
         CliCommand::Help => {
             println!("{USAGE}");
-            Ok(())
+            Ok(0)
         }
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(err) => {
             let message = format!("{err:#}");
             // eprintln! alone vanishes when the process is started hidden

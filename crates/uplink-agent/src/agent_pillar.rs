@@ -1,5 +1,6 @@
-//! Built-in `agent` pillar: status + collector health (Read), log level and
-//! local REST API configuration (Configure) and periodic status pushes.
+//! Built-in `agent` pillar: status + collector health (Read), log level,
+//! local REST API configuration and restart (Configure) and periodic status
+//! pushes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,6 +18,11 @@ use uplink_proto::error::{ErrorCode, RemoteError};
 use crate::authz::{AuthzDecision, ConsentGate};
 use crate::dispatch::{PillarService, RequestContext};
 use crate::local_api::control::{LocalApiControl, UnavailableLocalApi};
+use crate::shutdown::{ShutdownControl, StopReason};
+
+/// How long `Restart` waits after replying before it requests the stop, so
+/// the reply reaches the caller before the connection closes.
+pub const RESTART_DELAY: Duration = Duration::from_millis(500);
 
 /// Runtime log verbosity control (implemented by [`crate::logging`]).
 pub trait LogControl: Send + Sync + 'static {
@@ -110,6 +116,7 @@ pub struct AgentPillarService {
     log_control: Arc<dyn LogControl>,
     local_api: Arc<dyn LocalApiControl>,
     storage: Arc<dyn StorageControl>,
+    shutdown: Option<Arc<dyn ShutdownControl>>,
 }
 
 impl AgentPillarService {
@@ -122,6 +129,7 @@ impl AgentPillarService {
             log_control,
             local_api: Arc::new(UnavailableLocalApi),
             storage: Arc::new(UnavailableStorage),
+            shutdown: None,
         }
     }
 
@@ -132,6 +140,13 @@ impl AgentPillarService {
 
     pub fn with_storage(mut self, storage: Arc<dyn StorageControl>) -> Self {
         self.storage = storage;
+        self
+    }
+
+    /// Wires the host's stop hook. Without it `Restart` is refused, because
+    /// nothing would act on the request.
+    pub fn with_shutdown(mut self, shutdown: Arc<dyn ShutdownControl>) -> Self {
+        self.shutdown = Some(shutdown);
         self
     }
 
@@ -182,6 +197,20 @@ impl AgentPillarService {
                 let stored = self.storage.set(settings).await.map_err(Self::failed)?;
                 tracing::info!(peer = %ctx.peer, ?stored, "storage settings changed over ipc");
                 Ok(Response::Storage(stored))
+            }
+            ConfigureCommand::Restart => {
+                let Some(shutdown) = self.shutdown.clone() else {
+                    return Err(RemoteError::new(
+                        ErrorCode::Unimplemented,
+                        "this agent host cannot restart itself",
+                    ));
+                };
+                tracing::warn!(peer = %ctx.peer, "agent restart requested over ipc");
+                tokio::spawn(async move {
+                    tokio::time::sleep(RESTART_DELAY).await;
+                    shutdown.request_stop(StopReason::Restart);
+                });
+                Ok(Response::Ack)
             }
         }
     }
@@ -243,5 +272,79 @@ impl PillarService for AgentPillarService {
             }
         });
         Ok(rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uplink_proto::transport::{PeerCredentials, WindowsPeer};
+
+    use super::*;
+    use crate::shutdown::{ShutdownSignal, RESTART_EXIT_CODE};
+
+    fn pillar() -> AgentPillarService {
+        AgentPillarService::new(
+            Arc::new(AgentState::new(
+                Arc::new(CollectorRegistry::new()),
+                PrivilegeMode::Degraded,
+            )),
+            Arc::new(NoLogControl),
+        )
+    }
+
+    /// An unelevated interactive Windows user: `Restart` is `LocalSetting`,
+    /// so it needs no elevation.
+    fn unelevated_ctx() -> RequestContext {
+        RequestContext {
+            peer: PeerCredentials::Windows(WindowsPeer {
+                pid: 4242,
+                user_sid: "S-1-5-21-1-2-3-1001".into(),
+                is_local_system: false,
+                is_elevated_admin: false,
+                is_interactive: true,
+            }),
+            protocol_version: uplink_proto::handshake::PROTOCOL_VERSION,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_replies_first_then_requests_a_restart_stop() {
+        let signal = ShutdownSignal::new();
+        let pillar = pillar().with_shutdown(Arc::new(signal.clone()));
+        let started = tokio::time::Instant::now();
+
+        let response = pillar
+            .handle(
+                Command::Configure(ConfigureCommand::Restart),
+                &unelevated_ctx(),
+            )
+            .await
+            .expect("an unelevated interactive caller may restart the agent");
+        assert_eq!(response, Response::Ack);
+        assert_eq!(
+            signal.requested(),
+            None,
+            "the stop must not be requested before the reply is sent"
+        );
+
+        let reason = tokio::time::timeout(Duration::from_secs(5), signal.wait())
+            .await
+            .expect("the stop is requested after the delay");
+        assert_eq!(reason, StopReason::Restart);
+        assert_eq!(reason.exit_code(), RESTART_EXIT_CODE);
+        assert_eq!(RESTART_EXIT_CODE, 75);
+        assert!(started.elapsed() >= RESTART_DELAY);
+    }
+
+    #[tokio::test]
+    async fn restart_without_a_stop_hook_is_refused() {
+        let err = pillar()
+            .handle(
+                Command::Configure(ConfigureCommand::Restart),
+                &unelevated_ctx(),
+            )
+            .await
+            .expect_err("nothing would act on the request");
+        assert_eq!(err.code, ErrorCode::Unimplemented);
     }
 }

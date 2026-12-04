@@ -140,3 +140,10 @@ This changed the frozen `uplink_proto::events::Criticality` contract, so `PROTOC
 - `network` pillar: `ReadCommand::Apps { query: EventQuery }` and `Response::Apps(Vec<AppRef>)`, appended after the existing variants. A plain `Read`.
 - Returns every app with at least one 1-minute flow bucket inside the query range (idle apps with no flows in range are omitted), ordered by display name then id, capped at the query limit. Display name is the Windows service, else the executable file name, else the systemd unit, else the id. `pid` is always `None`.
 - The shared unknown-process identity is included and labelled `Unknown process` (no `exe_path`), so its traffic stays selectable.
+
+## Agent restart
+
+- `agent` pillar: `ConfigureCommand::Restart`, appended after `SetStorage`. No `PROTOCOL_VERSION` bump: an appended variant leaves every earlier one decoding unchanged.
+- Replies `Response::Ack`, then after `RESTART_DELAY` (500 ms) requests an orderly stop through the host's `shutdown::ShutdownSignal`. The connection drops after the reply; the UI reconnects.
+- Exit status 75 (`shutdown::RESTART_EXIT_CODE`): the Windows service reports `ServiceSpecific(75)` with `Stopped`, the systemd and console hosts exit 75. The service manager's restart-on-failure policy brings the agent back; the console host does not restart.
+- `ConsentClass::LocalSetting`: it changes no setting, and `updates` `Install` already lets any interactive user restart the agent. A host that wires no stop hook refuses it with `Unimplemented`.

@@ -1,5 +1,7 @@
 //! systemd daemon host (`Type=notify`): READY after the socket is bound,
-//! watchdog pings when `WatchdogSec=` is set, STOPPING on SIGTERM.
+//! watchdog pings when `WatchdogSec=` is set, STOPPING on SIGTERM or an
+//! agent-requested stop. A restart request exits 75, which
+//! `Restart=on-failure` turns into a restart.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,8 +18,9 @@ use crate::cli::RunOptions;
 use crate::host::AgentHost;
 use crate::instance_lock::{InstanceLock, LockError, SERVICE_LOCK_PATH};
 use crate::logging::{self, LoggingConfig};
-use crate::run::{endpoint, runtime, wait_for_termination};
+use crate::run::{endpoint, runtime, wait_for_stop};
 use crate::runtime::{PillarFactories, Runtime, RuntimeConfig};
+use crate::shutdown::{ShutdownSignal, StopReason};
 
 fn notify(states: &[NotifyState<'_>]) {
     if let Err(err) = sd_notify::notify(states) {
@@ -25,7 +28,7 @@ fn notify(states: &[NotifyState<'_>]) {
     }
 }
 
-pub fn run(options: RunOptions) -> anyhow::Result<()> {
+pub fn run(options: RunOptions) -> anyhow::Result<StopReason> {
     let log_dir = options
         .log_dir
         .clone()
@@ -62,9 +65,11 @@ pub fn run(options: RunOptions) -> anyhow::Result<()> {
             unix_socket_group: Some(socket_group.clone()),
             ..TransportOptions::default()
         });
+        let stop = ShutdownSignal::new();
         let builder = AgentHost::builder()
             .authorizer(platform_authorizer(Some(&socket_group)))
-            .log_control(Arc::clone(&log_control));
+            .log_control(Arc::clone(&log_control))
+            .shutdown(Arc::new(stop.clone()));
         let started = async {
             Runtime::open(
                 RuntimeConfig::resolve_with_override(
@@ -96,11 +101,16 @@ pub fn run(options: RunOptions) -> anyhow::Result<()> {
             })
         });
 
-        wait_for_termination().await?;
-        notify(&[NotifyState::Stopping]);
+        let reason = wait_for_stop(&stop).await?;
+        let status = match reason {
+            StopReason::Terminated => "stopping",
+            StopReason::Restart => "restarting",
+        };
+        notify(&[NotifyState::Stopping, NotifyState::Status(status)]);
         if let Some(watchdog) = watchdog {
             watchdog.abort();
         }
-        running.shutdown().await
+        running.shutdown().await?;
+        Ok(reason)
     })
 }
