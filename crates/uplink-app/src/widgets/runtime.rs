@@ -176,6 +176,9 @@ impl Runtime {
                 let entry = self.windows.get_mut(&id)?;
                 entry.layer = to;
                 entry.monitor = placement.monitor.clone();
+                if to == WidgetMode::Dock {
+                    entry.cancel_fit_width();
+                }
                 if to == WidgetMode::Dock && from != WidgetMode::Dock && placement.monitor.is_none()
                 {
                     return Some(dock_on_current_display(
@@ -302,6 +305,8 @@ impl Runtime {
         entry.size = settings.size;
         let (window_id, opened) = window::open(settings);
         entry.window = window_id;
+        // A restored strip may no longer fit the displays it comes back to.
+        let fit_width = entry.keep_fit_width(&desktop);
         shell_windows.insert(window_id, WindowKind::Widget(config.id.clone()));
         HostLog::record(format_args!(
             "widget: window 'widget-{}' created ({:?})",
@@ -323,6 +328,7 @@ impl Runtime {
         if config.click_through {
             steps.push(passthrough(window_id, true));
         }
+        steps.push(fit_width);
         chain(steps)
     }
 
@@ -523,6 +529,7 @@ impl Runtime {
                 if let Some(entry) = self.windows.get_mut(&id) {
                     if entry.moved(position) && !entry.docked() {
                         manager.record_position(&id, f64::from(position.x), f64::from(position.y));
+                        return entry.keep_fit_width(self.handle.desktop());
                     }
                 }
                 Task::none()
@@ -531,6 +538,7 @@ impl Runtime {
                 if let Some(entry) = self.windows.get_mut(&id) {
                     if entry.resized(size) && !entry.docked() {
                         manager.record_size(&id, f64::from(size.width), f64::from(size.height));
+                        return entry.keep_fit_width(self.handle.desktop());
                     }
                 }
                 Task::none()

@@ -4,6 +4,7 @@
 //! the widget's menu, which also closes it. Closing only closes the window; the widget stays on
 //! the Widgets page.
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,12 @@ const PARKED_COORDINATE: f32 = -30_000.0;
 const REFRESHED: &str = "Refreshed";
 /// Two presses closer than this are a double-click, so the second must not start a window drag.
 const DOUBLE_CLICK: Duration = Duration::from_millis(300);
+/// How long a window must stay put before a fit-width strip is pulled back across its display,
+/// so the correction does not fight a drag that is still going.
+const SETTLE: Duration = Duration::from_millis(250);
+/// Logical pixels a strip may be off its pinned place and still count as there; converting
+/// between logical and physical pixels rounds by up to one.
+const PIN_TOLERANCE: f32 = 1.0;
 
 /// Whether the session lets an app read and set a window's position, which fitting to the
 /// screen width needs. Wayland does neither.
@@ -218,6 +225,228 @@ impl WorkArea {
             (window_x / self.rect.width).floor() * self.rect.width
         }
     }
+
+    /// The area of the display a window (`window`, physical pixels) mostly sits on, in logical
+    /// pixels at `scale`. Built from display bounds where there is no per-monitor work area
+    /// (X11), so panels and docks on that display are not subtracted: a strip pinned to it stays
+    /// inside the display, not clear of its panels. `None` when no display is listed.
+    pub fn of_display(displays: &[DisplayInfo], window: DisplayRect, scale: f32) -> Option<Self> {
+        let bounds = DisplayInfo::containing(displays, window)?.bounds;
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        Some(Self {
+            rect: Rectangle::new(
+                Point::new(bounds.x as f32 / scale, bounds.y as f32 / scale),
+                Size::new(bounds.width as f32 / scale, bounds.height as f32 / scale),
+            ),
+            origin_known: true,
+        })
+    }
+
+    /// Whether a window of `size` is a fit-width strip on this area: as wide as the area, or
+    /// still exactly as wide as it was last fitted (`fitted`), which differs from this area's
+    /// width right after a move to another display.
+    pub fn holds_fit_width(&self, size: Size, fitted: Option<f32>) -> bool {
+        size.width + PIN_TOLERANCE >= self.rect.width
+            || fitted.is_some_and(|width| (size.width - width).abs() <= PIN_TOLERANCE)
+    }
+
+    /// Where a fit-width window at `position` of `size` belongs: at the area's left edge, as
+    /// wide as the area (or its minimum, when wider), with its top kept inside the area.
+    /// `None` when it is already there, so the move this causes settles without another, and
+    /// for an estimated area, whose left edge is only a guess.
+    pub fn pin_to_width(&self, position: Point, size: Size, min_width: f32) -> Option<Rectangle> {
+        if !self.origin_known {
+            return None;
+        }
+        let target = self.expanded(position, size.height, min_width);
+        let off = |now: f32, wanted: f32| (now - wanted).abs() > PIN_TOLERANCE;
+        (off(position.x, target.x) || off(position.y, target.y) || off(size.width, target.width))
+            .then_some(target)
+    }
+}
+
+/// What keeps a fit-width strip across its display, shared between a window and the pins
+/// waiting for it to settle.
+#[derive(Debug, Default)]
+struct WidthPin {
+    /// Counts moves and resizes; a pending pin gives way when a later one arrived.
+    turn: AtomicU64,
+    /// Bits of the logical width the strip was last fitted to; zero when it is not fitted.
+    fitted: AtomicU32,
+}
+
+impl WidthPin {
+    /// Starts a new turn and returns it.
+    fn next_turn(&self) -> u64 {
+        self.turn.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn is_latest(&self, turn: u64) -> bool {
+        self.turn.load(Ordering::Relaxed) == turn
+    }
+
+    fn fitted(&self) -> Option<f32> {
+        let width = f32::from_bits(self.fitted.load(Ordering::Relaxed));
+        (width > 0.0).then_some(width)
+    }
+
+    fn set_fitted(&self, width: Option<f32>) {
+        let bits = width.filter(|width| *width > 0.0).map_or(0, f32::to_bits);
+        self.fitted.store(bits, Ordering::Relaxed);
+    }
+
+    /// Decides for a settled window at `position` of `size` on `area`: remembers whether it is
+    /// a fit-width strip and returns where it has to go, if anywhere.
+    fn settle(
+        &self,
+        area: &WorkArea,
+        position: Point,
+        size: Size,
+        min_width: f32,
+    ) -> Option<Rectangle> {
+        if !area.holds_fit_width(size, self.fitted()) {
+            self.set_fitted(None);
+            return None;
+        }
+        let target = area.pin_to_width(position, size, min_width);
+        self.set_fitted(Some(target.map_or(size.width, |target| target.width)));
+        target
+    }
+}
+
+/// A window's place and the area it belongs to, read together so they share one scale factor.
+#[derive(Debug, Clone, Copy)]
+enum PinLookup {
+    /// The user is still dragging or resizing the window; only Windows can tell.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Moving,
+    Found {
+        position: Point,
+        size: Size,
+        area: WorkArea,
+    },
+}
+
+/// One pending pin of a window's width, run once the window has settled.
+#[derive(Clone)]
+struct PinJob {
+    window: window::Id,
+    pin: Arc<WidthPin>,
+    turn: u64,
+    min_width: f32,
+    desktop: Arc<dyn DesktopLayer>,
+}
+
+impl PinJob {
+    fn after_settling(self) -> Task<Message> {
+        Task::future(async { tokio::time::sleep(SETTLE).await }).then(move |()| self.clone().run())
+    }
+
+    fn run(self) -> Task<Message> {
+        if !self.pin.is_latest(self.turn) {
+            return Task::none();
+        }
+        pin_lookup(self.window, Arc::clone(&self.desktop)).then(move |lookup| match lookup {
+            // Checked again later rather than fought now: a move inside the drag loop is
+            // undone by the next pointer motion.
+            Some(PinLookup::Moving) => self.clone().after_settling(),
+            Some(PinLookup::Found {
+                position,
+                size,
+                area,
+            }) => self.apply(position, size, &area),
+            None => Task::none(),
+        })
+    }
+
+    fn apply(&self, position: Point, size: Size, area: &WorkArea) -> Task<Message> {
+        if !self.pin.is_latest(self.turn) {
+            return Task::none();
+        }
+        let Some(target) = self.pin.settle(area, position, size, self.min_width) else {
+            return Task::none();
+        };
+        let mut steps = vec![window::move_to(self.window, target.position())];
+        if (target.width - size.width).abs() > PIN_TOLERANCE {
+            steps.push(window::resize(self.window, target.size()));
+        }
+        chain(steps)
+    }
+}
+
+/// Reads where window `id` is and the area it should span; `None` where positions cannot be
+/// read (Wayland) or no area is known.
+fn pin_lookup(id: window::Id, desktop: Arc<dyn DesktopLayer>) -> Task<Option<PinLookup>> {
+    window::position(id).then(move |position| {
+        let Some(position) = position else {
+            return Task::done(None);
+        };
+        let desktop = Arc::clone(&desktop);
+        window::size(id).then(move |size| {
+            let desktop = Arc::clone(&desktop);
+            window::scale_factor(id)
+                .then(move |scale| area_to_pin(id, position, size, scale, Arc::clone(&desktop)))
+        })
+    })
+}
+
+/// The work area of the monitor showing the window, unless the user is moving or resizing it.
+#[cfg(windows)]
+fn area_to_pin(
+    id: window::Id,
+    position: Point,
+    size: Size,
+    scale: f32,
+    _desktop: Arc<dyn DesktopLayer>,
+) -> Task<Option<PinLookup>> {
+    window::run(id, move |handle| {
+        use iced::window::raw_window_handle::RawWindowHandle;
+        let raw = handle.window_handle().ok()?.as_raw();
+        let RawWindowHandle::Win32(win32) = raw else {
+            return None;
+        };
+        let hwnd = win32.hwnd.get();
+        if monitor::in_move_loop(hwnd) {
+            return Some(PinLookup::Moving);
+        }
+        let area = logical_area(monitor::work_area(hwnd)?, scale);
+        Some(PinLookup::Found {
+            position,
+            size,
+            area,
+        })
+    })
+}
+
+/// The bounds of the display the window mostly sits on; see [`WorkArea::of_display`].
+#[cfg(not(windows))]
+fn area_to_pin(
+    _id: window::Id,
+    position: Point,
+    size: Size,
+    scale: f32,
+    desktop: Arc<dyn DesktopLayer>,
+) -> Task<Option<PinLookup>> {
+    let window = to_physical(position, size, scale);
+    let area = WorkArea::of_display(&desktop.displays(), window, scale);
+    Task::done(area.map(|area| PinLookup::Found {
+        position,
+        size,
+        area,
+    }))
+}
+
+/// A work area `[left, top, right, bottom]` in physical pixels, in logical pixels at `scale`.
+#[cfg(windows)]
+fn logical_area([left, top, right, bottom]: [i32; 4], scale: f32) -> WorkArea {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    WorkArea {
+        rect: Rectangle::new(
+            Point::new(left as f32 / scale, top as f32 / scale),
+            Size::new((right - left) as f32 / scale, (bottom - top) as f32 / scale),
+        ),
+        origin_known: true,
+    }
 }
 
 /// Looks up the work area of the monitor showing window `id`.
@@ -230,15 +459,7 @@ fn work_area(id: window::Id) -> Task<Option<WorkArea>> {
             let RawWindowHandle::Win32(win32) = raw else {
                 return None;
             };
-            let [left, top, right, bottom] = monitor::work_area(win32.hwnd.get())?;
-            let scale = if scale > 0.0 { scale } else { 1.0 };
-            Some(WorkArea {
-                rect: Rectangle::new(
-                    Point::new(left as f32 / scale, top as f32 / scale),
-                    Size::new((right - left) as f32 / scale, (bottom - top) as f32 / scale),
-                ),
-                origin_known: true,
-            })
+            Some(logical_area(monitor::work_area(win32.hwnd.get())?, scale))
         })
     })
 }
@@ -304,6 +525,28 @@ mod monitor {
             work.right,
             work.bottom,
         ])
+    }
+
+    /// Whether `hwnd` is inside the system's modal move or size loop, i.e. the user is still
+    /// dragging or resizing it.
+    pub fn in_move_loop(hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO, GUI_INMOVESIZE,
+        };
+        let window = HWND(hwnd as *mut std::ffi::c_void);
+        // SAFETY: `hwnd` is a live window handle; the call only reads its owning thread.
+        let thread = unsafe { GetWindowThreadProcessId(window, None) };
+        if thread == 0 {
+            return false;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..GUITHREADINFO::default()
+        };
+        // SAFETY: `info` is a properly sized, initialised GUITHREADINFO the call fills in.
+        let read = unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok();
+        read && info.flags.contains(GUI_INMOVESIZE) && info.hwndMoveSize == window
     }
 }
 
@@ -449,17 +692,20 @@ fn physical_rect(id: window::Id) -> Task<Option<DisplayRect>> {
             return Task::done(None);
         };
         window::size(id).then(move |size| {
-            window::scale_factor(id).map(move |scale| {
-                let scale = if scale > 0.0 { scale } else { 1.0 };
-                Some(DisplayRect {
-                    x: (position.x * scale).round() as i32,
-                    y: (position.y * scale).round() as i32,
-                    width: (size.width * scale).round() as u32,
-                    height: (size.height * scale).round() as u32,
-                })
-            })
+            window::scale_factor(id).map(move |scale| Some(to_physical(position, size, scale)))
         })
     })
+}
+
+/// A logical window rectangle in physical pixels at `scale`.
+fn to_physical(position: Point, size: Size, scale: f32) -> DisplayRect {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    DisplayRect {
+        x: (position.x * scale).round() as i32,
+        y: (position.y * scale).round() as i32,
+        width: (size.width * scale).round() as u32,
+        height: (size.height * scale).round() as u32,
+    }
 }
 
 /// Docks a window that has no saved display on the display it currently sits on, and saves
@@ -542,6 +788,7 @@ pub struct WidgetWindow {
     pub position: Option<Point>,
     pub min_size: Size,
     expanded_from: Option<(Point, Size)>,
+    pin: Arc<WidthPin>,
     last_press: Option<Instant>,
     pub feed: FeedState,
     body: Body,
@@ -575,6 +822,7 @@ impl WidgetWindow {
                 .map(|(x, y)| Point::new(x as f32, y as f32)),
             min_size,
             expanded_from: None,
+            pin: Arc::default(),
             last_press: None,
             feed: FeedState::default(),
             body: Body::new(&config.kind, &config.settings),
@@ -703,6 +951,7 @@ impl WidgetWindow {
             return Task::none();
         }
         if let Some((position, size)) = self.expanded_from.take() {
+            self.pin.set_fitted(None);
             return chain(vec![
                 window::move_to(self.window, position),
                 window::resize(self.window, size),
@@ -729,6 +978,7 @@ impl WidgetWindow {
             return Task::none();
         };
         if self.size.width + 1.0 >= area.rect.width {
+            self.pin.set_fitted(None);
             return window::resize(
                 self.window,
                 Size::new(self.min_size.width, self.size.height),
@@ -736,10 +986,39 @@ impl WidgetWindow {
         }
         self.expanded_from = Some((position, self.size));
         let target = area.expanded(position, self.size.height, self.min_size.width);
+        self.pin.set_fitted(Some(target.width));
         chain(vec![
             window::move_to(self.window, target.position()),
             window::resize(self.window, target.size()),
         ])
+    }
+
+    /// Once the window settles after a move or resize, pulls a fit-width strip back across
+    /// the display it sits on: at the left edge, as wide as the display, its top inside it.
+    /// A strip moved to another display takes that display's width. Docked windows, kinds
+    /// that cannot fit the width and sessions without window positions (Wayland) are left
+    /// alone.
+    pub fn keep_fit_width(&self, desktop: &Arc<dyn DesktopLayer>) -> Task<Message> {
+        if self.docked()
+            || !self.kind.is_some_and(WidgetKind::expands_to_display_width)
+            || !can_fit_width()
+        {
+            return Task::none();
+        }
+        PinJob {
+            window: self.window,
+            pin: Arc::clone(&self.pin),
+            turn: self.pin.next_turn(),
+            min_width: self.min_size.width,
+            desktop: Arc::clone(desktop),
+        }
+        .after_settling()
+    }
+
+    /// Drops the pending [`Self::keep_fit_width`], so it cannot move a window that has since
+    /// been docked.
+    pub fn cancel_fit_width(&self) {
+        self.pin.next_turn();
     }
 
     pub fn view<'a>(&'a self, palette: &Palette, clock: &MotionClock) -> Element<'a, Message> {
@@ -1027,6 +1306,200 @@ mod tests {
         };
         let target = estimated.expanded(Point::new(2500.0, 30.0), 48.0, 204.0);
         assert_eq!((target.x, target.y, target.width), (1920.0, 30.0, 1920.0));
+    }
+
+    #[test]
+    fn a_strip_pulled_off_the_left_edge_is_pinned_back() {
+        let area = known_area();
+        let target = area
+            .pin_to_width(Point::new(-400.0, 20.0), Size::new(1920.0, 48.0), 204.0)
+            .unwrap();
+        assert_eq!(
+            target,
+            Rectangle::new(Point::new(0.0, 20.0), Size::new(1920.0, 48.0))
+        );
+        let right = area
+            .pin_to_width(Point::new(300.0, 20.0), Size::new(1920.0, 48.0), 204.0)
+            .unwrap();
+        assert_eq!(right.x, 0.0);
+    }
+
+    #[test]
+    fn a_strip_already_in_place_is_left_alone() {
+        let area = known_area();
+        assert_eq!(
+            area.pin_to_width(Point::new(0.0, 500.0), Size::new(1920.0, 48.0), 204.0),
+            None
+        );
+        // Rounding between logical and physical pixels is not a reason to move.
+        assert_eq!(
+            area.pin_to_width(Point::new(0.67, 500.0), Size::new(1919.4, 48.0), 204.0),
+            None
+        );
+        let estimated = WorkArea {
+            origin_known: false,
+            ..area
+        };
+        assert_eq!(
+            estimated.pin_to_width(Point::new(-400.0, 20.0), Size::new(1920.0, 48.0), 204.0),
+            None
+        );
+    }
+
+    #[test]
+    fn a_pinned_strip_keeps_its_top_inside_the_area() {
+        let area = known_area();
+        let below = area
+            .pin_to_width(Point::new(0.0, 1030.0), Size::new(1920.0, 48.0), 204.0)
+            .unwrap();
+        assert_eq!(below.y, 992.0);
+        let above = area
+            .pin_to_width(Point::new(-50.0, -30.0), Size::new(1920.0, 48.0), 204.0)
+            .unwrap();
+        assert_eq!((above.x, above.y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_strip_moved_to_another_display_takes_its_width() {
+        let wider = WorkArea {
+            rect: Rectangle::new(Point::new(1920.0, 0.0), Size::new(2560.0, 1400.0)),
+            origin_known: true,
+        };
+        let target = wider
+            .pin_to_width(Point::new(2100.0, 40.0), Size::new(1920.0, 48.0), 204.0)
+            .unwrap();
+        assert_eq!(
+            target,
+            Rectangle::new(Point::new(1920.0, 40.0), Size::new(2560.0, 48.0))
+        );
+        let narrower = known_area();
+        let back = narrower
+            .pin_to_width(Point::new(200.0, 40.0), Size::new(2560.0, 48.0), 204.0)
+            .unwrap();
+        assert_eq!((back.x, back.width), (0.0, 1920.0));
+    }
+
+    #[test]
+    fn display_bounds_give_each_display_its_own_area() {
+        let displays = [
+            display("DP-1", true, 0, 1920),
+            display("HDMI-1", false, 1920, 2560),
+        ];
+        let on_second = DisplayRect {
+            x: 2000,
+            y: 30,
+            width: 1920,
+            height: 48,
+        };
+        let area = WorkArea::of_display(&displays, on_second, 1.0).unwrap();
+        assert_eq!(
+            area.rect,
+            Rectangle::new(Point::new(1920.0, 0.0), Size::new(2560.0, 1080.0))
+        );
+        let target = area
+            .pin_to_width(Point::new(2000.0, 30.0), Size::new(1920.0, 48.0), 204.0)
+            .unwrap();
+        assert_eq!((target.x, target.width), (1920.0, 2560.0));
+
+        let on_first = DisplayRect {
+            x: -300,
+            y: 30,
+            width: 1920,
+            height: 48,
+        };
+        let first = WorkArea::of_display(&displays, on_first, 1.0).unwrap();
+        let target = first
+            .pin_to_width(Point::new(-300.0, 30.0), Size::new(1920.0, 48.0), 204.0)
+            .unwrap();
+        assert_eq!((target.x, target.width), (0.0, 1920.0));
+
+        // Display bounds are physical; the area is logical at the window's scale.
+        let scaled = WorkArea::of_display(&displays, on_second, 2.0).unwrap();
+        assert_eq!(
+            scaled.rect,
+            Rectangle::new(Point::new(960.0, 0.0), Size::new(1280.0, 540.0))
+        );
+        assert_eq!(WorkArea::of_display(&[], on_second, 1.0), None);
+    }
+
+    #[test]
+    fn only_full_width_or_fitted_strips_are_pinned() {
+        let area = known_area();
+        assert!(area.holds_fit_width(Size::new(1919.5, 48.0), None));
+        assert!(!area.holds_fit_width(Size::new(940.0, 48.0), None));
+        assert!(area.holds_fit_width(Size::new(1280.0, 48.0), Some(1280.0)));
+        assert!(!area.holds_fit_width(Size::new(1000.0, 48.0), Some(1280.0)));
+    }
+
+    #[test]
+    fn a_fitted_strip_follows_displays_until_it_is_resized() {
+        let pin = WidthPin::default();
+        let narrow = known_area();
+        let wide = WorkArea {
+            rect: Rectangle::new(Point::new(1920.0, 0.0), Size::new(2560.0, 1400.0)),
+            origin_known: true,
+        };
+        // Already across the narrow display: nothing to do, but it counts as fitted.
+        assert_eq!(
+            pin.settle(
+                &narrow,
+                Point::new(0.0, 10.0),
+                Size::new(1920.0, 48.0),
+                204.0
+            ),
+            None
+        );
+        assert_eq!(pin.fitted(), Some(1920.0));
+        // Moved onto the wider display, where it alone would not count as full width.
+        let target = pin
+            .settle(
+                &wide,
+                Point::new(2300.0, 10.0),
+                Size::new(1920.0, 48.0),
+                204.0,
+            )
+            .unwrap();
+        assert_eq!((target.x, target.width), (1920.0, 2560.0));
+        assert_eq!(pin.fitted(), Some(2560.0));
+        // Resized narrower by the user: no longer pinned.
+        assert_eq!(
+            pin.settle(
+                &wide,
+                Point::new(1920.0, 10.0),
+                Size::new(1500.0, 48.0),
+                204.0
+            ),
+            None
+        );
+        assert_eq!(pin.fitted(), None);
+        assert_eq!(
+            pin.settle(
+                &wide,
+                Point::new(4000.0, 10.0),
+                Size::new(1500.0, 48.0),
+                204.0
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn expanding_marks_the_strip_fitted_and_going_back_clears_it() {
+        let mut window = strip();
+        let _ = window.expand(Some(Point::new(100.0, 50.0)), Some(known_area()));
+        assert_eq!(window.pin.fitted(), Some(1920.0));
+        let _ = window.toggle_expand();
+        assert_eq!(window.pin.fitted(), None);
+    }
+
+    #[test]
+    fn a_later_move_supersedes_a_pending_pin() {
+        let pin = WidthPin::default();
+        let first = pin.next_turn();
+        assert!(pin.is_latest(first));
+        let second = pin.next_turn();
+        assert!(!pin.is_latest(first));
+        assert!(pin.is_latest(second));
     }
 
     #[test]
