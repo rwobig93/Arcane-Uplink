@@ -15,6 +15,8 @@ use crate::config::{Renderer, UiConfig};
 
 const ICED_BACKEND: &str = "ICED_BACKEND";
 const WGPU_POWER_PREF: &str = "WGPU_POWER_PREF";
+const ICED_PRESENT_MODE: &str = "ICED_PRESENT_MODE";
+const UPLINK_PRESENT_MODE: &str = "UPLINK_PRESENT_MODE";
 
 /// One graphics adapter as the platform probe sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,11 +194,32 @@ pub fn apply(setting: Renderer, probe: &Probe, env: &mut dyn EnvVars) -> Rendere
         }
     }
 
+    apply_present_mode_override(env);
+
     let effective = match env.get(ICED_BACKEND) {
         Some(list) => backend_from_list(&list, decided),
         None => decided,
     };
     RendererInfo::describe(effective, probe)
+}
+
+/// Maps `UPLINK_PRESENT_MODE` (`mailbox`, `fifo_relaxed`, `auto`) to the value iced_wgpu reads
+/// from `ICED_PRESENT_MODE`. Unset or unknown values change nothing, and an `ICED_PRESENT_MODE`
+/// already present is never overwritten.
+fn apply_present_mode_override(env: &mut dyn EnvVars) {
+    if env.is_set(ICED_PRESENT_MODE) {
+        return;
+    }
+    let Some(requested) = env.get(UPLINK_PRESENT_MODE) else {
+        return;
+    };
+    let mapped = match requested.trim().to_ascii_lowercase().as_str() {
+        "mailbox" => "mailbox",
+        "fifo_relaxed" => "fifo_relaxed",
+        "auto" => "vsync",
+        _ => return,
+    };
+    env.set(ICED_PRESENT_MODE, mapped);
 }
 
 /// iced tries the comma-separated candidates in order, so the first one
@@ -455,6 +478,46 @@ mod tests {
         let info = apply(Renderer::Gpu, &software(), &mut env);
         assert_eq!(info.backend, WGPU);
         assert!(!info.glass_capable);
+    }
+
+    #[test]
+    fn present_mode_untouched_without_override() {
+        let mut env = HashMap::new();
+        apply(Renderer::Auto, &hardware(), &mut env);
+        assert!(!env.contains_key(ICED_PRESENT_MODE));
+    }
+
+    #[test]
+    fn present_mode_override_is_mapped() {
+        for (requested, expected) in [
+            ("mailbox", "mailbox"),
+            ("FIFO_RELAXED", "fifo_relaxed"),
+            ("auto", "vsync"),
+        ] {
+            let mut env = HashMap::from([(UPLINK_PRESENT_MODE.to_owned(), requested.to_owned())]);
+            apply(Renderer::Auto, &hardware(), &mut env);
+            assert_eq!(
+                env.get(ICED_PRESENT_MODE).map(String::as_str),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_present_mode_override_is_ignored() {
+        let mut env = HashMap::from([(UPLINK_PRESENT_MODE.to_owned(), "bogus".to_owned())]);
+        apply(Renderer::Auto, &hardware(), &mut env);
+        assert!(!env.contains_key(ICED_PRESENT_MODE));
+    }
+
+    #[test]
+    fn existing_iced_present_mode_is_never_overwritten() {
+        let mut env = HashMap::from([
+            (ICED_PRESENT_MODE.to_owned(), "fifo".to_owned()),
+            (UPLINK_PRESENT_MODE.to_owned(), "mailbox".to_owned()),
+        ]);
+        apply(Renderer::Auto, &hardware(), &mut env);
+        assert_eq!(env.get(ICED_PRESENT_MODE).map(String::as_str), Some("fifo"));
     }
 
     #[cfg(windows)]
