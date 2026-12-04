@@ -14,9 +14,8 @@
 # safe (worst case is a skipped release, never a wrong latest.json). Switching
 # to oldest_first is optional and documented in packaging/updater/README.md.
 #
-# main runs only the CI image job and this trigger: lint, test and the builds
-# ran in the MR pipeline (merges are fast-forward). The trigger waits for
-# image:ui-build (stage order) so the release child can pull the CI image.
+# main runs only this trigger: lint, test and the builds ran in the MR
+# pipeline (merges are fast-forward).
 
 release:
   stage: release

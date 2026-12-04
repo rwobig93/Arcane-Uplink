@@ -146,10 +146,10 @@ GitLab CI lives in `.gitlab-ci.yml` and `.gitlab/ci/*.yml`. Check the structure 
 
 | Runner tag | Executor | Runs |
 |---|---|---|
-| `general` | Docker, not privileged | Every Linux job in the `ui-build` image; `image:ui-build` builds that image with kaniko (no Docker daemon) |
+| `general` | Docker, not privileged | Every Linux job in the pinned `ui-build` image (`UI_BUILD_TAG` at `UI_BUILD_DIGEST`); no pipeline builds it |
 | `windows` | Shell, Windows PowerShell 5.1 | Every Windows job |
 
-A merge request pipeline is lean and fully automatic: every job is required (no manual jobs, no `allow_failure`), so a green pipeline means the MR is ready for production. As a `needs:` DAG it runs `image:ui-build` (builds only when the tag is missing), `commits:conventional`, `lint:linux`, `lint:windows`, `test:linux`, `test:windows`, `version:check`, and the unsigned production builds `build:linux` and `build:windows` (artifacts kept 7 days). Merges are fast-forward, so `main` repeats none of it: it runs `image:ui-build` and the `release` child pipeline (clean-checkout rebuild, sign, manifest, publish, create).
+A merge request pipeline is lean and fully automatic: every job is required (no manual jobs, no `allow_failure`), so a green pipeline means the MR is ready for production. As a `needs:` DAG it runs `commits:conventional`, `lint:linux`, `lint:windows`, `test:linux`, `test:windows`, `version:check`, and the unsigned production builds `build:linux` and `build:windows` (artifacts kept 7 days). Merges are fast-forward, so `main` repeats none of it: it runs the `release` child pipeline (clean-checkout rebuild, sign, manifest, publish, create).
 
 The privileged Docker lab suites (network, eBPF, reachability, distro installs) are not CI jobs because no privileged runner exists. Run them locally with Docker (Docker Desktop with Git Bash on Windows, or Linux), all at once through `cargo xtask verify --full` or individually:
 
@@ -160,7 +160,7 @@ The privileged Docker lab suites (network, eBPF, reachability, distro installs) 
 | reachability | `cargo xtask test-reachability-netns` |
 | installs | `cargo xtask test-installs-linux <debian\|ubuntu\|fedora\|arch\|opensuse>` |
 
-Changing anything under `docker/ui-build/` changes the CI image tag: update `UI_BUILD_TAG` in `.gitlab/ci/templates.yml` to the value `check-gitlab-ci.py` prints
+Changing anything under `docker/ui-build/` changes the CI image tag: push a new image with `scripts/publish-ui-build-image` (see `docs/development/building.md`), which updates `UI_BUILD_TAG` and `UI_BUILD_DIGEST` in `.gitlab/ci/templates.yml`
 
 ## Scripts
 

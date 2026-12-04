@@ -5,9 +5,12 @@
 # changes. Push needs a prior `docker login` with a credential that has
 # write_registry. Same behaviour as publish-ui-build-image.ps1.
 #
-# Usage: scripts/publish-ui-build-image.sh [--image <registry/repo>] [--no-push] [--update-variables]
+# Stops when the tag already exists in the registry (a re-push would overwrite it with a new digest) unless --force.
+#
+# Usage: scripts/publish-ui-build-image.sh [--image <registry/repo>] [--no-push] [--force] [--update-variables]
 #   --image             registry repository without a tag (default: $CI_REGISTRY_IMAGE/ui-build)
 #   --no-push           build only; --update-variables then rewrites the tag only
+#   --force             build and push even when the tag already exists
 #   --update-variables  rewrite UI_BUILD_TAG and UI_BUILD_DIGEST in .gitlab/ci/templates.yml
 set -euo pipefail
 
@@ -20,6 +23,17 @@ ui_build_tag() {
 	[[ $channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "channel '$channel' is not a pinned X.Y.Z version" >&2; return 1; }
 	[[ $tree =~ ^[0-9a-f]{12,64}$ ]] || { echo "tree hash '$tree' is not a git object id" >&2; return 1; }
 	printf '%s-%s\n' "$channel" "${tree:0:12}"
+}
+
+# Reads `docker manifest inspect` exit code and output: 0 when the tag exists, 1 when it does not, 2 when it cannot tell.
+ui_build_tag_exists() {
+	local code=$1 output=$2
+	((code == 0)) && return 0
+	if grep -Eiq 'no such manifest|manifest unknown|not found|name unknown' <<<"$output"; then
+		return 1
+	fi
+	echo "cannot tell whether the tag exists (docker manifest inspect exit $code): $output" >&2
+	return 2
 }
 
 # Reads RepoDigests lines on stdin, prints the digest of "<image>@sha256:<64 hex>".
@@ -52,11 +66,12 @@ ui_build_rewrite_variables() {
 }
 
 main() {
-	local image=${CI_REGISTRY_IMAGE:+$CI_REGISTRY_IMAGE/ui-build} no_push=0 update=0
+	local image=${CI_REGISTRY_IMAGE:+$CI_REGISTRY_IMAGE/ui-build} no_push=0 update=0 force=0
 	while (($#)); do
 		case $1 in
 			--image) image=${2:?--image needs a value}; shift 2 ;;
 			--no-push) no_push=1; shift ;;
+			--force) force=1; shift ;;
 			--update-variables) update=1; shift ;;
 			*) echo "unknown argument: $1" >&2; return 2 ;;
 		esac
@@ -77,6 +92,18 @@ main() {
 	tree=$(git rev-parse HEAD:docker/ui-build)
 	tag=$(ui_build_tag "$channel" "$tree")
 	echo "Tag: $tag"
+
+	if ((!no_push && !force)); then
+		local inspect code=0
+		inspect=$(docker manifest inspect "$image:$tag" 2>&1) || code=$?
+		local exists=0
+		ui_build_tag_exists "$code" "$inspect" || exists=$?
+		case $exists in
+			0) echo "$image:$tag already exists in the registry; pushing again would overwrite it with a new digest. Pass --force to push anyway" >&2; return 1 ;;
+			1) ;;
+			*) return 1 ;;
+		esac
+	fi
 
 	docker build --build-arg "RUST_VERSION=$channel" -t "$image:$tag" docker/ui-build
 	if ((!no_push)); then

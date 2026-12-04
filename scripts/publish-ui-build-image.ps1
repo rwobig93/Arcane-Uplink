@@ -20,6 +20,10 @@
 .PARAMETER NoPush
 	Build only. No digest is available, so -UpdateVariables then only rewrites the tag.
 
+.PARAMETER Force
+	Build and push even when the tag already exists in the registry. Without it
+	the script stops, because re-pushing overwrites the tag with a new digest.
+
 .PARAMETER UpdateVariables
 	Rewrite UI_BUILD_TAG and UI_BUILD_DIGEST in .gitlab/ci/templates.yml.
 
@@ -39,6 +43,9 @@ param(
 
 	[Parameter(Mandatory = $false)]
 	[switch]$NoPush,
+
+	[Parameter(Mandatory = $false)]
+	[switch]$Force,
 
 	[Parameter(Mandatory = $false)]
 	[switch]$UpdateVariables
@@ -68,6 +75,13 @@ try {
 	$tag = [UiBuildImage]::Tag($channel, $treeHash)
 	$reference = "${Image}:$tag"
 	Write-Host "Tag: $tag" -ForegroundColor Cyan
+
+	if (-not $NoPush -and -not $Force) {
+		$inspect = @(& docker manifest inspect $reference 2>&1)
+		if ([UiBuildImage]::TagExists($LASTEXITCODE, ($inspect -join "`n"))) {
+			throw "$reference already exists in the registry; pushing again would overwrite it with a new digest. Pass -Force to push anyway"
+		}
+	}
 
 	[UiBuildImage]::Run("docker", @("build", "--build-arg", "RUST_VERSION=$channel", "-t", $reference, "docker/ui-build"))
 
@@ -169,6 +183,18 @@ class UiBuildImage {
 		}
 		$insertPattern = "(?m)^(?<line>(?<indent>[ \t]*)UI_BUILD_TAG: `"[^`"]*`")(?<eol>\r?\n)"
 		return [regex]::Replace($result, $insertPattern, "`${line}`${eol}`${indent}UI_BUILD_DIGEST: `"$digest`"`${eol}", 1)
+	}
+
+	# Reads `docker manifest inspect` output: exit 0 means the tag exists, a not-found message means it does not,
+	# anything else (auth, network) is an error rather than a guess.
+	static [bool] TagExists([int]$exitCode, [string]$output) {
+		if ($exitCode -eq 0) {
+			return $true
+		}
+		if ($output -match "(?i)no such manifest|manifest unknown|not found|name unknown") {
+			return $false
+		}
+		throw "cannot tell whether the tag exists (docker manifest inspect exit $exitCode): $output"
 	}
 
 	static [string[]] Git([string[]]$arguments) {

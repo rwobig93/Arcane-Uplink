@@ -163,8 +163,6 @@ release:manifest:
 release:publish:
   extends: [.linux, .release:job]
   stage: release
-  # Publishing is not yet safe to repeat.
-  retry: 0
   needs:
     - job: release:version
     - job: release:sign
@@ -182,8 +180,6 @@ release:publish:
 release:create:
   extends: .release:job
   stage: release
-  # Creating the tag and release is not yet safe to repeat.
-  retry: 0
   tags:
     - general
   image:

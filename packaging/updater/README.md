@@ -162,11 +162,12 @@ it, so the isolation is only as strong as the inputs of that job:
   MR pipelines: no CI image built by an MR, no cache, no leftover build
   directory. Its inputs are the `main` commit, the digest-pinned upstream
   image and the crates `Cargo.lock` pins
-- **The CI image** (`ui-build`) is only built and pushed by `main`
-  pipelines; MR pipelines build and use `ui-build-mr`. A modified MR job
-  still holds a job token that can push to the project registry, so the
-  container registry protection rule on `ui-build` (see "One-time GitLab
-  setup") is what makes this boundary hold
+- **The CI image** (`ui-build`) is pushed by hand with
+  `scripts/publish-ui-build-image`; no pipeline builds or pushes an image,
+  and every job pulls it by tag and digest. A modified MR job still holds a
+  job token that can push to the project registry, so the container registry
+  protection rule on `ui-build` (see "One-time GitLab setup") is what keeps
+  the pinned repository writable by Maintainers only
 - **The artifacts it signs** come from the build jobs. A compromised build
   host still gets a tampered installer signed. The Windows shell runner is
   the weakest point: MR jobs run there as LocalSystem and can change
@@ -207,10 +208,8 @@ The trusted comment printed on success names the file it was made for
    registries -> Container registry -> Protected container repositories ->
    Add protection rule: repository path pattern
    `applications/arcane-uplink/ui-build`, minimum access level for push
-   **Maintainer**. Leave `ui-build-mr` unprotected (MR pipelines push
-   there). `main` pipelines run with the job token of whoever merged, so a
-   merge that changes `docker/ui-build/` must be made by a Maintainer, or its
-   `image:ui-build` job cannot push the new tag
+   **Maintainer**. Only a Maintainer can then push the image, which is
+   done by hand (`docs/development/building.md`)
 3. **Order queued releases (optional, not yet needed)** - The trigger job's
    `resource_group: release` starts in `unordered` mode, so merges landing
    close together might release newest first. However, `release:version`

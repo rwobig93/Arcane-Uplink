@@ -1,7 +1,7 @@
 # Shared hidden jobs for every pipeline (root and the release child pipeline).
 # Runners: `general` = Ubuntu 24.04 Docker executor, NOT privileged (no
-# docker:dind, no mounts or user namespaces in the job container - images are
-# built with kaniko, see image.yml), `windows` = Windows Server 2025 shell
+# docker:dind, no mounts or user namespaces in the job container),
+# `windows` = Windows Server 2025 shell
 # executor, Windows PowerShell 5.1.
 
 # Retry only runner and GitLab infrastructure failures, never script_failure
@@ -20,16 +20,12 @@ default:
 
 variables:
   # <rust-toolchain.toml channel>-<first 12 chars of the git tree hash of
-  # docker/ui-build/>. `python scripts/ci/check-gitlab-ci.py` and the
-  # image:ui-build job both fail when this is stale.
+  # docker/ui-build/>. No pipeline builds the image: a human pushes it with
+  # scripts/publish-ui-build-image, which rewrites these two values.
+  # `python scripts/ci/check-gitlab-ci.py` fails when the tag is stale.
   UI_BUILD_TAG: "1.97.1-ad2dee3232a7"
   UI_BUILD_DIGEST: "sha256:d2119834a5aaf0bfd2cc34272959d86d1f6148ac20a1a4f6d00de15bc65260e7"
-  # main and the release child pipeline. MR pipelines replace this with
-  # $CI_REGISTRY_IMAGE/ui-build-mr:$UI_BUILD_TAG (.gitlab-ci.yml workflow),
-  # so nothing an MR builds is ever pulled by a main or release job.
-  UI_BUILD_IMAGE: "$CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG"
-  # Keep in sync with docker/ui-build/Dockerfile (Linux side).
-  CARGO_DENY_VERSION: "0.20.2"
+  UI_BUILD_IMAGE: "$CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG@$UI_BUILD_DIGEST"
 
 # MR pipelines only: lint, test, version and commit checks, which main does
 # not repeat (merges are fast-forward, so the main commit is the MR head they
@@ -39,8 +35,7 @@ variables:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
 
 # MR and default-branch pipelines (the workflow already excludes everything
-# else; this keeps jobs out of the release child pipeline). The CI image must
-# exist before the release child pipeline pulls it, so main builds it too.
+# else; this keeps jobs out of the release child pipeline).
 .rules:mr-and-main:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -50,9 +45,6 @@ variables:
   tags:
     - general
   image: $UI_BUILD_IMAGE
-  needs:
-    - job: "image:ui-build"
-      optional: true
   variables:
     CARGO_HOME: "$CI_PROJECT_DIR/.cargo-home"
     # Keep incremental state when the runner reuses the build volume; the

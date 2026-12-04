@@ -66,6 +66,21 @@ Describe "UiBuildImage.ParseDigest" {
 	}
 }
 
+Describe "UiBuildImage.TagExists" {
+	It "treats exit code 0 as an existing tag" {
+		[UiBuildImage]::TagExists(0, "{}") | Should Be $true
+	}
+
+	It "treats a not-found message as a missing tag" {
+		[UiBuildImage]::TagExists(1, "no such manifest: reg/p/ui-build:1.97.1-abc") | Should Be $false
+		[UiBuildImage]::TagExists(1, "manifest unknown") | Should Be $false
+	}
+
+	It "fails on any other error instead of guessing" {
+		{ [UiBuildImage]::TagExists(1, "unauthorized: authentication required") } | Should Throw
+	}
+}
+
 Describe "UiBuildImage.RewriteVariables" {
 	It "inserts UI_BUILD_DIGEST after the tag when absent" {
 		$result = [UiBuildImage]::RewriteVariables($template, "1.97.1-5cf1fc0afa2f", $digestA)

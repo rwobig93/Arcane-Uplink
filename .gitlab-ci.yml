@@ -1,7 +1,7 @@
 # Arcane Uplink GitLab CI. Jobs live in .gitlab/ci/*.yml.
 # Merge requests run production validation (commits, lint, test, version) and
 # the unsigned production builds, all automatic and required, as a `needs:` DAG.
-# Main runs only the CI image job and the release; the
+# Main runs only the release; the
 # main-branch release runs as a child pipeline (.gitlab/ci/release-pipeline.yml)
 # locked by `resource_group: release` - see .gitlab/ci/release.yml.
 # Offline structure check before pushing: python scripts/ci/check-gitlab-ci.py
@@ -11,13 +11,7 @@ workflow:
   # job creates the v<V> tag itself) and no branch pipelines for feature
   # branches (would duplicate the MR pipeline).
   rules:
-    # MR pipelines build and run in their own CI image repository, so main
-    # and release jobs never pull an image an MR built. Only a container
-    # registry protection rule on `ui-build` (push: Maintainer) stops a
-    # modified MR job from pushing there anyway - see packaging/updater/README.md.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      variables:
-        UI_BUILD_IMAGE: "$CI_REGISTRY_IMAGE/ui-build-mr:$UI_BUILD_TAG"
       # A failed job cancels the remaining interruptible MR jobs (the long builds).
       auto_cancel:
         on_job_failure: all
@@ -38,7 +32,6 @@ variables:
 
 include:
   - local: .gitlab/ci/templates.yml
-  - local: .gitlab/ci/image.yml
   - local: .gitlab/ci/checks.yml
   - local: .gitlab/ci/commits.yml
   - local: .gitlab/ci/build.yml

@@ -39,8 +39,6 @@ build:linux:
   extends: [.linux, .build, .build:rules]
   timeout: 60m
   needs:
-    - job: "image:ui-build"
-      optional: true
     - job: release:version
       optional: true
   variables:

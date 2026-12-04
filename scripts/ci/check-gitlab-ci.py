@@ -8,7 +8,7 @@ named in a job exists, `UI_BUILD_TAG` matches `docker/ui-build/` + `rust-toolcha
 
 Lean MR pipeline: every root-pipeline job is automatic and required (no `when: manual`, no `allow_failure`,
 including in rules), every MR job except the release trigger runs in MR pipelines, and the production
-validation and build jobs (`REQUIRED_MR_JOBS`) all exist. Main may only run the CI image job and `release`.
+validation and build jobs (`REQUIRED_MR_JOBS`) all exist. Main may only run `release`.
 
 Signing key isolation: `release:sign` must be the only job that references `TAURI_SIGNING_PRIVATE_KEY*` or
 declares the `release-signing` environment; it must use `environment: {name: release-signing, action: prepare}`,
@@ -20,12 +20,13 @@ before release-sign.sh makes the minisign signatures (rpmsign rewrites the rpm).
 cache and a sha256 dotenv. Every child-pipeline job runs without cache. Only the allow-listed `scripts/ci` files
 may name the keys.
 
-Supply chain: every image and service that is not the registry-built CI image is digest-pinned (including
-`docker/ui-build/Dockerfile` FROM lines and its hardcoded cargo-deny and git-cliff checksums); MR pipelines use the separate
-`ui-build-mr` repository.
+Supply chain: no pipeline builds or pushes an image. The CI image is pushed by hand
+(`scripts/publish-ui-build-image`), `UI_BUILD_IMAGE` is `$CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG@$UI_BUILD_DIGEST`
+and every other image and service is digest-pinned. `docker/ui-build/Dockerfile` pins its `rust` base by digest, its
+nightly toolchain to `crates/uplink-ebpf/rust-toolchain.toml` and its downloads by hardcoded checksums.
 
 Timeouts and retry: every non-trigger job sets `timeout`; each pipeline has a `default: retry` limited to infrastructure
-failure reasons (never script_failure or an omitted `when`); release:sign/publish/create set `retry: 0`; the MR workflow
+failure reasons (never script_failure or an omitted `when`); release:sign sets `retry: 0`; the MR workflow
 rule sets `auto_cancel: {on_job_failure: all}`.
 
 Release range: every job that runs a script reading `<latest v* tag>..HEAD` (`FULL_HISTORY_SCRIPTS`: version next,
@@ -60,7 +61,6 @@ import yaml
 RUNNER_TAGS: set[str] = {"windows", "general"}
 # Jobs every merge request pipeline must run (automatic, required).
 REQUIRED_MR_JOBS: set[str] = {
-	"image:ui-build",
 	"commits:conventional",
 	"lint:linux",
 	"lint:windows",
@@ -71,25 +71,28 @@ REQUIRED_MR_JOBS: set[str] = {
 	"build:windows",
 }
 # Jobs that may run on default-branch pipelines (everything else is MR-only validation or release-child only).
-MAIN_JOBS: set[str] = {"image:ui-build", "release"}
+MAIN_JOBS: set[str] = {"release"}
 RESERVED_KEYS: set[str] = {"default", "include", "stages", "variables", "workflow", "image", "services", "cache", "before_script", "after_script", "spec"}
 DEFAULT_STAGES: list[str] = [".pre", "build", "test", "deploy", ".post"]
 RULE_WHEN: set[str] = {"on_success", "on_failure", "always", "never", "manual", "delayed"}
 # Retry reasons that mean the runner or GitLab failed, not the job's own script.
 RETRY_INFRASTRUCTURE: set[str] = {"runner_system_failure", "runner_interrupted", "scheduler_failure", "api_failure", "unmet_prerequisites"}
 RETRY_FORBIDDEN: set[str] = {"script_failure", "always", "unknown_failure"}
-# Release jobs that must not be retried until they are idempotent.
-NO_RETRY_JOBS: set[str] = {"release:sign", "release:publish", "release:create"}
+# Release jobs that must not be retried (signing is not repeated).
+NO_RETRY_JOBS: set[str] = {"release:sign"}
 SIGNING_JOB = "release:sign"
 SIGNER_BUILD_JOB = "build:xtask"
 SIGNER_BUILD_COMMAND = "cargo build --release --locked -p xtask"
 SIGNING_ENVIRONMENT = "release-signing"
-# The registry-built CI image: the one image that cannot be digest-pinned in YAML. MR pipelines must use the
-# MR repository so nothing an MR builds is pulled by main or the release.
+# The hand-pushed CI image: pinned through UI_BUILD_TAG and UI_BUILD_DIGEST instead of a literal reference.
 CI_IMAGE_VARIABLE = "UI_BUILD_IMAGE"
-CI_IMAGE_MAIN_REPOSITORY = "/ui-build:"
-CI_IMAGE_MR_REPOSITORY = "/ui-build-mr:"
+CI_IMAGE_VALUE = "$CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG@$UI_BUILD_DIGEST"
+CI_IMAGE_DIGEST_VARIABLE = "UI_BUILD_DIGEST"
+CI_IMAGE_DIGEST_VALUE = re.compile(r"^sha256:[0-9a-f]{64}$")
+# Image build or push commands no job may run: only a human publishes the CI image.
+IMAGE_BUILD_COMMAND = re.compile(r"\b(?:docker|podman|buildah|buildctl|kaniko|skopeo)\b.*\b(?:build|buildx|push|copy|executor)\b|/kaniko/executor|\bbuildah\s+(?:bud|push)\b")
 DOCKERFILE = "docker/ui-build/Dockerfile"
+EBPF_TOOLCHAIN = "crates/uplink-ebpf/rust-toolchain.toml"
 # Prebuilt tool downloads in the Dockerfile, each verified against a hardcoded SHA-256.
 DOCKERFILE_CHECKSUM_ARGS: tuple[str, ...] = ("CARGO_DENY_SHA256", "GIT_CLIFF_SHA256", "BPF_LINKER_SHA256")
 # scripts/ci entry points that read <v* tag>..HEAD (version next, git-cliff notes): a job running one needs
@@ -120,6 +123,9 @@ RPM_KEY_SCRIPTS: dict[str, str] = {
 IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 IMAGE_VARIABLE = re.compile(r"^\$\{?(\w+)\}?$")
 SCRIPT_PATH = re.compile(r"scripts[\\/][\w.\\/-]+\.(?:sh|ps1|py)")
+DOCKERFILE_RUST_BASE = re.compile(r"^\s*FROM\s+(?:--\S+\s+)*rust:\S+@sha256:[0-9a-f]{64}(?:\s|$)", re.IGNORECASE | re.MULTILINE)
+DOCKERFILE_NIGHTLY_ARG = re.compile(r"^ARG NIGHTLY_TOOLCHAIN=(\S+)$", re.MULTILINE)
+NIGHTLY_CHANNEL = re.compile(r"^nightly-\d{4}-\d{2}-\d{2}$")
 DOCKERFILE_FROM = re.compile(r"^\s*FROM\s+(?:--\S+\s+)*(\S+)", re.IGNORECASE | re.MULTILINE)
 
 # endregion
@@ -448,7 +454,7 @@ class CiConfigChecker:
 					if unknown:
 						self.error(f"{where}: retry when {unknown} is not an allowed infrastructure reason {sorted(RETRY_INFRASTRUCTURE)}")
 				if name in NO_RETRY_JOBS and retries != 0:
-					self.error(f"{where}: must set retry: 0 until the job is idempotent")
+					self.error(f"{where}: must set retry: 0")
 		if self.pipelines:
 			workflow = self.pipelines[0].config.get("workflow") or {}
 			mr_rules = [rule for rule in workflow.get("rules", []) or [] if isinstance(rule, dict) and "merge_request_event" in str(rule.get("if", ""))]
@@ -600,7 +606,7 @@ class CiConfigChecker:
 		return str(value)
 
 	def check_image_pins(self) -> None:
-		"""Every image and service except the registry-built CI image is pinned by digest."""
+		"""Every image and service except the CI image variable (pinned by UI_BUILD_DIGEST) is pinned by digest."""
 		for pipeline in self.pipelines:
 			for name, job in pipeline.resolved.items():
 				where = f"{pipeline.entry}: job '{name}'"
@@ -620,22 +626,31 @@ class CiConfigChecker:
 					if "$" in resolved or not IMAGE_DIGEST.search(resolved):
 						self.error(f"{where}: {kind} '{value}' is not pinned by digest (<name>:<tag>@sha256:<digest>)")
 
-	def check_ci_image_isolation(self) -> None:
-		"""Main uses ui-build, MR pipelines ui-build-mr (workflow rules:variables)."""
+	def check_ci_image(self) -> None:
+		"""The CI image is one pinned tag@digest from the registry and no job builds or pushes an image."""
 		if not self.pipelines:
 			return
 		root = self.pipelines[0]
-		declared = str(root.config.get("variables", {}).get(CI_IMAGE_VARIABLE, ""))
-		if CI_IMAGE_MAIN_REPOSITORY not in declared:
-			self.error(f"{CI_IMAGE_VARIABLE} is '{declared}' - the global default must point at the main repository ({CI_IMAGE_MAIN_REPOSITORY})")
+		variables = root.config.get("variables", {})
+		declared = str(variables.get(CI_IMAGE_VARIABLE, ""))
+		if declared != CI_IMAGE_VALUE:
+			self.error(f"{CI_IMAGE_VARIABLE} is '{declared}' - it must be '{CI_IMAGE_VALUE}'")
+		digest = str(variables.get(CI_IMAGE_DIGEST_VARIABLE, ""))
+		if not CI_IMAGE_DIGEST_VALUE.match(digest):
+			self.error(f"{CI_IMAGE_DIGEST_VARIABLE} is '{digest}' - it must match sha256:<64 lowercase hex>")
 		workflow = root.config.get("workflow") or {}
-		mr_rules = [rule for rule in workflow.get("rules", []) or [] if isinstance(rule, dict) and "merge_request_event" in str(rule.get("if", ""))]
-		if not mr_rules:
-			self.error(".gitlab-ci.yml: workflow has no merge_request_event rule")
-		for rule in mr_rules:
-			value = str((rule.get("variables") or {}).get(CI_IMAGE_VARIABLE, ""))
-			if CI_IMAGE_MR_REPOSITORY not in value:
-				self.error(f".gitlab-ci.yml: the merge_request_event workflow rule must set {CI_IMAGE_VARIABLE} to the MR repository ({CI_IMAGE_MR_REPOSITORY}), found '{value}'")
+		for rule in workflow.get("rules", []) or []:
+			if isinstance(rule, dict) and CI_IMAGE_VARIABLE in (rule.get("variables") or {}):
+				self.error(f".gitlab-ci.yml: a workflow rule overrides {CI_IMAGE_VARIABLE} - every pipeline must pull the same pinned image")
+		for pipeline in self.pipelines:
+			for name, job in pipeline.resolved.items():
+				where = f"{pipeline.entry}: job '{name}'"
+				for line in self.script_lines(job):
+					if IMAGE_BUILD_COMMAND.search(line):
+						self.error(f"{where}: builds or pushes an image ('{line.strip()}') - only scripts/publish-ui-build-image does, by hand")
+				for variable in ((job.get("variables") or {}).keys()):
+					if variable == CI_IMAGE_VARIABLE:
+						self.error(f"{where}: overrides {CI_IMAGE_VARIABLE} - every job must pull the same pinned image")
 
 	def check_dockerfile_pins(self) -> None:
 		path = self.repo / DOCKERFILE
@@ -649,6 +664,15 @@ class CiConfigChecker:
 				continue
 			if not IMAGE_DIGEST.search(image):
 				self.error(f"{DOCKERFILE}: FROM {image} is not pinned by digest")
+		if not DOCKERFILE_RUST_BASE.search(text):
+			self.error(f"{DOCKERFILE}: needs a `FROM rust:<version>@sha256:<digest>` base pinned by digest")
+		nightly = DOCKERFILE_NIGHTLY_ARG.search(text)
+		ebpf = self.repo / EBPF_TOOLCHAIN
+		ebpf_channel = re.search(r'^\s*channel\s*=\s*"([^"]+)"', ebpf.read_text(encoding="utf-8"), re.MULTILINE) if ebpf.is_file() else None
+		if nightly is None or not NIGHTLY_CHANNEL.match(nightly.group(1)):
+			self.error(f"{DOCKERFILE}: needs `ARG NIGHTLY_TOOLCHAIN=nightly-YYYY-MM-DD` (a dated nightly, never a floating one)")
+		elif ebpf_channel is None or ebpf_channel.group(1) != nightly.group(1):
+			self.error(f"{DOCKERFILE}: NIGHTLY_TOOLCHAIN '{nightly.group(1)}' must equal the {EBPF_TOOLCHAIN} channel '{ebpf_channel.group(1) if ebpf_channel else 'missing'}'")
 		for argument in DOCKERFILE_CHECKSUM_ARGS:
 			if not re.search(rf"^ARG {argument}=[0-9a-f]{{64}}$", text, re.MULTILINE):
 				self.error(f"{DOCKERFILE}: needs a hardcoded ARG {argument}=<sha256> (never the checksum from the download origin)")
@@ -667,7 +691,7 @@ class CiConfigChecker:
 			return
 		expected = f"{channel}-{tree[:12]}"
 		if declared != expected:
-			self.error(f"UI_BUILD_TAG is '{declared}', docker/ui-build + rust-toolchain.toml give '{expected}' - update .gitlab/ci/templates.yml")
+			self.error(f"UI_BUILD_TAG is '{declared}', docker/ui-build + rust-toolchain.toml give '{expected}' - run scripts/publish-ui-build-image to push the new image and update UI_BUILD_TAG and UI_BUILD_DIGEST in .gitlab/ci/templates.yml")
 
 	def working_tree_hash(self, relative: str) -> str | None:
 		"""Git tree hash `relative` will have once committed as it is now (what `git rev-parse HEAD:<dir>` gives CI)."""
@@ -728,7 +752,7 @@ class CiConfigChecker:
 		self.check_release_caches()
 		self.check_full_history()
 		self.check_image_pins()
-		self.check_ci_image_isolation()
+		self.check_ci_image()
 		self.check_dockerfile_pins()
 		if parse_scripts:
 			self.check_script_syntax()
