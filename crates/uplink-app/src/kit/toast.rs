@@ -468,14 +468,21 @@ mod tests {
         assert_eq!(host.next_deadline(), Some(t0 + Duration::from_secs(5)));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn expiry_stream_fires_at_the_deadline() {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut stream = Box::pin(expiry_at(&deadline));
-        let early = tokio::time::timeout(Duration::from_secs(4), stream.next()).await;
-        assert!(early.is_err(), "not before the deadline");
-        let fired = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
-        assert!(fired.is_ok_and(|v| v.is_some()));
+    #[test]
+    fn expiry_stream_fires_at_the_deadline() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let mut stream = Box::pin(expiry_at(&deadline));
+            let early = tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
+            assert!(early.is_err(), "not before the deadline");
+            let fired = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
+            assert!(fired.is_ok_and(|v| v.is_some()));
+            assert!(Instant::now() >= deadline);
+        });
     }
 
     #[test]
