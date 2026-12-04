@@ -36,7 +36,7 @@ Releases are built for Windows and Linux only.
 
 ## Why is the CPU temperature missing on Windows?
 
-Windows needs an optional helper driver, PawnIO, that you install yourself. See [Troubleshooting](troubleshooting.md#cpu-temperature-is-missing-on-windows).
+Windows reads CPU temperature from the thermal zones your PC firmware reports. Many desktops report none or a fixed value, so the reading can be missing. No driver is needed. See [Troubleshooting](troubleshooting.md#cpu-temperature-is-missing-or-constant-on-windows).
 
 ## How do I keep widgets running when I close the window?
 

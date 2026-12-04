@@ -87,7 +87,7 @@ impl LinuxResourceSampler {
             load_average_available: true,
             temperatures_available: true,
             smart_available: self.smart_enabled_capable,
-            // No PawnIO-style dependency on Linux; temperatures come
+            // No extra dependency on Linux; temperatures come
             // straight from `hwmon`.
             cpu_temps_requires: None,
             cpu_temps_action_url: None,

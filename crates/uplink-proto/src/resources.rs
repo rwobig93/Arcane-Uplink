@@ -246,9 +246,9 @@ pub struct ResourceCapabilities {
     pub temperatures_available: bool,
     /// Privileged-only SMART health.
     pub smart_available: bool,
-    /// Why `temperatures_available` is `false` on Windows (e.g. "PawnIO is
-    /// not installed"); `None` when temperatures are available or on
-    /// platforms without a PawnIO-style dependency.
+    /// Why `temperatures_available` is `false` on Windows (e.g. "No usable
+    /// thermal zone reported by this PC's firmware"); `None` when temperatures
+    /// are available or on platforms where this cannot occur.
     pub cpu_temps_requires: Option<String>,
     /// Opt-in link for the user to act on `cpu_temps_requires`; never
     /// followed automatically by the agent.

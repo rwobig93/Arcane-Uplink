@@ -89,9 +89,9 @@ See [Updates](updates.md).
 
 On Ubuntu 22.04 the polkit version ignores the rule that lets the service start the update helper, so the install is refused and the app shows the reason. Download the new package from the release page and install it yourself. AppImage and tarball installs only notify you about new versions.
 
-## CPU temperature is missing on Windows
+## CPU temperature is missing or constant on Windows
 
-Windows needs the optional PawnIO helper driver to read CPU temperature. The Resources > Temperatures tab explains this and links to the PawnIO site. Install it only if you want CPU temperature ([Screens](screens.md#resources)).
+Arcane Uplink reads CPU temperature from the thermal zones your PC firmware reports. Many desktop boards report no zone or a fixed value, so the Resources > Temperatures tab shows no temperature. Nothing needs installing, and the firmware or board vendor decides whether a zone is exposed ([Screens](screens.md#resources)).
 
 ## Route traces show no hops
 

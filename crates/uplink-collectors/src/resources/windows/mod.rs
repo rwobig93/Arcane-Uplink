@@ -12,7 +12,6 @@ mod dxgi;
 mod gpu;
 mod net_link;
 mod nvml;
-pub mod pawnio;
 mod pdh;
 mod sampler;
 mod thermal_zone;

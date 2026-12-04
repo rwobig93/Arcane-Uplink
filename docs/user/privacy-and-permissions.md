@@ -52,7 +52,7 @@ The service runs with elevated rights so it can see network activity per app, wa
 - The service runs as the local system account. The app talks to it over a local pipe, available to signed-in interactive users
 - Most settings changes need no extra rights for a normal user
 - These changes need Arcane Uplink started as administrator ("Run as administrator"): turning the local API on or off, changing its port or creating its token; changing how long history is kept or how often readings are taken; and, in the event settings, changing watched paths, turning event types off or lowering their criticality. The app puts your old values back and tells you when a change is refused
-- CPU temperature needs the optional PawnIO driver, which you install yourself ([Screens](screens.md#resources))
+- CPU temperature on Windows comes from the firmware thermal zones and needs no driver or extra rights ([Screens](screens.md#resources))
 
 ### Linux
 

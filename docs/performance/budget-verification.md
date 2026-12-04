@@ -228,7 +228,7 @@ remains **NOT MEASURED**.
   with `degraded_reason = "connections only: ETW session ... unavailable"`
   (`network/windows/select.rs:53`). So the network collector was running in
   connection-table mode without byte counts. An elevated run will measure more work.
-- **PawnIO absent**, so CPU-temperature sampling was inactive (logged at startup).
+- CPU-temperature sampling was inactive (logged at startup).
 - **The load scenario is not the 1 Gbps budget.** It generates 40 long-lived processes
   plus a loopback TCP transfer. It does not sustain or measure 1 Gbps of attributed
   traffic.

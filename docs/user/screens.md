@@ -24,7 +24,7 @@ Tabs:
 
 ![Resources, Overview tab](images/resources-live.png)
 
-On Windows, CPU temperature needs a small helper driver (PawnIO) that you install yourself. The Temperatures tab explains this and links to the PawnIO website when the driver is missing. Arcane Uplink does not install it for you.
+On Windows, CPU temperature comes from the thermal zones your PC firmware reports. This is a coarse board reading rather than the processor die temperature, and it needs no driver. Many desktops report no zone or a fixed value, and the Temperatures tab then shows that no temperature is available.
 
 ## Installs
 
