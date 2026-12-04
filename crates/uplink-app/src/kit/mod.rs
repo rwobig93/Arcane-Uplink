@@ -27,6 +27,7 @@ pub mod range_picker;
 pub mod resize_edges;
 pub mod search_field;
 pub mod skeleton;
+pub mod snooze_dialog;
 pub mod sparkline;
 pub mod spinner;
 pub mod stat_card;

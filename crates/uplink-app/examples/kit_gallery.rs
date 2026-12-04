@@ -22,6 +22,7 @@ use uplink_app::kit::last_updated::{self, LastUpdated};
 use uplink_app::kit::modal::{self, DismissSource, Modal, ModalSize};
 use uplink_app::kit::panel::{Panel, Section};
 use uplink_app::kit::skeleton::Skeleton;
+use uplink_app::kit::snooze_dialog::{SnoozeDialog, SnoozeDraft, SnoozeMessage, SnoozeOption};
 use uplink_app::kit::spinner::{Spinner, SpinnerSize};
 use uplink_app::kit::stat_card::{StatCard, TrendDirection};
 use uplink_app::kit::status_glyph::StatusGlyph;
@@ -70,6 +71,8 @@ enum Message {
     Toasts(ToastMessage),
     Combo(ComboboxMessage<String>),
     Menu(MenuMessage),
+    SnoozeOpen(bool),
+    Snooze(SnoozeMessage),
 }
 
 struct Gallery {
@@ -91,6 +94,9 @@ struct Gallery {
     menu_picked: Option<&'static str>,
     focus_input: String,
     focus_pressed: Option<&'static str>,
+    snooze_open: bool,
+    snooze: SnoozeDraft,
+    snooze_presets: Vec<SnoozeOption>,
 }
 
 impl Gallery {
@@ -132,6 +138,14 @@ impl Gallery {
             menu_picked: None,
             focus_input: String::new(),
             focus_pressed: None,
+            snooze_open: false,
+            snooze: SnoozeDraft::default(),
+            snooze_presets: vec![
+                SnoozeOption::new("15 minutes", 15 * 60_000),
+                SnoozeOption::new("1 hour", 60 * 60_000),
+                SnoozeOption::new("4 hours", 4 * 60 * 60_000),
+                SnoozeOption::new("24 hours", 24 * 60 * 60_000),
+            ],
         }
     }
 
@@ -227,6 +241,8 @@ impl Gallery {
             Message::FocusMove(false) => return iced::widget::operation::focus_next(),
             Message::FocusInput(value) => self.focus_input = value,
             Message::FocusPressed(label) => self.focus_pressed = Some(label),
+            Message::SnoozeOpen(open) => self.snooze_open = open,
+            Message::Snooze(message) => self.snooze.update(message),
         }
         Task::none()
     }
@@ -357,6 +373,7 @@ impl Gallery {
         let actions = row![
             ghost("Open modal", Message::OpenModal(true)),
             ghost("Open locked modal", Message::OpenModal(false)),
+            ghost("Open snooze dialog", Message::SnoozeOpen(true)),
             ghost("Neutral toast", Message::Toast(Tone::Neutral)),
             ghost("Success toast", Message::Toast(Tone::Success)),
             ghost("Warning toast", Message::Toast(Tone::Warning)),
@@ -546,6 +563,17 @@ impl Gallery {
                 ButtonKind::Primary,
                 Some(Message::CloseModal),
             ))
+            .view(p),
+            None if self.snooze_open => SnoozeDialog::new(
+                base,
+                &self.snooze,
+                &self.snooze_presets,
+                3,
+                14,
+                Message::Snooze,
+                Message::SnoozeOpen(false),
+                Message::SnoozeOpen(false),
+            )
             .view(p),
             None if self.coords.help_open => {
                 coordinate_field::help_modal(base, p, Message::CoordsHelp(false))
