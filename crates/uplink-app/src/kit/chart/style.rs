@@ -21,7 +21,65 @@ pub struct ChartColors {
     pub track: Color,
     pub muted: Color,
     pub series: [Color; 6],
+    extended: [Color; EXTENDED_LEN],
     tones: [Color; 7],
+}
+
+/// Colours generated beyond the six theme slots before the sequence wraps.
+const EXTENDED_LEN: usize = 32;
+
+/// Hue step between consecutive extended colours; the golden angle keeps neighbours apart for
+/// any series count.
+const HUE_STEP: f32 = 137.507_77;
+
+/// Lightness levels cycled through so colours with close hues still differ.
+const LIGHTNESS: [f32; 3] = [0.58, 0.44, 0.72];
+
+fn rgb_to_hsl(c: Color) -> (f32, f32, f32) {
+    let max = c.r.max(c.g).max(c.b);
+    let min = c.r.min(c.g).min(c.b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d < 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let h = if max == c.r {
+        ((c.g - c.b) / d).rem_euclid(6.0)
+    } else if max == c.g {
+        (c.b - c.r) / d + 2.0
+    } else {
+        (c.r - c.g) / d + 4.0
+    };
+    (h * 60.0, s, l)
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Color {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h.rem_euclid(360.0) / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    Color::from_rgb(r + m, g + m, b + m)
+}
+
+/// Hue-rotated colours derived from the accent.
+fn extended_palette(accent: Color) -> [Color; EXTENDED_LEN] {
+    let (hue, sat, _) = rgb_to_hsl(accent);
+    let sat = sat.clamp(0.55, 0.85);
+    std::array::from_fn(|i| {
+        hsl_to_rgb(
+            hue + HUE_STEP * i as f32,
+            sat,
+            LIGHTNESS[i % LIGHTNESS.len()],
+        )
+    })
 }
 
 impl ChartColors {
@@ -37,13 +95,23 @@ impl ChartColors {
             track: with_alpha(p.text_muted, 0.22),
             muted: p.text_muted,
             series: [p.accent, p.accent2, p.success, p.warning, p.danger, p.info],
+            extended: extended_palette(p.accent),
             tones: Tone::ALL.map(|tone| tone.color(p)),
         }
     }
 
-    /// Theme rotation colour for the `index`th series.
+    /// Colour for the `index`th series: the six theme colours first, then hue-rotated accent
+    /// colours that wrap with a tone shift.
     pub fn series_color(&self, index: usize) -> Color {
-        self.series[index % self.series.len()]
+        let Some(extra) = index.checked_sub(self.series.len()) else {
+            return self.series[index];
+        };
+        let color = self.extended[extra % EXTENDED_LEN];
+        match extra / EXTENDED_LEN {
+            0 => color,
+            round if round % 2 == 1 => mix(color, Color::WHITE, 0.3),
+            _ => mix(color, Color::BLACK, 0.3),
+        }
     }
 
     /// Colour for a series: its explicit colour, else its tone, else the rotation slot.
@@ -184,6 +252,33 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn series_palette_stays_distinct_up_to_32_series() {
+        let colors = ChartColors::from_palette(&Palette::default());
+        for n in 1..=32 {
+            let picked: Vec<Color> = (0..n).map(|i| colors.series_color(i)).collect();
+            for (i, a) in picked.iter().enumerate() {
+                for b in &picked[i + 1..] {
+                    let d =
+                        ((a.r - b.r).powi(2) + (a.g - b.g).powi(2) + (a.b - b.b).powi(2)).sqrt();
+                    assert!(d > 0.08, "colours too close for {n} series: {d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn theme_slots_come_first_and_wrapped_rounds_shift_tone() {
+        let p = Palette::default();
+        let colors = ChartColors::from_palette(&p);
+        assert_eq!(colors.series_color(0), p.accent);
+        assert_eq!(colors.series_color(5), p.info);
+        assert_ne!(
+            colors.series_color(6),
+            colors.series_color(6 + EXTENDED_LEN)
+        );
+    }
 
     #[test]
     fn tone_eases_and_follows_palette() {

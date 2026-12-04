@@ -239,6 +239,17 @@ impl ChartState {
         self.revision += 1;
     }
 
+    /// Hides or shows every series at once.
+    pub fn set_all_hidden(&mut self, hidden: bool, clock: &MotionClock) {
+        self.hidden = if hidden {
+            self.data.series.iter().map(|s| s.label.clone()).collect()
+        } else {
+            BTreeSet::new()
+        };
+        self.retarget_y(clock);
+        self.revision += 1;
+    }
+
     pub fn y_bounds(&self, clock: &MotionClock) -> (f32, f32) {
         let lo = self.y_lo.value(clock);
         let hi = self.y_hi.value(clock);
@@ -269,8 +280,19 @@ impl ChartState {
         palette: Palette,
         on_toggle: impl Fn(usize) -> M + 'a,
     ) -> Element<'a, M> {
+        Row::with_children(self.legend_entries(palette, on_toggle))
+            .spacing(6)
+            .wrap()
+            .into()
+    }
+
+    fn legend_entries<'a, M: Clone + 'a>(
+        &'a self,
+        palette: Palette,
+        on_toggle: impl Fn(usize) -> M + 'a,
+    ) -> impl Iterator<Item = Element<'a, M>> {
         let colors = ChartColors::from_palette(&palette);
-        let entries = self.data.series.iter().enumerate().map(|(i, series)| {
+        self.data.series.iter().enumerate().map(move |(i, series)| {
             let hidden = self.is_hidden(i);
             let color = colors.resolve(series, i);
             let alpha = if hidden { 0.3 } else { 1.0 };
@@ -289,7 +311,27 @@ impl ChartState {
             .style(palette.button(ButtonKind::Ghost))
             .on_press(on_toggle(i))
             .into()
-        });
+        })
+    }
+
+    /// [`Self::legend`] preceded by All and None buttons that show or hide every series.
+    pub fn legend_with_bulk<'a, M: Clone + 'a>(
+        &'a self,
+        palette: Palette,
+        on_toggle: impl Fn(usize) -> M + 'a,
+        on_all: M,
+        on_none: M,
+    ) -> Element<'a, M> {
+        let bulk = |label: &'static str, message: M| {
+            focus_button(palette, text(label).size(12).color(palette.text_secondary))
+                .padding([2, 8])
+                .style(palette.button(ButtonKind::Ghost))
+                .on_press(message)
+                .into()
+        };
+        let entries = [bulk("All", on_all), bulk("None", on_none)]
+            .into_iter()
+            .chain(self.legend_entries(palette, on_toggle));
         Row::with_children(entries).spacing(6).wrap().into()
     }
 
@@ -415,6 +457,21 @@ mod tests {
         chart.toggle_series(1, &clock);
         assert!(chart.is_hidden(1));
         assert_eq!(chart.y_bounds(&clock), (0.0, 2.0));
+    }
+
+    #[test]
+    fn all_and_none_set_every_series_hidden_state() {
+        let clock = MotionClock::new(Instant::now(), true);
+        let data = ChartData::new(vec![0, 1])
+            .with_series(Series::new("small", vec![Some(1.0), Some(2.0)]))
+            .with_series(Series::new("big", vec![Some(500.0), Some(900.0)]));
+        let mut chart = ChartState::new(ChartKind::Line);
+        chart.set_data(data, &clock);
+        chart.toggle_series(0, &clock);
+        chart.set_all_hidden(true, &clock);
+        assert!(chart.is_hidden(0) && chart.is_hidden(1));
+        chart.set_all_hidden(false, &clock);
+        assert!(!chart.is_hidden(0) && !chart.is_hidden(1));
     }
 
     #[test]
