@@ -6,46 +6,55 @@ use uplink_proto::resources::{GpuStats, ResourceCapabilities, TemperatureReading
 
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
-use crate::kit::form::action_button;
 use crate::kit::panel::Panel;
-use crate::theme::{ButtonKind, Palette};
+use crate::theme::Palette;
+
+const ZONE_LABEL_PREFIX: &str = "Thermal zone";
+const ZONE_HINT: &str = "Approximate board temperature, not the CPU die temperature";
+const NO_SENSOR_TITLE: &str = "No usable temperature sensor reported by this PC";
+const NO_SENSOR_DETAIL: &str = "Windows reads the thermal zones the firmware reports.\nMany desktop boards do not report a CPU temperature.";
 
 /// What the CPU / motherboard panel shows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CpuSection {
-    Readings(Vec<(String, String)>),
-    /// Sensors need an extra component; `action_url` is where the user can get it.
-    Requires {
-        reason: String,
-        action_url: Option<String>,
+    Readings {
+        rows: Vec<(String, String)>,
+        /// Set when a reading is a firmware thermal zone rather than a CPU sensor.
+        hint: Option<&'static str>,
     },
-    Unavailable,
+    Unavailable {
+        title: &'static str,
+        detail: String,
+    },
 }
 
 impl CpuSection {
     pub fn of(temperatures: &[TemperatureReading], capabilities: &ResourceCapabilities) -> Self {
         if capabilities.temperatures_available && !temperatures.is_empty() {
-            return Self::Readings(
-                temperatures
+            let hint = temperatures
+                .iter()
+                .any(|t| t.label.starts_with(ZONE_LABEL_PREFIX))
+                .then_some(ZONE_HINT);
+            return Self::Readings {
+                rows: temperatures
                     .iter()
                     .map(|t| (t.label.clone(), format_celsius(t.celsius)))
                     .collect(),
-            );
+                hint,
+            };
         }
-        match &capabilities.cpu_temps_requires {
-            Some(reason) => Self::Requires {
-                reason: reason.clone(),
-                action_url: capabilities
-                    .cpu_temps_action_url
-                    .clone()
-                    .filter(|url| is_openable(url)),
-            },
-            None => Self::Unavailable,
+        let detail = match capabilities.cpu_temps_requires.as_deref() {
+            Some(reason) if !reason.trim().is_empty() => format!("{reason}\n{NO_SENSOR_DETAIL}"),
+            _ => NO_SENSOR_DETAIL.to_string(),
+        };
+        Self::Unavailable {
+            title: NO_SENSOR_TITLE,
+            detail,
         }
     }
 }
 
-/// Only web links the agent hands over are ever opened.
+/// Only web links are ever opened.
 pub fn is_openable(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
 }
@@ -58,34 +67,25 @@ pub fn view<'a, M: Clone + 'a>(
     temperatures: &[TemperatureReading],
     gpus: &'a [GpuStats],
     capabilities: &ResourceCapabilities,
-    open_url: fn(String) -> M,
+    _open_url: fn(String) -> M,
     p: Palette,
 ) -> Element<'a, M> {
     let cpu = match CpuSection::of(temperatures, capabilities) {
-        CpuSection::Readings(readings) => {
-            let rows = readings.into_iter().map(|(label, value)| {
+        CpuSection::Readings { rows, hint } => {
+            let lines = rows.into_iter().map(|(label, value)| {
                 reading_row(
                     text(label).size(13).color(p.text).into(),
                     text(value).size(13).color(p.text).into(),
                 )
             });
-            column(rows).spacing(4).into()
-        }
-        CpuSection::Requires { reason, action_url } => {
-            let mut empty =
-                EmptyState::new("CPU temperature needs a small helper driver").description(reason);
-            if let Some(url) = action_url {
-                empty = empty.action(action_button(
-                    p,
-                    "Get PawnIO (opens website)",
-                    ButtonKind::Primary,
-                    Some(open_url(url)),
-                ));
+            let mut body = column(lines).spacing(4);
+            if let Some(hint) = hint {
+                body = body.push(text(hint).size(12).color(p.text_muted));
             }
-            empty.view(p)
+            body.into()
         }
-        CpuSection::Unavailable => {
-            EmptyState::new("This computer does not report CPU temperature").view(p)
+        CpuSection::Unavailable { title, detail } => {
+            EmptyState::new(title).description(detail).view(p)
         }
     };
 
@@ -126,6 +126,8 @@ fn reading_row<'a, M: 'a>(label: Element<'a, M>, value: Element<'a, M>) -> Eleme
 mod tests {
     use super::*;
 
+    const ZONE_REASON: &str = "No usable thermal zone";
+
     fn caps() -> ResourceCapabilities {
         ResourceCapabilities::default()
     }
@@ -137,51 +139,65 @@ mod tests {
         }
     }
 
+    fn has_forbidden_wording(text: &str) -> bool {
+        let lower = text.to_lowercase();
+        ["pawn", "driver", "elevated agent"]
+            .iter()
+            .any(|w| lower.contains(w))
+    }
+
     #[test]
-    fn requirement_offers_the_action_link() {
+    fn zone_readings_carry_the_approximation_hint() {
         let mut c = caps();
-        c.cpu_temps_requires = Some("PawnIO is not installed".into());
-        c.cpu_temps_action_url = Some("https://pawnio.eu/".into());
+        c.temperatures_available = true;
         assert_eq!(
-            CpuSection::of(&[], &c),
-            CpuSection::Requires {
-                reason: "PawnIO is not installed".into(),
-                action_url: Some("https://pawnio.eu/".into()),
+            CpuSection::of(&[reading("Thermal zone (board)", 41.0)], &c),
+            CpuSection::Readings {
+                rows: vec![("Thermal zone (board)".into(), "41\u{b0}C".into())],
+                hint: Some(ZONE_HINT),
             }
         );
     }
 
     #[test]
-    fn no_requirement_is_shown_once_readings_exist() {
+    fn other_readings_have_no_hint_and_hide_the_reason() {
         let mut c = caps();
         c.temperatures_available = true;
-        c.cpu_temps_requires = Some("PawnIO is not installed".into());
+        c.cpu_temps_requires = Some(ZONE_REASON.into());
         assert_eq!(
             CpuSection::of(&[reading("Package", 55.2)], &c),
-            CpuSection::Readings(vec![("Package".into(), "55\u{b0}C".into())])
-        );
-    }
-
-    #[test]
-    fn plain_unavailable_message_without_a_requirement() {
-        assert_eq!(CpuSection::of(&[], &caps()), CpuSection::Unavailable);
-        let mut c = caps();
-        c.temperatures_available = true;
-        assert_eq!(CpuSection::of(&[], &c), CpuSection::Unavailable);
-    }
-
-    #[test]
-    fn non_web_action_urls_are_dropped() {
-        let mut c = caps();
-        c.cpu_temps_requires = Some("x".into());
-        c.cpu_temps_action_url = Some("file:///c:/windows/system32/calc.exe".into());
-        assert_eq!(
-            CpuSection::of(&[], &c),
-            CpuSection::Requires {
-                reason: "x".into(),
-                action_url: None
+            CpuSection::Readings {
+                rows: vec![("Package".into(), "55\u{b0}C".into())],
+                hint: None,
             }
         );
+    }
+
+    #[test]
+    fn unavailable_with_a_reason_explains_it_without_driver_wording() {
+        let mut c = caps();
+        c.cpu_temps_requires = Some(ZONE_REASON.into());
+        let CpuSection::Unavailable { title, detail } = CpuSection::of(&[], &c) else {
+            panic!("expected the unavailable panel");
+        };
+        assert_eq!(title, NO_SENSOR_TITLE);
+        assert!(detail.contains(ZONE_REASON) && detail.contains(NO_SENSOR_DETAIL));
+        assert!(!has_forbidden_wording(title) && !has_forbidden_wording(&detail));
+    }
+
+    #[test]
+    fn unavailable_without_a_reason_uses_the_plain_explanation() {
+        for available in [false, true] {
+            let mut c = caps();
+            c.temperatures_available = available;
+            assert_eq!(
+                CpuSection::of(&[], &c),
+                CpuSection::Unavailable {
+                    title: NO_SENSOR_TITLE,
+                    detail: NO_SENSOR_DETAIL.into(),
+                }
+            );
+        }
     }
 
     #[test]
