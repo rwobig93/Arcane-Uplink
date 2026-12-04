@@ -7,6 +7,8 @@
 
 use std::time::{Duration, Instant};
 
+use iced::futures::stream::{self, Stream};
+use iced::futures::StreamExt;
 use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Subscription, Theme};
 
@@ -22,7 +24,6 @@ pub const DEFAULT_DURATION: Duration = Duration::from_secs(5);
 pub const ERROR_DURATION: Duration = Duration::from_secs(6);
 const WIDTH: f32 = 340.0;
 const SLIDE: f32 = 36.0;
-const EXPIRY_POLL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToastOptions {
@@ -196,14 +197,22 @@ impl ToastHost {
         self.entries.iter().any(|e| e.presence.is_animating(clock))
     }
 
-    /// Frames while sliding plus a slow poll while any toast exists so timeouts fire.
+    /// Earliest moment a visible, timed toast runs out; `None` when nothing is pending expiry.
+    fn next_deadline(&self) -> Option<Instant> {
+        self.entries
+            .iter()
+            .filter(|e| !e.leaving)
+            .filter_map(|e| Some(e.shown_at? + e.options.duration?))
+            .min()
+    }
+
+    /// Frames only while sliding, plus a one-shot timer at the next expiry.
     pub fn subscription(&self, clock: &MotionClock) -> Subscription<Instant> {
-        let poll = if self.entries.is_empty() {
-            Subscription::none()
-        } else {
-            iced::time::every(EXPIRY_POLL)
+        let expiry = match self.next_deadline() {
+            Some(deadline) => Subscription::run_with(deadline, expiry_at),
+            None => Subscription::none(),
         };
-        Subscription::batch([frames(self.is_animating(clock)), poll])
+        Subscription::batch([frames(self.is_animating(clock)), expiry])
     }
 
     /// Visible toasts stacked per placement; leave the rest of the layer transparent to input.
@@ -241,6 +250,17 @@ impl ToastHost {
         }
         iced::widget::Stack::with_children(layers).into()
     }
+}
+
+/// Yields once when `deadline` passes. A new deadline is a new subscription, so the timer
+/// restarts only when the next expiry changes.
+fn expiry_at(deadline: &Instant) -> impl Stream<Item = Instant> + use<> {
+    let deadline = tokio::time::Instant::from_std(*deadline);
+    stream::once(async move {
+        tokio::time::sleep_until(deadline).await;
+        Instant::now()
+    })
+    .chain(stream::pending())
 }
 
 fn fade(color: Color, t: f32) -> Color {
@@ -408,6 +428,54 @@ mod tests {
         host.push(ToastOptions::new("x").duration(None), &clock(t0, 0, false));
         host.tick(&clock(t0, 3_600_000, false));
         assert_eq!(host.visible_ids(), vec![0]);
+    }
+
+    #[test]
+    fn steady_toast_has_one_expiry_timer_and_no_frames() {
+        let t0 = Instant::now();
+        let host = host_with(1, t0);
+        let steady = clock(t0, 1_000, false);
+        assert_eq!(host.subscription(&steady).units(), 1);
+    }
+
+    #[test]
+    fn sticky_or_empty_host_has_no_subscription() {
+        let t0 = Instant::now();
+        let steady = clock(t0, 1_000, false);
+        assert_eq!(ToastHost::new().subscription(&steady).units(), 0);
+        let mut host = ToastHost::new();
+        host.push(ToastOptions::new("x").duration(None), &clock(t0, 0, false));
+        assert_eq!(host.subscription(&steady).units(), 0);
+    }
+
+    #[test]
+    fn next_deadline_is_the_earliest_shown_expiry() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        host.push(
+            ToastOptions::new("a").duration(Some(Duration::from_secs(5))),
+            &clock(t0, 0, false),
+        );
+        host.push(
+            ToastOptions::new("b").duration(Some(Duration::from_secs(2))),
+            &clock(t0, 100, false),
+        );
+        assert_eq!(
+            host.next_deadline(),
+            Some(t0 + Duration::from_millis(2_100))
+        );
+        host.tick(&clock(t0, 2_200, false));
+        assert_eq!(host.next_deadline(), Some(t0 + Duration::from_secs(5)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_stream_fires_at_the_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = Box::pin(expiry_at(&deadline));
+        let early = tokio::time::timeout(Duration::from_secs(4), stream.next()).await;
+        assert!(early.is_err(), "not before the deadline");
+        let fired = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
+        assert!(fired.is_ok_and(|v| v.is_some()));
     }
 
     #[test]
