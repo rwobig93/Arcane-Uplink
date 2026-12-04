@@ -4,7 +4,8 @@
 //! [`Request`] (show the window, optionally on a route) and exits.
 //!
 //! A launch with `--replace-pid` takes over instead: the running instance releases the socket
-//! ([`State::release_for_replacement`]) and exits, while the new launch waits to claim it.
+//! ([`State::release_for_replacement`] or [`hand_over`]) and exits, while the new launch waits to
+//! claim it.
 
 use std::fmt;
 use std::future::Future;
@@ -30,6 +31,12 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a replacement launch waits for the previous instance to hand over and exit.
 const REPLACE_LIMIT: Duration = Duration::from_secs(10);
 const REPLACE_POLL: Duration = Duration::from_millis(200);
+/// How long the previous instance waits for a running replacement to claim the socket; covers
+/// the replacement's start-up before it reaches the single-instance check.
+const HANDOVER_LIMIT: Duration = Duration::from_secs(20);
+
+/// Stops the accept loop; it acknowledges once its listener is closed.
+type Release = oneshot::Sender<oneshot::Sender<()>>;
 
 /// What a later launch asks the running instance to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +67,7 @@ impl Request {
 #[derive(Default)]
 pub struct State {
     requests: Option<ReceiverSlot<Request>>,
-    release: Option<oneshot::Sender<()>>,
+    release: Option<Release>,
 }
 
 impl fmt::Debug for State {
@@ -76,7 +83,10 @@ impl State {
     /// only once that launch has started and this instance is about to exit: until then later
     /// launches are no longer redirected here. Returns whether a socket was held.
     pub fn release_for_replacement(&mut self) -> bool {
-        let released = self.release.take().is_some_and(|tx| tx.send(()).is_ok());
+        let released = self
+            .release
+            .take()
+            .is_some_and(|tx| tx.send(oneshot::channel().0).is_ok());
         if released {
             HostLog::record(format_args!(
                 "single-instance: releasing the socket for a replacement"
@@ -163,6 +173,11 @@ mod os {
         same_user(stream, user)
     }
 
+    pub fn peer_pid(stream: &Stream) -> Option<u32> {
+        let pid = stream.peer_creds().ok()?.pid()?;
+        u32::try_from(pid).ok()
+    }
+
     pub fn process_alive(pid: u32) -> bool {
         std::path::Path::new("/proc").join(pid.to_string()).exists()
     }
@@ -178,11 +193,14 @@ mod os {
     use interprocess::os::windows::security_descriptor::SecurityDescriptor;
     use widestring::U16CString;
     use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
-    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows::Win32::Security::{GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER};
-    use windows::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
     };
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken};
 
     use super::SOCKET_STEM;
 
@@ -197,6 +215,19 @@ mod os {
                 let _ = CloseHandle(self.0);
             }
         }
+    }
+
+    fn sid_string(sid: PSID) -> io::Result<String> {
+        let mut text = windows::core::PWSTR::null();
+        // SAFETY: the caller keeps `sid` valid for the call.
+        unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(io::Error::other)?;
+        // SAFETY: on success `text` is a LocalAlloc'd, nul-terminated string.
+        let value = unsafe { text.to_string() }.map_err(io::Error::other);
+        // SAFETY: `text` was allocated by ConvertSidToStringSidW.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        }
+        value
     }
 
     fn token_sid(token: HANDLE) -> io::Result<String> {
@@ -224,16 +255,7 @@ mod os {
         let sid: PSID = unsafe { buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned() }
             .User
             .Sid;
-        let mut text = windows::core::PWSTR::null();
-        // SAFETY: `sid` is valid for the lifetime of `buffer`.
-        unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(io::Error::other)?;
-        // SAFETY: on success `text` is a LocalAlloc'd, nul-terminated string.
-        let value = unsafe { text.to_string() }.map_err(io::Error::other);
-        // SAFETY: `text` was allocated by ConvertSidToStringSidW.
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-        }
-        value
+        sid_string(sid)
     }
 
     pub fn user_key() -> io::Result<String> {
@@ -245,47 +267,67 @@ mod os {
         token_sid(token.0)
     }
 
-    fn process_sid(pid: u32) -> io::Result<String> {
-        // SAFETY: plain handle open; closed by `Handle`.
-        let process = Handle(
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-                .map_err(io::Error::other)?,
-        );
-        let mut token = HANDLE::default();
-        // SAFETY: `process` is a valid process handle.
-        unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }
-            .map_err(io::Error::other)?;
-        let token = Handle(token);
-        token_sid(token.0)
+    /// Owner SID of the pipe behind a client stream.
+    pub fn pipe_owner(stream: &Stream) -> io::Result<String> {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+
+        let Stream::NamedPipe(pipe) = stream;
+        let handle = HANDLE(pipe.inner().as_handle().as_raw_handle());
+        let mut owner = PSID::default();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `handle` stays open for the call; `owner` points into `descriptor`.
+        unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            )
+        }
+        .ok()
+        .map_err(io::Error::other)?;
+        let sid = sid_string(owner);
+        // SAFETY: `descriptor` was allocated by GetSecurityInfo and `owner` is not used after.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        sid
     }
 
     pub fn socket_name(user: &str) -> io::Result<Name<'static>> {
         format!("{SOCKET_STEM}.{user}").to_ns_name::<GenericNamespaced>()
     }
 
-    /// Grants the pipe to the current user's SID only.
+    /// The pipe is owned by and granted to the current user only. Its explicit medium integrity
+    /// label keeps a pipe created by an elevated instance within reach of a later non-elevated
+    /// launch, which would otherwise be refused and run unguarded.
     pub fn restrict<'a>(
         options: ListenerOptions<'a>,
         user: &str,
     ) -> io::Result<ListenerOptions<'a>> {
-        let sddl = U16CString::from_str(format!("D:P(A;;GA;;;{user})"))
+        let sddl = U16CString::from_str(format!("O:{user}D:P(A;;GA;;;{user})S:(ML;;NW;;;ME)"))
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(options.security_descriptor(SecurityDescriptor::deserialize(&sddl)?))
     }
 
-    /// Whether the process on the other end of the pipe runs as this user.
+    /// Whether the pipe on the other end belongs to this user. The pipe owner is checked rather
+    /// than the server's token, which a non-elevated client cannot open when the server is
+    /// elevated; only this user or an administrator can make this user a pipe's owner.
     pub fn same_user(stream: &Stream, user: &str) -> bool {
-        stream
-            .peer_creds()
-            .ok()
-            .and_then(|creds| creds.pid())
-            .and_then(|pid| process_sid(pid).ok())
-            .is_some_and(|sid| sid == user)
+        pipe_owner(stream).is_ok_and(|sid| sid == user)
     }
 
     /// A client may exit before it is inspected, so the pipe ACL is what gates this side.
     pub fn accept_peer_ok(_stream: &Stream, _user: &str) -> bool {
         true
+    }
+
+    pub fn peer_pid(stream: &Stream) -> Option<u32> {
+        stream.peer_creds().ok()?.pid()
     }
 
     /// A process that cannot be opened for lack of access still exists.
@@ -394,6 +436,64 @@ impl ReplaceWait {
     }
 }
 
+/// How handing the socket to a replacement launch ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handover {
+    /// Another instance of this user owns the socket, or this one held none: it can exit.
+    Done,
+    /// The replacement did not take the socket over; this instance keeps running.
+    Abandoned,
+}
+
+/// Bounded wait of the previous instance for its replacement to claim the released socket.
+#[derive(Debug, Clone, Copy)]
+struct HandoverWait {
+    limit: Duration,
+    poll: Duration,
+}
+
+impl HandoverWait {
+    const DEFAULT: Self = Self {
+        limit: HANDOVER_LIMIT,
+        poll: REPLACE_POLL,
+    };
+
+    /// Polls `taken` until another instance listens on the socket, then defers to it. Claims
+    /// the socket back through `reclaim` when the replacement has exited or the limit passed;
+    /// a replacement that claims it in the meantime is still deferred to.
+    async fn run<L, T, TF, A, C, CF, P, PF>(
+        self,
+        mut taken: T,
+        mut successor_alive: A,
+        mut reclaim: C,
+        mut pause: P,
+    ) -> io::Result<Takeover<L>>
+    where
+        T: FnMut() -> TF,
+        TF: Future<Output = bool>,
+        A: FnMut() -> bool,
+        C: FnMut() -> CF,
+        CF: Future<Output = io::Result<Role<L>>>,
+        P: FnMut(Duration) -> PF,
+        PF: Future<Output = ()>,
+    {
+        let mut waited = Duration::ZERO;
+        loop {
+            // Sampled before probing: a replacement that claims and then exits has still
+            // taken over.
+            let alive = successor_alive();
+            if taken().await {
+                return Ok(Takeover::Defer);
+            }
+            if !alive || waited >= self.limit {
+                return reclaim().await.map(Takeover::from);
+            }
+            pause(self.poll).await;
+            waited += self.poll;
+        }
+    }
+}
+
 /// Whether creating the listener failed because another listener already holds the name.
 /// Windows reports an existing first pipe instance as access denied, not "address in use".
 fn name_taken(err: &io::Error) -> bool {
@@ -444,20 +544,34 @@ async fn send_to(name: Name<'static>, request: Request) -> io::Result<()> {
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
+/// Pid of the process of this user that listens on `name`, if one answers.
+async fn listener_pid(name: Name<'static>) -> Option<u32> {
+    let probe = async {
+        let user = os::user_key().ok()?;
+        let stream = Stream::connect(name).await.ok()?;
+        if os::same_user(&stream, &user) {
+            os::peer_pid(&stream)
+        } else {
+            None
+        }
+    };
+    tokio::time::timeout(IO_TIMEOUT, probe).await.ok().flatten()
+}
+
 /// Serves requests until `release` fires or its sender is dropped, then drops the listener so
-/// the socket name is free.
+/// the socket name is free and acknowledges the release.
 async fn accept_loop(
     listener: Listener,
     requests: mpsc::UnboundedSender<Request>,
-    mut release: oneshot::Receiver<()>,
+    mut release: oneshot::Receiver<oneshot::Sender<()>>,
 ) {
     let Ok(user) = os::user_key() else {
         return;
     };
-    loop {
+    let ack = loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
-            _ = &mut release => return,
+            ack = &mut release => break ack.ok(),
         };
         let stream = match accepted {
             Ok(stream) => stream,
@@ -484,6 +598,10 @@ async fn accept_loop(
                 }
             }
         });
+    };
+    drop(listener);
+    if let Some(ack) = ack {
+        let _ = ack.send(());
     }
 }
 
@@ -530,6 +648,72 @@ pub fn init(ctx: &mut AppCtx) -> Task<crate::shell::Message> {
         )),
     }
     Task::none()
+}
+
+/// Releases the socket to a launch started with `--replace-pid` and resolves once another
+/// instance of this user listens on it, so this instance never exits before its replacement
+/// holds the guard. When `successor_alive` turns false or the replacement does not claim the
+/// socket within the limit, this instance claims it back and resolves to
+/// [`Handover::Abandoned`].
+pub fn hand_over(
+    ctx: &mut AppCtx,
+    successor_alive: impl FnMut() -> bool + Send + 'static,
+) -> Task<Handover> {
+    let Some(release) = ctx.single_instance.release.take() else {
+        return Task::done(Handover::Done);
+    };
+    HostLog::record(format_args!("single-instance: handing the socket over"));
+    let (ack, closed) = oneshot::channel();
+    // A failed send means the accept loop is already gone and `closed` resolves at once.
+    let _ = release.send(ack);
+    // Ready in case the socket is claimed back.
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (release, released) = oneshot::channel();
+    ctx.single_instance.requests = Some(ReceiverSlot::new(rx));
+    ctx.single_instance.release = Some(release);
+    let me = std::process::id();
+    let wait = async move {
+        let _ = closed.await;
+        let outcome = HandoverWait::DEFAULT
+            .run(
+                || async move {
+                    match socket_name() {
+                        Ok(name) => listener_pid(name).await.is_some_and(|pid| pid != me),
+                        Err(_) => false,
+                    }
+                },
+                successor_alive,
+                claim,
+                tokio::time::sleep,
+            )
+            .await;
+        match outcome {
+            Ok(Takeover::Defer) => {
+                HostLog::record(format_args!(
+                    "single-instance: the replacement owns the socket"
+                ));
+                Handover::Done
+            }
+            Ok(Takeover::Claimed(listener)) => {
+                HostLog::record(format_args!(
+                    "single-instance: the replacement did not take over; socket claimed back"
+                ));
+                tokio::spawn(accept_loop(listener, tx, released));
+                Handover::Abandoned
+            }
+            Err(err) => {
+                HostLog::record(format_args!(
+                    "single-instance: the replacement did not take over; continuing without the guard: {err}"
+                ));
+                Handover::Abandoned
+            }
+        }
+    };
+    let handle = ctx.runtime.spawn(wait);
+    Task::perform(
+        async move { handle.await.unwrap_or(Handover::Abandoned) },
+        std::convert::identity,
+    )
 }
 
 pub fn subscription(ctx: &AppCtx) -> Subscription<Message> {
@@ -786,5 +970,184 @@ mod tests {
     #[test]
     fn this_process_is_alive() {
         assert!(os::process_alive(std::process::id()));
+    }
+
+    #[tokio::test]
+    async fn a_release_is_acknowledged_only_once_the_name_is_free() {
+        let name = || unique_name("ack");
+        let Role::First(listener) = claim_name(name).await.expect("first claim") else {
+            panic!("expected to own the socket");
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (release, released) = oneshot::channel();
+        tokio::spawn(accept_loop(listener, tx, released));
+        assert_eq!(
+            listener_pid(name().expect("name")).await,
+            Some(std::process::id())
+        );
+
+        let (ack, closed) = oneshot::channel();
+        release.send(ack).expect("accept loop running");
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("acknowledged in time")
+            .expect("acknowledged");
+        assert_eq!(listener_pid(name().expect("name")).await, None);
+        let reclaimed = listen(name().expect("name"), false).expect("name is free");
+        drop(reclaimed);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_pipe_is_owned_by_the_user_and_labelled_medium_integrity() {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+        use windows::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+            SE_KERNEL_OBJECT,
+        };
+        use windows::Win32::Security::{LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+        let name = || unique_name("label");
+        let Role::First(_listener) = claim_name(name).await.expect("first claim") else {
+            panic!("expected to own the socket");
+        };
+        let stream = Stream::connect(name().expect("name"))
+            .await
+            .expect("connect");
+        let user = os::user_key().expect("user");
+        assert_eq!(os::pipe_owner(&stream).expect("owner"), user);
+        assert!(os::same_user(&stream, &user));
+        assert_eq!(os::peer_pid(&stream), Some(std::process::id()));
+
+        let Stream::NamedPipe(pipe) = &stream;
+        let handle = HANDLE(pipe.inner().as_handle().as_raw_handle());
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let mut text = windows::core::PWSTR::null();
+        // SAFETY: test-only reads of the pipe's label into buffers freed below.
+        let sddl = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                LABEL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            )
+            .ok()
+            .expect("label");
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                LABEL_SECURITY_INFORMATION,
+                &mut text,
+                None,
+            )
+            .expect("sddl");
+            let sddl = text.to_string().expect("utf-16");
+            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            sddl
+        };
+        assert!(sddl.contains("(ML;;NW;;;ME)"), "{sddl}");
+    }
+
+    /// Fake clock, probe and replacement for [`HandoverWait`]: the replacement claims the
+    /// socket after `claimed_after` pauses and exits after `exits_after` pauses.
+    struct FakeHandover {
+        pauses: Cell<u32>,
+        reclaims: Cell<u32>,
+        claimed_after: u32,
+        exits_after: u32,
+        reclaim_finds_it_taken: bool,
+    }
+
+    impl FakeHandover {
+        const WAIT: HandoverWait = HandoverWait {
+            limit: Duration::from_secs(20),
+            poll: Duration::from_millis(200),
+        };
+
+        fn new(claimed_after: u32, exits_after: u32) -> Self {
+            Self {
+                pauses: Cell::new(0),
+                reclaims: Cell::new(0),
+                claimed_after,
+                exits_after,
+                reclaim_finds_it_taken: false,
+            }
+        }
+
+        async fn run(&self) -> io::Result<Takeover<()>> {
+            Self::WAIT
+                .run(
+                    || std::future::ready(self.pauses.get() >= self.claimed_after),
+                    || self.pauses.get() < self.exits_after,
+                    || {
+                        self.reclaims.set(self.reclaims.get() + 1);
+                        std::future::ready(Ok(if self.reclaim_finds_it_taken {
+                            Role::Second
+                        } else {
+                            Role::First(())
+                        }))
+                    },
+                    |_| {
+                        self.pauses.set(self.pauses.get() + 1);
+                        std::future::ready(())
+                    },
+                )
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_previous_instance_defers_once_the_replacement_listens() {
+        let handover = FakeHandover::new(4, u32::MAX);
+        assert_eq!(handover.run().await.expect("handover"), Takeover::Defer);
+        assert_eq!(handover.pauses.get(), 4);
+        assert_eq!(handover.reclaims.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_that_exits_first_makes_the_previous_instance_reclaim() {
+        let handover = FakeHandover::new(u32::MAX, 3);
+        assert_eq!(
+            handover.run().await.expect("handover"),
+            Takeover::Claimed(())
+        );
+        assert_eq!(handover.pauses.get(), 3);
+        assert_eq!(handover.reclaims.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_that_never_claims_is_given_up_after_the_limit() {
+        let handover = FakeHandover::new(u32::MAX, u32::MAX);
+        assert_eq!(
+            handover.run().await.expect("handover"),
+            Takeover::Claimed(())
+        );
+        assert_eq!(handover.pauses.get(), 100);
+        assert_eq!(handover.reclaims.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_claim_racing_the_reclaim_still_counts_as_handed_over() {
+        let handover = FakeHandover {
+            reclaim_finds_it_taken: true,
+            ..FakeHandover::new(u32::MAX, 0)
+        };
+        assert_eq!(handover.run().await.expect("handover"), Takeover::Defer);
+        assert_eq!(handover.reclaims.get(), 1);
+    }
+
+    #[test]
+    fn handing_over_without_a_held_socket_is_done_at_once() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let _ = hand_over(&mut ctx, || true);
+        assert!(ctx.single_instance.release.is_none());
+        assert!(ctx.single_instance.requests.is_none());
     }
 }

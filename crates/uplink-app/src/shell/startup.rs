@@ -138,6 +138,13 @@ pub fn route_from_name(name: &str) -> Option<Route> {
         .find(|route| route_name(*route).eq_ignore_ascii_case(name))
 }
 
+/// Whether failure toasts may offer an elevated relaunch: only where one exists, only from a
+/// process that is not elevated already (its denials are then real refusals), and never from a
+/// launch told not to elevate.
+pub fn can_request_elevation(can_relaunch: bool, elevated: bool, args: LaunchArgs) -> bool {
+    can_relaunch && !elevated && !args.no_elevate
+}
+
 /// Owned state for the lifecycle hooks.
 #[derive(Debug)]
 pub struct StartupState {
@@ -312,6 +319,20 @@ mod tests {
         };
         assert_eq!(LaunchArgs::parse(autostart.to_args()), autostart);
         assert!(LaunchArgs::default().to_args().is_empty());
+    }
+
+    #[test]
+    fn elevation_is_offered_only_when_relaunchable_and_not_elevated() {
+        let normal = LaunchArgs::default();
+        assert!(can_request_elevation(true, false, normal));
+        assert!(
+            !can_request_elevation(true, true, normal),
+            "already elevated"
+        );
+        assert!(!can_request_elevation(false, false, normal), "off Windows");
+        assert!(!can_request_elevation(false, true, normal));
+        let no_elevate = LaunchArgs::handover(None, 7);
+        assert!(!can_request_elevation(true, false, no_elevate));
     }
 
     #[test]

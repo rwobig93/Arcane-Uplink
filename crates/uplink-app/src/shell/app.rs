@@ -19,14 +19,15 @@ use super::degraded::{self, GuidanceBlocks, GuidanceMessage, Platform};
 use super::features::Features;
 use super::popup::{PopupEnv, PopupHost, PopupMessage};
 use super::sidebar::{self, SidebarState};
-use super::startup::{self, CloseDecision};
+use super::startup::{self, CloseDecision, LaunchArgs};
 use super::theming::ThemeSource;
 use crate::config::{ConfigChanged, ConfigHandle};
 use crate::effects::{EffectsHost, EffectsInputs, EffectsMessage};
 use crate::features::{FeatureMessage, Route};
 use crate::kit::badge::Tone;
-use crate::kit::toast::{ToastMessage, ToastOptions};
+use crate::kit::toast::{ToastActionKind, ToastMessage, ToastOptions};
 use crate::motion::frames;
+use crate::platform::elevation::{ElevatedChild, Elevation, ElevationError};
 use crate::platform::{display_server, icon, notifications, renderer, single_instance, tray};
 use crate::theme::fonts;
 use crate::theme::glass::{GlassEvent, GlassPlatform, GlassState, SurfaceAlphaProbe};
@@ -77,6 +78,24 @@ pub enum Message {
     Guidance(bool),
     /// A command block action inside the "How to fix this" dialog.
     GuidanceBlock(GuidanceMessage),
+    /// Relaunch elevated on the current route and hand this instance over to it.
+    Elevate,
+    /// The single-instance handover to the elevated relaunch finished.
+    Handover(single_instance::Handover),
+}
+
+/// Starts this executable elevated with the given arguments.
+type Relaunch = fn(&[String]) -> Result<ElevatedChild, ElevationError>;
+
+/// Progress of a relaunch as administrator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Elevating {
+    #[default]
+    Idle,
+    /// The elevated instance runs; waiting for it to own the single-instance socket.
+    HandingOver,
+    /// The elevated instance took over and this one is shutting down.
+    Exiting,
 }
 
 /// Maps an unhandled Tab / Shift+Tab press to a focus move. A widget that already used the key
@@ -133,6 +152,8 @@ pub struct App {
     popup: PopupHost,
     guidance_open: bool,
     guidance: GuidanceBlocks,
+    relaunch: Relaunch,
+    elevating: Elevating,
 }
 
 /// Longest the exit waits for runtime worker threads to wind down.
@@ -249,6 +270,11 @@ impl App {
         let sidebar = SidebarState::new(&ctx);
         let mut windows = HashMap::new();
         windows.insert(main, WindowKind::Main);
+        ctx.can_request_elevation = startup::can_request_elevation(
+            Elevation::can_relaunch(),
+            Elevation::is_elevated(),
+            ctx.startup.args(),
+        );
 
         let hooks = Task::batch([
             tray::init(&mut ctx),
@@ -277,6 +303,8 @@ impl App {
             popup: PopupHost::new(),
             guidance_open: false,
             guidance: GuidanceBlocks::for_platform(Platform::current()),
+            relaunch: Elevation::relaunch_elevated,
+            elevating: Elevating::Idle,
         };
         (
             app,
@@ -386,10 +414,11 @@ impl App {
                 self.sidebar.update(message, &mut self.ctx);
                 Task::none()
             }
-            Message::Toast(message) => {
-                self.ctx.toasts.update(message, &self.ctx.clock);
-                Task::none()
-            }
+            Message::Toast(message) => self
+                .toast_action(message)
+                .map_or_else(Task::none, Task::done),
+            Message::Elevate => self.elevate(),
+            Message::Handover(handover) => self.on_handover(handover),
             Message::ToastTick(_) | Message::Frame(_) => Task::none(),
             Message::ThemeReload(_) => {
                 self.reload_themes();
@@ -448,6 +477,62 @@ impl App {
     fn navigate(&mut self, route: Route) {
         self.ctx.route = route;
         self.sidebar.set_route(route, &self.ctx.clock);
+    }
+
+    /// Applies a toast message and returns what an action pressed on a toast asks for.
+    fn toast_action(&mut self, message: ToastMessage) -> Option<Message> {
+        // Expire first: a press that lands after the toast ran out must do nothing.
+        self.ctx.toasts.tick(&self.ctx.clock);
+        self.ctx.toasts.update(message, &self.ctx.clock);
+        self.ctx.toasts.take_action().map(toast_action_message)
+    }
+
+    /// Relaunches elevated, then exits once the new instance owns the single-instance socket.
+    /// The UAC prompt blocks this thread until it is answered.
+    fn elevate(&mut self) -> Task<Message> {
+        if !self.ctx.can_request_elevation || self.elevating != Elevating::Idle {
+            return Task::none();
+        }
+        let args = LaunchArgs::handover(Some(self.ctx.route), std::process::id()).to_args();
+        match (self.relaunch)(&args) {
+            Ok(child) => {
+                HostLog::record(format_args!(
+                    "elevation: relaunched as administrator (pid {:?})",
+                    child.pid()
+                ));
+                self.elevating = Elevating::HandingOver;
+                single_instance::hand_over(&mut self.ctx, move || child.is_running())
+                    .map(Message::Handover)
+            }
+            Err(ElevationError::Cancelled) => {
+                self.ctx
+                    .toast(ToastOptions::info("Administrator request was cancelled"));
+                Task::none()
+            }
+            Err(ElevationError::Failed(reason)) => {
+                HostLog::record(format_args!("elevation: relaunch failed: {reason}"));
+                self.ctx
+                    .toast(ToastOptions::error(reason).title("Could not run as administrator"));
+                Task::none()
+            }
+        }
+    }
+
+    fn on_handover(&mut self, handover: single_instance::Handover) -> Task<Message> {
+        match handover {
+            single_instance::Handover::Done => {
+                self.elevating = Elevating::Exiting;
+                self.shutdown()
+            }
+            single_instance::Handover::Abandoned => {
+                self.elevating = Elevating::Idle;
+                self.ctx.toast(
+                    ToastOptions::error("The administrator instance did not take over")
+                        .title("Could not run as administrator"),
+                );
+                Task::none()
+            }
+        }
     }
 
     /// Applies what features queued on the context during the update.
@@ -681,6 +766,12 @@ fn guidance_escape(
     }
 }
 
+fn toast_action_message(kind: ToastActionKind) -> Message {
+    match kind {
+        ToastActionKind::RunAsAdministrator => Message::Elevate,
+    }
+}
+
 /// Frame and toast ticks only advance animations, so the tray and glass sync can skip them.
 fn is_animation_tick(message: &Message) -> bool {
     matches!(message, Message::Frame(_) | Message::ToastTick(_))
@@ -827,5 +918,158 @@ mod tests {
         assert!(app.ctx.pillars_via_agent);
         let _ = app.update(Message::Host(vec![connected, disconnected]));
         assert!(app.ctx.degraded().degraded);
+    }
+
+    mod elevation {
+        use std::cell::RefCell;
+
+        use super::*;
+        use crate::client::Failure;
+        use crate::kit::toast::{ToastKind, ERROR_DURATION};
+
+        thread_local! {
+            static RELAUNCHED: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn relaunched() -> Vec<Vec<String>> {
+            RELAUNCHED.with(|calls| calls.borrow().clone())
+        }
+
+        fn relaunch_ok(args: &[String]) -> Result<ElevatedChild, ElevationError> {
+            RELAUNCHED.with(|calls| calls.borrow_mut().push(args.to_vec()));
+            Ok(ElevatedChild::untracked(Some(4242)))
+        }
+
+        fn relaunch_cancelled(_: &[String]) -> Result<ElevatedChild, ElevationError> {
+            Err(ElevationError::Cancelled)
+        }
+
+        fn relaunch_failed(_: &[String]) -> Result<ElevatedChild, ElevationError> {
+            Err(ElevationError::Failed("no shell".into()))
+        }
+
+        fn relaunch_forbidden(_: &[String]) -> Result<ElevatedChild, ElevationError> {
+            panic!("must not relaunch");
+        }
+
+        fn elevatable(runtime: &tokio::runtime::Runtime, relaunch: Relaunch) -> App {
+            let mut app = app(runtime);
+            app.ctx.can_request_elevation = true;
+            app.relaunch = relaunch;
+            app
+        }
+
+        fn toasts_of(app: &App, kind: ToastKind) -> Vec<ToastOptions> {
+            app.ctx
+                .toasts
+                .options()
+                .filter(|o| o.kind == kind)
+                .cloned()
+                .collect()
+        }
+
+        #[test]
+        fn the_run_as_administrator_action_maps_to_elevate() {
+            assert!(matches!(
+                toast_action_message(ToastActionKind::RunAsAdministrator),
+                Message::Elevate
+            ));
+        }
+
+        #[test]
+        fn an_action_on_a_live_elevation_toast_yields_elevate() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = elevatable(&runtime, relaunch_forbidden);
+            let t0 = app.ctx.clock.now();
+            let id = app.ctx.toast_failure("Could not save", &Failure::Denied);
+            app.ctx.clock.tick(t0 + Duration::from_secs(9));
+            assert!(matches!(
+                app.toast_action(ToastMessage::Action(id)),
+                Some(Message::Elevate)
+            ));
+            assert!(app.toast_action(ToastMessage::Action(id)).is_none());
+        }
+
+        #[test]
+        fn an_expired_elevation_toast_yields_nothing() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = elevatable(&runtime, relaunch_forbidden);
+            let t0 = app.ctx.clock.now();
+            let id = app.ctx.toast_failure("Could not save", &Failure::Denied);
+            app.ctx
+                .clock
+                .tick(t0 + ERROR_DURATION + Duration::from_millis(1));
+            assert!(app.toast_action(ToastMessage::Action(id)).is_none());
+        }
+
+        #[test]
+        fn closing_an_elevation_toast_yields_nothing() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = elevatable(&runtime, relaunch_forbidden);
+            let id = app.ctx.toast_failure("Could not save", &Failure::Denied);
+            assert!(app.toast_action(ToastMessage::Dismiss(id)).is_none());
+            assert!(app.toast_action(ToastMessage::Action(id)).is_none());
+        }
+
+        #[test]
+        fn a_successful_relaunch_hands_over_on_the_current_route_and_exits() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = elevatable(&runtime, relaunch_ok);
+            let _ = app.update(Message::Navigate(Route::Settings));
+            let _ = app.update(Message::Elevate);
+            assert_eq!(app.elevating, Elevating::HandingOver);
+            assert_eq!(
+                relaunched(),
+                vec![LaunchArgs::handover(Some(Route::Settings), std::process::id()).to_args()]
+            );
+
+            let _ = app.update(Message::Elevate);
+            assert_eq!(relaunched().len(), 1, "one relaunch per handover");
+
+            let _ = app.update(Message::Handover(single_instance::Handover::Done));
+            assert_eq!(app.elevating, Elevating::Exiting);
+        }
+
+        #[test]
+        fn an_abandoned_handover_keeps_running_and_reports_it() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = elevatable(&runtime, relaunch_ok);
+            let _ = app.update(Message::Elevate);
+            let _ = app.update(Message::Handover(single_instance::Handover::Abandoned));
+            assert_eq!(app.elevating, Elevating::Idle);
+            assert_eq!(toasts_of(&app, ToastKind::Error).len(), 1);
+        }
+
+        #[test]
+        fn a_cancelled_relaunch_keeps_running_with_an_info_toast() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = elevatable(&runtime, relaunch_cancelled);
+            let _ = app.update(Message::Elevate);
+            assert_eq!(app.elevating, Elevating::Idle);
+            let infos = toasts_of(&app, ToastKind::Info);
+            assert_eq!(infos.len(), 1);
+            assert_eq!(infos[0].message, "Administrator request was cancelled");
+            assert!(toasts_of(&app, ToastKind::Error).is_empty());
+        }
+
+        #[test]
+        fn a_failed_relaunch_keeps_running_with_an_error_toast() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = elevatable(&runtime, relaunch_failed);
+            let _ = app.update(Message::Elevate);
+            assert_eq!(app.elevating, Elevating::Idle);
+            let errors = toasts_of(&app, ToastKind::Error);
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].message, "no shell");
+        }
+
+        #[test]
+        fn elevate_does_nothing_when_elevation_cannot_be_requested() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = elevatable(&runtime, relaunch_forbidden);
+            app.ctx.can_request_elevation = false;
+            let _ = app.update(Message::Elevate);
+            assert_eq!(app.elevating, Elevating::Idle);
+        }
     }
 }
