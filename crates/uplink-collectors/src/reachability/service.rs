@@ -59,7 +59,7 @@ pub fn build(
             prober,
             store,
             enricher: Arc::clone(&ctx.enricher),
-            alerts: ctx.alerts.clone(),
+            alerts: ctx.alerts.for_source(),
             settings: Arc::clone(&ctx.settings),
         },
         EngineConfig::default(),
@@ -791,10 +791,12 @@ impl Collector for ReachabilityCollector {
                 reason: format!("{persist_failures} probe runs or events failed to persist"),
             };
         }
-        let dropped = self.engine.alerts.dropped();
+        let dropped = self.engine.alerts.take_interval_dropped();
         if dropped > 0 {
             return CollectorHealth::Degraded {
-                reason: format!("{dropped} reachability events dropped by a full alert queue"),
+                reason: format!(
+                    "{dropped} reachability events dropped by a full alert queue since the last check"
+                ),
             };
         }
         CollectorHealth::Healthy

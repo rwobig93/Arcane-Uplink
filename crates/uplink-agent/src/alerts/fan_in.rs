@@ -3,6 +3,7 @@
 //! drops and unusable encrypted channels show in `agent` status.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -18,6 +19,9 @@ use crate::events::adapters::from_alert_input;
 use crate::events::EventSink;
 
 pub const COLLECTOR_NAME: &str = "alerts.fan_in";
+
+/// Handling one input slower than this stalls the shared queue behind it.
+const SLOW_INPUT: Duration = Duration::from_millis(250);
 
 pub struct AlertFanIn {
     hub: Arc<AlertsHub>,
@@ -85,8 +89,17 @@ impl Collector for AlertFanIn {
                     _ = stop.cancelled() => break,
                     input = inputs.recv() => match input {
                         Some(input) => {
+                            let started = Instant::now();
                             events.try_emit(from_alert_input(&input));
                             hub.handle_input(&input).await;
+                            let took = started.elapsed();
+                            if took >= SLOW_INPUT {
+                                tracing::warn!(
+                                    took_ms = took.as_millis() as u64,
+                                    queue_depth = inputs.len(),
+                                    "slow alert input stalls the fan-in queue"
+                                );
+                            }
                         }
                         None => break,
                     },
@@ -115,10 +128,10 @@ impl Collector for AlertFanIn {
             };
         }
         let mut faults = self.hub.channel_faults();
-        match self.sink.dropped() {
+        match self.sink.take_interval_dropped_total() {
             0 => {}
             dropped => faults.push(format!(
-                "{dropped} alert inputs dropped because the queue was full"
+                "{dropped} alert inputs dropped because the queue was full since the last check"
             )),
         }
         match faults.is_empty() {

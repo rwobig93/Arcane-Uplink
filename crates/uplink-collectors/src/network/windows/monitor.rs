@@ -212,7 +212,7 @@ impl WindowsNetworkMonitor {
                 store,
                 settings_store: Arc::clone(&ctx.settings),
                 enricher: Arc::clone(&ctx.enricher),
-                alerts: ctx.alerts.clone(),
+                alerts: ctx.alerts.for_source(),
                 throughput_watch: ctx.throughput_watch.clone(),
                 selector: SourceSelector,
                 settings: RwLock::new(NetworkSettings::default()),
@@ -691,10 +691,10 @@ impl Pump {
                 self.last_persist_error.as_deref().unwrap_or("")
             ));
         }
-        if self.inner.alerts.dropped() > 0 {
+        let dropped = self.inner.alerts.take_interval_dropped();
+        if dropped > 0 {
             notes.push(format!(
-                "alert inputs dropped: {}",
-                self.inner.alerts.dropped()
+                "alert inputs dropped since the last check: {dropped}"
             ));
         }
         let note = (!notes.is_empty()).then(|| notes.join("; "));

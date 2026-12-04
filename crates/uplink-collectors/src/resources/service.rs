@@ -113,7 +113,7 @@ impl ResourceRuntime {
             privilege_mode: ctx.privilege_mode,
             sampler: Mutex::new(sampler),
             metrics,
-            alerts: ctx.alerts.clone(),
+            alerts: ctx.alerts.for_source(),
             settings: ctx.settings.clone(),
             latest: watch::channel(None).0,
             latest_meta: Mutex::new(None),

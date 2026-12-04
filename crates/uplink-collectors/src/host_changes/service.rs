@@ -63,7 +63,7 @@ pub fn build(
         super::watch::source(),
         store,
         system_files,
-        ChangeEmitter::new(ctx.alerts.clone()),
+        ChangeEmitter::new(ctx.alerts.for_source()),
         Arc::clone(&cache),
         ctx.privilege_mode,
         ScanConfig::default(),

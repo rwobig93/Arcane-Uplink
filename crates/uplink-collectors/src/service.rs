@@ -145,20 +145,37 @@ pub enum BuildError {
     Failed(String),
 }
 
+/// Drop count that can be read cumulatively or per reporting interval.
+#[derive(Debug, Default)]
+struct DropCounter {
+    cumulative: AtomicU64,
+    interval: AtomicU64,
+}
+
+impl DropCounter {
+    fn record(&self) {
+        self.cumulative.fetch_add(1, Ordering::Relaxed);
+        self.interval.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Non-blocking producer handle into the alert engine. Never blocks a
 /// collection hot path: when the engine's queue is full the input is dropped
-/// and counted (report [`AlertSink::dropped`] in collector health).
+/// and counted. Plain clones share one source counter; [`AlertSink::for_source`]
+/// gives a producer its own counter while the total stays shared.
 #[derive(Debug, Clone)]
 pub struct AlertSink {
     tx: Option<mpsc::Sender<AlertInput>>,
-    dropped: Arc<AtomicU64>,
+    source: Arc<DropCounter>,
+    total: Arc<DropCounter>,
 }
 
 impl AlertSink {
     pub fn new(tx: mpsc::Sender<AlertInput>) -> Self {
         Self {
             tx: Some(tx),
-            dropped: Arc::new(AtomicU64::new(0)),
+            source: Arc::default(),
+            total: Arc::default(),
         }
     }
 
@@ -166,7 +183,17 @@ impl AlertSink {
     pub fn disconnected() -> Self {
         Self {
             tx: None,
-            dropped: Arc::new(AtomicU64::new(0)),
+            source: Arc::default(),
+            total: Arc::default(),
+        }
+    }
+
+    /// Same queue and total as `self`, with an independent per-source counter.
+    pub fn for_source(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            source: Arc::default(),
+            total: self.total.clone(),
         }
     }
 
@@ -178,16 +205,32 @@ impl AlertSink {
         match tx.try_send(input) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.source.record();
+                self.total.record();
                 false
             }
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     }
 
-    /// Inputs dropped because the engine queue was full.
+    /// Inputs this source dropped because the engine queue was full, ever.
     pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.source.cumulative.load(Ordering::Relaxed)
+    }
+
+    /// Inputs dropped across every source, ever.
+    pub fn dropped_total(&self) -> u64 {
+        self.total.cumulative.load(Ordering::Relaxed)
+    }
+
+    /// This source's drops since the previous call; resets the interval.
+    pub fn take_interval_dropped(&self) -> u64 {
+        self.source.interval.swap(0, Ordering::Relaxed)
+    }
+
+    /// Drops across every source since the previous call; resets the interval.
+    pub fn take_interval_dropped_total(&self) -> u64 {
+        self.total.interval.swap(0, Ordering::Relaxed)
     }
 }
 
@@ -353,6 +396,44 @@ mod tests {
         assert!(!sink.emit(input()));
         assert_eq!(sink.dropped(), 1);
         assert!(!AlertSink::disconnected().emit(input()));
+    }
+
+    fn metric() -> AlertInput {
+        AlertInput::Metric {
+            series: "x".into(),
+            value: 1.0,
+            ts_unix_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn sources_count_their_own_drops_and_share_the_total() {
+        let (tx, _rx) = mpsc::channel(1);
+        let root = AlertSink::new(tx);
+        let (network, reachability) = (root.for_source(), root.for_source());
+        assert!(network.emit(metric()));
+        assert!(!network.emit(metric()));
+        for _ in 0..3 {
+            assert!(!reachability.emit(metric()));
+        }
+        assert_eq!(network.dropped(), 1);
+        assert_eq!(reachability.dropped(), 3);
+        assert_eq!(root.dropped(), 0);
+        assert_eq!(root.dropped_total(), 4);
+        assert_eq!(network.dropped_total(), 4);
+    }
+
+    #[tokio::test]
+    async fn interval_counters_reset_after_being_taken() {
+        let (tx, _rx) = mpsc::channel(1);
+        let sink = AlertSink::new(tx).for_source();
+        assert!(sink.emit(metric()));
+        assert!(!sink.emit(metric()));
+        assert_eq!(sink.take_interval_dropped(), 1);
+        assert_eq!(sink.take_interval_dropped(), 0);
+        assert_eq!(sink.take_interval_dropped_total(), 1);
+        assert_eq!(sink.take_interval_dropped_total(), 0);
+        assert_eq!(sink.dropped(), 1);
     }
 
     #[tokio::test]
