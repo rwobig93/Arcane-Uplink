@@ -75,6 +75,20 @@ pub fn body<'a, M: 'a>(p: Palette, content: impl Into<Element<'a, M>>) -> Elemen
         .into()
 }
 
+/// Panel width, width cap and scrim margin. The panel is never `Shrink`: footers and command rows
+/// hold `Fill` spacers, and a shrink-wrapped panel collapses such content to zero width.
+fn panel_sizing(
+    size: Option<ModalSize>,
+    window_width: Option<f32>,
+    max_width: f32,
+) -> (Length, f32, f32) {
+    match (size, window_width) {
+        (Some(size), Some(w)) => (Length::Fixed(size.width_for(w)), size.bounds().1, 24.0),
+        (Some(size), None) => (Length::Fill, size.bounds().1, WINDOW_MARGIN),
+        (None, _) => (Length::Fill, max_width, 24.0),
+    }
+}
+
 pub struct Modal<'a, M> {
     base: Element<'a, M>,
     body: Element<'a, M>,
@@ -171,13 +185,8 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
             dialog = dialog.push(footer);
         }
 
-        let (panel_width, max_width, margin) = match self.size {
-            Some(size) => match self.window_width {
-                Some(w) => (Length::Fixed(size.width_for(w)), size.bounds().1, 24.0),
-                None => (Length::Fill, size.bounds().1, WINDOW_MARGIN),
-            },
-            None => (Length::Shrink, self.max_width, 24.0),
-        };
+        let (panel_width, max_width, margin) =
+            panel_sizing(self.size, self.window_width, self.max_width);
         let panel = container(dialog)
             .padding(22)
             .width(panel_width)
@@ -253,6 +262,25 @@ mod tests {
         assert_eq!(ModalSize::Wide.width_for(700.0), 604.0);
         assert_eq!(ModalSize::Narrow.width_for(700.0), 440.0);
         assert_eq!(ModalSize::Standard.width_for(700.0), 604.0);
+    }
+
+    #[test]
+    fn unsized_modal_fills_up_to_its_max_width_and_never_shrinks() {
+        let (width, max, _) = panel_sizing(None, None, 440.0);
+        assert_eq!(width, Length::Fill);
+        assert_eq!(max, 440.0);
+        let (width, _, _) = panel_sizing(None, Some(1280.0), 440.0);
+        assert_eq!(width, Length::Fill);
+    }
+
+    #[test]
+    fn sized_modal_resolves_to_preset_bounds() {
+        let (width, max, _) = panel_sizing(Some(ModalSize::Narrow), Some(1280.0), 440.0);
+        assert_eq!(width, Length::Fixed(440.0));
+        assert_eq!(max, 440.0);
+        let (width, max, _) = panel_sizing(Some(ModalSize::Wide), None, 440.0);
+        assert_eq!(width, Length::Fill);
+        assert_eq!(max, 960.0);
     }
 
     #[test]
