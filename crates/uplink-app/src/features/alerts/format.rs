@@ -3,10 +3,11 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use uplink_proto::alerts::{AlertRecord, Severity};
+use uplink_proto::alerts::{AlertRecord, AlertState, Rule, Severity};
 
 use crate::kit::badge::Tone;
 use crate::kit::last_updated::{format_absolute, now_ms};
+use crate::kit::search_field::matches;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -53,6 +54,52 @@ pub fn severity_label(severity: Severity) -> &'static str {
     }
 }
 
+pub fn state_label(state: AlertState) -> &'static str {
+    match state {
+        AlertState::Firing => "Active",
+        AlertState::Resolved => "Cleared",
+    }
+}
+
+/// The name of the rule behind a record, or its id once the rule has been deleted.
+pub fn rule_name<'a>(record: &'a AlertRecord, rules: &'a [Rule]) -> &'a str {
+    rules
+        .iter()
+        .find(|rule| rule.id == record.rule_id)
+        .map_or(record.rule_id.as_str(), |rule| rule.name.as_str())
+}
+
+/// Every text a filter query is matched against for one record.
+pub fn haystack(record: &AlertRecord, rules: &[Rule]) -> String {
+    let mut parts = vec![
+        record.context.summary.as_str(),
+        rule_name(record, rules),
+        severity_label(record.severity),
+        state_label(record.state),
+        record.acknowledged_by.as_deref().unwrap_or_default(),
+        record.context.dedup_key.as_str(),
+    ];
+    parts.extend(record.context.details.values().map(String::as_str));
+    parts.join(" ")
+}
+
+/// The records matching every term of `query`; an empty query keeps them all.
+pub fn filter_records<'a>(
+    records: &'a [AlertRecord],
+    rules: &[Rule],
+    query: &str,
+) -> Vec<&'a AlertRecord> {
+    records
+        .iter()
+        .filter(|record| matches(query, &haystack(record, rules)))
+        .collect()
+}
+
+/// The "n of m" text beside the search field; absent while no query is active.
+pub fn filter_count_text(query: &str, shown: usize, total: usize) -> Option<String> {
+    (!query.trim().is_empty()).then(|| format!("{shown} of {total}"))
+}
+
 /// A snooze duration offered on an alert row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnoozePreset {
@@ -95,7 +142,90 @@ pub const SNOOZE_PRESETS: &[SnoozePreset] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uplink_proto::alerts::{AlertContext, AlertState};
+    use uplink_proto::alerts::{AlertContext, RuleKind};
+
+    fn rule(id: &str, name: &str) -> Rule {
+        Rule {
+            id: id.into(),
+            name: name.into(),
+            enabled: true,
+            severity: Severity::Warning,
+            kind: RuleKind::Reachability {
+                target_id: None,
+                kinds: vec![],
+            },
+            channels: vec![],
+            cooldown_secs: 0,
+        }
+    }
+
+    fn detailed(id: i64, rule_id: &str, summary: &str) -> AlertRecord {
+        let mut r = record(None);
+        r.id = id;
+        r.rule_id = rule_id.into();
+        r.severity = Severity::Critical;
+        r.state = AlertState::Resolved;
+        r.acknowledged_by = Some("Alice".into());
+        r.context.summary = summary.into();
+        r.context.dedup_key = "dedup-77".into();
+        r.context
+            .details
+            .insert("target".into(), "router-lan".into());
+        r
+    }
+
+    #[test]
+    fn the_haystack_covers_the_rule_name_labels_acknowledger_key_and_details() {
+        let rules = [rule("r1", "Gateway down")];
+        let text = haystack(&detailed(1, "r1", "Gateway unreachable"), &rules);
+        for needle in [
+            "Gateway unreachable",
+            "Gateway down",
+            "Critical",
+            "Cleared",
+            "Alice",
+            "dedup-77",
+            "router-lan",
+        ] {
+            assert!(text.contains(needle), "missing {needle}");
+        }
+    }
+
+    #[test]
+    fn the_haystack_falls_back_to_the_rule_id_for_a_deleted_rule() {
+        let text = haystack(
+            &detailed(1, "gone-rule", "x"),
+            &[rule("r1", "Gateway down")],
+        );
+        assert!(text.contains("gone-rule"));
+        assert!(!text.contains("Gateway down"));
+    }
+
+    #[test]
+    fn filtering_keeps_records_matching_every_term_ignoring_case() {
+        let rules = [rule("r1", "Gateway down")];
+        let records = [
+            detailed(1, "r1", "Gateway unreachable"),
+            detailed(2, "r1", "Disk full"),
+        ];
+        let ids = |query: &str| -> Vec<i64> {
+            filter_records(&records, &rules, query)
+                .iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        assert_eq!(ids(""), vec![1, 2]);
+        assert_eq!(ids("GATEWAY unreachable"), vec![1]);
+        assert_eq!(ids("alice disk"), vec![2]);
+        assert!(ids("disk unreachable").is_empty());
+    }
+
+    #[test]
+    fn the_count_text_shows_only_while_a_query_is_active() {
+        assert_eq!(filter_count_text("", 1, 5), None);
+        assert_eq!(filter_count_text("  ", 1, 5), None);
+        assert_eq!(filter_count_text("cpu", 1, 5).as_deref(), Some("1 of 5"));
+    }
 
     fn record(snoozed_until: Option<i64>) -> AlertRecord {
         AlertRecord {

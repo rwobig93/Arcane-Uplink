@@ -29,7 +29,6 @@ use self::format::{SnoozePreset, SNOOZE_PRESETS};
 use self::options::{Lookups, PickOption};
 use self::quiet_hours::{QuietHoursEdit, QuietHoursForm};
 use self::rule_editor::{RuleEdit, RuleEditor};
-use crate::kit::badge::Tone;
 use crate::kit::modal;
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
@@ -72,6 +71,8 @@ pub struct State {
     lookups: Lookups,
     snooze_choices: HashMap<i64, SnoozePreset>,
     pending_alert: Option<i64>,
+    /// One query shared by the Active and History lists.
+    filter: String,
     rule_editor: Option<RuleEditor>,
     channel_form: Option<ChannelForm>,
     lifecycle_sub: Option<u64>,
@@ -88,6 +89,7 @@ pub enum Message {
     Enter,
     Tab(usize),
     AlertTab(usize),
+    Filter(String),
 
     AlertsLoaded(Result<(Vec<AlertRecord>, Vec<AlertRecord>), Failure>),
     RulesLoaded(Result<Vec<Rule>, Failure>),
@@ -154,10 +156,24 @@ impl State {
             lookups: Lookups::default(),
             snooze_choices: HashMap::new(),
             pending_alert: None,
+            filter: String::new(),
             rule_editor: None,
             channel_form: None,
             lifecycle_sub: None,
         }
+    }
+
+    /// The records of the selected alerts sub-tab that match the filter, with the unfiltered count.
+    pub fn visible_alerts(&self) -> (Vec<&AlertRecord>, usize) {
+        let records = if self.alert_tabs.selected() == 0 {
+            &self.active
+        } else {
+            &self.history
+        };
+        (
+            format::filter_records(records, &self.rules, &self.filter),
+            records.len(),
+        )
     }
 
     /// The snooze duration picked for an alert row, defaulting to the shortest.
@@ -197,6 +213,10 @@ impl State {
             }
             Message::AlertTab(index) => {
                 self.alert_tabs.select(index, &ctx.clock);
+                Task::none()
+            }
+            Message::Filter(query) => {
+                self.filter = query;
                 Task::none()
             }
 
@@ -315,7 +335,7 @@ impl State {
                 match result {
                     Ok(()) => {
                         self.rule_editor = None;
-                        ctx.toast(ToastOptions::new("Rule saved").tone(Tone::Success));
+                        ctx.toast(ToastOptions::success("Rule saved"));
                         return self.reload_rules();
                     }
                     Err(failure) => {
@@ -329,7 +349,7 @@ impl State {
             }
             Message::RuleDeleted(result) => match result {
                 Ok(()) => {
-                    ctx.toast(ToastOptions::new("Rule deleted").tone(Tone::Success));
+                    ctx.toast(ToastOptions::success("Rule deleted"));
                     self.reload_rules()
                 }
                 Err(failure) => {
@@ -385,9 +405,8 @@ impl State {
                 match result {
                     Ok(()) => {
                         ctx.toast(
-                            ToastOptions::new("Check the channel for the test notification.")
-                                .title("Test sent")
-                                .tone(Tone::Success),
+                            ToastOptions::success("Check the channel for the test notification.")
+                                .title("Test sent"),
                         );
                     }
                     Err(failure) => {
@@ -398,7 +417,7 @@ impl State {
             }
             Message::ChannelDeleted(result) => match result {
                 Ok(()) => {
-                    ctx.toast(ToastOptions::new("Channel deleted").tone(Tone::Success));
+                    ctx.toast(ToastOptions::success("Channel deleted"));
                     Task::perform(self.client.clone().channels(), Message::ChannelsLoaded)
                 }
                 Err(failure) => {
@@ -594,7 +613,7 @@ impl State {
                 let reload = Task::perform(self.client.clone().channels(), Message::ChannelsLoaded);
                 let Some(command) = form.secret_command().filter(|_| was_new) else {
                     self.channel_form = None;
-                    ctx.toast(ToastOptions::new("Channel saved").tone(Tone::Success));
+                    ctx.toast(ToastOptions::success("Channel saved"));
                     return reload;
                 };
                 // The agent only accepts a secret for a channel that exists, so it follows the
@@ -632,13 +651,13 @@ impl State {
         match result {
             Ok(()) if completing => {
                 self.channel_form = None;
-                ctx.toast(ToastOptions::new("Channel saved").tone(Tone::Success));
+                ctx.toast(ToastOptions::success("Channel saved"));
             }
             Ok(()) => {
                 form.secret_error = None;
                 form.refresh_pending = true;
                 form.apply(ChannelEdit::ReplaceSecret(false));
-                ctx.toast(ToastOptions::new("Credentials saved").tone(Tone::Success));
+                ctx.toast(ToastOptions::success("Credentials saved"));
             }
             Err(failure) => {
                 ctx.toast_failure("Could not save the credentials", &failure);
@@ -894,6 +913,57 @@ mod tests {
         assert_eq!(ctx.toasts.options().count(), 1);
         let toast = ctx.toasts.options().next().expect("toast");
         assert_eq!(toast.kind, crate::kit::toast::ToastOptions::error("").kind);
+    }
+
+    fn record(id: i64, summary: &str) -> AlertRecord {
+        AlertRecord {
+            id,
+            rule_id: "r".into(),
+            severity: uplink_proto::alerts::Severity::Warning,
+            state: AlertState::Firing,
+            fired_unix_ms: 0,
+            resolved_unix_ms: None,
+            context: uplink_proto::alerts::AlertContext {
+                summary: summary.into(),
+                ..Default::default()
+            },
+            notifications_suppressed: false,
+            acknowledged_at_unix_ms: None,
+            acknowledged_by: None,
+            snoozed_until_unix_ms: None,
+        }
+    }
+
+    #[test]
+    fn the_filter_applies_to_both_lists_and_survives_a_sub_tab_switch() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(
+            Message::AlertsLoaded(Ok((
+                vec![record(1, "Disk full"), record(2, "CPU hot")],
+                vec![
+                    record(1, "Disk full"),
+                    record(2, "CPU hot"),
+                    record(3, "Disk slow"),
+                ],
+            ))),
+            &mut ctx,
+        );
+        let _ = state.update(Message::Filter("disk".into()), &mut ctx);
+        assert_eq!(state.visible_alerts().0.len(), 1);
+        assert_eq!(state.visible_alerts().1, 2);
+
+        let _ = state.update(Message::AlertTab(1), &mut ctx);
+        assert_eq!(state.filter, "disk");
+        let (shown, total) = state.visible_alerts();
+        assert_eq!((shown.len(), total), (2, 3));
+        assert_eq!(
+            format::filter_count_text(&state.filter, shown.len(), total).as_deref(),
+            Some("2 of 3")
+        );
+
+        let _ = state.update(Message::Filter("nothing".into()), &mut ctx);
+        let (shown, total) = state.visible_alerts();
+        assert!(shown.is_empty() && total == 3);
     }
 
     #[test]
