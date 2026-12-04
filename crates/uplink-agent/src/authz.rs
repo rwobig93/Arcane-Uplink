@@ -129,7 +129,8 @@ impl Authorizer for WindowsAuthorizer {
 /// alert channels, channel secrets, test-sends) to any *interactive* user,
 /// and kept elevation only for standing machine-wide changes to the
 /// LocalSystem agent ([`ConsentClass::Privileged`] - the local REST API, its
-/// token, storage retention). Enabling auto-update shared that class
+/// token, storage retention, the system-file watch). Enabling auto-update
+/// shared that class
 /// until 2026-12-03, when it became a local setting like a manual install.
 /// Linux follows the same split through polkit
 /// (2026-12-02): `LocalSetting` and `Egress` use
@@ -182,12 +183,16 @@ impl ConsentPolicy {
         ("alerts", "AcknowledgeAlert", ConsentClass::LocalSetting),
         ("alerts", "SnoozeAlert", ConsentClass::LocalSetting),
         ("alerts", "UnsnoozeAlert", ConsentClass::LocalSetting),
-        // events: read state is per calling user. SetSettings is refined
-        // against the stored settings - see `event_settings_class`; this row
-        // is its class when nothing security-relevant changes.
+        // events: read state is per calling user. SetSettings changes kinds
+        // and throughput thresholds only; `EventsService` refuses one that
+        // changes the watched paths or silences System file changed, which
+        // only SetWatchPaths carries. The LocalSystem watcher opens every
+        // extra path with its own token and ignores hide changes to watched
+        // files, so SetWatchPaths keeps elevation (see `event_settings_class`).
         ("events", "MarkRead", ConsentClass::LocalSetting),
         ("events", "MarkAllRead", ConsentClass::LocalSetting),
         ("events", "SetSettings", ConsentClass::LocalSetting),
+        ("events", "SetWatchPaths", ConsentClass::Privileged),
         // reachability: a target is a probe destination; RunNow fires one now.
         // Any interactive user, bounded by `ProbeLimits`.
         ("reachability", "UpsertTarget", ConsentClass::Egress),
@@ -238,9 +243,9 @@ impl ConsentPolicy {
     /// so it can never be weaker than their own gate. Fails closed to
     /// [`ConsentClass::Privileged`] for a pillar with no classified commands
     /// (installs, network, resources), a `Read` command and a body that does
-    /// not decode as `pillar`'s command. Events `SetSettings` is refined
-    /// against the stored settings inside the pillar, which this cannot see,
-    /// so here it stays `Privileged`.
+    /// not decode as `pillar`'s command. Events `SetSettings` is
+    /// `LocalSetting` here: the pillar refuses one that changes what only
+    /// the `Privileged` `SetWatchPaths` may change.
     pub fn request_class(pillar: &str, body: &[u8]) -> ConsentClass {
         use uplink_proto::{agent, alerts, events, reachability, updates};
 
@@ -305,17 +310,20 @@ impl ConsentPolicy {
 }
 
 impl ConsentPolicy {
-    /// Refines events `SetSettings` against the settings stored now. The
-    /// LocalSystem watcher opens every `extra_paths` entry with its own token,
-    /// so choosing paths decides what SYSTEM reads (and, for a network path,
-    /// whom it authenticates to), and `ignore_paths` hides changes to files it
-    /// watches; turning System file changed off or lowering its criticality
-    /// hides the same tampering signal. Each of those is
-    /// [`ConsentClass::Privileged`]. Every other kind's switch and
-    /// criticality, and the throughput thresholds, are agent-local display
-    /// and routing settings that never change what SYSTEM reads or contacts,
-    /// so they keep the table's class whichever way they move; the audit line
-    /// in `EventsService` still records each kind turned off or lowered.
+    /// The class of an events settings change against the settings stored
+    /// now. The LocalSystem watcher opens every `extra_paths` entry with its
+    /// own token, so choosing paths decides what SYSTEM reads (and, for a
+    /// network path, whom it authenticates to), and `ignore_paths` hides
+    /// changes to files it watches; turning System file changed off or
+    /// lowering its criticality hides the same tampering signal. Each of
+    /// those is [`ConsentClass::Privileged`] and is only accepted through
+    /// `SetWatchPaths`; `EventsService` refuses it in `SetSettings`, and this
+    /// still classifies it `Privileged` should one reach the gate. Every
+    /// other kind's switch and criticality, and the throughput thresholds,
+    /// are agent-local display and routing settings that never change what
+    /// SYSTEM reads or contacts, so they keep the `SetSettings` row's class
+    /// whichever way they move; the audit line in `EventsService` still
+    /// records each kind turned off or lowered.
     pub fn event_settings_class(
         current: &uplink_proto::events::EventSettings,
         requested: &uplink_proto::events::EventSettings,
@@ -334,13 +342,13 @@ impl ConsentPolicy {
         }
     }
 
-    fn changes_watch_paths(change: &crate::events::service::SettingsChange) -> bool {
+    pub(crate) fn changes_watch_paths(change: &crate::events::service::SettingsChange) -> bool {
         change.extra_paths.is_some() || change.ignore_paths.is_some()
     }
 
     /// Whether `change` turns System file changed off or lowers its
     /// criticality.
-    fn silences_system_files(change: &crate::events::service::SettingsChange) -> bool {
+    pub(crate) fn silences_system_files(change: &crate::events::service::SettingsChange) -> bool {
         use uplink_proto::events::EventKind;
         change.disabled.contains(&EventKind::SystemFileChanged)
             || change
@@ -419,16 +427,7 @@ impl ConsentClassified for uplink_proto::events::ConfigureCommand {
             C::MarkRead { .. } => "MarkRead",
             C::MarkAllRead { .. } => "MarkAllRead",
             C::SetSettings(_) => "SetSettings",
-        }
-    }
-
-    /// `SetSettings` can only be classified against the stored settings
-    /// ([`ConsentPolicy::event_settings_class`]), which this has no access
-    /// to, so without them it is the strictest class.
-    fn consent_class(&self) -> ConsentClass {
-        match self {
-            uplink_proto::events::ConfigureCommand::SetSettings(_) => ConsentClass::Privileged,
-            _ => ConsentPolicy::class_for(Self::PILLAR, self.command_name()),
+            C::SetWatchPaths(_) => "SetWatchPaths",
         }
     }
 }
@@ -535,7 +534,28 @@ impl ConsentGate {
         peer: &PeerCredentials,
         change: &crate::events::service::SettingsChange,
     ) -> AuthzDecision {
-        match Self::check(peer, ConsentPolicy::event_change_class(change)) {
+        Self::explain_event_refusal(
+            change,
+            Self::check(peer, ConsentPolicy::event_change_class(change)),
+        )
+    }
+
+    /// [`Self::check`] for events `SetWatchPaths`, whose table row is
+    /// [`ConsentClass::Privileged`] whatever it changes. `change` only picks
+    /// the refusal wording, as in [`Self::check_event_change`].
+    pub fn check_watch_paths(
+        peer: &PeerCredentials,
+        change: &crate::events::service::SettingsChange,
+    ) -> AuthzDecision {
+        let class = ConsentPolicy::class_for(uplink_proto::events::PILLAR, "SetWatchPaths");
+        Self::explain_event_refusal(change, Self::check(peer, class))
+    }
+
+    fn explain_event_refusal(
+        change: &crate::events::service::SettingsChange,
+        decision: AuthzDecision,
+    ) -> AuthzDecision {
+        match decision {
             AuthzDecision::Deny { .. }
                 if !ConsentPolicy::changes_watch_paths(change)
                     && ConsentPolicy::silences_system_files(change) =>
@@ -978,17 +998,17 @@ mod tests {
                 ConsentClass::LocalSetting,
             ),
             (
-                // Without the stored settings to compare against it fails
-                // closed; the service refines it with `event_settings_class`.
+                // The service refuses paths and silencing System file
+                // changed here, so the table row is the class of every
+                // accepted request.
                 ev::ConfigureCommand::SetSettings(ev::EventSettings::default()),
+                ConsentClass::LocalSetting,
+            ),
+            (
+                ev::ConfigureCommand::SetWatchPaths(ev::WatchGuard::default()),
                 ConsentClass::Privileged,
             ),
         ];
-        assert_eq!(
-            ConsentPolicy::class_for(ev::PILLAR, "SetSettings"),
-            ConsentClass::LocalSetting,
-            "the table row is the class of a change with nothing security-relevant"
-        );
         for (command, expected) in &events {
             let name = command.command_name();
             assert!(
@@ -1193,6 +1213,7 @@ mod tests {
                 ("agent", "SetLocalApi"),
                 ("agent", "RotateLocalApiToken"),
                 ("agent", "SetStorage"),
+                ("events", "SetWatchPaths"),
             ]
         );
     }
@@ -1462,6 +1483,31 @@ mod tests {
         assert_eq!(reason(&ordinary_off), None);
         for requested in [&silenced, &silenced_and_widened] {
             assert!(ConsentGate::check_event_change(
+                &elevated,
+                &SettingsChange::between(&current, requested)
+            )
+            .is_allowed());
+        }
+
+        // SetWatchPaths is Privileged whatever it carries, with the same
+        // wording rule.
+        let watch_reason = |requested: &EventSettings| match ConsentGate::check_watch_paths(
+            &standard,
+            &SettingsChange::between(&current, requested),
+        ) {
+            AuthzDecision::Deny { reason } => Some(reason),
+            AuthzDecision::Allow => None,
+        };
+        assert_eq!(
+            watch_reason(&silenced).as_deref(),
+            Some(NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES)
+        );
+        let widened = watch_reason(&silenced_and_widened).expect("needs elevation");
+        assert_ne!(widened, NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES);
+        let unchanged = watch_reason(&current).expect("even an unchanged watch needs elevation");
+        assert_ne!(unchanged, NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES);
+        for requested in [&current, &silenced, &silenced_and_widened] {
+            assert!(ConsentGate::check_watch_paths(
                 &elevated,
                 &SettingsChange::between(&current, requested)
             )
@@ -1856,6 +1902,28 @@ mod tests {
             ))),
             ConsentClass::LocalSetting
         );
+        // Linux parity: event types use the no-prompt action, the
+        // system-file watch keeps auth_admin.
+        let mut quieter = ev::EventSettings::default();
+        quieter.kinds.insert(
+            ev::EventKind::InstallAdded,
+            ev::KindSetting::new(false, ev::Criticality::Log),
+        );
+        assert_eq!(
+            class_of(&ev::Command::Configure(ev::ConfigureCommand::SetSettings(
+                quieter
+            ))),
+            ConsentClass::LocalSetting
+        );
+        assert_eq!(
+            polkit_action_for_class(
+                PermissionTier::Configure,
+                class_of(&ev::Command::Configure(ev::ConfigureCommand::SetSettings(
+                    ev::EventSettings::default()
+                )))
+            ),
+            Some(POLKIT_ACTION_CONFIGURE_EGRESS)
+        );
 
         // Privileged commands keep the auth_admin action.
         for privileged in [
@@ -1868,10 +1936,18 @@ mod tests {
             class_of(&ag::Command::Configure(ag::ConfigureCommand::SetStorage(
                 ag::StorageSettings::default(),
             ))),
-            // Refined against stored settings only inside the pillar.
-            class_of(&ev::Command::Configure(ev::ConfigureCommand::SetSettings(
-                ev::EventSettings::default(),
-            ))),
+            class_of(&ev::Command::Configure(
+                ev::ConfigureCommand::SetWatchPaths(ev::WatchGuard::default()),
+            )),
+            class_of(&ev::Command::Configure(
+                ev::ConfigureCommand::SetWatchPaths(ev::WatchGuard {
+                    system_files: Some(ev::SystemFileWatch {
+                        extra_paths: vec!["/srv".into()],
+                        ignore_paths: Vec::new(),
+                    }),
+                    system_file_changed: None,
+                }),
+            )),
         ] {
             assert_eq!(privileged, ConsentClass::Privileged);
         }

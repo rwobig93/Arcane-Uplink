@@ -7,7 +7,9 @@
   <vendor>Arcane Uplink</vendor>
 
   <!-- Machine-wide service settings: the local API and its token, data
-       retention, and any command not explicitly classified. -->
+       retention, the watched system paths and turning off or lowering
+       System file changed events, and any command not explicitly
+       classified. -->
   <action id="dev.arcaneuplink.configure">
     <description>Change Arcane Uplink service settings</description>
     <message>Authentication is required to change Arcane Uplink service settings</message>
@@ -20,7 +22,8 @@
 
   <!-- Everyday changes: targets, rules, notification channels and their
        test-sends, quiet hours, checking for and installing the latest
-       signed update and turning on automatic updates, the log level.
+       signed update and turning on automatic updates, the log level,
+       event types and throughput thresholds.
        Only members of the
        arcane-uplink group can reach the agent socket at all; this lets them
        make these changes from their active session without a prompt. -->

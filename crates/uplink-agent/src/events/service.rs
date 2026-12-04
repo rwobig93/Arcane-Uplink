@@ -18,7 +18,7 @@ use tokio::time::Instant;
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::events::{
     Command, ConfigureCommand, Criticality, DirectionWatch, Event, EventKind, EventSettings,
-    ReadCommand, Response, ThroughputDirection, Topic, MAX_MARK_READ_IDS,
+    ReadCommand, Response, ThroughputDirection, Topic, WatchGuard, MAX_MARK_READ_IDS, PILLAR,
 };
 
 use super::hub::EventsHub;
@@ -34,7 +34,20 @@ pub const UNREAD_COUNT_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 const SUBSCRIPTION_BUFFER: usize = 16;
 
-/// What a `SetSettings` request changes relative to the stored settings.
+/// Refusal for a `SetSettings` whose `system_files` differ from the stored
+/// ones.
+pub const PATHS_NEED_SET_WATCH_PATHS: &str =
+    "system_files can only be changed with SetWatchPaths, which requires an elevated \
+     administrator token";
+
+/// Refusal for a `SetSettings` that turns System file changed off or lowers
+/// its criticality.
+pub const SILENCING_SYSTEM_FILES_NEEDS_SET_WATCH_PATHS: &str =
+    "turning off System file changed or lowering its criticality can only be done with \
+     SetWatchPaths, which requires an elevated administrator token";
+
+/// What a `SetSettings` or `SetWatchPaths` request changes relative to the
+/// stored settings.
 /// Drives both the consent class ([`ConsentPolicy::event_change_class`]) and
 /// the audit line, so the log records exactly what the gate judged, including
 /// kinds an unelevated caller turned off or lowered.
@@ -193,8 +206,24 @@ impl EventsService {
         }
     }
 
-    /// Validates, classifies against the stored settings, enforces consent,
-    /// stores, and writes one audit line naming the caller and what changed.
+    /// `SetSettings` may not carry what only `SetWatchPaths` may change,
+    /// whoever sends it: on Linux the dispatcher has already chosen the
+    /// polkit action from the command alone.
+    fn reserved_for_watch_paths(change: &SettingsChange) -> Result<(), RemoteError> {
+        if ConsentPolicy::changes_watch_paths(change) {
+            Err(Self::bad_request(PATHS_NEED_SET_WATCH_PATHS.into()))
+        } else if ConsentPolicy::silences_system_files(change) {
+            Err(Self::bad_request(
+                SILENCING_SYSTEM_FILES_NEEDS_SET_WATCH_PATHS.into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Validates, refuses what only `SetWatchPaths` may change, classifies
+    /// against the stored settings, enforces consent, stores, and writes one
+    /// audit line naming the caller and what changed.
     async fn set_settings(
         &self,
         settings: EventSettings,
@@ -206,8 +235,38 @@ impl EventsService {
             .map_err(|err| Self::bad_request(err.to_string()))?;
         let _guard = self.settings_lock.lock().await;
         let change = SettingsChange::between(&self.hub.settings(), &settings);
+        if let Err(err) = Self::reserved_for_watch_paths(&change) {
+            tracing::warn!(%user, %change, "event settings change refused: needs SetWatchPaths");
+            return Err(err);
+        }
         let class = ConsentPolicy::event_change_class(&change);
         if let Err(err) = Self::refuse(ConsentGate::check_event_change(&ctx.peer, &change)) {
+            tracing::warn!(%user, ?class, %change, "event settings change refused");
+            return Err(err);
+        }
+        let stored = self.hub.set_settings(settings).await?;
+        tracing::info!(%user, ?class, %change, "event settings changed over ipc");
+        Ok(Response::Settings(stored))
+    }
+
+    /// Applies `guard` to the stored settings, validates the result,
+    /// enforces the `Privileged` class, stores, and writes the same audit
+    /// line as [`Self::set_settings`].
+    async fn set_watch_paths(
+        &self,
+        guard: WatchGuard,
+        user: &UserKey,
+        ctx: &RequestContext,
+    ) -> Result<Response, RemoteError> {
+        let _lock = self.settings_lock.lock().await;
+        let current = self.hub.settings();
+        let settings = guard.applied_to(&current);
+        settings
+            .validate()
+            .map_err(|err| Self::bad_request(err.to_string()))?;
+        let change = SettingsChange::between(&current, &settings);
+        let class = ConsentPolicy::class_for(PILLAR, "SetWatchPaths");
+        if let Err(err) = Self::refuse(ConsentGate::check_watch_paths(&ctx.peer, &change)) {
             tracing::warn!(%user, ?class, %change, "event settings change refused");
             return Err(err);
         }
@@ -298,10 +357,13 @@ impl PillarService for EventsService {
         let user = UserKey::of(&ctx.peer);
         self.hub.ensure_user(&user).await?;
         // Second, narrower gate than the tier check, as in the other pillars.
-        // `SetSettings` is classified against the stored settings inside
-        // `set_settings` instead.
+        // The settings commands are checked inside their handlers instead,
+        // against the stored settings they replace.
         if let Command::Configure(configure) = &command {
-            if !matches!(configure, ConfigureCommand::SetSettings(_)) {
+            if !matches!(
+                configure,
+                ConfigureCommand::SetSettings(_) | ConfigureCommand::SetWatchPaths(_)
+            ) {
                 Self::refuse(ConsentGate::check_command(&ctx.peer, configure))?;
             }
         }
@@ -335,6 +397,9 @@ impl PillarService for EventsService {
             }
             Command::Configure(ConfigureCommand::SetSettings(settings)) => {
                 self.set_settings(settings, &user, ctx).await
+            }
+            Command::Configure(ConfigureCommand::SetWatchPaths(guard)) => {
+                self.set_watch_paths(guard, &user, ctx).await
             }
         }
     }
@@ -688,69 +753,192 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_unelevated_windows_user_cannot_change_paths_or_silence_system_files() {
-        let (fixture, service) = service().await;
-        let standard = windows_peer("S-1-5-21-1-1001", false);
+    fn system_files(setting: KindSetting) -> EventSettings {
+        let mut settings = EventSettings::default();
+        settings.kinds.insert(EventKind::SystemFileChanged, setting);
+        settings
+    }
 
-        let system_files = |setting: KindSetting| {
-            let mut settings = EventSettings::default();
-            settings.kinds.insert(EventKind::SystemFileChanged, setting);
-            settings
-        };
+    /// The silencing moves away from the default `Notify`.
+    const SILENCED: [KindSetting; 3] = [
+        KindSetting::new(false, Criticality::Notify),
+        KindSetting::new(true, Criticality::Event),
+        KindSetting::new(true, Criticality::Log),
+    ];
+
+    fn watch_paths(extra: &[&str], system_file_changed: Option<KindSetting>) -> ConfigureCommand {
+        ConfigureCommand::SetWatchPaths(WatchGuard {
+            system_files: Some(uplink_proto::events::SystemFileWatch {
+                extra_paths: extra.iter().map(|name| native_path(name)).collect(),
+                ignore_paths: Vec::new(),
+            }),
+            system_file_changed,
+        })
+    }
+
+    /// Paths and silencing System file changed travel only through
+    /// `SetWatchPaths`, whoever sends `SetSettings`.
+    #[tokio::test]
+    async fn set_settings_refuses_paths_and_silencing_system_files_for_every_caller() {
+        let (fixture, service) = service().await;
+        let callers = [
+            windows_peer("S-1-5-21-1-1001", false),
+            windows_peer("S-1-5-21-1-1001", true),
+            unix_user(1000),
+        ];
         let mut ignored = EventSettings::default();
         ignored.system_files.ignore_paths.push(native_path("Data"));
-        for settings in [with_extra_path("Data"), ignored] {
-            let err = configure(&service, &standard, ConfigureCommand::SetSettings(settings))
+        for ctx in &callers {
+            for settings in [with_extra_path("Data"), ignored.clone()] {
+                let err = configure(&service, ctx, ConfigureCommand::SetSettings(settings))
+                    .await
+                    .expect_err("paths need SetWatchPaths");
+                assert_eq!(err.code, ErrorCode::BadRequest);
+                assert_eq!(err.message, PATHS_NEED_SET_WATCH_PATHS);
+            }
+            for setting in SILENCED {
+                let err = configure(
+                    &service,
+                    ctx,
+                    ConfigureCommand::SetSettings(system_files(setting)),
+                )
                 .await
-                .expect_err("needs elevation");
-            assert_eq!(err.code, ErrorCode::PermissionDenied);
-        }
-        for setting in [
-            KindSetting::new(false, Criticality::Notify),
-            KindSetting::new(true, Criticality::Event),
-            KindSetting::new(true, Criticality::Log),
-        ] {
-            let settings = system_files(setting);
-            let err = configure(&service, &standard, ConfigureCommand::SetSettings(settings))
-                .await
-                .expect_err("silencing system files needs elevation");
-            assert_eq!(err.code, ErrorCode::PermissionDenied);
-            assert!(
-                err.message.contains("System file changed"),
-                "{}",
-                err.message
-            );
+                .expect_err("silencing system files needs SetWatchPaths");
+                assert_eq!(err.code, ErrorCode::BadRequest);
+                assert!(
+                    err.message.contains("System file changed")
+                        && err.message.contains("SetWatchPaths"),
+                    "{}",
+                    err.message
+                );
+            }
         }
         assert_eq!(fixture.hub.settings(), EventSettings::default());
 
+        let standard = &callers[0];
         let raised = system_files(KindSetting::new(true, Criticality::Alert));
         configure(
             &service,
-            &standard,
+            standard,
             ConfigureCommand::SetSettings(raised.clone()),
         )
         .await
         .expect("raising system files needs no elevation");
         assert_eq!(fixture.hub.settings(), raised);
-        configure(
+        let err = configure(
             &service,
-            &standard,
+            standard,
             ConfigureCommand::SetSettings(EventSettings::default()),
         )
         .await
-        .expect_err("lowering system files back to the default needs elevation");
+        .expect_err("lowering system files back to the default needs SetWatchPaths");
+        assert_eq!(err.code, ErrorCode::BadRequest);
         assert_eq!(fixture.hub.settings(), raised);
 
+        let mut off = system_files(KindSetting::new(false, Criticality::Notify));
+        configure(
+            &service,
+            &callers[1],
+            ConfigureCommand::SetWatchPaths(WatchGuard {
+                system_files: None,
+                system_file_changed: off.kinds.get(&EventKind::SystemFileChanged).copied(),
+            }),
+        )
+        .await
+        .expect("elevated");
+        assert_eq!(fixture.hub.settings(), off);
+        off.kinds.insert(
+            EventKind::SystemFileChanged,
+            KindSetting::new(true, Criticality::Notify),
+        );
+        configure(
+            &service,
+            standard,
+            ConfigureCommand::SetSettings(off.clone()),
+        )
+        .await
+        .expect("turning system files back on needs no elevation");
+        assert_eq!(fixture.hub.settings(), off);
+    }
+
+    #[tokio::test]
+    async fn set_watch_paths_needs_an_elevated_windows_token() {
+        let (fixture, service) = service().await;
+        let standard = windows_peer("S-1-5-21-1-1001", false);
         let elevated = windows_peer("S-1-5-21-1-1001", true);
+
+        let err = configure(&service, &standard, watch_paths(&["Data"], None))
+            .await
+            .expect_err("paths need elevation");
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert_ne!(
+            err.message,
+            crate::authz::NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES
+        );
+        for setting in SILENCED {
+            let err = configure(&service, &standard, watch_paths(&[], Some(setting)))
+                .await
+                .expect_err("silencing needs elevation");
+            assert_eq!(err.code, ErrorCode::PermissionDenied);
+            assert_eq!(
+                err.message,
+                crate::authz::NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES
+            );
+        }
+        configure(&service, &standard, watch_paths(&[], None))
+            .await
+            .expect_err("the command itself is privileged");
+        assert_eq!(fixture.hub.settings(), EventSettings::default());
+
+        configure(&service, &elevated, watch_paths(&["Data"], None))
+            .await
+            .expect("an elevated administrator may add a path");
+        assert_eq!(fixture.hub.settings(), with_extra_path("Data"));
+        let silenced = KindSetting::new(true, Criticality::Log);
         configure(
             &service,
             &elevated,
-            ConfigureCommand::SetSettings(with_extra_path("Data")),
+            ConfigureCommand::SetWatchPaths(WatchGuard {
+                system_files: None,
+                system_file_changed: Some(silenced),
+            }),
         )
         .await
-        .expect("an elevated administrator may add a path");
-        assert_eq!(fixture.hub.settings(), with_extra_path("Data"));
+        .expect("an elevated administrator may lower system files");
+        let stored = fixture.hub.settings();
+        assert_eq!(stored.system_files, with_extra_path("Data").system_files);
+        assert_eq!(stored.effective(&EventKind::SystemFileChanged), silenced);
+    }
+
+    /// The settings an older UI sends back carry the stored paths and the
+    /// stored System file changed setting unchanged, so it keeps working.
+    #[tokio::test]
+    async fn set_settings_with_the_stored_paths_and_system_files_is_accepted() {
+        let (fixture, service) = service().await;
+        let lowered = KindSetting::new(true, Criticality::Event);
+        configure(
+            &service,
+            &windows_peer("S-1-5-21-1-1001", true),
+            watch_paths(&["Data"], Some(lowered)),
+        )
+        .await
+        .expect("elevated");
+        let mut resent = fixture.hub.settings();
+        resent.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(false, Criticality::Notify),
+        );
+        resent.network_throughput.inbound.threshold_mbps = 250;
+        for ctx in [windows_peer("S-1-5-21-1-1002", false), unix_user(1000)] {
+            configure(
+                &service,
+                &ctx,
+                ConfigureCommand::SetSettings(resent.clone()),
+            )
+            .await
+            .expect("nothing reserved for SetWatchPaths changed");
+            assert_eq!(fixture.hub.settings(), resent);
+        }
     }
 
     #[tokio::test]
@@ -763,12 +951,27 @@ mod tests {
             &["/proc/1/environ", "/dev/sda", "/etc/../sys"]
         };
         for path in refused {
-            let mut settings = EventSettings::default();
-            settings.system_files.extra_paths.push((*path).into());
-            let err = configure(&service, &elevated, ConfigureCommand::SetSettings(settings))
-                .await
-                .expect_err("refused path");
-            assert_eq!(err.code, ErrorCode::BadRequest, "{path}");
+            let system_files = uplink_proto::events::SystemFileWatch {
+                extra_paths: vec![(*path).into()],
+                ignore_paths: Vec::new(),
+            };
+            let settings = EventSettings {
+                system_files: system_files.clone(),
+                ..EventSettings::default()
+            };
+            let guard = WatchGuard {
+                system_files: Some(system_files),
+                system_file_changed: None,
+            };
+            for command in [
+                ConfigureCommand::SetSettings(settings),
+                ConfigureCommand::SetWatchPaths(guard),
+            ] {
+                let err = configure(&service, &elevated, command)
+                    .await
+                    .expect_err("refused path");
+                assert_eq!(err.code, ErrorCode::BadRequest, "{path}");
+            }
         }
         assert_eq!(fixture.hub.settings(), EventSettings::default());
     }
@@ -845,18 +1048,15 @@ mod tests {
         );
     }
 
-    /// Linux keeps its polkit gate at the `Configure` tier (checked by the
-    /// dispatcher), so an admitted socket-group member is not asked again.
+    /// Linux applies polkit in the dispatcher (`auth_admin` for the
+    /// `Privileged` `SetWatchPaths`), so a request that reaches the pillar is
+    /// not asked again.
     #[tokio::test]
-    async fn a_linux_group_member_may_change_paths() {
+    async fn a_linux_caller_changes_paths_through_set_watch_paths() {
         let (fixture, service) = service().await;
-        configure(
-            &service,
-            &unix_user(1000),
-            ConfigureCommand::SetSettings(with_extra_path("data")),
-        )
-        .await
-        .expect("group member");
+        configure(&service, &unix_user(1000), watch_paths(&["data"], None))
+            .await
+            .expect("admitted by the dispatcher");
         assert_eq!(fixture.hub.settings(), with_extra_path("data"));
     }
 
@@ -906,14 +1106,16 @@ mod tests {
         let captured = Captured::default();
         let _guard = captured.install();
         let elevated = windows_peer("S-1-5-21-1-1001", true);
-        let mut settings = with_extra_path("Secret-Folder-Name");
-        settings.kinds.insert(
-            EventKind::InstallAdded,
-            KindSetting::new(false, Criticality::Log),
-        );
-        configure(&service, &elevated, ConfigureCommand::SetSettings(settings))
-            .await
-            .expect("stored");
+        configure(
+            &service,
+            &elevated,
+            watch_paths(
+                &["Secret-Folder-Name"],
+                Some(KindSetting::new(false, Criticality::Log)),
+            ),
+        )
+        .await
+        .expect("stored");
 
         let audit: Vec<String> = captured
             .lines()
@@ -924,10 +1126,11 @@ mod tests {
         let line = &audit[0];
         assert!(line.contains("INFO"), "{line}");
         assert!(line.contains("win:S-1-5-21-1-1001"), "{line}");
+        assert!(line.contains("Privileged"), "{line}");
         assert!(line.contains("extra_paths changed (1 entries)"), "{line}");
-        assert!(line.contains("disabled [install_added]"), "{line}");
+        assert!(line.contains("disabled [system_file_changed]"), "{line}");
         assert!(
-            line.contains("criticality lowered [install_added Notify->Log]"),
+            line.contains("criticality lowered [system_file_changed Notify->Log]"),
             "{line}"
         );
         assert!(!line.contains("Secret-Folder-Name"), "{line}");

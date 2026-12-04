@@ -54,8 +54,16 @@ pub enum ConfigureCommand {
     /// only. The id is the newest one the user saw when they clicked, so
     /// events appended after the click stay unread.
     MarkAllRead { up_to_id: i64 },
-    /// Machine-wide; refused unless [`EventSettings::validate`] passes.
+    /// Machine-wide; refused unless [`EventSettings::validate`] passes. Sets
+    /// the kinds and throughput thresholds only: a request whose
+    /// `system_files` differ from the stored ones, or that turns
+    /// [`EventKind::SystemFileChanged`] off or lowers it, is refused with
+    /// `BadRequest`; those changes go through [`Self::SetWatchPaths`].
     SetSettings(EventSettings),
+    /// Machine-wide and privileged: the system-file watch and the
+    /// [`EventKind::SystemFileChanged`] setting. Responds with the stored
+    /// [`EventSettings`].
+    SetWatchPaths(WatchGuard),
 }
 
 impl ConfigureCommand {
@@ -64,8 +72,35 @@ impl ConfigureCommand {
         match self {
             ConfigureCommand::MarkRead { ids } => ids.contains(&record.id),
             ConfigureCommand::MarkAllRead { up_to_id } => record.id <= *up_to_id,
-            ConfigureCommand::SetSettings(_) => false,
+            ConfigureCommand::SetSettings(_) | ConfigureCommand::SetWatchPaths(_) => false,
         }
+    }
+}
+
+/// Payload of [`ConfigureCommand::SetWatchPaths`]. A field left `None` (or
+/// absent on the wire) keeps the stored value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchGuard {
+    /// Replaces [`EventSettings::system_files`]; validated like
+    /// [`EventSettings::validate`].
+    pub system_files: Option<SystemFileWatch>,
+    /// Replaces the [`EventKind::SystemFileChanged`] entry of
+    /// [`EventSettings::kinds`].
+    pub system_file_changed: Option<KindSetting>,
+}
+
+impl WatchGuard {
+    /// `current` with this guard's fields applied.
+    pub fn applied_to(&self, current: &EventSettings) -> EventSettings {
+        let mut settings = current.clone();
+        if let Some(system_files) = &self.system_files {
+            settings.system_files = system_files.clone();
+        }
+        if let Some(setting) = self.system_file_changed {
+            settings.kinds.insert(EventKind::SystemFileChanged, setting);
+        }
+        settings
     }
 }
 
@@ -836,7 +871,7 @@ impl PathStyle {
     }
 
     /// Why `entry` may not be watched or ignored, if it may not. The same
-    /// check the agent applies to `SetSettings` and the watcher applies
+    /// check the agent applies to `SetWatchPaths` and the watcher applies
     /// again before arming.
     pub fn problem(self, entry: &str) -> Option<PathProblem> {
         if entry.is_empty() {
@@ -1127,9 +1162,18 @@ mod tests {
         assert_eq!(watch.combined, DirectionWatch::new(true, 1000));
         assert_eq!(watch.inbound, DirectionWatch::new(true, 500));
         assert_eq!(watch.outbound, DirectionWatch::new(true, 500));
-        assert_eq!(watch.bytes_per_sec(ThroughputDirection::Combined), 125_000_000);
-        assert_eq!(watch.bytes_per_sec(ThroughputDirection::Inbound), 62_500_000);
-        assert_eq!(watch.bytes_per_sec(ThroughputDirection::Outbound), 62_500_000);
+        assert_eq!(
+            watch.bytes_per_sec(ThroughputDirection::Combined),
+            125_000_000
+        );
+        assert_eq!(
+            watch.bytes_per_sec(ThroughputDirection::Inbound),
+            62_500_000
+        );
+        assert_eq!(
+            watch.bytes_per_sec(ThroughputDirection::Outbound),
+            62_500_000
+        );
         for bad in [0, 100_001] {
             settings.network_throughput.outbound.threshold_mbps = bad;
             assert_eq!(
@@ -1151,8 +1195,14 @@ mod tests {
         let back: EventSettings =
             serde_json::from_str(r#"{"network_throughput":{"threshold_mbps":500}}"#)
                 .expect("decode");
-        assert_eq!(back.network_throughput.combined, DirectionWatch::new(true, 500));
-        assert_eq!(back.network_throughput.inbound, DirectionWatch::new(true, 500));
+        assert_eq!(
+            back.network_throughput.combined,
+            DirectionWatch::new(true, 500)
+        );
+        assert_eq!(
+            back.network_throughput.inbound,
+            DirectionWatch::new(true, 500)
+        );
         let json = serde_json::to_string(&back).expect("encode");
         assert!(json.contains("\"combined\""));
         let again: EventSettings = serde_json::from_str(&json).expect("decode");
@@ -1166,7 +1216,9 @@ mod tests {
         for json in [v2, v1] {
             let settings: EventSettings = serde_json::from_str(json).expect("decode");
             assert_eq!(settings.kinds.len(), 1, "{json}");
-            assert!(!settings.kinds.contains_key(&EventKind::Other("alert_fired".into())));
+            assert!(!settings
+                .kinds
+                .contains_key(&EventKind::Other("alert_fired".into())));
         }
     }
 
@@ -1627,6 +1679,60 @@ mod tests {
         assert!(!single.marks_read(&record(8, EventKind::DeviceAdded)));
         assert!(!ConfigureCommand::SetSettings(EventSettings::default())
             .marks_read(&record(1, EventKind::DeviceAdded)));
+        assert!(!ConfigureCommand::SetWatchPaths(WatchGuard::default())
+            .marks_read(&record(1, EventKind::DeviceAdded)));
+    }
+
+    fn full_guard() -> WatchGuard {
+        WatchGuard {
+            system_files: Some(SystemFileWatch {
+                extra_paths: vec!["/etc/hosts".into()],
+                ignore_paths: vec!["/etc/*.bak".into()],
+            }),
+            system_file_changed: Some(KindSetting::new(false, Criticality::Log)),
+        }
+    }
+
+    #[test]
+    fn set_watch_paths_round_trips_and_absent_fields_decode_as_none() {
+        for guard in [WatchGuard::default(), full_guard()] {
+            assert_round_trip(&Command::Configure(ConfigureCommand::SetWatchPaths(guard)));
+        }
+        let guard: WatchGuard = serde_json::from_str("{}").expect("empty object");
+        assert_eq!(guard, WatchGuard::default());
+        let guard: WatchGuard = serde_json::from_str(
+            r#"{"system_file_changed":{"enabled":true,"criticality":"Alert"}}"#,
+        )
+        .expect("kind only");
+        assert_eq!(guard.system_files, None);
+        assert_eq!(
+            guard.system_file_changed,
+            Some(KindSetting::new(true, Criticality::Alert))
+        );
+    }
+
+    #[test]
+    fn a_watch_guard_replaces_only_its_own_fields() {
+        let mut current = EventSettings::default();
+        current.system_files.extra_paths.push("/srv".into());
+        current.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(false, Criticality::Log),
+        );
+        current.network_throughput.combined.threshold_mbps = 42;
+        assert_eq!(WatchGuard::default().applied_to(&current), current);
+
+        let applied = full_guard().applied_to(&current);
+        assert_eq!(applied.system_files, full_guard().system_files.unwrap());
+        assert_eq!(
+            applied.effective(&EventKind::SystemFileChanged),
+            KindSetting::new(false, Criticality::Log)
+        );
+        assert_eq!(
+            applied.effective(&EventKind::InstallAdded),
+            KindSetting::new(false, Criticality::Log)
+        );
+        assert_eq!(applied.network_throughput, current.network_throughput);
     }
 
     #[test]
@@ -1681,6 +1787,7 @@ mod tests {
             Command::Configure(ConfigureCommand::MarkRead { ids: vec![1, 2] }),
             Command::Configure(ConfigureCommand::MarkAllRead { up_to_id: 42 }),
             Command::Configure(ConfigureCommand::SetSettings(EventSettings::default())),
+            Command::Configure(ConfigureCommand::SetWatchPaths(WatchGuard::default())),
         ] {
             assert_round_trip(&command);
         }
