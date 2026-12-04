@@ -51,7 +51,7 @@ The service runs with elevated rights so it can see network activity per app, wa
 - Installing, updating and uninstalling needs an administrator (UAC prompt)
 - The service runs as the local system account. The app talks to it over a local pipe, available to signed-in interactive users
 - Most settings changes need no extra rights for a normal user
-- These changes need Arcane Uplink started as administrator ("Run as administrator"): turning the local API on or off, changing its port or creating its token; changing how long history is kept or how often readings are taken; and, in the event settings, changing watched paths, turning event types off or lowering their criticality. The app puts your old values back and tells you when a change is refused
+- These changes need Arcane Uplink started as administrator ("Run as administrator"): turning the local API on or off, changing its port or creating its token; changing how long history is kept or how often readings are taken; and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality. Turning other event types on or off and changing criticality or thresholds needs no extra rights. The app puts your old values back and tells you when a change is refused
 - CPU temperature on Windows comes from the firmware thermal zones and needs no driver or extra rights ([Screens](screens.md#resources))
 
 ### Linux
@@ -59,7 +59,7 @@ The service runs with elevated rights so it can see network activity per app, wa
 - The deb and rpm install a system service `arcane-uplink-agent` that runs as the unprivileged `arcane-uplink` account with only the network and performance capabilities it needs
 - To use the app without limited mode, your user must be in the `arcane-uplink` group. The deb and rpm add the account that installed them; for any other account use `sudo usermod -aG arcane-uplink "$USER"` and sign in again
 - Members of the `arcane-uplink` group, signed in at the computer, can change targets, alert rules, channels and quiet hours, mark events read, check for updates and install the offered update without a prompt. From a remote session, such as SSH, these changes are refused
-- Protected settings ask an administrator to authorize the change through polkit: how long history is kept and how often readings are taken, the local API, the Network settings and all event settings
+- Protected settings ask an administrator to authorize the change through polkit: how long history is kept and how often readings are taken, the local API, the Network settings, and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality
 - Installing an update through the app starts a root helper, allowed by a polkit rule that covers only that one unit
 
 ### Windows Firewall rules

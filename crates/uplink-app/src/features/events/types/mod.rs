@@ -6,18 +6,22 @@ mod view;
 use std::time::Duration;
 
 use iced::{Element, Task};
-use uplink_proto::events::{
-    Criticality, EventKind, EventSettings, ThroughputDirection, WatchList,
-};
+use uplink_proto::events::{Criticality, EventKind, EventSettings, ThroughputDirection, WatchList};
 
+use self::model::SavePlan;
 pub use self::model::{curated_paths, effective_rows, Draft, Row, TypeGroup, DIRECTIONS};
 use super::client::{EventsClient, Failure};
 use crate::config::UiConfig;
 use crate::kit::collapsible::UiStateToggle;
+use crate::kit::toast::ToastOptions;
+use crate::shell::ctx::AppCtx;
 use crate::theme::Palette;
 
 /// Pause after the last edit before the settings are sent.
 const SAVE_DELAY: Duration = Duration::from_millis(600);
+
+const SETTINGS_NOT_SAVED: &str = "Event types not saved";
+const WATCH_NOT_SAVED: &str = "Watched paths and System file changed not saved";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Load {
@@ -34,10 +38,20 @@ pub(super) enum Save {
     Pending,
     Saving,
     Saved,
-    Failed(String),
-    /// The service refused the change for lack of permission; the draft was
-    /// put back to the stored settings.
-    Denied,
+}
+
+/// What the calls of one save returned; a call that was not made is `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveOutcome {
+    settings: Option<Result<EventSettings, Failure>>,
+    watch: Option<Result<EventSettings, Failure>>,
+}
+
+/// A failed call, to be shown as a toast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SaveFailure {
+    pub(super) title: &'static str,
+    pub(super) failure: Failure,
 }
 
 #[derive(Debug, Clone)]
@@ -58,7 +72,7 @@ pub enum Message {
     /// A section chevron was pressed; the events screen persists the state.
     Section(UiStateToggle),
     Flush(u64),
-    Saved(u64, Result<EventSettings, Failure>),
+    Saved(u64, SaveOutcome),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,17 +147,24 @@ impl TypesState {
         Task::perform(client.clone().settings(), Message::Loaded)
     }
 
-    pub fn update(&mut self, message: Message, client: &EventsClient) -> Task<Message> {
+    pub fn update(
+        &mut self,
+        message: Message,
+        client: &EventsClient,
+        ctx: &mut AppCtx,
+    ) -> Task<Message> {
         match message {
             Message::Loaded(result) => {
                 self.on_loaded(result);
                 Task::none()
             }
-            Message::Saved(revision, result) => {
-                self.on_saved(revision, result);
+            Message::Saved(revision, outcome) => {
+                for SaveFailure { title, failure } in self.on_saved(revision, outcome) {
+                    ctx.toast_failure(title, &failure);
+                }
                 Task::none()
             }
-            Message::Flush(revision) => self.flush(revision, client),
+            Message::Flush(revision) => self.flush(revision, client, ctx),
             Message::Input(list, text) => {
                 self.inputs[slot(list)] = text;
                 self.input_errors[slot(list)] = None;
@@ -244,30 +265,46 @@ impl TypesState {
         self.changed()
     }
 
-    fn on_saved(&mut self, revision: u64, result: Result<EventSettings, Failure>) {
+    /// Applies the replies of one save and returns the failures to report.
+    fn on_saved(&mut self, revision: u64, outcome: SaveOutcome) -> Vec<SaveFailure> {
+        let mut failures = Vec::new();
+        let (mut denied_settings, mut denied_watch) = (false, false);
+        for (result, title, denied) in [
+            (outcome.settings, SETTINGS_NOT_SAVED, &mut denied_settings),
+            (outcome.watch, WATCH_NOT_SAVED, &mut denied_watch),
+        ] {
+            match result {
+                Some(Ok(stored)) => self.stored = stored,
+                Some(Err(failure)) => {
+                    *denied = failure == Failure::Denied;
+                    failures.push(SaveFailure { title, failure });
+                }
+                None => {}
+            }
+        }
         // A newer revision means edits were made while the request was in flight; they stay.
         if revision != self.revision {
-            return;
+            return failures;
         }
-        self.save = match result {
-            Ok(stored) => {
-                self.stored = stored.clone();
-                self.draft = Draft::new(stored);
-                for direction in DIRECTIONS {
-                    if self.thresholds[direction_slot(direction)].error.is_none() {
-                        self.sync_direction_input(direction);
-                    }
+        if failures.is_empty() {
+            self.draft = Draft::new(self.stored.clone());
+            for direction in DIRECTIONS {
+                if self.thresholds[direction_slot(direction)].error.is_none() {
+                    self.sync_direction_input(direction);
                 }
-                Save::Saved
             }
-            // Keeping the refused draft would show changes that are not in effect.
-            Err(Failure::Denied) => {
-                self.draft = Draft::new(self.stored.clone());
-                self.sync_threshold_input();
-                Save::Denied
-            }
-            Err(failure) => Save::Failed(failure.message()),
-        };
+            self.save = Save::Saved;
+            return failures;
+        }
+        self.save = Save::Idle;
+        // Keeping a refused change in the draft would show it as if it were in effect.
+        if denied_settings {
+            self.draft = Draft::new(self.stored.clone());
+            self.sync_threshold_input();
+        } else if denied_watch {
+            self.draft.revert_watch_to(&self.stored);
+        }
+        failures
     }
 
     fn apply_edit(&mut self, edit: Message) -> Task<Message> {
@@ -320,23 +357,47 @@ impl TypesState {
         })
     }
 
-    fn flush(&mut self, revision: u64, client: &EventsClient) -> Task<Message> {
+    fn flush(&mut self, revision: u64, client: &EventsClient, ctx: &mut AppCtx) -> Task<Message> {
         if revision != self.revision || self.save != Save::Pending {
             return Task::none();
         }
-        match self.draft.payload() {
-            Ok(payload) => {
+        match self.draft.plan(&self.stored) {
+            Ok(plan) if plan.is_empty() => {
+                self.save = Save::Idle;
+                Task::none()
+            }
+            Ok(plan) => {
                 self.save = Save::Saving;
-                Task::perform(client.clone().set_settings(payload), move |result| {
-                    Message::Saved(revision, result)
+                Task::perform(save(client.clone(), plan), move |outcome| {
+                    Message::Saved(revision, outcome)
                 })
             }
             Err(error) => {
-                self.save = Save::Failed(model::error_message(&error));
+                self.save = Save::Idle;
+                ctx.toast(
+                    ToastOptions::error(model::error_message(&error)).title(SETTINGS_NOT_SAVED),
+                );
                 Task::none()
             }
         }
     }
+}
+
+/// Sends the settings first, then the administrator-only watch change.
+async fn save(client: EventsClient, plan: SavePlan) -> SaveOutcome {
+    let mut outcome = SaveOutcome::default();
+    if let Some(settings) = plan.settings {
+        let result = client.clone().set_settings(settings).await;
+        let unavailable = matches!(&result, Err(failure) if failure.is_unavailable());
+        outcome.settings = Some(result);
+        if unavailable {
+            return outcome;
+        }
+    }
+    if let Some(guard) = plan.watch {
+        outcome.watch = Some(client.set_watch_paths(guard).await);
+    }
+    outcome
 }
 
 async fn pick_path(mode: Browse) -> Option<String> {
@@ -351,7 +412,7 @@ async fn pick_path(mode: Browse) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uplink_proto::events::DirectionWatch;
+    use uplink_proto::events::{DirectionWatch, KindSetting};
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -389,10 +450,34 @@ mod tests {
         let mut state = state();
         state.revision = 3;
         state.save = Save::Saving;
-        state.on_saved(2, Err(Failure::Failed("old".into())));
+        state.on_saved(2, settings_reply(Err(Failure::Failed("old".into()))));
         assert_eq!(state.save, Save::Saving);
-        state.on_saved(3, Err(Failure::rejected("BadRequest", "agent said no")));
-        assert_eq!(state.save, Save::Failed("agent said no".into()));
+        let failures = state.on_saved(
+            3,
+            settings_reply(Err(Failure::rejected("BadRequest", "agent said no"))),
+        );
+        assert_eq!(state.save, Save::Idle);
+        assert_eq!(
+            failures,
+            [SaveFailure {
+                title: SETTINGS_NOT_SAVED,
+                failure: Failure::rejected("BadRequest", "agent said no"),
+            }]
+        );
+    }
+
+    fn settings_reply(result: Result<EventSettings, Failure>) -> SaveOutcome {
+        SaveOutcome {
+            settings: Some(result),
+            watch: None,
+        }
+    }
+
+    fn watch_reply(result: Result<EventSettings, Failure>) -> SaveOutcome {
+        SaveOutcome {
+            settings: None,
+            watch: Some(result),
+        }
     }
 
     use ThroughputDirection::{Combined, Inbound, Outbound};
@@ -413,7 +498,7 @@ mod tests {
         let mut stored = EventSettings::default();
         stored.network_throughput.combined.threshold_mbps = 700;
         stored.network_throughput.outbound.enabled = false;
-        state.on_saved(1, Ok(stored));
+        state.on_saved(1, settings_reply(Ok(stored)));
         assert_eq!(state.save, Save::Saved);
         assert_eq!(state.draft.threshold_mbps(Combined), 700);
         assert_eq!(text(&state, Combined), "700");
@@ -434,11 +519,90 @@ mod tests {
         state.thresholds[0].text = "800".into();
         state.revision = 1;
         state.save = Save::Saving;
-        state.on_saved(1, Err(Failure::Denied));
+        let failures = state.on_saved(1, settings_reply(Err(Failure::Denied)));
 
-        assert_eq!(state.save, Save::Denied);
+        assert_eq!(state.save, Save::Idle);
+        assert_eq!(failures.len(), 1);
         assert_eq!(state.draft.payload().unwrap(), loaded);
         assert_eq!(text(&state, Combined), "600");
+    }
+
+    #[test]
+    fn a_denied_watch_change_reverts_only_the_paths_and_system_file_changed() {
+        let mut state = state();
+        state
+            .draft
+            .add_path_for(
+                WatchList::ExtraPaths,
+                "/srv/data",
+                uplink_proto::events::PathStyle::Unix,
+            )
+            .unwrap();
+        state
+            .draft
+            .set_enabled(&EventKind::SystemFileChanged, false);
+        state.draft.set_enabled(&EventKind::InstallAdded, false);
+        state.revision = 1;
+        state.save = Save::Saving;
+
+        // The settings call succeeded and stored the kind change; the watch call was refused.
+        let mut stored = EventSettings::default();
+        stored.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(false, Criticality::Notify),
+        );
+        let outcome = SaveOutcome {
+            settings: Some(Ok(stored)),
+            watch: Some(Err(Failure::Denied)),
+        };
+        let failures = state.on_saved(1, outcome);
+
+        assert_eq!(state.save, Save::Idle);
+        assert_eq!(
+            failures,
+            [SaveFailure {
+                title: WATCH_NOT_SAVED,
+                failure: Failure::Denied,
+            }]
+        );
+        assert!(state.draft.paths(WatchList::ExtraPaths).is_empty());
+        let settings = state.draft.settings();
+        assert!(settings.effective(&EventKind::SystemFileChanged).enabled);
+        assert!(!settings.effective(&EventKind::InstallAdded).enabled);
+    }
+
+    #[test]
+    fn a_denied_save_toasts_with_the_elevation_action_and_leaves_no_inline_status() {
+        let runtime = runtime();
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        ctx.can_request_elevation = true;
+        let client = EventsClient::new(ctx.host.clone());
+        let mut state = state();
+        state.revision = 1;
+        state.save = Save::Saving;
+        let _ = state.update(
+            Message::Saved(1, watch_reply(Err(Failure::Denied))),
+            &client,
+            &mut ctx,
+        );
+        assert_eq!(state.save, Save::Idle);
+        let toast = ctx.toasts.options().next().expect("toast");
+        assert_eq!(toast.kind, ToastOptions::error("").kind);
+        assert_eq!(toast.title.as_deref(), Some(WATCH_NOT_SAVED));
+        assert!(toast.action.is_some());
+    }
+
+    #[test]
+    fn ordinary_edits_never_need_administrator() {
+        let mut state = state();
+        state.stored = EventSettings::default();
+        state.draft.set_enabled(&EventKind::InstallAdded, false);
+        state
+            .draft
+            .set_criticality(&EventKind::DeviceAdded, Criticality::Log);
+        let plan = state.draft.plan(&state.stored).unwrap();
+        assert!(plan.watch.is_none());
+        assert!(plan.settings.is_some());
     }
 
     #[test]
@@ -448,7 +612,7 @@ mod tests {
         state.save = Save::Pending;
         let mut stored = EventSettings::default();
         stored.network_throughput.combined.threshold_mbps = 700;
-        state.on_saved(1, Ok(stored));
+        state.on_saved(1, settings_reply(Ok(stored)));
         assert_eq!(state.save, Save::Pending);
         assert_eq!(state.draft.threshold_mbps(Combined), 1000);
     }

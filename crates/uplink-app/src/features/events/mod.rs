@@ -22,7 +22,6 @@ use self::lib::VisibleRows;
 pub use self::lib::{route_for, EventFilter, EventLog, KindGroup};
 use crate::features::Route;
 use crate::format::time::LocalOffset;
-use crate::kit::badge::Tone;
 use crate::kit::collapsible::UiStateToggle;
 use crate::kit::last_updated::now_ms;
 use crate::kit::modal;
@@ -154,7 +153,10 @@ impl State {
                 }
                 Task::none()
             }
-            Message::Types(message) => self.types.update(message, &self.client).map(Message::Types),
+            Message::Types(message) => self
+                .types
+                .update(message, &self.client, ctx)
+                .map(Message::Types),
             Message::ToggleGroup(group) => {
                 self.filter.toggle_group(group);
                 self.reload()
@@ -211,11 +213,8 @@ impl State {
                 if let Err(error) = result {
                     tracing::warn!(%error, "could not open the event directory");
                     ctx.toast(
-                        ToastOptions::new(
-                            "Check that the folder still exists and try again.".to_owned(),
-                        )
-                        .title("Could not open the folder")
-                        .tone(Tone::Danger),
+                        ToastOptions::error("Check that the folder still exists and try again.")
+                            .title("Could not open the folder"),
                     );
                 }
                 Task::none()
@@ -241,11 +240,7 @@ impl State {
                 Task::perform(self.client.clone().unread_count(), Message::UnreadLoaded)
             }
             Message::Marked(Err(failure)) => {
-                ctx.toast(
-                    ToastOptions::new(failure.message().to_owned())
-                        .title("Could not update read state")
-                        .tone(Tone::Danger),
-                );
+                ctx.toast_failure("Could not update read state", &failure);
                 Task::batch([
                     self.reload(),
                     Task::perform(self.client.clone().unread_count(), Message::UnreadLoaded),

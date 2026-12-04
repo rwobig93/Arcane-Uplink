@@ -2,8 +2,8 @@
 
 use uplink_proto::events::{
     Criticality, DirectionWatch, EventKind, EventSettings, EventSettingsError, KindSetting,
-    PathProblem, PathStyle, ThroughputDirection, ThroughputWatch, WatchList, MAX_THROUGHPUT_MBPS,
-    MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
+    PathProblem, PathStyle, ThroughputDirection, ThroughputWatch, WatchGuard, WatchList,
+    MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
 };
 
 /// The throughput directions in display order.
@@ -366,6 +366,63 @@ impl Draft {
         self.settings.validate()?;
         Ok(self.settings.clone())
     }
+
+    /// Splits the draft against the stored settings into the ordinary settings
+    /// call and the administrator-only watch call. The agent refuses changed
+    /// paths and a disabled or lowered System file changed in `SetSettings`, so
+    /// the first call carries the stored values for those.
+    pub fn plan(&self, stored: &EventSettings) -> Result<SavePlan, EventSettingsError> {
+        self.settings.validate()?;
+        let paths_changed = self.settings.system_files != stored.system_files;
+        let wanted = self.settings.effective(&EventKind::SystemFileChanged);
+        let current = stored.effective(&EventKind::SystemFileChanged);
+        let silenced =
+            (current.enabled && !wanted.enabled) || wanted.criticality < current.criticality;
+
+        let mut settings = self.settings.clone();
+        if paths_changed {
+            settings.system_files = stored.system_files.clone();
+        }
+        if silenced {
+            copy_system_file_changed(&mut settings, stored);
+        }
+        let watch = (paths_changed || silenced).then(|| WatchGuard {
+            system_files: paths_changed.then(|| self.settings.system_files.clone()),
+            system_file_changed: silenced.then_some(wanted),
+        });
+        Ok(SavePlan {
+            settings: (settings != *stored).then_some(settings),
+            watch,
+        })
+    }
+
+    /// Puts the watched paths and the System file changed setting back to `stored`.
+    pub fn revert_watch_to(&mut self, stored: &EventSettings) {
+        self.settings.system_files = stored.system_files.clone();
+        copy_system_file_changed(&mut self.settings, stored);
+    }
+}
+
+fn copy_system_file_changed(target: &mut EventSettings, from: &EventSettings) {
+    match from.kinds.get(&EventKind::SystemFileChanged) {
+        Some(setting) => target.kinds.insert(EventKind::SystemFileChanged, *setting),
+        None => target.kinds.remove(&EventKind::SystemFileChanged),
+    };
+}
+
+/// The calls one save makes, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavePlan {
+    /// `SetSettings`: kinds and thresholds.
+    pub settings: Option<EventSettings>,
+    /// `SetWatchPaths`: the paths, and System file changed when it is turned off or lowered.
+    pub watch: Option<WatchGuard>,
+}
+
+impl SavePlan {
+    pub fn is_empty(&self) -> bool {
+        self.settings.is_none() && self.watch.is_none()
+    }
 }
 
 fn threshold_problem() -> String {
@@ -606,6 +663,116 @@ mod tests {
     fn the_range_error_is_plain_text() {
         let message = error_message(&EventSettingsError::ThroughputOutOfRange { mbps: 0 });
         assert!(message.contains("Mbps") && !message.contains("Mb/s"));
+    }
+
+    const NATIVE_PATH: &str = if cfg!(windows) {
+        "C:\\srv\\data"
+    } else {
+        "/srv/data"
+    };
+
+    fn plan_of(edit: impl FnOnce(&mut Draft)) -> SavePlan {
+        let stored = EventSettings::default();
+        let mut draft = Draft::new(stored.clone());
+        edit(&mut draft);
+        draft.plan(&stored).unwrap()
+    }
+
+    #[test]
+    fn an_unchanged_draft_sends_nothing() {
+        assert!(plan_of(|_| {}).is_empty());
+    }
+
+    #[test]
+    fn a_kind_change_sends_only_set_settings() {
+        let plan = plan_of(|draft| {
+            draft.set_enabled(&EventKind::InstallAdded, false);
+            draft.set_criticality(&EventKind::DeviceAdded, Criticality::Log);
+            draft
+                .set_threshold_text(ThroughputDirection::Combined, "800")
+                .unwrap();
+        });
+        assert!(plan.watch.is_none());
+        let settings = plan.settings.unwrap();
+        assert!(!settings.effective(&EventKind::InstallAdded).enabled);
+        assert_eq!(settings.network_throughput.combined.threshold_mbps, 800);
+    }
+
+    #[test]
+    fn a_path_change_sends_only_set_watch_paths() {
+        let plan = plan_of(|draft| {
+            draft.add_path(WatchList::ExtraPaths, NATIVE_PATH).unwrap();
+        });
+        assert!(plan.settings.is_none());
+        let guard = plan.watch.unwrap();
+        assert_eq!(guard.system_files.unwrap().extra_paths, [NATIVE_PATH]);
+        assert!(guard.system_file_changed.is_none());
+    }
+
+    #[test]
+    fn kinds_and_paths_together_send_both_with_stored_paths_in_the_first() {
+        let plan = plan_of(|draft| {
+            draft.set_enabled(&EventKind::InstallAdded, false);
+            draft.add_path(WatchList::IgnorePaths, NATIVE_PATH).unwrap();
+        });
+        let settings = plan.settings.unwrap();
+        assert!(settings.system_files.ignore_paths.is_empty());
+        assert!(!settings.effective(&EventKind::InstallAdded).enabled);
+        assert!(plan.watch.is_some());
+    }
+
+    #[test]
+    fn silencing_system_file_changed_goes_to_set_watch_paths() {
+        for edit in [
+            (|d: &mut Draft| d.set_enabled(&EventKind::SystemFileChanged, false)) as fn(&mut Draft),
+            |d| d.set_criticality(&EventKind::SystemFileChanged, Criticality::Event),
+        ] {
+            let plan = plan_of(edit);
+            assert!(plan.settings.is_none());
+            let guard = plan.watch.unwrap();
+            assert!(guard.system_files.is_none());
+            assert!(guard.system_file_changed.is_some());
+        }
+    }
+
+    #[test]
+    fn silencing_leaves_the_stored_setting_in_set_settings() {
+        let plan = plan_of(|draft| {
+            draft.set_enabled(&EventKind::SystemFileChanged, false);
+            draft.set_enabled(&EventKind::InstallAdded, false);
+        });
+        let settings = plan.settings.unwrap();
+        assert_eq!(
+            settings.effective(&EventKind::SystemFileChanged),
+            KindSetting::default_for(&EventKind::SystemFileChanged)
+        );
+    }
+
+    #[test]
+    fn raising_system_file_changed_stays_in_set_settings() {
+        let plan = plan_of(|draft| {
+            draft.set_criticality(&EventKind::SystemFileChanged, Criticality::Alert);
+        });
+        assert!(plan.watch.is_none());
+        assert!(plan.settings.is_some());
+    }
+
+    #[test]
+    fn reverting_the_watch_part_keeps_other_changes() {
+        let stored = EventSettings::default();
+        let mut draft = Draft::new(stored.clone());
+        unix(&mut draft, WatchList::ExtraPaths, "/srv/data").unwrap();
+        draft.set_enabled(&EventKind::SystemFileChanged, false);
+        draft.set_enabled(&EventKind::InstallAdded, false);
+        draft.revert_watch_to(&stored);
+        assert!(draft.paths(WatchList::ExtraPaths).is_empty());
+        assert!(!draft.settings().effective(&EventKind::InstallAdded).enabled);
+        assert!(
+            draft
+                .settings()
+                .effective(&EventKind::SystemFileChanged)
+                .enabled
+        );
     }
 
     #[test]

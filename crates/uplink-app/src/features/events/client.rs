@@ -5,7 +5,7 @@ use std::sync::Arc;
 use uplink_host::ipc::HostHandle;
 use uplink_proto::events::{
     Command, ConfigureCommand, Event, EventListQuery, EventRecord, EventSettings, ReadCommand,
-    Response, Topic, PILLAR,
+    Response, Topic, WatchGuard, PILLAR,
 };
 
 pub use crate::client::Failure;
@@ -58,6 +58,16 @@ impl EventsClient {
         stored_settings(
             self.pillar
                 .request(Command::Configure(ConfigureCommand::SetSettings(settings)))
+                .await?,
+        )
+    }
+
+    /// Changes the watched paths and the System file changed setting, which need
+    /// administrator rights. Returns the settings as the agent stored them.
+    pub async fn set_watch_paths(self, guard: WatchGuard) -> Result<EventSettings, Failure> {
+        stored_settings(
+            self.pillar
+                .request(Command::Configure(ConfigureCommand::SetWatchPaths(guard)))
                 .await?,
         )
     }

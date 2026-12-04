@@ -73,15 +73,19 @@ For each type you can switch it on or off and choose Log, Event, Notify or Alert
 
 Extra options:
 
-- **Throughput threshold (Mbps)** sets when High network throughput is recorded: when an app's upload and download together exceed the threshold. The default is 500, from 1 to 100000. It needs full network monitoring, which requires the Arcane Uplink service or elevated access
+- **Throughput thresholds (Mbps)** set when High network throughput is recorded. There is one threshold for Combined (an app's upload and download together), one for Inbound and one for Outbound, each with its own switch. The defaults are 1000 for Combined and 500 for Inbound and Outbound, from 1 to 100000. It needs full network monitoring, which requires the Arcane Uplink service or elevated access
 - **System files**: the page lists the files and folders that are always watched. You can add more under "Extra files and folders to watch" and exclude some under "Files and folders to ignore". A path with `*` or `?` is a pattern
 
 ### Changes that need administrator rights
 
-Event settings apply to the whole machine, so changes can need administrator rights. If a change is refused, the app puts your old values back and shows a message.
+Any user can turn event types on or off, change criticality and change the throughput thresholds. Two changes apply to the whole machine and need administrator rights, because they decide what the service reads and can hide tampering:
 
-- Windows: changing watched paths, turning off event types and lowering their criticality (for example from Notify to Event) need Arcane Uplink started as administrator ("Run as administrator"). Close it, start it again that way, then repeat the change. Turning types on, raising criticality and changing the throughput threshold do not need it
-- Linux: every event settings change asks an administrator to authorize it through polkit
+- Changing the watched files and folders (extra paths and ignored paths)
+- Turning System file changed off or lowering its criticality
+
+On Windows, start Arcane Uplink as administrator ("Run as administrator"), then repeat the change. On Linux, an administrator authorizes the change through polkit.
+
+Your other changes in the same edit are saved. If the administrator-only part is refused, the app puts the paths and the System file changed setting back to their old values and shows a message at the top of the window.
 
 ## Next steps
 
