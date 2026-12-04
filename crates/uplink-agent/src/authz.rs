@@ -1202,7 +1202,7 @@ mod tests {
 
     /// Paths, ignores, turning a kind off and lowering criticality need
     /// elevation on Windows; turning kinds on, raising criticality and the
-    /// throughput threshold do not.
+    /// per-direction throughput thresholds do not.
     #[test]
     fn event_settings_class_follows_what_the_change_hides_or_widens() {
         use uplink_proto::events::{Criticality, EventKind, EventSettings, KindSetting};
@@ -1244,7 +1244,7 @@ mod tests {
             assert_eq!(class(edit), ConsentClass::Privileged, "{name}");
         }
 
-        let local: [Case; 5] = [
+        let local: [Case; 7] = [
             ("nothing changed", &|_| {}),
             ("criticality raised", &|s| {
                 s.kinds.insert(
@@ -1260,6 +1260,12 @@ mod tests {
             }),
             ("threshold changed", &|s| {
                 s.network_throughput.combined.threshold_mbps = 900;
+            }),
+            ("inbound threshold changed", &|s| {
+                s.network_throughput.inbound.threshold_mbps = 900;
+            }),
+            ("outbound direction turned off", &|s| {
+                s.network_throughput.outbound.enabled = false;
             }),
             ("map emptied to the same defaults", &|s| s.kinds.clear()),
         ];

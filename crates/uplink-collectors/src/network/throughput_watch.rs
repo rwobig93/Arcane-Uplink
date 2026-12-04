@@ -14,37 +14,44 @@ const RELEASE_FRACTION: f64 = 0.9;
 /// user thresholds use their list index.
 pub const WATCH_INDEX: usize = usize::MAX;
 
-/// Shared handle to the current watch threshold (`None` = not watching).
-/// Clones share one value; the user's persisted thresholds never see it.
+/// Shared handle to the current watch thresholds, at most one per enabled
+/// direction (empty = not watching). Clones share one value; the user's
+/// persisted thresholds never see them.
 #[derive(Debug, Clone)]
 pub struct WatchThresholdFeed {
-    tx: Arc<watch::Sender<Option<BandwidthThreshold>>>,
+    tx: Arc<watch::Sender<Vec<BandwidthThreshold>>>,
 }
 
 impl Default for WatchThresholdFeed {
     fn default() -> Self {
         Self {
-            tx: Arc::new(watch::Sender::new(None)),
+            tx: Arc::new(watch::Sender::new(Vec::new())),
         }
     }
 }
 
 impl WatchThresholdFeed {
-    pub fn publish(&self, threshold: Option<BandwidthThreshold>) {
+    pub fn publish(&self, thresholds: Vec<BandwidthThreshold>) {
         self.tx.send_if_modified(|current| {
-            let changed = *current != threshold;
+            let changed = *current != thresholds;
             if changed {
-                *current = threshold;
+                *current = thresholds;
             }
             changed
         });
     }
 
-    pub fn current(&self) -> Option<BandwidthThreshold> {
+    /// Every published threshold, one per enabled direction.
+    pub fn thresholds(&self) -> Vec<BandwidthThreshold> {
         self.tx.borrow().clone()
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<Option<BandwidthThreshold>> {
+    /// The first published threshold, the only one the engines evaluate.
+    pub fn current(&self) -> Option<BandwidthThreshold> {
+        self.tx.borrow().first().cloned()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Vec<BandwidthThreshold>> {
         self.tx.subscribe()
     }
 }
@@ -100,10 +107,22 @@ mod tests {
         let feed = WatchThresholdFeed::default();
         assert_eq!(feed.current(), None);
         let rx = feed.subscribe();
-        feed.publish(Some(threshold(ThresholdSource::EventWatch)));
+        feed.publish(vec![threshold(ThresholdSource::EventWatch)]);
         assert!(rx.has_changed().unwrap());
         assert_eq!(feed.clone().current().map(|t| t.bps), Some(1_000));
-        feed.publish(None);
+        feed.publish(Vec::new());
         assert_eq!(feed.current(), None);
+        assert!(feed.thresholds().is_empty());
+    }
+
+    #[test]
+    fn current_is_the_first_of_several_thresholds() {
+        let feed = WatchThresholdFeed::default();
+        let mut inbound = threshold(ThresholdSource::EventWatch);
+        inbound.direction = Direction::Inbound;
+        inbound.bps = 2_000;
+        feed.publish(vec![threshold(ThresholdSource::EventWatch), inbound]);
+        assert_eq!(feed.thresholds().len(), 2);
+        assert_eq!(feed.current().map(|t| t.bps), Some(1_000));
     }
 }

@@ -17,8 +17,8 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::events::{
-    Command, ConfigureCommand, Criticality, Event, EventKind, EventSettings, ReadCommand, Response,
-    Topic, MAX_MARK_READ_IDS,
+    Command, ConfigureCommand, Criticality, DirectionWatch, Event, EventKind, EventSettings,
+    ReadCommand, Response, ThroughputDirection, Topic, MAX_MARK_READ_IDS,
 };
 
 use super::hub::EventsHub;
@@ -49,8 +49,9 @@ pub struct SettingsChange {
     pub lowered: Vec<(EventKind, Criticality, Criticality)>,
     /// `(kind, from, to)` with `to > from`.
     pub raised: Vec<(EventKind, Criticality, Criticality)>,
-    /// `(from, to)` Mbps.
-    pub throughput: Option<(u32, u32)>,
+    /// `(direction, from, to)` for each throughput direction whose switch or
+    /// threshold changed.
+    pub throughput: Vec<(ThroughputDirection, DirectionWatch, DirectionWatch)>,
 }
 
 impl SettingsChange {
@@ -86,11 +87,17 @@ impl SettingsChange {
                     .push((kind.clone(), from.criticality, to.criticality));
             }
         }
-        let (from, to) = (
-            current.network_throughput.combined.threshold_mbps,
-            requested.network_throughput.combined.threshold_mbps,
-        );
-        change.throughput = (from != to).then_some((from, to));
+        for direction in [
+            ThroughputDirection::Combined,
+            ThroughputDirection::Inbound,
+            ThroughputDirection::Outbound,
+        ] {
+            let from = *current.network_throughput.direction(direction);
+            let to = *requested.network_throughput.direction(direction);
+            if from != to {
+                change.throughput.push((direction, from, to));
+            }
+        }
         change
     }
 }
@@ -132,8 +139,22 @@ impl fmt::Display for SettingsChange {
         if !self.raised.is_empty() {
             parts.push(format!("criticality raised [{}]", levels(&self.raised)));
         }
-        if let Some((from, to)) = self.throughput {
-            parts.push(format!("throughput threshold {from}->{to} Mbps"));
+        for (direction, from, to) in &self.throughput {
+            let name = match direction {
+                ThroughputDirection::Combined => "combined",
+                ThroughputDirection::Inbound => "inbound",
+                ThroughputDirection::Outbound => "outbound",
+            };
+            if from.enabled != to.enabled {
+                let state = if to.enabled { "enabled" } else { "disabled" };
+                parts.push(format!("{name} throughput {state}"));
+            }
+            if from.threshold_mbps != to.threshold_mbps {
+                parts.push(format!(
+                    "{name} throughput threshold {}->{} Mbps",
+                    from.threshold_mbps, to.threshold_mbps
+                ));
+            }
         }
         if parts.is_empty() {
             f.write_str("no changes")
@@ -873,7 +894,22 @@ mod tests {
         assert_eq!(
             change.to_string(),
             "ignore_paths changed (2 entries); criticality raised [device_removed Event->Alert]; \
-             throughput threshold 1000->750 Mbps"
+             combined throughput threshold 1000->750 Mbps"
         );
+    }
+
+    #[test]
+    fn a_throughput_change_names_the_direction_that_changed() {
+        let current = EventSettings::default();
+        let mut requested = current.clone();
+        requested.network_throughput.inbound.threshold_mbps = 300;
+        requested.network_throughput.outbound.enabled = false;
+        let change = SettingsChange::between(&current, &requested);
+        assert_eq!(
+            change.to_string(),
+            "inbound throughput threshold 500->300 Mbps; outbound throughput disabled"
+        );
+        assert_eq!(change.throughput.len(), 2);
+        assert_eq!(change.throughput[0].0, ThroughputDirection::Inbound);
     }
 }

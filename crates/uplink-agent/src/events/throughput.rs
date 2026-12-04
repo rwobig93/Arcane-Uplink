@@ -2,11 +2,11 @@
 //! runtime-only watch threshold (never stored in the network settings).
 
 use uplink_collectors::network::throughput_watch::WatchThresholdFeed;
-use uplink_proto::events::{EventKind, EventSettings};
+use uplink_proto::events::{EventKind, EventSettings, ThroughputDirection};
 use uplink_proto::network::{BandwidthThreshold, Direction, ThresholdSource};
 
-/// Publishes the `NetworkThroughput` threshold: `Some` while the kind is
-/// enabled, `None` while it is off.
+/// Publishes one `NetworkThroughput` threshold per enabled direction while
+/// the kind is enabled, none while it is off.
 #[derive(Debug, Clone, Default)]
 pub struct ThroughputWatchFeed {
     feed: WatchThresholdFeed,
@@ -21,7 +21,7 @@ impl ThroughputWatchFeed {
 
     /// Publishes the threshold `settings` call for.
     pub fn apply(&self, settings: &EventSettings) {
-        self.feed.publish(Self::threshold(settings));
+        self.feed.publish(Self::thresholds(settings));
     }
 
     /// The handle the network collectors read from.
@@ -29,16 +29,24 @@ impl ThroughputWatchFeed {
         self.feed.clone()
     }
 
-    fn threshold(settings: &EventSettings) -> Option<BandwidthThreshold> {
-        settings
-            .effective(&EventKind::NetworkThroughput)
-            .enabled
-            .then(|| BandwidthThreshold {
-                app_identity_id: None,
-                direction: Direction::Unknown,
-                bps: settings.network_throughput.combined.bytes_per_sec(),
-                source: ThresholdSource::EventWatch,
-            })
+    fn thresholds(settings: &EventSettings) -> Vec<BandwidthThreshold> {
+        if !settings.effective(&EventKind::NetworkThroughput).enabled {
+            return Vec::new();
+        }
+        [
+            (ThroughputDirection::Combined, Direction::Unknown),
+            (ThroughputDirection::Inbound, Direction::Inbound),
+            (ThroughputDirection::Outbound, Direction::Outbound),
+        ]
+        .into_iter()
+        .filter(|(which, _)| settings.network_throughput.direction(*which).enabled)
+        .map(|(which, direction)| BandwidthThreshold {
+            app_identity_id: None,
+            direction,
+            bps: settings.network_throughput.bytes_per_sec(which),
+            source: ThresholdSource::EventWatch,
+        })
+        .collect()
     }
 }
 
@@ -81,5 +89,39 @@ mod tests {
         assert_eq!(handle.current().map(|t| t.bps), Some(1_250_000));
         feed.apply(&settings(false, 10));
         assert_eq!(handle.current(), None);
+        assert!(handle.thresholds().is_empty());
+    }
+
+    #[test]
+    fn the_feed_carries_one_threshold_per_enabled_direction() {
+        let mut settings = settings(true, 5);
+        settings.network_throughput.inbound = DirectionWatch::new(true, 20);
+        settings.network_throughput.outbound = DirectionWatch::new(true, 30);
+        let thresholds = ThroughputWatchFeed::new(&settings).handle().thresholds();
+        let seen: Vec<_> = thresholds.iter().map(|t| (t.direction, t.bps)).collect();
+        assert_eq!(
+            seen,
+            [
+                (Direction::Unknown, 625_000),
+                (Direction::Inbound, 2_500_000),
+                (Direction::Outbound, 3_750_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_disabled_direction_yields_no_threshold() {
+        let mut settings = settings(true, 5);
+        settings.network_throughput.inbound.enabled = false;
+        settings.network_throughput.outbound.enabled = false;
+        let thresholds = ThroughputWatchFeed::new(&settings).handle().thresholds();
+        assert_eq!(thresholds.len(), 1);
+        assert_eq!(thresholds[0].direction, Direction::Unknown);
+
+        settings.network_throughput.combined.enabled = false;
+        assert!(ThroughputWatchFeed::new(&settings)
+            .handle()
+            .thresholds()
+            .is_empty());
     }
 }

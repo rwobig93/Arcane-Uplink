@@ -195,6 +195,11 @@ fn throughput_draft(
 ) -> EventDraft {
     let observed = mbps(observed_bps);
     let threshold = mbps(threshold_bps as f64);
+    let label = match direction {
+        Direction::Outbound => "Outbound",
+        Direction::Inbound => "Inbound",
+        Direction::Unknown => "Combined",
+    };
     let mut draft = EventDraft::new(
         EventKind::NetworkThroughput,
         ts_unix_ms,
@@ -207,18 +212,11 @@ fn throughput_draft(
     .with_source_ref(SourceRef::NetworkApp {
         app_identity_id: app.app_identity_id.clone(),
     })
-    .with_dedup_key(format!("thr:{}", app.app_identity_id))
+    .with_dedup_key(format!("thr:{}:{label}", app.app_identity_id))
     .with_field(field::APP_ID, app.app_identity_id.clone())
     .with_field(field::OBSERVED_MBPS, observed)
     .with_field(field::THRESHOLD_MBPS, threshold)
-    .with_field(
-        field::DIRECTION,
-        match direction {
-            Direction::Outbound => "Outbound",
-            Direction::Inbound => "Inbound",
-            Direction::Unknown => "Combined",
-        },
-    );
+    .with_field(field::DIRECTION, label);
     if let Some(path) = &app.exe_path {
         draft = draft
             .with_field(field::EXE_PATH, path.clone())
@@ -746,6 +744,32 @@ mod tests {
     }
 
     #[test]
+    fn throughput_dedup_keys_differ_per_direction() {
+        let key = |direction| {
+            let input = AlertInput::Network(ActivityEvent::BandwidthThresholdCrossed {
+                app: app(),
+                direction,
+                observed_bps: 70_000_000.0,
+                threshold_bps: 62_500_000,
+                above: true,
+                ts_unix_ms: 1,
+                source: ThresholdSource::EventWatch,
+            });
+            from_alert_input(&input).expect("draft").dedup_key
+        };
+        let keys = [
+            key(Direction::Unknown),
+            key(Direction::Inbound),
+            key(Direction::Outbound),
+        ];
+        assert_eq!(keys[1].as_deref(), Some("thr:app-1:Inbound"));
+        assert_eq!(keys[2].as_deref(), Some("thr:app-1:Outbound"));
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[1], keys[2]);
+        assert_ne!(keys[0], keys[2]);
+    }
+
+    #[test]
     fn rule_bandwidth_crossings_are_not_events() {
         assert_eq!(
             from_alert_input(&crossing(ThresholdSource::Rule, true)),
@@ -759,7 +783,7 @@ mod tests {
         assert_eq!(draft.kind, EventKind::NetworkThroughput);
         assert_eq!(draft.title, "High network throughput");
         assert_eq!(draft.summary, "Curl at 560.0 Mbps (threshold 500.0 Mbps)");
-        assert_eq!(draft.dedup_key.as_deref(), Some("thr:app-1"));
+        assert_eq!(draft.dedup_key.as_deref(), Some("thr:app-1:Combined"));
         assert_eq!(
             draft.source_ref,
             Some(SourceRef::NetworkApp {
