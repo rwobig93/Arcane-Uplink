@@ -40,7 +40,7 @@ impl AlertFanIn {
         capacity: usize,
     ) -> (Self, AlertSink) {
         let (tx, rx) = mpsc::channel(capacity.max(1));
-        let sink = AlertSink::new(tx);
+        let sink = AlertSink::new(tx).with_watched_series(hub.watched_series());
         let fan_in = Self {
             hub,
             sink: sink.clone(),

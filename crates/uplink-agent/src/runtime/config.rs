@@ -115,7 +115,7 @@ impl RuntimeConfig {
             settings_dir: root.join("settings"),
             geoip_dir: root.join("geoip"),
             store,
-            alert_queue_capacity: 1024,
+            alert_queue_capacity: 4096,
             clock_refresh_interval: Duration::from_secs(300),
             update_checks: true,
         }

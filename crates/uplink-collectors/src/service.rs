@@ -24,7 +24,7 @@
 //! The UI's degraded (no agent) mode can call the same `build` functions and
 //! drive [`PillarBackend`] in-process with `BackendContext { peer: None }`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +34,7 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use uplink_core::collector::{Collector, PrivilegeMode};
 use uplink_proto::alerts::AlertInput;
 use uplink_proto::codec::FrameCodec;
@@ -166,6 +166,8 @@ impl DropCounter {
 #[derive(Debug, Clone)]
 pub struct AlertSink {
     tx: Option<mpsc::Sender<AlertInput>>,
+    /// Metric series an enabled rule uses; `None` means every series is wanted.
+    watched: Option<watch::Receiver<Arc<HashSet<String>>>>,
     source: Arc<DropCounter>,
     total: Arc<DropCounter>,
 }
@@ -174,6 +176,7 @@ impl AlertSink {
     pub fn new(tx: mpsc::Sender<AlertInput>) -> Self {
         Self {
             tx: Some(tx),
+            watched: None,
             source: Arc::default(),
             total: Arc::default(),
         }
@@ -183,6 +186,7 @@ impl AlertSink {
     pub fn disconnected() -> Self {
         Self {
             tx: None,
+            watched: None,
             source: Arc::default(),
             total: Arc::default(),
         }
@@ -192,9 +196,32 @@ impl AlertSink {
     pub fn for_source(&self) -> Self {
         Self {
             tx: self.tx.clone(),
+            watched: self.watched.clone(),
             source: Arc::default(),
             total: self.total.clone(),
         }
+    }
+
+    /// Restricts [`AlertSink::emit_metric`] to the series in `watched`, which
+    /// the engine keeps current as rules change.
+    pub fn with_watched_series(mut self, watched: watch::Receiver<Arc<HashSet<String>>>) -> Self {
+        self.watched = Some(watched);
+        self
+    }
+
+    /// Queues one metric sample unless no enabled rule uses `series`.
+    /// `true` if the sample was queued.
+    pub fn emit_metric(&self, series: String, value: f64, ts_unix_ms: i64) -> bool {
+        let wanted = self
+            .watched
+            .as_ref()
+            .is_none_or(|watched| watched.borrow().contains(&series));
+        wanted
+            && self.emit(AlertInput::Metric {
+                series,
+                value,
+                ts_unix_ms,
+            })
     }
 
     /// `true` if the input was queued.
@@ -434,6 +461,21 @@ mod tests {
         assert_eq!(sink.take_interval_dropped_total(), 1);
         assert_eq!(sink.take_interval_dropped_total(), 0);
         assert_eq!(sink.dropped(), 1);
+    }
+
+    #[tokio::test]
+    async fn metrics_are_skipped_for_unwatched_series() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let (set, watched) = watch::channel(Arc::new(HashSet::new()));
+        let sink = AlertSink::new(tx).with_watched_series(watched).for_source();
+        assert!(!sink.emit_metric("a".into(), 1.0, 0));
+        assert!(rx.try_recv().is_err());
+        set.send_replace(Arc::new(HashSet::from(["a".to_string()])));
+        assert!(sink.emit_metric("a".into(), 1.0, 0));
+        assert!(!sink.emit_metric("b".into(), 1.0, 0));
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(sink.dropped(), 0);
     }
 
     #[tokio::test]

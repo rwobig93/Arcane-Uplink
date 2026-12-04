@@ -27,10 +27,12 @@
 //! [`crate::alerts::lifecycle::LifecycleManager`]'s dedup logic: only paired
 //! transitions block further fires while "open" (see its module docs).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use parking_lot::RwLock;
 use regex::{Regex, RegexBuilder};
+use tokio::sync::watch;
 use uplink_collectors::reachability::common::incident_summary_named;
 
 use crate::alerts::wording::Wording;
@@ -151,18 +153,40 @@ pub struct AlertEngine {
     /// sample). In memory only; an edit that changes the series drops the
     /// entry so a stale match never vouches for a new reading name.
     last_matched: RwLock<HashMap<String, (String, UnixMs)>>,
+    /// Series an enabled metric rule reads; producers skip the rest.
+    watched: watch::Sender<Arc<HashSet<String>>>,
+}
+
+fn watched_series_of(rules: &[Rule]) -> Arc<HashSet<String>> {
+    Arc::new(
+        rules
+            .iter()
+            .filter(|rule| rule.enabled)
+            .filter_map(|rule| match &rule.kind {
+                RuleKind::MetricThreshold { series, .. } => Some(series.clone()),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 impl AlertEngine {
     pub fn new(rules: Vec<Rule>) -> Self {
         let exclusions = compile_exclusions(&rules);
+        let watched = watch::channel(watched_series_of(&rules)).0;
         Self {
+            watched,
             rules: RwLock::new(rules),
             threshold_state: RwLock::new(HashMap::new()),
             bandwidth_state: RwLock::new(HashMap::new()),
             exclusions: RwLock::new(exclusions),
             last_matched: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Receiver of the series that an enabled metric rule reads.
+    pub fn watched_series(&self) -> watch::Receiver<Arc<HashSet<String>>> {
+        self.watched.subscribe()
     }
 
     /// For every metric rule (enabled or not), when a sample of its series
@@ -203,6 +227,7 @@ impl AlertEngine {
                     && matches!(&rule.kind, RuleKind::MetricThreshold { series: wanted, .. } if wanted == series)
             })
         });
+        self.watched.send_replace(watched_series_of(&rules));
         *self.rules.write() = rules;
     }
 
@@ -682,6 +707,30 @@ mod tests {
             channels: vec!["desktop".into()],
             cooldown_secs: 300,
         }
+    }
+
+    #[test]
+    fn watched_series_follow_enabled_metric_rules() {
+        let engine = AlertEngine::new(Vec::new());
+        let watched = engine.watched_series();
+        assert!(watched.borrow().is_empty(), "no rules, no series");
+
+        engine.set_rules(vec![threshold_rule()]);
+        assert!(watched.borrow().contains("resources.cpu.total_pct"));
+
+        let mut disabled = threshold_rule();
+        disabled.enabled = false;
+        engine.set_rules(vec![disabled]);
+        assert!(
+            watched.borrow().is_empty(),
+            "a disabled rule watches nothing"
+        );
+
+        engine.set_rules(vec![network_rule(vec![])]);
+        assert!(
+            watched.borrow().is_empty(),
+            "only metric rules watch series"
+        );
     }
 
     fn metric(value: f64, ts: i64) -> AlertInput {

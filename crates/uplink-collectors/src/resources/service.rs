@@ -184,11 +184,8 @@ impl ResourceRuntime {
 
         let samples = metric_samples(&snapshot);
         for sample in &samples {
-            self.alerts.emit(AlertInput::Metric {
-                series: sample.key.series_name(),
-                value: sample.value,
-                ts_unix_ms: sample.ts_unix_ms,
-            });
+            self.alerts
+                .emit_metric(sample.key.series_name(), sample.value, sample.ts_unix_ms);
         }
         // A sampler that reads the OS fine but whose samples never reach the
         // store leaves every history view permanently empty, which is exactly

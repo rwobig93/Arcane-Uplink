@@ -124,6 +124,13 @@ impl<P: AlertsPersistence + ActionsAudit> AlertsPillar<P> {
         self.engine.rules()
     }
 
+    /// Metric series that an enabled rule uses, kept current as rules change.
+    pub fn watched_series(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Arc<std::collections::HashSet<String>>> {
+        self.engine.watched_series()
+    }
+
     pub fn rule_activity(&self) -> Vec<uplink_proto::alerts::RuleActivity> {
         self.engine.rule_activity()
     }
