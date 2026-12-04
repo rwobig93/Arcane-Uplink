@@ -19,6 +19,28 @@ pub enum ButtonKind {
     Text,
 }
 
+/// Named alphas shared by card, inset, tinted and row chrome.
+pub mod alpha {
+    /// Inset blocks: the base colour laid over a card.
+    pub const INSET_FILL: f32 = 0.55;
+    /// Inset border strength relative to the palette border.
+    pub const INSET_BORDER: f32 = 0.5;
+    /// Tinted block fill.
+    pub const TINT_FILL: f32 = 0.1;
+    /// Tinted block border.
+    pub const TINT_BORDER: f32 = 0.45;
+    /// Row fill while hovered.
+    pub const ROW_HOVER: f32 = 0.08;
+    /// Row fill while selected.
+    pub const ROW_SELECTED: f32 = 0.14;
+    /// Row fill while pressed.
+    pub const ROW_PRESSED: f32 = 0.2;
+    /// Row border while selected.
+    pub const ROW_SELECTED_BORDER: f32 = 0.6;
+    /// Row border while hovered.
+    pub const ROW_HOVER_BORDER: f32 = 0.3;
+}
+
 fn border(color: Color, width: f32, radius: f32) -> Border {
     Border {
         color,
@@ -57,6 +79,88 @@ impl Palette {
             border: border(self.border, 1.0, 10.0),
             shadow: glow(self.glow, 0.14),
             snap: false,
+        }
+    }
+
+    /// Raised card: the standard page block.
+    pub fn card(self) -> impl Fn(&Theme) -> container::Style {
+        move |_| container::Style {
+            text_color: Some(self.text),
+            background: Some(Background::Color(self.raised)),
+            border: border(self.border, 1.0, 10.0),
+            shadow: glow(self.glow, 0.14),
+            snap: false,
+        }
+    }
+
+    /// Recessed block nested inside a card.
+    pub fn inset(self) -> impl Fn(&Theme) -> container::Style {
+        move |_| container::Style {
+            text_color: Some(self.text),
+            background: Some(Background::Color(with_alpha(self.base, alpha::INSET_FILL))),
+            border: border(
+                with_alpha(self.border, self.border.a * alpha::INSET_BORDER),
+                1.0,
+                8.0,
+            ),
+            shadow: Shadow::default(),
+            snap: false,
+        }
+    }
+
+    /// Block washed in `color` (status banners, callouts).
+    pub fn tinted(self, color: Color) -> impl Fn(&Theme) -> container::Style {
+        move |_| container::Style {
+            text_color: Some(self.text),
+            background: Some(Background::Color(with_alpha(color, alpha::TINT_FILL))),
+            border: border(with_alpha(color, alpha::TINT_BORDER), 1.0, 8.0),
+            shadow: Shadow::default(),
+            snap: false,
+        }
+    }
+
+    /// Full-width list row or tile button; `selected` marks the current choice.
+    pub fn row_button(self, selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+        move |_, status| {
+            let (fill, edge) = match status {
+                button::Status::Pressed => (alpha::ROW_PRESSED, alpha::ROW_SELECTED_BORDER),
+                button::Status::Hovered if selected => {
+                    (alpha::ROW_SELECTED, alpha::ROW_SELECTED_BORDER)
+                }
+                button::Status::Hovered => (alpha::ROW_HOVER, alpha::ROW_HOVER_BORDER),
+                _ if selected => (alpha::ROW_SELECTED, alpha::ROW_SELECTED_BORDER),
+                _ => (0.0, 0.0),
+            };
+            let disabled = status == button::Status::Disabled;
+            button::Style {
+                background: Some(Background::Color(with_alpha(self.accent, fill))),
+                text_color: if disabled {
+                    with_alpha(self.text, 0.4)
+                } else {
+                    self.text
+                },
+                border: border(with_alpha(self.accent, edge), 1.0, 8.0),
+                shadow: Shadow::default(),
+                snap: false,
+            }
+        }
+    }
+
+    /// Borderless secondary-text button that lights up on hover (modal close, disclosure header).
+    pub fn text_hover_button(self) -> impl Fn(&Theme, button::Status) -> button::Style {
+        move |_, status| {
+            let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: None,
+                text_color: match status {
+                    _ if lit => self.text,
+                    button::Status::Disabled => with_alpha(self.text_secondary, 0.4),
+                    _ => self.text_secondary,
+                },
+                border: Border::default(),
+                shadow: Shadow::default(),
+                snap: false,
+            }
         }
     }
 
@@ -435,6 +539,43 @@ mod tests {
             seen += 1;
         }
         assert!(seen >= 6);
+    }
+
+    fn bg(style: &container::Style) -> Color {
+        match style.background {
+            Some(Background::Color(c)) => c,
+            _ => panic!("no colour background"),
+        }
+    }
+
+    #[test]
+    fn card_and_inset_derive_from_raised_and_base() {
+        let p = Palette::default();
+        assert_eq!(bg(&p.card()(&Theme::Dark)), p.raised);
+        let inset = bg(&p.inset()(&Theme::Dark));
+        assert_eq!(inset, with_alpha(p.base, alpha::INSET_FILL));
+        let tint = bg(&p.tinted(p.danger)(&Theme::Dark));
+        assert_eq!(tint, with_alpha(p.danger, alpha::TINT_FILL));
+    }
+
+    #[test]
+    fn row_button_states_differ() {
+        let p = Palette::default();
+        let t = Theme::Dark;
+        let idle = p.row_button(false)(&t, button::Status::Active);
+        let hover = p.row_button(false)(&t, button::Status::Hovered);
+        let sel = p.row_button(true)(&t, button::Status::Active);
+        assert_ne!(idle.background, sel.background);
+        assert_ne!(idle.background, hover.background);
+        assert_ne!(idle.border.color, sel.border.color);
+    }
+
+    #[test]
+    fn text_hover_button_lights_on_hover() {
+        let p = Palette::default();
+        let idle = p.text_hover_button()(&Theme::Dark, button::Status::Active);
+        let hover = p.text_hover_button()(&Theme::Dark, button::Status::Hovered);
+        assert_ne!(idle.text_color, hover.text_color);
     }
 
     #[test]
