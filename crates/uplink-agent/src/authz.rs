@@ -308,11 +308,14 @@ impl ConsentPolicy {
     /// Refines events `SetSettings` against the settings stored now. The
     /// LocalSystem watcher opens every `extra_paths` entry with its own token,
     /// so choosing paths decides what SYSTEM reads (and, for a network path,
-    /// whom it authenticates to); `ignore_paths`, turning a kind off and
-    /// lowering a kind's criticality all hide what the log is meant to show.
-    /// Each of those is [`ConsentClass::Privileged`]. Turning kinds on,
-    /// raising criticality and the throughput threshold only make the log
-    /// louder, so they keep the table's class.
+    /// whom it authenticates to), and `ignore_paths` hides changes to files it
+    /// watches; turning System file changed off or lowering its criticality
+    /// hides the same tampering signal. Each of those is
+    /// [`ConsentClass::Privileged`]. Every other kind's switch and
+    /// criticality, and the throughput thresholds, are agent-local display
+    /// and routing settings that never change what SYSTEM reads or contacts,
+    /// so they keep the table's class whichever way they move; the audit line
+    /// in `EventsService` still records each kind turned off or lowered.
     pub fn event_settings_class(
         current: &uplink_proto::events::EventSettings,
         requested: &uplink_proto::events::EventSettings,
@@ -324,15 +327,26 @@ impl ConsentPolicy {
 
     /// [`Self::event_settings_class`] for an already computed change.
     pub fn event_change_class(change: &crate::events::service::SettingsChange) -> ConsentClass {
-        let hides_or_widens = change.extra_paths.is_some()
-            || change.ignore_paths.is_some()
-            || !change.disabled.is_empty()
-            || !change.lowered.is_empty();
-        if hides_or_widens {
+        if Self::changes_watch_paths(change) || Self::silences_system_files(change) {
             ConsentClass::Privileged
         } else {
             Self::class_for(uplink_proto::events::PILLAR, "SetSettings")
         }
+    }
+
+    fn changes_watch_paths(change: &crate::events::service::SettingsChange) -> bool {
+        change.extra_paths.is_some() || change.ignore_paths.is_some()
+    }
+
+    /// Whether `change` turns System file changed off or lowers its
+    /// criticality.
+    fn silences_system_files(change: &crate::events::service::SettingsChange) -> bool {
+        use uplink_proto::events::EventKind;
+        change.disabled.contains(&EventKind::SystemFileChanged)
+            || change
+                .lowered
+                .iter()
+                .any(|(kind, _, _)| *kind == EventKind::SystemFileChanged)
     }
 }
 
@@ -512,7 +526,32 @@ impl ConsentGate {
             },
         }
     }
+
+    /// [`Self::check`] for an events `SetSettings` change classified by
+    /// [`ConsentPolicy::event_change_class`]. When silencing System file
+    /// changed is the only reason it needs elevation, the refusal names that
+    /// kind instead of the generic machine-wide wording.
+    pub fn check_event_change(
+        peer: &PeerCredentials,
+        change: &crate::events::service::SettingsChange,
+    ) -> AuthzDecision {
+        match Self::check(peer, ConsentPolicy::event_change_class(change)) {
+            AuthzDecision::Deny { .. }
+                if !ConsentPolicy::changes_watch_paths(change)
+                    && ConsentPolicy::silences_system_files(change) =>
+            {
+                AuthzDecision::deny(NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES)
+            }
+            decision => decision,
+        }
+    }
 }
+
+/// Refusal for turning System file changed off or lowering its criticality
+/// without an elevated token.
+pub const NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES: &str =
+    "turning off System file changed or lowering its criticality hides changes to watched \
+     system files and requires an elevated administrator token";
 
 /// polkit action guarding a tier when the command's class is not known: the
 /// strictest action for that tier.
@@ -1213,11 +1252,12 @@ mod tests {
         );
     }
 
-    /// Paths, ignores, turning a kind off and lowering criticality need
-    /// elevation on Windows; turning kinds on, raising criticality and the
-    /// per-direction throughput thresholds do not.
+    /// Paths, ignores, and turning System file changed off or lowering it
+    /// need elevation on Windows; every other kind's switch and criticality,
+    /// raising or re-enabling System file changed and the per-direction
+    /// throughput thresholds do not.
     #[test]
-    fn event_settings_class_follows_what_the_change_hides_or_widens() {
+    fn event_settings_class_guards_paths_and_the_system_file_signal() {
         use uplink_proto::events::{Criticality, EventKind, EventSettings, KindSetting};
 
         type Case<'a> = (&'a str, &'a dyn Fn(&mut EventSettings));
@@ -1234,15 +1274,43 @@ mod tests {
             ("ignore path added", &|s| {
                 s.system_files.ignore_paths.push(r"C:\Data".into())
             }),
+            ("system files turned off", &|s| {
+                s.kinds.insert(
+                    EventKind::SystemFileChanged,
+                    KindSetting::new(false, Criticality::Notify),
+                );
+            }),
+            ("system files lowered to Log", &|s| {
+                s.kinds.insert(
+                    EventKind::SystemFileChanged,
+                    KindSetting::new(true, Criticality::Log),
+                );
+            }),
+            (
+                "system files notification taken away (Notify to Event)",
+                &|s| {
+                    s.kinds.insert(
+                        EventKind::SystemFileChanged,
+                        KindSetting::new(true, Criticality::Event),
+                    );
+                },
+            ),
+        ];
+        for (name, edit) in privileged {
+            assert_eq!(class(edit), ConsentClass::Privileged, "{name}");
+        }
+
+        let local: [Case; 11] = [
+            ("nothing changed", &|_| {}),
             ("kind turned off", &|s| {
                 s.kinds.insert(
                     EventKind::InstallAdded,
                     KindSetting::new(false, Criticality::Notify),
                 );
             }),
-            ("criticality lowered", &|s| {
+            ("criticality lowered to Log", &|s| {
                 s.kinds.insert(
-                    EventKind::SystemFileChanged,
+                    EventKind::InstallAdded,
                     KindSetting::new(true, Criticality::Log),
                 );
             }),
@@ -1252,16 +1320,15 @@ mod tests {
                     KindSetting::new(true, Criticality::Event),
                 );
             }),
-        ];
-        for (name, edit) in privileged {
-            assert_eq!(class(edit), ConsentClass::Privileged, "{name}");
-        }
-
-        let local: [Case; 7] = [
-            ("nothing changed", &|_| {}),
             ("criticality raised", &|s| {
                 s.kinds.insert(
                     EventKind::InstallAdded,
+                    KindSetting::new(true, Criticality::Alert),
+                );
+            }),
+            ("system files raised", &|s| {
+                s.kinds.insert(
+                    EventKind::SystemFileChanged,
                     KindSetting::new(true, Criticality::Alert),
                 );
             }),
@@ -1286,43 +1353,59 @@ mod tests {
             assert_eq!(class(edit), ConsentClass::LocalSetting, "{name}");
         }
 
-        // Turning a kind back on from an off state is unelevated, and taking a
-        // path away still needs elevation (it changes what SYSTEM watches).
+        // Turning a kind back on from an off state is unelevated, System file
+        // changed included, and taking a path or an ignore away still needs
+        // elevation (it changes what SYSTEM watches or reports).
         let mut off = EventSettings::default();
-        off.kinds.insert(
-            EventKind::InstallAdded,
-            KindSetting::new(false, Criticality::Notify),
-        );
+        for kind in [EventKind::InstallAdded, EventKind::SystemFileChanged] {
+            off.kinds
+                .insert(kind, KindSetting::new(false, Criticality::Notify));
+        }
         off.system_files.extra_paths.push(r"C:\Data".into());
-        let mut back_on = off.clone();
-        back_on.kinds.insert(
-            EventKind::InstallAdded,
-            KindSetting::new(true, Criticality::Notify),
-        );
-        assert_eq!(
-            ConsentPolicy::event_settings_class(&off, &back_on),
-            ConsentClass::LocalSetting
-        );
+        off.system_files.ignore_paths.push(r"C:\Data\cache".into());
+        for kind in [EventKind::InstallAdded, EventKind::SystemFileChanged] {
+            let mut back_on = off.clone();
+            back_on
+                .kinds
+                .insert(kind.clone(), KindSetting::new(true, Criticality::Notify));
+            assert_eq!(
+                ConsentPolicy::event_settings_class(&off, &back_on),
+                ConsentClass::LocalSetting,
+                "{kind:?} turned back on"
+            );
+        }
         let mut path_removed = off.clone();
         path_removed.system_files.extra_paths.clear();
         assert_eq!(
             ConsentPolicy::event_settings_class(&off, &path_removed),
             ConsentClass::Privileged
         );
-
-        // A kind missing from the request falls back to its default, so
-        // dropping a raised kind from the map is a lowering.
-        let mut raised = EventSettings::default();
-        raised.kinds.insert(
-            EventKind::InstallAdded,
-            KindSetting::new(true, Criticality::Alert),
-        );
-        let mut dropped = raised.clone();
-        dropped.kinds.remove(&EventKind::InstallAdded);
+        let mut ignore_removed = off.clone();
+        ignore_removed.system_files.ignore_paths.clear();
         assert_eq!(
-            ConsentPolicy::event_settings_class(&raised, &dropped),
+            ConsentPolicy::event_settings_class(&off, &ignore_removed),
             ConsentClass::Privileged
         );
+
+        // A kind missing from the request falls back to its default, so
+        // dropping a raised kind from the map is a lowering: local for an
+        // ordinary kind, elevated for System file changed.
+        for (kind, expected) in [
+            (EventKind::InstallAdded, ConsentClass::LocalSetting),
+            (EventKind::SystemFileChanged, ConsentClass::Privileged),
+        ] {
+            let mut raised = EventSettings::default();
+            raised
+                .kinds
+                .insert(kind.clone(), KindSetting::new(true, Criticality::Alert));
+            let mut dropped = raised.clone();
+            dropped.kinds.remove(&kind);
+            assert_eq!(
+                ConsentPolicy::event_settings_class(&raised, &dropped),
+                expected,
+                "{kind:?} dropped from the map"
+            );
+        }
 
         let standard = windows_peer(false, false, true);
         let elevated = windows_peer(false, true, true);
@@ -1332,6 +1415,58 @@ mod tests {
             ConsentGate::check(&unix_peer(1000, 1000), ConsentClass::Privileged).is_allowed(),
             "Linux applies its polkit gate in the dispatcher"
         );
+    }
+
+    /// The refusal names System file changed when silencing it is the only
+    /// reason, so the caller can tell the user why; a path change keeps the
+    /// generic wording.
+    #[test]
+    fn an_event_change_refusal_names_system_files_only_when_they_are_the_reason() {
+        use crate::events::service::SettingsChange;
+        use uplink_proto::events::{Criticality, EventKind, EventSettings, KindSetting};
+
+        let current = EventSettings::default();
+        let mut silenced = current.clone();
+        silenced.kinds.insert(
+            EventKind::SystemFileChanged,
+            KindSetting::new(false, Criticality::Notify),
+        );
+        let mut silenced_and_widened = silenced.clone();
+        silenced_and_widened
+            .system_files
+            .extra_paths
+            .push(r"C:\Data".into());
+        let mut ordinary_off = current.clone();
+        ordinary_off.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(false, Criticality::Notify),
+        );
+
+        let standard = windows_peer(false, false, true);
+        let elevated = windows_peer(false, true, true);
+        let reason = |requested: &EventSettings| match ConsentGate::check_event_change(
+            &standard,
+            &SettingsChange::between(&current, requested),
+        ) {
+            AuthzDecision::Deny { reason } => Some(reason),
+            AuthzDecision::Allow => None,
+        };
+
+        assert_eq!(
+            reason(&silenced).as_deref(),
+            Some(NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES)
+        );
+        assert!(NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES.contains("System file changed"));
+        let widened = reason(&silenced_and_widened).expect("a path change needs elevation");
+        assert_ne!(widened, NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES);
+        assert_eq!(reason(&ordinary_off), None);
+        for requested in [&silenced, &silenced_and_widened] {
+            assert!(ConsentGate::check_event_change(
+                &elevated,
+                &SettingsChange::between(&current, requested)
+            )
+            .is_allowed());
+        }
     }
 
     #[test]

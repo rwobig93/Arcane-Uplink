@@ -36,7 +36,8 @@ const SUBSCRIPTION_BUFFER: usize = 16;
 
 /// What a `SetSettings` request changes relative to the stored settings.
 /// Drives both the consent class ([`ConsentPolicy::event_change_class`]) and
-/// the audit line, so the log records exactly what the gate judged.
+/// the audit line, so the log records exactly what the gate judged, including
+/// kinds an unelevated caller turned off or lowered.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsChange {
     /// New entry count when `system_files.extra_paths` changed.
@@ -206,7 +207,7 @@ impl EventsService {
         let _guard = self.settings_lock.lock().await;
         let change = SettingsChange::between(&self.hub.settings(), &settings);
         let class = ConsentPolicy::event_change_class(&change);
-        if let Err(err) = Self::refuse(ConsentGate::check(&ctx.peer, class)) {
+        if let Err(err) = Self::refuse(ConsentGate::check_event_change(&ctx.peer, &change)) {
             tracing::warn!(%user, ?class, %change, "event settings change refused");
             return Err(err);
         }
@@ -688,40 +689,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unelevated_windows_user_cannot_widen_or_silence_the_log() {
+    async fn an_unelevated_windows_user_cannot_change_paths_or_silence_system_files() {
         let (fixture, service) = service().await;
         let standard = windows_peer("S-1-5-21-1-1001", false);
 
-        let mut disabled = EventSettings::default();
-        disabled.kinds.insert(
-            EventKind::InstallAdded,
-            KindSetting::new(false, Criticality::Notify),
-        );
-        let mut lowered = EventSettings::default();
-        lowered.kinds.insert(
-            EventKind::SystemFileChanged,
-            KindSetting::new(true, Criticality::Log),
-        );
-        let mut unnotified = EventSettings::default();
-        unnotified.kinds.insert(
-            EventKind::InstallAdded,
-            KindSetting::new(true, Criticality::Event),
-        );
+        let system_files = |setting: KindSetting| {
+            let mut settings = EventSettings::default();
+            settings.kinds.insert(EventKind::SystemFileChanged, setting);
+            settings
+        };
         let mut ignored = EventSettings::default();
         ignored.system_files.ignore_paths.push(native_path("Data"));
-        for settings in [
-            with_extra_path("Data"),
-            disabled,
-            lowered,
-            unnotified,
-            ignored,
-        ] {
+        for settings in [with_extra_path("Data"), ignored] {
             let err = configure(&service, &standard, ConfigureCommand::SetSettings(settings))
                 .await
                 .expect_err("needs elevation");
             assert_eq!(err.code, ErrorCode::PermissionDenied);
         }
+        for setting in [
+            KindSetting::new(false, Criticality::Notify),
+            KindSetting::new(true, Criticality::Event),
+            KindSetting::new(true, Criticality::Log),
+        ] {
+            let settings = system_files(setting);
+            let err = configure(&service, &standard, ConfigureCommand::SetSettings(settings))
+                .await
+                .expect_err("silencing system files needs elevation");
+            assert_eq!(err.code, ErrorCode::PermissionDenied);
+            assert!(
+                err.message.contains("System file changed"),
+                "{}",
+                err.message
+            );
+        }
         assert_eq!(fixture.hub.settings(), EventSettings::default());
+
+        let raised = system_files(KindSetting::new(true, Criticality::Alert));
+        configure(
+            &service,
+            &standard,
+            ConfigureCommand::SetSettings(raised.clone()),
+        )
+        .await
+        .expect("raising system files needs no elevation");
+        assert_eq!(fixture.hub.settings(), raised);
+        configure(
+            &service,
+            &standard,
+            ConfigureCommand::SetSettings(EventSettings::default()),
+        )
+        .await
+        .expect_err("lowering system files back to the default needs elevation");
+        assert_eq!(fixture.hub.settings(), raised);
 
         let elevated = windows_peer("S-1-5-21-1-1001", true);
         configure(
@@ -783,6 +802,47 @@ mod tests {
         )
         .await
         .expect("read state needs no elevation");
+    }
+
+    #[tokio::test]
+    async fn an_unelevated_windows_user_may_quieten_ordinary_kinds_and_is_audited() {
+        let (fixture, service) = service().await;
+        let captured = Captured::default();
+        let _guard = captured.install();
+        let standard = windows_peer("S-1-5-21-1-1002", false);
+        let mut quieter = EventSettings::default();
+        quieter.kinds.insert(
+            EventKind::InstallAdded,
+            KindSetting::new(false, Criticality::Notify),
+        );
+        quieter.kinds.insert(
+            EventKind::InstallUpdated,
+            KindSetting::new(true, Criticality::Log),
+        );
+        quieter.network_throughput.combined.threshold_mbps = 900;
+        configure(
+            &service,
+            &standard,
+            ConfigureCommand::SetSettings(quieter.clone()),
+        )
+        .await
+        .expect("turning off and lowering an ordinary kind need no elevation");
+        assert_eq!(fixture.hub.settings(), quieter);
+
+        let audit: Vec<String> = captured
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("event settings changed over ipc"))
+            .collect();
+        assert_eq!(audit.len(), 1, "{audit:?}");
+        let line = &audit[0];
+        assert!(line.contains("win:S-1-5-21-1-1002"), "{line}");
+        assert!(line.contains("LocalSetting"), "{line}");
+        assert!(line.contains("disabled [install_added]"), "{line}");
+        assert!(
+            line.contains("criticality lowered [install_updated Notify->Log]"),
+            "{line}"
+        );
     }
 
     /// Linux keeps its polkit gate at the `Configure` tier (checked by the
