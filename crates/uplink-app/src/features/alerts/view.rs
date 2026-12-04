@@ -1,9 +1,10 @@
 //! Rendering for the alerts screen.
 
 use iced::widget::{column, container, responsive, row, scrollable, space, text};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Padding};
 use uplink_proto::alerts::{AlertRecord, AlertState, ChannelView, Rule};
 
+use super::detail;
 use super::format::{
     filter_count_text, format_date_time, severity_label, severity_tone, state_label, UNKNOWN_VALUE,
 };
@@ -18,7 +19,8 @@ use crate::copy;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::checkbox;
 use crate::kit::empty_state::EmptyState;
-use crate::kit::form::{action_button, caption, card, cell, small_button};
+use crate::kit::focus_button::focus_button;
+use crate::kit::form::{action_button, caption, card, card_style, cell, small_button};
 use crate::kit::modal::{Modal, ModalSize};
 use crate::kit::search_field::SearchField;
 use crate::kit::snooze_dialog::SnoozeDialog;
@@ -39,6 +41,8 @@ const ALERT_TABLE_MIN_WIDTH: f32 = 1040.0;
 /// History has no selection column, so its table scrolls sideways at a smaller width.
 const HISTORY_TABLE_MIN_WIDTH: f32 = 1000.0;
 const SELECT_WIDTH: f32 = 32.0;
+/// Horizontal inset of a row's surface; two of them line the cells up under the header's 12.
+const ROW_INSET: f32 = 6.0;
 const NO_DATA_LABEL: &str = "No data yet";
 const NO_DATA_HELP: &str =
     "This rule's reading has not reported since the service started. Check the reading name.";
@@ -69,12 +73,16 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
 }
 
 fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Element<'a, Message> {
+    let page = match state.detail_model(now_unix_ms()) {
+        Some(model) => detail::view(page, &model, state.busy, p),
+        None => page,
+    };
     if let Some(draft) = &state.snooze_dialog {
         return SnoozeDialog::new(
             page,
             draft,
             &state.snooze_presets,
-            state.effective_selection().len(),
+            state.snooze_targets().len(),
             SNOOZE_MAX_DAYS,
             Message::SnoozeDraft,
             Message::ConfirmSnooze,
@@ -353,7 +361,7 @@ fn alert_row<'a>(
         None => UNKNOWN_VALUE.to_owned(),
     };
 
-    let mut cells: Vec<Element<'a, Message>> = vec![
+    let cells: Vec<Element<'a, Message>> = vec![
         cell(
             Length::Fixed(BADGE_WIDTH),
             badge(
@@ -389,6 +397,13 @@ fn alert_row<'a>(
                 .color(p.text_secondary),
         ),
     ];
+    // The checkbox is a sibling of the clickable surface so ticking never opens the dialog.
+    let open = focus_button(p, row(cells).spacing(10).align_y(Alignment::Center))
+        .width(Length::Fill)
+        .padding([4.0, ROW_INSET])
+        .style(p.row_button(false))
+        .on_press(Message::OpenDetail(record.id));
+    let mut line = row![].spacing(10).align_y(Alignment::Center);
     if mode.has_selection() {
         let selected = state.selected.contains(&record.id);
         let id = record.id;
@@ -397,9 +412,16 @@ fn alert_row<'a>(
         } else {
             checkbox::checkbox(&p, selected, move |on| Message::ToggleSelected(id, on))
         };
-        cells.insert(0, cell(Length::Fixed(SELECT_WIDTH), tick));
+        line = line.push(
+            container(cell(Length::Fixed(SELECT_WIDTH - ROW_INSET), tick))
+                .padding(Padding::ZERO.left(ROW_INSET)),
+        );
     }
-    card(p, row(cells).spacing(10).align_y(Alignment::Center))
+    container(line.push(open))
+        .padding([4.0, ROW_INSET])
+        .width(Length::Fill)
+        .style(card_style(p))
+        .into()
 }
 
 fn toolbar<'a>(p: Palette, label: &'static str, message: Message) -> Element<'a, Message> {

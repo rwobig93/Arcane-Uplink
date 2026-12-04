@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use uplink_proto::alerts::{AlertRecord, AlertState, Rule, Severity};
 
 use super::client::BulkOp;
+use super::rule_preview::spoken_duration;
 use crate::kit::badge::Tone;
 use crate::kit::last_updated::{format_absolute, now_ms};
 use crate::kit::search_field::matches;
@@ -100,6 +101,36 @@ pub fn filter_records<'a>(
 /// The "n of m" text beside the search field; absent while no query is active.
 pub fn filter_count_text(query: &str, shown: usize, total: usize) -> Option<String> {
     (!query.trim().is_empty()).then(|| format!("{shown} of {total}"))
+}
+
+/// The label for a context detail key; unknown keys are shown as they are.
+pub fn detail_label(key: &str) -> String {
+    let label = match key {
+        "value" => "Value",
+        "threshold" => "Threshold",
+        "target" => "Target",
+        "down_for_ms" => "Down for",
+        "rtt_ms" => "Round trip (ms)",
+        "threshold_ms" => "Threshold (ms)",
+        "loss_pct" => "Packet loss (%)",
+        "threshold_pct" => "Threshold (%)",
+        "hop_ttl" => "Hop",
+        "app" => "Application",
+        "observed_bps" => "Observed rate (bytes/s)",
+        "package" => "Package",
+        "version" => "Version",
+        "source" => "Source",
+        _ => return key.to_owned(),
+    };
+    label.to_owned()
+}
+
+/// The value of a context detail; durations are spoken, everything else is shown as recorded.
+pub fn detail_value(key: &str, value: &str) -> String {
+    match (key, value.trim().parse::<u64>()) {
+        ("down_for_ms", Ok(ms)) => spoken_duration(ms),
+        _ => value.to_owned(),
+    }
 }
 
 /// A snooze duration offered on an alert row.

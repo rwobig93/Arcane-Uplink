@@ -4,6 +4,7 @@
 pub mod channel_form;
 pub mod channel_kinds;
 pub mod client;
+mod detail;
 pub mod field_help;
 pub mod format;
 pub mod options;
@@ -25,6 +26,7 @@ use uplink_proto::alerts::{
 
 use self::channel_form::{ChannelEdit, ChannelForm};
 use self::client::{AlertsClient, BulkOp, BulkOutcome, Failure, StreamMessage};
+use self::detail::{DetailModel, DetailOrigin};
 use self::format::{bulk_summary, is_alert_snoozed, snooze_options};
 use self::options::{Lookups, PickOption};
 use self::quiet_hours::{QuietHoursEdit, QuietHoursForm};
@@ -79,6 +81,12 @@ pub struct State {
     /// A bulk run is in flight.
     busy: bool,
     snooze_dialog: Option<SnoozeDraft>,
+    /// The one alert the open snooze dialog applies to; `None` means the selection.
+    snooze_for: Option<i64>,
+    /// The alert open in the detail dialog and the list it was opened from.
+    detail: Option<(i64, DetailOrigin)>,
+    /// Set by a run started from the detail dialog, so the ticked rows survive it.
+    keep_selection: bool,
     snooze_presets: Vec<SnoozeOption>,
     /// One query shared by the Active and History lists.
     filter: String,
@@ -117,6 +125,12 @@ pub enum Message {
     SnoozeDraft(SnoozeMessage),
     ConfirmSnooze,
     CancelSnooze,
+    OpenDetail(i64),
+    CloseDetail,
+    DetailAcknowledge,
+    /// Opens the snooze dialog for the detail alert, or cancels its snooze when it has one.
+    DetailSnooze,
+    CopyDetail,
     /// A bulk run finished, with the alert list reloaded afterwards.
     BulkFinished {
         op: BulkOp,
@@ -176,6 +190,9 @@ impl State {
             selected: HashSet::new(),
             busy: false,
             snooze_dialog: None,
+            snooze_for: None,
+            detail: None,
+            keep_selection: false,
             snooze_presets: snooze_options(),
             filter: String::new(),
             rule_editor: None,
@@ -239,8 +256,55 @@ impl State {
         let until_unix_ms = draft
             .until_unix_ms(&self.snooze_presets, SNOOZE_MAX_DAYS, now)
             .ok()?;
-        let ids: Vec<i64> = self.effective_selection().iter().map(|r| r.id).collect();
+        let ids = self.snooze_targets();
         (!ids.is_empty()).then_some((BulkOp::Snooze { until_unix_ms }, ids))
+    }
+
+    /// The alerts the snooze dialog applies to.
+    fn snooze_targets(&self) -> Vec<i64> {
+        match self.snooze_for {
+            Some(id) => self
+                .active
+                .iter()
+                .filter(|record| record.id == id)
+                .map(|record| record.id)
+                .collect(),
+            None => self.effective_selection().iter().map(|r| r.id).collect(),
+        }
+    }
+
+    /// The record open in the detail dialog, looked up again in the list it came from.
+    fn detail_record(&self) -> Option<&AlertRecord> {
+        let (id, origin) = self.detail?;
+        let records = match origin {
+            DetailOrigin::Active => &self.active,
+            DetailOrigin::History => &self.history,
+        };
+        records.iter().find(|record| record.id == id)
+    }
+
+    fn detail_model(&self, now: i64) -> Option<DetailModel> {
+        let (_, origin) = self.detail?;
+        Some(match self.detail_record() {
+            Some(record) => DetailModel::from_record(record, origin, &self.rules, now),
+            None => DetailModel::unavailable(),
+        })
+    }
+
+    /// The detail alert's id while the dialog offers actions on it.
+    fn detail_actionable(&self) -> Option<i64> {
+        let (id, _) = self.detail?;
+        self.detail_model(now_unix_ms())?.actions.map(|_| id)
+    }
+
+    /// Runs `op` on the detail alert without disturbing the ticked rows.
+    fn start_detail_run(&mut self, op: BulkOp, id: i64) -> Task<Message> {
+        if self.busy {
+            return Task::none();
+        }
+        let task = self.start_bulk(op, vec![id]);
+        self.keep_selection = self.busy;
+        task
     }
 
     fn start_bulk(&mut self, op: BulkOp, ids: Vec<i64>) -> Task<Message> {
@@ -299,7 +363,9 @@ impl State {
         ctx: &mut AppCtx,
     ) {
         self.apply_loaded(reloaded, ctx);
-        self.selected.clear();
+        if !std::mem::take(&mut self.keep_selection) {
+            self.selected.clear();
+        }
         self.busy = false;
         let summary = bulk_summary(op, outcome.done, total);
         match outcome.failed.first() {
@@ -421,6 +487,7 @@ impl State {
                     return self.start_bulk(BulkOp::Unsnooze, ids);
                 }
                 if !ids.is_empty() {
+                    self.snooze_for = None;
                     self.snooze_dialog = Some(SnoozeDraft::default());
                 }
                 Task::none()
@@ -436,12 +503,65 @@ impl State {
                     return Task::none();
                 };
                 self.snooze_dialog = None;
+                let single = self.snooze_for.take().is_some();
+                if single {
+                    let id = ids[0];
+                    return self.start_detail_run(op, id);
+                }
                 self.start_bulk(op, ids)
             }
             Message::CancelSnooze => {
                 self.snooze_dialog = None;
+                self.snooze_for = None;
                 Task::none()
             }
+            Message::OpenDetail(id) => {
+                let origin = if self.alert_tabs.selected() == 0 {
+                    DetailOrigin::Active
+                } else {
+                    DetailOrigin::History
+                };
+                let records = match origin {
+                    DetailOrigin::Active => &self.active,
+                    DetailOrigin::History => &self.history,
+                };
+                if records.iter().any(|record| record.id == id) {
+                    self.detail = Some((id, origin));
+                }
+                Task::none()
+            }
+            Message::CloseDetail => {
+                self.detail = None;
+                Task::none()
+            }
+            Message::DetailAcknowledge => {
+                let unacknowledged = self
+                    .detail_record()
+                    .is_some_and(|record| record.acknowledged_at_unix_ms.is_none());
+                match self.detail_actionable() {
+                    Some(id) if unacknowledged => self.start_detail_run(BulkOp::Acknowledge, id),
+                    _ => Task::none(),
+                }
+            }
+            Message::DetailSnooze => {
+                let snoozed = self
+                    .detail_record()
+                    .is_some_and(|record| is_alert_snoozed(record, now_unix_ms()));
+                match self.detail_actionable() {
+                    Some(_) if self.busy => Task::none(),
+                    Some(id) if snoozed => self.start_detail_run(BulkOp::Unsnooze, id),
+                    Some(id) => {
+                        self.snooze_for = Some(id);
+                        self.snooze_dialog = Some(SnoozeDraft::default());
+                        Task::none()
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::CopyDetail => match self.detail_model(now_unix_ms()) {
+                Some(model) if model.available => iced::clipboard::write(model.copy_text()),
+                _ => Task::none(),
+            },
             Message::BulkFinished {
                 op,
                 total,
@@ -460,8 +580,10 @@ impl State {
                 let Some(rule) = self.rules.iter().find(|rule| rule.id == id) else {
                     return Task::none();
                 };
+                self.detail = None;
+                self.tabs.select(RULES_TAB, &ctx.clock);
                 self.rule_editor = Some(RuleEditor::edit(rule, &self.lookups));
-                self.reload_lookups()
+                Task::batch([self.reload_lookups(), self.reload_rule_activity()])
             }
             Message::DeleteRule(id) => {
                 Task::perform(self.client.clone().delete_rule(id), Message::RuleDeleted)
@@ -614,6 +736,7 @@ impl State {
         let escape = if self.rule_editor.is_some()
             || self.channel_form.is_some()
             || self.snooze_dialog.is_some()
+            || self.detail.is_some()
         {
             iced::event::listen_with(editor_key_pressed)
         } else {
@@ -839,12 +962,15 @@ impl State {
 
     fn close_editors(&mut self) {
         if self.snooze_dialog.take().is_some() {
+            self.snooze_for = None;
             return;
         }
         if self.rule_editor.as_ref().is_some_and(|e| !e.is_saving()) {
             self.rule_editor = None;
         } else if self.channel_form.as_ref().is_some_and(|f| !f.is_saving()) {
             self.channel_form = None;
+        } else if self.rule_editor.is_none() && self.channel_form.is_none() {
+            self.detail = None;
         }
     }
 }
@@ -1328,6 +1454,131 @@ mod tests {
         let toast = ctx.toasts.options().next().expect("toast");
         assert_eq!(toast.kind, crate::kit::toast::ToastOptions::error("").kind);
     }
+    fn load_both(state: &mut State, ctx: &mut AppCtx) {
+        let _ = state.update(
+            Message::AlertsLoaded(Ok((three_alerts(), vec![record(9, "Old alert")]))),
+            ctx,
+        );
+    }
+
+    #[test]
+    fn opening_a_row_records_the_list_it_came_from() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_both(&mut state, &mut ctx);
+        let _ = state.update(Message::OpenDetail(2), &mut ctx);
+        assert_eq!(state.detail, Some((2, DetailOrigin::Active)));
+        let _ = state.update(Message::CloseDetail, &mut ctx);
+        assert_eq!(state.detail, None);
+
+        let _ = state.update(Message::AlertTab(1), &mut ctx);
+        let _ = state.update(Message::OpenDetail(9), &mut ctx);
+        assert_eq!(state.detail, Some((9, DetailOrigin::History)));
+        assert!(state.detail_model(0).expect("model").actions.is_none());
+        let _ = state.update(Message::OpenDetail(2), &mut ctx);
+        assert_eq!(
+            state.detail,
+            Some((9, DetailOrigin::History)),
+            "not in History"
+        );
+    }
+
+    #[test]
+    fn ticking_a_row_does_not_open_the_dialog() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_both(&mut state, &mut ctx);
+        let _ = state.update(Message::ToggleSelected(2, true), &mut ctx);
+        assert_eq!(state.detail, None);
+        assert_eq!(selected_ids(&state), vec![2]);
+    }
+
+    #[test]
+    fn a_reload_that_drops_the_alert_keeps_the_dialog_in_its_unavailable_state() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_both(&mut state, &mut ctx);
+        let _ = state.update(Message::OpenDetail(2), &mut ctx);
+        load_active(&mut state, &mut ctx, vec![record(1, "Disk full")]);
+        assert_eq!(state.detail, Some((2, DetailOrigin::Active)));
+        assert!(!state.detail_model(0).expect("model").available);
+        assert_eq!(state.detail_actionable(), None);
+    }
+
+    #[test]
+    fn escape_closes_the_dialog_and_a_snooze_over_it_first() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_both(&mut state, &mut ctx);
+        let _ = state.update(Message::OpenDetail(2), &mut ctx);
+        let _ = state.update(Message::DetailSnooze, &mut ctx);
+        assert!(state.snooze_dialog.is_some());
+        assert_eq!(state.snooze_targets(), vec![2]);
+        let _ = state.update(Message::Escape, &mut ctx);
+        assert!(state.snooze_dialog.is_none() && state.snooze_for.is_none());
+        assert!(state.detail.is_some());
+        let _ = state.update(Message::Escape, &mut ctx);
+        assert_eq!(state.detail, None);
+    }
+
+    #[test]
+    fn dialog_actions_run_on_the_one_alert_and_keep_the_ticked_rows() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_both(&mut state, &mut ctx);
+        let _ = state.update(Message::ToggleSelected(1, true), &mut ctx);
+        let _ = state.update(Message::OpenDetail(2), &mut ctx);
+        let _ = state.update(Message::DetailAcknowledge, &mut ctx);
+        assert!(state.busy);
+        let outcome = BulkOutcome {
+            done: 1,
+            failed: Vec::new(),
+        };
+        let _ = state.update(
+            Message::BulkFinished {
+                op: BulkOp::Acknowledge,
+                total: 1,
+                outcome,
+                reloaded: Ok((three_alerts(), Vec::new())),
+            },
+            &mut ctx,
+        );
+        assert!(!state.busy);
+        assert_eq!(selected_ids(&state), vec![1]);
+        assert_eq!(state.detail, Some((2, DetailOrigin::Active)));
+    }
+
+    #[test]
+    fn a_history_dialog_cannot_acknowledge_or_snooze() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_both(&mut state, &mut ctx);
+        let _ = state.update(Message::AlertTab(1), &mut ctx);
+        let _ = state.update(Message::OpenDetail(9), &mut ctx);
+        let _ = state.update(Message::DetailAcknowledge, &mut ctx);
+        let _ = state.update(Message::DetailSnooze, &mut ctx);
+        assert!(!state.busy);
+        assert!(state.snooze_dialog.is_none());
+    }
+
+    #[test]
+    fn editing_the_rule_switches_to_the_rules_tab_and_closes_the_dialog() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_both(&mut state, &mut ctx);
+        let rule = Rule {
+            id: "r".into(),
+            name: "CPU".into(),
+            enabled: true,
+            severity: uplink_proto::alerts::Severity::Warning,
+            kind: uplink_proto::alerts::RuleKind::Reachability {
+                target_id: None,
+                kinds: vec![],
+            },
+            channels: vec![],
+            cooldown_secs: 0,
+        };
+        let _ = state.update(Message::RulesLoaded(Ok(vec![rule])), &mut ctx);
+        let _ = state.update(Message::OpenDetail(2), &mut ctx);
+        let _ = state.update(Message::EditRule("r".into()), &mut ctx);
+        assert_eq!(state.tabs.selected(), RULES_TAB);
+        assert_eq!(state.detail, None);
+        assert!(state.rule_editor.is_some());
+    }
+
     #[test]
     fn a_failed_rule_save_keeps_the_editor_with_its_error() {
         let (_runtime, mut ctx, mut state) = state();
