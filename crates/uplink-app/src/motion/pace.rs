@@ -5,12 +5,13 @@
 //! own window for the next redraw while its values move, and draws them at the redraw's time,
 //! so an easing widget costs one window's redraw per frame and nothing once it settles.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::widget::canvas::{Action, Event};
 use iced::window;
 
-use super::clock::MotionClock;
+use super::clock::{main_shown, MotionClock};
 use crate::platform::renderer::{Backend, RendererInfo};
 
 /// Widget easing on the software renderer, about 15 fps; every frame is a CPU raster.
@@ -22,11 +23,67 @@ const GPU_INTERVAL: Duration = Duration::from_millis(33);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FramePace {
     interval: Duration,
+    follows_main: bool,
+}
+
+/// Whether any window of the application has focus; unfocused charts stop scrolling.
+static APP_FOCUSED: AtomicBool = AtomicBool::new(true);
+/// Whether the effects tier is Off, which asks for a still interface.
+static EFFECTS_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Records whether any window of the application has focus.
+pub fn set_app_focused(focused: bool) {
+    APP_FOCUSED.store(focused, Ordering::Relaxed);
+}
+
+/// Records whether the effects tier is Off.
+pub fn set_effects_off(off: bool) {
+    EFFECTS_OFF.store(off, Ordering::Relaxed);
+}
+
+/// The conditions under which continuous motion that no data change drives may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollGate {
+    pub main_shown: bool,
+    pub focused: bool,
+    pub effects_off: bool,
+}
+
+impl ScrollGate {
+    pub fn current() -> Self {
+        Self {
+            main_shown: main_shown(),
+            focused: APP_FOCUSED.load(Ordering::Relaxed),
+            effects_off: EFFECTS_OFF.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Windows that follow the main window also need it shown and the app focused.
+    pub fn allows(self, reduced: bool, follows_main: bool) -> bool {
+        !reduced && !self.effects_off && (!follows_main || (self.main_shown && self.focused))
+    }
 }
 
 impl FramePace {
     pub fn new(interval: Duration) -> Self {
-        Self { interval }
+        Self {
+            interval,
+            follows_main: false,
+        }
+    }
+
+    /// The pace for continuous scrolling in main-window charts: 30 fps on wgpu, 15 fps on
+    /// tiny-skia. It pauses while the main window is hidden or the app is unfocused.
+    pub fn for_chart() -> Self {
+        Self {
+            follows_main: true,
+            ..Self::for_widgets()
+        }
+    }
+
+    /// Whether continuous motion may run under `gate`.
+    pub fn scroll_allowed(self, gate: ScrollGate, reduced: bool) -> bool {
+        gate.allows(reduced, self.follows_main)
     }
 
     /// The pace for desktop widget windows on the renderer this process runs.
@@ -100,6 +157,51 @@ mod tests {
         let gpu = FramePace::for_backend(Backend::Wgpu { low_power: false }).interval();
         assert!(software >= Duration::from_millis(66), "at most 15 fps");
         assert!(gpu < software);
+    }
+
+    #[test]
+    fn continuous_motion_stops_behind_every_gate() {
+        let open = ScrollGate {
+            main_shown: true,
+            focused: true,
+            effects_off: false,
+        };
+        assert!(open.allows(false, true));
+        assert!(!open.allows(true, true), "reduced motion");
+        assert!(!ScrollGate {
+            main_shown: false,
+            ..open
+        }
+        .allows(false, true));
+        assert!(!ScrollGate {
+            focused: false,
+            ..open
+        }
+        .allows(false, true));
+        assert!(!ScrollGate {
+            effects_off: true,
+            ..open
+        }
+        .allows(false, false));
+        let away = ScrollGate {
+            main_shown: false,
+            focused: false,
+            ..open
+        };
+        assert!(
+            away.allows(false, false),
+            "widget windows ignore the main window"
+        );
+    }
+
+    #[test]
+    fn only_chart_pace_follows_the_main_window() {
+        assert!(FramePace::for_chart().follows_main);
+        assert!(!FramePace::for_widgets().follows_main);
+        assert_eq!(
+            FramePace::for_chart().interval(),
+            FramePace::for_widgets().interval()
+        );
     }
 
     #[test]

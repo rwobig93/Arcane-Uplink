@@ -1,7 +1,7 @@
 //! Compact filled line over a sliding window of recent samples.
 
 use std::cell::Cell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iced::mouse::Cursor;
 use iced::widget::canvas::{self, Action, Event, Frame, Geometry, Path, Stroke};
@@ -11,7 +11,7 @@ use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme};
 use crate::kit::chart::{
     is_moving, EasedPoints, KeyedCache, NiceScale, CHART_DURATION, CHART_EASING,
 };
-use crate::motion::{Animate, Animated, FramePace, MotionClock, PacedFrame};
+use crate::motion::{Animate, Animated, FramePace, MotionClock, PacedFrame, ScrollGate};
 use crate::theme::color::with_alpha;
 
 /// Below this many pixels between samples a push moves the line by less than a pixel, so the
@@ -54,6 +54,10 @@ pub struct SparklineState {
     cache: KeyedCache<SparkKey>,
     /// Width of the last draw; zero until drawn.
     drawn_width: Cell<f32>,
+    /// Time between samples when the window scrolls continuously instead of sliding per push.
+    scroll: Option<Duration>,
+    /// When the last push began its scroll; `None` while dense or before the first push.
+    pushed_at: Option<Instant>,
 }
 
 impl SparklineState {
@@ -73,7 +77,18 @@ impl SparklineState {
             revision: 0,
             cache: KeyedCache::default(),
             drawn_width: Cell::new(0.0),
+            scroll: None,
+            pushed_at: None,
         }
+    }
+
+    /// Scrolls the window linearly across one `sample_interval` after each push, drawn by a
+    /// [`Sparkline::paced`] canvas on its own redraws. The scroll never counts as animating, so
+    /// it asks the app for no frames; without a paced canvas that may scroll, a push shows the
+    /// window already in place.
+    pub fn scrolling(mut self, sample_interval: Duration) -> Self {
+        self.scroll = Some(sample_interval).filter(|d| !d.is_zero());
+        self
     }
 
     /// Whether the last draw put samples under [`DENSE_SLOT_WIDTH`] apart.
@@ -109,6 +124,10 @@ impl SparklineState {
         self.rebuild(&shown, &goals, clock);
         if dense {
             self.slide.snap(1.0, clock.now());
+            self.pushed_at = None;
+        } else if self.scroll.is_some() {
+            self.slide.snap(1.0, clock.now());
+            self.pushed_at = Some(clock.now());
         } else {
             self.slide.snap(0.0, clock.now());
             self.slide.set(1.0, clock);
@@ -181,7 +200,27 @@ impl Sparkline<'_> {
         self
     }
 
-    fn paint(&self, frame: &mut Frame, clock: &MotionClock) {
+    /// The part of one sample step the continuous scroll still has to travel, from 1 right
+    /// after a push to 0 one sample interval later. Zero when not scrolling or gated off.
+    fn scroll_left(&self, clock: &MotionClock, gate: ScrollGate) -> f32 {
+        let state = self.state;
+        let (Some(pace), Some(interval), Some(at)) = (self.pace, state.scroll, state.pushed_at)
+        else {
+            return 0.0;
+        };
+        if !pace.scroll_allowed(gate, clock.reduced()) {
+            return 0.0;
+        }
+        let elapsed = clock.now().saturating_duration_since(at);
+        (1.0 - elapsed.as_secs_f32() / interval.as_secs_f32()).clamp(0.0, 1.0)
+    }
+
+    /// Whether the window needs another redraw: eased values move or the scroll is under way.
+    fn wants_redraw(&self, clock: &MotionClock, gate: ScrollGate) -> bool {
+        self.state.is_animating(clock) || self.scroll_left(clock, gate) > 0.0
+    }
+
+    fn paint(&self, frame: &mut Frame, clock: &MotionClock, scroll_left: f32) {
         let size = frame.size();
         let (w, h) = (size.width, size.height);
         let state = self.state;
@@ -193,7 +232,7 @@ impl Sparkline<'_> {
         let (lo, hi) = (state.lo.value(clock), state.hi.value(clock));
         let span = (hi - lo).max(f32::EPSILON);
         let dx = w / (state.capacity - 1) as f32;
-        let slide = state.slide.value(clock);
+        let slide = state.slide.value(clock) - scroll_left;
         let point = |i: usize, v: f32| {
             let x = w - (n - 1 - i) as f32 * dx + (1.0 - slide) * dx;
             let y = h - 2.0 - (v - lo) / span * (h - 4.0);
@@ -271,8 +310,9 @@ impl<M> canvas::Program<M> for Sparkline<'_> {
         _bounds: Rectangle,
         _cursor: Cursor,
     ) -> Option<Action<M>> {
+        let gate = ScrollGate::current();
         state.on_event(self.pace, event, &self.clock, |clock| {
-            self.state.is_animating(clock)
+            self.wants_redraw(clock, gate)
         })
     }
 
@@ -286,15 +326,15 @@ impl<M> canvas::Program<M> for Sparkline<'_> {
     ) -> Vec<Geometry> {
         let clock = state.clock(&self.clock);
         self.state.drawn_width.set(bounds.width);
+        let scroll_left = self.scroll_left(&clock, ScrollGate::current());
         let key = SparkKey {
             revision: self.state.revision,
-            moving: self.state.is_animating(&clock).then(|| clock.now()),
+            moving: (self.state.is_animating(&clock) || scroll_left > 0.0).then(|| clock.now()),
             color: self.color,
         };
-        vec![self
-            .state
-            .cache
-            .draw(renderer, bounds.size(), key, |f| self.paint(f, &clock))]
+        vec![self.state.cache.draw(renderer, bounds.size(), key, |f| {
+            self.paint(f, &clock, scroll_left)
+        })]
     }
 }
 
@@ -411,6 +451,125 @@ mod tests {
             None,
             "the main window keeps its own frames"
         );
+    }
+
+    const OPEN: ScrollGate = ScrollGate {
+        main_shown: true,
+        focused: true,
+        effects_off: false,
+    };
+
+    fn scrolling_state(t0: Instant) -> SparklineState {
+        let mut s = SparklineState::new(
+            4,
+            SparkRange::Fixed {
+                min: 0.0,
+                max: 100.0,
+            },
+        )
+        .scrolling(Duration::from_secs(1));
+        let c0 = MotionClock::new(t0, false);
+        s.push(Some(10.0), &c0);
+        s.push(Some(60.0), &c0);
+        s
+    }
+
+    fn at(t0: Instant, ms: u64) -> MotionClock {
+        MotionClock::new(t0 + Duration::from_millis(ms), false)
+    }
+
+    #[test]
+    fn the_scroll_after_a_push_is_linear_over_the_sample_interval() {
+        let t0 = Instant::now();
+        let s = scrolling_state(t0);
+        let spark = s
+            .view(&at(t0, 0), Color::WHITE)
+            .paced(Some(FramePace::for_chart()));
+        let left = |ms| spark.scroll_left(&at(t0, ms), OPEN);
+        assert_eq!(left(0), 1.0);
+        assert_eq!(left(250), 0.75);
+        assert_eq!(left(500), 0.5);
+        assert_eq!(left(1000), 0.0);
+        assert_eq!(left(5000), 0.0);
+    }
+
+    #[test]
+    fn the_scroll_never_counts_as_app_animation() {
+        let t0 = Instant::now();
+        let s = scrolling_state(t0);
+        let settled = at(t0, CHART_DURATION.as_duration().as_millis() as u64);
+        assert!(!s.is_animating(&settled), "scroll leaked into app frames");
+        let spark = s
+            .view(&at(t0, 0), Color::WHITE)
+            .paced(Some(FramePace::for_chart()));
+        assert!(
+            spark.wants_redraw(&settled, OPEN),
+            "the canvas still redraws"
+        );
+    }
+
+    #[test]
+    fn every_gate_stops_the_scroll_redraws() {
+        let t0 = Instant::now();
+        let s = scrolling_state(t0);
+        let mid = at(t0, 600);
+        let spark = s
+            .view(&at(t0, 0), Color::WHITE)
+            .paced(Some(FramePace::for_chart()));
+        assert!(spark.wants_redraw(&mid, OPEN));
+        for gate in [
+            ScrollGate {
+                main_shown: false,
+                ..OPEN
+            },
+            ScrollGate {
+                focused: false,
+                ..OPEN
+            },
+            ScrollGate {
+                effects_off: true,
+                ..OPEN
+            },
+        ] {
+            assert!(!spark.wants_redraw(&mid, gate), "{gate:?}");
+        }
+        let reduced = MotionClock::new(mid.now(), true);
+        assert!(!spark.wants_redraw(&reduced, OPEN));
+        let unpaced = s.view(&at(t0, 0), Color::WHITE);
+        assert!(!unpaced.wants_redraw(&mid, OPEN));
+    }
+
+    #[test]
+    fn dense_scrolling_lines_still_snap() {
+        let t0 = Instant::now();
+        let c0 = MotionClock::new(t0, false);
+        let mut s = SparklineState::new(
+            300,
+            SparkRange::Fixed {
+                min: 0.0,
+                max: 100.0,
+            },
+        )
+        .scrolling(Duration::from_secs(1));
+        s.push(Some(10.0), &c0);
+        s.drawn_width.set(40.0);
+        s.push(Some(80.0), &c0);
+        let spark = s
+            .view(&c0, Color::WHITE)
+            .paced(Some(FramePace::for_chart()));
+        assert_eq!(spark.scroll_left(&c0, OPEN), 0.0);
+        assert!(!spark.wants_redraw(&at(t0, 1), OPEN));
+    }
+
+    #[test]
+    fn the_new_point_keeps_its_eased_growth_while_scrolling() {
+        let t0 = Instant::now();
+        let s = scrolling_state(t0);
+        let shown = s.shown(&at(t0, 1));
+        assert!(shown[1].unwrap() > 10.0 && shown[1].unwrap() < 60.0);
+        assert!(s.is_animating(&at(t0, 100)));
+        let end = at(t0, CHART_DURATION.as_duration().as_millis() as u64);
+        assert_eq!(s.shown(&end), vec![Some(10.0), Some(60.0)]);
     }
 
     #[test]

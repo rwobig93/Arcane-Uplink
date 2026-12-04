@@ -99,6 +99,14 @@ fn focus_move_for_event(
         iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
             focus_move(&key, modifiers, status)
         }
+        iced::Event::Window(window::Event::Focused) => {
+            crate::motion::set_app_focused(true);
+            None
+        }
+        iced::Event::Window(window::Event::Unfocused) => {
+            crate::motion::set_app_focused(false);
+            None
+        }
         _ => None,
     }
 }
@@ -338,6 +346,9 @@ impl App {
         let animation_only = is_animation_tick(&message);
         let mut task = self.handle(message);
         crate::motion::set_main_shown(self.ctx.main_visible);
+        crate::motion::set_effects_off(
+            self.ctx.ui.effects_tier == crate::config::EffectsTier::Off,
+        );
         self.ctx.toasts.tick(&self.ctx.clock);
         task = Task::batch([task, self.drain_requests()]);
         let widget_windows = self

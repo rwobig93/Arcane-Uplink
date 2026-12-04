@@ -86,6 +86,11 @@ pub fn set_main_shown(shown: bool) {
     MAIN_SHOWN.store(shown, Ordering::Relaxed);
 }
 
+/// Whether the main window shows.
+pub fn main_shown() -> bool {
+    MAIN_SHOWN.load(Ordering::Relaxed)
+}
+
 fn frames_wanted(active: bool, main_shown: bool) -> bool {
     active && main_shown
 }

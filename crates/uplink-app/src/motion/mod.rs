@@ -16,7 +16,9 @@ mod reduced;
 mod tokens;
 
 pub use animated::{Animated, AnimatedColor, AnimatedVec};
-pub use clock::{frame_interval, frames, set_main_shown, Animate, MotionClock, MotionPreference};
-pub use pace::{FramePace, PacedFrame};
+pub use clock::{
+    frame_interval, frames, main_shown, set_main_shown, Animate, MotionClock, MotionPreference,
+};
+pub use pace::{set_app_focused, set_effects_off, FramePace, PacedFrame, ScrollGate};
 pub use reduced::system_prefers_reduced_motion;
 pub use tokens::{Easing, MotionDuration};
