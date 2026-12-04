@@ -35,11 +35,6 @@ pub fn kelvin_to_celsius(kelvin: f64) -> f64 {
     kelvin - KELVIN_OFFSET
 }
 
-/// `MSAcpi_ThermalZoneTemperature.CurrentTemperature` is tenths of Kelvin.
-pub fn deci_kelvin_to_celsius(deci_kelvin: f64) -> f64 {
-    kelvin_to_celsius(deci_kelvin / 10.0)
-}
-
 /// Whether a zone's recent readings (oldest first) are worth showing: the
 /// latest is finite and within range, enough samples exist, and the series
 /// is not constant.
@@ -146,8 +141,6 @@ mod tests {
     #[test]
     fn kelvin_and_deci_kelvin_convert_to_celsius() {
         assert!((kelvin_to_celsius(300.0) - 26.85).abs() < 1e-9);
-        assert!((deci_kelvin_to_celsius(3_000.0) - 26.85).abs() < 1e-9);
-        assert!((deci_kelvin_to_celsius(3_232.0) - 50.05).abs() < 1e-9);
     }
 
     #[test]

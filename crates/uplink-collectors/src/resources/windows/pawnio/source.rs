@@ -210,17 +210,6 @@ impl PawnIoTemperatureSource {
         self.backend.is_some()
     }
 
-    /// Test-only seam: a source fixed to `status` with no backend, so
-    /// callers can exercise capability-mapping logic without a real PawnIO
-    /// device or CPU-specific behaviour.
-    #[cfg(test)]
-    pub(crate) fn from_status(status: PawnIoStatus) -> Self {
-        Self {
-            backend: None,
-            status,
-        }
-    }
-
     /// Current CPU temperatures; empty when unavailable.
     pub fn sample(&mut self) -> Vec<TemperatureReading> {
         match &mut self.backend {
