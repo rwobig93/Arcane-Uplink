@@ -21,6 +21,7 @@
     RUNNER_GENERATE_ARTIFACTS_METADATA: "true"
   cache: []
   artifacts:
+    when: always
     paths:
       - dist/
     expire_in: 7 days

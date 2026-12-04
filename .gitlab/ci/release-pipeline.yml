@@ -142,7 +142,7 @@ release:sign:
   artifacts:
     paths:
       - dist/
-    expire_in: 90 days
+    expire_in: 14 days
 
 release:manifest:
   extends: [.linux, .release:job]
@@ -158,7 +158,7 @@ release:manifest:
   artifacts:
     paths:
       - dist/latest.json
-    expire_in: 90 days
+    expire_in: 14 days
 
 release:publish:
   extends: [.linux, .release:job]
@@ -177,7 +177,7 @@ release:publish:
   artifacts:
     paths:
       - release/
-    expire_in: 90 days
+    expire_in: 14 days
 
 release:create:
   extends: .release:job
