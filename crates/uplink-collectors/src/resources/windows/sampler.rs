@@ -1,8 +1,8 @@
 //! [`WindowsResourceSampler`]: sysinfo covers CPU/memory/disk/network/
 //! process/uptime; PDH plus DXGI (via [`super::gpu::GpuSource`]) cover the
 //! GPU, which sysinfo cannot see at all.
-//! CPU temperatures come from [`super::pawnio::PawnIoTemperatureSource`],
-//! probed once at construction; `System::load_average` is a Unix concept and
+//! CPU temperatures come from [`super::thermal_zone::ThermalZoneSource`]
+//! (ACPI thermal zones via PDH, no driver); `System::load_average` is a Unix concept and
 //! is always `None` on Windows (see [`ResourceCapabilities::load_average_available`]).
 
 use std::collections::HashMap;
@@ -20,11 +20,11 @@ use uplink_proto::resources::{
 
 use super::gpu::{GpuSource, PdhGpuSource};
 use super::net_link::IpHelperLinkSource;
-use super::pawnio::{PawnIoConfig, PawnIoTemperatureSource};
 use super::pdh::{
     logical_disk_instance, CpuFrequencySource, DiskBusySource, PdhCpuFrequencySource,
     PdhDiskBusySource,
 };
+use super::thermal_zone::{unavailable_reason, ThermalZoneSource};
 use crate::error::SourceError;
 use crate::resources::common::{CounterRates, LinkRefresher, ResourceSampler};
 use crate::service::{BuildError, PillarBuildContext};
@@ -41,7 +41,7 @@ pub struct WindowsResourceSampler {
     gpu: Option<Box<dyn GpuSource>>,
     cpu_freq: Option<Box<dyn CpuFrequencySource>>,
     disk_busy: Option<Box<dyn DiskBusySource>>,
-    temps: PawnIoTemperatureSource,
+    temps: Option<ThermalZoneSource>,
     /// Link speed + primary interface, re-read on a slow cadence.
     links: LinkRefresher,
     /// `%SystemDrive%` as a [`logical_disk_instance`] key, resolved once.
@@ -72,10 +72,9 @@ impl WindowsResourceSampler {
         let disk_busy = PdhDiskBusySource::open()
             .ok()
             .map(|source| Box::new(source) as Box<dyn DiskBusySource>);
-        // Probed once: PawnIO absence/unsupported-CPU is a capability flag,
-        // never a build failure, and re-probing every sample would be
-        // wasted device/registry IO on every tick.
-        let temps = PawnIoTemperatureSource::probe(&PawnIoConfig::default());
+        // Same reasoning: a missing thermal-zone counter set only costs the
+        // CPU temperature series.
+        let temps = ThermalZoneSource::open().ok();
         Ok(Self {
             system: System::new_with_specifics(refresh),
             disks: Disks::new(),
@@ -135,7 +134,10 @@ impl WindowsResourceSampler {
     }
 
     fn capabilities(&self) -> ResourceCapabilities {
-        let status = self.temps.status();
+        let temps_available = self
+            .temps
+            .as_ref()
+            .is_some_and(|temps| temps.temperatures_available());
         // `gpu_available` answers "does this machine have an adapter?", not
         // "did this tick read cleanly?". It is keyed on the remembered
         // adapter list, which survives a failed tick, so it stays truthful
@@ -153,10 +155,10 @@ impl WindowsResourceSampler {
             per_process_gpu_available: gpu_adapters,
             pressure_available: false,
             load_average_available: false,
-            temperatures_available: self.temps.temperatures_available(),
+            temperatures_available: temps_available,
             smart_available: false,
-            cpu_temps_requires: (!self.temps.temperatures_available()).then(|| status.reason()),
-            cpu_temps_action_url: status.action_url().map(str::to_string),
+            cpu_temps_requires: unavailable_reason(temps_available),
+            cpu_temps_action_url: None,
         }
     }
 }
@@ -293,8 +295,12 @@ impl ResourceSampler for WindowsResourceSampler {
             None => (Vec::new(), HashMap::new()),
         };
 
-        // Empty when PawnIO/the CPU is unsupported; never an error.
-        let temperatures = self.temps.sample();
+        // Empty when the firmware exposes no usable thermal zone; never an error.
+        let temperatures = self
+            .temps
+            .as_mut()
+            .map(ThermalZoneSource::sample)
+            .unwrap_or_default();
         let capabilities = self.capabilities();
 
         let processes = if gather_processes {
@@ -426,15 +432,9 @@ mod tests {
     use uplink_proto::resources::{EffectiveLinkSpeed, GpuStats, LinkSpeedSource};
 
     use super::super::gpu::ProcessGpuUsage;
-    use super::super::pawnio::{PawnIoStatus, PAWNIO_INSTALLER_URL};
     use super::*;
     use crate::resources::common::{LinkTable, LinkTableSource};
 
-    /// Regression seam for the sampler <-> PawnIO wiring: if `capabilities`
-    /// stops deriving `temperatures_available`/`cpu_temps_requires`/
-    /// `cpu_temps_action_url` from `PawnIoTemperatureSource::status`, this
-    /// fails instead of a real machine silently losing the "requires
-    /// PawnIO" CTA.
     fn sampler() -> WindowsResourceSampler {
         sampler_with_gpu(None)
     }
@@ -461,7 +461,7 @@ mod tests {
             gpu,
             cpu_freq,
             disk_busy,
-            temps: PawnIoTemperatureSource::from_status(PawnIoStatus::NotInstalled),
+            temps: None,
             links: LinkRefresher::new(Box::new(FakeLinkSource(LinkTable::default()))),
             system_drive: system_drive(),
         }
@@ -1024,19 +1024,14 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_report_pawnio_absent_reason_and_action_url() {
-        let sampler = sampler();
-
-        let caps = sampler.capabilities();
+    fn capabilities_report_no_usable_thermal_zone_without_an_action_url() {
+        let caps = sampler().capabilities();
 
         assert!(!caps.temperatures_available);
         assert_eq!(
-            caps.cpu_temps_requires,
-            Some(PawnIoStatus::NotInstalled.reason())
+            caps.cpu_temps_requires.as_deref(),
+            Some("No usable thermal zone reported by this PC's firmware")
         );
-        assert_eq!(
-            caps.cpu_temps_action_url,
-            Some(PAWNIO_INSTALLER_URL.to_string())
-        );
+        assert_eq!(caps.cpu_temps_action_url, None);
     }
 }

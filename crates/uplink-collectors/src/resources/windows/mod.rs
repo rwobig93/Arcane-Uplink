@@ -4,7 +4,7 @@
 //! `\GPU Process Memory(*)`, expanding wildcard instances and parsing
 //! `pid_<PID>` out of them without ever calling into WMI on the poll loop.
 //! `nvml` adds optional NVIDIA detail (name/temperature/total memory) when
-//! `nvml.dll` is present. CPU temperatures come from `pawnio`.
+//! `nvml.dll` is present. CPU temperatures come from `thermal_zone`.
 //! `net_link` reads link speed and the primary (default route) interface
 //! through IP Helper on a slow cadence.
 
@@ -15,5 +15,6 @@ mod nvml;
 pub mod pawnio;
 mod pdh;
 mod sampler;
+mod thermal_zone;
 
 pub use sampler::WindowsResourceSampler;
