@@ -45,7 +45,7 @@ impl GroupId {
             Self::Network => "Network",
             Self::Gpu => "GPU",
             Self::Pressure => "Waiting",
-            Self::Sensors => "Sensors",
+            Self::Sensors => "Temperatures",
         }
     }
 
@@ -101,6 +101,37 @@ pub const fn is_network_rate_metric(metric: ResourceMetric) -> bool {
     matches!(metric, ResourceMetric::NetRxBps | ResourceMetric::NetTxBps)
 }
 
+/// Shown in the temperatures section when no sensor series exist.
+pub const NO_TEMPERATURE_SENSORS_NOTE: &str = "No temperature sensors are reported on this PC. \
+On Windows, temperatures come from the ACPI thermal zones, which many PCs do not expose.";
+
+/// Orders series by metric (first appearance) and then by instance, comparing instances as
+/// numbers when they parse as such so `core (2)` precedes `core (29)`. Non-numeric instances
+/// keep their incoming order and follow the numeric ones.
+fn sort_naturally(mut members: Vec<SeriesDescriptor>) -> Vec<SeriesDescriptor> {
+    let mut metric_order: Vec<ResourceMetric> = Vec::new();
+    for d in &members {
+        if !metric_order.contains(&d.key.metric) {
+            metric_order.push(d.key.metric);
+        }
+    }
+    let rank = |d: &SeriesDescriptor| -> (usize, u8, u64) {
+        let metric = metric_order
+            .iter()
+            .position(|m| *m == d.key.metric)
+            .unwrap_or(0);
+        match d.key.instance.as_deref() {
+            None => (metric, 0, 0),
+            Some(i) => match i.trim().parse::<u64>() {
+                Ok(n) => (metric, 1, n),
+                Err(_) => (metric, 2, 0),
+            },
+        }
+    };
+    members.sort_by_key(rank);
+    members
+}
+
 /// Groups the series in display order, leaving out empty sections. Per-core CPU series move to
 /// a collapsed subsection.
 pub fn group_series(series: &[SeriesDescriptor]) -> Vec<Group> {
@@ -115,6 +146,7 @@ pub fn group_series(series: &[SeriesDescriptor]) -> Vec<Group> {
             if members.is_empty() {
                 return None;
             }
+            let members = sort_naturally(members);
             if id != GroupId::Cpu {
                 return Some(Group {
                     id,
@@ -188,6 +220,38 @@ mod tests {
             metrics(&cpu.series),
             [ResourceMetric::LoadAverage1m, ResourceMetric::CpuTotalPct]
         );
+    }
+
+    #[test]
+    fn instances_sort_numerically_and_others_keep_order() {
+        let groups = group_series(&[
+            descriptor(ResourceMetric::CpuCorePct, Some("29")),
+            descriptor(ResourceMetric::CpuCorePct, Some("2")),
+            descriptor(ResourceMetric::CpuCorePct, Some("10")),
+        ]);
+        let instances = |s: &[SeriesDescriptor]| -> Vec<Option<String>> {
+            s.iter().map(|d| d.key.instance.clone()).collect()
+        };
+        let cores = &groups[0].subgroup.as_ref().unwrap().series;
+        assert_eq!(
+            instances(cores),
+            [Some("2".into()), Some("10".into()), Some("29".into())]
+        );
+
+        let groups = group_series(&[
+            descriptor(ResourceMetric::TemperatureCelsius, Some("gpu")),
+            descriptor(ResourceMetric::TemperatureCelsius, Some("cpu")),
+        ]);
+        assert_eq!(
+            instances(&groups[0].series),
+            [Some("gpu".into()), Some("cpu".into())]
+        );
+    }
+
+    #[test]
+    fn sensors_section_is_titled_temperatures() {
+        assert_eq!(GroupId::Sensors.title(), "Temperatures");
+        assert!(NO_TEMPERATURE_SENSORS_NOTE.contains("No temperature sensors"));
     }
 
     #[test]

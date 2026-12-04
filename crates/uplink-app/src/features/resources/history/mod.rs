@@ -19,7 +19,7 @@ use uplink_proto::resources::{
 };
 
 use self::chart::{MetricChart, Status};
-use self::groups::group_series;
+use self::groups::{group_series, GroupId, NO_TEMPERATURE_SENSORS_NOTE};
 use self::layout::{GroupSections, Layout, Section};
 use super::live::client::{Failure, ResourcesClient};
 use crate::config::NetworkRateUnit;
@@ -298,7 +298,9 @@ impl State {
                 .description("No chart matches the filter.")
                 .view(p)
         } else {
-            let sections = groups
+            let sensors_key = GroupId::Sensors.key();
+            let missing_sensors = !force && !groups.iter().any(|g| g.section.key == sensors_key);
+            let mut sections = groups
                 .iter()
                 .map(|group| {
                     let mut content = column![].spacing(12);
@@ -313,6 +315,23 @@ impl State {
                     self.disclosure(&group.section, content.into(), force, p)
                 })
                 .collect::<Vec<_>>();
+            if missing_sensors {
+                let section = Section {
+                    key: sensors_key,
+                    title: GroupId::Sensors.title(),
+                    default_open: true,
+                    series: Vec::new(),
+                };
+                let note = text(NO_TEMPERATURE_SENSORS_NOTE)
+                    .size(13)
+                    .color(p.text_muted);
+                let content = if self.layout.is_open(&section) {
+                    note.into()
+                } else {
+                    space().into()
+                };
+                sections.push(self.disclosure(&section, content, false, p));
+            }
             scrollable(column(sections).spacing(12).padding([0, 12]))
                 .width(Length::Fill)
                 .height(Length::Fill)
