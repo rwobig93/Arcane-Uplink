@@ -9,7 +9,8 @@
 	window to a fixed size and saves each requested window to a PNG with
 	PrintWindow (or a screen crop for popups that live outside the window).
 
-	Each plan entry is { name, route, theme, target, clicks, settleMs } where
+	Each plan entry is { name, route, theme, target, clicks, settleMs, uiState }
+	where
 	  route    - passed to `uplink-ui --route <name>` (omit to stay put)
 	  theme    - theme id (default from -Theme); entries are grouped by theme
 	  target   - main (default), widget, popup (a separate uplink-ui popup
@@ -27,6 +28,10 @@
 	             A window larger than the display is captured in tiles and
 	             moved on screen for clicks that fall outside the display.
 	  settleMs - wait after route and clicks (default 4000)
+  uiState  - object merged into the ui_state map of ui.json before launch (for
+             example { "resources.live.cores_open": true } to show the per-core
+             load section expanded); entries with different values get separate
+             launches
 	  envKey/endpoint - when set, ARCANE_UPLINK_ENDPOINT is set to endpoint
 	             for that group (a debug build then finds no agent)
 	An entry with "skip": true is ignored.
@@ -418,6 +423,26 @@ class UiSession {
 	}
 }
 
+class ShotPlan {
+	static [string] GroupKey([object]$entry, [string]$defaultTheme) {
+		$themeId = if ($entry.theme) { $entry.theme } else { $defaultTheme }
+		$homeLocation = $entry.homeLocation | ConvertTo-Json -Compress
+		$uiState = $entry.uiState | ConvertTo-Json -Compress
+		return "$themeId|$($entry.endpoint)|$homeLocation|$uiState"
+	}
+
+	# Merges the entry's uiState keys into the ui_state map of a parsed ui.json.
+	static [void] ApplyUiState([object]$ui, [object]$uiState) {
+		if (-not $uiState) { return }
+		if ($null -eq $ui.PSObject.Properties["ui_state"] -or $null -eq $ui.ui_state) {
+			$ui | Add-Member -NotePropertyName "ui_state" -NotePropertyValue ([pscustomobject]@{}) -Force
+		}
+		foreach ($prop in $uiState.PSObject.Properties) {
+			$ui.ui_state | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $prop.Value -Force
+		}
+	}
+}
+
 class ShotRunner {
 	[UiSession]$Session
 	[string]$OutDir
@@ -508,7 +533,7 @@ try {
 	$backup = [ConfigBackup]::new($configDir)
 	$backup.Save()
 
-	$groups = $entries | Group-Object -Property @{ Expression = { "$(if ($_.theme) { $_.theme } else { $Theme })|$($_.endpoint)|$($_.homeLocation | ConvertTo-Json -Compress)" } }
+	$groups = $entries | Group-Object -Property @{ Expression = { [ShotPlan]::GroupKey($_, $Theme) } }
 	foreach ($group in $groups) {
 		$first = $group.Group[0]
 		$themeId = if ($first.theme) { $first.theme } else { $Theme }
@@ -516,6 +541,7 @@ try {
 		$ui.theme_id = $themeId
 		$ui.title_bar = "themed"
 		if ($first.homeLocation) { $ui.home_location = $first.homeLocation }
+			[ShotPlan]::ApplyUiState($ui, $first.uiState)
 		[System.IO.File]::WriteAllText((Join-Path $configDir "ui.json"), ($ui | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
 		if ($WidgetsJson) { Copy-Item $WidgetsJson (Join-Path $configDir "widgets.json") -Force }
 		if ($first.endpoint) { [Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", [string]$first.endpoint, "Process") }
