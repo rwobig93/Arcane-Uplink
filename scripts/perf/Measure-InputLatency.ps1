@@ -186,6 +186,12 @@ namespace ArcaneUplinkLatency {
 
 		public static void Click(int x, int y) {
 			SetCursorPos(x, y);
+			Press();
+		}
+
+		public static void MoveCursor(int x, int y) { SetCursorPos(x, y); }
+
+		public static void Press() {
 			var down = new Input { type = 0, mi = new MouseInput { dwFlags = 0x0002 } };
 			var up = new Input { type = 0, mi = new MouseInput { dwFlags = 0x0004 } };
 			SendInput(2, new[] { down, up }, Marshal.SizeOf(typeof(Input)));
@@ -382,7 +388,9 @@ class ClickProbe {
 	[double]$Threshold
 	[int]$TimeoutMs = 6000
 	[int]$PollMs = 20
-	[int]$Toggle = 0
+	# Starts at 1 so the first click targets the entry the app is not already on
+	# (it opens on Overview, the first entry).
+	[int]$Toggle = 1
 
 	ClickProbe([IntPtr]$handle, [int]$sidebarWidth, [int]$titleBarHeight, [double]$threshold) {
 		$this.Handle = $handle
@@ -416,8 +424,12 @@ class ClickProbe {
 		}
 		$before = $native::Capture($cx, $cy, $cw, $ch)
 		$point = $this.NavPoint($rect)
+		# iced hit-tests a press at the last cursor position it saw, so the cursor
+		# must have been moved and observed before the press.
+		$native::MoveCursor($point[0], $point[1])
+		Start-Sleep -Milliseconds 60
 		$clock = [System.Diagnostics.Stopwatch]::StartNew()
-		$native::Click($point[0], $point[1])
+		$native::Press()
 		while ($clock.ElapsedMilliseconds -lt $this.TimeoutMs) {
 			Start-Sleep -Milliseconds $this.PollMs
 			$now = $native::Capture($cx, $cy, $cw, $ch)
@@ -609,7 +621,7 @@ try {
 		rendererLine = $rendererLine
 		threshold    = $Threshold
 		dataDir      = if ($freshDir) { "temporary: $freshDir" } else { "operator's existing data" }
-		rows         = @($rows)
+		rows         = $rows.ToArray()
 	}
 	$outPath = Join-Path $OutputDir "input-latency-$stamp.json"
 	$output | ConvertTo-Json -Depth 8 | Set-Content -Path $outPath -Encoding UTF8

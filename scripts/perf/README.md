@@ -24,6 +24,7 @@ Budgets under test:
 | `Measure-AgentThreadCpu.ps1` | Idle agent CPU decomposed by OS thread - no elevation needed, unlike ETW/WPR CPU sampling | No |
 | `Measure-WidgetPerf.ps1` | Per-widget CPU and memory cost of the `uplink-ui` process, by difference, per kind, mode and feed (agent or fallback), at N=0/1/2/4 widgets | No - it seeds the widget config and relaunches the UI itself |
 | `Measure-FramePacing.ps1` | Main window redraw pacing (p50/p95/p99/max, missed frames) on an effects theme, without and with an agent | No - it launches the UI itself |
+| `Measure-InputLatency.ps1` | Sidebar click to page-visible latency (p50/p95/max), optionally across a first-run warm-up window | No - it launches the UI itself |
 | `Measure-UiPerf.ps1` | UI process CPU and working set, main window visible and hidden to the tray | No - it launches the UI itself |
 | `../bench-resources.ps1` / `.sh` | Resources sampler CPU only | No |
 
