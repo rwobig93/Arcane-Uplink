@@ -10,6 +10,9 @@ use super::bodies::{compact_horizontal, compact_vertical, full, gauges, per_core
 use super::layout::floored;
 use super::lib::tiles::resolve_tile_ids;
 
+/// Width of a strip tile preview in the picker, wide enough for a label and its value.
+const STRIP_PREVIEW_WIDTH: f32 = 200.0;
+
 /// Tile picker affordances of a tile-based kind.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TilePicker {
@@ -134,16 +137,14 @@ impl WidgetKind {
     }
 
     pub fn capabilities(self) -> Capabilities {
-        let strip_picker = |size: f32| TilePicker {
+        let strip_picker = || TilePicker {
             percent_tiles_only: false,
             chart_scale_applies: true,
-            preview_size: Size::new(size, 36.0),
+            preview_size: Size::new(STRIP_PREVIEW_WIDTH, 36.0),
         };
         let tile_picker = match self {
-            Self::Full => Some(strip_picker(full::TILE_MIN_WIDTH)),
-            Self::CompactHorizontal | Self::CompactVertical => {
-                Some(strip_picker(compact_horizontal::TILE_MIN_WIDTH))
-            }
+            Self::Full => Some(strip_picker()),
+            Self::CompactHorizontal | Self::CompactVertical => Some(strip_picker()),
             Self::Gauges => Some(TilePicker {
                 percent_tiles_only: true,
                 chart_scale_applies: false,
@@ -199,7 +200,9 @@ mod tests {
         let gauges = WidgetKind::Gauges.capabilities().tile_picker.unwrap();
         assert!(gauges.percent_tiles_only && !gauges.chart_scale_applies);
         let full = WidgetKind::Full.capabilities().tile_picker.unwrap();
-        assert_eq!(full.preview_size.width, full::TILE_MIN_WIDTH);
+        assert_eq!(full.preview_size.width, 200.0);
+        assert_eq!(gauges.preview_size.width, gauges::GAUGE_SIZE);
+        assert_eq!(gauges.preview_size.height, gauges::GAUGE_SIZE);
     }
 
     #[test]

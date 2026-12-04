@@ -1,13 +1,13 @@
 //! A fixed, hand-authored snapshot for the Widgets page's tile previews.
 //!
 //! Previews only need to look like real data, so nothing here reads the clock or the machine:
-//! a preview never flickers and tests never flake. No GPU is reported, so GPU tiles keep
-//! exercising the "hardware not present" placeholder. Drive discovery (which ids the picker
+//! a preview never flickers and tests never flake. One illustrative GPU is reported so GPU
+//! tiles preview with values. Drive discovery (which ids the picker
 //! offers) still needs the live feed; this fixture is preview data only.
 
 use uplink_proto::resources::{
-    CpuStats, DiskStats, InterfaceStats, MemoryStats, ResourceCapabilities, ResourceSnapshot,
-    SystemStats, TemperatureReading,
+    CpuStats, DiskStats, GpuStats, InterfaceStats, MemoryStats, ResourceCapabilities,
+    ResourceSnapshot, SystemStats, TemperatureReading,
 };
 
 use super::tiles::{disk_busy_name_from_tile_id, disk_name_from_tile_id};
@@ -57,7 +57,14 @@ pub fn example_snapshot() -> ResourceSnapshot {
             is_primary: false,
             effective_link_speed: None,
         }],
-        gpus: Vec::new(),
+        gpus: vec![GpuStats {
+            index: 0,
+            name: "GPU 0".to_owned(),
+            util_pct: Some(30.0),
+            memory_used_bytes: Some(2 * GIB),
+            memory_total_bytes: Some(8 * GIB),
+            temperature_c: Some(45.0),
+        }],
         top_processes: Vec::new(),
         system: SystemStats {
             uptime_secs: 0,
@@ -108,19 +115,18 @@ mod tests {
     }
 
     #[test]
-    fn reports_no_gpu_so_gpu_tiles_fall_back_to_a_placeholder() {
+    fn reports_one_gpu_so_gpu_tiles_preview_with_values() {
         let snapshot = example_snapshot();
-        assert!(snapshot.gpus.is_empty());
-        assert!(build_tiles(Some(&snapshot), &ids(&["gpu-load"]), UNIT).is_empty());
+        assert_eq!(snapshot.gpus.len(), 1);
+        let wanted = ids(&["gpu-load", "gpu-vram", "gpu-temp"]);
+        let tiles = build_tiles(Some(&snapshot), &wanted, UNIT);
+        let values: Vec<&str> = tiles.iter().map(|t| t.value.as_str()).collect();
+        assert_eq!(values, ["30%", "2.0 / 8.0 GiB", "45°C"]);
     }
 
     #[test]
-    fn every_non_gpu_static_tile_resolves_to_a_real_value() {
-        let wanted: Vec<String> = STATIC_TILE_IDS
-            .iter()
-            .filter(|id| !id.starts_with("gpu-"))
-            .map(|id| (*id).to_owned())
-            .collect();
+    fn every_static_tile_resolves_to_a_real_value() {
+        let wanted = ids(&STATIC_TILE_IDS);
         let tiles = build_tiles(Some(&example_snapshot()), &wanted, UNIT);
         assert_eq!(tiles.len(), wanted.len());
         for tile in tiles {
@@ -155,9 +161,10 @@ mod tests {
     }
 
     #[test]
-    fn gpu_tiles_stay_unresolved_regardless_of_drive_resolution() {
+    fn gpu_tiles_resolve_regardless_of_drive_resolution() {
         let snapshot = example_snapshot_for_tile("gpu-load");
-        assert!(snapshot.gpus.is_empty());
-        assert!(build_tiles(Some(&snapshot), &ids(&["gpu-load"]), UNIT).is_empty());
+        let tiles = build_tiles(Some(&snapshot), &ids(&["gpu-load"]), UNIT);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].value, "30%");
     }
 }
