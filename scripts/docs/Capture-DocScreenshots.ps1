@@ -533,6 +533,9 @@ try {
 	$backup = [ConfigBackup]::new($configDir)
 	$backup.Save()
 
+	# A side-by-side agent endpoint exported by the caller applies to every group
+	# that sets none of its own.
+	$inheritedEndpoint = [Environment]::GetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", "Process")
 	$groups = $entries | Group-Object -Property @{ Expression = { [ShotPlan]::GroupKey($_, $Theme) } }
 	foreach ($group in $groups) {
 		$first = $group.Group[0]
@@ -560,7 +563,7 @@ try {
 		foreach ($shot in $group.Group) { $runner.Capture($shot) }
 		$session.Stop()
 		$session = $null
-		[Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", $null, "Process")
+		[Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", $inheritedEndpoint, "Process")
 	}
 } catch {
 	[Logger]::Log("FAILURE: $($PSItem.ToString())", "Red")
