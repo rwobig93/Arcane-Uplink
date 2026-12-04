@@ -54,6 +54,12 @@ impl Failure {
         matches!(self, Failure::NotConnected | Failure::Unsupported { .. })
     }
 
+    /// Running with more privileges could resolve this failure. Says nothing about whether the
+    /// platform can offer that.
+    pub fn requires_elevation(&self) -> bool {
+        matches!(self, Failure::Denied)
+    }
+
     /// Classifies a refusal by its error code.
     pub fn rejected(code: impl Into<String>, message: impl Into<String>) -> Self {
         let code = code.into();
@@ -232,6 +238,17 @@ mod tests {
             }),
             Failure::Failed("io".into())
         );
+    }
+
+    #[test]
+    fn only_a_denial_requires_elevation() {
+        for failure in every_failure() {
+            assert_eq!(
+                failure.requires_elevation(),
+                failure == Failure::Denied,
+                "{failure:?}"
+            );
+        }
     }
 
     #[test]

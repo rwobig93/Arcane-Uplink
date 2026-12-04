@@ -21,9 +21,10 @@ use super::events_feed::EventsFeed;
 use super::pillar::PillarBus;
 use super::startup::StartupState;
 use super::theming::ThemeSource;
+use crate::client::Failure;
 use crate::config::{ConfigChanged, ConfigHandle, ConfigStore, ReducedMotion, UiConfig};
 use crate::features::Route;
-use crate::kit::toast::{ToastHost, ToastOptions};
+use crate::kit::toast::{ToastActionKind, ToastHost, ToastOptions};
 use crate::motion::{system_prefers_reduced_motion, MotionClock, MotionPreference};
 use crate::platform::{notifications, single_instance, tray};
 use crate::theme::{Palette, ThemeRuntime};
@@ -68,6 +69,8 @@ pub struct AppCtx {
     pub tray: tray::State,
     pub notifications: notifications::State,
     pub single_instance: single_instance::State,
+    /// Whether the process can relaunch itself elevated; failure toasts then offer it.
+    pub can_request_elevation: bool,
     pending_config: Option<ConfigChanged>,
     pending_route: Option<Route>,
 }
@@ -113,6 +116,7 @@ impl AppCtx {
             tray: tray::State::default(),
             notifications: notifications::State::default(),
             single_instance: single_instance::State::default(),
+            can_request_elevation: false,
             pending_config: None,
             pending_route: None,
         }
@@ -154,6 +158,13 @@ impl AppCtx {
 
     pub fn toast(&mut self, options: ToastOptions) -> u64 {
         self.toasts.push(options, &self.clock)
+    }
+
+    /// Shows `failure` as an error toast titled `title`, with a "Run as administrator" action
+    /// when elevation would fix it and this process can request it.
+    pub fn toast_failure(&mut self, title: &str, failure: &Failure) -> u64 {
+        let options = failure_toast(title, failure, self.can_request_elevation);
+        self.toast(options)
     }
 
     pub fn degraded(&self) -> DegradedMode {
@@ -222,5 +233,67 @@ impl std::fmt::Debug for AppCtx {
             .field("route", &self.route)
             .field("connection", &self.connection)
             .finish_non_exhaustive()
+    }
+}
+
+fn failure_toast(title: &str, failure: &Failure, can_request_elevation: bool) -> ToastOptions {
+    let options = ToastOptions::error(failure.message()).title(title);
+    if failure.requires_elevation() && can_request_elevation {
+        options.action("Run as administrator", ToastActionKind::RunAsAdministrator)
+    } else {
+        options
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kit::toast::Placement;
+
+    fn failures() -> [Failure; 4] {
+        [
+            Failure::Denied,
+            Failure::NotConnected,
+            Failure::Failed("io".into()),
+            Failure::rejected("BadRequest", "Port must be 1024-65535."),
+        ]
+    }
+
+    #[test]
+    fn a_denial_offers_elevation_when_the_process_can_request_it() {
+        let options = failure_toast("Could not save", &Failure::Denied, true);
+        let action = options.action.expect("action");
+        assert_eq!(action.label, "Run as administrator");
+        assert_eq!(action.kind, ToastActionKind::RunAsAdministrator);
+        assert_ne!(options.duration, None);
+        assert_eq!(options.title.as_deref(), Some("Could not save"));
+        assert_eq!(options.message, Failure::Denied.message());
+    }
+
+    #[test]
+    fn a_denial_has_no_action_when_elevation_is_unavailable() {
+        assert_eq!(failure_toast("t", &Failure::Denied, false).action, None);
+    }
+
+    #[test]
+    fn other_failures_never_have_an_action() {
+        for failure in failures().iter().filter(|f| **f != Failure::Denied) {
+            assert_eq!(
+                failure_toast("t", failure, true).action,
+                None,
+                "{failure:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn failure_toasts_are_top_centre_errors() {
+        for failure in failures() {
+            for can in [false, true] {
+                let options = failure_toast("t", &failure, can);
+                assert_eq!(options.placement, Placement::TopCentre);
+                assert_eq!(options.tone, ToastOptions::error("").tone);
+            }
+        }
     }
 }
