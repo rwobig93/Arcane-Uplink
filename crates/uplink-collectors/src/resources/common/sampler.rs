@@ -121,6 +121,13 @@ pub fn metric_samples(snapshot: &ResourceSnapshot) -> Vec<MetricSample> {
         if let Some(bytes) = gpu.memory_used_bytes {
             push(ResourceMetric::GpuMemoryUsedBytes, index, bytes as f64);
         }
+        if let Some(celsius) = gpu.temperature_c {
+            push(
+                ResourceMetric::TemperatureCelsius,
+                Some(format!("GPU {}", gpu.index)),
+                celsius,
+            );
+        }
     }
     // Aggregate overview series: the busiest adapter. The OS samplers list
     // hardware adapters only (Windows drops `DXGI_ADAPTER_FLAG_SOFTWARE`), so
@@ -169,7 +176,7 @@ mod tests {
     use super::*;
     use uplink_proto::resources::{
         CpuStats, DiskStats, EffectiveLinkSpeed, GpuStats, InterfaceStats, MemoryStats,
-        PressureStats, SystemStats,
+        PressureStats, SystemStats, TemperatureReading,
     };
 
     fn snapshot() -> ResourceSnapshot {
@@ -245,6 +252,33 @@ mod tests {
                 "resources.pressure.cpu_some_avg10",
                 "resources.pressure.memory_some_avg10",
                 "resources.pressure.io_some_avg10",
+            ]
+        );
+    }
+
+    /// GPU temperature is a sensor series like the thermal-zone readings, so it reaches the
+    /// store and the Temperatures section instead of living only in the live snapshot.
+    #[test]
+    fn gpu_and_thermal_zone_temperatures_become_sensor_series() {
+        let mut snapshot = snapshot();
+        snapshot.gpus[0].temperature_c = Some(61.0);
+        snapshot.temperatures = vec![TemperatureReading {
+            label: "Thermal zone (board)".into(),
+            celsius: 40.0,
+        }];
+        let temps: Vec<_> = metric_samples(&snapshot)
+            .into_iter()
+            .filter(|s| s.key.metric == ResourceMetric::TemperatureCelsius)
+            .map(|s| (s.key.series_name(), s.value))
+            .collect();
+        assert_eq!(
+            temps,
+            vec![
+                ("resources.sensor.temperature_c[GPU 0]".to_owned(), 61.0),
+                (
+                    "resources.sensor.temperature_c[Thermal zone (board)]".to_owned(),
+                    40.0
+                ),
             ]
         );
     }

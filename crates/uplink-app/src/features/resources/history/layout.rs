@@ -212,7 +212,7 @@ mod tests {
 
     use super::*;
     use crate::config::UiConfig;
-    use crate::features::resources::history::groups::group_series;
+    use crate::features::resources::history::groups::{group_series, GroupId};
 
     fn descriptor(metric: ResourceMetric, instance: Option<&str>) -> SeriesDescriptor {
         SeriesDescriptor {
@@ -287,6 +287,33 @@ mod tests {
         assert!(flat
             .iter()
             .all(|spec| !spec.combined && spec.members.len() == 1));
+    }
+
+    #[test]
+    fn temperature_sensors_get_a_section_with_one_chart_each_and_the_filter_finds_it() {
+        let groups = group_series(&[
+            descriptor(ResourceMetric::MemoryUsedBytes, None),
+            descriptor(
+                ResourceMetric::TemperatureCelsius,
+                Some("Thermal zone (board)"),
+            ),
+            descriptor(ResourceMetric::TemperatureCelsius, Some("GPU 0")),
+        ]);
+        let mut layout = Layout::default();
+        let flat = layout.replace(&groups, |_| None);
+        let sensors = layout
+            .groups()
+            .iter()
+            .find(|g| g.section.key == GroupId::Sensors.key())
+            .expect("temperatures section");
+        assert_eq!(sensors.section.title, "Temperatures");
+        assert_eq!(sensors.section.series.len(), 2);
+        assert!(sensors.section.series.iter().all(|&i| !flat[i].combined));
+
+        let kept = layout.matching("temp", |_| "");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].section.key, GroupId::Sensors.key());
+        assert_eq!(kept[0].section.series.len(), 2);
     }
 
     #[test]

@@ -245,6 +245,44 @@ mod tests {
         assert!(restarted.list_series().await.unwrap().len() == 2);
     }
 
+    #[tokio::test]
+    async fn temperature_series_persist_and_list_under_stable_names() {
+        let temp = TempStore::open().await;
+        let zone = SeriesKey::new(
+            ResourceMetric::TemperatureCelsius,
+            Some("Thermal zone (board)".into()),
+        );
+        let gpu = SeriesKey::new(ResourceMetric::TemperatureCelsius, Some("GPU 0".into()));
+        let first = StoreMetricSink::new(temp.store.metrics());
+        first
+            .record(vec![sample(&zone, 40.0, 1_000), sample(&gpu, 61.0, 1_000)])
+            .await
+            .unwrap();
+        let restarted = StoreMetricSink::new(temp.store.metrics());
+        restarted
+            .record(vec![sample(&zone, 41.0, 2_000)])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            temp.sample_values("resources.sensor.temperature_c[Thermal zone (board)]"),
+            [40.0, 41.0]
+        );
+        assert_eq!(
+            temp.sample_values("resources.sensor.temperature_c[GPU 0]"),
+            [61.0]
+        );
+        let mut listed: Vec<_> = restarted
+            .list_series()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.key)
+            .collect();
+        listed.sort_by_key(|k| k.instance.clone());
+        assert_eq!(listed, vec![gpu, zone]);
+    }
+
     #[test]
     fn series_names_parse_back_to_keys() {
         for key in [cpu(), disk()] {
