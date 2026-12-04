@@ -3,7 +3,8 @@
 use iced::widget::{container, text};
 use iced::Element;
 
-use crate::kit::disclosure::Disclosure;
+use crate::config::keys::RESOURCES_LIVE_CORES_OPEN;
+use crate::kit::collapsible::{Collapsible, UiStateToggle};
 use crate::kit::heatgrid::HeatGridState;
 use crate::motion::MotionClock;
 use crate::theme::Palette;
@@ -28,7 +29,7 @@ pub fn columns_for(count: usize) -> usize {
 pub fn view<'a, M: Clone + 'a>(
     grid: &'a HeatGridState,
     open: bool,
-    on_toggle: M,
+    on_toggle: impl Fn(UiStateToggle) -> M + 'a,
     p: Palette,
     clock: &MotionClock,
 ) -> Element<'a, M> {
@@ -46,7 +47,13 @@ pub fn view<'a, M: Clone + 'a>(
         .padding([4, 12])
         .into()
     };
-    Disclosure::new("Per-core load", open, on_toggle, body).view(p)
+    Collapsible::new(
+        RESOURCES_LIVE_CORES_OPEN,
+        open,
+        text("Per-core load").size(14).color(p.text),
+        body,
+    )
+    .view(p, on_toggle)
 }
 
 #[cfg(test)]

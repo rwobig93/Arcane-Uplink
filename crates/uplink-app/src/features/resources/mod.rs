@@ -134,7 +134,7 @@ impl State {
         .align_y(Alignment::Center);
 
         let body: Element<'a, Message> = match self.selected() {
-            Tab::Overview => live_tab(self.live.overview(p, ctx.clock).map(Message::Live)),
+            Tab::Overview => live_tab(self.live.overview(p, ctx).map(Message::Live)),
             Tab::Temperatures => live_tab(self.live.temperatures(p).map(Message::Live)),
             Tab::Pressure => live_tab(self.live.pressure(p, ctx.clock).map(Message::Live)),
             Tab::History => self.history.view(ctx).map(Message::History),

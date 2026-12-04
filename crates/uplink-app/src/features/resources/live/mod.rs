@@ -19,17 +19,20 @@ use uplink_proto::resources::{
 
 use self::client::{Failure, ResourcesClient, StreamMessage};
 use self::hud::{Reading, Ring, RingKind};
+use crate::config::keys::RESOURCES_LIVE_CORES_OPEN;
+use crate::kit::collapsible::UiStateToggle;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::heatgrid::HeatGridState;
 use crate::kit::last_updated::now_ms;
 use crate::motion::{Animate, MotionClock};
-use crate::shell::ctx::AppCtx;
+use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 use crate::theme::Palette;
 use uplink_core::time::now_unix_ms;
 
 pub(super) const OWNER: &str = "resources";
 const GAUGE_SPACING: f32 = 16.0;
+const CORES_DEFAULT_OPEN: bool = false;
 
 /// State of the snapshot feed itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +51,7 @@ pub enum Message {
         key: SeriesKey,
         result: Result<SeriesHistory, Failure>,
     },
-    ToggleCores,
+    ToggleCores(UiStateToggle),
     OpenUrl(String),
     Pressure(pressure::Message),
 }
@@ -62,7 +65,6 @@ pub struct State {
     received_ms: Option<u64>,
     rings: Vec<Ring>,
     heat: HeatGridState,
-    cores_open: bool,
     pressure: pressure::State,
 }
 
@@ -76,7 +78,6 @@ impl State {
             received_ms: None,
             rings: RingKind::ALL.into_iter().map(Ring::new).collect(),
             heat: HeatGridState::new(),
-            cores_open: false,
             pressure: pressure::State::new(),
         }
     }
@@ -140,8 +141,8 @@ impl State {
                 self.on_seeded(kind, &key, result, &ctx.clock);
                 Task::none()
             }
-            Message::ToggleCores => {
-                self.cores_open = !self.cores_open;
+            Message::ToggleCores(toggle) => {
+                UiStateToggle::apply(ctx, &toggle, CORES_DEFAULT_OPEN);
                 Task::none()
             }
             Message::OpenUrl(url) => {
@@ -264,7 +265,8 @@ impl State {
             || self.pressure.is_animating(clock)
     }
 
-    pub fn overview<'a>(&'a self, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
+    pub fn overview<'a>(&'a self, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
+        let clock = ctx.clock;
         if self.snapshot.is_none() {
             return self.feed_empty_state("Loading live data...", "Live data unavailable", p);
         }
@@ -279,7 +281,14 @@ impl State {
             .vertical_spacing(GAUGE_SPACING);
         column![
             hud,
-            heatmap::view(&self.heat, self.cores_open, Message::ToggleCores, p, clock),
+            heatmap::view(
+                &self.heat,
+                ctx.config
+                    .ui_state_bool(RESOURCES_LIVE_CORES_OPEN, CORES_DEFAULT_OPEN),
+                Message::ToggleCores,
+                p,
+                clock,
+            ),
         ]
         .spacing(16)
         .into()
@@ -328,6 +337,30 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let ctx = AppCtx::detached(runtime.handle().clone());
         (runtime, ctx)
+    }
+
+    #[test]
+    fn cores_toggle_persists_and_defaults_closed() {
+        let (_rt, mut ctx) = ctx();
+        let mut state = State::new(&ctx);
+        assert!(!UiStateToggle::is_open(
+            &ctx,
+            RESOURCES_LIVE_CORES_OPEN,
+            CORES_DEFAULT_OPEN
+        ));
+        let open = UiStateToggle {
+            key: RESOURCES_LIVE_CORES_OPEN.into(),
+            open: true,
+        };
+        let _ = state.update(Message::ToggleCores(open), &mut ctx);
+        assert!(ctx.ui.ui_state_bool(RESOURCES_LIVE_CORES_OPEN, false));
+        let _ = state.overview(ctx.palette(), &ViewCtx::new(&ctx));
+        let close = UiStateToggle {
+            key: RESOURCES_LIVE_CORES_OPEN.into(),
+            open: false,
+        };
+        let _ = state.update(Message::ToggleCores(close), &mut ctx);
+        assert!(!ctx.ui.ui_state.contains_key(RESOURCES_LIVE_CORES_OPEN));
     }
 
     #[test]
