@@ -8,7 +8,7 @@ use std::pin::Pin;
 use iced::futures::stream::{self, Stream, StreamExt};
 use iced::Subscription;
 use tokio::sync::mpsc::UnboundedReceiver;
-use uplink_host::events::{ChannelEvents, HostEvent, HostEvents};
+use uplink_host::events::{ChannelEvents, HostEvent, HostEventReceiver, HostEvents};
 
 type BoxedStream<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
 
@@ -72,7 +72,51 @@ fn drain<T: Send + 'static>(slot: &ReceiverSlot<T>) -> impl Stream<Item = T> {
 /// subscribe with [`HostBridge::slot`].
 pub struct HostBridge {
     pub events: Arc<dyn HostEvents>,
-    pub slot: ReceiverSlot<HostEvent>,
+    pub slot: ReceiverSlot<Vec<HostEvent>>,
+}
+
+/// Largest number of host events delivered as one update.
+const MAX_BATCH: usize = 256;
+
+/// A channel that can be waited on for one item and then drained of whatever else is ready.
+trait BatchSource: Send + 'static {
+    type Item: Send + 'static;
+    fn recv(&mut self) -> impl std::future::Future<Output = Option<Self::Item>> + Send;
+    fn try_recv(&mut self) -> Option<Self::Item>;
+}
+
+impl<T: Send + 'static> BatchSource for UnboundedReceiver<T> {
+    type Item = T;
+    fn recv(&mut self) -> impl std::future::Future<Output = Option<T>> + Send {
+        UnboundedReceiver::recv(self)
+    }
+    fn try_recv(&mut self) -> Option<T> {
+        UnboundedReceiver::try_recv(self).ok()
+    }
+}
+
+impl BatchSource for HostEventReceiver {
+    type Item = HostEvent;
+    fn recv(&mut self) -> impl std::future::Future<Output = Option<HostEvent>> + Send {
+        HostEventReceiver::recv(self)
+    }
+    fn try_recv(&mut self) -> Option<HostEvent> {
+        HostEventReceiver::try_recv(self)
+    }
+}
+
+/// Groups whatever the receiver already holds into one ordered batch, so a burst costs one
+/// update and one redraw instead of one per event.
+fn batched<S: BatchSource>(source: S) -> impl Stream<Item = Vec<S::Item>> + Send {
+    stream::unfold(source, |mut source| async move {
+        let first = source.recv().await?;
+        let mut batch = vec![first];
+        while batch.len() < MAX_BATCH {
+            let Some(next) = source.try_recv() else { break };
+            batch.push(next);
+        }
+        Some((batch, source))
+    })
 }
 
 impl HostBridge {
@@ -80,10 +124,7 @@ impl HostBridge {
         let (events, receiver) = ChannelEvents::new();
         Self {
             events: Arc::new(events),
-            slot: ReceiverSlot::from_stream(stream::unfold(receiver, |mut receiver| async move {
-                let event = receiver.recv().await?;
-                Some((event, receiver))
-            })),
+            slot: ReceiverSlot::from_stream(batched(receiver)),
         }
     }
 }
@@ -105,5 +146,37 @@ mod tests {
         assert!(slot.take().is_some());
         assert!(slot.take().is_none());
         drop(tx);
+    }
+
+    #[test]
+    fn a_burst_is_one_ordered_batch() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        for n in 0..10 {
+            tx.send(n).unwrap();
+        }
+        let mut stream = Box::pin(batched(rx));
+        let first = runtime.block_on(stream.next()).unwrap();
+        assert_eq!(first, (0..10).collect::<Vec<_>>());
+        tx.send(10).unwrap();
+        drop(tx);
+        assert_eq!(runtime.block_on(stream.next()), Some(vec![10]));
+        assert_eq!(runtime.block_on(stream.next()), None);
+    }
+
+    #[test]
+    fn oversized_bursts_split_at_the_cap() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        for n in 0..MAX_BATCH + 3 {
+            tx.send(n).unwrap();
+        }
+        drop(tx);
+        let mut stream = Box::pin(batched(rx));
+        assert_eq!(runtime.block_on(stream.next()).unwrap().len(), MAX_BATCH);
+        assert_eq!(
+            runtime.block_on(stream.next()),
+            Some((MAX_BATCH..MAX_BATCH + 3).collect())
+        );
     }
 }

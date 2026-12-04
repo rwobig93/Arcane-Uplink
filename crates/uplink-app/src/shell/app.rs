@@ -46,7 +46,7 @@ pub enum WindowKind {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    Host(HostEvent),
+    Host(Vec<HostEvent>),
     /// Show `Route` in the main window. Does not reveal a hidden window; chain
     /// [`Message::ShowMain`] for that.
     Navigate(Route),
@@ -107,7 +107,7 @@ fn focus_move_for_event(
 struct Boot {
     ctx: AppCtx,
     themes: ThemeSource,
-    host_events: ReceiverSlot<HostEvent>,
+    host_events: ReceiverSlot<Vec<HostEvent>>,
 }
 
 pub struct App {
@@ -117,7 +117,7 @@ pub struct App {
     windows: HashMap<window::Id, WindowKind>,
     main: window::Id,
     themes: ThemeSource,
-    host_events: ReceiverSlot<HostEvent>,
+    host_events: ReceiverSlot<Vec<HostEvent>>,
     applied_theme: String,
     effects: EffectsHost,
     widgets: widgets::Runtime,
@@ -359,7 +359,7 @@ impl App {
 
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Host(event) => self.on_host_event(event),
+            Message::Host(events) => self.on_host_events(events),
             Message::Navigate(route) => {
                 self.navigate(route);
                 Task::none()
@@ -472,6 +472,18 @@ impl App {
                     .tone(Tone::Warning),
             );
         }
+    }
+
+    fn on_host_events(&mut self, events: Vec<HostEvent>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for event in events {
+            let exiting = matches!(event, HostEvent::ExitForUpdate);
+            tasks.push(self.on_host_event(event));
+            if exiting {
+                break;
+            }
+        }
+        Task::batch(tasks)
     }
 
     fn on_host_event(&mut self, event: HostEvent) -> Task<Message> {
@@ -758,20 +770,45 @@ mod tests {
         use uplink_proto::client::ConnectionStatus;
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let mut app = app(&runtime);
-        let _ = app.update(Message::Host(HostEvent::Connection(
+        let _ = app.update(Message::Host(vec![HostEvent::Connection(
             ConnectionStatus::Connected {
                 protocol_version: 1,
                 agent_version: "x".into(),
             },
-        )));
+        )]));
         assert!(!app.ctx.degraded().degraded);
-        let _ = app.update(Message::Host(HostEvent::Connection(
+        let _ = app.update(Message::Host(vec![HostEvent::Connection(
             ConnectionStatus::Disconnected {
                 last_error: None,
                 access_denied: false,
                 retry_in_ms: 10,
             },
-        )));
+        )]));
+        assert!(app.ctx.degraded().degraded);
+    }
+
+    #[test]
+    fn a_batch_applies_every_event_in_order() {
+        use uplink_proto::client::ConnectionStatus;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = app(&runtime);
+        let connected = HostEvent::Connection(ConnectionStatus::Connected {
+            protocol_version: 1,
+            agent_version: "x".into(),
+        });
+        let disconnected = HostEvent::Connection(ConnectionStatus::Disconnected {
+            last_error: None,
+            access_denied: false,
+            retry_in_ms: 10,
+        });
+        let _ = app.update(Message::Host(vec![
+            disconnected.clone(),
+            connected.clone(),
+            HostEvent::PillarMode { agent: true },
+        ]));
+        assert!(!app.ctx.degraded().degraded);
+        assert!(app.ctx.pillars_via_agent);
+        let _ = app.update(Message::Host(vec![connected, disconnected]));
         assert!(app.ctx.degraded().degraded);
     }
 }
