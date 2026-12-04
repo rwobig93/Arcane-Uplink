@@ -74,6 +74,38 @@ impl BackgroundSpeed {
     }
 }
 
+/// How opaque buttons, inputs and chips are over the glass background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlFill {
+    Glassy,
+    #[default]
+    #[serde(rename = "default")]
+    Normal,
+    Solid,
+}
+
+impl ControlFill {
+    pub const ALL: [Self; 3] = [Self::Glassy, Self::Normal, Self::Solid];
+
+    /// Alpha of the control fill; themes without glass stay opaque regardless.
+    pub const fn alpha(self) -> f32 {
+        match self {
+            Self::Glassy => 0.4,
+            Self::Normal => 0.6,
+            Self::Solid => 0.88,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Glassy => "Glassy",
+            Self::Normal => "Default",
+            Self::Solid => "Solid",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkRateUnit {
@@ -101,6 +133,7 @@ pub struct UiConfig {
     pub renderer: Renderer,
     pub effects_tier: EffectsTier,
     pub background_speed: BackgroundSpeed,
+    pub control_fill: ControlFill,
     pub network_rate_unit: NetworkRateUnit,
     pub overview_disk: Option<String>,
     pub sidebar_collapsed: bool,
@@ -129,6 +162,7 @@ impl Default for UiConfig {
             renderer: Renderer::default(),
             effects_tier: EffectsTier::default(),
             background_speed: BackgroundSpeed::default(),
+            control_fill: ControlFill::default(),
             network_rate_unit: NetworkRateUnit::default(),
             overview_disk: None,
             sidebar_collapsed: false,

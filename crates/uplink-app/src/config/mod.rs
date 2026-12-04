@@ -12,8 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 pub use model::{
-    BackgroundSpeed, ClickTarget, EffectsTier, HomeLocation, NetworkRateUnit, ReducedMotion,
-    Renderer, TitleBar, UiConfig, CONFIG_VERSION,
+    BackgroundSpeed, ClickTarget, ControlFill, EffectsTier, HomeLocation, NetworkRateUnit,
+    ReducedMotion, Renderer, TitleBar, UiConfig, CONFIG_VERSION,
 };
 pub use store::{ConfigStore, FILE_NAME};
 
@@ -234,6 +234,34 @@ mod tests {
                 "{raw}"
             );
             assert_eq!(store.load().background_speed, level);
+        }
+    }
+
+    #[test]
+    fn control_fill_defaults_and_round_trips_each_level() {
+        let dir = scratch("control-fill");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"theme_id":"x"}"#).unwrap();
+        let store = ConfigStore::new(path.clone());
+        assert_eq!(store.load().control_fill, ControlFill::Normal);
+        for (level, name, alpha) in [
+            (ControlFill::Glassy, "glassy", 0.4),
+            (ControlFill::Normal, "default", 0.6),
+            (ControlFill::Solid, "solid", 0.88),
+        ] {
+            let config = UiConfig {
+                control_fill: level,
+                ..UiConfig::default()
+            };
+            store.save(&config).unwrap();
+            let raw = fs::read_to_string(&path).unwrap();
+            assert!(
+                raw.contains(&format!("\"control_fill\": \"{name}\""))
+                    || raw.contains(&format!("\"control_fill\":\"{name}\"")),
+                "{raw}"
+            );
+            assert_eq!(store.load().control_fill, level);
+            assert_eq!(level.alpha(), alpha);
         }
     }
 

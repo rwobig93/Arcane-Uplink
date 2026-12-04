@@ -19,7 +19,7 @@ use self::draft::{with_custom, without_custom, ParentIndex, ThemeDraft};
 use self::hsv::{Channel, Hsv};
 use self::roles::Role;
 use self::store::{to_pretty, ThemeStore};
-use crate::config::{BackgroundSpeed, Renderer, TitleBar};
+use crate::config::{BackgroundSpeed, ControlFill, Renderer, TitleBar};
 use crate::kit::badge::Tone;
 use crate::kit::modal;
 use crate::kit::toast::ToastOptions;
@@ -112,6 +112,7 @@ pub enum Message {
     Renderer(Renderer),
     SmoothChartScroll(bool),
     BackgroundSpeed(BackgroundSpeed),
+    ControlFill(ControlFill),
 }
 
 const NO_THEME_FOLDER: &str = "Could not find a folder to store custom themes.";
@@ -258,6 +259,7 @@ impl State {
             Message::Renderer(renderer) => ctx.update_config(|c| c.renderer = renderer),
             Message::SmoothChartScroll(on) => ctx.update_config(|c| c.smooth_chart_scroll = on),
             Message::BackgroundSpeed(level) => ctx.update_config(|c| c.background_speed = level),
+            Message::ControlFill(level) => ctx.update_config(|c| c.control_fill = level),
         }
         Task::none()
     }
@@ -581,6 +583,17 @@ mod tests {
             .update(Message::BackgroundSpeed(BackgroundSpeed::None), &mut f.ctx);
         let changed = f.ctx.take_config_change().expect("config change broadcast");
         assert_eq!(changed.0.background_speed, BackgroundSpeed::None);
+    }
+
+    #[test]
+    fn control_fill_writes_the_field_and_broadcasts_the_change() {
+        let mut f = Fixture::new("control-fill");
+        assert_eq!(f.ctx.ui.control_fill, ControlFill::Normal);
+        let _ = f
+            .state
+            .update(Message::ControlFill(ControlFill::Solid), &mut f.ctx);
+        let changed = f.ctx.take_config_change().expect("config change broadcast");
+        assert_eq!(changed.0.control_fill, ControlFill::Solid);
     }
 
     #[test]

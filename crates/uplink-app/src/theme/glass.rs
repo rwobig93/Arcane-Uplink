@@ -417,8 +417,9 @@ impl GlassState {
     }
 
     /// The palette the main window paints with.
-    pub fn palette(&self, palette: Palette) -> Palette {
-        self.mode().surface_palette(palette, self.tint_alpha)
+    pub fn palette(&self, palette: Palette, control_alpha: f32) -> Palette {
+        self.mode()
+            .surface_palette_with_control(palette, self.tint_alpha, control_alpha)
     }
 
     /// True when the active theme wants glass but the window was created opaque for a theme
@@ -938,6 +939,28 @@ mod tests {
                 let backdrop = with_alpha(s.base, 1.0);
                 let ratio = contrast_ratio(s.text, composite(control, backdrop));
                 assert!(ratio >= 4.5, "{id} {mode:?} text on control: {ratio:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_control_fill_level_maps_to_its_alpha_and_keeps_text_readable() {
+        use crate::config::ControlFill;
+        let registry = ThemeRegistry::builtin();
+        for id in ["glass", "arcane", "hacker", "tron", "bubblegum", "haze"] {
+            let p = registry.get(id).palette;
+            for level in ControlFill::ALL {
+                for (mode, alpha) in [
+                    (GlassMode::Off, 1.0),
+                    (GlassMode::Frosted, level.alpha()),
+                    (GlassMode::Real(GlassMaterial::Mica), level.alpha()),
+                ] {
+                    let s = mode.surface_palette_with_control(p, 0.6, level.alpha());
+                    assert_eq!(s.control().a, alpha, "{id} {mode:?} {level:?}");
+                    let backdrop = with_alpha(s.base, 1.0);
+                    let ratio = contrast_ratio(s.text, composite(s.control(), backdrop));
+                    assert!(ratio >= 4.5, "{id} {mode:?} {level:?}: {ratio:.2}");
+                }
             }
         }
     }

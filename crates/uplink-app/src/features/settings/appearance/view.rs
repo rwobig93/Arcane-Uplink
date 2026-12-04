@@ -8,7 +8,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use super::hsv::Channel;
 use super::roles::{Role, GROUPS};
 use super::{Card, Editor, Message, State};
-use crate::config::{BackgroundSpeed, Renderer, TitleBar};
+use crate::config::{BackgroundSpeed, ControlFill, Renderer, TitleBar};
 use crate::kit::badge::Badge;
 use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
@@ -29,6 +29,7 @@ pub(super) fn page<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> 
         state,
         ctx.config.theme_id.as_str(),
         ctx.config.background_speed,
+        ctx.config.control_fill,
         p
     )]
     .spacing(16);
@@ -121,6 +122,7 @@ fn gallery<'a>(
     state: &'a State,
     active: &str,
     speed: BackgroundSpeed,
+    fill: ControlFill,
     p: Palette,
 ) -> Element<'a, Message> {
     let cards: Vec<Element<'a, Message>> = state
@@ -158,6 +160,17 @@ fn gallery<'a>(
         text("With reduced motion turned on in Windows, the background stays still.")
             .size(12)
             .color(p.text_secondary),
+        setting_row(
+            "Control fill",
+            "How see-through buttons, inputs and chips are over the glass background.",
+            choices(
+                &ControlFill::ALL.map(|level| (level, level.label())),
+                fill,
+                Message::ControlFill,
+                p,
+            ),
+            p,
+        ),
     ]
     .spacing(12);
     if let Some(note) = crate::theme::glass::GlassState::restart_note() {

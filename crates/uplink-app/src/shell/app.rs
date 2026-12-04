@@ -296,7 +296,10 @@ impl App {
     /// over a confirmed material; widget windows never get an OS material.
     fn theme(&self, id: window::Id) -> Theme {
         match self.windows.get(&id) {
-            Some(WindowKind::Main) => self.glass.palette(self.ctx.palette()).to_theme(),
+            Some(WindowKind::Main) => self
+                .glass
+                .palette(self.ctx.palette(), self.ctx.ui.control_fill.alpha())
+                .to_theme(),
             _ => self.ctx.theme.iced_theme(self.ctx.clock.now()),
         }
     }
@@ -614,7 +617,9 @@ impl App {
 
     fn view_main(&self) -> Element<'_, Message> {
         let mut ctx = ViewCtx::new(&self.ctx);
-        ctx.palette = self.glass.palette(ctx.palette);
+        ctx.palette = self
+            .glass
+            .palette(ctx.palette, self.ctx.ui.control_fill.alpha());
         let p = ctx.palette;
 
         let mut page = column![]

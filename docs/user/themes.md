@@ -42,6 +42,10 @@ The Window panel on the same tab has two more choices:
 
 Animations and the animated background effects are set on **Settings > Display** (see [Settings](settings.md#display)). How fast the background moves is set under **Settings > Appearance** as "Background animation speed" (see [Settings](settings.md#appearance)).
 
+## Control fill
+
+Buttons, inputs and chips are drawn slightly see-through over the glass background. "Control fill" under **Settings > Appearance** sets how much: Glassy, Default or Solid (see [Settings](settings.md#appearance)). Text stays readable at every level. Themes without glass always draw solid controls.
+
 ## Next steps
 
 - [Settings](settings.md)
