@@ -18,10 +18,28 @@ A rule needs at least one channel, so add a channel first.
 
 The tab has two lists: **Active** (with the number of active alerts) and **History**, which holds alerts that have cleared.
 
-Each alert shows its Severity (Info, Warning or Critical), a summary, its Status (Active or Cleared), when it Started, who acknowledged it and when it is snoozed until. Actions:
+Each alert shows its Severity (Info, Warning or Critical), a summary, its Status (Active or Cleared), when it Started, who acknowledged it and when it is snoozed until.
 
-- **Acknowledge** marks that you have seen it. It keeps the alert but records you as the person who looked
-- **Snooze** silences it for 15 minutes, 1 hour, 4 hours or 24 hours, whichever you pick next to the button. **Cancel snooze** ends it early
+- **Active** lets you act on alerts that are firing now
+- **History** is read-only: you can look at cleared alerts and open their details, but not acknowledge or snooze them
+
+### Filter alerts
+
+Type in the **Filter alerts** box above either list to narrow it. It matches the summary, rule, severity, status, who acknowledged the alert and the values in its details. Choose **Clear filter** to show everything again.
+
+### Acknowledge and snooze
+
+Active alerts have a checkbox on each row and a select-all checkbox in the header. Select-all picks only the rows the filter currently shows, and rows a later filter change hides are dropped from the selection. To act on every shown alert, select all first.
+
+- **Acknowledge (n)** marks the selected alerts as seen. It keeps them but records you as the person who looked
+- **Snooze (n)** opens a dialog where you pick how long to silence the selected alerts: 15 minutes, 1 hour, 4 hours, 24 hours or **Custom**. Custom takes any whole number of minutes, hours or days, up to 14 days
+- **Cancel snooze (n)** replaces Snooze when every selected alert is snoozed, and ends the snooze early
+
+If some alerts fail, you get one toast for the whole action, for example "Acknowledged 3 of 5 alerts, 2 failed".
+
+### Alert details
+
+Click a row on Active or History to open the **Alert details** dialog. It shows the timing, the rule, who acknowledged the alert and any snooze, and the details recorded with it. Choose **Edit rule** to open the rule that raised it, **Copy** to copy the details, or **Close** (or press Escape) to leave. **Acknowledge** and **Snooze** appear only when you open a firing alert from Active.
 
 ## Rules tab
 
