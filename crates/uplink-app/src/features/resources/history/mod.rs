@@ -3,11 +3,11 @@
 //!
 //! Charts only load while their section is open and the tab is on screen.
 
-mod chart;
+mod combined;
 mod groups;
 mod layout;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 
@@ -15,14 +15,14 @@ use iced::widget::{column, row, scrollable, space, text};
 use iced::{Element, Length, Task};
 use uplink_proto::query::TimeRange;
 use uplink_proto::resources::{
-    Command, ReadCommand, Response, SeriesDescriptor, SeriesHistory, SeriesKey, PILLAR,
+    Command, ReadCommand, Response, SeriesDescriptor, SeriesHistory, PILLAR,
 };
 
-use self::chart::{MetricChart, Status};
+use self::combined::{reconcile, ChartGroup, Status};
 use self::groups::{group_series, GroupId, NO_TEMPERATURE_SENSORS_NOTE};
-use self::layout::{GroupSections, Layout, Section};
+use self::layout::{section_state_key, GroupSections, Layout, Section};
 use super::live::client::{Failure, ResourcesClient};
-use crate::config::NetworkRateUnit;
+use crate::config::{NetworkRateUnit, UiConfig};
 use crate::kit::chart::PointCountOptions;
 use crate::kit::disclosure::Disclosure;
 use crate::kit::empty_state::EmptyState;
@@ -51,6 +51,8 @@ pub enum Message {
     Loaded {
         generation: u64,
         chart: usize,
+        /// Which of the chart's series the reply is for.
+        member: usize,
         result: Result<SeriesHistory, Failure>,
     },
     /// Opens or closes a section; the flag is its default state.
@@ -60,6 +62,11 @@ pub enum Message {
     Legend {
         chart: usize,
         index: usize,
+    },
+    /// Shows or hides every series of a combined chart.
+    LegendAll {
+        chart: usize,
+        hidden: bool,
     },
     /// Raw search text as typed; applied once typing pauses.
     Filter(String),
@@ -141,15 +148,15 @@ pub struct State {
     rate: NetworkRateUnit,
     series: SeriesList,
     layout: Layout,
-    charts: Vec<MetricChart>,
+    charts: Vec<ChartGroup>,
     generation: u64,
     /// Search text as typed, shown in the field.
     filter_input: String,
     /// Search text the charts are filtered by.
     filter: String,
     debounce: FilterDebounce,
-    /// Charts first requested because the filter revealed them; their data snaps in.
-    snap_on_load: HashSet<usize>,
+    /// Chart series first requested because the filter revealed them; their data snaps in.
+    snap_on_load: HashSet<(usize, usize)>,
 }
 
 impl fmt::Debug for State {
@@ -196,7 +203,7 @@ impl State {
                 self.reload()
             }
             Message::SeriesLoaded(Ok(descriptors)) => {
-                self.set_series(descriptors);
+                self.set_series(descriptors, &ctx.ui);
                 self.series = SeriesList::Ready;
                 self.reload()
             }
@@ -211,30 +218,47 @@ impl State {
             Message::Loaded {
                 generation,
                 chart,
+                member,
                 result,
             } => {
-                let snap = self.snap_on_load.remove(&chart);
+                let snap = self.snap_on_load.remove(&(chart, member));
                 if let Some(chart) = self.charts.get_mut(chart) {
                     if snap {
                         let still = MotionClock::new(ctx.clock.now(), true);
-                        chart.apply(generation, result, self.window, self.rate, &still);
+                        chart.apply(generation, member, result, self.window, self.rate, &still);
                     } else {
-                        chart.apply(generation, result, self.window, self.rate, &ctx.clock);
+                        chart.apply(
+                            generation,
+                            member,
+                            result,
+                            self.window,
+                            self.rate,
+                            &ctx.clock,
+                        );
                     }
                 }
                 Task::none()
             }
             Message::Toggle(key, default_open) => {
-                self.layout.toggle(key, default_open);
+                let open = self.layout.toggle(key, default_open);
+                ctx.set_ui_state(&section_state_key(key), open, default_open);
                 self.load_open()
             }
             Message::SetAll(open) => {
-                self.layout.set_all(open);
+                for (key, default_open) in self.layout.set_all(open) {
+                    ctx.set_ui_state(&section_state_key(key), open, default_open);
+                }
                 self.load_open()
             }
             Message::Legend { chart, index } => {
                 if let Some(chart) = self.charts.get_mut(chart) {
                     chart.chart_mut().toggle_series(index, &ctx.clock);
+                }
+                Task::none()
+            }
+            Message::LegendAll { chart, hidden } => {
+                if let Some(chart) = self.charts.get_mut(chart) {
+                    chart.chart_mut().set_all_hidden(hidden, &ctx.clock);
                 }
                 Task::none()
             }
@@ -368,20 +392,11 @@ impl State {
     }
 
     /// Rebuilds the charts for a new series list, keeping the ones whose series is still there.
-    fn set_series(&mut self, descriptors: Vec<SeriesDescriptor>) {
-        let flat = self.layout.replace(&group_series(&descriptors));
-        let mut previous: HashMap<SeriesKey, MetricChart> = std::mem::take(&mut self.charts)
-            .into_iter()
-            .map(|chart| (chart.key().clone(), chart))
-            .collect();
-        self.charts = flat
-            .iter()
-            .map(|descriptor| {
-                previous
-                    .remove(&descriptor.key)
-                    .unwrap_or_else(|| MetricChart::new(descriptor))
-            })
-            .collect();
+    fn set_series(&mut self, descriptors: Vec<SeriesDescriptor>, ui: &UiConfig) {
+        let specs = self
+            .layout
+            .replace(&group_series(&descriptors), |key| ui.ui_state::<bool>(key));
+        self.charts = reconcile(&specs, std::mem::take(&mut self.charts));
     }
 
     fn filtering(&self) -> bool {
@@ -391,10 +406,7 @@ impl State {
     /// The sections and charts left by the filter; every one counts as open while it is set.
     fn visible_groups(&self) -> Vec<GroupSections> {
         self.layout.matching(&self.filter, |i| {
-            self.charts
-                .get(i)
-                .map(MetricChart::panel_title)
-                .unwrap_or_default()
+            self.charts.get(i).map_or("", ChartGroup::search_text)
         })
     }
 
@@ -426,25 +438,29 @@ impl State {
             let Some(chart) = self.charts.get_mut(index) else {
                 continue;
             };
-            if !chart.needs_load(generation) {
-                continue;
+            for member in 0..chart.member_count() {
+                if !chart.needs_load(generation, member) {
+                    continue;
+                }
+                let Some(key) = chart.member_key(member).cloned() else {
+                    continue;
+                };
+                chart.begin_load(generation, member);
+                if snap {
+                    self.snap_on_load.insert((index, member));
+                } else {
+                    self.snap_on_load.remove(&(index, member));
+                }
+                tasks.push(Task::perform(
+                    self.client.clone().history(key, self.window, points),
+                    move |result| Message::Loaded {
+                        generation,
+                        chart: index,
+                        member,
+                        result,
+                    },
+                ));
             }
-            chart.begin_load(generation);
-            if snap {
-                self.snap_on_load.insert(index);
-            } else {
-                self.snap_on_load.remove(&index);
-            }
-            tasks.push(Task::perform(
-                self.client
-                    .clone()
-                    .history(chart.key().clone(), self.window, points),
-                move |result| Message::Loaded {
-                    generation,
-                    chart: index,
-                    result,
-                },
-            ));
         }
         Task::batch(tasks)
     }
@@ -500,26 +516,46 @@ impl State {
             return space().into();
         };
         let muted = |label: &'a str| text(label).size(13).color(p.text_muted).into();
-        let body: Element<'a, Message> = match metric.status() {
-            Status::Ready if metric.has_points() => column![
-                Element::from(
-                    metric
-                        .chart()
-                        .view(ctx.clock, &p)
-                        .height(CHART_HEIGHT)
-                        .wheel_zoom(false)
-                        .on_select(Message::Brush)
-                ),
-                metric.chart().legend(p, move |series| Message::Legend {
+        let status = metric.status();
+        let body: Element<'a, Message> = match status {
+            Status::Ready if metric.has_points() => {
+                let toggle = move |series| Message::Legend {
                     chart: index,
                     index: series,
-                }),
-            ]
-            .spacing(6)
-            .into(),
+                };
+                let legend = if metric.is_combined() {
+                    metric.chart().legend_with_bulk(
+                        p,
+                        toggle,
+                        Message::LegendAll {
+                            chart: index,
+                            hidden: false,
+                        },
+                        Message::LegendAll {
+                            chart: index,
+                            hidden: true,
+                        },
+                    )
+                } else {
+                    metric.chart().legend(p, toggle)
+                };
+                column![
+                    Element::from(
+                        metric
+                            .chart()
+                            .view(ctx.clock, &p)
+                            .height(CHART_HEIGHT)
+                            .wheel_zoom(false)
+                            .on_select(Message::Brush)
+                    ),
+                    legend,
+                ]
+                .spacing(6)
+                .into()
+            }
             Status::Ready => muted("No data"),
             Status::Loading => muted("Loading..."),
-            Status::Unavailable(reason) => muted(reason.as_str()),
+            Status::Unavailable(reason) => text(reason).size(13).color(p.text_muted).into(),
             Status::Failed => muted("History unavailable"),
         };
         Panel::new(body)
@@ -541,8 +577,9 @@ mod tests {
     use std::time::Instant;
 
     use uplink_proto::query::SeriesPoint;
-    use uplink_proto::resources::ResourceMetric;
+    use uplink_proto::resources::{ResourceMetric, SeriesKey};
 
+    use super::combined::ChartSpec;
     use super::*;
 
     #[test]
@@ -580,13 +617,13 @@ mod tests {
         };
         let window = TimeRange::new(0, 3000);
         let rate = NetworkRateUnit::default();
-        let mut chart = MetricChart::new(&descriptor);
+        let mut chart = ChartGroup::new(&ChartSpec::single(descriptor.clone()));
         let live = MotionClock::new(Instant::now(), false);
-        chart.begin_load(1);
-        chart.apply(1, Ok(history(10.0)), window, rate, &live);
-        chart.begin_load(2);
+        chart.begin_load(1, 0);
+        chart.apply(1, 0, Ok(history(10.0)), window, rate, &live);
+        chart.begin_load(2, 0);
         let still = MotionClock::new(Instant::now(), true);
-        chart.apply(2, Ok(history(90.0)), window, rate, &still);
+        chart.apply(2, 0, Ok(history(90.0)), window, rate, &still);
         assert!(!chart.is_animating(&still));
     }
 

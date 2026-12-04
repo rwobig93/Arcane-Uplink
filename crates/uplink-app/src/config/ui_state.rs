@@ -9,6 +9,8 @@ use super::model::UiConfig;
 pub mod keys {
     /// Whether the per-core CPU section on the live resources view is expanded.
     pub const RESOURCES_LIVE_CORES_OPEN: &str = "resources.live.cores_open";
+    /// Prefix of the per-section open flags on the History tab; the section id follows.
+    pub const RESOURCES_HISTORY_SECTION_PREFIX: &str = "resources.history.section.";
 }
 
 impl UiConfig {

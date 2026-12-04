@@ -2,10 +2,17 @@
 
 use std::collections::HashMap;
 
-use uplink_proto::resources::SeriesDescriptor;
+use super::combined::ChartSpec;
+use super::groups::{Group, CPU_CORES_SUBGROUP_ID};
+use crate::config::keys::RESOURCES_HISTORY_SECTION_PREFIX;
 
-use super::groups::Group;
-use crate::kit::search_field::matches;
+/// Subsections whose series share one chart. Every other series keeps a chart of its own.
+const COMBINED_SUBGROUPS: [&str; 1] = [CPU_CORES_SUBGROUP_ID];
+
+/// Key under which a section's open state is persisted.
+pub fn section_state_key(section: &str) -> String {
+    format!("{RESOURCES_HISTORY_SECTION_PREFIX}{section}")
+}
 
 /// A collapsible block holding indices into the tab's chart list.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,35 +47,63 @@ impl Layout {
         self.groups.is_empty()
     }
 
-    /// Adopts new groups and returns their series in chart-index order.
-    pub fn replace(&mut self, groups: &[Group]) -> Vec<SeriesDescriptor> {
+    /// Adopts new groups and returns their charts in chart-index order. `stored` supplies the
+    /// persisted open state of a section by its state key; in-memory choices win over it.
+    pub fn replace(
+        &mut self,
+        groups: &[Group],
+        stored: impl Fn(&str) -> Option<bool>,
+    ) -> Vec<ChartSpec> {
         let mut flat = Vec::new();
-        let mut place = |series: &[SeriesDescriptor]| -> Vec<usize> {
-            series
-                .iter()
-                .map(|descriptor| {
-                    flat.push(descriptor.clone());
-                    flat.len() - 1
-                })
-                .collect()
-        };
         self.groups = groups
             .iter()
-            .map(|group| GroupSections {
-                section: Section {
-                    key: group.id.key(),
-                    title: group.id.title(),
-                    default_open: true,
-                    series: place(&group.series),
-                },
-                nested: group.subgroup.as_ref().map(|sub| Section {
-                    key: sub.id,
-                    title: sub.title,
-                    default_open: sub.default_open,
-                    series: place(&sub.series),
-                }),
+            .map(|group| {
+                let top: Vec<usize> = group
+                    .series
+                    .iter()
+                    .map(|descriptor| {
+                        flat.push(ChartSpec::single(descriptor.clone()));
+                        flat.len() - 1
+                    })
+                    .collect();
+                let nested = group.subgroup.as_ref().map(|sub| {
+                    let series = if COMBINED_SUBGROUPS.contains(&sub.id) {
+                        flat.push(ChartSpec::combined(sub.series.clone()));
+                        vec![flat.len() - 1]
+                    } else {
+                        sub.series
+                            .iter()
+                            .map(|descriptor| {
+                                flat.push(ChartSpec::single(descriptor.clone()));
+                                flat.len() - 1
+                            })
+                            .collect()
+                    };
+                    Section {
+                        key: sub.id,
+                        title: sub.title,
+                        default_open: sub.default_open,
+                        series,
+                    }
+                });
+                GroupSections {
+                    section: Section {
+                        key: group.id.key(),
+                        title: group.id.title(),
+                        default_open: true,
+                        series: top,
+                    },
+                    nested,
+                }
             })
             .collect();
+        for group in &self.groups {
+            for section in std::iter::once(&group.section).chain(group.nested.as_ref()) {
+                if let Some(open) = stored(&section_state_key(section.key)) {
+                    self.open.entry(section.key).or_insert(open);
+                }
+            }
+        }
         flat
     }
 
@@ -79,19 +114,24 @@ impl Layout {
             .unwrap_or(section.default_open)
     }
 
-    pub fn toggle(&mut self, key: &'static str, default_open: bool) {
-        let open = self.open.get(key).copied().unwrap_or(default_open);
-        self.open.insert(key, !open);
+    /// Flips a section and returns its new state.
+    pub fn toggle(&mut self, key: &'static str, default_open: bool) -> bool {
+        let open = !self.open.get(key).copied().unwrap_or(default_open);
+        self.open.insert(key, open);
+        open
     }
 
-    /// Opens or closes every section, nested ones included.
-    pub fn set_all(&mut self, open: bool) {
+    /// Opens or closes every section, nested ones included; returns each section's key and
+    /// default state so the caller can persist them.
+    pub fn set_all(&mut self, open: bool) -> Vec<(&'static str, bool)> {
+        let mut written = Vec::new();
         for group in &self.groups {
-            self.open.insert(group.section.key, open);
-            if let Some(nested) = &group.nested {
-                self.open.insert(nested.key, open);
+            for section in std::iter::once(&group.section).chain(group.nested.as_ref()) {
+                self.open.insert(section.key, open);
+                written.push((section.key, section.default_open));
             }
         }
+        written
     }
 
     /// Charts whose section, and every section above it, is open.
@@ -116,23 +156,30 @@ impl Layout {
         charts
     }
 
-    /// The groups left by a filter query. A chart stays when the query matches its section title
-    /// together with its own title; sections left without charts disappear. An empty query keeps
-    /// everything.
-    pub fn matching(
+    /// The groups left by a filter query. A chart stays when every query term appears in its
+    /// section title or its own search text (lowercase, from `chart_text`); sections left without
+    /// charts disappear. An empty query keeps everything.
+    pub fn matching<'a>(
         &self,
         query: &str,
-        chart_title: impl Fn(usize) -> String,
+        chart_text: impl Fn(usize) -> &'a str,
     ) -> Vec<GroupSections> {
-        if query.trim().is_empty() {
+        let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        if terms.is_empty() {
             return self.groups.clone();
         }
         let keep = |section: &Section| -> Option<Section> {
+            let title = section.title.to_lowercase();
             let series: Vec<usize> = section
                 .series
                 .iter()
                 .copied()
-                .filter(|&i| matches(query, &format!("{} {}", section.title, chart_title(i))))
+                .filter(|&i| {
+                    let text = chart_text(i);
+                    terms
+                        .iter()
+                        .all(|term| title.contains(term.as_str()) || text.contains(term.as_str()))
+                })
                 .collect();
             (!series.is_empty()).then(|| Section {
                 series,
@@ -161,9 +208,10 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
-    use uplink_proto::resources::{ResourceMetric, SeriesKey};
+    use uplink_proto::resources::{ResourceMetric, SeriesDescriptor, SeriesKey};
 
     use super::*;
+    use crate::config::UiConfig;
     use crate::features::resources::history::groups::group_series;
 
     fn descriptor(metric: ResourceMetric, instance: Option<&str>) -> SeriesDescriptor {
@@ -173,34 +221,80 @@ mod tests {
         }
     }
 
-    fn layout() -> (Layout, Vec<SeriesDescriptor>) {
-        let groups = group_series(&[
+    fn series() -> Vec<SeriesDescriptor> {
+        vec![
             descriptor(ResourceMetric::CpuTotalPct, None),
             descriptor(ResourceMetric::CpuCorePct, Some("0")),
             descriptor(ResourceMetric::CpuCorePct, Some("1")),
             descriptor(ResourceMetric::MemoryUsedBytes, None),
-        ]);
+        ]
+    }
+
+    fn layout() -> (Layout, Vec<ChartSpec>) {
+        let groups = group_series(&series());
         let mut layout = Layout::default();
-        let flat = layout.replace(&groups);
+        let flat = layout.replace(&groups, |_| None);
         (layout, flat)
     }
 
-    #[test]
-    fn indices_follow_the_flat_order() {
-        let (layout, flat) = layout();
-        assert_eq!(flat.len(), 4);
-        assert_eq!(layout.groups()[0].section.series, [0]);
-        assert_eq!(layout.groups()[0].nested.as_ref().unwrap().series, [1, 2]);
-        assert_eq!(layout.groups()[1].section.series, [3]);
-        assert_eq!(flat[3].key.metric, ResourceMetric::MemoryUsedBytes);
+    /// Search text as the charts would report it: lowercase, one entry per chart.
+    fn texts(flat: &[ChartSpec]) -> Vec<String> {
+        flat.iter()
+            .map(|spec| {
+                let mut text = String::new();
+                for d in &spec.members {
+                    text.push_str(&format!("{:?} ", d.key.metric));
+                    if let Some(instance) = &d.key.instance {
+                        text.push_str(&format!("core {instance} "));
+                    }
+                }
+                text.to_lowercase()
+            })
+            .collect()
     }
 
     #[test]
-    fn collapsed_core_charts_are_not_loaded() {
+    fn cores_become_one_chart_and_the_rest_keep_their_own() {
+        let (layout, flat) = layout();
+        assert_eq!(flat.len(), 3);
+        assert_eq!(layout.groups()[0].section.series, [0]);
+        assert_eq!(layout.groups()[0].nested.as_ref().unwrap().series, [1]);
+        assert_eq!(layout.groups()[1].section.series, [2]);
+        assert!(!flat[0].combined);
+        assert!(flat[1].combined);
+        assert_eq!(flat[1].members.len(), 2);
+        assert_eq!(
+            flat[2].members[0].key.metric,
+            ResourceMetric::MemoryUsedBytes
+        );
+    }
+
+    #[test]
+    fn disk_network_gpu_and_temperature_series_stay_individual() {
+        let groups = group_series(&[
+            descriptor(ResourceMetric::DiskReadBps, Some("sda")),
+            descriptor(ResourceMetric::DiskReadBps, Some("sdb")),
+            descriptor(ResourceMetric::NetRxBps, Some("eth0")),
+            descriptor(ResourceMetric::NetRxBps, Some("eth1")),
+            descriptor(ResourceMetric::GpuUtilPct, Some("0")),
+            descriptor(ResourceMetric::GpuUtilPct, Some("1")),
+            descriptor(ResourceMetric::TemperatureCelsius, Some("cpu")),
+            descriptor(ResourceMetric::TemperatureCelsius, Some("gpu")),
+        ]);
+        let mut layout = Layout::default();
+        let flat = layout.replace(&groups, |_| None);
+        assert_eq!(flat.len(), 8);
+        assert!(flat
+            .iter()
+            .all(|spec| !spec.combined && spec.members.len() == 1));
+    }
+
+    #[test]
+    fn collapsed_core_chart_is_not_loaded() {
         let (mut layout, _) = layout();
-        assert_eq!(layout.open_charts(), [0, 3]);
+        assert_eq!(layout.open_charts(), [0, 2]);
         layout.toggle("cpu.cores", false);
-        assert_eq!(layout.open_charts(), [0, 1, 2, 3]);
+        assert_eq!(layout.open_charts(), [0, 1, 2]);
     }
 
     #[test]
@@ -208,42 +302,50 @@ mod tests {
         let (mut layout, _) = layout();
         layout.toggle("cpu.cores", false);
         layout.toggle("cpu", true);
-        assert_eq!(layout.open_charts(), [3]);
+        assert_eq!(layout.open_charts(), [2]);
     }
 
     #[test]
     fn set_all_opens_and_closes_every_section() {
         let (mut layout, _) = layout();
         layout.set_all(true);
-        assert_eq!(layout.open_charts(), [0, 1, 2, 3]);
+        assert_eq!(layout.open_charts(), [0, 1, 2]);
         layout.set_all(false);
         assert!(layout.open_charts().is_empty());
-    }
-
-    fn titles(flat: &[SeriesDescriptor]) -> impl Fn(usize) -> String + '_ {
-        move |i| format!("{:?}", flat[i].key.metric)
     }
 
     #[test]
     fn filter_keeps_matching_charts_and_opens_collapsed_sections() {
         let (layout, flat) = layout();
-        let groups = layout.matching("memory", titles(&flat));
+        let texts = texts(&flat);
+        let text = |i: usize| texts[i].as_str();
+        let groups = layout.matching("memory", text);
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].section.series, [3]);
-        let groups = layout.matching("core", titles(&flat));
+        assert_eq!(groups[0].section.series, [2]);
+        let groups = layout.matching("core", text);
         assert_eq!(groups.len(), 1);
         assert!(groups[0].section.series.is_empty());
-        assert_eq!(groups[0].nested.as_ref().unwrap().series, [1, 2]);
+        assert_eq!(groups[0].nested.as_ref().unwrap().series, [1]);
         // The cores section is closed by default but a filter match counts as open.
         assert!(layout.open_charts_in(&groups, false).is_empty());
-        assert_eq!(layout.open_charts_in(&groups, true), [1, 2]);
+        assert_eq!(layout.open_charts_in(&groups, true), [1]);
+    }
+
+    #[test]
+    fn filter_matches_a_combined_chart_by_a_member_label() {
+        let (layout, flat) = layout();
+        let texts = texts(&flat);
+        let groups = layout.matching("core 1", |i| texts[i].as_str());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].nested.as_ref().unwrap().series, [1]);
     }
 
     #[test]
     fn filter_without_matches_is_empty_and_blank_keeps_all() {
         let (layout, flat) = layout();
-        assert!(layout.matching("zzz", titles(&flat)).is_empty());
-        assert_eq!(layout.matching("  ", titles(&flat)).len(), 2);
+        let texts = texts(&flat);
+        assert!(layout.matching("zzz", |i| texts[i].as_str()).is_empty());
+        assert_eq!(layout.matching("  ", |i| texts[i].as_str()).len(), 2);
     }
 
     #[test]
@@ -251,7 +353,48 @@ mod tests {
         let (mut layout, _) = layout();
         layout.toggle("memory", true);
         let groups = group_series(&[descriptor(ResourceMetric::MemoryUsedBytes, None)]);
-        layout.replace(&groups);
+        layout.replace(&groups, |_| None);
         assert!(layout.open_charts().is_empty());
+    }
+
+    #[test]
+    fn section_state_round_trips_through_ui_state() {
+        let mut ui = UiConfig::default();
+        let (mut layout, _) = layout();
+        let open = layout.toggle("cpu.cores", false);
+        ui.set_ui_state_bool(&section_state_key("cpu.cores"), open, false);
+        let closed = layout.toggle("memory", true);
+        ui.set_ui_state_bool(&section_state_key("memory"), closed, true);
+
+        let mut restored = Layout::default();
+        restored.replace(&group_series(&series()), |key| ui.ui_state::<bool>(key));
+        assert_eq!(restored.open_charts(), [0, 1]);
+    }
+
+    #[test]
+    fn collapse_all_reports_every_section_key() {
+        let (mut layout, _) = layout();
+        let written = layout.set_all(false);
+        assert_eq!(
+            written,
+            [("cpu", true), ("cpu.cores", false), ("memory", true)]
+        );
+        let mut ui = UiConfig::default();
+        for (key, default) in written {
+            ui.set_ui_state_bool(&section_state_key(key), false, default);
+        }
+        assert_eq!(
+            ui.ui_state::<bool>("resources.history.section.cpu"),
+            Some(false)
+        );
+        assert_eq!(
+            ui.ui_state::<bool>("resources.history.section.memory"),
+            Some(false)
+        );
+        // A closed cores section is its default, so no value is stored for it.
+        assert_eq!(
+            ui.ui_state::<bool>("resources.history.section.cpu.cores"),
+            None
+        );
     }
 }
