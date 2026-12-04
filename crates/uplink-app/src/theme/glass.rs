@@ -22,6 +22,8 @@ use crate::platform::renderer::{Backend, RendererInfo};
 /// Card and sidebar alpha over the opaque backdrop when real glass is unavailable; low enough
 /// for the ambient scene to diffuse through, high enough to keep text crisp.
 pub const FROSTED_SURFACE_ALPHA: f32 = 0.82;
+/// Default alpha of the control fill (buttons, inputs, chips) over a scene.
+pub const CONTROL_SURFACE_ALPHA: f32 = 0.6;
 /// Share of the gap between the backdrop tint and full opacity that cards add in real glass.
 const REAL_SURFACE_LAYER: f32 = 0.5;
 /// Overlays (modals, menus, tooltips) stay nearly solid so content behind them does not ghost.
@@ -303,22 +305,37 @@ impl GlassMode {
     /// Surface roles for this mode. Outside real glass the backdrop and overlays are opaque, so
     /// nothing of the desktop can show through a transparent window.
     pub fn surface_palette(self, palette: Palette, tint_alpha: f32) -> Palette {
+        self.surface_palette_with_control(palette, tint_alpha, CONTROL_SURFACE_ALPHA)
+    }
+
+    /// As [`Self::surface_palette`] with an explicit control fill alpha; ignored in `Off`, where
+    /// no scene shows through and controls stay opaque.
+    pub fn surface_palette_with_control(
+        self,
+        palette: Palette,
+        tint_alpha: f32,
+        control_alpha: f32,
+    ) -> Palette {
         let layer = |share: f32| tint_alpha + (1.0 - tint_alpha) * share;
+        let control_alpha = control_alpha.clamp(0.0, 1.0);
         match self {
             Self::Off => Palette {
                 base: with_alpha(palette.base, 1.0),
+                control_alpha: 1.0,
                 ..palette
             },
             Self::Frosted => Palette {
                 base: with_alpha(palette.base, 1.0),
                 raised: with_alpha(palette.raised, FROSTED_SURFACE_ALPHA),
                 panel: with_alpha(palette.panel, 1.0),
+                control_alpha,
                 ..palette
             },
             Self::Real(_) => Palette {
                 base: with_alpha(palette.base, tint_alpha),
                 raised: with_alpha(palette.raised, layer(REAL_SURFACE_LAYER)),
                 panel: with_alpha(palette.panel, layer(REAL_OVERLAY_LAYER)),
+                control_alpha,
                 ..palette
             },
         }
@@ -897,6 +914,41 @@ mod tests {
         }
         assert!(contrast_ratio(p.text_inverse, p.accent) >= 4.5);
         assert!(contrast_ratio(p.text_inverse, p.accent2) >= 4.5);
+    }
+
+    #[test]
+    fn control_fill_is_translucent_over_scenes_and_opaque_when_off() {
+        let registry = ThemeRegistry::builtin();
+        for id in ["glass", "arcane", "hacker", "tron", "bubblegum", "haze"] {
+            let p = registry.get(id).palette;
+            for (mode, alpha) in [
+                (GlassMode::Off, 1.0),
+                (GlassMode::Frosted, CONTROL_SURFACE_ALPHA),
+                (GlassMode::Real(GlassMaterial::Mica), CONTROL_SURFACE_ALPHA),
+            ] {
+                let s = mode.surface_palette(p, 0.6);
+                let control = s.control();
+                assert_eq!(control.a, alpha, "{id} {mode:?} control alpha");
+                assert_eq!(CONTROL_SURFACE_ALPHA, 0.6);
+                assert_ne!(
+                    (control.r, control.g, control.b),
+                    (s.raised.r, s.raised.g, s.raised.b),
+                    "{id} control differs from raised"
+                );
+                let backdrop = with_alpha(s.base, 1.0);
+                let ratio = contrast_ratio(s.text, composite(control, backdrop));
+                assert!(ratio >= 4.5, "{id} {mode:?} text on control: {ratio:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_alpha_follows_the_requested_strength() {
+        let p = glass_spec().palette;
+        let s = GlassMode::Frosted.surface_palette_with_control(p, 0.6, 0.3);
+        assert_eq!(s.control().a, 0.3);
+        let off = GlassMode::Off.surface_palette_with_control(p, 0.6, 0.3);
+        assert_eq!(off.control().a, 1.0);
     }
 
     #[test]

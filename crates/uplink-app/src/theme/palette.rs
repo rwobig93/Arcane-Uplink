@@ -48,6 +48,10 @@ pub struct Palette {
     pub glow2: Color,
     #[serde(with = "serde_hex")]
     pub focus_ring: Color,
+    /// Alpha of the [`Palette::control`] fill. Not part of a theme file; the glass mode sets it
+    /// so controls stay see-through over a scene and opaque where nothing shows through.
+    #[serde(skip)]
+    pub control_alpha: f32,
 }
 
 impl Default for Palette {
@@ -71,11 +75,22 @@ impl Default for Palette {
             glow: c("#3fd0ff"),
             glow2: c("#ff4fd8"),
             focus_ring: c("#ff4fd8"),
+            control_alpha: 1.0,
         }
     }
 }
 
 impl Palette {
+    /// Fill for buttons, inputs, pick lists and chips: halfway between panel and base so it
+    /// reads apart from `raised` cards, at `control_alpha`.
+    pub fn control(&self) -> Color {
+        let mixed = lerp_color(self.panel, self.base, 0.5);
+        Color {
+            a: self.control_alpha,
+            ..mixed
+        }
+    }
+
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
         let m = |a: Color, b: Color| lerp_color(a, b, t);
         Self {
@@ -97,6 +112,7 @@ impl Palette {
             glow: m(self.glow, other.glow),
             glow2: m(self.glow2, other.glow2),
             focus_ring: m(self.focus_ring, other.focus_ring),
+            control_alpha: self.control_alpha + (other.control_alpha - self.control_alpha) * t,
         }
     }
 

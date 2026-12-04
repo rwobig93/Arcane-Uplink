@@ -134,7 +134,7 @@ impl Palette {
             let (base, fg, edge) = match kind {
                 ButtonKind::Primary => (self.accent, self.text_inverse, self.accent),
                 ButtonKind::Ghost | ButtonKind::Text => {
-                    (Color::TRANSPARENT, self.text, with_alpha(self.accent, 0.5))
+                    (self.control(), self.text, with_alpha(self.accent, 0.5))
                 }
                 ButtonKind::Danger => (with_alpha(self.danger, 0.12), self.danger, self.danger),
             };
@@ -248,7 +248,7 @@ impl Palette {
                 text_input::Status::Disabled => with_alpha(self.text_secondary, 0.3),
             };
             text_input::Style {
-                background: Background::Color(self.base),
+                background: Background::Color(self.control()),
                 border: border(edge, 1.0, 6.0),
                 icon: self.text_secondary,
                 placeholder: with_alpha(self.text_secondary, 0.7),
@@ -329,7 +329,7 @@ impl Palette {
                 text_color: self.text,
                 placeholder_color: self.text_secondary,
                 handle_color: self.accent,
-                background: Background::Color(self.base),
+                background: Background::Color(self.control()),
                 border: border(edge, 1.0, 6.0),
             }
         }
@@ -361,7 +361,10 @@ impl Palette {
                 with_alpha(self.text_secondary, 0.4)
             };
             let rail = scrollable::Rail {
-                background: Some(Background::Color(with_alpha(self.base, 0.4))),
+                background: Some(Background::Color(with_alpha(
+                    self.control(),
+                    self.control_alpha * 0.4,
+                ))),
                 border: border(Color::TRANSPARENT, 0.0, 4.0),
                 scroller: scrollable::Scroller {
                     background: Background::Color(thumb),
