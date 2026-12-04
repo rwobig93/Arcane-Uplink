@@ -15,8 +15,7 @@ use iced::widget::canvas::{
 };
 use iced::widget::{container, row, space, text, Canvas};
 use iced::{
-    window, Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer,
-    Size, Theme, Vector,
+    window, Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, Vector,
 };
 use uplink_proto::network::FlowStat;
 
@@ -577,15 +576,7 @@ pub fn framed<'a>(map: Element<'a, Message>, p: Palette) -> Element<'a, Message>
     container(map)
         .padding(1)
         .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.base)),
-            border: Border {
-                color: p.border,
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..container::Style::default()
-        })
+        .style(p.card())
         .into()
 }
 

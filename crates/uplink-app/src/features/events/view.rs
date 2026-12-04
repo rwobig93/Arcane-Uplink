@@ -1,7 +1,7 @@
 //! Rendering for the events screen.
 
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input, toggler};
-use iced::{Alignment, Background, Border, Element, Length, Shadow, Theme};
+use iced::widget::{column, container, row, scrollable, space, text, text_input, toggler};
+use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use uplink_proto::events::{Criticality, EventRecord};
 
 use super::lib::{is_unread, kind_icon, KindGroup};
@@ -15,7 +15,11 @@ use crate::kit::tabs::Tabs;
 use crate::motion::MotionClock;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::color::with_alpha;
+use crate::theme::style::alpha;
 use crate::theme::{ButtonKind, Palette};
+
+/// Fill strength of the flash on a freshly arrived row at full highlight.
+const HIGHLIGHT_ALPHA: f32 = 0.3;
 
 pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
@@ -234,11 +238,7 @@ fn event_row<'a>(
         .map_or(0.0, |animated| animated.value(clock));
     let tone = criticality_tone(record.criticality);
 
-    let dot_color = if unread {
-        p.accent
-    } else {
-        with_alpha(p.accent, 0.0)
-    };
+    let dot_color = if unread { p.accent } else { Color::TRANSPARENT };
     let dot = container(space())
         .width(8)
         .height(8)
@@ -256,7 +256,10 @@ fn event_row<'a>(
         .center_x(26)
         .center_y(26)
         .style(move |_: &Theme| container::Style {
-            background: Some(Background::Color(with_alpha(tone.color(&p), 0.14))),
+            background: Some(Background::Color(with_alpha(
+                tone.color(&p),
+                alpha::ROW_SELECTED,
+            ))),
             border: Border {
                 radius: 6.0.into(),
                 ..Default::default()
@@ -286,30 +289,21 @@ fn event_row<'a>(
     .spacing(10)
     .align_y(Alignment::Center);
 
-    let base_alpha = if expanded { 0.08 } else { 0.0 };
+    let base = p.row_button(expanded);
     let row_button = focus_button(p, line)
         .ring_radius(8.0)
         .width(Length::Fill)
         .padding([8, 10])
         .on_press(Message::Open(record.id))
-        .style(move |_: &Theme, status| {
-            let hover = if status == button::Status::Hovered {
-                0.08
-            } else {
-                0.0
-            };
-            let alpha = f32::max(base_alpha + hover, highlight * 0.3);
-            button::Style {
-                background: Some(Background::Color(with_alpha(p.accent, alpha))),
-                text_color: p.text,
-                border: Border {
-                    color: with_alpha(p.border, 0.5),
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                shadow: Shadow::default(),
-                snap: false,
+        .style(move |theme: &Theme, status| {
+            let mut style = base(theme, status);
+            if highlight > 0.0 {
+                style.background = Some(Background::Color(with_alpha(
+                    p.accent,
+                    highlight * HIGHLIGHT_ALPHA,
+                )));
             }
+            style
         });
 
     row_button.into()

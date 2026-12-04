@@ -1,7 +1,7 @@
 //! Status tab: one card per target with its current state.
 
 use iced::widget::{column, container, mouse_area, row, scrollable, text, Row};
-use iced::{mouse, Alignment, Background, Border, Element, Length, Theme};
+use iced::{mouse, Alignment, Border, Element, Length, Theme};
 use uplink_proto::reachability::{ProbeModes, TargetState, TargetStatus};
 
 use super::super::hop_format::{format_loss, format_ms, protocol_label};
@@ -135,20 +135,21 @@ fn card<'a>(
     let body = container(content)
         .padding(12)
         .width(CARD_WIDTH)
-        .style(move |_: &Theme| container::Style {
-            background: Some(Background::Color(p.raised)),
-            text_color: Some(p.text),
-            border: Border {
-                color: if selected { p.accent } else { p.border },
-                width: if selected { 1.5 } else { 1.0 },
-                radius: 10.0.into(),
-            },
-            shadow: glow_shadow(
-                accent,
-                if selected { 0.25 } else { 0.08 },
-                if selected { 14.0 } else { 8.0 },
-            ),
-            ..container::Style::default()
+        .style(move |theme: &Theme| {
+            let card = p.card()(theme);
+            container::Style {
+                border: Border {
+                    color: if selected { p.accent } else { p.border },
+                    width: if selected { 1.5 } else { 1.0 },
+                    ..card.border
+                },
+                shadow: glow_shadow(
+                    accent,
+                    if selected { 0.25 } else { 0.08 },
+                    if selected { 14.0 } else { 8.0 },
+                ),
+                ..card
+            }
         });
     let area = mouse_area(body)
         .interaction(mouse::Interaction::Pointer)

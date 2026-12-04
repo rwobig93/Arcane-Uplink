@@ -1,6 +1,6 @@
 //! Overview layout: tile grid and the two recent-activity panels.
 
-use iced::widget::{button, column, row, scrollable, text};
+use iced::widget::{column, row, scrollable, text};
 use iced::{Alignment, Element, Length};
 
 use super::recent::{
@@ -16,7 +16,7 @@ use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
 use crate::kit::skeleton::Skeleton;
 use crate::shell::ctx::ViewCtx;
-use crate::theme::Palette;
+use crate::theme::{ButtonKind, Palette};
 
 pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
@@ -46,14 +46,7 @@ fn link<'a>(label: &'static str, route: Route, p: Palette) -> Element<'a, Messag
     focus_button(p, text(label).size(13))
         .padding(0)
         .on_press(Message::Open(route))
-        .style(move |_, status| button::Style {
-            background: None,
-            text_color: match status {
-                button::Status::Hovered | button::Status::Pressed => p.accent2,
-                _ => p.accent,
-            },
-            ..button::Style::default()
-        })
+        .style(p.button(ButtonKind::Text))
         .into()
 }
 

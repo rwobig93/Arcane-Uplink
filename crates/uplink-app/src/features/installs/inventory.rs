@@ -19,6 +19,7 @@ use super::Message;
 use crate::format::{ExportTable, UNKNOWN};
 use crate::kit::table::{Column, Outcome, SortDirection, TableKey, TableMessage, TableState};
 use crate::theme::color::with_alpha;
+use crate::theme::style::alpha;
 
 /// One display row of the inventory table; every cell is preformatted once.
 #[derive(Debug, Clone)]
@@ -60,6 +61,9 @@ impl InventoryRow {
     }
 }
 
+/// Strength of the secondary note beside a cell value; cells have no palette to take a muted text colour from.
+const NOTE_TEXT_ALPHA: f32 = 0.55;
+
 fn cell<'a>(content: &'a str) -> Element<'a, Message> {
     text(content).size(13).wrapping(Wrapping::None).into()
 }
@@ -77,9 +81,9 @@ fn source_cell(row: &InventoryRow) -> Element<'_, Message> {
     .style(|theme: &Theme| {
         let color = theme.palette().text;
         container::Style {
-            background: Some(Background::Color(with_alpha(color, 0.10))),
+            background: Some(Background::Color(with_alpha(color, alpha::TINT_FILL))),
             border: Border {
-                color: with_alpha(color, 0.30),
+                color: with_alpha(color, alpha::TINT_BORDER),
                 width: 1.0,
                 radius: 9.0.into(),
             },
@@ -115,7 +119,7 @@ fn installed_cell(row: &InventoryRow) -> Element<'_, Message> {
             .size(10)
             .wrapping(Wrapping::None)
             .style(|theme: &Theme| text::Style {
-                color: Some(with_alpha(theme.palette().text, 0.55)),
+                color: Some(with_alpha(theme.palette().text, NOTE_TEXT_ALPHA)),
             }),
     ]
     .spacing(6)
