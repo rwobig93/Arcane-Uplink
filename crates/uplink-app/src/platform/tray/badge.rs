@@ -1,6 +1,7 @@
 //! Runtime rendering of the tray icon with an unread-count badge.
 
 use crate::platform::icon;
+use crate::theme::glass::contrast_ratio;
 use crate::theme::Palette;
 
 /// Sizes needed across Windows DPI scales (100% 16, 125% 20, 150% 24, 200% 32, 300% 48) and common
@@ -8,7 +9,8 @@ use crate::theme::Palette;
 #[cfg(test)]
 const ICON_SIZES: [u32; 6] = [16, 20, 22, 24, 32, 48];
 
-const BADGE_TEXT: [u8; 3] = [0xFF, 0xFF, 0xFF];
+const TEXT_LIGHT: [u8; 3] = [0xFF, 0xFF, 0xFF];
+const TEXT_DARK: [u8; 3] = [0x11, 0x11, 0x11];
 
 /// Pre-rendered glyph bitmaps, one string per row, `#` is lit.
 struct Font {
@@ -246,6 +248,41 @@ pub fn badge_ring(palette: &Palette) -> [u8; 3] {
     [channel(c.r), channel(c.g), channel(c.b)]
 }
 
+/// Digit colour with the higher contrast against `fill`: white or near-black.
+pub fn badge_text(fill: [u8; 3]) -> [u8; 3] {
+    if text_contrast(TEXT_LIGHT, fill) >= text_contrast(TEXT_DARK, fill) {
+        TEXT_LIGHT
+    } else {
+        TEXT_DARK
+    }
+}
+
+/// WCAG contrast ratio between two opaque 8-bit colours.
+fn text_contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let color = |c: [u8; 3]| iced::Color::from_rgb8(c[0], c[1], c[2]);
+    contrast_ratio(color(a), color(b))
+}
+
+/// Colours of the unread badge: pill fill, separating ring and digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadgeStyle {
+    pub fill: [u8; 3],
+    pub ring: [u8; 3],
+    pub text: [u8; 3],
+}
+
+impl BadgeStyle {
+    /// Theme danger pill ringed in the theme background, with digits chosen for contrast.
+    pub fn from_palette(palette: &Palette) -> Self {
+        let fill = badge_fill(palette);
+        Self {
+            fill,
+            ring: badge_ring(palette),
+            text: badge_text(fill),
+        }
+    }
+}
+
 /// Pixel rectangle `(x, y, w, h)` the badge, including its ring, occupies in an icon of `size`.
 pub fn badge_bounds(size: u32, label: &str) -> (u32, u32, u32, u32) {
     let metrics = Metrics::for_size(size, label);
@@ -272,11 +309,10 @@ fn procedural_icon(size: u32) -> Rgba {
     img
 }
 
-/// Copy of `base` with the badge for `label` in the bottom-right corner, filled with the
-/// palette's danger colour and ringed in its background colour.
-pub fn render_badged_icon(base: &Rgba, label: &str, palette: &Palette) -> Rgba {
+/// Copy of `base` with the badge for `label` in the bottom-right corner, drawn in `style`.
+pub fn render_badged_icon(base: &Rgba, label: &str, style: &BadgeStyle) -> Rgba {
     let mut img = base.clone();
-    draw_badge(&mut img, label, badge_fill(palette), badge_ring(palette));
+    draw_badge(&mut img, label, style);
     img
 }
 
@@ -365,7 +401,7 @@ impl<'a> Metrics<'a> {
     }
 }
 
-fn draw_badge(img: &mut Rgba, label: &str, fill: [u8; 3], ring_color: [u8; 3]) {
+fn draw_badge(img: &mut Rgba, label: &str, style: &BadgeStyle) {
     let m = Metrics::for_size(img.size, label);
     let (bx, by, badge_w, badge_h) = badge_bounds(img.size, label);
     let (font, scale) = (m.font, m.scale);
@@ -376,7 +412,7 @@ fn draw_badge(img: &mut Rgba, label: &str, fill: [u8; 3], ring_color: [u8; 3]) {
         badge_w as f32,
         badge_h as f32,
         badge_h as f32 / 2.0,
-        ring_color,
+        style.ring,
     );
     let ring = m.ring as f32;
     img.fill_round_rect(
@@ -385,7 +421,7 @@ fn draw_badge(img: &mut Rgba, label: &str, fill: [u8; 3], ring_color: [u8; 3]) {
         badge_w as f32 - ring * 2.0,
         badge_h as f32 - ring * 2.0,
         (badge_h as f32 - ring * 2.0) / 2.0,
-        fill,
+        style.fill,
     );
 
     let tx = bx + (badge_w - m.text_w) / 2;
@@ -405,7 +441,7 @@ fn draw_badge(img: &mut Rgba, label: &str, fill: [u8; 3], ring_color: [u8; 3]) {
                         img.blend(
                             gx + rx as u32 * scale + ox,
                             ty + ry as u32 * scale + oy,
-                            BADGE_TEXT,
+                            style.text,
                             1.0,
                         );
                     }
@@ -430,11 +466,11 @@ mod tests {
 
     #[test]
     fn badge_only_changes_pixels_inside_its_bounds() {
-        let palette = Palette::default();
+        let style = BadgeStyle::from_palette(&Palette::default());
         for size in ICON_SIZES {
             let base = base_icon(size);
             for label in ["1", "9", "9+"] {
-                let badged = render_badged_icon(&base, label, &palette);
+                let badged = render_badged_icon(&base, label, &style);
                 let (bx, by, bw, bh) = badge_bounds(size, label);
                 let mut changed_inside = false;
                 for y in 0..size {
@@ -453,9 +489,9 @@ mod tests {
 
     #[test]
     fn badge_uses_the_danger_colour() {
-        let palette = Palette::default();
-        let badged = render_badged_icon(&base_icon(32), "1", &palette);
-        let fill = badge_fill(&palette);
+        let style = BadgeStyle::from_palette(&Palette::default());
+        let badged = render_badged_icon(&base_icon(32), "1", &style);
+        let fill = style.fill;
         assert!(badged
             .pixels
             .chunks_exact(4)
@@ -471,11 +507,11 @@ mod tests {
 
     #[test]
     fn nine_plus_differs_from_nine() {
-        let palette = Palette::default();
+        let style = BadgeStyle::from_palette(&Palette::default());
         let base = base_icon(32);
         assert_ne!(
-            render_badged_icon(&base, "9", &palette).pixels,
-            render_badged_icon(&base, "9+", &palette).pixels
+            render_badged_icon(&base, "9", &style).pixels,
+            render_badged_icon(&base, "9+", &style).pixels
         );
     }
 
@@ -513,10 +549,10 @@ mod tests {
 
     #[test]
     fn badge_is_ringed_with_the_background_colour() {
-        let palette = Palette::default();
-        let ring = badge_ring(&palette);
+        let style = BadgeStyle::from_palette(&Palette::default());
+        let ring = style.ring;
         for size in ICON_SIZES {
-            let badged = render_badged_icon(&base_icon(size), "3", &palette);
+            let badged = render_badged_icon(&base_icon(size), "3", &style);
             let (bx, by, _, bh) = badge_bounds(size, "3");
             let mid = |x: u32, y: u32| {
                 let i = ((y * size + x) * 4) as usize;
@@ -526,20 +562,52 @@ mod tests {
             assert_eq!(left[..3], ring, "size {size}");
             assert!(left[3] >= 240, "size {size}");
             let inner = mid(bx + 3, by + bh / 2);
-            assert_eq!(inner[..3], badge_fill(&palette), "size {size}");
+            assert_eq!(inner[..3], style.fill, "size {size}");
+        }
+    }
+
+    /// Lowest contrast the chosen digit colour may reach per built-in theme.
+    const THEME_CONTRAST_FLOOR: [(&str, f32); 6] = [
+        ("arcane", 0.0),
+        ("bubblegum", 0.0),
+        ("glass", 0.0),
+        ("hacker", 0.0),
+        ("haze", 0.0),
+        ("tron", 0.0),
+    ];
+
+    #[test]
+    fn digit_colour_has_the_best_contrast_for_every_theme() {
+        let registry = crate::theme::ThemeRegistry::builtin();
+        for (id, floor) in THEME_CONTRAST_FLOOR {
+            let spec = registry.get(id);
+            assert_eq!(spec.id, id);
+            let style = BadgeStyle::from_palette(&spec.palette);
+            let chosen = text_contrast(style.text, style.fill);
+            let white = text_contrast(TEXT_LIGHT, style.fill);
+            let dark = text_contrast(TEXT_DARK, style.fill);
+            println!("{id}: white {white:.2} dark {dark:.2} chosen {chosen:.2}");
+            assert!(chosen >= white && chosen >= dark, "{id}: {chosen}");
+            assert!(chosen >= floor, "{id}: contrast {chosen} below {floor}");
         }
     }
 
     #[test]
+    fn bright_fills_get_dark_digits_and_dark_fills_light_digits() {
+        assert_eq!(badge_text([0xFF, 0xB0, 0xC0]), TEXT_DARK);
+        assert_eq!(badge_text([0x80, 0x00, 0x00]), TEXT_LIGHT);
+    }
+
+    #[test]
     fn every_digit_draws_light_pixels_inside_the_fill() {
-        let palette = Palette::default();
+        let style = BadgeStyle::from_palette(&Palette::default());
         for size in ICON_SIZES {
             for label in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "9+"] {
-                let badged = render_badged_icon(&Rgba::new(size), label, &palette);
+                let badged = render_badged_icon(&Rgba::new(size), label, &style);
                 let light = badged
                     .pixels
                     .chunks_exact(4)
-                    .filter(|p| p[..3] == BADGE_TEXT && p[3] == 255)
+                    .filter(|p| p[..3] == style.text && p[3] == 255)
                     .count();
                 assert!(light >= 8, "size {size} label {label}: {light} text pixels");
             }
@@ -555,7 +623,7 @@ mod tests {
         };
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).expect("create snapshot dir");
-        let palette = Palette::default();
+        let style = BadgeStyle::from_palette(&Palette::default());
         const ZOOM: u32 = 8;
         const GAP: u32 = 2;
         let counts = [0u32, 1, 3, 9, 12];
@@ -578,7 +646,7 @@ mod tests {
                 for (col, count) in counts.iter().enumerate() {
                     let base = base_icon(size);
                     let img = match badge_label(*count) {
-                        Some(label) => render_badged_icon(&base, label, &palette),
+                        Some(label) => render_badged_icon(&base, label, &style),
                         None => base,
                     };
                     let ox = col as u32 * (cell + GAP * ZOOM);

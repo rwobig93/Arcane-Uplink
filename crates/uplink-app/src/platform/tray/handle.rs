@@ -9,7 +9,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 #[cfg(not(windows))]
 use uplink_host::hostlog::HostLog;
 
-use super::badge::{badge_fill, badge_label, badge_ring, base_icon, render_badged_icon};
+use super::badge::{badge_label, base_icon, render_badged_icon, BadgeStyle};
 use super::bridge::Bridge;
 use super::menu::MenuInputs;
 use crate::theme::Palette;
@@ -79,8 +79,7 @@ fn slot_size() -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Rendered {
     unread: u32,
-    fill: [u8; 3],
-    ring: [u8; 3],
+    style: BadgeStyle,
     size: u32,
 }
 
@@ -88,8 +87,7 @@ impl Rendered {
     fn current(unread: u32, palette: &Palette) -> Self {
         Self {
             unread,
-            fill: badge_fill(palette),
-            ring: badge_ring(palette),
+            style: BadgeStyle::from_palette(palette),
             size: slot_size(),
         }
     }
@@ -180,7 +178,7 @@ impl TrayHandle {
     fn icon_for(unread: u32, palette: &Palette, size: u32) -> Result<Icon, String> {
         let base = base_icon(size);
         let img = match badge_label(unread) {
-            Some(label) => render_badged_icon(&base, label, palette),
+            Some(label) => render_badged_icon(&base, label, &BadgeStyle::from_palette(palette)),
             None => base,
         };
         Icon::from_rgba(img.pixels, img.size, img.size).map_err(|e| e.to_string())
