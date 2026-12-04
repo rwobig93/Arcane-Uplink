@@ -353,6 +353,13 @@ impl SettingsStore for MemorySettingsStore {
 pub trait Enricher: Send + Sync {
     /// One result per input IP, in input order. Bogons return defaults.
     async fn enrich(&self, ips: &[IpAddr]) -> Vec<HopEnrichment>;
+
+    /// Changes whenever previously returned results may be stale (for
+    /// example after new databases are loaded). Callers that cache results
+    /// drop them when the value differs from the one they filled at.
+    fn generation(&self) -> u64 {
+        0
+    }
 }
 
 /// [`Enricher`] that knows nothing.

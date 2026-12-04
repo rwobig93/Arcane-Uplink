@@ -4,6 +4,7 @@
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -115,6 +116,7 @@ pub struct EnrichmentAdapter {
     rdns: Option<Arc<ReverseDnsResolver>>,
     geoip_dir: Option<PathBuf>,
     geoip_state: Mutex<GeoIpState>,
+    generation: AtomicU64,
 }
 
 impl EnrichmentAdapter {
@@ -124,6 +126,7 @@ impl EnrichmentAdapter {
             rdns: None,
             geoip_dir: None,
             geoip_state: Mutex::new(GeoIpState::Missing),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -161,6 +164,7 @@ impl EnrichmentAdapter {
             rdns,
             geoip_dir: Some(geoip_dir.to_path_buf()),
             geoip_state: Mutex::new(loaded.state),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -176,6 +180,7 @@ impl EnrichmentAdapter {
             let service = Arc::new(EnrichmentService::new(geoip, self.rdns.clone()));
             *self.service.write() = service;
             *self.geoip_state.lock() = loaded.state;
+            self.generation.fetch_add(1, Ordering::Release);
         }
         loaded.state
     }
@@ -208,6 +213,10 @@ impl Enricher for EnrichmentAdapter {
             .into_iter()
             .map(Self::hop)
             .collect()
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 }
 
@@ -313,6 +322,20 @@ mod tests {
         assert_eq!(adapter.status(), before);
         let hops = adapter.enrich(&[IpAddr::from([89, 160, 20, 112])]).await;
         assert_eq!(hops[0].country.as_deref(), Some("SE"));
+    }
+
+    #[tokio::test]
+    async fn generation_bumps_on_a_successful_reload_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = EnrichmentAdapter::open_with_rdns(dir.path(), None);
+        assert_eq!(adapter.generation(), 0);
+
+        adapter.reload();
+        assert_eq!(adapter.generation(), 1);
+
+        std::fs::write(dir.path().join(ASN_DB), b"garbage").unwrap();
+        assert_eq!(adapter.reload(), GeoIpState::Unreadable);
+        assert_eq!(adapter.generation(), 1);
     }
 
     #[tokio::test]

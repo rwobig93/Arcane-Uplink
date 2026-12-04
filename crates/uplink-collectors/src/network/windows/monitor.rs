@@ -712,6 +712,8 @@ impl Pump {
         self.attribute(flows.iter().map(|flow| flow.key.process).collect())
             .await;
         self.hosts.purge_expired(now);
+        self.hosts
+            .sync_enrichment_generation(self.inner.enricher.generation());
         let needs_enrichment = self
             .hosts
             .needs_enrichment(flows.iter().map(|flow| flow.key.remote_ip));

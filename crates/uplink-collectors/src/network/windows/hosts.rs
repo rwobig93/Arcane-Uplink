@@ -17,6 +17,7 @@ pub struct HostResolver {
     /// One entry per IP already asked about; an entry whose `rdns` is
     /// `None` means enrichment answered without a name (do not ask again).
     enrichment: HashMap<IpAddr, HopEnrichment>,
+    enrichment_generation: u64,
 }
 
 impl HostResolver {
@@ -62,6 +63,15 @@ impl HostResolver {
         out
     }
 
+    /// Drops cached enrichment when the enricher's generation moved, so
+    /// those IPs are asked about again.
+    pub fn sync_enrichment_generation(&mut self, generation: u64) {
+        if self.enrichment_generation != generation {
+            self.enrichment_generation = generation;
+            self.enrichment.clear();
+        }
+    }
+
     pub fn record_enrichment(&mut self, ip: IpAddr, mut enrichment: HopEnrichment) {
         if self.enrichment.len() >= Self::MAX_ENRICHMENT_ENTRIES
             && !self.enrichment.contains_key(&ip)
@@ -74,5 +84,24 @@ impl HostResolver {
 
     pub fn purge_expired(&mut self, now_unix_ms: UnixMs) {
         self.dns.purge_expired(now_unix_ms);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_generation_change_makes_empty_cached_ips_resolvable_again() {
+        let ip = IpAddr::from([89, 160, 20, 112]);
+        let mut hosts = HostResolver::default();
+        hosts.record_enrichment(ip, HopEnrichment::default());
+        assert!(hosts.needs_enrichment([ip]).is_empty());
+
+        hosts.sync_enrichment_generation(0);
+        assert!(hosts.needs_enrichment([ip]).is_empty());
+
+        hosts.sync_enrichment_generation(1);
+        assert_eq!(hosts.needs_enrichment([ip]), vec![ip]);
     }
 }

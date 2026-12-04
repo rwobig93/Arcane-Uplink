@@ -506,6 +506,7 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
                     );
                     e.set_capabilities(caps);
                     e.set_watch_thresholds(shared.ctx.throughput_watch.thresholds());
+                    e.sync_enrichment_generation(shared.ctx.enricher.generation());
                     e.tick_live(now_unix_ms(), window_ms)
                 };
                 shared.publish_capabilities(tick.view.capabilities.clone());

@@ -45,6 +45,7 @@ pub struct NetworkEngine {
     /// One entry per IP already sent to enrichment; an entry whose `rdns`
     /// is `None` means it answered without a name (do not ask again).
     enrichment: HashMap<IpAddr, HopEnrichment>,
+    enrichment_generation: u64,
     apps: HashMap<ProcessKey, (ResolvedApp, UnixMs)>,
     announced: FirstSeenTracker<String>,
     active_identities: HashMap<String, AppIdentity>,
@@ -64,6 +65,7 @@ impl NetworkEngine {
             aggregator: FlowAggregator::default(),
             dns: DnsCache::default(),
             enrichment: HashMap::new(),
+            enrichment_generation: 0,
             apps: HashMap::new(),
             announced: FirstSeenTracker::new(known_app_ids),
             active_identities: HashMap::new(),
@@ -313,6 +315,15 @@ impl NetworkEngine {
             }
         }
         events
+    }
+
+    /// Drops cached enrichment when the enricher's generation moved, so
+    /// those IPs are queued again by the next tick.
+    pub fn sync_enrichment_generation(&mut self, generation: u64) {
+        if self.enrichment_generation != generation {
+            self.enrichment_generation = generation;
+            self.enrichment.clear();
+        }
     }
 
     pub fn apply_enrichment(&mut self, ips: &[IpAddr], results: Vec<HopEnrichment>) {
