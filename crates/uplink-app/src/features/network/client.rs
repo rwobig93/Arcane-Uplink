@@ -162,6 +162,7 @@ mod tests {
             service_attribution_available: true,
             events_lost: 0,
             degraded_reason: None,
+            geoip: Default::default(),
         };
         let event = serde_json::to_value(Event::CapabilitiesChanged(caps.clone())).unwrap();
         let data = json!({ "kind": "event", "source": "fallback", "data": event });

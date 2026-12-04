@@ -311,6 +311,7 @@ impl FlowSource for TableFlowSource {
             service_attribution_available: true,
             events_lost: 0,
             degraded_reason: Some(self.reason.clone()),
+            geoip: Default::default(),
         }
     }
 

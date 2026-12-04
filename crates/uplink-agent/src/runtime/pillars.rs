@@ -17,8 +17,10 @@ use uplink_proto::events::SystemFileWatch;
 use uplink_proto::pillar::{PillarCommand, PillarTopic};
 
 use super::backend_service::{BackendService, UnavailableBackend};
+use super::network_caps::GeoIpCapabilityBackend;
 use super::reports::IncidentReportBackend;
 use crate::host::AgentHostBuilder;
+use uplink_proto::network::GeoIpStatus;
 
 pub type PillarFactory<P, C, T> =
     Box<dyn FnOnce(&PillarBuildContext, Arc<P>) -> Result<PillarParts<C, T>, BuildError> + Send>;
@@ -85,11 +87,22 @@ pub struct PillarStores {
 pub struct PillarRegistrar {
     builder: AgentHostBuilder,
     ctx: PillarBuildContext,
+    geoip: GeoIpStatus,
 }
 
 impl PillarRegistrar {
     pub fn new(builder: AgentHostBuilder, ctx: PillarBuildContext) -> Self {
-        Self { builder, ctx }
+        Self {
+            builder,
+            ctx,
+            geoip: GeoIpStatus::default(),
+        }
+    }
+
+    /// GeoIP database state reported in the network pillar's capabilities.
+    pub fn with_geoip(mut self, geoip: GeoIpStatus) -> Self {
+        self.geoip = geoip;
+        self
     }
 
     /// Registers every pillar and hands back both the builder and the
@@ -102,7 +115,10 @@ impl PillarRegistrar {
     ) -> (AgentHostBuilder, PillarBackends) {
         let (this, resources) = self.add(factories.resources, stores.metrics);
         let (this, installs) = this.add(factories.installs, stores.installs);
-        let (this, network) = this.add(factories.network, stores.flows);
+        let geoip = this.geoip.clone();
+        let (this, network) = this.add_wrapped(factories.network, stores.flows, move |backend| {
+            GeoIpCapabilityBackend::wrap(backend, geoip)
+        });
         // Reachability is wrapped so `ReadCommand::IncidentReport` is served
         // from the pillar's own Read-tier data. Everything
         // else passes through, and the dispatcher and the local REST API both

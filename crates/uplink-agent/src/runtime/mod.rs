@@ -7,6 +7,7 @@ pub mod config;
 pub mod enrich;
 pub mod local_api;
 pub mod maintenance;
+pub mod network_caps;
 pub mod persistence;
 pub mod pillars;
 pub mod read_source;
@@ -53,12 +54,14 @@ use persistence::{
 };
 use pillars::{PillarRegistrar, PillarStores};
 use settings::StoreSettingsStore;
+use uplink_proto::network::GeoIpStatus;
 
 pub struct Runtime {
     config: RuntimeConfig,
     store: Arc<Store>,
     settings: Arc<dyn SettingsStore>,
     enricher: Arc<dyn Enricher>,
+    geoip: GeoIpStatus,
     secrets: Arc<dyn SecretStore>,
     clock: Arc<LocalClock>,
     shutdown: CancellationToken,
@@ -80,10 +83,12 @@ impl Runtime {
             Ok(imported) => tracing::info!(imported, "imported legacy settings files"),
             Err(err) => tracing::warn!(%err, "legacy settings files not imported"),
         }
+        let enrichment = EnrichmentAdapter::open(&config.geoip_dir);
         Ok(Self {
             store: Arc::new(store),
             settings: Arc::new(settings),
-            enricher: Arc::new(EnrichmentAdapter::open(&config.geoip_dir)),
+            geoip: enrichment.status().into(),
+            enricher: Arc::new(enrichment),
             secrets,
             clock: Arc::new(LocalClock::system()),
             shutdown: CancellationToken::new(),
@@ -149,6 +154,7 @@ impl Runtime {
             probes: Arc::new(StoreProbePersistence::new(self.store.probes())),
         };
         let (builder, backends) = PillarRegistrar::new(builder, ctx)
+            .with_geoip(self.geoip.clone())
             .with_host_changes(
                 Arc::new(StoreBaselineStore::new(self.store.device_baseline())),
                 events_hub.system_files(),

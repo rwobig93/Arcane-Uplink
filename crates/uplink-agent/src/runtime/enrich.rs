@@ -11,6 +11,7 @@ use uplink_collectors::service::Enricher;
 use uplink_enrich::{
     EnrichmentResult, EnrichmentService, GeoIpResolver, ReverseDnsConfig, ReverseDnsResolver,
 };
+use uplink_proto::network::GeoIpStatus;
 use uplink_proto::reachability::HopEnrichment;
 
 pub const CITY_DB: &str = "dbip-city-lite.mmdb";
@@ -44,6 +45,26 @@ impl GeoIpState {
                 ..
             } => !(*city_present && *asn_present),
             Self::Unreadable => false,
+        }
+    }
+}
+
+impl From<GeoIpState> for GeoIpStatus {
+    fn from(state: GeoIpState) -> Self {
+        match state {
+            GeoIpState::Missing => Self::Missing,
+            GeoIpState::Present {
+                city_age,
+                asn_age,
+                city_present,
+                asn_present,
+            } => Self::Present {
+                city_age_secs: city_age.map(|age| age.as_secs()),
+                asn_age_secs: asn_age.map(|age| age.as_secs()),
+                city_present,
+                asn_present,
+            },
+            GeoIpState::Unreadable => Self::Unreadable,
         }
     }
 }
@@ -154,6 +175,26 @@ mod tests {
         let adapter = EnrichmentAdapter::open(dir.path());
         assert_eq!(adapter.status(), GeoIpState::Missing);
         assert!(adapter.status().any_missing());
+        assert_eq!(GeoIpStatus::from(adapter.status()), GeoIpStatus::Missing);
+    }
+
+    #[test]
+    fn present_state_converts_ages_to_whole_seconds() {
+        let status = GeoIpStatus::from(GeoIpState::Present {
+            city_age: Some(Duration::from_millis(90_500)),
+            asn_age: None,
+            city_present: true,
+            asn_present: false,
+        });
+        assert_eq!(
+            status,
+            GeoIpStatus::Present {
+                city_age_secs: Some(90),
+                asn_age_secs: None,
+                city_present: true,
+                asn_present: false,
+            }
+        );
     }
 
     #[test]

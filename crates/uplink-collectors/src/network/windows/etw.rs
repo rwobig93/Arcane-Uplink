@@ -492,6 +492,7 @@ impl FlowSource for EtwFlowSource {
             service_attribution_available: true,
             events_lost: self.session.events_lost(),
             degraded_reason: None,
+            geoip: Default::default(),
         }
     }
 

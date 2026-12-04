@@ -899,6 +899,7 @@ fn full_caps(events_lost: u64) -> NetworkCapabilities {
         service_attribution_available: true,
         events_lost,
         degraded_reason: None,
+        geoip: Default::default(),
     }
 }
 

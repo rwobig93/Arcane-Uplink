@@ -388,6 +388,7 @@ impl FlowSource for EbpfFlowSource {
             service_attribution_available: true,
             events_lost: self.state.events_lost.load(Ordering::Relaxed),
             degraded_reason: attach_summary(&self.reports()),
+            geoip: Default::default(),
         }
     }
 

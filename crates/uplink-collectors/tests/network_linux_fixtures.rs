@@ -370,6 +370,7 @@ fn health_follows_capabilities() {
         service_attribution_available: true,
         events_lost: 0,
         degraded_reason: None,
+        geoip: Default::default(),
     };
     assert_eq!(health_from(&full), CollectorHealth::Healthy);
     let kprobe = NetworkCapabilities {
@@ -1080,6 +1081,7 @@ fn caps(mode: CollectionMode, bytes: bool) -> NetworkCapabilities {
         service_attribution_available: true,
         events_lost: 0,
         degraded_reason: None,
+        geoip: Default::default(),
     }
 }
 

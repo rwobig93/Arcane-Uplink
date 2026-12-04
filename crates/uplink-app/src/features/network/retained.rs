@@ -159,6 +159,7 @@ mod tests {
                 service_attribution_available: true,
                 events_lost: 0,
                 degraded_reason: None,
+                geoip: Default::default(),
             },
         }
     }

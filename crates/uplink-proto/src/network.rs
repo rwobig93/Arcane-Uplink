@@ -133,6 +133,10 @@ pub struct NetworkCapabilities {
     /// ETW `EventsLost` / eBPF map overflow count since start.
     pub events_lost: u64,
     pub degraded_reason: Option<String>,
+    /// State of the GeoIP databases behind [`EndpointGeo`]/[`EndpointAsn`].
+    /// Payloads from before this field existed load [`GeoIpStatus::Missing`].
+    #[serde(default)]
+    pub geoip: GeoIpStatus,
 }
 
 impl NetworkCapabilities {
@@ -145,8 +149,32 @@ impl NetworkCapabilities {
             service_attribution_available: false,
             events_lost: 0,
             degraded_reason: Some(reason.into()),
+            geoip: GeoIpStatus::default(),
         }
     }
+}
+
+/// Whether endpoint country, city and ASN data can be resolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GeoIpStatus {
+    /// Neither database file is installed.
+    #[default]
+    Missing,
+    /// At least one database is installed. Ages are whole seconds since the
+    /// file was last modified; `None` for an absent file or an unknown
+    /// modification time.
+    Present {
+        city_age_secs: Option<u64>,
+        asn_age_secs: Option<u64>,
+        city_present: bool,
+        asn_present: bool,
+    },
+    /// An installed database could not be opened.
+    Unreadable,
+    /// A database download is in progress.
+    Updating,
+    /// The last database download failed.
+    UpdateFailed(String),
 }
 
 /// App attribution carried on every flow.
@@ -496,6 +524,58 @@ mod tests {
             service_attribution_available: true,
             events_lost: 0,
             degraded_reason: Some("agent not running".into()),
+            geoip: GeoIpStatus::Updating,
+        }
+    }
+
+    /// The pre-change [`NetworkCapabilities`], with no `geoip`.
+    #[derive(Serialize)]
+    struct LegacyNetworkCapabilities {
+        mode: CollectionMode,
+        byte_counts_available: bool,
+        all_processes_visible: bool,
+        dns_names_available: bool,
+        service_attribution_available: bool,
+        events_lost: u64,
+        degraded_reason: Option<String>,
+    }
+
+    #[test]
+    fn capabilities_without_geoip_still_deserialise() {
+        let legacy = LegacyNetworkCapabilities {
+            mode: CollectionMode::Full,
+            byte_counts_available: true,
+            all_processes_visible: true,
+            dns_names_available: true,
+            service_attribution_available: true,
+            events_lost: 3,
+            degraded_reason: None,
+        };
+        let encoded = crate::codec::FrameCodec::encode(&legacy).expect("legacy caps encode");
+        let caps: NetworkCapabilities =
+            crate::codec::FrameCodec::decode(&encoded).expect("legacy caps decode");
+        assert_eq!(caps.geoip, GeoIpStatus::default());
+        assert_eq!(caps.events_lost, 3);
+    }
+
+    #[test]
+    fn every_geoip_status_round_trips() {
+        for geoip in [
+            GeoIpStatus::Missing,
+            GeoIpStatus::Present {
+                city_age_secs: Some(86_400),
+                asn_age_secs: None,
+                city_present: true,
+                asn_present: false,
+            },
+            GeoIpStatus::Unreadable,
+            GeoIpStatus::Updating,
+            GeoIpStatus::UpdateFailed("http 503".into()),
+        ] {
+            assert_round_trip(&NetworkCapabilities {
+                geoip,
+                ..degraded()
+            });
         }
     }
 
