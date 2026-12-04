@@ -159,13 +159,30 @@ impl DropCounter {
     }
 }
 
+/// The queues an [`AlertSink`] feeds. Metric samples and events may share one
+/// queue or use separate lanes.
+#[derive(Debug, Clone)]
+struct AlertLanes {
+    metrics: mpsc::Sender<AlertInput>,
+    events: mpsc::Sender<AlertInput>,
+}
+
+impl AlertLanes {
+    fn lane_for(&self, input: &AlertInput) -> &mpsc::Sender<AlertInput> {
+        match input {
+            AlertInput::Metric { .. } => &self.metrics,
+            _ => &self.events,
+        }
+    }
+}
+
 /// Non-blocking producer handle into the alert engine. Never blocks a
 /// collection hot path: when the engine's queue is full the input is dropped
 /// and counted. Plain clones share one source counter; [`AlertSink::for_source`]
 /// gives a producer its own counter while the total stays shared.
 #[derive(Debug, Clone)]
 pub struct AlertSink {
-    tx: Option<mpsc::Sender<AlertInput>>,
+    tx: Option<AlertLanes>,
     /// Metric series an enabled rule uses; `None` means every series is wanted.
     watched: Option<watch::Receiver<Arc<HashSet<String>>>>,
     source: Arc<DropCounter>,
@@ -173,9 +190,16 @@ pub struct AlertSink {
 }
 
 impl AlertSink {
+    /// Sink whose metric samples and events share one queue.
     pub fn new(tx: mpsc::Sender<AlertInput>) -> Self {
+        Self::with_lanes(tx.clone(), tx)
+    }
+
+    /// Sink that queues metric samples on `metrics` and every other input on
+    /// `events`, so a burst of samples cannot crowd out an event.
+    pub fn with_lanes(metrics: mpsc::Sender<AlertInput>, events: mpsc::Sender<AlertInput>) -> Self {
         Self {
-            tx: Some(tx),
+            tx: Some(AlertLanes { metrics, events }),
             watched: None,
             source: Arc::default(),
             total: Arc::default(),
@@ -226,10 +250,10 @@ impl AlertSink {
 
     /// `true` if the input was queued.
     pub fn emit(&self, input: AlertInput) -> bool {
-        let Some(tx) = &self.tx else {
+        let Some(lanes) = &self.tx else {
             return false;
         };
-        match tx.try_send(input) {
+        match lanes.lane_for(&input).try_send(input) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.source.record();
@@ -448,6 +472,30 @@ mod tests {
         assert_eq!(root.dropped(), 0);
         assert_eq!(root.dropped_total(), 4);
         assert_eq!(network.dropped_total(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_event_still_queues_while_the_metric_lane_is_full() {
+        let (metrics_tx, mut metrics_rx) = mpsc::channel(1);
+        let (events_tx, mut events_rx) = mpsc::channel(1);
+        let sink = AlertSink::with_lanes(metrics_tx, events_tx).for_source();
+        assert!(sink.emit(metric()));
+        assert!(!sink.emit(metric()), "the metric lane is full");
+        let event = AlertInput::CollectorHealth {
+            collector: "resources".into(),
+            health: uplink_core::collector::CollectorHealth::Healthy,
+            ts_unix_ms: 0,
+        };
+        assert!(sink.emit(event));
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(AlertInput::CollectorHealth { .. })
+        ));
+        assert!(matches!(
+            metrics_rx.try_recv(),
+            Ok(AlertInput::Metric { .. })
+        ));
+        assert_eq!(sink.dropped(), 1);
     }
 
     #[tokio::test]

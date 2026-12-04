@@ -222,6 +222,12 @@ impl AlertsHub {
         self.pillar.watched_series()
     }
 
+    /// Waits until every queued alert notification has been delivered (or
+    /// failed) and audited.
+    pub async fn flush_notifications(&self) {
+        self.pillar.flush_notifications().await;
+    }
+
     /// Reports user alerts that fire to `events`; the first attachment wins.
     pub fn attach_events(&self, events: EventSink) {
         let _ = self.events.set(events);
@@ -1223,6 +1229,7 @@ mod tests {
             .unwrap();
 
         hub.handle_input(&cpu(95.0, 1_000)).await;
+        hub.flush_notifications().await;
 
         let service = AlertsService::new(hub.clone());
         let response = service

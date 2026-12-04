@@ -15,6 +15,7 @@ pub mod desktop;
 pub mod discord;
 pub mod gotify;
 pub mod ntfy;
+pub mod queue;
 pub mod sender;
 pub mod slack;
 pub mod smtp;
@@ -22,6 +23,7 @@ pub mod webhook;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -268,11 +270,25 @@ pub async fn build_notifier(
 pub struct ActionDispatcher<A> {
     channels: Arc<ChannelRegistry>,
     audit: Arc<A>,
+    action_timeout: Duration,
 }
 
 impl<A: ActionsAudit> ActionDispatcher<A> {
+    /// Longest one action may take before it is audited as failed. Notifiers
+    /// carry their own transport timeouts; this bounds any that do not.
+    pub const DEFAULT_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
+
     pub fn new(channels: Arc<ChannelRegistry>, audit: Arc<A>) -> Self {
-        Self { channels, audit }
+        Self {
+            channels,
+            audit,
+            action_timeout: Self::DEFAULT_ACTION_TIMEOUT,
+        }
+    }
+
+    pub fn with_action_timeout(mut self, timeout: Duration) -> Self {
+        self.action_timeout = timeout;
+        self
     }
 
     pub async fn dispatch(
@@ -290,23 +306,55 @@ impl<A: ActionsAudit> ActionDispatcher<A> {
                     None => Arc::new(UnknownChannelHandler),
                 },
             };
-            let outcome = handler.handle(action).await;
-            if let Err(err) = self
-                .audit
-                .log_action(AuditedAction {
-                    rule_id: rule_id.map(str::to_string),
-                    app_identity_id: app_identity_id.map(str::to_string),
-                    action: action.clone(),
-                    outcome: outcome.clone(),
-                    dispatched_unix_ms: event.ts_unix_ms,
-                })
+            let outcome = tokio::time::timeout(self.action_timeout, handler.handle(action))
                 .await
-            {
-                tracing::warn!(error = %err, "failed to write actions_log audit row");
-            }
+                .unwrap_or_else(|_| ActionOutcome::Failed {
+                    reason: "notification timed out".to_string(),
+                });
+            self.audit(rule_id, app_identity_id, event, action, &outcome)
+                .await;
             outcomes.push(outcome);
         }
         outcomes
+    }
+
+    /// Audits every action in `actions` as failed with `reason` without
+    /// running it, so a skipped delivery still leaves an `actions_log` row.
+    pub async fn audit_skipped(
+        &self,
+        rule_id: Option<&str>,
+        app_identity_id: Option<&str>,
+        event: &AlertEvent,
+        actions: &[Action],
+        reason: &str,
+    ) {
+        let outcome = ActionOutcome::Failed {
+            reason: reason.to_string(),
+        };
+        for action in actions {
+            self.audit(rule_id, app_identity_id, event, action, &outcome)
+                .await;
+        }
+    }
+
+    async fn audit(
+        &self,
+        rule_id: Option<&str>,
+        app_identity_id: Option<&str>,
+        event: &AlertEvent,
+        action: &Action,
+        outcome: &ActionOutcome,
+    ) {
+        let entry = AuditedAction {
+            rule_id: rule_id.map(str::to_string),
+            app_identity_id: app_identity_id.map(str::to_string),
+            action: action.clone(),
+            outcome: outcome.clone(),
+            dispatched_unix_ms: event.ts_unix_ms,
+        };
+        if let Err(err) = self.audit.log_action(entry).await {
+            tracing::warn!(error = %err, "failed to write actions_log audit row");
+        }
     }
 }
 
@@ -490,5 +538,35 @@ mod tests {
             3,
             "every dispatched action must produce an actions_log row"
         );
+    }
+
+    struct NeverCompletes;
+
+    #[async_trait]
+    impl Notifier for NeverCompletes {
+        async fn notify(&self, _event: &AlertEvent) -> Result<(), NotifierError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_action_that_never_completes_is_audited_as_timed_out() {
+        let registry = Arc::new(ChannelRegistry::new());
+        registry.insert("stuck", Arc::new(NeverCompletes));
+        let audit = Arc::new(InMemoryPersistence::default());
+        let dispatcher = ActionDispatcher::new(registry, audit.clone())
+            .with_action_timeout(Duration::from_millis(20));
+        let actions = [Action::Notify {
+            channel_id: "stuck".into(),
+        }];
+
+        let outcomes = dispatcher
+            .dispatch(Some("r1"), None, &sample_event(), &actions)
+            .await;
+
+        assert!(
+            matches!(&outcomes[..], [ActionOutcome::Failed { reason }] if reason.contains("timed out"))
+        );
+        assert_eq!(audit.audited_actions().len(), 1);
     }
 }

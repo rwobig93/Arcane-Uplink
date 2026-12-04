@@ -25,8 +25,10 @@
 //! - [`notify`] - the [`notify::Notifier`] trait, every channel
 //!   implementation (desktop toast, webhook, Discord, Slack, ntfy, Gotify,
 //!   SMTP), [`notify::NotifyActionHandler`] (adapts a notifier to
-//!   `uplink_core::action::ActionHandler`) and [`notify::ActionDispatcher`]
-//!   (routes `Vec<Action>` to handlers, audits every attempt).
+//!   `uplink_core::action::ActionHandler`), [`notify::ActionDispatcher`]
+//!   (routes `Vec<Action>` to handlers, audits every attempt) and
+//!   [`notify::queue::NotificationQueue`] (runs dispatch off the evaluation
+//!   path).
 //! - [`secrets`] - [`secrets::SecretStore`] plus its OS-keyring and
 //!   protected-file-fallback implementations.
 //! - [`channel_contract`] - [`channel_contract::WriteOnlyChannelFields`]:
@@ -82,6 +84,7 @@ use uplink_proto::query::UnixMs;
 use engine::AlertEngine;
 use lifecycle::{AlertEvent, LifecycleManager};
 use local_clock::LocalClock;
+use notify::queue::NotificationQueue;
 use notify::{ActionDispatcher, ChannelRegistry};
 use persistence::{ActionsAudit, AlertsPersistence};
 
@@ -95,10 +98,10 @@ use persistence::{ActionsAudit, AlertsPersistence};
 pub struct AlertsPillar<P> {
     engine: AlertEngine,
     lifecycle: LifecycleManager<P>,
-    dispatcher: ActionDispatcher<P>,
+    notifications: NotificationQueue<P>,
 }
 
-impl<P: AlertsPersistence + ActionsAudit> AlertsPillar<P> {
+impl<P: AlertsPersistence + ActionsAudit + 'static> AlertsPillar<P> {
     /// Built once at agent startup by [`service::AlertsHub::load`].
     pub fn build(
         rules: Vec<Rule>,
@@ -110,8 +113,14 @@ impl<P: AlertsPersistence + ActionsAudit> AlertsPillar<P> {
         Self {
             engine: AlertEngine::new(rules),
             lifecycle: LifecycleManager::new(persistence.clone(), quiet_hours, clock),
-            dispatcher: ActionDispatcher::new(channels, persistence),
+            notifications: NotificationQueue::new(ActionDispatcher::new(channels, persistence)),
         }
+    }
+
+    /// Waits until every notification queued so far has been delivered (or
+    /// failed) and audited.
+    pub async fn flush_notifications(&self) {
+        self.notifications.flush().await;
     }
 
     /// Replaces the active rule set (`ConfigureCommand::UpsertRule` /
@@ -157,8 +166,10 @@ impl<P: AlertsPersistence + ActionsAudit> AlertsPillar<P> {
     }
 
     /// Feeds one `AlertInput`: evaluates every matching rule, persists
-    /// lifecycle rows (applying dedup/cooldown/quiet hours), dispatches
-    /// `Action`s to their notifiers, and audits every dispatch attempt.
+    /// lifecycle rows (applying dedup/cooldown/quiet hours), and queues
+    /// `Action`s for their notifiers. Delivery and its audit row happen on
+    /// the notification worker, so this never waits on a channel; see
+    /// [`Self::flush_notifications`].
     ///
     /// Returns every [`AlertEvent`] produced (fired or resolved) so the
     /// caller can also publish `Topic::Lifecycle` events - that IPC
@@ -181,8 +192,8 @@ impl<P: AlertsPersistence + ActionsAudit> AlertsPillar<P> {
             };
             match self.lifecycle.apply(&rule, transition).await {
                 Ok(Some(outcome)) => {
-                    self.dispatcher
-                        .dispatch(Some(&rule.id), None, &outcome.event, &outcome.actions)
+                    self.notifications
+                        .enqueue(Some(&rule.id), None, &outcome.event, &outcome.actions)
                         .await;
                     events.push(outcome.event);
                 }
@@ -227,7 +238,7 @@ pub struct BuiltinAlert {
     pub ts_unix_ms: UnixMs,
 }
 
-impl<P: AlertsPersistence + ActionsAudit> AlertsPillar<P> {
+impl<P: AlertsPersistence + ActionsAudit + 'static> AlertsPillar<P> {
     /// Records `alert` through the lifecycle manager (so quiet hours,
     /// acknowledgement and snooze apply as for any fire-only rule) and
     /// notifies `desktop` unless suppressed, auditing the attempt in `audit`.
@@ -341,11 +352,55 @@ mod tests {
                 ts_unix_ms: 0,
             })
             .await;
+        pillar.flush_notifications().await;
 
         assert_eq!(events.len(), 1);
         assert!(!events[0].resolved);
         assert_eq!(persistence.alerts().len(), 1);
         assert_eq!(persistence.audited_actions().len(), 1);
+    }
+
+    struct NeverCompletes;
+
+    #[async_trait::async_trait]
+    impl notify::Notifier for NeverCompletes {
+        async fn notify(&self, _event: &AlertEvent) -> Result<(), notify::NotifierError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_notifier_that_never_completes_does_not_block_later_inputs() {
+        let persistence = Arc::new(InMemoryPersistence::default());
+        let channels = Arc::new(ChannelRegistry::new());
+        channels.insert("stuck", Arc::new(NeverCompletes));
+        let mut rule = threshold_rule();
+        rule.channels = vec!["stuck".into()];
+        let pillar = AlertsPillar::build(
+            vec![rule],
+            QuietHours::default(),
+            persistence.clone(),
+            channels,
+            Arc::new(LocalClock::utc()),
+        );
+        let cpu = |value: f64, ts_unix_ms: i64| AlertInput::Metric {
+            series: "resources.cpu.total_pct".into(),
+            value,
+            ts_unix_ms,
+        };
+
+        let handled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut transitions = 0;
+            for (value, ts) in [(95.0, 1_000), (10.0, 2_000), (95.0, 3_000)] {
+                transitions += pillar.handle_input(&cpu(value, ts)).await.len();
+            }
+            transitions
+        })
+        .await
+        .expect("input handling never waits on a notifier");
+
+        assert_eq!(handled, 3, "fire, resolve and re-fire are all evaluated");
+        assert_eq!(persistence.alerts().len(), 2);
     }
 
     #[derive(Default)]

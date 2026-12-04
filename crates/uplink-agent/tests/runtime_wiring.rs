@@ -794,21 +794,31 @@ async fn a_recorded_incident_is_served_as_a_rendered_report() {
 async fn fired_alert_is_audited_with_rule_id_and_outcome() {
     let agent = TestAgent::start("runtime-audit").await;
     agent.fire_cpu_alert().await;
-    let query = EventQuery::new(TimeRange::new(0, i64::MAX), 10);
-    let alerts::Response::ActionsLog(entries) = agent
-        .conn
-        .request(&alerts::Command::Read(alerts::ReadCommand::ActionsLog {
-            query,
-        }))
-        .await
-        .unwrap()
-    else {
-        panic!("expected actions log");
-    };
-    let entry = entries
-        .iter()
-        .find(|entry| entry.rule_id.as_deref() == Some("cpu-hot"))
-        .expect("dispatched notification is audited");
+    // Notifications are delivered and audited after the lifecycle event.
+    let entry = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let query = EventQuery::new(TimeRange::new(0, i64::MAX), 10);
+            let alerts::Response::ActionsLog(entries) = agent
+                .conn
+                .request(&alerts::Command::Read(alerts::ReadCommand::ActionsLog {
+                    query,
+                }))
+                .await
+                .unwrap()
+            else {
+                panic!("expected actions log");
+            };
+            if let Some(entry) = entries
+                .into_iter()
+                .find(|entry| entry.rule_id.as_deref() == Some("cpu-hot"))
+            {
+                break entry;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("dispatched notification is audited");
     assert_eq!(
         entry.action,
         Action::Notify {
