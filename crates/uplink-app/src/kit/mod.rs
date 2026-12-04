@@ -3,6 +3,7 @@
 pub mod badge;
 pub mod bar;
 pub mod chart;
+pub mod collapsible;
 pub mod combobox;
 pub mod command_block;
 pub mod context_area;

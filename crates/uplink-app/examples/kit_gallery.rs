@@ -7,6 +7,7 @@ use iced::widget::{column, container, row, scrollable, space, text, toggler};
 use iced::{keyboard, theme, Alignment, Element, Font, Length, Subscription, Task, Theme};
 
 use uplink_app::kit::badge::{Badge, Tone};
+use uplink_app::kit::collapsible::{Collapsible, UiStateToggle};
 use uplink_app::kit::combobox::{Combobox, ComboboxMessage, ComboboxState};
 use uplink_app::kit::context_menu::{ContextMenu, MenuItem, MenuKey, MenuMessage};
 use uplink_app::kit::disclosure::Disclosure;
@@ -54,6 +55,8 @@ enum Message {
     FocusPressed(&'static str),
     Key(keyboard::Key),
     ToggleDisclosure,
+    Collapsible(UiStateToggle),
+    Switch(bool),
     OpenModal(bool),
     CloseModal,
     Toast(Tone),
@@ -71,6 +74,8 @@ struct Gallery {
     toasts: ToastHost,
     combo: ComboboxState<String>,
     disclosure_open: bool,
+    collapsible_open: bool,
+    collapsible_switch: bool,
     modal: Option<bool>,
     menu: ContextMenu<&'static str>,
     menu_hovered: Option<usize>,
@@ -108,6 +113,8 @@ impl Gallery {
                 .to_vec(),
             ),
             disclosure_open: false,
+            collapsible_open: true,
+            collapsible_switch: true,
             modal: None,
             menu: sample_menu(),
             menu_hovered: None,
@@ -184,6 +191,8 @@ impl Gallery {
                 self.menu_picked = self.menu.action(index).copied();
             }
             Message::ToggleDisclosure => self.disclosure_open = !self.disclosure_open,
+            Message::Collapsible(toggle) => self.collapsible_open = toggle.open,
+            Message::Switch(on) => self.collapsible_switch = on,
             Message::OpenModal(dismissible) => self.modal = Some(dismissible),
             Message::CloseModal => self.modal = None,
             Message::Toast(tone) => {
@@ -412,6 +421,20 @@ impl Gallery {
                     .color(p.text_secondary),
             )
             .view(p),
+            Collapsible::new(
+                "gallery.collapsible",
+                self.collapsible_open,
+                row![
+                    text("Collapsible").size(14).color(p.text),
+                    toggler(self.collapsible_switch).on_toggle(Message::Switch),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                text("Header switch does not toggle; the chevron does.")
+                    .size(13)
+                    .color(p.text_secondary),
+            )
+            .view(p, Message::Collapsible),
             section(
                 p,
                 intensity,
