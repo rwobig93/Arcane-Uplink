@@ -42,6 +42,8 @@ sg arcane-uplink -c uplink-ui
 
 - Linux AppImage: the AppImage has no service. Install the agent tarball ([Install on Linux](install-linux.md))
 
+If the app is connected but monitoring looks stuck, open **Settings > Service** and choose **Restart service**. If the service does not come back within 30 seconds, follow the steps above to start it.
+
 The banner's **How to fix this** button shows these steps in the app.
 
 ![The How to fix this dialog](images/degraded-fix-dialog.png)

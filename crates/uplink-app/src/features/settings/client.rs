@@ -109,6 +109,21 @@ impl SettingsClient {
         }
     }
 
+    /// Asks the service to restart; the reply arrives just before the connection drops.
+    pub async fn restart_agent(self) -> Result<(), Failure> {
+        let command = agent::Command::Configure(agent::ConfigureCommand::Restart);
+        match self.pillar.request(command).await? {
+            agent::Response::Ack => Ok(()),
+            other => Err(Failure::unexpected(agent::PILLAR, &other)),
+        }
+    }
+
+    /// Succeeds only while the service answers; used to notice it coming back.
+    pub async fn probe_agent(self) -> Result<(), Failure> {
+        let command = agent::Command::Read(agent::ReadCommand::Status);
+        self.pillar.request(command).await.map(|_| ())
+    }
+
     pub async fn storage(self) -> Result<StorageSettings, Failure> {
         let command = agent::Command::Read(agent::ReadCommand::Storage);
         storage_settings(self.pillar.request(command).await?)

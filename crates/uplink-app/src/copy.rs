@@ -128,6 +128,21 @@ fn hardware_class_label(class: HardwareClass) -> &'static str {
     }
 }
 
+// region: restart service
+
+pub const RESTART_SERVICE: &str = "Restart service";
+pub const RESTART_HINT: &str = "Use this if monitoring looks stuck.";
+pub const RESTART_CONFIRM_TITLE: &str = "Restart the service?";
+pub const RESTART_CONFIRM_BODY: &str =
+    "Monitoring pauses for a few seconds while the service restarts. Your history is kept.";
+pub const RESTARTING: &str = "Restarting...";
+pub const RESTART_DONE: &str = "The service restarted and is monitoring again.";
+pub const RESTART_TIMED_OUT: &str = "The service did not come back within 30 seconds.";
+pub const RESTART_UNSUPPORTED: &str =
+    "This version of the service cannot restart itself. Restart it from the system instead:";
+
+// endregion
+
 #[cfg(test)]
 mod tests {
     use super::*;
