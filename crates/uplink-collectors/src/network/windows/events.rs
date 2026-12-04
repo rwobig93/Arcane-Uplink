@@ -105,7 +105,7 @@ impl std::fmt::Display for DecodeError {
 /// One decoded Kernel-Network event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelNetEvent {
-    /// From the event header, never from a `PID` property.
+    /// Payload `PID` when present and non-zero, else the event header PID.
     pub pid: u32,
     pub transport: Transport,
     pub op: NetOp,
@@ -116,7 +116,8 @@ pub struct KernelNetEvent {
     pub remote_port: u16,
 }
 
-/// Decodes a Kernel-Network event. `Ok(None)` for ignored event ids.
+/// Decodes a Kernel-Network event. `Ok(None)` for ignored event ids and for
+/// events that resolve to PID 0.
 pub fn decode_kernel_network(
     event_id: u16,
     header_pid: u32,
@@ -125,6 +126,19 @@ pub fn decode_kernel_network(
     let Some((transport, op)) = classify(event_id) else {
         return Ok(None);
     };
+    // Network events can be logged in DPC/interrupt context, where the header
+    // PID is whichever process was interrupted (often 0, the idle process).
+    // The payload `PID` names the owner; legacy templates without it fall
+    // back to the header.
+    let pid = props
+        .raw("PID")
+        .and_then(|raw| size_from_bytes(&raw))
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid != 0)
+        .unwrap_or(header_pid);
+    if pid == 0 {
+        return Ok(None);
+    }
     let size = match op {
         NetOp::Send | NetOp::Recv => decode_size(props)?,
         _ => props
@@ -133,7 +147,7 @@ pub fn decode_kernel_network(
             .unwrap_or(0),
     };
     Ok(Some(KernelNetEvent {
-        pid: header_pid,
+        pid,
         transport,
         op,
         size,

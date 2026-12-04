@@ -91,9 +91,8 @@ impl EventProperties for Props {
 /// network-order addresses), dport, sport (`win:Port`, network order),
 /// connid, seqnum.
 fn net_payload(size: u32, daddr: &[u8], saddr: &[u8], dport: u16, sport: u16) -> Props {
+    // No `PID` property: the legacy shape, so decoding falls back to the header.
     Props::default()
-        // Deliberately not the header PID: decoding must use the header.
-        .raw("PID", 9_999u32.to_le_bytes())
         .raw("size", size.to_le_bytes())
         .raw("daddr", daddr.to_vec())
         .raw("saddr", saddr.to_vec())
@@ -118,10 +117,41 @@ const LOCAL_V4: [u8; 4] = [10, 0, 0, 2];
 // ---------------------------------------------------------------------------
 
 #[test]
+fn payload_pid_overrides_the_header_pid_for_send_and_recv() {
+    for id in [10, 11, 42, 43] {
+        let props = net_payload(10, &REMOTE_V4, &LOCAL_V4, 443, 1).raw("PID", 777u32.to_le_bytes());
+        let event = decode_kernel_network(id, 0, &props).unwrap().unwrap();
+        assert_eq!(event.pid, 777, "event {id}");
+    }
+}
+
+#[test]
+fn events_resolving_to_pid_zero_are_dropped() {
+    let props = net_payload(10, &REMOTE_V4, &LOCAL_V4, 443, 1).raw("PID", 0u32.to_le_bytes());
+    assert_eq!(decode_kernel_network(11, 0, &props), Ok(None));
+    let legacy = net_payload(10, &REMOTE_V4, &LOCAL_V4, 443, 1);
+    assert_eq!(decode_kernel_network(11, 0, &legacy), Ok(None));
+}
+
+#[test]
+fn system_pid_four_is_kept() {
+    let props = net_payload(10, &REMOTE_V4, &LOCAL_V4, 443, 1).raw("PID", 4u32.to_le_bytes());
+    assert_eq!(decode_kernel_network(11, 0, &props).unwrap().unwrap().pid, 4);
+    let legacy = net_payload(10, &REMOTE_V4, &LOCAL_V4, 443, 1);
+    assert_eq!(decode_kernel_network(11, 4, &legacy).unwrap().unwrap().pid, 4);
+}
+
+#[test]
+fn a_zero_payload_pid_falls_back_to_a_non_zero_header_pid() {
+    let props = net_payload(10, &REMOTE_V4, &LOCAL_V4, 443, 1).raw("PID", 0u32.to_le_bytes());
+    assert_eq!(decode_kernel_network(11, 55, &props).unwrap().unwrap().pid, 55);
+}
+
+#[test]
 fn tcpv4_send_decodes_remote_endpoint_bytes_and_header_pid() {
     let props = net_payload(1_500, &REMOTE_V4, &LOCAL_V4, 443, 50_000);
     let event = decode_kernel_network(10, 4_242, &props).unwrap().unwrap();
-    assert_eq!(event.pid, 4_242, "PID comes from the event header");
+    assert_eq!(event.pid, 4_242, "legacy events use the event header PID");
     assert_eq!(event.transport, Transport::Tcp);
     assert_eq!(event.op, NetOp::Send);
     assert_eq!(event.size, 1_500);
