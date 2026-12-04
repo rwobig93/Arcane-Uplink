@@ -119,6 +119,9 @@ pub enum Message {
     HomeSubmit,
     Map(map::Message),
     NewAppsLoaded(Result<FirstSeenHistory, Failure>),
+    NewAppsPreset(TimeRangePreset),
+    NewAppsBrush(TimeRange),
+    NewAppsClearSelection,
     GeoipLoaded(Result<GeoIpView, Failure>),
     /// Switches unattended GeoIP downloads on or off.
     GeoipDownload(bool),
@@ -170,7 +173,7 @@ impl State {
                 "No connections yet",
             ),
             history: History::default(),
-            new_apps: NewAppFeed::default(),
+            new_apps: NewAppFeed::new(now_unix_ms()),
             home: HomeLocationPrompt::default(),
             geoip: GeoIp::default(),
             map: map::State::new(),
@@ -295,8 +298,24 @@ impl State {
             Message::Map(message) => self.map.update(message, ctx).map(Message::Map),
             Message::NewAppsLoaded(result) => {
                 if let Ok(history) = result {
-                    self.new_apps.on_history(&history.records, history.recorded);
+                    // A reply for a range the user has since left must not replace the list.
+                    if self.new_apps.expects(history.range) {
+                        self.new_apps
+                            .on_history(&history.records, history.recorded, &ctx.clock);
+                    }
                 }
+                Task::none()
+            }
+            Message::NewAppsPreset(preset) => {
+                self.new_apps.select_preset(preset);
+                self.load_new_apps()
+            }
+            Message::NewAppsBrush(window) => {
+                self.new_apps.brush(window);
+                Task::none()
+            }
+            Message::NewAppsClearSelection => {
+                self.new_apps.clear_selection();
                 Task::none()
             }
             Message::GeoipLoaded(result) => {
@@ -336,8 +355,9 @@ impl State {
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let active = Self::feed_wanted(ctx);
-        let animating =
-            self.tabs.is_animating(&ctx.clock) || self.history.chart().is_animating(&ctx.clock);
+        let animating = self.tabs.is_animating(&ctx.clock)
+            || self.history.chart().is_animating(&ctx.clock)
+            || self.new_apps.chart().is_animating(&ctx.clock);
         Subscription::batch([
             Subscription::run_with(active, activity_changes).map(Message::Active),
             ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
@@ -374,9 +394,10 @@ impl State {
     }
 
     /// Loads recorded first-seen events; a failure leaves the live entries as they are.
-    fn load_new_apps(&self) -> Task<Message> {
+    fn load_new_apps(&mut self) -> Task<Message> {
+        let range = self.new_apps.begin_load(now_unix_ms());
         Task::perform(
-            self.client.clone().first_seen_history(HISTORY_LIMIT),
+            self.client.clone().first_seen_history(range, HISTORY_LIMIT),
             Message::NewAppsLoaded,
         )
     }
@@ -431,7 +452,7 @@ impl State {
                     self.load_history_if_needed(ctx)
                 }
                 NetworkEvent::Activity(activity) if is_activity => {
-                    self.new_apps.on_activity(&activity);
+                    self.new_apps.on_activity(&activity, &ctx.clock);
                     Task::none()
                 }
                 NetworkEvent::CapabilitiesChanged(capabilities) => {

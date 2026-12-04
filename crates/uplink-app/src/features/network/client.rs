@@ -37,6 +37,15 @@ pub struct FirstSeenHistory {
     pub records: Vec<EventRecord>,
     /// `false` when the event kind is switched off in the event settings.
     pub recorded: bool,
+    /// The range the events were requested for.
+    pub range: TimeRange,
+}
+
+/// Events of the first-seen kind inside `range`, newest first.
+fn first_seen_query(range: TimeRange, limit: u32) -> EventListQuery {
+    let mut query = EventListQuery::new(range, limit);
+    query.kinds = vec![EventKind::NetworkFirstSeen];
+    query
 }
 
 #[derive(Clone)]
@@ -77,10 +86,13 @@ impl NetworkClient {
         }
     }
 
-    /// The most recent first-seen events and whether that event kind is recorded at all.
-    pub async fn first_seen_history(self, limit: u32) -> Result<FirstSeenHistory, Failure> {
-        let mut query = EventListQuery::new(TimeRange::new(0, i64::MAX), limit);
-        query.kinds = vec![EventKind::NetworkFirstSeen];
+    /// The newest first-seen events inside `range` and whether that event kind is recorded at all.
+    pub async fn first_seen_history(
+        self,
+        range: TimeRange,
+        limit: u32,
+    ) -> Result<FirstSeenHistory, Failure> {
+        let query = first_seen_query(range, limit);
         let records = match self
             .pillar
             .request(EventsCommand::Read(EventsRead::List(query)))
@@ -99,7 +111,11 @@ impl NetworkClient {
             }
             _ => true,
         };
-        Ok(FirstSeenHistory { records, recorded })
+        Ok(FirstSeenHistory {
+            records,
+            recorded,
+            range,
+        })
     }
 
     /// The GeoIP download setting and the database state right now.
@@ -187,6 +203,15 @@ mod tests {
         assert!(is_unimplemented(&Failure::rejected("Unimplemented", "x")));
         assert!(!is_unimplemented(&Failure::rejected("BadRequest", "x")));
         assert!(!is_unimplemented(&Failure::NotConnected));
+    }
+
+    #[test]
+    fn the_first_seen_query_covers_the_range_and_only_that_kind() {
+        let range = TimeRange::new(1_000, 9_000);
+        let query = first_seen_query(range, 5_000);
+        assert_eq!(query.range, range);
+        assert_eq!(query.limit, 5_000);
+        assert_eq!(query.kinds, vec![EventKind::NetworkFirstSeen]);
     }
 
     #[test]

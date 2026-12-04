@@ -11,19 +11,22 @@ use super::geoip::Hint;
 use super::history::Status;
 use super::home::HomeLocationPrompt;
 use super::lib::live_activity::stale_label;
-use super::new_apps::format_time_of_day;
+use super::new_apps::{format_time_of_day, LIST_LIMIT as NEW_APPS_LIST_LIMIT};
 use super::{
     Message, State, HISTORY_TAB, HOSTS_TAB, LIVE_INTERVAL_MS, LIVE_TAB, MAP_TAB, NEW_APPS_TAB,
 };
+use crate::format::time::LocalOffset;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::combobox::Combobox;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
+use crate::kit::form::small_button;
 use crate::kit::last_updated::{now_ms, LastUpdated};
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::search_field::{matches, SearchField};
 use crate::kit::tabs::Tabs;
+use crate::kit::timeline::group_by_day;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
 
@@ -31,6 +34,7 @@ use crate::theme::{ButtonKind, Palette};
 /// own cadence is known.
 const STALE_AFTER: Duration = Duration::from_millis(LIVE_INTERVAL_MS as u64 * 5);
 const CHART_HEIGHT: f32 = 260.0;
+const NEW_APPS_CHART_HEIGHT: f32 = 200.0;
 
 pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
@@ -97,7 +101,7 @@ fn body<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
                 .view(ctx, flows, ctx.config.home_location)
                 .map(Message::Map)
         }
-        NEW_APPS_TAB => new_apps_tab(state, p),
+        NEW_APPS_TAB => new_apps_tab(state, ctx),
         _ => space().into(),
     }
 }
@@ -269,10 +273,83 @@ fn history_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .view(p)
 }
 
-fn new_apps_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+fn new_apps_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
+    let p = ctx.palette;
     let feed = &state.new_apps;
-    let shown: Vec<_> = feed
-        .entries()
+    if let Some(reason) = feed.degraded() {
+        let body = EmptyState::new("Needs the Arcane Uplink service")
+            .description(format!(
+                "Install and start the service to see new apps. ({reason})"
+            ))
+            .view(p);
+        return Panel::new(body)
+            .title("New apps")
+            .width(Length::Fill)
+            .view(p);
+    }
+
+    let range = RangePicker::new(
+        TimeRangePreset::UP_TO_30_DAYS,
+        Some(feed.preset()),
+        p,
+        Message::NewAppsPreset,
+    )
+    .view();
+    let mut sections = column![range].spacing(12);
+
+    if feed.is_empty() {
+        let mut empty = EmptyState::new(feed.empty_title());
+        if let Some(description) = feed.empty_description() {
+            empty = empty.description(description);
+        }
+        sections = sections.push(empty.view(p));
+    } else {
+        sections = sections.push(
+            SearchField::new("Filter by app or server", &state.filter, Message::Filter).view(p),
+        );
+        sections = sections.push(new_apps_chart(state, ctx));
+        sections = sections.push(new_apps_list(state, p));
+    }
+    Panel::new(sections)
+        .title("New apps")
+        .width(Length::Fill)
+        .view(p)
+}
+
+fn new_apps_chart<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
+    let p = ctx.palette;
+    let feed = &state.new_apps;
+    let chart = feed
+        .chart()
+        .view(ctx.clock, &p)
+        .height(NEW_APPS_CHART_HEIGHT)
+        .wheel_zoom(false)
+        .on_select(Message::NewAppsBrush);
+    let mut column = column![chart].spacing(8);
+    if feed.selection().is_some() {
+        column = column.push(
+            row![
+                text("Showing the brushed part of the chart")
+                    .size(12)
+                    .color(p.text_secondary),
+                small_button(
+                    p,
+                    "Clear selection",
+                    ButtonKind::Ghost,
+                    Some(Message::NewAppsClearSelection),
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+    }
+    column.into()
+}
+
+fn new_apps_list<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+    let feed = &state.new_apps;
+    let matching: Vec<_> = feed
+        .selected_entries()
         .filter(|e| {
             matches(
                 &state.filter,
@@ -280,25 +357,21 @@ fn new_apps_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
             )
         })
         .collect();
-    let body: Element<'a, Message> = if let Some(reason) = feed.degraded() {
-        EmptyState::new("Needs the Arcane Uplink service")
-            .description(format!(
-                "Install and start the service to see new apps. ({reason})"
-            ))
-            .view(p)
-    } else if feed.is_empty() {
-        let mut empty = EmptyState::new(feed.empty_title());
-        if let Some(description) = feed.empty_description() {
-            empty = empty.description(description);
-        }
-        empty.view(p)
-    } else if shown.is_empty() {
-        EmptyState::new("No matches")
-            .description("No new app matches the filter.")
-            .view(p)
-    } else {
-        let mut list = column![].spacing(8);
-        for entry in shown {
+    if matching.is_empty() {
+        return EmptyState::new("No matches")
+            .description("No new app matches the filter or the selected part of the chart.")
+            .view(p);
+    }
+    let total = matching.len();
+    let days = group_by_day(
+        matching.into_iter().take(NEW_APPS_LIST_LIMIT),
+        |e| e.ts_unix_ms,
+        LocalOffset::current(),
+    );
+    let mut list = column![].spacing(8);
+    for day in days {
+        list = list.push(text(day.label).size(14).color(p.text));
+        for entry in day.items {
             list = list.push(
                 row![
                     Badge::new(format_time_of_day(entry.ts_unix_ms))
@@ -317,16 +390,15 @@ fn new_apps_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
                 .align_y(Alignment::Center),
             );
         }
-        list.into()
-    };
-    let search =
-        SearchField::new("Filter by app or server", &state.filter, Message::Filter).view(p);
-    let panel = Panel::new(body)
-        .title("New apps")
-        .width(Length::Fill)
-        .view(p);
-    if feed.degraded().is_some() || feed.is_empty() {
-        return panel;
     }
-    column![search, panel].spacing(12).into()
+    if total > NEW_APPS_LIST_LIMIT {
+        list = list.push(
+            text(format!(
+                "Showing the newest {NEW_APPS_LIST_LIMIT} of {total} apps. Select part of the chart,                  filter or choose a shorter time range to see fewer."
+            ))
+            .size(12)
+            .color(p.text_muted),
+        );
+    }
+    list.into()
 }
