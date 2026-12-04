@@ -33,7 +33,7 @@ const EXTENDED_LEN: usize = 32;
 const HUE_STEP: f32 = 137.507_77;
 
 /// Lightness levels cycled through so colours with close hues still differ.
-const LIGHTNESS: [f32; 3] = [0.58, 0.44, 0.72];
+const LIGHTNESS: [f32; 5] = [0.55, 0.4, 0.7, 0.85, 0.3];
 
 fn rgb_to_hsl(c: Color) -> (f32, f32, f32) {
     let max = c.r.max(c.g).max(c.b);
