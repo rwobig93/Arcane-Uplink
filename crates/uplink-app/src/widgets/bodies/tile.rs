@@ -1,11 +1,14 @@
 //! One metric tile: a border in its group colour, the label, the value and an eased
 //! five-minute sparkline. Shared by every tile-strip kind and the Widgets page preview.
 
+use std::time::Duration;
+
 use iced::widget::{column, container, row, space, text};
 use iced::{Background, Border, Element, Length};
 
 use crate::kit::sparkline::{SparkRange, SparklineState};
 use crate::motion::{Animate, FramePace, MotionClock};
+use crate::platform::renderer::{Backend, RendererInfo};
 use crate::theme::color::with_alpha;
 use crate::theme::Palette;
 use crate::widgets::layout::TileArrangement;
@@ -72,6 +75,26 @@ pub fn spark_range(tile: &TileValue, config: ChartConfig) -> SparkRange {
     }
 }
 
+/// Time between sparkline slots.
+const SLOT_INTERVAL: Duration = Duration::from_millis(1_000);
+
+/// Widget sparklines scroll continuously only where redraws are cheap: wgpu. Tiny-skia
+/// rasterises every frame on the CPU, so it keeps the eased slide.
+pub fn scroll_interval(backend: Backend) -> Option<Duration> {
+    match backend {
+        Backend::Wgpu { .. } => Some(SLOT_INTERVAL),
+        Backend::TinySkia => None,
+    }
+}
+
+fn new_spark(range: SparkRange, scroll: Option<Duration>) -> SparklineState {
+    let spark = SparklineState::new(SPARKLINE_SLOTS, range);
+    match scroll {
+        Some(interval) => spark.scrolling(interval),
+        None => spark,
+    }
+}
+
 /// A tile's live value plus its sparkline history.
 #[derive(Debug)]
 pub struct TileState {
@@ -79,16 +102,32 @@ pub struct TileState {
     history: TileHistory,
     spark: SparklineState,
     range: SparkRange,
+    scroll: Option<Duration>,
 }
 
 impl TileState {
+    /// A tile whose sparkline slides eased on each new reading.
     pub fn new(value: TileValue, config: ChartConfig) -> Self {
+        Self::with_scroll(value, config, None)
+    }
+
+    /// A tile for a self-paced widget window; its sparkline scrolls where the renderer allows.
+    pub fn windowed(value: TileValue, config: ChartConfig) -> Self {
+        Self::with_scroll(
+            value,
+            config,
+            scroll_interval(RendererInfo::current().backend),
+        )
+    }
+
+    fn with_scroll(value: TileValue, config: ChartConfig, scroll: Option<Duration>) -> Self {
         let range = spark_range(&value, config);
         Self {
             value,
             history: TileHistory::default(),
-            spark: SparklineState::new(SPARKLINE_SLOTS, range),
+            spark: new_spark(range, scroll),
             range,
+            scroll,
         }
     }
 
@@ -111,7 +150,7 @@ impl TileState {
         let range = spark_range(&value, config);
         if range != self.range {
             self.range = range;
-            self.spark = SparklineState::new(SPARKLINE_SLOTS, range);
+            self.spark = new_spark(range, self.scroll);
             self.spark
                 .replace(&self.history.slots(SPARKLINE_SLOTS + 1), clock);
         }
@@ -312,6 +351,31 @@ mod tests {
         tile.set_value(value(Some(20.0), true), Some(3_000), cfg, &clock);
         assert_eq!(tile.history().len(), 2);
         assert_eq!(tile.spark.len(), 2);
+    }
+
+    #[test]
+    fn only_wgpu_scrolls_widget_sparklines() {
+        assert_eq!(
+            scroll_interval(Backend::Wgpu { low_power: true }),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(scroll_interval(Backend::TinySkia), None);
+    }
+
+    #[test]
+    fn plain_tiles_keep_the_eased_slide_and_scrolling_survives_a_range_change() {
+        let cfg = ChartConfig::default();
+        assert_eq!(TileState::new(value(None, true), cfg).scroll, None);
+        let interval = Some(Duration::from_secs(1));
+        let mut tile = TileState::with_scroll(value(None, true), cfg, interval);
+        let clock = MotionClock::new(Instant::now(), true);
+        let dynamic = ChartConfig {
+            scale: Some(ChartScale::Dynamic),
+            ..cfg
+        };
+        tile.set_value(value(None, true), None, dynamic, &clock);
+        assert_eq!(tile.scroll, interval);
+        assert_eq!(tile.range, SparkRange::AutoFromZero);
     }
 
     #[test]

@@ -90,7 +90,7 @@ impl StripBody {
         for value in values {
             let mut tile = previous
                 .remove(&value.id)
-                .unwrap_or_else(|| TileState::new(value.clone(), self.config));
+                .unwrap_or_else(|| TileState::windowed(value.clone(), self.config));
             tile.set_value(value, ts, self.config, clock);
             self.tiles.push(tile);
         }
