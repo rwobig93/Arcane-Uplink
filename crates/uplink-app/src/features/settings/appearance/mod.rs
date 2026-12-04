@@ -19,7 +19,7 @@ use self::draft::{with_custom, without_custom, ParentIndex, ThemeDraft};
 use self::hsv::{Channel, Hsv};
 use self::roles::Role;
 use self::store::{to_pretty, ThemeStore};
-use crate::config::{BackgroundSpeed, ControlFill, Renderer, TitleBar};
+use crate::config::{BackgroundSpeed, ControlFill, Renderer, TitleBar, TrayBadgeColours};
 use crate::kit::badge::Tone;
 use crate::kit::modal;
 use crate::kit::toast::ToastOptions;
@@ -113,6 +113,7 @@ pub enum Message {
     SmoothChartScroll(bool),
     BackgroundSpeed(BackgroundSpeed),
     ControlFill(ControlFill),
+    TrayBadgeColours(TrayBadgeColours),
 }
 
 const NO_THEME_FOLDER: &str = "Could not find a folder to store custom themes.";
@@ -260,6 +261,9 @@ impl State {
             Message::SmoothChartScroll(on) => ctx.update_config(|c| c.smooth_chart_scroll = on),
             Message::BackgroundSpeed(level) => ctx.update_config(|c| c.background_speed = level),
             Message::ControlFill(level) => ctx.update_config(|c| c.control_fill = level),
+            Message::TrayBadgeColours(colours) => {
+                ctx.update_config(|c| c.tray_badge_colours = colours)
+            }
         }
         Task::none()
     }
@@ -594,6 +598,18 @@ mod tests {
             .update(Message::ControlFill(ControlFill::Solid), &mut f.ctx);
         let changed = f.ctx.take_config_change().expect("config change broadcast");
         assert_eq!(changed.0.control_fill, ControlFill::Solid);
+    }
+
+    #[test]
+    fn tray_badge_colours_writes_the_field_and_broadcasts_the_change() {
+        let mut f = Fixture::new("tray-badge");
+        assert_eq!(f.ctx.ui.tray_badge_colours, TrayBadgeColours::Theme);
+        let _ = f.state.update(
+            Message::TrayBadgeColours(TrayBadgeColours::HighContrast),
+            &mut f.ctx,
+        );
+        let changed = f.ctx.take_config_change().expect("config change broadcast");
+        assert_eq!(changed.0.tray_badge_colours, TrayBadgeColours::HighContrast);
     }
 
     #[test]

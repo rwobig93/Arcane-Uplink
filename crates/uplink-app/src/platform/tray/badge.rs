@@ -1,5 +1,6 @@
 //! Runtime rendering of the tray icon with an unread-count badge.
 
+use crate::config::TrayBadgeColours;
 use crate::platform::icon;
 use crate::theme::glass::contrast_ratio;
 use crate::theme::Palette;
@@ -11,6 +12,8 @@ const ICON_SIZES: [u32; 6] = [16, 20, 22, 24, 32, 48];
 
 const TEXT_LIGHT: [u8; 3] = [0xFF, 0xFF, 0xFF];
 const TEXT_DARK: [u8; 3] = [0x11, 0x11, 0x11];
+/// Fixed badge red; 5.6:1 against white digits.
+const HIGH_CONTRAST_FILL: [u8; 3] = [0xC6, 0x28, 0x28];
 
 /// Pre-rendered glyph bitmaps, one string per row, `#` is lit.
 struct Font {
@@ -279,6 +282,23 @@ impl BadgeStyle {
             fill,
             ring: badge_ring(palette),
             text: badge_text(fill),
+        }
+    }
+
+    /// Fixed red pill with white digits and a white halo, independent of the theme.
+    pub fn high_contrast() -> Self {
+        Self {
+            fill: HIGH_CONTRAST_FILL,
+            ring: TEXT_LIGHT,
+            text: TEXT_LIGHT,
+        }
+    }
+
+    /// Style for the user's badge colour setting.
+    pub fn for_setting(colours: TrayBadgeColours, palette: &Palette) -> Self {
+        match colours {
+            TrayBadgeColours::Theme => Self::from_palette(palette),
+            TrayBadgeColours::HighContrast => Self::high_contrast(),
         }
     }
 }
@@ -568,12 +588,12 @@ mod tests {
 
     /// Lowest contrast the chosen digit colour may reach per built-in theme.
     const THEME_CONTRAST_FLOOR: [(&str, f32); 6] = [
-        ("arcane", 0.0),
-        ("bubblegum", 0.0),
-        ("glass", 0.0),
-        ("hacker", 0.0),
-        ("haze", 0.0),
-        ("tron", 0.0),
+        ("arcane", 5.5),
+        ("bubblegum", 6.0),
+        ("glass", 6.3),
+        ("hacker", 5.3),
+        ("haze", 8.2),
+        ("tron", 5.7),
     ];
 
     #[test]
@@ -590,6 +610,47 @@ mod tests {
             assert!(chosen >= white && chosen >= dark, "{id}: {chosen}");
             assert!(chosen >= floor, "{id}: contrast {chosen} below {floor}");
         }
+    }
+
+    #[test]
+    fn high_contrast_ignores_the_theme_and_keeps_white_legible() {
+        let registry = crate::theme::ThemeRegistry::builtin();
+        let fixed = BadgeStyle::high_contrast();
+        for id in ["arcane", "bubblegum", "glass", "hacker", "haze", "tron"] {
+            let palette = registry.get(id).palette;
+            let style = BadgeStyle::for_setting(TrayBadgeColours::HighContrast, &palette);
+            assert_eq!(style, fixed, "{id}");
+        }
+        assert!(text_contrast(fixed.text, fixed.fill) >= 4.5);
+    }
+
+    #[test]
+    fn theme_setting_follows_the_palette() {
+        let registry = crate::theme::ThemeRegistry::builtin();
+        for id in ["arcane", "bubblegum", "glass", "hacker", "haze", "tron"] {
+            let palette = registry.get(id).palette;
+            let style = BadgeStyle::for_setting(TrayBadgeColours::Theme, &palette);
+            assert_eq!(style, BadgeStyle::from_palette(&palette), "{id}");
+            assert_eq!(style.fill, badge_fill(&palette), "{id}");
+            assert_eq!(style.text, badge_text(style.fill), "{id}");
+        }
+    }
+
+    #[test]
+    fn changing_the_setting_changes_the_rendered_icon() {
+        let base = base_icon(32);
+        let palette = Palette::default();
+        let themed = render_badged_icon(
+            &base,
+            "3",
+            &BadgeStyle::for_setting(TrayBadgeColours::Theme, &palette),
+        );
+        let fixed = render_badged_icon(
+            &base,
+            "3",
+            &BadgeStyle::for_setting(TrayBadgeColours::HighContrast, &palette),
+        );
+        assert_ne!(themed.pixels, fixed.pixels);
     }
 
     #[test]

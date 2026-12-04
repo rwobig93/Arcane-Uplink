@@ -8,7 +8,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use super::hsv::Channel;
 use super::roles::{Role, GROUPS};
 use super::{Card, Editor, Message, State};
-use crate::config::{BackgroundSpeed, ControlFill, Renderer, TitleBar};
+use crate::config::{BackgroundSpeed, ControlFill, Renderer, TitleBar, TrayBadgeColours};
 use crate::kit::badge::Badge;
 use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
@@ -30,6 +30,7 @@ pub(super) fn page<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> 
         ctx.config.theme_id.as_str(),
         ctx.config.background_speed,
         ctx.config.control_fill,
+        ctx.config.tray_badge_colours,
         p
     )]
     .spacing(16);
@@ -123,6 +124,7 @@ fn gallery<'a>(
     active: &str,
     speed: BackgroundSpeed,
     fill: ControlFill,
+    badge: TrayBadgeColours,
     p: Palette,
 ) -> Element<'a, Message> {
     let cards: Vec<Element<'a, Message>> = state
@@ -167,6 +169,17 @@ fn gallery<'a>(
                 &ControlFill::ALL.map(|level| (level, level.label())),
                 fill,
                 Message::ControlFill,
+                p,
+            ),
+            p,
+        ),
+        setting_row(
+            "Tray badge colours",
+            "Colours of the unread badge on the tray icon. High-contrast red ignores the theme.",
+            choices(
+                &TrayBadgeColours::ALL.map(|c| (c, c.label())),
+                badge,
+                Message::TrayBadgeColours,
                 p,
             ),
             p,

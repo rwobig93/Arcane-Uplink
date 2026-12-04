@@ -106,6 +106,26 @@ impl ControlFill {
     }
 }
 
+/// Colours of the unread badge on the tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayBadgeColours {
+    #[default]
+    Theme,
+    HighContrast,
+}
+
+impl TrayBadgeColours {
+    pub const ALL: [Self; 2] = [Self::Theme, Self::HighContrast];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Theme => "Theme",
+            Self::HighContrast => "High-contrast red",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkRateUnit {
@@ -134,6 +154,7 @@ pub struct UiConfig {
     pub effects_tier: EffectsTier,
     pub background_speed: BackgroundSpeed,
     pub control_fill: ControlFill,
+    pub tray_badge_colours: TrayBadgeColours,
     pub network_rate_unit: NetworkRateUnit,
     pub overview_disk: Option<String>,
     pub sidebar_collapsed: bool,
@@ -163,6 +184,7 @@ impl Default for UiConfig {
             effects_tier: EffectsTier::default(),
             background_speed: BackgroundSpeed::default(),
             control_fill: ControlFill::default(),
+            tray_badge_colours: TrayBadgeColours::default(),
             network_rate_unit: NetworkRateUnit::default(),
             overview_disk: None,
             sidebar_collapsed: false,

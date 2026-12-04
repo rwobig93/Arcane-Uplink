@@ -13,7 +13,7 @@ use std::time::Duration;
 
 pub use model::{
     BackgroundSpeed, ClickTarget, ControlFill, EffectsTier, HomeLocation, NetworkRateUnit,
-    ReducedMotion, Renderer, TitleBar, UiConfig, CONFIG_VERSION,
+    ReducedMotion, Renderer, TitleBar, TrayBadgeColours, UiConfig, CONFIG_VERSION,
 };
 pub use store::{ConfigStore, FILE_NAME};
 
@@ -262,6 +262,32 @@ mod tests {
             );
             assert_eq!(store.load().control_fill, level);
             assert_eq!(level.alpha(), alpha);
+        }
+    }
+
+    #[test]
+    fn tray_badge_colours_defaults_and_round_trips() {
+        let dir = scratch("tray-badge-colours");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"theme_id":"x"}"#).unwrap();
+        let store = ConfigStore::new(path.clone());
+        assert_eq!(store.load().tray_badge_colours, TrayBadgeColours::Theme);
+        for (value, name) in [
+            (TrayBadgeColours::Theme, "theme"),
+            (TrayBadgeColours::HighContrast, "high_contrast"),
+        ] {
+            let config = UiConfig {
+                tray_badge_colours: value,
+                ..UiConfig::default()
+            };
+            store.save(&config).unwrap();
+            let raw = fs::read_to_string(&path).unwrap();
+            assert!(
+                raw.contains(&format!("\"tray_badge_colours\": \"{name}\""))
+                    || raw.contains(&format!("\"tray_badge_colours\":\"{name}\"")),
+                "{raw}"
+            );
+            assert_eq!(store.load().tray_badge_colours, value);
         }
     }
 

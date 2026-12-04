@@ -216,7 +216,7 @@ pub fn ensure_created(ctx: &mut AppCtx) {
         return;
     }
     let palette = ctx.palette();
-    ctx.tray.phase = match TrayHandle::create(unread(ctx), &palette) {
+    ctx.tray.phase = match TrayHandle::create(unread(ctx), &palette, ctx.ui.tray_badge_colours) {
         Ok(handle) => {
             HostLog::record(format_args!("tray: icon created"));
             Phase::Created(handle)
@@ -239,10 +239,11 @@ fn sync(ctx: &mut AppCtx) {
     let count = unread(ctx);
     // The settled palette, so a theme cross-fade does not rebuild the icon every frame.
     let palette = ctx.theme.spec().palette;
+    let colours = ctx.ui.tray_badge_colours;
     #[cfg(not(windows))]
     let inputs = menu_inputs(ctx);
     if let Phase::Created(handle) = &mut ctx.tray.phase {
-        if let Err(err) = handle.render(count, &palette) {
+        if let Err(err) = handle.render(count, &palette, colours) {
             if let Some(held_back) = handle.note_failure(std::time::Instant::now()) {
                 HostLog::record(format_args!(
                     "tray: icon update failed ({err}); {held_back} earlier failures not logged"

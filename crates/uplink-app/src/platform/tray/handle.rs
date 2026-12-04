@@ -12,6 +12,7 @@ use uplink_host::hostlog::HostLog;
 use super::badge::{badge_label, base_icon, render_badged_icon, BadgeStyle};
 use super::bridge::Bridge;
 use super::menu::MenuInputs;
+use crate::config::TrayBadgeColours;
 use crate::theme::Palette;
 
 const TOOLTIP: &str = "Arcane Uplink";
@@ -84,10 +85,10 @@ struct Rendered {
 }
 
 impl Rendered {
-    fn current(unread: u32, palette: &Palette) -> Self {
+    fn current(unread: u32, palette: &Palette, colours: TrayBadgeColours) -> Self {
         Self {
             unread,
-            style: BadgeStyle::from_palette(palette),
+            style: BadgeStyle::for_setting(colours, palette),
             size: slot_size(),
         }
     }
@@ -105,14 +106,18 @@ pub struct TrayHandle {
 impl TrayHandle {
     /// Must run once the event loop is pumping messages (Windows needs its message window to
     /// live on a thread with a pump).
-    pub fn create(unread: u32, palette: &Palette) -> Result<Self, String> {
+    pub fn create(
+        unread: u32,
+        palette: &Palette,
+        colours: TrayBadgeColours,
+    ) -> Result<Self, String> {
         Bridge::install_handlers();
 
-        let rendered = Rendered::current(unread, palette);
+        let rendered = Rendered::current(unread, palette, colours);
         let builder = TrayIconBuilder::new()
             .with_id("main-tray")
             .with_tooltip(TOOLTIP)
-            .with_icon(Self::icon_for(unread, palette, rendered.size)?);
+            .with_icon(Self::icon_for(unread, rendered.style, rendered.size)?);
         // Windows has no native menu: right clicks arrive as click events and open the themed
         // popup. Other platforms keep their native menu, installed by `set_menu`.
         #[cfg(windows)]
@@ -130,13 +135,18 @@ impl TrayHandle {
 
     /// Re-renders the icon and tooltip when the count, badge colours or the slot size (a DPI
     /// change) changed.
-    pub fn render(&mut self, unread: u32, palette: &Palette) -> Result<(), String> {
-        let next = Rendered::current(unread, palette);
+    pub fn render(
+        &mut self,
+        unread: u32,
+        palette: &Palette,
+        colours: TrayBadgeColours,
+    ) -> Result<(), String> {
+        let next = Rendered::current(unread, palette, colours);
         if next == self.rendered {
             return Ok(());
         }
         self.icon
-            .set_icon(Some(Self::icon_for(unread, palette, next.size)?))
+            .set_icon(Some(Self::icon_for(unread, next.style, next.size)?))
             .map_err(|e| e.to_string())?;
         self.icon
             .set_tooltip(Some(tooltip_text(unread)))
@@ -175,10 +185,10 @@ impl TrayHandle {
         self.menu = Some(inputs);
     }
 
-    fn icon_for(unread: u32, palette: &Palette, size: u32) -> Result<Icon, String> {
+    fn icon_for(unread: u32, style: BadgeStyle, size: u32) -> Result<Icon, String> {
         let base = base_icon(size);
         let img = match badge_label(unread) {
-            Some(label) => render_badged_icon(&base, label, &BadgeStyle::from_palette(palette)),
+            Some(label) => render_badged_icon(&base, label, &style),
             None => base,
         };
         Icon::from_rgba(img.pixels, img.size, img.size).map_err(|e| e.to_string())

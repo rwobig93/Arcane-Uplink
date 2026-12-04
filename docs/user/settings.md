@@ -22,6 +22,7 @@ Themes, the window frame and the graphics mode. See [Themes](themes.md).
 
 - **Background animation speed**: None, Slow, Default or Fast. Sets how fast the animated background of the current theme moves, and None keeps it still. It applies to every theme and has no effect when Background effects is Off or Animations is Off
 - **Control fill**: Glassy, Default or Solid. Sets how see-through buttons, inputs and chips are over the glass background. Glassy shows the most background, Solid the least. It applies to every theme, but themes without glass always use solid controls
+- **Tray badge colours**: Theme or High-contrast red. Theme draws the unread badge on the tray icon in the theme's danger colour, with digits chosen to stay readable. High-contrast red uses the same red and white digits in every theme
 - **Smooth chart scrolling**: on by default. Live charts glide between samples. Charts stay still when reduced motion is on or effects are Off. Turn it off to save CPU on slower computers
 
 ## Display
