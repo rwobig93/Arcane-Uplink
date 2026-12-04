@@ -1,46 +1,9 @@
-use std::collections::BTreeMap;
-
-use time::UtcOffset;
 use uplink_proto::installs::{InstallEvent, InstallEventKind, ReliabilityEvent};
 use uplink_proto::query::TimeRange;
 
-use super::calendar::{floor_to, DAY_MS, HOUR_MS};
-
-const HOURLY_THRESHOLD_MS: i64 = 48 * HOUR_MS;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BucketSize {
-    Hour,
-    Day,
-}
-
-impl BucketSize {
-    pub const fn duration_ms(self) -> i64 {
-        match self {
-            Self::Hour => HOUR_MS,
-            Self::Day => DAY_MS,
-        }
-    }
-}
-
-/// Hourly buckets for ranges of 48 hours or less, daily buckets beyond that.
-pub fn bucket_size_for(start_ms: i64, end_ms: i64) -> BucketSize {
-    if end_ms - start_ms <= HOURLY_THRESHOLD_MS {
-        BucketSize::Hour
-    } else {
-        BucketSize::Day
-    }
-}
-
-/// Start of the local hour or day containing `ts`.
-pub fn bucket_start(ts: i64, size: BucketSize, offset: UtcOffset) -> i64 {
-    floor_to(ts, size.duration_ms(), offset)
-}
-
-/// Start of the bucket after the one containing `ts`.
-pub fn next_bucket_start(ts: i64, size: BucketSize, offset: UtcOffset) -> i64 {
-    bucket_start(ts, size, offset) + size.duration_ms()
-}
+use crate::kit::timeline::bucket_items;
+pub use crate::kit::timeline::{bucket_size_for, bucket_start, BucketSize};
+use time::UtcOffset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstallBucket {
@@ -72,29 +35,20 @@ pub fn bucket_install_events<'a>(
     end_ms: i64,
     offset: UtcOffset,
 ) -> Vec<InstallBucket> {
-    if end_ms < start_ms {
-        return Vec::new();
-    }
-    let size = bucket_size_for(start_ms, end_ms);
-    let mut buckets: BTreeMap<i64, InstallBucket> = BTreeMap::new();
-    let last = bucket_start(end_ms, size, offset);
-    let mut cursor = bucket_start(start_ms, size, offset);
-    while cursor <= last {
-        buckets.insert(cursor, InstallBucket::empty(cursor));
-        cursor = next_bucket_start(cursor, size, offset);
-    }
-    for event in events {
-        let Some(bucket) = buckets.get_mut(&bucket_start(event.ts_unix_ms, size, offset)) else {
-            continue;
-        };
-        match event.kind {
+    bucket_items(
+        events,
+        start_ms,
+        end_ms,
+        offset,
+        |e| e.ts_unix_ms,
+        InstallBucket::empty,
+        |bucket, event| match event.kind {
             InstallEventKind::Installed => bucket.installed += 1,
             InstallEventKind::Uninstalled => bucket.uninstalled += 1,
             InstallEventKind::Updated { .. } => bucket.updated += 1,
             InstallEventKind::Failed { .. } => bucket.failed += 1,
-        }
-    }
-    buckets.into_values().collect()
+        },
+    )
 }
 
 /// Reliability events per bucket, aligned with `buckets`.
@@ -144,6 +98,7 @@ mod tests {
     use time::{Month, UtcOffset};
 
     use super::*;
+    use crate::features::installs::lib::calendar::{DAY_MS, HOUR_MS};
     use crate::features::installs::lib::fixtures::{event, reliability};
 
     /// Wall-clock constructor in `offset`, so the tests hold under any zone.

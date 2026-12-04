@@ -32,6 +32,7 @@ pub mod stat_card;
 pub mod status_glyph;
 pub mod table;
 pub mod tabs;
+pub mod timeline;
 pub mod title_bar;
 pub mod toast;
 pub mod tooltip;

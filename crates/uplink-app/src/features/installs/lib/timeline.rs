@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use time::UtcOffset;
 use uplink_proto::installs::{InstallEvent, InstallEventKind, ReliabilityEvent};
 
-use super::calendar::{date_key, day_label};
+use crate::kit::timeline::group_by_day;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionDiff {
@@ -53,38 +53,30 @@ pub fn group_timeline_by_day<'a>(
     offset: UtcOffset,
 ) -> Vec<TimelineDayGroup<'a>> {
     let mut groups: BTreeMap<String, TimelineDayGroup<'a>> = BTreeMap::new();
-    fn group_for<'g, 'a>(
-        groups: &'g mut BTreeMap<String, TimelineDayGroup<'a>>,
-        ts: i64,
-        offset: UtcOffset,
-    ) -> &'g mut TimelineDayGroup<'a> {
-        let key = date_key(ts, offset);
+    for day in group_by_day(events, |e| e.ts_unix_ms, offset) {
+        groups.insert(
+            day.date_key.clone(),
+            TimelineDayGroup {
+                date_key: day.date_key,
+                label: day.label,
+                events: day.items,
+                reliability_events: Vec::new(),
+            },
+        );
+    }
+    for day in group_by_day(reliability_events, |e| e.ts_unix_ms, offset) {
         groups
-            .entry(key.clone())
+            .entry(day.date_key.clone())
             .or_insert_with(|| TimelineDayGroup {
-                date_key: key,
-                label: day_label(ts, offset),
+                date_key: day.date_key,
+                label: day.label,
                 events: Vec::new(),
                 reliability_events: Vec::new(),
             })
-    }
-    for event in events {
-        group_for(&mut groups, event.ts_unix_ms, offset)
-            .events
-            .push(event);
-    }
-    for event in reliability_events {
-        group_for(&mut groups, event.ts_unix_ms, offset)
-            .reliability_events
-            .push(event);
+            .reliability_events = day.items;
     }
     let mut days: Vec<_> = groups.into_values().collect();
     days.reverse();
-    for day in &mut days {
-        day.events.sort_by_key(|e| std::cmp::Reverse(e.ts_unix_ms));
-        day.reliability_events
-            .sort_by_key(|e| std::cmp::Reverse(e.ts_unix_ms));
-    }
     days
 }
 
