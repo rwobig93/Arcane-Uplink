@@ -4,8 +4,9 @@
 //! why this isn't a `cargo xtask` subcommand: it's specific to this crate's
 //! data, not a whole-workspace build/test/lint/dev command).
 //!
-//! Usage: `update_geoip_db [dest-dir]` (defaults to `assets/geoip/` relative
-//! to the workspace root). Downloads to a temp file, verifies (size + mmdb
+//! Usage: `update_geoip_db [--data-dir <dir> | <dest-dir>]`. Defaults to the
+//! agent's `geoip` directory (`$ARCANE_UPLINK_DATA_DIR/geoip`, else the
+//! service data root); `--data-dir` writes to `<dir>/geoip`. Downloads to a temp file, verifies (size + mmdb
 //! open test), then atomically swaps it into place - see
 //! `crates/uplink-enrich/src/updater.rs` for the actual logic this just
 //! drives.
@@ -21,10 +22,12 @@ use uplink_enrich::{DbIpEdition, Updater};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dest_dir = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(default_dest_dir);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let dest_dir = match args.as_slice() {
+        [flag, dir, ..] if flag == "--data-dir" => PathBuf::from(dir).join("geoip"),
+        [dir, ..] => PathBuf::from(dir),
+        [] => default_dest_dir(),
+    };
     std::fs::create_dir_all(&dest_dir)?;
 
     let year_month = time::OffsetDateTime::now_utc()
@@ -60,15 +63,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `assets/geoip/` relative to the workspace root, derived from this crate's
-/// manifest directory (`<repo>/crates/uplink-enrich`) so the example works
-/// regardless of the caller's current working directory.
+/// The agent's `geoip` directory: `$ARCANE_UPLINK_DATA_DIR/geoip` when set,
+/// otherwise the privileged service data root.
 fn default_dest_dir() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir
-        .parent() // crates/
-        .and_then(std::path::Path::parent) // <repo>/
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    repo_root.join("assets/geoip")
+    let root = std::env::var_os("ARCANE_UPLINK_DATA_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_root);
+    root.join("geoip")
+}
+
+fn default_data_root() -> PathBuf {
+    if cfg!(windows) {
+        let program_data =
+            std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
+        PathBuf::from(program_data).join("ArcaneUplink")
+    } else {
+        PathBuf::from("/var/lib/arcane-uplink")
+    }
 }

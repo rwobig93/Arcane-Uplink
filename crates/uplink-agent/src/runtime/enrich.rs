@@ -4,6 +4,7 @@
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use uplink_collectors::service::Enricher;
@@ -15,13 +16,59 @@ use uplink_proto::reachability::HopEnrichment;
 pub const CITY_DB: &str = "dbip-city-lite.mmdb";
 pub const ASN_DB: &str = "dbip-asn-lite.mmdb";
 
+/// What `EnrichmentAdapter::open` found in the geoip directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeoIpState {
+    /// Neither database file exists.
+    Missing,
+    /// At least one file exists. Ages are `None` for an absent file or when
+    /// the modification time is unavailable.
+    Present {
+        city_age: Option<Duration>,
+        asn_age: Option<Duration>,
+        city_present: bool,
+        asn_present: bool,
+    },
+    /// A present file could not be opened as a database.
+    Unreadable,
+}
+
+impl GeoIpState {
+    /// True when the city or ASN database is absent.
+    pub fn any_missing(&self) -> bool {
+        match self {
+            Self::Missing => true,
+            Self::Present {
+                city_present,
+                asn_present,
+                ..
+            } => !(*city_present && *asn_present),
+            Self::Unreadable => false,
+        }
+    }
+}
+
 pub struct EnrichmentAdapter {
     service: Arc<EnrichmentService>,
+    geoip_state: GeoIpState,
+}
+
+fn file_age(path: &Path) -> Option<Duration> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    SystemTime::now().duration_since(modified).ok()
 }
 
 impl EnrichmentAdapter {
     pub fn new(service: Arc<EnrichmentService>) -> Self {
-        Self { service }
+        Self {
+            service,
+            geoip_state: GeoIpState::Missing,
+        }
+    }
+
+    /// State of the geoip databases found when this adapter was opened.
+    pub fn status(&self) -> GeoIpState {
+        self.geoip_state
     }
 
     /// GeoIP/ASN from `geoip_dir` (absent files leave those fields empty)
@@ -29,19 +76,40 @@ impl EnrichmentAdapter {
     pub fn open(geoip_dir: &Path) -> Self {
         let existing = |name: &str| Some(geoip_dir.join(name)).filter(|path| path.is_file());
         let (city, asn) = (existing(CITY_DB), existing(ASN_DB));
+        let mut geoip_state = match (&city, &asn) {
+            (None, None) => GeoIpState::Missing,
+            _ => GeoIpState::Present {
+                city_age: city.as_deref().and_then(file_age),
+                asn_age: asn.as_deref().and_then(file_age),
+                city_present: city.is_some(),
+                asn_present: asn.is_some(),
+            },
+        };
         let geoip = GeoIpResolver::open_partial(city.as_deref(), asn.as_deref()).unwrap_or_else(
             |err| {
                 tracing::warn!(%err, dir = %geoip_dir.display(), "geoip databases unreadable; enriching without geoip");
+                geoip_state = GeoIpState::Unreadable;
                 GeoIpResolver::empty()
             },
         );
+        if geoip_state.any_missing() {
+            tracing::warn!(
+                dir = %geoip_dir.display(),
+                city = city.is_some(),
+                asn = asn.is_some(),
+                "geoip databases not installed; country and ASN will be unknown (see assets/geoip/README.md)"
+            );
+        }
         let rdns = ReverseDnsResolver::with_system_resolver(ReverseDnsConfig::default())
             .inspect_err(
                 |err| tracing::warn!(%err, "system resolver unavailable; enriching without rdns"),
             )
             .ok()
             .map(Arc::new);
-        Self::new(Arc::new(EnrichmentService::new(geoip, rdns)))
+        Self {
+            geoip_state,
+            ..Self::new(Arc::new(EnrichmentService::new(geoip, rdns)))
+        }
     }
 
     fn hop(result: EnrichmentResult) -> HopEnrichment {
@@ -79,6 +147,34 @@ mod tests {
     use super::*;
     use uplink_enrich::geoip::{AsnInfo, CityInfo, CountryInfo, GeoIpRecord};
     use uplink_enrich::AddressClass;
+
+    #[tokio::test]
+    async fn an_empty_directory_reports_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = EnrichmentAdapter::open(dir.path());
+        assert_eq!(adapter.status(), GeoIpState::Missing);
+        assert!(adapter.status().any_missing());
+    }
+
+    #[test]
+    fn a_single_present_file_leaves_the_other_missing() {
+        let state = GeoIpState::Present {
+            city_age: None,
+            asn_age: None,
+            city_present: true,
+            asn_present: false,
+        };
+        assert!(state.any_missing());
+        assert!(!GeoIpState::Unreadable.any_missing());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_file_reports_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(ASN_DB), b"garbage").unwrap();
+        let adapter = EnrichmentAdapter::open(dir.path());
+        assert_eq!(adapter.status(), GeoIpState::Unreadable);
+    }
 
     #[tokio::test]
     async fn preserves_arity_without_databases() {

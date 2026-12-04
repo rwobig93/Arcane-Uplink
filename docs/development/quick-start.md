@@ -58,6 +58,7 @@ cargo xtask dev
 ## Data and log locations
 
 - The agent's data lives under `%ProgramData%\ArcaneUplink` (Windows) or `/var/lib/arcane-uplink` (Linux) when it runs as a privileged service, and under a per-user data directory in console mode. Override either with `--data-dir` or the `ARCANE_UPLINK_DATA_DIR` environment variable.
+- Country and ASN need the DB-IP Lite databases in `<data root>/geoip/` (`dbip-city-lite.mmdb`, `dbip-asn-lite.mmdb`). The agent never downloads them and logs a `geoip databases not installed` warning at startup when they are missing. Install them with `scripts/update-geoip-db.ps1` (Windows) or `scripts/update-geoip-db.sh`, passing `--data-dir <dir>` for a non-default data root.
 - The app's own files live in the per-user config directory `dev.arcaneuplink.app` (`ui.json`, `tray.json`, `widgets.json`, `themes/`).
 - The app's lifecycle log is `uplink-ui.log` in the per-user logs directory (`%LOCALAPPDATA%\ArcaneUplink\logs` on Windows, `$XDG_STATE_HOME/arcane-uplink/logs` on Linux).
 
