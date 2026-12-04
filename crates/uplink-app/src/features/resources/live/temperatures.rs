@@ -7,8 +7,9 @@ use uplink_proto::resources::{GpuStats, ResourceCapabilities, TemperatureReading
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::panel::Panel;
-use crate::theme::Palette;
+use crate::theme::{ButtonKind, Palette};
 
+const CHECK_AGAIN_LABEL: &str = "Check again";
 const ZONE_LABEL_PREFIX: &str = "Thermal zone";
 const ZONE_HINT: &str = "Approximate board temperature, not the CPU die temperature";
 const NO_SENSOR_TITLE: &str = "No usable temperature sensor reported by this PC";
@@ -54,11 +55,6 @@ impl CpuSection {
     }
 }
 
-/// Only web links are ever opened.
-pub fn is_openable(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://")
-}
-
 pub fn format_celsius(celsius: f64) -> String {
     format!("{}\u{b0}C", celsius.round() as i64)
 }
@@ -67,7 +63,7 @@ pub fn view<'a, M: Clone + 'a>(
     temperatures: &[TemperatureReading],
     gpus: &'a [GpuStats],
     capabilities: &ResourceCapabilities,
-    _open_url: fn(String) -> M,
+    check_again: M,
     p: Palette,
 ) -> Element<'a, M> {
     let cpu = match CpuSection::of(temperatures, capabilities) {
@@ -84,9 +80,10 @@ pub fn view<'a, M: Clone + 'a>(
             }
             body.into()
         }
-        CpuSection::Unavailable { title, detail } => {
-            EmptyState::new(title).description(detail).view(p)
-        }
+        CpuSection::Unavailable { title, detail } => EmptyState::new(title)
+            .description(detail)
+            .action_button(CHECK_AGAIN_LABEL, ButtonKind::Ghost, check_again)
+            .view(p),
     };
 
     let gpu: Element<'a, M> = if gpus.is_empty() {

@@ -14,7 +14,8 @@ use iced::widget::{column, Row};
 use iced::{Element, Task};
 use uplink_proto::query::TimeRange;
 use uplink_proto::resources::{
-    Event, ResourceCapabilities, ResourceSnapshot, SeriesHistory, SeriesKey,
+    Command, Event, ReadCommand, ResourceCapabilities, ResourceSnapshot, Response, SeriesHistory,
+    SeriesKey, PILLAR,
 };
 
 use self::client::{Failure, ResourcesClient, StreamMessage};
@@ -52,8 +53,17 @@ pub enum Message {
         result: Result<SeriesHistory, Failure>,
     },
     ToggleCores(UiStateToggle),
-    OpenUrl(String),
+    CheckAgain,
+    Rechecked(Result<Box<ResourceSnapshot>, Failure>),
     Pressure(pressure::Message),
+}
+
+/// One-off snapshot read; its capabilities say whether the agent can read temperatures now.
+async fn read_snapshot(client: ResourcesClient) -> Result<Box<ResourceSnapshot>, Failure> {
+    match client.call(Command::Read(ReadCommand::Snapshot)).await? {
+        Response::Snapshot(snapshot) => Ok(snapshot),
+        other => Err(Failure::unexpected(PILLAR, &other)),
+    }
 }
 
 #[derive(Debug)]
@@ -145,14 +155,14 @@ impl State {
                 UiStateToggle::apply(ctx, &toggle, CORES_DEFAULT_OPEN);
                 Task::none()
             }
-            Message::OpenUrl(url) => {
-                if temperatures::is_openable(&url) {
-                    if let Err(error) = open::that_detached(&url) {
-                        tracing::warn!(%error, "could not open the link");
-                    }
-                }
-                Task::none()
+            Message::CheckAgain => {
+                Task::perform(read_snapshot(self.client.clone()), Message::Rechecked)
             }
+            // A failed re-read keeps what the live feed last showed.
+            Message::Rechecked(result) => match result {
+                Ok(snapshot) => self.ingest(snapshot, ctx),
+                Err(_) => Task::none(),
+            },
             Message::Pressure(message) => self
                 .pressure
                 .update(message, &self.client, &ctx.clock)
@@ -300,7 +310,7 @@ impl State {
                 &snapshot.temperatures,
                 &snapshot.gpus,
                 &snapshot.capabilities,
-                Message::OpenUrl,
+                Message::CheckAgain,
                 p,
             ),
             None => self.feed_empty_state("Loading sensor data...", "Sensor data unavailable", p),
@@ -411,6 +421,27 @@ mod tests {
             .find(|r| r.kind() == RingKind::Memory)
             .unwrap();
         assert_eq!(memory.history(), vec![Some(50.0), Some(25.0)]);
+    }
+
+    #[test]
+    fn check_again_issues_one_snapshot_read() {
+        let (_rt, mut ctx) = ctx();
+        let mut state = State::new(&ctx);
+        assert_eq!(state.update(Message::CheckAgain, &mut ctx).units(), 1);
+    }
+
+    #[test]
+    fn a_recheck_replaces_the_capabilities() {
+        let (_rt, mut ctx) = ctx();
+        let mut state = State::new(&ctx);
+        let _ = state.ingest(Box::new(snapshot()), &ctx);
+        assert!(!state.capabilities().unwrap().temperatures_available);
+        let mut fresh = snapshot();
+        fresh.capabilities.temperatures_available = true;
+        let _ = state.update(Message::Rechecked(Ok(Box::new(fresh))), &mut ctx);
+        assert!(state.capabilities().unwrap().temperatures_available);
+        let _ = state.update(Message::Rechecked(Err(Failure::NotConnected)), &mut ctx);
+        assert!(state.capabilities().unwrap().temperatures_available);
     }
 
     #[test]

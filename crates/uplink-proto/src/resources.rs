@@ -250,8 +250,8 @@ pub struct ResourceCapabilities {
     /// thermal zone reported by this PC's firmware"); `None` when temperatures
     /// are available or on platforms where this cannot occur.
     pub cpu_temps_requires: Option<String>,
-    /// Opt-in link for the user to act on `cpu_temps_requires`; never
-    /// followed automatically by the agent.
+    /// Kept for wire compatibility; the sampler always sets it to `None` and
+    /// nothing reads it.
     pub cpu_temps_action_url: Option<String>,
 }
 
