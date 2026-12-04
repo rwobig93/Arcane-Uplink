@@ -17,7 +17,7 @@ use super::focus_button::focus_button;
 use crate::motion::{frames, Animate, Animated, Easing, MotionClock, MotionDuration};
 use crate::theme::color::with_alpha;
 use crate::theme::style::glow_shadow;
-use crate::theme::Palette;
+use crate::theme::{ButtonKind, Palette};
 
 pub const MAX_VISIBLE: usize = 3;
 pub const DEFAULT_DURATION: Duration = Duration::from_secs(5);
@@ -33,6 +33,20 @@ pub struct ToastOptions {
     /// Time on screen once visible; `None` keeps the toast until dismissed.
     pub duration: Option<Duration>,
     pub placement: Placement,
+    /// One button shown next to an explicit Close button.
+    pub action: Option<ToastAction>,
+}
+
+/// What the app should do when a toast's action button is pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastActionKind {
+    RunAsAdministrator,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastAction {
+    pub label: String,
+    pub kind: ToastActionKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +63,7 @@ impl ToastOptions {
             message: message.into(),
             duration: Some(DEFAULT_DURATION),
             placement: Placement::TopRight,
+            action: None,
         }
     }
 
@@ -79,11 +94,20 @@ impl ToastOptions {
         self.duration = duration;
         self
     }
+
+    pub fn action(mut self, label: impl Into<String>, kind: ToastActionKind) -> Self {
+        self.action = Some(ToastAction {
+            label: label.into(),
+            kind,
+        });
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastMessage {
     Dismiss(u64),
+    Action(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +125,7 @@ struct Entry {
 pub struct ToastHost {
     entries: Vec<Entry>,
     next_id: u64,
+    pending_action: Option<ToastActionKind>,
 }
 
 impl ToastHost {
@@ -140,7 +165,24 @@ impl ToastHost {
     pub fn update(&mut self, message: ToastMessage, clock: &MotionClock) {
         match message {
             ToastMessage::Dismiss(id) => self.dismiss(id, clock),
+            ToastMessage::Action(id) => {
+                let kind = self
+                    .entries
+                    .iter()
+                    .find(|e| e.id == id && !e.leaving)
+                    .and_then(|e| e.options.action.as_ref())
+                    .map(|a| a.kind);
+                if kind.is_some() {
+                    self.pending_action = kind;
+                }
+                self.dismiss(id, clock);
+            }
         }
+    }
+
+    /// The action chosen on a toast since the last call, if any.
+    pub fn take_action(&mut self) -> Option<ToastActionKind> {
+        self.pending_action.take()
     }
 
     /// Expires timed-out toasts, drops finished exits and promotes queued toasts into free slots.
@@ -279,7 +321,7 @@ fn toast_view(entry: &Entry, p: Palette, t: f32) -> Element<'_, ToastMessage> {
             .color(fade(p.text_secondary, t)),
     );
 
-    let dismiss = focus_button(
+    let close_glyph = focus_button(
         p,
         text("\u{00d7}").size(16).color(fade(p.text_secondary, t)),
     )
@@ -303,6 +345,22 @@ fn toast_view(entry: &Entry, p: Palette, t: f32) -> Element<'_, ToastMessage> {
         ..Default::default()
     });
 
+    let controls: Element<'_, ToastMessage> = match &entry.options.action {
+        Some(action) => row![
+            focus_button(p, text(action.label.clone()).size(12))
+                .padding([3, 10])
+                .style(p.button(ButtonKind::Primary))
+                .on_press(ToastMessage::Action(entry.id)),
+            focus_button(p, text("Close").size(12))
+                .padding([3, 10])
+                .style(p.button(ButtonKind::Ghost))
+                .on_press(ToastMessage::Dismiss(entry.id)),
+        ]
+        .spacing(6)
+        .into(),
+        None => close_glyph.into(),
+    };
+
     let card = container(
         row![
             container(space().width(3).height(Length::Fill)).style(move |_: &Theme| {
@@ -316,7 +374,7 @@ fn toast_view(entry: &Entry, p: Palette, t: f32) -> Element<'_, ToastMessage> {
                 }
             }),
             body,
-            dismiss,
+            controls,
         ]
         .spacing(10)
         .align_y(Alignment::Center),
@@ -502,5 +560,80 @@ mod tests {
         host.dismiss(3, &clock(t0, 1, false));
         assert_eq!(host.queued_len(), 0);
         assert_eq!(host.visible_ids(), vec![0, 1, 2]);
+    }
+
+    fn action_options() -> ToastOptions {
+        ToastOptions::error("denied")
+            .action("Run as administrator", ToastActionKind::RunAsAdministrator)
+    }
+
+    #[test]
+    fn action_toast_view_builds_with_action_and_close() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        host.push(action_options(), &clock(t0, 0, true));
+        let _ = host.view(Palette::default(), &clock(t0, 1, true), 0.0);
+        let label = host
+            .options()
+            .next()
+            .and_then(|o| o.action.as_ref())
+            .map(|a| a.label.as_str());
+        assert_eq!(label, Some("Run as administrator"));
+    }
+
+    #[test]
+    fn action_message_yields_the_kind_once_and_removes_the_toast() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        let id = host.push(action_options(), &clock(t0, 0, true));
+        host.update(ToastMessage::Action(id), &clock(t0, 1, true));
+        host.tick(&clock(t0, 1, true));
+        assert!(host.is_empty());
+        assert_eq!(
+            host.take_action(),
+            Some(ToastActionKind::RunAsAdministrator)
+        );
+        assert_eq!(host.take_action(), None);
+    }
+
+    #[test]
+    fn dismiss_yields_no_action() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        let id = host.push(action_options(), &clock(t0, 0, true));
+        host.update(ToastMessage::Dismiss(id), &clock(t0, 1, true));
+        assert_eq!(host.take_action(), None);
+    }
+
+    #[test]
+    fn action_toast_expires_at_its_deadline_without_an_action() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        host.push(
+            action_options().duration(Some(Duration::from_secs(2))),
+            &clock(t0, 0, true),
+        );
+        host.tick(&clock(t0, 1_900, true));
+        assert_eq!(host.visible_ids(), vec![0]);
+        host.tick(&clock(t0, 2_000, true));
+        host.tick(&clock(t0, 2_001, true));
+        assert!(host.is_empty());
+        assert_eq!(host.take_action(), None);
+    }
+
+    #[test]
+    fn action_toast_with_no_duration_never_expires() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        host.push(action_options().duration(None), &clock(t0, 0, true));
+        host.tick(&clock(t0, 3_600_000, true));
+        assert_eq!(host.visible_ids(), vec![0]);
+        assert_eq!(host.next_deadline(), None);
+    }
+
+    #[test]
+    fn options_without_an_action_are_unchanged() {
+        assert_eq!(ToastOptions::new("x").action, None);
+        assert_eq!(ToastOptions::error("x").action, None);
     }
 }
