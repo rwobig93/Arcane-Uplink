@@ -5,16 +5,14 @@
 # No Node, pnpm or webview packages.
 #
 # Also the GitLab CI image for every `general` runner job:
-# `.gitlab/ci/image.yml` pushes it as `$CI_REGISTRY_IMAGE/ui-build:<tag>`, so
-# it additionally carries a pinned cargo-deny and git-cliff, the pinned toolchain's
+# it is pushed as `$CI_REGISTRY_IMAGE/ui-build:<tag>` and additionally carries a pinned cargo-deny and git-cliff, the pinned toolchain's
 # rustfmt/clippy/Windows std target (what `rust-toolchain.toml` asks for),
 # cargo-packager and cargo-generate-rpm (packaging/linux/build-packages.sh
 # checks the exact versions), the AppImage tools cargo-packager would
-# otherwise download unpinned, and a docker CLI (the privileged suites reach
-# the job's docker:dind service through `cargo xtask test-*`). Changing
-# anything in this directory changes its git tree hash - update
-# `UI_BUILD_TAG` in `.gitlab/ci/templates.yml`
-# (`python scripts/ci/check-gitlab-ci.py` prints the expected value).
+# otherwise download unpinned. Changing anything in this directory changes its
+# git tree hash - update `UI_BUILD_TAG` in `.gitlab/ci/templates.yml`
+# (`python scripts/ci/check-gitlab-ci.py` prints the expected value). The image
+# is built and pushed by hand, not in the pipeline.
 #
 # The directory and image name `ui-build` are kept for registry and
 # volume continuity.
@@ -30,11 +28,10 @@
 # The repository is bind-mounted at run time (see run.sh), never copied.
 ARG RUST_VERSION=1.97.1
 
-# docker 29.10.1-cli, index digest resolved 2026-12-01 (re-pin with
-# `docker buildx imagetools inspect docker:<version>-cli`).
-FROM docker:29.10.1-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25 AS dockercli
-
-FROM rust:${RUST_VERSION}
+# Index digest of rust:1.97.1 resolved 2026-12-03; re-pin with
+# `docker buildx imagetools inspect rust:<version>` (the top-level Digest) and
+# keep it in step with RUST_VERSION.
+FROM rust:${RUST_VERSION}@sha256:b1b3c9c0d921d7fa0a6d1f9ec7e4eab87f8c8ec97644c3d791450f131dec813f
 
 ARG CARGO_DENY_VERSION=0.20.2
 # SHA-256 of cargo-deny-<version>-x86_64-unknown-linux-musl.tar.gz, pinned here
@@ -52,6 +49,9 @@ ARG CARGO_GENERATE_RPM_VERSION=0.21.1
 # SHA-256 of bpf-linker-x86_64-unknown-linux-musl.tar.zst for the release tag.
 ARG BPF_LINKER_VERSION=0.13.0
 ARG BPF_LINKER_SHA256=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+# Dated nightly for crates/uplink-ebpf; keep equal to the channel in
+# crates/uplink-ebpf/rust-toolchain.toml.
+ARG NIGHTLY_TOOLCHAIN=nightly-2026-11-25
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -140,7 +140,7 @@ RUN set -eu; \
     tar --zstd -xf "/tmp/${asset}" -C /usr/local/bin; \
     rm "/tmp/${asset}"; \
     bpf-linker --version; \
-    rustup toolchain install nightly --profile minimal --component rust-src
+    rustup toolchain install "${NIGHTLY_TOOLCHAIN}" --profile minimal --component rust-src
 
 # Pinned git-cliff (prebuilt static musl build, checksum-verified) for
 # `cargo xtask changelog` and `cargo xtask version notes`.
@@ -153,9 +153,5 @@ RUN set -eu; \
     install -m755 "/tmp/${name}/git-cliff" /usr/local/cargo/bin/git-cliff; \
     rm -rf "/tmp/${name}" "/tmp/${asset}"; \
     git-cliff --version
-
-# Docker CLI + buildx only (the daemon is the job's docker:dind service).
-COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
-COPY --from=dockercli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
 
 WORKDIR /work
