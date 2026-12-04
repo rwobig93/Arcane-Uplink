@@ -248,7 +248,6 @@ fn failure_toast(title: &str, failure: &Failure, can_request_elevation: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kit::toast::Placement;
 
     fn failures() -> [Failure; 4] {
         [
@@ -287,12 +286,11 @@ mod tests {
     }
 
     #[test]
-    fn failure_toasts_are_top_centre_errors() {
+    fn failure_toasts_are_errors() {
         for failure in failures() {
             for can in [false, true] {
                 let options = failure_toast("t", &failure, can);
-                assert_eq!(options.placement, Placement::TopCentre);
-                assert_eq!(options.tone, ToastOptions::error("").tone);
+                assert_eq!(options.kind, ToastOptions::error("").kind);
             }
         }
     }

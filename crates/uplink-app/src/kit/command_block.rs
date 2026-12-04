@@ -15,7 +15,6 @@ use iced::widget::text::Wrapping;
 use iced::widget::{container, row, text, text_editor};
 use iced::{Alignment, Background, Border, Element, Font, Length, Padding, Task, Theme};
 
-use super::badge::Tone;
 use super::focus_button::focus_button;
 use super::toast::ToastOptions;
 use crate::theme::color::with_alpha;
@@ -43,9 +42,7 @@ impl Copied {
 
     /// A short confirmation toast.
     pub fn toast(&self) -> ToastOptions {
-        ToastOptions::new(COPIED_LABEL)
-            .tone(Tone::Success)
-            .duration(Some(COPIED_TOAST))
+        ToastOptions::success(COPIED_LABEL).duration(Some(COPIED_TOAST))
     }
 }
 
@@ -132,6 +129,8 @@ mod tests {
     use super::*;
     use iced::widget::text_editor::{Action, Edit};
 
+    use crate::kit::toast::ToastKind;
+
     #[test]
     fn copy_yields_the_exact_command() {
         let mut block = CommandBlock::new("sudo systemctl enable --now arcane-uplink-agent");
@@ -143,6 +142,7 @@ mod tests {
         let task: Task<()> = copied.write();
         assert_eq!(task.units(), 1);
         assert_eq!(copied.toast().message, COPIED_LABEL);
+        assert_eq!(copied.toast().kind, ToastKind::Success);
     }
 
     #[test]

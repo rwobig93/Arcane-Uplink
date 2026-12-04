@@ -15,24 +15,58 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Subsc
 use super::badge::Tone;
 use super::focus_button::focus_button;
 use crate::motion::{frames, Animate, Animated, Easing, MotionClock, MotionDuration};
-use crate::theme::color::with_alpha;
+use crate::theme::color::{lerp_color, with_alpha};
 use crate::theme::style::glow_shadow;
 use crate::theme::{ButtonKind, Palette};
 
 pub const MAX_VISIBLE: usize = 3;
-pub const DEFAULT_DURATION: Duration = Duration::from_secs(5);
-pub const ERROR_DURATION: Duration = Duration::from_secs(6);
-const WIDTH: f32 = 340.0;
+pub const INFO_DURATION: Duration = Duration::from_secs(4);
+pub const SUCCESS_DURATION: Duration = Duration::from_secs(4);
+pub const WARNING_DURATION: Duration = Duration::from_secs(6);
+pub const ERROR_DURATION: Duration = Duration::from_secs(10);
+const CARD_MAX_WIDTH: f32 = 420.0;
 const SLIDE: f32 = 36.0;
+/// Share of the kind colour mixed into the panel colour for the card fill.
+const TINT: f32 = 0.14;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl ToastKind {
+    pub const ALL: [Self; 4] = [Self::Info, Self::Success, Self::Warning, Self::Error];
+
+    pub fn tone(self) -> Tone {
+        match self {
+            Self::Info => Tone::Info,
+            Self::Success => Tone::Success,
+            Self::Warning => Tone::Warning,
+            Self::Error => Tone::Danger,
+        }
+    }
+
+    /// Time on screen unless a caller overrides it; every kind expires.
+    pub fn default_duration(self) -> Option<Duration> {
+        Some(match self {
+            Self::Info => INFO_DURATION,
+            Self::Success => SUCCESS_DURATION,
+            Self::Warning => WARNING_DURATION,
+            Self::Error => ERROR_DURATION,
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToastOptions {
-    pub tone: Tone,
+    pub kind: ToastKind,
     pub title: Option<String>,
     pub message: String,
     /// Time on screen once visible; `None` keeps the toast until dismissed.
     pub duration: Option<Duration>,
-    pub placement: Placement,
     /// One button shown next to an explicit Close button.
     pub action: Option<ToastAction>,
 }
@@ -49,39 +83,51 @@ pub struct ToastAction {
     pub kind: ToastActionKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Placement {
-    TopRight,
-    TopCentre,
-}
-
 impl ToastOptions {
-    pub fn new(message: impl Into<String>) -> Self {
+    fn of_kind(kind: ToastKind, message: impl Into<String>) -> Self {
         Self {
-            tone: Tone::Neutral,
+            kind,
             title: None,
             message: message.into(),
-            duration: Some(DEFAULT_DURATION),
-            placement: Placement::TopRight,
+            duration: kind.default_duration(),
             action: None,
         }
     }
 
-    /// A failure notice that stays long enough to read, top-centre.
+    pub fn info(message: impl Into<String>) -> Self {
+        Self::of_kind(ToastKind::Info, message)
+    }
+
+    pub fn success(message: impl Into<String>) -> Self {
+        Self::of_kind(ToastKind::Success, message)
+    }
+
+    pub fn warning(message: impl Into<String>) -> Self {
+        Self::of_kind(ToastKind::Warning, message)
+    }
+
     pub fn error(message: impl Into<String>) -> Self {
-        Self::new(message)
-            .tone(Tone::Danger)
-            .duration(Some(ERROR_DURATION))
-            .placement(Placement::TopCentre)
+        Self::of_kind(ToastKind::Error, message)
     }
 
-    pub fn placement(mut self, placement: Placement) -> Self {
-        self.placement = placement;
-        self
+    /// Transitional: an info toast for call sites not yet on a kind constructor.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self::info(message)
     }
 
+    /// Transitional: maps a tone onto a kind, moving the kind's default duration along with
+    /// it unless the caller already set a custom one.
     pub fn tone(mut self, tone: Tone) -> Self {
-        self.tone = tone;
+        let kind = match tone {
+            Tone::Neutral | Tone::Info => ToastKind::Info,
+            Tone::Success => ToastKind::Success,
+            Tone::Warning => ToastKind::Warning,
+            Tone::Danger => ToastKind::Error,
+        };
+        if self.duration == self.kind.default_duration() {
+            self.duration = kind.default_duration();
+        }
+        self.kind = kind;
         self
     }
 
@@ -90,6 +136,7 @@ impl ToastOptions {
         self
     }
 
+    /// Overrides the kind's default; `None` keeps the toast until dismissed.
     pub fn duration(mut self, duration: Option<Duration>) -> Self {
         self.duration = duration;
         self
@@ -257,8 +304,8 @@ impl ToastHost {
         Subscription::batch([frames(self.is_animating(clock)), expiry])
     }
 
-    /// Visible toasts stacked per placement; leave the rest of the layer transparent to input.
-    /// `top_inset` keeps the stacks clear of window chrome drawn above the content.
+    /// Visible toasts in one top-centre stack; the rest of the layer stays transparent to input.
+    /// `top_inset` keeps the stack clear of window chrome drawn above the content.
     pub fn view(
         &self,
         p: Palette,
@@ -266,29 +313,24 @@ impl ToastHost {
         top_inset: f32,
     ) -> Element<'_, ToastMessage> {
         let mut layers: Vec<Element<'_, ToastMessage>> = Vec::new();
-        for (placement, align) in [
-            (Placement::TopRight, Alignment::End),
-            (Placement::TopCentre, Alignment::Center),
-        ] {
-            let mut stack = column![].spacing(8).align_x(align);
-            let mut any = false;
-            for entry in self.entries.iter().take(MAX_VISIBLE) {
-                if entry.shown_at.is_some() && entry.options.placement == placement {
-                    stack = stack.push(toast_view(entry, p, entry.presence.value(clock)));
-                    any = true;
-                }
+        let mut stack = column![].spacing(8).align_x(Alignment::Center);
+        let mut any = false;
+        for entry in self.entries.iter().take(MAX_VISIBLE) {
+            if entry.shown_at.is_some() {
+                stack = stack.push(toast_view(entry, p, entry.presence.value(clock)));
+                any = true;
             }
-            if any {
-                layers.push(
-                    container(stack)
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .padding(Padding::new(16.0).top(16.0 + top_inset))
-                        .align_x(align)
-                        .align_y(Alignment::Start)
-                        .into(),
-                );
-            }
+        }
+        if any {
+            layers.push(
+                container(stack)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(Padding::new(16.0).top(16.0 + top_inset))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Start)
+                    .into(),
+            );
         }
         iced::widget::Stack::with_children(layers).into()
     }
@@ -309,16 +351,40 @@ fn fade(color: Color, t: f32) -> Color {
     with_alpha(color, color.a * t)
 }
 
+/// Colours of one toast card, derived from the palette so every theme supplies its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ToastStyle {
+    fill: Color,
+    border: Color,
+    accent: Color,
+    text: Color,
+}
+
+fn toast_style(p: &Palette, kind: ToastKind) -> ToastStyle {
+    let accent = kind.tone().color(p);
+    ToastStyle {
+        fill: with_alpha(lerp_color(p.panel, accent, TINT), 1.0),
+        border: accent,
+        accent,
+        text: p.text,
+    }
+}
+
 fn toast_view(entry: &Entry, p: Palette, t: f32) -> Element<'_, ToastMessage> {
-    let accent = entry.options.tone.color(&p);
+    let ToastStyle {
+        fill,
+        border,
+        accent,
+        text: text_color,
+    } = toast_style(&p, entry.options.kind);
     let mut body = column![].spacing(2).width(Length::Fill);
     if let Some(title) = &entry.options.title {
-        body = body.push(text(title.clone()).size(14).color(fade(p.text, t)));
+        body = body.push(text(title.clone()).size(14).color(fade(text_color, t)));
     }
     body = body.push(
         text(entry.options.message.clone())
             .size(13)
-            .color(fade(p.text_secondary, t)),
+            .color(fade(text_color, t)),
     );
 
     let close_glyph = focus_button(
@@ -377,15 +443,18 @@ fn toast_view(entry: &Entry, p: Palette, t: f32) -> Element<'_, ToastMessage> {
             controls,
         ]
         .spacing(10)
+        .height(Length::Shrink)
         .align_y(Alignment::Center),
     )
-    .width(WIDTH)
-    .padding([10, 12])
+    .width(Length::Fill)
+    .max_width(CARD_MAX_WIDTH)
+    .height(Length::Shrink)
+    .padding([10, 14])
     .style(move |_: &Theme| container::Style {
-        text_color: Some(fade(p.text, t)),
-        background: Some(Background::Color(fade(p.panel, t))),
+        text_color: Some(fade(text_color, t)),
+        background: Some(Background::Color(fade(fill, t))),
         border: Border {
-            color: fade(with_alpha(accent, 0.6), t),
+            color: fade(border, t),
             width: 1.0,
             radius: 10.0.into(),
         },
@@ -394,6 +463,9 @@ fn toast_view(entry: &Entry, p: Palette, t: f32) -> Element<'_, ToastMessage> {
     });
 
     container(card)
+        .width(Length::Fill)
+        .max_width(CARD_MAX_WIDTH)
+        .height(Length::Shrink)
         .padding(Padding::default().left((1.0 - t) * SLIDE))
         .into()
 }
@@ -472,11 +544,122 @@ mod tests {
     }
 
     #[test]
-    fn error_preset_is_danger_six_seconds_top_centre() {
-        let options = ToastOptions::error("nope");
-        assert_eq!(options.tone, Tone::Danger);
-        assert_eq!(options.duration, Some(Duration::from_secs(6)));
-        assert_eq!(options.placement, Placement::TopCentre);
+    fn constructors_set_their_kind_and_default_duration() {
+        let secs = |s| Some(Duration::from_secs(s));
+        for (options, kind, duration) in [
+            (ToastOptions::info("m"), ToastKind::Info, secs(4)),
+            (ToastOptions::success("m"), ToastKind::Success, secs(4)),
+            (ToastOptions::warning("m"), ToastKind::Warning, secs(6)),
+            (ToastOptions::error("m"), ToastKind::Error, secs(10)),
+        ] {
+            assert_eq!(options.kind, kind);
+            assert_eq!(options.duration, duration);
+            assert_eq!(kind.default_duration(), duration);
+        }
+    }
+
+    #[test]
+    fn explicit_duration_wins_over_the_kind_default() {
+        assert_eq!(ToastOptions::error("m").duration(None).duration, None);
+        let short = Some(Duration::from_secs(1));
+        assert_eq!(ToastOptions::error("m").duration(short).duration, short);
+        assert_eq!(ToastOptions::info("m").duration(None).duration, None);
+    }
+
+    #[test]
+    fn tone_shim_maps_onto_kinds_and_their_durations() {
+        let kind = |tone| ToastOptions::new("m").tone(tone).kind;
+        assert_eq!(kind(Tone::Danger), ToastKind::Error);
+        assert_eq!(kind(Tone::Neutral), ToastKind::Info);
+        assert_eq!(kind(Tone::Info), ToastKind::Info);
+        assert_eq!(kind(Tone::Success), ToastKind::Success);
+        assert_eq!(kind(Tone::Warning), ToastKind::Warning);
+        assert_eq!(
+            ToastOptions::new("m").tone(Tone::Danger).duration,
+            Some(ERROR_DURATION)
+        );
+        let custom = Some(Duration::from_secs(2));
+        assert_eq!(
+            ToastOptions::new("m")
+                .duration(custom)
+                .tone(Tone::Danger)
+                .duration,
+            custom
+        );
+    }
+
+    #[test]
+    fn error_toast_expires_at_ten_seconds_and_not_before() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        host.push(ToastOptions::error("m"), &clock(t0, 0, true));
+        assert_eq!(host.next_deadline(), Some(t0 + Duration::from_secs(10)));
+        host.tick(&clock(t0, 9_900, true));
+        assert_eq!(host.visible_ids(), vec![0]);
+        host.tick(&clock(t0, 10_000, true));
+        host.tick(&clock(t0, 10_001, true));
+        assert!(host.is_empty());
+    }
+
+    #[test]
+    fn error_toast_with_an_action_still_expires_at_ten_seconds() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        host.push(action_options(), &clock(t0, 0, true));
+        host.tick(&clock(t0, 9_900, true));
+        assert_eq!(host.visible_ids(), vec![0]);
+        host.tick(&clock(t0, 10_000, true));
+        host.tick(&clock(t0, 10_001, true));
+        assert!(host.is_empty());
+        assert_eq!(host.take_action(), None);
+    }
+
+    #[test]
+    fn card_height_shrinks_so_the_accent_bar_cannot_stretch_it() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        host.push(ToastOptions::error("m").title("t"), &clock(t0, 0, true));
+        let entry = &host.entries[0];
+        let card = toast_view(entry, Palette::default(), 1.0);
+        let size = card.as_widget().size();
+        assert_eq!(size.height, Length::Shrink);
+        assert_eq!(size.width, Length::Fill);
+    }
+
+    #[test]
+    fn view_builds_one_stack_with_a_toast_of_each_kind() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        for options in [
+            ToastOptions::info("a"),
+            ToastOptions::success("b"),
+            ToastOptions::warning("c"),
+        ] {
+            host.push(options, &clock(t0, 0, true));
+        }
+        let _ = host.view(Palette::default(), &clock(t0, 1, true), 0.0);
+        assert_eq!(host.visible_ids().len(), 3);
+    }
+
+    #[test]
+    fn toast_colours_are_opaque_distinct_and_readable_in_every_theme() {
+        use crate::theme::glass::contrast_ratio;
+        use crate::theme::ThemeRegistry;
+        let registry = ThemeRegistry::builtin();
+        for theme in registry.all() {
+            let p = theme.palette;
+            let styles = ToastKind::ALL.map(|kind| toast_style(&p, kind));
+            for (kind, style) in ToastKind::ALL.iter().zip(&styles) {
+                assert_eq!(style.fill.a, 1.0, "{} {kind:?} fill", theme.id);
+                let ratio = contrast_ratio(style.text, style.fill);
+                assert!(ratio >= 4.5, "{} {kind:?} contrast {ratio}", theme.id);
+            }
+            for (i, a) in styles.iter().enumerate() {
+                for b in &styles[i + 1..] {
+                    assert_ne!(a.accent, b.accent, "{} accents", theme.id);
+                }
+            }
+        }
     }
 
     #[test]

@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use iced::widget::{row, text, Row};
 use iced::{Alignment, Element};
 
-use super::badge::Tone;
 use super::focus_button::focus_button;
 use super::icon::Icon;
 use super::toast::ToastOptions;
@@ -67,17 +66,14 @@ impl ExportOutcome {
     pub fn toast(&self) -> Option<ToastOptions> {
         match self {
             Self::Saved(path) => Some(
-                ToastOptions::new(format!("Saved to {}", path.display()))
-                    .title("Export saved")
-                    .tone(Tone::Success),
+                ToastOptions::success(format!("Saved to {}", path.display())).title("Export saved"),
             ),
             Self::Cancelled => None,
             Self::Failed(reason) => Some(
-                ToastOptions::new(format!(
+                ToastOptions::error(format!(
                     "Could not save the file. {reason}. Choose another location and try again."
                 ))
                 .title("Export failed")
-                .tone(Tone::Danger)
                 .duration(None),
             ),
         }
@@ -107,6 +103,7 @@ pub async fn save_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kit::toast::ToastKind;
 
     #[test]
     fn cancelled_export_shows_no_toast() {
@@ -118,14 +115,14 @@ mod tests {
         let toast = ExportOutcome::Saved(PathBuf::from("a.csv"))
             .toast()
             .unwrap();
-        assert_eq!(toast.tone, Tone::Success);
+        assert_eq!(toast.kind, ToastKind::Success);
         assert_eq!(toast.message, "Saved to a.csv");
     }
 
     #[test]
     fn failed_export_toasts_danger_and_stays_until_dismissed() {
         let toast = ExportOutcome::Failed("disk full".into()).toast().unwrap();
-        assert_eq!(toast.tone, Tone::Danger);
+        assert_eq!(toast.kind, ToastKind::Error);
         assert_eq!(toast.duration, None);
     }
 }

@@ -135,8 +135,8 @@ fn a_refused_save_keeps_the_editor_with_the_agent_message() {
     assert!(editor.error().is_some());
     assert!(!editor.is_saving());
     let toast = ctx.toasts.options().last().expect("error toast queued");
-    assert_eq!(toast.tone, crate::kit::badge::Tone::Danger);
-    assert_eq!(toast.duration, Some(std::time::Duration::from_secs(6)));
+    assert_eq!(toast.kind, crate::kit::toast::ToastKind::Error);
+    assert_eq!(toast.duration, Some(std::time::Duration::from_secs(10)));
 }
 
 #[test]
