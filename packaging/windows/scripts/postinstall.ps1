@@ -83,9 +83,16 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "'sc.exe config $ServiceName start= delayed-auto' exited with code $LASTEXITCODE"
     }
-    & sc.exe failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
+    & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/60000/restart/60000 | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "'sc.exe failure $ServiceName' exited with code $LASTEXITCODE"
+    }
+    # Without the failure flag the SCM only applies recovery actions on a crash,
+    # not when the service stops itself with a non-zero exit code (the agent's
+    # restart request reports ServiceSpecific(75)).
+    & sc.exe failureflag $ServiceName 1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "'sc.exe failureflag $ServiceName' exited with code $LASTEXITCODE"
     }
 
     Start-Service -Name $ServiceName

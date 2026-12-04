@@ -106,8 +106,9 @@ crate does not expose:
 
 - **Delayed auto-start**: `sc.exe config <name> start= delayed-auto`.
 - **Failure recovery**: `sc.exe failure <name> reset= 86400 actions=
-  restart/60000/restart/60000/restart/60000` - restart on crash, up to 3
-  times per day, with a 60s delay.
+  restart/5000/restart/60000/restart/60000` plus `sc.exe failureflag <name> 1` -
+  restart on a crash or on a non-zero exit (the agent exits 75 to restart), up to 3
+  times per day, first after 5 s and then after 60 s.
 
 `preuninstall.ps1` calls `uninstall`, which stops (polling for
 `SERVICE_STOPPED`) and deletes the service.

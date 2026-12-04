@@ -43,6 +43,9 @@ UMask=0077
 WatchdogSec=30
 Restart=on-failure
 RestartSec=2
+# Exit status 75 is the agent's restart request; force a restart for it even if
+# the restart policy is overridden to a stricter mode.
+RestartForceExitStatus=75
 
 # --- Filesystem/namespace hardening ---
 ProtectSystem=strict
