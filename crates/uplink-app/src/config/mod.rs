@@ -195,6 +195,21 @@ mod tests {
     }
 
     #[test]
+    fn smooth_chart_scroll_defaults_on_and_round_trips_off() {
+        let dir = scratch("smooth-scroll");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"theme_id":"x"}"#).unwrap();
+        let store = ConfigStore::new(path);
+        assert!(store.load().smooth_chart_scroll);
+        let off = UiConfig {
+            smooth_chart_scroll: false,
+            ..UiConfig::default()
+        };
+        store.save(&off).unwrap();
+        assert!(!store.load().smooth_chart_scroll);
+    }
+
+    #[test]
     fn ui_state_round_trip() {
         let dir = scratch("ui-state");
         let store = ConfigStore::new(dir.join(FILE_NAME));

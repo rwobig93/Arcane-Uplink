@@ -20,6 +20,8 @@ Open **Settings** in the sidebar. It has nine tabs. Settings that belong to the 
 
 Themes, the window frame and the graphics mode. See [Themes](themes.md).
 
+- **Smooth chart scrolling**: on by default. Charts glide between samples. Turn it off to save CPU on slower computers
+
 ## Display
 
 - **Animations**: "Match system" follows your operating system's reduce-motion setting, "Off" replaces animations with instant changes, "On" always animates

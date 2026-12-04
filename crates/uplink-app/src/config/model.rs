@@ -87,6 +87,8 @@ pub struct UiConfig {
     pub system_notifications: bool,
     /// Linux: run the app through XWayland so widget window levels work. Needs a restart.
     pub use_xwayland: bool,
+    /// Glide charts continuously between samples instead of stepping per sample.
+    pub smooth_chart_scroll: bool,
     /// Feature-owned UI state such as expanded sections, keyed by dotted names in `config::keys`.
     pub ui_state: BTreeMap<String, serde_json::Value>,
 }
@@ -109,6 +111,7 @@ impl Default for UiConfig {
             home_banner_ignored: false,
             system_notifications: true,
             use_xwayland: false,
+            smooth_chart_scroll: true,
             ui_state: BTreeMap::new(),
         }
     }

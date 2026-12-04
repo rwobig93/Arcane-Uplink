@@ -1,6 +1,8 @@
 //! Rendering for the appearance tab.
 
-use iced::widget::{column, container, row, scrollable, slider, space, text, text_input, Row};
+use iced::widget::{
+    column, container, row, scrollable, slider, space, text, text_input, toggler, Row,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
 use super::hsv::Channel;
@@ -366,6 +368,22 @@ fn window_panel<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
                 renderer,
             ]
             .spacing(8),
+            container(space()).height(Length::Fixed(1.0)).width(Length::Fill).style(
+                move |_: &Theme| container::Style {
+                    background: Some(Background::Color(p.border)),
+                    ..Default::default()
+                }
+            ),
+            setting_row(
+                "Smooth chart scrolling",
+                "Charts glide between samples; turn off to save CPU",
+                toggler(ctx.config.smooth_chart_scroll)
+                    .size(18)
+                    .style(p.toggler())
+                    .on_toggle(Message::SmoothChartScroll)
+                    .into(),
+                p
+            ),
         ]
         .spacing(12),
     )

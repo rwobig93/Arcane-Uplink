@@ -110,6 +110,7 @@ pub enum Message {
     ConfirmDelete,
     TitleBar(TitleBar),
     Renderer(Renderer),
+    SmoothChartScroll(bool),
 }
 
 const NO_THEME_FOLDER: &str = "Could not find a folder to store custom themes.";
@@ -254,6 +255,7 @@ impl State {
             Message::ConfirmDelete => self.delete(ctx),
             Message::TitleBar(mode) => ctx.update_config(|c| c.title_bar = mode),
             Message::Renderer(renderer) => ctx.update_config(|c| c.renderer = renderer),
+            Message::SmoothChartScroll(on) => ctx.update_config(|c| c.smooth_chart_scroll = on),
         }
         Task::none()
     }
@@ -552,6 +554,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn smooth_chart_scroll_defaults_on_and_toggling_broadcasts_the_change() {
+        let mut f = Fixture::new("smooth");
+        assert!(f.ctx.ui.smooth_chart_scroll);
+        let _ = f
+            .state
+            .update(Message::SmoothChartScroll(false), &mut f.ctx);
+        let changed = f.ctx.take_config_change().expect("config change broadcast");
+        assert!(!changed.0.smooth_chart_scroll);
+        let _ = f.state.update(Message::SmoothChartScroll(true), &mut f.ctx);
+        let changed = f.ctx.take_config_change().expect("config change broadcast");
+        assert!(changed.0.smooth_chart_scroll);
     }
 
     #[test]
