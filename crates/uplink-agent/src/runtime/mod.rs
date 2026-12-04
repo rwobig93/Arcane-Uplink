@@ -5,6 +5,7 @@
 pub mod backend_service;
 pub mod config;
 pub mod enrich;
+pub mod geoip_provisioner;
 pub mod local_api;
 pub mod maintenance;
 pub mod network_caps;
@@ -47,6 +48,7 @@ use crate::http_clients::HttpClients;
 use crate::local_api::control::LocalApiControl;
 use crate::updates::{UpdatesDeps, UpdatesHub, UpdatesService};
 use enrich::EnrichmentAdapter;
+use geoip_provisioner::GeoIpProvisioner;
 use maintenance::StoreMaintenance;
 use persistence::{
     StoreBaselineStore, StoreFlowPersistence, StoreInstallsPersistence, StoreMetricSink,
@@ -54,14 +56,12 @@ use persistence::{
 };
 use pillars::{PillarRegistrar, PillarStores};
 use settings::StoreSettingsStore;
-use uplink_proto::network::GeoIpStatus;
 
 pub struct Runtime {
     config: RuntimeConfig,
     store: Arc<Store>,
     settings: Arc<dyn SettingsStore>,
-    enricher: Arc<dyn Enricher>,
-    geoip: GeoIpStatus,
+    enrichment: Arc<EnrichmentAdapter>,
     secrets: Arc<dyn SecretStore>,
     clock: Arc<LocalClock>,
     shutdown: CancellationToken,
@@ -83,12 +83,11 @@ impl Runtime {
             Ok(imported) => tracing::info!(imported, "imported legacy settings files"),
             Err(err) => tracing::warn!(%err, "legacy settings files not imported"),
         }
-        let enrichment = EnrichmentAdapter::open(&config.geoip_dir);
+        let enrichment = Arc::new(EnrichmentAdapter::open(&config.geoip_dir));
         Ok(Self {
             store: Arc::new(store),
             settings: Arc::new(settings),
-            geoip: enrichment.status().into(),
-            enricher: Arc::new(enrichment),
+            enrichment,
             secrets,
             clock: Arc::new(LocalClock::system()),
             shutdown: CancellationToken::new(),
@@ -125,6 +124,12 @@ impl Runtime {
         let (fan_in, alerts) = AlertFanIn::new(hub.clone(), mode, self.config.alert_queue_capacity);
         let fan_in = fan_in.with_events(events.clone());
         let https = HttpClients::system();
+        let geoip = GeoIpProvisioner::production(
+            self.config.geoip_dir.clone(),
+            Arc::clone(&self.enrichment),
+            &https,
+            self.config.geoip_download,
+        );
         let updates = UpdatesHub::load(
             UpdatesDeps::production(self.settings.clone(), self.clock.clone(), &https)
                 .context("wiring the updater")?,
@@ -141,7 +146,7 @@ impl Runtime {
             privilege_mode: mode,
             alerts,
             settings: self.settings.clone(),
-            enricher: self.enricher.clone(),
+            enricher: Arc::clone(&self.enrichment) as Arc<dyn Enricher>,
             throughput_watch: events_hub.throughput_watch().handle(),
         };
         let stores = PillarStores {
@@ -154,7 +159,7 @@ impl Runtime {
             probes: Arc::new(StoreProbePersistence::new(self.store.probes())),
         };
         let (builder, backends) = PillarRegistrar::new(builder, ctx)
-            .with_geoip(self.geoip.clone())
+            .with_geoip(geoip.status())
             .with_host_changes(
                 Arc::new(StoreBaselineStore::new(self.store.device_baseline())),
                 events_hub.system_files(),
@@ -206,6 +211,7 @@ impl Runtime {
                 .clone()
                 .refresh_every(self.config.clock_refresh_interval, self.shutdown.clone()),
         );
+        tasks.spawn(Arc::clone(&geoip).run(self.shutdown.clone()));
         if self.config.update_checks {
             tasks.spawn(updates.run(
                 crate::updates::tick_hooks(),
@@ -221,6 +227,7 @@ impl Runtime {
             local_api,
             events,
             events_hub,
+            geoip,
         })
     }
 
@@ -244,6 +251,7 @@ pub struct RunningRuntime {
     local_api: Arc<LocalApiService>,
     events: EventSink,
     events_hub: Arc<EventsHub>,
+    geoip: Arc<GeoIpProvisioner>,
 }
 
 impl RunningRuntime {
@@ -270,6 +278,12 @@ impl RunningRuntime {
     /// watch list is `EventsHub::system_files`).
     pub fn events_hub(&self) -> &Arc<EventsHub> {
         &self.events_hub
+    }
+
+    /// The GeoIP database provisioner, for manual refreshes and the
+    /// unattended download setting.
+    pub fn geoip(&self) -> &Arc<GeoIpProvisioner> {
+        &self.geoip
     }
 
     pub async fn pause(&self) {

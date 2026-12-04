@@ -87,7 +87,7 @@ pub struct PillarStores {
 pub struct PillarRegistrar {
     builder: AgentHostBuilder,
     ctx: PillarBuildContext,
-    geoip: GeoIpStatus,
+    geoip: watch::Receiver<GeoIpStatus>,
 }
 
 impl PillarRegistrar {
@@ -95,12 +95,13 @@ impl PillarRegistrar {
         Self {
             builder,
             ctx,
-            geoip: GeoIpStatus::default(),
+            geoip: watch::channel(GeoIpStatus::default()).1,
         }
     }
 
-    /// GeoIP database state reported in the network pillar's capabilities.
-    pub fn with_geoip(mut self, geoip: GeoIpStatus) -> Self {
+    /// Live GeoIP database state reported in the network pillar's
+    /// capabilities.
+    pub fn with_geoip(mut self, geoip: watch::Receiver<GeoIpStatus>) -> Self {
         self.geoip = geoip;
         self
     }

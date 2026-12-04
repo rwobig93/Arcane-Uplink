@@ -1,21 +1,24 @@
 //! [`EnrichmentAdapter`]: `uplink_collectors::service::Enricher` over
-//! `uplink_enrich::EnrichmentService`.
+//! `uplink_enrich::EnrichmentService`, reloadable when the geoip databases
+//! change on disk.
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use parking_lot::{Mutex, RwLock};
 use uplink_collectors::service::Enricher;
+use uplink_enrich::updater::{database_age, DbIpEdition};
 use uplink_enrich::{
     EnrichmentResult, EnrichmentService, GeoIpResolver, ReverseDnsConfig, ReverseDnsResolver,
 };
 use uplink_proto::network::GeoIpStatus;
 use uplink_proto::reachability::HopEnrichment;
 
-pub const CITY_DB: &str = "dbip-city-lite.mmdb";
-pub const ASN_DB: &str = "dbip-asn-lite.mmdb";
+pub const CITY_DB: &str = DbIpEdition::City.file_name();
+pub const ASN_DB: &str = DbIpEdition::Asn.file_name();
 
 /// What `EnrichmentAdapter::open` found in the geoip directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,68 +72,112 @@ impl From<GeoIpState> for GeoIpStatus {
     }
 }
 
-pub struct EnrichmentAdapter {
-    service: Arc<EnrichmentService>,
-    geoip_state: GeoIpState,
+/// The geoip databases read from one directory.
+struct LoadedGeoIp {
+    /// `None` when a present file could not be opened.
+    resolver: Option<GeoIpResolver>,
+    state: GeoIpState,
+    city_present: bool,
+    asn_present: bool,
 }
 
-fn file_age(path: &Path) -> Option<Duration> {
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
-    SystemTime::now().duration_since(modified).ok()
+impl LoadedGeoIp {
+    fn read(dir: &Path) -> Self {
+        let existing = |name: &str| Some(dir.join(name)).filter(|path| path.is_file());
+        let (city, asn) = (existing(CITY_DB), existing(ASN_DB));
+        let resolver = GeoIpResolver::open_partial(city.as_deref(), asn.as_deref())
+            .inspect_err(
+                |err| tracing::warn!(%err, dir = %dir.display(), "geoip databases unreadable"),
+            )
+            .ok();
+        let state = match (&resolver, &city, &asn) {
+            (None, _, _) => GeoIpState::Unreadable,
+            (Some(_), None, None) => GeoIpState::Missing,
+            (Some(_), _, _) => GeoIpState::Present {
+                city_age: city.as_deref().and_then(database_age),
+                asn_age: asn.as_deref().and_then(database_age),
+                city_present: city.is_some(),
+                asn_present: asn.is_some(),
+            },
+        };
+        Self {
+            resolver,
+            state,
+            city_present: city.is_some(),
+            asn_present: asn.is_some(),
+        }
+    }
+}
+
+/// Enrichment whose geoip databases can be swapped while collectors use it.
+pub struct EnrichmentAdapter {
+    service: RwLock<Arc<EnrichmentService>>,
+    rdns: Option<Arc<ReverseDnsResolver>>,
+    geoip_dir: Option<PathBuf>,
+    geoip_state: Mutex<GeoIpState>,
 }
 
 impl EnrichmentAdapter {
     pub fn new(service: Arc<EnrichmentService>) -> Self {
         Self {
-            service,
-            geoip_state: GeoIpState::Missing,
+            service: RwLock::new(service),
+            rdns: None,
+            geoip_dir: None,
+            geoip_state: Mutex::new(GeoIpState::Missing),
         }
     }
 
-    /// State of the geoip databases found when this adapter was opened.
+    /// State of the geoip databases in use.
     pub fn status(&self) -> GeoIpState {
-        self.geoip_state
+        *self.geoip_state.lock()
     }
 
     /// GeoIP/ASN from `geoip_dir` (absent files leave those fields empty)
     /// plus system reverse DNS. Call inside the tokio runtime.
     pub fn open(geoip_dir: &Path) -> Self {
-        let existing = |name: &str| Some(geoip_dir.join(name)).filter(|path| path.is_file());
-        let (city, asn) = (existing(CITY_DB), existing(ASN_DB));
-        let mut geoip_state = match (&city, &asn) {
-            (None, None) => GeoIpState::Missing,
-            _ => GeoIpState::Present {
-                city_age: city.as_deref().and_then(file_age),
-                asn_age: asn.as_deref().and_then(file_age),
-                city_present: city.is_some(),
-                asn_present: asn.is_some(),
-            },
-        };
-        let geoip = GeoIpResolver::open_partial(city.as_deref(), asn.as_deref()).unwrap_or_else(
-            |err| {
-                tracing::warn!(%err, dir = %geoip_dir.display(), "geoip databases unreadable; enriching without geoip");
-                geoip_state = GeoIpState::Unreadable;
-                GeoIpResolver::empty()
-            },
-        );
-        if geoip_state.any_missing() {
-            tracing::warn!(
-                dir = %geoip_dir.display(),
-                city = city.is_some(),
-                asn = asn.is_some(),
-                "geoip databases not installed; country and ASN will be unknown (see assets/geoip/README.md)"
-            );
-        }
         let rdns = ReverseDnsResolver::with_system_resolver(ReverseDnsConfig::default())
             .inspect_err(
                 |err| tracing::warn!(%err, "system resolver unavailable; enriching without rdns"),
             )
             .ok()
             .map(Arc::new);
-        Self {
-            geoip_state,
-            ..Self::new(Arc::new(EnrichmentService::new(geoip, rdns)))
+        Self::open_with_rdns(geoip_dir, rdns)
+    }
+
+    /// [`Self::open`] with the reverse DNS resolver supplied by the caller.
+    pub fn open_with_rdns(geoip_dir: &Path, rdns: Option<Arc<ReverseDnsResolver>>) -> Self {
+        let loaded = LoadedGeoIp::read(geoip_dir);
+        if loaded.state.any_missing() {
+            tracing::warn!(
+                dir = %geoip_dir.display(),
+                city = loaded.city_present,
+                asn = loaded.asn_present,
+                "geoip databases not installed; country and ASN stay unknown until they are downloaded"
+            );
         }
+        let geoip = loaded.resolver.unwrap_or_else(GeoIpResolver::empty);
+        Self {
+            service: RwLock::new(Arc::new(EnrichmentService::new(geoip, rdns.clone()))),
+            rdns,
+            geoip_dir: Some(geoip_dir.to_path_buf()),
+            geoip_state: Mutex::new(loaded.state),
+        }
+    }
+
+    /// Re-reads the geoip directory and swaps its databases in. When a file
+    /// cannot be opened the databases in use are kept and `Unreadable` is
+    /// returned. Reads whole files, so call it off the async executor.
+    pub fn reload(&self) -> GeoIpState {
+        let Some(dir) = &self.geoip_dir else {
+            return self.status();
+        };
+        let loaded = LoadedGeoIp::read(dir);
+        if let Some(geoip) = loaded.resolver {
+            let service = Arc::new(EnrichmentService::new(geoip, self.rdns.clone()));
+            *self.service.write() = service;
+            *self.geoip_state.lock() = loaded.state;
+        }
+        loaded.state
     }
 
     fn hop(result: EnrichmentResult) -> HopEnrichment {
@@ -154,7 +201,8 @@ impl EnrichmentAdapter {
 #[async_trait]
 impl Enricher for EnrichmentAdapter {
     async fn enrich(&self, ips: &[IpAddr]) -> Vec<HopEnrichment> {
-        self.service
+        let service = Arc::clone(&self.service.read());
+        service
             .enrich_many(ips)
             .await
             .into_iter()
@@ -215,6 +263,56 @@ mod tests {
         std::fs::write(dir.path().join(ASN_DB), b"garbage").unwrap();
         let adapter = EnrichmentAdapter::open(dir.path());
         assert_eq!(adapter.status(), GeoIpState::Unreadable);
+    }
+
+    #[tokio::test]
+    async fn reload_swaps_in_databases_written_after_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = EnrichmentAdapter::open_with_rdns(dir.path(), None);
+        let ip = [IpAddr::from([89, 160, 20, 112])];
+        assert_eq!(adapter.enrich(&ip).await, vec![HopEnrichment::default()]);
+
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../uplink-enrich/tests/fixtures");
+        std::fs::copy(
+            fixtures.join("GeoIP2-City-Test.mmdb"),
+            dir.path().join(CITY_DB),
+        )
+        .unwrap();
+        let state = adapter.reload();
+
+        assert!(matches!(
+            state,
+            GeoIpState::Present {
+                city_present: true,
+                asn_present: false,
+                ..
+            }
+        ));
+        assert_eq!(adapter.status(), state);
+        let hops = adapter.enrich(&ip).await;
+        assert_eq!(hops[0].country.as_deref(), Some("SE"));
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_the_databases_in_use_when_a_file_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../uplink-enrich/tests/fixtures");
+        std::fs::copy(
+            fixtures.join("GeoIP2-City-Test.mmdb"),
+            dir.path().join(CITY_DB),
+        )
+        .unwrap();
+        let adapter = EnrichmentAdapter::open_with_rdns(dir.path(), None);
+        let before = adapter.status();
+
+        std::fs::write(dir.path().join(ASN_DB), b"garbage").unwrap();
+        assert_eq!(adapter.reload(), GeoIpState::Unreadable);
+
+        assert_eq!(adapter.status(), before);
+        let hops = adapter.enrich(&[IpAddr::from([89, 160, 20, 112])]).await;
+        assert_eq!(hops[0].country.as_deref(), Some("SE"));
     }
 
     #[tokio::test]

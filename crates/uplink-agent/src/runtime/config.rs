@@ -61,6 +61,9 @@ pub struct RuntimeConfig {
     /// `check_enabled` setting is on). The `updates` pillar is registered
     /// either way; tests turn this off so they never reach the network.
     pub update_checks: bool,
+    /// Downloads missing or stale GeoIP databases at startup and on a
+    /// schedule. Off, the databases are still downloaded on request.
+    pub geoip_download: bool,
 }
 
 impl RuntimeConfig {
@@ -118,12 +121,15 @@ impl RuntimeConfig {
             alert_queue_capacity: 4096,
             clock_refresh_interval: Duration::from_secs(300),
             update_checks: true,
+            geoip_download: true,
         }
     }
 
-    /// Same config without scheduled release checks.
+    /// Same config without unattended network requests: no scheduled
+    /// release checks and no unattended GeoIP downloads.
     pub fn without_update_checks(mut self) -> Self {
         self.update_checks = false;
+        self.geoip_download = false;
         self
     }
 }
@@ -359,6 +365,17 @@ mod tests {
         );
         assert_eq!(config.settings_dir, Path::new("root").join("settings"));
         assert_eq!(config.geoip_dir, Path::new("root").join("geoip"));
+    }
+
+    #[test]
+    fn defaults_download_geoip_and_tests_opt_out_of_all_unattended_requests() {
+        let config = RuntimeConfig::at_store(
+            PrivilegeMode::Degraded,
+            StoreConfig::at_path(PathBuf::from("store.db")),
+        );
+        assert!(config.update_checks && config.geoip_download);
+        let config = config.without_update_checks();
+        assert!(!config.update_checks && !config.geoip_download);
     }
 
     #[test]

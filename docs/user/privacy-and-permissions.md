@@ -36,8 +36,9 @@ Arcane Uplink contacts the network only for these reasons:
 - Reachability targets and service checks: probes to the hosts you added
 - Notification channels: alert messages to the email server, Discord, Slack, ntfy, Gotify or web address you configured
 - Host name lookups: the service may ask your system's DNS resolver for the names of remote addresses it sees, to label them in the Network pages
+- IP location databases: the service downloads the free DB-IP Lite City and ASN databases from `download.db-ip.com` over HTTPS when they are missing and about once a month after that. The request carries no data about your computer or the addresses it sees. A download that is not a valid database is discarded and the previous copy is kept
 
-Your home location is used only to draw lines on the Network map. Arcane Uplink does not send it anywhere. "Use my current location" asks your operating system, which may use Wi-Fi to find you. The location of remote servers is looked up in DB-IP Lite data on your computer ([attribution on the About page](screens.md#about)).
+Your home location is used only to draw lines on the Network map. Arcane Uplink does not send it anywhere. "Use my current location" asks your operating system, which may use Wi-Fi to find you. The location of remote servers is looked up in the DB-IP Lite data on your computer, never online ([attribution on the About page](screens.md#about)).
 
 The app can export tables as CSV or JSON files and save incident reports. These go only where you save them.
 

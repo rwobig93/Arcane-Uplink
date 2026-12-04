@@ -73,6 +73,8 @@ tempfile = "3.27.0"
 toml = "1.1.6"
 tokio = { workspace = true, features = ["rt", "macros", "test-util", "process"] }
 wiremock = "0.6.5"
+# gzip fixtures for the GeoIP provisioner tests.
+flate2 = "1.1"
 
 [features]
 # Forwards to uplink-collectors' HTTP(S)/TLS service checks, off

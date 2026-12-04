@@ -4,12 +4,14 @@
 //! A decorator like `IncidentReportBackend`: the collectors know nothing of
 //! the geoip directory, so the agent fills `NetworkCapabilities::geoip` on
 //! every capabilities payload (command responses, live views and pushed
-//! events) and passes everything else through.
+//! events) and passes everything else through. The state is live: an
+//! `Activity` subscription is also sent a `CapabilitiesChanged` whenever it
+//! changes, while `Live` views carry it on their next push.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use uplink_collectors::service::{BackendContext, PillarBackend, SharedBackend};
 use uplink_proto::error::RemoteError;
 use uplink_proto::network::{
@@ -21,12 +23,12 @@ type NetworkBackend = SharedBackend<Command, Topic>;
 
 pub struct GeoIpCapabilityBackend {
     inner: NetworkBackend,
-    geoip: GeoIpStatus,
+    geoip: watch::Receiver<GeoIpStatus>,
 }
 
 impl GeoIpCapabilityBackend {
     /// Wraps `inner`, returning a backend usable anywhere the original was.
-    pub fn wrap(inner: NetworkBackend, geoip: GeoIpStatus) -> NetworkBackend {
+    pub fn wrap(inner: NetworkBackend, geoip: watch::Receiver<GeoIpStatus>) -> NetworkBackend {
         Arc::new(Self { inner, geoip })
     }
 
@@ -49,6 +51,23 @@ impl GeoIpCapabilityBackend {
             Event::Activity(_) => {}
         }
     }
+
+    /// The inner backend's current capabilities with `geoip` stamped on, as
+    /// a change event. `None` when the inner backend cannot answer.
+    async fn capabilities_event(
+        inner: &NetworkBackend,
+        ctx: &BackendContext,
+        geoip: GeoIpStatus,
+    ) -> Option<Event> {
+        let command = Command::Read(ReadCommand::Capabilities);
+        match inner.handle(command, ctx).await {
+            Ok(Response::Capabilities(mut caps)) => {
+                Self::stamp(&mut caps, &geoip);
+                Some(Event::CapabilitiesChanged(caps))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[async_trait]
@@ -67,7 +86,8 @@ impl PillarBackend for GeoIpCapabilityBackend {
         );
         let mut response = self.inner.handle(command, ctx).await?;
         if carries_capabilities {
-            Self::stamp_response(&mut response, &self.geoip);
+            let geoip = self.geoip.borrow().clone();
+            Self::stamp_response(&mut response, &geoip);
         }
         Ok(response)
     }
@@ -77,12 +97,34 @@ impl PillarBackend for GeoIpCapabilityBackend {
         topic: Topic,
         ctx: &BackendContext,
     ) -> Result<mpsc::Receiver<Event>, RemoteError> {
+        let mut watching = matches!(topic, Topic::Activity);
         let mut upstream = self.inner.subscribe(topic, ctx).await?;
         let (tx, rx) = mpsc::channel(32);
-        let geoip = self.geoip.clone();
+        let mut geoip = self.geoip.clone();
+        geoip.mark_unchanged();
+        let inner = Arc::clone(&self.inner);
+        let ctx = ctx.clone();
         tokio::spawn(async move {
-            while let Some(mut event) = upstream.recv().await {
-                Self::stamp_event(&mut event, &geoip);
+            loop {
+                let event = tokio::select! {
+                    event = upstream.recv() => {
+                        let Some(mut event) = event else { break };
+                        let current = geoip.borrow().clone();
+                        Self::stamp_event(&mut event, &current);
+                        event
+                    }
+                    changed = geoip.changed(), if watching => {
+                        if changed.is_err() {
+                            watching = false;
+                            continue;
+                        }
+                        let current = geoip.borrow_and_update().clone();
+                        match Self::capabilities_event(&inner, &ctx, current).await {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
+                };
                 if tx.send(event).await.is_err() {
                     break;
                 }
@@ -95,9 +137,15 @@ impl PillarBackend for GeoIpCapabilityBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::Mutex;
     use uplink_proto::error::ErrorCode;
 
-    struct Fixed;
+    /// Answers capabilities and sends one `CapabilitiesChanged` per
+    /// subscription, keeping the subscription open.
+    #[derive(Default)]
+    struct Fixed {
+        open: Mutex<Vec<mpsc::Sender<Event>>>,
+    }
 
     #[async_trait]
     impl PillarBackend for Fixed {
@@ -119,19 +167,31 @@ mod tests {
             _topic: Topic,
             _ctx: &BackendContext,
         ) -> Result<mpsc::Receiver<Event>, RemoteError> {
-            let (tx, rx) = mpsc::channel(1);
+            let (tx, rx) = mpsc::channel(4);
             tx.send(Event::CapabilitiesChanged(
                 NetworkCapabilities::unavailable("test"),
             ))
             .await
             .map_err(|_| RemoteError::new(ErrorCode::Internal, "closed"))?;
+            self.open.lock().push(tx);
             Ok(rx)
         }
     }
 
+    async fn next_geoip(events: &mut mpsc::Receiver<Event>) -> GeoIpStatus {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("an event arrives");
+        let Some(Event::CapabilitiesChanged(caps)) = event else {
+            panic!("expected a capabilities event");
+        };
+        caps.geoip
+    }
+
     #[tokio::test]
     async fn capabilities_responses_and_events_carry_the_geoip_state() {
-        let backend = GeoIpCapabilityBackend::wrap(Arc::new(Fixed), GeoIpStatus::Unreadable);
+        let (_status, geoip) = watch::channel(GeoIpStatus::Unreadable);
+        let backend = GeoIpCapabilityBackend::wrap(Arc::new(Fixed::default()), geoip);
         let ctx = BackendContext::in_process();
 
         let response = backend
@@ -144,9 +204,27 @@ mod tests {
         assert_eq!(caps.geoip, GeoIpStatus::Unreadable);
 
         let mut events = backend.subscribe(Topic::Activity, &ctx).await.unwrap();
-        let Some(Event::CapabilitiesChanged(caps)) = events.recv().await else {
-            panic!("expected a capabilities event");
+        assert_eq!(next_geoip(&mut events).await, GeoIpStatus::Unreadable);
+    }
+
+    #[tokio::test]
+    async fn a_state_change_is_announced_to_activity_subscribers() {
+        let (status, geoip) = watch::channel(GeoIpStatus::Missing);
+        let backend = GeoIpCapabilityBackend::wrap(Arc::new(Fixed::default()), geoip);
+        let ctx = BackendContext::in_process();
+        let mut events = backend.subscribe(Topic::Activity, &ctx).await.unwrap();
+        assert_eq!(next_geoip(&mut events).await, GeoIpStatus::Missing);
+
+        status.send_replace(GeoIpStatus::Updating);
+
+        assert_eq!(next_geoip(&mut events).await, GeoIpStatus::Updating);
+        let response = backend
+            .handle(Command::Read(ReadCommand::Capabilities), &ctx)
+            .await
+            .unwrap();
+        let Response::Capabilities(caps) = response else {
+            panic!("expected capabilities");
         };
-        assert_eq!(caps.geoip, GeoIpStatus::Unreadable);
+        assert_eq!(caps.geoip, GeoIpStatus::Updating);
     }
 }
