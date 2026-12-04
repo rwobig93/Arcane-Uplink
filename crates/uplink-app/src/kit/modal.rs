@@ -7,10 +7,14 @@
 
 use iced::keyboard::key::Named;
 use iced::keyboard::Key;
-use iced::widget::{button, column, container, mouse_area, opaque, row, space, stack, text};
+use iced::widget::scrollable::{Direction, Scrollbar};
+use iced::widget::{
+    button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
+};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 
 use crate::kit::focus_button::{focus_button, inert};
+use crate::kit::focus_reveal::MODAL_BODY;
 use crate::theme::color::with_alpha;
 use crate::theme::style::glow_shadow;
 use crate::theme::Palette;
@@ -33,6 +37,47 @@ pub fn is_escape(key: &Key) -> bool {
     matches!(key, Key::Named(Named::Escape))
 }
 
+/// Space kept between the dialog and each window edge.
+const WINDOW_MARGIN: f32 = 48.0;
+
+/// How much of the window a dialog may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalSize {
+    Narrow,
+    Standard,
+    Wide,
+}
+
+impl ModalSize {
+    /// Smallest and largest dialog width for the preset.
+    pub fn bounds(self) -> (f32, f32) {
+        match self {
+            ModalSize::Narrow => (320.0, 440.0),
+            ModalSize::Standard => (420.0, 720.0),
+            ModalSize::Wide => (560.0, 960.0),
+        }
+    }
+
+    /// Dialog width in a window `window_width` wide: the window less a margin on each side,
+    /// clamped to the preset bounds.
+    pub fn width_for(self, window_width: f32) -> f32 {
+        let (min, max) = self.bounds();
+        (window_width - 2.0 * WINDOW_MARGIN).clamp(min, max)
+    }
+}
+
+/// Scrollable modal body with a gutter so content never sits under the scrollbar. It carries
+/// [`MODAL_BODY`] so keyboard focus can scroll fields into view.
+pub fn body<'a, M: 'a>(p: Palette, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    scrollable(container(content).padding([0, 16]))
+        .id(MODAL_BODY)
+        .direction(Direction::Vertical(
+            Scrollbar::new().width(8).scroller_width(6).spacing(12),
+        ))
+        .style(p.scrollable())
+        .into()
+}
+
 pub struct Modal<'a, M> {
     base: Element<'a, M>,
     body: Element<'a, M>,
@@ -41,6 +86,8 @@ pub struct Modal<'a, M> {
     on_close: M,
     dismissible: bool,
     max_width: f32,
+    size: Option<ModalSize>,
+    window_width: Option<f32>,
 }
 
 impl<'a, M: Clone + 'a> Modal<'a, M> {
@@ -58,6 +105,8 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
             on_close,
             dismissible: true,
             max_width: 440.0,
+            size: None,
+            window_width: None,
         }
     }
 
@@ -78,6 +127,20 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
 
     pub fn max_width(mut self, width: f32) -> Self {
         self.max_width = width;
+        self
+    }
+
+    /// Sizes the dialog by preset instead of [`Self::max_width`]; it grows with the window up to
+    /// the preset maximum.
+    pub fn size(mut self, size: ModalSize) -> Self {
+        self.size = Some(size);
+        self
+    }
+
+    /// Window width used to resolve a [`Self::size`] preset exactly; without it the dialog fills
+    /// the space inside the window margin up to the preset maximum.
+    pub fn window_width(mut self, width: f32) -> Self {
+        self.window_width = Some(width);
         self
     }
 
@@ -126,9 +189,17 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
             dialog = dialog.push(footer);
         }
 
+        let (panel_width, max_width, margin) = match self.size {
+            Some(size) => match self.window_width {
+                Some(w) => (Length::Fixed(size.width_for(w)), size.bounds().1, 24.0),
+                None => (Length::Fill, size.bounds().1, WINDOW_MARGIN),
+            },
+            None => (Length::Shrink, self.max_width, 24.0),
+        };
         let panel = container(dialog)
             .padding(22)
-            .max_width(self.max_width)
+            .width(panel_width)
+            .max_width(max_width)
             .style(move |_: &Theme| container::Style {
                 text_color: Some(p.text),
                 background: Some(Background::Color(p.panel)),
@@ -144,7 +215,7 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
         let mut scrim = mouse_area(
             container(opaque(panel))
                 .center(Length::Fill)
-                .padding(24)
+                .padding(margin)
                 .style(p.scrim()),
         );
         if let Some(close) = scrim_close {
@@ -187,6 +258,24 @@ mod tests {
         ] {
             assert_eq!(m.dismiss_message(source), None);
         }
+    }
+
+    #[test]
+    fn preset_widths_clamp_to_their_bounds() {
+        for size in [ModalSize::Narrow, ModalSize::Standard, ModalSize::Wide] {
+            let (min, max) = size.bounds();
+            assert_eq!(size.width_for(700.0), (700.0_f32 - 96.0).clamp(min, max));
+            assert_eq!(size.width_for(2000.0), max);
+            assert_eq!(size.width_for(100.0), min);
+        }
+        assert_eq!(ModalSize::Wide.width_for(700.0), 560.0);
+        assert_eq!(ModalSize::Standard.width_for(700.0), 604.0);
+    }
+
+    #[test]
+    fn body_keeps_the_modal_body_id() {
+        let _: Element<'_, Close> = body(Palette::default(), space());
+        assert_eq!(MODAL_BODY, iced::widget::Id::new("modal-body"));
     }
 
     #[test]

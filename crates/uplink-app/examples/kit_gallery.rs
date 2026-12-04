@@ -15,7 +15,7 @@ use uplink_app::kit::focus_button::focus_button;
 use uplink_app::kit::form;
 use uplink_app::kit::icon::Icon;
 use uplink_app::kit::last_updated::{self, LastUpdated};
-use uplink_app::kit::modal::{self, DismissSource, Modal};
+use uplink_app::kit::modal::{self, DismissSource, Modal, ModalSize};
 use uplink_app::kit::panel::Panel;
 use uplink_app::kit::skeleton::Skeleton;
 use uplink_app::kit::spinner::{Spinner, SpinnerSize};
@@ -448,11 +448,15 @@ impl Gallery {
         let page: Element<'_, Message> = match self.modal {
             Some(dismissible) => Modal::new(
                 base,
-                text("Escape, the scrim and the close button dismiss this dialog unless it is locked.")
-                    .size(13)
-                    .color(p.text_secondary),
+                modal::body(
+                    p,
+                    text("Escape, the scrim and the close button dismiss this dialog unless it is locked.")
+                        .size(13)
+                        .color(p.text_secondary),
+                ),
                 Message::CloseModal,
             )
+            .size(ModalSize::Standard)
             .title(if dismissible { "Dismissible" } else { "Locked" })
             .dismissible(dismissible)
             .footer(form::action_button(
