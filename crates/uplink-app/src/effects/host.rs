@@ -19,7 +19,7 @@ use iced::{
 
 use super::scene::{AmbientScene, SceneParams, SceneRegistry, SCENE_TIME_WRAP};
 use super::tier::{FrameMeter, Quality, TierPolicy};
-use crate::config::EffectsTier;
+use crate::config::{BackgroundSpeed, EffectsTier};
 use crate::platform::renderer::{Backend, RendererInfo};
 use crate::shell::ctx::AppCtx;
 use crate::theme::spec::{Effects, SceneId, ThemeSpec};
@@ -43,6 +43,7 @@ fn smoothstep(t: f32) -> f32 {
 pub struct EffectsInputs<'a> {
     pub spec: &'a ThemeSpec,
     pub tier: EffectsTier,
+    pub background_speed: BackgroundSpeed,
     pub reduced: bool,
     /// The main window is shown (not hidden to tray).
     pub visible: bool,
@@ -56,6 +57,7 @@ impl<'a> EffectsInputs<'a> {
         Self {
             spec: ctx.theme.spec(),
             tier: ctx.ui.effects_tier,
+            background_speed: ctx.ui.background_speed,
             reduced: ctx.clock.reduced(),
             visible: ctx.main_visible,
             palette_fading: ctx.theme.is_animating(ctx.clock.now()),
@@ -290,6 +292,7 @@ pub struct EffectsHost {
     overrides: DevOverrides,
     setting: Option<EffectsTier>,
     policy: TierPolicy,
+    background_speed: BackgroundSpeed,
     meter: RefCell<FrameMeter>,
     reduced: bool,
     hidden: bool,
@@ -328,6 +331,7 @@ impl EffectsHost {
             overrides: DevOverrides::default(),
             setting: None,
             policy,
+            background_speed: BackgroundSpeed::default(),
             meter: RefCell::new(FrameMeter::new(policy.ceiling())),
             reduced: false,
             hidden: true,
@@ -363,6 +367,7 @@ impl EffectsHost {
             self.policy = TierPolicy::resolve(setting, self.backend);
             self.meter.get_mut().reset(self.policy.ceiling());
         }
+        self.background_speed = inputs.background_speed;
         self.reduced = inputs.reduced;
         self.hidden = !inputs.visible;
         self.palette_fading = inputs.palette_fading;
@@ -492,17 +497,27 @@ impl EffectsHost {
         self.overrides.scene.as_ref().unwrap_or(&spec.effects.scene)
     }
 
+    /// Scene seconds per wall second: theme speed, the scene's own pace and the
+    /// user's background speed level. A level of None gives 0, which freezes the scene.
+    fn layer_speed(&self, spec: &ThemeSpec, scene: &dyn AmbientScene) -> f32 {
+        spec.motion.speed * scene.pace() * self.background_speed.factor()
+    }
+
     fn apply_scene(&mut self, spec: &ThemeSpec, now: Instant) {
         let wanted = self.wanted_scene(spec).clone();
-        let speed = spec.motion.speed;
-        if let Some(layer) = self.current.as_mut().filter(|layer| layer.id == wanted) {
+        let current_speed = self
+            .current
+            .as_ref()
+            .filter(|layer| layer.id == wanted)
+            .map(|layer| self.layer_speed(spec, layer.scene.as_ref()));
+        if let (Some(speed), Some(layer)) = (current_speed, self.current.as_mut()) {
             layer.retune(&spec.effects, speed, now);
             return;
         }
-        let next = self
-            .registry
-            .get(&wanted)
-            .map(|scene| SceneLayer::new(wanted, scene, &spec.effects, speed, now));
+        let next = self.registry.get(&wanted).map(|scene| {
+            let speed = self.layer_speed(spec, scene.as_ref());
+            SceneLayer::new(wanted, scene, &spec.effects, speed, now)
+        });
         if next.is_none() && self.current.is_none() {
             return;
         }
@@ -660,6 +675,7 @@ mod tests {
         host: EffectsHost,
         spec: ThemeSpec,
         tier: EffectsTier,
+        background_speed: BackgroundSpeed,
         reduced: bool,
         visible: bool,
         palette_fading: bool,
@@ -672,6 +688,7 @@ mod tests {
                 host: EffectsHost::new(registry(), backend),
                 spec: spec(scene),
                 tier: EffectsTier::High,
+                background_speed: BackgroundSpeed::Normal,
                 reduced: false,
                 visible: true,
                 palette_fading: false,
@@ -685,6 +702,7 @@ mod tests {
             let inputs = EffectsInputs {
                 spec: &self.spec,
                 tier: self.tier,
+                background_speed: self.background_speed,
                 reduced: self.reduced,
                 visible: self.visible,
                 palette_fading: self.palette_fading,
@@ -981,6 +999,104 @@ mod tests {
         assert_eq!(rig.host.scene_palette(later), later);
     }
 
+    fn layer_seconds(rig: &Rig, after: Duration) -> f32 {
+        rig.host.current.as_ref().unwrap().clock.at(rig.now + after)
+    }
+
+    #[test]
+    fn background_speed_scales_scene_time() {
+        for (level, expected) in [
+            (BackgroundSpeed::None, 0.0),
+            (BackgroundSpeed::Slow, 5.0),
+            (BackgroundSpeed::Normal, 10.0),
+            (BackgroundSpeed::Fast, 20.0),
+        ] {
+            let mut rig = Rig::new(DebugScene::ID, WGPU);
+            rig.background_speed = level;
+            rig.sync();
+            let seconds = layer_seconds(&rig, Duration::from_secs(10));
+            assert!((seconds - expected).abs() < 1e-4, "{level:?}: {seconds}");
+        }
+    }
+
+    #[test]
+    fn none_keeps_the_scene_still_and_schedules_no_frames() {
+        let mut rig = Rig::new(DebugScene::ID, WGPU);
+        rig.background_speed = BackgroundSpeed::None;
+        rig.sync();
+        assert!(!rig.host.is_running());
+        assert_eq!(rig.host.tick_interval(), None);
+        assert!(!rig.host.current.as_ref().unwrap().animated());
+        let mut state = FrameState::default();
+        assert!(rig.host.on_redraw(&mut state, rig.now).is_none());
+        assert_eq!(state.frame, None);
+    }
+
+    #[test]
+    fn switching_levels_keeps_scene_time_continuous() {
+        let mut rig = Rig::new(DebugScene::ID, WGPU);
+        rig.advance(Duration::from_secs(10));
+        rig.background_speed = BackgroundSpeed::None;
+        rig.sync();
+        assert!((layer_seconds(&rig, Duration::ZERO) - 10.0).abs() < 1e-4);
+        rig.advance(Duration::from_secs(5));
+        assert!((layer_seconds(&rig, Duration::ZERO) - 10.0).abs() < 1e-4);
+        rig.background_speed = BackgroundSpeed::Fast;
+        rig.sync();
+        assert!((layer_seconds(&rig, Duration::ZERO) - 10.0).abs() < 1e-4);
+        assert!((layer_seconds(&rig, Duration::from_secs(1)) - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reduced_motion_and_tier_off_still_stop_frames_at_any_level() {
+        for level in [BackgroundSpeed::Normal, BackgroundSpeed::Fast] {
+            let mut rig = Rig::new(DebugScene::ID, WGPU);
+            rig.background_speed = level;
+            rig.reduced = true;
+            rig.sync();
+            assert_eq!(rig.host.tick_interval(), None);
+            rig.reduced = false;
+            rig.tier = EffectsTier::Off;
+            rig.sync();
+            assert_eq!(rig.host.tick_interval(), None);
+        }
+    }
+
+    #[test]
+    fn scene_pace_multiplies_the_level_factor() {
+        let registry = SceneRegistry::builtin();
+        let at = Instant::now();
+        let ten = at + Duration::from_secs(10);
+        let seconds = |scene: &str| {
+            let mut host = EffectsHost::new(registry.clone(), WGPU);
+            let spec = spec(scene);
+            host.sync(&EffectsInputs {
+                spec: &spec,
+                tier: EffectsTier::High,
+                background_speed: BackgroundSpeed::Fast,
+                reduced: false,
+                visible: true,
+                palette_fading: false,
+                now: at,
+            });
+            host.current.as_ref().unwrap().clock.at(ten)
+        };
+        let rain = seconds("code_rain");
+        let aurora = seconds("aurora");
+        assert!((rain - 20.0).abs() < 1e-4, "{rain}");
+        assert!((aurora - 80.0).abs() < 1e-3, "{aurora}");
+    }
+
+    #[test]
+    fn every_builtin_scene_has_a_positive_finite_pace() {
+        let registry = SceneRegistry::builtin();
+        for id in registry.ids() {
+            let scene = registry.get(&SceneId(id.into())).unwrap();
+            let pace = scene.pace();
+            assert!(pace.is_finite() && pace > 0.0, "{id}: {pace}");
+        }
+    }
+
     #[test]
     fn dev_overrides_parse() {
         let overrides = DevOverrides::parse(Some(" debug "), Some("HIGH"));
@@ -1002,6 +1118,7 @@ mod tests {
         host.sync(&EffectsInputs {
             spec: &spec,
             tier: EffectsTier::High,
+            background_speed: BackgroundSpeed::Normal,
             reduced: false,
             visible: true,
             palette_fading: false,

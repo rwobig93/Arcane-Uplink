@@ -12,8 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 pub use model::{
-    ClickTarget, EffectsTier, HomeLocation, NetworkRateUnit, ReducedMotion, Renderer, TitleBar,
-    UiConfig, CONFIG_VERSION,
+    BackgroundSpeed, ClickTarget, EffectsTier, HomeLocation, NetworkRateUnit, ReducedMotion,
+    Renderer, TitleBar, UiConfig, CONFIG_VERSION,
 };
 pub use store::{ConfigStore, FILE_NAME};
 
@@ -207,6 +207,34 @@ mod tests {
         };
         store.save(&off).unwrap();
         assert!(!store.load().smooth_chart_scroll);
+    }
+
+    #[test]
+    fn background_speed_defaults_and_round_trips_each_level() {
+        let dir = scratch("background-speed");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"theme_id":"x"}"#).unwrap();
+        let store = ConfigStore::new(path.clone());
+        assert_eq!(store.load().background_speed, BackgroundSpeed::Normal);
+        for (level, name) in [
+            (BackgroundSpeed::None, "none"),
+            (BackgroundSpeed::Slow, "slow"),
+            (BackgroundSpeed::Normal, "default"),
+            (BackgroundSpeed::Fast, "fast"),
+        ] {
+            let config = UiConfig {
+                background_speed: level,
+                ..UiConfig::default()
+            };
+            store.save(&config).unwrap();
+            let raw = fs::read_to_string(&path).unwrap();
+            assert!(
+                raw.contains(&format!("\"background_speed\": \"{name}\""))
+                    || raw.contains(&format!("\"background_speed\":\"{name}\"")),
+                "{raw}"
+            );
+            assert_eq!(store.load().background_speed, level);
+        }
     }
 
     #[test]

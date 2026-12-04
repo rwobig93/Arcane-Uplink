@@ -50,6 +50,30 @@ pub enum EffectsTier {
     High,
 }
 
+/// How fast the ambient background scene moves; `None` keeps it still.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundSpeed {
+    None,
+    Slow,
+    #[default]
+    #[serde(rename = "default")]
+    Normal,
+    Fast,
+}
+
+impl BackgroundSpeed {
+    /// Scene-time multiplier applied on top of the theme and scene pace.
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Slow => 0.5,
+            Self::Normal => 1.0,
+            Self::Fast => 2.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkRateUnit {
@@ -76,6 +100,7 @@ pub struct UiConfig {
     pub reduced_motion: ReducedMotion,
     pub renderer: Renderer,
     pub effects_tier: EffectsTier,
+    pub background_speed: BackgroundSpeed,
     pub network_rate_unit: NetworkRateUnit,
     pub overview_disk: Option<String>,
     pub sidebar_collapsed: bool,
@@ -103,6 +128,7 @@ impl Default for UiConfig {
             reduced_motion: ReducedMotion::default(),
             renderer: Renderer::default(),
             effects_tier: EffectsTier::default(),
+            background_speed: BackgroundSpeed::default(),
             network_rate_unit: NetworkRateUnit::default(),
             overview_disk: None,
             sidebar_collapsed: false,

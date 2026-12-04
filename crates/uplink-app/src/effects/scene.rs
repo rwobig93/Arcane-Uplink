@@ -28,6 +28,12 @@ pub trait AmbientScene {
         true
     }
 
+    /// Scene-time multiplier that makes the Default background speed look right
+    /// for this scene.
+    fn pace(&self) -> f32 {
+        1.0
+    }
+
     /// Draws the scene at `t` seconds of scene time (theme speed applied,
     /// wrapped at [`SCENE_TIME_WRAP`]). Colours must pass through
     /// [`SceneParams::fade`] so cross-fades work.

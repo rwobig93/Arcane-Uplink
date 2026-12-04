@@ -8,7 +8,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use super::hsv::Channel;
 use super::roles::{Role, GROUPS};
 use super::{Card, Editor, Message, State};
-use crate::config::{Renderer, TitleBar};
+use crate::config::{BackgroundSpeed, Renderer, TitleBar};
 use crate::kit::badge::Badge;
 use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
@@ -25,7 +25,13 @@ const LABEL_WIDTH: f32 = 130.0;
 
 pub(super) fn page<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
-    let mut sections = column![gallery(state, ctx.config.theme_id.as_str(), p)].spacing(16);
+    let mut sections = column![gallery(
+        state,
+        ctx.config.theme_id.as_str(),
+        ctx.config.background_speed,
+        p
+    )]
+    .spacing(16);
     if let Some(editor) = &state.editor {
         sections = sections.push(editor_panel(editor, p));
     }
@@ -111,7 +117,12 @@ fn action_icon(label: &str) -> Option<Icon> {
     }
 }
 
-fn gallery<'a>(state: &'a State, active: &str, p: Palette) -> Element<'a, Message> {
+fn gallery<'a>(
+    state: &'a State,
+    active: &str,
+    speed: BackgroundSpeed,
+    p: Palette,
+) -> Element<'a, Message> {
     let cards: Vec<Element<'a, Message>> = state
         .cards
         .iter()
@@ -128,6 +139,22 @@ fn gallery<'a>(state: &'a State, active: &str, p: Palette) -> Element<'a, Messag
     let mut body = column![
         toolbar,
         Row::with_children(cards).spacing(14).wrap(),
+        setting_row(
+            "Background animation speed",
+            "How fast the animated background moves. None keeps it still. Has no effect when Background effects is Off or Animations is Off.",
+            choices(
+                &[
+                    (BackgroundSpeed::None, "None"),
+                    (BackgroundSpeed::Slow, "Slow"),
+                    (BackgroundSpeed::Normal, "Default"),
+                    (BackgroundSpeed::Fast, "Fast"),
+                ],
+                speed,
+                Message::BackgroundSpeed,
+                p,
+            ),
+            p,
+        ),
         text("With reduced motion turned on in Windows, the background stays still.")
             .size(12)
             .color(p.text_secondary),

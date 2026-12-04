@@ -49,6 +49,9 @@ struct Ribbon {
     tint: Tint,
 }
 
+/// The ribbon periods are long, so Default runs scene time faster than wall time.
+const PACE: f32 = 4.0;
+
 const RIBBONS: [Ribbon; 3] = [
     Ribbon {
         centre: 0.30,
@@ -140,6 +143,10 @@ impl Aurora {
 impl AmbientScene for Aurora {
     fn id(&self) -> &'static str {
         Self::ID
+    }
+
+    fn pace(&self) -> f32 {
+        PACE
     }
 
     fn draw(&self, frame: &mut Frame, t: f32, palette: &Palette, params: &SceneParams) {

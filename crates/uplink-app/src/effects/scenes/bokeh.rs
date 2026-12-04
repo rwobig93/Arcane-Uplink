@@ -15,6 +15,9 @@ use crate::theme::Palette;
 #[derive(Debug, Default)]
 pub struct Bokeh;
 
+/// The drift periods are long, so Default runs scene time faster than wall time.
+const PACE: f32 = 3.0;
+
 /// Seconds for a disc to complete one drift orbit; each divides 3600.
 const DRIFT: [f32; 5] = [60.0, 90.0, 120.0, 150.0, 180.0];
 
@@ -64,6 +67,10 @@ impl Bokeh {
 impl AmbientScene for Bokeh {
     fn id(&self) -> &'static str {
         Self::ID
+    }
+
+    fn pace(&self) -> f32 {
+        PACE
     }
 
     fn draw(&self, frame: &mut Frame, t: f32, palette: &Palette, params: &SceneParams) {
