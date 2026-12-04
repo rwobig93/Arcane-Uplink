@@ -22,7 +22,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let body = if state.tabs.selected() == LOG_TAB {
         log_tab(state, p, ctx.clock)
     } else {
-        state.types.view(p).map(Message::Types)
+        state.types.view(p, ctx.config).map(Message::Types)
     };
     let page = column![
         header(state, p),

@@ -23,6 +23,7 @@ pub use self::lib::{route_for, EventFilter, EventLog, KindGroup};
 use crate::features::Route;
 use crate::format::time::LocalOffset;
 use crate::kit::badge::Tone;
+use crate::kit::collapsible::UiStateToggle;
 use crate::kit::last_updated::now_ms;
 use crate::kit::modal;
 use crate::kit::tabs::{TabItem, TabsState};
@@ -143,6 +144,15 @@ impl State {
                 } else {
                     Task::none()
                 }
+            }
+            Message::Types(types::Message::Section(toggle)) => {
+                if let Some(group) = types::TypeGroup::ALL
+                    .into_iter()
+                    .find(|group| group.ui_key() == toggle.key)
+                {
+                    UiStateToggle::apply(ctx, &toggle, group.default_open());
+                }
+                Task::none()
             }
             Message::Types(message) => self.types.update(message, &self.client).map(Message::Types),
             Message::ToggleGroup(group) => {

@@ -6,10 +6,14 @@ mod view;
 use std::time::Duration;
 
 use iced::{Element, Task};
-use uplink_proto::events::{Criticality, EventKind, EventSettings, WatchList};
+use uplink_proto::events::{
+    Criticality, EventKind, EventSettings, ThroughputDirection, WatchList,
+};
 
-pub use self::model::{curated_paths, effective_rows, Draft, Row, TypeGroup};
+pub use self::model::{curated_paths, effective_rows, Draft, Row, TypeGroup, DIRECTIONS};
 use super::client::{EventsClient, Failure};
+use crate::config::UiConfig;
+use crate::kit::collapsible::UiStateToggle;
 use crate::theme::Palette;
 
 /// Pause after the last edit before the settings are sent.
@@ -48,8 +52,11 @@ pub enum Message {
     Remove(WatchList, usize),
     Browse(WatchList, Browse),
     Picked(WatchList, Option<String>),
-    Threshold(String),
-    ResetThreshold,
+    Threshold(ThroughputDirection, String),
+    ThresholdEnabled(ThroughputDirection, bool),
+    ResetThreshold(ThroughputDirection),
+    /// A section chevron was pressed; the events screen persists the state.
+    Section(UiStateToggle),
     Flush(u64),
     Saved(u64, Result<EventSettings, Failure>),
 }
@@ -70,8 +77,22 @@ pub struct TypesState {
     revision: u64,
     pub(super) inputs: [String; 2],
     pub(super) input_errors: [Option<String>; 2],
-    pub(super) threshold_input: String,
-    pub(super) threshold_error: Option<String>,
+    pub(super) thresholds: [ThresholdInput; 3],
+}
+
+/// The text field of one throughput direction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ThresholdInput {
+    pub(super) text: String,
+    pub(super) error: Option<String>,
+}
+
+pub(super) fn direction_slot(direction: ThroughputDirection) -> usize {
+    match direction {
+        ThroughputDirection::Combined => 0,
+        ThroughputDirection::Inbound => 1,
+        ThroughputDirection::Outbound => 2,
+    }
 }
 
 impl Default for TypesState {
@@ -89,7 +110,7 @@ pub(super) fn slot(list: WatchList) -> usize {
 
 impl TypesState {
     pub fn new() -> Self {
-        Self {
+        let mut state = Self {
             load: Load::Idle,
             save: Save::Idle,
             draft: Draft::default(),
@@ -97,9 +118,10 @@ impl TypesState {
             revision: 0,
             inputs: Default::default(),
             input_errors: Default::default(),
-            threshold_input: Draft::default().threshold_mbps().to_string(),
-            threshold_error: None,
-        }
+            thresholds: Default::default(),
+        };
+        state.sync_threshold_input();
+        state
     }
 
     /// Loads the settings when the tab opens and they are not loaded yet.
@@ -136,13 +158,18 @@ impl TypesState {
             }
             Message::Picked(list, Some(path)) => self.add_path(list, &path),
             Message::Picked(_, None) => Task::none(),
-            Message::Threshold(text) => self.edit_threshold(text),
+            Message::Threshold(direction, text) => self.edit_threshold(direction, text),
+            Message::ThresholdEnabled(direction, enabled) => {
+                self.set_direction_enabled(direction, enabled)
+            }
+            // Persisted by the events screen, which owns the UI state.
+            Message::Section(_) => Task::none(),
             edit => self.apply_edit(edit),
         }
     }
 
-    pub fn view(&self, palette: Palette) -> Element<'_, Message> {
-        view::tab(self, palette)
+    pub fn view<'a>(&'a self, palette: Palette, config: &UiConfig) -> Element<'a, Message> {
+        view::tab(self, palette, config)
     }
 
     pub(super) fn editable(&self) -> bool {
@@ -169,26 +196,52 @@ impl TypesState {
     }
 
     fn sync_threshold_input(&mut self) {
-        self.threshold_input = self.draft.threshold_mbps().to_string();
-        self.threshold_error = None;
+        for direction in DIRECTIONS {
+            self.sync_direction_input(direction);
+        }
     }
 
-    fn edit_threshold(&mut self, text: String) -> Task<Message> {
+    fn sync_direction_input(&mut self, direction: ThroughputDirection) {
+        self.thresholds[direction_slot(direction)] = ThresholdInput {
+            text: self.draft.threshold_mbps(direction).to_string(),
+            error: None,
+        };
+    }
+
+    fn edit_threshold(&mut self, direction: ThroughputDirection, text: String) -> Task<Message> {
         if !self.editable() {
             return Task::none();
         }
-        let result = self.draft.set_threshold_text(&text);
-        self.threshold_input = text;
+        let result = self.draft.set_threshold_text(direction, &text);
+        let input = &mut self.thresholds[direction_slot(direction)];
+        input.text = text;
         match result {
             Ok(()) => {
-                self.threshold_error = None;
+                input.error = None;
                 self.changed()
             }
+            // The draft keeps its last valid value, so the typo is never saved.
             Err(error) => {
-                self.threshold_error = Some(error);
+                input.error = Some(error);
                 Task::none()
             }
         }
+    }
+
+    fn set_direction_enabled(
+        &mut self,
+        direction: ThroughputDirection,
+        enabled: bool,
+    ) -> Task<Message> {
+        if !self.editable() {
+            return Task::none();
+        }
+        // A disabled direction may hold unparsed text; enabling it needs a valid threshold.
+        if enabled && self.thresholds[direction_slot(direction)].error.is_some() {
+            return Task::none();
+        }
+        self.draft.set_direction_enabled(direction, enabled);
+        self.changed()
     }
 
     fn on_saved(&mut self, revision: u64, result: Result<EventSettings, Failure>) {
@@ -200,8 +253,10 @@ impl TypesState {
             Ok(stored) => {
                 self.stored = stored.clone();
                 self.draft = Draft::new(stored);
-                if self.threshold_error.is_none() {
-                    self.sync_threshold_input();
+                for direction in DIRECTIONS {
+                    if self.thresholds[direction_slot(direction)].error.is_none() {
+                        self.sync_direction_input(direction);
+                    }
                 }
                 Save::Saved
             }
@@ -227,9 +282,9 @@ impl TypesState {
                 self.draft.reset_all();
                 self.sync_threshold_input();
             }
-            Message::ResetThreshold => {
-                self.draft.reset_threshold();
-                self.sync_threshold_input();
+            Message::ResetThreshold(direction) => {
+                self.draft.reset_direction(direction);
+                self.sync_direction_input(direction);
             }
             Message::Remove(list, index) => self.draft.remove_path(list, index),
             Message::Add(list) => {
@@ -296,6 +351,7 @@ async fn pick_path(mode: Browse) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uplink_proto::events::DirectionWatch;
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -339,6 +395,16 @@ mod tests {
         assert_eq!(state.save, Save::Failed("agent said no".into()));
     }
 
+    use ThroughputDirection::{Combined, Inbound, Outbound};
+
+    fn text(state: &TypesState, direction: ThroughputDirection) -> &str {
+        &state.thresholds[direction_slot(direction)].text
+    }
+
+    fn error(state: &TypesState, direction: ThroughputDirection) -> Option<&String> {
+        state.thresholds[direction_slot(direction)].error.as_ref()
+    }
+
     #[test]
     fn a_saved_reply_becomes_the_draft() {
         let mut state = state();
@@ -346,10 +412,13 @@ mod tests {
         state.save = Save::Saving;
         let mut stored = EventSettings::default();
         stored.network_throughput.combined.threshold_mbps = 700;
+        stored.network_throughput.outbound.enabled = false;
         state.on_saved(1, Ok(stored));
         assert_eq!(state.save, Save::Saved);
-        assert_eq!(state.draft.threshold_mbps(), 700);
-        assert_eq!(state.threshold_input, "700");
+        assert_eq!(state.draft.threshold_mbps(Combined), 700);
+        assert_eq!(text(&state, Combined), "700");
+        assert_eq!(text(&state, Inbound), "500");
+        assert!(!state.draft.watch(Outbound).enabled);
     }
 
     #[test]
@@ -361,15 +430,15 @@ mod tests {
         state.on_loaded(Ok(loaded.clone()));
 
         state.draft.set_enabled(&EventKind::InstallAdded, false);
-        state.draft.set_threshold_text("800").unwrap();
-        state.threshold_input = "800".into();
+        state.draft.set_threshold_text(Combined, "800").unwrap();
+        state.thresholds[0].text = "800".into();
         state.revision = 1;
         state.save = Save::Saving;
         state.on_saved(1, Err(Failure::Denied));
 
         assert_eq!(state.save, Save::Denied);
         assert_eq!(state.draft.payload().unwrap(), loaded);
-        assert_eq!(state.threshold_input, "600");
+        assert_eq!(text(&state, Combined), "600");
     }
 
     #[test]
@@ -381,7 +450,7 @@ mod tests {
         stored.network_throughput.combined.threshold_mbps = 700;
         state.on_saved(1, Ok(stored));
         assert_eq!(state.save, Save::Pending);
-        assert_eq!(state.draft.threshold_mbps(), 1000);
+        assert_eq!(state.draft.threshold_mbps(Combined), 1000);
     }
 
     #[test]
@@ -396,45 +465,91 @@ mod tests {
     #[test]
     fn an_invalid_threshold_shows_an_error_and_schedules_no_save() {
         let mut state = state();
-        for bad in ["0", "100001", "text"] {
-            let _ = state.edit_threshold(bad.into());
-            assert!(state.threshold_error.is_some(), "{bad}");
-            assert_eq!(state.threshold_input, bad);
-            assert_eq!(state.revision, 0);
-            assert_eq!(state.draft.threshold_mbps(), 1000);
+        for direction in DIRECTIONS {
+            let before = state.draft.threshold_mbps(direction);
+            for bad in ["0", "100001", "text"] {
+                let _ = state.edit_threshold(direction, bad.into());
+                assert!(error(&state, direction).is_some(), "{bad}");
+                assert_eq!(text(&state, direction), bad);
+                assert_eq!(state.revision, 0);
+                assert_eq!(state.draft.threshold_mbps(direction), before);
+            }
         }
     }
 
     #[test]
-    fn a_valid_threshold_is_saved_in_the_payload() {
+    fn each_direction_validates_on_its_own() {
         let runtime = runtime();
         let _guard = runtime.enter();
         let mut state = state();
-        let _ = state.edit_threshold("750".into());
-        assert!(state.threshold_error.is_none());
-        assert_eq!(state.revision, 1);
-        assert_eq!(
-            state
-                .draft
-                .payload()
-                .unwrap()
-                .network_throughput
-                .combined
-                .threshold_mbps,
-            750
-        );
+        let _ = state.edit_threshold(Inbound, "nope".into());
+        let _ = state.edit_threshold(Outbound, "250".into());
+        assert!(error(&state, Inbound).is_some());
+        assert!(error(&state, Outbound).is_none());
+        assert!(error(&state, Combined).is_none());
+        assert_eq!(state.draft.threshold_mbps(Outbound), 250);
     }
 
     #[test]
-    fn resetting_the_threshold_restores_the_default_and_clears_the_error() {
+    fn an_invalid_disabled_direction_still_saves_and_cannot_be_enabled() {
         let runtime = runtime();
         let _guard = runtime.enter();
         let mut state = state();
-        let _ = state.edit_threshold("750".into());
-        let _ = state.edit_threshold("0".into());
-        let _ = state.apply_edit(Message::ResetThreshold);
-        assert_eq!(state.draft.threshold_mbps(), 1000);
-        assert_eq!(state.threshold_input, "1000");
-        assert!(state.threshold_error.is_none());
+        let _ = state.set_direction_enabled(Inbound, false);
+        let _ = state.edit_threshold(Inbound, "nope".into());
+        assert_eq!(state.revision, 1);
+        assert!(state.draft.payload().is_ok());
+        let _ = state.set_direction_enabled(Inbound, true);
+        assert_eq!(state.revision, 1);
+        assert!(!state.draft.watch(Inbound).enabled);
+        let _ = state.edit_threshold(Inbound, "300".into());
+        let _ = state.set_direction_enabled(Inbound, true);
+        assert!(state.draft.watch(Inbound).enabled);
+    }
+
+    #[test]
+    fn saving_builds_the_expected_throughput_watch() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let mut state = state();
+        let _ = state.edit_threshold(Combined, "750".into());
+        let _ = state.set_direction_enabled(Inbound, false);
+        let _ = state.edit_threshold(Outbound, "20".into());
+        assert_eq!(state.revision, 3);
+        let watch = state.draft.payload().unwrap().network_throughput;
+        assert_eq!(watch.combined, DirectionWatch::new(true, 750));
+        assert_eq!(watch.inbound, DirectionWatch::new(false, 500));
+        assert_eq!(watch.outbound, DirectionWatch::new(true, 20));
+    }
+
+    #[test]
+    fn resetting_a_direction_restores_its_default_and_clears_its_error() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let mut state = state();
+        let _ = state.edit_threshold(Combined, "750".into());
+        let _ = state.edit_threshold(Combined, "0".into());
+        let _ = state.edit_threshold(Outbound, "20".into());
+        let _ = state.apply_edit(Message::ResetThreshold(Combined));
+        assert_eq!(state.draft.threshold_mbps(Combined), 1000);
+        assert_eq!(text(&state, Combined), "1000");
+        assert!(error(&state, Combined).is_none());
+        assert_eq!(state.draft.threshold_mbps(Outbound), 20);
+    }
+
+    #[test]
+    fn reset_all_restores_1000_500_500() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let mut state = state();
+        let _ = state.edit_threshold(Combined, "5".into());
+        let _ = state.edit_threshold(Inbound, "6".into());
+        let _ = state.edit_threshold(Outbound, "7".into());
+        let _ = state.apply_edit(Message::ResetAll);
+        assert_eq!(
+            DIRECTIONS.map(|d| text(&state, d).to_owned()),
+            ["1000", "500", "500"]
+        );
+        assert!(state.draft.all_default());
     }
 }

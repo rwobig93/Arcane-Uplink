@@ -1,9 +1,25 @@
 //! Pure model of the event type settings: grouped rows and the editable draft.
 
 use uplink_proto::events::{
-    Criticality, EventKind, EventSettings, EventSettingsError, KindSetting, PathProblem, PathStyle,
-    ThroughputWatch, WatchList, MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
+    Criticality, DirectionWatch, EventKind, EventSettings, EventSettingsError, KindSetting,
+    PathProblem, PathStyle, ThroughputDirection, ThroughputWatch, WatchList, MAX_THROUGHPUT_MBPS,
+    MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
 };
+
+/// The throughput directions in display order.
+pub const DIRECTIONS: [ThroughputDirection; 3] = [
+    ThroughputDirection::Combined,
+    ThroughputDirection::Inbound,
+    ThroughputDirection::Outbound,
+];
+
+pub fn direction_label(direction: ThroughputDirection) -> &'static str {
+    match direction {
+        ThroughputDirection::Combined => "Combined",
+        ThroughputDirection::Inbound => "Inbound",
+        ThroughputDirection::Outbound => "Outbound",
+    }
+}
 
 /// Section of the settings list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -25,6 +41,23 @@ impl TypeGroup {
         TypeGroup::SystemFiles,
         TypeGroup::Reachability,
     ];
+
+    /// Persisted `ui_state` key of the group's collapsible section.
+    pub fn ui_key(self) -> &'static str {
+        match self {
+            TypeGroup::Network => "events.types.network",
+            TypeGroup::Installs => "events.types.installs",
+            TypeGroup::Updates => "events.types.updates",
+            TypeGroup::Devices => "events.types.devices",
+            TypeGroup::SystemFiles => "events.types.system_files",
+            TypeGroup::Reachability => "events.types.reachability",
+        }
+    }
+
+    /// Whether the section is open before the user has toggled it.
+    pub fn default_open(self) -> bool {
+        self == TypeGroup::Network
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -253,19 +286,49 @@ impl Draft {
         Ok(())
     }
 
-    pub fn threshold_mbps(&self) -> u32 {
-        self.settings.network_throughput.combined.threshold_mbps
+    pub fn watch(&self, direction: ThroughputDirection) -> DirectionWatch {
+        *self.settings.network_throughput.direction(direction)
+    }
+
+    fn watch_mut(&mut self, direction: ThroughputDirection) -> &mut DirectionWatch {
+        let watch = &mut self.settings.network_throughput;
+        match direction {
+            ThroughputDirection::Combined => &mut watch.combined,
+            ThroughputDirection::Inbound => &mut watch.inbound,
+            ThroughputDirection::Outbound => &mut watch.outbound,
+        }
+    }
+
+    pub fn threshold_mbps(&self, direction: ThroughputDirection) -> u32 {
+        self.watch(direction).threshold_mbps
+    }
+
+    pub fn set_direction_enabled(&mut self, direction: ThroughputDirection, enabled: bool) {
+        self.watch_mut(direction).enabled = enabled;
     }
 
     /// Stores a threshold typed by the user; the draft is unchanged when the text is not valid.
-    pub fn set_threshold_text(&mut self, raw: &str) -> Result<(), String> {
+    pub fn set_threshold_text(
+        &mut self,
+        direction: ThroughputDirection,
+        raw: &str,
+    ) -> Result<(), String> {
         let mbps = parse_threshold(raw)?;
-        self.settings.network_throughput.combined.threshold_mbps = mbps;
+        self.watch_mut(direction).threshold_mbps = mbps;
         Ok(())
+    }
+
+    /// Restores one direction's switch and threshold.
+    pub fn reset_direction(&mut self, direction: ThroughputDirection) {
+        *self.watch_mut(direction) = *ThroughputWatch::default().direction(direction);
     }
 
     pub fn reset_threshold(&mut self) {
         self.settings.network_throughput = ThroughputWatch::default();
+    }
+
+    pub fn direction_is_default(&self, direction: ThroughputDirection) -> bool {
+        self.watch(direction) == *ThroughputWatch::default().direction(direction)
     }
 
     pub fn threshold_is_default(&self) -> bool {
@@ -438,31 +501,77 @@ mod tests {
     }
 
     #[test]
-    fn invalid_thresholds_are_rejected_and_leave_the_draft_alone() {
-        let mut draft = Draft::default();
-        for bad in ["0", "100001", "abc", "", "-5", "1.5"] {
-            assert!(draft.set_threshold_text(bad).is_err(), "{bad}");
-        }
-        assert_eq!(draft.threshold_mbps(), 1000);
+    fn there_are_six_groups_and_none_is_alerts() {
+        assert_eq!(TypeGroup::ALL.len(), 6);
+        assert!(TypeGroup::ALL.iter().all(|g| g.label() != "Alerts"));
+        let keys: std::collections::HashSet<_> =
+            TypeGroup::ALL.iter().map(|g| g.ui_key()).collect();
+        assert_eq!(keys.len(), 6);
+        assert!(keys.contains("events.types.system_files"));
     }
 
     #[test]
-    fn the_payload_carries_the_threshold_and_reset_restores_it() {
+    fn invalid_thresholds_are_rejected_and_leave_the_draft_alone() {
         let mut draft = Draft::default();
-        draft.set_threshold_text(" 100000 ").unwrap();
-        assert_eq!(
-            draft
-                .payload()
-                .unwrap()
-                .network_throughput
-                .combined
-                .threshold_mbps,
-            100_000
-        );
+        for direction in DIRECTIONS {
+            let before = draft.threshold_mbps(direction);
+            for bad in ["0", "100001", "abc", "", "-5", "1.5"] {
+                assert!(draft.set_threshold_text(direction, bad).is_err(), "{bad}");
+            }
+            assert_eq!(draft.threshold_mbps(direction), before);
+        }
+    }
+
+    #[test]
+    fn directions_are_edited_independently() {
+        let mut draft = Draft::default();
+        draft
+            .set_threshold_text(ThroughputDirection::Inbound, "250")
+            .unwrap();
+        assert_eq!(draft.threshold_mbps(ThroughputDirection::Inbound), 250);
+        assert_eq!(draft.threshold_mbps(ThroughputDirection::Combined), 1000);
+        assert_eq!(draft.threshold_mbps(ThroughputDirection::Outbound), 500);
+        assert!(!draft.direction_is_default(ThroughputDirection::Inbound));
+        assert!(draft.direction_is_default(ThroughputDirection::Combined));
+        assert!(draft.direction_is_default(ThroughputDirection::Outbound));
+    }
+
+    #[test]
+    fn a_disabled_direction_is_dirty_and_still_validates() {
+        let mut draft = Draft::default();
+        draft.set_direction_enabled(ThroughputDirection::Outbound, false);
+        assert!(!draft.direction_is_default(ThroughputDirection::Outbound));
+        assert!(draft.payload().is_ok());
+        let mut settings = EventSettings::default();
+        settings.network_throughput.inbound = DirectionWatch::new(false, 0);
+        assert!(Draft::new(settings.clone()).payload().is_ok());
+        settings.network_throughput.inbound.enabled = true;
+        assert!(Draft::new(settings).payload().is_err());
+    }
+
+    #[test]
+    fn the_payload_carries_each_direction_and_reset_restores_defaults() {
+        let mut draft = Draft::default();
+        draft
+            .set_threshold_text(ThroughputDirection::Combined, " 100000 ")
+            .unwrap();
+        draft.set_direction_enabled(ThroughputDirection::Inbound, false);
+        draft
+            .set_threshold_text(ThroughputDirection::Outbound, "7")
+            .unwrap();
+        let watch = draft.payload().unwrap().network_throughput;
+        assert_eq!(watch.combined, DirectionWatch::new(true, 100_000));
+        assert_eq!(watch.inbound, DirectionWatch::new(false, 500));
+        assert_eq!(watch.outbound, DirectionWatch::new(true, 7));
         assert!(!draft.all_default());
-        draft.set_threshold_text("1").unwrap();
+
+        draft.reset_direction(ThroughputDirection::Inbound);
+        assert!(draft.direction_is_default(ThroughputDirection::Inbound));
+        assert!(!draft.threshold_is_default());
         draft.reset_threshold();
-        assert_eq!(draft.threshold_mbps(), 1000);
+        assert_eq!(draft.threshold_mbps(ThroughputDirection::Combined), 1000);
+        assert_eq!(draft.threshold_mbps(ThroughputDirection::Inbound), 500);
+        assert_eq!(draft.threshold_mbps(ThroughputDirection::Outbound), 500);
         assert!(draft.all_default());
     }
 

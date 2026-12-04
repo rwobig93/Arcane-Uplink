@@ -3,13 +3,16 @@
 use iced::widget::{column, container, row, scrollable, space, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 use uplink_proto::events::{
-    Criticality, WatchList, DEFAULT_COMBINED_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS,
-    MIN_THROUGHPUT_MBPS,
+    Criticality, ThroughputDirection, WatchList, DEFAULT_COMBINED_THROUGHPUT_MBPS,
+    DEFAULT_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS, MIN_THROUGHPUT_MBPS,
 };
 
 use super::super::view::criticality_tone as tone;
-use super::model::{curated_paths, kind_description, list_label, Row, TypeGroup};
-use super::{slot, Browse, Load, Message, Save, TypesState};
+use super::model::{
+    curated_paths, direction_label, kind_description, list_label, Row, TypeGroup, DIRECTIONS,
+};
+use super::{direction_slot, slot, Browse, Load, Message, Save, TypesState};
+use crate::config::UiConfig;
 use crate::copy::{event_kind_label, CriticalityLabels};
 use crate::kit::badge::Badge;
 use crate::kit::empty_state::EmptyState;
@@ -24,7 +27,7 @@ const PATH_PLACEHOLDER: &str = if cfg!(windows) {
     "Full path, for example /home/..."
 };
 
-pub fn tab(state: &TypesState, p: Palette) -> Element<'_, Message> {
+pub fn tab<'a>(state: &'a TypesState, p: Palette, _config: &UiConfig) -> Element<'a, Message> {
     if matches!(state.load, Load::Idle | Load::Loading) {
         return EmptyState::new("Loading event types...").view(p);
     }
@@ -208,8 +211,39 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
 }
 
 fn throughput_threshold(state: &TypesState, editable: bool, p: Palette) -> Element<'_, Message> {
-    let input = text_input("1000", &state.threshold_input)
-        .on_input_maybe(editable.then_some(Message::Threshold))
+    let mut block = column![
+        text("Throughput thresholds (Mbps)").size(13).color(p.text),
+        text(format!(
+            "High network throughput is recorded when an app's speed exceeds the threshold of an \
+             enabled direction. Defaults {DEFAULT_COMBINED_THROUGHPUT_MBPS} combined and \
+             {DEFAULT_THROUGHPUT_MBPS} each way, from {MIN_THROUGHPUT_MBPS} to \
+             {MAX_THROUGHPUT_MBPS}. Needs full network monitoring, which requires the \
+             Arcane Uplink service or elevated access."
+        ))
+        .size(12)
+        .color(p.text_secondary),
+    ]
+    .spacing(6);
+    for direction in DIRECTIONS {
+        block = block.push(direction_row(state, direction, editable, p));
+    }
+    Panel::new(block).view(p)
+}
+
+fn direction_row(
+    state: &TypesState,
+    direction: ThroughputDirection,
+    editable: bool,
+    p: Palette,
+) -> Element<'_, Message> {
+    let input_state = &state.thresholds[direction_slot(direction)];
+    let enabled = state.draft.watch(direction).enabled;
+    let switch = toggler(enabled)
+        .size(18)
+        .on_toggle_maybe(editable.then_some(move |on| Message::ThresholdEnabled(direction, on)))
+        .style(p.toggler());
+    let input = text_input("1000", &input_state.text)
+        .on_input_maybe(editable.then_some(move |text| Message::Threshold(direction, text)))
         .size(13)
         .padding([6, 10])
         .width(120)
@@ -218,25 +252,25 @@ fn throughput_threshold(state: &TypesState, editable: bool, p: Palette) -> Eleme
         .padding([5, 10])
         .style(p.button(ButtonKind::Ghost))
         .on_press_maybe(
-            (editable && !state.draft.threshold_is_default()).then_some(Message::ResetThreshold),
+            (editable && !state.draft.direction_is_default(direction))
+                .then_some(Message::ResetThreshold(direction)),
         );
-    let mut block = column![
-        text("Throughput threshold (Mbps)").size(13).color(p.text),
-        text(format!(
-            "High network throughput is recorded when an app's upload and download together \
-             exceed this speed. Default {DEFAULT_COMBINED_THROUGHPUT_MBPS}, from {MIN_THROUGHPUT_MBPS} \
-             to {MAX_THROUGHPUT_MBPS}. Needs full network monitoring, which requires the \
-             Arcane Uplink service or elevated access."
-        ))
-        .size(12)
-        .color(p.text_secondary),
-        row![input, reset].spacing(6).align_y(Alignment::Center),
+    let mut line = column![row![
+        switch,
+        text(direction_label(direction))
+            .size(13)
+            .color(p.text)
+            .width(90),
+        input,
+        reset,
     ]
-    .spacing(6);
-    if let Some(error) = &state.threshold_error {
-        block = block.push(text(error).size(12).color(p.danger));
+    .spacing(10)
+    .align_y(Alignment::Center)]
+    .spacing(4);
+    if let Some(error) = &input_state.error {
+        line = line.push(text(error).size(12).color(p.danger));
     }
-    Panel::new(block).view(p)
+    line.into()
 }
 
 fn system_files(state: &TypesState, editable: bool, p: Palette) -> Element<'_, Message> {
