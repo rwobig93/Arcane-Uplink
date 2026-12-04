@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use uplink_host::ipc::{HostHandle, RouteMode};
+use uplink_proto::agent::{self, GeoIpView};
 use uplink_proto::events::{
     Command as EventsCommand, EventKind, EventListQuery, EventRecord, ReadCommand as EventsRead,
     Response as EventsResponse, PILLAR as EVENTS_PILLAR,
@@ -101,6 +102,25 @@ impl NetworkClient {
         Ok(FirstSeenHistory { records, recorded })
     }
 
+    /// The GeoIP download setting and the database state right now.
+    pub async fn geoip(self) -> Result<GeoIpView, Failure> {
+        let command = agent::Command::Read(agent::ReadCommand::Geoip);
+        geoip_view(self.pillar.request(command).await?)
+    }
+
+    pub async fn set_geoip_download(self, enabled: bool) -> Result<GeoIpView, Failure> {
+        let command =
+            agent::Command::Configure(agent::ConfigureCommand::SetGeoipDownload { enabled });
+        geoip_view(self.pillar.request(command).await?)
+    }
+
+    /// Starts a database download. The reply says `Updating`; the outcome follows on the
+    /// activity topic as a capabilities change.
+    pub async fn refresh_geoip(self) -> Result<GeoIpView, Failure> {
+        let command = agent::Command::Configure(agent::ConfigureCommand::RefreshGeoip);
+        geoip_view(self.pillar.request(command).await?)
+    }
+
     pub fn unsubscribe(&self, id: u64) {
         self.pillar.unsubscribe(id);
     }
@@ -109,6 +129,22 @@ impl NetworkClient {
     /// (already logged).
     pub fn subscribe(&self, owner: &str, topic: &Topic) -> Option<u64> {
         self.pillar.subscription_id(owner, topic)
+    }
+}
+
+fn geoip_view(response: agent::Response) -> Result<GeoIpView, Failure> {
+    match response {
+        agent::Response::Geoip(view) => Ok(view),
+        other => Err(Failure::unexpected(agent::PILLAR, &other)),
+    }
+}
+
+/// The connected service does not implement the call (an older build), as opposed to failing it.
+pub fn is_unimplemented(failure: &Failure) -> bool {
+    match failure {
+        Failure::Rejected { code, .. } => code == "Unimplemented",
+        Failure::Unsupported { .. } => true,
+        _ => false,
     }
 }
 
@@ -138,6 +174,19 @@ mod tests {
             decode_reply::<Response>(PILLAR, Ok(PillarReply::Degraded { reason: "x".into() })),
             Err(Failure::NotConnected)
         );
+    }
+
+    #[test]
+    fn geoip_replies_decode_and_old_services_are_recognised() {
+        let view = GeoIpView::default();
+        assert_eq!(geoip_view(agent::Response::Geoip(view.clone())), Ok(view));
+        assert_eq!(
+            geoip_view(agent::Response::Ack),
+            Err(Failure::UnexpectedReply)
+        );
+        assert!(is_unimplemented(&Failure::rejected("Unimplemented", "x")));
+        assert!(!is_unimplemented(&Failure::rejected("BadRequest", "x")));
+        assert!(!is_unimplemented(&Failure::NotConnected));
     }
 
     #[test]

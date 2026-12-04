@@ -3,10 +3,11 @@
 use std::fmt;
 use std::time::Duration;
 
-use iced::widget::{column, container, row, scrollable, space, text};
+use iced::widget::{column, container, row, scrollable, space, text, toggler};
 use iced::{Alignment, Element, Length};
 use uplink_proto::network::{AppRef, FlowStat};
 
+use super::geoip::Hint;
 use super::history::Status;
 use super::home::HomeLocationPrompt;
 use super::lib::live_activity::stale_label;
@@ -127,11 +128,12 @@ fn live_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
 }
 
 fn hosts_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
-    let mut tab = column![
-        SearchField::new("Filter by host", &state.filter, Message::Filter).view(p),
-        state.hosts.view(p)
-    ]
-    .spacing(12);
+    let mut tab = column![].spacing(12);
+    if let Some(hint) = state.geoip.hint(state.geoip_status()) {
+        tab = tab.push(geoip_hint(hint, p));
+    }
+    tab = tab.push(SearchField::new("Filter by host", &state.filter, Message::Filter).view(p));
+    tab = tab.push(state.hosts.view(p));
     if let Some(selected) = state.hosts.selected_row() {
         tab = tab.push(detail(
             format!("Apps connected to {}", selected.host),
@@ -141,6 +143,34 @@ fn hosts_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
         ));
     }
     tab.into()
+}
+
+fn geoip_hint<'a>(hint: Hint, p: Palette) -> Element<'a, Message> {
+    let text_block = column![
+        text(hint.headline).size(14).color(p.text),
+        text(hint.detail).size(12).color(p.text_secondary),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+    let mut line = row![text_block].spacing(16).align_y(Alignment::Center);
+    if let Some(controls) = hint.controls {
+        let toggle = controls.toggle;
+        line = line.push(
+            toggler(controls.automatic)
+                .label("Automatic download")
+                .size(18)
+                .text_size(13)
+                .on_toggle(toggle)
+                .style(p.toggler()),
+        );
+        line = line.push(
+            focus_button(p, text(controls.refresh_label).size(12))
+                .padding([4, 12])
+                .style(p.button(ButtonKind::Primary))
+                .on_press_maybe(controls.refresh),
+        );
+    }
+    Panel::new(line).width(Length::Fill).view(p)
 }
 
 fn detail<'a>(

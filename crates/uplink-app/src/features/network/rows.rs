@@ -9,8 +9,10 @@ use std::collections::HashMap;
 
 use iced::widget::{container, text};
 use iced::Element;
+use uplink_core::net_guard::classify;
 use uplink_proto::network::{AppTraffic, FlowStat};
 
+use super::geoip::{NO_DATABASE, NO_DATABASE_TOOLTIP};
 use super::lib::aggregate_by_host::HostAggregate;
 use super::lib::degraded_labels::NetworkDataAvailability;
 use super::lib::encrypted_dns::{host_label, host_source_label};
@@ -56,8 +58,6 @@ num_cell!(host_apps, HostRow, apps);
 num_cell!(host_connections, HostRow, connections);
 
 str_cell!(endpoint_ip, EndpointRow, ip);
-str_cell!(endpoint_asn, EndpointRow, asn);
-str_cell!(endpoint_country, EndpointRow, country);
 num_cell!(endpoint_port, EndpointRow, port);
 str_cell!(endpoint_protocol, EndpointRow, protocol);
 str_cell!(endpoint_up, EndpointRow, up);
@@ -72,6 +72,31 @@ fn host_name(row: &HostRow) -> Element<'_, Message> {
 
 fn endpoint_host(row: &EndpointRow) -> Element<'_, Message> {
     host_cell(&row.host, row.encrypted_dns, Some(row.host_source))
+}
+
+fn endpoint_asn(row: &EndpointRow) -> Element<'_, Message> {
+    enrichment_cell(&row.asn, row.no_database)
+}
+
+fn endpoint_country(row: &EndpointRow) -> Element<'_, Message> {
+    enrichment_cell(&row.country, row.no_database)
+}
+
+/// An ASN or country value; the "no database" marker explains itself on hover.
+fn enrichment_cell(value: &str, no_database: bool) -> Element<'_, Message> {
+    if !no_database {
+        return cell(value);
+    }
+    iced::widget::tooltip(
+        cell(value),
+        container(text(NO_DATABASE_TOOLTIP).size(12))
+            .max_width(300)
+            .padding([4, 8])
+            .style(container::rounded_box),
+        iced::widget::tooltip::Position::Bottom,
+    )
+    .snap_within_viewport(true)
+    .into()
 }
 
 fn compare_text(a: &str, b: &str) -> Ordering {
@@ -292,6 +317,9 @@ pub struct EndpointRow {
     pub encrypted_dns: bool,
     pub asn: String,
     pub country: String,
+    /// ASN and country are blank because the GeoIP database is missing, not because the
+    /// address has no entry.
+    pub no_database: bool,
     pub port: u16,
     pub protocol: &'static str,
     pub up: String,
@@ -310,31 +338,37 @@ impl EndpointRow {
         flows: impl IntoIterator<Item = &'a FlowStat>,
         availability: &NetworkDataAvailability,
         unit: NetworkRateUnit,
+        geoip_missing: bool,
     ) -> Vec<Self> {
         flows
             .into_iter()
             .map(|flow| {
                 let label = host_label(&flow.remote);
                 let idle = flow_idle_secs(flow);
+                let asn = flow.remote.asn.as_ref().map(|asn| match &asn.org {
+                    Some(org) => format!("AS{} ({org})", asn.number),
+                    None => format!("AS{}", asn.number),
+                });
+                let country = flow
+                    .remote
+                    .geo
+                    .as_ref()
+                    .and_then(|geo| geo.country_code.clone());
+                // Private and reserved addresses have no entry in any database, so only
+                // routable ones get the marker.
+                let no_database = geoip_missing
+                    && (asn.is_none() || country.is_none())
+                    && classify(flow.remote.ip).is_global();
+                let blank = if no_database { NO_DATABASE } else { UNKNOWN };
                 Self {
                     id: flow_row_id(flow),
                     ip: flow.remote.ip.to_string(),
                     host: label.text,
                     host_source: host_source_label(flow.remote.host_source),
                     encrypted_dns: label.encrypted,
-                    asn: flow.remote.asn.as_ref().map_or_else(
-                        || UNKNOWN.to_owned(),
-                        |asn| match &asn.org {
-                            Some(org) => format!("AS{} ({org})", asn.number),
-                            None => format!("AS{}", asn.number),
-                        },
-                    ),
-                    country: flow
-                        .remote
-                        .geo
-                        .as_ref()
-                        .and_then(|geo| geo.country_code.clone())
-                        .unwrap_or_else(|| UNKNOWN.to_owned()),
+                    asn: asn.unwrap_or_else(|| blank.to_owned()),
+                    country: country.unwrap_or_else(|| blank.to_owned()),
+                    no_database,
                     port: flow.remote.port,
                     protocol: flow.transport.label(),
                     up: format_rate_or_idle(flow.tx_bps, idle, availability, unit),
@@ -366,7 +400,7 @@ impl EndpointRow {
 
 #[cfg(test)]
 mod tests {
-    use uplink_proto::network::{CollectionMode, NetworkCapabilities};
+    use uplink_proto::network::{CollectionMode, HostSource, NetworkCapabilities, RemoteEndpoint};
 
     use super::super::lib::aggregate_by_host::{aggregate_flows_by_host, tests::flow};
     use super::*;
@@ -482,11 +516,45 @@ mod tests {
     #[test]
     fn endpoint_rows_label_enrichment_and_encryption() {
         let f = flow();
-        let rows = EndpointRow::build([&f], &availability(true), NetworkRateUnit::Bits);
+        let rows = EndpointRow::build([&f], &availability(true), NetworkRateUnit::Bits, false);
         assert_eq!(rows[0].asn, "unknown");
         assert_eq!(rows[0].country, "unknown");
         assert_eq!(rows[0].protocol, "tcp");
         assert_eq!(rows[0].host_source, "from DNS");
         assert!(!rows[0].encrypted_dns);
+        assert!(!rows[0].no_database);
+    }
+
+    fn remote(ip: &str) -> FlowStat {
+        let mut f = flow();
+        f.remote = RemoteEndpoint::new(ip.parse().unwrap(), 443, None, HostSource::None);
+        f
+    }
+
+    #[test]
+    fn a_public_address_without_a_database_is_marked() {
+        let f = remote("8.8.8.8");
+        let rows = EndpointRow::build([&f], &availability(true), NetworkRateUnit::Bits, true);
+        assert_eq!(rows[0].asn, "no database");
+        assert_eq!(rows[0].country, "no database");
+        assert!(rows[0].no_database);
+    }
+
+    #[test]
+    fn private_addresses_never_get_the_marker() {
+        for ip in ["192.168.1.5", "10.0.0.1", "127.0.0.1", "fe80::1", "fd00::1"] {
+            let f = remote(ip);
+            let rows = EndpointRow::build([&f], &availability(true), NetworkRateUnit::Bits, true);
+            assert_eq!(rows[0].asn, "unknown", "{ip}");
+            assert!(!rows[0].no_database, "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_lookup_miss_with_a_database_stays_unknown() {
+        let f = remote("8.8.8.8");
+        let rows = EndpointRow::build([&f], &availability(true), NetworkRateUnit::Bits, false);
+        assert_eq!(rows[0].asn, "unknown");
+        assert_eq!(rows[0].country, "unknown");
     }
 }

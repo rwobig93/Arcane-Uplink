@@ -2,6 +2,7 @@
 //! map and the "new app first seen" feed.
 
 mod client;
+mod geoip;
 mod grid;
 mod history;
 mod home;
@@ -18,13 +19,15 @@ use iced::event::Status;
 use iced::futures::stream::{self, Stream};
 use iced::futures::StreamExt;
 use iced::{Element, Event, Subscription, Task};
+use uplink_proto::agent::GeoIpView;
 use uplink_proto::network::{
-    AppRef, Event as NetworkEvent, NetworkCapabilities, Topic, TrafficHistory,
+    AppRef, Event as NetworkEvent, GeoIpStatus, NetworkCapabilities, Topic, TrafficHistory,
 };
 use uplink_proto::query::TimeRange;
 
 pub use self::client::LIVE_INTERVAL_MS;
 use self::client::{stream_source, Failure, FirstSeenHistory, NetworkClient, StreamMessage};
+use self::geoip::{database_missing, GeoIp};
 use self::grid::Grid;
 use self::history::History;
 use self::home::HomeLocationPrompt;
@@ -72,6 +75,7 @@ pub struct State {
     history: History,
     new_apps: NewAppFeed,
     home: HomeLocationPrompt,
+    geoip: GeoIp,
     map: map::State,
     /// Filter query of the Remote servers and New apps tabs; cleared when the tab changes.
     filter: String,
@@ -115,6 +119,11 @@ pub enum Message {
     HomeSubmit,
     Map(map::Message),
     NewAppsLoaded(Result<FirstSeenHistory, Failure>),
+    GeoipLoaded(Result<GeoIpView, Failure>),
+    /// Switches unattended GeoIP downloads on or off.
+    GeoipDownload(bool),
+    GeoipRefresh,
+    GeoipSettled(Result<GeoIpView, Failure>),
 }
 
 impl State {
@@ -163,6 +172,7 @@ impl State {
             history: History::default(),
             new_apps: NewAppFeed::default(),
             home: HomeLocationPrompt::default(),
+            geoip: GeoIp::default(),
             map: map::State::new(),
             filter: String::new(),
         }
@@ -195,7 +205,12 @@ impl State {
                 } else {
                     Task::none()
                 };
-                Task::batch([self.load_history_if_needed(ctx), new_apps, apps])
+                let geoip = if index == HOSTS_TAB && self.geoip.needs_load() {
+                    Task::perform(self.client.clone().geoip(), Message::GeoipLoaded)
+                } else {
+                    Task::none()
+                };
+                Task::batch([self.load_history_if_needed(ctx), new_apps, apps, geoip])
             }
             Message::Filter(query) => {
                 self.filter = query;
@@ -284,6 +299,34 @@ impl State {
                 }
                 Task::none()
             }
+            Message::GeoipLoaded(result) => {
+                self.geoip.loaded(result);
+                self.rebuild(ctx);
+                Task::none()
+            }
+            Message::GeoipDownload(enabled) => {
+                self.geoip.begin();
+                Task::perform(
+                    self.client.clone().set_geoip_download(enabled),
+                    Message::GeoipSettled,
+                )
+            }
+            Message::GeoipRefresh => {
+                self.geoip.begin();
+                Task::perform(self.client.clone().refresh_geoip(), Message::GeoipSettled)
+            }
+            Message::GeoipSettled(result) => {
+                if let Some(failure) = self.geoip.settled(result) {
+                    ctx.toast_failure("GeoIP database", &failure);
+                } else if let Some(status) = self.geoip.reported_status() {
+                    // The refresh reply says Updating before the capabilities stream does.
+                    if let Some(capabilities) = &mut self.capabilities {
+                        capabilities.geoip = status.clone();
+                    }
+                }
+                self.rebuild(ctx);
+                Task::none()
+            }
         }
     }
 
@@ -336,6 +379,14 @@ impl State {
             self.client.clone().first_seen_history(HISTORY_LIMIT),
             Message::NewAppsLoaded,
         )
+    }
+
+    /// The live capabilities' GeoIP state, else what the last agent reply said.
+    fn geoip_status(&self) -> Option<&GeoIpStatus> {
+        self.capabilities
+            .as_ref()
+            .map(|capabilities| &capabilities.geoip)
+            .or_else(|| self.geoip.reported_status())
     }
 
     fn availability(&self) -> NetworkDataAvailability {
@@ -459,6 +510,7 @@ impl State {
     fn rebuild_details(&mut self, ctx: &AppCtx) {
         let unit = ctx.ui.network_rate_unit;
         let availability = self.availability();
+        let geoip_missing = database_missing(self.geoip_status());
         let flows = self
             .feed
             .view()
@@ -471,6 +523,7 @@ impl State {
                 .filter(|flow| app == Some(flow.app.app_identity_id.as_str())),
             &availability,
             unit,
+            geoip_missing,
         ));
         let host = self.hosts.selected_key();
         self.host_detail.set_rows(EndpointRow::build(
@@ -479,6 +532,7 @@ impl State {
                 .filter(|flow| host.is_some_and(|host| flow.remote.ip.to_string() == host)),
             &availability,
             unit,
+            geoip_missing,
         ));
     }
 
@@ -535,5 +589,19 @@ mod tests {
         assert_eq!(state.filter, "example");
         let _ = state.update(Message::Tab(HOSTS_TAB), &mut ctx);
         assert!(state.filter.is_empty());
+    }
+
+    #[test]
+    fn an_old_service_reply_hides_the_controls_without_a_toast() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        let unimplemented = Failure::Rejected {
+            code: "Unimplemented".into(),
+            message: String::new(),
+        };
+        let _ = state.update(Message::GeoipSettled(Err(unimplemented)), &mut ctx);
+        let hint = state.geoip.hint(Some(&GeoIpStatus::Missing)).expect("hint");
+        assert!(hint.controls.is_none());
     }
 }
