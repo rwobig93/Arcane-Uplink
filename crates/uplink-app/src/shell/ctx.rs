@@ -142,6 +142,11 @@ impl AppCtx {
         }
     }
 
+    /// Persists UI state under `key`; a value equal to `default` removes the key.
+    pub fn set_ui_state<T: serde::Serialize>(&mut self, key: &str, value: T, default: T) {
+        self.update_config(|c| c.set_ui_state_or(key, value, default));
+    }
+
     /// Asks the shell to show `route`.
     pub fn navigate(&mut self, route: Route) {
         self.pending_route = Some(route);

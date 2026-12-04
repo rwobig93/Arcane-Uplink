@@ -1,0 +1,44 @@
+//! Typed access to the free-form `ui_state` map persisted in `ui.json`.
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+use super::model::UiConfig;
+
+/// Dotted keys for persisted UI state; keep every key here so features do not collide.
+pub mod keys {
+    /// Whether the per-core CPU section on the live resources view is expanded.
+    pub const RESOURCES_LIVE_CORES_OPEN: &str = "resources.live.cores_open";
+}
+
+impl UiConfig {
+    /// Stored value for `key`, or `None` when absent or not deserializable as `T`.
+    pub fn ui_state<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        serde_json::from_value(self.ui_state.get(key)?.clone()).ok()
+    }
+
+    pub fn ui_state_or<T: DeserializeOwned>(&self, key: &str, default: T) -> T {
+        self.ui_state(key).unwrap_or(default)
+    }
+
+    pub fn ui_state_bool(&self, key: &str, default: bool) -> bool {
+        self.ui_state_or(key, default)
+    }
+
+    /// Stores `value`; a value equal to `default` removes the key so the file stays minimal.
+    pub fn set_ui_state_or<T: Serialize>(&mut self, key: &str, value: T, default: T) {
+        let (Ok(value), Ok(default)) = (serde_json::to_value(value), serde_json::to_value(default))
+        else {
+            return;
+        };
+        if value == default {
+            self.ui_state.remove(key);
+        } else {
+            self.ui_state.insert(key.to_owned(), value);
+        }
+    }
+
+    pub fn set_ui_state_bool(&mut self, key: &str, value: bool, default: bool) {
+        self.set_ui_state_or(key, value, default);
+    }
+}

@@ -2,6 +2,9 @@
 
 mod model;
 mod store;
+mod ui_state;
+
+pub use ui_state::keys;
 
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -189,6 +192,63 @@ mod tests {
         assert_eq!(loaded.theme_id, "x");
         assert_eq!(loaded.title_bar, TitleBar::Themed);
         assert!(loaded.system_notifications);
+    }
+
+    #[test]
+    fn ui_state_round_trip() {
+        let dir = scratch("ui-state");
+        let store = ConfigStore::new(dir.join(FILE_NAME));
+        let mut config = UiConfig::default();
+        config.set_ui_state_bool(keys::RESOURCES_LIVE_CORES_OPEN, true, false);
+        config.set_ui_state_or("a.list", vec![1, 2], vec![]);
+        store.save(&config).unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded, config);
+        assert!(loaded.ui_state_bool(keys::RESOURCES_LIVE_CORES_OPEN, false));
+        assert_eq!(loaded.ui_state::<Vec<i32>>("a.list"), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn ui_state_absent_key_returns_default() {
+        let config = UiConfig::default();
+        assert!(config.ui_state_bool("missing", true));
+        assert!(!config.ui_state_bool("missing", false));
+        assert_eq!(config.ui_state::<String>("missing"), None);
+    }
+
+    #[test]
+    fn ui_state_default_value_removes_key() {
+        let mut config = UiConfig::default();
+        config.set_ui_state_bool("k", true, false);
+        assert!(config.ui_state.contains_key("k"));
+        config.set_ui_state_bool("k", false, false);
+        assert!(config.ui_state.is_empty());
+    }
+
+    #[test]
+    fn ui_state_unknown_keys_survive_load() {
+        let dir = scratch("ui-state-unknown");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"ui_state":{"future.key":{"a":1},"b":true}}"#).unwrap();
+        let store = ConfigStore::new(path);
+        let loaded = store.load();
+        assert!(loaded.ui_state_bool("b", false));
+        store.save(&loaded).unwrap();
+        assert_eq!(
+            store.load().ui_state.get("future.key"),
+            loaded.ui_state.get("future.key")
+        );
+        assert!(store.load().ui_state.contains_key("future.key"));
+    }
+
+    #[test]
+    fn config_without_ui_state_loads() {
+        let dir = scratch("ui-state-old");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"theme_id":"x"}"#).unwrap();
+        let loaded = ConfigStore::new(path).load();
+        assert_eq!(loaded.theme_id, "x");
+        assert!(loaded.ui_state.is_empty());
     }
 
     #[test]

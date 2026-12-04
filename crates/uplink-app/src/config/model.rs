@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 pub const CONFIG_VERSION: u32 = 1;
@@ -85,6 +87,8 @@ pub struct UiConfig {
     pub system_notifications: bool,
     /// Linux: run the app through XWayland so widget window levels work. Needs a restart.
     pub use_xwayland: bool,
+    /// Feature-owned UI state such as expanded sections, keyed by dotted names in `config::keys`.
+    pub ui_state: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for UiConfig {
@@ -105,6 +109,7 @@ impl Default for UiConfig {
             home_banner_ignored: false,
             system_notifications: true,
             use_xwayland: false,
+            ui_state: BTreeMap::new(),
         }
     }
 }
