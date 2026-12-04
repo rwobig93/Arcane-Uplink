@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 use iced::widget::{column, container, row, scrollable, space, text, toggler};
 use iced::{keyboard, theme, Alignment, Element, Font, Length, Subscription, Task, Theme};
 
+use uplink_app::features::network::lib::geolocation::parse_pair;
 use uplink_app::kit::badge::{Badge, Tone};
 use uplink_app::kit::collapsible::{Collapsible, UiStateToggle};
 use uplink_app::kit::combobox::{Combobox, ComboboxMessage, ComboboxState};
 use uplink_app::kit::context_menu::{ContextMenu, MenuItem, MenuKey, MenuMessage};
+use uplink_app::kit::coordinate_field::{self, CoordinateInput};
 use uplink_app::kit::disclosure::Disclosure;
 use uplink_app::kit::empty_state::EmptyState;
 use uplink_app::kit::focus_button::focus_button;
@@ -57,6 +59,9 @@ enum Message {
     ToggleDisclosure,
     Collapsible(UiStateToggle),
     Switch(bool),
+    CoordsChanged(String),
+    CoordsSubmit,
+    CoordsHelp(bool),
     OpenModal(bool),
     CloseModal,
     Toast(Tone),
@@ -76,6 +81,7 @@ struct Gallery {
     disclosure_open: bool,
     collapsible_open: bool,
     collapsible_switch: bool,
+    coords: CoordinateInput,
     modal: Option<bool>,
     menu: ContextMenu<&'static str>,
     menu_hovered: Option<usize>,
@@ -115,6 +121,7 @@ impl Gallery {
             disclosure_open: false,
             collapsible_open: true,
             collapsible_switch: true,
+            coords: CoordinateInput::default(),
             modal: None,
             menu: sample_menu(),
             menu_hovered: None,
@@ -171,6 +178,7 @@ impl Gallery {
             Message::Tab(index) => self.tabs.select(index, &self.clock),
             Message::Key(key) => {
                 if modal::is_escape(&key) {
+                    self.coords.close_help();
                     if let Some(dismissible) = self.modal {
                         if modal::allows_dismiss(dismissible, DismissSource::Escape) {
                             self.modal = None;
@@ -193,6 +201,12 @@ impl Gallery {
             Message::ToggleDisclosure => self.disclosure_open = !self.disclosure_open,
             Message::Collapsible(toggle) => self.collapsible_open = toggle.open,
             Message::Switch(on) => self.collapsible_switch = on,
+            Message::CoordsChanged(value) => self.coords.set_text(value),
+            Message::CoordsSubmit => {
+                let error = parse_pair(&self.coords.text).err();
+                self.coords.set_error(error);
+            }
+            Message::CoordsHelp(open) => self.coords.help_open = open,
             Message::OpenModal(dismissible) => self.modal = Some(dismissible),
             Message::CloseModal => self.modal = None,
             Message::Toast(tone) => {
@@ -438,6 +452,17 @@ impl Gallery {
             section(
                 p,
                 intensity,
+                "Coordinate field",
+                self.coords.view(
+                    p,
+                    Message::CoordsChanged,
+                    Message::CoordsSubmit,
+                    Message::CoordsHelp(true),
+                )
+            ),
+            section(
+                p,
+                intensity,
                 "Skeleton",
                 column![
                     Skeleton::text(3).view(p, clock),
@@ -489,6 +514,9 @@ impl Gallery {
                 Some(Message::CloseModal),
             ))
             .view(p),
+            None if self.coords.help_open => {
+                coordinate_field::help_modal(base, p, Message::CoordsHelp(false))
+            }
             None => base,
         };
 

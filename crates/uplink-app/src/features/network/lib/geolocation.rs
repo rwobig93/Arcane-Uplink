@@ -333,9 +333,54 @@ pub fn parse_coordinates(lat_text: &str, lon_text: &str) -> CoordinateParse {
     }
 }
 
+const PAIR_REQUIRED: &str = "Enter latitude and longitude separated by a comma";
+
+/// Parses one field holding both axes, such as a pasted `27.4473, -41.8462`. Extra spaces and a
+/// leading or trailing comma are tolerated; the error is a single message ready to display.
+pub fn parse_pair(text: &str) -> Result<HomeLocation, String> {
+    let cleaned = text
+        .trim()
+        .trim_matches(',')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    match parse_coordinates(&cleaned, "") {
+        CoordinateParse::Ok(location) => Ok(location),
+        CoordinateParse::Invalid(errors) => match (errors.lat, errors.lon) {
+            (None, Some(_)) | (Some(_), Some(_)) if cleaned.is_empty() => {
+                Err(PAIR_REQUIRED.to_owned())
+            }
+            (None, Some(_)) if try_split_pair(&cleaned).is_none() => Err(PAIR_REQUIRED.to_owned()),
+            (lat, lon) => Err(lat.into_iter().chain(lon).collect::<Vec<_>>().join(" ")),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_pair_reads_long_decimal_pairs() {
+        let location = parse_pair("27.447333927417166, -41.846271370591765").expect("pair");
+        close(location, 27.447334, -41.846271);
+        close(parse_pair("27.4,-41.8").expect("tight"), 27.4, -41.8);
+        close(parse_pair(" , 27.4 ,   -41.8 ,").expect("commas"), 27.4, -41.8);
+    }
+
+    #[test]
+    fn parse_pair_rejects_out_of_range_and_single_values() {
+        assert!(parse_pair("91, 10").unwrap_err().contains("Latitude"));
+        assert!(parse_pair("10, 181").unwrap_err().contains("Longitude"));
+        assert_eq!(parse_pair("27.4").unwrap_err(), PAIR_REQUIRED);
+        assert_eq!(parse_pair("").unwrap_err(), PAIR_REQUIRED);
+    }
+
+    #[test]
+    fn parse_pair_reads_dms_pairs() {
+        let location = parse_pair("47°36'22.3\"N 122°19'55.6\"W").expect("dms");
+        close(location, 47.6062, -122.3321);
+    }
 
     fn ok(lat: &str, lon: &str) -> HomeLocation {
         match parse_coordinates(lat, lon) {
