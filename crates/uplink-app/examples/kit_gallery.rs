@@ -8,6 +8,7 @@ use iced::{keyboard, theme, Alignment, Element, Font, Length, Subscription, Task
 
 use uplink_app::features::network::lib::geolocation::parse_pair;
 use uplink_app::kit::badge::{Badge, Tone};
+use uplink_app::kit::checkbox;
 use uplink_app::kit::collapsible::{Collapsible, UiStateToggle};
 use uplink_app::kit::combobox::{Combobox, ComboboxMessage, ComboboxState};
 use uplink_app::kit::context_menu::{ContextMenu, MenuItem, MenuKey, MenuMessage};
@@ -59,6 +60,7 @@ enum Message {
     ToggleDisclosure,
     Collapsible(UiStateToggle),
     Switch(bool),
+    Checked(bool),
     CoordsChanged(String),
     CoordsSubmit,
     CoordsHelp(bool),
@@ -81,6 +83,7 @@ struct Gallery {
     disclosure_open: bool,
     collapsible_open: bool,
     collapsible_switch: bool,
+    checked: bool,
     coords: CoordinateInput,
     modal: Option<bool>,
     menu: ContextMenu<&'static str>,
@@ -121,6 +124,7 @@ impl Gallery {
             disclosure_open: false,
             collapsible_open: true,
             collapsible_switch: true,
+            checked: true,
             coords: CoordinateInput::default(),
             modal: None,
             menu: sample_menu(),
@@ -201,6 +205,7 @@ impl Gallery {
             Message::ToggleDisclosure => self.disclosure_open = !self.disclosure_open,
             Message::Collapsible(toggle) => self.collapsible_open = toggle.open,
             Message::Switch(on) => self.collapsible_switch = on,
+            Message::Checked(on) => self.checked = on,
             Message::CoordsChanged(value) => self.coords.set_text(value),
             Message::CoordsSubmit => {
                 let error = parse_pair(&self.coords.text).err();
@@ -426,6 +431,19 @@ impl Gallery {
             section(p, intensity, "Context menu", context_menu.into()),
             section(p, intensity, "Badge", badges.into()),
             section(p, intensity, "Section and fixed badge", title_section),
+            section(
+                p,
+                intensity,
+                "Checkbox",
+                row![
+                    checkbox::checkbox(&p, self.checked, Message::Checked),
+                    checkbox::labelled(&p, "Unchecked", false, |_| Message::Checked(false)),
+                    checkbox::disabled(&p, true, Some("Disabled checked".into())),
+                    checkbox::disabled(&p, false, Some("Disabled".into())),
+                ]
+                .spacing(20)
+                .into()
+            ),
             section(p, intensity, "Status glyph", glyphs.into()),
             section(p, intensity, "Spinner", spinners.into()),
             stats,
