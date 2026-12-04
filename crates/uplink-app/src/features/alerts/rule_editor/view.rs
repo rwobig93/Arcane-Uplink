@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use iced::widget::{column, container, pick_list, row, scrollable, text};
+use iced::widget::{column, container, pick_list, row, text};
 use iced::{Alignment, Element, Length};
 use uplink_proto::alerts::{ChannelView, Comparison, ExclusionField, RuleKind, Severity};
 use uplink_proto::installs::PackageSourceKind;
@@ -175,11 +175,7 @@ impl RuleEditor {
         if let Some(error) = self.error() {
             body = body.push(error_block(p, error));
         }
-        scrollable(container(body).padding([0, 12]))
-            .id(crate::kit::focus_reveal::MODAL_BODY)
-            .style(p.scrollable())
-            .height(Length::Fixed(400.0))
-            .into()
+        crate::kit::modal::body(p, body)
     }
 
     pub fn footer<'a>(&'a self, p: Palette) -> Element<'a, Message> {

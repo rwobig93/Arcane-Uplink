@@ -16,7 +16,7 @@ use crate::copy;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, caption, card, cell, small_button};
-use crate::kit::modal::Modal;
+use crate::kit::modal::{Modal, ModalSize};
 use crate::kit::status_glyph::StatusGlyph;
 use crate::kit::tabs::Tabs;
 use crate::kit::tooltip::Tooltip;
@@ -75,7 +75,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
         .title(title)
         .footer(editor.footer(p))
         .dismissible(!editor.is_saving())
-        .max_width(700.0)
+        .size(ModalSize::Standard)
         .view(p);
     }
     if let Some(form) = &state.channel_form {
@@ -92,7 +92,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
         .title(title)
         .footer(form.footer(p))
         .dismissible(!form.is_saving())
-        .max_width(640.0)
+        .size(ModalSize::Standard)
         .view(p);
     }
     page

@@ -1,6 +1,6 @@
 //! The event detail dialog: everything the service captured about one event.
 
-use iced::widget::{column, container, row, scrollable, space, text};
+use iced::widget::{column, row, space, text};
 use iced::{Alignment, Element, Length};
 use time::UtcOffset;
 use uplink_proto::events::EventRecord;
@@ -13,7 +13,7 @@ use crate::copy::{event_kind_label, CriticalityLabels};
 use crate::format::time::{format_absolute, format_absolute_at};
 use crate::kit::badge::Badge;
 use crate::kit::focus_button::focus_button;
-use crate::kit::modal::Modal;
+use crate::kit::modal::{self, Modal, ModalSize};
 use crate::kit::tooltip::Tooltip;
 use crate::shell::routing;
 use crate::theme::{ButtonKind, Palette};
@@ -60,14 +60,9 @@ pub fn view<'a>(
         body = body.push(path_row(path, detail.path_available, p));
     }
 
-    let scrolling = scrollable(container(body).padding([0, 12]).width(Length::Fill))
-        .id(crate::kit::focus_reveal::MODAL_BODY)
-        .style(p.scrollable())
-        .height(Length::Shrink);
-
-    Modal::new(base, scrolling, Message::CloseDetail)
+    Modal::new(base, modal::body(p, body), Message::CloseDetail)
         .title(record.title.clone())
-        .max_width(680.0)
+        .size(ModalSize::Standard)
         .footer(footer(record, p))
         .view(p)
 }

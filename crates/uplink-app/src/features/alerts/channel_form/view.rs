@@ -1,7 +1,7 @@
 //! Channel editor rendering.
 
-use iced::widget::{column, container, pick_list, row, scrollable, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::{column, container, pick_list, row, text};
+use iced::{Alignment, Element};
 use uplink_proto::alerts::{ChannelKind, SmtpTls};
 
 use super::super::channel_kinds::{ChannelKindTag, SMTP_TLS_OPTIONS};
@@ -162,11 +162,7 @@ impl ChannelForm {
         if let Some(error) = self.error() {
             body = body.push(error_block(p, error));
         }
-        scrollable(container(body).padding([0, 12]))
-            .id(crate::kit::focus_reveal::MODAL_BODY)
-            .style(p.scrollable())
-            .height(Length::Fixed(370.0))
-            .into()
+        crate::kit::modal::body(p, body)
     }
 
     fn kind_picker<'a>(
