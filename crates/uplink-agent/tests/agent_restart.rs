@@ -21,6 +21,10 @@ impl AgentProcess {
             .arg("console")
             .arg("--endpoint")
             .arg(endpoint.as_os_str())
+            // Keeps the test off the per-user default store, which a dev
+            // agent may hold or have left unreadable.
+            .arg("--data-dir")
+            .arg(log_dir.join("data"))
             .arg("--log-dir")
             .arg(log_dir)
             .arg("--log-level")
