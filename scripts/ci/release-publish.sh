@@ -5,7 +5,9 @@
 # release:create needs:
 #   <out>/assets-links.json  glab --assets-links (direct_asset_path /<file>)
 #   <out>/notes.md           release notes
-# Fails before uploading anything if any expected file is missing.
+# Fails before uploading anything if any expected file is missing. When the tag
+# already exists (a retry), uploads are skipped if the registry packages match
+# dist byte for byte, and the job fails otherwise.
 #
 # Usage: scripts/ci/release-publish.sh <dist-dir> <out-dir>
 set -euo pipefail
@@ -41,10 +43,30 @@ set +e
 git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null
 remote_status=$?
 set -e
-[[ "$remote_status" -eq 2 ]] || ci_die "tag v$version already exists on origin (or ls-remote failed, exit $remote_status) - not publishing"
+tag_exists=0
+case "$remote_status" in
+	0) tag_exists=1 ;;
+	2) ;;
+	*) ci_die "git ls-remote for tag v$version failed (exit $remote_status) - not publishing" ;;
+esac
 
 package_url="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$RELEASE_PACKAGE_NAME/$version"
 mkdir -p "$out"
+
+# A tag from an earlier run of this release is only acceptable when every
+# package already uploaded is byte-identical to dist; anything else is a
+# different build under the same version.
+if [[ "$tag_exists" -eq 1 ]]; then
+	for file in "${files[@]}"; do
+		remote_sum="$(curl --fail --silent --show-error \
+			--header "JOB-TOKEN: $CI_JOB_TOKEN" "$package_url/$file" | sha256sum | cut -d' ' -f1)" ||
+			ci_die "tag v$version already exists and $file could not be fetched from $package_url - not publishing"
+		local_sum="$(sha256sum "$dist/$file" | cut -d' ' -f1)"
+		[[ "$remote_sum" == "$local_sum" ]] ||
+			ci_die "tag v$version already exists and $file differs from the uploaded package - not publishing"
+	done
+	ci_log "tag v$version already exists and all ${#files[@]} uploaded files match dist - skipping uploads"
+fi
 # Notes before any upload: they read the rpm key fingerprint, so a missing or
 # malformed one stops the release with nothing uploaded.
 bash scripts/ci/release-notes.sh "$out/notes.md" "$dist" || ci_die "composing the release notes failed"
@@ -53,11 +75,13 @@ links="$out/assets-links.json"
 printf '[' >"$links"
 separator=""
 for file in "${files[@]}"; do
-	ci_log "uploading $file"
-	curl --fail-with-body --silent --show-error \
-		--header "JOB-TOKEN: $CI_JOB_TOKEN" \
-		--upload-file "$dist/$file" \
-		"$package_url/$file" >/dev/null || ci_die "upload of $file to $package_url failed"
+	if [[ "$tag_exists" -eq 0 ]]; then
+		ci_log "uploading $file"
+		curl --fail-with-body --silent --show-error \
+			--header "JOB-TOKEN: $CI_JOB_TOKEN" \
+			--upload-file "$dist/$file" \
+			"$package_url/$file" >/dev/null || ci_die "upload of $file to $package_url failed"
+	fi
 	case "$file" in
 		*.sha256 | *.sig | *.asc | *.txt | latest.json) link_type="other" ;;
 		*) link_type="package" ;;

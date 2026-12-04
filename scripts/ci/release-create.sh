@@ -37,6 +37,19 @@ done
 tag="v$RELEASE_VERSION"
 glab --version >&2
 
+# Retry safety: an existing release is accepted only when its asset links are
+# exactly the ones this run would create.
+if existing="$(glab release view "$tag" --repo "$CI_PROJECT_URL" --output json \
+	--jq '.assets.links[] | .name + " " + .url' 2>/dev/null)"; then
+	expected="$(grep -o '"name":"[^"]*","url":"[^"]*"' "$dir/assets-links.json" |
+		sed 's/^"name":"\([^"]*\)","url":"\([^"]*\)"$/\1 \2/' | sort)"
+	[ -n "$expected" ] || die "no asset links parsed from $dir/assets-links.json"
+	actual="$(printf '%s\n' "$existing" | sort)"
+	[ "$expected" = "$actual" ] || die "release $tag already exists with different asset links"
+	printf '== release %s already exists with matching asset links; nothing to do\n' "$tag" >&2
+	exit 0
+fi
+
 glab release create "$tag" \
 	--repo "$CI_PROJECT_URL" \
 	--ref "$CI_COMMIT_SHA" \

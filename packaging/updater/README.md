@@ -238,6 +238,15 @@ The trusted comment printed on success names the file it was made for
    keep the existing runner for MR jobs. The same applies to `general` if
    it is ever made privileged again
 
+5. **Generic package duplicates (audit)** - Settings -> Packages and
+   registries -> Package registry -> Duplicate packages -> Generic: "Allow
+   duplicates" must be **off** ("do not allow duplicates"). `release:publish`
+   uploads with PUT and, on a retry with the tag already present, compares
+   the uploaded files with `dist` by sha256 and skips the uploads when they
+   match, so a rejected duplicate can never mask a different build.
+   `release:create` exits 0 on a retry when the release exists with the same
+   asset links and fails when they differ
+
 ## How the agent verifies
 
 `crates/uplink-agent/src/updates/verify.rs`'s `UpdateVerifier` decodes
