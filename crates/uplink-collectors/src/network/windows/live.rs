@@ -15,6 +15,16 @@ use super::super::common::{FirstSeenTracker, FlowCounters, FlowKey, LiveFlow};
 use super::hosts::HostResolver;
 use crate::network::throughput_watch::{is_above, WATCH_INDEX};
 
+/// Windows shorter than this are too noisy to turn into a rate: the first
+/// flush drains the startup buffer and timer jitter can shrink a tick.
+const MIN_RATE_WINDOW_MS: u32 = 250;
+
+/// Kernel pseudo-processes (System Idle Process, System) whose traffic is not
+/// attributable to an application.
+fn is_pseudo_process(app: &AppRef) -> bool {
+    matches!(app.pid, Some(0 | 4))
+}
+
 /// Builds a [`LiveView`] from live flows. Byte fields are `None` (never `0`)
 /// when the capabilities say byte counts are unavailable.
 #[derive(Debug, Clone, Copy, Default)]
@@ -190,6 +200,10 @@ impl ActivityDetector {
         if !view.capabilities.byte_counts_available {
             return events;
         }
+        if view.window_ms < MIN_RATE_WINDOW_MS {
+            // Threshold state is left untouched until a full window arrives.
+            return events;
+        }
         let mut still_above = HashSet::new();
         let thresholds = settings
             .bandwidth_thresholds
@@ -198,6 +212,9 @@ impl ActivityDetector {
             .chain(self.watch.as_ref().map(|watch| (WATCH_INDEX, watch)));
         for (index, threshold) in thresholds {
             for app in &view.apps {
+                if is_pseudo_process(&app.app) {
+                    continue;
+                }
                 if threshold
                     .app_identity_id
                     .as_ref()
@@ -304,6 +321,7 @@ mod tests {
             service_attribution_available: false,
             events_lost: 0,
             degraded_reason: None,
+            geoip: Default::default(),
         }
     }
 
@@ -507,6 +525,45 @@ mod tests {
         assert_eq!(crossings(&mut detector, Some(800), 6), down);
         assert!(crossings(&mut detector, Some(950), 7).is_empty());
         assert_eq!(crossings(&mut detector, Some(1_500), 8), up);
+    }
+
+    fn crossings_for(
+        detector: &mut ActivityDetector,
+        pid: u32,
+        total: u64,
+        window_ms: u32,
+        ts: i64,
+    ) -> usize {
+        let view = LiveViewBuilder.build(
+            &[flow(pid, total)],
+            app_for,
+            &HostResolver::default(),
+            &capabilities(),
+            window_ms,
+            ts,
+        );
+        detector
+            .detect(&view, &NetworkSettings::default())
+            .into_iter()
+            .filter(|e| matches!(e, ActivityEvent::BandwidthThresholdCrossed { .. }))
+            .count()
+    }
+
+    #[test]
+    fn short_window_never_fires() {
+        let mut detector = ActivityDetector::new([]);
+        detector.set_watch_threshold(Some(watch(1_000)));
+        assert_eq!(crossings_for(&mut detector, 1, 1_000_000, 5, 1), 0);
+        assert_eq!(crossings_for(&mut detector, 1, 1_500, 1_000, 2), 1);
+    }
+
+    #[test]
+    fn pseudo_processes_never_fire() {
+        let mut detector = ActivityDetector::new([]);
+        detector.set_watch_threshold(Some(watch(1_000)));
+        assert_eq!(crossings_for(&mut detector, 0, 1_000_000, 1_000, 1), 0);
+        assert_eq!(crossings_for(&mut detector, 4, 1_000_000, 1_000, 2), 0);
+        assert_eq!(crossings_for(&mut detector, 1, 1_500, 1_000, 3), 1);
     }
 
     #[test]
