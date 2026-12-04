@@ -457,6 +457,7 @@ mod tests {
         main_shown: true,
         focused: true,
         effects_off: false,
+        smooth_scroll: true,
     };
 
     fn scrolling_state(t0: Instant) -> SparklineState {

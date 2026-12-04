@@ -1,5 +1,7 @@
 //! One summary tile: label, value, detail and an eased gauge, bar or sparkline.
 
+use std::time::Duration;
+
 use iced::widget::text::Wrapping;
 use iced::widget::{column, container, mouse_area, row, space, text};
 use iced::{mouse, Alignment, Element, Length};
@@ -14,7 +16,7 @@ use crate::kit::panel::Panel;
 use crate::kit::skeleton::Skeleton;
 use crate::kit::sparkline::{SparkRange, SparklineState};
 use crate::kit::tooltip::Tooltip;
-use crate::motion::{Animate, MotionClock};
+use crate::motion::{Animate, FramePace, MotionClock};
 use crate::theme::Palette;
 
 /// Outer height shared by every stat tile; fits the gauge tiles plus the panel padding.
@@ -44,7 +46,10 @@ impl Visual {
     }
 
     pub fn spark() -> Self {
-        Self::Spark(SparklineState::new(SPARK_SAMPLES, SparkRange::AutoFromZero))
+        Self::Spark(
+            SparklineState::new(SPARK_SAMPLES, SparkRange::AutoFromZero)
+                .scrolling(Duration::from_millis(1000)),
+        )
     }
 }
 
@@ -130,7 +135,11 @@ impl Tile {
                 body = body.push(bar.view(clock, &p).thickness(6.0));
             }
             Visual::Spark(spark) => {
-                body = body.push(spark.view(clock, content.tone.color(&p)));
+                body = body.push(
+                    spark
+                        .view(clock, content.tone.color(&p))
+                        .paced(Some(FramePace::for_chart())),
+                );
             }
             Visual::Gauge(_) => {}
         }

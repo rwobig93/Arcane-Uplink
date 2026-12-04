@@ -30,6 +30,8 @@ pub struct FramePace {
 static APP_FOCUSED: AtomicBool = AtomicBool::new(true);
 /// Whether the effects tier is Off, which asks for a still interface.
 static EFFECTS_OFF: AtomicBool = AtomicBool::new(false);
+/// The Appearance setting for smooth chart scrolling.
+static SMOOTH_CHART_SCROLL: AtomicBool = AtomicBool::new(true);
 
 /// Records whether any window of the application has focus.
 pub fn set_app_focused(focused: bool) {
@@ -41,12 +43,18 @@ pub fn set_effects_off(off: bool) {
     EFFECTS_OFF.store(off, Ordering::Relaxed);
 }
 
+/// Records the smooth chart scrolling setting.
+pub fn set_smooth_chart_scroll(on: bool) {
+    SMOOTH_CHART_SCROLL.store(on, Ordering::Relaxed);
+}
+
 /// The conditions under which continuous motion that no data change drives may run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScrollGate {
     pub main_shown: bool,
     pub focused: bool,
     pub effects_off: bool,
+    pub smooth_scroll: bool,
 }
 
 impl ScrollGate {
@@ -55,12 +63,16 @@ impl ScrollGate {
             main_shown: main_shown(),
             focused: APP_FOCUSED.load(Ordering::Relaxed),
             effects_off: EFFECTS_OFF.load(Ordering::Relaxed),
+            smooth_scroll: SMOOTH_CHART_SCROLL.load(Ordering::Relaxed),
         }
     }
 
     /// Windows that follow the main window also need it shown and the app focused.
     pub fn allows(self, reduced: bool, follows_main: bool) -> bool {
-        !reduced && !self.effects_off && (!follows_main || (self.main_shown && self.focused))
+        self.smooth_scroll
+            && !reduced
+            && !self.effects_off
+            && (!follows_main || (self.main_shown && self.focused))
     }
 }
 
@@ -165,8 +177,19 @@ mod tests {
             main_shown: true,
             focused: true,
             effects_off: false,
+            smooth_scroll: true,
         };
         assert!(open.allows(false, true));
+        for follows_main in [true, false] {
+            assert!(
+                !ScrollGate {
+                    smooth_scroll: false,
+                    ..open
+                }
+                .allows(false, follows_main),
+                "setting off"
+            );
+        }
         assert!(!open.allows(true, true), "reduced motion");
         assert!(!ScrollGate {
             main_shown: false,

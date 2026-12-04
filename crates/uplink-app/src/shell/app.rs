@@ -349,6 +349,7 @@ impl App {
         crate::motion::set_effects_off(
             self.ctx.ui.effects_tier == crate::config::EffectsTier::Off,
         );
+        crate::motion::set_smooth_chart_scroll(self.ctx.ui.smooth_chart_scroll);
         self.ctx.toasts.tick(&self.ctx.clock);
         task = Task::batch([task, self.drain_requests()]);
         let widget_windows = self

@@ -1,5 +1,7 @@
 //! Overview HUD: one eased gauge with a sparkline underneath per headline metric.
 
+use std::time::Duration;
+
 use iced::widget::{column, text};
 use iced::{Alignment, Element, Length};
 use uplink_proto::resources::{ResourceMetric, ResourceSnapshot, SeriesKey};
@@ -10,7 +12,7 @@ use crate::kit::chart::Tone;
 use crate::kit::gauge::GaugeState;
 use crate::kit::panel::Panel;
 use crate::kit::sparkline::{SparkRange, SparklineState};
-use crate::motion::{Animate, MotionClock};
+use crate::motion::{Animate, FramePace, MotionClock};
 use crate::theme::Palette;
 
 /// Samples a sparkline holds: the buffer window at the 1 s live cadence.
@@ -152,7 +154,8 @@ impl Ring {
                     min: 0.0,
                     max: 100.0,
                 },
-            ),
+            )
+            .scrolling(Duration::from_millis(1000)),
             buffer: SparkBuffer::default(),
             series: None,
             seed_requested: None,
@@ -240,6 +243,7 @@ impl Ring {
             .spark
             .view(clock, self.tone.color(&p))
             .height(36)
+            .paced(Some(FramePace::for_chart()))
             .into();
         let mut body = column![gauge, spark]
             .spacing(4)
