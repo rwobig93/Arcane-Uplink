@@ -1,8 +1,6 @@
 //! Rendering for the appearance tab.
 
-use iced::widget::{
-    button, column, container, row, scrollable, slider, space, text, text_input, Row,
-};
+use iced::widget::{column, container, row, scrollable, slider, space, text, text_input, Row};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
 use super::hsv::Channel;
@@ -14,9 +12,10 @@ use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
 use crate::kit::modal::Modal;
 use crate::kit::panel::Panel;
+use crate::kit::tooltip::Tooltip;
 use crate::platform::renderer::RendererInfo;
 use crate::shell::ctx::ViewCtx;
-use crate::theme::color::{parse_hex, with_alpha};
+use crate::theme::color::parse_hex;
 use crate::theme::{ButtonKind, Palette};
 
 const CARD_WIDTH: f32 = 176.0;
@@ -124,7 +123,14 @@ fn gallery<'a>(state: &'a State, active: &str, p: Palette) -> Element<'a, Messag
         action("Import theme...", Message::Import, ButtonKind::Ghost, p),
     ]
     .align_y(Alignment::Center);
-    let mut body = column![toolbar, Row::with_children(cards).spacing(14).wrap()].spacing(12);
+    let mut body = column![
+        toolbar,
+        Row::with_children(cards).spacing(14).wrap(),
+        text("With reduced motion turned on in Windows, the background stays still.")
+            .size(12)
+            .color(p.text_secondary),
+    ]
+    .spacing(12);
     if let Some(note) = crate::theme::glass::GlassState::restart_note() {
         body = body.push(text(note).size(12).color(p.warning));
     }
@@ -205,56 +211,69 @@ fn card_view<'a>(card: &'a Card, active: bool, p: Palette) -> Element<'a, Messag
         title = title.push(Badge::new("Custom").view(p));
     }
     let body = column![mini_preview(&card.palette), title].spacing(8);
-    let accent = card.palette.accent;
     let select = focus_button(p, body)
         .padding(8)
         .width(Length::Fixed(CARD_WIDTH))
         .on_press(Message::Select(card.id.clone()))
-        .style(move |_: &Theme, status| button::Style {
-            background: Some(Background::Color(with_alpha(
-                p.accent,
-                if status == button::Status::Hovered {
-                    0.12
-                } else {
-                    0.04
-                },
-            ))),
-            text_color: p.text,
-            border: Border {
-                color: if active {
-                    accent
-                } else {
-                    with_alpha(p.border, 0.6)
-                },
-                width: if active { 2.0 } else { 1.0 },
-                radius: 10.0.into(),
-            },
-            ..Default::default()
-        });
-    let mut actions = row![
-        action(
-            "Duplicate",
-            Message::Duplicate(card.id.clone()),
-            ButtonKind::Ghost,
-            p
-        ),
-        action(
-            "Export",
-            Message::ExportResolved(card.id.clone()),
-            ButtonKind::Ghost,
-            p
-        ),
-    ]
-    .spacing(6);
-    if card.custom {
-        actions = actions.push(action(
-            "Edit",
-            Message::Edit(card.id.clone()),
-            ButtonKind::Ghost,
-            p,
-        ));
-    }
+        .style(p.row_button(active));
+    let actions: Vec<Element<'a, Message>> = tile_actions(card.custom)
+        .into_iter()
+        .map(|a| icon_action(a, card.id.clone(), p))
+        .collect();
+    let actions = Row::with_children(actions)
+        .spacing(6)
+        .width(Length::Fixed(CARD_WIDTH));
     column![select, actions].spacing(6).into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TileAction {
+    Duplicate,
+    Export,
+    Edit,
+}
+
+impl TileAction {
+    fn icon(self) -> Icon {
+        match self {
+            Self::Duplicate => Icon::Copy,
+            Self::Export => Icon::Download,
+            Self::Edit => Icon::Pencil,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Duplicate => "Duplicate",
+            Self::Export => "Export",
+            Self::Edit => "Edit",
+        }
+    }
+
+    fn message(self, id: String) -> Message {
+        match self {
+            Self::Duplicate => Message::Duplicate(id),
+            Self::Export => Message::ExportResolved(id),
+            Self::Edit => Message::Edit(id),
+        }
+    }
+}
+
+/// Actions shown under a theme tile; built-in themes cannot be edited in place.
+fn tile_actions(custom: bool) -> Vec<TileAction> {
+    let mut actions = vec![TileAction::Duplicate, TileAction::Export];
+    if custom {
+        actions.push(TileAction::Edit);
+    }
+    actions
+}
+
+fn icon_action<'a>(action: TileAction, id: String, p: Palette) -> Element<'a, Message> {
+    let button = focus_button(p, action.icon().view(13.0, p.text))
+        .padding([4, 10])
+        .on_press(action.message(id))
+        .style(p.button(ButtonKind::Ghost));
+    Tooltip::new(button, action.label()).view(p)
 }
 
 fn choices<'a, T: Copy + PartialEq + 'a>(
@@ -332,7 +351,7 @@ fn window_panel<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
             ),
             container(space()).height(Length::Fixed(1.0)).width(Length::Fill).style(
                 move |_: &Theme| container::Style {
-                    background: Some(Background::Color(with_alpha(p.border, 0.4))),
+                    background: Some(Background::Color(p.border)),
                     ..Default::default()
                 }
             ),
@@ -562,4 +581,24 @@ fn value_slider<'a>(
     .spacing(14)
     .align_y(Alignment::Center)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_tiles_have_two_actions() {
+        assert_eq!(
+            tile_actions(false),
+            vec![TileAction::Duplicate, TileAction::Export]
+        );
+    }
+
+    #[test]
+    fn custom_tiles_add_edit_and_all_have_labels() {
+        let actions = tile_actions(true);
+        assert_eq!(actions.len(), 3);
+        assert!(actions.iter().all(|a| !a.label().is_empty()));
+    }
 }
