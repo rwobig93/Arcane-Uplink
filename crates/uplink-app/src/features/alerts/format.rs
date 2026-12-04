@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use uplink_proto::alerts::{AlertRecord, AlertState, Rule, Severity};
 
+use super::client::BulkOp;
 use crate::kit::badge::Tone;
 use crate::kit::last_updated::{format_absolute, now_ms};
 use crate::kit::search_field::matches;
+use crate::kit::snooze_dialog::SnoozeOption;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -139,10 +141,66 @@ pub const SNOOZE_PRESETS: &[SnoozePreset] = &[
     },
 ];
 
+/// The presets as the snooze dialog's options.
+pub fn snooze_options() -> Vec<SnoozeOption> {
+    SNOOZE_PRESETS
+        .iter()
+        .map(|preset| SnoozeOption::new(preset.label, preset.minutes.unsigned_abs() * 60_000))
+        .collect()
+}
+
+/// One line for the toast after a bulk run of `total` alerts of which `done` succeeded.
+pub fn bulk_summary(op: BulkOp, done: usize, total: usize) -> String {
+    let verb = match op {
+        BulkOp::Acknowledge => "Acknowledged",
+        BulkOp::Snooze { .. } => "Snoozed",
+        BulkOp::Unsnooze => "Cancelled snooze on",
+    };
+    let alerts = |n: usize| {
+        if n == 1 {
+            "1 alert".to_owned()
+        } else {
+            format!("{n} alerts")
+        }
+    };
+    if done == total {
+        format!("{verb} {}", alerts(total))
+    } else {
+        let plural = if total == 1 { "alert" } else { "alerts" };
+        format!("{verb} {done} of {total} {plural}, {} failed", total - done)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use uplink_proto::alerts::{AlertContext, RuleKind};
+
+    #[test]
+    fn bulk_summaries_name_the_action_and_count() {
+        let snooze = BulkOp::Snooze { until_unix_ms: 1 };
+        assert_eq!(
+            bulk_summary(BulkOp::Acknowledge, 5, 5),
+            "Acknowledged 5 alerts"
+        );
+        assert_eq!(
+            bulk_summary(BulkOp::Acknowledge, 1, 1),
+            "Acknowledged 1 alert"
+        );
+        assert_eq!(bulk_summary(snooze, 3, 3), "Snoozed 3 alerts");
+        assert_eq!(
+            bulk_summary(BulkOp::Unsnooze, 2, 2),
+            "Cancelled snooze on 2 alerts"
+        );
+        assert_eq!(
+            bulk_summary(BulkOp::Acknowledge, 3, 5),
+            "Acknowledged 3 of 5 alerts, 2 failed"
+        );
+        assert_eq!(
+            bulk_summary(BulkOp::Acknowledge, 0, 1),
+            "Acknowledged 0 of 1 alert, 1 failed"
+        );
+    }
 
     fn rule(id: &str, name: &str) -> Rule {
         Rule {

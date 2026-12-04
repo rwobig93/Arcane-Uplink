@@ -1,23 +1,27 @@
 //! Rendering for the alerts screen.
 
-use iced::widget::{column, container, pick_list, responsive, row, scrollable, space, text};
+use iced::widget::{column, container, responsive, row, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 use uplink_proto::alerts::{AlertRecord, AlertState, ChannelView, Rule};
 
 use super::format::{
-    filter_count_text, format_date_time, is_alert_snoozed, severity_label, severity_tone,
-    state_label, SnoozePreset, SNOOZE_PRESETS, UNKNOWN_VALUE,
+    filter_count_text, format_date_time, severity_label, severity_tone, state_label, UNKNOWN_VALUE,
 };
 use super::options::Lookups;
 use super::rule_kinds::RuleKindTag;
 use super::rule_preview::describe_rule;
-use super::{Availability, Message, State, ALERTS_TAB, CHANNELS_TAB, QUIET_HOURS_TAB, RULES_TAB};
+use super::{
+    Availability, Message, State, ALERTS_TAB, CHANNELS_TAB, QUIET_HOURS_TAB, RULES_TAB,
+    SNOOZE_MAX_DAYS,
+};
 use crate::copy;
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::checkbox;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, caption, card, cell, small_button};
 use crate::kit::modal::{Modal, ModalSize};
 use crate::kit::search_field::SearchField;
+use crate::kit::snooze_dialog::SnoozeDialog;
 use crate::kit::status_glyph::StatusGlyph;
 use crate::kit::tabs::Tabs;
 use crate::kit::tooltip::Tooltip;
@@ -31,9 +35,10 @@ const BADGE_WIDTH: f32 = 90.0;
 const STATE_WIDTH: f32 = 100.0;
 const DATE_WIDTH: f32 = 170.0;
 /// Below this width the alerts table scrolls sideways instead of squeezing its flexible columns.
-const ALERT_TABLE_MIN_WIDTH: f32 = 1180.0;
-/// History drops the Actions column, so its table scrolls sideways at a smaller width.
+const ALERT_TABLE_MIN_WIDTH: f32 = 1040.0;
+/// History has no selection column, so its table scrolls sideways at a smaller width.
 const HISTORY_TABLE_MIN_WIDTH: f32 = 1000.0;
+const SELECT_WIDTH: f32 = 32.0;
 const NO_DATA_LABEL: &str = "No data yet";
 const NO_DATA_HELP: &str =
     "This rule's reading has not reported since the service started. Check the reading name.";
@@ -64,6 +69,19 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
 }
 
 fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Element<'a, Message> {
+    if let Some(draft) = &state.snooze_dialog {
+        return SnoozeDialog::new(
+            page,
+            draft,
+            &state.snooze_presets,
+            state.effective_selection().len(),
+            SNOOZE_MAX_DAYS,
+            Message::SnoozeDraft,
+            Message::ConfirmSnooze,
+            Message::CancelSnooze,
+        )
+        .view(p);
+    }
     if let Some(editor) = &state.rule_editor {
         let title = if editor.is_new() {
             "Add rule"
@@ -157,19 +175,20 @@ impl AlertMode {
         }
     }
 
+    /// Whether rows carry a leading checkbox; History is read-only.
+    fn has_selection(self) -> bool {
+        self == Self::Active
+    }
+
     fn columns(self) -> Vec<(Length, &'static str)> {
-        let mut columns = vec![
+        vec![
             (Length::Fixed(BADGE_WIDTH), "Severity"),
             (Length::FillPortion(3), "Alert"),
             (Length::Fixed(STATE_WIDTH), "Status"),
             (Length::Fixed(DATE_WIDTH), "Started"),
             (Length::FillPortion(2), "Acknowledged"),
             (Length::Fixed(DATE_WIDTH), "Snoozed until"),
-        ];
-        if self == Self::Active {
-            columns.push((Length::FillPortion(3), "Actions"));
-        }
-        columns
+        ]
     }
 
     fn empty_title(self) -> &'static str {
@@ -208,19 +227,18 @@ fn alerts_tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Me
             )
             .view(p)
     } else {
-        let now = now_unix_ms();
         let min_width = mode.min_width();
         let table = move |narrow: bool| {
             let rows = records
                 .iter()
-                .map(|record| alert_row(state, record, mode, p, now))
+                .map(|record| alert_row(state, record, mode, p))
                 .collect();
             let width = if narrow {
                 Length::Fixed(min_width)
             } else {
                 Length::Fill
             };
-            column![header_row(p, mode.columns()), scroll_list(p, rows)]
+            column![alert_header(state, p, mode), scroll_list(p, rows)]
                 .spacing(6)
                 .width(width)
                 .height(Length::Fill)
@@ -243,7 +261,7 @@ fn alerts_tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Me
     };
     column![
         Tabs::new(&state.alert_tab_items, &state.alert_tabs, Message::AlertTab).view(p, ctx.clock),
-        filter_bar(state, p, shown, total),
+        filter_bar(state, p, mode, shown, total),
         list,
     ]
     .spacing(10)
@@ -251,9 +269,29 @@ fn alerts_tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Me
     .into()
 }
 
+fn alert_header<'a>(state: &State, p: Palette, mode: AlertMode) -> Element<'a, Message> {
+    let mut cells = row![].spacing(10);
+    if mode.has_selection() {
+        let all = state.all_visible_selected();
+        let select_all = if state.busy {
+            checkbox::disabled(&p, all, None)
+        } else {
+            checkbox::checkbox(&p, all, Message::SelectAll)
+        };
+        cells = cells.push(cell(Length::Fixed(SELECT_WIDTH), select_all));
+    }
+    for (width, label) in mode.columns() {
+        cells = cells.push(cell(width, caption(p, label, None)));
+    }
+    container(cells.padding([0, 12]).align_y(Alignment::Center))
+        .width(Length::Fill)
+        .into()
+}
+
 fn filter_bar<'a>(
     state: &'a State,
     p: Palette,
+    mode: AlertMode,
     shown: usize,
     total: usize,
 ) -> Element<'a, Message> {
@@ -263,7 +301,36 @@ fn filter_bar<'a>(
     if let Some(count) = filter_count_text(&state.filter, shown, total) {
         bar = bar.push(text(count).size(12).color(p.text_secondary));
     }
+    if mode.has_selection() {
+        bar = bar.push(space().width(Length::Fill));
+        bar = bar.push(bulk_buttons(state, p));
+    }
     bar.into()
+}
+
+fn bulk_buttons<'a>(state: &State, p: Palette) -> Element<'a, Message> {
+    let selected = state.effective_selection().len();
+    let ack_count = state.acknowledge_ids().len();
+    let cancel = state.selection_is_snoozed(now_unix_ms());
+    let idle = !state.busy;
+    let snooze_label = if cancel { "Cancel snooze" } else { "Snooze" };
+    row![
+        action_button(
+            p,
+            format!("Acknowledge ({ack_count})"),
+            ButtonKind::Ghost,
+            (idle && ack_count > 0).then_some(Message::AcknowledgeSelected),
+        ),
+        action_button(
+            p,
+            format!("{snooze_label} ({selected})"),
+            ButtonKind::Ghost,
+            (idle && selected > 0).then_some(Message::SnoozeSelected),
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn alert_row<'a>(
@@ -271,7 +338,6 @@ fn alert_row<'a>(
     record: &'a AlertRecord,
     mode: AlertMode,
     p: Palette,
-    now: i64,
 ) -> Element<'a, Message> {
     let state_tone = match record.state {
         AlertState::Firing => Tone::Danger,
@@ -287,13 +353,13 @@ fn alert_row<'a>(
         None => UNKNOWN_VALUE.to_owned(),
     };
 
-    let mut cells = row![
+    let mut cells: Vec<Element<'a, Message>> = vec![
         cell(
             Length::Fixed(BADGE_WIDTH),
             badge(
                 p,
                 severity_label(record.severity),
-                severity_tone(record.severity)
+                severity_tone(record.severity),
             ),
         ),
         cell(
@@ -322,73 +388,18 @@ fn alert_row<'a>(
                 .size(12)
                 .color(p.text_secondary),
         ),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-    if mode == AlertMode::Active {
-        cells = cells.push(cell(
-            Length::FillPortion(3),
-            row![
-                ack_button(state, record, p),
-                snooze_control(state, record, p, now)
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        ));
-    }
-    card(p, cells)
-}
-
-fn ack_button<'a>(state: &State, record: &AlertRecord, p: Palette) -> Element<'a, Message> {
-    let pending = state.pending_alert == Some(record.id);
-    let acknowledged = record.acknowledged_at_unix_ms.is_some();
-    small_button(
-        p,
-        if acknowledged {
-            "Acknowledged"
+    ];
+    if mode.has_selection() {
+        let selected = state.selected.contains(&record.id);
+        let id = record.id;
+        let tick = if state.busy {
+            checkbox::disabled(&p, selected, None)
         } else {
-            "Acknowledge"
-        },
-        ButtonKind::Ghost,
-        (!acknowledged && !pending).then_some(Message::Acknowledge(record.id)),
-    )
-}
-
-fn snooze_control<'a>(
-    state: &State,
-    record: &AlertRecord,
-    p: Palette,
-    now: i64,
-) -> Element<'a, Message> {
-    let pending = state.pending_alert == Some(record.id);
-    if is_alert_snoozed(record, now) {
-        return small_button(
-            p,
-            "Cancel snooze",
-            ButtonKind::Ghost,
-            (!pending).then_some(Message::Unsnooze(record.id)),
-        );
+            checkbox::checkbox(&p, selected, move |on| Message::ToggleSelected(id, on))
+        };
+        cells.insert(0, cell(Length::Fixed(SELECT_WIDTH), tick));
     }
-    let chosen = state.snooze_choice(record.id);
-    let id = record.id;
-    row![
-        pick_list(SNOOZE_PRESETS, Some(chosen), move |preset: SnoozePreset| {
-            Message::SnoozeChoice(id, preset)
-        })
-        .text_size(12)
-        .padding([3, 8])
-        .style(p.pick_list())
-        .menu_style(p.menu()),
-        small_button(
-            p,
-            "Snooze",
-            ButtonKind::Ghost,
-            (!pending).then_some(Message::Snooze(record.id)),
-        ),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center)
-    .into()
+    card(p, row(cells).spacing(10).align_y(Alignment::Center))
 }
 
 fn toolbar<'a>(p: Palette, label: &'static str, message: Message) -> Element<'a, Message> {
@@ -592,11 +603,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_active_list_has_an_actions_column() {
-        let has_actions = |mode: AlertMode| mode.columns().iter().any(|(_, l)| *l == "Actions");
-        assert!(has_actions(AlertMode::Active));
-        assert!(!has_actions(AlertMode::History));
+    fn only_the_active_list_has_a_selection_column() {
+        assert!(AlertMode::Active.has_selection());
+        assert!(!AlertMode::History.has_selection());
         assert!(AlertMode::History.min_width() < AlertMode::Active.min_width());
+        for mode in [AlertMode::Active, AlertMode::History] {
+            assert!(!mode.columns().iter().any(|(_, l)| *l == "Actions"));
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub mod rule_preview;
 pub mod rule_validation;
 mod view;
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::Instant;
 
 use iced::futures::{stream, Stream, StreamExt};
@@ -24,12 +24,13 @@ use uplink_proto::alerts::{
 };
 
 use self::channel_form::{ChannelEdit, ChannelForm};
-use self::client::{AlertsClient, Failure, StreamMessage};
-use self::format::{SnoozePreset, SNOOZE_PRESETS};
+use self::client::{AlertsClient, BulkOp, BulkOutcome, Failure, StreamMessage};
+use self::format::{bulk_summary, is_alert_snoozed, snooze_options};
 use self::options::{Lookups, PickOption};
 use self::quiet_hours::{QuietHoursEdit, QuietHoursForm};
 use self::rule_editor::{RuleEdit, RuleEditor};
 use crate::kit::modal;
+use crate::kit::snooze_dialog::{SnoozeDraft, SnoozeMessage, SnoozeOption};
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
 use crate::motion::frames;
@@ -42,6 +43,10 @@ const ALERTS_TAB: usize = 0;
 const RULES_TAB: usize = 1;
 const CHANNELS_TAB: usize = 2;
 const QUIET_HOURS_TAB: usize = 3;
+/// Longest snooze the dialog accepts.
+const SNOOZE_MAX_DAYS: u32 = 14;
+
+type LoadedAlerts = Result<(Vec<AlertRecord>, Vec<AlertRecord>), Failure>;
 
 /// What the screen can currently show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,8 +74,12 @@ pub struct State {
     channels: Vec<ChannelView>,
     quiet_form: QuietHoursForm,
     lookups: Lookups,
-    snooze_choices: HashMap<i64, SnoozePreset>,
-    pending_alert: Option<i64>,
+    /// Ids ticked on the Active list; only those still visible are acted on.
+    selected: HashSet<i64>,
+    /// A bulk run is in flight.
+    busy: bool,
+    snooze_dialog: Option<SnoozeDraft>,
+    snooze_presets: Vec<SnoozeOption>,
     /// One query shared by the Active and History lists.
     filter: String,
     rule_editor: Option<RuleEditor>,
@@ -91,7 +100,7 @@ pub enum Message {
     AlertTab(usize),
     Filter(String),
 
-    AlertsLoaded(Result<(Vec<AlertRecord>, Vec<AlertRecord>), Failure>),
+    AlertsLoaded(LoadedAlerts),
     RulesLoaded(Result<Vec<Rule>, Failure>),
     RuleActivityLoaded(Result<Vec<RuleActivity>, Failure>),
     ChannelsLoaded(Result<Vec<ChannelView>, Failure>),
@@ -100,11 +109,21 @@ pub enum Message {
     AppsLoaded(Result<Vec<PickOption>, Failure>),
     TargetsLoaded(Result<Vec<PickOption>, Failure>),
 
-    Acknowledge(i64),
-    Snooze(i64),
-    Unsnooze(i64),
-    SnoozeChoice(i64, SnoozePreset),
-    AlertActionDone(Result<(), Failure>),
+    ToggleSelected(i64, bool),
+    SelectAll(bool),
+    AcknowledgeSelected,
+    /// Opens the snooze dialog, or cancels the snooze when every selected alert is snoozed.
+    SnoozeSelected,
+    SnoozeDraft(SnoozeMessage),
+    ConfirmSnooze,
+    CancelSnooze,
+    /// A bulk run finished, with the alert list reloaded afterwards.
+    BulkFinished {
+        op: BulkOp,
+        total: usize,
+        outcome: BulkOutcome,
+        reloaded: LoadedAlerts,
+    },
 
     AddRule,
     EditRule(String),
@@ -154,8 +173,10 @@ impl State {
             channels: Vec::new(),
             quiet_form: QuietHoursForm::new(QuietHours::default()),
             lookups: Lookups::default(),
-            snooze_choices: HashMap::new(),
-            pending_alert: None,
+            selected: HashSet::new(),
+            busy: false,
+            snooze_dialog: None,
+            snooze_presets: snooze_options(),
             filter: String::new(),
             rule_editor: None,
             channel_form: None,
@@ -176,12 +197,119 @@ impl State {
         )
     }
 
-    /// The snooze duration picked for an alert row, defaulting to the shortest.
-    pub fn snooze_choice(&self, alert_id: i64) -> SnoozePreset {
-        self.snooze_choices
-            .get(&alert_id)
-            .copied()
-            .unwrap_or(SNOOZE_PRESETS[0])
+    /// The Active alerts that match the filter, whichever sub-tab is showing.
+    fn visible_active(&self) -> Vec<&AlertRecord> {
+        format::filter_records(&self.active, &self.rules, &self.filter)
+    }
+
+    /// The ticked alerts that are still visible, by ascending id.
+    fn effective_selection(&self) -> Vec<&AlertRecord> {
+        let mut records: Vec<_> = self
+            .visible_active()
+            .into_iter()
+            .filter(|record| self.selected.contains(&record.id))
+            .collect();
+        records.sort_unstable_by_key(|record| record.id);
+        records
+    }
+
+    /// Whether the select-all box is ticked: at least one visible row, all of them selected.
+    fn all_visible_selected(&self) -> bool {
+        let visible = self.visible_active();
+        !visible.is_empty() && visible.iter().all(|r| self.selected.contains(&r.id))
+    }
+
+    fn acknowledge_ids(&self) -> Vec<i64> {
+        self.effective_selection()
+            .into_iter()
+            .filter(|record| record.acknowledged_at_unix_ms.is_none())
+            .map(|record| record.id)
+            .collect()
+    }
+
+    /// Whether the Snooze button cancels instead: every selected alert is already snoozed.
+    fn selection_is_snoozed(&self, now: i64) -> bool {
+        let selection = self.effective_selection();
+        !selection.is_empty() && selection.iter().all(|record| is_alert_snoozed(record, now))
+    }
+
+    /// The snooze to run on confirm, or `None` while the dialog is closed or its draft invalid.
+    fn snooze_request(&self, now: i64) -> Option<(BulkOp, Vec<i64>)> {
+        let draft = self.snooze_dialog.as_ref()?;
+        let until_unix_ms = draft
+            .until_unix_ms(&self.snooze_presets, SNOOZE_MAX_DAYS, now)
+            .ok()?;
+        let ids: Vec<i64> = self.effective_selection().iter().map(|r| r.id).collect();
+        (!ids.is_empty()).then_some((BulkOp::Snooze { until_unix_ms }, ids))
+    }
+
+    fn start_bulk(&mut self, op: BulkOp, ids: Vec<i64>) -> Task<Message> {
+        if self.busy || ids.is_empty() {
+            return Task::none();
+        }
+        self.busy = true;
+        let client = self.client.clone();
+        let total = ids.len();
+        Task::perform(
+            async move {
+                let outcome = client.clone().bulk(ids, op).await;
+                let reloaded = load_alerts(client).await;
+                (outcome, reloaded)
+            },
+            move |(outcome, reloaded)| Message::BulkFinished {
+                op,
+                total,
+                outcome,
+                reloaded,
+            },
+        )
+    }
+
+    /// Keeps the selection to alerts that are still on the Active list.
+    fn prune_selection(&mut self) {
+        let active = &self.active;
+        self.selected
+            .retain(|id| active.iter().any(|record| record.id == *id));
+    }
+
+    fn apply_loaded(&mut self, result: LoadedAlerts, ctx: &mut AppCtx) {
+        match result {
+            Ok((active, history)) => {
+                self.alert_tab_items[0] = TabItem::new(format!("Active ({})", active.len()));
+                self.active = active;
+                self.history = history;
+                self.prune_selection();
+            }
+            Err(
+                failure
+                @ (Failure::Failed(_) | Failure::Rejected { .. } | Failure::UnexpectedReply),
+            ) => {
+                ctx.toast_failure("Could not load alerts", &failure);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn on_bulk_finished(
+        &mut self,
+        op: BulkOp,
+        total: usize,
+        outcome: BulkOutcome,
+        reloaded: LoadedAlerts,
+        ctx: &mut AppCtx,
+    ) {
+        self.apply_loaded(reloaded, ctx);
+        self.selected.clear();
+        self.busy = false;
+        let summary = bulk_summary(op, outcome.done, total);
+        match outcome.failed.first() {
+            None => {
+                ctx.toast(ToastOptions::success(summary));
+            }
+            Some((_, first)) => {
+                ctx.toast_failure(&summary, first);
+            }
+        }
     }
 
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
@@ -217,26 +345,13 @@ impl State {
             }
             Message::Filter(query) => {
                 self.filter = query;
+                let visible: HashSet<i64> = self.visible_active().iter().map(|r| r.id).collect();
+                self.selected.retain(|id| visible.contains(id));
                 Task::none()
             }
 
             Message::AlertsLoaded(result) => {
-                match result {
-                    Ok((active, history)) => {
-                        self.alert_tab_items[0] =
-                            TabItem::new(format!("Active ({})", active.len()));
-                        self.active = active;
-                        self.history = history;
-                    }
-                    Err(
-                        failure @ (Failure::Failed(_)
-                        | Failure::Rejected { .. }
-                        | Failure::UnexpectedReply),
-                    ) => {
-                        ctx.toast_failure("Could not load alerts", &failure);
-                    }
-                    Err(_) => {}
-                }
+                self.apply_loaded(result, ctx);
                 Task::none()
             }
             Message::RulesLoaded(result) => {
@@ -278,36 +393,63 @@ impl State {
                 Task::none()
             }
 
-            Message::Acknowledge(id) => {
-                self.pending_alert = Some(id);
-                Task::perform(
-                    self.client.clone().acknowledge(id),
-                    Message::AlertActionDone,
-                )
-            }
-            Message::Snooze(id) => {
-                self.pending_alert = Some(id);
-                let now = now_unix_ms();
-                let until = self.snooze_choice(id).until_unix_ms(now);
-                Task::perform(
-                    self.client.clone().snooze(id, until),
-                    Message::AlertActionDone,
-                )
-            }
-            Message::Unsnooze(id) => {
-                self.pending_alert = Some(id);
-                Task::perform(self.client.clone().unsnooze(id), Message::AlertActionDone)
-            }
-            Message::SnoozeChoice(id, preset) => {
-                self.snooze_choices.insert(id, preset);
+            Message::ToggleSelected(id, on) => {
+                if on {
+                    self.selected.insert(id);
+                } else {
+                    self.selected.remove(&id);
+                }
                 Task::none()
             }
-            Message::AlertActionDone(result) => {
-                self.pending_alert = None;
-                if let Err(failure) = result {
-                    ctx.toast_failure("Could not update the alert", &failure);
+            Message::SelectAll(on) => {
+                self.selected.clear();
+                if on {
+                    self.selected = self.visible_active().iter().map(|r| r.id).collect();
                 }
-                self.reload_alerts()
+                Task::none()
+            }
+            Message::AcknowledgeSelected => {
+                let ids = self.acknowledge_ids();
+                self.start_bulk(BulkOp::Acknowledge, ids)
+            }
+            Message::SnoozeSelected => {
+                if self.busy {
+                    return Task::none();
+                }
+                let ids: Vec<i64> = self.effective_selection().iter().map(|r| r.id).collect();
+                if self.selection_is_snoozed(now_unix_ms()) {
+                    return self.start_bulk(BulkOp::Unsnooze, ids);
+                }
+                if !ids.is_empty() {
+                    self.snooze_dialog = Some(SnoozeDraft::default());
+                }
+                Task::none()
+            }
+            Message::SnoozeDraft(edit) => {
+                if let Some(draft) = &mut self.snooze_dialog {
+                    draft.update(edit);
+                }
+                Task::none()
+            }
+            Message::ConfirmSnooze => {
+                let Some((op, ids)) = self.snooze_request(now_unix_ms()) else {
+                    return Task::none();
+                };
+                self.snooze_dialog = None;
+                self.start_bulk(op, ids)
+            }
+            Message::CancelSnooze => {
+                self.snooze_dialog = None;
+                Task::none()
+            }
+            Message::BulkFinished {
+                op,
+                total,
+                outcome,
+                reloaded,
+            } => {
+                self.on_bulk_finished(op, total, outcome, reloaded, ctx);
+                Task::none()
             }
 
             Message::AddRule => {
@@ -469,7 +611,10 @@ impl State {
         );
         let animating =
             self.tabs.is_animating(&ctx.clock) || self.alert_tabs.is_animating(&ctx.clock);
-        let escape = if self.rule_editor.is_some() || self.channel_form.is_some() {
+        let escape = if self.rule_editor.is_some()
+            || self.channel_form.is_some()
+            || self.snooze_dialog.is_some()
+        {
             iced::event::listen_with(editor_key_pressed)
         } else {
             Subscription::none()
@@ -553,15 +698,7 @@ impl State {
     }
 
     fn reload_alerts(&self) -> Task<Message> {
-        let client = self.client.clone();
-        Task::perform(
-            async move {
-                let active = client.clone().alerts(Some(AlertState::Firing)).await?;
-                let history = client.alerts(None).await?;
-                Ok((active, history))
-            },
-            Message::AlertsLoaded,
-        )
+        Task::perform(load_alerts(self.client.clone()), Message::AlertsLoaded)
     }
 
     fn reload_lookups(&self) -> Task<Message> {
@@ -701,12 +838,21 @@ impl State {
     }
 
     fn close_editors(&mut self) {
+        if self.snooze_dialog.take().is_some() {
+            return;
+        }
         if self.rule_editor.as_ref().is_some_and(|e| !e.is_saving()) {
             self.rule_editor = None;
         } else if self.channel_form.as_ref().is_some_and(|f| !f.is_saving()) {
             self.channel_form = None;
         }
     }
+}
+
+async fn load_alerts(client: AlertsClient) -> LoadedAlerts {
+    let active = client.clone().alerts(Some(AlertState::Firing)).await?;
+    let history = client.alerts(None).await?;
+    Ok((active, history))
 }
 
 /// Escape closes the open editor; Enter commits typed picker text unless a widget already used it.
@@ -751,7 +897,6 @@ mod tests {
         let (_runtime, _ctx, state) = state();
         assert_eq!(state.availability, Availability::Loading);
         assert_eq!(state.tabs.selected(), ALERTS_TAB);
-        assert_eq!(state.snooze_choice(7), SNOOZE_PRESETS[0]);
     }
 
     #[test]
@@ -833,14 +978,6 @@ mod tests {
             &mut ctx,
         );
         assert_eq!(state.availability, Availability::Ready);
-    }
-
-    #[test]
-    fn snooze_choices_are_remembered_per_alert() {
-        let (_runtime, mut ctx, mut state) = state();
-        let _ = state.update(Message::SnoozeChoice(3, SNOOZE_PRESETS[2]), &mut ctx);
-        assert_eq!(state.snooze_choice(3), SNOOZE_PRESETS[2]);
-        assert_eq!(state.snooze_choice(4), SNOOZE_PRESETS[0]);
     }
 
     #[test]
@@ -964,6 +1101,224 @@ mod tests {
         let _ = state.update(Message::Filter("nothing".into()), &mut ctx);
         let (shown, total) = state.visible_alerts();
         assert!(shown.is_empty() && total == 3);
+    }
+
+    fn load_active(state: &mut State, ctx: &mut AppCtx, records: Vec<AlertRecord>) {
+        let _ = state.update(Message::AlertsLoaded(Ok((records, Vec::new()))), ctx);
+    }
+
+    fn selected_ids(state: &State) -> Vec<i64> {
+        state.effective_selection().iter().map(|r| r.id).collect()
+    }
+
+    fn three_alerts() -> Vec<AlertRecord> {
+        vec![
+            record(1, "Disk full"),
+            record(2, "CPU hot"),
+            record(3, "Disk slow"),
+        ]
+    }
+
+    #[test]
+    fn select_all_covers_only_the_visible_rows_and_unticks_on_a_partial_selection() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_active(&mut state, &mut ctx, three_alerts());
+        let _ = state.update(Message::Filter("disk".into()), &mut ctx);
+        assert!(!state.all_visible_selected());
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        assert_eq!(selected_ids(&state), vec![1, 3]);
+        assert!(state.all_visible_selected());
+
+        let _ = state.update(Message::ToggleSelected(3, false), &mut ctx);
+        assert!(!state.all_visible_selected());
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        let _ = state.update(Message::SelectAll(false), &mut ctx);
+        assert!(state.selected.is_empty());
+
+        let _ = state.update(Message::Filter("nothing".into()), &mut ctx);
+        assert!(!state.all_visible_selected());
+    }
+
+    #[test]
+    fn a_filter_change_drops_hidden_rows_for_good() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_active(&mut state, &mut ctx, three_alerts());
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        let _ = state.update(Message::Filter("disk".into()), &mut ctx);
+        assert_eq!(state.acknowledge_ids(), vec![1, 3]);
+        let _ = state.update(Message::Filter(String::new()), &mut ctx);
+        assert_eq!(selected_ids(&state), vec![1, 3]);
+    }
+
+    #[test]
+    fn a_reload_prunes_the_selection_to_alerts_still_active() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_active(&mut state, &mut ctx, three_alerts());
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        load_active(&mut state, &mut ctx, vec![record(2, "CPU hot")]);
+        assert_eq!(selected_ids(&state), vec![2]);
+        assert_eq!(state.selected.len(), 1);
+    }
+
+    #[test]
+    fn the_acknowledge_set_skips_acknowledged_alerts() {
+        let (_runtime, mut ctx, mut state) = state();
+        let mut acked = record(2, "CPU hot");
+        acked.acknowledged_at_unix_ms = Some(5);
+        load_active(&mut state, &mut ctx, vec![record(1, "a"), acked]);
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        assert_eq!(state.acknowledge_ids(), vec![1]);
+        let _ = state.update(Message::ToggleSelected(1, false), &mut ctx);
+        assert!(state.acknowledge_ids().is_empty());
+    }
+
+    #[test]
+    fn snooze_turns_into_cancel_only_when_every_selected_alert_is_snoozed() {
+        let (_runtime, mut ctx, mut state) = state();
+        let mut snoozed = record(1, "a");
+        snoozed.snoozed_until_unix_ms = Some(1_000);
+        load_active(&mut state, &mut ctx, vec![snoozed, record(2, "b")]);
+        assert!(!state.selection_is_snoozed(0));
+        let _ = state.update(Message::ToggleSelected(1, true), &mut ctx);
+        assert!(state.selection_is_snoozed(0));
+        assert!(!state.selection_is_snoozed(1_000));
+        let _ = state.update(Message::ToggleSelected(2, true), &mut ctx);
+        assert!(!state.selection_is_snoozed(0));
+    }
+
+    fn open_snooze(state: &mut State, ctx: &mut AppCtx) {
+        load_active(state, ctx, three_alerts());
+        let _ = state.update(Message::SelectAll(true), ctx);
+        let _ = state.update(Message::SnoozeSelected, ctx);
+    }
+
+    #[test]
+    fn confirming_a_snooze_sends_now_plus_the_duration_to_every_selected_alert() {
+        use crate::kit::snooze_dialog::{SnoozeChoice, SnoozeUnit};
+        let (_runtime, mut ctx, mut state) = state();
+        open_snooze(&mut state, &mut ctx);
+        assert_eq!(
+            state.snooze_request(1_000),
+            Some((
+                BulkOp::Snooze {
+                    until_unix_ms: 1_000 + 900_000
+                },
+                vec![1, 2, 3]
+            ))
+        );
+
+        let _ = state.update(
+            Message::SnoozeDraft(SnoozeMessage::Choose(SnoozeChoice::Custom)),
+            &mut ctx,
+        );
+        let _ = state.update(
+            Message::SnoozeDraft(SnoozeMessage::Amount("3".into())),
+            &mut ctx,
+        );
+        let _ = state.update(
+            Message::SnoozeDraft(SnoozeMessage::Unit(SnoozeUnit::Days)),
+            &mut ctx,
+        );
+        let three_days = 3 * 86_400_000;
+        assert_eq!(
+            state.snooze_request(0).map(|(op, _)| op),
+            Some(BulkOp::Snooze {
+                until_unix_ms: three_days
+            })
+        );
+    }
+
+    #[test]
+    fn an_invalid_or_over_long_custom_snooze_sends_nothing() {
+        use crate::kit::snooze_dialog::{SnoozeChoice, SnoozeUnit};
+        let (_runtime, mut ctx, mut state) = state();
+        open_snooze(&mut state, &mut ctx);
+        let mut custom = |amount: &str, unit| {
+            let _ = state.update(
+                Message::SnoozeDraft(SnoozeMessage::Choose(SnoozeChoice::Custom)),
+                &mut ctx,
+            );
+            let _ = state.update(
+                Message::SnoozeDraft(SnoozeMessage::Amount(amount.into())),
+                &mut ctx,
+            );
+            let _ = state.update(Message::SnoozeDraft(SnoozeMessage::Unit(unit)), &mut ctx);
+            state.snooze_request(0)
+        };
+        assert!(custom("", SnoozeUnit::Minutes).is_none());
+        assert!(custom("abc", SnoozeUnit::Minutes).is_none());
+        assert!(custom("14", SnoozeUnit::Days).is_some());
+        assert!(custom("20160", SnoozeUnit::Minutes).is_some());
+        assert!(custom("20161", SnoozeUnit::Minutes).is_none());
+        assert!(custom("15", SnoozeUnit::Days).is_none());
+    }
+
+    #[test]
+    fn cancelling_the_dialog_keeps_the_selection() {
+        let (_runtime, mut ctx, mut state) = state();
+        open_snooze(&mut state, &mut ctx);
+        assert!(state.snooze_dialog.is_some());
+        let _ = state.update(Message::CancelSnooze, &mut ctx);
+        assert!(state.snooze_dialog.is_none());
+        assert_eq!(selected_ids(&state), vec![1, 2, 3]);
+        assert!(!state.busy);
+    }
+
+    #[test]
+    fn a_bulk_run_blocks_further_actions_until_it_finishes() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_active(&mut state, &mut ctx, three_alerts());
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        let _ = state.update(Message::AcknowledgeSelected, &mut ctx);
+        assert!(state.busy);
+        let _ = state.update(Message::SnoozeSelected, &mut ctx);
+        assert!(state.snooze_dialog.is_none());
+    }
+
+    #[test]
+    fn a_partial_failure_raises_one_error_toast_and_clears_the_selection() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_active(&mut state, &mut ctx, three_alerts());
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        state.busy = true;
+        let outcome = BulkOutcome {
+            done: 1,
+            failed: vec![(2, Failure::Denied), (3, Failure::NotConnected)],
+        };
+        let _ = state.update(
+            Message::BulkFinished {
+                op: BulkOp::Acknowledge,
+                total: 3,
+                outcome,
+                reloaded: Ok((three_alerts(), Vec::new())),
+            },
+            &mut ctx,
+        );
+        assert_eq!(ctx.toasts.options().count(), 1);
+        let toast = ctx.toasts.options().next().expect("toast");
+        assert_eq!(toast.kind, ToastOptions::error("").kind);
+        assert!(state.selected.is_empty());
+        assert!(!state.busy);
+    }
+
+    #[test]
+    fn a_clean_bulk_run_toasts_success() {
+        let (_runtime, mut ctx, mut state) = state();
+        let outcome = BulkOutcome {
+            done: 2,
+            failed: Vec::new(),
+        };
+        let _ = state.update(
+            Message::BulkFinished {
+                op: BulkOp::Unsnooze,
+                total: 2,
+                outcome,
+                reloaded: Ok((Vec::new(), Vec::new())),
+            },
+            &mut ctx,
+        );
+        let toast = ctx.toasts.options().next().expect("toast");
+        assert_eq!(toast.kind, ToastOptions::success("").kind);
     }
 
     #[test]

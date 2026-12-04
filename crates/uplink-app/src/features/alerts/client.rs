@@ -23,6 +23,56 @@ use uplink_core::time::now_unix_ms;
 const HISTORY_LOOKBACK_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 const HISTORY_LIMIT: u32 = 200;
 
+/// A command applied to every alert of a selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkOp {
+    Acknowledge,
+    Snooze { until_unix_ms: i64 },
+    Unsnooze,
+}
+
+impl BulkOp {
+    pub fn command(self, alert_id: i64) -> ConfigureCommand {
+        match self {
+            Self::Acknowledge => ConfigureCommand::AcknowledgeAlert { alert_id },
+            Self::Snooze { until_unix_ms } => ConfigureCommand::SnoozeAlert {
+                alert_id,
+                until_unix_ms,
+            },
+            Self::Unsnooze => ConfigureCommand::UnsnoozeAlert { alert_id },
+        }
+    }
+}
+
+/// How many alerts a bulk run changed and which ones the agent refused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BulkOutcome {
+    pub done: usize,
+    pub failed: Vec<(i64, Failure)>,
+}
+
+/// Sends one command per alert in ascending id order and carries on after a failure. `send` is the
+/// seam a test replaces with a fake agent.
+pub async fn run_bulk<F, Fut>(mut ids: Vec<i64>, op: BulkOp, mut send: F) -> BulkOutcome
+where
+    F: FnMut(ConfigureCommand) -> Fut,
+    Fut: std::future::Future<Output = Result<(), Failure>>,
+{
+    ids.sort_unstable();
+    ids.dedup();
+    let mut outcome = BulkOutcome {
+        done: 0,
+        failed: Vec::new(),
+    };
+    for id in ids {
+        match send(op.command(id)).await {
+            Ok(()) => outcome.done += 1,
+            Err(failure) => outcome.failed.push((id, failure)),
+        }
+    }
+    outcome
+}
+
 /// One message of the lifecycle subscription.
 pub type StreamMessage = crate::client::StreamMessage<Event>;
 
@@ -97,22 +147,8 @@ impl AlertsClient {
         }
     }
 
-    pub async fn acknowledge(self, alert_id: i64) -> Result<(), Failure> {
-        self.configure(ConfigureCommand::AcknowledgeAlert { alert_id })
-            .await
-    }
-
-    pub async fn snooze(self, alert_id: i64, until_unix_ms: i64) -> Result<(), Failure> {
-        self.configure(ConfigureCommand::SnoozeAlert {
-            alert_id,
-            until_unix_ms,
-        })
-        .await
-    }
-
-    pub async fn unsnooze(self, alert_id: i64) -> Result<(), Failure> {
-        self.configure(ConfigureCommand::UnsnoozeAlert { alert_id })
-            .await
+    pub async fn bulk(self, ids: Vec<i64>, op: BulkOp) -> BulkOutcome {
+        run_bulk(ids, op, |command| self.clone().configure(command)).await
     }
 
     pub async fn upsert_rule(self, rule: Rule) -> Result<(), Failure> {
@@ -215,6 +251,62 @@ mod tests {
             StreamMessage::Degraded("r".into())
         );
         assert_eq!(StreamMessage::parse(&json!({})), StreamMessage::Ignored);
+    }
+
+    fn run(ids: Vec<i64>, op: BulkOp, refuse: &[i64]) -> (BulkOutcome, Vec<ConfigureCommand>) {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let outcome = futures_block_on(run_bulk(ids, op, |command| {
+            let id = match &command {
+                ConfigureCommand::AcknowledgeAlert { alert_id }
+                | ConfigureCommand::SnoozeAlert { alert_id, .. }
+                | ConfigureCommand::UnsnoozeAlert { alert_id } => *alert_id,
+                _ => unreachable!("bulk runs only alert commands"),
+            };
+            sent.borrow_mut().push(command);
+            let result = if refuse.contains(&id) {
+                Err(Failure::Denied)
+            } else {
+                Ok(())
+            };
+            std::future::ready(result)
+        }));
+        (outcome, sent.into_inner())
+    }
+
+    fn futures_block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(future)
+    }
+
+    #[test]
+    fn a_bulk_run_goes_in_ascending_id_order_and_continues_after_a_failure() {
+        let (outcome, sent) = run(vec![5, 2, 9, 2], BulkOp::Acknowledge, &[5]);
+        assert_eq!(outcome.done, 2);
+        assert_eq!(outcome.failed, vec![(5, Failure::Denied)]);
+        assert_eq!(
+            sent,
+            vec![
+                ConfigureCommand::AcknowledgeAlert { alert_id: 2 },
+                ConfigureCommand::AcknowledgeAlert { alert_id: 5 },
+                ConfigureCommand::AcknowledgeAlert { alert_id: 9 },
+            ]
+        );
+    }
+
+    #[test]
+    fn each_bulk_op_builds_its_own_command() {
+        let (_, sent) = run(vec![1], BulkOp::Snooze { until_unix_ms: 77 }, &[]);
+        assert_eq!(
+            sent,
+            vec![ConfigureCommand::SnoozeAlert {
+                alert_id: 1,
+                until_unix_ms: 77
+            }]
+        );
+        let (_, sent) = run(vec![1], BulkOp::Unsnooze, &[]);
+        assert_eq!(sent, vec![ConfigureCommand::UnsnoozeAlert { alert_id: 1 }]);
     }
 
     #[test]
