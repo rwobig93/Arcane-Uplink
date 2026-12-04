@@ -26,6 +26,33 @@ mod updater_manifest;
 mod verify;
 mod version;
 
+/// Which `lint` steps run. fmt, `cargo deny` and the notices check give the
+/// same result on every OS; clippy compiles per target, so CI runs the
+/// portable steps on one runner and clippy on each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LintScope {
+    All,
+    ClippyOnly,
+}
+
+impl LintScope {
+    fn parse(flag: Option<&str>) -> Result<Self> {
+        match flag {
+            None => Ok(Self::All),
+            Some("--clippy-only") => Ok(Self::ClippyOnly),
+            Some(other) => bail!("lint: unknown option '{other}' (expected --clippy-only)"),
+        }
+    }
+
+    fn runs_portable(self) -> bool {
+        self == Self::All
+    }
+
+    fn runs_clippy(self) -> bool {
+        true
+    }
+}
+
 /// Runs the xtask subcommands against a fixed repo root. Encapsulated as a
 /// struct (rather than free functions) so commands share the resolved root
 /// and can be extended/tested without re-deriving paths each time.
@@ -183,20 +210,27 @@ impl Xtask {
         None
     }
 
-    fn lint(&self) -> Result<()> {
-        self.cargo(&["fmt", "--all", "--check"])?;
-        self.cargo(&[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ])?;
-        // Full `cargo deny check` (advisories, bans, licenses, sources) -
-        // not just `license()`'s license-only check - see `deny.toml`.
-        self.cargo(&["deny", "check"])?;
-        notices::NoticeGenerator::new(&self.repo_root).run(true)
+    fn lint(&self, scope: LintScope) -> Result<()> {
+        if scope.runs_portable() {
+            self.cargo(&["fmt", "--all", "--check"])?;
+        }
+        if scope.runs_clippy() {
+            self.cargo(&[
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ])?;
+        }
+        if scope.runs_portable() {
+            // Full `cargo deny check` (advisories, bans, licenses, sources) -
+            // not just `license()`'s license-only check - see `deny.toml`.
+            self.cargo(&["deny", "check"])?;
+            notices::NoticeGenerator::new(&self.repo_root).run(true)?;
+        }
+        Ok(())
     }
 
     /// Runs the desktop app from source. It connects to whichever agent is
@@ -1068,7 +1102,7 @@ fn print_usage() {
          Commands:\n  \
          build [--release]    cargo build -p uplink-agent -p uplink-app; --release instead packages via scripts/ci/Build-Windows.ps1 (NSIS, target/release/dist) or packaging/linux/build-packages.sh (deb/rpm/AppImage, target/release/bundle)\n  \
          test [--all-features]   cargo test --workspace + the scripts/perf Pester specs; --all-features additionally runs `cargo test --workspace --all-features` (needs a C toolchain - see CONTRIBUTING.md)\n  \
-         lint         fmt --check, clippy -D warnings, cargo deny check (advisories/bans/licenses/sources), notices --check\n  \
+         lint [--clippy-only]   fmt --check, clippy -D warnings, cargo deny check (advisories/bans/licenses/sources), notices --check; --clippy-only runs just clippy (CI runs the rest on Linux only)\n  \
          dev          cargo run -p uplink-app (start an agent separately with `agent`)\n  \
          license      cargo deny check licenses only\n  \
          notices      regenerate THIRD_PARTY_NOTICES (--check: fail when stale)\n  \
@@ -1101,7 +1135,7 @@ fn main() -> Result<()> {
     match command.as_deref() {
         Some("build") => xtask.build(args.next().as_deref() == Some("--release")),
         Some("test") => xtask.test(args.next().as_deref() == Some("--all-features")),
-        Some("lint") => xtask.lint(),
+        Some("lint") => xtask.lint(LintScope::parse(args.next().as_deref())?),
         Some("dev") => xtask.dev(),
         Some("license") => xtask.license(),
         Some("notices") => notices::NoticeGenerator::new(&xtask.repo_root)
@@ -1161,6 +1195,30 @@ fn main() -> Result<()> {
             print_usage();
             bail!("missing or unknown xtask command");
         }
+    }
+}
+
+#[cfg(test)]
+mod lint_scope_tests {
+    use super::*;
+
+    #[test]
+    fn default_scope_runs_every_step() {
+        let scope = LintScope::parse(None).unwrap();
+        assert!(scope.runs_portable());
+        assert!(scope.runs_clippy());
+    }
+
+    #[test]
+    fn clippy_only_skips_the_os_independent_steps() {
+        let scope = LintScope::parse(Some("--clippy-only")).unwrap();
+        assert!(!scope.runs_portable());
+        assert!(scope.runs_clippy());
+    }
+
+    #[test]
+    fn unknown_option_is_rejected() {
+        assert!(LintScope::parse(Some("--bogus")).is_err());
     }
 }
 

@@ -28,6 +28,10 @@ nightly toolchain to `crates/uplink-ebpf/rust-toolchain.toml` and its downloads 
 Build gating: build:linux and build:windows run in MR pipelines only when `rules:changes:paths` (compared with
 `refs/heads/main`) matches a build-relevant path (`BUILD_PATH_PREFIXES`); lint, test, version and commits never use `changes`.
 
+Schedule: the nightly advisory pipeline runs only `advisories:schedule` (SCHEDULE_JOB), whose script is exactly
+`cargo deny check advisories` in the CI image; the workflow accepts the `schedule` source and no other job's rules
+match a schedule pipeline. lint:windows runs `cargo xtask lint --clippy-only`; lint:linux runs the full lint.
+
 Timeouts and retry: every non-trigger job sets `timeout`; each pipeline has a `default: retry` limited to infrastructure
 failure reasons (never script_failure or an omitted `when`); release:sign sets `retry: 0`; the MR workflow
 rule sets `auto_cancel: {on_job_failure: all}`.
@@ -76,10 +80,15 @@ REQUIRED_MR_JOBS: set[str] = {
 # Build jobs run in an MR pipeline only when the MR changes one of these (compared with main); each entry must be
 # covered by a path of the build rule (a path starting with it), so dropping one would let a build break reach main.
 BUILD_JOBS: set[str] = {"build:linux", "build:windows"}
-BUILD_PATH_PREFIXES: tuple[str, ...] = ("crates/", "xtask/", "packaging/", "scripts/ci/", "docker/", "assets/", ".gitlab/", ".cargo/", "Cargo.", "rust-toolchain.toml")
+BUILD_PATH_PREFIXES: tuple[str, ...] = ("crates/", "xtask/", "packaging/", "scripts/ci/", "docker/", "assets/", ".gitlab/", ".gitlab-ci.yml", ".cargo/", "Cargo.", "rust-toolchain.toml", "LICENSE", "THIRD_PARTY_NOTICES")
 BUILD_COMPARE_TO = "refs/heads/main"
 # Validation jobs that must run on every MR push, whatever it changes.
 UNFILTERED_MR_JOBS: set[str] = {"commits:conventional", "lint:linux", "lint:windows", "test:linux", "test:windows", "version:check"}
+# The only job a scheduled pipeline runs, and the only command it may run.
+SCHEDULE_JOB = "advisories:schedule"
+SCHEDULE_COMMAND = "cargo deny check advisories"
+SCHEDULE_SOURCE = '$CI_PIPELINE_SOURCE == "schedule"'
+LINT_WINDOWS_COMMAND = "cargo xtask lint --clippy-only"
 # Jobs that may run on default-branch pipelines (everything else is MR-only validation or release-child only).
 MAIN_JOBS: set[str] = {"release"}
 RESERVED_KEYS: set[str] = {"default", "include", "stages", "variables", "workflow", "image", "services", "cache", "before_script", "after_script", "spec"}
@@ -426,14 +435,66 @@ class CiConfigChecker:
 				continue
 			if any(self.rule_applies(rule, "main") for rule in rules):
 				self.error(f"{where}: runs on default-branch pipelines - main only runs {sorted(MAIN_JOBS)}")
+			if name == SCHEDULE_JOB:
+				continue
 			if name in REQUIRED_MR_JOBS and not any(self.rule_applies(rule, "merge_request_event") for rule in rules):
 				self.error(f"{where}: must run in merge request pipelines")
 		for name in sorted(REQUIRED_MR_JOBS):
 			if name not in root.resolved:
 				self.error(f"{root.entry}: required merge request job '{name}' is missing")
 		for name in sorted(root.resolved):
-			if name not in REQUIRED_MR_JOBS and name not in MAIN_JOBS:
+			if name not in REQUIRED_MR_JOBS and name not in MAIN_JOBS and name != SCHEDULE_JOB:
 				self.error(f"{root.entry}: unexpected job '{name}' - keep the pipeline lean (add it to REQUIRED_MR_JOBS in {Path(__file__).name} only for production validation or builds)")
+
+	@staticmethod
+	def rule_matches_schedule(rule: Any) -> bool:
+		"""Whether a rules entry can start the job in a schedule pipeline; a default-branch rule matches unless it excludes the source."""
+		if not isinstance(rule, dict) or rule.get("when") == "never":
+			return False
+		condition = str(rule.get("if", ""))
+		if not condition or SCHEDULE_SOURCE in condition:
+			return True
+		if '!= "schedule"' in condition or "merge_request_event" in condition or '== "parent_pipeline"' in condition:
+			return False
+		return "CI_DEFAULT_BRANCH" in condition or "CI_COMMIT_BRANCH" in condition
+
+	def check_schedule(self) -> None:
+		"""Schedule pipelines run only the advisory check; every other job's rules must exclude them."""
+		if not self.pipelines:
+			return
+		root = self.pipelines[0]
+		workflow = (root.config.get("workflow") or {}).get("rules", []) or []
+		conditions = [str(rule.get("if", "")) if isinstance(rule, dict) else "" for rule in workflow]
+		schedule_index = next((index for index, condition in enumerate(conditions) if SCHEDULE_SOURCE in condition), None)
+		branch_index = next((index for index, condition in enumerate(conditions) if "CI_DEFAULT_BRANCH" in condition), None)
+		if schedule_index is None:
+			self.error(f".gitlab-ci.yml: workflow rules must accept {SCHEDULE_SOURCE} (the nightly advisory pipeline)")
+		elif branch_index is not None and schedule_index > branch_index:
+			self.error(".gitlab-ci.yml: the schedule workflow rule must come before the default-branch rule")
+		job = root.resolved.get(SCHEDULE_JOB)
+		if job is None:
+			self.error(f"{root.entry}: scheduled job '{SCHEDULE_JOB}' is missing")
+		else:
+			where = f"{root.entry}: job '{SCHEDULE_JOB}'"
+			rules = job.get("rules", []) or []
+			if not rules or not all(isinstance(rule, dict) and rule.get("if") == SCHEDULE_SOURCE for rule in rules):
+				self.error(f"{where}: rules must be only `if: {SCHEDULE_SOURCE}`")
+			lines = [line.strip() for line in self.script_lines(job) if not line.strip().startswith(". scripts/ci/lib.sh") and line.strip() != "ci_linux_setup"]
+			if lines != [SCHEDULE_COMMAND]:
+				self.error(f"{where}: script must run only '{SCHEDULE_COMMAND}', found {lines}")
+			if self.image_name(job) != f"${CI_IMAGE_VARIABLE}":
+				self.error(f"{where}: must run in the ${CI_IMAGE_VARIABLE} image")
+		for name, other in root.resolved.items():
+			if name == SCHEDULE_JOB:
+				continue
+			rules = other.get("rules")
+			if not rules:
+				self.error(f"{root.entry}: job '{name}': no rules - it would run in schedule pipelines (only {SCHEDULE_JOB} may)")
+			elif any(self.rule_matches_schedule(rule) for rule in rules):
+				self.error(f"{root.entry}: job '{name}': a rule matches schedule pipelines - only {SCHEDULE_JOB} may run there")
+		lint_windows = root.resolved.get("lint:windows")
+		if lint_windows is not None and not any(LINT_WINDOWS_COMMAND in line for line in self.script_lines(lint_windows)):
+			self.error(f"{root.entry}: job 'lint:windows': must run '{LINT_WINDOWS_COMMAND}' (fmt, deny and notices run on Linux only)")
 
 	def check_build_gating(self) -> None:
 		"""Builds run in MR pipelines only for build-relevant changes; validation jobs always run."""
@@ -782,6 +843,7 @@ class CiConfigChecker:
 		self.check_ui_build_tag()
 		self.check_lean_pipeline()
 		self.check_build_gating()
+		self.check_schedule()
 		self.check_timeouts_and_retry()
 		self.check_signing_isolation()
 		self.check_signer_build()

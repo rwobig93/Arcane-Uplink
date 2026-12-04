@@ -23,6 +23,9 @@
           - .cargo/**/*
           - Cargo.*
           - rust-toolchain.toml
+          - .gitlab-ci.yml
+          - LICENSE
+          - THIRD_PARTY_NOTICES
         compare_to: refs/heads/main
       interruptible: true
     - if: $CI_PIPELINE_SOURCE == "parent_pipeline" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH

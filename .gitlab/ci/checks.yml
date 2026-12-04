@@ -16,6 +16,8 @@
 
 # --- Linux (general, ui-build image) ---------------------------------------
 
+# fmt, cargo deny and the notices check are OS-independent and run only here;
+# lint:windows runs clippy alone.
 lint:linux:
   extends: [.linux, .check]
   script:
@@ -35,13 +37,24 @@ version:check:
   script:
     - bash scripts/ci/version-check.sh
 
+# Scheduled pipelines only: new advisories appear without any commit, so the
+# default branch is re-checked nightly. The schedule is a project setting.
+advisories:schedule:
+  extends: [.linux]
+  stage: check
+  timeout: 10m
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  script:
+    - cargo deny check advisories
+
 # --- Windows (shell executor, PowerShell 5.1) --------------------------------
 
 lint:windows:
   extends: [.windows, .check]
   needs: []
   script:
-    - Invoke-CiStep cargo xtask lint
+    - Invoke-CiStep cargo xtask lint --clippy-only
 
 test:windows:
   extends: [.windows, .check]

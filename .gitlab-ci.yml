@@ -1,9 +1,9 @@
 # Arcane Uplink GitLab CI. Jobs live in .gitlab/ci/*.yml.
 # Merge requests run production validation (commits, lint, test, version) and
 # the unsigned production builds, all automatic and required, as a `needs:` DAG.
-# Main runs only the release; the
-# main-branch release runs as a child pipeline (.gitlab/ci/release-pipeline.yml)
+# Main runs only the release, as a child pipeline (.gitlab/ci/release-pipeline.yml)
 # locked by `resource_group: release` - see .gitlab/ci/release.yml.
+# A scheduled pipeline runs only the advisory check (advisories:schedule).
 # Offline structure check before pushing: python scripts/ci/check-gitlab-ci.py
 
 workflow:
@@ -15,6 +15,8 @@ workflow:
       # A failed job cancels the remaining interruptible MR jobs (the long builds).
       auto_cancel:
         on_job_failure: all
+    # Nightly advisory check (advisories:schedule); the only job a schedule selects.
+    - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_COMMIT_TAG
       when: never
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
