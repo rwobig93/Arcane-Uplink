@@ -6,6 +6,7 @@ use iced::{Alignment, Element, Length};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
+use crate::shell::ctx::AppCtx;
 use crate::theme::{ButtonKind, Palette};
 
 /// Where an agent-backed save stands.
@@ -15,6 +16,7 @@ pub enum Save {
     Idle,
     Pending,
     Done,
+    /// A value that failed validation before anything was sent; shown inline.
     Failed(String),
 }
 
@@ -23,10 +25,20 @@ impl Save {
         matches!(self, Save::Pending)
     }
 
-    pub fn finish<T>(&mut self, result: &Result<T, super::client::Failure>) {
+    /// Records a save's outcome: success shows the badge, a failure goes to a toast titled
+    /// `title` and leaves the section idle.
+    pub fn finish<T>(
+        &mut self,
+        title: &str,
+        result: &Result<T, super::client::Failure>,
+        ctx: &mut AppCtx,
+    ) {
         *self = match result {
             Ok(_) => Save::Done,
-            Err(failure) => Save::Failed(failure.message()),
+            Err(failure) => {
+                ctx.toast_failure(title, failure);
+                Save::Idle
+            }
         };
     }
 

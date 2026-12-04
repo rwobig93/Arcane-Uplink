@@ -11,9 +11,12 @@ use super::form::{action, choices, error_line, hint, panel, scroll_page, setting
 use crate::config::{ClickTarget, ConfigStore, UiConfig};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::modal::Modal;
+use crate::kit::toast::ToastOptions;
 use crate::platform::autostart::Autostart;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::ButtonKind;
+
+const AUTOSTART_FAILED: &str = "Could not change launch at sign-in";
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -108,12 +111,15 @@ impl State {
         match message {
             Message::Autostart(enabled) => {
                 self.autostart_error = None;
-                match &self.login {
-                    Ok(login) => match login.set_enabled(enabled) {
-                        Ok(()) => self.autostart = Some(enabled),
-                        Err(error) => self.autostart_error = Some(error),
-                    },
-                    Err(error) => self.autostart_error = Some(error.clone()),
+                let result = match &self.login {
+                    Ok(login) => login.set_enabled(enabled),
+                    Err(error) => Err(error.clone()),
+                };
+                match result {
+                    Ok(()) => self.autostart = Some(enabled),
+                    Err(error) => {
+                        ctx.toast(ToastOptions::error(error).title(AUTOSTART_FAILED));
+                    }
                 }
             }
             Message::TrayVisibleConfirmed(confirmed) => {
@@ -403,13 +409,18 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_autostart_change_shows_the_error_and_keeps_the_state() {
+    fn a_failed_autostart_change_toasts_the_error_and_keeps_the_state() {
         let (_rt, mut ctx) = ctx();
         let (mut state, flag) = state(&ctx, true);
         state.update(Message::Autostart(true), &mut ctx);
         assert!(!flag.get());
         assert_eq!(state.autostart, Some(false));
-        assert_eq!(state.autostart_error.as_deref(), Some("denied"));
+        assert_eq!(state.autostart_error, None);
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].title.as_deref(), Some(AUTOSTART_FAILED));
+        assert_eq!(toasts[0].message, "denied");
+        assert!(toasts[0].action.is_none());
     }
 
     #[test]

@@ -20,24 +20,13 @@ use super::validation::{
     MAX_SAMPLE_INTERVAL_MS,
 };
 use crate::kit::modal::Modal;
-use crate::shell::ctx::ViewCtx;
+use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::{ButtonKind, Palette};
-
-/// Storage and sampling settings are service-wide: on Linux they need an
-/// administrator to approve the polkit prompt.
-fn denied() -> &'static str {
-    if cfg!(windows) {
-        "Changing how long history is kept needs Arcane Uplink started as administrator."
-    } else {
-        "Changing how long history is kept needs administrator authorization."
-    }
-}
 
 const LOAD_FAILED: &str = "Could not load the data storage settings from the Arcane Uplink \
                            service. If the service is an older version, update it and reopen \
                            this page.";
-const UNAVAILABLE: &str = "Could not reach the Arcane Uplink service. Start it and try again.";
-const FAILED: &str = "Could not save the data storage settings. Check the values and try again.";
+const SAVE_FAILED: &str = "Could not save the data storage settings";
 const ORDER: &str = "Detailed readings cannot be kept longer than minute history, and minute \
                      history cannot be kept longer than hourly history.";
 
@@ -192,7 +181,12 @@ impl State {
         )
     }
 
-    pub fn update(&mut self, message: Message, client: &SettingsClient) -> Task<Message> {
+    pub fn update(
+        &mut self,
+        message: Message,
+        client: &SettingsClient,
+        ctx: &mut AppCtx,
+    ) -> Task<Message> {
         match message {
             Message::Load => return self.load(client),
             Message::Loaded(result) => {
@@ -234,13 +228,10 @@ impl State {
             }
             Message::CancelSave => self.confirming = false,
             Message::Saved(result) => {
-                self.save = match &result {
-                    Ok(_) => Save::Done,
-                    Err(failure) => {
-                        tracing::warn!(error = %failure.message(), "saving data storage settings failed");
-                        Save::Failed(failure_text(failure).into())
-                    }
-                };
+                if let Err(failure) = &result {
+                    tracing::warn!(error = %failure.message(), "saving data storage settings failed");
+                }
+                self.save.finish(SAVE_FAILED, &result, ctx);
                 if let Ok(saved) = result {
                     self.inputs = Inputs::from_settings(&saved.0, &saved.1);
                     self.loaded = Some(saved);
@@ -456,14 +447,6 @@ fn load_problem_text(failure: &Failure) -> String {
     }
 }
 
-fn failure_text(failure: &Failure) -> &'static str {
-    match failure {
-        Failure::Denied => denied(),
-        failure if failure.is_unavailable() => UNAVAILABLE,
-        _ => FAILED,
-    }
-}
-
 /// A label, input, help line and inline error, in a fixed order so the field keeps its shape.
 fn storage_field<'a>(
     label: &str,
@@ -490,31 +473,30 @@ mod tests {
     use crate::copy;
     use crate::features::settings::testing;
 
-    fn client() -> (tokio::runtime::Runtime, SettingsClient) {
+    fn fixture() -> (tokio::runtime::Runtime, SettingsClient, AppCtx) {
         let (runtime, ctx) = testing::ctx();
         let client = SettingsClient::new(ctx.host.clone());
-        (runtime, client)
+        (runtime, client, ctx)
     }
 
     fn loaded() -> Loaded {
         Box::new((StorageSettings::default(), ResourceSettings::default()))
     }
 
-    fn ready() -> State {
-        let (_rt, client) = client();
+    fn ready(client: &SettingsClient, ctx: &mut AppCtx) -> State {
         let mut state = State::default();
-        let _ = state.update(Message::Loaded(Ok(loaded())), &client);
+        let _ = state.update(Message::Loaded(Ok(loaded())), client, ctx);
         state
     }
 
     #[test]
     fn loading_fills_the_fields_from_the_service() {
-        let (_rt, client) = client();
+        let (_rt, client, mut ctx) = fixture();
         let mut state = State::default();
         let mut data = loaded();
         data.0.minute_history_days = 7;
         data.1.sample_interval_ms = 250;
-        let _ = state.update(Message::Loaded(Ok(data)), &client);
+        let _ = state.update(Message::Loaded(Ok(data)), &client, &mut ctx);
         assert_eq!(state.inputs.minute, "7");
         assert_eq!(state.inputs.sampling, "0.25");
         assert!(state.editable());
@@ -522,16 +504,16 @@ mod tests {
 
     #[test]
     fn saving_a_longer_window_goes_straight_through_and_updates_the_loaded_values() {
-        let (_rt, client) = client();
-        let mut state = ready();
-        let _ = state.update(Message::Minute("60".into()), &client);
-        let _ = state.update(Message::Save, &client);
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let _ = state.update(Message::Minute("60".into()), &client, &mut ctx);
+        let _ = state.update(Message::Save, &client, &mut ctx);
         assert!(!state.confirming);
         assert!(state.save.is_pending());
 
         let mut saved = loaded();
         saved.0.minute_history_days = 60;
-        let _ = state.update(Message::Saved(Ok(saved)), &client);
+        let _ = state.update(Message::Saved(Ok(saved)), &client, &mut ctx);
         assert_eq!(state.save, Save::Done);
         assert_eq!(state.loaded.as_ref().unwrap().0.minute_history_days, 60);
         assert!(state.pending_change().is_none());
@@ -539,50 +521,50 @@ mod tests {
 
     #[test]
     fn saving_a_shorter_window_asks_first() {
-        let (_rt, client) = client();
-        let mut state = ready();
-        let _ = state.update(Message::Minute("7".into()), &client);
-        let _ = state.update(Message::Save, &client);
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let _ = state.update(Message::Minute("7".into()), &client, &mut ctx);
+        let _ = state.update(Message::Save, &client, &mut ctx);
         assert!(state.confirming);
         assert!(!state.save.is_pending());
 
-        let _ = state.update(Message::CancelSave, &client);
+        let _ = state.update(Message::CancelSave, &client, &mut ctx);
         assert!(!state.confirming);
         assert!(!state.save.is_pending());
 
-        let _ = state.update(Message::Save, &client);
-        let _ = state.update(Message::ConfirmSave, &client);
+        let _ = state.update(Message::Save, &client, &mut ctx);
+        let _ = state.update(Message::ConfirmSave, &client, &mut ctx);
         assert!(!state.confirming);
         assert!(state.save.is_pending());
     }
 
     #[test]
     fn a_smaller_size_cap_also_asks_first() {
-        let (_rt, client) = client();
-        let mut state = ready();
-        let _ = state.update(Message::MaxSize("2".into()), &client);
-        let _ = state.update(Message::Save, &client);
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let _ = state.update(Message::MaxSize("2".into()), &client, &mut ctx);
+        let _ = state.update(Message::Save, &client, &mut ctx);
         assert!(state.confirming);
     }
 
     #[test]
     fn changing_only_the_reading_interval_needs_no_confirmation() {
-        let (_rt, client) = client();
-        let mut state = ready();
-        let _ = state.update(Message::Sampling("0.5".into()), &client);
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let _ = state.update(Message::Sampling("0.5".into()), &client, &mut ctx);
         assert_eq!(state.pending_change().map(|c| c.1), Some(500));
-        let _ = state.update(Message::Save, &client);
+        let _ = state.update(Message::Save, &client, &mut ctx);
         assert!(!state.confirming);
         assert!(state.save.is_pending());
     }
 
     #[test]
     fn invalid_values_cannot_be_saved_and_name_their_field() {
-        let (_rt, client) = client();
-        let mut state = ready();
-        let _ = state.update(Message::Detailed("0".into()), &client);
-        let _ = state.update(Message::EventLog("x".into()), &client);
-        let _ = state.update(Message::Sampling("0.1".into()), &client);
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let _ = state.update(Message::Detailed("0".into()), &client, &mut ctx);
+        let _ = state.update(Message::EventLog("x".into()), &client, &mut ctx);
+        let _ = state.update(Message::Sampling("0.1".into()), &client, &mut ctx);
         let checked = Checked::new(&state.inputs);
         assert_eq!(
             checked.detailed.unwrap_err(),
@@ -590,76 +572,89 @@ mod tests {
         );
         assert!(checked.event_log.unwrap_err().starts_with("Event log"));
         assert!(checked.sampling.is_err());
-        let _ = state.update(Message::Save, &client);
+        let _ = state.update(Message::Save, &client, &mut ctx);
         assert!(!state.save.is_pending() && !state.confirming);
     }
 
     #[test]
     fn misordered_windows_are_refused() {
-        let (_rt, client) = client();
-        let mut state = ready();
-        let _ = state.update(Message::Hourly("30".into()), &client);
-        let _ = state.update(Message::Minute("60".into()), &client);
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let _ = state.update(Message::Hourly("30".into()), &client, &mut ctx);
+        let _ = state.update(Message::Minute("60".into()), &client, &mut ctx);
         assert_eq!(Checked::new(&state.inputs).order, Some(ORDER));
         assert!(state.pending_change().is_none());
     }
 
     #[test]
-    fn a_denied_save_shows_the_administrator_text() {
-        let (_rt, client) = client();
-        let mut state = ready();
-        let _ = state.update(Message::Minute("60".into()), &client);
-        let _ = state.update(Message::Save, &client);
-        let _ = state.update(Message::Saved(Err(Failure::Denied)), &client);
-        assert_eq!(state.save, Save::Failed(denied().into()));
+    fn a_denied_save_toasts_the_permission_text_with_the_elevation_action() {
+        let (_rt, client, mut ctx) = fixture();
+        ctx.can_request_elevation = true;
+        let mut state = ready(&client, &mut ctx);
+        let _ = state.update(Message::Minute("60".into()), &client, &mut ctx);
+        let _ = state.update(Message::Save, &client, &mut ctx);
+        let _ = state.update(Message::Saved(Err(Failure::Denied)), &client, &mut ctx);
+        assert_eq!(state.save, Save::Idle);
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].title.as_deref(), Some(SAVE_FAILED));
+        assert_eq!(toasts[0].message, copy::permission_denied());
+        assert!(toasts[0].action.is_some());
         assert_eq!(state.loaded.as_ref().unwrap().0.minute_history_days, 30);
     }
 
     #[test]
-    fn other_failures_use_plain_text() {
-        let failed = Failure::Failed("serde: missing field `x`".into());
-        assert_eq!(failure_text(&failed), FAILED);
-        let gone = Failure::NotConnected;
-        assert_eq!(failure_text(&gone), UNAVAILABLE);
+    fn other_failures_toast_without_the_elevation_action() {
+        let (_rt, client, mut ctx) = fixture();
+        ctx.can_request_elevation = true;
+        let mut state = ready(&client, &mut ctx);
+        let failed = Failure::Failed("serde: missing field".into());
+        let _ = state.update(Message::Saved(Err(failed.clone())), &client, &mut ctx);
+        assert_eq!(state.save, Save::Idle);
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].message, failed.message());
+        assert!(toasts[0].action.is_none());
     }
 
     #[test]
     fn without_the_service_the_fields_are_disabled() {
-        let (_rt, client) = client();
+        let (_rt, client, mut ctx) = fixture();
         let mut state = State::default();
         let unreachable = Failure::NotConnected;
-        let _ = state.update(Message::Loaded(Err(unreachable)), &client);
+        let _ = state.update(Message::Loaded(Err(unreachable)), &client, &mut ctx);
         assert!(!state.editable());
         assert_eq!(state.load_problem.as_deref(), Some(copy::NOT_CONNECTED));
-        let _ = state.update(Message::Minute("60".into()), &client);
-        let _ = state.update(Message::Save, &client);
+        let _ = state.update(Message::Minute("60".into()), &client, &mut ctx);
+        let _ = state.update(Message::Save, &client, &mut ctx);
         assert!(!state.save.is_pending());
     }
 
     #[test]
     fn a_connected_service_that_cannot_answer_is_not_called_disconnected() {
-        let (_rt, client) = client();
+        let (_rt, client, mut ctx) = fixture();
         let mut state = State::default();
         let refused = Failure::Failed("unknown variant `Storage`".into());
-        let _ = state.update(Message::Loaded(Err(refused)), &client);
+        let _ = state.update(Message::Loaded(Err(refused)), &client, &mut ctx);
         assert!(!state.editable());
         assert_eq!(state.load_problem.as_deref(), Some(LOAD_FAILED));
-        let _ = state.update(Message::Loaded(Ok(loaded())), &client);
+        let _ = state.update(Message::Loaded(Ok(loaded())), &client, &mut ctx);
         assert!(state.editable());
         assert_eq!(state.load_problem, None);
     }
 
     #[test]
     fn an_unchanged_form_has_nothing_to_save() {
-        assert!(ready().pending_change().is_none());
+        let (_rt, client, mut ctx) = fixture();
+        assert!(ready(&client, &mut ctx).pending_change().is_none());
     }
 
     #[test]
     fn sampling_converts_between_seconds_and_milliseconds() {
-        let (_rt, client) = client();
-        let mut state = ready();
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
         assert_eq!(state.inputs.sampling, "1");
-        let _ = state.update(Message::Sampling("2.5".into()), &client);
+        let _ = state.update(Message::Sampling("2.5".into()), &client, &mut ctx);
         assert_eq!(state.pending_change().map(|c| c.1), Some(2500));
         assert_eq!(seconds_text(2500), "2.5");
     }

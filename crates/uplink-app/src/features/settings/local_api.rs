@@ -15,8 +15,11 @@ use super::validation::{
     parse_number, validate_local_api_port, MAX_LOCAL_API_PORT, MIN_LOCAL_API_PORT,
 };
 use crate::kit::badge::{Badge, Tone};
-use crate::shell::ctx::ViewCtx;
+use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::ButtonKind;
+
+const SAVE_FAILED: &str = "Could not save the local API settings";
+const ROTATE_FAILED: &str = "Could not create the access token";
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -82,7 +85,12 @@ impl State {
             .unwrap_or_else(|| self.saved_port().to_string())
     }
 
-    pub fn update(&mut self, message: Message, client: &SettingsClient) -> Task<Message> {
+    pub fn update(
+        &mut self,
+        message: Message,
+        client: &SettingsClient,
+        ctx: &mut AppCtx,
+    ) -> Task<Message> {
         match message {
             Message::Load => return self.load(client),
             Message::Loaded(result) => {
@@ -115,7 +123,7 @@ impl State {
                 return Task::perform(client.clone().set_local_api(config), Message::Applied);
             }
             Message::Applied(result) => {
-                self.save.finish(&result);
+                self.save.finish(SAVE_FAILED, &result, ctx);
                 if let Ok(view) = result {
                     // The agent's own state is the source of truth from here on.
                     self.enabled = None;
@@ -131,10 +139,10 @@ impl State {
                 return Task::perform(client.clone().rotate_local_api_token(), Message::Rotated);
             }
             Message::Rotated(result) => {
-                self.rotate = match &result {
-                    Ok(_) => Save::Idle,
-                    Err(failure) => Save::Failed(failure.message()),
-                };
+                self.rotate = Save::Idle;
+                if let Err(failure) = &result {
+                    ctx.toast_failure(ROTATE_FAILED, failure);
+                }
                 if let Ok(token) = result {
                     self.minted = Some(token);
                     self.copied = false;
@@ -302,9 +310,6 @@ impl State {
                 .align_y(Alignment::Center),
             );
         }
-        if let Save::Failed(message) = &self.rotate {
-            block = block.push(error_line(message.as_str(), p));
-        }
         field("Access token", block, p)
     }
 }
@@ -312,13 +317,12 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::ctx::AppCtx;
 
-    fn fixture() -> (tokio::runtime::Runtime, SettingsClient) {
+    fn fixture() -> (tokio::runtime::Runtime, SettingsClient, AppCtx) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let ctx = AppCtx::detached(runtime.handle().clone());
         let client = SettingsClient::new(ctx.host.clone());
-        (runtime, client)
+        (runtime, client, ctx)
     }
 
     fn view(enabled: bool, port: u16) -> LocalApiView {
@@ -342,57 +346,93 @@ mod tests {
 
     #[test]
     fn an_invalid_port_is_not_sent() {
-        let (rt, client) = fixture();
+        let (rt, client, mut ctx) = fixture();
         let _guard = rt.enter();
         let mut state = State::default();
         for bad in ["80", "0", "70000", "abc", "9713.5"] {
-            let _ = state.update(Message::Port(bad.into()), &client);
-            let _ = state.update(Message::Apply, &client);
+            let _ = state.update(Message::Port(bad.into()), &client, &mut ctx);
+            let _ = state.update(Message::Apply, &client, &mut ctx);
             assert_eq!(state.save, Save::Idle, "{bad}");
         }
     }
 
     #[test]
     fn a_valid_port_starts_a_save_and_the_reply_resets_the_edits() {
-        let (rt, client) = fixture();
+        let (rt, client, mut ctx) = fixture();
         let _guard = rt.enter();
         let mut state = State::default();
-        let _ = state.update(Message::Enabled(true), &client);
-        let _ = state.update(Message::Port("9800".into()), &client);
-        let _ = state.update(Message::Apply, &client);
+        let _ = state.update(Message::Enabled(true), &client, &mut ctx);
+        let _ = state.update(Message::Port("9800".into()), &client, &mut ctx);
+        let _ = state.update(Message::Apply, &client, &mut ctx);
         assert_eq!(state.save, Save::Pending);
-        let _ = state.update(Message::Applied(Ok(view(true, 9800))), &client);
+        let _ = state.update(Message::Applied(Ok(view(true, 9800))), &client, &mut ctx);
         assert_eq!(state.save, Save::Done);
         assert_eq!((state.enabled, state.port.clone()), (None, None));
         assert_eq!(state.saved_port(), 9800);
     }
 
     #[test]
-    fn a_rejected_save_shows_the_agent_message_and_keeps_the_edits() {
-        let (rt, client) = fixture();
+    fn a_rejected_save_toasts_the_agent_message_and_keeps_the_edits() {
+        let (rt, client, mut ctx) = fixture();
         let _guard = rt.enter();
         let mut state = State::default();
-        let _ = state.update(Message::Port("9800".into()), &client);
+        let _ = state.update(Message::Port("9800".into()), &client, &mut ctx);
         let _ = state.update(
             Message::Applied(Err(Failure::rejected("BadRequest", "port in use"))),
             &client,
+            &mut ctx,
         );
-        assert_eq!(state.save, Save::Failed("port in use".into()));
+        assert_eq!(state.save, Save::Idle);
         assert_eq!(state.port.as_deref(), Some("9800"));
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].title.as_deref(), Some(SAVE_FAILED));
+        assert_eq!(toasts[0].message, "port in use");
+        assert!(toasts[0].action.is_none());
+    }
+
+    #[test]
+    fn a_denied_save_offers_elevation_when_the_process_can_request_it() {
+        for can in [false, true] {
+            let (rt, client, mut ctx) = fixture();
+            ctx.can_request_elevation = can;
+            let _guard = rt.enter();
+            let mut state = State::default();
+            let _ = state.update(Message::Applied(Err(Failure::Denied)), &client, &mut ctx);
+            assert_eq!(state.save, Save::Idle);
+            let toasts: Vec<_> = ctx.toasts.options().collect();
+            assert_eq!(toasts.len(), 1);
+            assert_eq!(toasts[0].action.is_some(), can);
+        }
+    }
+
+    #[test]
+    fn a_failed_token_rotation_toasts_and_goes_idle() {
+        let (rt, client, mut ctx) = fixture();
+        let _guard = rt.enter();
+        let mut state = State::default();
+        let _ = state.update(Message::Rotate, &client, &mut ctx);
+        assert_eq!(state.rotate, Save::Pending);
+        let _ = state.update(Message::Rotated(Err(Failure::Denied)), &client, &mut ctx);
+        assert_eq!(state.rotate, Save::Idle);
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].title.as_deref(), Some(ROTATE_FAILED));
     }
 
     #[test]
     fn a_minted_token_is_held_once_and_dropped_on_dismiss() {
-        let (rt, client) = fixture();
+        let (rt, client, mut ctx) = fixture();
         let _guard = rt.enter();
         let mut state = State::default();
         let _ = state.update(
             Message::Rotated(Ok(LocalApiToken("secret-value".into()))),
             &client,
+            &mut ctx,
         );
         assert!(state.minted.is_some());
         assert!(!format!("{state:?}").contains("secret-value"));
-        let _ = state.update(Message::DismissToken, &client);
+        let _ = state.update(Message::DismissToken, &client, &mut ctx);
         assert!(state.minted.is_none());
     }
 

@@ -19,6 +19,8 @@ use crate::kit::form::action_button;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::{ButtonKind, Palette};
 
+const SAVE_FAILED: &str = "Could not save the adapter speed";
+
 type Loaded = Result<Box<(HardwareView, ResourceSettings)>, Failure>;
 
 #[derive(Debug, Clone)]
@@ -191,7 +193,7 @@ impl State {
                 self.results
                     .entry(name.clone())
                     .or_default()
-                    .finish(&result);
+                    .finish(SAVE_FAILED, &result, ctx);
                 if let Ok(saved) = result {
                     self.settings = Some(saved);
                     self.edits.remove(&name);
@@ -529,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_save_shows_the_agent_message() {
+    fn rejected_save_toasts_the_agent_message_and_goes_idle() {
         let (rt, mut ctx) = ctx();
         let _guard = rt.enter();
         let client = SettingsClient::new(ctx.host.clone());
@@ -543,11 +545,31 @@ mod tests {
             &mut ctx,
             &client,
         );
-        assert_eq!(
-            state.results.get("eth0"),
-            Some(&Save::Failed(
-                "override for 'eth0' must be 1-5 bits/s".into()
-            ))
+        assert_eq!(state.results.get("eth0"), Some(&Save::Idle));
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].title.as_deref(), Some(SAVE_FAILED));
+        assert_eq!(toasts[0].message, "override for 'eth0' must be 1-5 bits/s");
+    }
+
+    #[test]
+    fn a_denied_save_offers_elevation_when_the_process_can_request_it() {
+        let (rt, mut ctx) = ctx();
+        ctx.can_request_elevation = true;
+        let _guard = rt.enter();
+        let client = SettingsClient::new(ctx.host.clone());
+        let mut state = State {
+            saving: Some("eth0".into()),
+            ..State::default()
+        };
+        let _ = state.update(
+            Message::Saved("eth0".into(), Err(Failure::Denied)),
+            &mut ctx,
+            &client,
         );
+        assert_eq!(state.results.get("eth0"), Some(&Save::Idle));
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert!(toasts[0].action.is_some());
     }
 }

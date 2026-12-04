@@ -20,6 +20,8 @@ use crate::kit::form::{action_button, chip};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::ButtonKind;
 
+const SAVE_FAILED: &str = "Could not save the idle connection setting";
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Load,
@@ -84,7 +86,7 @@ impl State {
                 );
             }
             Message::IdleSaved(result) => {
-                self.save.finish(&result);
+                self.save.finish(SAVE_FAILED, &result, ctx);
                 if let Ok(saved) = result {
                     self.settings = Some(saved);
                     self.input = None;
@@ -249,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_save_keeps_the_input_and_shows_the_message() {
+    fn a_rejected_save_keeps_the_input_and_toasts_the_message() {
         let (rt, mut ctx) = ctx();
         let _guard = rt.enter();
         let client = SettingsClient::new(ctx.host.clone());
@@ -264,7 +266,29 @@ mod tests {
             &mut ctx,
             &client,
         );
-        assert_eq!(state.save, Save::Failed("refused".into()));
+        assert_eq!(state.save, Save::Idle);
         assert_eq!(state.input.as_deref(), Some("45"));
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].title.as_deref(), Some(SAVE_FAILED));
+        assert_eq!(toasts[0].message, "refused");
+        assert!(toasts[0].action.is_none());
+    }
+
+    #[test]
+    fn a_denied_save_offers_elevation_when_the_process_can_request_it() {
+        let (rt, mut ctx) = ctx();
+        ctx.can_request_elevation = true;
+        let _guard = rt.enter();
+        let client = SettingsClient::new(ctx.host.clone());
+        let mut state = State {
+            save: Save::Pending,
+            ..State::default()
+        };
+        let _ = state.update(Message::IdleSaved(Err(Failure::Denied)), &mut ctx, &client);
+        assert_eq!(state.save, Save::Idle);
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert!(toasts[0].action.is_some());
     }
 }

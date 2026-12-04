@@ -151,7 +151,12 @@ impl State {
             // Routed to the shared updates state by `Features` before it reaches here.
             Message::Updates(_) => {}
             Message::General(m) => general::update(m, ctx),
-            Message::Data(m) => return self.data.update(m, &self.client).map(Message::Data),
+            Message::Data(m) => {
+                return self
+                    .data
+                    .update(m, &self.client, ctx)
+                    .map(Message::Data);
+            }
             Message::Location(m) => return self.location.update(m, ctx).map(Message::Location),
             Message::Hardware(m) => {
                 return self
@@ -171,7 +176,7 @@ impl State {
             Message::LocalApi(m) => {
                 return self
                     .local_api
-                    .update(m, &self.client)
+                    .update(m, &self.client, ctx)
                     .map(Message::LocalApi);
             }
             Message::Startup(m) => self.startup.update(m, ctx),

@@ -20,6 +20,8 @@ use crate::shell::degraded::{
 };
 use crate::theme::ButtonKind;
 
+const SAVE_FAILED: &str = "Could not save the logging detail";
+
 /// How long a restart may take before the user is told it failed.
 pub const RESTART_TIMEOUT_SECS: u32 = 30;
 /// Seconds after which an answering service counts as restarted even if the outage was missed.
@@ -224,7 +226,7 @@ impl State {
                 self.save = Save::Pending;
                 return Task::perform(client.clone().set_log_level(self.level), Message::Applied);
             }
-            Message::Applied(result) => self.save.finish(&result),
+            Message::Applied(result) => self.save.finish(SAVE_FAILED, &result, ctx),
             Message::Command(message) => {
                 return self.guidance.update(message, ctx).map(Message::Command);
             }
@@ -568,16 +570,19 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_apply_shows_the_permission_text() {
+    fn a_denied_apply_toasts_the_permission_text_with_the_elevation_action() {
         let mut state = State::default();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let mut ctx = crate::shell::ctx::AppCtx::detached(runtime.handle().clone());
+        ctx.can_request_elevation = true;
         let _guard = runtime.enter();
         let client = SettingsClient::new(ctx.host.clone());
         let _ = state.update(Message::Applied(Err(Failure::Denied)), &client, &mut ctx);
-        let Save::Failed(message) = &state.save else {
-            panic!("expected a failure");
-        };
-        assert_eq!(message, crate::copy::permission_denied());
+        assert_eq!(state.save, Save::Idle);
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].title.as_deref(), Some(SAVE_FAILED));
+        assert_eq!(toasts[0].message, crate::copy::permission_denied());
+        assert!(toasts[0].action.is_some());
     }
 }
