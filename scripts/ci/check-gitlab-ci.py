@@ -25,6 +25,9 @@ Supply chain: no pipeline builds or pushes an image. The CI image is pushed by h
 and every other image and service is digest-pinned. `docker/ui-build/Dockerfile` pins its `rust` base by digest, its
 nightly toolchain to `crates/uplink-ebpf/rust-toolchain.toml` and its downloads by hardcoded checksums.
 
+Build gating: build:linux and build:windows run in MR pipelines only when `rules:changes:paths` (compared with
+`refs/heads/main`) matches a build-relevant path (`BUILD_PATH_PREFIXES`); lint, test, version and commits never use `changes`.
+
 Timeouts and retry: every non-trigger job sets `timeout`; each pipeline has a `default: retry` limited to infrastructure
 failure reasons (never script_failure or an omitted `when`); release:sign sets `retry: 0`; the MR workflow
 rule sets `auto_cancel: {on_job_failure: all}`.
@@ -70,6 +73,13 @@ REQUIRED_MR_JOBS: set[str] = {
 	"build:linux",
 	"build:windows",
 }
+# Build jobs run in an MR pipeline only when the MR changes one of these (compared with main); each entry must be
+# covered by a path of the build rule (a path starting with it), so dropping one would let a build break reach main.
+BUILD_JOBS: set[str] = {"build:linux", "build:windows"}
+BUILD_PATH_PREFIXES: tuple[str, ...] = ("crates/", "xtask/", "packaging/", "scripts/ci/", "docker/", "assets/", ".gitlab/", ".cargo/", "Cargo.", "rust-toolchain.toml")
+BUILD_COMPARE_TO = "refs/heads/main"
+# Validation jobs that must run on every MR push, whatever it changes.
+UNFILTERED_MR_JOBS: set[str] = {"commits:conventional", "lint:linux", "lint:windows", "test:linux", "test:windows", "version:check"}
 # Jobs that may run on default-branch pipelines (everything else is MR-only validation or release-child only).
 MAIN_JOBS: set[str] = {"release"}
 RESERVED_KEYS: set[str] = {"default", "include", "stages", "variables", "workflow", "image", "services", "cache", "before_script", "after_script", "spec"}
@@ -425,6 +435,31 @@ class CiConfigChecker:
 			if name not in REQUIRED_MR_JOBS and name not in MAIN_JOBS:
 				self.error(f"{root.entry}: unexpected job '{name}' - keep the pipeline lean (add it to REQUIRED_MR_JOBS in {Path(__file__).name} only for production validation or builds)")
 
+	def check_build_gating(self) -> None:
+		"""Builds run in MR pipelines only for build-relevant changes; validation jobs always run."""
+		if not self.pipelines:
+			return
+		root = self.pipelines[0]
+		for name in sorted(BUILD_JOBS & set(root.resolved)):
+			where = f"{root.entry}: job '{name}'"
+			rules = [rule for rule in root.resolved[name].get("rules", []) or [] if self.rule_applies(rule, "merge_request_event")]
+			gated = [rule for rule in rules if isinstance(rule, dict) and rule.get("changes")]
+			if not gated:
+				self.error(f"{where}: the merge request rule needs rules:changes so docs-only merge requests skip the build")
+				continue
+			for rule in gated:
+				changes = rule["changes"]
+				paths = [str(path) for path in (changes.get("paths") if isinstance(changes, dict) else changes) or []]
+				if not isinstance(changes, dict) or changes.get("compare_to") != BUILD_COMPARE_TO:
+					self.error(f"{where}: rules:changes must set compare_to: {BUILD_COMPARE_TO} (otherwise it compares with the previous push)")
+				for prefix in BUILD_PATH_PREFIXES:
+					if not any(path.startswith(prefix) for path in paths):
+						self.error(f"{where}: rules:changes:paths has no entry starting with '{prefix}' - a change there would skip the build")
+		for name in sorted(UNFILTERED_MR_JOBS & set(root.resolved)):
+			for rule in root.resolved[name].get("rules", []) or []:
+				if isinstance(rule, dict) and "changes" in rule:
+					self.error(f"{root.entry}: job '{name}': rules:changes is not allowed - it must run on every merge request push")
+
 	@staticmethod
 	def retry_settings(retry: Any) -> tuple[int, list[str]]:
 		"""(max, when) of a `retry` value: an int, or a mapping whose omitted `when` means every failure."""
@@ -746,6 +781,7 @@ class CiConfigChecker:
 			index += 1
 		self.check_ui_build_tag()
 		self.check_lean_pipeline()
+		self.check_build_gating()
 		self.check_timeouts_and_retry()
 		self.check_signing_isolation()
 		self.check_signer_build()

@@ -9,7 +9,21 @@
 
 .build:rules:
   rules:
+    # Docs-only merge requests skip the builds; a path missing here is only caught on main.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        paths:
+          - crates/**/*
+          - xtask/**/*
+          - packaging/**/*
+          - scripts/ci/**/*
+          - docker/**/*
+          - assets/**/*
+          - .gitlab/**/*
+          - .cargo/**/*
+          - Cargo.*
+          - rust-toolchain.toml
+        compare_to: refs/heads/main
       interruptible: true
     - if: $CI_PIPELINE_SOURCE == "parent_pipeline" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
 
