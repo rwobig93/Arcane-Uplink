@@ -1,7 +1,8 @@
 //! Small status pill, plus the [`Tone`] vocabulary shared by every status-aware component.
 
+use iced::alignment::Horizontal;
 use iced::widget::{container, text};
-use iced::{Background, Border, Color, Element, Theme};
+use iced::{Background, Border, Color, Element, Length, Theme};
 
 use crate::theme::color::with_alpha;
 use crate::theme::Palette;
@@ -65,8 +66,19 @@ impl Badge {
     }
 
     pub fn view<'a, M: 'a>(self, p: Palette) -> Element<'a, M> {
+        self.build(p, Length::Shrink)
+    }
+
+    /// Pill of exactly `width` with a centred label, so a column of badges aligns.
+    pub fn view_fixed<'a, M: 'a>(self, p: Palette, width: f32) -> Element<'a, M> {
+        self.build(p, Length::Fixed(width))
+    }
+
+    fn build<'a, M: 'a>(self, p: Palette, width: Length) -> Element<'a, M> {
         let color = self.tone.color(&p);
         container(text(self.label).size(11).color(color))
+            .width(width)
+            .align_x(Horizontal::Center)
             .padding([2, 8])
             .style(move |_: &Theme| container::Style {
                 background: Some(Background::Color(with_alpha(color, 0.14))),
@@ -92,5 +104,15 @@ mod tests {
         assert_eq!(Tone::Neutral.color(&p), p.text_secondary);
         assert_eq!(Tone::Neutral.value_color(&p), p.text);
         assert_eq!(Tone::Danger.value_color(&p), p.danger);
+    }
+
+    #[test]
+    fn fixed_badges_share_the_requested_width() {
+        for tone in Tone::ALL {
+            let el: Element<'_, ()> = Badge::new(format!("{tone:?}"))
+                .tone(tone)
+                .view_fixed(Palette::default(), 88.0);
+            assert_eq!(el.as_widget().size().width, Length::Fixed(88.0));
+        }
     }
 }

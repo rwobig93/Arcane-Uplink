@@ -19,7 +19,7 @@ use uplink_app::kit::form;
 use uplink_app::kit::icon::Icon;
 use uplink_app::kit::last_updated::{self, LastUpdated};
 use uplink_app::kit::modal::{self, DismissSource, Modal, ModalSize};
-use uplink_app::kit::panel::Panel;
+use uplink_app::kit::panel::{Panel, Section};
 use uplink_app::kit::skeleton::Skeleton;
 use uplink_app::kit::spinner::{Spinner, SpinnerSize};
 use uplink_app::kit::stat_card::{StatCard, TrendDirection};
@@ -261,6 +261,20 @@ impl Gallery {
         let badges = Tone::ALL.iter().fold(row![].spacing(8), |r, tone| {
             r.push(Badge::new(format!("{tone:?}")).tone(*tone).view(p))
         });
+        let fixed_badges = Tone::ALL.iter().fold(column![].spacing(6), |c, tone| {
+            c.push(
+                row![
+                    Badge::new(format!("{tone:?}"))
+                        .tone(*tone)
+                        .view_fixed(p, 88.0),
+                    text("Description starts at the same x").size(12),
+                ]
+                .spacing(10),
+            )
+        });
+        let title_section = Section::new("Section title", fixed_badges)
+            .header(text("header slot").size(12).color(p.text_muted))
+            .view(p);
         let glyphs = row![
             StatusGlyph::new(Tone::Success).label("Healthy").view(p),
             StatusGlyph::new(Tone::Warning).label("Degraded").view(p),
@@ -411,6 +425,7 @@ impl Gallery {
             themes,
             section(p, intensity, "Context menu", context_menu.into()),
             section(p, intensity, "Badge", badges.into()),
+            section(p, intensity, "Section and fixed badge", title_section),
             section(p, intensity, "Status glyph", glyphs.into()),
             section(p, intensity, "Spinner", spinners.into()),
             stats,
