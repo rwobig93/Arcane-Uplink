@@ -365,7 +365,11 @@ mod tests {
         let location = parse_pair("27.447333927417166, -41.846271370591765").expect("pair");
         close(location, 27.447334, -41.846271);
         close(parse_pair("27.4,-41.8").expect("tight"), 27.4, -41.8);
-        close(parse_pair(" , 27.4 ,   -41.8 ,").expect("commas"), 27.4, -41.8);
+        close(
+            parse_pair(" , 27.4 ,   -41.8 ,").expect("commas"),
+            27.4,
+            -41.8,
+        );
     }
 
     #[test]

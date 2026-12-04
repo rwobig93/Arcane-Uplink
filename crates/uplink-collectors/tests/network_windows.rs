@@ -136,15 +136,24 @@ fn events_resolving_to_pid_zero_are_dropped() {
 #[test]
 fn system_pid_four_is_kept() {
     let props = net_payload(10, &REMOTE_V4, &LOCAL_V4, 443, 1).raw("PID", 4u32.to_le_bytes());
-    assert_eq!(decode_kernel_network(11, 0, &props).unwrap().unwrap().pid, 4);
+    assert_eq!(
+        decode_kernel_network(11, 0, &props).unwrap().unwrap().pid,
+        4
+    );
     let legacy = net_payload(10, &REMOTE_V4, &LOCAL_V4, 443, 1);
-    assert_eq!(decode_kernel_network(11, 4, &legacy).unwrap().unwrap().pid, 4);
+    assert_eq!(
+        decode_kernel_network(11, 4, &legacy).unwrap().unwrap().pid,
+        4
+    );
 }
 
 #[test]
 fn a_zero_payload_pid_falls_back_to_a_non_zero_header_pid() {
     let props = net_payload(10, &REMOTE_V4, &LOCAL_V4, 443, 1).raw("PID", 0u32.to_le_bytes());
-    assert_eq!(decode_kernel_network(11, 55, &props).unwrap().unwrap().pid, 55);
+    assert_eq!(
+        decode_kernel_network(11, 55, &props).unwrap().unwrap().pid,
+        55
+    );
 }
 
 #[test]
