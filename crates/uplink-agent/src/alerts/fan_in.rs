@@ -101,9 +101,8 @@ impl AlertFanIn {
     }
 
     /// Also feeds the event log: pillar inputs that are events are tapped
-    /// before alert evaluation, and alerts that fire are reported to it.
+    /// before alert evaluation.
     pub fn with_events(mut self, events: EventSink) -> Self {
-        self.hub.attach_events(events.clone());
         self.events = events;
         self
     }

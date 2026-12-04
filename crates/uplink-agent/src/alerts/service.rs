@@ -3,7 +3,7 @@
 //! service.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -35,7 +35,6 @@ use super::secrets::SecretStore;
 use super::AlertsPillar;
 use crate::authz::{AuthzDecision, ConsentClass, ConsentClassified, ConsentGate, ConsentPolicy};
 use crate::dispatch::{PillarService, RequestContext};
-use crate::events::EventSink;
 
 const RULES: &str = "rules";
 const CHANNELS: &str = "channels";
@@ -81,9 +80,6 @@ pub struct AlertsHub {
     sender: HttpSender,
     toasts: Arc<BroadcastToastSink>,
     lifecycle: broadcast::Sender<Event>,
-    /// Receives an event for every user alert that fires; unset until the
-    /// runtime attaches the event log.
-    events: OnceLock<EventSink>,
     config_lock: Mutex<()>,
 }
 
@@ -161,7 +157,6 @@ impl AlertsHub {
             sender,
             toasts,
             lifecycle: broadcast::channel(EVENT_BUFFER).0,
-            events: OnceLock::new(),
             config_lock: Mutex::new(()),
         };
         hub.restore_suppressions();
@@ -226,11 +221,6 @@ impl AlertsHub {
     /// failed) and audited.
     pub async fn flush_notifications(&self) {
         self.pillar.flush_notifications().await;
-    }
-
-    /// Reports user alerts that fire to `events`; the first attachment wins.
-    pub fn attach_events(&self, events: EventSink) {
-        let _ = self.events.set(events);
     }
 
     /// Evaluates one pillar input and publishes the resulting lifecycle events.
@@ -1072,6 +1062,35 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_fired_user_alert_writes_no_event_log_row() {
+        use crate::alerts::fan_in::AlertFanIn;
+        use crate::events::EventSink;
+        use uplink_core::collector::{Collector, PrivilegeMode};
+
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        hub.configure(ConfigureCommand::UpsertRule(rule()), None)
+            .await
+            .unwrap();
+        let mut lifecycle = hub.lifecycle.subscribe();
+        let (events, mut drafts) = EventSink::channel(16);
+        let (fan_in, sink) = AlertFanIn::new(hub.clone(), PrivilegeMode::Degraded, 4);
+        let fan_in = fan_in.with_events(events);
+        fan_in.start().await.unwrap();
+        assert!(sink.emit(cpu(95.0, 1_000)));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), lifecycle.recv())
+            .await
+            .expect("the alert fires")
+            .unwrap();
+        assert_eq!(fired(event).rule_id, "cpu");
+        fan_in.stop().await.unwrap();
+        assert!(
+            drafts.try_recv().is_err(),
+            "a fired user alert must not add an event-log row"
+        );
     }
 
     fn cpu(value: f64, ts_unix_ms: i64) -> AlertInput {
