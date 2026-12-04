@@ -54,9 +54,22 @@ impl TypeGroup {
         }
     }
 
-    /// Whether the section is open before the user has toggled it.
+    /// Whether the group's configuration is open before the user has toggled it.
     pub fn default_open(self) -> bool {
-        self == TypeGroup::Network
+        !self.has_options()
+    }
+
+    /// Whether one of the group's kinds carries configuration beyond its switch and level.
+    pub fn has_options(self) -> bool {
+        matches!(self, TypeGroup::Network | TypeGroup::SystemFiles)
+    }
+
+    /// Groups whose configuration starts collapsed.
+    pub fn collapsed_by_default() -> Vec<TypeGroup> {
+        TypeGroup::ALL
+            .into_iter()
+            .filter(|group| !group.default_open())
+            .collect()
     }
 
     pub fn label(self) -> &'static str {
@@ -88,13 +101,19 @@ impl TypeGroup {
     }
 }
 
+/// Whether the kind has configuration shown under its row.
+pub fn kind_has_options(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::NetworkThroughput | EventKind::SystemFileChanged
+    )
+}
+
 /// One-line explanation shown under a row's label.
 pub fn kind_description(kind: &EventKind) -> &'static str {
     match kind {
         EventKind::NetworkFirstSeen => "An app makes its first network connection",
-        EventKind::NetworkThroughput => {
-            "An app's combined upload and download speed is above the threshold"
-        }
+        EventKind::NetworkThroughput => "An app's network speed is above a threshold",
         EventKind::InstallAdded => "A new program or package appears",
         EventKind::InstallUpdated => "An installed program changes version",
         EventKind::InstallRemoved => "A program or package disappears",
@@ -508,6 +527,14 @@ mod tests {
             TypeGroup::ALL.iter().map(|g| g.ui_key()).collect();
         assert_eq!(keys.len(), 6);
         assert!(keys.contains("events.types.system_files"));
+    }
+
+    #[test]
+    fn only_network_and_system_files_start_collapsed() {
+        assert_eq!(
+            TypeGroup::collapsed_by_default(),
+            [TypeGroup::Network, TypeGroup::SystemFiles]
+        );
     }
 
     #[test]

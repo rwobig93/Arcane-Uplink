@@ -3,21 +3,23 @@
 use iced::widget::{column, container, row, scrollable, space, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 use uplink_proto::events::{
-    Criticality, ThroughputDirection, WatchList, DEFAULT_COMBINED_THROUGHPUT_MBPS,
+    Criticality, EventKind, ThroughputDirection, WatchList, DEFAULT_COMBINED_THROUGHPUT_MBPS,
     DEFAULT_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS, MIN_THROUGHPUT_MBPS,
 };
 
 use super::super::view::criticality_tone as tone;
 use super::model::{
-    curated_paths, direction_label, kind_description, list_label, Row, TypeGroup, DIRECTIONS,
+    curated_paths, direction_label, kind_description, kind_has_options, list_label, Row, TypeGroup,
+    DIRECTIONS,
 };
 use super::{direction_slot, slot, Browse, Load, Message, Save, TypesState};
 use crate::config::UiConfig;
 use crate::copy::{event_kind_label, CriticalityLabels};
 use crate::kit::badge::Badge;
+use crate::kit::collapsible::Collapsible;
 use crate::kit::empty_state::EmptyState;
-use crate::kit::focus_button::focus_button;
-use crate::kit::panel::Panel;
+use crate::kit::form::small_button;
+use crate::kit::panel::{Panel, Section};
 use crate::kit::tooltip::Tooltip;
 use crate::theme::{ButtonKind, Palette};
 
@@ -27,11 +29,13 @@ const PATH_PLACEHOLDER: &str = if cfg!(windows) {
     "Full path, for example /home/..."
 };
 
-pub fn tab<'a>(state: &'a TypesState, p: Palette, _config: &UiConfig) -> Element<'a, Message> {
+/// Width of the criticality pills so their column lines up.
+const BADGE_WIDTH: f32 = 72.0;
+
+pub fn tab<'a>(state: &'a TypesState, p: Palette, config: &UiConfig) -> Element<'a, Message> {
     if matches!(state.load, Load::Idle | Load::Loading) {
         return EmptyState::new("Loading event types...").view(p);
     }
-    let editable = state.editable();
     let mut body = column![levels_panel(p), toolbar(state, p)].spacing(12);
     if let Load::ReadOnly(reason) = &state.load {
         body = body.push(
@@ -45,20 +49,8 @@ pub fn tab<'a>(state: &'a TypesState, p: Palette, _config: &UiConfig) -> Element
             .view(p),
         );
     }
-
-    let rows = state.draft.rows();
-    for group in TypeGroup::ALL {
-        let mut section = column![].spacing(6);
-        for row in rows.iter().filter(|row| row.group == group) {
-            section = section.push(kind_row(row, editable, p));
-        }
-        if group == TypeGroup::Network {
-            section = section.push(throughput_threshold(state, editable, p));
-        }
-        if group == TypeGroup::SystemFiles {
-            section = section.push(system_files(state, editable, p));
-        }
-        body = body.push(column![text(group.label()).size(16).color(p.text), section].spacing(8));
+    for section in group_sections(state, config, p) {
+        body = body.push(section);
     }
     scrollable(body.padding([0, 12]).width(Length::Fill))
         .style(p.scrollable())
@@ -66,19 +58,56 @@ pub fn tab<'a>(state: &'a TypesState, p: Palette, _config: &UiConfig) -> Element
         .into()
 }
 
+/// One bordered section per kind group, in display order.
+fn group_sections<'a>(
+    state: &'a TypesState,
+    config: &UiConfig,
+    p: Palette,
+) -> Vec<Element<'a, Message>> {
+    let editable = state.editable();
+    let rows = state.draft.rows();
+    TypeGroup::ALL
+        .into_iter()
+        .map(|group| {
+            let mut content = column![].spacing(6);
+            for row in rows.iter().filter(|row| row.group == group) {
+                let header = kind_row(row, editable, p);
+                content = content.push(match options_body(state, &row.kind, editable, p) {
+                    Some(body) => {
+                        let open = config.ui_state_bool(group.ui_key(), group.default_open());
+                        Collapsible::new(group.ui_key(), open, header, body)
+                            .view(p, Message::Section)
+                    }
+                    None => header,
+                });
+            }
+            Section::new(group.label(), content).view(p)
+        })
+        .collect()
+}
+
+/// The configuration shown under a kind's header, for kinds that have any.
+fn options_body<'a>(
+    state: &'a TypesState,
+    kind: &EventKind,
+    editable: bool,
+    p: Palette,
+) -> Option<Element<'a, Message>> {
+    if !kind_has_options(kind) {
+        return None;
+    }
+    Some(match kind {
+        EventKind::NetworkThroughput => throughput_threshold(state, editable, p),
+        _ => system_files(state, editable, p),
+    })
+}
+
 fn levels_panel(p: Palette) -> Element<'static, Message> {
     let mut legend = column![].spacing(6);
     for level in CriticalityLabels::ALL {
-        let badge = Tooltip::new(
-            Badge::new(CriticalityLabels::name(level))
-                .tone(tone(level))
-                .view(p),
-            CriticalityLabels::help(level),
-        )
-        .view(p);
         legend = legend.push(
             row![
-                badge,
+                level_badge(level, p),
                 text(CriticalityLabels::help(level))
                     .size(13)
                     .color(p.text_secondary)
@@ -87,7 +116,17 @@ fn levels_panel(p: Palette) -> Element<'static, Message> {
             .align_y(Alignment::Center),
         );
     }
-    Panel::new(legend).title("Criticality levels").view(p)
+    Section::new("Criticality levels", legend).view(p)
+}
+
+fn level_badge(level: Criticality, p: Palette) -> Element<'static, Message> {
+    Tooltip::new(
+        Badge::new(CriticalityLabels::name(level))
+            .tone(tone(level))
+            .view_fixed(p, BADGE_WIDTH),
+        CriticalityLabels::help(level),
+    )
+    .view(p)
 }
 
 fn save_status(state: &TypesState, p: Palette) -> Element<'_, Message> {
@@ -117,19 +156,16 @@ fn denied_notice() -> &'static str {
 }
 
 fn toolbar(state: &TypesState, p: Palette) -> Element<'_, Message> {
-    let reset = focus_button(p, text("Reset all to defaults").size(12))
-        .padding([4, 10])
-        .style(p.button(ButtonKind::Ghost))
-        .on_press_maybe(
-            (state.editable() && !state.draft.all_default()).then_some(Message::ResetAll),
-        );
-    row![
-        container(save_status(state, p)).width(Length::Fill),
-        reset.width(Length::Shrink)
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center)
-    .into()
+    let reset = small_button(
+        p,
+        "Reset all to defaults",
+        ButtonKind::Ghost,
+        (state.editable() && !state.draft.all_default()).then_some(Message::ResetAll),
+    );
+    row![container(save_status(state, p)).width(Length::Fill), reset]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Message> {
@@ -167,17 +203,16 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
     let mut levels = row![].spacing(4).align_y(Alignment::Center);
     for level in CriticalityLabels::ALL {
         let selected = setting.criticality == level;
-        let kind_for_level = kind.clone();
-        let chip = focus_button(p, text(CriticalityLabels::name(level)).size(12))
-            .padding([3, 10])
-            .style(p.button(if selected {
+        let chip = small_button(
+            p,
+            CriticalityLabels::name(level),
+            if selected {
                 ButtonKind::Primary
             } else {
                 ButtonKind::Ghost
-            }))
-            .on_press_maybe(
-                (editable && !selected).then_some(Message::Level(kind_for_level, level)),
-            );
+            },
+            (editable && !selected).then(|| Message::Level(kind.clone(), level)),
+        );
         levels = levels.push(Tooltip::new(chip, CriticalityLabels::help(level)).view(p));
     }
 
@@ -191,12 +226,12 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
     })
     .size(12)
     .color(p.text_muted);
-    let reset = focus_button(p, text("Reset to default").size(12))
-        .padding([3, 10])
-        .style(p.button(ButtonKind::Ghost))
-        .on_press_maybe(
-            (editable && !row_data.is_default()).then(|| Message::ResetKind(kind.clone())),
-        );
+    let reset = small_button(
+        p,
+        "Reset to default",
+        ButtonKind::Ghost,
+        (editable && !row_data.is_default()).then(|| Message::ResetKind(kind.clone())),
+    );
 
     row![
         switch,
@@ -227,7 +262,7 @@ fn throughput_threshold(state: &TypesState, editable: bool, p: Palette) -> Eleme
     for direction in DIRECTIONS {
         block = block.push(direction_row(state, direction, editable, p));
     }
-    Panel::new(block).view(p)
+    block.into()
 }
 
 fn direction_row(
@@ -248,13 +283,13 @@ fn direction_row(
         .padding([6, 10])
         .width(120)
         .style(p.text_input());
-    let reset = focus_button(p, text("Reset to default").size(12))
-        .padding([5, 10])
-        .style(p.button(ButtonKind::Ghost))
-        .on_press_maybe(
-            (editable && !state.draft.direction_is_default(direction))
-                .then_some(Message::ResetThreshold(direction)),
-        );
+    let reset = small_button(
+        p,
+        "Reset to default",
+        ButtonKind::Ghost,
+        (editable && !state.draft.direction_is_default(direction))
+            .then_some(Message::ResetThreshold(direction)),
+    );
     let mut line = column![row![
         switch,
         text(direction_label(direction))
@@ -278,7 +313,7 @@ fn system_files(state: &TypesState, editable: bool, p: Palette) -> Element<'_, M
     for name in curated_paths() {
         curated = curated.push(text(*name).size(12).color(p.text_secondary));
     }
-    let content = column![
+    column![
         curated,
         path_list(
             state,
@@ -296,8 +331,8 @@ fn system_files(state: &TypesState, editable: bool, p: Palette) -> Element<'_, M
             p,
         ),
     ]
-    .spacing(14);
-    Panel::new(content).view(p)
+    .spacing(14)
+    .into()
 }
 
 fn path_list<'a>(
@@ -312,10 +347,12 @@ fn path_list<'a>(
         entries = entries.push(
             row![
                 text(path).size(13).color(p.text).width(Length::Fill),
-                focus_button(p, text("Remove").size(12))
-                    .padding([2, 8])
-                    .style(p.button(ButtonKind::Ghost))
-                    .on_press_maybe(editable.then_some(Message::Remove(list, index))),
+                small_button(
+                    p,
+                    "Remove",
+                    ButtonKind::Ghost,
+                    editable.then_some(Message::Remove(list, index)),
+                ),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -330,10 +367,7 @@ fn path_list<'a>(
         .width(Length::Fill)
         .style(p.text_input());
     let action = |label: &'static str, message: Message| {
-        focus_button(p, text(label).size(12))
-            .padding([5, 10])
-            .style(p.button(ButtonKind::Ghost))
-            .on_press_maybe(editable.then_some(message))
+        small_button(p, label, ButtonKind::Ghost, editable.then_some(message))
     };
     let controls = row![
         input,
@@ -355,4 +389,65 @@ fn path_list<'a>(
         block = block.push(text(error).size(12).color(p.danger));
     }
     block.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready() -> TypesState {
+        let mut state = TypesState::new();
+        state.load = Load::Ready;
+        state
+    }
+
+    #[test]
+    fn the_page_has_six_group_sections_and_no_alert_raised_row() {
+        let state = ready();
+        let sections = group_sections(&state, &UiConfig::default(), Palette::default());
+        assert_eq!(sections.len(), 6);
+        assert!(state
+            .draft
+            .rows()
+            .iter()
+            .all(|row| !event_kind_label(&row.kind).contains("Alert raised")));
+        let _ = tab(&state, Palette::default(), &UiConfig::default());
+    }
+
+    #[test]
+    fn criticality_badges_share_one_width() {
+        let p = Palette::default();
+        let widths: Vec<_> = CriticalityLabels::ALL
+            .into_iter()
+            .map(|level| level_badge(level, p).as_widget().size().width)
+            .collect();
+        assert_eq!(widths.len(), CriticalityLabels::ALL.len());
+        assert!(widths.iter().all(|width| *width == widths[0]));
+    }
+
+    #[test]
+    fn only_kinds_with_options_get_a_body() {
+        let state = ready();
+        let p = Palette::default();
+        let with_body: Vec<_> = state
+            .draft
+            .rows()
+            .into_iter()
+            .filter(|row| options_body(&state, &row.kind, true, p).is_some())
+            .map(|row| row.kind)
+            .collect();
+        assert_eq!(
+            with_body,
+            [EventKind::NetworkThroughput, EventKind::SystemFileChanged]
+        );
+    }
+
+    #[test]
+    fn the_throughput_body_lists_three_directions() {
+        assert_eq!(DIRECTIONS.len(), 3);
+        let state = ready();
+        for direction in DIRECTIONS {
+            let _ = direction_row(&state, direction, true, Palette::default());
+        }
+    }
 }
