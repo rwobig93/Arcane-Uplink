@@ -23,6 +23,9 @@ use crate::theme::{ButtonKind, Palette};
 use crate::widgets::kind::WidgetKind;
 use crate::widgets::lib::tiles::{tile_label, ChartScale};
 
+/// Degrees a temperature bound moves per click.
+const TEMP_STEP: i32 = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct KindChoice(WidgetKind);
 
@@ -319,7 +322,10 @@ fn tile_editor<'a>(
             .spacing(8)
             .align_y(Alignment::Center);
         for (option, label) in [
-            (ChartScale::Absolute, "Fixed (0-100%)"),
+            (
+                ChartScale::Absolute,
+                "Fixed (0-100% or set range for temperatures)",
+            ),
             (ChartScale::Dynamic, "Automatic"),
         ] {
             scale_row = scale_row.push(small_button(
@@ -334,6 +340,42 @@ fn tile_editor<'a>(
             ));
         }
         body = body.push(scale_row);
+        if editor.has_temperature_tile() && scale == ChartScale::Absolute {
+            let range = editor.temp_range;
+            let mut range_row = row![text("Temperature range").size(13).color(p.text_secondary)]
+                .spacing(8)
+                .align_y(Alignment::Center);
+            for (upper, value) in [(false, range.min), (true, range.max)] {
+                range_row = range_row
+                    .push(small_button(
+                        "-",
+                        Some(Message::Tiles(
+                            id.clone(),
+                            TileEdit::TempBound(upper, -TEMP_STEP),
+                        )),
+                        ButtonKind::Ghost,
+                        p,
+                    ))
+                    .push(
+                        text(format!("{} \u{00B0}C", value.round()))
+                            .size(13)
+                            .color(p.text),
+                    )
+                    .push(small_button(
+                        "+",
+                        Some(Message::Tiles(
+                            id.clone(),
+                            TileEdit::TempBound(upper, TEMP_STEP),
+                        )),
+                        ButtonKind::Ghost,
+                        p,
+                    ));
+                if !upper {
+                    range_row = range_row.push(text("to").size(13).color(p.text_secondary));
+                }
+            }
+            body = body.push(range_row);
+        }
     }
 
     let drag = state.drag.as_ref().filter(|drag| drag.widget == widget.id);

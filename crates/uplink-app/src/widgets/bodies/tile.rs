@@ -12,7 +12,7 @@ use crate::widgets::layout::TileArrangement;
 use crate::widgets::lib::sparkline::{
     SparklineSample, SparklineSeed, TileHistory, SPARKLINE_WINDOW_MS,
 };
-use crate::widgets::lib::tiles::{ChartScale, TileValue};
+use crate::widgets::lib::tiles::{is_temperature_tile_id, ChartConfig, ChartScale, TileValue};
 
 /// One-second slots across the five-minute window.
 pub const SPARKLINE_SLOTS: usize = (SPARKLINE_WINDOW_MS / 1_000) as usize;
@@ -55,11 +55,18 @@ impl TileSize {
     }
 }
 
-/// Percent tiles stay pinned to 0-100 unless the widget asks for a dynamic scale; everything
-/// else auto-scales from zero.
-pub fn spark_range(tile: &TileValue, scale: Option<ChartScale>) -> SparkRange {
-    if tile.is_percent && scale != Some(ChartScale::Dynamic) {
+/// Percent tiles stay pinned to 0-100 and temperature tiles to the widget's temperature range
+/// unless the widget asks for a dynamic scale; everything else auto-scales from zero.
+pub fn spark_range(tile: &TileValue, config: ChartConfig) -> SparkRange {
+    if config.scale == Some(ChartScale::Dynamic) {
+        SparkRange::AutoFromZero
+    } else if tile.is_percent {
         PERCENT_RANGE
+    } else if is_temperature_tile_id(&tile.id) {
+        SparkRange::Fixed {
+            min: config.temp_range.min as f32,
+            max: config.temp_range.max as f32,
+        }
     } else {
         SparkRange::AutoFromZero
     }
@@ -75,8 +82,8 @@ pub struct TileState {
 }
 
 impl TileState {
-    pub fn new(value: TileValue, scale: Option<ChartScale>) -> Self {
-        let range = spark_range(&value, scale);
+    pub fn new(value: TileValue, config: ChartConfig) -> Self {
+        let range = spark_range(&value, config);
         Self {
             value,
             history: TileHistory::default(),
@@ -98,10 +105,10 @@ impl TileState {
         &mut self,
         value: TileValue,
         ts: Option<i64>,
-        scale: Option<ChartScale>,
+        config: ChartConfig,
         clock: &MotionClock,
     ) {
-        let range = spark_range(&value, scale);
+        let range = spark_range(&value, config);
         if range != self.range {
             self.range = range;
             self.spark = SparklineState::new(SPARKLINE_SLOTS, range);
@@ -201,7 +208,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::widgets::lib::tiles::TileGroup;
+    use crate::widgets::lib::tiles::{TempRange, TileGroup};
 
     fn value(raw: Option<f64>, is_percent: bool) -> TileValue {
         TileValue {
@@ -214,31 +221,95 @@ mod tests {
         }
     }
 
+    fn temp(id: &str) -> TileValue {
+        TileValue {
+            id: id.into(),
+            group: TileGroup::Gpu,
+            label: "Temp".into(),
+            value: "x".into(),
+            raw: None,
+            is_percent: false,
+        }
+    }
+
+    fn config(scale: Option<ChartScale>) -> ChartConfig {
+        ChartConfig {
+            scale,
+            ..ChartConfig::default()
+        }
+    }
+
     #[test]
     fn percent_tiles_pin_unless_dynamic() {
-        assert_eq!(spark_range(&value(None, true), None), PERCENT_RANGE);
+        let pct = value(None, true);
+        assert_eq!(spark_range(&pct, config(None)), PERCENT_RANGE);
         assert_eq!(
-            spark_range(&value(None, true), Some(ChartScale::Absolute)),
+            spark_range(&pct, config(Some(ChartScale::Absolute))),
             PERCENT_RANGE
         );
         assert_eq!(
-            spark_range(&value(None, true), Some(ChartScale::Dynamic)),
+            spark_range(&pct, config(Some(ChartScale::Dynamic))),
             SparkRange::AutoFromZero
         );
         assert_eq!(
-            spark_range(&value(None, false), None),
+            spark_range(&value(None, false), config(None)),
             SparkRange::AutoFromZero
         );
     }
 
     #[test]
+    fn temperature_tiles_default_to_zero_through_one_hundred() {
+        assert_eq!(
+            spark_range(&temp("gpu-temp"), ChartConfig::default()),
+            PERCENT_RANGE
+        );
+        assert_eq!(
+            spark_range(&temp("cpu-temp"), config(Some(ChartScale::Absolute))),
+            PERCENT_RANGE
+        );
+    }
+
+    #[test]
+    fn temperature_tiles_use_the_configured_range_unless_dynamic() {
+        let custom = ChartConfig {
+            scale: None,
+            temp_range: TempRange::new(20.0, 90.0),
+        };
+        assert_eq!(
+            spark_range(&temp("gpu-temp"), custom),
+            SparkRange::Fixed {
+                min: 20.0,
+                max: 90.0
+            }
+        );
+        let dynamic = ChartConfig {
+            scale: Some(ChartScale::Dynamic),
+            ..custom
+        };
+        assert_eq!(
+            spark_range(&temp("gpu-temp"), dynamic),
+            SparkRange::AutoFromZero
+        );
+    }
+
+    #[test]
+    fn an_invalid_temperature_range_falls_back_to_the_default() {
+        let bad = ChartConfig {
+            scale: None,
+            temp_range: TempRange::new(90.0, 20.0),
+        };
+        assert_eq!(spark_range(&temp("cpu-temp"), bad), PERCENT_RANGE);
+    }
+
+    #[test]
     fn unknown_readings_never_reach_the_history() {
         let clock = MotionClock::new(Instant::now(), true);
-        let mut tile = TileState::new(value(None, true), None);
-        tile.set_value(value(None, true), Some(1_000), None, &clock);
+        let cfg = ChartConfig::default();
+        let mut tile = TileState::new(value(None, true), cfg);
+        tile.set_value(value(None, true), Some(1_000), cfg, &clock);
         assert!(tile.history().is_empty());
-        tile.set_value(value(Some(10.0), true), Some(2_000), None, &clock);
-        tile.set_value(value(Some(20.0), true), Some(3_000), None, &clock);
+        tile.set_value(value(Some(10.0), true), Some(2_000), cfg, &clock);
+        tile.set_value(value(Some(20.0), true), Some(3_000), cfg, &clock);
         assert_eq!(tile.history().len(), 2);
         assert_eq!(tile.spark.len(), 2);
     }
@@ -246,8 +317,9 @@ mod tests {
     #[test]
     fn a_seed_fills_the_sparkline() {
         let clock = MotionClock::new(Instant::now(), true);
-        let mut tile = TileState::new(value(Some(5.0), true), None);
-        tile.set_value(value(Some(5.0), true), Some(10_000), None, &clock);
+        let cfg = ChartConfig::default();
+        let mut tile = TileState::new(value(Some(5.0), true), cfg);
+        tile.set_value(value(Some(5.0), true), Some(10_000), cfg, &clock);
         tile.merge_seed(
             &SparklineSeed {
                 ts: vec![7_000, 8_000, 9_000],

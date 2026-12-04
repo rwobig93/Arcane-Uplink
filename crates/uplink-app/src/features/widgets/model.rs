@@ -11,9 +11,12 @@ use uplink_proto::resources::ResourceSnapshot;
 use crate::widgets::kind::{TilePicker, WidgetKind};
 use crate::widgets::lib::budget::WidgetBudget;
 use crate::widgets::lib::tiles::{
-    available_tile_ids, is_percent_tile_id, resolve_chart_scale, resolve_tile_ids, ChartScale,
-    TileSettings, GAUGE_DEFAULT_TILE_IDS,
+    available_tile_ids, is_percent_tile_id, is_temperature_tile_id, resolve_chart_config,
+    resolve_tile_ids, ChartConfig, ChartScale, TempRange, TileSettings, GAUGE_DEFAULT_TILE_IDS,
 };
+
+/// Furthest a temperature bound can be stepped from zero, in degrees Celsius.
+const TEMP_BOUND_LIMIT: f64 = 500.0;
 use crate::widgets::window::to_min_size;
 
 pub fn mode_label(mode: WidgetMode) -> &'static str {
@@ -205,6 +208,7 @@ pub struct TileEditor {
     pub selected: Vec<String>,
     pub addable: Vec<String>,
     pub chart_scale: Option<ChartScale>,
+    pub temp_range: TempRange,
 }
 
 impl TileEditor {
@@ -222,12 +226,40 @@ impl TileEditor {
             .filter(|id| !picker.percent_tiles_only || is_percent_tile_id(id))
             .filter(|id| !selected.contains(id))
             .collect();
+        let config = resolve_chart_config(settings);
         Some(Self {
             picker,
             selected,
             addable,
-            chart_scale: resolve_chart_scale(settings),
+            chart_scale: config.scale,
+            temp_range: config.temp_range,
         })
+    }
+
+    /// What the sparklines of this widget are drawn with.
+    pub fn chart_config(&self) -> ChartConfig {
+        ChartConfig {
+            scale: self.chart_scale,
+            temp_range: self.temp_range,
+        }
+    }
+
+    /// Whether any selected tile reads degrees, so the temperature range applies.
+    pub fn has_temperature_tile(&self) -> bool {
+        self.selected.iter().any(|id| is_temperature_tile_id(id))
+    }
+
+    /// Moves the lower (`upper == false`) or upper temperature bound by `delta` degrees; a
+    /// move that would leave the range empty or reversed changes nothing.
+    pub fn step_temp_bound(&mut self, upper: bool, delta: f64) {
+        let (min, max) = if upper {
+            (self.temp_range.min, self.temp_range.max + delta)
+        } else {
+            (self.temp_range.min + delta, self.temp_range.max)
+        };
+        if min < max && min.abs() <= TEMP_BOUND_LIMIT && max.abs() <= TEMP_BOUND_LIMIT {
+            self.temp_range = TempRange::new(min, max);
+        }
     }
 
     /// Adds `id` at the end, or removes it when already selected.
@@ -271,6 +303,7 @@ impl TileEditor {
         TileSettings {
             tiles: Some(self.selected.clone()),
             chart_scale: self.chart_scale,
+            temp_range: self.temp_range,
         }
         .to_value()
     }
@@ -549,6 +582,24 @@ mod tests {
         let reread = TileEditor::new(WidgetKind::Full, &editor.settings(), None).unwrap();
         assert_eq!(reread.chart_scale, Some(ChartScale::Dynamic));
         assert_eq!(reread.selected, editor.selected);
+    }
+
+    #[test]
+    fn stepping_a_temperature_bound_persists_and_never_crosses() {
+        let mut editor = editor(&["gpu-temp"]);
+        assert!(editor.has_temperature_tile());
+        editor.step_temp_bound(false, 20.0);
+        editor.step_temp_bound(true, -10.0);
+        assert_eq!(
+            editor.settings(),
+            json!({ "tiles": ["gpu-temp"], "tempMin": 20.0, "tempMax": 90.0 })
+        );
+        let reread = TileEditor::new(WidgetKind::Full, &editor.settings(), None).unwrap();
+        assert_eq!(reread.temp_range, TempRange::new(20.0, 90.0));
+        editor.step_temp_bound(false, 100.0);
+        assert_eq!(editor.temp_range, TempRange::new(20.0, 90.0));
+        editor.step_temp_bound(true, -100.0);
+        assert_eq!(editor.temp_range, TempRange::new(20.0, 90.0));
     }
 }
 

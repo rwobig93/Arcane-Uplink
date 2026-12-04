@@ -82,12 +82,50 @@ impl ChartScale {
     }
 }
 
-/// Every tile-based kind's settings: `{ "tiles": string[] | null, "chartScale"?: .. }`.
+/// Sparkline y-axis bounds of the temperature tiles, in degrees Celsius.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TempRange {
+    pub min: f64,
+    pub max: f64,
+}
+
+impl TempRange {
+    pub const DEFAULT: Self = Self {
+        min: 0.0,
+        max: 100.0,
+    };
+
+    /// `min`/`max` when finite and ordered, otherwise [`TempRange::DEFAULT`].
+    pub fn new(min: f64, max: f64) -> Self {
+        if min.is_finite() && max.is_finite() && min < max {
+            Self { min, max }
+        } else {
+            Self::DEFAULT
+        }
+    }
+}
+
+impl Default for TempRange {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// How a tile widget draws its sparklines: the percent scale choice and the temperature bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ChartConfig {
+    pub scale: Option<ChartScale>,
+    pub temp_range: TempRange,
+}
+
+/// Every tile-based kind's settings:
+/// `{ "tiles": string[] | null, "chartScale"?: .., "tempMin"?: number, "tempMax"?: number }`.
 /// `tiles: None` means the kind's own default set.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TileSettings {
     pub tiles: Option<Vec<String>>,
     pub chart_scale: Option<ChartScale>,
+    pub temp_range: TempRange,
 }
 
 impl TileSettings {
@@ -108,7 +146,19 @@ impl TileSettings {
             None => None,
             Some(value) => Some(ChartScale::from_id(value.as_str()?)?),
         };
-        Some(Self { tiles, chart_scale })
+        let bound = |key: &str, default: f64| match object.get(key) {
+            None => default,
+            Some(value) => value.as_f64().unwrap_or(f64::NAN),
+        };
+        let temp_range = TempRange::new(
+            bound("tempMin", TempRange::DEFAULT.min),
+            bound("tempMax", TempRange::DEFAULT.max),
+        );
+        Some(Self {
+            tiles,
+            chart_scale,
+            temp_range,
+        })
     }
 
     pub fn to_value(&self) -> Value {
@@ -121,6 +171,10 @@ impl TileSettings {
         );
         if let Some(scale) = self.chart_scale {
             object.insert("chartScale".into(), Value::from(scale.id()));
+        }
+        if self.temp_range != TempRange::DEFAULT {
+            object.insert("tempMin".into(), Value::from(self.temp_range.min));
+            object.insert("tempMax".into(), Value::from(self.temp_range.max));
         }
         Value::Object(object)
     }
@@ -210,9 +264,17 @@ pub fn resolve_tile_ids(
     ids
 }
 
-/// The widget's chart-scale choice; `None` when unset or the settings are malformed.
-pub fn resolve_chart_scale(settings: &Value) -> Option<ChartScale> {
-    TileSettings::parse(settings).and_then(|s| s.chart_scale)
+/// The widget's sparkline configuration; defaults when unset or the settings are malformed.
+pub fn resolve_chart_config(settings: &Value) -> ChartConfig {
+    TileSettings::parse(settings).map_or_else(ChartConfig::default, |s| ChartConfig {
+        scale: s.chart_scale,
+        temp_range: s.temp_range,
+    })
+}
+
+/// Whether a tile reads degrees Celsius and so scales by the widget's temperature range.
+pub fn is_temperature_tile_id(id: &str) -> bool {
+    matches!(id, "cpu-temp" | "gpu-temp")
 }
 
 /// Every tile id the picker offers: the static ids, then the I/O and used-space tile of each
@@ -663,13 +725,13 @@ mod tests {
 
     #[test]
     fn chart_scale_accepts_unset_dynamic_and_absolute() {
-        assert_eq!(resolve_chart_scale(&json!({ "tiles": null })), None);
+        assert_eq!(resolve_chart_config(&json!({ "tiles": null })).scale, None);
         assert_eq!(
-            resolve_chart_scale(&json!({ "tiles": null, "chartScale": "dynamic" })),
+            resolve_chart_config(&json!({ "tiles": null, "chartScale": "dynamic" })).scale,
             Some(ChartScale::Dynamic)
         );
         assert_eq!(
-            resolve_chart_scale(&json!({ "tiles": null, "chartScale": "absolute" })),
+            resolve_chart_config(&json!({ "tiles": null, "chartScale": "absolute" })).scale,
             Some(ChartScale::Absolute)
         );
     }
@@ -682,7 +744,7 @@ mod tests {
             Value::Null,
             json!("nonsense"),
         ] {
-            assert_eq!(resolve_chart_scale(&settings), None, "{settings}");
+            assert_eq!(resolve_chart_config(&settings).scale, None, "{settings}");
         }
     }
 
@@ -691,9 +753,51 @@ mod tests {
         let settings = TileSettings {
             tiles: Some(ids(&["memory"])),
             chart_scale: Some(ChartScale::Dynamic),
+            temp_range: TempRange::new(20.0, 90.0),
         };
         assert_eq!(TileSettings::parse(&settings.to_value()), Some(settings));
         assert_eq!(TileSettings::default().to_value(), json!({ "tiles": null }));
+    }
+
+    #[test]
+    fn settings_without_temperature_keys_load_the_default_range() {
+        let parsed = TileSettings::parse(&json!({ "tiles": null })).unwrap();
+        assert_eq!(
+            parsed.temp_range,
+            TempRange {
+                min: 0.0,
+                max: 100.0
+            }
+        );
+        let custom = resolve_chart_config(&json!({ "tiles": null, "tempMin": 20, "tempMax": 90 }));
+        assert_eq!(
+            custom.temp_range,
+            TempRange {
+                min: 20.0,
+                max: 90.0
+            }
+        );
+    }
+
+    #[test]
+    fn an_unordered_or_malformed_temperature_range_falls_back() {
+        for settings in [
+            json!({ "tiles": null, "tempMin": 90, "tempMax": 20 }),
+            json!({ "tiles": null, "tempMin": 50, "tempMax": 50 }),
+            json!({ "tiles": null, "tempMin": "hot", "tempMax": 80 }),
+        ] {
+            assert_eq!(
+                resolve_chart_config(&settings).temp_range,
+                TempRange::DEFAULT,
+                "{settings}"
+            );
+        }
+    }
+
+    #[test]
+    fn temperature_ids_are_the_two_celsius_tiles() {
+        assert!(is_temperature_tile_id("cpu-temp") && is_temperature_tile_id("gpu-temp"));
+        assert!(!is_temperature_tile_id("cpu-load") && !is_temperature_tile_id("memory"));
     }
 
     #[test]

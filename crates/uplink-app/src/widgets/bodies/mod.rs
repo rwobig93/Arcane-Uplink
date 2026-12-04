@@ -23,7 +23,7 @@ use crate::config::NetworkRateUnit;
 use crate::motion::{Animate, FramePace, MotionClock};
 use crate::theme::Palette;
 use crate::widgets::lib::feed::FeedState;
-use crate::widgets::lib::tiles::{ChartScale, TileValue};
+use crate::widgets::lib::tiles::{ChartConfig, TileValue};
 
 /// The body of one widget window.
 #[derive(Debug)]
@@ -117,11 +117,11 @@ pub enum TilePreview {
 
 impl TilePreview {
     /// `None` for kinds without a tile picker.
-    pub fn new(kind: WidgetKind, tile: TileValue, chart_scale: Option<ChartScale>) -> Option<Self> {
+    pub fn new(kind: WidgetKind, tile: TileValue, config: ChartConfig) -> Option<Self> {
         kind.capabilities().tile_picker?;
         Some(match kind.strip() {
             Some(spec) => Self::Strip {
-                tile: TileState::new(tile, chart_scale),
+                tile: TileState::new(tile, config),
                 size: spec.size,
             },
             None => Self::Gauge(GaugeTile::new(tile)),
@@ -129,9 +129,9 @@ impl TilePreview {
     }
 
     /// Takes a new tile value (e.g. the chart scale or the example snapshot changed).
-    pub fn set(&mut self, tile: TileValue, chart_scale: Option<ChartScale>, clock: &MotionClock) {
+    pub fn set(&mut self, tile: TileValue, config: ChartConfig, clock: &MotionClock) {
         match self {
-            Self::Strip { tile: state, .. } => state.set_value(tile, None, chart_scale, clock),
+            Self::Strip { tile: state, .. } => state.set_value(tile, None, config, clock),
             Self::Gauge(gauge) => gauge.set(tile, clock),
         }
     }

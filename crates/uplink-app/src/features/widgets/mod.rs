@@ -40,6 +40,8 @@ pub enum TileEdit {
     Toggle(String),
     MoveBy(String, isize),
     Scale(ChartScale),
+    /// Steps a temperature bound by whole degrees: `(upper, delta)`.
+    TempBound(bool, i32),
 }
 
 #[derive(Debug, Clone)]
@@ -282,6 +284,7 @@ impl State {
             TileEdit::Toggle(tile) => editor.toggle(tile),
             TileEdit::MoveBy(tile, delta) => editor.move_by(tile, *delta),
             TileEdit::Scale(scale) => editor.set_chart_scale(*scale),
+            TileEdit::TempBound(upper, delta) => editor.step_temp_bound(*upper, f64::from(*delta)),
         }
         self.save_tiles(id, &editor, ctx);
     }
@@ -327,7 +330,7 @@ impl State {
                     let tile = build_tiles(Some(&snapshot), std::slice::from_ref(id), unit)
                         .into_iter()
                         .next()?;
-                    TilePreview::new(kind, tile, editor.chart_scale)
+                    TilePreview::new(kind, tile, editor.chart_config())
                 })
                 .collect();
             previews.insert(widget.id.clone(), built);
@@ -439,8 +442,8 @@ mod tests {
             Some("cpu-temp")
         );
         assert_eq!(state.previews[&id].len(), 5);
-        // GPU tiles have no example data.
-        assert!(state.previews[&id][2].is_none());
+        // GPU tiles preview with the example GPU.
+        assert!(state.previews[&id][2].is_some());
 
         let _ = state.update(
             Message::Tiles(id.clone(), TileEdit::Scale(ChartScale::Dynamic)),

@@ -15,7 +15,9 @@ use crate::theme::Palette;
 use crate::widgets::layout::{column_tile_height, RowLayout, TileArrangement, TILE_GAP};
 use crate::widgets::lib::feed::FeedState;
 use crate::widgets::lib::tile_seed::TileSeeds;
-use crate::widgets::lib::tiles::{build_tiles, resolve_chart_scale, resolve_tile_ids, ChartScale};
+use crate::widgets::lib::tiles::{
+    build_tiles, resolve_chart_config, resolve_tile_ids, ChartConfig,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StripDirection {
@@ -44,7 +46,7 @@ struct SeedMark {
 pub struct StripBody {
     spec: StripSpec,
     settings: Value,
-    scale: Option<ChartScale>,
+    config: ChartConfig,
     tiles: Vec<TileState>,
     seeded: Option<SeedMark>,
 }
@@ -54,7 +56,7 @@ impl StripBody {
         Self {
             spec,
             settings: settings.clone(),
-            scale: resolve_chart_scale(settings),
+            config: resolve_chart_config(settings),
             tiles: Vec::new(),
             seeded: None,
         }
@@ -66,7 +68,7 @@ impl StripBody {
 
     pub fn set_settings(&mut self, settings: &Value) {
         self.settings = settings.clone();
-        self.scale = resolve_chart_scale(settings);
+        self.config = resolve_chart_config(settings);
     }
 
     /// Rebuilds the tiles from the feed, keeping each tile's history by id.
@@ -88,8 +90,8 @@ impl StripBody {
         for value in values {
             let mut tile = previous
                 .remove(&value.id)
-                .unwrap_or_else(|| TileState::new(value.clone(), self.scale));
-            tile.set_value(value, ts, self.scale, clock);
+                .unwrap_or_else(|| TileState::new(value.clone(), self.config));
+            tile.set_value(value, ts, self.config, clock);
             self.tiles.push(tile);
         }
 
