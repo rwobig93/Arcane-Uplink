@@ -88,6 +88,45 @@ impl DisplayInfo {
             .or_else(|| displays.first())
     }
 
+    /// The display `rect` mostly sits on: the one it overlaps most, else the one whose centre is
+    /// nearest to the centre of `rect`. `None` only when there are no displays.
+    pub fn containing(displays: &[DisplayInfo], rect: DisplayRect) -> Option<&DisplayInfo> {
+        let overlap = |d: &DisplayInfo| {
+            let b = &d.bounds;
+            let width = (i64::from(rect.x) + i64::from(rect.width))
+                .min(i64::from(b.x) + i64::from(b.width))
+                - i64::from(rect.x).max(i64::from(b.x));
+            let height = (i64::from(rect.y) + i64::from(rect.height))
+                .min(i64::from(b.y) + i64::from(b.height))
+                - i64::from(rect.y).max(i64::from(b.y));
+            width.max(0) * height.max(0)
+        };
+        let best = displays
+            .iter()
+            .map(|d| (d, overlap(d)))
+            .filter(|(_, area)| *area > 0)
+            .fold(None::<(&DisplayInfo, i64)>, |best, (d, area)| match best {
+                Some((_, top)) if top >= area => best,
+                _ => Some((d, area)),
+            });
+        if let Some((display, _)) = best {
+            return Some(display);
+        }
+        // Doubled coordinates keep the centres integral.
+        let centre = |x: i32, y: i32, w: u32, h: u32| {
+            (
+                2 * i64::from(x) + i64::from(w),
+                2 * i64::from(y) + i64::from(h),
+            )
+        };
+        let (cx, cy) = centre(rect.x, rect.y, rect.width, rect.height);
+        displays.iter().min_by_key(|d| {
+            let b = &d.bounds;
+            let (dx, dy) = centre(b.x, b.y, b.width, b.height);
+            (dx - cx).pow(2) + (dy - cy).pow(2)
+        })
+    }
+
     /// The strip a docked window of `height` physical pixels takes: the full width at the
     /// top of the display, never taller than the display.
     pub fn top_strip(&self, height: u32) -> DisplayRect {
@@ -285,6 +324,39 @@ pub(crate) mod tests {
                 .primary
         );
         assert_eq!(DisplayInfo::pick(&[], None), None);
+    }
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> DisplayRect {
+        DisplayRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn the_display_with_the_largest_overlap_contains_a_rect() {
+        let displays = two_displays();
+        // Straddles the seam at x = 0, mostly on the left display.
+        let on_left = DisplayInfo::containing(&displays, rect(-600, 300, 800, 200)).unwrap();
+        assert_eq!(on_left.id, r"\\.\DISPLAY2");
+        let on_right = DisplayInfo::containing(&displays, rect(-100, 300, 800, 200)).unwrap();
+        assert_eq!(on_right.id, r"\\.\DISPLAY1");
+    }
+
+    #[test]
+    fn a_rect_off_every_display_goes_to_the_nearest_centre() {
+        let displays = two_displays();
+        let far_left = DisplayInfo::containing(&displays, rect(-9000, 0, 400, 100)).unwrap();
+        assert_eq!(far_left.id, r"\\.\DISPLAY2");
+        let far_right = DisplayInfo::containing(&displays, rect(9000, 0, 400, 100)).unwrap();
+        assert_eq!(far_right.id, r"\\.\DISPLAY1");
+    }
+
+    #[test]
+    fn no_displays_contain_nothing() {
+        assert_eq!(DisplayInfo::containing(&[], rect(0, 0, 10, 10)), None);
     }
 
     #[test]

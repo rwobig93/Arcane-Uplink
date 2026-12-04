@@ -12,8 +12,9 @@ use iced::window::{self, Direction, Level};
 use iced::{Background, Border, Color, Element, Length, Point, Rectangle, Size, Task};
 use serde_json::Value;
 use uplink_host::widgets::config::{WidgetConfig, WidgetGeometry, WidgetMinSize, WidgetMode};
+use uplink_host::widgets::desktop::{DisplayInfo, DisplayRect};
 use uplink_host::widgets::window_host::{position_on_screen, ScreenRect};
-use uplink_host::widgets::{DesktopLayer, DesktopStacking, DockRequest};
+use uplink_host::widgets::{DesktopLayer, DesktopStacking, DockRequest, WidgetManager};
 
 use super::bodies::Body;
 use super::kind::WidgetKind;
@@ -427,6 +428,69 @@ pub fn relayer(
     chain(steps)
 }
 
+/// The display a widget with no saved display should dock to so it stays where it is: the
+/// one `window` mostly sits on. `None` when a display is already saved or none can be listed.
+pub fn display_to_pin(
+    saved: Option<&str>,
+    displays: &[DisplayInfo],
+    window: DisplayRect,
+) -> Option<String> {
+    if saved.is_some() {
+        return None;
+    }
+    DisplayInfo::containing(displays, window).map(|display| display.id.clone())
+}
+
+/// The window's outer rectangle in physical pixels; `None` where the session does not report
+/// window positions (Wayland).
+fn physical_rect(id: window::Id) -> Task<Option<DisplayRect>> {
+    window::position(id).then(move |position| {
+        let Some(position) = position else {
+            return Task::done(None);
+        };
+        window::size(id).then(move |size| {
+            window::scale_factor(id).map(move |scale| {
+                let scale = if scale > 0.0 { scale } else { 1.0 };
+                Some(DisplayRect {
+                    x: (position.x * scale).round() as i32,
+                    y: (position.y * scale).round() as i32,
+                    width: (size.width * scale).round() as u32,
+                    height: (size.height * scale).round() as u32,
+                })
+            })
+        })
+    })
+}
+
+/// Docks a window that has no saved display on the display it currently sits on, and saves
+/// that display so the dock keeps it. Falls back to a plain [`relayer`] when the position or
+/// the displays are unknown. The saved display makes the manager push the config once more,
+/// which docks the window to that same display again; the dock call is idempotent.
+pub fn dock_on_current_display(
+    widget: &str,
+    id: window::Id,
+    from: WidgetMode,
+    desktop: &Arc<dyn DesktopLayer>,
+    placement: &Placement,
+    manager: &Arc<WidgetManager>,
+) -> Task<Message> {
+    let widget = widget.to_owned();
+    let desktop = Arc::clone(desktop);
+    let placement = placement.clone();
+    let manager = Arc::clone(manager);
+    physical_rect(id).then(move |rect| {
+        let pinned = rect.and_then(|rect| {
+            display_to_pin(placement.monitor.as_deref(), &desktop.displays(), rect)
+        });
+        let mut placement = placement.clone();
+        if let Some(display) = pinned {
+            let _ = manager.set_monitor(&widget, Some(display.clone()));
+            placement.monitor = Some(display);
+        }
+        relayer(&widget, id, from, WidgetMode::Dock, &desktop, &placement)
+    })
+}
+
 /// Detaches or undocks (when on such a layer) and closes the window.
 pub fn destroy(
     id: window::Id,
@@ -760,6 +824,39 @@ fn status_badge<'a>(message: &'a str, color: Color, p: &Palette) -> Element<'a, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn display(id: &str, primary: bool, x: i32, width: u32) -> DisplayInfo {
+        DisplayInfo {
+            id: id.to_string(),
+            primary,
+            bounds: DisplayRect {
+                x,
+                y: 0,
+                width,
+                height: 1080,
+            },
+        }
+    }
+
+    #[test]
+    fn a_widget_on_the_second_display_docks_there() {
+        let displays = [
+            display(r"\\.\DISPLAY1", true, 0, 1920),
+            display(r"\\.\DISPLAY2", false, 1920, 1920),
+        ];
+        let on_second = DisplayRect {
+            x: 2400,
+            y: 100,
+            width: 600,
+            height: 200,
+        };
+        assert_eq!(
+            display_to_pin(None, &displays, on_second).as_deref(),
+            Some(r"\\.\DISPLAY2")
+        );
+        assert_eq!(display_to_pin(Some("HDMI-1"), &displays, on_second), None);
+        assert_eq!(display_to_pin(None, &[], on_second), None);
+    }
 
     fn geometry(x: Option<f64>, y: Option<f64>) -> WidgetGeometry {
         WidgetGeometry {

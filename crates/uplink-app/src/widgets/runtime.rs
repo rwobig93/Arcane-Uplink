@@ -18,8 +18,8 @@ use super::host::{HostCommand, WidgetsHandle};
 use super::lib::feed::FeedFrame;
 use super::menu::{confirm_click_through, WidgetMenu};
 use super::window::{
-    can_fit_width, chain, creation_settings, destroy, level_for, min_size_for, passthrough,
-    relayer, to_min_size, Placement, WidgetWindow,
+    can_fit_width, chain, creation_settings, destroy, dock_on_current_display, level_for,
+    min_size_for, passthrough, relayer, to_min_size, Placement, WidgetWindow,
 };
 use super::{MenuRequest, Message, WindowEvent};
 use crate::features::Route;
@@ -176,6 +176,17 @@ impl Runtime {
                 let entry = self.windows.get_mut(&id)?;
                 entry.layer = to;
                 entry.monitor = placement.monitor.clone();
+                if to == WidgetMode::Dock && from != WidgetMode::Dock && placement.monitor.is_none()
+                {
+                    return Some(dock_on_current_display(
+                        &id,
+                        entry.window,
+                        from,
+                        &desktop,
+                        &placement,
+                        self.handle.manager(),
+                    ));
+                }
                 Some(relayer(&id, entry.window, from, to, &desktop, &placement))
             }
             HostCommand::SetVisible { id, visible } => {
