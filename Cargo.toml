@@ -51,3 +51,7 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+# Dependencies build optimised in dev; workspace crates stay at opt-level 0.
+[profile.dev.package."*"]
+opt-level = 2
