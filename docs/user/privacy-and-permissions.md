@@ -64,9 +64,11 @@ When a change is refused because it needs administrator rights, the error messag
 
 If you decline the prompt, "Administrator request was cancelled" appears and the app keeps running as before. If the new window does not take over within about 20 seconds, "Could not run as administrator" appears and the app keeps running. The button is not offered while the app already runs as administrator.
 
-To avoid this step, an administrator can turn on **Settings > OS > Always run as administrator** ([Settings](settings.md#os)). The app then asks for administrator rights each time it starts, including when it starts at sign-in. If you decline, it starts without them and says so. Before turning it on, keep in mind:
+To avoid this step, an administrator can turn on **Settings > OS > Always run as administrator** ([Settings](settings.md#os)). The app then asks for administrator rights each time you open it. If you decline, it starts without them and says so. If it also starts at sign-in, Windows starts it with administrator rights and no prompt, through a Task Scheduler task in the "Arcane Uplink" folder. The task runs only while you are signed in and stores no password. Before turning it on, keep in mind:
 
 - The whole app runs as administrator, not only the protected changes. File dialogs and exported files use the same rights, and a browser it starts to open a link may start as administrator too
+- Nothing asks you at sign-in. Other programs running as you can change Arcane Uplink's preference files, and the app reads them with administrator rights when it starts at sign-in
+- Uninstalling Arcane Uplink removes the sign-in task for every user. Upgrading by uninstalling the old version first removes it too: turn "Start Arcane Uplink when I sign in" back on afterwards
 - Standard users do not see the setting
 
 ### Linux

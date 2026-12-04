@@ -149,11 +149,12 @@ pub fn route_from_name(name: &str) -> Option<Route> {
         .find(|route| route_name(*route).eq_ignore_ascii_case(name))
 }
 
-/// Whether failure toasts may offer an elevated relaunch: only where one exists, only from a
-/// process that is not elevated already (its denials are then real refusals), and never from a
-/// launch told not to elevate.
-pub fn can_request_elevation(can_relaunch: bool, elevated: bool, args: LaunchArgs) -> bool {
-    can_relaunch && !elevated && !args.no_elevate
+/// Whether failure toasts may offer an elevated relaunch: only to an unelevated Windows
+/// administrator, who consents as themselves (an elevated process's denials are real refusals,
+/// and a standard user would start the app as another account), and never from a launch told
+/// not to elevate.
+pub fn can_request_elevation(admin: AdminAccess, args: LaunchArgs) -> bool {
+    admin == AdminAccess::Administrator && !args.no_elevate
 }
 
 /// Whether this launch relaunches itself elevated as it starts: the "always run as administrator"
@@ -446,39 +447,52 @@ mod tests {
     }
 
     #[test]
-    fn elevation_is_offered_only_when_relaunchable_and_not_elevated() {
+    fn elevation_is_offered_only_to_an_unelevated_administrator() {
         let normal = LaunchArgs::default();
-        assert!(can_request_elevation(true, false, normal));
+        assert!(can_request_elevation(AdminAccess::Administrator, normal));
         assert!(
-            !can_request_elevation(true, true, normal),
+            !can_request_elevation(AdminAccess::Elevated, normal),
             "already elevated"
         );
-        assert!(!can_request_elevation(false, false, normal), "off Windows");
-        assert!(!can_request_elevation(false, true, normal));
+        assert!(
+            !can_request_elevation(AdminAccess::Standard, normal),
+            "a standard user would elevate as another account"
+        );
+        assert!(
+            !can_request_elevation(AdminAccess::Unsupported, normal),
+            "off Windows"
+        );
         let no_elevate = LaunchArgs::handover(None, 7);
-        assert!(!can_request_elevation(true, false, no_elevate));
+        assert!(!can_request_elevation(
+            AdminAccess::Administrator,
+            no_elevate
+        ));
     }
 
     #[test]
     fn the_run_elevated_setting_relaunches_only_an_unelevated_launch_allowed_to_elevate() {
-        let admin = AdminAccess::Administrator;
-        let at_start = |on, elevated, args| {
-            elevate_at_start(on, admin, can_request_elevation(true, elevated, args))
-        };
+        let at_start =
+            |on, admin, args| elevate_at_start(on, admin, can_request_elevation(admin, args));
         let normal = LaunchArgs::default();
-        assert!(at_start(true, false, normal));
-        assert!(!at_start(false, false, normal), "setting off");
-        assert!(!at_start(true, true, normal), "already elevated");
+        assert!(at_start(true, AdminAccess::Administrator, normal));
         assert!(
-            !at_start(true, false, LaunchArgs::handover(None, 7)),
+            !at_start(false, AdminAccess::Administrator, normal),
+            "setting off"
+        );
+        assert!(
+            !at_start(true, AdminAccess::Elevated, normal),
+            "already elevated"
+        );
+        assert!(
+            !at_start(
+                true,
+                AdminAccess::Administrator,
+                LaunchArgs::handover(None, 7)
+            ),
             "--no-elevate"
         );
         assert!(
-            !elevate_at_start(
-                true,
-                AdminAccess::Unsupported,
-                can_request_elevation(false, false, normal)
-            ),
+            !at_start(true, AdminAccess::Unsupported, normal),
             "off Windows"
         );
         for access in [AdminAccess::Standard, AdminAccess::Elevated] {

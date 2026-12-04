@@ -90,9 +90,11 @@ ${StrLoc}
 !macroend
 
 ; Before any file is removed: stop and delete the service, remove the firewall
-; rules, then offer to remove ProgramData (default No; /S answers No).
+; rules and every user's sign-in task (Task Scheduler folder "Arcane Uplink",
+; created by "Always run as administrator"), then offer to remove ProgramData
+; (default No; /S answers No).
 !macro UPLINK_HOOK_PREUNINSTALL
-  DetailPrint "Arcane Uplink: removing agent service and firewall rules..."
+  DetailPrint "Arcane Uplink: removing agent service, firewall rules and sign-in tasks..."
   nsExec::ExecToLog '${UPLINK_POWERSHELL} "$INSTDIR\resources\scripts\preuninstall.ps1" -InstallDir "$INSTDIR"'
   Pop $0
 

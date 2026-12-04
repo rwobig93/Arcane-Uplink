@@ -45,6 +45,39 @@ $script:LegacyFirewallRuleNames = @(
     'Arcane Uplink Agent - ICMPv6 Destination Unreachable'
 )
 
+# Task Scheduler folder holding the per-user tasks that start uplink-ui.exe as
+# administrator at sign-in ("Always run as administrator" in the app; folder
+# name in crates/uplink-app/src/platform/autostart.rs SignInTask::FOLDER).
+# Uninstall removes every task in it: left behind, a task would start whatever
+# later appears at the removed install path, elevated, at that user's sign-in.
+$script:SignInTaskFolder = '\Arcane Uplink'
+
+# Deletes every task in $SignInTaskFolder, for all users, then the folder.
+# $Scheduler defaults to a connected Schedule.Service COM object (no module
+# import needed); tests pass a stand-in.
+function Remove-UplinkSignInTask {
+    [CmdletBinding()]
+    param(
+        [object] $Scheduler
+    )
+    if ($null -eq $Scheduler) {
+        $Scheduler = New-Object -ComObject 'Schedule.Service'
+        $Scheduler.Connect()
+    }
+    try {
+        $folder = $Scheduler.GetFolder($SignInTaskFolder)
+    } catch {
+        Write-Output "Arcane Uplink: no sign-in tasks to remove."
+        return
+    }
+    # 1 = TASK_ENUM_HIDDEN, so tasks marked hidden are included.
+    foreach ($task in @($folder.GetTasks(1))) {
+        Write-Output "Arcane Uplink: removing sign-in task '$($task.Name)'..."
+        $folder.DeleteTask($task.Name, 0)
+    }
+    $Scheduler.GetFolder('\').DeleteFolder($SignInTaskFolder.TrimStart('\'), 0)
+}
+
 function Remove-UplinkTraceFirewallRule {
     [CmdletBinding()]
     param()

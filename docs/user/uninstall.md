@@ -10,7 +10,7 @@ Before you start, turn off "Start Arcane Uplink when I sign in" in **Settings > 
 
 1. Open Settings > Apps > Installed apps, find "Arcane Uplink" and choose Uninstall. Or run `uninstall.exe` from the install folder (`C:\Program Files\Arcane Uplink` by default).
 2. Accept the UAC prompt.
-3. The uninstaller stops and removes the Arcane Uplink service and the Windows Firewall rules it added, then asks "Remove Arcane Uplink's data in ProgramData (logs, cached state)? This cannot be undone." Choose No to keep your history for a later reinstall, or Yes to delete it.
+3. The uninstaller stops and removes the Arcane Uplink service, the Windows Firewall rules it added and the Task Scheduler tasks that start the app as administrator at sign-in, then asks "Remove Arcane Uplink's data in ProgramData (logs, cached state)? This cannot be undone." Choose No to keep your history for a later reinstall, or Yes to delete it.
 
 To remove your per-user files as well, delete these folders (see [Troubleshooting](troubleshooting.md#where-files-are)):
 

@@ -6,18 +6,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use iced::widget::{column, row, text};
 use iced::{Alignment, Element};
+use uplink_host::hostlog::HostLog;
 
 use super::form::{action, choices, error_line, hint, panel, scroll_page, setting_row, switch};
 use crate::config::{ClickTarget, ConfigStore, UiConfig};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::modal::Modal;
-use crate::kit::toast::ToastOptions;
-use crate::platform::autostart::Autostart;
+use crate::kit::toast::{ToastActionKind, ToastOptions};
+use crate::platform::autostart::{
+    LaunchAtLogin, LoginEntries, LoginMechanism, LoginPlan, PendingTask,
+};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::startup::AdminAccess;
 use crate::theme::ButtonKind;
 
 const AUTOSTART_FAILED: &str = "Could not change launch at sign-in";
+const SIGN_IN_ELEVATED: &str = "Starting as administrator at sign-in";
+const TURN_OFF_NEEDS_ADMIN: &str = "Arcane Uplink starts as administrator at sign-in, so turning \
+                                    this off needs administrator rights.";
+const CREATE_WAITS: &str = "Until Arcane Uplink runs as administrator once, Windows asks for \
+                            administrator rights when it starts at sign-in.";
+const DELETE_WAITS: &str = "Arcane Uplink keeps starting as administrator at sign-in until it \
+                            runs as administrator once more.";
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -31,25 +41,76 @@ pub enum Message {
     ConfirmClear,
 }
 
-/// The operating system's launch-at-login entry.
+/// The operating system's launch-at-sign-in entries: the per-user login entry and, for a
+/// Windows administrator, the task that starts the app elevated.
 pub trait LoginItem {
-    fn is_enabled(&self) -> Result<bool, String>;
-    fn set_enabled(&self, enabled: bool) -> Result<(), String>;
+    fn entries(&self) -> Result<LoginEntries, String>;
+    fn set_run_entry(&self, enabled: bool) -> Result<(), String>;
+    /// Creates or deletes the sign-in task; fails unless the process is elevated.
+    fn set_task(&self, enabled: bool) -> Result<(), String>;
 }
 
-impl LoginItem for Autostart {
-    fn is_enabled(&self) -> Result<bool, String> {
-        Autostart::is_enabled(self).map_err(|e| e.to_string())
+impl LoginItem for LaunchAtLogin {
+    fn entries(&self) -> Result<LoginEntries, String> {
+        LaunchAtLogin::entries(self).map_err(|e| e.to_string())
     }
 
-    fn set_enabled(&self, enabled: bool) -> Result<(), String> {
-        Autostart::set_enabled(self, enabled).map_err(|e| e.to_string())
+    fn set_run_entry(&self, enabled: bool) -> Result<(), String> {
+        LaunchAtLogin::set_run_entry(self, enabled).map_err(|e| e.to_string())
     }
+
+    fn set_task(&self, enabled: bool) -> Result<(), String> {
+        LaunchAtLogin::set_task(self, enabled).map_err(|e| e.to_string())
+    }
+}
+
+/// Stands in for the real entries in unit tests, which must never read or change them.
+struct Detached;
+
+impl LoginItem for Detached {
+    fn entries(&self) -> Result<LoginEntries, String> {
+        Ok(LoginEntries::default())
+    }
+
+    fn set_run_entry(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_task(&self, _enabled: bool) -> Result<(), String> {
+        Err("not available".into())
+    }
+}
+
+/// Applies `plan` in its order, stopping at the first failure.
+fn apply_plan(login: &dyn LoginItem, plan: &LoginPlan) -> Result<(), String> {
+    if plan.enable_run_entry {
+        login.set_run_entry(true)?;
+    }
+    if plan.create_task {
+        login.set_task(true)?;
+    }
+    if plan.delete_task {
+        login.set_task(false)?;
+    }
+    if plan.disable_run_entry {
+        login.set_run_entry(false)?;
+    }
+    Ok(())
+}
+
+/// What bringing the sign-in entries in line did.
+#[derive(Debug, Default)]
+struct LoginSync {
+    enabled: bool,
+    changed: bool,
+    pending: Option<PendingTask>,
+    error: Option<String>,
 }
 
 pub struct State {
     login: Result<Box<dyn LoginItem>, String>,
     admin: AdminAccess,
+    entries: Option<LoginEntries>,
     autostart: Option<bool>,
     autostart_error: Option<String>,
     tray_created: bool,
@@ -71,10 +132,16 @@ impl std::fmt::Debug for State {
 
 impl State {
     pub fn new(ctx: &AppCtx) -> Self {
-        let login = Autostart::new()
+        let admin = AdminAccess::current();
+        if cfg!(test) {
+            return Self::with_login(Ok(Box::new(Detached)), admin, ctx);
+        }
+        let login = LaunchAtLogin::new(admin.offers_run_elevated())
             .map(|a| Box::new(a) as Box<dyn LoginItem>)
             .map_err(|e| e.to_string());
-        Self::with_login(login, AdminAccess::current(), ctx)
+        let mut state = Self::with_login(login, admin, ctx);
+        state.sync_at_start(ctx.ui.run_elevated);
+        state
     }
 
     fn with_login(
@@ -85,6 +152,7 @@ impl State {
         let mut state = Self {
             login,
             admin,
+            entries: None,
             autostart: None,
             autostart_error: None,
             tray_created: false,
@@ -103,36 +171,120 @@ impl State {
             .tray_settings
             .as_ref()
             .is_some_and(|store| store.requested());
+        self.refresh_login();
+    }
+
+    fn refresh_login(&mut self) {
         match &self.login {
-            Ok(login) => match login.is_enabled() {
-                Ok(enabled) => {
-                    self.autostart = Some(enabled);
-                    self.autostart_error = None;
-                }
+            Ok(login) => match login.entries() {
+                Ok(entries) => self.set_entries(entries),
                 Err(error) => self.autostart_error = Some(error),
             },
             Err(error) => self.autostart_error = Some(error.clone()),
         }
     }
 
+    fn set_entries(&mut self, entries: LoginEntries) {
+        self.entries = Some(entries);
+        self.autostart = Some(entries.enabled());
+        self.autostart_error = None;
+    }
+
+    fn mechanism(&self, run_elevated: bool) -> LoginMechanism {
+        LoginMechanism::for_setting(run_elevated, self.admin)
+    }
+
+    fn plan(&self, current: LoginEntries, enabled: bool, run_elevated: bool) -> LoginPlan {
+        LoginPlan::new(
+            current,
+            enabled,
+            self.mechanism(run_elevated),
+            self.admin == AdminAccess::Elevated,
+        )
+    }
+
+    /// Brings the sign-in entries in line with `wanted` (or, for `None`, with whether launch at
+    /// sign-in is on now) and the "always run as administrator" setting.
+    fn sync_login(&mut self, wanted: Option<bool>, run_elevated: bool) -> LoginSync {
+        let failed = |error: String| LoginSync {
+            error: Some(error),
+            ..LoginSync::default()
+        };
+        let login = match &self.login {
+            Ok(login) => login,
+            Err(error) => return failed(error.clone()),
+        };
+        let current = match login.entries() {
+            Ok(current) => current,
+            Err(error) => return failed(error),
+        };
+        let enabled = wanted.unwrap_or(current.enabled());
+        let plan = self.plan(current, enabled, run_elevated);
+        let applied = apply_plan(login.as_ref(), &plan);
+        match &applied {
+            Ok(()) => self.set_entries(plan.outcome(current)),
+            Err(_) => self.refresh_login(),
+        }
+        LoginSync {
+            enabled,
+            changed: !plan.is_noop(),
+            pending: plan.pending,
+            error: applied.err(),
+        }
+    }
+
+    /// Completes a sign-in change an unelevated instance had to leave, once this one can.
+    fn sync_at_start(&mut self, run_elevated: bool) {
+        let sync = self.sync_login(None, run_elevated);
+        if let Some(error) = &sync.error {
+            HostLog::record(format_args!(
+                "autostart: could not update the sign-in entries ({error})"
+            ));
+        } else if sync.changed {
+            HostLog::record(format_args!(
+                "autostart: sign-in entries now {:?}",
+                self.entries
+            ));
+        }
+    }
+
+    fn sync_and_report(&mut self, wanted: Option<bool>, ctx: &mut AppCtx) {
+        let sync = self.sync_login(wanted, ctx.ui.run_elevated);
+        if let Some(error) = sync.error {
+            ctx.toast(ToastOptions::error(error).title(AUTOSTART_FAILED));
+            return;
+        }
+        let options = match sync.pending {
+            None => return,
+            Some(PendingTask::Delete) if !sync.enabled => {
+                ToastOptions::error(TURN_OFF_NEEDS_ADMIN).title(AUTOSTART_FAILED)
+            }
+            Some(PendingTask::Delete) => ToastOptions::info(DELETE_WAITS).title(SIGN_IN_ELEVATED),
+            Some(PendingTask::Create) => ToastOptions::info(CREATE_WAITS).title(SIGN_IN_ELEVATED),
+        };
+        ctx.toast(if ctx.can_request_elevation {
+            options.action("Run as administrator", ToastActionKind::RunAsAdministrator)
+        } else {
+            options
+        });
+    }
+
+    /// The sign-in task change waiting for an elevated process, if any.
+    fn pending_task(&self, run_elevated: bool) -> Option<PendingTask> {
+        let entries = self.entries?;
+        self.plan(entries, entries.enabled(), run_elevated).pending
+    }
+
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) {
         match message {
             Message::Autostart(enabled) => {
                 self.autostart_error = None;
-                let result = match &self.login {
-                    Ok(login) => login.set_enabled(enabled),
-                    Err(error) => Err(error.clone()),
-                };
-                match result {
-                    Ok(()) => self.autostart = Some(enabled),
-                    Err(error) => {
-                        ctx.toast(ToastOptions::error(error).title(AUTOSTART_FAILED));
-                    }
-                }
+                self.sync_and_report(Some(enabled), ctx);
             }
             Message::RunElevated(enabled) => {
                 if self.offers_run_elevated() {
                     ctx.update_config(|c| c.run_elevated = enabled);
+                    self.sync_and_report(None, ctx);
                 }
             }
             Message::TrayVisibleConfirmed(confirmed) => {
@@ -182,6 +334,8 @@ impl State {
         reset_ui_config(ctx);
         ctx.config.flush();
         self.set_close_to_tray(false, ctx);
+        // The reset turns "always run as administrator" off, which retires the sign-in task.
+        self.sync_and_report(None, ctx);
         Ok(backup)
     }
 
@@ -302,10 +456,10 @@ impl State {
                 p,
             ),
             hint(
-                "Arcane Uplink asks Windows for administrator rights each time it starts, so \
-                 changes that need them work without a \"Run as administrator\" prompt. \
-                 Everything the app does, such as file dialogs and exports, then also runs as \
-                 administrator.",
+                "Arcane Uplink asks Windows for administrator rights each time you open it, so \
+                 changes that need them work without a \"Run as administrator\" prompt. When it \
+                 starts at sign-in it gets them without asking. Everything the app does, such as \
+                 file dialogs and exports, then also runs as administrator.",
                 p,
             ),
         ]
@@ -325,6 +479,11 @@ impl State {
                 "Arcane Uplink keeps administrator rights until it restarts."
             };
             body = body.push(hint(note, p));
+        }
+        match self.pending_task(on) {
+            Some(PendingTask::Create) => body = body.push(hint(CREATE_WAITS, p)),
+            Some(PendingTask::Delete) => body = body.push(hint(DELETE_WAITS, p)),
+            None => {}
         }
         body.align_x(Alignment::Start).into()
     }
@@ -407,36 +566,191 @@ mod tests {
     use super::*;
     use crate::features::settings::testing::ctx;
 
+    type Entries = Rc<Cell<LoginEntries>>;
+
+    /// Changing the task panics unless the process is elevated, the way Task Scheduler refuses.
     struct FakeLogin {
-        enabled: Rc<Cell<bool>>,
+        entries: Entries,
         fail: bool,
+        elevated: bool,
     }
 
     impl LoginItem for FakeLogin {
-        fn is_enabled(&self) -> Result<bool, String> {
-            Ok(self.enabled.get())
+        fn entries(&self) -> Result<LoginEntries, String> {
+            Ok(self.entries.get())
         }
 
-        fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        fn set_run_entry(&self, enabled: bool) -> Result<(), String> {
             if self.fail {
                 return Err("denied".into());
             }
-            self.enabled.set(enabled);
+            let mut entries = self.entries.get();
+            entries.run_entry = enabled;
+            self.entries.set(entries);
+            Ok(())
+        }
+
+        fn set_task(&self, enabled: bool) -> Result<(), String> {
+            assert!(self.elevated, "the task changed without elevation");
+            if self.fail {
+                return Err("denied".into());
+            }
+            let mut entries = self.entries.get();
+            entries.task = enabled;
+            self.entries.set(entries);
             Ok(())
         }
     }
 
-    fn state(ctx: &AppCtx, fail: bool) -> (State, Rc<Cell<bool>>) {
+    fn state(ctx: &AppCtx, fail: bool) -> (State, Entries) {
         state_as(ctx, fail, AdminAccess::Administrator)
     }
 
-    fn state_as(ctx: &AppCtx, fail: bool, admin: AdminAccess) -> (State, Rc<Cell<bool>>) {
-        let flag = Rc::new(Cell::new(false));
+    fn state_as(ctx: &AppCtx, fail: bool, admin: AdminAccess) -> (State, Entries) {
+        state_with(ctx, fail, admin, LoginEntries::default())
+    }
+
+    fn state_with(
+        ctx: &AppCtx,
+        fail: bool,
+        admin: AdminAccess,
+        initial: LoginEntries,
+    ) -> (State, Entries) {
+        let entries = Rc::new(Cell::new(initial));
         let login = FakeLogin {
-            enabled: flag.clone(),
+            entries: entries.clone(),
             fail,
+            elevated: admin == AdminAccess::Elevated,
         };
-        (State::with_login(Ok(Box::new(login)), admin, ctx), flag)
+        (State::with_login(Ok(Box::new(login)), admin, ctx), entries)
+    }
+
+    fn entries(run_entry: bool, task: bool) -> LoginEntries {
+        LoginEntries { run_entry, task }
+    }
+
+    #[test]
+    fn an_elevated_instance_swaps_the_login_entry_for_the_task_and_back() {
+        let (_rt, mut ctx) = ctx();
+        let (mut state, live) =
+            state_with(&ctx, false, AdminAccess::Elevated, entries(true, false));
+        assert_eq!(state.autostart, Some(true));
+
+        state.update(Message::RunElevated(true), &mut ctx);
+        assert_eq!(live.get(), entries(false, true));
+        assert_eq!(state.autostart, Some(true));
+
+        state.update(Message::RunElevated(false), &mut ctx);
+        assert_eq!(live.get(), entries(true, false));
+
+        state.update(Message::RunElevated(true), &mut ctx);
+        state.update(Message::Autostart(false), &mut ctx);
+        assert_eq!(live.get(), entries(false, false));
+        assert_eq!(state.autostart, Some(false));
+
+        state.update(Message::Autostart(true), &mut ctx);
+        assert_eq!(live.get(), entries(false, true));
+        assert_eq!(ctx.toasts.options().count(), 0);
+    }
+
+    #[test]
+    fn an_unelevated_administrator_keeps_the_login_entry_and_is_offered_elevation() {
+        let (_rt, mut ctx) = ctx();
+        ctx.can_request_elevation = true;
+        let (mut state, live) = state_with(
+            &ctx,
+            false,
+            AdminAccess::Administrator,
+            entries(true, false),
+        );
+        state.update(Message::RunElevated(true), &mut ctx);
+        assert_eq!(live.get(), entries(true, false));
+        assert_eq!(state.pending_task(true), Some(PendingTask::Create));
+        let toasts: Vec<_> = ctx.toasts.options().cloned().collect();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].title.as_deref(), Some(SIGN_IN_ELEVATED));
+        assert_eq!(toasts[0].message, CREATE_WAITS);
+        assert_eq!(
+            toasts[0].action.as_ref().map(|a| a.kind),
+            Some(ToastActionKind::RunAsAdministrator)
+        );
+    }
+
+    #[test]
+    fn enabling_without_elevation_uses_the_login_entry_until_the_task_exists() {
+        let (_rt, mut ctx) = ctx();
+        ctx.update_config(|c| c.run_elevated = true);
+        let (mut state, live) = state(&ctx, false);
+        state.update(Message::Autostart(true), &mut ctx);
+        assert_eq!(live.get(), entries(true, false));
+        assert_eq!(state.autostart, Some(true));
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert!(toasts[0].action.is_none(), "this process cannot elevate");
+    }
+
+    #[test]
+    fn turning_off_without_elevation_keeps_the_task_and_says_why() {
+        let (_rt, mut ctx) = ctx();
+        ctx.update_config(|c| c.run_elevated = true);
+        let (mut state, live) = state_with(
+            &ctx,
+            false,
+            AdminAccess::Administrator,
+            entries(false, true),
+        );
+        state.update(Message::Autostart(false), &mut ctx);
+        assert_eq!(live.get(), entries(false, true));
+        assert_eq!(state.autostart, Some(true));
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].title.as_deref(), Some(AUTOSTART_FAILED));
+        assert_eq!(toasts[0].message, TURN_OFF_NEEDS_ADMIN);
+    }
+
+    #[test]
+    fn an_elevated_start_completes_the_change_an_unelevated_instance_left() {
+        let (_rt, ctx) = ctx();
+        let (mut state, live) =
+            state_with(&ctx, false, AdminAccess::Elevated, entries(true, false));
+        state.sync_at_start(true);
+        assert_eq!(live.get(), entries(false, true));
+
+        let (mut off, live) = state_with(&ctx, false, AdminAccess::Elevated, entries(false, true));
+        off.sync_at_start(false);
+        assert_eq!(live.get(), entries(true, false));
+
+        let (mut idle, live) =
+            state_with(&ctx, false, AdminAccess::Elevated, entries(false, false));
+        idle.sync_at_start(true);
+        assert_eq!(
+            live.get(),
+            entries(false, false),
+            "launch at sign-in stays off"
+        );
+    }
+
+    #[test]
+    fn a_failed_task_change_keeps_the_login_entry() {
+        let (_rt, mut ctx) = ctx();
+        ctx.update_config(|c| c.run_elevated = true);
+        let (mut state, live) = state_with(&ctx, true, AdminAccess::Elevated, entries(true, false));
+        state.update(Message::Autostart(true), &mut ctx);
+        assert_eq!(live.get(), entries(true, false));
+        assert_eq!(state.autostart, Some(true));
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts[0].title.as_deref(), Some(AUTOSTART_FAILED));
+    }
+
+    #[test]
+    fn resetting_preferences_retires_the_sign_in_task() {
+        let (_rt, mut ctx) = ctx();
+        ctx.update_config(|c| c.run_elevated = true);
+        let (mut state, live) =
+            state_with(&ctx, false, AdminAccess::Elevated, entries(false, true));
+        reset_ui_config(&mut ctx);
+        state.sync_and_report(None, &mut ctx);
+        assert_eq!(live.get(), entries(true, false));
     }
 
     #[test]
@@ -497,7 +811,7 @@ mod tests {
         let (mut state, flag) = state(&ctx, false);
         assert_eq!(state.autostart, Some(false));
         state.update(Message::Autostart(true), &mut ctx);
-        assert!(flag.get());
+        assert_eq!(flag.get(), entries(true, false));
         assert_eq!(state.autostart, Some(true));
     }
 
@@ -506,7 +820,7 @@ mod tests {
         let (_rt, mut ctx) = ctx();
         let (mut state, flag) = state(&ctx, true);
         state.update(Message::Autostart(true), &mut ctx);
-        assert!(!flag.get());
+        assert!(!flag.get().enabled());
         assert_eq!(state.autostart, Some(false));
         assert_eq!(state.autostart_error, None);
         let toasts: Vec<_> = ctx.toasts.options().collect();

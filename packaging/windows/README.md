@@ -29,10 +29,11 @@ The raw cargo-packager output lands in `target\release\packager\`
 |---|---|
 | `crates/uplink-app/Cargo.toml` `[package.metadata.packager]` | Product name, identifier, binaries (`uplink-ui` main, `uplink-agent`), resources (`scripts/` -> `resources\scripts`, `LICENSE`), NSIS options (`perMachine`, icon, template) |
 | `packaging/windows/installer.nsi` | cargo-packager 0.11.8 default template plus the blocks marked `Arcane Uplink:` (service hooks, `/UPDATE`, `resources` cleanup) |
-| `packaging/windows/scripts/common.ps1` | Shared constants: service name, agent exe name, firewall rules, secure-directory SDDL |
+| `packaging/windows/scripts/common.ps1` | Shared constants: service name, agent exe name, firewall rules, secure-directory SDDL, sign-in task folder; `Remove-UplinkSignInTask` |
 | `packaging/windows/scripts/preinstall-stop-service.ps1` | Stops an existing service before files are replaced |
 | `packaging/windows/scripts/postinstall.ps1` | ProgramData ACLs, registers or reconfigures the service (delayed auto-start, failure recovery), firewall rules |
-| `packaging/windows/scripts/preuninstall.ps1` | Stops and removes the service, removes the firewall rules |
+| `packaging/windows/scripts/preuninstall.ps1` | Stops and removes the service, removes the firewall rules and every user's sign-in task (Task Scheduler folder `\Arcane Uplink`, created by the app's "Always run as administrator") |
+| `packaging/windows/tests/` | Pester specs for the scripts; kept out of `scripts/` so they are not installed |
 | `packaging/windows/dev-keys/` | Throwaway local minisign keypair for updater testing (gitignored) |
 | `scripts/ci/Build-Windows.ps1` | Build, NSIS provisioning, packaging, asset naming, checksum |
 

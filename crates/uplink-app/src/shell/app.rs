@@ -280,11 +280,8 @@ impl App {
         let sidebar = SidebarState::new(&ctx);
         let mut windows = HashMap::new();
         windows.insert(main, WindowKind::Main);
-        ctx.can_request_elevation = startup::can_request_elevation(
-            Elevation::can_relaunch(),
-            Elevation::is_elevated(),
-            ctx.startup.args(),
-        );
+        let admin = AdminAccess::current();
+        ctx.can_request_elevation = startup::can_request_elevation(admin, ctx.startup.args());
 
         let hooks = Task::batch([
             tray::init(&mut ctx),
@@ -321,7 +318,7 @@ impl App {
         let elevating = if cfg!(test) {
             Task::none()
         } else {
-            app.elevate_at_start(AdminAccess::current())
+            app.elevate_at_start(admin)
         };
         let restored = if app.elevating == Elevating::Idle {
             restored

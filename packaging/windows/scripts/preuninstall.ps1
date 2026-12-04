@@ -1,6 +1,7 @@
-# UPLINK_HOOK_PREUNINSTALL: stops and removes the ArcaneUplinkAgent service
-# and its firewall rules before the uninstaller deletes files, the registry
-# and shortcuts. Runs while $InstallDir\<agent exe> still exists.
+# UPLINK_HOOK_PREUNINSTALL: stops and removes the ArcaneUplinkAgent service,
+# its firewall rules and every user's start-as-administrator-at-sign-in task
+# before the uninstaller deletes files, the registry and shortcuts. Runs while
+# $InstallDir\<agent exe> still exists.
 # ProgramData removal is handled separately in installer.nsi (interactive
 # prompt), not here.
 #
@@ -40,6 +41,12 @@ try {
     Remove-UplinkTraceFirewallRule
 } catch {
     Write-Warning "Arcane Uplink: could not remove the route trace firewall rules: $_"
+}
+
+try {
+    Remove-UplinkSignInTask
+} catch {
+    Write-Warning "Arcane Uplink: could not remove the sign-in tasks under Task Scheduler '$SignInTaskFolder': $_"
 }
 Write-Output "Arcane Uplink: preuninstall complete."
 
