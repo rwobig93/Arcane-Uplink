@@ -347,7 +347,7 @@ async fn a_notify_only_build_refuses_install_as_unimplemented() {
 }
 
 #[tokio::test]
-async fn enabling_auto_update_needs_elevation_but_checking_does_not() {
+async fn an_unelevated_caller_may_enable_auto_update_and_check() {
     let h = Harness::notify_only(PermissionTier::Configure).await;
     let standard = standard_user();
     let Ok(UpdatesResponse::Status(status)) = h
@@ -367,13 +367,8 @@ async fn enabling_auto_update_needs_elevation_but_checking_does_not() {
             ..UpdateSettings::default()
         },
     )));
-    assert_eq!(
-        h.call(&enable, &standard).await.unwrap_err().0,
-        ErrorCode::PermissionDenied
-    );
-    let Ok(UpdatesResponse::Settings(stored)) = h.call(&enable, &ctx(false, true, true)).await
-    else {
-        panic!("an elevated caller may enable auto update");
+    let Ok(UpdatesResponse::Settings(stored)) = h.call(&enable, &standard).await else {
+        panic!("an unelevated caller may enable auto update");
     };
     assert!(stored.auto_update);
 }

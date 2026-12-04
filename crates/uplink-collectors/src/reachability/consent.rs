@@ -18,7 +18,7 @@
 //!   policy), not this gate.
 //! - [`ConsentClass::Privileged`] - a standing machine-wide change to the
 //!   LocalSystem agent (opening the local REST API, minting its token,
-//!   enabling unattended installs). Needs an elevated administrator or SYSTEM
+//!   changing storage). Needs an elevated administrator or SYSTEM
 //!   token, matching Linux's `auth_admin`. **The default for anything
 //!   unclassified**, so a new command fails closed at the strictest class.
 //!

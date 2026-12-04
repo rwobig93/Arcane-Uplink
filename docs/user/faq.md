@@ -12,7 +12,7 @@ The installers are not signed with a code-signing certificate. Select More info,
 
 ## Do I need administrator rights?
 
-To install, yes. To use the app, mostly no. A few service settings need the app started as administrator on Windows. On Linux, members of the `arcane-uplink` group change targets, alert rules, channels and everyday settings without a prompt, while a few protected settings, such as storage, the local API, automatic updates and event settings, ask an administrator to authorize them. See [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights).
+To install, yes. To use the app, mostly no. A few service settings need the app started as administrator on Windows. On Linux, members of the `arcane-uplink` group change targets, alert rules, channels and everyday settings without a prompt, while a few protected settings, such as storage, the local API and event settings, ask an administrator to authorize them. See [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights).
 
 ## What is the "service"?
 

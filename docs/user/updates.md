@@ -23,7 +23,7 @@ If a check fails, the tab shows "The last update check failed." with the reason.
 
 Choose **Save** next to the setting you changed. Installing may restart Arcane Uplink.
 
-Turning on "Install updates automatically" needs administrator rights on Windows (start Arcane Uplink as administrator for that one change), because it allows unattended installs by the service.
+Turning on "Install updates automatically" does not need administrator rights. What gets installed does not change: only a newer release with a valid signature is installed.
 
 ## What happens when you install an update
 
