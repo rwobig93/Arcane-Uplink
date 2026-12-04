@@ -1,11 +1,12 @@
 use uplink_proto::installs::PackageRecord;
 
 use super::calendar::{display_offset, format_date_time};
+use super::inventory_filter::effective_install_date;
 use super::size::is_approximate_size;
 use super::source_labels::source_label;
 use crate::format::{ExportCell, ExportTable};
 
-const HEADERS: [&str; 8] = [
+const HEADERS: [&str; 9] = [
     "Name",
     "Version",
     "Publisher",
@@ -14,6 +15,7 @@ const HEADERS: [&str; 8] = [
     "Installed at (unix ms)",
     "Size (bytes)",
     "Approximate size",
+    "Date is first noticed",
 ];
 
 /// Export table for the inventory tab. Built from the records the caller already filtered, so an
@@ -22,19 +24,17 @@ pub fn inventory_export_table<'a>(
     records: impl IntoIterator<Item = &'a PackageRecord>,
 ) -> ExportTable {
     ExportTable::from_rows(HEADERS, records, |record| {
+        let date = effective_install_date(record);
         vec![
             ExportCell::from(record.name.as_str()),
             ExportCell::from(record.version.clone()),
             ExportCell::from(record.publisher.clone()),
             ExportCell::from(source_label(&record.source)),
-            ExportCell::from(
-                record
-                    .installed_at_unix_ms
-                    .map(|ts| format_date_time(ts, display_offset())),
-            ),
-            ExportCell::from(record.installed_at_unix_ms),
+            ExportCell::from(date.map(|(ts, _)| format_date_time(ts, display_offset()))),
+            ExportCell::from(date.map(|(ts, _)| ts)),
             ExportCell::from(record.size_bytes),
             ExportCell::from(is_approximate_size(record)),
+            ExportCell::from(date.map(|(_, noticed)| noticed)),
         ]
     })
 }
@@ -76,6 +76,27 @@ mod tests {
         assert_eq!(table.rows.len(), 2);
         assert_eq!(table.rows[0][7], ExportCell::Bool(true));
         assert_eq!(table.rows[1][6], ExportCell::Null);
+    }
+
+    #[test]
+    fn first_noticed_fills_a_missing_install_date_and_is_flagged() {
+        let records = [
+            record("a", |_| {}),
+            record("b", |r| {
+                r.installed_at_unix_ms = None;
+                r.first_noticed_unix_ms = Some(1_600_000_000_000);
+            }),
+            record("c", |r| r.installed_at_unix_ms = None),
+        ];
+        let table = inventory_export_table(&records);
+        assert_eq!(table.rows[0][8], ExportCell::Bool(false));
+        assert_eq!(table.rows[1][8], ExportCell::Bool(true));
+        assert_eq!(
+            table.rows[1][5],
+            ExportCell::from(Some(1_600_000_000_000_i64))
+        );
+        assert_eq!(table.rows[2][4], ExportCell::Null);
+        assert_eq!(table.rows[2][8], ExportCell::Null);
     }
 
     #[test]

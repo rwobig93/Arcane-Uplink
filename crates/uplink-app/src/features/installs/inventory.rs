@@ -3,14 +3,16 @@
 use std::cmp::Ordering;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{container, text};
-use iced::{Background, Border, Element, Task, Theme};
+use iced::widget::{container, row, text};
+use iced::{Alignment, Background, Border, Element, Task, Theme};
 use uplink_proto::installs::{PackageRecord, PackageSourceKind};
 
 use super::lib::calendar::{date_key, display_offset, parse_day_start, DAY_MS};
 use super::lib::distinct_sources::distinct_source_kinds;
 use super::lib::inventory_export::inventory_export_table;
-use super::lib::inventory_filter::{filter_inventory, InventoryDateRange, InventoryFilters};
+use super::lib::inventory_filter::{
+    effective_install_date, filter_inventory, InventoryDateRange, InventoryFilters,
+};
 use super::lib::size::size_cell;
 use super::lib::source_labels::{source_key, source_label};
 use super::Message;
@@ -27,6 +29,7 @@ pub struct InventoryRow {
     source: String,
     installed: Option<i64>,
     installed_text: String,
+    installed_is_first_noticed: bool,
     updated: Option<i64>,
     updated_text: String,
     size: Option<u64>,
@@ -38,6 +41,7 @@ impl InventoryRow {
         let date = |ms: Option<i64>, missing: &str| {
             ms.map_or_else(|| missing.to_owned(), |ms| date_key(ms, display_offset()))
         };
+        let install = effective_install_date(record);
         // Falls back to the install time when no update is known.
         let updated = record.last_updated_unix_ms.or(record.installed_at_unix_ms);
         Self {
@@ -45,8 +49,9 @@ impl InventoryRow {
             version: record.version.clone().unwrap_or_else(|| UNKNOWN.into()),
             publisher: record.publisher.clone().unwrap_or_else(|| UNKNOWN.into()),
             source: source_label(&record.source).to_owned(),
-            installed: record.installed_at_unix_ms,
-            installed_text: date(record.installed_at_unix_ms, UNKNOWN),
+            installed: install.map(|(ms, _)| ms),
+            installed_text: date(install.map(|(ms, _)| ms), UNKNOWN),
+            installed_is_first_noticed: install.is_some_and(|(_, noticed)| noticed),
             updated,
             updated_text: date(updated, "-"),
             size: record.size_bytes,
@@ -101,7 +106,21 @@ fn publisher_cell(row: &InventoryRow) -> Element<'_, Message> {
 }
 
 fn installed_cell(row: &InventoryRow) -> Element<'_, Message> {
-    cell(&row.installed_text)
+    if !row.installed_is_first_noticed {
+        return cell(&row.installed_text);
+    }
+    row![
+        cell(&row.installed_text),
+        text("first noticed")
+            .size(10)
+            .wrapping(Wrapping::None)
+            .style(|theme: &Theme| text::Style {
+                color: Some(with_alpha(theme.palette().text, 0.55)),
+            }),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn updated_cell(row: &InventoryRow) -> Element<'_, Message> {
@@ -127,7 +146,7 @@ fn columns() -> Vec<Column<InventoryRow, Message>> {
             .fill(2)
             .sortable(|a, b| by_text(&a.source, &b.source)),
         Column::new("installed_at", "Install date", installed_cell)
-            .fixed(110.0)
+            .fixed(170.0)
             .sortable(|a, b| a.installed.cmp(&b.installed)),
         Column::new("last_updated", "Last updated", updated_cell)
             .fixed(110.0)
@@ -388,7 +407,27 @@ mod tests {
     fn unknown_values_render_as_dashes_or_unknown() {
         let row = InventoryRow::new(&package("x"));
         assert_eq!(row.installed_text, "unknown");
+        assert!(!row.installed_is_first_noticed);
         assert_eq!(row.updated_text, "-");
         assert_eq!(row.size_text, "-");
+    }
+
+    #[test]
+    fn first_noticed_stands_in_for_a_missing_install_date() {
+        let dated = InventoryRow::new(&PackageRecord {
+            installed_at_unix_ms: Some(1_700_000_000_000),
+            first_noticed_unix_ms: Some(1_800_000_000_000),
+            ..package("a")
+        });
+        assert!(!dated.installed_is_first_noticed);
+        assert_eq!(dated.installed, Some(1_700_000_000_000));
+
+        let noticed = InventoryRow::new(&PackageRecord {
+            first_noticed_unix_ms: Some(1_800_000_000_000),
+            ..package("b")
+        });
+        assert!(noticed.installed_is_first_noticed);
+        assert_ne!(noticed.installed_text, "unknown");
+        assert_eq!(noticed.installed, Some(1_800_000_000_000));
     }
 }

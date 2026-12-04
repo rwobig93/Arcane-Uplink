@@ -20,14 +20,24 @@ pub struct InventoryFilters {
     pub date_range: InventoryDateRange,
 }
 
+/// The install date and whether it is only the first time the agent noticed the package, used when
+/// no install date is known.
+pub fn effective_install_date(record: &PackageRecord) -> Option<(i64, bool)> {
+    record
+        .installed_at_unix_ms
+        .map(|ms| (ms, false))
+        .or_else(|| record.first_noticed_unix_ms.map(|ms| (ms, true)))
+}
+
 impl InventoryFilters {
     pub fn is_active(&self) -> bool {
         *self != Self::default()
     }
 }
 
-/// Applies the search, source and date filters. A record without an install date is excluded as
-/// soon as any date bound is set, since an unknown date cannot be judged to fall inside a range.
+/// Applies the search, source and date filters. Dates fall back to the first-noticed time; a record
+/// with neither is excluded as soon as any date bound is set, since an unknown date cannot be
+/// judged to fall inside a range.
 pub fn filter_inventory<'a>(
     records: &'a [PackageRecord],
     filters: &InventoryFilters,
@@ -59,7 +69,7 @@ pub fn filter_inventory<'a>(
                 }
             }
             if has_date_bound {
-                let Some(installed) = record.installed_at_unix_ms else {
+                let Some((installed, _)) = effective_install_date(record) else {
                     return false;
                 };
                 if range.start.is_some_and(|start| installed < start)
@@ -200,6 +210,23 @@ mod tests {
             let records = dated();
             let result = filter_inventory(&records, &range(None, Some(6_000)));
             assert_eq!(keys(&result), ["old", "mid"]);
+        }
+
+        #[test]
+        fn first_noticed_stands_in_for_a_missing_install_date() {
+            let records = vec![
+                PackageRecord {
+                    first_noticed_unix_ms: Some(5_000),
+                    ..record("noticed", "noticed", "Acme", PackageSourceKind::Dpkg)
+                },
+                PackageRecord {
+                    installed_at_unix_ms: Some(100),
+                    first_noticed_unix_ms: Some(5_000),
+                    ..record("dated", "dated", "Acme", PackageSourceKind::Dpkg)
+                },
+            ];
+            let result = filter_inventory(&records, &range(Some(4_000), Some(6_000)));
+            assert_eq!(keys(&result), ["noticed"]);
         }
 
         #[test]
