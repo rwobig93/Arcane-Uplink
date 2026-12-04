@@ -152,10 +152,7 @@ impl State {
             Message::Updates(_) => {}
             Message::General(m) => general::update(m, ctx),
             Message::Data(m) => {
-                return self
-                    .data
-                    .update(m, &self.client, ctx)
-                    .map(Message::Data);
+                return self.data.update(m, &self.client, ctx).map(Message::Data);
             }
             Message::Location(m) => return self.location.update(m, ctx).map(Message::Location),
             Message::Hardware(m) => {
@@ -225,7 +222,7 @@ impl State {
                 p,
             ),
             Tab::Data => self.data.view(ctx).map(Message::Data),
-            Tab::Location => scroll_page(self.location.view(ctx).map(Message::Location), p),
+            Tab::Location => self.location.view(ctx).map(Message::Location),
             Tab::Network => scroll_page(
                 column![
                     self.network.view_idle(ctx).map(Message::Network),

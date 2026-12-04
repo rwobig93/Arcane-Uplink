@@ -110,27 +110,6 @@ impl ToastOptions {
         Self::of_kind(ToastKind::Error, message)
     }
 
-    /// Transitional: an info toast for call sites not yet on a kind constructor.
-    pub fn new(message: impl Into<String>) -> Self {
-        Self::info(message)
-    }
-
-    /// Transitional: maps a tone onto a kind, moving the kind's default duration along with
-    /// it unless the caller already set a custom one.
-    pub fn tone(mut self, tone: Tone) -> Self {
-        let kind = match tone {
-            Tone::Neutral | Tone::Info => ToastKind::Info,
-            Tone::Success => ToastKind::Success,
-            Tone::Warning => ToastKind::Warning,
-            Tone::Danger => ToastKind::Error,
-        };
-        if self.duration == self.kind.default_duration() {
-            self.duration = kind.default_duration();
-        }
-        self.kind = kind;
-        self
-    }
-
     pub fn title(mut self, title: impl Into<String>) -> Self {
         self.title = Some(title.into());
         self
@@ -481,7 +460,7 @@ mod tests {
     fn host_with(n: usize, t0: Instant) -> ToastHost {
         let mut host = ToastHost::new();
         for i in 0..n {
-            host.push(ToastOptions::new(format!("m{i}")), &clock(t0, 0, false));
+            host.push(ToastOptions::info(format!("m{i}")), &clock(t0, 0, false));
         }
         host
     }
@@ -511,7 +490,7 @@ mod tests {
         let t0 = Instant::now();
         let mut host = ToastHost::new();
         host.push(
-            ToastOptions::new("hi").duration(Some(Duration::from_secs(2))),
+            ToastOptions::info("hi").duration(Some(Duration::from_secs(2))),
             &clock(t0, 0, false),
         );
         host.tick(&clock(t0, 1900, false));
@@ -528,10 +507,10 @@ mod tests {
         let t0 = Instant::now();
         let mut host = ToastHost::new();
         for _ in 0..3 {
-            host.push(ToastOptions::new("a").duration(None), &clock(t0, 0, false));
+            host.push(ToastOptions::info("a").duration(None), &clock(t0, 0, false));
         }
         host.push(
-            ToastOptions::new("late").duration(Some(Duration::from_secs(1))),
+            ToastOptions::info("late").duration(Some(Duration::from_secs(1))),
             &clock(t0, 0, false),
         );
         host.dismiss(0, &clock(t0, 10_000, false));
@@ -564,28 +543,6 @@ mod tests {
         let short = Some(Duration::from_secs(1));
         assert_eq!(ToastOptions::error("m").duration(short).duration, short);
         assert_eq!(ToastOptions::info("m").duration(None).duration, None);
-    }
-
-    #[test]
-    fn tone_shim_maps_onto_kinds_and_their_durations() {
-        let kind = |tone| ToastOptions::new("m").tone(tone).kind;
-        assert_eq!(kind(Tone::Danger), ToastKind::Error);
-        assert_eq!(kind(Tone::Neutral), ToastKind::Info);
-        assert_eq!(kind(Tone::Info), ToastKind::Info);
-        assert_eq!(kind(Tone::Success), ToastKind::Success);
-        assert_eq!(kind(Tone::Warning), ToastKind::Warning);
-        assert_eq!(
-            ToastOptions::new("m").tone(Tone::Danger).duration,
-            Some(ERROR_DURATION)
-        );
-        let custom = Some(Duration::from_secs(2));
-        assert_eq!(
-            ToastOptions::new("m")
-                .duration(custom)
-                .tone(Tone::Danger)
-                .duration,
-            custom
-        );
     }
 
     #[test]
@@ -666,7 +623,7 @@ mod tests {
     fn sticky_toast_never_expires() {
         let t0 = Instant::now();
         let mut host = ToastHost::new();
-        host.push(ToastOptions::new("x").duration(None), &clock(t0, 0, false));
+        host.push(ToastOptions::info("x").duration(None), &clock(t0, 0, false));
         host.tick(&clock(t0, 3_600_000, false));
         assert_eq!(host.visible_ids(), vec![0]);
     }
@@ -685,7 +642,7 @@ mod tests {
         let steady = clock(t0, 1_000, false);
         assert_eq!(ToastHost::new().subscription(&steady).units(), 0);
         let mut host = ToastHost::new();
-        host.push(ToastOptions::new("x").duration(None), &clock(t0, 0, false));
+        host.push(ToastOptions::info("x").duration(None), &clock(t0, 0, false));
         assert_eq!(host.subscription(&steady).units(), 0);
     }
 
@@ -694,11 +651,11 @@ mod tests {
         let t0 = Instant::now();
         let mut host = ToastHost::new();
         host.push(
-            ToastOptions::new("a").duration(Some(Duration::from_secs(5))),
+            ToastOptions::info("a").duration(Some(Duration::from_secs(5))),
             &clock(t0, 0, false),
         );
         host.push(
-            ToastOptions::new("b").duration(Some(Duration::from_secs(2))),
+            ToastOptions::info("b").duration(Some(Duration::from_secs(2))),
             &clock(t0, 100, false),
         );
         assert_eq!(
@@ -730,7 +687,7 @@ mod tests {
     fn reduced_motion_removes_dismissed_toasts_immediately() {
         let t0 = Instant::now();
         let mut host = ToastHost::new();
-        let id = host.push(ToastOptions::new("x"), &clock(t0, 0, true));
+        let id = host.push(ToastOptions::info("x"), &clock(t0, 0, true));
         host.update(ToastMessage::Dismiss(id), &clock(t0, 1, true));
         host.tick(&clock(t0, 1, true));
         assert!(host.is_empty());
@@ -816,7 +773,7 @@ mod tests {
 
     #[test]
     fn options_without_an_action_are_unchanged() {
-        assert_eq!(ToastOptions::new("x").action, None);
+        assert_eq!(ToastOptions::info("x").action, None);
         assert_eq!(ToastOptions::error("x").action, None);
     }
 }

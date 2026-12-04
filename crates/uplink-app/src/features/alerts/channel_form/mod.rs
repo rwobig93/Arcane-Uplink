@@ -331,7 +331,7 @@ impl ChannelForm {
 
 mod view;
 
-pub use view::error_block;
+pub use view::{error_block, inline_failure};
 
 #[cfg(test)]
 mod tests;

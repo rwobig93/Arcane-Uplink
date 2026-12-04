@@ -27,7 +27,7 @@ use uplink_app::kit::spinner::{Spinner, SpinnerSize};
 use uplink_app::kit::stat_card::{StatCard, TrendDirection};
 use uplink_app::kit::status_glyph::StatusGlyph;
 use uplink_app::kit::tabs::{TabItem, Tabs, TabsState};
-use uplink_app::kit::toast::{ToastHost, ToastMessage, ToastOptions};
+use uplink_app::kit::toast::{ToastHost, ToastKind, ToastMessage, ToastOptions};
 use uplink_app::kit::tooltip::Tooltip;
 use uplink_app::motion::{frames, MotionClock};
 use uplink_app::theme::fonts;
@@ -67,7 +67,7 @@ enum Message {
     CoordsHelp(bool),
     OpenModal(bool),
     CloseModal,
-    Toast(Tone),
+    Toast(ToastKind),
     Toasts(ToastMessage),
     Combo(ComboboxMessage<String>),
     Menu(MenuMessage),
@@ -228,11 +228,16 @@ impl Gallery {
             Message::CoordsHelp(open) => self.coords.help_open = open,
             Message::OpenModal(dismissible) => self.modal = Some(dismissible),
             Message::CloseModal => self.modal = None,
-            Message::Toast(tone) => {
-                let options = ToastOptions::new("Sample notification body")
-                    .title(format!("{tone:?}"))
-                    .tone(tone)
-                    .duration(Some(Duration::from_secs(6)));
+            Message::Toast(kind) => {
+                let message = "Sample notification body";
+                let options = match kind {
+                    ToastKind::Info => ToastOptions::info(message),
+                    ToastKind::Success => ToastOptions::success(message),
+                    ToastKind::Warning => ToastOptions::warning(message),
+                    ToastKind::Error => ToastOptions::error(message),
+                }
+                .title(format!("{kind:?}"))
+                .duration(Some(Duration::from_secs(6)));
                 self.toasts.push(options, &self.clock);
             }
             Message::Toasts(message) => self.toasts.update(message, &self.clock),
@@ -374,12 +379,12 @@ impl Gallery {
             ghost("Open modal", Message::OpenModal(true)),
             ghost("Open locked modal", Message::OpenModal(false)),
             ghost("Open snooze dialog", Message::SnoozeOpen(true)),
-            ghost("Neutral toast", Message::Toast(Tone::Neutral)),
-            ghost("Success toast", Message::Toast(Tone::Success)),
-            ghost("Warning toast", Message::Toast(Tone::Warning)),
-            ghost("Danger toast", Message::Toast(Tone::Danger)),
+            ghost("Info toast", Message::Toast(ToastKind::Info)),
+            ghost("Success toast", Message::Toast(ToastKind::Success)),
+            ghost("Warning toast", Message::Toast(ToastKind::Warning)),
+            ghost("Error toast", Message::Toast(ToastKind::Error)),
             Tooltip::new(
-                ghost("Hover me", Message::Toast(Tone::Info)),
+                ghost("Hover me", Message::Toast(ToastKind::Info)),
                 "Delayed themed tooltip"
             )
             .view(p),
@@ -528,7 +533,7 @@ impl Gallery {
                 "Empty state",
                 EmptyState::new("No data yet")
                     .description("Samples appear here once the agent reports.")
-                    .action_button("Retry", ButtonKind::Ghost, Message::Toast(Tone::Info))
+                    .action_button("Retry", ButtonKind::Ghost, Message::Toast(ToastKind::Info))
                     .view(p)
             ),
             section(p, intensity, "Keyboard focus", keyboard_focus),

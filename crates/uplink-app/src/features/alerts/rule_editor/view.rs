@@ -7,7 +7,7 @@ use iced::{Alignment, Element, Length};
 use uplink_proto::alerts::{ChannelView, Comparison, ExclusionField, RuleKind, Severity};
 use uplink_proto::installs::PackageSourceKind;
 
-use super::super::channel_form::error_block;
+use super::super::channel_form::{error_block, inline_failure};
 use super::super::field_help;
 use super::super::options::{metric_unit, parse_series, series_label, Lookups};
 use super::super::rule_kinds::{
@@ -172,7 +172,7 @@ impl RuleEditor {
             .width(Length::Fill)
             .view(p),
         );
-        if let Some(error) = self.error() {
+        if let Some(error) = self.error().filter(|e| inline_failure(e)) {
             body = body.push(error_block(p, error));
         }
         crate::kit::modal::body(p, body)

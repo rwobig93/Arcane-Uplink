@@ -23,7 +23,6 @@ use super::window::{
 };
 use super::{MenuRequest, Message, WindowEvent};
 use crate::features::Route;
-use crate::kit::badge::Tone;
 use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::popup::{Anchor, PopupKind, PopupRequest};
@@ -382,12 +381,9 @@ impl Runtime {
                 HostLog::record(format_args!(
                     "widget: 'widget-{id}' could not change its layer: {reason}"
                 ));
-                ctx.toast(
-                    ToastOptions::new(format!(
-                        "This widget shows as a normal window because {reason}."
-                    ))
-                    .tone(Tone::Warning),
-                );
+                ctx.toast(ToastOptions::warning(format!(
+                    "This widget shows as a normal window because {reason}."
+                )));
                 self.handle.manager().layer_failed(&id, &reason);
                 let placement = self.placement(&id);
                 match self.windows.get_mut(&id) {

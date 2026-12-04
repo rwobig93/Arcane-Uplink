@@ -4,7 +4,7 @@ use iced::widget::{column, row};
 use iced::{Alignment, Element, Length};
 use uplink_proto::schedule::QuietHours;
 
-use super::channel_form::error_block;
+use super::channel_form::{error_block, inline_failure};
 use super::client::Failure;
 use super::Message;
 use crate::kit::form::{action_button, field, input, muted_text};
@@ -179,7 +179,7 @@ impl QuietHoursForm {
         if let Some(line) = self.active_now_line(local_minute_of_day()) {
             body = body.push(muted_text(p, line));
         }
-        if let Some(error) = &self.error {
+        if let Some(error) = self.error.as_ref().filter(|e| inline_failure(e)) {
             body = body.push(error_block(p, error));
         }
         let label = if self.saving {

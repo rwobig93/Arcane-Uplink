@@ -24,7 +24,6 @@ use super::theming::ThemeSource;
 use crate::config::{ConfigChanged, ConfigHandle};
 use crate::effects::{EffectsHost, EffectsInputs, EffectsMessage};
 use crate::features::{FeatureMessage, Route};
-use crate::kit::badge::Tone;
 use crate::kit::toast::{ToastActionKind, ToastMessage, ToastOptions};
 use crate::motion::frames;
 use crate::platform::elevation::{ElevatedChild, Elevation, ElevationError};
@@ -622,10 +621,9 @@ impl App {
             .theme
             .replace_registry(registry, self.ctx.clock.now());
         if errors > 0 {
-            self.ctx.toast(
-                ToastOptions::new(format!("{errors} custom theme file(s) could not be loaded"))
-                    .tone(Tone::Warning),
-            );
+            self.ctx.toast(ToastOptions::warning(format!(
+                "{errors} custom theme file(s) could not be loaded"
+            )));
         }
     }
 

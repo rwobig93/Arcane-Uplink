@@ -20,9 +20,8 @@ use self::hsv::{Channel, Hsv};
 use self::roles::Role;
 use self::store::{to_pretty, ThemeStore};
 use crate::config::{BackgroundSpeed, ControlFill, Renderer, TitleBar, TrayBadgeColours};
-use crate::kit::badge::Tone;
 use crate::kit::modal;
-use crate::kit::toast::ToastOptions;
+use crate::kit::toast::{ToastKind, ToastOptions};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::color::{parse_hex, to_hex};
 use crate::theme::{Palette, ThemeIssue, ThemeSpec, DEFAULT_THEME_ID};
@@ -118,8 +117,13 @@ pub enum Message {
 
 const NO_THEME_FOLDER: &str = "Could not find a folder to store custom themes.";
 
-fn notify(ctx: &mut AppCtx, tone: Tone, message: impl Into<String>) {
-    ctx.toast(ToastOptions::new(message).tone(tone));
+fn notify(ctx: &mut AppCtx, kind: ToastKind, message: impl Into<String>) {
+    ctx.toast(match kind {
+        ToastKind::Info => ToastOptions::info(message),
+        ToastKind::Success => ToastOptions::success(message),
+        ToastKind::Warning => ToastOptions::warning(message),
+        ToastKind::Error => ToastOptions::error(message),
+    });
 }
 
 impl State {
@@ -177,7 +181,7 @@ impl State {
             Message::Exported(result) => match result {
                 Ok(Some(path)) => notify(
                     ctx,
-                    Tone::Success,
+                    ToastKind::Success,
                     format!("Theme exported to {}", path.display()),
                 ),
                 Ok(None) => {}
@@ -185,7 +189,7 @@ impl State {
                     tracing::warn!(error = %err, "theme export failed");
                     notify(
                         ctx,
-                        Tone::Danger,
+                        ToastKind::Error,
                         "Could not export the theme. Check the destination and try again.",
                     );
                 }
@@ -319,7 +323,7 @@ impl State {
                 tracing::warn!(error = %err, "theme is not valid");
                 notify(
                     ctx,
-                    Tone::Danger,
+                    ToastKind::Error,
                     "This theme is not valid. Check the theme file and try again.",
                 );
             }
@@ -334,7 +338,7 @@ impl State {
                 tracing::warn!(error = %err, "theme cannot be edited");
                 notify(
                     ctx,
-                    Tone::Danger,
+                    ToastKind::Error,
                     "This theme cannot be edited. Check the theme file and try again.",
                 );
                 return;
@@ -369,7 +373,7 @@ impl State {
 
     fn duplicate(&mut self, source: &str, ctx: &mut AppCtx) {
         let Some(store) = self.store.clone() else {
-            notify(ctx, Tone::Danger, NO_THEME_FOLDER);
+            notify(ctx, ToastKind::Error, NO_THEME_FOLDER);
             return;
         };
         if self.editor.is_some() {
@@ -383,7 +387,7 @@ impl State {
             tracing::warn!(error = %err, "theme copy could not be stored");
             notify(
                 ctx,
-                Tone::Danger,
+                ToastKind::Error,
                 "Could not make a copy of the theme. Check the themes folder and try again.",
             );
             return;
@@ -405,7 +409,7 @@ impl State {
             .and_then(ThemeDraft::from_raw);
         match draft {
             Some(draft) => self.open_editor(draft, ctx),
-            None => notify(ctx, Tone::Danger, "Could not read that theme file."),
+            None => notify(ctx, ToastKind::Error, "Could not read that theme file."),
         }
     }
 
@@ -418,13 +422,13 @@ impl State {
             Ok(_) => {
                 editor.saved = raw;
                 let name = editor.draft.name().to_owned();
-                notify(ctx, Tone::Success, format!("Saved {name}"));
+                notify(ctx, ToastKind::Success, format!("Saved {name}"));
             }
             Err(err) => {
                 tracing::warn!(error = %err, "theme could not be saved");
                 notify(
                     ctx,
-                    Tone::Danger,
+                    ToastKind::Error,
                     "Could not save the theme. Check the themes folder and try again.",
                 );
             }
@@ -440,7 +444,7 @@ impl State {
                 tracing::warn!(error = %err, "theme could not be deleted");
                 notify(
                     ctx,
-                    Tone::Danger,
+                    ToastKind::Error,
                     "Could not delete the theme. Check the themes folder and try again.",
                 );
                 return;
@@ -453,12 +457,12 @@ impl State {
             ctx.update_config(|c| c.theme_id = DEFAULT_THEME_ID.to_owned());
         }
         self.sync_lists(ctx);
-        notify(ctx, Tone::Neutral, "Theme deleted");
+        notify(ctx, ToastKind::Info, "Theme deleted");
     }
 
     fn import(&mut self, path: &std::path::Path, ctx: &mut AppCtx) {
         let Some(store) = &self.store else {
-            notify(ctx, Tone::Danger, NO_THEME_FOLDER);
+            notify(ctx, ToastKind::Error, NO_THEME_FOLDER);
             return;
         };
         match store.import(path, ctx.theme.registry()) {
@@ -479,9 +483,9 @@ impl State {
                     ),
                     None => format!("Imported '{}'.", imported.name),
                 };
-                notify(ctx, Tone::Success, message);
+                notify(ctx, ToastKind::Success, message);
             }
-            Err(message) => notify(ctx, Tone::Danger, message),
+            Err(message) => notify(ctx, ToastKind::Error, message),
         }
     }
 }

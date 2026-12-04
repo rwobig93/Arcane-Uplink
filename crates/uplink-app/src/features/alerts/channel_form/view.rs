@@ -314,7 +314,7 @@ fn capitalize(text: &str) -> String {
 
 /// Only service-written rejections belong next to the fields; denials and transport errors
 /// arrive as toasts.
-fn inline_failure(failure: &Failure) -> bool {
+pub fn inline_failure(failure: &Failure) -> bool {
     matches!(failure, Failure::Rejected { .. })
 }
 

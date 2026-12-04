@@ -6,7 +6,7 @@
 use iced::widget::{column, row};
 use iced::{Alignment, Element, Task};
 
-use super::form::{action, error_line, hint, panel};
+use super::form::{action, error_line, hint, panel, scroll_page};
 use crate::config::HomeLocation;
 use crate::features::network::lib::geolocation::{parse_pair, resolve_current_location};
 use crate::kit::badge::{Badge, Tone};
@@ -127,7 +127,7 @@ impl State {
                 ButtonKind::Primary,
                 p,
             ));
-        let page = panel("Home location", body, p);
+        let page = scroll_page(panel("Home location", body, p), p);
         if self.coordinates.help_open {
             help_modal(page, p, Message::CloseHelp)
         } else {
