@@ -7,12 +7,17 @@
 //! the user sees. Intervals go into a fixed ring; a writer thread dumps a JSON
 //! summary every 10 s and [`flush`] writes a last one on exit. With the variable
 //! unset nothing is allocated, spawned or subscribed.
+//!
+//! Every window also gets a tally: redraws, the longest gap between two redraws
+//! and the delay from a press in the window to its next redraw. A main window
+//! whose presses wait seconds for a redraw while a widget window keeps redrawing
+//! is starved of paint messages rather than busy.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use iced::{event, window, Subscription};
+use iced::{event, keyboard, mouse, window, Subscription};
 use serde::Serialize;
 
 /// Output path of the JSON summary; the probe is off when unset or empty.
@@ -24,6 +29,10 @@ const WRITE_INTERVAL: Duration = Duration::from_secs(10);
 const WARMUP: Duration = Duration::from_secs(10);
 /// An interval longer than this multiple of the median counts as a missed frame.
 const MISSED_FACTOR: f64 = 1.5;
+/// A redraw gap at least this long counts as a long gap in a window's tally.
+const LONG_GAP: Duration = Duration::from_secs(1);
+/// Press-to-redraw delays kept per window for the percentiles (the newest ones).
+const INPUT_CAPACITY: usize = 1024;
 
 static PROBE: OnceLock<Option<FrameProbe>> = OnceLock::new();
 
@@ -60,11 +69,17 @@ pub fn subscription<M: Send + 'static>() -> Subscription<M> {
     event::listen_raw(observe::<M>)
 }
 
+/// The window loop broadcasts a press before the redraw it causes, and this filter sees events
+/// in broadcast order, so a press always pairs with a later redraw.
 fn observe<M>(event: iced::Event, _status: event::Status, id: window::Id) -> Option<M> {
-    if let iced::Event::Window(window::Event::RedrawRequested(at)) = event {
-        if let Some(probe) = global() {
-            probe.record(id, at);
+    let probe = global()?;
+    match event {
+        iced::Event::Window(window::Event::RedrawRequested(at)) => probe.record(id, at),
+        iced::Event::Mouse(mouse::Event::ButtonPressed(_))
+        | iced::Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
+            probe.input(id, Instant::now());
         }
+        _ => {}
     }
     None
 }
@@ -83,6 +98,106 @@ struct Ring {
     next: usize,
     frames: u64,
     max_micros: u32,
+    /// One tally per window, in the order the windows first redrew or took input.
+    windows: Vec<WindowTally>,
+}
+
+impl Ring {
+    fn tally(&mut self, id: window::Id) -> &mut WindowTally {
+        let index = match self.windows.iter().position(|tally| tally.id == id) {
+            Some(index) => index,
+            None => {
+                self.windows.push(WindowTally::new(id));
+                self.windows.len() - 1
+            }
+        };
+        &mut self.windows[index]
+    }
+}
+
+/// Redraw and input counters of one window.
+#[derive(Debug)]
+struct WindowTally {
+    id: window::Id,
+    frames: u64,
+    last: Option<Instant>,
+    max_gap_micros: u32,
+    long_gaps: u64,
+    /// The oldest press not yet followed by a redraw of this window.
+    pending_input: Option<Instant>,
+    inputs: u64,
+    input_micros: Vec<u32>,
+    input_next: usize,
+    max_input_micros: u32,
+}
+
+impl WindowTally {
+    fn new(id: window::Id) -> Self {
+        Self {
+            id,
+            frames: 0,
+            last: None,
+            max_gap_micros: 0,
+            long_gaps: 0,
+            pending_input: None,
+            inputs: 0,
+            input_micros: Vec::new(),
+            input_next: 0,
+            max_input_micros: 0,
+        }
+    }
+
+    fn redraw(&mut self, at: Instant) {
+        self.frames += 1;
+        if let Some(previous) = self.last.replace(at) {
+            let gap = at.saturating_duration_since(previous);
+            self.max_gap_micros = self.max_gap_micros.max(micros_of(gap));
+            if gap >= LONG_GAP {
+                self.long_gaps += 1;
+            }
+        }
+        if let Some(pressed) = self.pending_input.take() {
+            let delay = micros_of(at.saturating_duration_since(pressed));
+            self.max_input_micros = self.max_input_micros.max(delay);
+            if self.input_micros.len() < INPUT_CAPACITY {
+                self.input_micros.push(delay);
+            } else {
+                self.input_micros[self.input_next] = delay;
+            }
+            self.input_next = (self.input_next + 1) % INPUT_CAPACITY;
+        }
+    }
+
+    fn input(&mut self, at: Instant) {
+        self.inputs += 1;
+        self.pending_input.get_or_insert(at);
+    }
+
+    fn summary(&self, main: bool, measured_seconds: f64) -> WindowSummary {
+        let mut delays = self.input_micros.clone();
+        delays.sort_unstable();
+        let redraws_per_second = if measured_seconds > 0.0 {
+            round(self.frames as f64 / measured_seconds, 2)
+        } else {
+            0.0
+        };
+        WindowSummary {
+            window: self.id.to_string(),
+            main,
+            frames: self.frames,
+            redraws_per_second,
+            max_gap_ms: millis(self.max_gap_micros),
+            long_gaps: self.long_gaps,
+            inputs: self.inputs,
+            input_to_redraw_p50_ms: millis(percentile(&delays, 50.0)),
+            input_to_redraw_p95_ms: millis(percentile(&delays, 95.0)),
+            input_to_redraw_max_ms: millis(self.max_input_micros),
+        }
+    }
+}
+
+fn micros_of(duration: Duration) -> u32 {
+    u32::try_from(duration.as_micros()).unwrap_or(u32::MAX)
 }
 
 impl FrameProbe {
@@ -97,18 +212,24 @@ impl FrameProbe {
                 next: 0,
                 frames: 0,
                 max_micros: 0,
+                windows: Vec::new(),
             }),
         }
     }
 
+    /// Windows are registered during the warmup too, so the source is the first window that ever
+    /// redrew (the main window, created before any widget window) and tallies keep that order.
     fn record(&self, id: window::Id, at: Instant) {
-        if at.saturating_duration_since(self.started) < WARMUP {
-            return;
-        }
         let Ok(mut ring) = self.state.lock() else {
             return;
         };
-        if *ring.source.get_or_insert(id) != id {
+        let source = *ring.source.get_or_insert(id);
+        let tally = ring.tally(id);
+        if at.saturating_duration_since(self.started) < WARMUP {
+            return;
+        }
+        tally.redraw(at);
+        if source != id {
             return;
         }
         ring.frames += 1;
@@ -116,8 +237,7 @@ impl FrameProbe {
         let Some(previous) = previous else {
             return;
         };
-        let micros =
-            u32::try_from(at.saturating_duration_since(previous).as_micros()).unwrap_or(u32::MAX);
+        let micros = micros_of(at.saturating_duration_since(previous));
         ring.max_micros = ring.max_micros.max(micros);
         if ring.micros.len() < RING_CAPACITY {
             ring.micros.push(micros);
@@ -126,6 +246,15 @@ impl FrameProbe {
             ring.micros[slot] = micros;
         }
         ring.next = (ring.next + 1) % RING_CAPACITY;
+    }
+
+    fn input(&self, id: window::Id, at: Instant) {
+        if at.saturating_duration_since(self.started) < WARMUP {
+            return;
+        }
+        if let Ok(mut ring) = self.state.lock() {
+            ring.tally(id).input(at);
+        }
     }
 
     fn spawn_writer(&'static self) {
@@ -141,16 +270,22 @@ impl FrameProbe {
     }
 
     fn summary(&self) -> Summary {
-        let (mut intervals, frames, max_micros) = match self.state.lock() {
-            Ok(ring) => (ring.micros.clone(), ring.frames, ring.max_micros),
-            Err(_) => (Vec::new(), 0, 0),
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let measured = (elapsed - WARMUP.as_secs_f64()).max(0.0);
+        let (mut intervals, frames, max_micros, windows) = match self.state.lock() {
+            Ok(ring) => {
+                let windows = ring
+                    .windows
+                    .iter()
+                    .map(|tally| tally.summary(Some(tally.id) == ring.source, measured))
+                    .collect();
+                (ring.micros.clone(), ring.frames, ring.max_micros, windows)
+            }
+            Err(_) => (Vec::new(), 0, 0, Vec::new()),
         };
-        Summary::from_intervals(
-            &mut intervals,
-            frames,
-            max_micros,
-            self.started.elapsed().as_secs_f64(),
-        )
+        let mut summary = Summary::from_intervals(&mut intervals, frames, max_micros, elapsed);
+        summary.windows = windows;
+        summary
     }
 
     fn write(&self) {
@@ -185,6 +320,29 @@ pub struct Summary {
     pub max_ms: f64,
     /// Sampled intervals longer than 1.5 times the median.
     pub missed_frames: usize,
+    /// Per-window tallies in the order the windows were first seen.
+    pub windows: Vec<WindowSummary>,
+}
+
+/// One window's tally since the warmup ended.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowSummary {
+    pub window: String,
+    /// The window the top-level pacing figures describe.
+    pub main: bool,
+    pub frames: u64,
+    pub redraws_per_second: f64,
+    /// Longest interval between two redraws of this window.
+    pub max_gap_ms: f64,
+    /// Intervals between redraws of at least one second.
+    pub long_gaps: u64,
+    /// Mouse presses and key presses in this window.
+    pub inputs: u64,
+    /// Delay from the oldest unserved press to the window's next redraw.
+    pub input_to_redraw_p50_ms: f64,
+    pub input_to_redraw_p95_ms: f64,
+    pub input_to_redraw_max_ms: f64,
 }
 
 impl Summary {
@@ -198,7 +356,7 @@ impl Summary {
         let p50 = percentile(intervals, 50.0);
         let missed_over = f64::from(p50) * MISSED_FACTOR;
         Self {
-            version: 1,
+            version: 2,
             elapsed_seconds: round(elapsed_seconds, 2),
             measured_seconds: round((elapsed_seconds - WARMUP.as_secs_f64()).max(0.0), 2),
             frames,
@@ -211,6 +369,7 @@ impl Summary {
                 .iter()
                 .filter(|&&micros| f64::from(micros) > missed_over)
                 .count(),
+            windows: Vec::new(),
         }
     }
 }
@@ -281,5 +440,84 @@ mod tests {
         let ring = probe.state.lock().unwrap();
         assert_eq!(ring.frames, 2);
         assert_eq!(ring.micros, vec![16_000]);
+    }
+
+    #[test]
+    fn the_window_that_redrew_during_the_warmup_stays_the_source() {
+        let probe = FrameProbe::new(PathBuf::from("unused"));
+        let (main, widget) = (window::Id::unique(), window::Id::unique());
+        probe.record(main, probe.started);
+        let start = probe.started + WARMUP;
+        probe.record(widget, start);
+        probe.record(main, start + Duration::from_millis(5));
+        probe.record(main, start + Duration::from_millis(21));
+
+        let ring = probe.state.lock().unwrap();
+        assert_eq!(ring.source, Some(main));
+        assert_eq!(ring.micros, vec![16_000]);
+        assert_eq!(ring.windows[0].id, main);
+        assert_eq!(ring.windows[0].frames, 2, "warmup redraws are not counted");
+    }
+
+    #[test]
+    fn every_window_tallies_its_own_redraws_and_gaps() {
+        let probe = FrameProbe::new(PathBuf::from("unused"));
+        let (main, widget) = (window::Id::unique(), window::Id::unique());
+        let start = probe.started + WARMUP;
+        probe.record(main, start);
+        for step in 0..10u64 {
+            probe.record(widget, start + Duration::from_millis(step * 33));
+        }
+        probe.record(main, start + Duration::from_millis(2_500));
+        probe.record(main, start + Duration::from_millis(2_516));
+
+        let ring = probe.state.lock().unwrap();
+        let tally = |id| ring.windows.iter().find(|t| t.id == id).unwrap();
+        let summary = tally(main).summary(true, 5.0);
+        assert_eq!(summary.frames, 3);
+        assert_eq!(summary.max_gap_ms, 2_500.0);
+        assert_eq!(summary.long_gaps, 1);
+        assert_eq!(summary.redraws_per_second, 0.6);
+        assert!(summary.main);
+        let summary = tally(widget).summary(false, 5.0);
+        assert_eq!(summary.frames, 10);
+        assert_eq!(summary.max_gap_ms, 33.0);
+        assert_eq!(summary.long_gaps, 0);
+        assert_eq!(ring.windows[0].id, main, "windows keep first-seen order");
+    }
+
+    #[test]
+    fn a_press_is_timed_to_the_next_redraw_of_its_own_window() {
+        let probe = FrameProbe::new(PathBuf::from("unused"));
+        let (main, widget) = (window::Id::unique(), window::Id::unique());
+        let start = probe.started + WARMUP;
+        probe.record(main, start);
+        probe.input(main, start + Duration::from_millis(100));
+        probe.input(main, start + Duration::from_millis(150));
+        probe.record(widget, start + Duration::from_millis(200));
+        probe.record(main, start + Duration::from_millis(1_900));
+        probe.record(main, start + Duration::from_millis(1_920));
+        probe.input(main, start + Duration::from_millis(2_000));
+        probe.record(main, start + Duration::from_millis(2_020));
+
+        let ring = probe.state.lock().unwrap();
+        let main = ring.windows.iter().find(|t| t.id == main).unwrap();
+        let summary = main.summary(true, 5.0);
+        assert_eq!(summary.inputs, 3);
+        assert_eq!(
+            main.input_micros,
+            vec![1_800_000, 20_000],
+            "the oldest unserved press counts and the widget's redraw does not serve it"
+        );
+        assert_eq!(summary.input_to_redraw_max_ms, 1_800.0);
+        assert_eq!(summary.input_to_redraw_p50_ms, 20.0);
+    }
+
+    #[test]
+    fn presses_during_the_warmup_are_ignored() {
+        let probe = FrameProbe::new(PathBuf::from("unused"));
+        let id = window::Id::unique();
+        probe.input(id, probe.started);
+        assert!(probe.state.lock().unwrap().windows.is_empty());
     }
 }
