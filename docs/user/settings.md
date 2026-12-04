@@ -20,7 +20,8 @@ Open **Settings** in the sidebar. It has nine tabs. Settings that belong to the 
 
 Themes, the window frame and the graphics mode. See [Themes](themes.md).
 
-- **Smooth chart scrolling**: on by default. Charts glide between samples. Turn it off to save CPU on slower computers
+- **Background animation speed**: None, Slow, Default or Fast. Sets how fast the animated background of the current theme moves, and None keeps it still. It applies to every theme and has no effect when Background effects is Off or Animations is Off
+- **Smooth chart scrolling**: on by default. Live charts glide between samples. Charts stay still when reduced motion is on or effects are Off. Turn it off to save CPU on slower computers
 
 ## Display
 
@@ -67,6 +68,7 @@ Your home location is used to draw connection lines on the Network map. Choose *
 ## Service
 
 - **Service** panel: the connection state ("Connected" with the service version, access level and uptime), and **Logging detail**: Errors only, Warnings, Normal, Detailed or Very detailed. Use Detailed only when support asks, because it writes more to the log
+- **Restart service**: restarts the service when monitoring looks stuck. Choose it, then confirm. Monitoring pauses for a few seconds and your history is kept. The button shows "Restarting..." and a message appears when the service is back. If it is not back within 30 seconds, the panel shows the steps to start it by hand. The button is unavailable while the app is not connected, and a service that is too old to restart itself shows those steps instead
 - **Local API**: a read-only web address that scripts and dashboards on this computer can use to read your monitoring data. It is off by default and only reachable from this computer
 
 To use the local API:
