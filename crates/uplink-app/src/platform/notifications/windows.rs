@@ -1,7 +1,7 @@
 //! Windows toasts through WinRT; activation fires only while this process is alive.
 
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 
 use tauri_winrt_notification::Toast as WinToast;
 use uplink_host::hostlog::HostLog;
@@ -12,9 +12,28 @@ use super::toast::Toast;
 const APP_USER_MODEL_ID: &str = "dev.arcaneuplink.app";
 const SHORTCUT_PREFIX: &str = "Arcane Uplink";
 
+/// Resolves the app id on first use and reuses it afterwards.
+struct AppIdCache {
+    id: OnceLock<String>,
+}
+
+impl AppIdCache {
+    const fn new() -> Self {
+        Self {
+            id: OnceLock::new(),
+        }
+    }
+
+    fn get(&self, resolve: impl FnOnce() -> String) -> &str {
+        self.id.get_or_init(resolve)
+    }
+}
+
+static APP_ID: AppIdCache = AppIdCache::new();
+
 pub fn show(toast: &Toast) -> Result<(), String> {
     let target = toast.target;
-    WinToast::new(&app_user_model_id())
+    WinToast::new(APP_ID.get(app_user_model_id))
         .title(&toast.title)
         .text1(&toast.body)
         .on_activated(move |_| {
@@ -82,4 +101,25 @@ fn contains_shortcut(dir: &Path, depth: u8) -> bool {
                 .and_then(|stem| stem.to_str())
                 .is_some_and(|stem| stem.starts_with(SHORTCUT_PREFIX))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn app_id_resolves_once_across_toasts() {
+        let cache = AppIdCache::new();
+        let calls = AtomicUsize::new(0);
+        for _ in 0..5 {
+            let id = cache.get(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                "test.id".to_owned()
+            });
+            assert_eq!(id, "test.id");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }

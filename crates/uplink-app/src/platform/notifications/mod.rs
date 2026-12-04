@@ -63,27 +63,46 @@ pub struct State {
 impl State {
     /// Rate-limits and raises `toast`; does nothing, not even consuming the limiter, when
     /// system notifications are off.
-    pub fn notify(&mut self, toast: &Toast, now: Instant, enabled: bool) {
+    pub fn notify(
+        &mut self,
+        toast: &Toast,
+        now: Instant,
+        enabled: bool,
+    ) -> Task<crate::shell::Message> {
         if !enabled {
-            return;
+            return Task::none();
         }
         if self.limiter.admit(now) == Admission::Show {
-            raise(toast);
+            return raise(toast.clone());
         }
+        Task::none()
     }
 
-    fn flush_summary(&mut self, now: Instant, enabled: bool) {
-        if let Some(count) = self.limiter.take_summary(now) {
-            if enabled {
-                raise(&Toast::summary(count));
-            }
+    fn flush_summary(&mut self, now: Instant, enabled: bool) -> Task<crate::shell::Message> {
+        match self.limiter.take_summary(now) {
+            Some(count) if enabled => raise(Toast::summary(count)),
+            _ => Task::none(),
         }
     }
 }
 
-fn raise(toast: &Toast) {
-    if let Err(error) = Notifier::show(toast) {
-        HostLog::record(format_args!("notifications: failed to show toast: {error}"));
+/// Raises the toast on a blocking worker so the native call never stalls the UI thread.
+fn raise(toast: Toast) -> Task<crate::shell::Message> {
+    Task::future(raise_blocking(toast, |toast| Notifier::show(toast))).discard()
+}
+
+async fn raise_blocking<F>(toast: Toast, show: F)
+where
+    F: FnOnce(&Toast) -> Result<(), String> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || show(&toast)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            HostLog::record(format_args!("notifications: failed to show toast: {error}"));
+        }
+        Err(error) => {
+            HostLog::record(format_args!("notifications: toast worker failed: {error}"));
+        }
     }
 }
 
@@ -138,7 +157,7 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
     match message {
         Message::Pillar(event) => {
             if ctx.notifications.subscription == Some(event.subscription) {
-                on_pillar_data(&event.data, ctx);
+                return on_pillar_data(&event.data, ctx);
             }
             Task::none()
         }
@@ -150,18 +169,18 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
         Message::Tick(now) => {
             subscribe(ctx);
             let enabled = ctx.ui.system_notifications;
-            ctx.notifications.flush_summary(now, enabled);
-            Task::none()
+            ctx.notifications.flush_summary(now, enabled)
         }
     }
 }
 
-fn on_pillar_data(data: &Value, ctx: &mut AppCtx) {
-    if let Some(notification) = parse_notification(data) {
-        let enabled = ctx.ui.system_notifications;
-        ctx.notifications
-            .notify(&Toast::alert(&notification), Instant::now(), enabled);
-    }
+fn on_pillar_data(data: &Value, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
+    let Some(notification) = parse_notification(data) else {
+        return Task::none();
+    };
+    let enabled = ctx.ui.system_notifications;
+    ctx.notifications
+        .notify(&Toast::alert(&notification), Instant::now(), enabled)
 }
 
 /// An explicit target wins; otherwise the configured click target decides.
@@ -179,10 +198,23 @@ mod tests {
         let now = Instant::now();
         let toast = Toast::summary(1);
         for _ in 0..(limiter::BURST_LIMIT * 2) {
-            state.notify(&toast, now, false);
+            let _ = state.notify(&toast, now, false);
         }
         assert!(!state.limiter.has_pending());
         assert_eq!(state.limiter.admit(now), Admission::Show);
+    }
+
+    #[tokio::test]
+    async fn raise_blocking_does_not_block_the_caller_runtime() {
+        let started = Instant::now();
+        let slow = tokio::spawn(raise_blocking(Toast::summary(1), |_| {
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(())
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(!slow.is_finished());
+        slow.await.expect("worker joins");
     }
 
     #[test]

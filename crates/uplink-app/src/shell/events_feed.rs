@@ -109,8 +109,10 @@ fn dispatch(event: FeedEvent, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
         FeedEvent::Stream(message) => {
             if let Some(toast) = unread::event_toast(message) {
                 let enabled = ctx.ui.system_notifications;
-                ctx.notifications
-                    .notify(&toast, std::time::Instant::now(), enabled);
+                tasks.push(
+                    ctx.notifications
+                        .notify(&toast, std::time::Instant::now(), enabled),
+                );
             }
         }
         FeedEvent::Unread(message) => UnreadWatch::apply(message, ctx),
