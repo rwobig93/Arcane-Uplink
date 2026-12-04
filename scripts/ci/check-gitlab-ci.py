@@ -47,6 +47,9 @@ rule sets `auto_cancel: {on_job_failure: all}`.
 Release range: every job that runs a script reading `<latest v* tag>..HEAD` (`FULL_HISTORY_SCRIPTS`: version next,
 the git-cliff release notes) sets `GIT_DEPTH: "0"`.
 
+Target cache: only lint:linux and test:linux cache `target/` (key prefix per job, `Cargo.lock` + `rust-toolchain.toml`,
+`policy: pull-push`, MR pipelines only) and both set `CARGO_INCREMENTAL: "0"`; no other job may cache `target/`.
+
 Usage: python scripts/ci/check-gitlab-ci.py [--repo <dir>] [--skip-parse]
 Exit 0 when clean, 1 listing every problem otherwise.
 """
@@ -103,6 +106,9 @@ MAIN_JOBS: set[str] = {"release:plan", "release"}
 DYNAMIC_CHILD_CONFIGS: dict[str, tuple[str, ...]] = {
 	"release:plan": (".gitlab/ci/release-pipeline.yml", ".gitlab/ci/release-skip.yml"),
 }
+# The only jobs that cache target/ (the general runner keeps no build volume), and what the cache key must track.
+TARGET_CACHE_JOBS: set[str] = {"lint:linux", "test:linux"}
+TARGET_CACHE_KEY_FILES: tuple[str, ...] = ("Cargo.lock", "rust-toolchain.toml")
 PLAN_JOB = "release:plan"
 RELEASE_TRIGGER = "release"
 RELEASE_RESOURCE_GROUP = "release"
@@ -814,6 +820,39 @@ class CiConfigChecker:
 				if job.get("cache"):
 					self.error(f"{pipeline.entry}: job '{name}' uses a cache - release jobs need cache: []")
 
+	def check_target_cache(self) -> None:
+		"""Only the Linux lint and test jobs cache target/ (per job, keyed on the lockfile and toolchain) with incremental builds off."""
+		for pipeline in self.pipelines:
+			for name, job in pipeline.resolved.items():
+				where = f"{pipeline.entry}: job '{name}'"
+				entries = [entry for entry in job.get("cache") or [] if isinstance(entry, dict)]
+				target_entries = [entry for entry in entries if any(str(path).rstrip("/") == "target" for path in entry.get("paths") or [])]
+				if name not in TARGET_CACHE_JOBS:
+					if target_entries:
+						self.error(f"{where}: caches target/ - only {sorted(TARGET_CACHE_JOBS)} may (release and build jobs compile from a clean tree)")
+					continue
+				if pipeline is not self.pipelines[0]:
+					self.error(f"{where}: a target/ cache job must live in the root pipeline")
+				if len(target_entries) != 1:
+					self.error(f"{where}: needs exactly one cache entry with paths: [target/], found {len(target_entries)}")
+					continue
+				entry = target_entries[0]
+				key = entry.get("key")
+				prefix = str(key.get("prefix", "")) if isinstance(key, dict) else ""
+				files = [str(path) for path in key.get("files") or []] if isinstance(key, dict) else []
+				if "$CI_JOB_NAME" not in prefix:
+					self.error(f"{where}: the target/ cache key prefix must include $CI_JOB_NAME_SLUG (lint and test must not share one target/), found '{prefix}'")
+				for required in TARGET_CACHE_KEY_FILES:
+					if required not in files:
+						self.error(f"{where}: the target/ cache key must list {required} in key:files")
+				if entry.get("policy") != "pull-push":
+					self.error(f"{where}: the target/ cache needs policy: pull-push, found {entry.get('policy')!r}")
+				if str((job.get("variables") or {}).get("CARGO_INCREMENTAL", "")) != "0":
+					self.error(f"{where}: needs CARGO_INCREMENTAL: \"0\" (a cached target/ should not carry incremental state)")
+				rules = job.get("rules", []) or []
+				if not rules or any(self.rule_applies(rule, "main") for rule in rules) or not any(self.rule_applies(rule, "merge_request_event") for rule in rules):
+					self.error(f"{where}: the target/ cache is for merge request pipelines only")
+
 	def resolve_image(self, pipeline: Pipeline, image: str) -> str:
 		match = IMAGE_VARIABLE.match(image)
 		if not match:
@@ -971,6 +1010,7 @@ class CiConfigChecker:
 		self.check_signing_isolation()
 		self.check_signer_build()
 		self.check_release_caches()
+		self.check_target_cache()
 		self.check_full_history()
 		self.check_image_pins()
 		self.check_ci_image()

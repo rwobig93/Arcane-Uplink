@@ -19,12 +19,12 @@
 # fmt, cargo deny and the notices check are OS-independent and run only here;
 # lint:windows runs clippy alone.
 lint:linux:
-  extends: [.linux, .check]
+  extends: [.linux, .cache:target, .check]
   script:
     - cargo xtask lint
 
 test:linux:
-  extends: [.linux, .check]
+  extends: [.linux, .cache:target, .check]
   script:
     - cargo xtask test
 

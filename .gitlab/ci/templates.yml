@@ -63,6 +63,24 @@ variables:
     - . scripts/ci/lib.sh
     - ci_linux_setup
 
+# Lint and test cache target/ per job (the `general` runner keeps no build
+# volume between jobs). The key changes with Cargo.lock and the toolchain
+# channel. Only MR validation jobs extend this, never a release or build job.
+# Incremental state is large and worthless in a cache, so it is off.
+.cache:target:
+  variables:
+    CARGO_INCREMENTAL: "0"
+  cache:
+    - !reference [.linux, cache]
+    - key:
+        prefix: target-$CI_JOB_NAME_SLUG
+        files:
+          - Cargo.lock
+          - rust-toolchain.toml
+      policy: pull-push
+      paths:
+        - target/
+
 # Line endings: `.gitattributes` pins `text eol=lf` on every
 # source/config type the toolchain requires, so this block is belt-and-braces -
 # it still covers types the attributes do not yet name.
