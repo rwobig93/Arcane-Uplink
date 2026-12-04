@@ -1259,7 +1259,7 @@ mod tests {
                 );
             }),
             ("threshold changed", &|s| {
-                s.network_throughput.threshold_mbps = 900;
+                s.network_throughput.combined.threshold_mbps = 900;
             }),
             ("map emptied to the same defaults", &|s| s.kinds.clear()),
         ];

@@ -345,7 +345,7 @@ mod tests {
         state.revision = 1;
         state.save = Save::Saving;
         let mut stored = EventSettings::default();
-        stored.network_throughput.threshold_mbps = 700;
+        stored.network_throughput.combined.threshold_mbps = 700;
         state.on_saved(1, Ok(stored));
         assert_eq!(state.save, Save::Saved);
         assert_eq!(state.draft.threshold_mbps(), 700);
@@ -357,7 +357,7 @@ mod tests {
         let mut state = TypesState::new();
         state.load = Load::Loading;
         let mut loaded = EventSettings::default();
-        loaded.network_throughput.threshold_mbps = 600;
+        loaded.network_throughput.combined.threshold_mbps = 600;
         state.on_loaded(Ok(loaded.clone()));
 
         state.draft.set_enabled(&EventKind::InstallAdded, false);
@@ -378,10 +378,10 @@ mod tests {
         state.revision = 2;
         state.save = Save::Pending;
         let mut stored = EventSettings::default();
-        stored.network_throughput.threshold_mbps = 700;
+        stored.network_throughput.combined.threshold_mbps = 700;
         state.on_saved(1, Ok(stored));
         assert_eq!(state.save, Save::Pending);
-        assert_eq!(state.draft.threshold_mbps(), 500);
+        assert_eq!(state.draft.threshold_mbps(), 1000);
     }
 
     #[test]
@@ -401,7 +401,7 @@ mod tests {
             assert!(state.threshold_error.is_some(), "{bad}");
             assert_eq!(state.threshold_input, bad);
             assert_eq!(state.revision, 0);
-            assert_eq!(state.draft.threshold_mbps(), 500);
+            assert_eq!(state.draft.threshold_mbps(), 1000);
         }
     }
 
@@ -419,6 +419,7 @@ mod tests {
                 .payload()
                 .unwrap()
                 .network_throughput
+                .combined
                 .threshold_mbps,
             750
         );
@@ -432,8 +433,8 @@ mod tests {
         let _ = state.edit_threshold("750".into());
         let _ = state.edit_threshold("0".into());
         let _ = state.apply_edit(Message::ResetThreshold);
-        assert_eq!(state.draft.threshold_mbps(), 500);
-        assert_eq!(state.threshold_input, "500");
+        assert_eq!(state.draft.threshold_mbps(), 1000);
+        assert_eq!(state.threshold_input, "1000");
         assert!(state.threshold_error.is_none());
     }
 }

@@ -3,7 +3,8 @@
 use iced::widget::{column, container, row, scrollable, space, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 use uplink_proto::events::{
-    Criticality, WatchList, DEFAULT_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS, MIN_THROUGHPUT_MBPS,
+    Criticality, WatchList, DEFAULT_COMBINED_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS,
+    MIN_THROUGHPUT_MBPS,
 };
 
 use super::super::view::criticality_tone as tone;
@@ -207,7 +208,7 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
 }
 
 fn throughput_threshold(state: &TypesState, editable: bool, p: Palette) -> Element<'_, Message> {
-    let input = text_input("500", &state.threshold_input)
+    let input = text_input("1000", &state.threshold_input)
         .on_input_maybe(editable.then_some(Message::Threshold))
         .size(13)
         .padding([6, 10])
@@ -223,7 +224,7 @@ fn throughput_threshold(state: &TypesState, editable: bool, p: Palette) -> Eleme
         text("Throughput threshold (Mbps)").size(13).color(p.text),
         text(format!(
             "High network throughput is recorded when an app's upload and download together \
-             exceed this speed. Default {DEFAULT_THROUGHPUT_MBPS}, from {MIN_THROUGHPUT_MBPS} \
+             exceed this speed. Default {DEFAULT_COMBINED_THROUGHPUT_MBPS}, from {MIN_THROUGHPUT_MBPS} \
              to {MAX_THROUGHPUT_MBPS}. Needs full network monitoring, which requires the \
              Arcane Uplink service or elevated access."
         ))

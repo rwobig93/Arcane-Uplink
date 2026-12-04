@@ -14,18 +14,16 @@ pub enum TypeGroup {
     Devices,
     SystemFiles,
     Reachability,
-    Alerts,
 }
 
 impl TypeGroup {
-    pub const ALL: [TypeGroup; 7] = [
+    pub const ALL: [TypeGroup; 6] = [
         TypeGroup::Network,
         TypeGroup::Installs,
         TypeGroup::Updates,
         TypeGroup::Devices,
         TypeGroup::SystemFiles,
         TypeGroup::Reachability,
-        TypeGroup::Alerts,
     ];
 
     pub fn label(self) -> &'static str {
@@ -36,7 +34,6 @@ impl TypeGroup {
             TypeGroup::Devices => "Devices and hardware",
             TypeGroup::SystemFiles => "System files",
             TypeGroup::Reachability => "Reachability",
-            TypeGroup::Alerts => "Alerts",
         }
     }
 
@@ -53,7 +50,6 @@ impl TypeGroup {
             }
             EventKind::SystemFileChanged => TypeGroup::SystemFiles,
             EventKind::ReachabilityIncident => TypeGroup::Reachability,
-            EventKind::AlertFired => TypeGroup::Alerts,
             EventKind::Other(_) => return None,
         })
     }
@@ -77,7 +73,6 @@ pub fn kind_description(kind: &EventKind) -> &'static str {
         EventKind::DeviceRemoved => "A device is disconnected",
         EventKind::HardwareChanged(_) => "The hardware of this type changes",
         EventKind::ReachabilityIncident => "A monitored target becomes unreachable",
-        EventKind::AlertFired => "One of your alert rules raises an alert",
         EventKind::Other(_) => "Reported by a newer version of the Arcane Uplink service",
     }
 }
@@ -259,13 +254,13 @@ impl Draft {
     }
 
     pub fn threshold_mbps(&self) -> u32 {
-        self.settings.network_throughput.threshold_mbps
+        self.settings.network_throughput.combined.threshold_mbps
     }
 
     /// Stores a threshold typed by the user; the draft is unchanged when the text is not valid.
     pub fn set_threshold_text(&mut self, raw: &str) -> Result<(), String> {
         let mbps = parse_threshold(raw)?;
-        self.settings.network_throughput.threshold_mbps = mbps;
+        self.settings.network_throughput.combined.threshold_mbps = mbps;
         Ok(())
     }
 
@@ -345,12 +340,12 @@ mod tests {
             .iter()
             .find(|row| row.kind == EventKind::DeviceRemoved)
             .unwrap();
-        assert_eq!(removed.setting, KindSetting::new(true, Criticality::Notify));
+        assert_eq!(removed.setting, KindSetting::new(true, Criticality::Event));
         let fired = rows
             .iter()
-            .find(|row| row.kind == EventKind::AlertFired)
+            .find(|row| row.kind == EventKind::ReachabilityIncident)
             .unwrap();
-        assert_eq!(fired.setting, KindSetting::new(true, Criticality::Event));
+        assert_eq!(fired.setting, KindSetting::new(true, Criticality::Notify));
     }
 
     #[test]
@@ -448,7 +443,7 @@ mod tests {
         for bad in ["0", "100001", "abc", "", "-5", "1.5"] {
             assert!(draft.set_threshold_text(bad).is_err(), "{bad}");
         }
-        assert_eq!(draft.threshold_mbps(), 500);
+        assert_eq!(draft.threshold_mbps(), 1000);
     }
 
     #[test]
@@ -456,13 +451,18 @@ mod tests {
         let mut draft = Draft::default();
         draft.set_threshold_text(" 100000 ").unwrap();
         assert_eq!(
-            draft.payload().unwrap().network_throughput.threshold_mbps,
+            draft
+                .payload()
+                .unwrap()
+                .network_throughput
+                .combined
+                .threshold_mbps,
             100_000
         );
         assert!(!draft.all_default());
         draft.set_threshold_text("1").unwrap();
         draft.reset_threshold();
-        assert_eq!(draft.threshold_mbps(), 500);
+        assert_eq!(draft.threshold_mbps(), 1000);
         assert!(draft.all_default());
     }
 

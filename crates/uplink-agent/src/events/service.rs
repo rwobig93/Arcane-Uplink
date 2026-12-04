@@ -87,8 +87,8 @@ impl SettingsChange {
             }
         }
         let (from, to) = (
-            current.network_throughput.threshold_mbps,
-            requested.network_throughput.threshold_mbps,
+            current.network_throughput.combined.threshold_mbps,
+            requested.network_throughput.combined.threshold_mbps,
         );
         change.throughput = (from != to).then_some((from, to));
         change
@@ -743,10 +743,10 @@ mod tests {
             KindSetting::new(true, Criticality::Alert),
         );
         louder.kinds.insert(
-            EventKind::AlertFired,
+            EventKind::DeviceAdded,
             KindSetting::new(true, Criticality::Notify),
         );
-        louder.network_throughput.threshold_mbps = 900;
+        louder.network_throughput.combined.threshold_mbps = 900;
         configure(
             &service,
             &standard,
@@ -864,7 +864,7 @@ mod tests {
             EventKind::DeviceRemoved,
             KindSetting::new(true, Criticality::Alert),
         );
-        requested.network_throughput.threshold_mbps = 750;
+        requested.network_throughput.combined.threshold_mbps = 750;
         requested.system_files.ignore_paths = vec!["/a".into(), "/b".into()];
         let change = SettingsChange::between(&current, &requested);
         assert_eq!(change.ignore_paths, Some(2));
@@ -872,8 +872,8 @@ mod tests {
         assert!(change.disabled.is_empty() && change.lowered.is_empty());
         assert_eq!(
             change.to_string(),
-            "ignore_paths changed (2 entries); criticality raised [device_removed Notify->Alert]; \
-             throughput threshold 500->750 Mbps"
+            "ignore_paths changed (2 entries); criticality raised [device_removed Event->Alert]; \
+             throughput threshold 1000->750 Mbps"
         );
     }
 }

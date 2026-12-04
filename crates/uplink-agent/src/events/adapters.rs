@@ -1,7 +1,7 @@
 //! Maps what the pillars already publish to alerts into [`EventDraft`]s, so
 //! the event log is fed without touching the collectors.
 
-use uplink_proto::alerts::{AlertInput, AlertRecord};
+use uplink_proto::alerts::AlertInput;
 use uplink_proto::events::{field, EventKind, SourceRef};
 use uplink_proto::host_changes::{DeviceInfo, FileChangeKind, HostChange};
 use uplink_proto::installs::{InstallEvent, InstallEventKind, InstallScope, PackageRecord};
@@ -9,7 +9,6 @@ use uplink_proto::network::{ActivityEvent, AppRef, Direction, ThresholdSource};
 use uplink_proto::reachability::ReachabilityEvent;
 
 use super::EventDraft;
-use crate::alerts::is_builtin_rule;
 
 /// The draft for one pillar input, `None` for inputs that are not events.
 /// `Metric` is matched first and allocates nothing: it is the hot path.
@@ -21,43 +20,6 @@ pub fn from_alert_input(input: &AlertInput) -> Option<EventDraft> {
         AlertInput::Reachability(event) => from_reachability(event),
         AlertInput::HostChange(change) => from_host_change(change),
     }
-}
-
-/// The draft for a user alert that just fired. Built-in alerts are raised
-/// by the events pillar itself, so they never produce an event.
-pub fn from_alert_record(record: &AlertRecord) -> Option<EventDraft> {
-    if is_builtin_rule(&record.rule_id) {
-        return None;
-    }
-    let draft = EventDraft::new(
-        EventKind::AlertFired,
-        record.fired_unix_ms,
-        alert_title(&record.rule_id),
-        record.context.summary.clone(),
-    )
-    .with_source_ref(SourceRef::Alert {
-        alert_id: record.id,
-    })
-    .with_dedup_key(format!("alert:{}", record.id))
-    .with_field(field::RULE_ID, record.rule_id.clone())
-    .with_field(field::SEVERITY, format!("{:?}", record.severity))
-    .with_field(field::STATE, format!("{:?}", record.state));
-    Some(
-        record
-            .context
-            .details
-            .iter()
-            .fold(draft, |draft, (key, value)| {
-                // The prefix keeps a rule's own keys from shadowing the shared
-                // [`field`] keys.
-                draft.with_field(format!("{}{key}", field::DETAIL_PREFIX), value.clone())
-            }),
-    )
-}
-
-/// Title of an alert event; the hub swaps in the rule name once it is known.
-pub(super) fn alert_title(rule: &str) -> String {
-    format!("Alert: {rule}")
 }
 
 pub(super) fn target_down_title(target: &str) -> String {
@@ -493,11 +455,9 @@ fn device_draft(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv4Addr};
 
     use uplink_core::collector::CollectorHealth;
-    use uplink_proto::alerts::{AlertContext, AlertState, Severity};
     use uplink_proto::events::HardwareClass;
     use uplink_proto::host_changes::DeviceClass;
     use uplink_proto::installs::{PackageKey, PackageSourceKind};
@@ -524,26 +484,6 @@ mod tests {
             host_source: HostSource::DnsObserved,
             geo: None,
             asn: None,
-        }
-    }
-
-    fn record(rule_id: &str) -> AlertRecord {
-        AlertRecord {
-            id: 12,
-            rule_id: rule_id.into(),
-            severity: Severity::Warning,
-            state: AlertState::Firing,
-            fired_unix_ms: 5_000,
-            resolved_unix_ms: None,
-            context: AlertContext {
-                summary: "CPU above 90%".into(),
-                dedup_key: "cpu-hot".into(),
-                details: BTreeMap::new(),
-            },
-            notifications_suppressed: false,
-            acknowledged_at_unix_ms: None,
-            acknowledged_by: None,
-            snoozed_until_unix_ms: None,
         }
     }
 
@@ -743,27 +683,6 @@ mod tests {
     }
 
     #[test]
-    fn alerts_carry_severity_state_rule_and_sorted_context_details() {
-        let mut alert = record("cpu-hot");
-        alert
-            .context
-            .details
-            .insert("threshold".into(), "90".into());
-        alert.context.details.insert("host".into(), "box".into());
-        let draft = from_alert_record(&alert).expect("draft");
-        assert_eq!(field_value(&draft, "rule_id"), Some("cpu-hot"));
-        assert_eq!(field_value(&draft, field::SEVERITY), Some("Warning"));
-        assert_eq!(field_value(&draft, field::STATE), Some("Firing"));
-        let keys: Vec<_> = draft.fields.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(
-            keys[3..],
-            ["detail.host", "detail.threshold"],
-            "context entries follow in key order"
-        );
-        assert_eq!(field_value(&draft, "detail.host"), Some("box"));
-    }
-
-    #[test]
     fn system_file_events_record_the_path_and_change() {
         let draft = from_alert_input(&AlertInput::HostChange(HostChange::FileChanged {
             path: "/etc/hosts".into(),
@@ -888,19 +807,6 @@ mod tests {
             ts_unix_ms: 10,
         });
         assert_eq!(from_alert_input(&recovered), None);
-    }
-
-    #[test]
-    fn user_alerts_map_to_alert_fired_and_builtin_ones_do_not() {
-        let draft = from_alert_record(&record("cpu-hot")).expect("draft");
-        assert_eq!(draft.kind, EventKind::AlertFired);
-        assert_eq!(draft.title, "Alert: cpu-hot");
-        assert_eq!(draft.source_ref, Some(SourceRef::Alert { alert_id: 12 }));
-        assert_eq!(draft.dedup_key.as_deref(), Some("alert:12"));
-        assert_eq!(
-            from_alert_record(&record("builtin:events:install_failed")),
-            None
-        );
     }
 
     fn install(kind: InstallEventKind, hidden: bool) -> AlertInput {

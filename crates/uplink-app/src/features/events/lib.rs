@@ -22,18 +22,16 @@ pub enum KindGroup {
     SystemFiles,
     Devices,
     Reachability,
-    Alerts,
 }
 
 impl KindGroup {
-    pub const ALL: [KindGroup; 7] = [
+    pub const ALL: [KindGroup; 6] = [
         KindGroup::Network,
         KindGroup::Installs,
         KindGroup::Updates,
         KindGroup::SystemFiles,
         KindGroup::Devices,
         KindGroup::Reachability,
-        KindGroup::Alerts,
     ];
 
     pub fn label(self) -> &'static str {
@@ -44,7 +42,6 @@ impl KindGroup {
             KindGroup::SystemFiles => "System files",
             KindGroup::Devices => "Devices and hardware",
             KindGroup::Reachability => "Reachability",
-            KindGroup::Alerts => "Alerts",
         }
     }
 
@@ -62,7 +59,6 @@ impl KindGroup {
                 KindGroup::Devices
             }
             EventKind::ReachabilityIncident => KindGroup::Reachability,
-            EventKind::AlertFired => KindGroup::Alerts,
             EventKind::Other(_) => return None,
         })
     }
@@ -89,7 +85,6 @@ pub fn kind_icon(kind: &EventKind) -> Icon {
         EventKind::HardwareChanged(HardwareClass::Gpu) => Icon::MonitorCog,
         EventKind::HardwareChanged(_) => Icon::Microchip,
         EventKind::ReachabilityIncident => Icon::Radar,
-        EventKind::AlertFired => Icon::TriangleAlert,
         EventKind::Other(_) => Icon::CircleHelp,
     }
 }
@@ -373,7 +368,7 @@ mod tests {
         log.replace(vec![
             record(1, EventKind::InstallAdded, Criticality::Event, true),
             record(2, EventKind::NetworkFirstSeen, Criticality::Event, false),
-            record(3, EventKind::AlertFired, Criticality::Log, true),
+            record(3, EventKind::SystemFileChanged, Criticality::Log, true),
             record(4, EventKind::DeviceAdded, Criticality::Alert, false),
             record(
                 5,
@@ -446,7 +441,6 @@ mod tests {
                 "System files",
                 "Devices and hardware",
                 "Reachability",
-                "Alerts",
             ]
         );
     }
@@ -507,9 +501,19 @@ mod tests {
         assert_eq!(log.newest_id(), Some(6));
         assert_eq!(log.unread(), before + 1);
 
-        assert!(log.prepend(record(7, EventKind::AlertFired, Criticality::Log, true)));
+        assert!(log.prepend(record(
+            7,
+            EventKind::SystemFileChanged,
+            Criticality::Log,
+            true
+        )));
         assert_eq!(log.unread(), before + 1);
-        assert!(!log.prepend(record(7, EventKind::AlertFired, Criticality::Log, true)));
+        assert!(!log.prepend(record(
+            7,
+            EventKind::SystemFileChanged,
+            Criticality::Log,
+            true
+        )));
     }
 
     #[test]

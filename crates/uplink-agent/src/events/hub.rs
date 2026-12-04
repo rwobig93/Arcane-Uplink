@@ -612,7 +612,7 @@ mod tests {
         let fixture = Fixture::open().await;
         let mut settings = EventSettings::default();
         settings.kinds.insert(
-            EventKind::AlertFired,
+            EventKind::DeviceAdded,
             KindSetting::new(true, Criticality::Log),
         );
         fixture.hub.set_settings(settings).await.expect("settings");
@@ -622,7 +622,7 @@ mod tests {
 
         let record = fixture
             .hub
-            .record(draft(EventKind::AlertFired))
+            .record(draft(EventKind::DeviceAdded))
             .await
             .expect("stored");
         assert_eq!(record.criticality, Criticality::Log);
@@ -644,14 +644,14 @@ mod tests {
 
         let event = fixture
             .hub
-            .record(draft(EventKind::AlertFired))
+            .record(draft(EventKind::DeviceAdded))
             .await
             .expect("stored");
         assert_eq!(event.criticality, Criticality::Event, "the default");
         assert!(!event.read);
         let notify = fixture
             .hub
-            .record(draft(EventKind::DeviceRemoved))
+            .record(draft(EventKind::ReachabilityIncident))
             .await
             .expect("stored");
         assert_eq!(notify.criticality, Criticality::Notify, "the default");
@@ -698,7 +698,7 @@ mod tests {
                     KindSetting::new(true, Criticality::Log),
                 ),
                 (
-                    EventKind::AlertFired,
+                    EventKind::Other("alert_fired".into()),
                     KindSetting::new(true, Criticality::Event),
                 ),
                 (
@@ -732,12 +732,11 @@ mod tests {
         );
         assert_eq!(
             level(EventKind::ReachabilityIncident),
-            KindSetting::new(true, Criticality::Event)
-        );
-        assert_eq!(
-            level(EventKind::AlertFired),
             KindSetting::new(true, Criticality::Notify)
         );
+        assert!(!settings
+            .kinds
+            .contains_key(&EventKind::Other("alert_fired".into())));
         assert_eq!(
             level(EventKind::SystemFileChanged),
             KindSetting::new(false, Criticality::Log)
@@ -748,7 +747,7 @@ mod tests {
         );
         assert_eq!(
             level(EventKind::DeviceRemoved),
-            KindSetting::new(true, Criticality::Notify),
+            KindSetting::new(true, Criticality::Event),
             "a kind with no saved entry takes the new default"
         );
 
@@ -891,10 +890,10 @@ mod tests {
     async fn throughput_settings_reach_the_watch_feed_and_refused_ones_do_not() {
         let fixture = Fixture::open().await;
         let feed = fixture.hub.throughput_watch().handle();
-        assert_eq!(feed.current().map(|t| t.bps), Some(62_500_000));
+        assert_eq!(feed.current().map(|t| t.bps), Some(125_000_000));
 
         let mut changed = EventSettings::default();
-        changed.network_throughput.threshold_mbps = 5;
+        changed.network_throughput.combined.threshold_mbps = 5;
         fixture
             .hub
             .set_settings(changed.clone())
@@ -903,7 +902,7 @@ mod tests {
         assert_eq!(feed.current().map(|t| t.bps), Some(625_000));
 
         let mut bad = changed.clone();
-        bad.network_throughput.threshold_mbps = 0;
+        bad.network_throughput.combined.threshold_mbps = 0;
         fixture.hub.set_settings(bad).await.expect_err("refused");
         assert_eq!(feed.current().map(|t| t.bps), Some(625_000));
 

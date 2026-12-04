@@ -36,7 +36,7 @@ impl ThroughputWatchFeed {
             .then(|| BandwidthThreshold {
                 app_identity_id: None,
                 direction: Direction::Unknown,
-                bps: settings.network_throughput.bytes_per_sec(),
+                bps: settings.network_throughput.combined.bytes_per_sec(),
                 source: ThresholdSource::EventWatch,
             })
     }
@@ -44,13 +44,16 @@ impl ThroughputWatchFeed {
 
 #[cfg(test)]
 mod tests {
-    use uplink_proto::events::{Criticality, KindSetting, ThroughputWatch};
+    use uplink_proto::events::{Criticality, DirectionWatch, KindSetting, ThroughputWatch};
 
     use super::*;
 
     fn settings(enabled: bool, threshold_mbps: u32) -> EventSettings {
         let mut settings = EventSettings {
-            network_throughput: ThroughputWatch { threshold_mbps },
+            network_throughput: ThroughputWatch {
+                combined: DirectionWatch::new(true, threshold_mbps),
+                ..ThroughputWatch::default()
+            },
             ..EventSettings::default()
         };
         settings.kinds.insert(

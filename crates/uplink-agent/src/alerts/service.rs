@@ -35,7 +35,6 @@ use super::secrets::SecretStore;
 use super::AlertsPillar;
 use crate::authz::{AuthzDecision, ConsentClass, ConsentClassified, ConsentGate, ConsentPolicy};
 use crate::dispatch::{PillarService, RequestContext};
-use crate::events::adapters::from_alert_record;
 use crate::events::EventSink;
 
 const RULES: &str = "rules";
@@ -216,6 +215,13 @@ impl AlertsHub {
             .map_err(AlertsService::read_error)
     }
 
+    /// Metric series that an enabled rule uses.
+    pub fn watched_series(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Arc<std::collections::HashSet<String>>> {
+        self.pillar.watched_series()
+    }
+
     /// Reports user alerts that fire to `events`; the first attachment wins.
     pub fn attach_events(&self, events: EventSink) {
         let _ = self.events.set(events);
@@ -238,9 +244,6 @@ impl AlertsHub {
         {
             match self.persistence.record(event.alert_id) {
                 Ok(Some(record)) => {
-                    if let (false, Some(events)) = (event.resolved, self.events.get()) {
-                        events.try_emit(from_alert_record(&record));
-                    }
                     let _ = self.lifecycle.send(if event.resolved {
                         Event::Resolved(record)
                     } else {

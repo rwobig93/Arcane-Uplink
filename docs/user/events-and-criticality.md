@@ -33,9 +33,8 @@ Updating from a version with three levels keeps what you chose: types that showe
 | Devices and hardware | Device connected, Device disconnected, Hardware changed (per hardware type: GPU, disk, network adapter, monitor, memory) |
 | System files | System file changed |
 | Reachability | Target unreachable |
-| Alerts | Alert raised |
 
-Most types are on and set to Notify by default. Target unreachable and Alert raised default to Event, because your alert rules already notify you about them.
+Most types are on and set to Notify by default. Device connected and Device disconnected default to Event. The new defaults apply to fresh installs; settings you already saved keep their values until you use Reset to default for a type. Target unreachable at Notify can show an event notification next to the notification from your alert rules.
 
 ## Read the log
 

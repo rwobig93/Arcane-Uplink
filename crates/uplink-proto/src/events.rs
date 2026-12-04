@@ -155,7 +155,6 @@ pub enum EventKind {
     DeviceRemoved,
     HardwareChanged(HardwareClass),
     ReachabilityIncident,
-    AlertFired,
     /// A kind from a newer agent or source, carried by its raw id.
     Other(String),
 }
@@ -215,7 +214,7 @@ impl EventKind {
             EventKind::DeviceRemoved,
         ];
         kinds.extend(HardwareClass::ALL.map(EventKind::HardwareChanged));
-        kinds.extend([EventKind::ReachabilityIncident, EventKind::AlertFired]);
+        kinds.push(EventKind::ReachabilityIncident);
         kinds
     }
 
@@ -237,7 +236,6 @@ impl EventKind {
                 return Cow::Owned(format!("{HARDWARE_CHANGED_PREFIX}{}", class.id()))
             }
             EventKind::ReachabilityIncident => "reachability_incident",
-            EventKind::AlertFired => "alert_fired",
             EventKind::Other(id) => return Cow::Owned(id.clone()),
         })
     }
@@ -258,7 +256,6 @@ impl EventKind {
             "device_added" => EventKind::DeviceAdded,
             "device_removed" => EventKind::DeviceRemoved,
             "reachability_incident" => EventKind::ReachabilityIncident,
-            "alert_fired" => EventKind::AlertFired,
             other => other
                 .strip_prefix(HARDWARE_CHANGED_PREFIX)
                 .and_then(HardwareClass::from_id)
@@ -464,13 +461,12 @@ impl KindSetting {
         }
     }
 
-    /// The shipped default for `kind`. Reachability incidents and alert
-    /// firings are `Event` (unread, no desktop notification) because the
-    /// alerts engine already notifies for them. Every other kind, including
-    /// kinds this build does not know, is `Notify`.
+    /// The shipped default for `kind`. Device added and removed are `Event`
+    /// (unread, no desktop notification); every other kind, including kinds
+    /// this build does not know, is `Notify`.
     pub fn default_for(kind: &EventKind) -> Self {
         let criticality = match kind {
-            EventKind::ReachabilityIncident | EventKind::AlertFired => Criticality::Event,
+            EventKind::DeviceAdded | EventKind::DeviceRemoved => Criticality::Event,
             EventKind::NetworkFirstSeen
             | EventKind::NetworkThroughput
             | EventKind::InstallAdded
@@ -480,8 +476,7 @@ impl KindSetting {
             | EventKind::AgentUpdateAvailable
             | EventKind::AgentVersionChanged
             | EventKind::SystemFileChanged
-            | EventKind::DeviceAdded
-            | EventKind::DeviceRemoved
+            | EventKind::ReachabilityIncident
             | EventKind::HardwareChanged(_)
             | EventKind::Other(_) => Criticality::Notify,
         };
@@ -491,9 +486,7 @@ impl KindSetting {
     /// The default `kind` had on the three-level scale (settings schema 1).
     fn three_level_default(kind: &EventKind) -> Criticality {
         match kind {
-            EventKind::DeviceRemoved | EventKind::ReachabilityIncident | EventKind::AlertFired => {
-                Criticality::Log
-            }
+            EventKind::DeviceRemoved | EventKind::ReachabilityIncident => Criticality::Log,
             _ => Criticality::Event,
         }
     }
@@ -559,6 +552,12 @@ struct StoredEventSettings {
     network_throughput: ThroughputWatch,
 }
 
+/// Kinds an earlier build defined and this one dropped. Their saved entries
+/// are discarded at decode so they cannot resurface as `Other` settings.
+fn is_removed_kind(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::Other(id) if id == "alert_fired")
+}
+
 impl From<StoredEventSettings> for EventSettings {
     fn from(stored: StoredEventSettings) -> Self {
         let version = stored.schema_version.unwrap_or(THREE_LEVEL_SCHEMA);
@@ -566,12 +565,16 @@ impl From<StoredEventSettings> for EventSettings {
             None => Self::default_kinds(),
             Some(kinds) if version < EVENT_SETTINGS_SCHEMA => kinds
                 .into_iter()
+                .filter(|(kind, _)| !is_removed_kind(kind))
                 .map(|(kind, saved)| {
                     let setting = KindSetting::from_three_level(&kind, saved);
                     (kind, setting)
                 })
                 .collect(),
-            Some(kinds) => kinds,
+            Some(mut kinds) => {
+                kinds.retain(|kind, _| !is_removed_kind(kind));
+                kinds
+            }
         };
         Self {
             schema_version: version.max(EVENT_SETTINGS_SCHEMA),
@@ -644,10 +647,30 @@ pub struct SystemFileWatch {
     pub ignore_paths: Vec<String>,
 }
 
-/// Per-app throughput above which a `NetworkThroughput` event fires.
+/// Per-app throughput thresholds above which a `NetworkThroughput` event
+/// fires, one per direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredThroughputWatch", into = "StoredThroughputWatch")]
+pub struct ThroughputWatch {
+    /// Inbound plus outbound traffic of one app.
+    pub combined: DirectionWatch,
+    pub inbound: DirectionWatch,
+    pub outbound: DirectionWatch,
+}
+
+/// Which traffic a [`DirectionWatch`] measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThroughputDirection {
+    Combined,
+    Inbound,
+    Outbound,
+}
+
+/// One direction's switch and threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ThroughputWatch {
+pub struct DirectionWatch {
+    pub enabled: bool,
     /// Megabits per second (10^6 bits), bounds
     /// [`MIN_THROUGHPUT_MBPS`]..=[`MAX_THROUGHPUT_MBPS`]; refused, not clamped.
     pub threshold_mbps: u32,
@@ -656,29 +679,116 @@ pub struct ThroughputWatch {
 pub const MIN_THROUGHPUT_MBPS: u32 = 1;
 pub const MAX_THROUGHPUT_MBPS: u32 = 100_000;
 pub const DEFAULT_THROUGHPUT_MBPS: u32 = 500;
+pub const DEFAULT_COMBINED_THROUGHPUT_MBPS: u32 = 1000;
+
+impl DirectionWatch {
+    pub const fn new(enabled: bool, threshold_mbps: u32) -> Self {
+        Self {
+            enabled,
+            threshold_mbps,
+        }
+    }
+
+    /// The threshold in bytes per second, the unit of `AppTraffic`.
+    pub const fn bytes_per_sec(&self) -> u64 {
+        self.threshold_mbps as u64 * 125_000
+    }
+}
+
+impl Default for DirectionWatch {
+    fn default() -> Self {
+        Self::new(true, DEFAULT_THROUGHPUT_MBPS)
+    }
+}
 
 impl Default for ThroughputWatch {
     fn default() -> Self {
         Self {
-            threshold_mbps: DEFAULT_THROUGHPUT_MBPS,
+            combined: DirectionWatch::new(true, DEFAULT_COMBINED_THROUGHPUT_MBPS),
+            inbound: DirectionWatch::default(),
+            outbound: DirectionWatch::default(),
+        }
+    }
+}
+
+/// Coding shape of [`ThroughputWatch`]. `threshold_mbps` is the single
+/// threshold saved before directions existed; it is read as the combined
+/// threshold, exactly as stored, when no `combined` entry is saved, and is
+/// never written.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct StoredThroughputWatch {
+    #[serde(skip_serializing)]
+    threshold_mbps: Option<u32>,
+    combined: Option<DirectionWatch>,
+    inbound: DirectionWatch,
+    outbound: DirectionWatch,
+}
+
+impl Default for StoredThroughputWatch {
+    fn default() -> Self {
+        let watch = ThroughputWatch::default();
+        Self {
+            threshold_mbps: None,
+            combined: None,
+            inbound: watch.inbound,
+            outbound: watch.outbound,
+        }
+    }
+}
+
+impl From<StoredThroughputWatch> for ThroughputWatch {
+    fn from(stored: StoredThroughputWatch) -> Self {
+        let combined = match (stored.combined, stored.threshold_mbps) {
+            (Some(combined), _) => combined,
+            (None, Some(threshold_mbps)) => DirectionWatch::new(true, threshold_mbps),
+            (None, None) => Self::default().combined,
+        };
+        Self {
+            combined,
+            inbound: stored.inbound,
+            outbound: stored.outbound,
+        }
+    }
+}
+
+impl From<ThroughputWatch> for StoredThroughputWatch {
+    fn from(watch: ThroughputWatch) -> Self {
+        Self {
+            threshold_mbps: None,
+            combined: Some(watch.combined),
+            inbound: watch.inbound,
+            outbound: watch.outbound,
         }
     }
 }
 
 impl ThroughputWatch {
-    /// The threshold in bytes per second, the unit of `AppTraffic`.
-    pub const fn bytes_per_sec(&self) -> u64 {
-        self.threshold_mbps as u64 * 125_000
+    pub const fn direction(&self, direction: ThroughputDirection) -> &DirectionWatch {
+        match direction {
+            ThroughputDirection::Combined => &self.combined,
+            ThroughputDirection::Inbound => &self.inbound,
+            ThroughputDirection::Outbound => &self.outbound,
+        }
     }
 
+    /// The `direction` threshold in bytes per second.
+    pub const fn bytes_per_sec(&self, direction: ThroughputDirection) -> u64 {
+        self.direction(direction).bytes_per_sec()
+    }
+
+    /// Checks the enabled directions only; a disabled one may hold any value.
     pub fn validate(&self) -> Result<(), EventSettingsError> {
-        if (MIN_THROUGHPUT_MBPS..=MAX_THROUGHPUT_MBPS).contains(&self.threshold_mbps) {
-            Ok(())
-        } else {
-            Err(EventSettingsError::ThroughputOutOfRange {
-                mbps: self.threshold_mbps,
-            })
+        for watch in [&self.combined, &self.inbound, &self.outbound] {
+            if watch.enabled
+                && !(MIN_THROUGHPUT_MBPS..=MAX_THROUGHPUT_MBPS).contains(&watch.threshold_mbps)
+            {
+                return Err(EventSettingsError::ThroughputOutOfRange {
+                    mbps: watch.threshold_mbps,
+                });
+            }
         }
+        Ok(())
     }
 }
 
@@ -970,7 +1080,6 @@ mod tests {
                 "hardware_changed.ram",
             ),
             (EventKind::ReachabilityIncident, "reachability_incident"),
-            (EventKind::AlertFired, "alert_fired"),
             (EventKind::Other("custom".into()), "custom"),
         ];
         assert_eq!(expected.len(), every_kind().len());
@@ -992,8 +1101,10 @@ mod tests {
     fn default_table_matches_the_documented_kinds() {
         let settings = EventSettings::default();
         assert_eq!(settings.schema_version, EVENT_SETTINGS_SCHEMA);
-        let quiet = [EventKind::ReachabilityIncident, EventKind::AlertFired];
+        let quiet = [EventKind::DeviceAdded, EventKind::DeviceRemoved];
         assert_eq!(settings.kinds.len(), EventKind::known().len());
+        assert!(!EventKind::known().iter().any(|k| k.id() == "alert_fired"));
+        assert_eq!(EVENT_SETTINGS_SCHEMA, 2);
         for kind in EventKind::known() {
             let expected = if quiet.contains(&kind) {
                 Criticality::Event
@@ -1012,19 +1123,65 @@ mod tests {
     #[test]
     fn throughput_watch_defaults_converts_and_validates() {
         let mut settings = EventSettings::default();
-        assert_eq!(settings.network_throughput.threshold_mbps, 500);
-        assert_eq!(settings.network_throughput.bytes_per_sec(), 62_500_000);
+        let watch = settings.network_throughput;
+        assert_eq!(watch.combined, DirectionWatch::new(true, 1000));
+        assert_eq!(watch.inbound, DirectionWatch::new(true, 500));
+        assert_eq!(watch.outbound, DirectionWatch::new(true, 500));
+        assert_eq!(watch.bytes_per_sec(ThroughputDirection::Combined), 125_000_000);
+        assert_eq!(watch.bytes_per_sec(ThroughputDirection::Inbound), 62_500_000);
+        assert_eq!(watch.bytes_per_sec(ThroughputDirection::Outbound), 62_500_000);
         for bad in [0, 100_001] {
-            settings.network_throughput.threshold_mbps = bad;
+            settings.network_throughput.outbound.threshold_mbps = bad;
             assert_eq!(
                 settings.validate(),
                 Err(EventSettingsError::ThroughputOutOfRange { mbps: bad })
             );
+            settings.network_throughput.outbound.enabled = false;
+            assert_eq!(settings.validate(), Ok(()), "disabled direction is ignored");
+            settings.network_throughput.outbound.enabled = true;
         }
         for good in [1, 100_000] {
-            settings.network_throughput.threshold_mbps = good;
+            settings.network_throughput.outbound.threshold_mbps = good;
             assert_eq!(settings.validate(), Ok(()));
         }
+    }
+
+    #[test]
+    fn legacy_threshold_reads_as_the_combined_threshold() {
+        let back: EventSettings =
+            serde_json::from_str(r#"{"network_throughput":{"threshold_mbps":500}}"#)
+                .expect("decode");
+        assert_eq!(back.network_throughput.combined, DirectionWatch::new(true, 500));
+        assert_eq!(back.network_throughput.inbound, DirectionWatch::new(true, 500));
+        let json = serde_json::to_string(&back).expect("encode");
+        assert!(json.contains("\"combined\""));
+        let again: EventSettings = serde_json::from_str(&json).expect("decode");
+        assert_eq!(again, back);
+    }
+
+    #[test]
+    fn stale_alert_fired_entries_are_dropped_at_decode() {
+        let v2 = r#"{"schema_version":2,"kinds":{"alert_fired":{"enabled":true,"criticality":"Event"},"device_added":{"enabled":true,"criticality":"Notify"}}}"#;
+        let v1 = r#"{"kinds":{"alert_fired":{"enabled":true,"criticality":"Event"},"device_added":{"enabled":true,"criticality":"Event"}}}"#;
+        for json in [v2, v1] {
+            let settings: EventSettings = serde_json::from_str(json).expect("decode");
+            assert_eq!(settings.kinds.len(), 1, "{json}");
+            assert!(!settings.kinds.contains_key(&EventKind::Other("alert_fired".into())));
+        }
+    }
+
+    #[test]
+    fn current_schema_blob_keeps_its_stored_criticality() {
+        let json = r#"{"schema_version":2,"kinds":{"reachability_incident":{"enabled":true,"criticality":"Event"},"device_added":{"enabled":true,"criticality":"Notify"}}}"#;
+        let settings: EventSettings = serde_json::from_str(json).expect("decode");
+        assert_eq!(
+            settings.effective(&EventKind::ReachabilityIncident),
+            KindSetting::new(true, Criticality::Event)
+        );
+        assert_eq!(
+            settings.effective(&EventKind::DeviceAdded),
+            KindSetting::new(true, Criticality::Notify)
+        );
     }
 
     #[test]
@@ -1047,7 +1204,7 @@ mod tests {
             KindSetting::new(false, Criticality::Alert)
         );
         assert_eq!(
-            settings.effective(&EventKind::AlertFired),
+            settings.effective(&EventKind::DeviceRemoved),
             KindSetting::new(true, Criticality::Event)
         );
         assert_eq!(
@@ -1077,7 +1234,12 @@ mod tests {
     struct ThreeLevelSettings {
         kinds: BTreeMap<EventKind, KindSetting>,
         system_files: SystemFileWatch,
-        network_throughput: ThroughputWatch,
+        network_throughput: LegacyThroughput,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyThroughput {
+        threshold_mbps: u32,
     }
 
     #[test]
@@ -1096,19 +1258,13 @@ mod tests {
                 EventKind::DeviceRemoved,
                 true,
                 Criticality::Log,
-                Criticality::Notify,
+                Criticality::Event,
             ),
             (
                 EventKind::ReachabilityIncident,
                 true,
                 Criticality::Log,
-                Criticality::Event,
-            ),
-            (
-                EventKind::AlertFired,
-                false,
-                Criticality::Log,
-                Criticality::Event,
+                Criticality::Notify,
             ),
             // A raised `Event` still notifies.
             (
@@ -1145,7 +1301,7 @@ mod tests {
                     extra_paths: vec!["/etc/hosts".into()],
                     ignore_paths: Vec::new(),
                 },
-                network_throughput: ThroughputWatch { threshold_mbps: 42 },
+                network_throughput: LegacyThroughput { threshold_mbps: 42 },
             };
             let bytes = rmp_serde::to_vec_named(&legacy).expect("encode");
             let upgraded: EventSettings = rmp_serde::from_slice(&bytes).expect("decode");
@@ -1157,7 +1313,7 @@ mod tests {
             );
             assert_eq!(upgraded.kinds.len(), kinds.len(), "no entries are added");
             assert_eq!(upgraded.system_files, legacy.system_files);
-            assert_eq!(upgraded.network_throughput.threshold_mbps, 42);
+            assert_eq!(upgraded.network_throughput.combined.threshold_mbps, 42);
 
             // Re-encoding writes the marker, so a second load is a no-op.
             let again: EventSettings =

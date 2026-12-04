@@ -1,21 +1,19 @@
-//! Replaces the ids in alert and reachability drafts with the names the user
-//! gave the rule or target. Adapters only know ids, so the hub resolves names
+//! Replaces the ids in reachability drafts with the names the user
+//! gave the target. Adapters only know ids, so the hub resolves names
 //! just before a draft is stored.
 
 use std::sync::Arc;
 
 use uplink_collectors::service::{settings_key, SettingsStore};
-use uplink_proto::alerts::Rule;
 use uplink_proto::events::{field, EventKind};
 use uplink_proto::reachability::Target;
 
-use super::adapters::{alert_title, target_down_summary, target_down_title};
+use super::adapters::{target_down_summary, target_down_title};
 use super::EventDraft;
 
-const ALERT_RULES: &str = "rules";
 const REACHABILITY_TARGETS: &str = "targets";
 
-/// Looks names up in the persisted alert rules and reachability targets.
+/// Looks names up in the persisted reachability targets.
 pub struct EventNames {
     settings: Arc<dyn SettingsStore>,
 }
@@ -25,38 +23,16 @@ impl EventNames {
         Self { settings }
     }
 
-    /// `draft` with its title and summary naming the rule or target; drafts
+    /// `draft` with its title and summary naming the target; drafts
     /// of other kinds, and ids with no stored name, come back unchanged.
     pub async fn resolve(&self, mut draft: EventDraft) -> EventDraft {
-        match draft.kind {
-            EventKind::AlertFired => {
-                if let Some(name) = self.rule_name(&draft).await {
-                    draft.title = alert_title(&name);
-                }
+        if draft.kind == EventKind::ReachabilityIncident {
+            if let Some(name) = self.target_name(&draft).await {
+                draft.title = target_down_title(&name);
+                draft.summary = target_down_summary(&name);
             }
-            EventKind::ReachabilityIncident => {
-                if let Some(name) = self.target_name(&draft).await {
-                    draft.title = target_down_title(&name);
-                    draft.summary = target_down_summary(&name);
-                }
-            }
-            _ => {}
         }
         draft
-    }
-
-    async fn rule_name(&self, draft: &EventDraft) -> Option<String> {
-        let id = Self::field(draft, field::RULE_ID)?;
-        let rules: Vec<Rule> = self
-            .settings
-            .load_or_default(&settings_key(uplink_proto::alerts::PILLAR, ALERT_RULES))
-            .await
-            .ok()?;
-        rules
-            .into_iter()
-            .find(|rule| rule.id == id)
-            .map(|rule| rule.name)
-            .filter(|name| !name.trim().is_empty())
     }
 
     async fn target_name(&self, draft: &EventDraft) -> Option<String> {
