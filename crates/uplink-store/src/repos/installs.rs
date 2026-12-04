@@ -47,6 +47,10 @@ pub struct PackageRow {
     /// row was populated by `from_row` callers that don't compute it (only
     /// `load_inventory` does).
     pub last_updated_unix_ms: Option<i64>,
+    /// `MAX(ts_unix_ms)` of this package's `installed` events recorded with
+    /// `detected` precision - the last time the agent saw it appear while
+    /// running. Computed at read time by `load_inventory` only.
+    pub first_noticed_unix_ms: Option<i64>,
 }
 
 /// One application reliability record (crash, hang, installer failure).
@@ -232,6 +236,7 @@ impl PackageRow {
             extra: details.extra,
             size_bytes: details.size_bytes,
             last_updated_unix_ms: None,
+            first_noticed_unix_ms: None,
         })
     }
 }
@@ -332,13 +337,17 @@ impl InstallsRepo {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(
             "SELECT ii.package_key, ii.name, ii.version, ii.source, ii.app_identity_id, ii.package_json,
-                    (SELECT MAX(ie.ts_unix_ms) FROM installs_events ie WHERE ie.package_key = ii.package_key)
+                    (SELECT MAX(ie.ts_unix_ms) FROM installs_events ie WHERE ie.package_key = ii.package_key),
+                    (SELECT MAX(ie.ts_unix_ms) FROM installs_events ie
+                      WHERE ie.package_key = ii.package_key
+                        AND ie.change_kind = 'installed' AND ie.precision = 'detected')
              FROM install_inventory ii WHERE ii.scan_source = ?1 ORDER BY ii.ordinal",
         )?;
         let rows = stmt
             .query_map(params![scan_source], |row| {
                 let mut package = PackageRow::from_row(row, 0)?;
                 package.last_updated_unix_ms = row.get(6)?;
+                package.first_noticed_unix_ms = row.get(7)?;
                 Ok(package)
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -527,6 +536,7 @@ mod tests {
             ]),
             size_bytes: Some(u64::MAX),
             last_updated_unix_ms: None,
+            first_noticed_unix_ms: None,
         }
     }
 
@@ -547,6 +557,7 @@ mod tests {
             extra: BTreeMap::new(),
             size_bytes: None,
             last_updated_unix_ms: None,
+            first_noticed_unix_ms: None,
         }
     }
 
@@ -795,6 +806,45 @@ mod tests {
         assert_eq!(
             unchanged.last_updated_unix_ms, None,
             "sparse_package has no recorded events"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_inventory_reports_when_an_install_was_first_noticed() {
+        let store = open_test_store().await;
+        let repo = store.installs();
+        let event = |package: PackageRow, ts_unix_ms, precision| InstallEventRow {
+            package,
+            change: InstallChange::Installed,
+            ts_unix_ms,
+            precision,
+            detected_by: "test".into(),
+        };
+        let mut baseline = sparse_package();
+        baseline.key = "dpkg:baseline".into();
+        let mut reinstalled = sparse_package();
+        reinstalled.key = "dpkg:reinstalled".into();
+        let mut dated = full_package();
+        dated.key = "msi:dated".into();
+        repo.record_events(vec![
+            event(baseline.clone(), 1_000, TimePrecision::ApproximateAtStartup),
+            event(reinstalled.clone(), 2_000, TimePrecision::Detected),
+            event(reinstalled.clone(), 5_000, TimePrecision::Detected),
+            event(dated.clone(), 3_000, TimePrecision::Detected),
+        ])
+        .await
+        .expect("record events");
+        repo.save_inventory("all", vec![baseline, reinstalled, dated])
+            .await
+            .expect("save inventory");
+
+        let inventory = repo.load_inventory("all").expect("load");
+        let noticed: Vec<_> = inventory.iter().map(|r| r.first_noticed_unix_ms).collect();
+        assert_eq!(noticed, vec![None, Some(5_000), Some(3_000)]);
+        assert_eq!(
+            inventory[2].installed_at_unix_ms,
+            Some(1_700_000_000_123),
+            "a registry install date is left untouched"
         );
     }
 }

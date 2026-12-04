@@ -24,6 +24,7 @@ pub fn package(name: &str) -> PackageRecord {
         extra: BTreeMap::new(),
         size_bytes: None,
         last_updated_unix_ms: None,
+        first_noticed_unix_ms: None,
     }
 }
 

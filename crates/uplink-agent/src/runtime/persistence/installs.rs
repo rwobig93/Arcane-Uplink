@@ -59,6 +59,7 @@ impl InstallRows {
             // per-package `MAX(ts_unix_ms)`) - never persisted from the
             // caller's value, so a stale/forged one can't stick around.
             last_updated_unix_ms: None,
+            first_noticed_unix_ms: None,
         }
     }
 
@@ -86,6 +87,7 @@ impl InstallRows {
             extra: row.extra,
             size_bytes: row.size_bytes,
             last_updated_unix_ms: row.last_updated_unix_ms,
+            first_noticed_unix_ms: row.first_noticed_unix_ms,
         })
     }
 
@@ -287,6 +289,7 @@ mod tests {
             extra: BTreeMap::from([("arch".into(), "x64".into())]),
             size_bytes: Some(52_428_800),
             last_updated_unix_ms: None,
+            first_noticed_unix_ms: None,
         }
     }
 

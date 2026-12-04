@@ -195,6 +195,10 @@ pub struct PackageRecord {
     /// `installed_at_unix_ms` in the UI's default sort).
     #[serde(default)]
     pub last_updated_unix_ms: Option<UnixMs>,
+    /// When the agent first saw this package appear while running (latest
+    /// detected install event); fallback for a missing `installed_at_unix_ms`.
+    #[serde(default)]
+    pub first_noticed_unix_ms: Option<UnixMs>,
 }
 
 impl PackageRecord {
@@ -216,6 +220,7 @@ impl PackageRecord {
             extra: BTreeMap::new(),
             size_bytes: None,
             last_updated_unix_ms: None,
+            first_noticed_unix_ms: None,
         }
     }
 }

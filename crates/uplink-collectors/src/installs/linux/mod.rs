@@ -104,7 +104,7 @@ pub fn build(
         store,
         diff: InventoryDiff::new(),
         events_tx,
-        alerts: ctx.alerts.clone(),
+        alerts: ctx.alerts.for_source(),
         snapshot_seen: Mutex::new(Vec::new()),
         global_rescan: Arc::new(Notify::new()),
     });
@@ -196,7 +196,11 @@ async fn reconcile_snapshot(source: &Arc<dyn PackageSource>, shared: &Shared) {
         &previous,
         &current,
         now_unix_ms(),
-        TimestampPrecision::Detected,
+        if baseline {
+            TimestampPrecision::ApproximateAtStartup
+        } else {
+            TimestampPrecision::Detected
+        },
         &kind,
     );
     if !events.is_empty() {
