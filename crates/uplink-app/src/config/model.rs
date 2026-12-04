@@ -168,6 +168,8 @@ pub struct UiConfig {
     pub use_xwayland: bool,
     /// Glide charts continuously between samples instead of stepping per sample.
     pub smooth_chart_scroll: bool,
+    /// Windows: relaunch elevated through a UAC prompt at start when not already elevated.
+    pub run_elevated: bool,
     /// Feature-owned UI state such as expanded sections, keyed by dotted names in `config::keys`.
     pub ui_state: BTreeMap<String, serde_json::Value>,
 }
@@ -194,6 +196,7 @@ impl Default for UiConfig {
             system_notifications: true,
             use_xwayland: false,
             smooth_chart_scroll: true,
+            run_elevated: false,
             ui_state: BTreeMap::new(),
         }
     }

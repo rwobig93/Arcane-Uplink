@@ -54,6 +54,21 @@ The service runs with elevated rights so it can see network activity per app, wa
 - These changes need Arcane Uplink started as administrator ("Run as administrator"): turning the local API on or off, changing its port or creating its token; changing how long history is kept or how often readings are taken; and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality. Turning other event types on or off and changing criticality or thresholds needs no extra rights. The app puts your old values back and tells you when a change is refused
 - CPU temperature on Windows comes from the firmware thermal zones and needs no driver or extra rights ([Screens](screens.md#resources))
 
+### Running the app as administrator (Windows)
+
+When a change is refused because it needs administrator rights, the error message has a **Run as administrator** button while the message is showing:
+
+1. Choose **Run as administrator**. Windows shows a UAC prompt
+2. Approve it. Arcane Uplink starts again with administrator rights on the same page, and the old window closes
+3. Make the change again. The refused change is not repeated for you
+
+If you decline the prompt, "Administrator request was cancelled" appears and the app keeps running as before. If the new window does not take over within about 20 seconds, "Could not run as administrator" appears and the app keeps running. The button is not offered while the app already runs as administrator.
+
+To avoid this step, an administrator can turn on **Settings > OS > Always run as administrator** ([Settings](settings.md#os)). The app then asks for administrator rights each time it starts, including when it starts at sign-in. If you decline, it starts without them and says so. Before turning it on, keep in mind:
+
+- The whole app runs as administrator, not only the protected changes. File dialogs and exported files use the same rights, and a browser it starts to open a link may start as administrator too
+- Standard users do not see the setting
+
 ### Linux
 
 - The deb and rpm install a system service `arcane-uplink-agent` that runs as the unprivileged `arcane-uplink` account with only the network and performance capabilities it needs

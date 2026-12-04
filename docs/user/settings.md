@@ -13,7 +13,7 @@ Open **Settings** in the sidebar. It has nine tabs. Settings that belong to the 
 | [Network](#network) | Idle connections, speed units, adapter speeds |
 | [Notifications](#notifications) | Desktop notifications |
 | [Service](#service) | Service status, logging detail, the local API |
-| [OS](#os) | Start at sign-in, tray icon, what a click opens, reset preferences |
+| [OS](#os) | Start at sign-in, running as administrator, tray icon, what a click opens, reset preferences |
 | [Updates](#updates) | Update checks and installs |
 
 ## Appearance
@@ -87,9 +87,10 @@ Turning the local API on or off, changing its port and creating a token need adm
 ![Settings, OS tab](images/settings-os.png)
 
 - **Startup**: "Start Arcane Uplink when I sign in"
+- **Administrator rights** (Windows, administrators only): "Always run as administrator". Off by default. When it is on, Arcane Uplink asks Windows for administrator rights (a UAC prompt) each time it starts, so changes that need them work without the "Run as administrator" step. It takes effect the next time the app starts. If you decline the prompt, the app starts without administrator rights and says so. The panel shows "Running as administrator" while it has them. Standard users and Linux do not see this panel. See [Privacy and permissions](privacy-and-permissions.md#running-the-app-as-administrator-windows) before turning it on
 - **Tray icon**: "I can see the tray icon" and "Closing the window keeps Arcane Uplink running in the tray". See [Tray icon](tray.md)
 - **When I click the tray icon or a notification, open**: Events, Overview, Alerts or "Last page I viewed"
-- **Reset preferences**: resets your theme, window and display options, home location and tray choice to their defaults. A dialog titled "Reset saved preferences?" asks you to confirm. A backup copy of your current preferences is saved next to the preferences file first and its location is shown after the reset. Your alerts, history and service settings are not affected
+- **Reset preferences**: resets your theme, window and display options, home location and tray choice to their defaults. A dialog titled "Reset saved preferences?" asks you to confirm. A backup copy of your current preferences is saved next to the preferences file first and its location is shown after the reset. It also turns off "Always run as administrator". Your alerts, history and service settings are not affected
 
 ## Updates
 

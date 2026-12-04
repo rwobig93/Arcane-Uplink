@@ -8,6 +8,7 @@ use uplink_host::startup::{effective_close_to_tray, should_show_main_window_at_s
 
 use super::ctx::AppCtx;
 use crate::features::Route;
+use crate::platform::elevation::Elevation;
 
 /// Argument the autostart entry launches the app with; such a launch stays in the tray.
 pub const AUTOSTART_ARG: &str = "--autostart";
@@ -77,6 +78,16 @@ impl LaunchArgs {
         }
     }
 
+    /// This launch repeated as an elevated relaunch that takes over from the process
+    /// `replace_pid`, keeping its route and autostart.
+    pub fn handing_over(self, replace_pid: u32) -> Self {
+        Self {
+            replace_pid: Some(replace_pid),
+            no_elevate: true,
+            ..self
+        }
+    }
+
     /// The command line that parses back to these arguments.
     pub fn to_args(&self) -> Vec<String> {
         let mut args = Vec::new();
@@ -143,6 +154,119 @@ pub fn route_from_name(name: &str) -> Option<Route> {
 /// launch told not to elevate.
 pub fn can_request_elevation(can_relaunch: bool, elevated: bool, args: LaunchArgs) -> bool {
     can_relaunch && !elevated && !args.no_elevate
+}
+
+/// Whether this launch relaunches itself elevated as it starts: the "always run as administrator"
+/// setting is on, the user is an administrator who can consent as themselves, and
+/// [`can_request_elevation`] holds. A standard user is never prompted: a setting left on from
+/// before would otherwise ask for another account's credentials on every start.
+pub fn elevate_at_start(
+    run_elevated: bool,
+    admin: AdminAccess,
+    can_request_elevation: bool,
+) -> bool {
+    run_elevated && admin == AdminAccess::Administrator && can_request_elevation
+}
+
+/// What running Arcane Uplink as administrator means for the signed-in user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminAccess {
+    /// Not Windows: the agent asks for administrator rights per action through polkit instead.
+    Unsupported,
+    /// A standard user: elevating would run the app as a different account, with its own
+    /// preferences and single-instance guard.
+    Standard,
+    /// An administrator running unelevated; elevating shows a UAC consent prompt.
+    Administrator,
+    /// This process already has administrator rights.
+    Elevated,
+}
+
+impl AdminAccess {
+    pub fn current() -> Self {
+        #[cfg(windows)]
+        {
+            Self::classify(
+                true,
+                Elevation::is_elevated() || token::administrators_enabled(),
+                token::is_limited_admin(),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            Self::classify(false, Elevation::is_elevated(), false)
+        }
+    }
+
+    /// `admin_rights`: the token is elevated or has the Administrators group enabled.
+    /// `limited_admin`: the token is the filtered half of an administrator's UAC split token.
+    pub fn classify(windows: bool, admin_rights: bool, limited_admin: bool) -> Self {
+        match (windows, admin_rights, limited_admin) {
+            (false, _, _) => Self::Unsupported,
+            (true, true, _) => Self::Elevated,
+            (true, false, true) => Self::Administrator,
+            (true, false, false) => Self::Standard,
+        }
+    }
+
+    /// Whether Settings offers "Always run as administrator".
+    pub fn offers_run_elevated(self) -> bool {
+        matches!(self, Self::Administrator | Self::Elevated)
+    }
+}
+
+#[cfg(windows)]
+mod token {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, TokenElevationType,
+        TokenElevationTypeLimited, WinBuiltinAdministratorsSid, PSID, SECURITY_MAX_SID_SIZE,
+        TOKEN_ELEVATION_TYPE, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// Whether the Administrators group is enabled in this thread's effective token; it is
+    /// deny-only in the filtered token of a UAC split administrator.
+    pub fn administrators_enabled() -> bool {
+        let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut size = SECURITY_MAX_SID_SIZE;
+        let mut member = BOOL(0);
+        // SAFETY: `sid` holds `size` writable bytes; a `None` token checks the caller's own.
+        let checked = unsafe {
+            CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                None,
+                Some(PSID(sid.as_mut_ptr().cast())),
+                &mut size,
+            )
+            .and_then(|()| CheckTokenMembership(None, PSID(sid.as_mut_ptr().cast()), &mut member))
+        };
+        checked.is_ok() && member.as_bool()
+    }
+
+    /// Whether the process token is the limited token of an administrator under UAC.
+    pub fn is_limited_admin() -> bool {
+        let mut token = HANDLE::default();
+        // SAFETY: `token` is a valid out pointer; the handle is closed below.
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let mut kind = TOKEN_ELEVATION_TYPE::default();
+            let mut returned = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevationType,
+                Some((&mut kind as *mut TOKEN_ELEVATION_TYPE).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+                &mut returned,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            ok && kind == TokenElevationTypeLimited
+        }
+    }
 }
 
 /// Owned state for the lifecycle hooks.
@@ -333,6 +457,74 @@ mod tests {
         assert!(!can_request_elevation(false, true, normal));
         let no_elevate = LaunchArgs::handover(None, 7);
         assert!(!can_request_elevation(true, false, no_elevate));
+    }
+
+    #[test]
+    fn the_run_elevated_setting_relaunches_only_an_unelevated_launch_allowed_to_elevate() {
+        let admin = AdminAccess::Administrator;
+        let at_start = |on, elevated, args| {
+            elevate_at_start(on, admin, can_request_elevation(true, elevated, args))
+        };
+        let normal = LaunchArgs::default();
+        assert!(at_start(true, false, normal));
+        assert!(!at_start(false, false, normal), "setting off");
+        assert!(!at_start(true, true, normal), "already elevated");
+        assert!(
+            !at_start(true, false, LaunchArgs::handover(None, 7)),
+            "--no-elevate"
+        );
+        assert!(
+            !elevate_at_start(
+                true,
+                AdminAccess::Unsupported,
+                can_request_elevation(false, false, normal)
+            ),
+            "off Windows"
+        );
+        for access in [AdminAccess::Standard, AdminAccess::Elevated] {
+            assert!(!elevate_at_start(true, access, true), "{access:?}");
+        }
+    }
+
+    #[test]
+    fn admin_access_follows_the_platform_and_the_token() {
+        use AdminAccess::*;
+        assert_eq!(AdminAccess::classify(false, true, true), Unsupported);
+        assert_eq!(AdminAccess::classify(false, false, false), Unsupported);
+        assert_eq!(AdminAccess::classify(true, true, false), Elevated);
+        assert_eq!(AdminAccess::classify(true, true, true), Elevated);
+        assert_eq!(AdminAccess::classify(true, false, true), Administrator);
+        assert_eq!(AdminAccess::classify(true, false, false), Standard);
+        let offered: Vec<_> = [Unsupported, Standard, Administrator, Elevated]
+            .into_iter()
+            .filter(|a| a.offers_run_elevated())
+            .collect();
+        assert_eq!(offered, [Administrator, Elevated]);
+        #[cfg(not(windows))]
+        assert_eq!(AdminAccess::current(), Unsupported);
+    }
+
+    #[test]
+    fn a_start_up_handover_keeps_the_launch_route_and_autostart() {
+        let launch = LaunchArgs {
+            autostart: true,
+            route: Some(Route::Alerts),
+            ..LaunchArgs::default()
+        };
+        let handover = launch.handing_over(99);
+        assert_eq!(
+            handover,
+            LaunchArgs {
+                replace_pid: Some(99),
+                no_elevate: true,
+                ..launch
+            }
+        );
+        assert_eq!(LaunchArgs::parse(handover.to_args()), handover);
+        assert_eq!(
+            LaunchArgs::default().handing_over(5),
+            LaunchArgs::handover(None, 5)
+        );
     }
 
     #[test]

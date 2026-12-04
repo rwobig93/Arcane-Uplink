@@ -19,7 +19,7 @@ use super::degraded::{self, GuidanceBlocks, GuidanceMessage, Platform};
 use super::features::Features;
 use super::popup::{PopupEnv, PopupHost, PopupMessage};
 use super::sidebar::{self, SidebarState};
-use super::startup::{self, CloseDecision, LaunchArgs};
+use super::startup::{self, AdminAccess, CloseDecision, LaunchArgs};
 use super::theming::ThemeSource;
 use crate::config::{ConfigChanged, ConfigHandle};
 use crate::effects::{EffectsHost, EffectsInputs, EffectsMessage};
@@ -154,6 +154,16 @@ pub struct App {
     guidance: GuidanceBlocks,
     relaunch: Relaunch,
     elevating: Elevating,
+    held_start: HeldStart,
+}
+
+/// Start-up work held back while a relaunch as administrator at start hands over, so the
+/// instance it replaces never shows a window, a tray icon or widgets; released if the handover
+/// is abandoned.
+#[derive(Default)]
+struct HeldStart {
+    main_opened: bool,
+    widgets: Option<Task<Message>>,
 }
 
 /// Longest the exit waits for runtime worker threads to wind down.
@@ -288,7 +298,7 @@ impl App {
         let restored = widgets
             .sync(&mut ctx, &mut windows)
             .map(Message::WidgetWindow);
-        let app = Self {
+        let mut app = Self {
             ctx,
             features,
             sidebar,
@@ -305,10 +315,23 @@ impl App {
             guidance: GuidanceBlocks::for_platform(Platform::current()),
             relaunch: Elevation::relaunch_elevated,
             elevating: Elevating::Idle,
+            held_start: HeldStart::default(),
+        };
+        // Unit tests share a detached `ui.json` and must never reach a real UAC prompt.
+        let elevating = if cfg!(test) {
+            Task::none()
+        } else {
+            app.elevate_at_start(AdminAccess::current())
+        };
+        let restored = if app.elevating == Elevating::Idle {
+            restored
+        } else {
+            app.held_start.widgets = Some(restored);
+            Task::none()
         };
         (
             app,
-            Task::batch([open.map(Message::WindowOpened), hooks, restored]),
+            Task::batch([open.map(Message::WindowOpened), hooks, restored, elevating]),
         )
     }
 
@@ -493,8 +516,33 @@ impl App {
         if !self.ctx.can_request_elevation || self.elevating != Elevating::Idle {
             return Task::none();
         }
-        let args = LaunchArgs::handover(Some(self.ctx.route), std::process::id()).to_args();
-        match (self.relaunch)(&args) {
+        self.relaunch_elevated(LaunchArgs::handover(
+            Some(self.ctx.route),
+            std::process::id(),
+        ))
+    }
+
+    /// Relaunches elevated at start when the "always run as administrator" setting asks for it.
+    /// Runs once the single-instance guard is held, so a launch that only forwards to a running
+    /// instance never prompts; a cancelled prompt leaves this launch running unelevated.
+    fn elevate_at_start(&mut self, admin: AdminAccess) -> Task<Message> {
+        let wanted = startup::elevate_at_start(
+            self.ctx.ui.run_elevated,
+            admin,
+            self.ctx.can_request_elevation,
+        );
+        if !wanted || self.elevating != Elevating::Idle {
+            return Task::none();
+        }
+        HostLog::record(format_args!(
+            "elevation: always run as administrator is on, relaunching"
+        ));
+        let launch = self.ctx.startup.args();
+        self.relaunch_elevated(launch.handing_over(std::process::id()))
+    }
+
+    fn relaunch_elevated(&mut self, args: LaunchArgs) -> Task<Message> {
+        match (self.relaunch)(&args.to_args()) {
             Ok(child) => {
                 HostLog::record(format_args!(
                     "elevation: relaunched as administrator (pid {:?})",
@@ -530,9 +578,19 @@ impl App {
                     ToastOptions::error("The administrator instance did not take over")
                         .title("Could not run as administrator"),
                 );
-                Task::none()
+                self.release_held_start()
             }
         }
+    }
+
+    fn release_held_start(&mut self) -> Task<Message> {
+        let held = std::mem::take(&mut self.held_start);
+        let main = if held.main_opened {
+            self.on_window_opened(self.main)
+        } else {
+            Task::none()
+        };
+        Task::batch([main, held.widgets.unwrap_or_else(Task::none)])
     }
 
     /// Applies what features queued on the context during the update.
@@ -650,6 +708,10 @@ impl App {
 
     fn on_window_opened(&mut self, id: window::Id) -> Task<Message> {
         if id != self.main {
+            return Task::none();
+        }
+        if self.elevating != Elevating::Idle {
+            self.held_start.main_opened = true;
             return Task::none();
         }
         // The plan depends on whether a tray exists, so it has to be attempted first.
@@ -1070,6 +1132,74 @@ mod tests {
             app.ctx.can_request_elevation = false;
             let _ = app.update(Message::Elevate);
             assert_eq!(app.elevating, Elevating::Idle);
+        }
+
+        fn running_elevated(runtime: &tokio::runtime::Runtime, relaunch: Relaunch) -> App {
+            let mut app = elevatable(runtime, relaunch);
+            app.ctx.ui.run_elevated = true;
+            app
+        }
+
+        #[test]
+        fn the_setting_relaunches_at_start_with_the_launch_args_and_holds_the_window() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = running_elevated(&runtime, relaunch_ok);
+            let _ = app.elevate_at_start(AdminAccess::Administrator);
+            assert_eq!(app.elevating, Elevating::HandingOver);
+            assert_eq!(
+                relaunched(),
+                vec![app
+                    .ctx
+                    .startup
+                    .args()
+                    .handing_over(std::process::id())
+                    .to_args()]
+            );
+
+            let _ = app.update(Message::WindowOpened(app.main));
+            assert!(app.held_start.main_opened);
+            assert!(!app.ctx.main_visible);
+
+            let _ = app.update(Message::Handover(single_instance::Handover::Done));
+            assert_eq!(app.elevating, Elevating::Exiting);
+        }
+
+        #[test]
+        fn an_abandoned_start_up_handover_releases_what_it_held() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = running_elevated(&runtime, relaunch_ok);
+            let _ = app.elevate_at_start(AdminAccess::Administrator);
+            app.held_start.widgets = Some(Task::none());
+            let _ = app.update(Message::Handover(single_instance::Handover::Abandoned));
+            assert_eq!(app.elevating, Elevating::Idle);
+            assert!(app.held_start.widgets.is_none());
+            assert!(!app.held_start.main_opened);
+            assert_eq!(toasts_of(&app, ToastKind::Error).len(), 1);
+        }
+
+        #[test]
+        fn a_cancelled_start_up_prompt_continues_unelevated_with_an_info_toast() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = running_elevated(&runtime, relaunch_cancelled);
+            let _ = app.elevate_at_start(AdminAccess::Administrator);
+            assert_eq!(app.elevating, Elevating::Idle);
+            assert!(!app.held_start.main_opened);
+            assert_eq!(toasts_of(&app, ToastKind::Info).len(), 1);
+            assert!(toasts_of(&app, ToastKind::Error).is_empty());
+        }
+
+        #[test]
+        fn nothing_relaunches_at_start_when_the_setting_is_off_or_elevation_is_unavailable() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut off = elevatable(&runtime, relaunch_forbidden);
+            off.ctx.ui.run_elevated = false;
+            let _ = off.elevate_at_start(AdminAccess::Administrator);
+            assert_eq!(off.elevating, Elevating::Idle);
+
+            let mut unavailable = running_elevated(&runtime, relaunch_forbidden);
+            unavailable.ctx.can_request_elevation = false;
+            let _ = unavailable.elevate_at_start(AdminAccess::Administrator);
+            assert_eq!(unavailable.elevating, Elevating::Idle);
         }
     }
 }

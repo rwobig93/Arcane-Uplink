@@ -210,6 +210,22 @@ mod tests {
     }
 
     #[test]
+    fn run_elevated_defaults_off_for_an_older_file_and_round_trips_on() {
+        let dir = scratch("run-elevated");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"version":1,"theme_id":"x","renderer":"gpu"}"#).unwrap();
+        let store = ConfigStore::new(path);
+        assert!(!UiConfig::default().run_elevated);
+        assert!(!store.load().run_elevated);
+        let on = UiConfig {
+            run_elevated: true,
+            ..UiConfig::default()
+        };
+        store.save(&on).unwrap();
+        assert!(store.load().run_elevated);
+    }
+
+    #[test]
     fn background_speed_defaults_and_round_trips_each_level() {
         let dir = scratch("background-speed");
         let path = dir.join(FILE_NAME);

@@ -1,5 +1,5 @@
-//! OS tab: launch at login, close to tray, the tray and notification click
-//! target, and resetting saved preferences.
+//! OS tab: launch at login, running as administrator, close to tray, the tray and notification
+//! click target, and resetting saved preferences.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +14,7 @@ use crate::kit::modal::Modal;
 use crate::kit::toast::ToastOptions;
 use crate::platform::autostart::Autostart;
 use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::startup::AdminAccess;
 use crate::theme::ButtonKind;
 
 const AUTOSTART_FAILED: &str = "Could not change launch at sign-in";
@@ -21,6 +22,7 @@ const AUTOSTART_FAILED: &str = "Could not change launch at sign-in";
 #[derive(Debug, Clone)]
 pub enum Message {
     Autostart(bool),
+    RunElevated(bool),
     TrayVisibleConfirmed(bool),
     CloseToTray(bool),
     ClickTarget(ClickTarget),
@@ -47,6 +49,7 @@ impl LoginItem for Autostart {
 
 pub struct State {
     login: Result<Box<dyn LoginItem>, String>,
+    admin: AdminAccess,
     autostart: Option<bool>,
     autostart_error: Option<String>,
     tray_created: bool,
@@ -71,12 +74,17 @@ impl State {
         let login = Autostart::new()
             .map(|a| Box::new(a) as Box<dyn LoginItem>)
             .map_err(|e| e.to_string());
-        Self::with_login(login, ctx)
+        Self::with_login(login, AdminAccess::current(), ctx)
     }
 
-    fn with_login(login: Result<Box<dyn LoginItem>, String>, ctx: &AppCtx) -> Self {
+    fn with_login(
+        login: Result<Box<dyn LoginItem>, String>,
+        admin: AdminAccess,
+        ctx: &AppCtx,
+    ) -> Self {
         let mut state = Self {
             login,
+            admin,
             autostart: None,
             autostart_error: None,
             tray_created: false,
@@ -122,6 +130,11 @@ impl State {
                     }
                 }
             }
+            Message::RunElevated(enabled) => {
+                if self.offers_run_elevated() {
+                    ctx.update_config(|c| c.run_elevated = enabled);
+                }
+            }
             Message::TrayVisibleConfirmed(confirmed) => {
                 ctx.update_config(|c| c.tray_visible_confirmed = confirmed);
                 // Without a confirmed icon, closing to the tray could strand the window.
@@ -145,6 +158,11 @@ impl State {
                 self.clear_result = Some(self.clear_preferences(ctx));
             }
         }
+    }
+
+    /// Whether the page shows "Always run as administrator".
+    pub fn offers_run_elevated(&self) -> bool {
+        self.admin.offers_run_elevated()
     }
 
     fn set_close_to_tray(&mut self, enabled: bool, ctx: &AppCtx) {
@@ -223,14 +241,19 @@ impl State {
             None => {}
         }
 
+        let mut panels = column![panel("Startup", login, p)].spacing(16);
+        if self.offers_run_elevated() {
+            panels = panels.push(panel("Administrator rights", self.admin_body(ctx, p), p));
+        }
         let page = scroll_page(
-            column![
-                panel("Startup", login, p),
-                panel("Tray icon", self.tray_body(ctx, p), p),
-                panel("When I click the tray icon or a notification", click, p),
-                panel("Reset preferences", clear, p),
-            ]
-            .spacing(16),
+            panels
+                .push(panel("Tray icon", self.tray_body(ctx, p), p))
+                .push(panel(
+                    "When I click the tray icon or a notification",
+                    click,
+                    p,
+                ))
+                .push(panel("Reset preferences", clear, p)),
             p,
         );
 
@@ -267,6 +290,43 @@ impl State {
         .title("Reset saved preferences?")
         .footer(footer)
         .view(p)
+    }
+
+    fn admin_body<'a>(&'a self, ctx: &ViewCtx, p: crate::theme::Palette) -> Element<'a, Message> {
+        let on = ctx.config.run_elevated;
+        let mut body = column![
+            switch(
+                "Always run as administrator",
+                on,
+                Some(Message::RunElevated),
+                p,
+            ),
+            hint(
+                "Arcane Uplink asks Windows for administrator rights each time it starts, so \
+                 changes that need them work without a \"Run as administrator\" prompt. \
+                 Everything the app does, such as file dialogs and exports, then also runs as \
+                 administrator.",
+                p,
+            ),
+        ]
+        .spacing(10);
+        let running = self.admin == AdminAccess::Elevated;
+        if running {
+            body = body.push(
+                Badge::new("Running as administrator")
+                    .tone(Tone::Info)
+                    .view(p),
+            );
+        }
+        if running != on {
+            let note = if on {
+                "Restart Arcane Uplink to run it as administrator."
+            } else {
+                "Arcane Uplink keeps administrator rights until it restarts."
+            };
+            body = body.push(hint(note, p));
+        }
+        body.align_x(Alignment::Start).into()
     }
 
     fn tray_body<'a>(&'a self, ctx: &ViewCtx, p: crate::theme::Palette) -> Element<'a, Message> {
@@ -367,12 +427,45 @@ mod tests {
     }
 
     fn state(ctx: &AppCtx, fail: bool) -> (State, Rc<Cell<bool>>) {
+        state_as(ctx, fail, AdminAccess::Administrator)
+    }
+
+    fn state_as(ctx: &AppCtx, fail: bool, admin: AdminAccess) -> (State, Rc<Cell<bool>>) {
         let flag = Rc::new(Cell::new(false));
         let login = FakeLogin {
             enabled: flag.clone(),
             fail,
         };
-        (State::with_login(Ok(Box::new(login)), ctx), flag)
+        (State::with_login(Ok(Box::new(login)), admin, ctx), flag)
+    }
+
+    #[test]
+    fn run_elevated_is_offered_only_to_a_windows_administrator() {
+        let (_rt, ctx) = ctx();
+        for (admin, offered) in [
+            (AdminAccess::Unsupported, false),
+            (AdminAccess::Standard, false),
+            (AdminAccess::Administrator, true),
+            (AdminAccess::Elevated, true),
+        ] {
+            let (state, _) = state_as(&ctx, false, admin);
+            assert_eq!(state.offers_run_elevated(), offered, "{admin:?}");
+        }
+    }
+
+    #[test]
+    fn run_elevated_writes_its_field_only_where_offered() {
+        let (_rt, mut ctx) = ctx();
+        for admin in [AdminAccess::Unsupported, AdminAccess::Standard] {
+            let (mut hidden, _) = state_as(&ctx, false, admin);
+            hidden.update(Message::RunElevated(true), &mut ctx);
+            assert!(!ctx.ui.run_elevated, "{admin:?}");
+        }
+        let (mut state, _) = state(&ctx, false);
+        state.update(Message::RunElevated(true), &mut ctx);
+        assert!(ctx.ui.run_elevated);
+        state.update(Message::RunElevated(false), &mut ctx);
+        assert!(!ctx.ui.run_elevated);
     }
 
     #[test]
