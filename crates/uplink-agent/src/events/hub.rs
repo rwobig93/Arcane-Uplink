@@ -834,6 +834,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stale_alert_fired_setting_creates_no_builtin_rule() {
+        #[derive(serde::Serialize)]
+        struct Stored {
+            schema_version: u32,
+            kinds: std::collections::BTreeMap<EventKind, KindSetting>,
+        }
+        let fixture = Fixture::open().await;
+        let stale = Stored {
+            schema_version: uplink_proto::events::EVENT_SETTINGS_SCHEMA,
+            kinds: [(
+                EventKind::Other("alert_fired".into()),
+                KindSetting::new(true, Criticality::Alert),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        fixture
+            .settings
+            .save_typed(&settings_key(PILLAR, SETTINGS_NAME), &stale)
+            .await
+            .expect("save stale");
+
+        let hub = Fixture::hub(&fixture.temp, &fixture.settings, &fixture.alerts).await;
+
+        assert!(!hub
+            .settings()
+            .kinds
+            .contains_key(&EventKind::Other("alert_fired".into())));
+        assert!(fixture.alerts.raised().is_empty());
+    }
+
+    #[tokio::test]
     async fn records_round_trip_through_the_store() {
         let fixture = Fixture::open().await;
         let draft = draft(EventKind::Other("from_the_future".into()))
