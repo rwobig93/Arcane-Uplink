@@ -731,7 +731,7 @@ impl Pump {
         );
         let settings = read(&self.inner.settings).clone();
         self.detector
-            .set_watch_threshold(self.inner.throughput_watch.current());
+            .set_watch_thresholds(self.inner.throughput_watch.thresholds());
         let activity = self.detector.detect(&view, &settings);
         write(&self.inner.state).live = view;
         for event in activity {

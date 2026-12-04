@@ -13,7 +13,7 @@ use uplink_proto::query::UnixMs;
 
 use super::super::common::{FirstSeenTracker, FlowCounters, FlowKey, LiveFlow};
 use super::hosts::HostResolver;
-use crate::network::throughput_watch::{is_above, WATCH_INDEX};
+use crate::network::throughput_watch::{is_above, is_watch_slot, watch_slot, MAX_WATCH_THRESHOLDS};
 
 /// Windows shorter than this are too noisy to turn into a rate: the first
 /// flush drains the startup buffer and timer jitter can shrink a tick.
@@ -161,7 +161,7 @@ pub struct ActivityDetector {
     first_seen: FirstSeenTracker<String>,
     /// `(app id, threshold index)` currently above, with the app reference.
     above: HashMap<(String, usize), AppRef>,
-    watch: Option<BandwidthThreshold>,
+    watch: Vec<BandwidthThreshold>,
 }
 
 impl ActivityDetector {
@@ -170,15 +170,22 @@ impl ActivityDetector {
         Self {
             first_seen: FirstSeenTracker::new(known),
             above: HashMap::new(),
-            watch: None,
+            watch: Vec::new(),
         }
     }
 
-    /// Replaces the runtime-only throughput watch threshold. A changed
-    /// threshold restarts its state; removing it emits nothing.
+    /// Replaces the runtime-only throughput watch threshold.
     pub fn set_watch_threshold(&mut self, watch: Option<BandwidthThreshold>) {
+        self.set_watch_thresholds(watch.into_iter().collect());
+    }
+
+    /// Replaces the runtime-only throughput watch thresholds (combined,
+    /// inbound and outbound, each with its own hysteresis). A changed set
+    /// restarts its state; removing it emits nothing.
+    pub fn set_watch_thresholds(&mut self, mut watch: Vec<BandwidthThreshold>) {
+        watch.truncate(MAX_WATCH_THRESHOLDS);
         if watch != self.watch {
-            self.above.retain(|(_, index), _| *index != WATCH_INDEX);
+            self.above.retain(|(_, index), _| !is_watch_slot(*index));
             self.watch = watch;
         }
     }
@@ -205,11 +212,12 @@ impl ActivityDetector {
             return events;
         }
         let mut still_above = HashSet::new();
-        let thresholds = settings
-            .bandwidth_thresholds
-            .iter()
-            .enumerate()
-            .chain(self.watch.as_ref().map(|watch| (WATCH_INDEX, watch)));
+        let thresholds = settings.bandwidth_thresholds.iter().enumerate().chain(
+            self.watch
+                .iter()
+                .enumerate()
+                .map(|(n, watch)| (watch_slot(n), watch)),
+        );
         for (index, threshold) in thresholds {
             for app in &view.apps {
                 if is_pseudo_process(&app.app) {
@@ -257,8 +265,8 @@ impl ActivityDetector {
             .collect();
         for key in idle {
             if let Some(app) = self.above.remove(&key) {
-                let threshold = if key.1 == WATCH_INDEX {
-                    self.watch.as_ref()
+                let threshold = if is_watch_slot(key.1) {
+                    self.watch.get(usize::MAX - key.1)
                 } else {
                     settings.bandwidth_thresholds.get(key.1)
                 };
@@ -576,6 +584,82 @@ mod tests {
             vec![(false, ThresholdSource::EventWatch)]
         );
         assert_eq!(crossings(&mut detector, Some(1_500), 3).len(), 1);
+    }
+
+    fn directional(direction: Direction, bps: u64) -> BandwidthThreshold {
+        BandwidthThreshold {
+            direction,
+            ..watch(bps)
+        }
+    }
+
+    /// Directions of every crossing in a one-second window where app 1
+    /// sent `sent` and received `recv` bytes.
+    fn directions(
+        detector: &mut ActivityDetector,
+        sent: u64,
+        recv: u64,
+        ts: i64,
+    ) -> Vec<(Direction, bool)> {
+        let (key, mut counters) = flow(1, 0);
+        counters.bytes_sent = sent;
+        counters.bytes_recv = recv;
+        let view = LiveViewBuilder.build(
+            &[(key, counters)],
+            app_for,
+            &HostResolver::default(),
+            &capabilities(),
+            1_000,
+            ts,
+        );
+        detector
+            .detect(&view, &NetworkSettings::default())
+            .into_iter()
+            .filter_map(|event| match event {
+                ActivityEvent::BandwidthThresholdCrossed {
+                    direction, above, ..
+                } => Some((direction, above)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn three_directions() -> ActivityDetector {
+        let mut detector = ActivityDetector::new([]);
+        detector.set_watch_thresholds(vec![
+            directional(Direction::Unknown, 10_000),
+            directional(Direction::Inbound, 1_000),
+            directional(Direction::Outbound, 1_000),
+        ]);
+        detector
+    }
+
+    #[test]
+    fn only_the_exceeded_direction_fires() {
+        let mut detector = three_directions();
+        assert_eq!(
+            directions(&mut detector, 0, 1_500, 1),
+            vec![(Direction::Inbound, true)]
+        );
+        assert!(directions(&mut detector, 0, 1_500, 2).is_empty());
+    }
+
+    #[test]
+    fn each_direction_keeps_its_own_hysteresis() {
+        let mut detector = three_directions();
+        let first = directions(&mut detector, 1_500, 1_500, 1);
+        assert_eq!(first.len(), 2);
+        assert!(first.contains(&(Direction::Inbound, true)));
+        assert!(first.contains(&(Direction::Outbound, true)));
+        // Outbound drops below 90 percent while inbound holds in its band.
+        assert_eq!(
+            directions(&mut detector, 800, 950, 2),
+            vec![(Direction::Outbound, false)]
+        );
+        assert_eq!(
+            directions(&mut detector, 800, 800, 3),
+            vec![(Direction::Inbound, false)]
+        );
     }
 
     #[test]

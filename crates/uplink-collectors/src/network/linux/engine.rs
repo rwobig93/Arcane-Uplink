@@ -23,7 +23,7 @@ use super::identity::ResolvedApp;
 use crate::network::common::{
     DnsCache, DnsObservation, FirstSeenTracker, FlowAggregator, FlowCounters, FlowEvent,
 };
-use crate::network::throughput_watch::{is_above, WATCH_INDEX};
+use crate::network::throughput_watch::{is_above, is_watch_slot, watch_slot, MAX_WATCH_THRESHOLDS};
 
 /// Process attributions unused for this long are forgotten.
 const APP_IDLE_MS: i64 = 10 * 60_000;
@@ -51,7 +51,7 @@ pub struct NetworkEngine {
     capabilities: NetworkCapabilities,
     settings: NetworkSettings,
     thresholds: HashMap<(usize, String), (bool, AppRef)>,
-    watch: Option<BandwidthThreshold>,
+    watch: Vec<BandwidthThreshold>,
 }
 
 impl NetworkEngine {
@@ -70,7 +70,7 @@ impl NetworkEngine {
             capabilities,
             settings,
             thresholds: HashMap::new(),
-            watch: None,
+            watch: Vec::new(),
         }
     }
 
@@ -78,12 +78,19 @@ impl NetworkEngine {
         &self.settings
     }
 
-    /// Replaces the runtime-only throughput watch threshold. A changed
-    /// threshold restarts its state; removing it emits nothing.
+    /// Replaces the runtime-only throughput watch threshold.
     pub fn set_watch_threshold(&mut self, watch: Option<BandwidthThreshold>) {
+        self.set_watch_thresholds(watch.into_iter().collect());
+    }
+
+    /// Replaces the runtime-only throughput watch thresholds (combined,
+    /// inbound and outbound, each with its own hysteresis). A changed set
+    /// restarts its state; removing it emits nothing.
+    pub fn set_watch_thresholds(&mut self, mut watch: Vec<BandwidthThreshold>) {
+        watch.truncate(MAX_WATCH_THRESHOLDS);
         if watch != self.watch {
             self.thresholds
-                .retain(|(index, _), _| *index != WATCH_INDEX);
+                .retain(|(index, _), _| !is_watch_slot(*index));
             self.watch = watch;
         }
     }
@@ -91,7 +98,7 @@ impl NetworkEngine {
     pub fn set_settings(&mut self, settings: NetworkSettings) {
         if settings.bandwidth_thresholds != self.settings.bandwidth_thresholds {
             self.thresholds
-                .retain(|(index, _), _| *index == WATCH_INDEX);
+                .retain(|(index, _), _| is_watch_slot(*index));
         }
         self.settings = settings;
     }
@@ -249,12 +256,12 @@ impl NetworkEngine {
         if !self.capabilities.byte_counts_available {
             return events;
         }
-        let thresholds = self
-            .settings
-            .bandwidth_thresholds
-            .iter()
-            .enumerate()
-            .chain(self.watch.as_ref().map(|watch| (WATCH_INDEX, watch)));
+        let thresholds = self.settings.bandwidth_thresholds.iter().enumerate().chain(
+            self.watch
+                .iter()
+                .enumerate()
+                .map(|(n, watch)| (watch_slot(n), watch)),
+        );
         for (index, threshold) in thresholds {
             for (app_id, traffic) in apps {
                 if threshold

@@ -10,9 +10,22 @@ use uplink_proto::network::{BandwidthThreshold, ThresholdSource};
 /// below again, so a flapping app does not re-fire.
 const RELEASE_FRACTION: f64 = 0.9;
 
-/// Slot in the engines' threshold tables reserved for the watch threshold;
-/// user thresholds use their list index.
+/// First slot in the engines' threshold tables reserved for watch
+/// thresholds; user thresholds use their list index.
 pub const WATCH_INDEX: usize = usize::MAX;
+
+/// Watch thresholds the engines evaluate: combined, inbound and outbound.
+pub const MAX_WATCH_THRESHOLDS: usize = 3;
+
+/// Table slot of the `n`th watch threshold, each with its own hysteresis.
+pub fn watch_slot(n: usize) -> usize {
+    WATCH_INDEX - n
+}
+
+/// Whether `index` is one of the slots reserved for watch thresholds.
+pub fn is_watch_slot(index: usize) -> bool {
+    index > WATCH_INDEX - MAX_WATCH_THRESHOLDS
+}
 
 /// Shared handle to the current watch thresholds, at most one per enabled
 /// direction (empty = not watching). Clones share one value; the user's
@@ -46,7 +59,7 @@ impl WatchThresholdFeed {
         self.tx.borrow().clone()
     }
 
-    /// The first published threshold, the only one the engines evaluate.
+    /// The first published threshold.
     pub fn current(&self) -> Option<BandwidthThreshold> {
         self.tx.borrow().first().cloned()
     }
