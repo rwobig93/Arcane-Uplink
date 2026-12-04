@@ -3,15 +3,14 @@
 //! The manual form only appears once a locate attempt has failed, directly under the error that
 //! tells the user to enter coordinates manually.
 
-use iced::widget::{column, row, text, text_input};
-use iced::{Alignment, Element, Length, Task};
+use iced::widget::{column, row, text};
+use iced::{Element, Length, Task};
 
-use super::lib::geolocation::{
-    parse_coordinates, resolve_current_location, CoordinateErrors, CoordinateParse,
-};
+use super::lib::geolocation::{parse_pair, resolve_current_location};
 use super::Message;
 use crate::config::{HomeLocation, UiConfig};
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::coordinate_field::{help_modal, CoordinateInput};
 use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
 use crate::shell::ctx::AppCtx;
@@ -21,9 +20,7 @@ use crate::theme::{ButtonKind, Palette};
 pub struct HomeLocationPrompt {
     resolving: bool,
     error: Option<String>,
-    lat_text: String,
-    lon_text: String,
-    field_errors: CoordinateErrors,
+    coordinates: CoordinateInput,
 }
 
 impl HomeLocationPrompt {
@@ -53,26 +50,38 @@ impl HomeLocationPrompt {
         ctx.update_config(|config| config.home_banner_ignored = true);
     }
 
-    pub fn set_lat(&mut self, text: String) {
-        self.lat_text = text;
+    pub fn set_coordinates(&mut self, text: String) {
+        self.coordinates.set_text(text);
     }
 
-    pub fn set_lon(&mut self, text: String) {
-        self.lon_text = text;
+    pub fn open_help(&mut self) {
+        self.coordinates.open_help();
+    }
+
+    pub fn close_help(&mut self) {
+        self.coordinates.close_help();
+    }
+
+    /// Layers the coordinate help dialog over the whole page while it is open.
+    pub fn with_help<'a>(&self, page: Element<'a, Message>, p: Palette) -> Element<'a, Message> {
+        if self.coordinates.help_open {
+            help_modal(page, p, Message::HomeCloseHelp)
+        } else {
+            page
+        }
     }
 
     pub fn submit(&mut self, ctx: &mut AppCtx) {
-        match parse_coordinates(&self.lat_text, &self.lon_text) {
-            CoordinateParse::Ok(location) => {
-                self.field_errors = CoordinateErrors::default();
+        match parse_pair(&self.coordinates.text) {
+            Ok(location) => {
                 self.error = None;
-                // Shows the converted decimal value so a user who typed minutes or a whole
-                // pasted pair can confirm where it landed.
-                self.lat_text = format!("{:.6}", location.lat);
-                self.lon_text = format!("{:.6}", location.lon);
+                // Shows the converted decimal value so a user who typed minutes can confirm
+                // where it landed.
+                self.coordinates
+                    .set_text(format!("{:.6}, {:.6}", location.lat, location.lon));
                 Self::save(location, ctx);
             }
-            CoordinateParse::Invalid(errors) => self.field_errors = errors,
+            Err(message) => self.coordinates.set_error(Some(message)),
         }
     }
 
@@ -120,38 +129,77 @@ impl HomeLocationPrompt {
     }
 
     fn form<'a>(&'a self, p: Palette) -> Element<'a, Message> {
-        let mut form = column![
+        column![
             text("Enter your coordinates by hand. Decimal degrees and degrees-minutes-seconds both work.")
                 .size(12)
                 .color(p.text_secondary),
             row![
-                text_input("Latitude, e.g. 47.6062 or 47°36′22.3″N", &self.lat_text)
-                    .on_input(Message::HomeLat)
-                    .on_submit(Message::HomeSubmit)
-                    .size(13)
-                    .padding([6, 10])
-                    .style(p.text_input()),
-                text_input("Longitude, e.g. -122.3321 or 122°19′55.6″W", &self.lon_text)
-                    .on_input(Message::HomeLon)
-                    .on_submit(Message::HomeSubmit)
-                    .size(13)
-                    .padding([6, 10])
-                    .style(p.text_input()),
+                self.coordinates.view(
+                    p,
+                    Message::HomeCoordinates,
+                    Message::HomeSubmit,
+                    Message::HomeOpenHelp,
+                ),
                 focus_button(p, text("Save").size(13))
                     .padding([6, 12])
                     .style(p.button(ButtonKind::Primary))
                     .on_press(Message::HomeSubmit),
             ]
             .spacing(8)
-            .align_y(Alignment::Center),
+            .align_y(iced::Alignment::Start),
         ]
-        .spacing(6);
-        for error in [&self.field_errors.lat, &self.field_errors.lon]
-            .into_iter()
-            .flatten()
-        {
-            form = form.push(text(error.as_str()).size(12).color(p.danger));
-        }
-        form.into()
+        .spacing(6)
+        .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_state_follows_open_and_close() {
+        let mut prompt = HomeLocationPrompt::default();
+        prompt.open_help();
+        assert!(prompt.coordinates.help_open);
+        prompt.close_help();
+        assert!(!prompt.coordinates.help_open);
+    }
+
+    #[test]
+    fn editing_clears_a_stale_error() {
+        let mut prompt = HomeLocationPrompt::default();
+        prompt.coordinates.set_error(Some("bad".into()));
+        prompt.set_coordinates("1, 2".into());
+        assert!(prompt.coordinates.error.is_none());
+    }
+
+    fn detached() -> (tokio::runtime::Runtime, AppCtx) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        ctx.update_config(|c| *c = UiConfig::default());
+        (runtime, ctx)
+    }
+
+    #[test]
+    fn submitting_a_pair_saves_the_home_location() {
+        let (_rt, mut ctx) = detached();
+        let mut prompt = HomeLocationPrompt::default();
+        prompt.set_coordinates("27.447333927417166, -41.846271370591765".into());
+        prompt.submit(&mut ctx);
+        let location = ctx.ui.home_location.expect("location saved");
+        assert!((location.lat - 27.447333927417166).abs() < 1e-6);
+        assert!((location.lon + 41.846271370591765).abs() < 1e-6);
+        assert!(prompt.coordinates.error.is_none());
+    }
+
+    #[test]
+    fn submitting_invalid_text_saves_nothing_and_shows_the_error() {
+        let (_rt, mut ctx) = detached();
+        let mut prompt = HomeLocationPrompt::default();
+        prompt.set_coordinates("95, x".into());
+        prompt.submit(&mut ctx);
+        assert_eq!(ctx.ui.home_location, None);
+        assert!(prompt.coordinates.error.is_some());
     }
 }

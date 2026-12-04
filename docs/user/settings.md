@@ -52,7 +52,7 @@ Changing these settings needs administrator rights (see [Privacy and permissions
 
 ## Location
 
-Your home location is used to draw connection lines on the Network map. Choose **Use my current location** to ask your operating system (which may use Wi-Fi to find you) or type latitude and longitude, for example 47.6062 and -122.3321, and choose **Save location**. **Clear** removes it. Arcane Uplink does not send your location anywhere.
+Your home location is used to draw connection lines on the Network map. Choose **Use my current location** to ask your operating system (which may use Wi-Fi to find you) or paste both coordinates into the one field, for example 27.447334, -41.846271, and choose **Save location**. Degrees-minutes-seconds also work. **How to get coordinates** shows how to copy them from Google Maps: right-click the spot and click the coordinates at the top of the menu. **Clear** removes it. Arcane Uplink does not send your location anywhere.
 
 ## Network
 

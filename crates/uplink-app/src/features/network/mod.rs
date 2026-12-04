@@ -114,9 +114,10 @@ pub enum Message {
     HomeLocate,
     HomeLocated(Result<HomeLocation, String>),
     HomeIgnore,
-    HomeLat(String),
-    HomeLon(String),
+    HomeCoordinates(String),
     HomeSubmit,
+    HomeOpenHelp,
+    HomeCloseHelp,
     Map(map::Message),
     NewAppsLoaded(Result<FirstSeenHistory, Failure>),
     NewAppsPreset(TimeRangePreset),
@@ -283,12 +284,16 @@ impl State {
                 self.home.ignore(ctx);
                 Task::none()
             }
-            Message::HomeLat(text) => {
-                self.home.set_lat(text);
+            Message::HomeCoordinates(text) => {
+                self.home.set_coordinates(text);
                 Task::none()
             }
-            Message::HomeLon(text) => {
-                self.home.set_lon(text);
+            Message::HomeOpenHelp => {
+                self.home.open_help();
+                Task::none()
+            }
+            Message::HomeCloseHelp => {
+                self.home.close_help();
                 Task::none()
             }
             Message::HomeSubmit => {
@@ -350,7 +355,7 @@ impl State {
     }
 
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
-        view::screen(self, ctx)
+        self.home.with_help(view::screen(self, ctx), ctx.palette)
     }
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
