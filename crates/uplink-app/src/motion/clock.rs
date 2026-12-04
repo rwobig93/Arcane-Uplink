@@ -64,8 +64,9 @@ impl MotionClock {
     }
 }
 
-/// Delivery interval for animation frames on the software renderer, about 60 fps.
-const SOFTWARE_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Delivery interval for animation frames on the software renderer, about 30 fps. Every frame
+/// rebuilds and redraws all windows on the CPU, so a higher rate only burns cores.
+const SOFTWARE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 /// How often frames are delivered on `backend`: `None` follows the display's vsync (wgpu);
 /// tiny-skia is not vsync-limited and would redraw as fast as the CPU allows.
@@ -132,6 +133,29 @@ mod tests {
         assert_eq!(frame_interval(Backend::Wgpu { low_power: true }), None);
         assert_eq!(frame_interval(Backend::Wgpu { low_power: false }), None);
         let capped = frame_interval(Backend::TinySkia).expect("capped");
-        assert!(capped >= Duration::from_millis(16) && capped < Duration::from_millis(20));
+        assert_eq!(capped, Duration::from_millis(33));
+    }
+
+    fn recipe_id(subscription: Subscription<Instant>) -> Vec<u64> {
+        use iced::advanced::subscription::{into_recipes, Hasher};
+        use std::hash::Hasher as _;
+        into_recipes(subscription)
+            .iter()
+            .map(|recipe| {
+                let mut state = Hasher::default();
+                recipe.hash(&mut state);
+                state.finish()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_callers_resolve_to_one_frame_recipe() {
+        for backend in [Backend::TinySkia, Backend::Wgpu { low_power: false }] {
+            let first = recipe_id(frames_for(true, backend));
+            let second = recipe_id(frames_for(true, backend));
+            assert_eq!(first.len(), 1);
+            assert_eq!(first, second);
+        }
     }
 }
