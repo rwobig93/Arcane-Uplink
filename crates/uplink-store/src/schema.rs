@@ -37,6 +37,9 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!(
                 "../migrations/0011_event_criticality_notify.sql"
             )),
+            M::up(include_str!(
+                "../migrations/0012_drop_alert_fired_events.sql"
+            )),
         ])
     })
 }
@@ -738,7 +741,7 @@ mod tests {
             .reader_for_test()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
     }
 
     /// A database at 0008 with an existing event row upgrades to 0009: the old
@@ -874,7 +877,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
 
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('events') ORDER BY cid")
@@ -987,6 +990,50 @@ mod tests {
         };
         assert!(insert(3).is_ok(), "Alert is stored as 3");
         assert!(insert(4).is_err(), "the CHECK refuses levels above Alert");
+    }
+
+    /// Upgrading a 0011 database removes only `alert_fired` rows and never
+    /// hands out a freed id again. Fails if 0012 is removed from [`migrations`].
+    #[test]
+    fn migration_0012_drops_only_alert_fired_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = Connection::open(dir.path().join("store.db")).expect("open");
+        apply_common_pragmas(&conn).expect("pragmas");
+        migrations()
+            .to_version(&mut conn, 11)
+            .expect("apply to 0011");
+        conn.execute_batch(
+            "INSERT INTO events (ts_unix_ms, kind, criticality, title, summary)
+             VALUES (1, 'alert_fired', 3, 'a', 's'),
+                    (2, 'install_added', 1, 'b', 's'),
+                    (3, 'alert_fired', 3, 'c', 's'),
+                    (4, 'device_added', 2, 'd', 's');",
+        )
+        .expect("seed");
+
+        migrations().to_latest(&mut conn).expect("apply 0012");
+
+        let kept: Vec<(i64, String)> = conn
+            .prepare("SELECT id, kind FROM events ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            kept,
+            [
+                (2, "install_added".to_string()),
+                (4, "device_added".to_string())
+            ]
+        );
+
+        conn.execute(
+            "INSERT INTO events (ts_unix_ms, kind, criticality, title, summary) VALUES (5, 'x', 0, 't', 's')",
+            [],
+        )
+        .expect("insert");
+        assert_eq!(conn.last_insert_rowid(), 5);
     }
 
     #[test]
