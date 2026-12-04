@@ -97,6 +97,7 @@ pub struct TierController {
     ceiling: Quality,
     below_since: Option<Instant>,
     above_since: Option<Instant>,
+    off_since: Option<Instant>,
     upgrade_sustain: Duration,
 }
 
@@ -107,6 +108,7 @@ impl TierController {
             ceiling,
             below_since: None,
             above_since: None,
+            off_since: None,
             upgrade_sustain: UPGRADE_SUSTAIN,
         }
     }
@@ -127,13 +129,19 @@ impl TierController {
     /// Feeds one achieved/target ratio (cadence about [`SAMPLE_PERIOD`]) and
     /// returns the possibly changed quality.
     pub fn record_sample(&mut self, ratio: f32, now: Instant) -> Quality {
+        if self.is_off() {
+            return self.quality;
+        }
         if ratio < DOWNGRADE_RATIO {
             self.above_since = None;
             let since = *self.below_since.get_or_insert(now);
-            if self.quality > Quality::Low
-                && now.saturating_duration_since(since) >= DOWNGRADE_SUSTAIN
-            {
-                self.quality = self.quality.lower();
+            if now.saturating_duration_since(since) >= DOWNGRADE_SUSTAIN {
+                if self.quality > Quality::Low {
+                    self.quality = self.quality.lower();
+                } else {
+                    // Even the floor rate overruns: stop drawing scene frames.
+                    self.off_since = Some(now);
+                }
                 self.below_since = None;
                 // Each overrun makes the next recovery attempt wait longer, so a
                 // machine that cannot hold the ceiling does not flap between tiers.
@@ -156,6 +164,28 @@ impl TierController {
             self.above_since = None;
         }
         self.quality
+    }
+
+    /// True while the scene is parked below [`Quality::Low`] because even the
+    /// floor rate overran; scenes show their static frame.
+    pub fn is_off(&self) -> bool {
+        self.off_since.is_some()
+    }
+
+    /// When a parked scene may try again, using the current back-off window.
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.off_since.map(|since| since + self.upgrade_sustain)
+    }
+
+    /// Leaves the parked state once the back-off has elapsed. Returns whether it did.
+    pub fn retry(&mut self, now: Instant) -> bool {
+        if self.retry_at().is_some_and(|at| now >= at) {
+            self.off_since = None;
+            self.below_since = None;
+            self.above_since = None;
+            return true;
+        }
+        false
     }
 
     /// Pins quality and ceiling (user changed the setting), clearing streaks and back-off.
@@ -251,12 +281,31 @@ impl FrameMeter {
         self.last_sample = Some(at);
         let before = self.quality();
         let after = self.controller.record_sample(fps / before.fps() as f32, at);
-        if after != before {
+        if after != before || self.controller.is_off() {
             // Frames counted at the old rate say nothing about the new one.
             self.sampler.reset();
             self.last_sample = None;
         }
         after
+    }
+
+    /// True while scene frames are suspended after an overrun at the floor rate.
+    pub fn is_off(&self) -> bool {
+        self.controller.is_off()
+    }
+
+    /// When suspended frames may resume.
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.controller.retry_at()
+    }
+
+    /// Resumes suspended frames once the back-off has elapsed, with fresh sampling.
+    pub fn retry(&mut self, now: Instant) -> bool {
+        let resumed = self.controller.retry(now);
+        if resumed {
+            self.restart();
+        }
+        resumed
     }
 
     /// Drops collected frames, keeping the current quality (scene paused or restarted).
@@ -343,6 +392,62 @@ mod tests {
         controller.record_sample(0.1, clock.advance(Duration::ZERO));
         let tier = controller.record_sample(0.1, clock.advance(DOWNGRADE_SUSTAIN * 2));
         assert_eq!(tier, Quality::Low);
+    }
+
+    #[test]
+    fn sustained_overrun_at_low_parks_the_scene_and_recovers_after_the_back_off() {
+        let mut controller = TierController::new(Quality::Low, Quality::High);
+        let mut clock = Clock::new();
+        controller.record_sample(LOW, clock.advance(Duration::ZERO));
+        assert!(!controller.is_off());
+        let parked_at = clock.advance(DOWNGRADE_SUSTAIN);
+        controller.record_sample(LOW, parked_at);
+        assert!(controller.is_off());
+        assert_eq!(controller.quality(), Quality::Low);
+        assert_eq!(controller.retry_at(), Some(parked_at + UPGRADE_SUSTAIN * 2));
+
+        // Samples are ignored while parked, and early retries do nothing.
+        controller.record_sample(HIGH, clock.advance(MS));
+        assert!(!controller.retry(clock.advance(UPGRADE_SUSTAIN)));
+        assert!(controller.is_off());
+
+        assert!(controller.retry(parked_at + UPGRADE_SUSTAIN * 2));
+        assert!(!controller.is_off());
+        // A new overrun needs a full window again, then parks for longer.
+        controller.record_sample(LOW, clock.advance(UPGRADE_SUSTAIN * 2));
+        assert!(!controller.is_off());
+        let again = clock.advance(DOWNGRADE_SUSTAIN);
+        controller.record_sample(LOW, again);
+        assert_eq!(controller.retry_at(), Some(again + UPGRADE_SUSTAIN * 4));
+    }
+
+    #[test]
+    fn meter_parks_when_frames_arrive_at_half_the_floor_rate() {
+        let mut meter = FrameMeter::new(Quality::Low);
+        let mut clock = Clock::new();
+        let half_rate = Quality::Low.interval() * 2;
+        for _ in 0..(10 * 5) {
+            meter.record_frame(clock.advance(half_rate));
+            if meter.is_off() {
+                break;
+            }
+        }
+        assert!(meter.is_off());
+        let at = meter.retry_at().unwrap();
+        assert!(!meter.retry(at - MS));
+        assert!(meter.retry(at));
+        assert!(!meter.is_off());
+    }
+
+    #[test]
+    fn reset_clears_the_parked_state() {
+        let mut controller = TierController::new(Quality::Low, Quality::Low);
+        let mut clock = Clock::new();
+        controller.record_sample(LOW, clock.advance(Duration::ZERO));
+        controller.record_sample(LOW, clock.advance(DOWNGRADE_SUSTAIN));
+        assert!(controller.is_off());
+        controller.reset(Quality::Low);
+        assert!(!controller.is_off());
     }
 
     #[test]

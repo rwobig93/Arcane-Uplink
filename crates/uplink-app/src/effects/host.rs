@@ -46,6 +46,8 @@ pub struct EffectsInputs<'a> {
     pub reduced: bool,
     /// The main window is shown (not hidden to tray).
     pub visible: bool,
+    /// The theme palette is mid cross-fade.
+    pub palette_fading: bool,
     pub now: Instant,
 }
 
@@ -56,6 +58,7 @@ impl<'a> EffectsInputs<'a> {
             tier: ctx.ui.effects_tier,
             reduced: ctx.clock.reduced(),
             visible: ctx.main_visible,
+            palette_fading: ctx.theme.is_animating(ctx.clock.now()),
             now: ctx.clock.now(),
         }
     }
@@ -291,6 +294,9 @@ pub struct EffectsHost {
     reduced: bool,
     hidden: bool,
     minimized: bool,
+    palette_fading: bool,
+    /// Palette a static scene keeps while the theme palette fades.
+    held_palette: Cell<Option<Palette>>,
     current: Option<SceneLayer>,
     leaving: Option<SceneLayer>,
     fade: Option<Fade>,
@@ -326,6 +332,8 @@ impl EffectsHost {
             reduced: false,
             hidden: true,
             minimized: false,
+            palette_fading: false,
+            held_palette: Cell::new(None),
             current: None,
             leaving: None,
             fade: None,
@@ -357,6 +365,7 @@ impl EffectsHost {
         }
         self.reduced = inputs.reduced;
         self.hidden = !inputs.visible;
+        self.palette_fading = inputs.palette_fading;
         self.apply_scene(inputs.spec, inputs.now);
         self.settle();
     }
@@ -377,11 +386,30 @@ impl EffectsHost {
     /// True when frames are being scheduled: an animated scene, effects on,
     /// full motion and the main window shown and not minimised.
     pub fn is_running(&self) -> bool {
+        self.may_animate() && !self.meter.borrow().is_off()
+    }
+
+    /// Whether settings and window state allow frames, ignoring a suspension
+    /// caused by overload.
+    fn may_animate(&self) -> bool {
         !self.reduced
             && !self.hidden
             && !self.minimized
             && self.policy != TierPolicy::Off
             && self.layers().any(SceneLayer::animated)
+    }
+
+    /// The palette the scene is drawn with. A static scene keeps the palette it
+    /// had when a cross-fade began, so fade frames do not re-rasterise it.
+    fn scene_palette(&self, live: Palette) -> Palette {
+        if self.palette_fading && !self.is_running() {
+            let held = self.held_palette.get().unwrap_or(live);
+            self.held_palette.set(Some(held));
+            held
+        } else {
+            self.held_palette.set(None);
+            live
+        }
     }
 
     /// Time between scene frames, or `None` when no frames are scheduled.
@@ -449,7 +477,7 @@ impl EffectsHost {
         }
         iced::widget::canvas(SceneCanvas {
             host: self,
-            palette,
+            palette: self.scene_palette(palette),
         })
         .width(Length::Fill)
         .height(Length::Fill)
@@ -518,12 +546,25 @@ impl EffectsHost {
     }
 
     fn on_redraw(&self, state: &mut FrameState, now: Instant) -> Option<Action<EffectsMessage>> {
-        if !self.is_running() {
+        if !self.may_animate() {
             return None;
+        }
+        let parked_until = self.meter.borrow().retry_at();
+        if let Some(retry_at) = parked_until {
+            if now + REDRAW_SLACK < retry_at {
+                return Some(Action::request_redraw_at(retry_at));
+            }
+            self.meter.borrow_mut().retry(now + REDRAW_SLACK);
+            state.next_at = None;
         }
         if state.next_at.is_none_or(|at| now + REDRAW_SLACK >= at) {
             state.frame = Some(now);
             let quality = self.meter.borrow_mut().record_frame(now);
+            let parked_until = self.meter.borrow().retry_at();
+            if let Some(retry_at) = parked_until {
+                // The frame just drawn is the last until the back-off ends.
+                return Some(Action::request_redraw_at(retry_at));
+            }
             state.next_at = Some(next_frame(state.next_at, now, quality.interval()));
         }
         let next = state.next_at?;
@@ -621,6 +662,7 @@ mod tests {
         tier: EffectsTier,
         reduced: bool,
         visible: bool,
+        palette_fading: bool,
         now: Instant,
     }
 
@@ -632,6 +674,7 @@ mod tests {
                 tier: EffectsTier::High,
                 reduced: false,
                 visible: true,
+                palette_fading: false,
                 now: Instant::now(),
             };
             rig.sync();
@@ -644,6 +687,7 @@ mod tests {
                 tier: self.tier,
                 reduced: self.reduced,
                 visible: self.visible,
+                palette_fading: self.palette_fading,
                 now: self.now,
             };
             self.host.sync(&inputs);
@@ -867,6 +911,77 @@ mod tests {
     }
 
     #[test]
+    fn overrunning_at_the_floor_parks_the_scene_then_resumes_after_the_back_off() {
+        let mut rig = Rig::new(DebugScene::ID, Backend::TinySkia);
+        rig.tier = EffectsTier::Low;
+        rig.sync();
+        let mut state = FrameState::default();
+        let interval = Quality::Low.interval();
+        let t0 = rig.now;
+        // Frames at a third of the floor rate.
+        let mut at = t0;
+        let mut parked_at = None;
+        for _ in 0..40 {
+            let _ = rig.host.on_redraw(&mut state, at);
+            if rig.host.meter.borrow().is_off() {
+                parked_at = Some(at);
+                break;
+            }
+            at += interval * 3;
+        }
+        let parked_at = parked_at.expect("sustained overrun parks the scene");
+        assert!(!rig.host.is_running());
+        assert_eq!(rig.host.tick_interval(), None);
+
+        let retry_at = rig.host.meter.borrow().retry_at().unwrap();
+        let frame = state.frame;
+        assert!(rig
+            .host
+            .on_redraw(&mut state, parked_at + Duration::from_secs(1))
+            .is_some());
+        assert_eq!(state.frame, frame, "no scene frame while parked");
+
+        let resumed = retry_at + Duration::from_millis(1);
+        let _ = rig.host.on_redraw(&mut state, resumed);
+        assert!(!rig.host.meter.borrow().is_off());
+        assert_eq!(state.frame, Some(resumed));
+    }
+
+    #[test]
+    fn static_scene_keeps_its_palette_while_the_theme_fades() {
+        let mut rig = Rig::new(NullScene::ID, WGPU);
+        let start = rig.spec.palette;
+        let mut later = start;
+        later.accent = iced::Color::from_rgb(0.9, 0.1, 0.2);
+        assert_ne!(start, later);
+
+        assert_eq!(rig.host.scene_palette(start), start);
+        rig.palette_fading = true;
+        rig.sync();
+        assert_eq!(rig.host.scene_palette(start), start);
+        assert_eq!(
+            rig.host.scene_palette(later),
+            start,
+            "fade frames reuse the held palette"
+        );
+
+        rig.palette_fading = false;
+        rig.sync();
+        assert_eq!(rig.host.scene_palette(later), later);
+    }
+
+    #[test]
+    fn animated_scene_follows_the_palette_while_the_theme_fades() {
+        let mut rig = Rig::new(DebugScene::ID, WGPU);
+        let start = rig.spec.palette;
+        let mut later = start;
+        later.accent = iced::Color::from_rgb(0.9, 0.1, 0.2);
+        rig.palette_fading = true;
+        rig.sync();
+        assert_eq!(rig.host.scene_palette(later), later);
+    }
+
+    #[test]
     fn dev_overrides_parse() {
         let overrides = DevOverrides::parse(Some(" debug "), Some("HIGH"));
         assert_eq!(overrides.scene, Some(SceneId("debug".into())));
@@ -889,6 +1004,7 @@ mod tests {
             tier: EffectsTier::High,
             reduced: false,
             visible: true,
+            palette_fading: false,
             now: Instant::now(),
         });
         assert_eq!(host.scene_id(), Some(&SceneId(DebugScene::ID.into())));
