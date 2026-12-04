@@ -226,9 +226,9 @@ which reads the command's `ConsentClass`:
 
 | Class | Windows callers admitted | Commands |
 |---|---|---|
-| `LocalSetting` | any caller the tier check admitted | rules, quiet hours, acknowledge/snooze, delete channel/target, toast `UpsertChannel`/`TestChannel`, log level, updates `CheckNow`/`Install`/`SetSettings` with auto-update off |
+| `LocalSetting` | any caller the tier check admitted | rules, quiet hours, acknowledge/snooze, delete channel/target, toast `UpsertChannel`/`TestChannel`, log level, updates `CheckNow`/`Install`/`SetSettings` (enabling auto-update included since 2026-12-03) |
 | `Egress` | an interactive token, an elevated administrator or SYSTEM; refused for a non-interactive token (service, network or batch logon) and for an unidentified caller | reachability `UpsertTarget`, `RunNow`; alerts `UpsertChannel` (remote kinds), `SetChannelSecret`, `TestChannel` (remote kinds, and an id with no stored channel) |
-| `Privileged` | an elevated administrator or SYSTEM only | `SetLocalApi`, `RotateLocalApiToken`, updates `SetSettings` enabling auto-update; **the default for any unclassified command** |
+| `Privileged` | an elevated administrator or SYSTEM only | `SetLocalApi`, `RotateLocalApiToken`, `SetStorage`; **the default for any unclassified command** |
 
 The class and the platform rule are defined once, in
 `crates/uplink-collectors/src/reachability/consent.rs` (`ConsentClass::windows_decision`), with
@@ -238,7 +238,8 @@ classification is declarative: `ConsentPolicy::TABLE` in `authz.rs` and `LOCAL_S
 in `consent.rs`, with `ConsentClassified::command_name` an exhaustive match (a new variant is a
 compile error) and an unlisted name falling to `Privileged`, so a new command fails closed at the
 strictest class. `UpsertChannel` and `TestChannel` are refined by channel kind
-(`ConsentPolicy::channel_class`), `SetSettings` by payload (`ConsentPolicy::update_settings_class`).
+(`ConsentPolicy::channel_class`). The `Privileged` rows are pinned by
+`authz::tests::privileged_rows_are_exactly_the_standing_machine_wide_changes`.
 Enforced at every `Configure` boundary: `AlertsService::handle`, `AgentPillarService::handle`,
 `UpdatesService::handle` and `ReachabilityBackend::handle`. A caller with no peer credentials
 (`peer: None`, an in-process backend) is refused for everything but `LocalSetting`.
@@ -275,14 +276,16 @@ agent runs as SYSTEM and acts on behalf of the signed-in user. Of the two scopes
 chose the narrow one - only those commands moved (`Egress` became interactive-admitted), while the
 standing machine-wide changes that had shared the same class (the local REST API listener and its
 token, enabling unattended installs) moved to the new `Privileged` class and keep the elevated
-token they required before. Tests: `authz::tests::windows_egress_is_admitted_for_any_interactive_user`,
+token they required before (enabling unattended installs later became a `LocalSetting` - see
+"Decision: enabling auto-update is a local setting" under In-app updates). Tests:
+`authz::tests::windows_egress_is_admitted_for_any_interactive_user`,
 `windows_privileged_changes_keep_elevation`, `every_configure_command_is_classified`,
 `reachability::consent::tests::*`, `an_interactive_user_may_probe_but_a_non_interactive_token_may_not`
 (`crates/uplink-collectors/tests/reachability_service.rs`),
 `alerts::service::tests::sending_commands_need_an_interactive_caller_and_settings_changes_do_not`,
 `an_interactive_user_manages_remote_channels_and_the_ssrf_policy_still_applies`,
 `test_channel_is_classified_by_the_stored_channel_kind`, and the unchanged
-`tests/local_api_wiring.rs` and `tests/updates_pillar.rs` refusals for an unelevated caller.
+`tests/local_api_wiring.rs` refusals for an unelevated caller.
 
 **Residual risk, accepted by that decision.** Any interactive local user - including a second
 signed-in standard user on a shared or multi-user host, and any code running in such a user's
@@ -640,8 +643,7 @@ wire types `crates/uplink-proto/src/updates.rs`.
 |---|---|---|---|
 | `Read(Status)`, `Read(Settings)`, `Topic::Status` | `Read` | - | status and settings carry no secrets |
 | `Configure(CheckNow)` | `Configure` | none | fetches the compile-time `MANIFEST_URL` with no caller data, the same request the agent makes every 6 h |
-| `Configure(SetSettings)` with `auto_update: false` | `Configure` | none | local setting |
-| `Configure(SetSettings)` with `auto_update: true` | `Configure` | elevated token (`ConsentPolicy::update_settings_class`) | enables unattended SYSTEM installs, a standing machine-wide policy |
+| `Configure(SetSettings)` | `Configure` | none (`ConsentPolicy::TABLE` row `updates/SetSettings`) | local setting, including enabling `auto_update` - see the decision below |
 | `Configure(Install { version })` | `Configure` | none (`ConsentPolicy::TABLE` row `updates/Install`) | see the decision below |
 
 There is no `Act` namespace in `updates` or any other pillar, so the "`Act` tier exposes nothing"
@@ -676,8 +678,7 @@ authorizer. Widget windows cannot reach it: the host refuses every non-`Read` co
 Linux: `Install` is `LocalSetting`, so since 2026-12-02 it needs polkit
 `dev.arcaneuplink.configure-egress` (`allow_active=yes`) rather than `auth_admin` - any socket-group
 member in an active session can trigger it, as an interactive user can on Windows (see F4).
-`SetSettings` enabling `auto_update` is `Privileged` and keeps `dev.arcaneuplink.configure`
-(`auth_admin`).
+Since 2026-12-03 the same holds for `SetSettings`, including enabling `auto_update`.
 
 Residual effects an unelevated Windows user can now cause, all accepted:
 
@@ -686,11 +687,32 @@ Residual effects an unelevated Windows user can now cause, all accepted:
 - repeated downloads (up to 512 MiB each, one at a time) by retrying a failing install, from the
   fixed release host only.
 
-`SetSettings` enabling `auto_update` keeps its elevation. A manual install is attended, one-off and
-pinned; enabling auto-update is a standing machine-wide policy that lets SYSTEM install without
-anyone present, including on a shared or multi-user host, so it is worth one elevation. It is not
-what keeps the install safe - the pinning and signature are - which is why the manual install does
-not need it. Turning auto-update off stays unprompted (the fail-safe direction).
+### Decision: enabling auto-update is a local setting (2026-12-03)
+
+From 2026-09-28 `SetSettings` enabling `auto_update` was `Privileged`: a manual install is
+attended and one-off, while auto-update is a standing machine-wide policy, so it was held to one
+elevation. In practice that made the "Install updates automatically" toggle demand "Run Arcane
+Uplink as administrator" for a setting whose safety never depended on the elevation. On
+2026-12-03 the user chose to make it a `LocalSetting` like `Install`: on Windows any interactive
+user may enable it, and on Linux it moved from `dev.arcaneuplink.configure` (`auth_admin`) to
+`dev.arcaneuplink.configure-egress`. `ConsentPolicy::update_settings_class` was removed; the table
+row `updates/SetSettings` decides every payload.
+
+The unattended path adds no new capability: `AutoUpdateScheduler::tick`
+(`updates/scheduler.rs`) calls the same `UpdatesHub::install` as a manual install, so it only runs
+the latest release from the fixed manifest, strictly newer than the running agent, after sha256 +
+minisign verification against the embedded key, and only inside `allowed_hours`.
+
+Residual risk, accepted: on a shared or multi-user host one unelevated interactive user (or, on
+Linux, one socket-group member in an active session) can turn on unattended installs for everyone
+on the machine and choose the window in which the agent restarts. The worst case is the same
+restart and download effects listed above for a manual install, at a time nobody is present; what
+gets installed is still fixed by the manifest, the newer-version rule and the signature. Turning
+auto-update off stays unprompted too, so another user can reverse it. Tests:
+`authz::tests::enabling_auto_update_is_a_local_setting_on_windows`,
+`every_configure_command_is_classified`, `request_class_matches_the_pillars_own_classification`,
+and `privileged_rows_are_exactly_the_standing_machine_wide_changes` (no other `Privileged` row
+changed).
 
 ### B9: fixed-host egress
 
@@ -777,7 +799,7 @@ optional runner separation): `packaging/updater/README.md` "One-time GitLab setu
 `crates/uplink-agent/tests/updates_pillar.rs` (Configure caller installs and reaches the hub; Read
 caller refused; non-interactive token refused by the pillar; non-latest, not-newer and
 URL/path-shaped versions refused; `Act`-labelled install refused for every caller; auto-update
-elevation), `tests/act_tier_surface.rs` (no `Act` namespace anywhere, `updates` included),
+enabled by an unelevated caller), `tests/act_tier_surface.rs` (no `Act` namespace anywhere, `updates` included),
 `authz::tests` (classification table, `TierGate`), `crates/uplink-host/src/widgets/scope.rs` tests and
 `uplink-host` router tests (widget windows), plus the per-item suites from items 12-1 to 12-7.
 

@@ -129,7 +129,9 @@ impl Authorizer for WindowsAuthorizer {
 /// alert channels, channel secrets, test-sends) to any *interactive* user,
 /// and kept elevation only for standing machine-wide changes to the
 /// LocalSystem agent ([`ConsentClass::Privileged`] - the local REST API, its
-/// token, enabling auto-update). Linux follows the same split through polkit
+/// token, storage retention). Enabling auto-update shared that class
+/// until 2026-12-03, when it became a local setting like a manual install.
+/// Linux follows the same split through polkit
 /// (2026-12-02): `LocalSetting` and `Egress` use
 /// [`POLKIT_ACTION_CONFIGURE_EGRESS`] (no prompt for an active session of a
 /// socket-group member), `Privileged` keeps [`POLKIT_ACTION_CONFIGURE`]
@@ -193,10 +195,14 @@ impl ConsentPolicy {
         ("reachability", "RunNow", ConsentClass::Egress),
         // updates: CheckNow fetches a compile-time constant
         // URL with no caller data - the request the agent makes on its check interval
-        // anyway - so it is not a caller-steered egress. SetSettings is
-        // refined by payload - see `update_settings_class`.
+        // anyway - so it is not a caller-steered egress.
         ("updates", "CheckNow", ConsentClass::LocalSetting),
-        ("updates", "SetSettings", ConsentClass::Privileged),
+        // Enabling auto_update lets the agent install unattended for every
+        // user on the machine, but only what `Install` would accept: the
+        // latest release from the fixed manifest, strictly newer, sha256 and
+        // minisign verified. It changes when an authentic upgrade happens,
+        // not what runs.
+        ("updates", "SetSettings", ConsentClass::LocalSetting),
         // Install runs a SYSTEM installer, so it is not "local"
         // in effect - but nothing about it is caller-steered: the request is
         // a version string that must equal the latest release from the fixed
@@ -204,8 +210,6 @@ impl ConsentPolicy {
         // sha256 + minisign against the embedded key before anything runs.
         // The caller chooses only *when* an already-authentic upgrade
         // happens, so the one-click side-panel update works unelevated.
-        // Enabling unattended installs (`SetSettings` with auto_update) is
-        // the policy change and keeps its elevation.
         ("updates", "Install", ConsentClass::LocalSetting),
     ];
 
@@ -301,18 +305,6 @@ impl ConsentPolicy {
 }
 
 impl ConsentPolicy {
-    /// Refines `SetSettings`: turning on (or keeping on) `auto_update` lets the
-    /// LocalSystem agent run signed installers unattended - a standing
-    /// machine-wide policy, so it keeps elevation; any payload
-    /// with it off is a local setting.
-    pub fn update_settings_class(settings: &uplink_proto::updates::UpdateSettings) -> ConsentClass {
-        if settings.auto_update {
-            ConsentClass::Privileged
-        } else {
-            ConsentClass::LocalSetting
-        }
-    }
-
     /// Refines events `SetSettings` against the settings stored now. The
     /// LocalSystem watcher opens every `extra_paths` entry with its own token,
     /// so choosing paths decides what SYSTEM reads (and, for a network path,
@@ -453,15 +445,6 @@ impl ConsentClassified for uplink_proto::updates::ConfigureCommand {
             C::CheckNow => "CheckNow",
             C::SetSettings(_) => "SetSettings",
             C::Install { .. } => "Install",
-        }
-    }
-
-    fn consent_class(&self) -> ConsentClass {
-        match self {
-            uplink_proto::updates::ConfigureCommand::SetSettings(settings) => {
-                ConsentPolicy::update_settings_class(settings)
-            }
-            _ => ConsentPolicy::class_for(Self::PILLAR, self.command_name()),
         }
     }
 }
@@ -905,12 +888,11 @@ mod tests {
                 ConsentClass::LocalSetting,
             ),
             (
-                // Refined by payload: auto_update on keeps elevation.
                 u::ConfigureCommand::SetSettings(u::UpdateSettings {
                     auto_update: true,
                     ..u::UpdateSettings::default()
                 }),
-                ConsentClass::Privileged,
+                ConsentClass::LocalSetting,
             ),
         ];
         assert_eq!(
@@ -1157,6 +1139,25 @@ mod tests {
         );
     }
 
+    /// Pins every `Privileged` row, so lowering a class is a deliberate,
+    /// reviewed edit here rather than a side effect of another table change.
+    #[test]
+    fn privileged_rows_are_exactly_the_standing_machine_wide_changes() {
+        let privileged: Vec<(&str, &str)> = ConsentPolicy::TABLE
+            .iter()
+            .filter(|(_, _, class)| *class == ConsentClass::Privileged)
+            .map(|(pillar, command, _)| (*pillar, *command))
+            .collect();
+        assert_eq!(
+            privileged,
+            [
+                ("agent", "SetLocalApi"),
+                ("agent", "RotateLocalApiToken"),
+                ("agent", "SetStorage"),
+            ]
+        );
+    }
+
     #[test]
     fn the_tier_gate_follows_the_windows_token_and_defers_to_polkit_on_linux() {
         let configure = PermissionTier::Configure;
@@ -1178,16 +1179,22 @@ mod tests {
     }
 
     #[test]
-    fn enabling_auto_update_needs_consent_on_windows() {
+    fn enabling_auto_update_is_a_local_setting_on_windows() {
         use uplink_proto::updates::{ConfigureCommand, UpdateSettings};
         let standard = windows_peer(false, false, true);
         let elevated = windows_peer(false, true, true);
+        let non_interactive = windows_peer(false, false, false);
         let enable = ConfigureCommand::SetSettings(UpdateSettings {
             auto_update: true,
             ..UpdateSettings::default()
         });
-        assert!(!ConsentGate::check_command(&standard, &enable).is_allowed());
+        assert!(
+            ConsentGate::check_command(&standard, &enable).is_allowed(),
+            "an unelevated interactive user may enable auto-update"
+        );
         assert!(ConsentGate::check_command(&elevated, &enable).is_allowed());
+        // The tier gate, not consent, still refuses a non-interactive token.
+        assert!(!TierGate::check(&non_interactive, PermissionTier::Configure).is_allowed());
         assert!(ConsentGate::check_command(
             &standard,
             &ConfigureCommand::SetSettings(UpdateSettings::default())
@@ -1705,6 +1712,15 @@ mod tests {
             })),
             ConsentClass::LocalSetting
         );
+        assert_eq!(
+            class_of(&u::Command::Configure(u::ConfigureCommand::SetSettings(
+                u::UpdateSettings {
+                    auto_update: true,
+                    ..u::UpdateSettings::default()
+                },
+            ))),
+            ConsentClass::LocalSetting
+        );
 
         // Privileged commands keep the auth_admin action.
         for privileged in [
@@ -1716,12 +1732,6 @@ mod tests {
             )),
             class_of(&ag::Command::Configure(ag::ConfigureCommand::SetStorage(
                 ag::StorageSettings::default(),
-            ))),
-            class_of(&u::Command::Configure(u::ConfigureCommand::SetSettings(
-                u::UpdateSettings {
-                    auto_update: true,
-                    ..u::UpdateSettings::default()
-                },
             ))),
             // Refined against stored settings only inside the pillar.
             class_of(&ev::Command::Configure(ev::ConfigureCommand::SetSettings(
