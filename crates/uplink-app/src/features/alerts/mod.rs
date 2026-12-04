@@ -213,7 +213,7 @@ impl State {
                         | Failure::Rejected { .. }
                         | Failure::UnexpectedReply),
                     ) => {
-                        failure_toast(ctx, "Could not load alerts", &failure);
+                        ctx.toast_failure("Could not load alerts", &failure);
                     }
                     Err(_) => {}
                 }
@@ -285,7 +285,7 @@ impl State {
             Message::AlertActionDone(result) => {
                 self.pending_alert = None;
                 if let Err(failure) = result {
-                    failure_toast(ctx, "Could not update the alert", &failure);
+                    ctx.toast_failure("Could not update the alert", &failure);
                 }
                 self.reload_alerts()
             }
@@ -320,7 +320,7 @@ impl State {
                     }
                     Err(failure) => {
                         if let Some(editor) = &mut self.rule_editor {
-                            ctx.toast(ToastOptions::error(failure.message()));
+                            ctx.toast_failure("Could not save the rule", &failure);
                             editor.on_save_failed(failure);
                         }
                     }
@@ -333,7 +333,7 @@ impl State {
                     self.reload_rules()
                 }
                 Err(failure) => {
-                    failure_toast(ctx, "Could not delete the rule", &failure);
+                    ctx.toast_failure("Could not delete the rule", &failure);
                     Task::none()
                 }
             },
@@ -390,7 +390,9 @@ impl State {
                                 .tone(Tone::Success),
                         );
                     }
-                    Err(failure) => failure_toast(ctx, "Test failed", &failure),
+                    Err(failure) => {
+                        ctx.toast_failure("Test failed", &failure);
+                    }
                 }
                 Task::none()
             }
@@ -400,7 +402,7 @@ impl State {
                     Task::perform(self.client.clone().channels(), Message::ChannelsLoaded)
                 }
                 Err(failure) => {
-                    failure_toast(ctx, "Could not delete the channel", &failure);
+                    ctx.toast_failure("Could not delete the channel", &failure);
                     Task::none()
                 }
             },
@@ -610,7 +612,7 @@ impl State {
                 ])
             }
             Err(failure) => {
-                ctx.toast(ToastOptions::error(failure.message()));
+                ctx.toast_failure("Could not save the channel", &failure);
                 Task::none()
             }
         }
@@ -639,7 +641,7 @@ impl State {
                 ctx.toast(ToastOptions::new("Credentials saved").tone(Tone::Success));
             }
             Err(failure) => {
-                ctx.toast(ToastOptions::error(failure.message()));
+                ctx.toast_failure("Could not save the credentials", &failure);
                 form.secret_error = Some(failure);
                 return Task::none();
             }
@@ -686,14 +688,6 @@ impl State {
             self.channel_form = None;
         }
     }
-}
-
-fn failure_toast(ctx: &mut AppCtx, title: &str, failure: &Failure) {
-    ctx.toast(
-        ToastOptions::new(failure.message())
-            .title(title)
-            .tone(Tone::Danger),
-    );
 }
 
 /// Escape closes the open editor; Enter commits typed picker text unless a widget already used it.
@@ -892,6 +886,23 @@ mod tests {
         assert!(state.channel_form.is_none());
     }
 
+    #[test]
+    fn a_denied_rule_save_toasts_an_error() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(Message::AddRule, &mut ctx);
+        let _ = state.update(Message::RuleSaved(Err(Failure::Denied)), &mut ctx);
+        assert_eq!(ctx.toasts.options().count(), 1);
+        let toast = ctx.toasts.options().next().expect("toast");
+        assert_eq!(toast.kind, crate::kit::toast::ToastOptions::error("").kind);
+    }
+
+    #[test]
+    fn a_failed_delete_toasts_an_error() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(Message::RuleDeleted(Err(Failure::Denied)), &mut ctx);
+        let toast = ctx.toasts.options().next().expect("toast");
+        assert_eq!(toast.kind, crate::kit::toast::ToastOptions::error("").kind);
+    }
     #[test]
     fn a_failed_rule_save_keeps_the_editor_with_its_error() {
         let (_runtime, mut ctx, mut state) = state();

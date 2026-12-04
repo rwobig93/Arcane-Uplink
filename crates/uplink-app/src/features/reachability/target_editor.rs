@@ -504,7 +504,11 @@ impl TargetEditor {
         if let Some(message) = self.capacity_error(configured) {
             body = body.push(error_text(p, message));
         }
-        if let Some(failure) = self.form.error() {
+        if let Some(failure) = self
+            .form
+            .error()
+            .filter(|f| matches!(f, Failure::Rejected { .. }))
+        {
             body = body.push(error_text(p, failure.message()));
         }
 

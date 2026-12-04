@@ -18,7 +18,6 @@ use super::{
     HISTORY_MAX_POINTS, HISTORY_TAB,
 };
 use crate::format::{ExportFormat, ExportTable};
-use crate::kit::badge::Tone;
 use crate::kit::chart::{ChartData, ChartState, PointCountOptions, Series};
 use crate::kit::export::{save_export, ExportOutcome};
 use crate::kit::toast::ToastOptions;
@@ -156,9 +155,8 @@ impl State {
                 match result {
                     Ok(ExportOutcome::Saved(path)) => {
                         ctx.toast(
-                            ToastOptions::new(path.display().to_string())
-                                .title("Incident report saved")
-                                .tone(Tone::Success),
+                            ToastOptions::success(path.display().to_string())
+                                .title("Incident report saved"),
                         );
                     }
                     Ok(ExportOutcome::Cancelled) => {}
@@ -224,18 +222,15 @@ impl State {
                     Ok(()) => {
                         let created = editor.is_new();
                         self.editor = None;
-                        ctx.toast(
-                            ToastOptions::new(if created {
-                                "Target added"
-                            } else {
-                                "Target saved"
-                            })
-                            .tone(Tone::Success),
-                        );
+                        ctx.toast(ToastOptions::success(if created {
+                            "Target added"
+                        } else {
+                            "Target saved"
+                        }));
                         self.reload_targets()
                     }
                     Err(failure) => {
-                        ctx.toast(ToastOptions::error(failure.message()));
+                        ctx.toast_failure("Could not save the target", &failure);
                         editor.on_failed(failure);
                         Task::none()
                     }
@@ -261,12 +256,13 @@ impl State {
                 match result {
                     Ok(()) => {
                         ctx.toast(
-                            ToastOptions::new("Results appear when the check finishes.")
-                                .title("Check started")
-                                .tone(Tone::Info),
+                            ToastOptions::info("Results appear when the check finishes.")
+                                .title("Check started"),
                         );
                     }
-                    Err(failure) => failure_toast(ctx, "Could not start the check", &failure),
+                    Err(failure) => {
+                        ctx.toast_failure("Could not start the check", &failure);
+                    }
                 }
                 Task::none()
             }
@@ -302,11 +298,11 @@ impl State {
                     .unwrap_or_default();
                 match result {
                     Ok(()) => {
-                        ctx.toast(ToastOptions::new(format!("Deleted {name}")).tone(Tone::Success));
+                        ctx.toast(ToastOptions::success(format!("Deleted {name}")));
                         self.reload_targets()
                     }
                     Err(failure) => {
-                        failure_toast(ctx, "Could not delete the target", &failure);
+                        ctx.toast_failure("Could not delete the target", &failure);
                         Task::none()
                     }
                 }
@@ -601,12 +597,4 @@ fn set_series(
 
 fn export(table: ExportTable, base: String, format: ExportFormat) -> Task<Message> {
     Task::perform(save_export(table, base, format), Message::Exported)
-}
-
-fn failure_toast(ctx: &mut AppCtx, title: &str, failure: &Failure) {
-    ctx.toast(
-        ToastOptions::new(failure.message())
-            .title(title)
-            .tone(Tone::Danger),
-    );
 }

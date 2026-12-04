@@ -159,7 +159,7 @@ impl ChannelForm {
         if self.tag().has_secret() {
             body = body.push(self.secret_section(p, wrap));
         }
-        if let Some(error) = self.error() {
+        if let Some(error) = self.error().filter(|e| inline_failure(e)) {
             body = body.push(error_block(p, error));
         }
         crate::kit::modal::body(p, body)
@@ -256,7 +256,7 @@ impl ChannelForm {
                 ));
             }
             let mut stack = column![line].spacing(4);
-            if let Some(error) = &self.secret_error {
+            if let Some(error) = self.secret_error.as_ref().filter(|e| inline_failure(e)) {
                 stack = stack.push(error_text(p, error.message().to_owned()));
             }
             stack.into()
@@ -310,6 +310,12 @@ fn capitalize(text: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+/// Only service-written rejections belong next to the fields; denials and transport errors
+/// arrive as toasts.
+fn inline_failure(failure: &Failure) -> bool {
+    matches!(failure, Failure::Rejected { .. })
 }
 
 pub fn error_block<'a>(p: Palette, failure: &Failure) -> Element<'a, super::super::Message> {

@@ -18,9 +18,8 @@ use uplink_host::hostlog::HostLog;
 use uplink_host::widgets::{DisplayInfo, WidgetFeed, WidgetMode, WidgetsOverview};
 
 use self::model::{new_widget, TileEditor};
+use crate::client::Failure;
 use crate::features::Route;
-use crate::kit::badge::Tone;
-use crate::kit::toast::ToastOptions;
 use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::widgets::bodies::TilePreview;
@@ -251,10 +250,12 @@ impl State {
     fn finish(&mut self, result: Result<(), String>, ctx: &mut AppCtx) {
         self.error = result.err();
         if let Some(error) = &self.error {
-            ctx.toast(
-                ToastOptions::new(error.clone())
-                    .title("Widget change failed")
-                    .tone(Tone::Danger),
+            ctx.toast_failure(
+                "Widget change failed",
+                &Failure::Rejected {
+                    code: String::new(),
+                    message: error.clone(),
+                },
             );
         }
         self.refresh(ctx);
@@ -357,6 +358,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::kit::toast::ToastOptions;
     use crate::widgets::lib::tiles::TileSettings;
 
     fn page(runtime: &tokio::runtime::Runtime, name: &str) -> (AppCtx, State) {
@@ -377,6 +379,16 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[test]
+    fn a_failed_widget_change_toasts_an_error() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "failure-toast");
+        state.finish(Err("disk full".into()), &mut ctx);
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].kind, ToastOptions::error("").kind);
+        assert_eq!(toasts[0].message, "disk full");
+    }
     #[test]
     fn adding_a_widget_lists_it_with_the_chosen_kind_and_mode() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
