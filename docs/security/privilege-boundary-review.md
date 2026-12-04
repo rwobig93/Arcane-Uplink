@@ -1167,12 +1167,11 @@ Each item below was reviewed and holds as designed.
   has no secret-carrying field, and the single secret-adjacent log site logs the channel id and the
   error, not the value (`alerts/service.rs:304`). The only leak path is F1's error strings. (Later
   superseded: `ChannelConfig` did carry access-granting fields, see F6.)
-- **PawnIO IOCTL path.** Register addresses are fixed constants on the upstream module's read
-  allow-list (`crates/uplink-collectors/src/resources/windows/pawnio/intel.rs:14`, `amd.rs:14`); the
-  function name is length/ASCII/NUL validated and the module blob size-bounded before any
-  `DeviceIoControl` (`pawnio/device.rs:42`, `:86`); module blobs are signature-verified by the
-  driver, are never downloaded (`pawnio/detect.rs:1`), and live under the protected ProgramData tree
-  where standard users cannot write (`pawnio/detect.rs:28`, `secure_dir.rs:32`).
+- **Kernel-driver surface removed.** The agent no longer integrates a kernel driver. Windows CPU
+  temperature comes from the firmware ACPI thermal zones through the
+  `\Thermal Zone Information(*)\Temperature` PDH counter
+  (`crates/uplink-collectors/src/resources/windows/thermal_zone.rs`), which needs no elevation and
+  exposes no IOCTL or driver-module path.
 - **Windows service registration.** `install`/`uninstall` require an elevated token
   (`crates/uplink-agent/src/service_windows.rs:237`, `:254`), the service is LocalSystem
   `OWN_PROCESS` auto-start, and the ImagePath is escaped and quoted by `windows-service` 0.8.1
