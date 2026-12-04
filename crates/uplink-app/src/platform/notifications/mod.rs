@@ -88,7 +88,7 @@ impl State {
 
 /// Raises the toast on a blocking worker so the native call never stalls the UI thread.
 fn raise(toast: Toast) -> Task<crate::shell::Message> {
-    Task::future(raise_blocking(toast, |toast| Notifier::show(toast))).discard()
+    Task::future(raise_blocking(toast, Notifier::show)).discard()
 }
 
 async fn raise_blocking<F>(toast: Toast, show: F)
