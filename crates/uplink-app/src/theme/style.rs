@@ -6,7 +6,7 @@ use iced::widget::{
 };
 use iced::{overlay, Background, Border, Color, Shadow, Theme, Vector};
 
-use super::color::with_alpha;
+use super::color::{lerp_color, with_alpha};
 use super::palette::Palette;
 use crate::platform::renderer::{Backend, RendererInfo};
 
@@ -142,7 +142,7 @@ impl Palette {
                 button::Status::Active => (base, edge, Shadow::default()),
                 button::Status::Hovered => (
                     match kind {
-                        ButtonKind::Primary => self.accent2,
+                        ButtonKind::Primary => self.primary_hover(),
                         _ => with_alpha(edge, 0.2),
                     },
                     edge,
@@ -169,6 +169,12 @@ impl Palette {
                 snap: false,
             }
         }
+    }
+
+    /// Hover fill for accent-filled controls: the accent brightened toward the text colour so the
+    /// hue stays the theme's own.
+    fn primary_hover(self) -> Color {
+        lerp_color(self.accent, self.text, 0.2)
     }
 
     fn text_button(self, status: button::Status) -> button::Style {
@@ -407,6 +413,28 @@ mod tests {
         let style = p.button(ButtonKind::Primary)(&Theme::Dark, button::Status::Active);
         assert_eq!(style.text_color, p.text_inverse);
         assert_eq!(style.background, Some(Background::Color(p.accent)));
+    }
+
+    #[test]
+    fn primary_hover_is_brightened_accent_not_accent2() {
+        use crate::theme::glass::contrast_ratio;
+        use crate::theme::registry::ThemeRegistry;
+
+        let registry = ThemeRegistry::builtin();
+        let mut seen = 0;
+        for spec in registry.all() {
+            let p = spec.palette;
+            let style = p.button(ButtonKind::Primary)(&Theme::Dark, button::Status::Hovered);
+            let Some(Background::Color(bg)) = style.background else {
+                panic!("{}: hover has no colour background", spec.id);
+            };
+            assert_ne!(bg, p.accent2, "{}: hover uses accent2", spec.id);
+            assert_eq!(bg, lerp_color(p.accent, p.text, 0.2), "{}", spec.id);
+            let ratio = contrast_ratio(p.text_inverse, bg);
+            assert!(ratio >= 4.5, "{}: hover contrast {ratio:.2}", spec.id);
+            seen += 1;
+        }
+        assert!(seen >= 6);
     }
 
     #[test]
