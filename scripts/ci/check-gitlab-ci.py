@@ -24,6 +24,10 @@ Supply chain: every image and service that is not the registry-built CI image is
 `docker/ui-build/Dockerfile` FROM lines and its hardcoded cargo-deny and git-cliff checksums); MR pipelines use the separate
 `ui-build-mr` repository.
 
+Timeouts and retry: every non-trigger job sets `timeout`; each pipeline has a `default: retry` limited to infrastructure
+failure reasons (never script_failure or an omitted `when`); release:sign/publish/create set `retry: 0`; the MR workflow
+rule sets `auto_cancel: {on_job_failure: all}`.
+
 Release range: every job that runs a script reading `<latest v* tag>..HEAD` (`FULL_HISTORY_SCRIPTS`: version next,
 the git-cliff release notes) sets `GIT_DEPTH: "0"`.
 
@@ -71,6 +75,11 @@ MAIN_JOBS: set[str] = {"image:ui-build", "release"}
 RESERVED_KEYS: set[str] = {"default", "include", "stages", "variables", "workflow", "image", "services", "cache", "before_script", "after_script", "spec"}
 DEFAULT_STAGES: list[str] = [".pre", "build", "test", "deploy", ".post"]
 RULE_WHEN: set[str] = {"on_success", "on_failure", "always", "never", "manual", "delayed"}
+# Retry reasons that mean the runner or GitLab failed, not the job's own script.
+RETRY_INFRASTRUCTURE: set[str] = {"runner_system_failure", "runner_interrupted", "scheduler_failure", "api_failure", "unmet_prerequisites"}
+RETRY_FORBIDDEN: set[str] = {"script_failure", "always", "unknown_failure"}
+# Release jobs that must not be retried until they are idempotent.
+NO_RETRY_JOBS: set[str] = {"release:sign", "release:publish", "release:create"}
 SIGNING_JOB = "release:sign"
 SIGNER_BUILD_JOB = "build:xtask"
 SIGNER_BUILD_COMMAND = "cargo build --release --locked -p xtask"
@@ -410,6 +419,46 @@ class CiConfigChecker:
 			if name not in REQUIRED_MR_JOBS and name not in MAIN_JOBS:
 				self.error(f"{root.entry}: unexpected job '{name}' - keep the pipeline lean (add it to REQUIRED_MR_JOBS in {Path(__file__).name} only for production validation or builds)")
 
+	@staticmethod
+	def retry_settings(retry: Any) -> tuple[int, list[str]]:
+		"""(max, when) of a `retry` value: an int, or a mapping whose omitted `when` means every failure."""
+		if isinstance(retry, int):
+			return retry, ["always"]
+		if isinstance(retry, dict):
+			when = retry.get("when", ["always"])
+			return int(retry.get("max", 0)), [when] if isinstance(when, str) else [str(item) for item in when]
+		return 0, []
+
+	def check_timeouts_and_retry(self) -> None:
+		"""Every non-trigger job sets a timeout; retry covers infrastructure failures only; MR pipelines cancel on a failed job."""
+		for pipeline in self.pipelines:
+			default_retry = (pipeline.config.get("default") or {}).get("retry")
+			if default_retry is None:
+				self.error(f"{pipeline.entry}: no default retry (infrastructure failures must retry; a child pipeline needs its own default)")
+			for name, job in pipeline.resolved.items():
+				where = f"{pipeline.entry}: job '{name}'"
+				if "trigger" not in job and "timeout" not in job:
+					self.error(f"{where}: no timeout (set a per-job timeout instead of the 60 minute project default)")
+				retries, when = self.retry_settings(job.get("retry", default_retry))
+				if retries > 0:
+					blocked = sorted(set(when) & RETRY_FORBIDDEN)
+					if not when or blocked:
+						self.error(f"{where}: retry must list infrastructure failure reasons only, not {blocked or 'every failure'} (never script_failure)")
+					unknown = sorted(set(when) - RETRY_INFRASTRUCTURE - RETRY_FORBIDDEN)
+					if unknown:
+						self.error(f"{where}: retry when {unknown} is not an allowed infrastructure reason {sorted(RETRY_INFRASTRUCTURE)}")
+				if name in NO_RETRY_JOBS and retries != 0:
+					self.error(f"{where}: must set retry: 0 until the job is idempotent")
+		if self.pipelines:
+			workflow = self.pipelines[0].config.get("workflow") or {}
+			mr_rules = [rule for rule in workflow.get("rules", []) or [] if isinstance(rule, dict) and "merge_request_event" in str(rule.get("if", ""))]
+			for rule in mr_rules:
+				if (rule.get("auto_cancel") or {}).get("on_job_failure") != "all":
+					self.error(".gitlab-ci.yml: the merge_request_event workflow rule must set auto_cancel: {on_job_failure: all}")
+			for rule in workflow.get("rules", []) or []:
+				if isinstance(rule, dict) and rule not in mr_rules and (rule.get("auto_cancel") or {}).get("on_job_failure") == "all":
+					self.error(".gitlab-ci.yml: auto_cancel on_job_failure must apply to merge request pipelines only")
+
 	def check_signing_isolation(self) -> None:
 		"""Only `release:sign` may see the updater signing key (environment-scoped to `release-signing`)."""
 		signing_jobs: list[tuple[Pipeline, dict[str, Any]]] = []
@@ -673,6 +722,7 @@ class CiConfigChecker:
 			index += 1
 		self.check_ui_build_tag()
 		self.check_lean_pipeline()
+		self.check_timeouts_and_retry()
 		self.check_signing_isolation()
 		self.check_signer_build()
 		self.check_release_caches()

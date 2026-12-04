@@ -15,7 +15,6 @@
 
 .build:
   stage: build
-  timeout: 2h
   variables:
     # Release artifacts never reuse incremental state from earlier jobs.
     GIT_CLEAN_FLAGS: "-ffdx"
@@ -28,6 +27,7 @@
 
 build:windows:
   extends: [.windows, .build, .build:rules]
+  timeout: 45m
   needs:
     - job: release:version
       optional: true
@@ -36,6 +36,7 @@ build:windows:
 
 build:linux:
   extends: [.linux, .build, .build:rules]
+  timeout: 60m
   needs:
     - job: "image:ui-build"
       optional: true

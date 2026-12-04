@@ -10,6 +10,7 @@
 
 .check:
   stage: check
+  timeout: 30m
   interruptible: true
   rules: !reference [.rules:mr, rules]
 
@@ -27,6 +28,7 @@ test:linux:
 
 version:check:
   extends: [.linux, .check]
+  timeout: 10m
   variables:
     # Full history and tags: the notes cover <latest v* tag>..HEAD.
     GIT_DEPTH: "0"

@@ -4,6 +4,20 @@
 # built with kaniko, see image.yml), `windows` = Windows Server 2025 shell
 # executor, Windows PowerShell 5.1.
 
+# Retry only runner and GitLab infrastructure failures, never script_failure
+# (a red lint or test must stay red). Lives here, not in the root file, so the
+# release child pipeline gets it too (a child does not inherit the parent's
+# defaults). Jobs that are not safe to repeat set `retry: 0`.
+default:
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - runner_interrupted
+      - scheduler_failure
+      - api_failure
+      - unmet_prerequisites
+
 variables:
   # <rust-toolchain.toml channel>-<first 12 chars of the git tree hash of
   # docker/ui-build/>. `python scripts/ci/check-gitlab-ci.py` and the

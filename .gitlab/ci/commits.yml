@@ -6,6 +6,7 @@
 commits:conventional:
   extends: .linux
   stage: check
+  timeout: 10m
   interruptible: true
   variables:
     GIT_DEPTH: "0"
