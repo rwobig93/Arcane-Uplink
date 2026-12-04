@@ -1,9 +1,13 @@
 # Release child pipeline, triggered only by `release` in
-# .gitlab/ci/release.yml on main. Not included by the root .gitlab-ci.yml.
+# .gitlab/ci/release.yml on main, and only when release:plan found something
+# to release (otherwise it selects .gitlab/ci/release-skip.yml). Not included
+# by the root .gitlab-ci.yml.
 #
-# release:version decides; RELEASE_SKIP=1 (xtask version next exit 3, nothing
-# release-worthy) makes every later job log the reason and exit 0. Dotenv
-# variables are not visible to `rules`, so skipping is an early exit.
+# release:version decides again, under the trigger's `release` lock (the plan
+# ran before it); RELEASE_SKIP=1 (nothing release-worthy, or a concurrent
+# release already moved past this commit) makes every later job log the reason
+# and exit 0. Dotenv variables are not visible to `rules`, so skipping is an
+# early exit.
 #
 # Tag-only: nothing is committed back; release:create makes tag v<V> at
 # $CI_COMMIT_SHA through the Releases API.

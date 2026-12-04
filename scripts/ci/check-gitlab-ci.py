@@ -1,14 +1,22 @@
 """Offline structural check of the GitLab CI configuration (no GitLab token or lint API needed).
 
 Checks every pipeline config reachable from `.gitlab-ci.yml` (the root plus any `trigger:include:local`
-child pipeline): included files exist and parse, every `extends` / `needs` / `dependencies` / `!reference`
+child pipeline and every committed config a `trigger:include:artifact` generator may select, `DYNAMIC_CHILD_CONFIGS`):
+included files exist and parse, every `extends` / `needs` / `dependencies` / `!reference`
 target exists, every job's stage is declared, every `tags` entry is a known runner tag, every script file
 named in a job exists, `UI_BUILD_TAG` matches `docker/ui-build/` + `rust-toolchain.toml`, and every
 `scripts/ci/*.sh|*.ps1` parses (`bash -n` / Windows PowerShell's parser).
 
 Lean MR pipeline: every root-pipeline job is automatic and required (no `when: manual`, no `allow_failure`,
 including in rules), every MR job except the release trigger runs in MR pipelines, and the production
-validation and build jobs (`REQUIRED_MR_JOBS`) all exist. Main may only run `release`.
+validation and build jobs (`REQUIRED_MR_JOBS`) all exist. Main may only run `release:plan` and `release`.
+
+Release plan: `release` triggers exactly one dynamic child config, the artifact `release:plan` writes with
+`release-version.sh --plan`, needs it, shares its rules, keeps `resource_group: release` with a waiting strategy and
+passes no variables (a pipeline variable would outrank release:version's dotenv). `release:plan` publishes no dotenv
+report, uses no cache and a fresh clone. The plan selects only `.gitlab/ci/release-pipeline.yml`, which must still
+re-decide in `release:version` (no `--plan`), or `.gitlab/ci/release-skip.yml`, a single no-clone `release:skipped`
+job.
 
 Signing key isolation: `release:sign` must be the only job that references `TAURI_SIGNING_PRIVATE_KEY*` or
 declares the `release-signing` environment; it must use `environment: {name: release-signing, action: prepare}`,
@@ -90,7 +98,23 @@ SCHEDULE_COMMAND = "cargo deny check advisories"
 SCHEDULE_SOURCE = '$CI_PIPELINE_SOURCE == "schedule"'
 LINT_WINDOWS_COMMAND = "cargo xtask lint --clippy-only"
 # Jobs that may run on default-branch pipelines (everything else is MR-only validation or release-child only).
-MAIN_JOBS: set[str] = {"release"}
+MAIN_JOBS: set[str] = {"release:plan", "release"}
+# Root job that writes a child pipeline config (trigger:include:artifact) -> every committed config it may include.
+DYNAMIC_CHILD_CONFIGS: dict[str, tuple[str, ...]] = {
+	"release:plan": (".gitlab/ci/release-pipeline.yml", ".gitlab/ci/release-skip.yml"),
+}
+PLAN_JOB = "release:plan"
+RELEASE_TRIGGER = "release"
+RELEASE_RESOURCE_GROUP = "release"
+RELEASE_CHILD = ".gitlab/ci/release-pipeline.yml"
+SKIP_CHILD = ".gitlab/ci/release-skip.yml"
+SKIP_JOB = "release:skipped"
+# The child job that re-decides the version under the release lock (the plan ran before the lock).
+DECIDE_JOB = "release:version"
+VERSION_SCRIPT = "scripts/ci/release-version.sh"
+PLAN_COMMAND = re.compile(r"release-version\.sh\s+\S+\s+--plan\s+(\S+)\s*$")
+# Trigger strategies that keep the trigger (and its resource group) running until the child finishes.
+WAITING_STRATEGIES: set[str] = {"depend", "mirror"}
 RESERVED_KEYS: set[str] = {"default", "include", "stages", "variables", "workflow", "image", "services", "cache", "before_script", "after_script", "spec"}
 DEFAULT_STAGES: list[str] = [".pre", "build", "test", "deploy", ".post"]
 RULE_WHEN: set[str] = {"on_success", "on_failure", "always", "never", "manual", "delayed"}
@@ -329,13 +353,12 @@ class CiConfigChecker:
 			include = trigger.get("include") if isinstance(trigger, dict) else None
 			entries = include if isinstance(include, list) else ([include] if include is not None else [])
 			for entry in entries:
+				if isinstance(entry, dict) and "artifact" in entry:
+					self.check_artifact_trigger(where, job, entry, visible)
+					continue
 				child = entry.get("local") if isinstance(entry, dict) else entry
 				if isinstance(child, str):
-					child = child.lstrip("/")
-					if not (self.repo / child).is_file():
-						self.error(f"{where}: trigger include '{child}' not found")
-					elif child not in [known.entry for known in self.pipelines]:
-						self.pipelines.append(self.load_pipeline(child))
+					self.add_child_pipeline(where, child)
 		else:
 			tags = job.get("tags")
 			if not isinstance(tags, list) or not tags:
@@ -371,6 +394,36 @@ class CiConfigChecker:
 				relative = match.replace("\\", "/")
 				if not (self.repo / relative).is_file():
 					self.error(f"{where}: script references missing file {relative}")
+
+	def add_child_pipeline(self, where: str, child: str) -> None:
+		child = child.lstrip("/")
+		if not (self.repo / child).is_file():
+			self.error(f"{where}: trigger include '{child}' not found")
+		elif child not in [known.entry for known in self.pipelines]:
+			self.pipelines.append(self.load_pipeline(child))
+
+	@staticmethod
+	def need_names(job: dict[str, Any]) -> list[str]:
+		return [str(need.get("job")) if isinstance(need, dict) else str(need) for need in job.get("needs", []) or []]
+
+	def check_artifact_trigger(self, where: str, job: dict[str, Any], entry: dict[str, Any], visible: dict[str, dict[str, Any]]) -> None:
+		"""A dynamic child pipeline: the generator job runs first, publishes the file and may only select committed configs."""
+		artifact = str(entry.get("artifact", ""))
+		producer = entry.get("job")
+		if not isinstance(producer, str) or producer not in visible:
+			self.error(f"{where}: trigger include artifact '{artifact}' needs `job:` naming a job of this pipeline, found {producer!r}")
+			return
+		if producer not in self.need_names(job):
+			self.error(f"{where}: must need '{producer}' (the trigger runs after the job that writes its config)")
+		paths = [str(path) for path in (visible[producer].get("artifacts") or {}).get("paths") or []]
+		if artifact not in paths:
+			self.error(f"{where}: '{producer}' does not publish artifacts:paths '{artifact}'")
+		children = DYNAMIC_CHILD_CONFIGS.get(producer)
+		if children is None:
+			self.error(f"{where}: '{producer}' generates a child pipeline config but is not in DYNAMIC_CHILD_CONFIGS in {Path(__file__).name} (list every committed config it may include)")
+			return
+		for child in children:
+			self.add_child_pipeline(where, child)
 
 	def check_pipeline(self, pipeline: Pipeline) -> None:
 		for key in ("stages",):
@@ -428,10 +481,10 @@ class CiConfigChecker:
 			for rule in job.get("rules", []) or []:
 				if isinstance(rule, dict) and (rule.get("when") == "manual" or rule.get("allow_failure")):
 					self.error(f"{where}: a rule is manual or allow_failure - every pipeline job must be automatic and required")
-			if name == "release":
-				continue
 			rules = job.get("rules", []) or []
 			if name in MAIN_JOBS:
+				if any(self.rule_applies(rule, "merge_request_event") for rule in rules):
+					self.error(f"{where}: runs in merge request pipelines - it is a default-branch release job")
 				continue
 			if any(self.rule_applies(rule, "main") for rule in rules):
 				self.error(f"{where}: runs on default-branch pipelines - main only runs {sorted(MAIN_JOBS)}")
@@ -520,6 +573,75 @@ class CiConfigChecker:
 			for rule in root.resolved[name].get("rules", []) or []:
 				if isinstance(rule, dict) and "changes" in rule:
 					self.error(f"{root.entry}: job '{name}': rules:changes is not allowed - it must run on every merge request push")
+
+	def pipeline_for(self, entry: str) -> Pipeline | None:
+		return next((pipeline for pipeline in self.pipelines if pipeline.entry == entry), None)
+
+	def check_release_plan(self) -> None:
+		"""Main starts the release child only through release:plan's generated config; the child still re-decides."""
+		if not self.pipelines:
+			return
+		root = self.pipelines[0]
+		trigger = root.resolved.get(RELEASE_TRIGGER)
+		plan = root.resolved.get(PLAN_JOB)
+		if trigger is None or plan is None:
+			self.error(f"{root.entry}: needs both '{PLAN_JOB}' and '{RELEASE_TRIGGER}'")
+			return
+		where = f"{root.entry}: job '{RELEASE_TRIGGER}'"
+		settings = trigger.get("trigger") if isinstance(trigger.get("trigger"), dict) else {}
+		include = settings.get("include")
+		entries = include if isinstance(include, list) else [include]
+		artifact = None
+		if len(entries) == 1 and isinstance(entries[0], dict) and set(entries[0]) == {"artifact", "job"} and entries[0].get("job") == PLAN_JOB:
+			artifact = str(entries[0]["artifact"])
+		else:
+			self.error(f"{where}: trigger:include must be exactly one `artifact` with `job: {PLAN_JOB}` (a static include starts the release child on every merge)")
+		if trigger.get("resource_group") != RELEASE_RESOURCE_GROUP:
+			self.error(f"{where}: needs resource_group: {RELEASE_RESOURCE_GROUP} (one release at a time)")
+		if settings.get("strategy") not in WAITING_STRATEGIES:
+			self.error(f"{where}: trigger:strategy must be one of {sorted(WAITING_STRATEGIES)} so the lock is held until the child finishes")
+		if trigger.get("variables") or settings.get("forward"):
+			self.error(f"{where}: must not pass variables to the child - a pipeline variable outranks {DECIDE_JOB}'s dotenv RELEASE_VERSION")
+		if trigger.get("rules") != plan.get("rules"):
+			self.error(f"{where}: rules must equal {PLAN_JOB}'s (the trigger needs the plan in every pipeline it runs in)")
+		where = f"{root.entry}: job '{PLAN_JOB}'"
+		commands = [match.group(1) for line in self.script_lines(plan) if (match := PLAN_COMMAND.search(line.strip()))]
+		if len(commands) != 1:
+			self.error(f"{where}: script must run '{VERSION_SCRIPT} <dotenv-file> --plan <child-pipeline-file>' once")
+		elif artifact is not None and commands[0] != artifact:
+			self.error(f"{where}: writes '{commands[0]}' but {RELEASE_TRIGGER} includes the artifact '{artifact}'")
+		artifacts = plan.get("artifacts") or {}
+		if (artifacts.get("reports") or {}).get("dotenv"):
+			self.error(f"{where}: must not publish a dotenv report - its values would reach the release child ahead of {DECIDE_JOB}'s")
+		if not artifacts.get("expire_in"):
+			self.error(f"{where}: artifacts need expire_in (a retried trigger re-reads the plan artifact)")
+		if plan.get("cache"):
+			self.error(f"{where}: must not use a cache (its output configures the pipeline that signs)")
+		if (plan.get("variables") or {}).get("GIT_STRATEGY") != "clone":
+			self.error(f"{where}: needs GIT_STRATEGY: clone (no build directory left by an MR job)")
+		script = self.repo / VERSION_SCRIPT
+		text = script.read_text(encoding="utf-8") if script.is_file() else ""
+		for child in DYNAMIC_CHILD_CONFIGS.get(PLAN_JOB, ()):
+			if child not in text:
+				self.error(f"{VERSION_SCRIPT}: never names '{child}' - the plan must select one of {list(DYNAMIC_CHILD_CONFIGS[PLAN_JOB])}")
+		release_child = self.pipeline_for(RELEASE_CHILD)
+		if release_child is not None:
+			decide = release_child.resolved.get(DECIDE_JOB)
+			lines = self.script_lines(decide) if decide is not None else []
+			if not any(VERSION_SCRIPT in line and "--plan" not in line for line in lines):
+				self.error(f"{RELEASE_CHILD}: job '{DECIDE_JOB}' must run {VERSION_SCRIPT} without --plan (it re-decides under the release lock)")
+			if PLAN_JOB in release_child.resolved:
+				self.error(f"{RELEASE_CHILD}: '{PLAN_JOB}' belongs to the root pipeline")
+		skip_child = self.pipeline_for(SKIP_CHILD)
+		if skip_child is not None:
+			if set(skip_child.resolved) != {SKIP_JOB}:
+				self.error(f"{SKIP_CHILD}: must hold only '{SKIP_JOB}', found {sorted(skip_child.resolved)}")
+			skip = skip_child.resolved.get(SKIP_JOB) or {}
+			if (skip.get("variables") or {}).get("GIT_STRATEGY") != "none":
+				self.error(f"{SKIP_CHILD}: job '{SKIP_JOB}' needs GIT_STRATEGY: none (it only logs)")
+			for key in ("needs", "environment", "trigger", "services", "before_script"):
+				if skip.get(key):
+					self.error(f"{SKIP_CHILD}: job '{SKIP_JOB}' must not use '{key}'")
 
 	@staticmethod
 	def retry_settings(retry: Any) -> tuple[int, list[str]]:
@@ -843,6 +965,7 @@ class CiConfigChecker:
 		self.check_ui_build_tag()
 		self.check_lean_pipeline()
 		self.check_build_gating()
+		self.check_release_plan()
 		self.check_schedule()
 		self.check_timeouts_and_retry()
 		self.check_signing_isolation()

@@ -1,12 +1,26 @@
 # Release on every merge to main, tag-only.
 #
-# The whole sequence (version -> builds -> manifest -> publish -> create) runs
-# as ONE child pipeline behind this trigger job's `resource_group: release`.
-# A per-job resource_group would only serialise individual jobs: a second
-# merge could compute the same next version while the first release is still
-# building (its tag does not exist yet). With `strategy: depend` the lock is
-# held until the child pipeline finishes. Child jobs must not use the same
-# resource_group (deadlock).
+# release:plan runs scripts/ci/release-version.sh --plan and writes the child
+# pipeline config the `release` trigger runs (a dynamic child pipeline,
+# `trigger:include:artifact`): an include of .gitlab/ci/release-pipeline.yml
+# when something is releasable, else of .gitlab/ci/release-skip.yml, one no-op
+# job with no clone. A docs, chore or ci merge therefore starts no build and
+# no Windows job.
+#
+# The whole release sequence (version -> builds -> manifest -> publish ->
+# create) runs as ONE child pipeline behind the trigger job's
+# `resource_group: release`. A per-job resource_group would only serialise
+# individual jobs: a second merge could compute the same next version while
+# the first release is still building (its tag does not exist yet). With
+# `strategy: depend` the lock is held until the child pipeline finishes. Child
+# jobs must not use the same resource_group (deadlock).
+#
+# release:plan runs before the lock, so it only gates: its skip is final
+# (tags are only ever added, so a commit with nothing to release stays that
+# way), but its release decision is re-made by release:version inside the
+# child under the lock, which may still skip. The plan therefore publishes no
+# dotenv report and the trigger passes no variables: a pipeline variable in
+# the child would outrank release:version's dotenv RELEASE_VERSION.
 #
 # A resource group starts `unordered`: queued releases may run newest first.
 # release-version.sh skips a pipeline whose HEAD is already in a v* tag or
@@ -14,16 +28,47 @@
 # safe (worst case is a skipped release, never a wrong latest.json). Switching
 # to oldest_first is optional and documented in packaging/updater/README.md.
 #
-# main runs only this trigger: lint, test and the builds ran in the MR
+# Retrying `release` re-creates the child from the same plan artifact; the
+# child's release:version skips if the commit was released meanwhile.
+#
+# main runs only these two jobs: lint, test and the builds ran in the MR
 # pipeline (merges are fast-forward).
 
-release:
-  stage: release
+.release:main:
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "parent_pipeline" && $CI_PIPELINE_SOURCE != "schedule"
   interruptible: false
+
+# Same image and script as release:version. Its output becomes the pipeline
+# config of the child that holds release:sign, so nothing an earlier pipeline
+# wrote may reach it: no cache and a fresh clone (an MR job can leave target/
+# and .cargo-home/ in the shared build directory).
+release:plan:
+  extends: [.linux, .release:main]
+  stage: check
+  timeout: 15m
+  cache: []
+  variables:
+    GIT_STRATEGY: clone
+    # Full history and tags: version next walks <latest v* tag>..HEAD.
+    GIT_DEPTH: "0"
+  script:
+    - bash scripts/ci/release-version.sh release-plan.env --plan release-child-pipeline.yml
+  artifacts:
+    paths:
+      - release-child-pipeline.yml
+      - release-plan.env
+    # Kept as long as release.env so a late retry of `release` still finds it.
+    expire_in: 90 days
+
+release:
+  extends: .release:main
+  stage: release
   resource_group: release
+  needs:
+    - job: release:plan
   trigger:
     include:
-      - local: .gitlab/ci/release-pipeline.yml
+      - artifact: release-child-pipeline.yml
+        job: release:plan
     strategy: depend

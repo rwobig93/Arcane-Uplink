@@ -1,0 +1,24 @@
+# No-op release child pipeline, selected by release:plan (.gitlab/ci/release.yml)
+# when the main commit has nothing to release. Not included by the root
+# .gitlab-ci.yml. A child pipeline needs at least one job, so this one only
+# logs: no clone, no cache, the CI image the plan job just pulled.
+
+stages:
+  - release
+
+include:
+  - local: .gitlab/ci/templates.yml
+
+release:skipped:
+  stage: release
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "parent_pipeline" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
+  tags:
+    - general
+  image: $UI_BUILD_IMAGE
+  timeout: 5m
+  cache: []
+  variables:
+    GIT_STRATEGY: none
+  script:
+    - echo "Nothing to release at $CI_COMMIT_SHORT_SHA - the release:plan log in the parent pipeline gives the reason"
