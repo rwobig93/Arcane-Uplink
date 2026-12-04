@@ -34,6 +34,7 @@ agent-side findings are unaffected.
 | B11 | Windows: verified package -> SYSTEM-launched NSIS installer -> relaunched UI per session | any interactive user (may request the install, item 12-7) | SYSTEM/Administrators-only staging dir, locked handle + re-hash before launch, UI relaunch only as the recorded session's own user (`updates/install_windows.rs`, `updates/relaunch_windows.rs`) | added 2026-09-21, see "In-app updates" |
 | B12 | Linux: agent account -> root update helper | the `arcane-uplink` service account | polkit rule scoped to start of one unit, helper re-verifies everything it installs (`updates/install_linux.rs`, `dist/linux/50-arcane-uplink.rules`) | added 2026-09-21; fails closed on Ubuntu 22.04, see "In-app updates" |
 | B13 | Windows: unelevated app -> elevated consent helper (`uplink-agent elevated-consent`) | any process running as the interactive user | a fixed allow-list, the sha256 of the approved request pinned on the elevated child's command line, a 120 s freshness window, an elevation self-check and a name-shape check on the `--request` argument, all inside the elevated process (`crates/uplink-agent/src/consent/`) | added 2026-09-26, item 19-8; inert since 2026-09-28 (item 20-13: empty allow-list, performs nothing), removal planned; see "In-the-moment elevation consent" |
+| B14 | Agent -> GeoIP host (DB-IP Lite database download) | the DB-IP server and the network path; an IPC caller chooses only whether and when, never the destination | compile-time `https://download.db-ip.com/free/` URL, HTTPS only, 256 MiB download cap, mmdb open + test lookup before install (`crates/uplink-enrich/src/updater.rs`, `crates/uplink-agent/src/runtime/geoip_provisioner.rs`) | added 2026-12-03; no checksum, see M3 and "GeoIP database downloads" |
 
 ## Findings
 
@@ -226,7 +227,7 @@ which reads the command's `ConsentClass`:
 
 | Class | Windows callers admitted | Commands |
 |---|---|---|
-| `LocalSetting` | any caller the tier check admitted | rules, quiet hours, acknowledge/snooze, delete channel/target, toast `UpsertChannel`/`TestChannel`, log level, updates `CheckNow`/`Install`/`SetSettings` (enabling auto-update included since 2026-12-03) |
+| `LocalSetting` | any caller the tier check admitted | rules, quiet hours, acknowledge/snooze, delete channel/target, toast `UpsertChannel`/`TestChannel`, log level, updates `CheckNow`/`Install`/`SetSettings` (enabling auto-update included since 2026-12-03), agent `SetGeoipDownload`/`RefreshGeoip` (since 2026-12-03) |
 | `Egress` | an interactive token, an elevated administrator or SYSTEM; refused for a non-interactive token (service, network or batch logon) and for an unidentified caller | reachability `UpsertTarget`, `RunNow`; alerts `UpsertChannel` (remote kinds), `SetChannelSecret`, `TestChannel` (remote kinds, and an id with no stored channel) |
 | `Privileged` | an elevated administrator or SYSTEM only | `SetLocalApi`, `RotateLocalApiToken`, `SetStorage`, events `SetWatchPaths`; **the default for any unclassified command** |
 
@@ -543,6 +544,13 @@ files), so this is latent until a scheduled updater lands.
 Recommendation: verify a published checksum for the DB-IP file too, or treat the mmdb parser as
 the trust boundary and document that explicitly. Do not wire an updater into the privileged agent
 without verification.
+
+Status (2026-12-04): no longer latent. `GeoIpProvisioner`
+(`crates/uplink-agent/src/runtime/geoip_provisioner.rs`) installs the DB-IP Lite releases at
+startup, when a database is over 35 days old, and on the `agent` `RefreshGeoip` command. A file is
+installed only after it decompresses within `MAX_MMDB_BYTES`, opens as an mmdb and answers a test
+lookup; no published checksum is verified, so integrity still rests on HTTPS to the fixed host.
+The recommendation above is open. See "GeoIP database downloads".
 
 ### M4 (medium, defence in depth) Webview CSP is disabled
 
@@ -1262,6 +1270,17 @@ Residual risk, accepted: on a shared or multi-user host one unelevated interacti
 On Linux the dispatcher classifies a request before the events pillar can compare it with the stored settings, so the whole of `SetSettings` had to stay `Privileged` there and every event type change asked for `auth_admin`, unlike Windows. On 2026-12-03 the user chose Linux parity through a new `Privileged` command, `SetWatchPaths`, and added the `ConsentPolicy::TABLE` row `events/SetWatchPaths`. It carries only what the 2026-12-03 decision above keeps elevated: the watched and ignored paths, and the System file changed setting, because on Linux that setting would otherwise travel unprotected in `SetSettings`. `SetSettings` became `LocalSetting` on both platforms and is refused with `BadRequest` when it changes either.
 
 Residual risk, accepted: an older client that changes paths or silences System file changed through `SetSettings` now gets `BadRequest` instead of an elevation prompt or refusal, so the user cannot make that change until the client sends `SetWatchPaths`; nothing is weakened. Tests: `authz::tests::every_configure_command_is_classified`, `privileged_rows_are_exactly_the_standing_machine_wide_changes`, `request_class_matches_the_pillars_own_classification`, `an_event_change_refusal_names_system_files_only_when_they_are_the_reason`, `events::service::tests::set_settings_refuses_paths_and_silencing_system_files_for_every_caller`, `set_watch_paths_needs_an_elevated_windows_token`, `set_settings_with_the_stored_paths_and_system_files_is_accepted` and `a_linux_caller_changes_paths_through_set_watch_paths`
+
+## GeoIP database downloads
+
+The agent downloads the DB-IP Lite City and ASN databases itself, as LocalSystem on Windows and as the agent account on Linux, from the fixed host in B14: at startup and when a database is over 35 days old (checked every 6 h) while unattended downloads are on, which is the default, and whenever `RefreshGeoip` asks. Each request is an HTTPS GET of a URL built from a compile-time base and the current or previous month; it carries no caller data, cookies or credentials, only the `arcane-uplink-agent/<version>` user agent, so the DB-IP server learns the machine's public address, the agent version and when it checks
+
+- **Commands.** `agent` `SetGeoipDownload { enabled }` persists the setting (`settings_key("agent", "geoip")`) and applies it; `RefreshGeoip` starts a download whatever the setting says and replies `Updating` at once. `Read(Geoip)` returns the setting and the state. Neither command carries a URL, path or file
+- **Consent class.** Both are `LocalSetting` in `ConsentPolicy::TABLE` (rows `agent/SetGeoipDownload` and `agent/RefreshGeoip`), so any interactive Windows user and, on Linux, any socket-group member in an active session (`dev.arcaneuplink.configure-egress`) may run them; a non-interactive Windows token is still refused by the tier gate. They match updates `CheckNow` and `SetSettings`: the destination is fixed, the default already makes the same request, and switching it on only restores the default
+- **Repeats.** `RefreshGeoip` keeps a database installed less than `MANUAL_REFRESH_MIN_AGE` (10 minutes) ago, refreshes are serialized and coalesce while one is pending, so a caller who repeats the command causes at most one download of each database per 10 minutes. An unreadable database is always replaced
+- **What is installed.** A download over 256 MiB, or one that does not decompress, open as an mmdb or answer a test lookup, is discarded and the installed file kept (`UpdateFailed`). The file is parsed by the `maxminddb` reader inside the agent; there is no publisher signature or checksum (M3)
+
+Residual risk, accepted on 2026-12-03 with the classes: on a shared or multi-user host one unelevated interactive user can turn unattended downloads off for everyone, leaving country, city and ASN data to age or stay missing, or turn them back on; another user can reverse either. Any interactive user can make the agent contact the DB-IP host now rather than at its next check. Tests: `authz::tests::geoip_downloads_are_a_local_setting_on_both_platforms`, `every_configure_command_is_classified`, `privileged_rows_are_exactly_the_standing_machine_wide_changes` (unchanged), `runtime::geoip_provisioner::tests::a_manual_refresh_keeps_databases_installed_minutes_ago` and `the_download_setting_is_persisted_and_survives_a_restart`
 
 ## Removal of the elevated consent helper (2026-12-02)
 

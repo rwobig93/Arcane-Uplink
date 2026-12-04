@@ -169,6 +169,14 @@ impl ConsentPolicy {
         // changes no setting, and `updates` `Install` already lets any
         // interactive user restart the agent.
         ("agent", "Restart", ConsentClass::LocalSetting),
+        // GeoIP databases: the agent fetches DB-IP's compile-time URL with no
+        // caller data, and installs a file only after it opens as an mmdb
+        // and answers a test lookup. On (the default) it already does so at
+        // startup and monthly, so switching downloads on or off changes only
+        // whether that happens, and a refresh only when; a refresh keeps
+        // databases installed in the last few minutes, which bounds repeats.
+        ("agent", "SetGeoipDownload", ConsentClass::LocalSetting),
+        ("agent", "RefreshGeoip", ConsentClass::LocalSetting),
         // alerts: channel destinations and secrets drive outbound delivery on
         // the signed-in user's behalf - any interactive user since item
         // 20-13, bounded by the `net_guard` SSRF policy.
@@ -383,6 +391,8 @@ impl ConsentClassified for uplink_proto::agent::ConfigureCommand {
             C::RotateLocalApiToken => "RotateLocalApiToken",
             C::SetStorage(_) => "SetStorage",
             C::Restart => "Restart",
+            C::SetGeoipDownload { .. } => "SetGeoipDownload",
+            C::RefreshGeoip => "RefreshGeoip",
         }
     }
 }
@@ -829,6 +839,14 @@ mod tests {
                 ConsentClass::Privileged,
             ),
             (ag::ConfigureCommand::Restart, ConsentClass::LocalSetting),
+            (
+                ag::ConfigureCommand::SetGeoipDownload { enabled: true },
+                ConsentClass::LocalSetting,
+            ),
+            (
+                ag::ConfigureCommand::RefreshGeoip,
+                ConsentClass::LocalSetting,
+            ),
         ];
 
         let rule = a::Rule {
@@ -1271,6 +1289,37 @@ mod tests {
             .is_allowed(),
             "a manual install of the pinned release needs no elevation"
         );
+    }
+
+    #[test]
+    fn geoip_downloads_are_a_local_setting_on_both_platforms() {
+        use uplink_proto::agent::{Command, ConfigureCommand};
+        use uplink_proto::envelope::Request;
+
+        let standard = windows_peer(false, false, true);
+        let elevated = windows_peer(false, true, true);
+        let non_interactive = windows_peer(false, false, false);
+        for command in [
+            ConfigureCommand::SetGeoipDownload { enabled: false },
+            ConfigureCommand::SetGeoipDownload { enabled: true },
+            ConfigureCommand::RefreshGeoip,
+        ] {
+            assert_eq!(command.consent_class(), ConsentClass::LocalSetting);
+            assert!(
+                ConsentGate::check_command(&standard, &command).is_allowed(),
+                "an unelevated interactive user may run {command:?}"
+            );
+            assert!(ConsentGate::check_command(&elevated, &command).is_allowed());
+            let request = Request::from_command(&Command::Configure(command)).unwrap();
+            let class = ConsentPolicy::request_class(&request.pillar, &request.body);
+            assert_eq!(class, ConsentClass::LocalSetting);
+            assert_eq!(
+                polkit_action_for_class(PermissionTier::Configure, class),
+                Some(POLKIT_ACTION_CONFIGURE_EGRESS)
+            );
+        }
+        // The tier gate, not consent, still refuses a non-interactive token.
+        assert!(!TierGate::check(&non_interactive, PermissionTier::Configure).is_allowed());
     }
 
     /// Paths, ignores, and turning System file changed off or lowering it

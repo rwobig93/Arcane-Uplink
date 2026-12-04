@@ -1,6 +1,6 @@
 //! Built-in `agent` pillar: status + collector health (Read), log level,
-//! local REST API configuration and restart (Configure) and periodic status
-//! pushes.
+//! local REST API configuration, storage, GeoIP downloads and restart
+//! (Configure) and periodic status pushes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use uplink_core::collector::{CollectorRegistry, PrivilegeMode};
 use uplink_proto::agent::{
-    AgentStatus, CollectorStatus, Command, ConfigureCommand, Event, LocalApiToken, LogLevel,
-    ReadCommand, Response, StorageSettings, Topic, MIN_STATUS_INTERVAL_MS,
+    AgentStatus, CollectorStatus, Command, ConfigureCommand, Event, GeoIpView, LocalApiToken,
+    LogLevel, ReadCommand, Response, StorageSettings, Topic, MIN_STATUS_INTERVAL_MS,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 
@@ -68,6 +68,49 @@ impl StorageControl for UnavailableStorage {
     }
 }
 
+/// The pillar's handle on the GeoIP database downloads (implemented by
+/// `runtime::geoip_provisioner::GeoIpControlService`).
+#[async_trait]
+pub trait GeoIpControl: Send + Sync + 'static {
+    fn view(&self) -> Result<GeoIpView, RemoteError>;
+
+    /// Persists the unattended download setting, then applies it.
+    async fn set_download(&self, enabled: bool) -> Result<GeoIpView, RemoteError>;
+
+    /// Starts a download in the background and returns at once with the
+    /// status `Updating`.
+    fn refresh(&self) -> Result<GeoIpView, RemoteError>;
+}
+
+/// Default for hosts that wire no GeoIP provisioner: every command is
+/// refused as unimplemented.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableGeoIp;
+
+impl UnavailableGeoIp {
+    fn refused() -> RemoteError {
+        RemoteError::new(
+            ErrorCode::Unimplemented,
+            "this agent host does not manage GeoIP databases",
+        )
+    }
+}
+
+#[async_trait]
+impl GeoIpControl for UnavailableGeoIp {
+    fn view(&self) -> Result<GeoIpView, RemoteError> {
+        Err(Self::refused())
+    }
+
+    async fn set_download(&self, _enabled: bool) -> Result<GeoIpView, RemoteError> {
+        Err(Self::refused())
+    }
+
+    fn refresh(&self) -> Result<GeoIpView, RemoteError> {
+        Err(Self::refused())
+    }
+}
+
 /// Shared agent state observable over IPC.
 pub struct AgentState {
     started: Instant,
@@ -116,6 +159,7 @@ pub struct AgentPillarService {
     log_control: Arc<dyn LogControl>,
     local_api: Arc<dyn LocalApiControl>,
     storage: Arc<dyn StorageControl>,
+    geoip: Arc<dyn GeoIpControl>,
     shutdown: Option<Arc<dyn ShutdownControl>>,
 }
 
@@ -129,6 +173,7 @@ impl AgentPillarService {
             log_control,
             local_api: Arc::new(UnavailableLocalApi),
             storage: Arc::new(UnavailableStorage),
+            geoip: Arc::new(UnavailableGeoIp),
             shutdown: None,
         }
     }
@@ -140,6 +185,11 @@ impl AgentPillarService {
 
     pub fn with_storage(mut self, storage: Arc<dyn StorageControl>) -> Self {
         self.storage = storage;
+        self
+    }
+
+    pub fn with_geoip(mut self, geoip: Arc<dyn GeoIpControl>) -> Self {
+        self.geoip = geoip;
         self
     }
 
@@ -212,6 +262,16 @@ impl AgentPillarService {
                 });
                 Ok(Response::Ack)
             }
+            ConfigureCommand::SetGeoipDownload { enabled } => {
+                let view = self.geoip.set_download(enabled).await?;
+                tracing::info!(peer = %ctx.peer, enabled, "geoip download setting changed over ipc");
+                Ok(Response::Geoip(view))
+            }
+            ConfigureCommand::RefreshGeoip => {
+                let view = self.geoip.refresh()?;
+                tracing::info!(peer = %ctx.peer, "geoip refresh requested over ipc");
+                Ok(Response::Geoip(view))
+            }
         }
     }
 }
@@ -236,6 +296,7 @@ impl PillarService for AgentPillarService {
             Command::Read(ReadCommand::Storage) => Ok(Response::Storage(
                 self.storage.view().await.map_err(Self::failed)?,
             )),
+            Command::Read(ReadCommand::Geoip) => Ok(Response::Geoip(self.geoip.view()?)),
             Command::Configure(command) => {
                 // Second, narrower gate than the tier check: on Windows the
                 // commands that make the LocalSystem agent listen (the local
@@ -334,6 +395,91 @@ mod tests {
         assert_eq!(reason.exit_code(), RESTART_EXIT_CODE);
         assert_eq!(RESTART_EXIT_CODE, 75);
         assert!(started.elapsed() >= RESTART_DELAY);
+    }
+
+    /// Records the download setting; a refresh reports `Updating`.
+    #[derive(Default)]
+    struct FakeGeoIp {
+        enabled: AtomicBool,
+        refreshes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeGeoIp {
+        fn current(&self, status: uplink_proto::network::GeoIpStatus) -> GeoIpView {
+            GeoIpView {
+                download_enabled: self.enabled.load(Ordering::SeqCst),
+                status,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl GeoIpControl for FakeGeoIp {
+        fn view(&self) -> Result<GeoIpView, RemoteError> {
+            Ok(self.current(Default::default()))
+        }
+
+        async fn set_download(&self, enabled: bool) -> Result<GeoIpView, RemoteError> {
+            self.enabled.store(enabled, Ordering::SeqCst);
+            self.view()
+        }
+
+        fn refresh(&self) -> Result<GeoIpView, RemoteError> {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            Ok(self.current(uplink_proto::network::GeoIpStatus::Updating))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unelevated_user_may_switch_geoip_downloads_and_refresh() {
+        let geoip = Arc::new(FakeGeoIp::default());
+        let pillar = pillar().with_geoip(geoip.clone());
+        let ctx = unelevated_ctx();
+
+        for enabled in [false, true] {
+            let response = pillar
+                .handle(
+                    Command::Configure(ConfigureCommand::SetGeoipDownload { enabled }),
+                    &ctx,
+                )
+                .await
+                .expect("the download setting is a local setting");
+            let Response::Geoip(view) = response else {
+                panic!("expected the geoip view, got {response:?}");
+            };
+            assert_eq!(view.download_enabled, enabled);
+        }
+
+        let response = pillar
+            .handle(Command::Configure(ConfigureCommand::RefreshGeoip), &ctx)
+            .await
+            .expect("a refresh is a local setting");
+        assert_eq!(
+            response,
+            Response::Geoip(GeoIpView {
+                download_enabled: true,
+                status: uplink_proto::network::GeoIpStatus::Updating,
+            })
+        );
+        assert_eq!(geoip.refreshes.load(Ordering::SeqCst), 1);
+        let read = pillar
+            .handle(Command::Read(ReadCommand::Geoip), &ctx)
+            .await
+            .unwrap();
+        assert!(matches!(read, Response::Geoip(view) if view.download_enabled));
+    }
+
+    #[tokio::test]
+    async fn geoip_commands_without_a_provisioner_are_unimplemented() {
+        let ctx = unelevated_ctx();
+        for command in [
+            Command::Read(ReadCommand::Geoip),
+            Command::Configure(ConfigureCommand::SetGeoipDownload { enabled: false }),
+            Command::Configure(ConfigureCommand::RefreshGeoip),
+        ] {
+            let err = pillar().handle(command, &ctx).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::Unimplemented);
+        }
     }
 
     #[tokio::test]

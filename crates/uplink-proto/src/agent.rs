@@ -6,6 +6,7 @@ use uplink_core::collector::{CollectorHealth, PrivilegeMode};
 use uplink_core::tier::PermissionTier;
 
 use crate::error::{ErrorCode, RemoteError};
+use crate::network::GeoIpStatus;
 use crate::pillar::{PillarCommand, PillarTopic};
 
 pub const PILLAR: &str = "agent";
@@ -34,6 +35,8 @@ pub enum ReadCommand {
     LocalApi,
     /// The persisted history retention windows and database size cap.
     Storage,
+    /// The GeoIP download setting and database state ([`Response::Geoip`]).
+    Geoip,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +58,17 @@ pub enum ConfigureCommand {
     /// a restart exit status so its service manager starts it again. The
     /// connection drops shortly after the reply.
     Restart,
+    /// Turns the unattended GeoIP database downloads (at startup and once a
+    /// database is a month old) on or off, persisted across restarts.
+    /// Turning them on checks the databases at once. Replies
+    /// [`Response::Geoip`].
+    SetGeoipDownload { enabled: bool },
+    /// Downloads the GeoIP databases now, whatever the download setting; a
+    /// database installed in the last few minutes is kept. Replies
+    /// [`Response::Geoip`] at once with [`GeoIpStatus::Updating`]; the
+    /// outcome arrives through the `network` pillar's capabilities
+    /// (`NetworkCapabilities::geoip`).
+    RefreshGeoip,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +89,7 @@ pub enum Response {
     /// at generation. No read command can ask for it back.
     LocalApiToken(LocalApiToken),
     Storage(StorageSettings),
+    Geoip(GeoIpView),
 }
 
 pub const DETAILED_HISTORY_HOURS: std::ops::RangeInclusive<u32> = 1..=168;
@@ -154,6 +169,26 @@ impl StorageSettings {
             );
         }
         Ok(())
+    }
+}
+
+/// The GeoIP download setting and the database state when the reply was
+/// built. The state keeps changing afterwards; follow it through the
+/// `network` pillar's capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeoIpView {
+    /// Whether unattended downloads run.
+    pub download_enabled: bool,
+    pub status: GeoIpStatus,
+}
+
+impl Default for GeoIpView {
+    fn default() -> Self {
+        Self {
+            download_enabled: true,
+            status: GeoIpStatus::default(),
+        }
     }
 }
 
@@ -511,5 +546,69 @@ mod tests {
             let request = Request::from_command(&Command::Configure(command)).unwrap();
             assert_eq!(request.tier, PermissionTier::Configure);
         }
+    }
+
+    #[test]
+    fn geoip_commands_round_trip_and_are_appended() {
+        let commands = [
+            Command::Read(ReadCommand::Geoip),
+            Command::Configure(ConfigureCommand::SetGeoipDownload { enabled: false }),
+            Command::Configure(ConfigureCommand::SetGeoipDownload { enabled: true }),
+            Command::Configure(ConfigureCommand::RefreshGeoip),
+        ];
+        for command in commands {
+            let encoded = FrameCodec::encode(&command).expect("encodes");
+            assert_eq!(FrameCodec::decode::<Command>(&encoded).unwrap(), command);
+            let expected = match command {
+                Command::Read(_) => PermissionTier::Read,
+                Command::Configure(_) => PermissionTier::Configure,
+            };
+            assert_eq!(Request::from_command(&command).unwrap().tier, expected);
+        }
+
+        for status in [
+            GeoIpStatus::Updating,
+            GeoIpStatus::UpdateFailed("http 503".into()),
+            GeoIpStatus::Present {
+                city_age_secs: Some(60),
+                asn_age_secs: None,
+                city_present: true,
+                asn_present: false,
+            },
+        ] {
+            let response = Response::Geoip(GeoIpView {
+                download_enabled: false,
+                status,
+            });
+            let encoded = FrameCodec::encode(&response).expect("encodes");
+            assert_eq!(FrameCodec::decode::<Response>(&encoded).unwrap(), response);
+        }
+
+        // Earlier variants keep their positions.
+        let encoded = FrameCodec::encode(&LegacyConfigureCommand::SetLogLevel {
+            level: LogLevel::Error,
+        })
+        .unwrap();
+        assert_eq!(
+            FrameCodec::decode::<ConfigureCommand>(&encoded).unwrap(),
+            ConfigureCommand::SetLogLevel {
+                level: LogLevel::Error
+            }
+        );
+        let encoded = FrameCodec::encode(&LegacyReadCommand::Status).unwrap();
+        assert_eq!(
+            FrameCodec::decode::<ReadCommand>(&encoded).unwrap(),
+            ReadCommand::Status
+        );
+    }
+
+    #[test]
+    fn a_geoip_view_without_fields_reads_as_downloads_on() {
+        #[derive(Serialize)]
+        struct Empty {}
+        let encoded = FrameCodec::encode(&Empty {}).unwrap();
+        let decoded: GeoIpView = FrameCodec::decode(&encoded).unwrap();
+        assert!(decoded.download_enabled);
+        assert_eq!(decoded.status, GeoIpStatus::Missing);
     }
 }

@@ -5,9 +5,12 @@
 //! At startup and on every [`CHECK_INTERVAL`] tick, a database that is
 //! missing, unreadable or older than [`STALE_AFTER`] is downloaded, verified
 //! and installed by `uplink_enrich::Updater`. Unattended checks follow the
-//! `enabled` flag; [`GeoIpProvisioner::refresh_now`] always downloads. The
-//! state is published on a watch channel that the network pillar stamps onto
-//! its capabilities.
+//! `enabled` flag; [`GeoIpProvisioner::refresh_now`] downloads whatever the
+//! flag says. The state is published on a watch channel that the network
+//! pillar stamps onto its capabilities.
+//!
+//! [`GeoIpControlService`] is the `agent` pillar's handle on it: it persists
+//! the flag under `settings_key("agent", "geoip")` so it survives a restart.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,20 +18,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
+use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_enrich::updater::{
     dbip_release_months, needs_refresh, DbIpEdition, Download, DownloadRequest, HttpsDownload,
     UpdaterError,
 };
 use uplink_enrich::Updater;
+use uplink_proto::agent::{GeoIpView, PILLAR};
+use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::network::GeoIpStatus;
 
 use super::enrich::{EnrichmentAdapter, GeoIpState};
+use crate::agent_pillar::GeoIpControl;
 use crate::http_clients::{HttpClients, LazyClient, TLS_FIX};
 
 /// Age after which a database is downloaded again. DB-IP publishes monthly.
 pub const STALE_AFTER: Duration = Duration::from_secs(35 * 24 * 60 * 60);
+
+/// A manual refresh keeps a database younger than this. Any interactive user
+/// may ask for a refresh, so this bounds how often they can make the agent
+/// download the databases to once per window, however often they ask.
+pub const MANUAL_REFRESH_MIN_AGE: Duration = Duration::from_secs(10 * 60);
 
 /// How often the database ages are checked. Only a stale database causes a
 /// download, so this also paces retries after a failure.
@@ -138,15 +151,17 @@ impl GeoIpProvisioner {
         }
     }
 
-    /// Asks the run loop to download both databases now, whether or not
-    /// unattended downloads are enabled, and reports `Updating` at once.
+    /// Asks the run loop to download the databases now, whether or not
+    /// unattended downloads are enabled, and reports `Updating` at once. A
+    /// database installed less than [`MANUAL_REFRESH_MIN_AGE`] ago is kept.
     pub fn refresh_now(&self) {
         self.forced.store(true, Ordering::SeqCst);
         self.publish(GeoIpStatus::Updating);
         self.wake.notify_one();
     }
 
-    /// Downloads both databases now and waits for the result.
+    /// Downloads the databases now, as [`Self::refresh_now`] does, and waits
+    /// for the result.
     pub async fn refresh(&self) -> GeoIpStatus {
         self.check(true).await
     }
@@ -187,15 +202,22 @@ impl GeoIpProvisioner {
         }
     }
 
-    /// Downloads every database that is due (all of them when `force`),
-    /// reloads enrichment after any install and publishes the outcome. A
-    /// failure keeps the installed database and reports `UpdateFailed`.
+    /// Downloads every database that is due, reloads enrichment after any
+    /// install and publishes the outcome. A failure keeps the installed
+    /// database and reports `UpdateFailed`. `force` makes every database
+    /// older than [`MANUAL_REFRESH_MIN_AGE`] due; an unreadable one is
+    /// always due.
     async fn check(&self, force: bool) -> GeoIpStatus {
         let _running = self.running.lock().await;
-        let force = force || self.adapter.status() == GeoIpState::Unreadable;
+        let unreadable = self.adapter.status() == GeoIpState::Unreadable;
+        let max_age = if force {
+            MANUAL_REFRESH_MIN_AGE
+        } else {
+            STALE_AFTER
+        };
         let due: Vec<DbIpEdition> = DbIpEdition::ALL
             .into_iter()
-            .filter(|edition| force || needs_refresh(&self.path(*edition), STALE_AFTER))
+            .filter(|edition| unreadable || needs_refresh(&self.path(*edition), max_age))
             .collect();
         if due.is_empty() {
             let status = GeoIpStatus::from(self.adapter.status());
@@ -263,6 +285,98 @@ impl GeoIpProvisioner {
             *current = status;
             changed
         });
+    }
+
+    fn view(&self, status: GeoIpStatus) -> GeoIpView {
+        GeoIpView {
+            download_enabled: self.enabled(),
+            status,
+        }
+    }
+}
+
+/// The persisted download setting. Absent, downloads are on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct GeoIpSettings {
+    download_enabled: bool,
+}
+
+impl Default for GeoIpSettings {
+    fn default() -> Self {
+        Self {
+            download_enabled: true,
+        }
+    }
+}
+
+/// [`GeoIpControl`] over a [`GeoIpProvisioner`], persisting the download
+/// setting in the agent's settings store.
+pub struct GeoIpControlService {
+    provisioner: Arc<GeoIpProvisioner>,
+    store: Arc<dyn SettingsStore>,
+    /// Keeps the stored and the applied setting in step when two changes
+    /// arrive together.
+    writing: tokio::sync::Mutex<()>,
+}
+
+impl GeoIpControlService {
+    pub const NAME: &'static str = "geoip";
+
+    fn key() -> String {
+        settings_key(PILLAR, Self::NAME)
+    }
+
+    pub fn new(provisioner: Arc<GeoIpProvisioner>, store: Arc<dyn SettingsStore>) -> Arc<Self> {
+        Arc::new(Self {
+            provisioner,
+            store,
+            writing: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// The download setting to start the provisioner with: the stored one,
+    /// unless the host turned unattended downloads off (`host_allows`
+    /// false), which a stored value never overrides. An unreadable stored
+    /// value reads as on.
+    pub async fn startup_download(store: &Arc<dyn SettingsStore>, host_allows: bool) -> bool {
+        let stored: GeoIpSettings =
+            store
+                .load_or_default(&Self::key())
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::warn!(%err, "geoip settings unreadable; downloads stay on");
+                    GeoIpSettings::default()
+                });
+        host_allows && stored.download_enabled
+    }
+}
+
+#[async_trait]
+impl GeoIpControl for GeoIpControlService {
+    fn view(&self) -> Result<GeoIpView, RemoteError> {
+        let status = self.provisioner.status.borrow().clone();
+        Ok(self.provisioner.view(status))
+    }
+
+    async fn set_download(&self, enabled: bool) -> Result<GeoIpView, RemoteError> {
+        let _writing = self.writing.lock().await;
+        let settings = GeoIpSettings {
+            download_enabled: enabled,
+        };
+        self.store
+            .save_typed(&Self::key(), &settings)
+            .await
+            .map_err(|err| RemoteError::new(ErrorCode::Internal, err.to_string()))?;
+        self.provisioner.set_enabled(enabled);
+        self.view()
+    }
+
+    fn refresh(&self) -> Result<GeoIpView, RemoteError> {
+        self.provisioner.refresh_now();
+        // The run loop may already have moved past `Updating`; the reply
+        // states what was started, and the capabilities carry what follows.
+        Ok(self.provisioner.view(GeoIpStatus::Updating))
     }
 }
 
@@ -403,6 +517,7 @@ mod tests {
     }
 
     const FRESH: Duration = Duration::from_secs(60);
+    const HOUR_OLD: Duration = Duration::from_secs(60 * 60);
     const STALE: Duration = Duration::from_secs(40 * 24 * 60 * 60);
     const SWEDEN: [u8; 4] = [89, 160, 20, 112];
 
@@ -520,7 +635,7 @@ mod tests {
         let s = setup(
             Serve::Databases,
             false,
-            &[(CITY_DB, FRESH), (ASN_DB, FRESH)],
+            &[(CITY_DB, HOUR_OLD), (ASN_DB, HOUR_OLD)],
         );
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(Arc::clone(&s.provisioner).run(shutdown.clone()));
@@ -533,6 +648,112 @@ mod tests {
             .expect("the refresh finishes")
             .unwrap();
 
+        assert_eq!(s.fake.urls().len(), 2);
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_manual_refresh_keeps_databases_installed_minutes_ago() {
+        let s = setup(
+            Serve::Databases,
+            true,
+            &[(CITY_DB, FRESH), (ASN_DB, HOUR_OLD)],
+        );
+
+        let status = s.provisioner.refresh().await;
+
+        let urls = s.fake.urls();
+        assert_eq!(urls.len(), 1, "{urls:?}");
+        assert!(urls[0].contains("dbip-asn-lite-"), "{urls:?}");
+        assert!(both_present(&status), "{status:?}");
+
+        let status = s.provisioner.refresh().await;
+        assert_eq!(s.fake.urls().len(), 1, "a repeat refresh downloads nothing");
+        assert!(both_present(&status), "{status:?}");
+    }
+
+    fn control(s: &Setup) -> (Arc<GeoIpControlService>, Arc<dyn SettingsStore>) {
+        let store: Arc<dyn SettingsStore> =
+            Arc::new(uplink_collectors::service::MemorySettingsStore::default());
+        let control = GeoIpControlService::new(Arc::clone(&s.provisioner), store.clone());
+        (control, store)
+    }
+
+    #[tokio::test]
+    async fn the_download_setting_is_persisted_and_survives_a_restart() {
+        let s = setup(Serve::Databases, true, &[]);
+        let (control, store) = control(&s);
+        assert!(GeoIpControlService::startup_download(&store, true).await);
+
+        let view = control.set_download(false).await.unwrap();
+
+        assert!(!view.download_enabled);
+        assert!(!s.provisioner.enabled());
+        assert!(!control.view().unwrap().download_enabled);
+        assert!(
+            !GeoIpControlService::startup_download(&store, true).await,
+            "a restarted agent starts with downloads off"
+        );
+
+        control.set_download(true).await.unwrap();
+        assert!(GeoIpControlService::startup_download(&store, true).await);
+        assert!(
+            !GeoIpControlService::startup_download(&store, false).await,
+            "a host that turned downloads off is not overridden"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_through_the_control_reports_updating_then_present() {
+        let s = setup(Serve::Databases, false, &[]);
+        let (control, _) = control(&s);
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(Arc::clone(&s.provisioner).run(shutdown.clone()));
+        let mut status = s.provisioner.status();
+
+        let view = control.refresh().unwrap();
+
+        assert_eq!(
+            view,
+            GeoIpView {
+                download_enabled: false,
+                status: GeoIpStatus::Updating,
+            }
+        );
+        tokio::time::timeout(Duration::from_secs(30), status.wait_for(both_present))
+            .await
+            .expect("the refresh finishes")
+            .unwrap();
+        assert_eq!(s.fake.urls().len(), 2);
+        assert!(both_present(&control.view().unwrap().status));
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turning_downloads_off_stops_the_scheduled_checks_and_on_resumes_them() {
+        let s = setup(Serve::Databases, true, &[]);
+        let (control, _) = control(&s);
+        control.set_download(false).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(Arc::clone(&s.provisioner).run(shutdown.clone()));
+
+        tokio::time::sleep(CHECK_INTERVAL * 3 + Duration::from_secs(1)).await;
+
+        assert!(
+            s.fake.urls().is_empty(),
+            "missing databases are not downloaded while the setting is off"
+        );
+        assert_eq!(*s.provisioner.status().borrow(), GeoIpStatus::Missing);
+
+        tokio::time::resume();
+        let mut status = s.provisioner.status();
+        control.set_download(true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), status.wait_for(both_present))
+            .await
+            .expect("turning downloads on checks at once")
+            .unwrap();
         assert_eq!(s.fake.urls().len(), 2);
         shutdown.cancel();
         task.await.unwrap();
