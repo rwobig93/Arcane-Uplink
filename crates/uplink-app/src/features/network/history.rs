@@ -284,9 +284,17 @@ pub fn chart_data(history: &TrafficHistory, unit: NetworkRateUnit) -> ChartData 
     let xs: Vec<i64> = merged.keys().copied().collect();
     let up = merged.values().map(|v| v.0).collect();
     let down = merged.values().map(|v| v.1).collect();
+    let combined = merged
+        .values()
+        .map(|&(tx, rx)| match (tx, rx) {
+            (None, None) => None,
+            (tx, rx) => Some(tx.unwrap_or(0.0) + rx.unwrap_or(0.0)),
+        })
+        .collect();
     ChartData::new(xs)
         .with_series(Series::new("Upload", up))
         .with_series(Series::new("Download", down))
+        .with_series(Series::new("Combined", combined))
 }
 
 #[cfg(test)]
@@ -311,6 +319,19 @@ mod tests {
         assert_eq!(data.xs, vec![1000, 2000, 3000]);
         assert_eq!(data.series[0].values, vec![Some(1.0), Some(2.0), None]);
         assert_eq!(data.series[1].values, vec![None, Some(1.0), Some(0.0)]);
+    }
+
+    #[test]
+    fn combined_sums_sides_and_counts_one_missing_side_as_zero() {
+        let history = TrafficHistory {
+            app_identity_id: Some("a".into()),
+            tx_bps: vec![point(1000, 1_048_576.0), point(2000, 2_097_152.0)],
+            rx_bps: vec![point(2000, 1_048_576.0), point(3000, 1_048_576.0)],
+        };
+        let data = chart_data(&history, NetworkRateUnit::Bytes);
+        let labels: Vec<&str> = data.series.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["Upload", "Download", "Combined"]);
+        assert_eq!(data.series[2].values, vec![Some(1.0), Some(3.0), Some(1.0)]);
     }
 
     #[test]
