@@ -21,7 +21,8 @@ use uplink_core::collector::{Collector, CollectorRegistry, PrivilegeMode};
 use uplink_proto::transport::{Endpoint, Transport};
 
 use crate::agent_pillar::{
-    AgentPillarService, AgentState, LogControl, NoLogControl, StorageControl, UnavailableStorage,
+    AgentPillarService, AgentState, GeoIpControl, LogControl, NoLogControl, StorageControl,
+    UnavailableGeoIp, UnavailableStorage,
 };
 use crate::authz::{platform_authorizer, Authorizer};
 use crate::dispatch::{Dispatcher, PillarService, RegistrationError};
@@ -39,6 +40,7 @@ pub struct AgentHostBuilder {
     log_control: Arc<dyn LogControl>,
     local_api: Arc<dyn LocalApiControl>,
     storage: Arc<dyn StorageControl>,
+    geoip: Arc<dyn GeoIpControl>,
     shutdown: Option<Arc<dyn ShutdownControl>>,
     session: SessionConfig,
     pillars: Vec<PillarRegistration>,
@@ -85,6 +87,13 @@ impl AgentHostBuilder {
         self
     }
 
+    /// Wires the GeoIP download setting and refresh into the `agent` pillar.
+    /// Left unset, reading and changing them is refused.
+    pub fn geoip(mut self, geoip: Arc<dyn GeoIpControl>) -> Self {
+        self.geoip = geoip;
+        self
+    }
+
     /// Lets the `agent` pillar's `Restart` ask the host to stop. Left unset,
     /// `Restart` is refused.
     pub fn shutdown(mut self, shutdown: Arc<dyn ShutdownControl>) -> Self {
@@ -111,7 +120,8 @@ impl AgentHostBuilder {
         let mut dispatcher = Dispatcher::new(authorizer);
         let mut agent_pillar = AgentPillarService::new(Arc::clone(&state), self.log_control)
             .with_local_api(self.local_api)
-            .with_storage(self.storage);
+            .with_storage(self.storage)
+            .with_geoip(self.geoip);
         if let Some(shutdown) = self.shutdown {
             agent_pillar = agent_pillar.with_shutdown(shutdown);
         }
@@ -140,6 +150,7 @@ impl AgentHost {
             log_control: Arc::new(NoLogControl),
             local_api: Arc::new(UnavailableLocalApi),
             storage: Arc::new(UnavailableStorage),
+            geoip: Arc::new(UnavailableGeoIp),
             shutdown: None,
             session: SessionConfig::default(),
             pillars: Vec::new(),

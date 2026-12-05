@@ -550,7 +550,9 @@ Status (2026-12-04): no longer latent. `GeoIpProvisioner`
 startup, when a database is over 35 days old, and on the `agent` `RefreshGeoip` command. A file is
 installed only after it decompresses within `MAX_MMDB_BYTES`, opens as an mmdb and answers a test
 lookup; no published checksum is verified, so integrity still rests on HTTPS to the fixed host.
-The recommendation above is open. See "GeoIP database downloads".
+The recommendation above is accepted as a risk (2026-12-04, human decision): "Accept the risk: a
+malformed mmdb is rejected and the parser only reads". The mmdb parser is the trust boundary and no
+checksum is added. See "GeoIP database downloads".
 
 ### M4 (medium, defence in depth) Webview CSP is disabled
 

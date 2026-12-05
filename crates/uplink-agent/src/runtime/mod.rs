@@ -34,7 +34,7 @@ use uplink_collectors::service::{settings_key, Enricher, PillarBuildContext, Set
 use uplink_proto::transport::{Endpoint, Transport};
 use uplink_store::Store;
 
-use crate::agent_pillar::{AgentState, StorageControl};
+use crate::agent_pillar::{AgentState, GeoIpControl, StorageControl};
 use crate::alerts::fan_in::AlertFanIn;
 use crate::alerts::local_clock::LocalClock;
 use crate::alerts::persistence::StoreAlertsPersistence;
@@ -48,7 +48,7 @@ use crate::http_clients::HttpClients;
 use crate::local_api::control::LocalApiControl;
 use crate::updates::{UpdatesDeps, UpdatesHub, UpdatesService};
 use enrich::EnrichmentAdapter;
-use geoip_provisioner::GeoIpProvisioner;
+use geoip_provisioner::{GeoIpControlService, GeoIpProvisioner};
 use maintenance::StoreMaintenance;
 use persistence::{
     StoreBaselineStore, StoreFlowPersistence, StoreInstallsPersistence, StoreMetricSink,
@@ -128,7 +128,7 @@ impl Runtime {
             self.config.geoip_dir.clone(),
             Arc::clone(&self.enrichment),
             &https,
-            self.config.geoip_download,
+            GeoIpControlService::startup_download(&self.settings, self.config.geoip_download).await,
         );
         let updates = UpdatesHub::load(
             UpdatesDeps::production(self.settings.clone(), self.clock.clone(), &https)
@@ -185,6 +185,10 @@ impl Runtime {
         let host = builder
             .local_api(Arc::clone(&local_api) as Arc<dyn LocalApiControl>)
             .storage(Arc::clone(&storage) as Arc<dyn StorageControl>)
+            .geoip(
+                GeoIpControlService::new(Arc::clone(&geoip), self.settings.clone())
+                    as Arc<dyn GeoIpControl>,
+            )
             .build()?;
         let pillars = host.pillar_names();
         let agent = host.start(transport, endpoint).await?;

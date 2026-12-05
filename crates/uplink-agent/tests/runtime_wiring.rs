@@ -881,6 +881,23 @@ async fn events_pillar_answers_list_and_unread_count_for_sunk_events() {
     assert!(!events[0].read);
 }
 
+/// The GeoIP commands are wired into the running agent: a read answers with
+/// the view instead of `Unimplemented`. Update checks are off, so nothing is
+/// downloaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_pillar_answers_the_geoip_read_on_a_started_runtime() {
+    let agent = TestAgent::start("runtime-geoip").await;
+    let response = agent
+        .conn
+        .request(&agent::Command::Read(agent::ReadCommand::Geoip))
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, agent::Response::Geoip(_)),
+        "expected a GeoIP view, got {response:?}"
+    );
+}
+
 /// [`factories`] whose network pillar hands its alert sink to the test, so
 /// the test can report activity once a client is connected.
 fn network_sink_factories(
