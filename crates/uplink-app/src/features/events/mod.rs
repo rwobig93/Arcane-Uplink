@@ -420,7 +420,7 @@ impl State {
             return Task::none();
         };
         let path = record.path.clone();
-        self.detail = Some(Detail::new(id));
+        self.detail = Some(Detail::new(record.clone()));
         let mut tasks = Vec::new();
         if let Some(path) = path {
             tasks.push(Task::perform(
@@ -438,7 +438,9 @@ impl State {
     }
 
     fn open_record(&self) -> Option<&EventRecord> {
-        self.detail.as_ref().and_then(|open| self.log.get(open.id))
+        self.detail
+            .as_ref()
+            .map(|open| self.log.get(open.id).unwrap_or(&open.record))
     }
 
     /// The path of the open event, if it has one.
@@ -525,6 +527,46 @@ mod tests {
         let _ = state.update(Message::Open(1), &mut ctx);
         let _ = state.update(Message::Escape, &mut ctx);
         assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn the_detail_survives_the_unread_only_reload_that_drops_its_row() {
+        let (_rt, mut ctx, mut state) = state_with(vec![
+            record(2, Criticality::Event, None),
+            record(1, Criticality::Event, None),
+        ]);
+        state.filter.unread_only = true;
+        let _ = state.update(Message::Open(1), &mut ctx);
+        let _ = state.update(Message::Marked(Ok(())), &mut ctx);
+        let generation = state.generation;
+        let _ = state.update(
+            Message::Loaded {
+                generation,
+                more: false,
+                result: Ok(vec![record(2, Criticality::Event, None)]),
+            },
+            &mut ctx,
+        );
+        assert!(state.log.get(1).is_none());
+        assert_eq!(state.detail.as_ref().map(|d| d.id), Some(1));
+        assert_eq!(state.open_record().map(|r| r.id), Some(1));
+
+        let _ = state.update(Message::CloseDetail, &mut ctx);
+        assert!(state.detail.is_none());
+        assert!(state.visible.rows(&state.log).all(|r| r.id != 1));
+    }
+
+    #[test]
+    fn closing_the_detail_drops_the_read_row_under_unread_only() {
+        let (_rt, mut ctx, mut state) = state_with(vec![
+            record(2, Criticality::Event, None),
+            record(1, Criticality::Event, None),
+        ]);
+        state.filter.unread_only = true;
+        let _ = state.update(Message::Open(1), &mut ctx);
+        assert!(state.visible.rows(&state.log).any(|r| r.id == 1));
+        let _ = state.update(Message::CloseDetail, &mut ctx);
+        assert!(state.visible.rows(&state.log).all(|r| r.id != 1));
     }
 
     #[test]

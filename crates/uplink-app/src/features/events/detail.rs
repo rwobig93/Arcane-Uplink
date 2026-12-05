@@ -21,16 +21,21 @@ use crate::theme::{ButtonKind, Palette};
 const LABEL_WIDTH: f32 = 150.0;
 
 /// Which event the dialog shows, and what was learned about its path when it opened.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The opened record is kept so a reload that drops the row (for example under
+/// "Unread only" once the event is read) does not close the dialog.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Detail {
     pub id: i64,
+    pub record: EventRecord,
     pub path_available: bool,
 }
 
 impl Detail {
-    pub fn new(id: i64) -> Self {
+    pub fn new(record: EventRecord) -> Self {
         Self {
-            id,
+            id: record.id,
+            record,
             path_available: false,
         }
     }

@@ -38,12 +38,11 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     .width(Length::Fill)
     .height(Length::Fill);
 
-    let open = state
-        .detail
-        .as_ref()
-        .and_then(|open| state.log.get(open.id).map(|record| (record, open)));
-    match open {
-        Some((record, open)) => detail::view(page.into(), record, open, p),
+    match state.detail.as_ref() {
+        Some(open) => {
+            let record = state.log.get(open.id).unwrap_or(&open.record);
+            detail::view(page.into(), record, open, p)
+        }
         None => page.into(),
     }
 }
