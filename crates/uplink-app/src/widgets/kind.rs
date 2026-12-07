@@ -10,8 +10,9 @@ use super::bodies::{compact_horizontal, compact_vertical, full, gauges, per_core
 use super::layout::floored;
 use super::lib::tiles::resolve_tile_ids;
 
-/// Width of a strip tile preview in the picker, wide enough for a label and its value.
-const STRIP_PREVIEW_WIDTH: f32 = 200.0;
+/// Width of a strip tile preview in the picker: the label and value take the left half and the
+/// sparkline the right half.
+const STRIP_PREVIEW_WIDTH: f32 = 150.0;
 
 /// Tile picker affordances of a tile-based kind.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -200,7 +201,8 @@ mod tests {
         let gauges = WidgetKind::Gauges.capabilities().tile_picker.unwrap();
         assert!(gauges.percent_tiles_only && !gauges.chart_scale_applies);
         let full = WidgetKind::Full.capabilities().tile_picker.unwrap();
-        assert_eq!(full.preview_size.width, 200.0);
+        assert_eq!(full.preview_size.width, 150.0);
+        assert_eq!(full.preview_size.height, 36.0);
         assert_eq!(gauges.preview_size.width, gauges::GAUGE_SIZE);
         assert_eq!(gauges.preview_size.height, gauges::GAUGE_SIZE);
     }
