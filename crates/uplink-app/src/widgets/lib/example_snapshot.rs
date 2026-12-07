@@ -38,6 +38,7 @@ pub fn example_snapshot() -> ResourceSnapshot {
             total_pct: 42.0,
             per_core_pct: Vec::new(),
             frequency_mhz: None,
+            physical_cores: None,
         },
         memory: MemoryStats {
             total_bytes: 16 * GIB,
@@ -45,6 +46,7 @@ pub fn example_snapshot() -> ResourceSnapshot {
             available_bytes: 8 * GIB,
             swap_total_bytes: 0,
             swap_used_bytes: 0,
+            speed_mts: None,
         },
         disks: vec![example_disk("C:")],
         interfaces: vec![InterfaceStats {

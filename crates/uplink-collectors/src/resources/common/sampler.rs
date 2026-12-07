@@ -186,6 +186,7 @@ mod tests {
                 total_pct: 50.0,
                 per_core_pct: vec![40.0, 60.0],
                 frequency_mhz: None,
+                physical_cores: None,
             },
             memory: MemoryStats {
                 used_bytes: 8,

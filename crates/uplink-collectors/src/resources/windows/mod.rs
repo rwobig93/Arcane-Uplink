@@ -14,6 +14,7 @@ mod net_link;
 mod nvml;
 mod pdh;
 mod sampler;
+mod smbios;
 mod thermal_zone;
 
 pub use sampler::WindowsResourceSampler;

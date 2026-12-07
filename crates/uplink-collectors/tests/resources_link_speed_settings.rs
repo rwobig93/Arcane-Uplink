@@ -59,6 +59,7 @@ impl ResourceSampler for LinkSampler {
                 total_pct: 1.0,
                 per_core_pct: vec![],
                 frequency_mhz: None,
+                physical_cores: None,
             },
             memory: MemoryStats::default(),
             disks: vec![],

@@ -210,6 +210,7 @@ pub(crate) mod tests {
                 total_pct: 10.0,
                 per_core_pct: vec![10.0],
                 frequency_mhz: None,
+                physical_cores: None,
             },
             memory: MemoryStats {
                 total_bytes: 1000,
@@ -217,6 +218,7 @@ pub(crate) mod tests {
                 available_bytes: 750,
                 swap_total_bytes: 0,
                 swap_used_bytes: 0,
+                speed_mts: None,
             },
             disks: Vec::new(),
             interfaces: Vec::new(),

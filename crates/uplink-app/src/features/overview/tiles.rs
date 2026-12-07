@@ -326,6 +326,7 @@ mod tests {
                 total_pct: cpu_pct,
                 per_core_pct: vec![cpu_pct],
                 frequency_mhz: None,
+                physical_cores: None,
             },
             memory,
             disks: Vec::new(),

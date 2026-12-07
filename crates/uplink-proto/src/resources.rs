@@ -275,6 +275,8 @@ pub struct CpuStats {
     pub total_pct: f64,
     pub per_core_pct: Vec<f64>,
     pub frequency_mhz: Option<u64>,
+    #[serde(default)]
+    pub physical_cores: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -284,6 +286,8 @@ pub struct MemoryStats {
     pub available_bytes: u64,
     pub swap_total_bytes: u64,
     pub swap_used_bytes: u64,
+    #[serde(default)]
+    pub speed_mts: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -578,6 +582,7 @@ mod tests {
                 total_pct: 12.5,
                 per_core_pct: vec![10.0, 15.0],
                 frequency_mhz: Some(3_600),
+                physical_cores: None,
             },
             memory: MemoryStats {
                 total_bytes: 16,
@@ -585,6 +590,7 @@ mod tests {
                 available_bytes: 8,
                 swap_total_bytes: 4,
                 swap_used_bytes: 0,
+                speed_mts: None,
             },
             disks: vec![DiskStats {
                 name: "nvme0n1".into(),
@@ -636,6 +642,49 @@ mod tests {
                 ..ResourceCapabilities::default()
             },
         }
+    }
+
+    #[test]
+    fn hardware_facts_added_later_decode_as_none_from_older_payloads() {
+        #[derive(Serialize)]
+        struct OldMemory {
+            total_bytes: u64,
+            used_bytes: u64,
+            available_bytes: u64,
+            swap_total_bytes: u64,
+            swap_used_bytes: u64,
+        }
+        #[derive(Serialize)]
+        struct OldCpu {
+            total_pct: f64,
+            per_core_pct: Vec<f64>,
+            frequency_mhz: Option<u64>,
+        }
+        let memory = rmp_serde::to_vec_named(&OldMemory {
+            total_bytes: 16,
+            used_bytes: 8,
+            available_bytes: 8,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+        })
+        .unwrap();
+        let memory: MemoryStats = rmp_serde::from_slice(&memory).unwrap();
+        assert_eq!(memory.speed_mts, None);
+        assert_eq!(memory.total_bytes, 16);
+        let cpu = rmp_serde::to_vec_named(&OldCpu {
+            total_pct: 1.0,
+            per_core_pct: vec![1.0],
+            frequency_mhz: None,
+        })
+        .unwrap();
+        let cpu: CpuStats = rmp_serde::from_slice(&cpu).unwrap();
+        assert_eq!(cpu.physical_cores, None);
+
+        let current = MemoryStats {
+            speed_mts: Some(3200),
+            ..MemoryStats::default()
+        };
+        assert_round_trip(&current);
     }
 
     #[test]

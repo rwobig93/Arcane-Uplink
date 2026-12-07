@@ -230,6 +230,7 @@ impl ResourceSampler for FastSampler {
                 total_pct: 12.5,
                 per_core_pct: vec![],
                 frequency_mhz: None,
+                physical_cores: None,
             },
             memory: MemoryStats::default(),
             disks: vec![],

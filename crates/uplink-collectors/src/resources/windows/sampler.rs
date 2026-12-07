@@ -24,6 +24,7 @@ use super::pdh::{
     logical_disk_instance, CpuFrequencySource, DiskBusySource, PdhCpuFrequencySource,
     PdhDiskBusySource,
 };
+use super::smbios::SmbiosTable;
 use super::thermal_zone::{unavailable_reason, ThermalZoneSource};
 use crate::error::SourceError;
 use crate::resources::common::{CounterRates, LinkRefresher, ResourceSampler};
@@ -46,6 +47,9 @@ pub struct WindowsResourceSampler {
     links: LinkRefresher,
     /// `%SystemDrive%` as a [`logical_disk_instance`] key, resolved once.
     system_drive: Option<String>,
+    /// Static hardware facts, resolved once at construction.
+    physical_cores: Option<u32>,
+    memory_speed_mts: Option<u32>,
 }
 
 impl WindowsResourceSampler {
@@ -87,6 +91,10 @@ impl WindowsResourceSampler {
             temps,
             links: LinkRefresher::new(Box::new(IpHelperLinkSource::new())),
             system_drive: system_drive(),
+            physical_cores: System::physical_core_count().and_then(|n| u32::try_from(n).ok()),
+            memory_speed_mts: SmbiosTable::read()
+                .ok()
+                .and_then(|table| table.memory_speed_mts()),
         })
     }
 
@@ -198,6 +206,7 @@ impl ResourceSampler for WindowsResourceSampler {
                 .map(|c| c.cpu_usage() as f64)
                 .collect(),
             frequency_mhz,
+            physical_cores: self.physical_cores,
         };
 
         let memory = MemoryStats {
@@ -206,6 +215,7 @@ impl ResourceSampler for WindowsResourceSampler {
             available_bytes: self.system.available_memory(),
             swap_total_bytes: self.system.total_swap(),
             swap_used_bytes: self.system.used_swap(),
+            speed_mts: self.memory_speed_mts,
         };
 
         // One PDH read for the whole tick, keyed by drive letter; correlated
@@ -464,6 +474,8 @@ mod tests {
             temps: None,
             links: LinkRefresher::new(Box::new(FakeLinkSource(LinkTable::default()))),
             system_drive: system_drive(),
+            physical_cores: None,
+            memory_speed_mts: None,
         }
     }
 

@@ -25,6 +25,7 @@ use uplink_proto::resources::{
 };
 
 use super::amdgpu::read_amdgpu_cards;
+use super::dmi_memory::read_memory_speed_mts;
 use super::fdinfo::{read_process_fdinfo, total_engine_ns};
 use super::hwmon::read_hwmon_dir;
 use super::net_link::SysfsLinkSource;
@@ -49,6 +50,9 @@ pub struct LinuxResourceSampler {
     smart_enabled_capable: bool,
     proc_root: PathBuf,
     sys_root: PathBuf,
+    /// Static hardware facts, resolved once at construction.
+    physical_cores: Option<u32>,
+    memory_speed_mts: Option<u32>,
     /// Link speed + primary interface, re-read on a slow cadence.
     links: LinkRefresher,
 }
@@ -70,6 +74,8 @@ impl LinuxResourceSampler {
             smart_enabled_capable: ctx.privilege_mode == PrivilegeMode::Privileged,
             proc_root: PathBuf::from("/proc"),
             sys_root: PathBuf::from("/sys"),
+            physical_cores: System::physical_core_count().and_then(|n| u32::try_from(n).ok()),
+            memory_speed_mts: read_memory_speed_mts(Path::new("/run")),
             links: LinkRefresher::new(Box::new(SysfsLinkSource::new(
                 PathBuf::from("/sys"),
                 PathBuf::from("/proc"),
@@ -156,6 +162,7 @@ impl ResourceSampler for LinuxResourceSampler {
                 .map(|c| c.cpu_usage() as f64)
                 .collect(),
             frequency_mhz: self.system.cpus().first().map(|c| c.frequency()),
+            physical_cores: self.physical_cores,
         };
 
         let memory = MemoryStats {
@@ -164,6 +171,7 @@ impl ResourceSampler for LinuxResourceSampler {
             available_bytes: self.system.available_memory(),
             swap_total_bytes: self.system.total_swap(),
             swap_used_bytes: self.system.used_swap(),
+            speed_mts: self.memory_speed_mts,
         };
 
         let smart_enabled = self.smart_enabled_capable && settings.smart_enabled;

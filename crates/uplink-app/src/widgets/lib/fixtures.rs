@@ -14,6 +14,7 @@ pub fn snapshot() -> ResourceSnapshot {
             total_pct: 42.4,
             per_core_pct: vec![1.0, 2.0, 3.0, 4.0],
             frequency_mhz: None,
+            physical_cores: None,
         },
         memory: MemoryStats {
             total_bytes: 16 * GIB,
@@ -21,6 +22,7 @@ pub fn snapshot() -> ResourceSnapshot {
             available_bytes: 0,
             swap_total_bytes: 0,
             swap_used_bytes: 0,
+            speed_mts: None,
         },
         disks: Vec::new(),
         interfaces: Vec::new(),
