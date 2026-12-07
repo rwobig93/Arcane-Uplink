@@ -2,12 +2,11 @@
 
 Audience: people changing how Arcane Uplink behaves.
 
-Open **Settings** in the sidebar. It has nine tabs. Settings that belong to the app (theme, display, tray) apply immediately and are stored for your account only. Settings that belong to the service (data storage, local API, logging, updates) are loaded from the service when you open the tab and need the service to be connected.
+Open **Settings** in the sidebar. It has eight tabs. Settings that belong to the app (theme, animations, tray) apply immediately and are stored for your account only. Settings that belong to the service (data storage, local API, logging, updates) are loaded from the service when you open the tab and need the service to be connected.
 
 | Tab | What it controls |
 |---|---|
-| [Appearance](#appearance) | Theme, window frame, graphics mode |
-| [Display](#display) | Animations, background effects, the disk shown on Overview |
+| [Appearance](#appearance) | Theme, window frame, graphics mode, animations, background effects, the disk shown on Overview |
 | [Data storage](#data-storage) | How long history is kept and how often readings are taken |
 | [Location](#location) | Your home location for the Network map |
 | [Network](#network) | Idle connections, speed units, adapter speeds |
@@ -18,15 +17,12 @@ Open **Settings** in the sidebar. It has nine tabs. Settings that belong to the 
 
 ## Appearance
 
-Themes, the window frame and the graphics mode. See [Themes](themes.md).
+Themes, the window frame, the graphics mode, motion and effects, and the Overview disk. See [Themes](themes.md).
 
 - **Background animation speed**: None, Slow, Default or Fast. Sets how fast the animated background of the current theme moves, and None keeps it still. It applies to every theme and has no effect when Background effects is Off or Animations is Off
 - **Control fill**: Glassy, Default or Solid. Sets how see-through buttons, inputs and chips are over the glass background. Glassy shows the most background, Solid the least. It applies to every theme, but themes without glass always use solid controls
 - **Tray badge colours**: Theme or High-contrast red. Theme draws the unread badge on the tray icon in the theme's danger colour, with digits chosen to stay readable. High-contrast red uses the same red and white digits in every theme
 - **Smooth chart scrolling**: on by default. Live charts glide between samples. Charts stay still when reduced motion is on or effects are Off. Turn it off to save CPU on slower computers
-
-## Display
-
 - **Animations**: "Match system" follows your operating system's reduce-motion setting, "Off" replaces animations with instant changes, "On" always animates
 - **Background effects**: Automatic, Off, Low or High. These are the animated backgrounds some themes draw, such as rain or grids. Automatic picks a level that suits your graphics hardware. Lower it if the app feels slow
 - **Disk shown on Overview**: which disk the Overview page measures for disk activity and disk space. The default is your system disk

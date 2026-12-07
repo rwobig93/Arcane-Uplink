@@ -89,7 +89,7 @@ Manage the small windows you can place on your desktop. See [Widgets](widgets.md
 
 ## Settings
 
-Nine tabs: Appearance, Display, Data storage, Location, Network, Notifications, Service, OS and Updates. See [Settings](settings.md).
+Eight tabs: Appearance, Data storage, Location, Network, Notifications, Service, OS and Updates. See [Settings](settings.md).
 
 ## About
 

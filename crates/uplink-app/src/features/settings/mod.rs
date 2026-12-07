@@ -38,7 +38,6 @@ use crate::theme::ButtonKind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Appearance,
-    Display,
     Data,
     Location,
     Network,
@@ -49,9 +48,8 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Appearance,
-        Tab::Display,
         Tab::Data,
         Tab::Location,
         Tab::Network,
@@ -64,7 +62,6 @@ impl Tab {
     pub fn label(self) -> &'static str {
         match self {
             Tab::Appearance => "Appearance",
-            Tab::Display => "Display",
             Tab::Data => "Data storage",
             Tab::Location => "Location",
             Tab::Network => "Network",
@@ -100,7 +97,6 @@ pub enum Message {
     Frame(Instant),
     Appearance(appearance::Message),
     Updates(Box<updates::Message>),
-    General(general::Message),
     Data(data::Message),
     Location(location::Message),
     Hardware(hardware::Message),
@@ -145,12 +141,17 @@ impl State {
                 }
             }
             Message::Frame(_) => {}
+            Message::Appearance(appearance::Message::Hardware(m)) => {
+                return self
+                    .hardware
+                    .update(m, ctx, &self.client)
+                    .map(|m| Message::Appearance(appearance::Message::Hardware(m)));
+            }
             Message::Appearance(m) => {
                 return self.appearance.update(m, ctx).map(Message::Appearance)
             }
             // Routed to the shared updates state by `Features` before it reaches here.
             Message::Updates(_) => {}
-            Message::General(m) => general::update(m, ctx),
             Message::Data(m) => {
                 return self.data.update(m, &self.client, ctx).map(Message::Data);
             }
@@ -188,7 +189,10 @@ impl State {
     /// Reloads whatever the visible tab shows from the agent or the OS.
     fn enter_tab(&mut self, ctx: &AppCtx) -> Task<Message> {
         match self.tab {
-            Tab::Display => self.hardware.load(&self.client).map(Message::Hardware),
+            Tab::Appearance => self
+                .hardware
+                .load(&self.client)
+                .map(|m| Message::Appearance(appearance::Message::Hardware(m))),
             Tab::Network => Task::batch([
                 self.network.load(&self.client).map(Message::Network),
                 self.hardware.load(&self.client).map(Message::Hardware),
@@ -212,15 +216,10 @@ impl State {
             .padding([14, 16]);
 
         let body: Element<'a, Message> = match self.tab {
-            Tab::Appearance => self.appearance.view(ctx).map(Message::Appearance),
-            Tab::Display => scroll_page(
-                column![
-                    general::view(ctx).map(Message::General),
-                    self.hardware.view_disk(ctx).map(Message::Hardware),
-                ]
-                .spacing(16),
-                p,
-            ),
+            Tab::Appearance => self
+                .appearance
+                .view(ctx, &self.hardware)
+                .map(Message::Appearance),
             Tab::Data => self.data.view(ctx).map(Message::Data),
             Tab::Location => self.location.view(ctx).map(Message::Location),
             Tab::Network => scroll_page(
@@ -336,8 +335,17 @@ mod tests {
     fn tabs_cover_every_section_once() {
         let mut seen = Tab::ALL.to_vec();
         seen.dedup();
-        assert_eq!(seen.len(), 9);
+        assert_eq!(seen.len(), 8);
         assert_eq!(Tab::ALL[0], Tab::Appearance);
+        assert!(Tab::ALL.iter().all(|t| t.label() != "Display"));
+    }
+
+    #[test]
+    fn entering_appearance_loads_the_disk_list() {
+        let (rt, mut ctx, mut state) = fixture();
+        let _guard = rt.enter();
+        let _ = state.update(Message::Entered, &mut ctx);
+        assert!(state.hardware.is_loading());
     }
 
     #[test]
@@ -387,11 +395,15 @@ mod tests {
         let (rt, mut ctx, mut state) = fixture();
         let _guard = rt.enter();
         let _ = state.update(
-            Message::General(general::Message::ReducedMotion(ReducedMotion::Reduce)),
+            Message::Appearance(appearance::Message::Motion(
+                general::Message::ReducedMotion(ReducedMotion::Reduce),
+            )),
             &mut ctx,
         );
         let _ = state.update(
-            Message::General(general::Message::EffectsTier(EffectsTier::Low)),
+            Message::Appearance(appearance::Message::Motion(general::Message::EffectsTier(
+                EffectsTier::Low,
+            ))),
             &mut ctx,
         );
         let _ = state.update(
@@ -399,7 +411,9 @@ mod tests {
             &mut ctx,
         );
         let _ = state.update(
-            Message::Hardware(hardware::Message::Disk(Some("D:".into()))),
+            Message::Appearance(appearance::Message::Hardware(hardware::Message::Disk(
+                Some("D:".into()),
+            ))),
             &mut ctx,
         );
         let _ = state.update(

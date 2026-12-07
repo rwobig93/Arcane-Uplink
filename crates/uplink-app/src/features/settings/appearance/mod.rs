@@ -113,6 +113,9 @@ pub enum Message {
     BackgroundSpeed(BackgroundSpeed),
     ControlFill(ControlFill),
     TrayBadgeColours(TrayBadgeColours),
+    Motion(super::general::Message),
+    /// Handled by the settings screen, which owns the shared hardware state.
+    Hardware(super::hardware::Message),
 }
 
 const NO_THEME_FOLDER: &str = "Could not find a folder to store custom themes.";
@@ -268,12 +271,18 @@ impl State {
             Message::TrayBadgeColours(colours) => {
                 ctx.update_config(|c| c.tray_badge_colours = colours)
             }
+            Message::Motion(m) => super::general::update(m, ctx),
+            Message::Hardware(_) => {}
         }
         Task::none()
     }
 
-    pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
-        view::page(self, ctx)
+    pub fn view<'a>(
+        &'a self,
+        ctx: &ViewCtx,
+        hardware: &'a super::hardware::State,
+    ) -> Element<'a, Message> {
+        view::page(self, ctx, hardware)
     }
 
     pub fn subscription(&self, _ctx: &AppCtx) -> Subscription<Message> {
@@ -580,6 +589,23 @@ mod tests {
         let _ = f.state.update(Message::SmoothChartScroll(true), &mut f.ctx);
         let changed = f.ctx.take_config_change().expect("config change broadcast");
         assert!(changed.0.smooth_chart_scroll);
+    }
+
+    #[test]
+    fn motion_messages_write_the_motion_and_effects_fields() {
+        use crate::config::{EffectsTier, ReducedMotion};
+        use crate::features::settings::general;
+        let mut f = Fixture::new("motion");
+        let _ = f.state.update(
+            Message::Motion(general::Message::ReducedMotion(ReducedMotion::Reduce)),
+            &mut f.ctx,
+        );
+        assert_eq!(f.ctx.ui.reduced_motion, ReducedMotion::Reduce);
+        let _ = f.state.update(
+            Message::Motion(general::Message::EffectsTier(EffectsTier::High)),
+            &mut f.ctx,
+        );
+        assert_eq!(f.ctx.ui.effects_tier, EffectsTier::High);
     }
 
     #[test]

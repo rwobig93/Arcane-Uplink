@@ -9,6 +9,7 @@ use super::hsv::Channel;
 use super::roles::{Role, GROUPS};
 use super::{Card, Editor, Message, State};
 use crate::config::{BackgroundSpeed, ControlFill, Renderer, TitleBar, TrayBadgeColours};
+use crate::features::settings::{general, hardware};
 use crate::kit::badge::Badge;
 use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
@@ -23,7 +24,11 @@ use crate::theme::{ButtonKind, Palette};
 const CARD_WIDTH: f32 = 176.0;
 const LABEL_WIDTH: f32 = 130.0;
 
-pub(super) fn page<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
+pub(super) fn page<'a>(
+    state: &'a State,
+    ctx: &ViewCtx,
+    hardware: &'a hardware::State,
+) -> Element<'a, Message> {
     let p = ctx.palette;
     let mut sections = column![gallery(
         state,
@@ -38,6 +43,8 @@ pub(super) fn page<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> 
         sections = sections.push(editor_panel(editor, p));
     }
     sections = sections.push(window_panel(ctx, p));
+    sections = sections.push(general::view(ctx).map(Message::Motion));
+    sections = sections.push(hardware.view_disk(ctx).map(Message::Hardware));
     if !state.issues.is_empty() {
         sections = sections.push(issues_panel(state, p));
     }

@@ -113,7 +113,7 @@ On Linux, full network monitoring needs the optional kernel component (eBPF) tha
 
 ## The app is slow or the window is blank
 
-- In **Settings > Display**, set "Background effects" to Low or Off and "Animations" to Off
+- In **Settings > Appearance**, set "Background effects" to Low or Off and "Animations" to Off
 - In **Settings > Appearance**, set "Graphics mode" to Software or GPU and restart. Software works on any computer but is slower. The About page shows which mode is in use
 
 ## Reset your preferences

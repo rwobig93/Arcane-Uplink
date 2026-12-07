@@ -132,6 +132,11 @@ fn source_label(source: LinkSpeedSource) -> &'static str {
 }
 
 impl State {
+    #[cfg(test)]
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading
+    }
+
     pub fn load(&mut self, client: &SettingsClient) -> Task<Message> {
         self.loading = true;
         let client = client.clone();

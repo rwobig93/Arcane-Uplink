@@ -40,7 +40,7 @@ The Window panel on the same tab has two more choices:
 
 ## Animations and effects
 
-Animations and the animated background effects are set on **Settings > Display** (see [Settings](settings.md#display)). How fast the background moves is set under **Settings > Appearance** as "Background animation speed" (see [Settings](settings.md#appearance)).
+Animations and the animated background effects are set on **Settings > Appearance** as "Animations" and "Background effects". How fast the background moves is set on the same tab as "Background animation speed" (see [Settings](settings.md#appearance)).
 
 ## Control fill
 
