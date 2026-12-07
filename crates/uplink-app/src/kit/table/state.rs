@@ -378,6 +378,13 @@ impl TableState {
     }
 }
 
+/// Whether the row at display position `position` takes the stripe fill. Parity follows the
+/// absolute position, not the offset into the rendered window, so stripes hold still while the
+/// virtualised body scrolls.
+pub fn is_striped(position: usize) -> bool {
+    position % 2 == 1
+}
+
 /// Display positions to render: rows intersecting `[offset, offset + viewport)` widened by
 /// `overscan` on both sides and clamped to `total`.
 pub fn visible_range(
@@ -430,6 +437,40 @@ mod tests {
     #[test]
     fn range_of_empty_table_is_empty() {
         assert_eq!(visible_range(0.0, 100.0, 10.0, 0, 5), 0..0);
+    }
+
+    #[test]
+    fn stripes_follow_absolute_position_at_any_scroll_offset() {
+        // Rendered windows start at different positions as the body scrolls; the stripe of a
+        // given position never changes.
+        let striped = |range: Range<usize>| -> Vec<usize> {
+            range.filter(|&position| is_striped(position)).collect()
+        };
+        let top = visible_range(0.0, 100.0, 10.0, 1000, 0);
+        let middle = visible_range(505.0, 100.0, 10.0, 1000, 0);
+        let odd_start = visible_range(15.0, 100.0, 10.0, 1000, 0);
+        assert_eq!(striped(top), [1, 3, 5, 7, 9]);
+        assert_eq!(striped(middle), [51, 53, 55, 57, 59]);
+        assert_eq!(striped(odd_start), [1, 3, 5, 7, 9, 11]);
+        assert!(!is_striped(0) && is_striped(1) && !is_striped(998) && is_striped(999));
+    }
+
+    #[test]
+    fn spacers_and_visible_range_are_independent_of_striping() {
+        let rows: Vec<(u32, u32)> = (0..100).map(|i| (i, i)).collect();
+        let cols = columns();
+        let mut state = TableState::new(RowMetrics {
+            row_height: 10.0,
+            overscan: 0,
+            ..RowMetrics::default()
+        });
+        state.apply(&rows, &cols);
+        let range = state.visible();
+        let top = range.start as f32 * state.metrics().row_height;
+        let bottom = (state.len() - range.end) as f32 * state.metrics().row_height;
+        assert_eq!(range, 0..80);
+        assert_eq!((top, bottom), (0.0, 200.0));
+        assert_eq!(top + range.len() as f32 * 10.0 + bottom, 1000.0);
     }
 
     fn cell(_: &(u32, u32)) -> Element<'_, ()> {

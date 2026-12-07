@@ -13,6 +13,7 @@ use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
 use crate::kit::last_updated::{format_relative_age, now_ms};
+use crate::kit::list::ListRow;
 use crate::kit::tabs::Tabs;
 use crate::motion::MotionClock;
 use crate::shell::ctx::ViewCtx;
@@ -290,24 +291,54 @@ fn event_row<'a>(
     .spacing(10)
     .align_y(Alignment::Center);
 
-    let base = p.row_button(expanded);
-    let row_button = focus_button(p, line)
-        .ring_radius(8.0)
-        .width(Length::Fill)
-        .padding([8, 10])
+    let list_row = ListRow::new(line)
+        .selected(expanded)
         .on_press(Message::Open(record.id))
-        .style(move |theme: &Theme, status| {
-            let mut style = base(theme, status);
-            if highlight > 0.0 {
-                style.background = Some(Background::Color(with_alpha(
-                    p.accent,
-                    highlight * HIGHLIGHT_ALPHA,
-                )));
-            }
-            style
-        });
+        .highlight(highlight * HIGHLIGHT_ALPHA)
+        .view(p);
 
-    mouse_area(row_button)
+    mouse_area(list_row)
         .on_right_press(Message::ToggleRead(record.id))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use tokio::runtime::Runtime;
+    use uplink_proto::events::EventKind;
+
+    use super::*;
+    use crate::shell::ctx::AppCtx;
+
+    fn record(id: i64, read: bool) -> EventRecord {
+        EventRecord {
+            id,
+            ts_unix_ms: 1_700_000_000_000,
+            kind: EventKind::InstallAdded,
+            criticality: Criticality::Event,
+            title: format!("Title {id}"),
+            summary: "Summary".into(),
+            details: None,
+            source_ref: None,
+            dedup_key: None,
+            read,
+            fields: Vec::new(),
+            path: None,
+        }
+    }
+
+    #[test]
+    fn event_row_builds_for_unread_and_read_records() {
+        let runtime = Runtime::new().expect("runtime");
+        let ctx = AppCtx::detached(runtime.handle().clone());
+        let state = State::new(&ctx);
+        let clock = MotionClock::new(Instant::now(), false);
+        let p = Palette::default();
+        for read in [false, true] {
+            let record = record(1, read);
+            let _ = event_row(&state, &record, p, &clock, now_ms());
+        }
+    }
 }

@@ -39,6 +39,12 @@ pub mod alpha {
     pub const ROW_SELECTED_BORDER: f32 = 0.6;
     /// Row border while hovered.
     pub const ROW_HOVER_BORDER: f32 = 0.3;
+    /// Idle fill of a bordered list row: the base colour laid over the page.
+    pub const LIST_FILL: f32 = 0.3;
+    /// Fill of odd table rows: the raised colour laid over the page.
+    pub const TABLE_STRIPE: f32 = 0.5;
+    /// Share of the text colour mixed into the raised colour for the table header.
+    pub const TABLE_HEADER_MIX: f32 = 0.06;
 }
 
 fn border(color: Color, width: f32, radius: f32) -> Border {
@@ -143,6 +149,90 @@ impl Palette {
                 shadow: Shadow::default(),
                 snap: false,
             }
+        }
+    }
+
+    /// Bordered list row: a thin border and a faint fill at rest, accent washes on hover and
+    /// when selected. Kit lists build on it; use [`Palette::row_button`] for borderless rows.
+    pub fn list_row(self, selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+        move |_, status| {
+            let (background, edge) = match status {
+                button::Status::Pressed => (
+                    with_alpha(self.accent, alpha::ROW_PRESSED),
+                    with_alpha(self.accent, alpha::ROW_SELECTED_BORDER),
+                ),
+                button::Status::Hovered if selected => (
+                    with_alpha(self.accent, alpha::ROW_SELECTED),
+                    with_alpha(self.accent, alpha::ROW_SELECTED_BORDER),
+                ),
+                button::Status::Hovered => (
+                    with_alpha(self.accent, alpha::ROW_HOVER),
+                    with_alpha(self.accent, alpha::ROW_HOVER_BORDER),
+                ),
+                _ if selected => (
+                    with_alpha(self.accent, alpha::ROW_SELECTED),
+                    with_alpha(self.accent, alpha::ROW_SELECTED_BORDER),
+                ),
+                _ => (with_alpha(self.base, alpha::LIST_FILL), self.border),
+            };
+            let disabled = status == button::Status::Disabled;
+            button::Style {
+                background: Some(Background::Color(background)),
+                text_color: if disabled {
+                    with_alpha(self.text, 0.4)
+                } else {
+                    self.text
+                },
+                border: border(edge, 1.0, 8.0),
+                shadow: Shadow::default(),
+                snap: false,
+            }
+        }
+    }
+
+    /// Resting surface of a bordered list row that is not itself a button, matching the idle look
+    /// of [`Palette::list_row`].
+    pub fn list_surface(self) -> impl Fn(&Theme) -> container::Style {
+        move |_| container::Style {
+            text_color: Some(self.text),
+            background: Some(Background::Color(with_alpha(self.base, alpha::LIST_FILL))),
+            border: border(self.border, 1.0, 8.0),
+            shadow: Shadow::default(),
+            snap: false,
+        }
+    }
+
+    /// Outer frame of a table: one thin border around header and body.
+    pub fn table_frame(self) -> impl Fn(&Theme) -> container::Style {
+        move |_| container::Style {
+            text_color: Some(self.text),
+            background: None,
+            border: border(self.border, 1.0, 8.0),
+            shadow: Shadow::default(),
+            snap: false,
+        }
+    }
+
+    /// Fill of odd table rows.
+    pub fn table_stripe(self) -> impl Fn(&Theme) -> container::Style {
+        move |_| container::Style {
+            background: Some(Background::Color(with_alpha(
+                self.raised,
+                alpha::TABLE_STRIPE,
+            ))),
+            ..Default::default()
+        }
+    }
+
+    /// Table header background, stronger than the stripe.
+    pub fn table_header(self) -> impl Fn(&Theme) -> container::Style {
+        move |_| container::Style {
+            background: Some(Background::Color(lerp_color(
+                self.raised,
+                self.text,
+                alpha::TABLE_HEADER_MIX,
+            ))),
+            ..Default::default()
         }
     }
 
@@ -575,6 +665,53 @@ mod tests {
         assert_ne!(idle.background, sel.background);
         assert_ne!(idle.background, hover.background);
         assert_ne!(idle.border.color, sel.border.color);
+    }
+
+    #[test]
+    fn list_row_states_differ() {
+        let p = Palette::default();
+        let t = Theme::Dark;
+        let idle = p.list_row(false)(&t, button::Status::Active);
+        let hover = p.list_row(false)(&t, button::Status::Hovered);
+        let sel = p.list_row(true)(&t, button::Status::Active);
+        assert_ne!(idle.background, hover.background);
+        assert_ne!(idle.background, sel.background);
+        assert_ne!(hover.background, sel.background);
+        assert_ne!(idle.border.color, hover.border.color);
+        assert_ne!(idle.border.color, sel.border.color);
+        assert!(idle.border.color.a > 0.0 && idle.border.width > 0.0);
+        let surface = p.list_surface()(&t);
+        assert_eq!(surface.background, idle.background);
+        assert_eq!(surface.border.color, idle.border.color);
+    }
+
+    #[test]
+    fn table_stripe_and_header_differ_from_base_selection_and_hover() {
+        use crate::theme::registry::ThemeRegistry;
+
+        let registry = ThemeRegistry::builtin();
+        let t = Theme::Dark;
+        let mut seen = 0;
+        for spec in registry.all() {
+            let p = spec.palette;
+            let stripe = bg(&p.table_stripe()(&t));
+            let header = bg(&p.table_header()(&t));
+            let selected = bg(&p.selection()(&t));
+            let hover = match p.list_row(false)(&t, button::Status::Hovered).background {
+                Some(Background::Color(c)) => c,
+                _ => panic!("{}: hover has no colour background", spec.id),
+            };
+            let fills = [p.base, stripe, header, selected, hover];
+            for (i, a) in fills.iter().enumerate() {
+                for b in &fills[i + 1..] {
+                    assert_ne!(a, b, "{}: table fills collide", spec.id);
+                }
+            }
+            let frame = p.table_frame()(&t).border;
+            assert!(frame.color.a > 0.0 && frame.width > 0.0, "{}", spec.id);
+            seen += 1;
+        }
+        assert!(seen >= 6);
     }
 
     #[test]

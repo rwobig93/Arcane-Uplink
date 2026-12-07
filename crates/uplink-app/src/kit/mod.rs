@@ -22,6 +22,7 @@ pub mod gauge;
 pub mod heatgrid;
 pub mod icon;
 pub mod last_updated;
+pub mod list;
 pub mod modal;
 pub mod panel;
 pub mod range_picker;

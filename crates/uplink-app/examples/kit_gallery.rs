@@ -19,6 +19,7 @@ use uplink_app::kit::focus_button::focus_button;
 use uplink_app::kit::form;
 use uplink_app::kit::icon::Icon;
 use uplink_app::kit::last_updated::{self, LastUpdated};
+use uplink_app::kit::list::{List, ListRow};
 use uplink_app::kit::modal::{self, DismissSource, Modal, ModalSize};
 use uplink_app::kit::panel::{Panel, Section};
 use uplink_app::kit::skeleton::Skeleton;
@@ -26,6 +27,7 @@ use uplink_app::kit::snooze_dialog::{SnoozeDialog, SnoozeDraft, SnoozeMessage, S
 use uplink_app::kit::spinner::{Spinner, SpinnerSize};
 use uplink_app::kit::stat_card::{StatCard, TrendDirection};
 use uplink_app::kit::status_glyph::StatusGlyph;
+use uplink_app::kit::table::{table, Column, TableMessage, TableState};
 use uplink_app::kit::tabs::{TabItem, Tabs, TabsState};
 use uplink_app::kit::toast::{ToastHost, ToastKind, ToastMessage, ToastOptions};
 use uplink_app::kit::tooltip::Tooltip;
@@ -73,6 +75,8 @@ enum Message {
     Menu(MenuMessage),
     SnoozeOpen(bool),
     Snooze(SnoozeMessage),
+    ListPicked(usize),
+    Table(TableMessage),
 }
 
 struct Gallery {
@@ -97,11 +101,28 @@ struct Gallery {
     snooze_open: bool,
     snooze: SnoozeDraft,
     snooze_presets: Vec<SnoozeOption>,
+    list_picked: usize,
+    table: TableState,
+    table_rows: Vec<(u32, &'static str)>,
+    table_columns: Vec<Column<(u32, &'static str), Message>>,
 }
 
 impl Gallery {
     fn new() -> Self {
         let now = Instant::now();
+        let table_rows: Vec<(u32, &'static str)> = (1..=40)
+            .map(|i| (i, ["alpha", "bravo", "charlie", "delta"][i as usize % 4]))
+            .collect();
+        let table_columns = vec![
+            Column::new("id", "Id", table_id_cell)
+                .fixed(80.0)
+                .sortable(|a, b| a.0.cmp(&b.0)),
+            Column::new("name", "Name", table_name_cell)
+                .fill(1)
+                .sortable(|a, b| a.1.cmp(b.1)),
+        ];
+        let mut table_state = TableState::default();
+        table_state.apply(&table_rows, &table_columns);
         Self {
             theme: ThemeRuntime::new(ThemeRegistry::builtin(), DEFAULT_THEME_ID, now),
             clock: MotionClock::new(now, false),
@@ -146,6 +167,10 @@ impl Gallery {
                 SnoozeOption::new("4 hours", 4 * 60 * 60_000),
                 SnoozeOption::new("24 hours", 24 * 60 * 60_000),
             ],
+            list_picked: 1,
+            table: table_state,
+            table_rows,
+            table_columns,
         }
     }
 
@@ -248,6 +273,11 @@ impl Gallery {
             Message::FocusPressed(label) => self.focus_pressed = Some(label),
             Message::SnoozeOpen(open) => self.snooze_open = open,
             Message::Snooze(message) => self.snooze.update(message),
+            Message::ListPicked(index) => self.list_picked = index,
+            Message::Table(message) => {
+                self.table
+                    .update(message, &self.table_rows, &self.table_columns);
+            }
         }
         Task::none()
     }
@@ -448,6 +478,31 @@ impl Gallery {
         .spacing(10)
         .into();
 
+        let list = (0..3).fold(
+            List::new().header(
+                text("Bordered rows, one thin edge each")
+                    .size(12)
+                    .color(p.text_muted),
+            ),
+            |list, index| {
+                list.push(
+                    ListRow::new(text(format!("List row {}", index + 1)).size(13))
+                        .selected(self.list_picked == index)
+                        .on_press(Message::ListPicked(index))
+                        .view(p),
+                )
+            },
+        );
+        let striped_table = container(table(
+            &self.table,
+            &self.table_rows,
+            &self.table_columns,
+            p,
+            None,
+            Message::Table,
+        ))
+        .height(220);
+
         let page = column![
             themes,
             section(p, intensity, "Context menu", context_menu.into()),
@@ -536,6 +591,13 @@ impl Gallery {
                     .action_button("Retry", ButtonKind::Ghost, Message::Toast(ToastKind::Info))
                     .view(p)
             ),
+            section(p, intensity, "List and list row", list.view()),
+            section(
+                p,
+                intensity,
+                "Table: zebra rows, header background, outer border",
+                striped_table.into()
+            ),
             section(p, intensity, "Keyboard focus", keyboard_focus),
             section(p, intensity, "Last updated", freshness.into()),
             section(p, intensity, "Modal, toast, tooltip", actions.into()),
@@ -588,6 +650,14 @@ impl Gallery {
 
         iced::widget::stack![page, self.toasts.view(p, clock, 0.0).map(Message::Toasts)].into()
     }
+}
+
+fn table_id_cell<'a>(row: &'a (u32, &'static str)) -> Element<'a, Message> {
+    text(row.0.to_string()).size(13).into()
+}
+
+fn table_name_cell<'a>(row: &'a (u32, &'static str)) -> Element<'a, Message> {
+    text(row.1).size(13).into()
 }
 
 fn sample_menu() -> ContextMenu<&'static str> {

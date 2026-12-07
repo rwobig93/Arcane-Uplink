@@ -4,7 +4,7 @@ use iced::{mouse, Element, Length};
 
 use super::super::focus_button::focus_button;
 use super::column::{Column, ColumnWidth, SortDirection};
-use super::state::{TableMessage, TableState};
+use super::state::{is_striped, TableMessage, TableState};
 use super::tree::TreeInfo;
 use crate::theme::style::ButtonKind;
 use crate::theme::Palette;
@@ -36,10 +36,17 @@ pub fn table<'a, R, M>(
 where
     M: Clone + 'a,
 {
-    column![
+    container(column![
         header(state, columns, palette, wrap),
+        container(space().height(1))
+            .width(Length::Fill)
+            .style(palette.fill(palette.border, 0.0)),
         body(state, rows, columns, palette, tree, wrap),
-    ]
+    ])
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .clip(true)
+    .style(palette.table_frame())
     .into()
 }
 
@@ -108,7 +115,7 @@ where
     let bar = container(row(cells))
         .width(Length::Fill)
         .height(metrics.header_height)
-        .style(palette.fill(palette.raised, 0.0));
+        .style(palette.table_header());
 
     let mut area = mouse_area(bar).on_release(wrap(TableMessage::ResizeEnd));
     if state.is_resizing() {
@@ -137,11 +144,12 @@ where
     let bottom = (total - range.end) as f32 * metrics.row_height;
 
     let mut lines = column![space().height(top)];
-    for &source in &state.order()[range] {
+    for (position, &source) in range.clone().zip(&state.order()[range]) {
         lines = lines.push(data_row(
             state,
             &rows[source],
             source,
+            is_striped(position),
             columns,
             palette,
             tree,
@@ -163,6 +171,7 @@ fn data_row<'a, R, M>(
     state: &TableState,
     item: &'a R,
     source: usize,
+    striped: bool,
     columns: &'a [Column<R, M>],
     palette: Palette,
     tree: Option<fn(&R) -> TreeInfo>,
@@ -210,6 +219,8 @@ where
         .style(move |theme| {
             if selected {
                 palette.selection()(theme)
+            } else if striped {
+                palette.table_stripe()(theme)
             } else {
                 iced::widget::container::Style::default()
             }

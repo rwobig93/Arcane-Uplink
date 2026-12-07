@@ -19,8 +19,8 @@ use crate::copy;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::checkbox;
 use crate::kit::empty_state::EmptyState;
-use crate::kit::focus_button::focus_button;
-use crate::kit::form::{action_button, caption, card, card_style, cell, small_button};
+use crate::kit::form::{action_button, caption, card, cell, small_button};
+use crate::kit::list::ListRow;
 use crate::kit::modal::{Modal, ModalSize};
 use crate::kit::search_field::SearchField;
 use crate::kit::snooze_dialog::SnoozeDialog;
@@ -398,12 +398,9 @@ fn alert_row<'a>(
         ),
     ];
     // The checkbox is a sibling of the clickable surface so ticking never opens the dialog.
-    let open = focus_button(p, row(cells).spacing(10).align_y(Alignment::Center))
-        .width(Length::Fill)
+    let mut item = ListRow::new(row(cells).spacing(10).align_y(Alignment::Center))
         .padding([4.0, ROW_INSET])
-        .style(p.row_button(false))
         .on_press(Message::OpenDetail(record.id));
-    let mut line = row![].spacing(10).align_y(Alignment::Center);
     if mode.has_selection() {
         let selected = state.selected.contains(&record.id);
         let id = record.id;
@@ -412,16 +409,12 @@ fn alert_row<'a>(
         } else {
             checkbox::checkbox(&p, selected, move |on| Message::ToggleSelected(id, on))
         };
-        line = line.push(
+        item = item.leading(
             container(cell(Length::Fixed(SELECT_WIDTH - ROW_INSET), tick))
                 .padding(Padding::ZERO.left(ROW_INSET)),
         );
     }
-    container(line.push(open))
-        .padding([4.0, ROW_INSET])
-        .width(Length::Fill)
-        .style(card_style(p))
-        .into()
+    item.view(p)
 }
 
 fn toolbar<'a>(p: Palette, label: &'static str, message: Message) -> Element<'a, Message> {
