@@ -36,3 +36,6 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 ## wgpu / cargo
 - If `wgpu-hal` fails to compile with E0308/E0277, pin `gpu-allocator`: `cargo update -p gpu-allocator --precise 0.27.0`. Never run a bare `cargo update`.
 - `tray-icon` 0.27 needs the `ksni` feature for a Linux tray (StatusNotifierItem); without it the Linux tray reports unavailable and close-to-tray is vetoed.
+
+## Windows thermal zones
+- `\Thermal Zone Information(*)\Temperature` is whole Kelvin; a real zone can hold one value for 12+ s, so zones latch as trusted after they first vary (`ZoneTracker`). `High Precision Temperature` is read when present and its unit is picked by magnitude (>= 1000 is tenths of Kelvin). The on-machine unit/flicker diagnostic (item 28-4 step 1) is still unrecorded; add its outcome here once run on physical hardware.

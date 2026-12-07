@@ -1,9 +1,9 @@
 //! CPU-side temperature from the firmware's ACPI thermal zones, read through
-//! the `\Thermal Zone Information(*)\Temperature` PDH counter (Kelvin, no
-//! elevation, no driver). Zones describe chassis or board temperatures rather
-//! than die temperature, and many desktop firmwares report a null or fixed
-//! value, so a zone is only reported once its series is in range and has
-//! actually varied.
+//! the `\Thermal Zone Information(*)` PDH counters (no elevation, no driver).
+//! Zones describe chassis or board temperatures rather than die temperature,
+//! and many desktop firmwares report a null or fixed value, so a zone is only
+//! trusted once its series is in range and has actually varied; after that it
+//! keeps reporting however long the value holds still.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -14,6 +14,10 @@ use super::pdh::{sync_wildcard_counters, PdhQuery};
 use crate::error::SourceError;
 
 pub const THERMAL_ZONE_PATH: &str = r"\Thermal Zone Information(*)\Temperature";
+
+/// Same zones at finer resolution; absent on some Windows builds.
+pub const THERMAL_ZONE_HIGH_PRECISION_PATH: &str =
+    r"\Thermal Zone Information(*)\High Precision Temperature";
 
 /// Label of every reading this source emits (suffixed when a machine exposes
 /// several zones, so each keeps its own series).
@@ -30,9 +34,34 @@ const HISTORY_LEN: usize = 12;
 
 const KELVIN_OFFSET: f64 = 273.15;
 
-/// PDH reports whole Kelvin.
+/// Raw high-precision readings at or above this are tenths of a Kelvin: whole
+/// Kelvin for any plausible zone stays below 400, tenths of a Kelvin starts
+/// above 2700.
+const DECI_KELVIN_MIN_RAW: f64 = 1000.0;
+
+/// The `Temperature` counter reports whole Kelvin.
 pub fn kelvin_to_celsius(kelvin: f64) -> f64 {
     kelvin - KELVIN_OFFSET
+}
+
+/// Tenths of a Kelvin, as ACPI `_TMP` reports.
+pub fn deci_kelvin_to_celsius(deci_kelvin: f64) -> f64 {
+    kelvin_to_celsius(deci_kelvin / 10.0)
+}
+
+/// Converts a `High Precision Temperature` reading. The counter's unit is
+/// chosen from the magnitude so a build that reports whole Kelvin there does
+/// not yield absurd values.
+pub fn high_precision_to_celsius(raw: f64) -> f64 {
+    if raw >= DECI_KELVIN_MIN_RAW {
+        deci_kelvin_to_celsius(raw)
+    } else {
+        kelvin_to_celsius(raw)
+    }
+}
+
+fn in_range(celsius: f64) -> bool {
+    celsius.is_finite() && (MIN_PLAUSIBLE_C..=MAX_PLAUSIBLE_C).contains(&celsius)
 }
 
 /// Whether a zone's recent readings (oldest first) are worth showing: the
@@ -42,13 +71,61 @@ pub fn is_plausible(history: &[f64]) -> bool {
     let Some(&latest) = history.last() else {
         return false;
     };
-    if history.len() < MIN_SAMPLES
-        || !latest.is_finite()
-        || !(MIN_PLAUSIBLE_C..=MAX_PLAUSIBLE_C).contains(&latest)
-    {
+    if history.len() < MIN_SAMPLES || !in_range(latest) {
         return false;
     }
     history.iter().any(|v| (v - latest).abs() > f64::EPSILON)
+}
+
+/// Whether a zone has yet proven itself a real sensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneState {
+    /// Not yet seen in range with a varying series; never reported.
+    Pending,
+    /// Has varied once; reported on every tick whose value is in range.
+    Trusted,
+}
+
+/// Per-zone readings history and trust state.
+#[derive(Debug)]
+pub struct ZoneTracker {
+    history: VecDeque<f64>,
+    state: ZoneState,
+}
+
+impl ZoneTracker {
+    pub fn new() -> Self {
+        Self {
+            history: VecDeque::with_capacity(HISTORY_LEN),
+            state: ZoneState::Pending,
+        }
+    }
+
+    pub fn state(&self) -> ZoneState {
+        self.state
+    }
+
+    pub fn history(&mut self) -> &[f64] {
+        self.history.make_contiguous()
+    }
+
+    /// Records this tick's value and returns whether it should be reported.
+    pub fn observe(&mut self, celsius: f64) -> bool {
+        if self.history.len() == HISTORY_LEN {
+            self.history.pop_front();
+        }
+        self.history.push_back(celsius);
+        if self.state == ZoneState::Pending && is_plausible(self.history.make_contiguous()) {
+            self.state = ZoneState::Trusted;
+        }
+        self.state == ZoneState::Trusted && in_range(celsius)
+    }
+}
+
+impl Default for ZoneTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Series label for `instance`; the bare label when the machine exposes a
@@ -70,7 +147,8 @@ pub fn unavailable_reason(available: bool) -> Option<String> {
 pub struct ThermalZoneSource {
     query: PdhQuery,
     counters: HashMap<String, PDH_HCOUNTER>,
-    history: HashMap<String, VecDeque<f64>>,
+    high_precision_counters: HashMap<String, PDH_HCOUNTER>,
+    zones: HashMap<String, ZoneTracker>,
     available: bool,
 }
 
@@ -82,7 +160,8 @@ impl ThermalZoneSource {
         Ok(Self {
             query: PdhQuery::open()?,
             counters: HashMap::new(),
-            history: HashMap::new(),
+            high_precision_counters: HashMap::new(),
+            zones: HashMap::new(),
             available: false,
         })
     }
@@ -92,8 +171,8 @@ impl ThermalZoneSource {
         self.available
     }
 
-    /// Plausible zone readings for this tick; empty when the firmware
-    /// exposes no zones or none passes [`is_plausible`]. Never an error.
+    /// Trusted zone readings for this tick; empty when the firmware exposes
+    /// no zones or none is trusted yet. Never an error.
     pub fn sample(&mut self) -> Vec<TemperatureReading> {
         let readings = self.read().unwrap_or_else(|err| {
             tracing::debug!(error = %err, "thermal zone PDH sample failed");
@@ -105,7 +184,18 @@ impl ThermalZoneSource {
 
     fn read(&mut self) -> Result<Vec<TemperatureReading>, SourceError> {
         sync_wildcard_counters(&mut self.query, &mut self.counters, THERMAL_ZONE_PATH)?;
-        self.history
+        // The high-precision counter is optional; without it every zone falls
+        // back to whole Kelvin.
+        if sync_wildcard_counters(
+            &mut self.query,
+            &mut self.high_precision_counters,
+            THERMAL_ZONE_HIGH_PRECISION_PATH,
+        )
+        .is_err()
+        {
+            self.high_precision_counters.clear();
+        }
+        self.zones
             .retain(|instance, _| self.counters.contains_key(instance));
         self.query.collect()?;
 
@@ -114,16 +204,26 @@ impl ThermalZoneSource {
         instances.sort();
         let mut readings = Vec::new();
         for instance in instances {
-            let Some(kelvin) = PdhQuery::formatted_value(self.counters[instance])? else {
-                continue;
+            let high_precision = match self.high_precision_counters.get(instance) {
+                Some(&counter) => PdhQuery::formatted_value(counter)?,
+                None => None,
             };
-            let celsius = kelvin_to_celsius(kelvin);
-            let history = self.history.entry(instance.clone()).or_default();
-            if history.len() == HISTORY_LEN {
-                history.pop_front();
-            }
-            history.push_back(celsius);
-            if is_plausible(history.make_contiguous()) {
+            let celsius = match high_precision {
+                Some(raw) => high_precision_to_celsius(raw),
+                None => match PdhQuery::formatted_value(self.counters[instance])? {
+                    Some(kelvin) => kelvin_to_celsius(kelvin),
+                    None => continue,
+                },
+            };
+            let zone = self.zones.entry(instance.clone()).or_default();
+            let reportable = zone.observe(celsius);
+            tracing::debug!(
+                zone = %instance,
+                state = ?zone.state(),
+                history = ?zone.history(),
+                "thermal zone sample"
+            );
+            if reportable {
                 readings.push(TemperatureReading {
                     label: zone_label(instance, zone_count),
                     celsius,
@@ -138,9 +238,18 @@ impl ThermalZoneSource {
 mod tests {
     use super::*;
 
+    const VARYING: [f64; 4] = [40.0, 41.0, 40.0, 42.0];
+
     #[test]
     fn kelvin_and_deci_kelvin_convert_to_celsius() {
         assert!((kelvin_to_celsius(300.0) - 26.85).abs() < 1e-9);
+        assert!((deci_kelvin_to_celsius(2982.0) - 25.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_high_precision_unit_is_chosen_by_magnitude() {
+        assert!((high_precision_to_celsius(2982.0) - 25.05).abs() < 1e-9);
+        assert!((high_precision_to_celsius(298.0) - 24.85).abs() < 1e-9);
     }
 
     #[test]
@@ -156,7 +265,7 @@ mod tests {
 
     #[test]
     fn a_varying_in_range_series_is_accepted() {
-        assert!(is_plausible(&[40.0, 41.0, 40.0, 42.0]));
+        assert!(is_plausible(&VARYING));
     }
 
     #[test]
@@ -165,6 +274,52 @@ mod tests {
         assert!(!is_plausible(&[40.0, 41.0, 42.0, -1.0]));
         assert!(!is_plausible(&[40.0, 41.0, 42.0, f64::NAN]));
         assert!(is_plausible(&[40.0, 41.0, 42.0, 120.0]));
+    }
+
+    #[test]
+    fn a_constant_zone_stays_pending_and_unreported() {
+        let mut zone = ZoneTracker::new();
+        for _ in 0..30 {
+            assert!(!zone.observe(27.8));
+        }
+        assert_eq!(zone.state(), ZoneState::Pending);
+    }
+
+    #[test]
+    fn a_zone_becomes_trusted_after_it_varies() {
+        let mut zone = ZoneTracker::new();
+        for _ in 0..3 {
+            assert!(!zone.observe(40.0));
+        }
+        assert_eq!(zone.state(), ZoneState::Pending);
+        assert!(zone.observe(41.0));
+        assert_eq!(zone.state(), ZoneState::Trusted);
+    }
+
+    #[test]
+    fn a_trusted_zone_keeps_reporting_through_constant_readings() {
+        let mut zone = ZoneTracker::new();
+        for value in VARYING {
+            zone.observe(value);
+        }
+        // Long enough that the variation has left the history window.
+        for _ in 0..30 {
+            assert!(zone.observe(42.0));
+        }
+        assert!(!is_plausible(zone.history()));
+        assert_eq!(zone.state(), ZoneState::Trusted);
+    }
+
+    #[test]
+    fn a_trusted_zone_hides_out_of_range_ticks_and_resumes() {
+        let mut zone = ZoneTracker::new();
+        for value in VARYING {
+            zone.observe(value);
+        }
+        assert!(!zone.observe(121.0));
+        assert!(!zone.observe(f64::NAN));
+        assert_eq!(zone.state(), ZoneState::Trusted);
+        assert!(zone.observe(42.0));
     }
 
     #[test]
