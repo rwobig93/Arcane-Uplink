@@ -25,7 +25,7 @@ use crate::kit::form::{
     action_button, caption, chip, error_text, field, input, muted_text, small_button, switch,
     warning_text,
 };
-use crate::kit::panel::Panel;
+use crate::kit::panel::Section;
 use crate::theme::{ButtonKind, Palette};
 
 /// Caption for the limit field, naming the unit of the chosen reading.
@@ -163,12 +163,12 @@ impl RuleEditor {
             body = body.push(error_text(p, message));
         }
         body = body.push(
-            Panel::new(
+            Section::new(
+                "Preview",
                 text(describe_rule(self.form.draft(), lookups))
                     .size(13)
                     .color(p.text),
             )
-            .title("Preview")
             .width(Length::Fill)
             .view(p),
         );

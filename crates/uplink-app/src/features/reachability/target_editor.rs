@@ -386,7 +386,8 @@ impl TargetEditor {
         ));
 
         let defaults = TargetFormValues::empty();
-        body = body.push(pair(
+        let mut probing = column![].spacing(12);
+        probing = probing.push(pair(
             self.number(
                 p,
                 &errors,
@@ -414,7 +415,7 @@ impl TargetEditor {
                 TargetEdit::TraceInterval,
             ),
         ));
-        body = body.push(pair(
+        probing = probing.push(pair(
             self.number(
                 p,
                 &errors,
@@ -442,7 +443,7 @@ impl TargetEditor {
                 TargetEdit::Timeout,
             ),
         ));
-        body = body.push(pair(
+        probing = probing.push(pair(
             self.number(
                 p,
                 &errors,
@@ -470,7 +471,9 @@ impl TargetEditor {
                 TargetEdit::ConsecutiveFailures,
             ),
         ));
-        body = body.push(pair(
+        body = body.push(Section::new("Probing", probing).view(p));
+        let mut alerting = column![].spacing(12);
+        alerting = alerting.push(pair(
             self.number(
                 p,
                 &errors,
@@ -498,6 +501,7 @@ impl TargetEditor {
                 TargetEdit::LossPct,
             ),
         ));
+        body = body.push(Section::new("Alerting", alerting).view(p));
         body = body.push(switch(p, "Target is on", v.enabled, TargetEdit::Enabled));
         body = body.push(self.check_section(p));
 

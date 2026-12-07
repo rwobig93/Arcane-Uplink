@@ -1,6 +1,6 @@
 //! Path and hops tab: the path graph above the mtr-style hop table for the selected target.
 
-use iced::widget::{column, container, row, space, text};
+use iced::widget::{column, container, row, space};
 use iced::{Alignment, Element, Length};
 
 use super::super::model::incident_events::latest_path_change;
@@ -10,6 +10,7 @@ use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{muted_text, warning_text};
 use crate::kit::last_updated::format_absolute;
+use crate::kit::panel::Section;
 use crate::kit::table::table;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::Palette;
@@ -80,15 +81,19 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
         header,
         context,
         graph,
-        text("Hops").size(14).color(p.text_secondary),
-        table(
-            &state.hop_table,
-            &state.hop_rows,
-            &state.hop_columns,
-            p,
-            None,
-            Message::HopTable
-        ),
+        Section::new(
+            "Hops",
+            table(
+                &state.hop_table,
+                &state.hop_rows,
+                &state.hop_columns,
+                p,
+                None,
+                Message::HopTable
+            )
+        )
+        .height(Length::Fill)
+        .view(p),
     ]
     .spacing(10)
     .height(Length::Fill)

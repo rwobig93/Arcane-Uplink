@@ -10,6 +10,7 @@ use super::super::rule_kinds::Choice;
 use super::PORT_INVALID;
 use super::{ChannelEdit, ChannelForm};
 use crate::kit::form::{action_button, error_text, field, input, small_button, switch};
+use crate::kit::panel::Section;
 use crate::theme::{ButtonKind, Palette};
 
 impl ChannelForm {
@@ -157,7 +158,7 @@ impl ChannelForm {
             body = body.push(error_text(p, PORT_INVALID));
         }
         if self.tag().has_secret() {
-            body = body.push(self.secret_section(p, wrap));
+            body = body.push(Section::new("Credentials", self.secret_section(p, wrap)).view(p));
         }
         if let Some(error) = self.error().filter(|e| inline_failure(e)) {
             body = body.push(error_block(p, error));

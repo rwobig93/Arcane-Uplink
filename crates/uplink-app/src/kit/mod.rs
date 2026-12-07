@@ -13,6 +13,7 @@ pub mod coordinate_field;
 pub mod disclosure;
 pub mod empty_state;
 pub mod export;
+pub mod field_list;
 pub mod focus_button;
 pub mod focus_reveal;
 pub mod form;

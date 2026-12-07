@@ -100,11 +100,14 @@ fn panel_style(p: Palette, shadow: Shadow) -> impl Fn(&Theme) -> container::Styl
 }
 
 /// Bordered block with a title bar over a body, and an optional right-aligned header slot.
+///
+/// Any titled block in a dialog or detail view uses this, never a bare title above content.
 pub struct Section<'a, M> {
     title: String,
     header: Option<Element<'a, M>>,
     content: Element<'a, M>,
     width: Length,
+    height: Length,
 }
 
 impl<'a, M: 'a> Section<'a, M> {
@@ -114,6 +117,7 @@ impl<'a, M: 'a> Section<'a, M> {
             header: None,
             content: content.into(),
             width: Length::Fill,
+            height: Length::Shrink,
         }
     }
 
@@ -125,6 +129,12 @@ impl<'a, M: 'a> Section<'a, M> {
 
     pub fn width(mut self, width: impl Into<Length>) -> Self {
         self.width = width.into();
+        self
+    }
+
+    /// A non-shrinking height also stretches the body, for content that fills the space.
+    pub fn height(mut self, height: impl Into<Length>) -> Self {
+        self.height = height.into();
         self
     }
 
@@ -140,7 +150,7 @@ impl<'a, M: 'a> Section<'a, M> {
                 .padding([8, 12])
                 .width(Length::Fill)
                 .style(move |_: &Theme| container::Style {
-                    background: Some(Background::Color(with_alpha(p.base, alpha::INSET_FILL))),
+                    background: Some(Background::Color(title_fill(p))),
                     ..Default::default()
                 });
         let divider = container(space().height(Length::Fixed(1.0)))
@@ -149,13 +159,22 @@ impl<'a, M: 'a> Section<'a, M> {
                 background: Some(Background::Color(p.border)),
                 ..Default::default()
             });
-        let body = container(self.content).padding(12).width(Length::Fill);
+        let body_height = if self.height == Length::Shrink {
+            Length::Shrink
+        } else {
+            Length::Fill
+        };
+        let body = container(self.content)
+            .padding(12)
+            .width(Length::Fill)
+            .height(body_height);
         container(column![title_bar, divider, body])
             .width(self.width)
+            .height(self.height)
             .clip(true)
             .style(move |_: &Theme| container::Style {
                 text_color: Some(p.text),
-                background: Some(Background::Color(with_alpha(p.base, 0.3))),
+                background: Some(Background::Color(body_fill(p))),
                 border: Border {
                     color: p.border,
                     width: 1.0,
@@ -166,6 +185,15 @@ impl<'a, M: 'a> Section<'a, M> {
             })
             .into()
     }
+}
+
+/// Title bar fill; denser than the body so the bar reads darker.
+fn title_fill(p: Palette) -> Color {
+    with_alpha(p.base, alpha::INSET_FILL)
+}
+
+fn body_fill(p: Palette) -> Color {
+    with_alpha(p.base, 0.3)
 }
 
 #[cfg(test)]
@@ -189,5 +217,17 @@ mod tests {
         let _with: Element<'_, ()> = Section::new("Title", text("body"))
             .header(text("v"))
             .view(p);
+        let _sized: Element<'_, ()> = Section::new("Title", text("body"))
+            .width(Length::Shrink)
+            .height(Length::Fill)
+            .view(p);
+    }
+
+    #[test]
+    fn the_title_bar_is_denser_than_the_body() {
+        let p = Palette::default();
+        let (title, body) = (title_fill(p), body_fill(p));
+        assert_eq!((title.r, title.g, title.b), (body.r, body.g, body.b));
+        assert!(title.a > body.a);
     }
 }

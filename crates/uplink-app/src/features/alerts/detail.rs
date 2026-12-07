@@ -1,7 +1,7 @@
 //! The alert detail dialog: everything the service recorded about one alert.
 
 use iced::widget::{column, row, text};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element};
 use uplink_proto::alerts::{AlertRecord, AlertState, Rule, Severity};
 
 use super::format::{
@@ -11,11 +11,12 @@ use super::format::{
 use super::rule_preview::spoken_duration;
 use super::Message;
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::field_list::FieldList;
 use crate::kit::form::{action_button, spacer};
 use crate::kit::modal::{self, Modal, ModalSize};
+use crate::kit::panel::Section as PanelSection;
 use crate::theme::{ButtonKind, Palette};
 
-const LABEL_WIDTH: f32 = 150.0;
 const SUPPRESSED_NOTICE: &str = "Notifications were not sent: quiet hours, acknowledged or snoozed";
 pub const UNAVAILABLE_NOTICE: &str = "This alert is no longer available";
 
@@ -229,12 +230,8 @@ pub fn view<'a>(
     if model.suppressed {
         body = body.push(text(SUPPRESSED_NOTICE).size(12).color(p.text_muted));
     }
-    for section in &model.sections {
-        let mut fields = column![text(section.title).size(13).color(p.text)].spacing(6);
-        for field in &section.fields {
-            fields = fields.push(field_row(field, p));
-        }
-        body = body.push(fields);
+    for section in section_views(model, p) {
+        body = body.push(section);
     }
 
     Modal::new(base, modal::body(p, body), Message::CloseDetail)
@@ -244,19 +241,21 @@ pub fn view<'a>(
         .view(p)
 }
 
-fn field_row<'a>(field: &Field, p: Palette) -> Element<'a, Message> {
-    row![
-        text(field.label.clone())
-            .size(13)
-            .color(p.text_secondary)
-            .width(LABEL_WIDTH),
-        text(field.value.clone())
-            .size(13)
-            .color(p.text)
-            .width(Length::Fill),
-    ]
-    .spacing(12)
-    .into()
+/// One bordered block per model section.
+fn section_views<'a>(model: &DetailModel, p: Palette) -> Vec<Element<'a, Message>> {
+    model
+        .sections
+        .iter()
+        .map(|section| {
+            let rows = FieldList::new(
+                section
+                    .fields
+                    .iter()
+                    .map(|field| (field.label.as_str(), field.value.as_str())),
+            );
+            PanelSection::new(section.title, rows.view(p)).view(p)
+        })
+        .collect()
 }
 
 fn footer<'a>(model: &DetailModel, busy: bool, p: Palette) -> Element<'a, Message> {
@@ -468,6 +467,15 @@ mod tests {
         assert!(!m.available);
         assert_eq!(m.summary, UNAVAILABLE_NOTICE);
         assert!(m.sections.is_empty() && m.actions.is_none() && m.edit_rule.is_none());
+    }
+
+    #[test]
+    fn the_view_has_one_block_per_section() {
+        let mut alert = record();
+        alert.acknowledged_at_unix_ms = Some(2_000);
+        let m = model(&alert, DetailOrigin::Active, 5_000);
+        assert_eq!(m.sections.len(), 3);
+        assert_eq!(section_views(&m, Palette::default()).len(), 3);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use super::target_picker;
 use crate::kit::chart::ChartState;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
+use crate::kit::panel::Section;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::shell::ctx::ViewCtx;
 use crate::theme::Palette;
@@ -39,21 +40,27 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
     }
 
     let mut body = column![
-        section_title(p, "Round-trip latency"),
-        chart_or_empty(
-            &state.latency_chart,
-            &state.latency,
-            state.latency.ready().is_some_and(|v| !v.is_empty()),
+        titled(
             p,
-            ctx
+            "Round-trip latency",
+            chart_or_empty(
+                &state.latency_chart,
+                &state.latency,
+                state.latency.ready().is_some_and(|v| !v.is_empty()),
+                p,
+                ctx
+            )
         ),
-        section_title(p, "Packet loss"),
-        chart_or_empty(
-            &state.loss_chart,
-            &state.runs,
-            !state.loss_points.is_empty(),
+        titled(
             p,
-            ctx
+            "Packet loss",
+            chart_or_empty(
+                &state.loss_chart,
+                &state.runs,
+                !state.loss_points.is_empty(),
+                p,
+                ctx
+            )
         ),
     ]
     .spacing(8)
@@ -83,21 +90,27 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
         );
         if let Some(hop) = state.history_hop {
             body = body
-                .push(section_title(p, format!("Hop {} latency", hop.ttl)))
-                .push(hop_chart(
-                    &state.hop_latency_chart,
-                    &state.runs,
-                    state.hop_latency_points,
+                .push(titled(
                     p,
-                    ctx,
+                    format!("Hop {} latency", hop.ttl),
+                    hop_chart(
+                        &state.hop_latency_chart,
+                        &state.runs,
+                        state.hop_latency_points,
+                        p,
+                        ctx,
+                    ),
                 ))
-                .push(section_title(p, format!("Hop {} loss", hop.ttl)))
-                .push(hop_chart(
-                    &state.hop_loss_chart,
-                    &state.runs,
-                    state.hop_loss_points,
+                .push(titled(
                     p,
-                    ctx,
+                    format!("Hop {} loss", hop.ttl),
+                    hop_chart(
+                        &state.hop_loss_chart,
+                        &state.runs,
+                        state.hop_loss_points,
+                        p,
+                        ctx,
+                    ),
                 ));
         }
     }
@@ -110,8 +123,12 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
     .into()
 }
 
-fn section_title<'a>(p: Palette, title: impl Into<String>) -> Element<'a, Message> {
-    text(title.into()).size(14).color(p.text_secondary).into()
+fn titled<'a>(
+    p: Palette,
+    title: impl Into<String>,
+    content: Element<'a, Message>,
+) -> Element<'a, Message> {
+    Section::new(title, content).view(p)
 }
 
 fn chart<'a>(chart: &'a ChartState, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {

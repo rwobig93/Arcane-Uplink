@@ -9,6 +9,7 @@ The goal is one voice: plain words, one term per concept, and messages that say 
 - Sentence case for every label, button, tab, column header, panel title and toast title: "Add rule", "Event types", "Snoozed until".
 - Keep proper nouns and acronyms as written: CPU, GPU, DNS, TLS, Windows, Discord.
 - US English in visible text: "license", "behavior", "minimizes", "utilization", "authorize".
+- Titled groups: any titled block in a dialog or detail view uses the kit `Section` (a bordered block with a darker title bar), with a short noun as the title. Do not put a bare title above field rows.
 
 ## Glossary
 

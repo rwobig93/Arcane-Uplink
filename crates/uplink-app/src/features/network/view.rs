@@ -22,7 +22,7 @@ use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
 use crate::kit::form::small_button;
 use crate::kit::last_updated::{now_ms, LastUpdated};
-use crate::kit::panel::Panel;
+use crate::kit::panel::{Panel, Section};
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::search_field::{matches, SearchField};
 use crate::kit::tabs::Tabs;
@@ -187,8 +187,8 @@ fn detail<'a>(
         .padding([3, 10])
         .style(p.button(ButtonKind::Ghost))
         .on_press(close);
-    Panel::new(column![row![space().width(Length::Fill), close], table].spacing(8))
-        .title(title)
+    Section::new(title, table)
+        .header(close)
         .width(Length::Fill)
         .view(p)
 }

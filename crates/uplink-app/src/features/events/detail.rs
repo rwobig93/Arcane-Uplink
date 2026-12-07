@@ -12,13 +12,13 @@ use super::Message;
 use crate::copy::{event_kind_label, CriticalityLabels};
 use crate::format::time::{format_absolute, format_absolute_at};
 use crate::kit::badge::Badge;
+use crate::kit::field_list::{field_row, FieldList, COLUMN_GAP, LABEL_WIDTH};
 use crate::kit::focus_button::focus_button;
 use crate::kit::modal::{self, Modal, ModalSize};
+use crate::kit::panel::Section;
 use crate::kit::tooltip::Tooltip;
 use crate::shell::routing;
 use crate::theme::{ButtonKind, Palette};
-
-const LABEL_WIDTH: f32 = 150.0;
 
 /// Which event the dialog shows, and what was learned about its path when it opened.
 ///
@@ -51,18 +51,17 @@ pub fn view<'a>(
     let mut body = column![header(record, p)].spacing(12);
     body = body.push(text(&record.summary).size(14).color(p.text));
     if let Some(details) = record.details.as_deref().filter(|d| !d.trim().is_empty()) {
-        body = body.push(text(details.trim()).size(13).color(p.text_secondary));
+        body =
+            body.push(Section::new("Details", text(details.trim()).size(13).color(p.text)).view(p));
     }
     let rows = fields::rows(record);
     if !rows.is_empty() {
-        let mut table = column![].spacing(6);
-        for entry in rows {
-            table = table.push(field_row(entry.label, entry.value, p));
-        }
-        body = body.push(table);
+        let list = FieldList::new(rows.into_iter().map(|entry| (entry.label, entry.value)));
+        body = body.push(Section::new("Fields", list.view(p)).view(p));
     }
     if let Some(path) = &record.path {
-        body = body.push(path_row(path, detail.path_available, p));
+        body =
+            body.push(Section::new("Location", path_row(path, detail.path_available, p)).view(p));
     }
 
     Modal::new(base, modal::body(p, body), Message::CloseDetail)
@@ -93,18 +92,6 @@ fn header<'a>(record: &'a EventRecord, p: Palette) -> Element<'a, Message> {
     .into()
 }
 
-fn field_row<'a>(label: String, value: String, p: Palette) -> Element<'a, Message> {
-    row![
-        text(label)
-            .size(13)
-            .color(p.text_secondary)
-            .width(LABEL_WIDTH),
-        text(value).size(13).color(p.text).width(Length::Fill),
-    ]
-    .spacing(12)
-    .into()
-}
-
 fn path_row<'a>(path: &'a str, available: bool, p: Palette) -> Element<'a, Message> {
     let open = focus_button(p, text("Open directory").size(13))
         .padding([5, 12])
@@ -120,8 +107,8 @@ fn path_row<'a>(path: &'a str, available: bool, p: Palette) -> Element<'a, Messa
         .style(p.button(ButtonKind::Ghost))
         .on_press(Message::CopyPath);
     column![
-        field_row("Path".into(), path.to_owned(), p),
-        row![space().width(LABEL_WIDTH + 12.0), open, copy]
+        field_row("Path", path, p),
+        row![space().width(LABEL_WIDTH + COLUMN_GAP), open, copy]
             .spacing(8)
             .align_y(Alignment::Center),
     ]
