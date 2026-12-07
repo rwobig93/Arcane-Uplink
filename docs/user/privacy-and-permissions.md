@@ -75,7 +75,7 @@ To avoid this step, an administrator can turn on **Settings > OS > Always run as
 
 - The deb and rpm install a system service `arcane-uplink-agent` that runs as the unprivileged `arcane-uplink` account with only the network and performance capabilities it needs
 - To use the app without limited mode, your user must be in the `arcane-uplink` group. The deb and rpm add the account that installed them; for any other account use `sudo usermod -aG arcane-uplink "$USER"` and sign in again
-- Members of the `arcane-uplink` group, signed in at the computer, can change targets, alert rules, channels and quiet hours, mark events read, check for updates and install the offered update without a prompt. From a remote session, such as SSH, these changes are refused
+- Members of the `arcane-uplink` group, signed in at the computer, can change targets, alert rules, channels and quiet hours, mark events read or unread, check for updates and install the offered update without a prompt. From a remote session, such as SSH, these changes are refused
 - Protected settings ask an administrator to authorize the change through polkit: how long history is kept and how often readings are taken, the local API, the Network settings, and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality
 - Installing an update through the app starts a root helper, allowed by a polkit rule that covers only that one unit
 

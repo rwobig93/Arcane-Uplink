@@ -98,6 +98,8 @@ pub enum Message {
     CopyAll,
     GoTo(Route),
     MarkAll,
+    /// Flips one event between read and unread.
+    ToggleRead(i64),
     Marked(Result<(), Failure>),
 }
 
@@ -236,6 +238,7 @@ impl State {
                 Task::none()
             }
             Message::MarkAll => self.mark_all(),
+            Message::ToggleRead(id) => self.toggle_read(id),
             Message::Marked(Ok(())) => {
                 Task::perform(self.client.clone().unread_count(), Message::UnreadLoaded)
             }
@@ -448,6 +451,17 @@ impl State {
         self.open_record().and_then(|record| record.path.clone())
     }
 
+    /// Flips an event's read state; events that never track read state are left alone.
+    fn toggle_read(&mut self, id: i64) -> Task<Message> {
+        if self.log.mark_read(id) {
+            return Task::perform(self.client.clone().mark_read(vec![id]), Message::Marked);
+        }
+        if self.log.mark_unread(id) {
+            return Task::perform(self.client.clone().mark_unread(vec![id]), Message::Marked);
+        }
+        Task::none()
+    }
+
     fn mark_all(&mut self) -> Task<Message> {
         let Some(up_to_id) = self.log.mark_all_target() else {
             return Task::none();
@@ -585,6 +599,73 @@ mod tests {
         assert!(state.log.get(1).unwrap().read);
         let _ = state.update(Message::Open(1), &mut ctx);
         assert_eq!(state.log.unread(), 0);
+    }
+
+    #[test]
+    fn toggling_flips_an_event_between_read_and_unread() {
+        let (_rt, mut ctx, mut state) = state_with(vec![
+            record(2, Criticality::Alert, None),
+            record(1, Criticality::Event, None),
+        ]);
+        assert_eq!(state.log.unread(), 2);
+        let _ = state.update(Message::ToggleRead(1), &mut ctx);
+        assert!(state.log.get(1).unwrap().read);
+        assert_eq!(state.log.unread(), 1);
+        let _ = state.update(Message::ToggleRead(1), &mut ctx);
+        assert!(!state.log.get(1).unwrap().read);
+        assert_eq!(state.log.unread(), 2);
+        assert!(!state.log.get(2).unwrap().read);
+    }
+
+    #[test]
+    fn toggling_a_log_or_unknown_event_does_nothing() {
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Log, None)]);
+        let revision = state.log.revision();
+        let _ = state.update(Message::ToggleRead(1), &mut ctx);
+        let _ = state.update(Message::ToggleRead(9), &mut ctx);
+        assert_eq!(state.log.revision(), revision);
+        assert_eq!(state.log.unread(), 0);
+        assert!(!state.log.get(1).unwrap().read);
+    }
+
+    #[test]
+    fn toggling_under_unread_only_drops_a_row_marked_read() {
+        let (_rt, mut ctx, mut state) = state_with(vec![
+            record(2, Criticality::Event, None),
+            record(1, Criticality::Event, None),
+        ]);
+        state.filter.unread_only = true;
+        let _ = state.update(Message::ToggleRead(1), &mut ctx);
+        assert!(state.visible.rows(&state.log).all(|r| r.id != 1));
+        assert!(state.visible.rows(&state.log).any(|r| r.id == 2));
+    }
+
+    #[test]
+    fn toggling_the_open_event_keeps_the_detail_and_its_row() {
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Event, None)]);
+        state.filter.unread_only = true;
+        let _ = state.update(Message::Open(1), &mut ctx);
+        assert!(state.log.get(1).unwrap().read);
+        let _ = state.update(Message::ToggleRead(1), &mut ctx);
+        assert!(!state.log.get(1).unwrap().read);
+        assert_eq!(state.detail.as_ref().map(|d| d.id), Some(1));
+        assert!(!state.open_record().unwrap().read);
+        assert!(state.visible.rows(&state.log).any(|r| r.id == 1));
+        let _ = state.update(Message::ToggleRead(1), &mut ctx);
+        assert!(state.open_record().unwrap().read);
+        assert!(state.visible.rows(&state.log).any(|r| r.id == 1));
+    }
+
+    #[test]
+    fn a_failed_toggle_reloads_the_page() {
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Event, None)]);
+        let _ = state.update(Message::ToggleRead(1), &mut ctx);
+        let generation = state.generation;
+        let _ = state.update(
+            Message::Marked(Err(Failure::rejected("Internal", "boom"))),
+            &mut ctx,
+        );
+        assert_eq!(state.generation, generation + 1);
     }
 
     #[test]

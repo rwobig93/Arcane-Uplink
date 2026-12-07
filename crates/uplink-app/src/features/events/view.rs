@@ -1,6 +1,8 @@
 //! Rendering for the events screen.
 
-use iced::widget::{column, container, row, scrollable, space, text, text_input, toggler};
+use iced::widget::{
+    column, container, mouse_area, row, scrollable, space, text, text_input, toggler,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use uplink_proto::events::{Criticality, EventRecord};
 
@@ -305,5 +307,7 @@ fn event_row<'a>(
             style
         });
 
-    row_button.into()
+    mouse_area(row_button)
+        .on_right_press(Message::ToggleRead(record.id))
+        .into()
 }

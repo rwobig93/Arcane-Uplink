@@ -42,6 +42,7 @@ Open **Events** and stay on the **Log** tab.
 
 - Filter by criticality with **Show**, search with "Search events", switch on "Unread only", and choose "Clear filters" to reset
 - Select an event to open its details
+- Right click an event to mark it read or unread. Log events are never unread
 - **Mark all as read** marks everything up to the newest event you have seen. Events that arrive later stay unread
 - **Load more** pages further back in time
 - The unread count appears as a badge on the page and on the [tray icon](tray.md)

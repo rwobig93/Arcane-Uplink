@@ -274,6 +274,21 @@ impl EventLog {
         true
     }
 
+    /// Marks one row unread; returns whether it changed. Rows that never track read state
+    /// and rows already unread are left alone.
+    pub fn mark_unread(&mut self, id: i64) -> bool {
+        let Some(record) = self.records.iter_mut().find(|record| record.id == id) else {
+            return false;
+        };
+        if !record.criticality.tracks_read_state() || !record.read {
+            return false;
+        }
+        record.read = false;
+        self.unread = self.unread.saturating_add(1);
+        self.revision += 1;
+        true
+    }
+
     /// The watermark "Mark all as read" sends: the newest id on screen, so
     /// rows that arrive afterwards stay unread. `None` when nothing is unread.
     pub fn mark_all_target(&self) -> Option<i64> {
@@ -525,6 +540,30 @@ mod tests {
         assert!(!log.mark_read(3));
         assert!(!log.mark_read(99));
         assert_eq!(log.unread(), 2);
+    }
+
+    #[test]
+    fn marking_a_row_unread_raises_unread_once() {
+        let mut log = sample();
+        let revision = log.revision();
+        assert!(log.mark_unread(1));
+        assert!(!log.get(1).unwrap().read);
+        assert_eq!(log.unread(), 4);
+        assert!(log.revision() > revision);
+        assert!(!log.mark_unread(1));
+        assert!(!log.mark_unread(2));
+        assert!(!log.mark_unread(99));
+        assert_eq!(log.unread(), 4);
+    }
+
+    #[test]
+    fn a_log_row_never_becomes_unread() {
+        let mut log = sample();
+        let revision = log.revision();
+        assert!(!log.mark_unread(3));
+        assert!(log.get(3).unwrap().read);
+        assert_eq!(log.unread(), 3);
+        assert_eq!(log.revision(), revision);
     }
 
     #[test]
