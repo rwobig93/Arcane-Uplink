@@ -8,6 +8,7 @@
 //! single read for it.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
@@ -401,6 +402,80 @@ impl EventsRepo {
             .await
     }
 
+    /// Marks `ids` unread for `user_key` and returns how many changed from
+    /// read to unread. Ids that do not exist, are `Log` rows or are already
+    /// unread are skipped.
+    ///
+    /// An id above the watermark loses its single read. An id at or below it
+    /// lowers the watermark to just below the lowest such id, and every other
+    /// event the watermark stops covering gets a single read, so only the
+    /// given ids change state. A user with no watermark row reads as
+    /// watermark 0: only single reads are removed and no row is created, so
+    /// [`Self::ensure_user`] still sees a first contact.
+    pub async fn mark_unread(
+        &self,
+        user_key: &str,
+        ids: Vec<i64>,
+        now_unix_ms: i64,
+    ) -> Result<usize, StoreError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let user_key = user_key.to_string();
+        self.writer
+            .submit_rows_returning(ids.len(), move |tx| {
+                let watermark: Option<i64> = tx
+                    .query_row(
+                        "SELECT up_to_id FROM event_read_marks WHERE user_key = ?1",
+                        params![user_key],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let mut tracked = tx.prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM events WHERE id = ?1 AND criticality >= 1)",
+                )?;
+                let mut targets = BTreeSet::new();
+                for id in ids {
+                    if tracked.query_row(params![id], |row| row.get::<_, bool>(0))? {
+                        targets.insert(id);
+                    }
+                }
+                let (covered, above): (Vec<i64>, Vec<i64>) = targets
+                    .into_iter()
+                    .partition(|id| watermark.is_some_and(|mark| *id <= mark));
+
+                let mut forget = tx.prepare_cached(
+                    "DELETE FROM event_reads WHERE user_key = ?1 AND event_id = ?2",
+                )?;
+                let mut changed = 0;
+                for id in above {
+                    changed += forget.execute(params![user_key, id])?;
+                }
+                if let (Some(lowest), Some(old_mark)) = (covered.first(), watermark) {
+                    let new_mark = lowest - 1;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO event_reads (user_key, event_id, read_at_unix_ms)
+                         SELECT ?1, e.id, ?4 FROM events e
+                         WHERE e.criticality >= 1 AND e.id > ?2 AND e.id <= ?3",
+                        params![user_key, new_mark, old_mark, now_unix_ms],
+                    )?;
+                    tx.execute(
+                        "UPDATE event_read_marks SET up_to_id = ?2, updated_unix_ms = ?3
+                         WHERE user_key = ?1",
+                        params![user_key, new_mark, now_unix_ms],
+                    )?;
+                    // The range insert above also covered these; dropping
+                    // their reads is what leaves them unread.
+                    for id in &covered {
+                        forget.execute(params![user_key, id])?;
+                    }
+                    changed += covered.len();
+                }
+                Ok(changed)
+            })
+            .await
+    }
+
     /// Raises `user_key`'s watermark to `up_to_id` (capped at the newest
     /// recorded event, never lowered) and drops that user's single reads it
     /// now covers. Returns whether the watermark moved.
@@ -746,6 +821,234 @@ mod tests {
             )
             .expect("reads");
         assert_eq!(reads, 0, "single reads under the watermark are dropped");
+    }
+
+    fn unread_ids(repo: &EventsRepo, user_key: &str) -> Vec<i64> {
+        repo.list(user_key, &all())
+            .expect("list")
+            .into_iter()
+            .filter(|row| !row.read)
+            .map(|row| row.id)
+            .collect()
+    }
+
+    fn single_reads(store: &crate::Store, user_key: &str) -> Vec<i64> {
+        let conn = store.reader_for_test();
+        let mut stmt = conn
+            .prepare("SELECT event_id FROM event_reads WHERE user_key = ?1 ORDER BY event_id")
+            .expect("prepare");
+        stmt.query_map([user_key], |row| row.get(0))
+            .expect("query")
+            .collect::<rusqlite::Result<Vec<i64>>>()
+            .expect("reads")
+    }
+
+    #[tokio::test]
+    async fn mark_unread_above_the_watermark_drops_the_single_read() {
+        let store = open_test_store().await;
+        let repo = store.events();
+        repo.ensure_user(ALICE, 1).await.expect("ensure");
+        let ids = insert_all(
+            &repo,
+            vec![
+                event(1, EventCriticality::Event),
+                event(2, EventCriticality::Notify),
+            ],
+        )
+        .await;
+        repo.mark_read(ALICE, ids.clone(), 3).await.expect("read");
+        assert_eq!(repo.unread_count(ALICE).expect("count"), 0);
+        let mark = repo.watermark(ALICE).expect("wm");
+
+        assert_eq!(
+            repo.mark_unread(ALICE, vec![ids[1], ids[1]], 4)
+                .await
+                .expect("unread"),
+            1
+        );
+        assert_eq!(unread_ids(&repo, ALICE), vec![ids[1]]);
+        assert_eq!(repo.unread_count(ALICE).expect("count"), 1);
+        assert_eq!(repo.watermark(ALICE).expect("wm"), mark, "watermark kept");
+        assert_eq!(
+            repo.mark_unread(ALICE, vec![ids[1]], 5)
+                .await
+                .expect("again"),
+            0,
+            "already unread"
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_unread_below_the_watermark_keeps_neighbours_read() {
+        let store = open_test_store().await;
+        let repo = store.events();
+        repo.ensure_user(ALICE, 1).await.expect("ensure");
+        let ids = insert_all(
+            &repo,
+            vec![
+                event(1, EventCriticality::Event),
+                event(2, EventCriticality::Log),
+                event(3, EventCriticality::Alert),
+                event(4, EventCriticality::Event),
+                event(5, EventCriticality::Notify),
+            ],
+        )
+        .await;
+        repo.mark_all_read(ALICE, ids[4], 6).await.expect("all");
+        assert_eq!(repo.unread_count(ALICE).expect("count"), 0);
+
+        assert_eq!(
+            repo.mark_unread(ALICE, vec![ids[2]], 7)
+                .await
+                .expect("unread"),
+            1
+        );
+        assert_eq!(repo.unread_count(ALICE).expect("count"), 1);
+        assert_eq!(unread_ids(&repo, ALICE), vec![ids[2]]);
+        assert_eq!(repo.watermark(ALICE).expect("wm"), Some(ids[2] - 1));
+        assert!(
+            repo.get(ALICE, ids[1]).expect("get").expect("row").read,
+            "Log rows stay read"
+        );
+        assert_eq!(
+            single_reads(&store, ALICE),
+            vec![ids[3], ids[4]],
+            "only tracked events the watermark stopped covering get a single read"
+        );
+
+        assert_eq!(
+            repo.mark_unread(ALICE, vec![ids[0], ids[4]], 8)
+                .await
+                .expect("more"),
+            2
+        );
+        assert_eq!(unread_ids(&repo, ALICE), vec![ids[4], ids[2], ids[0]]);
+        assert_eq!(repo.watermark(ALICE).expect("wm"), Some(ids[0] - 1));
+
+        let later = repo
+            .insert(event(9, EventCriticality::Event))
+            .await
+            .expect("appended");
+        assert_eq!(repo.unread_count(ALICE).expect("count"), 4);
+
+        assert!(repo.mark_all_read(ALICE, later, 10).await.expect("all"));
+        assert_eq!(repo.unread_count(ALICE).expect("count"), 0);
+        assert!(single_reads(&store, ALICE).is_empty());
+    }
+
+    #[tokio::test]
+    async fn mark_unread_ignores_log_rows_and_missing_ids() {
+        let store = open_test_store().await;
+        let repo = store.events();
+        repo.ensure_user(ALICE, 1).await.expect("ensure");
+        let ids = insert_all(
+            &repo,
+            vec![
+                event(1, EventCriticality::Event),
+                event(2, EventCriticality::Log),
+            ],
+        )
+        .await;
+        repo.mark_all_read(ALICE, ids[1], 3).await.expect("all");
+
+        assert_eq!(
+            repo.mark_unread(ALICE, vec![ids[1], 9_999, -1], 4)
+                .await
+                .expect("unread"),
+            0
+        );
+        assert_eq!(repo.watermark(ALICE).expect("wm"), Some(ids[1]));
+        assert_eq!(repo.unread_count(ALICE).expect("count"), 0);
+        assert!(single_reads(&store, ALICE).is_empty());
+        assert_eq!(
+            repo.mark_unread(ALICE, Vec::new(), 5).await.expect("none"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_unread_changes_only_the_calling_user() {
+        let store = open_test_store().await;
+        let repo = store.events();
+        repo.ensure_user(ALICE, 1).await.expect("alice");
+        repo.ensure_user(BOB, 1).await.expect("bob");
+        let ids = insert_all(
+            &repo,
+            vec![
+                event(1, EventCriticality::Event),
+                event(2, EventCriticality::Event),
+                event(3, EventCriticality::Event),
+            ],
+        )
+        .await;
+        repo.mark_all_read(ALICE, ids[1], 4).await.expect("alice");
+        repo.mark_all_read(BOB, ids[1], 4).await.expect("bob");
+        repo.mark_read(ALICE, vec![ids[2]], 4).await.expect("alice");
+        repo.mark_read(BOB, vec![ids[2]], 4).await.expect("bob");
+
+        assert_eq!(
+            repo.mark_unread(ALICE, vec![ids[0], ids[2]], 5)
+                .await
+                .expect("unread"),
+            2
+        );
+        assert_eq!(unread_ids(&repo, ALICE), vec![ids[2], ids[0]]);
+        assert_eq!(repo.unread_count(BOB).expect("bob"), 0);
+        assert_eq!(repo.watermark(BOB).expect("wm"), Some(ids[1]));
+        assert_eq!(single_reads(&store, BOB), vec![ids[2]]);
+    }
+
+    #[tokio::test]
+    async fn mark_unread_without_a_watermark_only_drops_single_reads() {
+        let store = open_test_store().await;
+        let repo = store.events();
+        let ids = insert_all(
+            &repo,
+            vec![
+                event(1, EventCriticality::Event),
+                event(2, EventCriticality::Event),
+            ],
+        )
+        .await;
+        repo.mark_read(BOB, ids.clone(), 3).await.expect("read");
+
+        assert_eq!(
+            repo.mark_unread(BOB, vec![ids[0]], 4)
+                .await
+                .expect("unread"),
+            1
+        );
+        assert_eq!(unread_ids(&repo, BOB), vec![ids[0]]);
+        assert_eq!(repo.watermark(BOB).expect("wm"), None, "no row is created");
+        assert!(
+            repo.ensure_user(BOB, 5).await.expect("ensure"),
+            "still a first contact"
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_removes_the_single_reads_mark_unread_added() {
+        let store = open_test_store().await;
+        let repo = store.events();
+        repo.ensure_user(ALICE, 0).await.expect("ensure");
+        let ids = insert_all(
+            &repo,
+            (1..=4)
+                .map(|ts| event(ts * 1_000, EventCriticality::Event))
+                .collect(),
+        )
+        .await;
+        repo.mark_all_read(ALICE, ids[3], 1).await.expect("all");
+        repo.mark_unread(ALICE, vec![ids[0]], 2)
+            .await
+            .expect("unread");
+        assert_eq!(single_reads(&store, ALICE), ids[1..].to_vec());
+
+        let stats = repo.prune(3_000, 50_000).await.expect("prune");
+        assert_eq!(stats.aged_out, 2);
+        assert_eq!(stats.orphaned_reads, 1);
+        assert_eq!(single_reads(&store, ALICE), ids[2..].to_vec());
+        assert_eq!(repo.unread_count(ALICE).expect("count"), 0);
     }
 
     #[tokio::test]

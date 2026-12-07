@@ -197,6 +197,16 @@ impl EventsService {
         RemoteError::new(ErrorCode::BadRequest, message)
     }
 
+    fn check_mark_ids(ids: &[i64]) -> Result<(), RemoteError> {
+        if ids.len() > MAX_MARK_READ_IDS {
+            return Err(Self::bad_request(format!(
+                "at most {MAX_MARK_READ_IDS} ids may be marked at once, got {}",
+                ids.len()
+            )));
+        }
+        Ok(())
+    }
+
     fn refuse(decision: AuthzDecision) -> Result<(), RemoteError> {
         match decision {
             AuthzDecision::Allow => Ok(()),
@@ -382,13 +392,13 @@ impl PillarService for EventsService {
             }
             Command::Read(ReadCommand::Settings) => Ok(Response::Settings(self.hub.settings())),
             Command::Configure(ConfigureCommand::MarkRead { ids }) => {
-                if ids.len() > MAX_MARK_READ_IDS {
-                    return Err(Self::bad_request(format!(
-                        "at most {MAX_MARK_READ_IDS} ids may be marked at once, got {}",
-                        ids.len()
-                    )));
-                }
+                Self::check_mark_ids(&ids)?;
                 self.hub.mark_read(&user, ids).await?;
+                Ok(Response::Ack)
+            }
+            Command::Configure(ConfigureCommand::MarkUnread { ids }) => {
+                Self::check_mark_ids(&ids)?;
+                self.hub.mark_unread(&user, ids).await?;
                 Ok(Response::Ack)
             }
             Command::Configure(ConfigureCommand::MarkAllRead { up_to_id }) => {
@@ -630,6 +640,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mark_unread_publishes_the_new_count_to_that_users_sessions() {
+        let (fixture, service) = service().await;
+        let (alice, bob) = (unix_user(1000), unix_user(1001));
+        let mut first = service
+            .subscribe(Topic::UnreadCount, &alice)
+            .await
+            .expect("ui");
+        let mut second = service
+            .subscribe(Topic::UnreadCount, &alice)
+            .await
+            .expect("second session");
+        let mut stream = service
+            .subscribe(Topic::Stream, &alice)
+            .await
+            .expect("stream");
+        let mut bob_count = service
+            .subscribe(Topic::UnreadCount, &bob)
+            .await
+            .expect("bob");
+        for rx in [&mut first, &mut second, &mut bob_count] {
+            assert_eq!(next(rx).await, Event::UnreadCount(0));
+        }
+
+        let record = fixture
+            .hub
+            .record(draft(EventKind::InstallAdded))
+            .await
+            .expect("stored");
+        for rx in [&mut first, &mut second, &mut bob_count] {
+            assert_eq!(next(rx).await, Event::UnreadCount(1));
+        }
+        assert_eq!(next(&mut stream).await, Event::Appended(record.clone()));
+        configure(
+            &service,
+            &alice,
+            ConfigureCommand::MarkAllRead {
+                up_to_id: record.id,
+            },
+        )
+        .await
+        .expect("mark all");
+        assert_eq!(next(&mut first).await, Event::UnreadCount(0));
+        assert_eq!(next(&mut second).await, Event::UnreadCount(0));
+        assert_eq!(next(&mut stream).await, Event::ReadStateChanged);
+
+        let reply = configure(
+            &service,
+            &alice,
+            ConfigureCommand::MarkUnread {
+                ids: vec![record.id],
+            },
+        )
+        .await
+        .expect("mark unread");
+        assert_eq!(reply, Response::Ack);
+        assert_eq!(next(&mut first).await, Event::UnreadCount(1));
+        assert_eq!(next(&mut second).await, Event::UnreadCount(1));
+        assert_eq!(next(&mut stream).await, Event::ReadStateChanged);
+        assert_quiet(&mut bob_count).await;
+        assert_eq!(unread(&service, &alice).await, 1);
+        assert_eq!(unread(&service, &bob).await, 1);
+    }
+
+    #[tokio::test]
     async fn invalid_input_is_refused_with_bad_request() {
         let (_fixture, service) = service().await;
         let ctx = windows_user("S-1-5-21-1-1001");
@@ -651,6 +725,25 @@ mod tests {
         .await
         .expect_err("too many ids");
         assert_eq!(err.code, ErrorCode::BadRequest);
+        let err = configure(
+            &service,
+            &ctx,
+            ConfigureCommand::MarkUnread {
+                ids: vec![1; MAX_MARK_READ_IDS + 1],
+            },
+        )
+        .await
+        .expect_err("too many ids to mark unread");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        configure(
+            &service,
+            &ctx,
+            ConfigureCommand::MarkUnread {
+                ids: vec![1; MAX_MARK_READ_IDS],
+            },
+        )
+        .await
+        .expect("at the cap");
 
         let mut query = EventListQuery::new(TimeRange::new(0, 1), 10);
         query.kinds = vec![EventKind::DeviceAdded; MAX_LIST_KINDS + 1];
@@ -1005,6 +1098,13 @@ mod tests {
         )
         .await
         .expect("read state needs no elevation");
+        configure(
+            &service,
+            &standard,
+            ConfigureCommand::MarkUnread { ids: vec![1] },
+        )
+        .await
+        .expect("unread state needs no elevation");
     }
 
     #[tokio::test]
@@ -1156,7 +1256,7 @@ mod tests {
         assert!(change.disabled.is_empty() && change.lowered.is_empty());
         assert_eq!(
             change.to_string(),
-            "ignore_paths changed (2 entries); criticality raised [device_removed Event->Alert]; \
+            "ignore_paths changed (2 entries); criticality raised [device_removed Log->Alert]; \
              combined throughput threshold 1000->750 Mbps"
         );
     }

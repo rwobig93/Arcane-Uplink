@@ -378,6 +378,19 @@ impl EventsHub {
         Ok(())
     }
 
+    /// Marks `ids` unread for `user` only.
+    pub async fn mark_unread(&self, user: &UserKey, ids: Vec<i64>) -> Result<(), RemoteError> {
+        let changed = self
+            .repo
+            .mark_unread(user.as_str(), ids, uplink_core::time::now_unix_ms())
+            .await
+            .map_err(Self::store_error)?;
+        if changed > 0 {
+            self.read_state_changed(user);
+        }
+        Ok(())
+    }
+
     /// Marks every event up to `up_to_id` read for `user` only.
     pub async fn mark_all_read(&self, user: &UserKey, up_to_id: i64) -> Result<(), RemoteError> {
         let moved = self

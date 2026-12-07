@@ -44,6 +44,11 @@ impl EventsClient {
         self.acknowledged(ConfigureCommand::MarkRead { ids }).await
     }
 
+    pub async fn mark_unread(self, ids: Vec<i64>) -> Result<(), Failure> {
+        self.acknowledged(ConfigureCommand::MarkUnread { ids })
+            .await
+    }
+
     pub async fn mark_all_read(self, up_to_id: i64) -> Result<(), Failure> {
         self.acknowledged(ConfigureCommand::MarkAllRead { up_to_id })
             .await

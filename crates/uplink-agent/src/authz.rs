@@ -198,6 +198,7 @@ impl ConsentPolicy {
         // extra path with its own token and ignores hide changes to watched
         // files, so SetWatchPaths keeps elevation (see `event_settings_class`).
         ("events", "MarkRead", ConsentClass::LocalSetting),
+        ("events", "MarkUnread", ConsentClass::LocalSetting),
         ("events", "MarkAllRead", ConsentClass::LocalSetting),
         ("events", "SetSettings", ConsentClass::LocalSetting),
         ("events", "SetWatchPaths", ConsentClass::Privileged),
@@ -435,6 +436,7 @@ impl ConsentClassified for uplink_proto::events::ConfigureCommand {
         use uplink_proto::events::ConfigureCommand as C;
         match self {
             C::MarkRead { .. } => "MarkRead",
+            C::MarkUnread { .. } => "MarkUnread",
             C::MarkAllRead { .. } => "MarkAllRead",
             C::SetSettings(_) => "SetSettings",
             C::SetWatchPaths(_) => "SetWatchPaths",
@@ -1009,6 +1011,10 @@ mod tests {
         let events: Vec<(ev::ConfigureCommand, ConsentClass)> = vec![
             (
                 ev::ConfigureCommand::MarkRead { ids: vec![1] },
+                ConsentClass::LocalSetting,
+            ),
+            (
+                ev::ConfigureCommand::MarkUnread { ids: vec![1] },
                 ConsentClass::LocalSetting,
             ),
             (

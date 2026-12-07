@@ -4,7 +4,7 @@
 //! and [`Criticality`].
 //!
 //! Read state is per user, never machine-wide: [`ReadCommand::UnreadCount`],
-//! [`EventListQuery::unread_only`], [`EventRecord::read`] and both mark
+//! [`EventListQuery::unread_only`], [`EventRecord::read`] and the mark
 //! commands always refer to the calling user, whom the agent identifies from
 //! the IPC peer's OS credentials. No message carries a user field, so a
 //! client cannot read or change another user's state. [`EventSettings`] are
@@ -22,7 +22,8 @@ use crate::query::{TimeRange, UnixMs, MAX_EVENTS_LIMIT};
 
 pub const PILLAR: &str = "events";
 
-/// Upper bound on ids in one [`ConfigureCommand::MarkRead`].
+/// Upper bound on ids in one [`ConfigureCommand::MarkRead`] or
+/// [`ConfigureCommand::MarkUnread`].
 pub const MAX_MARK_READ_IDS: usize = MAX_EVENTS_LIMIT as usize;
 
 /// Upper bound on entries in each [`SystemFileWatch`] list.
@@ -64,6 +65,9 @@ pub enum ConfigureCommand {
     /// [`EventKind::SystemFileChanged`] setting. Responds with the stored
     /// [`EventSettings`].
     SetWatchPaths(WatchGuard),
+    /// Marks these events unread for the calling user only; `Log` events
+    /// stay read.
+    MarkUnread { ids: Vec<i64> },
 }
 
 impl ConfigureCommand {
@@ -72,7 +76,9 @@ impl ConfigureCommand {
         match self {
             ConfigureCommand::MarkRead { ids } => ids.contains(&record.id),
             ConfigureCommand::MarkAllRead { up_to_id } => record.id <= *up_to_id,
-            ConfigureCommand::SetSettings(_) | ConfigureCommand::SetWatchPaths(_) => false,
+            ConfigureCommand::MarkUnread { .. }
+            | ConfigureCommand::SetSettings(_)
+            | ConfigureCommand::SetWatchPaths(_) => false,
         }
     }
 }
@@ -129,8 +135,8 @@ pub enum Topic {
 pub enum Event {
     Appended(EventRecord),
     UnreadCount(u32),
-    /// The subscriber's user marked events read (possibly from another
-    /// session); listed rows' `read` flags may be stale.
+    /// The subscriber's user marked events read or unread (possibly from
+    /// another session); listed rows' `read` flags may be stale.
     ReadStateChanged,
 }
 
@@ -1691,6 +1697,8 @@ mod tests {
             .marks_read(&record(1, EventKind::DeviceAdded)));
         assert!(!ConfigureCommand::SetWatchPaths(WatchGuard::default())
             .marks_read(&record(1, EventKind::DeviceAdded)));
+        assert!(!ConfigureCommand::MarkUnread { ids: vec![7] }
+            .marks_read(&record(7, EventKind::DeviceAdded)));
     }
 
     fn full_guard() -> WatchGuard {
@@ -1798,6 +1806,7 @@ mod tests {
             Command::Configure(ConfigureCommand::MarkAllRead { up_to_id: 42 }),
             Command::Configure(ConfigureCommand::SetSettings(EventSettings::default())),
             Command::Configure(ConfigureCommand::SetWatchPaths(WatchGuard::default())),
+            Command::Configure(ConfigureCommand::MarkUnread { ids: vec![3, 4] }),
         ] {
             assert_round_trip(&command);
         }
