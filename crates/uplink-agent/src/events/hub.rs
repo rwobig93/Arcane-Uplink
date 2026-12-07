@@ -639,6 +639,12 @@ mod tests {
     #[tokio::test]
     async fn event_and_notify_rows_count_as_unread_and_raise_no_alert() {
         let fixture = Fixture::open().await;
+        let mut settings = EventSettings::default();
+        settings.kinds.insert(
+            EventKind::DeviceAdded,
+            KindSetting::new(true, Criticality::Event),
+        );
+        fixture.hub.set_settings(settings).await.expect("settings");
         let alice = user("win:alice");
         fixture.hub.ensure_user(&alice).await.expect("ensure");
 
@@ -647,7 +653,7 @@ mod tests {
             .record(draft(EventKind::DeviceAdded))
             .await
             .expect("stored");
-        assert_eq!(event.criticality, Criticality::Event, "the default");
+        assert_eq!(event.criticality, Criticality::Event);
         assert!(!event.read);
         let notify = fixture
             .hub
@@ -747,7 +753,7 @@ mod tests {
         );
         assert_eq!(
             level(EventKind::DeviceRemoved),
-            KindSetting::new(true, Criticality::Event),
+            KindSetting::new(true, Criticality::Log),
             "a kind with no saved entry takes the new default"
         );
 

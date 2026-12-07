@@ -34,7 +34,7 @@ Updating from a version with three levels keeps what you chose: types that showe
 | System files | System file changed |
 | Reachability | Target unreachable |
 
-Most types are on and set to Notify by default. Device connected and Device disconnected default to Event. The new defaults apply to fresh installs; settings you already saved keep their values until you use Reset to default for a type. Target unreachable at Notify can show an event notification next to the notification from your alert rules.
+Most types are on and set to Notify by default. Device connected, Device disconnected and Hardware changed default to Log (saved, never unread). The new defaults apply to fresh installs; settings you already saved keep their values until you use Reset to default for a type. Target unreachable at Notify can show an event notification next to the notification from your alert rules.
 
 ## Read the log
 

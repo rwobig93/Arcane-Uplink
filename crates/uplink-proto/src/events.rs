@@ -496,12 +496,14 @@ impl KindSetting {
         }
     }
 
-    /// The shipped default for `kind`. Device added and removed are `Event`
-    /// (unread, no desktop notification); every other kind, including kinds
-    /// this build does not know, is `Notify`.
+    /// The shipped default for `kind`. Device added and removed and every
+    /// hardware class are `Log` (saved, never unread); every other kind,
+    /// including kinds this build does not know, is `Notify`.
     pub fn default_for(kind: &EventKind) -> Self {
         let criticality = match kind {
-            EventKind::DeviceAdded | EventKind::DeviceRemoved => Criticality::Event,
+            EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_) => {
+                Criticality::Log
+            }
             EventKind::NetworkFirstSeen
             | EventKind::NetworkThroughput
             | EventKind::InstallAdded
@@ -512,7 +514,6 @@ impl KindSetting {
             | EventKind::AgentVersionChanged
             | EventKind::SystemFileChanged
             | EventKind::ReachabilityIncident
-            | EventKind::HardwareChanged(_)
             | EventKind::Other(_) => Criticality::Notify,
         };
         Self::new(true, criticality)
@@ -1136,13 +1137,15 @@ mod tests {
     fn default_table_matches_the_documented_kinds() {
         let settings = EventSettings::default();
         assert_eq!(settings.schema_version, EVENT_SETTINGS_SCHEMA);
-        let quiet = [EventKind::DeviceAdded, EventKind::DeviceRemoved];
         assert_eq!(settings.kinds.len(), EventKind::known().len());
         assert!(!EventKind::known().iter().any(|k| k.id() == "alert_fired"));
         assert_eq!(EVENT_SETTINGS_SCHEMA, 2);
         for kind in EventKind::known() {
-            let expected = if quiet.contains(&kind) {
-                Criticality::Event
+            let expected = if matches!(
+                kind,
+                EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_)
+            ) {
+                Criticality::Log
             } else {
                 Criticality::Notify
             };
@@ -1257,7 +1260,7 @@ mod tests {
         );
         assert_eq!(
             settings.effective(&EventKind::DeviceRemoved),
-            KindSetting::new(true, Criticality::Event)
+            KindSetting::new(true, Criticality::Log)
         );
         assert_eq!(
             settings.effective(&EventKind::Other("from_the_future".into())),
@@ -1310,7 +1313,14 @@ mod tests {
                 EventKind::DeviceRemoved,
                 true,
                 Criticality::Log,
+                Criticality::Log,
+            ),
+            // Old default `Event` on a device kind takes the new default `Log`.
+            (
+                EventKind::DeviceAdded,
+                true,
                 Criticality::Event,
+                Criticality::Log,
             ),
             (
                 EventKind::ReachabilityIncident,

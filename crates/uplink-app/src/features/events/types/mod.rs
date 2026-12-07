@@ -599,7 +599,7 @@ mod tests {
         state.draft.set_enabled(&EventKind::InstallAdded, false);
         state
             .draft
-            .set_criticality(&EventKind::DeviceAdded, Criticality::Log);
+            .set_criticality(&EventKind::DeviceAdded, Criticality::Notify);
         let plan = state.draft.plan(&state.stored).unwrap();
         assert!(plan.watch.is_none());
         assert!(plan.settings.is_some());

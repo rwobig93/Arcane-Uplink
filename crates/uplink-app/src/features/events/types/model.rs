@@ -479,7 +479,7 @@ mod tests {
             .iter()
             .find(|row| row.kind == EventKind::DeviceRemoved)
             .unwrap();
-        assert_eq!(removed.setting, KindSetting::new(true, Criticality::Event));
+        assert_eq!(removed.setting, KindSetting::new(true, Criticality::Log));
         let fired = rows
             .iter()
             .find(|row| row.kind == EventKind::ReachabilityIncident)
