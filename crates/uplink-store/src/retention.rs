@@ -13,10 +13,12 @@ use crate::writer::StoreWriter;
 
 /// Table trimming order once the size cap is exceeded after normal
 /// time-based retention: `samples_raw` first (highest row count relative to
-/// information density), then `rollup_1m`, and `rollup_1h` last since it is
+/// information density), then `probe_runs` (with its hops through the
+/// foreign key cascade), then `rollup_1m`, and `rollup_1h` last since it is
 /// the most compact representation of the oldest history.
-const SIZE_CAP_TRIM_ORDER: [(&str, &str, &str); 3] = [
+const SIZE_CAP_TRIM_ORDER: [(&str, &str, &str); 4] = [
     ("samples_raw", "series_id", "ts_unix_ms"),
+    ("probe_runs", "id", "started_unix_ms"),
     ("rollup_1m", "series_id", "bucket_start_unix_ms"),
     ("rollup_1h", "series_id", "bucket_start_unix_ms"),
 ];
@@ -30,6 +32,7 @@ pub struct RetentionStats {
     pub rollup_1m_deleted: i64,
     pub rollup_1h_deleted: i64,
     pub size_cap_samples_raw_trimmed: i64,
+    pub size_cap_probe_runs_trimmed: i64,
     pub size_cap_rollup_1m_trimmed: i64,
     pub size_cap_rollup_1h_trimmed: i64,
 }
@@ -144,9 +147,10 @@ impl RetentionJob {
 
                 match table {
                     "samples_raw" => stats.size_cap_samples_raw_trimmed += n,
+                    "probe_runs" => stats.size_cap_probe_runs_trimmed += n,
                     "rollup_1m" => stats.size_cap_rollup_1m_trimmed += n,
                     "rollup_1h" => stats.size_cap_rollup_1h_trimmed += n,
-                    _ => unreachable!("SIZE_CAP_TRIM_ORDER only names the three tables above"),
+                    _ => unreachable!("SIZE_CAP_TRIM_ORDER only names the tables above"),
                 }
                 if n == 0 {
                     // This table is exhausted; move on to the next one in
@@ -216,6 +220,50 @@ impl PathHistoryRetention {
     ) -> Result<u64, StoreError> {
         repo.prune_path_changes(to_unix_ms(now - self.max_age))
             .await
+    }
+}
+
+/// Reachability retention: probe runs (and their hops) older than
+/// `detail_max_age`, and incident events older than `events_max_age` other
+/// than route changes, which [`PathHistoryRetention`] owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReachabilityRetention {
+    pub detail_max_age: time::Duration,
+    pub events_max_age: time::Duration,
+}
+
+impl Default for ReachabilityRetention {
+    fn default() -> Self {
+        Self {
+            detail_max_age: time::Duration::days(30),
+            events_max_age: time::Duration::days(90),
+        }
+    }
+}
+
+/// Rows deleted by one [`ReachabilityRetention::run_once`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReachabilityPruneStats {
+    pub runs: u64,
+    pub events: u64,
+}
+
+impl ReachabilityRetention {
+    /// Prunes once against `now` (a parameter so tests can use synthetic
+    /// time).
+    pub async fn run_once(
+        &self,
+        repo: &crate::repos::probes::ProbesRepo,
+        now: Timestamp,
+    ) -> Result<ReachabilityPruneStats, StoreError> {
+        Ok(ReachabilityPruneStats {
+            runs: repo
+                .prune_probe_runs(to_unix_ms(now - self.detail_max_age))
+                .await?,
+            events: repo
+                .prune_events(to_unix_ms(now - self.events_max_age))
+                .await?,
+        })
     }
 }
 
@@ -410,6 +458,114 @@ mod tests {
             kept,
             vec![("endpoint_down", at(91)), ("path_changed", at(1))]
         );
+    }
+
+    fn seed_run(started: i64) -> crate::repos::probes::ProbeRunRow {
+        use crate::repos::probes::{PingSummaryRow, ProbeRunRow};
+        ProbeRunRow {
+            target_id: "t1".into(),
+            started_unix_ms: started,
+            finished_unix_ms: started,
+            resolved_address: None,
+            protocol: "icmp".into(),
+            port: None,
+            mode: "privileged".into(),
+            ping: PingSummaryRow::default(),
+            hops: Vec::new(),
+            destination_reached: true,
+            failure: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reachability_retention_uses_separate_windows_for_runs_and_events() {
+        use crate::query::{RowQuery, TimeRange};
+        use crate::repos::probes::ReachabilityEventRow;
+
+        let policy = ReachabilityRetention::default();
+        assert_eq!(policy.detail_max_age, time::Duration::days(30));
+        assert_eq!(policy.events_max_age, time::Duration::days(90));
+
+        let store = crate::test_support::open_test_store().await;
+        let now = uplink_core::time::now();
+        let at = |days: i64| crate::timeutil::to_unix_ms(now - time::Duration::days(days));
+        for days in [31, 1] {
+            store
+                .probes()
+                .record_run(seed_run(at(days)))
+                .await
+                .expect("run");
+        }
+        for (kind, ts) in [("high_latency", at(60)), ("high_latency", at(91))] {
+            store
+                .probes()
+                .record_event(ReachabilityEventRow {
+                    target_id: "t1".into(),
+                    ts_unix_ms: ts,
+                    kind: kind.into(),
+                    summary: "s".into(),
+                    event_json: "{}".into(),
+                })
+                .await
+                .expect("event");
+        }
+
+        let stats = policy.run_once(&store.probes(), now).await.expect("prune");
+        assert_eq!(stats, ReachabilityPruneStats { runs: 1, events: 1 });
+        let range = TimeRange::from_unix_ms(at(400), crate::timeutil::to_unix_ms(now) + 1);
+        let runs = store
+            .probes()
+            .query_runs("t1", RowQuery::new(range, 10))
+            .expect("runs");
+        assert_eq!(
+            runs.iter().map(|r| r.started_unix_ms).collect::<Vec<_>>(),
+            vec![at(1)]
+        );
+        let events = store
+            .probes()
+            .query_events(None, RowQuery::new(range, 10))
+            .expect("events");
+        assert_eq!(
+            events.iter().map(|e| e.ts_unix_ms).collect::<Vec<_>>(),
+            vec![at(60)]
+        );
+    }
+
+    #[tokio::test]
+    async fn size_cap_trims_probe_runs_after_samples_raw_and_before_rollups() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        let store = open_test_store_at(&db_path).await;
+
+        let now = uplink_core::time::now();
+        let base_ms = crate::timeutil::to_unix_ms(now);
+        store
+            .writer()
+            .submit(move |tx| {
+                for i in 0..2000i64 {
+                    tx.execute(
+                        "INSERT INTO probe_runs (target_id, started_unix_ms, details_json, success)
+                         VALUES ('t1', ?1, ?2, 1)",
+                        params![base_ms - i * 1000, "x".repeat(200)],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("bulk insert runs");
+
+        let mut config = StoreConfig::at_path(&db_path);
+        config.max_db_size_bytes = 4096;
+        let stats = RetentionJob::new(&config)
+            .run_once(store.writer(), &db_path, now)
+            .await
+            .expect("run retention");
+
+        assert!(
+            stats.size_cap_probe_runs_trimmed > 0,
+            "expected probe_runs to be trimmed under a tight size cap, got {stats:?}"
+        );
+        assert_eq!(stats.size_cap_samples_raw_trimmed, 0);
     }
 
     #[tokio::test]

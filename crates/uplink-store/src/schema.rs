@@ -40,6 +40,9 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!(
                 "../migrations/0012_drop_alert_fired_events.sql"
             )),
+            M::up(include_str!(
+                "../migrations/0013_probe_runs_started_index.sql"
+            )),
         ])
     })
 }
@@ -741,7 +744,7 @@ mod tests {
             .reader_for_test()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
     }
 
     /// A database at 0008 with an existing event row upgrades to 0009: the old
@@ -877,7 +880,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
 
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('events') ORDER BY cid")
@@ -1034,6 +1037,38 @@ mod tests {
         )
         .expect("insert");
         assert_eq!(conn.last_insert_rowid(), 5);
+    }
+
+    /// Upgrading a 0012 database keeps its runs and adds the start-time
+    /// index. Fails if 0013 is removed from [`migrations`].
+    #[test]
+    fn migration_0013_indexes_probe_runs_by_start_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = Connection::open(dir.path().join("store.db")).expect("open");
+        apply_common_pragmas(&conn).expect("pragmas");
+        migrations()
+            .to_version(&mut conn, 12)
+            .expect("apply to 0012");
+        conn.execute(
+            "INSERT INTO probe_runs (target_id, started_unix_ms, success) VALUES ('t', 1, 1)",
+            [],
+        )
+        .expect("seed");
+
+        migrations().to_latest(&mut conn).expect("apply 0013");
+
+        let runs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM probe_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(runs, 1);
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN DELETE FROM probe_runs WHERE started_unix_ms < 5",
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("idx_probe_runs_started"), "{plan}");
     }
 
     #[test]

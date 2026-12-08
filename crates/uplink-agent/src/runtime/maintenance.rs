@@ -56,6 +56,16 @@ impl StoreMaintenance {
                 }
                 let job = storage.retention_job(store.config());
                 let events = storage.events_retention();
+                // Runs first so the job's vacuum, checkpoint and size cap see
+                // the freed pages.
+                match storage
+                    .reachability_retention()
+                    .run_once(&store.probes(), uplink_core::time::now())
+                    .await
+                {
+                    Ok(stats) => tracing::debug!(?stats, "reachability retention pass complete"),
+                    Err(err) => tracing::warn!(%err, "reachability retention pass failed"),
+                }
                 match job
                     .run_once(
                         store.writer(),
@@ -207,6 +217,74 @@ mod tests {
 
         cell.set(StorageSettings {
             path_history_days: 7,
+            ..StorageSettings::default()
+        })
+        .await
+        .expect("valid settings");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while remaining() != 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the shorter window is applied promptly");
+
+        shutdown.cancel();
+        while tasks.join_next().await.is_some() {}
+    }
+
+    #[tokio::test]
+    async fn a_shorter_probe_detail_window_prunes_promptly() {
+        use uplink_store::query::{RowQuery, TimeRange};
+        use uplink_store::repos::probes::{PingSummaryRow, ProbeRunRow};
+
+        let temp = TempStore::open().await;
+        let now = uplink_core::time::now();
+        let ten_days_ago = (now - time::Duration::days(10)).unix_timestamp() * 1000;
+        temp.store
+            .probes()
+            .record_run(ProbeRunRow {
+                target_id: "t1".into(),
+                started_unix_ms: ten_days_ago,
+                finished_unix_ms: ten_days_ago,
+                resolved_address: None,
+                protocol: "icmp".into(),
+                port: None,
+                mode: "privileged".into(),
+                ping: PingSummaryRow::default(),
+                hops: Vec::new(),
+                destination_reached: true,
+                failure: None,
+            })
+            .await
+            .expect("seed run");
+        let remaining = || {
+            let range = TimeRange::new(
+                now - time::Duration::days(30),
+                now + time::Duration::days(1),
+            );
+            temp.store
+                .probes()
+                .query_runs("t1", RowQuery::new(range, 10))
+                .expect("query")
+                .len()
+        };
+
+        let cell = default_cell().await;
+        let mut tasks = JoinSet::new();
+        let shutdown = CancellationToken::new();
+        StoreMaintenance::new(
+            temp.store.clone(),
+            MaintenanceSettings::default(),
+            cell.clone(),
+        )
+        .spawn(&mut tasks, shutdown.clone());
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(remaining(), 1, "kept under 30 days");
+
+        cell.set(StorageSettings {
+            probe_detail_days: 7,
             ..StorageSettings::default()
         })
         .await

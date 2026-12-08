@@ -664,6 +664,22 @@ mod tests {
         assert!(html.contains("<tbody></tbody>"), "no hop rows");
     }
 
+    #[tokio::test]
+    async fn a_trace_older_than_the_lookback_is_left_out_of_the_report() {
+        let stale = ProbeRun {
+            started_unix_ms: TS - RUN_LOOKBACK_MS - 2_000,
+            finished_unix_ms: TS - RUN_LOOKBACK_MS - 1_000,
+            ..probe_run()
+        };
+        let backend = backend_over(FakePillar {
+            runs: vec![stale],
+            ..FakePillar::default()
+        });
+        let html = String::from_utf8(render(&backend, ReportFormat::Html).await.bytes)
+            .expect("html is utf-8");
+        assert!(html.contains("<tbody></tbody>"), "no hop rows");
+    }
+
     /// The decorator must be transparent: everything except the report
     /// command still reaches the real backend.
     #[tokio::test]

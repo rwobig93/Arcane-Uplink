@@ -137,6 +137,10 @@ struct EnrichmentDetails {
     city: Option<String>,
 }
 
+/// Rows deleted per writer submission by the prune methods. A run cascades
+/// to about ten hop rows, so this is smaller than other tables' chunks.
+const PRUNE_BATCH_ROWS: i64 = 2000;
+
 #[derive(Clone)]
 pub struct ProbesRepo {
     pub(crate) writer: StoreWriter,
@@ -368,6 +372,90 @@ impl ProbesRepo {
             .await
     }
 
+    /// Deletes runs that started before `cutoff_unix_ms`; their hops go with
+    /// them through the foreign key cascade. Returns how many runs went.
+    pub async fn prune_probe_runs(&self, cutoff_unix_ms: i64) -> Result<u64, StoreError> {
+        self.prune_runs_in_batches(cutoff_unix_ms, PRUNE_BATCH_ROWS)
+            .await
+            .map(|(deleted, _)| deleted)
+    }
+
+    async fn prune_runs_in_batches(
+        &self,
+        cutoff_unix_ms: i64,
+        batch_rows: i64,
+    ) -> Result<(u64, u64), StoreError> {
+        self.prune_in_batches(batch_rows, move |tx, limit| {
+            tx.execute(
+                "DELETE FROM probe_runs WHERE id IN (
+                     SELECT id FROM probe_runs WHERE started_unix_ms < ?1
+                     ORDER BY started_unix_ms LIMIT ?2)",
+                params![cutoff_unix_ms, limit],
+            )
+        })
+        .await
+    }
+
+    /// Deletes events older than `cutoff_unix_ms` except `path_changed`
+    /// (see [`Self::prune_path_changes`]) and an `endpoint_down` with no
+    /// later `endpoint_recovered` for its target, which is still open.
+    /// Returns how many rows went.
+    pub async fn prune_events(&self, cutoff_unix_ms: i64) -> Result<u64, StoreError> {
+        self.prune_events_in_batches(cutoff_unix_ms, PRUNE_BATCH_ROWS)
+            .await
+            .map(|(deleted, _)| deleted)
+    }
+
+    async fn prune_events_in_batches(
+        &self,
+        cutoff_unix_ms: i64,
+        batch_rows: i64,
+    ) -> Result<(u64, u64), StoreError> {
+        self.prune_in_batches(batch_rows, move |tx, limit| {
+            tx.execute(
+                "DELETE FROM reachability_events WHERE id IN (
+                     SELECT id FROM reachability_events
+                     WHERE kind <> 'path_changed' AND ts_unix_ms < ?1
+                       AND NOT (kind = 'endpoint_down' AND NOT EXISTS (
+                           SELECT 1 FROM reachability_events r
+                           WHERE r.target_id = reachability_events.target_id
+                             AND r.kind = 'endpoint_recovered'
+                             AND r.ts_unix_ms > reachability_events.ts_unix_ms))
+                     ORDER BY ts_unix_ms LIMIT ?2)",
+                params![cutoff_unix_ms, limit],
+            )
+        })
+        .await
+    }
+
+    /// Runs `delete` once per writer submission, each limited to
+    /// `batch_rows` rows so the writer is never held for one long
+    /// transaction, until a batch comes back short. Returns the rows deleted
+    /// and the number of batches run.
+    async fn prune_in_batches<F>(
+        &self,
+        batch_rows: i64,
+        delete: F,
+    ) -> Result<(u64, u64), StoreError>
+    where
+        F: Fn(&rusqlite::Transaction<'_>, i64) -> rusqlite::Result<usize> + Clone + Send + 'static,
+    {
+        let (mut deleted, mut batches) = (0u64, 0u64);
+        loop {
+            let step = delete.clone();
+            let n = self
+                .writer
+                .submit_returning(move |tx| Ok(step(tx, batch_rows)? as u64))
+                .await?;
+            deleted += n;
+            batches += 1;
+            if n < batch_rows as u64 {
+                return Ok((deleted, batches));
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Lists events in `query`'s range newest first, optionally for one target.
     pub fn query_events(
         &self,
@@ -585,6 +673,85 @@ mod tests {
             )
             .expect("t1 window"),
             vec![event("t1", 1_000)]
+        );
+    }
+
+    fn hop_count(store: &crate::Store) -> i64 {
+        store
+            .reader_for_test()
+            .query_row("SELECT COUNT(*) FROM hops", [], |r| r.get(0))
+            .expect("count hops")
+    }
+
+    #[tokio::test]
+    async fn pruning_runs_removes_only_old_runs_and_their_hops_in_batches() {
+        let store = open_test_store().await;
+        let repo = store.probes();
+        for target in ["t1", "t2"] {
+            for started in [1_000, 2_000, 3_000, 9_000] {
+                let run = ProbeRunRow {
+                    target_id: target.into(),
+                    ..full_run(started)
+                };
+                repo.record_run(run).await.expect("run");
+            }
+        }
+        assert_eq!(hop_count(&store), 8 * 3);
+
+        let (deleted, batches) = repo.prune_runs_in_batches(5_000, 2).await.expect("prune");
+        assert_eq!(deleted, 6);
+        assert_eq!(batches, 4, "three full batches and one empty one");
+        assert_eq!(hop_count(&store), 2 * 3, "hops follow their runs");
+        for target in ["t1", "t2"] {
+            let left = repo.query_runs(target, all()).expect("query");
+            assert_eq!(
+                left.iter().map(|r| r.started_unix_ms).collect::<Vec<_>>(),
+                vec![9_000]
+            );
+        }
+        assert_eq!(repo.prune_probe_runs(5_000).await.expect("again"), 0);
+    }
+
+    #[tokio::test]
+    async fn pruning_events_keeps_path_changes_and_unresolved_outages() {
+        let store = open_test_store().await;
+        let repo = store.probes();
+        let event = |target: &str, ts: i64, kind: &str| ReachabilityEventRow {
+            target_id: target.into(),
+            ts_unix_ms: ts,
+            kind: kind.into(),
+            summary: "s".into(),
+            event_json: "{}".into(),
+        };
+        for row in [
+            event("t1", 100, "endpoint_down"),
+            event("t1", 200, "endpoint_recovered"),
+            event("t1", 300, "high_latency"),
+            event("t1", 400, "path_changed"),
+            event("t2", 150, "endpoint_down"),
+            event("t2", 160, "packet_loss"),
+            event("t1", 9_000, "high_latency"),
+        ] {
+            repo.record_event(row).await.expect("record");
+        }
+
+        let (deleted, batches) = repo.prune_events_in_batches(5_000, 2).await.expect("prune");
+        assert_eq!(deleted, 4, "resolved outage, recovery, latency, loss");
+        assert_eq!(batches, 3);
+        let mut kept: Vec<_> = repo
+            .query_events(None, all())
+            .expect("query")
+            .into_iter()
+            .map(|r| (r.target_id, r.ts_unix_ms, r.kind))
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            vec![
+                ("t1".to_string(), 400, "path_changed".to_string()),
+                ("t1".to_string(), 9_000, "high_latency".to_string()),
+                ("t2".to_string(), 150, "endpoint_down".to_string()),
+            ]
         );
     }
 

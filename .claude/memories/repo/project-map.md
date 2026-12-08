@@ -49,8 +49,10 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-collectors/src/resources/common/net_link.rs` - `LinkRefresher` (30s link table cache), `DefaultRoute::primary`, stamping of `InterfaceStats` link speed / primary / effective speed after `link_speed_overrides` (20-1).
 - `crates/uplink-collectors/src/resources/{windows,linux}/net_link.rs` - per-OS link table: IP Helper `GetIfTable2`/`GetIpForwardTable2` (Windows), `/sys/class/net/*/speed` + `/proc/net/*route` (Linux, fixtures in `tests/fixtures/resources/proc_net_*`).
 - `crates/uplink-collectors/src/resources/windows/thermal_zone.rs` - ACPI thermal-zone CPU temperature via PDH counter (Windows CPU temp source).
-- `crates/uplink-collectors/tests/fixtures/installs/` - install tracker fixtures (Windows reliability event XML, Linux package DB samples).
+- `crates/uplink-collectors/tests/fixtures/installs/` - install tracker fixtures (Windows reliability event XML, Linux package DB samples, `linux/journal/` journalctl JSON and `--list-boots` samples).
 - `crates/uplink-collectors/src/installs/linux/mod.rs` - Linux installs engine; per-source reconcile loop with hourly or on-signal inventory refresh for journal sources
+- `crates/uplink-collectors/src/installs/linux/reliability/` - Linux reliability records from journalctl (coredumps, failed units, OOM, kernel faults; unexpected shutdowns from `--list-boots` + stop markers); message ids in `mod.rs`
+- `scripts/test-installs-linux.sh` - Docker distro matrix for installs Linux backends; `--journal` checks journald ids, `--list-boots` formats and the clean-halt marker per distro
 - `crates/uplink-collectors/tests/resources_service.rs` - collector health accuracy: health must not claim "not started" while writes succeed, nor "healthy" after stop.
 - `crates/uplink-core/` - cross-cutting domain types: Collector trait/registry, AppIdentity, Action/ActionHandler, PermissionTier.
 - `crates/uplink-core/src/checks/` - service check condition DSL: lexer, recursive-descent parser, typed AST, evaluator.
@@ -61,7 +63,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-proto/` - IPC envelope, MessagePack framing, handshake, tier-namespaced pillar commands; `src/transport/` named pipe + Unix socket with DACL/peer-cred checks.
 - `crates/uplink-proto/src/client.rs` - reconnecting IPC client, `ConnectionStatus` (incl. `access_denied`), `ClientError::is_access_denied`
 - `crates/uplink-store/` - SQLite store: migrations, batched single writer, rollup/retention jobs, LTTB queries, per-pillar repos in `src/repos/` (settings, metrics, installs, network, probes, alerts).
-- `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0012 drops alert_fired event rows); never edit applied migrations.
+- `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0013 probe_runs start-time index); never edit applied migrations.
 - `docker/ebpf-build/` - eBPF build and Linux network test harness.
 - `docker/reachability-lab/` - netns lab for reachability hop-blame tests.
 - `docker/ui-build/` - Linux image (iced system dev packages, cargo-packager, cargo-generate-rpm, AppImage tools, cargo-deny, git-cliff) for `cargo xtask docker-cargo-ui` and as the CI image.

@@ -13,7 +13,9 @@ use tokio::sync::Notify;
 use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_core::collector::PrivilegeMode;
 use uplink_proto::agent::{StorageSettings, PILLAR};
-use uplink_store::retention::{EventsRetention, PathHistoryRetention, RetentionJob};
+use uplink_store::retention::{
+    EventsRetention, PathHistoryRetention, ReachabilityRetention, RetentionJob,
+};
 use uplink_store::{StoreConfig, StoreError, StoreMode};
 
 use crate::agent_pillar::StorageControl;
@@ -275,6 +277,14 @@ impl StorageSettingsCell {
             max_age: time::Duration::days(i64::from(self.get().path_history_days)),
         }
     }
+
+    pub fn reachability_retention(&self) -> ReachabilityRetention {
+        let settings = self.get();
+        ReachabilityRetention {
+            detail_max_age: time::Duration::days(i64::from(settings.probe_detail_days)),
+            events_max_age: time::Duration::days(i64::from(settings.event_log_days)),
+        }
+    }
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -352,6 +362,7 @@ mod tests {
             hourly_history_days: 40,
             event_log_days: 10,
             path_history_days: 20,
+            probe_detail_days: 5,
             max_database_gb: 2,
         })
         .await
@@ -365,6 +376,13 @@ mod tests {
         assert_eq!(
             cell.path_history_retention().max_age,
             time::Duration::days(20)
+        );
+        assert_eq!(
+            cell.reachability_retention(),
+            ReachabilityRetention {
+                detail_max_age: time::Duration::days(5),
+                events_max_age: time::Duration::days(10),
+            }
         );
     }
 

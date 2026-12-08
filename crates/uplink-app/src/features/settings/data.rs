@@ -9,7 +9,7 @@ use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Task};
 use uplink_proto::agent::{
     StorageSettings, DETAILED_HISTORY_HOURS, EVENT_LOG_DAYS, HOURLY_HISTORY_DAYS, MAX_DATABASE_GB,
-    MINUTE_HISTORY_DAYS, PATH_HISTORY_DAYS,
+    MINUTE_HISTORY_DAYS, PATH_HISTORY_DAYS, PROBE_DETAIL_DAYS,
 };
 use uplink_proto::resources::{ResourceSettings, MIN_SAMPLE_INTERVAL_MS};
 
@@ -41,6 +41,7 @@ pub enum Message {
     Hourly(String),
     EventLog(String),
     PathHistory(String),
+    ProbeDetail(String),
     MaxSize(String),
     Sampling(String),
     Save,
@@ -56,6 +57,7 @@ struct Inputs {
     hourly: String,
     event_log: String,
     path_history: String,
+    probe_detail: String,
     max_size: String,
     sampling: String,
 }
@@ -68,6 +70,7 @@ impl Inputs {
             hourly: storage.hourly_history_days.to_string(),
             event_log: storage.event_log_days.to_string(),
             path_history: storage.path_history_days.to_string(),
+            probe_detail: storage.probe_detail_days.to_string(),
             max_size: storage.max_database_gb.to_string(),
             sampling: seconds_text(resources.sample_interval_ms),
         }
@@ -81,6 +84,7 @@ struct Checked {
     hourly: Result<u32, String>,
     event_log: Result<u32, String>,
     path_history: Result<u32, String>,
+    probe_detail: Result<u32, String>,
     max_size: Result<u32, String>,
     sampling: Result<u32, String>,
     /// Set when every window is in range but their order is not.
@@ -106,6 +110,11 @@ impl Checked {
                 "Route change history",
                 &PATH_HISTORY_DAYS,
             ),
+            probe_detail: whole(
+                &inputs.probe_detail,
+                "Reachability probe details",
+                &PROBE_DETAIL_DAYS,
+            ),
             max_size: whole(&inputs.max_size, "Maximum database size", &MAX_DATABASE_GB),
             sampling: validate_sampling_seconds(&inputs.sampling),
             order: None,
@@ -125,6 +134,7 @@ impl Checked {
             hourly_history_days: *self.hourly.as_ref().ok()?,
             event_log_days: *self.event_log.as_ref().ok()?,
             path_history_days: *self.path_history.as_ref().ok()?,
+            probe_detail_days: *self.probe_detail.as_ref().ok()?,
             max_database_gb: *self.max_size.as_ref().ok()?,
         })
     }
@@ -145,6 +155,7 @@ fn shrinks(old: &StorageSettings, new: &StorageSettings) -> bool {
         || new.hourly_history_days < old.hourly_history_days
         || new.event_log_days < old.event_log_days
         || new.path_history_days < old.path_history_days
+        || new.probe_detail_days < old.probe_detail_days
         || new.max_database_gb < old.max_database_gb
 }
 
@@ -221,6 +232,7 @@ impl State {
             Message::Hourly(text) => self.edit(|i| i.hourly = text),
             Message::EventLog(text) => self.edit(|i| i.event_log = text),
             Message::PathHistory(text) => self.edit(|i| i.path_history = text),
+            Message::ProbeDetail(text) => self.edit(|i| i.probe_detail = text),
             Message::MaxSize(text) => self.edit(|i| i.max_size = text),
             Message::Sampling(text) => self.edit(|i| i.sampling = text),
             Message::Save => {
@@ -363,7 +375,7 @@ impl State {
             .push(storage_field(
                 "Event log kept for (days)",
                 range_help(
-                    "How long events and alert history are listed.",
+                    "How long events, alert history and reachability incidents are listed.",
                     &EVENT_LOG_DAYS,
                     "days",
                     defaults.event_log_days,
@@ -384,6 +396,19 @@ impl State {
                 &self.inputs.path_history,
                 input(Message::PathHistory),
                 checked.path_history.as_ref().err(),
+                p,
+            ))
+            .push(storage_field(
+                "Reachability probe details kept for (days)",
+                range_help(
+                    "How long each probe run and its hop-by-hop results are kept. Charts and the path view cannot show anything older. Route changes and incidents are kept separately.",
+                    &PROBE_DETAIL_DAYS,
+                    "days",
+                    defaults.probe_detail_days,
+                ),
+                &self.inputs.probe_detail,
+                input(Message::ProbeDetail),
+                checked.probe_detail.as_ref().err(),
                 p,
             ))
             .push(storage_field(
@@ -627,6 +652,49 @@ mod tests {
         let _ = state.update(Message::Save, &client, &mut ctx);
         assert!(!state.confirming);
         assert!(state.save.is_pending());
+    }
+
+    #[test]
+    fn probe_details_parse_validate_and_ask_before_shrinking() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        assert_eq!(state.inputs.probe_detail, "30");
+
+        let _ = state.update(Message::ProbeDetail("0".into()), &client, &mut ctx);
+        assert_eq!(
+            Checked::new(&state.inputs).probe_detail.unwrap_err(),
+            "Reachability probe details must be a whole number from 1 to 365."
+        );
+        assert!(state.pending_change().is_none());
+
+        let _ = state.update(Message::ProbeDetail("7".into()), &client, &mut ctx);
+        assert_eq!(
+            state.pending_change().map(|c| c.0.probe_detail_days),
+            Some(7)
+        );
+        let _ = state.update(Message::Save, &client, &mut ctx);
+        assert!(state.confirming);
+
+        let _ = state.update(Message::CancelSave, &client, &mut ctx);
+        let _ = state.update(Message::ProbeDetail("60".into()), &client, &mut ctx);
+        let _ = state.update(Message::Save, &client, &mut ctx);
+        assert!(!state.confirming);
+        assert!(state.save.is_pending());
+    }
+
+    #[test]
+    fn shrinks_only_when_probe_details_get_shorter() {
+        let old = StorageSettings::default();
+        let shorter = StorageSettings {
+            probe_detail_days: 7,
+            ..old
+        };
+        let longer = StorageSettings {
+            probe_detail_days: 365,
+            ..old
+        };
+        assert!(shrinks(&old, &shorter));
+        assert!(!shrinks(&old, &longer));
     }
 
     #[test]

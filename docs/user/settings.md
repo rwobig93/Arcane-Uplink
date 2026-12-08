@@ -40,8 +40,9 @@ Controls how long the service keeps data. Shorter periods save disk space.
 | Detailed readings kept for (hours) | Every reading as it was taken |
 | Minute history kept for (days) | One summary per minute |
 | Hourly history kept for (days) | One summary per hour |
-| Event log kept for (days) | How long events and alert history are listed |
+| Event log kept for (days) | How long events, alert history and reachability incidents are listed |
 | Route change history kept for (days) | How long route changes and the paths before them are listed |
+| Reachability probe details kept for (days) | How long each probe run and its hop-by-hop results are kept (default 30, 1 to 365). Charts and the path view cannot show anything older. Incident reports for incidents older than this leave out the hop table |
 | Maximum database size (GB) | The most disk space history may use |
 | Take a reading every (seconds) | How often resource readings are taken |
 
