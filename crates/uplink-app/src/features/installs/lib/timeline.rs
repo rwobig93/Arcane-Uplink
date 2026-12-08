@@ -41,30 +41,33 @@ pub struct TimelineDayGroup<'a> {
     /// `YYYY-MM-DD` in the display offset.
     pub date_key: String,
     pub label: String,
-    pub events: Vec<&'a InstallEvent>,
-    pub reliability_events: Vec<&'a ReliabilityEvent>,
+    /// Each event with its position in the source collection.
+    pub events: Vec<(usize, &'a InstallEvent)>,
+    pub reliability_events: Vec<(usize, &'a ReliabilityEvent)>,
 }
 
 /// Groups install and reliability events by calendar day: newest day first, newest event first
 /// within a day. Reliability events are always merged in; the caller decides whether to show them.
 pub fn group_timeline_by_day<'a>(
-    events: impl IntoIterator<Item = &'a InstallEvent>,
-    reliability_events: impl IntoIterator<Item = &'a ReliabilityEvent>,
+    events: impl IntoIterator<Item = (usize, &'a InstallEvent)>,
+    reliability_events: impl IntoIterator<Item = (usize, &'a ReliabilityEvent)>,
     offset: UtcOffset,
 ) -> Vec<TimelineDayGroup<'a>> {
     let mut groups: BTreeMap<String, TimelineDayGroup<'a>> = BTreeMap::new();
-    for day in group_by_day(events, |e| e.ts_unix_ms, offset) {
+    let events: Vec<_> = events.into_iter().collect();
+    let reliability_events: Vec<_> = reliability_events.into_iter().collect();
+    for day in group_by_day(&events, |(_, e)| e.ts_unix_ms, offset) {
         groups.insert(
             day.date_key.clone(),
             TimelineDayGroup {
                 date_key: day.date_key,
                 label: day.label,
-                events: day.items,
+                events: day.items.into_iter().copied().collect(),
                 reliability_events: Vec::new(),
             },
         );
     }
-    for day in group_by_day(reliability_events, |e| e.ts_unix_ms, offset) {
+    for day in group_by_day(&reliability_events, |(_, e)| e.ts_unix_ms, offset) {
         groups
             .entry(day.date_key.clone())
             .or_insert_with(|| TimelineDayGroup {
@@ -73,7 +76,7 @@ pub fn group_timeline_by_day<'a>(
                 events: Vec::new(),
                 reliability_events: Vec::new(),
             })
-            .reliability_events = day.items;
+            .reliability_events = day.items.into_iter().copied().collect();
     }
     let mut days: Vec<_> = groups.into_values().collect();
     days.reverse();
@@ -161,13 +164,13 @@ mod tests {
         let day2a = event(InstallEventKind::Installed, SEP_15 + 9 * HOUR_MS);
         let day2b = event(InstallEventKind::Installed, SEP_15 + 18 * HOUR_MS);
         let all = [day1, day2a, day2b];
-        let days = group_timeline_by_day(&all, [], UTC);
+        let days = group_timeline_by_day(all.iter().enumerate(), [], UTC);
         assert_eq!(days.len(), 2);
         assert_eq!(days[0].date_key, "2026-09-15");
         assert_eq!(days[0].label, "September 15, 2026");
-        assert!(std::ptr::eq(days[0].events[0], &all[2]));
-        assert!(std::ptr::eq(days[0].events[1], &all[1]));
-        assert!(std::ptr::eq(days[1].events[0], &all[0]));
+        assert_eq!(days[0].events[0].0, 2);
+        assert_eq!(days[0].events[1].0, 1);
+        assert_eq!(days[1].events[0].0, 0);
     }
 
     #[test]
@@ -176,16 +179,17 @@ mod tests {
             event(InstallEventKind::Installed, SEP_15 - 14 * DAY_MS),
             event(InstallEventKind::Installed, SEP_15 + 5 * DAY_MS),
         ];
-        let days = group_timeline_by_day(&all, [], UTC);
-        assert!(std::ptr::eq(days[0].events[0], &all[1]));
-        assert!(std::ptr::eq(days[1].events[0], &all[0]));
+        let days = group_timeline_by_day(all.iter().enumerate(), [], UTC);
+        assert_eq!(days[0].events[0].0, 1);
+        assert_eq!(days[1].events[0].0, 0);
     }
 
     #[test]
     fn merges_reliability_events_into_the_matching_day() {
         let installs = [event(InstallEventKind::Installed, SEP_15 + 8 * HOUR_MS)];
         let crashes = [reliability(SEP_15 + 20 * HOUR_MS)];
-        let days = group_timeline_by_day(&installs, &crashes, UTC);
+        let days =
+            group_timeline_by_day(installs.iter().enumerate(), crashes.iter().enumerate(), UTC);
         assert_eq!(days.len(), 1);
         assert_eq!(days[0].events.len(), 1);
         assert_eq!(days[0].reliability_events.len(), 1);
@@ -194,7 +198,7 @@ mod tests {
     #[test]
     fn reliability_only_days_still_get_an_entry() {
         let crashes = [reliability(SEP_15 - 5 * DAY_MS)];
-        let days = group_timeline_by_day([], &crashes, UTC);
+        let days = group_timeline_by_day([], crashes.iter().enumerate(), UTC);
         assert_eq!(days.len(), 1);
         assert!(days[0].events.is_empty());
         assert_eq!(days[0].reliability_events.len(), 1);

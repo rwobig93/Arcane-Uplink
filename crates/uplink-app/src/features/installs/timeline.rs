@@ -28,6 +28,8 @@ pub const DEFAULT_PRESET: TimeRangePreset = TimeRangePreset::SevenDays;
 /// One install event as shown in the day-grouped list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventLine {
+    /// Position of the record in the loaded events.
+    pub index: usize,
     pub time: String,
     pub muted: bool,
     pub kind: &'static str,
@@ -39,9 +41,10 @@ pub struct EventLine {
 }
 
 impl EventLine {
-    fn new(event: &InstallEvent) -> Self {
+    fn new(index: usize, event: &InstallEvent) -> Self {
         let precision = precision_display(event.precision);
         Self {
+            index,
             time: format_time(event.ts_unix_ms, display_offset()),
             muted: precision.muted,
             kind: event_kind_label(&event.kind),
@@ -57,6 +60,8 @@ impl EventLine {
 /// One reliability marker row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReliabilityLine {
+    /// Position of the record in the loaded reliability events.
+    pub index: usize,
     pub time: String,
     pub kind: &'static str,
     pub app: String,
@@ -64,8 +69,9 @@ pub struct ReliabilityLine {
 }
 
 impl ReliabilityLine {
-    fn new(event: &ReliabilityEvent) -> Self {
+    fn new(index: usize, event: &ReliabilityEvent) -> Self {
         Self {
+            index,
             time: format_time(event.ts_unix_ms, display_offset()),
             kind: reliability_kind_label(event.kind),
             app: event.app_name.clone(),
@@ -149,6 +155,15 @@ impl TimelineState {
 
     pub fn reliability_len(&self) -> usize {
         self.reliability.len()
+    }
+
+    /// The install event behind a rendered row, `None` once a reload has shrunk the list.
+    pub fn event_at(&self, index: usize) -> Option<&InstallEvent> {
+        self.events.get(index)
+    }
+
+    pub fn reliability_at(&self, index: usize) -> Option<&ReliabilityEvent> {
+        self.reliability.get(index)
     }
 
     pub fn event_count(&self) -> usize {
@@ -272,11 +287,16 @@ impl TimelineState {
 
     fn rebuild_list(&mut self) {
         let in_selection = |ts: i64| self.selection.is_none_or(|s| s.contains(ts));
-        let installs = self.events.iter().filter(|e| in_selection(e.ts_unix_ms));
+        let installs = self
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| in_selection(e.ts_unix_ms));
         let crashes = self
             .reliability
             .iter()
-            .filter(|e| self.show_reliability && in_selection(e.ts_unix_ms));
+            .enumerate()
+            .filter(|(_, e)| self.show_reliability && in_selection(e.ts_unix_ms));
         let days = group_timeline_by_day(installs, crashes, display_offset());
 
         self.list_total = days
@@ -287,18 +307,18 @@ impl TimelineState {
         let mut rows = 0;
         'days: for day in &days {
             list.push(ListItem::Day(day.label.clone()));
-            for event in &day.events {
+            for &(index, event) in &day.events {
                 if rows == LIST_LIMIT {
                     break 'days;
                 }
-                list.push(ListItem::Event(EventLine::new(event)));
+                list.push(ListItem::Event(EventLine::new(index, event)));
                 rows += 1;
             }
-            for event in &day.reliability_events {
+            for &(index, event) in &day.reliability_events {
                 if rows == LIST_LIMIT {
                     break 'days;
                 }
-                list.push(ListItem::Reliability(ReliabilityLine::new(event)));
+                list.push(ListItem::Reliability(ReliabilityLine::new(index, event)));
                 rows += 1;
             }
         }
@@ -391,5 +411,47 @@ mod tests {
         );
         state.brush(TimeRange::new(late, late + HOUR_MS));
         assert_eq!(state.export_table().rows.len(), 2);
+    }
+
+    #[test]
+    fn rows_point_at_their_source_record_after_a_brush() {
+        let (mut state, clock, palette) = setup();
+        let early = NOW - 20 * HOUR_MS;
+        let late = NOW - 2 * HOUR_MS;
+        state.set_events(
+            vec![
+                event(InstallEventKind::Installed, early),
+                event(InstallEventKind::Installed, late),
+            ],
+            &clock,
+            &palette,
+        );
+        state.set_show_reliability(true, &clock, &palette);
+        state.set_reliability(
+            vec![reliability(early), reliability(late)],
+            &clock,
+            &palette,
+        );
+        state.brush(TimeRange::new(late - HOUR_MS / 2, late + HOUR_MS));
+
+        let mut seen = 0;
+        for item in state.list() {
+            match item {
+                ListItem::Event(line) => {
+                    assert_eq!(line.index, 1);
+                    assert_eq!(state.event_at(line.index).unwrap().ts_unix_ms, late);
+                    seen += 1;
+                }
+                ListItem::Reliability(line) => {
+                    assert_eq!(line.index, 1);
+                    assert_eq!(state.reliability_at(line.index).unwrap().ts_unix_ms, late);
+                    seen += 1;
+                }
+                ListItem::Day(_) => {}
+            }
+        }
+        assert_eq!(seen, 2);
+        assert!(state.event_at(2).is_none());
+        assert!(state.reliability_at(2).is_none());
     }
 }

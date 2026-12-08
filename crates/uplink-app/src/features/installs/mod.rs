@@ -1,6 +1,7 @@
 //! Software screen: the package inventory and the install timeline.
 
 mod client;
+mod detail;
 mod inventory;
 pub mod lib;
 mod timeline;
@@ -19,10 +20,12 @@ use uplink_proto::installs::{
 use uplink_proto::query::TimeRange;
 
 use self::client::{Failure, InstallsClient, StreamMessage};
+use self::detail::Detail;
 use self::inventory::InventoryState;
 use self::timeline::TimelineState;
 use crate::format::ExportFormat;
 use crate::kit::export::{save_export, ExportOutcome};
+use crate::kit::modal;
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::table::{TableKey, TableMessage};
 use crate::kit::tabs::{TabItem, TabsState};
@@ -87,6 +90,7 @@ pub struct State {
     inventory_generation: u64,
     timeline_generation: u64,
     subscription: Option<u64>,
+    detail: Option<Detail>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +127,10 @@ pub enum Message {
     ToggleSeries(usize),
     Export(ExportTarget, ExportFormat),
     Exported(ExportOutcome),
+    OpenEvent(usize),
+    OpenReliability(usize),
+    CloseDetail,
+    Escape,
 }
 
 impl State {
@@ -140,6 +148,7 @@ impl State {
             inventory_generation: 0,
             timeline_generation: 0,
             subscription: None,
+            detail: None,
         }
     }
 
@@ -266,6 +275,22 @@ impl State {
                 }
                 Task::none()
             }
+            Message::OpenEvent(index) => {
+                if let Some(event) = self.timeline.event_at(index) {
+                    self.detail = Some(Detail::Install(event.clone()));
+                }
+                Task::none()
+            }
+            Message::OpenReliability(index) => {
+                if let Some(event) = self.timeline.reliability_at(index) {
+                    self.detail = Some(Detail::Reliability(event.clone()));
+                }
+                Task::none()
+            }
+            Message::CloseDetail | Message::Escape => {
+                self.detail = None;
+                Task::none()
+            }
         }
     }
 
@@ -279,16 +304,24 @@ impl State {
             || ctx
                 .clock
                 .any_active([self.timeline.chart() as &dyn Animate]);
-        let keys =
-            if self.availability == Availability::Ready && self.tabs.selected() == INVENTORY_TAB {
-                iced::event::listen_with(key_pressed)
-            } else {
-                Subscription::none()
-            };
+        let keys = if self.availability == Availability::Ready
+            && self.tabs.selected() == INVENTORY_TAB
+            && self.detail.is_none()
+        {
+            iced::event::listen_with(key_pressed)
+        } else {
+            Subscription::none()
+        };
+        let escape = if self.detail.is_some() {
+            iced::event::listen_with(escape_pressed)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             Subscription::run_with(connected, connection_changes),
             frames(animating).map(Message::Frame),
             keys,
+            escape,
         ])
     }
 
@@ -420,7 +453,96 @@ fn key_pressed(
     }
 }
 
+fn escape_pressed(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
+            if modal::is_escape(&key) =>
+        {
+            Some(Message::Escape)
+        }
+        _ => None,
+    }
+}
+
 /// Emits the connection state once when the subscription starts and again whenever it flips.
 fn connection_changes(connected: &bool) -> impl Stream<Item = Message> + use<> {
     stream::once(std::future::ready(Message::Connection(*connected))).chain(stream::pending())
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::advanced::subscription::into_recipes;
+    use tokio::runtime::Runtime;
+    use uplink_proto::installs::InstallEventKind;
+
+    use super::lib::fixtures::{event, reliability};
+    use super::*;
+
+    fn state_with_records() -> (Runtime, AppCtx, State) {
+        let runtime = Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        let ts = now();
+        let _ = state.update(
+            Message::EventsLoaded {
+                generation: state.timeline_generation,
+                result: Ok(vec![event(InstallEventKind::Installed, ts)]),
+            },
+            &mut ctx,
+        );
+        state
+            .timeline
+            .set_reliability(vec![reliability(ts)], &ctx.clock, &ctx.palette());
+        (runtime, ctx, state)
+    }
+
+    #[test]
+    fn opening_and_closing_the_detail() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let _ = state.update(Message::OpenEvent(0), &mut ctx);
+        assert!(matches!(state.detail, Some(Detail::Install(_))));
+        let _ = state.update(Message::CloseDetail, &mut ctx);
+        assert!(state.detail.is_none());
+
+        let _ = state.update(Message::OpenReliability(0), &mut ctx);
+        assert!(matches!(state.detail, Some(Detail::Reliability(_))));
+        let _ = state.update(Message::Escape, &mut ctx);
+        assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn an_out_of_range_row_is_ignored() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let _ = state.update(Message::OpenEvent(5), &mut ctx);
+        let _ = state.update(Message::OpenReliability(5), &mut ctx);
+        assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn a_reload_leaves_the_open_detail_unchanged() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let _ = state.update(Message::OpenEvent(0), &mut ctx);
+        let before = state.detail.clone();
+        let _ = state.update(
+            Message::EventsLoaded {
+                generation: state.timeline_generation,
+                result: Ok(Vec::new()),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.timeline.event_count(), 0);
+        assert_eq!(state.detail, before);
+    }
+
+    #[test]
+    fn the_escape_subscription_runs_only_while_open() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let idle = into_recipes(state.subscription(&ctx)).len();
+        let _ = state.update(Message::OpenEvent(0), &mut ctx);
+        assert_eq!(into_recipes(state.subscription(&ctx)).len(), idle + 1);
+    }
 }

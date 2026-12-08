@@ -3,6 +3,7 @@
 use iced::widget::{column, container, row, space, text, text_input, toggler, Column, Row};
 use iced::{Alignment, Element, Length};
 
+use super::detail;
 use super::lib::calendar::{display_offset, format_short};
 use super::lib::source_labels::source_label;
 use super::timeline::{EventLine, ListItem, ReliabilityLine, LIST_LIMIT};
@@ -53,12 +54,16 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
             .into()
         }
     };
-    column![text("Software").size(22).color(p.text), body]
+    let page: Element<'a, Message> = column![text("Software").size(22).color(p.text), body]
         .spacing(12)
         .padding(16)
         .width(Length::Fill)
         .height(Length::Fill)
-        .into()
+        .into();
+    match &state.detail {
+        Some(open) => detail::view(page, open, p),
+        None => page,
+    }
 }
 
 fn skeleton_page<'a>(p: Palette, clock: &MotionClock) -> Element<'a, Message> {
@@ -348,7 +353,9 @@ fn event_row<'a>(line: &'a EventLine, p: Palette) -> Element<'a, Message> {
     let cells = cells
         .push(Badge::new(line.precision).tone(line.precision_tone).view(p))
         .push(text(line.via.as_str()).size(12).color(p.text_muted));
-    ListRow::new(cells).view(p)
+    ListRow::new(cells)
+        .on_press(Message::OpenEvent(line.index))
+        .view(p)
 }
 
 fn reliability_row<'a>(line: &'a ReliabilityLine, p: Palette) -> Element<'a, Message> {
@@ -362,7 +369,9 @@ fn reliability_row<'a>(line: &'a ReliabilityLine, p: Palette) -> Element<'a, Mes
     if let Some(message) = &line.message {
         cells = cells.push(text(message.as_str()).size(12).color(p.text_muted));
     }
-    ListRow::new(cells).view(p)
+    ListRow::new(cells)
+        .on_press(Message::OpenReliability(line.index))
+        .view(p)
 }
 
 #[cfg(test)]
@@ -373,6 +382,7 @@ mod tests {
     fn event_and_reliability_rows_build() {
         let p = Palette::default();
         let event = EventLine {
+            index: 0,
             time: "10:00".into(),
             muted: false,
             kind: "Installed",
@@ -384,6 +394,7 @@ mod tests {
         };
         let _ = event_row(&event, p);
         let crash = ReliabilityLine {
+            index: 0,
             time: "10:01".into(),
             kind: "Crash",
             app: "app".into(),
