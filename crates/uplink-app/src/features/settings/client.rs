@@ -118,10 +118,14 @@ impl SettingsClient {
         }
     }
 
-    /// Succeeds only while the service answers; used to notice it coming back.
-    pub async fn probe_agent(self) -> Result<(), Failure> {
+    /// The service's uptime in seconds; succeeds only while it answers, so it tells a restarted
+    /// service from the one that was asked to restart.
+    pub async fn probe_agent(self) -> Result<u64, Failure> {
         let command = agent::Command::Read(agent::ReadCommand::Status);
-        self.pillar.request(command).await.map(|_| ())
+        match self.pillar.request(command).await? {
+            agent::Response::Status(status) => Ok(status.uptime_secs),
+            other => Err(Failure::unexpected(agent::PILLAR, &other)),
+        }
     }
 
     pub async fn storage(self) -> Result<StorageSettings, Failure> {

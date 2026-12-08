@@ -143,7 +143,20 @@ pub const RESTART_CONFIRM_BODY: &str =
     "Monitoring pauses for a few seconds while the service restarts. Your history is kept.";
 pub const RESTARTING: &str = "Restarting...";
 pub const RESTART_DONE: &str = "The service restarted and is monitoring again.";
-pub const RESTART_TIMED_OUT: &str = "The service did not come back within 30 seconds.";
+pub const RESTART_STARTED: &str = "Restarting the service";
+pub const RESTART_SLOW: &str = "Taking longer than usual - still waiting for the service to start";
+pub const RESTART_MONITORING_RESUMES: &str = "Monitoring resumes when the service is back.";
+pub const RESTART_STAGE_STOPPING: &str = "Restarting the service - waiting for it to stop";
+pub const RESTART_STAGE_WAITING: &str = "Restarting the service - waiting for it to start";
+pub const RESTART_STAGE_RECONNECTING: &str = "Restarting the service - reconnecting";
+pub const RESTART_STAGE_SLOW: &str = RESTART_SLOW;
+pub const RESTART_TIMED_OUT: &str =
+    "The service did not come back after restarting. If it starts later, the app reconnects on its own.";
+
+/// A restart stage line with the seconds spent so far.
+pub fn restart_progress(stage: &str, elapsed_secs: u64) -> String {
+    format!("{stage} ({elapsed_secs} s)")
+}
 pub const RESTART_UNSUPPORTED: &str =
     "This version of the service cannot restart itself. Restart it from the system instead:";
 

@@ -874,7 +874,7 @@ impl App {
             .spacing(12)
             .width(Length::Fill)
             .height(Length::Fill);
-        if let Some(banner) = degraded::banner(&ctx.degraded, p) {
+        if let Some(banner) = degraded::banner(&ctx.degraded, ctx.service_restarting, p) {
             page = page.push(banner);
         }
         page = page.push(

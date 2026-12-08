@@ -289,50 +289,80 @@ fn plain_reason(raw: &str) -> &'static str {
     }
 }
 
-/// `None` while connected.
-pub fn banner<'a>(info: &DegradedMode, p: Palette) -> Option<Element<'a, Message>> {
+/// Wording of the banner for the current state.
+struct BannerText {
+    headline: &'static str,
+    detail: &'static str,
+    badge: &'static str,
+    tone: Tone,
+    /// Whether the user has something to fix; false while the service is connecting or restarting.
+    fixable: bool,
+}
+
+fn banner_text(info: &DegradedMode, restarting: bool) -> Option<BannerText> {
     let reason = info.reason?;
-    let connecting = reason == DegradedReason::Connecting;
-    let tone = if connecting {
-        Tone::Info
+    if restarting {
+        return Some(BannerText {
+            headline: "Restarting the Arcane Uplink service...",
+            detail: "Monitoring resumes when the service is back.",
+            badge: "Restarting",
+            tone: Tone::Info,
+            fixable: false,
+        });
+    }
+    Some(if reason == DegradedReason::Connecting {
+        BannerText {
+            headline: "Connecting to the Arcane Uplink service...",
+            detail: "Showing limited data until the connection is established.",
+            badge: "Connecting",
+            tone: Tone::Info,
+            fixable: false,
+        }
+    } else if info.access_denied {
+        BannerText {
+            headline: "No access to the Arcane Uplink service",
+            detail: "Limited mode: only basic data is shown until your account has access.",
+            badge: "Limited mode",
+            tone: Tone::Warning,
+            fixable: true,
+        }
     } else {
-        Tone::Warning
-    };
-    let no_access = !connecting && info.access_denied;
-    let headline = if connecting {
-        "Connecting to the Arcane Uplink service..."
-    } else if no_access {
-        "No access to the Arcane Uplink service"
-    } else {
-        "Not connected to the Arcane Uplink service"
-    };
-    let detail = if connecting {
-        "Showing limited data until the connection is established."
-    } else if no_access {
-        "Limited mode: only basic data is shown until your account has access."
-    } else {
-        "Limited mode: only basic data is shown until the service is running."
-    };
+        BannerText {
+            headline: "Not connected to the Arcane Uplink service",
+            detail: "Limited mode: only basic data is shown until the service is running.",
+            badge: "Limited mode",
+            tone: Tone::Warning,
+            fixable: true,
+        }
+    })
+}
+
+/// `None` while connected.
+pub fn banner<'a>(
+    info: &DegradedMode,
+    restarting: bool,
+    p: Palette,
+) -> Option<Element<'a, Message>> {
+    let text_of = banner_text(info, restarting)?;
+    let no_access = text_of.fixable && info.access_denied;
 
     let mut body = column![
-        text(headline).size(14).color(p.text),
-        text(detail).size(12).color(p.text_secondary),
+        text(text_of.headline).size(14).color(p.text),
+        text(text_of.detail).size(12).color(p.text_secondary),
     ]
     .spacing(2)
     .width(Length::Fill);
-    if let Some(error) = info.last_error.as_deref().filter(|_| !no_access) {
+    if let Some(error) = info
+        .last_error
+        .as_deref()
+        .filter(|_| text_of.fixable && !no_access)
+    {
         body = body.push(text(plain_reason(error)).size(12).color(p.text_muted));
     }
 
-    let badge = Badge::new(if connecting {
-        "Connecting"
-    } else {
-        "Limited mode"
-    })
-    .tone(tone)
-    .view(p);
+    let badge = Badge::new(text_of.badge).tone(text_of.tone).view(p);
     let mut content = row![badge, body].spacing(12).align_y(Alignment::Center);
-    if !connecting {
+    if text_of.fixable {
         content = content.push(
             focus_button(p, text("How to fix this").size(12))
                 .padding([4, 10])
@@ -341,7 +371,7 @@ pub fn banner<'a>(info: &DegradedMode, p: Palette) -> Option<Element<'a, Message
         );
     }
 
-    let accent = tone.color(&p);
+    let accent = text_of.tone.color(&p);
     Some(
         container(content)
             .width(Length::Fill)
@@ -513,5 +543,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_banner_reports_an_expected_restart_without_guidance() {
+        let gone = DegradedMode::derive(&ConnectionStatus::Disconnected {
+            last_error: Some("connection closed".into()),
+            access_denied: false,
+            retry_in_ms: 500,
+        });
+        let restarting = banner_text(&gone, true).unwrap();
+        assert!(restarting.headline.starts_with("Restarting"));
+        assert_eq!(restarting.tone, Tone::Info);
+        assert!(!restarting.fixable);
+
+        let failed = banner_text(&gone, false).unwrap();
+        assert_eq!(failed.tone, Tone::Warning);
+        assert!(failed.fixable);
+        assert!(banner_text(
+            &DegradedMode::derive(&ConnectionStatus::Connected {
+                protocol_version: 1,
+                agent_version: "0.1.0".into(),
+            }),
+            true
+        )
+        .is_none());
     }
 }

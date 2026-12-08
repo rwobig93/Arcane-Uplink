@@ -74,6 +74,8 @@ pub struct AppCtx {
     pub single_instance: single_instance::State,
     /// Whether the process can relaunch itself elevated; failure toasts then offer it.
     pub can_request_elevation: bool,
+    /// When the service restart in progress was acknowledged; the shell banner reads it.
+    pub service_restart_since: Option<Instant>,
     pending_config: Option<ConfigChanged>,
     pending_route: Option<Route>,
 }
@@ -121,6 +123,7 @@ impl AppCtx {
             notifications: notifications::State::default(),
             single_instance: single_instance::State::default(),
             can_request_elevation: false,
+            service_restart_since: None,
             pending_config: None,
             pending_route: None,
         }
@@ -214,6 +217,7 @@ pub struct ViewCtx<'a> {
     pub route: Route,
     pub degraded: DegradedMode,
     pub sidebar: &'a SidebarSlots,
+    pub service_restarting: bool,
 }
 
 impl<'a> ViewCtx<'a> {
@@ -227,6 +231,7 @@ impl<'a> ViewCtx<'a> {
             route: ctx.route,
             degraded: ctx.degraded(),
             sidebar: &ctx.sidebar,
+            service_restarting: ctx.service_restart_since.is_some(),
         }
     }
 }
