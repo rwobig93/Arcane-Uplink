@@ -3,14 +3,12 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use uplink_core::time::now_unix_ms;
 use uplink_proto::alerts::{AlertRecord, AlertState, Rule, Severity};
 
 use super::client::BulkOp;
 use super::rule_preview::spoken_duration;
 use crate::kit::badge::Tone;
 use crate::kit::last_updated::{format_absolute, now_ms};
-use crate::kit::search_field::matches;
 use crate::kit::snooze_dialog::SnoozeOption;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -183,46 +181,6 @@ pub fn acknowledger(record: &AlertRecord) -> &str {
         .unwrap_or("Unknown user")
 }
 
-/// Every text a filter query is matched against for one record.
-pub fn haystack(record: &AlertRecord, rules: &[Rule]) -> String {
-    let rule_label = RuleLabel::of(record, rules);
-    let mut parts = vec![
-        record.context.summary.as_str(),
-        rule_label.text(),
-        record.rule_id.as_str(),
-        severity_label(record.severity),
-        state_label(record.state),
-        AlertStatus::of(record, now_unix_ms()).label(),
-        record.acknowledged_by.as_deref().unwrap_or_default(),
-        record.acknowledged_by_name.as_deref().unwrap_or_default(),
-        record.context.dedup_key.as_str(),
-    ];
-    parts.extend(record.context.details.values().map(String::as_str));
-    parts.join(" ")
-}
-
-/// The records matching every term of `query`; an empty query keeps them all.
-pub fn filter_records<'a>(
-    records: &'a [AlertRecord],
-    rules: &[Rule],
-    query: &str,
-) -> Vec<&'a AlertRecord> {
-    records
-        .iter()
-        .filter(|record| matches(query, &haystack(record, rules)))
-        .collect()
-}
-
-/// Whether `record` passes the Active list's "Unacknowledged only" switch.
-pub fn matches_ack_filter(record: &AlertRecord, unacknowledged_only: bool) -> bool {
-    !unacknowledged_only || record.acknowledged_at_unix_ms.is_none()
-}
-
-/// The "n of m" text beside the search field; absent while no query is active.
-pub fn filter_count_text(query: &str, shown: usize, total: usize) -> Option<String> {
-    (!query.trim().is_empty()).then(|| format!("{shown} of {total}"))
-}
-
 /// The label for a context detail key; unknown keys are shown as they are.
 pub fn detail_label(key: &str) -> String {
     let label = match key {
@@ -313,6 +271,8 @@ fn alert_count(n: usize) -> String {
 pub struct BulkProgress {
     pub op: BulkOp,
     pub total: usize,
+    /// The run covers everything a filter matches; `total` is the count when it started.
+    pub matching: bool,
 }
 
 impl BulkProgress {
@@ -323,6 +283,9 @@ impl BulkProgress {
             BulkOp::Snooze { .. } => "Snoozing",
             BulkOp::Unsnooze => "Cancelling snooze on",
         };
+        if self.matching {
+            return format!("{verb} all {} matching alerts...", self.total);
+        }
         format!("{verb} {}...", alert_count(self.total))
     }
 }
@@ -408,7 +371,14 @@ mod tests {
 
     #[test]
     fn progress_labels_use_the_present_tense_and_count() {
-        let label = |op, total| BulkProgress { op, total }.label();
+        let label = |op, total| {
+            BulkProgress {
+                op,
+                total,
+                matching: false,
+            }
+            .label()
+        };
         assert_eq!(
             label(BulkOp::Acknowledge, 200),
             "Acknowledging 200 alerts..."
@@ -429,6 +399,19 @@ mod tests {
         assert_eq!(
             label(BulkOp::Unsnooze, 1),
             "Cancelling snooze on 1 alert..."
+        );
+    }
+
+    #[test]
+    fn a_matching_run_names_the_count_it_started_with() {
+        let progress = BulkProgress {
+            op: BulkOp::Acknowledge,
+            total: 2000,
+            matching: true,
+        };
+        assert_eq!(
+            progress.label(),
+            "Acknowledging all 2000 matching alerts..."
         );
     }
 
@@ -460,67 +443,6 @@ mod tests {
             .details
             .insert("target".into(), "router-lan".into());
         r
-    }
-
-    #[test]
-    fn the_haystack_covers_the_rule_name_labels_acknowledger_key_and_details() {
-        let rules = [rule("r1", "Gateway down")];
-        let text = haystack(&detailed(1, "r1", "Gateway unreachable"), &rules);
-        for needle in [
-            "Gateway unreachable",
-            "Gateway down",
-            "Critical",
-            "Cleared",
-            "Alice",
-            "dedup-77",
-            "router-lan",
-        ] {
-            assert!(text.contains(needle), "missing {needle}");
-        }
-    }
-
-    #[test]
-    fn the_haystack_includes_the_acknowledged_status_of_a_firing_alert() {
-        let mut alert = detailed(1, "r1", "Gateway unreachable");
-        alert.state = AlertState::Firing;
-        alert.acknowledged_at_unix_ms = Some(2_000);
-        assert!(haystack(&alert, &[]).contains("Acknowledged"));
-    }
-
-    #[test]
-    fn the_haystack_falls_back_to_the_rule_id_for_a_deleted_rule() {
-        let text = haystack(
-            &detailed(1, "gone-rule", "x"),
-            &[rule("r1", "Gateway down")],
-        );
-        assert!(text.contains("gone-rule"));
-        assert!(!text.contains("Gateway down"));
-    }
-
-    #[test]
-    fn filtering_keeps_records_matching_every_term_ignoring_case() {
-        let rules = [rule("r1", "Gateway down")];
-        let records = [
-            detailed(1, "r1", "Gateway unreachable"),
-            detailed(2, "r1", "Disk full"),
-        ];
-        let ids = |query: &str| -> Vec<i64> {
-            filter_records(&records, &rules, query)
-                .iter()
-                .map(|r| r.id)
-                .collect()
-        };
-        assert_eq!(ids(""), vec![1, 2]);
-        assert_eq!(ids("GATEWAY unreachable"), vec![1]);
-        assert_eq!(ids("alice disk"), vec![2]);
-        assert!(ids("disk unreachable").is_empty());
-    }
-
-    #[test]
-    fn the_count_text_shows_only_while_a_query_is_active() {
-        assert_eq!(filter_count_text("", 1, 5), None);
-        assert_eq!(filter_count_text("  ", 1, 5), None);
-        assert_eq!(filter_count_text("cpu", 1, 5).as_deref(), Some("1 of 5"));
     }
 
     fn record(snoozed_until: Option<i64>) -> AlertRecord {

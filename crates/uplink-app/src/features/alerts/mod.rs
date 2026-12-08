@@ -13,26 +13,31 @@ pub mod rule_editor;
 pub mod rule_kinds;
 pub mod rule_preview;
 pub mod rule_validation;
+mod selection;
 mod view;
 
-use std::collections::HashSet;
 use std::time::Instant;
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{keyboard, Element, Subscription, Task};
 use uplink_proto::alerts::{
-    AlertRecord, AlertState, ChannelView, Event, QuietHours, Rule, RuleActivity,
+    AlertFilter, AlertPage, AlertRecord, AlertState, ChannelView, Event, QuietHours, Rule,
+    RuleActivity,
 };
 
 use self::channel_form::{ChannelEdit, ChannelForm};
-use self::client::{AlertsClient, BulkOp, BulkOutcome, BulkTarget, Failure, StreamMessage};
+use self::client::{
+    AlertsClient, BulkOp, BulkOutcome, BulkTarget, Failure, StreamMessage, PAGE_SIZE,
+};
 use self::detail::{DetailModel, DetailOrigin};
 use self::format::{bulk_summary, is_alert_snoozed, snooze_options, BulkProgress};
 use self::options::{Lookups, PickOption};
 use self::quiet_hours::{QuietHoursEdit, QuietHoursForm};
 use self::rule_editor::{RuleEdit, RuleEditor};
+use self::selection::{Banner, Selection};
 use crate::config::keys::ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY;
 use crate::kit::modal;
+use crate::kit::pager::PagerState;
 use crate::kit::snooze_dialog::{SnoozeDraft, SnoozeMessage, SnoozeOption};
 use crate::kit::spinner::Spinner;
 use crate::kit::tabs::{TabItem, TabsState};
@@ -52,13 +57,56 @@ const UNACKNOWLEDGED_ONLY_DEFAULT: bool = true;
 /// Longest snooze the dialog accepts.
 const SNOOZE_MAX_DAYS: u32 = 14;
 
-type LoadedAlerts = Result<(Vec<AlertRecord>, Vec<AlertRecord>), Failure>;
+/// Acting on more matching alerts than this asks for a confirmation first, since the rows
+/// cannot all be seen.
+const MATCHING_CONFIRM_ABOVE: usize = 100;
+
+pub type LoadedAlerts = Result<AlertsReply, Failure>;
 
 /// Which alert list a tab shows. History is read-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AlertList {
+pub enum AlertList {
     Active,
     History,
+}
+
+/// The request one list's page was loaded with; a reply for an outdated query is dropped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageQuery {
+    filter: AlertFilter,
+    offset: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PagedAlerts {
+    query: PageQuery,
+    page: AlertPage,
+}
+
+/// One page of each list.
+#[derive(Debug, Clone)]
+pub struct AlertsReply {
+    active: PagedAlerts,
+    history: PagedAlerts,
+}
+
+/// One list: the rows of the current page and where that page sits in the filtered result.
+#[derive(Debug)]
+struct ListState {
+    records: Vec<AlertRecord>,
+    pager: PagerState,
+    /// Alerts of the list before the text filter and the acknowledgement switch.
+    unfiltered: usize,
+}
+
+impl ListState {
+    fn new() -> Self {
+        Self {
+            records: Vec::new(),
+            pager: PagerState::new(PAGE_SIZE as usize),
+            unfiltered: 0,
+        }
+    }
 }
 
 /// What the screen can currently show.
@@ -77,16 +125,18 @@ pub struct State {
     tabs: TabsState,
     tab_items: Vec<TabItem>,
     availability: Availability,
-    active: Vec<AlertRecord>,
-    history: Vec<AlertRecord>,
+    active: ListState,
+    history: ListState,
     rules: Vec<Rule>,
     /// `None` until the service answers, or when it predates match tracking.
     rule_activity: Option<Vec<RuleActivity>>,
     channels: Vec<ChannelView>,
     quiet_form: QuietHoursForm,
     lookups: Lookups,
-    /// Ids ticked on the Active list; only those still visible are acted on.
-    selected: HashSet<i64>,
+    /// The ticked Active rows; ids survive page changes, a filter change clears them.
+    selection: Selection,
+    /// The bulk bar asks to confirm acknowledging every matching alert.
+    confirming: bool,
     /// The bulk run in flight, if any.
     bulk: Option<BulkProgress>,
     snooze_dialog: Option<SnoozeDraft>,
@@ -118,6 +168,8 @@ pub enum Message {
     Tab(usize),
     Filter(String),
     UnacknowledgedOnly(bool),
+    /// Zero-based page of a list.
+    Page(AlertList, usize),
 
     AlertsLoaded(LoadedAlerts),
     RulesLoaded(Result<Vec<Rule>, Failure>),
@@ -129,8 +181,15 @@ pub enum Message {
     TargetsLoaded(Result<Vec<PickOption>, Failure>),
 
     ToggleSelected(i64, bool),
+    /// Ticks or unticks the rows of the current page.
     SelectAll(bool),
+    /// Selects every alert the filter matches, across pages.
+    SelectAllMatching,
+    ClearSelection,
     AcknowledgeSelected,
+    /// Confirms acknowledging all matching alerts.
+    ConfirmAcknowledge,
+    CancelConfirm,
     /// Opens the snooze dialog, or cancels the snooze when every selected alert is snoozed.
     SnoozeSelected,
     SnoozeDraft(SnoozeMessage),
@@ -190,14 +249,15 @@ impl State {
                 TabItem::new("Quiet hours"),
             ],
             availability: Availability::Loading,
-            active: Vec::new(),
-            history: Vec::new(),
+            active: ListState::new(),
+            history: ListState::new(),
             rules: Vec::new(),
             rule_activity: None,
             channels: Vec::new(),
             quiet_form: QuietHoursForm::new(QuietHours::default()),
             lookups: Lookups::default(),
-            selected: HashSet::new(),
+            selection: Selection::default(),
+            confirming: false,
             bulk: None,
             snooze_dialog: None,
             snooze_for: None,
@@ -224,76 +284,131 @@ impl State {
         }
     }
 
-    /// The records of the selected alert list that match the filter, with the unfiltered count.
-    pub fn visible_alerts(&self) -> (Vec<&AlertRecord>, usize) {
-        if self.alert_list() == Some(AlertList::History) {
-            return (
-                format::filter_records(&self.history, &self.rules, &self.filter),
-                self.history.len(),
-            );
+    fn list(&self, list: AlertList) -> &ListState {
+        match list {
+            AlertList::Active => &self.active,
+            AlertList::History => &self.history,
         }
-        (self.visible_active(), self.active.len())
     }
 
-    /// The Active alerts that match the filter and the acknowledgement switch, whichever
-    /// sub-tab is showing.
-    fn visible_active(&self) -> Vec<&AlertRecord> {
-        let mut records = format::filter_records(&self.active, &self.rules, &self.filter);
-        records.retain(|r| format::matches_ack_filter(r, self.unacknowledged_only));
-        records
+    fn list_mut(&mut self, list: AlertList) -> &mut ListState {
+        match list {
+            AlertList::Active => &mut self.active,
+            AlertList::History => &mut self.history,
+        }
     }
 
-    /// The ticked alerts that are still visible, by ascending id.
-    fn effective_selection(&self) -> Vec<&AlertRecord> {
-        let mut records: Vec<_> = self
-            .visible_active()
-            .into_iter()
-            .filter(|record| self.selected.contains(&record.id))
+    /// What the agent is asked for to fill `list`: Active is the firing alerts, History all.
+    fn list_filter(&self, list: AlertList) -> AlertFilter {
+        let text = self.filter.trim();
+        AlertFilter {
+            state: (list == AlertList::Active).then_some(AlertState::Firing),
+            unacknowledged_only: list == AlertList::Active && self.unacknowledged_only,
+            text: (!text.is_empty()).then(|| text.to_owned()),
+        }
+    }
+
+    fn page_query(&self, list: AlertList) -> PageQuery {
+        PageQuery {
+            filter: self.list_filter(list),
+            offset: u32::try_from(self.list(list).pager.offset()).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Whether the current page has rows and every one is ticked.
+    fn all_page_selected(&self) -> bool {
+        let rows = &self.active.records;
+        !rows.is_empty() && rows.iter().all(|r| self.selection.contains(r.id))
+    }
+
+    /// How many alerts the selection covers.
+    fn selection_count(&self) -> usize {
+        self.selection.count(self.active.pager.total())
+    }
+
+    fn selection_banner(&self) -> Option<Banner> {
+        Banner::of(
+            &self.selection,
+            self.all_page_selected(),
+            self.active.records.len(),
+            self.active.pager.total(),
+        )
+    }
+
+    /// The alerts an acknowledge covers; acknowledged alerts on the page are left out.
+    fn acknowledge_target(&self) -> Option<BulkTarget> {
+        if let Some(filter) = self.selection.all_matching() {
+            return Some(BulkTarget::Matching(AlertFilter {
+                unacknowledged_only: true,
+                ..filter.clone()
+            }));
+        }
+        let ids: Vec<i64> = self
+            .selection
+            .ids()
+            .iter()
+            .copied()
+            .filter(|id| {
+                !self
+                    .active
+                    .records
+                    .iter()
+                    .any(|r| r.id == *id && r.acknowledged_at_unix_ms.is_some())
+            })
             .collect();
-        records.sort_unstable_by_key(|record| record.id);
-        records
+        (!ids.is_empty()).then_some(BulkTarget::Ids(ids))
     }
 
-    /// Whether the select-all box is ticked: at least one visible row, all of them selected.
-    fn all_visible_selected(&self) -> bool {
-        let visible = self.visible_active();
-        !visible.is_empty() && visible.iter().all(|r| self.selected.contains(&r.id))
+    /// The selection as a bulk target, without the acknowledge exclusions.
+    fn selection_target(&self) -> Option<BulkTarget> {
+        if let Some(filter) = self.selection.all_matching() {
+            return Some(BulkTarget::Matching(filter.clone()));
+        }
+        let ids: Vec<i64> = self.selection.ids().iter().copied().collect();
+        (!ids.is_empty()).then_some(BulkTarget::Ids(ids))
     }
 
-    fn acknowledge_ids(&self) -> Vec<i64> {
-        self.effective_selection()
-            .into_iter()
-            .filter(|record| record.acknowledged_at_unix_ms.is_none())
-            .map(|record| record.id)
-            .collect()
-    }
-
-    /// Whether the Snooze button cancels instead: every selected alert is already snoozed.
+    /// Whether the Snooze button cancels instead: every selected alert is a snoozed one on the
+    /// current page.
     fn selection_is_snoozed(&self, now: i64) -> bool {
-        let selection = self.effective_selection();
-        !selection.is_empty() && selection.iter().all(|record| is_alert_snoozed(record, now))
+        let ids = self.selection.ids();
+        self.selection.all_matching().is_none()
+            && !ids.is_empty()
+            && ids.iter().all(|id| {
+                self.active
+                    .records
+                    .iter()
+                    .any(|r| r.id == *id && is_alert_snoozed(r, now))
+            })
     }
 
     /// The snooze to run on confirm, or `None` while the dialog is closed or its draft invalid.
-    fn snooze_request(&self, now: i64) -> Option<(BulkOp, Vec<i64>)> {
+    fn snooze_request(&self, now: i64) -> Option<(BulkOp, BulkTarget)> {
         let draft = self.snooze_dialog.as_ref()?;
         let until_unix_ms = draft
             .until_unix_ms(&self.snooze_presets, SNOOZE_MAX_DAYS, now)
             .ok()?;
-        let ids = self.snooze_targets();
-        (!ids.is_empty()).then_some((BulkOp::Snooze { until_unix_ms }, ids))
+        Some((BulkOp::Snooze { until_unix_ms }, self.snooze_target()?))
     }
 
     /// The alerts the snooze dialog applies to.
-    fn snooze_targets(&self) -> Vec<i64> {
+    fn snooze_target(&self) -> Option<BulkTarget> {
         match self.snooze_for {
             Some(id) => self
                 .active
+                .records
                 .iter()
-                .filter(|record| record.id == id)
-                .map(|record| record.id)
-                .collect(),
-            None => self.effective_selection().iter().map(|r| r.id).collect(),
+                .any(|record| record.id == id)
+                .then(|| BulkTarget::Ids(vec![id])),
+            None => self.selection_target(),
+        }
+    }
+
+    /// How many alerts the snooze dialog applies to.
+    fn snooze_count(&self) -> usize {
+        match self.snooze_for {
+            Some(_) => 1,
+            None => self.selection_count(),
         }
     }
 
@@ -301,8 +416,8 @@ impl State {
     fn detail_record(&self) -> Option<&AlertRecord> {
         let (id, origin) = self.detail?;
         let records = match origin {
-            DetailOrigin::Active => &self.active,
-            DetailOrigin::History => &self.history,
+            DetailOrigin::Active => &self.active.records,
+            DetailOrigin::History => &self.history.records,
         };
         records.iter().find(|record| record.id == id)
     }
@@ -331,25 +446,34 @@ impl State {
         if self.busy() {
             return Task::none();
         }
-        let task = self.start_bulk(op, vec![id]);
+        let task = self.start_bulk(op, BulkTarget::Ids(vec![id]));
         self.keep_selection = self.busy();
         task
     }
 
-    fn start_bulk(&mut self, op: BulkOp, ids: Vec<i64>) -> Task<Message> {
-        if self.busy() || ids.is_empty() {
+    fn start_bulk(&mut self, op: BulkOp, target: BulkTarget) -> Task<Message> {
+        if self.busy() {
             return Task::none();
         }
+        let (total, matching) = match &target {
+            BulkTarget::Ids(ids) => (ids.len(), false),
+            BulkTarget::Matching(_) => (self.active.pager.total(), true),
+        };
+        if total == 0 {
+            return Task::none();
+        }
+        self.confirming = false;
         self.bulk = Some(BulkProgress {
             op,
-            total: ids.len(),
+            total,
+            matching,
         });
         let client = self.client.clone();
-        let total = ids.len();
+        let queries = self.queries();
         Task::perform(
             async move {
-                let outcome = client.clone().bulk(BulkTarget::Ids(ids), op).await;
-                let reloaded = load_alerts(client).await;
+                let outcome = client.clone().bulk(target, op).await;
+                let reloaded = load_alerts(client, queries).await;
                 (outcome, reloaded)
             },
             move |(outcome, reloaded)| Message::BulkFinished {
@@ -361,19 +485,32 @@ impl State {
         )
     }
 
-    /// Keeps the selection to alerts that are still on the Active list.
-    fn prune_selection(&mut self) {
-        let visible: HashSet<i64> = self.visible_active().iter().map(|r| r.id).collect();
-        self.selected.retain(|id| visible.contains(id));
+    fn queries(&self) -> [PageQuery; 2] {
+        [
+            self.page_query(AlertList::Active),
+            self.page_query(AlertList::History),
+        ]
     }
 
-    fn apply_loaded(&mut self, result: LoadedAlerts, ctx: &mut AppCtx) {
+    /// Takes a reload's pages, skipping any whose request no longer matches the lists, and
+    /// reloads when a page was skipped or the last page emptied out and the pager stepped back.
+    fn apply_loaded(&mut self, result: LoadedAlerts, ctx: &mut AppCtx) -> Task<Message> {
         match result {
-            Ok((active, history)) => {
-                self.tab_items[ACTIVE_TAB] = TabItem::new(format!("Active ({})", active.len()));
-                self.active = active;
-                self.history = history;
-                self.prune_selection();
+            Ok(reply) => {
+                let mut reload = false;
+                for (list, paged) in [
+                    (AlertList::Active, reply.active),
+                    (AlertList::History, reply.history),
+                ] {
+                    if paged.query != self.page_query(list) {
+                        reload = true;
+                        continue;
+                    }
+                    reload |= self.accept_page(list, paged.page);
+                }
+                if reload {
+                    return self.reload_alerts();
+                }
             }
             Err(
                 failure
@@ -383,6 +520,47 @@ impl State {
             }
             Err(_) => {}
         }
+        Task::none()
+    }
+
+    /// Stores a page; returns whether the pager had to step back to an earlier page.
+    fn accept_page(&mut self, list: AlertList, page: AlertPage) -> bool {
+        let target = self.list_mut(list);
+        let before = target.pager.page();
+        target.pager.set_total(page.total as usize);
+        target.unfiltered = page.unfiltered_total as usize;
+        target.records = page.records;
+        let clamped = target.pager.page() != before;
+        if list == AlertList::Active {
+            self.tab_items[ACTIVE_TAB] =
+                TabItem::new(format!("Active ({})", page.unfiltered_total));
+        }
+        if clamped {
+            self.selection.clear_matching();
+        }
+        clamped
+    }
+
+    /// The result changed shape (filter, switch or tab): back to the first page, selection gone.
+    fn restart_lists(&mut self) -> Task<Message> {
+        self.active.pager.reset();
+        self.history.pager.reset();
+        self.selection.clear();
+        self.confirming = false;
+        self.reload_alerts()
+    }
+
+    /// Moves a list to `page` and loads it; a different page ends an all-matching selection.
+    fn go_to_page(&mut self, list: AlertList, page: usize) -> Task<Message> {
+        let target = self.list_mut(list);
+        let before = target.pager.page();
+        target.pager.go_to(page);
+        if target.pager.page() == before {
+            return Task::none();
+        }
+        self.selection.clear_matching();
+        self.confirming = false;
+        self.reload_alerts()
     }
 
     fn on_bulk_finished(
@@ -392,11 +570,15 @@ impl State {
         outcome: BulkOutcome,
         reloaded: LoadedAlerts,
         ctx: &mut AppCtx,
-    ) {
-        self.apply_loaded(reloaded, ctx);
+    ) -> Task<Message> {
+        let reload = self.apply_loaded(reloaded, ctx);
         if !std::mem::take(&mut self.keep_selection) {
-            self.selected.clear();
+            self.selection.clear();
         }
+        // A filter-based run does not know its size upfront, so it reports what the agent did.
+        let matching = self.bulk.is_some_and(|progress| progress.matching);
+        let seen = outcome.done + outcome.failed.len();
+        let total = if matching && seen > 0 { seen } else { total };
         self.bulk = None;
         let summary = bulk_summary(op, outcome.done, total);
         match outcome.first_failure() {
@@ -407,6 +589,23 @@ impl State {
                 ctx.toast_failure(&summary, first);
             }
         }
+        reload
+    }
+
+    fn acknowledge(&mut self, confirmed: bool) -> Task<Message> {
+        if self.busy() {
+            return Task::none();
+        }
+        let Some(target) = self.acknowledge_target() else {
+            return Task::none();
+        };
+        let wide = matches!(target, BulkTarget::Matching(_))
+            && self.active.pager.total() > MATCHING_CONFIRM_ABOVE;
+        if wide && !confirmed {
+            self.confirming = true;
+            return Task::none();
+        }
+        self.start_bulk(BulkOp::Acknowledge, target)
     }
 
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
@@ -430,17 +629,20 @@ impl State {
                 Task::none()
             }
             Message::Tab(index) => {
+                let changed = self.tabs.selected() != index;
                 self.tabs.select(index, &ctx.clock);
                 if index == RULES_TAB {
                     return self.reload_rule_activity();
+                }
+                if changed {
+                    // Coming back to Active starts at its first page again.
+                    return self.go_to_page(AlertList::Active, 0);
                 }
                 Task::none()
             }
             Message::Filter(query) => {
                 self.filter = query;
-                let visible: HashSet<i64> = self.visible_active().iter().map(|r| r.id).collect();
-                self.selected.retain(|id| visible.contains(id));
-                Task::none()
+                self.restart_lists()
             }
             Message::UnacknowledgedOnly(on) => {
                 self.unacknowledged_only = on;
@@ -449,14 +651,11 @@ impl State {
                     on,
                     UNACKNOWLEDGED_ONLY_DEFAULT,
                 );
-                self.prune_selection();
-                Task::none()
+                self.restart_lists()
             }
+            Message::Page(list, page) => self.go_to_page(list, page),
 
-            Message::AlertsLoaded(result) => {
-                self.apply_loaded(result, ctx);
-                Task::none()
-            }
+            Message::AlertsLoaded(result) => self.apply_loaded(result, ctx),
             Message::RulesLoaded(result) => {
                 if let Some(rules) = self.accept(result) {
                     self.rules = rules;
@@ -497,33 +696,46 @@ impl State {
             }
 
             Message::ToggleSelected(id, on) => {
-                if on {
-                    self.selected.insert(id);
-                } else {
-                    self.selected.remove(&id);
-                }
+                self.selection.toggle(id, on);
+                self.confirming = false;
                 Task::none()
             }
             Message::SelectAll(on) => {
-                self.selected.clear();
-                if on {
-                    self.selected = self.visible_active().iter().map(|r| r.id).collect();
+                let ids = self.active.records.iter().map(|r| r.id);
+                self.selection.set_page(ids, on);
+                self.confirming = false;
+                Task::none()
+            }
+            Message::SelectAllMatching => {
+                if matches!(self.selection_banner(), Some(Banner::PageSelected { .. })) {
+                    self.selection
+                        .select_matching(self.list_filter(AlertList::Active));
+                    self.confirming = false;
                 }
                 Task::none()
             }
-            Message::AcknowledgeSelected => {
-                let ids = self.acknowledge_ids();
-                self.start_bulk(BulkOp::Acknowledge, ids)
+            Message::ClearSelection => {
+                self.selection.clear();
+                self.confirming = false;
+                Task::none()
+            }
+            Message::AcknowledgeSelected => self.acknowledge(false),
+            Message::ConfirmAcknowledge => self.acknowledge(self.confirming),
+            Message::CancelConfirm => {
+                self.confirming = false;
+                Task::none()
             }
             Message::SnoozeSelected => {
                 if self.busy() {
                     return Task::none();
                 }
-                let ids: Vec<i64> = self.effective_selection().iter().map(|r| r.id).collect();
                 if self.selection_is_snoozed(now_unix_ms()) {
-                    return self.start_bulk(BulkOp::Unsnooze, ids);
+                    return match self.selection_target() {
+                        Some(target) => self.start_bulk(BulkOp::Unsnooze, target),
+                        None => Task::none(),
+                    };
                 }
-                if !ids.is_empty() {
+                if !self.selection.is_empty() {
                     self.snooze_for = None;
                     self.snooze_dialog = Some(SnoozeDraft::default());
                 }
@@ -536,16 +748,14 @@ impl State {
                 Task::none()
             }
             Message::ConfirmSnooze => {
-                let Some((op, ids)) = self.snooze_request(now_unix_ms()) else {
+                let Some((op, target)) = self.snooze_request(now_unix_ms()) else {
                     return Task::none();
                 };
                 self.snooze_dialog = None;
-                let single = self.snooze_for.take().is_some();
-                if single {
-                    let id = ids[0];
+                if let Some(id) = self.snooze_for.take() {
                     return self.start_detail_run(op, id);
                 }
-                self.start_bulk(op, ids)
+                self.start_bulk(op, target)
             }
             Message::CancelSnooze => {
                 self.snooze_dialog = None;
@@ -559,8 +769,8 @@ impl State {
                     DetailOrigin::Active
                 };
                 let records = match origin {
-                    DetailOrigin::Active => &self.active,
-                    DetailOrigin::History => &self.history,
+                    DetailOrigin::Active => &self.active.records,
+                    DetailOrigin::History => &self.history.records,
                 };
                 if records.iter().any(|record| record.id == id) {
                     self.detail = Some((id, origin));
@@ -604,10 +814,7 @@ impl State {
                 total,
                 outcome,
                 reloaded,
-            } => {
-                self.on_bulk_finished(op, total, outcome, reloaded, ctx);
-                Task::none()
-            }
+            } => self.on_bulk_finished(op, total, outcome, reloaded, ctx),
 
             Message::AddRule => {
                 self.rule_editor = Some(RuleEditor::blank(&self.lookups));
@@ -857,7 +1064,10 @@ impl State {
     }
 
     fn reload_alerts(&self) -> Task<Message> {
-        Task::perform(load_alerts(self.client.clone()), Message::AlertsLoaded)
+        Task::perform(
+            load_alerts(self.client.clone(), self.queries()),
+            Message::AlertsLoaded,
+        )
     }
 
     fn reload_lookups(&self) -> Task<Message> {
@@ -1011,10 +1221,21 @@ impl State {
     }
 }
 
-async fn load_alerts(client: AlertsClient) -> LoadedAlerts {
-    let active = client.clone().alerts(Some(AlertState::Firing)).await?;
-    let history = client.alerts(None).await?;
-    Ok((active, history))
+async fn load_alerts(client: AlertsClient, queries: [PageQuery; 2]) -> LoadedAlerts {
+    let [active, history] = queries;
+    let fetch = |query: PageQuery| {
+        let client = client.clone();
+        async move {
+            let page = client
+                .alerts_page(query.filter.clone(), query.offset, PAGE_SIZE)
+                .await?;
+            Ok::<_, Failure>(PagedAlerts { query, page })
+        }
+    };
+    Ok(AlertsReply {
+        active: fetch(active).await?,
+        history: fetch(history).await?,
+    })
 }
 
 /// Escape closes the open editor; Enter commits typed picker text unless a widget already used it.
@@ -1256,43 +1477,84 @@ mod tests {
     }
 
     #[test]
-    fn the_filter_applies_to_both_lists_and_survives_a_sub_tab_switch() {
+    fn the_filter_applies_to_both_lists_and_survives_a_tab_switch() {
         let (_runtime, mut ctx, mut state) = state();
-        let _ = state.update(
-            Message::AlertsLoaded(Ok((
-                vec![record(1, "Disk full"), record(2, "CPU hot")],
-                vec![
-                    record(1, "Disk full"),
-                    record(2, "CPU hot"),
-                    record(3, "Disk slow"),
-                ],
-            ))),
-            &mut ctx,
-        );
-        let _ = state.update(Message::Filter("disk".into()), &mut ctx);
-        assert_eq!(state.visible_alerts().0.len(), 1);
-        assert_eq!(state.visible_alerts().1, 2);
-
+        let _ = state.update(Message::Filter("  disk ".into()), &mut ctx);
+        for list in [AlertList::Active, AlertList::History] {
+            assert_eq!(state.list_filter(list).text.as_deref(), Some("disk"));
+        }
         let _ = state.update(Message::Tab(HISTORY_TAB), &mut ctx);
-        assert_eq!(state.filter, "disk");
-        let (shown, total) = state.visible_alerts();
-        assert_eq!((shown.len(), total), (2, 3));
-        assert_eq!(
-            format::filter_count_text(&state.filter, shown.len(), total).as_deref(),
-            Some("2 of 3")
-        );
+        assert_eq!(state.filter, "  disk ");
+        let _ = state.update(Message::Filter("   ".into()), &mut ctx);
+        assert_eq!(state.list_filter(AlertList::History).text, None);
+    }
 
-        let _ = state.update(Message::Filter("nothing".into()), &mut ctx);
-        let (shown, total) = state.visible_alerts();
-        assert!(shown.is_empty() && total == 3);
+    #[test]
+    fn active_asks_for_firing_alerts_and_history_for_all_without_the_switch() {
+        let (_runtime, _ctx, state) = state();
+        let active = state.list_filter(AlertList::Active);
+        assert_eq!(active.state, Some(AlertState::Firing));
+        assert!(active.unacknowledged_only);
+        let history = state.list_filter(AlertList::History);
+        assert_eq!(history.state, None);
+        assert!(!history.unacknowledged_only);
+    }
+
+    fn paged(records: Vec<AlertRecord>, total: usize, unfiltered: usize) -> AlertPage {
+        AlertPage {
+            records,
+            total: total as u32,
+            unfiltered_total: unfiltered as u32,
+        }
+    }
+
+    /// A reply answering the lists' current requests.
+    fn reply(state: &State, active: AlertPage, history: AlertPage) -> LoadedAlerts {
+        Ok(AlertsReply {
+            active: PagedAlerts {
+                query: state.page_query(AlertList::Active),
+                page: active,
+            },
+            history: PagedAlerts {
+                query: state.page_query(AlertList::History),
+                page: history,
+            },
+        })
+    }
+
+    fn load_pages(
+        state: &mut State,
+        ctx: &mut AppCtx,
+        active: AlertPage,
+        history: AlertPage,
+    ) -> Task<Message> {
+        let loaded = reply(state, active, history);
+        state.update(Message::AlertsLoaded(loaded), ctx)
     }
 
     fn load_active(state: &mut State, ctx: &mut AppCtx, records: Vec<AlertRecord>) {
-        let _ = state.update(Message::AlertsLoaded(Ok((records, Vec::new()))), ctx);
+        let count = records.len();
+        let _ = load_pages(
+            state,
+            ctx,
+            paged(records, count, count),
+            paged(vec![], 0, 0),
+        );
+    }
+
+    /// `rows` ids starting at 1 as the first page of `total` firing alerts.
+    fn load_first_page(state: &mut State, ctx: &mut AppCtx, rows: i64, total: usize) {
+        let records = (1..=rows).map(|id| record(id, "a")).collect();
+        let _ = load_pages(
+            state,
+            ctx,
+            paged(records, total, total),
+            paged(vec![], 0, 0),
+        );
     }
 
     fn selected_ids(state: &State) -> Vec<i64> {
-        state.effective_selection().iter().map(|r| r.id).collect()
+        state.selection.ids().iter().copied().collect()
     }
 
     fn three_alerts() -> Vec<AlertRecord> {
@@ -1304,44 +1566,154 @@ mod tests {
     }
 
     #[test]
-    fn select_all_covers_only_the_visible_rows_and_unticks_on_a_partial_selection() {
+    fn the_header_checkbox_selects_and_unselects_only_the_page() {
         let (_runtime, mut ctx, mut state) = state();
-        load_active(&mut state, &mut ctx, three_alerts());
-        let _ = state.update(Message::Filter("disk".into()), &mut ctx);
-        assert!(!state.all_visible_selected());
+        load_first_page(&mut state, &mut ctx, 25, 60);
+        assert!(!state.all_page_selected());
         let _ = state.update(Message::SelectAll(true), &mut ctx);
-        assert_eq!(selected_ids(&state), vec![1, 3]);
-        assert!(state.all_visible_selected());
+        assert_eq!(selected_ids(&state).len(), 25);
+        assert!(state.all_page_selected());
+        assert_eq!(state.selection_count(), 25);
 
         let _ = state.update(Message::ToggleSelected(3, false), &mut ctx);
-        assert!(!state.all_visible_selected());
+        assert!(!state.all_page_selected());
         let _ = state.update(Message::SelectAll(true), &mut ctx);
         let _ = state.update(Message::SelectAll(false), &mut ctx);
-        assert!(state.selected.is_empty());
-
-        let _ = state.update(Message::Filter("nothing".into()), &mut ctx);
-        assert!(!state.all_visible_selected());
+        assert!(state.selection.is_empty());
     }
 
     #[test]
-    fn a_filter_change_drops_hidden_rows_for_good() {
+    fn the_select_all_link_needs_the_whole_page_ticked_and_more_matches() {
         let (_runtime, mut ctx, mut state) = state();
-        load_active(&mut state, &mut ctx, three_alerts());
+        load_first_page(&mut state, &mut ctx, 25, 60);
+        let _ = state.update(Message::SelectAllMatching, &mut ctx);
+        assert!(state.selection.all_matching().is_none(), "page not ticked");
+
         let _ = state.update(Message::SelectAll(true), &mut ctx);
-        let _ = state.update(Message::Filter("disk".into()), &mut ctx);
-        assert_eq!(state.acknowledge_ids(), vec![1, 3]);
-        let _ = state.update(Message::Filter(String::new()), &mut ctx);
-        assert_eq!(selected_ids(&state), vec![1, 3]);
+        assert!(matches!(
+            state.selection_banner(),
+            Some(Banner::PageSelected {
+                rows: 25,
+                total: 60
+            })
+        ));
+        let _ = state.update(Message::SelectAllMatching, &mut ctx);
+        assert_eq!(
+            state.selection.all_matching(),
+            Some(&state.list_filter(AlertList::Active))
+        );
+        assert_eq!(state.selection_count(), 60);
+        assert!(matches!(
+            state.selection_banner(),
+            Some(Banner::AllMatching { total: 60 })
+        ));
+
+        let _ = state.update(Message::ClearSelection, &mut ctx);
+        assert!(state.selection.is_empty());
+
+        load_first_page(&mut state, &mut ctx, 25, 25);
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        assert_eq!(state.selection_banner(), None, "one page has no link");
     }
 
     #[test]
-    fn a_reload_prunes_the_selection_to_alerts_still_active() {
+    fn a_single_row_change_or_another_page_ends_the_all_matching_selection() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_first_page(&mut state, &mut ctx, 25, 60);
+        let select_matching = |state: &mut State, ctx: &mut AppCtx| {
+            let _ = state.update(Message::SelectAll(true), ctx);
+            let _ = state.update(Message::SelectAllMatching, ctx);
+            assert!(state.selection.all_matching().is_some());
+        };
+        select_matching(&mut state, &mut ctx);
+        let _ = state.update(Message::ToggleSelected(1, false), &mut ctx);
+        assert!(state.selection.all_matching().is_none());
+
+        select_matching(&mut state, &mut ctx);
+        let _ = state.update(Message::Page(AlertList::Active, 1), &mut ctx);
+        assert!(state.selection.all_matching().is_none());
+        assert_eq!(state.active.pager.page(), 1);
+        assert_eq!(selected_ids(&state).len(), 25, "ids stay across pages");
+    }
+
+    #[test]
+    fn a_filter_the_switch_or_a_tab_change_resets_the_page_and_the_selection() {
+        let (_runtime, mut ctx, mut state) = state();
+        let go_to_page_two = |state: &mut State, ctx: &mut AppCtx| {
+            load_first_page(state, ctx, 25, 60);
+            let _ = state.update(Message::SelectAll(true), ctx);
+            let _ = state.update(Message::Page(AlertList::Active, 1), ctx);
+            assert_eq!(state.active.pager.page(), 1);
+        };
+        go_to_page_two(&mut state, &mut ctx);
+        let _ = state.update(Message::Filter("disk".into()), &mut ctx);
+        assert_eq!(state.active.pager.page(), 0);
+        assert!(state.selection.is_empty());
+
+        go_to_page_two(&mut state, &mut ctx);
+        let _ = state.update(Message::UnacknowledgedOnly(false), &mut ctx);
+        assert_eq!(state.active.pager.page(), 0);
+        assert!(state.selection.is_empty());
+
+        go_to_page_two(&mut state, &mut ctx);
+        let _ = state.update(Message::Tab(HISTORY_TAB), &mut ctx);
+        let _ = state.update(Message::Tab(ACTIVE_TAB), &mut ctx);
+        assert_eq!(state.active.pager.page(), 0);
+        assert_eq!(selected_ids(&state).len(), 25, "ids survive a tab change");
+    }
+
+    #[test]
+    fn selections_on_two_pages_combine_until_the_filter_changes() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_first_page(&mut state, &mut ctx, 25, 60);
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        let _ = state.update(Message::Page(AlertList::Active, 1), &mut ctx);
+        let second = (26..=50).map(|id| record(id, "b")).collect();
+        let _ = load_pages(
+            &mut state,
+            &mut ctx,
+            paged(second, 60, 60),
+            paged(vec![], 0, 0),
+        );
+        let _ = state.update(Message::ToggleSelected(30, true), &mut ctx);
+        assert_eq!(state.selection_count(), 26);
+        let _ = state.update(Message::Filter("x".into()), &mut ctx);
+        assert_eq!(state.selection_count(), 0);
+    }
+
+    #[test]
+    fn the_page_steps_back_and_reloads_when_the_last_page_empties() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_first_page(&mut state, &mut ctx, 25, 60);
+        let _ = state.update(Message::Page(AlertList::Active, 2), &mut ctx);
+        assert_eq!(state.active.pager.page(), 2);
+        let reload = load_pages(
+            &mut state,
+            &mut ctx,
+            paged(vec![], 50, 50),
+            paged(vec![], 0, 0),
+        );
+        assert_eq!(state.active.pager.page(), 1);
+        assert_eq!(reload.units(), 1, "reloads the page it stepped back to");
+    }
+
+    #[test]
+    fn a_reply_for_an_outdated_request_is_dropped_and_reloaded() {
+        let (_runtime, mut ctx, mut state) = state();
+        let stale = reply(&state, paged(three_alerts(), 3, 3), paged(vec![], 0, 0));
+        let _ = state.update(Message::Filter("disk".into()), &mut ctx);
+        let reload = state.update(Message::AlertsLoaded(stale), &mut ctx);
+        assert!(state.active.records.is_empty());
+        assert_eq!(reload.units(), 1);
+    }
+
+    #[test]
+    fn a_reload_keeps_the_ticked_ids() {
         let (_runtime, mut ctx, mut state) = state();
         load_active(&mut state, &mut ctx, three_alerts());
         let _ = state.update(Message::SelectAll(true), &mut ctx);
         load_active(&mut state, &mut ctx, vec![record(2, "CPU hot")]);
-        assert_eq!(selected_ids(&state), vec![2]);
-        assert_eq!(state.selected.len(), 1);
+        assert_eq!(selected_ids(&state), vec![1, 2, 3]);
     }
 
     fn acknowledged(id: i64) -> AlertRecord {
@@ -1351,68 +1723,117 @@ mod tests {
     }
 
     #[test]
-    fn unacknowledged_only_is_on_by_default_and_hides_acknowledged_rows() {
+    fn unacknowledged_only_is_on_by_default_and_the_tab_counts_every_firing_alert() {
         let (_runtime, mut ctx, mut state) = state();
         assert!(state.unacknowledged_only);
-        load_active(&mut state, &mut ctx, vec![record(1, "a"), acknowledged(2)]);
-        let (shown, total) = state.visible_alerts();
-        assert_eq!((shown.len(), total), (1, 2));
+        let _ = load_pages(
+            &mut state,
+            &mut ctx,
+            paged(vec![record(1, "a")], 1, 2),
+            paged(vec![], 0, 0),
+        );
         assert_eq!(state.tab_items[ACTIVE_TAB], TabItem::new("Active (2)"));
-        let _ = state.update(Message::SelectAll(true), &mut ctx);
-        assert_eq!(selected_ids(&state), vec![1]);
+        assert_eq!(state.active.unfiltered, 2);
+        assert_eq!(state.active.pager.total(), 1);
     }
 
     #[test]
-    fn turning_it_off_persists_and_shows_acknowledged_rows_and_on_removes_the_key() {
+    fn turning_it_off_persists_and_asks_for_acknowledged_rows_and_on_removes_the_key() {
         let (_runtime, mut ctx, mut state) = state();
-        load_active(&mut state, &mut ctx, vec![record(1, "a"), acknowledged(2)]);
         let _ = state.update(Message::UnacknowledgedOnly(false), &mut ctx);
         assert!(!ctx
             .ui
             .ui_state_bool(ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY, true));
-        assert_eq!(state.visible_alerts().0.len(), 2);
+        assert!(!state.list_filter(AlertList::Active).unacknowledged_only);
         assert!(!State::new(&ctx).unacknowledged_only);
         let _ = state.update(Message::UnacknowledgedOnly(true), &mut ctx);
         assert!(!ctx
             .ui
             .ui_state
             .contains_key(ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY));
-        assert_eq!(state.visible_alerts().0.len(), 1);
+        assert!(state.list_filter(AlertList::Active).unacknowledged_only);
     }
 
     #[test]
-    fn turning_it_on_drops_hidden_acknowledged_rows_from_the_selection() {
+    fn the_acknowledge_set_skips_acknowledged_alerts_and_all_matching_asks_for_unacknowledged() {
         let (_runtime, mut ctx, mut state) = state();
-        let _ = state.update(Message::UnacknowledgedOnly(false), &mut ctx);
         load_active(&mut state, &mut ctx, vec![record(1, "a"), acknowledged(2)]);
         let _ = state.update(Message::SelectAll(true), &mut ctx);
-        assert_eq!(selected_ids(&state), vec![1, 2]);
-        let _ = state.update(Message::UnacknowledgedOnly(true), &mut ctx);
-        assert_eq!(state.selected.len(), 1);
-        assert_eq!(selected_ids(&state), vec![1]);
+        assert_eq!(
+            state.acknowledge_target(),
+            Some(BulkTarget::Ids(vec![1])),
+            "an acknowledged alert on the page is left out"
+        );
+        let _ = state.update(Message::ToggleSelected(1, false), &mut ctx);
+        assert_eq!(state.acknowledge_target(), None);
+
+        load_first_page(&mut state, &mut ctx, 25, 60);
+        let _ = state.update(Message::UnacknowledgedOnly(false), &mut ctx);
+        load_first_page(&mut state, &mut ctx, 25, 60);
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        let _ = state.update(Message::SelectAllMatching, &mut ctx);
+        let Some(BulkTarget::Matching(filter)) = state.acknowledge_target() else {
+            panic!("expected a filter-based target");
+        };
+        assert!(filter.unacknowledged_only);
+        assert_eq!(filter.state, Some(AlertState::Firing));
+        assert!(matches!(
+            state.selection_target(),
+            Some(BulkTarget::Matching(f)) if !f.unacknowledged_only
+        ));
     }
 
     #[test]
-    fn the_switch_does_not_touch_history() {
+    fn acknowledging_many_matching_alerts_asks_first_and_few_do_not() {
         let (_runtime, mut ctx, mut state) = state();
+        let select_matching = |state: &mut State, ctx: &mut AppCtx, total| {
+            load_first_page(state, ctx, 25, total);
+            let _ = state.update(Message::SelectAll(true), ctx);
+            let _ = state.update(Message::SelectAllMatching, ctx);
+        };
+        select_matching(&mut state, &mut ctx, 2_000);
+        let _ = state.update(Message::AcknowledgeSelected, &mut ctx);
+        assert!(state.confirming && !state.busy());
+        let _ = state.update(Message::CancelConfirm, &mut ctx);
+        assert!(!state.confirming);
+        let _ = state.update(Message::AcknowledgeSelected, &mut ctx);
+        let _ = state.update(Message::ConfirmAcknowledge, &mut ctx);
+        let progress = state.bulk.expect("run started");
+        assert!(progress.matching && progress.total == 2_000);
+        assert_eq!(
+            progress.label(),
+            "Acknowledging all 2000 matching alerts..."
+        );
+
+        let (_runtime, mut ctx, mut state) = self::state();
+        select_matching(&mut state, &mut ctx, 60);
+        let _ = state.update(Message::AcknowledgeSelected, &mut ctx);
+        assert!(state.busy() && !state.confirming);
+    }
+
+    #[test]
+    fn a_matching_run_reports_what_the_agent_did() {
+        let (_runtime, mut ctx, mut state) = state();
+        state.bulk = Some(BulkProgress {
+            op: BulkOp::Acknowledge,
+            total: 2_000,
+            matching: true,
+        });
+        let outcome = BulkOutcome {
+            done: 1_998,
+            failed: vec![(1, Failure::Denied), (2, Failure::Denied)],
+            failure: None,
+        };
         let _ = state.update(
-            Message::AlertsLoaded(Ok((Vec::new(), vec![acknowledged(9)]))),
+            Message::BulkFinished {
+                op: BulkOp::Acknowledge,
+                total: 2_000,
+                outcome,
+                reloaded: Err(Failure::NotConnected),
+            },
             &mut ctx,
         );
-        let _ = state.update(Message::Tab(HISTORY_TAB), &mut ctx);
-        assert_eq!(state.visible_alerts().0.len(), 1);
-    }
-
-    #[test]
-    fn the_acknowledge_set_skips_acknowledged_alerts() {
-        let (_runtime, mut ctx, mut state) = state();
-        let mut acked = record(2, "CPU hot");
-        acked.acknowledged_at_unix_ms = Some(5);
-        load_active(&mut state, &mut ctx, vec![record(1, "a"), acked]);
-        let _ = state.update(Message::SelectAll(true), &mut ctx);
-        assert_eq!(state.acknowledge_ids(), vec![1]);
-        let _ = state.update(Message::ToggleSelected(1, false), &mut ctx);
-        assert!(state.acknowledge_ids().is_empty());
+        assert!(!state.busy());
     }
 
     #[test]
@@ -1446,7 +1867,7 @@ mod tests {
                 BulkOp::Snooze {
                     until_unix_ms: 1_000 + 900_000
                 },
-                vec![1, 2, 3]
+                BulkTarget::Ids(vec![1, 2, 3])
             ))
         );
 
@@ -1536,17 +1957,18 @@ mod tests {
             failed: Vec::new(),
             failure: None,
         };
+        let reloaded = reloaded_three(&state);
         let _ = state.update(
             Message::BulkFinished {
                 op: BulkOp::Acknowledge,
                 total: 3,
                 outcome,
-                reloaded: Ok((three_alerts(), Vec::new())),
+                reloaded,
             },
             &mut ctx,
         );
         assert!(state.bulk.is_none());
-        assert!(state.selected.is_empty());
+        assert!(state.selection.is_empty());
     }
 
     #[test]
@@ -1584,25 +2006,27 @@ mod tests {
         state.bulk = Some(BulkProgress {
             op: BulkOp::Acknowledge,
             total: 3,
+            matching: false,
         });
         let outcome = BulkOutcome {
             done: 1,
             failed: vec![(2, Failure::Denied), (3, Failure::NotConnected)],
             failure: None,
         };
+        let reloaded = reloaded_three(&state);
         let _ = state.update(
             Message::BulkFinished {
                 op: BulkOp::Acknowledge,
                 total: 3,
                 outcome,
-                reloaded: Ok((three_alerts(), Vec::new())),
+                reloaded,
             },
             &mut ctx,
         );
         assert_eq!(ctx.toasts.options().count(), 1);
         let toast = ctx.toasts.options().next().expect("toast");
         assert_eq!(toast.kind, ToastOptions::error("").kind);
-        assert!(state.selected.is_empty());
+        assert!(state.selection.is_empty());
         assert!(!state.busy());
     }
 
@@ -1614,12 +2038,13 @@ mod tests {
             failed: Vec::new(),
             failure: None,
         };
+        let reloaded = reply(&state, paged(vec![], 0, 0), paged(vec![], 0, 0));
         let _ = state.update(
             Message::BulkFinished {
                 op: BulkOp::Unsnooze,
                 total: 2,
                 outcome,
-                reloaded: Ok((Vec::new(), Vec::new())),
+                reloaded,
             },
             &mut ctx,
         );
@@ -1635,10 +2060,16 @@ mod tests {
         assert_eq!(toast.kind, crate::kit::toast::ToastOptions::error("").kind);
     }
     fn load_both(state: &mut State, ctx: &mut AppCtx) {
-        let _ = state.update(
-            Message::AlertsLoaded(Ok((three_alerts(), vec![record(9, "Old alert")]))),
+        let _ = load_pages(
+            state,
             ctx,
+            paged(three_alerts(), 3, 3),
+            paged(vec![record(9, "Old alert")], 1, 1),
         );
+    }
+
+    fn reloaded_three(state: &State) -> LoadedAlerts {
+        reply(state, paged(three_alerts(), 3, 3), paged(vec![], 0, 0))
     }
 
     #[test]
@@ -1689,7 +2120,7 @@ mod tests {
         let _ = state.update(Message::OpenDetail(2), &mut ctx);
         let _ = state.update(Message::DetailSnooze, &mut ctx);
         assert!(state.snooze_dialog.is_some());
-        assert_eq!(state.snooze_targets(), vec![2]);
+        assert_eq!(state.snooze_target(), Some(BulkTarget::Ids(vec![2])));
         let _ = state.update(Message::Escape, &mut ctx);
         assert!(state.snooze_dialog.is_none() && state.snooze_for.is_none());
         assert!(state.detail.is_some());
@@ -1710,12 +2141,13 @@ mod tests {
             failed: Vec::new(),
             failure: None,
         };
+        let reloaded = reloaded_three(&state);
         let _ = state.update(
             Message::BulkFinished {
                 op: BulkOp::Acknowledge,
                 total: 1,
                 outcome,
-                reloaded: Ok((three_alerts(), Vec::new())),
+                reloaded,
             },
             &mut ctx,
         );

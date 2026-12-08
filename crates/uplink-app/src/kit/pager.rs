@@ -163,7 +163,8 @@ fn page_items(page: usize, count: usize) -> Vec<PageItem> {
     items
 }
 
-fn group_thousands(value: usize) -> String {
+/// `12345` as "12,345".
+pub fn group_thousands(value: usize) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {

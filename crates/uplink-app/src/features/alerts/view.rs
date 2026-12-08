@@ -4,14 +4,15 @@ use iced::widget::{column, container, responsive, row, scrollable, space, text, 
 use iced::{Alignment, Element, Length, Padding};
 use uplink_proto::alerts::{AlertRecord, ChannelView, Rule};
 
+use super::client::BulkTarget;
 use super::detail;
 use super::format::{
-    acknowledger, filter_count_text, format_date_time, severity_label, severity_tone, AlertStatus,
-    UNKNOWN_VALUE,
+    acknowledger, format_date_time, severity_label, severity_tone, AlertStatus, UNKNOWN_VALUE,
 };
 use super::options::Lookups;
 use super::rule_kinds::RuleKindTag;
 use super::rule_preview::describe_rule;
+use super::selection::Banner;
 use super::{
     AlertList, Availability, Message, State, ACTIVE_TAB, CHANNELS_TAB, HISTORY_TAB,
     QUIET_HOURS_TAB, RULES_TAB, SNOOZE_MAX_DAYS,
@@ -23,6 +24,7 @@ use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, caption, cell, small_button};
 use crate::kit::list::ListRow;
 use crate::kit::modal::{Modal, ModalSize};
+use crate::kit::pager::{self, group_thousands};
 use crate::kit::scroll::{gutter_padding, ScrollPage};
 use crate::kit::search_field::SearchField;
 use crate::kit::snooze_dialog::SnoozeDialog;
@@ -85,7 +87,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
             page,
             draft,
             &state.snooze_presets,
-            state.snooze_targets().len(),
+            state.snooze_count(),
             SNOOZE_MAX_DAYS,
             Message::SnoozeDraft,
             Message::ConfirmSnooze,
@@ -196,18 +198,55 @@ impl AlertList {
     }
 }
 
+/// The pager under a list; absent while the filtered result is empty.
+fn list_footer<'a>(state: &State, p: Palette, mode: AlertList) -> Option<Element<'a, Message>> {
+    let pager = state.list(mode).pager;
+    if pager.total() == 0 {
+        return None;
+    }
+    let on_page: fn(usize) -> Message = match mode {
+        AlertList::Active => |page| Message::Page(AlertList::Active, page),
+        AlertList::History => |page| Message::Page(AlertList::History, page),
+    };
+    Some(
+        pager::view(&pager, p)
+            .on_page(on_page)
+            .always_show(true)
+            .into(),
+    )
+}
+
+/// The row under the table header that widens or clears the selection.
+fn selection_banner<'a>(p: Palette, banner: Banner) -> Element<'a, Message> {
+    let message = match banner {
+        Banner::PageSelected { .. } => Message::SelectAllMatching,
+        Banner::AllMatching { .. } => Message::ClearSelection,
+    };
+    container(
+        row![
+            text(banner.text()).size(12).color(p.text_secondary),
+            small_button(p, banner.action_label(), ButtonKind::Ghost, Some(message)),
+        ]
+        .spacing(8)
+        .padding(gutter_padding())
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .into()
+}
+
 fn alerts_list<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
     let mode = state.alert_list().unwrap_or(AlertList::Active);
-    let (records, total) = state.visible_alerts();
-    let shown = records.len();
-    let list: Element<'a, Message> = if total == 0 {
+    let list_state = state.list(mode);
+    let records = &list_state.records;
+    let list: Element<'a, Message> = if list_state.unfiltered == 0 {
         let empty = EmptyState::new(mode.empty_title());
         match mode.empty_help() {
             Some(help) => empty.description(help),
             None => empty,
         }
         .view(p)
-    } else if records.is_empty() {
+    } else if list_state.pager.total() == 0 {
         let hint = if mode.has_selection() && state.unacknowledged_only {
             "Turn off Unacknowledged only or change the filter."
         } else {
@@ -233,10 +272,19 @@ fn alerts_list<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, M
             } else {
                 Length::Fill
             };
-            column![alert_header(state, p, mode), scroll_list(p, rows)]
-                .spacing(6)
-                .width(width)
-                .height(Length::Fill)
+            let mut table = column![alert_header(state, p, mode)].spacing(6);
+            if let Some(banner) = mode
+                .has_selection()
+                .then(|| state.selection_banner())
+                .flatten()
+            {
+                table = table.push(selection_banner(p, banner));
+            }
+            table = table.push(scroll_list(p, rows));
+            if let Some(footer) = list_footer(state, p, mode) {
+                table = table.push(footer);
+            }
+            table.width(width).height(Length::Fill)
         };
         responsive(move |size| {
             if size.width < min_width {
@@ -254,7 +302,7 @@ fn alerts_list<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, M
         })
         .into()
     };
-    column![filter_bar(state, p, ctx, mode, shown, total), list,]
+    column![filter_bar(state, p, ctx, mode), list]
         .spacing(10)
         .height(Length::Fill)
         .into()
@@ -263,7 +311,7 @@ fn alerts_list<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, M
 fn alert_header<'a>(state: &State, p: Palette, mode: AlertList) -> Element<'a, Message> {
     let mut cells = row![].spacing(10);
     if mode.has_selection() {
-        let all = state.all_visible_selected();
+        let all = state.all_page_selected();
         let select_all = if state.busy() {
             checkbox::disabled(&p, all, None)
         } else {
@@ -284,15 +332,10 @@ fn filter_bar<'a>(
     p: Palette,
     ctx: &ViewCtx,
     mode: AlertList,
-    shown: usize,
-    total: usize,
 ) -> Element<'a, Message> {
     let mut bar = row![SearchField::new("Filter alerts", &state.filter, Message::Filter).view(p)]
         .spacing(12)
         .align_y(Alignment::Center);
-    if let Some(count) = filter_count_text(&state.filter, shown, total) {
-        bar = bar.push(text(count).size(12).color(p.text_secondary));
-    }
     if mode.has_selection() {
         bar = bar.push(
             toggler(state.unacknowledged_only)
@@ -309,27 +352,59 @@ fn filter_bar<'a>(
 }
 
 fn bulk_buttons<'a>(state: &State, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
-    let selected = state.effective_selection().len();
-    let ack_count = state.acknowledge_ids().len();
+    let selected = state.selection_count();
+    let ack_count = match state.acknowledge_target() {
+        Some(BulkTarget::Ids(ids)) => ids.len(),
+        Some(BulkTarget::Matching(_)) => selected,
+        None => 0,
+    };
     let cancel = state.selection_is_snoozed(now_unix_ms());
     let idle = !state.busy();
     let snooze_label = if cancel { "Cancel snooze" } else { "Snooze" };
     let mut buttons = row![
         action_button(
             p,
-            format!("Acknowledge ({ack_count})"),
+            format!("Acknowledge ({})", group_thousands(ack_count)),
             ButtonKind::Ghost,
             (idle && ack_count > 0).then_some(Message::AcknowledgeSelected),
         ),
         action_button(
             p,
-            format!("{snooze_label} ({selected})"),
+            format!("{snooze_label} ({})", group_thousands(selected)),
             ButtonKind::Ghost,
             (idle && selected > 0).then_some(Message::SnoozeSelected),
         ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+    if state.confirming && idle {
+        buttons = row![
+            text(format!(
+                "Acknowledge all {} matching alerts?",
+                group_thousands(selected)
+            ))
+            .size(12)
+            .color(p.text_secondary),
+            action_button(
+                p,
+                "Confirm",
+                ButtonKind::Primary,
+                Some(Message::ConfirmAcknowledge),
+            ),
+            action_button(p, "Cancel", ButtonKind::Ghost, Some(Message::CancelConfirm)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    } else if selected > 0 {
+        buttons = row![
+            text(format!("{} selected", group_thousands(selected)))
+                .size(12)
+                .color(p.text_secondary),
+            buttons
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+    }
     if let Some(progress) = &state.bulk {
         let status = row![
             Spinner::new().size(SpinnerSize::Small).view(p, ctx.clock),
@@ -396,7 +471,7 @@ fn alert_row<'a>(
         .padding([4.0, ROW_INSET])
         .on_press(Message::OpenDetail(record.id));
     if mode.has_selection() {
-        let selected = state.selected.contains(&record.id);
+        let selected = state.selection.contains(record.id);
         let id = record.id;
         let tick = if state.busy() {
             checkbox::disabled(&p, selected, None)
@@ -618,6 +693,29 @@ mod tests {
         assert!(AlertList::History.min_width() < AlertList::Active.min_width());
         for mode in [AlertList::Active, AlertList::History] {
             assert!(!mode.columns().iter().any(|(_, l)| *l == "Actions"));
+        }
+    }
+
+    #[test]
+    fn the_pager_shows_for_any_result_and_hides_for_none_and_the_banner_builds() {
+        use crate::shell::ctx::AppCtx;
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        let p = Palette::default();
+        for mode in [AlertList::Active, AlertList::History] {
+            assert!(list_footer(&state, p, mode).is_none());
+            state.list_mut(mode).pager.set_total(3);
+            assert!(list_footer(&state, p, mode).is_some());
+        }
+        for banner in [
+            Banner::PageSelected {
+                rows: 25,
+                total: 90,
+            },
+            Banner::AllMatching { total: 90 },
+        ] {
+            let _ = selection_banner(p, banner);
         }
     }
 
