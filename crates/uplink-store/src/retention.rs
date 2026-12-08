@@ -14,12 +14,14 @@ use crate::writer::StoreWriter;
 /// Table trimming order once the size cap is exceeded after normal
 /// time-based retention: `samples_raw` first (highest row count relative to
 /// information density), then `probe_runs` (with its hops through the
-/// foreign key cascade), then `rollup_1m`, and `rollup_1h` last since it is
-/// the most compact representation of the oldest history.
-const SIZE_CAP_TRIM_ORDER: [(&str, &str, &str); 4] = [
+/// foreign key cascade), then `rollup_1m`, then `network_flows_1m`, and
+/// `rollup_1h` last since it is the most compact representation of the oldest
+/// history.
+const SIZE_CAP_TRIM_ORDER: [(&str, &str, &str); 5] = [
     ("samples_raw", "series_id", "ts_unix_ms"),
     ("probe_runs", "id", "started_unix_ms"),
     ("rollup_1m", "series_id", "bucket_start_unix_ms"),
+    ("network_flows_1m", "id", "bucket_start_unix_ms"),
     ("rollup_1h", "series_id", "bucket_start_unix_ms"),
 ];
 
@@ -34,6 +36,7 @@ pub struct RetentionStats {
     pub size_cap_samples_raw_trimmed: i64,
     pub size_cap_probe_runs_trimmed: i64,
     pub size_cap_rollup_1m_trimmed: i64,
+    pub size_cap_network_flows_trimmed: i64,
     pub size_cap_rollup_1h_trimmed: i64,
 }
 
@@ -149,6 +152,7 @@ impl RetentionJob {
                     "samples_raw" => stats.size_cap_samples_raw_trimmed += n,
                     "probe_runs" => stats.size_cap_probe_runs_trimmed += n,
                     "rollup_1m" => stats.size_cap_rollup_1m_trimmed += n,
+                    "network_flows_1m" => stats.size_cap_network_flows_trimmed += n,
                     "rollup_1h" => stats.size_cap_rollup_1h_trimmed += n,
                     _ => unreachable!("SIZE_CAP_TRIM_ORDER only names the tables above"),
                 }
@@ -220,6 +224,33 @@ impl PathHistoryRetention {
     ) -> Result<u64, StoreError> {
         repo.prune_path_changes(to_unix_ms(now - self.max_age))
             .await
+    }
+}
+
+/// Network connection history retention: `network_flows_1m` buckets older
+/// than `max_age` are deleted; app identities stay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkHistoryRetention {
+    pub max_age: time::Duration,
+}
+
+impl Default for NetworkHistoryRetention {
+    fn default() -> Self {
+        Self {
+            max_age: time::Duration::days(14),
+        }
+    }
+}
+
+impl NetworkHistoryRetention {
+    /// Prunes once against `now` (a parameter so tests can use synthetic
+    /// time). Returns the number of rows deleted.
+    pub async fn run_once(
+        &self,
+        repo: &crate::repos::network::NetworkRepo,
+        now: Timestamp,
+    ) -> Result<u64, StoreError> {
+        repo.prune_flows(to_unix_ms(now - self.max_age)).await
     }
 }
 
@@ -458,6 +489,58 @@ mod tests {
             kept,
             vec![("endpoint_down", at(91)), ("path_changed", at(1))]
         );
+    }
+
+    #[tokio::test]
+    async fn network_history_retention_prunes_only_old_flow_buckets() {
+        use crate::query::{RowQuery, TimeRange};
+        use crate::repos::network::{FlowKey, FlowRow};
+
+        let policy = NetworkHistoryRetention::default();
+        assert_eq!(policy.max_age, time::Duration::days(14));
+
+        let store = crate::test_support::open_test_store().await;
+        let now = uplink_core::time::now();
+        let at = |days: i64| crate::timeutil::to_unix_ms(now - time::Duration::days(days));
+        let identity = uplink_core::identity::AppIdentity::new("/usr/bin/zed", None, None, now);
+        store
+            .app_identities()
+            .upsert(&identity)
+            .await
+            .expect("identity");
+        let flow = |bucket: i64| FlowRow {
+            key: FlowKey {
+                app_identity_id: identity.id.clone(),
+                bucket_start_unix_ms: bucket,
+                proto: "tcp".into(),
+                remote_ip: Some("93.184.216.34".parse().unwrap()),
+                remote_port: Some(443),
+            },
+            remote_host: None,
+            remote_host_source: None,
+            bytes_sent: Some(1),
+            bytes_recv: Some(1),
+            connection_count: 1,
+            enrichment: None,
+        };
+        store
+            .network()
+            .accumulate(vec![flow(at(15)), flow(at(1))])
+            .await
+            .expect("accumulate");
+
+        assert_eq!(
+            policy.run_once(&store.network(), now).await.expect("prune"),
+            1
+        );
+        let range = TimeRange::from_unix_ms(at(400), crate::timeutil::to_unix_ms(now) + 1);
+        let left = store
+            .network()
+            .query_flows(RowQuery::new(range, 10), None)
+            .expect("query");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].key.bucket_start_unix_ms, at(1));
+        assert_eq!(store.network().known_app_ids().expect("ids"), [identity.id]);
     }
 
     fn seed_run(started: i64) -> crate::repos::probes::ProbeRunRow {

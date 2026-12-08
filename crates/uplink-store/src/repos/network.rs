@@ -215,6 +215,8 @@ pub struct ActivityRow {
 /// Most buckets one [`NetworkRepo::activity`] call returns.
 pub const MAX_ACTIVITY_BUCKETS: i64 = 10_000;
 
+const PRUNE_BATCH_ROWS: i64 = 5000;
+
 /// Endpoints with a known address and port only: a row without one cannot be
 /// placed or told apart.
 const SNAPSHOT_SQL: &str = "
@@ -513,6 +515,40 @@ impl NetworkRepo {
         Ok(rows)
     }
 
+    /// Deletes buckets that start before `cutoff_unix_ms`, leaving app
+    /// identities alone. Returns how many rows went.
+    pub async fn prune_flows(&self, cutoff_unix_ms: i64) -> Result<u64, StoreError> {
+        self.prune_flows_in_batches(cutoff_unix_ms, PRUNE_BATCH_ROWS)
+            .await
+    }
+
+    /// Deletes in chunks, one transaction each, so the single writer is not
+    /// held for long while a large backlog is cleared.
+    async fn prune_flows_in_batches(
+        &self,
+        cutoff_unix_ms: i64,
+        batch_rows: i64,
+    ) -> Result<u64, StoreError> {
+        let mut total = 0u64;
+        loop {
+            let deleted = self
+                .writer
+                .submit_returning(move |tx| {
+                    Ok(tx.execute(
+                        "DELETE FROM network_flows_1m WHERE id IN (
+                             SELECT id FROM network_flows_1m WHERE bucket_start_unix_ms < ?1
+                             ORDER BY bucket_start_unix_ms LIMIT ?2)",
+                        params![cutoff_unix_ms, batch_rows],
+                    )? as u64)
+                })
+                .await?;
+            total += deleted;
+            if deleted < batch_rows as u64 {
+                return Ok(total);
+            }
+        }
+    }
+
     /// Start of the oldest stored bucket, `None` when the table is empty.
     pub fn oldest_bucket(&self) -> Result<Option<i64>, StoreError> {
         let conn = self.pool.get()?;
@@ -633,6 +669,49 @@ mod tests {
 
     fn range(start: i64, end: i64) -> RowQuery {
         RowQuery::new(TimeRange::from_unix_ms(start, end), 100)
+    }
+
+    #[tokio::test]
+    async fn prune_flows_removes_only_older_buckets_and_keeps_identities() {
+        let store = open_test_store().await;
+        let id = app(&store, "/usr/bin/zed").await;
+        let repo = store.network();
+        repo.accumulate(vec![
+            row(&id, 60_000, 443),
+            row(&id, 120_000, 443),
+            row(&id, 180_000, 443),
+            row(&id, 240_000, 443),
+        ])
+        .await
+        .expect("accumulate");
+
+        assert_eq!(repo.prune_flows(180_000).await.expect("prune"), 2);
+        let left: Vec<_> = repo
+            .query_flows(all(), None)
+            .expect("query")
+            .iter()
+            .map(|r| r.key.bucket_start_unix_ms)
+            .collect();
+        assert_eq!(left, [240_000, 180_000]);
+        assert_eq!(repo.known_app_ids().expect("ids"), [id]);
+        assert_eq!(repo.prune_flows(180_000).await.expect("prune again"), 0);
+    }
+
+    #[tokio::test]
+    async fn prune_flows_clears_more_than_one_chunk() {
+        let store = open_test_store().await;
+        let id = app(&store, "/usr/bin/zed").await;
+        let repo = store.network();
+        let rows: Vec<_> = (0..7).map(|i| row(&id, i * 60_000, 443)).collect();
+        repo.accumulate(rows).await.expect("accumulate");
+
+        assert_eq!(
+            repo.prune_flows_in_batches(5 * 60_000, 2)
+                .await
+                .expect("prune"),
+            5
+        );
+        assert_eq!(repo.query_flows(all(), None).expect("query").len(), 2);
     }
 
     #[tokio::test]

@@ -98,6 +98,7 @@ pub const HOURLY_HISTORY_DAYS: std::ops::RangeInclusive<u32> = 30..=1825;
 pub const EVENT_LOG_DAYS: std::ops::RangeInclusive<u32> = 7..=365;
 pub const PATH_HISTORY_DAYS: std::ops::RangeInclusive<u32> = 7..=365;
 pub const PROBE_DETAIL_DAYS: std::ops::RangeInclusive<u32> = 1..=365;
+pub const NETWORK_HISTORY_DAYS: std::ops::RangeInclusive<u32> = 1..=90;
 pub const MAX_DATABASE_GB: std::ops::RangeInclusive<u32> = 1..=64;
 
 /// How long history is kept and how large the database may grow. Applied by
@@ -119,6 +120,8 @@ pub struct StorageSettings {
     pub probe_detail_days: u32,
     /// Database size cap, in GiB.
     pub max_database_gb: u32,
+    /// Network connection history age limit, in days.
+    pub network_history_days: u32,
 }
 
 impl Default for StorageSettings {
@@ -131,6 +134,7 @@ impl Default for StorageSettings {
             path_history_days: 90,
             probe_detail_days: 30,
             max_database_gb: 4,
+            network_history_days: 14,
         }
     }
 }
@@ -168,6 +172,11 @@ impl StorageSettings {
                 &PROBE_DETAIL_DAYS,
             ),
             ("max database GB", self.max_database_gb, &MAX_DATABASE_GB),
+            (
+                "network history days",
+                self.network_history_days,
+                &NETWORK_HISTORY_DAYS,
+            ),
         ];
         for (name, value, range) in ranges {
             if !range.contains(&value) {
@@ -523,6 +532,14 @@ mod tests {
                 ..base
             },
             StorageSettings {
+                network_history_days: 0,
+                ..base
+            },
+            StorageSettings {
+                network_history_days: 91,
+                ..base
+            },
+            StorageSettings {
                 max_database_gb: 0,
                 ..base
             },
@@ -554,8 +571,22 @@ mod tests {
             path_history_days: 365,
             probe_detail_days: 1,
             max_database_gb: 64,
+            network_history_days: 90,
         };
         assert!(edge.validate().is_ok(), "boundaries are inclusive");
+        assert!(StorageSettings {
+            network_history_days: 1,
+            ..edge
+        }
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn storage_settings_without_network_history_default_to_14_days() {
+        let settings: StorageSettings =
+            serde_json::from_str(r#"{"event_log_days":30}"#).expect("legacy settings decode");
+        assert_eq!(settings.network_history_days, 14);
     }
 
     #[test]

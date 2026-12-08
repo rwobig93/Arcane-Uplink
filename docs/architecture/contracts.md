@@ -189,6 +189,11 @@ This changed the frozen `uplink_proto::events::Criticality` contract, so `PROTOC
 - `agent` pillar: `StorageSettings::probe_detail_days` (default 30, range `PROBE_DETAIL_DAYS` 1-365) is appended after `path_history_days`. The struct is `#[serde(default)]`, so stored settings and older clients without the field read 30. No `PROTOCOL_VERSION` bump.
 - Store: the agent's retention pass deletes `probe_runs` older than the window (their `hops` go with them through the foreign key cascade) in batches of 2000, and `reachability_events` of every kind except `path_changed` older than `event_log_days`. An `endpoint_down` with no later `endpoint_recovered` for its target is kept while it is unresolved. When the database is over its size cap, `probe_runs` is trimmed oldest first after `samples_raw` and before the rollups. Migration `0013_probe_runs_started_index.sql` adds the index the time delete uses.
 
+## Network connection history retention
+
+- `agent` pillar: `StorageSettings::network_history_days` (default 14, range `NETWORK_HISTORY_DAYS` 1-90) is appended after `max_database_gb`. The struct is `#[serde(default)]`, so stored settings and older clients without the field read 14. No `PROTOCOL_VERSION` bump.
+- Store: the agent's retention pass runs `NetworkRepo::prune_flows`, deleting `network_flows_1m` buckets older than the window in chunks of 5000 rows (`app_identity` rows stay). When the database is over its size cap, `network_flows_1m` is trimmed oldest first after `rollup_1m` and before `rollup_1h`. No migration: `idx_network_flows_1m_bucket` serves the delete.
+
 ## Network map history queries
 
 - `ReadCommand::MapSnapshot { query: MapSnapshotQuery { at_unix_ms, window_ms, limit } }` returns `Response::MapSnapshot(MapSnapshot { at_unix_ms, window_ms, flows, total_endpoints, truncated, oldest_unix_ms })`. `clamped()` limits `window_ms` to 60,000..=3,600,000 and `limit` to 1..=2,000 (`MAP_SNAPSHOT_LIMIT`). Flows cover stored 1-minute buckets in `[at - window, at)`, ordered by bytes then connections; geo and ASN are the stored values; `direction` is Unknown, `pid` and `idle_secs` are `None`, `tx_bps`/`rx_bps` are the window average, unknown bytes stay `None`, `last_seen` is the last bucket's end. Rows without a remote address or port are skipped.

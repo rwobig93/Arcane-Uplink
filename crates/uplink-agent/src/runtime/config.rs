@@ -14,7 +14,8 @@ use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_core::collector::PrivilegeMode;
 use uplink_proto::agent::{StorageSettings, PILLAR};
 use uplink_store::retention::{
-    EventsRetention, PathHistoryRetention, ReachabilityRetention, RetentionJob,
+    EventsRetention, NetworkHistoryRetention, PathHistoryRetention, ReachabilityRetention,
+    RetentionJob,
 };
 use uplink_store::{StoreConfig, StoreError, StoreMode};
 
@@ -278,6 +279,12 @@ impl StorageSettingsCell {
         }
     }
 
+    pub fn network_history_retention(&self) -> NetworkHistoryRetention {
+        NetworkHistoryRetention {
+            max_age: time::Duration::days(i64::from(self.get().network_history_days)),
+        }
+    }
+
     pub fn reachability_retention(&self) -> ReachabilityRetention {
         let settings = self.get();
         ReachabilityRetention {
@@ -364,6 +371,7 @@ mod tests {
             path_history_days: 20,
             probe_detail_days: 5,
             max_database_gb: 2,
+            network_history_days: 6,
         })
         .await
         .unwrap();
@@ -376,6 +384,10 @@ mod tests {
         assert_eq!(
             cell.path_history_retention().max_age,
             time::Duration::days(20)
+        );
+        assert_eq!(
+            cell.network_history_retention().max_age,
+            time::Duration::days(6)
         );
         assert_eq!(
             cell.reachability_retention(),

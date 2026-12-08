@@ -9,7 +9,7 @@ use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Task};
 use uplink_proto::agent::{
     StorageSettings, DETAILED_HISTORY_HOURS, EVENT_LOG_DAYS, HOURLY_HISTORY_DAYS, MAX_DATABASE_GB,
-    MINUTE_HISTORY_DAYS, PATH_HISTORY_DAYS, PROBE_DETAIL_DAYS,
+    MINUTE_HISTORY_DAYS, NETWORK_HISTORY_DAYS, PATH_HISTORY_DAYS, PROBE_DETAIL_DAYS,
 };
 use uplink_proto::resources::{ResourceSettings, MIN_SAMPLE_INTERVAL_MS};
 
@@ -42,6 +42,7 @@ pub enum Message {
     EventLog(String),
     PathHistory(String),
     ProbeDetail(String),
+    NetworkHistory(String),
     MaxSize(String),
     Sampling(String),
     Save,
@@ -58,6 +59,7 @@ struct Inputs {
     event_log: String,
     path_history: String,
     probe_detail: String,
+    network_history: String,
     max_size: String,
     sampling: String,
 }
@@ -71,6 +73,7 @@ impl Inputs {
             event_log: storage.event_log_days.to_string(),
             path_history: storage.path_history_days.to_string(),
             probe_detail: storage.probe_detail_days.to_string(),
+            network_history: storage.network_history_days.to_string(),
             max_size: storage.max_database_gb.to_string(),
             sampling: seconds_text(resources.sample_interval_ms),
         }
@@ -85,6 +88,7 @@ struct Checked {
     event_log: Result<u32, String>,
     path_history: Result<u32, String>,
     probe_detail: Result<u32, String>,
+    network_history: Result<u32, String>,
     max_size: Result<u32, String>,
     sampling: Result<u32, String>,
     /// Set when every window is in range but their order is not.
@@ -115,6 +119,11 @@ impl Checked {
                 "Reachability probe details",
                 &PROBE_DETAIL_DAYS,
             ),
+            network_history: whole(
+                &inputs.network_history,
+                "Network connection history",
+                &NETWORK_HISTORY_DAYS,
+            ),
             max_size: whole(&inputs.max_size, "Maximum database size", &MAX_DATABASE_GB),
             sampling: validate_sampling_seconds(&inputs.sampling),
             order: None,
@@ -136,6 +145,7 @@ impl Checked {
             path_history_days: *self.path_history.as_ref().ok()?,
             probe_detail_days: *self.probe_detail.as_ref().ok()?,
             max_database_gb: *self.max_size.as_ref().ok()?,
+            network_history_days: *self.network_history.as_ref().ok()?,
         })
     }
 
@@ -156,6 +166,7 @@ fn shrinks(old: &StorageSettings, new: &StorageSettings) -> bool {
         || new.event_log_days < old.event_log_days
         || new.path_history_days < old.path_history_days
         || new.probe_detail_days < old.probe_detail_days
+        || new.network_history_days < old.network_history_days
         || new.max_database_gb < old.max_database_gb
 }
 
@@ -233,6 +244,7 @@ impl State {
             Message::EventLog(text) => self.edit(|i| i.event_log = text),
             Message::PathHistory(text) => self.edit(|i| i.path_history = text),
             Message::ProbeDetail(text) => self.edit(|i| i.probe_detail = text),
+            Message::NetworkHistory(text) => self.edit(|i| i.network_history = text),
             Message::MaxSize(text) => self.edit(|i| i.max_size = text),
             Message::Sampling(text) => self.edit(|i| i.sampling = text),
             Message::Save => {
@@ -409,6 +421,19 @@ impl State {
                 &self.inputs.probe_detail,
                 input(Message::ProbeDetail),
                 checked.probe_detail.as_ref().err(),
+                p,
+            ))
+            .push(storage_field(
+                "Network connection history kept for (days)",
+                range_help(
+                    "How far back the Network map timeline can be scrolled.",
+                    &NETWORK_HISTORY_DAYS,
+                    "days",
+                    defaults.network_history_days,
+                ),
+                &self.inputs.network_history,
+                input(Message::NetworkHistory),
+                checked.network_history.as_ref().err(),
                 p,
             ))
             .push(storage_field(
@@ -680,6 +705,49 @@ mod tests {
         let _ = state.update(Message::Save, &client, &mut ctx);
         assert!(!state.confirming);
         assert!(state.save.is_pending());
+    }
+
+    #[test]
+    fn network_history_parses_validates_and_asks_before_shrinking() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        assert_eq!(state.inputs.network_history, "14");
+
+        let _ = state.update(Message::NetworkHistory("91".into()), &client, &mut ctx);
+        assert_eq!(
+            Checked::new(&state.inputs).network_history.unwrap_err(),
+            "Network connection history must be a whole number from 1 to 90."
+        );
+        assert!(state.pending_change().is_none());
+
+        let _ = state.update(Message::NetworkHistory("7".into()), &client, &mut ctx);
+        assert_eq!(
+            state.pending_change().map(|c| c.0.network_history_days),
+            Some(7)
+        );
+        let _ = state.update(Message::Save, &client, &mut ctx);
+        assert!(state.confirming);
+
+        let _ = state.update(Message::CancelSave, &client, &mut ctx);
+        let _ = state.update(Message::NetworkHistory("30".into()), &client, &mut ctx);
+        let _ = state.update(Message::Save, &client, &mut ctx);
+        assert!(!state.confirming);
+        assert!(state.save.is_pending());
+    }
+
+    #[test]
+    fn shrinks_only_when_network_history_gets_shorter() {
+        let old = StorageSettings::default();
+        let shorter = StorageSettings {
+            network_history_days: 7,
+            ..old
+        };
+        let longer = StorageSettings {
+            network_history_days: 60,
+            ..old
+        };
+        assert!(shrinks(&old, &shorter));
+        assert!(!shrinks(&old, &longer));
     }
 
     #[test]
