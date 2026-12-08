@@ -1,7 +1,8 @@
 //! Collapsible sidebar with an eased width and a sliding selection indicator.
 
+use iced::border::Radius;
 use iced::widget::{column, container, row, space, stack, text};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Theme};
 
 use super::ctx::{AppCtx, ViewCtx};
 use super::routing::{self, ROUTES};
@@ -12,6 +13,7 @@ use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
 use crate::kit::tooltip::{Position as TooltipPosition, Tooltip};
 use crate::motion::{Animate, Animated, Easing, MotionClock, MotionDuration};
+use crate::theme::Palette;
 
 const ITEM_HEIGHT: f32 = 40.0;
 const ITEM_GAP: f32 = 4.0;
@@ -78,6 +80,7 @@ impl SidebarState {
         &'a self,
         ctx: &ViewCtx,
         footer: Element<'a, ShellMessage>,
+        radius: f32,
     ) -> Element<'a, ShellMessage> {
         let p = ctx.palette;
         let width = self.width.value(ctx.clock);
@@ -157,9 +160,16 @@ impl SidebarState {
         .width(width)
         .height(Length::Fill)
         .padding(10)
-        .style(p.sidebar())
+        .style(move |_: &Theme| sidebar_style(p, radius))
         .into()
     }
+}
+
+/// The sidebar surface; a positive `radius` rounds its bottom-left corner to follow a rounded window.
+fn sidebar_style(p: Palette, radius: f32) -> container::Style {
+    let mut style = p.sidebar()(&Theme::Dark);
+    style.border.radius = Radius::default().bottom_left(radius);
+    style
 }
 
 /// Counts above nine collapse to "9+".
@@ -180,6 +190,16 @@ mod tests {
         assert_eq!(unread_label(1), "1");
         assert_eq!(unread_label(9), "9");
         assert_eq!(unread_label(10), "9+");
+    }
+
+    #[test]
+    fn the_sidebar_only_rounds_its_bottom_left_corner_when_asked() {
+        let p = crate::theme::ThemeRegistry::builtin().get("tron").palette;
+        assert_eq!(sidebar_style(p, 0.0).border.radius, Radius::default());
+        assert_eq!(
+            sidebar_style(p, 12.0).border.radius,
+            Radius::default().bottom_left(12.0)
+        );
     }
 
     #[test]

@@ -374,6 +374,9 @@ pub struct GlassState {
     preferred: GlassMaterial,
     tint_alpha: f32,
     tint: (u8, u8, u8, u8),
+    /// A restart was asked for and `needs_restart` has not cleared since.
+    restart_asked: bool,
+    restart_due: bool,
 }
 
 impl GlassState {
@@ -395,6 +398,8 @@ impl GlassState {
             preferred: spec.glass.material,
             tint_alpha: spec.glass.tint_alpha,
             tint: Self::tint_of(spec),
+            restart_asked: false,
+            restart_due: false,
         };
         state.publish_restart_note();
         state
@@ -441,8 +446,14 @@ impl GlassState {
     /// Note for the theme picker while [`GlassState::needs_restart`] holds on the live window.
     pub fn restart_note() -> Option<&'static str> {
         RESTART_NOTE.load(Ordering::Relaxed).then_some(
-            "Glass blur appears after the app restarts; until then it is painted opaque.",
+            "Glass blur applies after the app restarts; until then it is painted opaque.",
         )
+    }
+
+    /// True once each time [`GlassState::needs_restart`] turns true; not again until it has
+    /// cleared and returned.
+    pub fn take_restart_request(&mut self) -> bool {
+        std::mem::take(&mut self.restart_due)
     }
 
     /// Confirms the surface alpha once the main window is open and decides the first material.
@@ -465,6 +476,12 @@ impl GlassState {
         self.tint_alpha = spec.glass.tint_alpha;
         self.tint = Self::tint_of(spec);
         self.publish_restart_note();
+        if !self.needs_restart() {
+            self.restart_asked = false;
+        } else if !self.restart_asked {
+            self.restart_asked = true;
+            self.restart_due = true;
+        }
         self.next_action()
     }
 
@@ -888,6 +905,22 @@ mod tests {
         assert_eq!(state.retarget(&glass_spec()), None);
         assert!(state.needs_restart());
         assert_eq!(state.mode(), GlassMode::Frosted);
+    }
+
+    #[test]
+    fn the_restart_request_fires_once_until_the_need_clears() {
+        let registry = ThemeRegistry::builtin();
+        let info = renderer(WGPU, true);
+        let mut state = GlassState::launch(GlassPlatform::Windows, &info, registry.get("tron"));
+        assert!(!state.take_restart_request());
+        state.retarget(&glass_spec());
+        assert!(state.take_restart_request());
+        state.retarget(&glass_spec());
+        assert!(!state.take_restart_request());
+        state.retarget(registry.get("hacker"));
+        assert!(!state.needs_restart());
+        state.retarget(&glass_spec());
+        assert!(state.take_restart_request());
     }
 
     #[test]

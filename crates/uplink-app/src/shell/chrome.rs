@@ -18,9 +18,6 @@ use crate::kit::title_bar::{TitleBar, TitleBarActions};
 use crate::platform::window_shape::{CornerShape, WindowShape};
 use crate::theme::color::with_alpha;
 
-#[path = "rounded_surface.rs"]
-pub mod rounded_surface;
-
 const TITLE: &str = "Arcane Uplink";
 
 /// Frame mode the main window was created with, read until the first runtime change.
@@ -133,6 +130,7 @@ pub fn wrap_main_view<'a>(
         },
     )
     .maximized(maximized)
+    .corner_radius(radius)
     .view();
     let framed = iced::widget::column![bar, content];
     let edges = ResizeEdges::new(|d| Message::Chrome(ChromeMessage::Resize(d)))

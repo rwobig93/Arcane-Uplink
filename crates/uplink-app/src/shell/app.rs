@@ -18,7 +18,7 @@ use uplink_host::update_exit::UpdateExit;
 
 use super::bridge::{HostBridge, ReceiverSlot};
 use super::chrome;
-use super::chrome::rounded_surface::{self, RoundedSurface, Transition};
+use super::rounded_surface::{self, RoundedSurface, Transition};
 use super::ctx::{AppCtx, ViewCtx};
 use super::degraded::{self, GuidanceBlocks, GuidanceMessage, Platform};
 use super::features::Features;
@@ -537,6 +537,10 @@ impl App {
             .glass
             .sync(self.main, self.ctx.theme.spec())
             .map(Message::Glass);
+        if self.glass.take_restart_request() {
+            self.ctx.chrome.request_restart("Glass blur");
+            task = Task::batch([task, self.drain_requests()]);
+        }
         Task::batch([task, glass])
     }
 
@@ -1043,7 +1047,7 @@ impl App {
             None => page.into(),
         };
         let body = row![
-            self.sidebar.view(&ctx, self.features.footer(&ctx)),
+            self.sidebar.view(&ctx, self.features.footer(&ctx), radius),
             container(page)
                 .padding(16)
                 .width(Length::Fill)

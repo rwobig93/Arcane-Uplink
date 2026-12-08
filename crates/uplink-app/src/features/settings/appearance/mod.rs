@@ -81,6 +81,8 @@ pub struct State {
     issues: Vec<ThemeIssue>,
     editor: Option<Editor>,
     confirm_delete: Option<String>,
+    /// The Graphics mode choice the running process started with; it only changes on restart.
+    launch_renderer: Renderer,
 }
 
 #[derive(Debug, Clone)]
@@ -143,9 +145,15 @@ impl State {
             issues: Vec::new(),
             editor: None,
             confirm_delete: None,
+            launch_renderer: ctx.ui.renderer,
         };
         state.sync_lists(ctx);
         state
+    }
+
+    /// True when `configured` differs from the Graphics mode this process started with.
+    fn renderer_restart_pending(&self, configured: Renderer) -> bool {
+        configured != self.launch_renderer
     }
 
     fn sync_lists(&mut self, ctx: &AppCtx) {
@@ -266,7 +274,12 @@ impl State {
             Message::CancelDelete => self.confirm_delete = None,
             Message::ConfirmDelete => self.delete(ctx),
             Message::TitleBar(mode) => ctx.update_config(|c| c.title_bar = mode),
-            Message::Renderer(renderer) => ctx.update_config(|c| c.renderer = renderer),
+            Message::Renderer(renderer) => {
+                ctx.update_config(|c| c.renderer = renderer);
+                if self.renderer_restart_pending(renderer) {
+                    ctx.chrome.request_restart(crate::copy::GRAPHICS_MODE);
+                }
+            }
             Message::SmoothChartScroll(on) => ctx.update_config(|c| c.smooth_chart_scroll = on),
             Message::RoundedCorners(on) => ctx.update_config(|c| c.rounded_corners = on),
             Message::CornerRadius(radius) => {
@@ -581,6 +594,26 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn choosing_another_graphics_mode_requests_one_restart_and_the_running_mode_none() {
+        let mut f = Fixture::new("renderer");
+        let running = f.state.launch_renderer;
+        let other = if running == Renderer::Software {
+            Renderer::Gpu
+        } else {
+            Renderer::Software
+        };
+        let _ = f.state.update(Message::Renderer(running), &mut f.ctx);
+        assert_eq!(f.ctx.chrome.take_restart_request(), None);
+        let _ = f.state.update(Message::Renderer(other), &mut f.ctx);
+        assert_eq!(
+            f.ctx.chrome.take_restart_request().as_deref(),
+            Some(crate::copy::GRAPHICS_MODE)
+        );
+        let _ = f.state.update(Message::Renderer(running), &mut f.ctx);
+        assert_eq!(f.ctx.chrome.take_restart_request(), None);
     }
 
     #[test]

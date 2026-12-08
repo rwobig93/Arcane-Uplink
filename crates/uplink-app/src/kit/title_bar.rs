@@ -1,5 +1,6 @@
 //! Kit component: themed window title bar with drag area and caption buttons.
 
+use iced::border::Radius;
 use iced::widget::{button, container, mouse_area, row, text};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 
@@ -24,6 +25,7 @@ pub struct TitleBarActions<M> {
 pub struct TitleBar<'a, M> {
     title: &'a str,
     maximized: bool,
+    corner_radius: f32,
     palette: Palette,
     actions: TitleBarActions<M>,
 }
@@ -33,6 +35,7 @@ impl<'a, M: Clone + 'a> TitleBar<'a, M> {
         Self {
             title,
             maximized: false,
+            corner_radius: 0.0,
             palette,
             actions,
         }
@@ -43,9 +46,16 @@ impl<'a, M: Clone + 'a> TitleBar<'a, M> {
         self
     }
 
+    /// Rounds the bar's top corners to match a rounded window; zero keeps them square.
+    pub fn corner_radius(mut self, radius: f32) -> Self {
+        self.corner_radius = radius.max(0.0);
+        self
+    }
+
     pub fn view(self) -> Element<'a, M> {
         let p = self.palette;
         let a = self.actions;
+        let radius = self.corner_radius;
         let drag = mouse_area(
             container(text(self.title).size(13).color(p.text_secondary))
                 .padding(Padding::from([0.0, 14.0]))
@@ -64,31 +74,46 @@ impl<'a, M: Clone + 'a> TitleBar<'a, M> {
         };
         let bar = row![
             drag,
-            caption(Icon::Minus, a.minimize, p, false),
-            caption(maximize, a.toggle_maximize, p, false),
-            caption(Icon::X, a.close, p, true),
+            caption(Icon::Minus, a.minimize, p, false, 0.0),
+            caption(maximize, a.toggle_maximize, p, false, 0.0),
+            caption(Icon::X, a.close, p, true, radius),
         ]
         .align_y(Alignment::Center)
         .height(Length::Fixed(HEIGHT));
 
         container(bar)
             .width(Length::Fill)
-            .style(move |_| container::Style {
-                text_color: Some(p.text),
-                // Scaled by the surface alpha so glass themes keep their translucency here.
-                background: Some(Background::Color(with_alpha(p.raised, 0.96 * p.raised.a))),
-                border: Border {
-                    color: with_alpha(p.border, p.border.a * 0.55),
-                    width: 1.0,
-                    ..Border::default()
-                },
-                ..container::Style::default()
-            })
+            .style(move |_| bar_style(p, radius))
             .into()
     }
 }
 
-fn caption<'a, M: Clone + 'a>(icon: Icon, on_press: M, p: Palette, danger: bool) -> Element<'a, M> {
+fn top_radius(radius: f32) -> Radius {
+    Radius::default().top_left(radius).top_right(radius)
+}
+
+fn bar_style(p: Palette, radius: f32) -> container::Style {
+    container::Style {
+        text_color: Some(p.text),
+        // Scaled by the surface alpha so glass themes keep their translucency here.
+        background: Some(Background::Color(with_alpha(p.raised, 0.96 * p.raised.a))),
+        border: Border {
+            color: with_alpha(p.border, p.border.a * 0.55),
+            width: 1.0,
+            radius: top_radius(radius),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// `radius` rounds the top-right corner so the close button hover follows a rounded window.
+fn caption<'a, M: Clone + 'a>(
+    icon: Icon,
+    on_press: M,
+    p: Palette,
+    danger: bool,
+    radius: f32,
+) -> Element<'a, M> {
     button(
         container(icon.view(14.0, p.text))
             .center_x(Length::Fill)
@@ -98,19 +123,52 @@ fn caption<'a, M: Clone + 'a>(icon: Icon, on_press: M, p: Palette, danger: bool)
     .width(Length::Fixed(BUTTON_WIDTH))
     .height(Length::Fill)
     .padding(0)
-    .style(move |_, status| {
-        let tint = if danger { p.danger } else { p.accent };
-        let strength = match status {
-            button::Status::Pressed => 0.34,
-            button::Status::Hovered => 0.2,
-            _ => 0.0,
-        };
-        button::Style {
-            background: Some(Background::Color(with_alpha(tint, strength))),
-            text_color: p.text,
-            border: Border::default(),
-            ..button::Style::default()
-        }
-    })
+    .style(move |_, status| caption_style(p, status, danger, radius))
     .into()
+}
+
+fn caption_style(p: Palette, status: button::Status, danger: bool, radius: f32) -> button::Style {
+    let tint = if danger { p.danger } else { p.accent };
+    let strength = match status {
+        button::Status::Pressed => 0.34,
+        button::Status::Hovered => 0.2,
+        _ => 0.0,
+    };
+    button::Style {
+        background: Some(Background::Color(with_alpha(tint, strength))),
+        text_color: p.text,
+        border: Border {
+            radius: Radius::default().top_right(radius),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn palette() -> Palette {
+        crate::theme::ThemeRegistry::builtin().get("tron").palette
+    }
+
+    #[test]
+    fn a_square_bar_has_no_corner_radius() {
+        let style = bar_style(palette(), 0.0);
+        assert_eq!(style.border.radius, Radius::default());
+        let close = caption_style(palette(), button::Status::Hovered, true, 0.0);
+        assert_eq!(close.border.radius, Radius::default());
+    }
+
+    #[test]
+    fn a_rounded_bar_rounds_only_the_top_corners() {
+        let style = bar_style(palette(), 12.0);
+        assert_eq!(
+            style.border.radius,
+            Radius::default().top_left(12.0).top_right(12.0)
+        );
+        let close = caption_style(palette(), button::Status::Hovered, true, 12.0);
+        assert_eq!(close.border.radius, Radius::default().top_right(12.0));
+    }
 }

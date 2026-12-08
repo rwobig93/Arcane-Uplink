@@ -20,8 +20,8 @@ use crate::kit::panel::Panel;
 use crate::kit::tooltip::Tooltip;
 use crate::platform::renderer::RendererInfo;
 use crate::platform::window_shape::CornerSupport;
-use crate::shell::chrome::rounded_surface::RoundedSurface;
 use crate::shell::ctx::ViewCtx;
+use crate::shell::rounded_surface::RoundedSurface;
 use crate::theme::color::parse_hex;
 use crate::theme::{ButtonKind, Palette};
 
@@ -46,7 +46,7 @@ pub(super) fn page<'a>(
     if let Some(editor) = &state.editor {
         sections = sections.push(editor_panel(editor, p));
     }
-    sections = sections.push(window_panel(ctx, p));
+    sections = sections.push(window_panel(state, ctx, p));
     sections = sections.push(general::view(ctx).map(Message::Motion));
     sections = sections.push(hardware.view_disk(ctx).map(Message::Hardware));
     if !state.issues.is_empty() {
@@ -383,7 +383,7 @@ fn setting_row<'a>(
     .into()
 }
 
-fn window_panel<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
+fn window_panel<'a>(state: &State, ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
     let title_bar = choices(
         &[
             (TitleBar::Themed, "Match theme"),
@@ -404,10 +404,17 @@ fn window_panel<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
         p,
     );
     let info = RendererInfo::current();
-    let running = format!(
-        "Software is slower but works on any computer. Changing this needs a restart. Currently using {}.",
-        info.backend_label()
-    );
+    let running = if state.renderer_restart_pending(ctx.config.renderer) {
+        format!(
+            "Applies after a restart. Currently using {}.",
+            info.backend_label()
+        )
+    } else {
+        format!(
+            "Software is slower but works on any computer. Changing this applies after a restart. Currently using {}.",
+            info.backend_label()
+        )
+    };
     Panel::new(
         column![
             setting_row(
@@ -758,7 +765,7 @@ fn value_slider<'a>(
 mod tests {
     use super::*;
     use crate::platform::window_shape::SYSTEM_FRAME_REASON;
-    use crate::shell::chrome::rounded_surface;
+    use crate::shell::rounded_surface;
 
     #[test]
     fn theme_cards_build_active_and_inactive() {
