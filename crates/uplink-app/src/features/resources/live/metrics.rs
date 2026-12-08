@@ -1,6 +1,7 @@
 //! Derived readings for the overview HUD. `None` always means unknown; callers show an empty
 //! state and never a fabricated zero.
 
+use crate::format::format_size;
 use uplink_proto::resources::{
     DiskStats, EffectiveLinkSpeed, InterfaceStats, LinkSpeedSource, ResourceMetric,
     ResourceSnapshot, SeriesKey, DEFAULT_LINK_SPEED_BPS,
@@ -78,18 +79,99 @@ pub fn network_util_percent(snapshot: &ResourceSnapshot) -> Option<f64> {
     primary_interface(snapshot)?.link_util_pct()
 }
 
-/// Caption under the Network gauge: interface name plus effective link speed and its origin.
-pub fn network_ring_detail(snapshot: &ResourceSnapshot) -> Option<String> {
+/// Network card title (interface and effective link speed) and the tooltip hint naming the
+/// origin of that speed.
+pub fn network_title(snapshot: &ResourceSnapshot) -> Option<(String, String)> {
     let iface = primary_interface(snapshot)?;
     let (bps, source) = match iface.effective_link_speed {
         Some(EffectiveLinkSpeed { bps, source }) => (bps, link_speed_source_label(source)),
         None => (DEFAULT_LINK_SPEED_BPS, "assumed"),
     };
-    Some(format!(
-        "{} \u{b7} {} ({source})",
-        iface.name,
-        format_mbps(bps)
+    Some((
+        format!("{} \u{b7} {}", iface.name, format_mbps(bps)),
+        format!("Link speed {source}"),
     ))
+}
+
+/// CPU card title: core and thread counts, or just the logical count when physical is unknown.
+pub fn cpu_title(snapshot: &ResourceSnapshot) -> Option<String> {
+    let logical = snapshot.cpu.per_core_pct.len() as u32;
+    let physical = snapshot.cpu.physical_cores.filter(|&cores| cores > 0);
+    let cores = |count: u32| format!("{count} {}", if count == 1 { "core" } else { "cores" });
+    match physical {
+        Some(physical) if logical > physical => {
+            Some(format!("{} \u{b7} {logical} threads", cores(physical)))
+        }
+        Some(physical) => Some(cores(physical)),
+        None if logical > 0 => Some(cores(logical)),
+        None => None,
+    }
+}
+
+/// Memory card title: installed size, plus the transfer rate when known.
+pub fn memory_title(snapshot: &ResourceSnapshot) -> Option<String> {
+    let memory = &snapshot.memory;
+    if memory.total_bytes == 0 {
+        return None;
+    }
+    let size = format_size(Some(memory.total_bytes));
+    Some(match memory.speed_mts.filter(|&speed| speed > 0) {
+        Some(speed) => format!("{size} @ {speed} MT/s"),
+        None => size,
+    })
+}
+
+/// Disk card title: mount point with used and total capacity of the selected disk.
+pub fn disk_title(snapshot: &ResourceSnapshot, overview_disk: Option<&str>) -> Option<String> {
+    let disk = selected_disk(snapshot, overview_disk)?;
+    if disk.total_bytes == 0 {
+        return None;
+    }
+    let capacity = format!(
+        "{} of {}",
+        format_size(Some(disk.used_bytes)),
+        format_size(Some(disk.total_bytes))
+    );
+    let mount = disk
+        .mount_point
+        .as_deref()
+        .filter(|mount| !mount.is_empty());
+    Some(match mount {
+        Some(mount) => {
+            let trimmed = mount.trim_end_matches(['\\', '/']);
+            format!(
+                "{} {capacity}",
+                if trimmed.is_empty() { mount } else { trimmed }
+            )
+        }
+        None => capacity,
+    })
+}
+
+/// GPU card title: the adapter whose utilisation the gauge reports.
+pub fn gpu_title(snapshot: &ResourceSnapshot) -> Option<String> {
+    let busiest = snapshot
+        .gpus
+        .iter()
+        .filter(|gpu| gpu.util_pct.is_some_and(f64::is_finite))
+        .max_by(|a, b| {
+            a.util_pct
+                .partial_cmp(&b.util_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+    Some(busiest.name.clone()).filter(|name| !name.is_empty())
+}
+
+/// Video memory card title: used of total across the adapters that report both.
+pub fn vram_title(snapshot: &ResourceSnapshot) -> Option<String> {
+    let (used, total) = vram_totals(snapshot);
+    (total > 0).then(|| {
+        format!(
+            "{} of {}",
+            format_size(Some(used)),
+            format_size(Some(total))
+        )
+    })
 }
 
 fn link_speed_source_label(source: LinkSpeedSource) -> &'static str {
@@ -139,14 +221,18 @@ pub fn gpu_percent(snapshot: &ResourceSnapshot) -> Option<f64> {
 
 /// Video memory in use across every GPU that reports both figures.
 pub fn vram_percent(snapshot: &ResourceSnapshot) -> Option<f64> {
-    let (used, total) = snapshot
+    let (used, total) = vram_totals(snapshot);
+    (total > 0).then(|| used as f64 / total as f64 * 100.0)
+}
+
+fn vram_totals(snapshot: &ResourceSnapshot) -> (u64, u64) {
+    snapshot
         .gpus
         .iter()
         .filter_map(|gpu| Some((gpu.memory_used_bytes?, gpu.memory_total_bytes?)))
         .fold((0_u64, 0_u64), |(u, t), (used, total)| {
             (u.saturating_add(used), t.saturating_add(total))
-        });
-    (total > 0).then(|| used as f64 / total as f64 * 100.0)
+        })
 }
 
 /// Whether any GPU reports a memory total, so the video memory gauge has something to show.
@@ -386,9 +472,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ring_detail_names_interface_speed_and_source() {
+    fn network_title_names_interface_and_speed_with_the_source_as_hint() {
         let mut s = snapshot();
-        assert_eq!(network_ring_detail(&s), None);
+        assert_eq!(network_title(&s), None);
 
         let mut primary = iface("Ethernet");
         primary.is_primary = true;
@@ -398,8 +484,11 @@ pub(crate) mod tests {
         });
         s.interfaces = vec![primary];
         assert_eq!(
-            network_ring_detail(&s).as_deref(),
-            Some("Ethernet \u{b7} 10,000 Mbps (detected)")
+            network_title(&s),
+            Some((
+                "Ethernet \u{b7} 10,000 Mbps".into(),
+                "Link speed detected".into()
+            ))
         );
 
         let mut overridden = iface("eth1");
@@ -410,17 +499,103 @@ pub(crate) mod tests {
         });
         s.interfaces = vec![overridden];
         assert_eq!(
-            network_ring_detail(&s).as_deref(),
-            Some("eth1 \u{b7} 2,000 Mbps (set by you)")
+            network_title(&s),
+            Some((
+                "eth1 \u{b7} 2,000 Mbps".into(),
+                "Link speed set by you".into()
+            ))
         );
 
         let mut defaulted = iface("eth2");
         defaulted.is_primary = true;
         s.interfaces = vec![defaulted];
         assert_eq!(
-            network_ring_detail(&s).as_deref(),
-            Some("eth2 \u{b7} 1,000 Mbps (assumed)")
+            network_title(&s),
+            Some(("eth2 \u{b7} 1,000 Mbps".into(), "Link speed assumed".into()))
         );
+    }
+
+    #[test]
+    fn cpu_title_counts_cores_and_threads() {
+        let mut s = snapshot();
+        s.cpu.per_core_pct = vec![0.0; 16];
+        s.cpu.physical_cores = Some(8);
+        assert_eq!(cpu_title(&s).as_deref(), Some("8 cores \u{b7} 16 threads"));
+        s.cpu.physical_cores = Some(16);
+        assert_eq!(cpu_title(&s).as_deref(), Some("16 cores"));
+        s.cpu.physical_cores = None;
+        assert_eq!(cpu_title(&s).as_deref(), Some("16 cores"));
+        s.cpu.per_core_pct = vec![0.0];
+        assert_eq!(cpu_title(&s).as_deref(), Some("1 core"));
+        s.cpu.per_core_pct.clear();
+        assert_eq!(cpu_title(&s), None);
+    }
+
+    #[test]
+    fn memory_title_adds_the_rate_only_when_known() {
+        let mut s = snapshot();
+        s.memory.total_bytes = 32 * 1024 * 1024 * 1024;
+        assert_eq!(memory_title(&s).as_deref(), Some("32.0 GiB"));
+        s.memory.speed_mts = Some(3200);
+        assert_eq!(memory_title(&s).as_deref(), Some("32.0 GiB @ 3200 MT/s"));
+        s.memory.speed_mts = Some(0);
+        assert_eq!(memory_title(&s).as_deref(), Some("32.0 GiB"));
+        s.memory.total_bytes = 0;
+        assert_eq!(memory_title(&s), None);
+    }
+
+    #[test]
+    fn disk_title_shows_mount_and_capacity() {
+        let mut s = snapshot();
+        let mut d = disk("os", "C:\\", true);
+        d.used_bytes = 1024 * 1024 * 1024;
+        d.total_bytes = 2 * 1024 * 1024 * 1024;
+        s.disks = vec![d.clone()];
+        assert_eq!(
+            disk_title(&s, None).as_deref(),
+            Some("C: 1.0 GiB of 2.0 GiB")
+        );
+
+        d.mount_point = Some("/".into());
+        s.disks = vec![d.clone()];
+        assert_eq!(
+            disk_title(&s, None).as_deref(),
+            Some("/ 1.0 GiB of 2.0 GiB")
+        );
+
+        d.mount_point = None;
+        s.disks = vec![d.clone()];
+        assert_eq!(disk_title(&s, None).as_deref(), Some("1.0 GiB of 2.0 GiB"));
+
+        d.total_bytes = 0;
+        s.disks = vec![d];
+        assert_eq!(disk_title(&s, None), None);
+        assert_eq!(disk_title(&snapshot(), None), None);
+    }
+
+    #[test]
+    fn gpu_title_names_the_adapter_the_gauge_reports() {
+        let mut s = snapshot();
+        let mut idle = gpu(Some(5.0));
+        idle.name = "idle".into();
+        let mut busy = gpu(Some(80.0));
+        busy.name = "busy".into();
+        s.gpus = vec![idle, busy, gpu(None)];
+        assert_eq!(gpu_title(&s).as_deref(), Some("busy"));
+        s.gpus = vec![gpu(None)];
+        assert_eq!(gpu_title(&s), None);
+    }
+
+    #[test]
+    fn vram_title_sums_adapters_that_report_both_figures() {
+        let mut s = snapshot();
+        let mut a = gpu(None);
+        a.memory_used_bytes = Some(1024 * 1024 * 1024);
+        a.memory_total_bytes = Some(4 * 1024 * 1024 * 1024);
+        s.gpus = vec![a, gpu(None)];
+        assert_eq!(vram_title(&s).as_deref(), Some("1.0 GiB of 4.0 GiB"));
+        s.gpus = vec![gpu(None)];
+        assert_eq!(vram_title(&s), None);
     }
 
     #[test]

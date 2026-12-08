@@ -2,15 +2,14 @@
 
 use std::time::Duration;
 
-use iced::widget::{column, text};
-use iced::{Alignment, Element, Length};
+use iced::Element;
 use uplink_proto::resources::{ResourceMetric, ResourceSnapshot, SeriesKey};
 
 use super::buffer::SparkBuffer;
 use super::metrics;
 use crate::kit::chart::Tone;
 use crate::kit::gauge::GaugeState;
-use crate::kit::panel::Panel;
+use crate::kit::gauge_card::GaugeCard;
 use crate::kit::sparkline::{SparkRange, SparklineState};
 use crate::motion::{Animate, FramePace, MotionClock};
 use crate::theme::Palette;
@@ -18,7 +17,6 @@ use crate::theme::Palette;
 /// Samples a sparkline holds: the buffer window at the 1 s live cadence.
 const SPARK_CAPACITY: usize = 300;
 const GAUGE_SIZE: f32 = 112.0;
-const CARD_WIDTH: f32 = 148.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RingKind {
@@ -67,7 +65,10 @@ pub fn status_tone(value: Option<f64>) -> Tone {
 pub struct Reading {
     pub visible: bool,
     pub value: Option<f64>,
-    pub detail: Option<String>,
+    /// One-line card title; the card reserves its row when absent.
+    pub title: Option<String>,
+    /// Tooltip text shown under the full title.
+    pub hint: Option<String>,
     /// Stored series backing the sparkline history; `None` runs the sparkline live-only.
     pub series: Option<SeriesKey>,
 }
@@ -78,46 +79,56 @@ impl Reading {
         let hidden = || Self {
             visible: false,
             value: None,
-            detail: None,
+            title: None,
+            hint: None,
             series: None,
         };
         match kind {
             RingKind::Cpu => Self {
                 visible: true,
                 value: metrics::cpu_percent(snapshot),
-                detail: None,
+                title: metrics::cpu_title(snapshot),
+                hint: None,
                 series: aggregate(ResourceMetric::CpuTotalPct),
             },
             RingKind::Memory => Self {
                 visible: true,
                 value: metrics::memory_percent(snapshot),
-                detail: None,
+                title: metrics::memory_title(snapshot),
+                hint: None,
                 series: aggregate(ResourceMetric::MemoryUsedBytes),
             },
             RingKind::Disk => Self {
                 visible: true,
                 value: metrics::disk_busy_percent(snapshot, overview_disk),
-                detail: None,
+                title: metrics::disk_title(snapshot, overview_disk),
+                hint: None,
                 series: metrics::disk_busy_series_key(snapshot, overview_disk),
             },
-            RingKind::Network => Self {
-                visible: true,
-                value: metrics::network_util_percent(snapshot),
-                detail: metrics::network_ring_detail(snapshot),
-                series: aggregate(ResourceMetric::NetworkUtilPct),
-            },
+            RingKind::Network => {
+                let (title, hint) = metrics::network_title(snapshot).unzip();
+                Self {
+                    visible: true,
+                    value: metrics::network_util_percent(snapshot),
+                    title,
+                    hint,
+                    series: aggregate(ResourceMetric::NetworkUtilPct),
+                }
+            }
             RingKind::Gpu if snapshot.gpus.is_empty() => hidden(),
             RingKind::Gpu => Self {
                 visible: true,
                 value: metrics::gpu_percent(snapshot),
-                detail: None,
+                title: metrics::gpu_title(snapshot),
+                hint: None,
                 series: aggregate(ResourceMetric::GpuUtilPct),
             },
             RingKind::Vram if !metrics::has_vram(snapshot) => hidden(),
             RingKind::Vram => Self {
                 visible: true,
                 value: metrics::vram_percent(snapshot),
-                detail: None,
+                title: metrics::vram_title(snapshot),
+                hint: None,
                 series: None,
             },
         }
@@ -131,7 +142,8 @@ pub struct Ring {
     visible: bool,
     value: Option<f32>,
     tone: Tone,
-    detail: Option<String>,
+    title: Option<String>,
+    hint: Option<String>,
     gauge: GaugeState,
     spark: SparklineState,
     buffer: SparkBuffer,
@@ -146,7 +158,8 @@ impl Ring {
             visible: false,
             value: None,
             tone: Tone::Info,
-            detail: None,
+            title: None,
+            hint: None,
             gauge: GaugeState::new(0.0, Tone::Info),
             spark: SparklineState::new(
                 SPARK_CAPACITY,
@@ -192,7 +205,8 @@ impl Ring {
             self.series = reading.series;
             self.seed_requested = None;
         }
-        self.detail = reading.detail;
+        self.title = reading.title;
+        self.hint = reading.hint;
         let value = reading
             .value
             .filter(|v| v.is_finite())
@@ -245,20 +259,11 @@ impl Ring {
             .height(36)
             .paced(Some(FramePace::for_chart()))
             .into();
-        let mut body = column![gauge, spark]
-            .spacing(4)
-            .align_x(Alignment::Center)
-            .width(CARD_WIDTH);
-        if let Some(detail) = &self.detail {
-            body = body.push(
-                text(detail.as_str())
-                    .size(11)
-                    .color(p.text_muted)
-                    .align_x(Alignment::Center)
-                    .width(Length::Fill),
-            );
-        }
-        Panel::new(body).padding(8).width(Length::Shrink).view(p)
+        GaugeCard::new(gauge)
+            .title(self.title.as_deref())
+            .hint(self.hint.clone())
+            .footer(Some(spark))
+            .view(p)
     }
 }
 
@@ -295,6 +300,20 @@ mod tests {
     }
 
     #[test]
+    fn readings_carry_their_detail_as_title_and_hint() {
+        let mut s = snapshot();
+        let mut primary = crate::features::resources::live::metrics::tests::iface("Ethernet");
+        primary.is_primary = true;
+        s.interfaces = vec![primary];
+        let network = Reading::of(RingKind::Network, &s, None);
+        assert_eq!(network.title.as_deref(), Some("Ethernet \u{b7} 1,000 Mbps"));
+        assert_eq!(network.hint.as_deref(), Some("Link speed assumed"));
+        let cpu = Reading::of(RingKind::Cpu, &s, None);
+        assert_eq!(cpu.title.as_deref(), Some("1 core"));
+        assert_eq!(cpu.hint, None);
+    }
+
+    #[test]
     fn seed_is_requested_once_per_series() {
         let clock = MotionClock::new(Instant::now(), true);
         let s = snapshot();
@@ -327,7 +346,8 @@ mod tests {
         let reading = |name: &str| Reading {
             visible: true,
             value: Some(10.0),
-            detail: None,
+            title: None,
+            hint: None,
             series: Some(SeriesKey::new(
                 ResourceMetric::DiskBusyPct,
                 Some(name.into()),

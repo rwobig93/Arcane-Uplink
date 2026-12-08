@@ -8,6 +8,7 @@ use iced::{keyboard, theme, Alignment, Element, Font, Length, Subscription, Task
 
 use uplink_app::features::network::lib::geolocation::parse_pair;
 use uplink_app::kit::badge::{Badge, Tone};
+use uplink_app::kit::chart::Tone as GaugeTone;
 use uplink_app::kit::checkbox;
 use uplink_app::kit::collapsible::{Collapsible, UiStateToggle};
 use uplink_app::kit::combobox::{Combobox, ComboboxMessage, ComboboxState};
@@ -17,6 +18,8 @@ use uplink_app::kit::disclosure::Disclosure;
 use uplink_app::kit::empty_state::EmptyState;
 use uplink_app::kit::focus_button::focus_button;
 use uplink_app::kit::form;
+use uplink_app::kit::gauge::GaugeState;
+use uplink_app::kit::gauge_card::GaugeCard;
 use uplink_app::kit::icon::Icon;
 use uplink_app::kit::last_updated::{self, LastUpdated};
 use uplink_app::kit::list::{List, ListRow};
@@ -105,6 +108,7 @@ struct Gallery {
     table: TableState,
     table_rows: Vec<(u32, &'static str)>,
     table_columns: Vec<Column<(u32, &'static str), Message>>,
+    gauges: [GaugeState; 3],
 }
 
 impl Gallery {
@@ -171,6 +175,11 @@ impl Gallery {
             table: table_state,
             table_rows,
             table_columns,
+            gauges: [
+                GaugeState::new(42.0, GaugeTone::Success),
+                GaugeState::new(78.0, GaugeTone::Warning),
+                GaugeState::new(95.0, GaugeTone::Danger),
+            ],
         }
     }
 
@@ -379,6 +388,19 @@ impl Gallery {
         ]
         .spacing(12);
 
+        let gauge_states = &self.gauges;
+        let gauge_cards = row![
+            GaugeCard::new(gauge_states[0].view(clock, &p).label("CPU"))
+                .title(Some("8 cores \u{b7} 16 threads"))
+                .view(p),
+            GaugeCard::new(gauge_states[1].view(clock, &p).label("Network"))
+                .title(Some("A very long network adapter name that overflows"))
+                .hint(Some("Link speed detected".into()))
+                .view(p),
+            GaugeCard::new(gauge_states[2].view(clock, &p).label("Disk")).view(p),
+        ]
+        .spacing(12);
+
         let tabs = Tabs::new(&self.tab_items, &self.tabs, Message::Tab).view(p, clock);
         let tab_body = text(format!(
             "Selected tab: {}",
@@ -524,6 +546,7 @@ impl Gallery {
             section(p, intensity, "Status glyph", glyphs.into()),
             section(p, intensity, "Spinner", spinners.into()),
             stats,
+            section(p, intensity, "Gauge card", gauge_cards.into()),
             section(
                 p,
                 intensity,

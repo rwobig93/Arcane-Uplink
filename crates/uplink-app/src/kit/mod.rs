@@ -19,6 +19,7 @@ pub mod focus_reveal;
 pub mod form;
 pub mod form_draft;
 pub mod gauge;
+pub mod gauge_card;
 pub mod heatgrid;
 pub mod icon;
 pub mod last_updated;

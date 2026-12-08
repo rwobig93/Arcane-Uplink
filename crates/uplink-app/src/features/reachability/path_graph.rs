@@ -21,6 +21,7 @@ use super::hop_format::{
     asn_label, format_loss, format_ms, host_label, location_label, severity_tone,
 };
 use super::model::path_layout::{HopSeverity, PathLayout, PathNode};
+use crate::format::truncate_chars;
 use crate::kit::chart::{is_moving, tooltip_origin, AnimatedTone, KeyedCache, Tone};
 use crate::kit::spinner::loop_phase;
 use crate::motion::{
@@ -517,7 +518,7 @@ impl GraphProgram<'_> {
             .and_then(|e| e.as_name.clone())
         {
             frame.fill_text(text_at(
-                truncate(&name, 24),
+                truncate_chars(&name, 24).into_owned(),
                 Point::new(left, top_left.y + 45.0 * s),
                 10.5 * s,
                 with_alpha(p.text_muted, alpha),
@@ -907,16 +908,6 @@ fn text_at(content: String, position: Point, size: f32, color: Color) -> Text {
         color,
         size: size.into(),
         ..Text::default()
-    }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_owned()
-    } else {
-        let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-        out.push('\u{2026}');
-        out
     }
 }
 
