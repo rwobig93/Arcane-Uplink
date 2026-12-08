@@ -6,6 +6,7 @@ mod arcs;
 mod basemap;
 mod embedded;
 mod endpoints;
+mod entries;
 mod history;
 mod model;
 mod projection;
@@ -22,12 +23,15 @@ use uplink_proto::network::{FlowStat, MapActivity, MapSnapshot};
 #[cfg(test)]
 pub(crate) use self::embedded::tests::located_flow;
 pub(crate) use self::embedded::EmbeddedMap;
+pub(super) use self::entries::EntryInputs;
+use self::entries::MapEntries;
 use self::history::{MapHistory, SeriesRequest, SnapshotRequest, SnapshotWindow};
 use self::model::MapModel;
 use self::projection::{ScreenPoint, Viewport};
 use self::view::{MapCaches, MapCanvas, MapColors};
 use super::client::{Failure, NetworkClient};
 use crate::config::HomeLocation;
+use crate::kit::table::{TableKey, TableMessage};
 use crate::kit::time_scrubber::ScrubSpan;
 use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -44,6 +48,11 @@ pub struct State {
     viewport: Viewport,
     caches: MapCaches,
     history: MapHistory,
+    entries: MapEntries,
+    /// Marker highlighted on the map and selected in the table.
+    selected_marker: Option<String>,
+    /// The displayed flows may have changed since the table was last built.
+    entries_dirty: bool,
 }
 
 /// What the timeline bar and its window control ask for.
@@ -88,6 +97,10 @@ pub enum Message {
         request: SeriesRequest,
         result: Result<MapActivity, Failure>,
     },
+    Table(TableMessage),
+    /// A marker was clicked (`Some`) or the empty map was (`None`).
+    SelectMarker(Option<String>),
+    Filter(String),
 }
 
 impl State {
@@ -102,12 +115,35 @@ impl State {
         ctx: &mut AppCtx,
     ) -> Task<Message> {
         match message {
-            Message::Scrub(scrub) => self.scrub(scrub, client, ctx),
+            Message::Scrub(scrub) => {
+                self.entries_dirty |= !matches!(scrub, Scrub::Drag(_));
+                self.scrub(scrub, client, ctx)
+            }
             Message::Settled(token) if self.history.settled(token) => {
                 Self::load(self.history.commit(), client)
             }
             Message::Settled(_) => Task::none(),
+            Message::Table(message) => {
+                let task = self.entries.update(message);
+                self.selected_marker = self.entries.selected_marker().map(str::to_owned);
+                task
+            }
+            Message::SelectMarker(Some(id)) if self.entries.has_marker(&id) => {
+                let task = self.entries.select_marker(&id);
+                self.selected_marker = Some(id);
+                task
+            }
+            Message::SelectMarker(_) => {
+                self.clear_selection();
+                Task::none()
+            }
+            Message::Filter(query) => {
+                self.entries.set_filter(query);
+                self.entries.apply_filter();
+                Task::none()
+            }
             Message::SnapshotLoaded { generation, result } => {
+                self.entries_dirty = true;
                 let next = self.history.on_loaded(generation, result);
                 self.history.refresh_bounds(now_unix_ms());
                 Self::load(next, client)
@@ -122,6 +158,42 @@ impl State {
                 Task::none()
             }
         }
+    }
+
+    /// Rebuilds the entries table when the displayed flows or its inputs changed. `live_changed`
+    /// says `live` is newer than at the last call, which only matters while the map is live.
+    pub fn sync(&mut self, live: &[FlowStat], inputs: EntryInputs, live_changed: bool) {
+        let historical = self.is_historical();
+        let stale = self.entries_dirty
+            || self.entries.inputs() != Some(&inputs)
+            || (live_changed && !historical);
+        if !stale {
+            return;
+        }
+        self.entries_dirty = false;
+        if historical != self.entries.is_historical() {
+            self.clear_selection();
+        }
+        let flows = self.history.flows(live);
+        self.entries.rebuild(flows, historical, inputs);
+        if self
+            .selected_marker
+            .as_deref()
+            .is_some_and(|id| !self.entries.has_marker(id))
+        {
+            self.clear_selection();
+        }
+    }
+
+    pub fn navigate(&mut self, key: TableKey) -> Task<Message> {
+        let task = self.entries.navigate(key);
+        self.selected_marker = self.entries.selected_marker().map(str::to_owned);
+        task
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected_marker = None;
+        self.entries.clear_selection();
     }
 
     /// Keeps the bar's range and series current; called once a second while the tab shows.
@@ -223,7 +295,10 @@ impl State {
             Message::Scrub(_)
             | Message::Settled(_)
             | Message::SnapshotLoaded { .. }
-            | Message::SeriesLoaded { .. } => return,
+            | Message::SeriesLoaded { .. }
+            | Message::Table(_)
+            | Message::SelectMarker(_)
+            | Message::Filter(_) => return,
         };
     }
 
@@ -254,6 +329,7 @@ impl State {
         );
         page.push(toolbar)
             .push(view::framed(canvas.view(), p))
+            .push(self.entries.view(p))
             .into()
     }
 
@@ -300,6 +376,97 @@ mod tests {
             size: SIZE,
         });
         assert!((state.viewport.zoom() - 1.0).abs() < 1e-9);
+    }
+
+    fn inputs() -> EntryInputs {
+        EntryInputs {
+            availability:
+                crate::features::network::lib::degraded_labels::NetworkDataAvailability::derive(
+                    None,
+                ),
+            unit: crate::config::NetworkRateUnit::Bytes,
+            geoip_missing: false,
+        }
+    }
+
+    fn selection_fixture() -> (tokio::runtime::Runtime, State, Vec<FlowStat>) {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let live = vec![
+            embedded::tests::located_flow("1.1.1.1", 59.0, 18.0),
+            embedded::tests::located_flow("8.8.8.8", 37.0, -122.0),
+        ];
+        let mut state = State::new();
+        state.sync(&live, inputs(), true);
+        (runtime, state, live)
+    }
+
+    #[test]
+    fn table_selection_and_marker_clicks_select_each_other() {
+        let (runtime, mut state, _live) = selection_fixture();
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let client = NetworkClient::new(ctx.host.clone());
+        let _guard = runtime.enter();
+
+        let _ = state.update(
+            Message::SelectMarker(Some("8.8.8.8:443".into())),
+            &client,
+            &mut ctx,
+        );
+        assert_eq!(state.selected_marker.as_deref(), Some("8.8.8.8:443"));
+        assert_eq!(state.entries.selected_marker(), Some("8.8.8.8:443"));
+
+        let _ = state.update(Message::SelectMarker(None), &client, &mut ctx);
+        assert_eq!(state.selected_marker, None);
+        assert_eq!(state.entries.selected_marker(), None);
+
+        let _ = state.update(Message::Table(TableMessage::Select(0)), &client, &mut ctx);
+        assert!(state.selected_marker.is_some());
+        let _ = state.update(
+            Message::SelectMarker(Some("not-on-the-map".into())),
+            &client,
+            &mut ctx,
+        );
+        assert_eq!(state.selected_marker, None, "an unknown marker clears it");
+    }
+
+    #[test]
+    fn selection_clears_when_its_server_leaves_the_displayed_flows() {
+        let (runtime, mut state, live) = selection_fixture();
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let client = NetworkClient::new(ctx.host.clone());
+        let _guard = runtime.enter();
+        let _ = state.update(
+            Message::SelectMarker(Some("8.8.8.8:443".into())),
+            &client,
+            &mut ctx,
+        );
+        state.sync(&live, inputs(), true);
+        assert_eq!(state.selected_marker.as_deref(), Some("8.8.8.8:443"));
+        state.sync(&live[..1], inputs(), true);
+        assert_eq!(state.selected_marker, None);
+    }
+
+    #[test]
+    fn switching_between_live_and_a_snapshot_clears_the_selection() {
+        let (runtime, mut state, live) = selection_fixture();
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let client = NetworkClient::new(ctx.host.clone());
+        let _guard = runtime.enter();
+        let _ = state.update(
+            Message::SelectMarker(Some("1.1.1.1:443".into())),
+            &client,
+            &mut ctx,
+        );
+        state.pin_history(
+            10 * 60_000,
+            5 * 60_000,
+            vec![embedded::tests::located_flow("1.1.1.1", 59.0, 18.0)],
+        );
+        state.entries_dirty = true;
+        state.sync(&live, inputs(), false);
+        assert!(state.is_historical());
+        assert_eq!(state.selected_marker, None);
+        assert!(state.entries.is_historical());
     }
 
     #[test]

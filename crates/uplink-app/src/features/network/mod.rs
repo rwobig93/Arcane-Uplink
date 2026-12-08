@@ -231,6 +231,7 @@ impl State {
                     Task::none()
                 };
                 let map = self.tick_map();
+                self.sync_map(ctx, true);
                 Task::batch([self.load_history_if_needed(ctx), new_apps, apps, geoip, map])
             }
             Message::Filter(query) => {
@@ -317,10 +318,14 @@ impl State {
                 self.home.submit(ctx);
                 Task::none()
             }
-            Message::Map(message) => self
-                .map
-                .update(message, &self.client, ctx)
-                .map(Message::Map),
+            Message::Map(message) => {
+                let task = self
+                    .map
+                    .update(message, &self.client, ctx)
+                    .map(Message::Map);
+                self.sync_map(ctx, false);
+                task
+            }
             Message::NewAppsLoaded(result) => {
                 if let Ok(history) = result {
                     // A reply for a range the user has since left must not replace the list.
@@ -535,6 +540,7 @@ impl State {
         let task = match self.tabs.selected() {
             LIVE_TAB => self.live.navigate(key),
             HOSTS_TAB => self.hosts.navigate(key),
+            MAP_TAB => return self.map.navigate(key).map(Message::Map),
             _ => return Task::none(),
         };
         self.rebuild_details(ctx);
@@ -568,6 +574,25 @@ impl State {
             self.hosts.set_rows(rows);
         }
         self.rebuild_details(ctx);
+        self.sync_map(ctx, true);
+    }
+
+    /// Brings the map's entries table in line with the flows it shows; `live_changed` says the
+    /// live flows were replaced since the last call.
+    fn sync_map(&mut self, ctx: &AppCtx, live_changed: bool) {
+        if self.tabs.selected() != MAP_TAB {
+            return;
+        }
+        let inputs = map::EntryInputs {
+            availability: self.availability(),
+            unit: ctx.ui.network_rate_unit,
+            geoip_missing: database_missing(self.geoip_status()),
+        };
+        let live = self
+            .feed
+            .view()
+            .map_or(&[][..], |view| view.flows.as_slice());
+        self.map.sync(live, inputs, live_changed);
     }
 
     /// Endpoint detail tables for the selected app and the selected host.

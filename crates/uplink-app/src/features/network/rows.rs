@@ -24,7 +24,7 @@ use crate::kit::table::Column;
 
 const CELL_TEXT: f32 = 13.0;
 
-fn cell(value: &str) -> Element<'_, Message> {
+pub(super) fn cell<'a, M: 'a>(value: &'a str) -> Element<'a, M> {
     text(value).size(CELL_TEXT).into()
 }
 
@@ -83,7 +83,7 @@ fn endpoint_country(row: &EndpointRow) -> Element<'_, Message> {
 }
 
 /// An ASN or country value; the "no database" marker explains itself on hover.
-fn enrichment_cell(value: &str, no_database: bool) -> Element<'_, Message> {
+pub(super) fn enrichment_cell<'a, M: 'a>(value: &'a str, no_database: bool) -> Element<'a, M> {
     if !no_database {
         return cell(value);
     }
@@ -99,12 +99,12 @@ fn enrichment_cell(value: &str, no_database: bool) -> Element<'_, Message> {
     .into()
 }
 
-fn compare_text(a: &str, b: &str) -> Ordering {
+pub(super) fn compare_text(a: &str, b: &str) -> Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
 }
 
 /// Orders known values; unknown (`None`) rows are kept last by the column, not by this.
-fn compare_opt<T: PartialOrd>(a: &Option<T>, b: &Option<T>) -> Ordering {
+pub(super) fn compare_opt<T: PartialOrd>(a: &Option<T>, b: &Option<T>) -> Ordering {
     match (a, b) {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => Ordering::Less,
@@ -126,7 +126,7 @@ fn rate_sort_value(
     value
 }
 
-fn total_bytes(
+pub(super) fn total_bytes(
     sent: Option<u64>,
     recv: Option<u64>,
     availability: &NetworkDataAvailability,
@@ -299,7 +299,11 @@ impl HostRow {
 }
 
 /// Host text, or a "name hidden (encrypted DNS)" pill when the destination has no DNS record.
-fn host_cell<'a>(label: &'a str, encrypted: bool, source: Option<&'a str>) -> Element<'a, Message> {
+pub(super) fn host_cell<'a, M: 'a>(
+    label: &'a str,
+    encrypted: bool,
+    source: Option<&'a str>,
+) -> Element<'a, M> {
     if encrypted {
         return container(text(label).size(CELL_TEXT - 1.0))
             .padding([1, 8])

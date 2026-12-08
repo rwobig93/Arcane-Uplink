@@ -57,6 +57,17 @@ Per-app speeds need the Arcane Uplink service. Connections that cannot be matche
 
 ![Network, Map tab](images/network-map.png)
 
+### Servers on the map
+
+Below the map, "Servers on the map" lists what the map shows, for live traffic or for the time you picked on the timeline.
+
+- One row per app and server, so a server used by two apps appears twice. When the map groups servers into regions, there is one row per region instead
+- The heading counts the servers and says how many are not placed. Servers with no known location (local addresses, or no GeoIP database) are not on the map and are not listed
+- Click a column heading to sort. The table starts sorted by total data, largest first. Speeds are listed for live traffic only
+- Type in the filter to narrow the rows by app, host, IP address or country
+- Select a row to ring its dot on the map, or click a dot to select its row. Clicking an empty part of the map clears the selection
+- The selection clears when you move to another time or when its server is no longer shown
+
 ### Map history
 
 A timeline bar above the map lets you see which servers your computer was talking to in the past.

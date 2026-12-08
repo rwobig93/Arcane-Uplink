@@ -42,6 +42,8 @@ const APPEAR: Duration = Duration::from_millis(700);
 const OUTLINE_MIN_STEP_PX: f64 = 0.6;
 /// Extra pointer slack around a marker dot.
 const HIT_SLOP_PX: f64 = 4.0;
+/// Pointer travel between press and release still counted as a click.
+const CLICK_SLOP_PX: f32 = 4.0;
 const LABEL_SIZE: f32 = 12.0;
 /// Rough advance of a 12 px glyph; canvas text cannot be measured before drawing.
 const CHAR_WIDTH: f32 = LABEL_SIZE * 0.6;
@@ -65,6 +67,7 @@ pub struct MapColors {
     marker_edge: Color,
     home: Color,
     hover: Color,
+    selection: Color,
     tooltip_background: Color,
     tooltip_border: Color,
     tooltip_title: Color,
@@ -84,6 +87,7 @@ impl MapColors {
             marker_edge: p.base,
             home: p.success,
             hover: p.text,
+            selection: p.accent2,
             tooltip_background: with_alpha(p.panel, alpha::MAP_TOOLTIP),
             tooltip_border: p.border_strong,
             tooltip_title: p.text,
@@ -121,6 +125,8 @@ pub struct MapCaches {
 pub struct Pointer {
     hover: Option<String>,
     drag_from: Option<Point>,
+    /// Where the left button went down, to tell a click from a drag.
+    pressed_at: Option<Point>,
     /// Time of the latest redraw, the clock for appearance animation.
     now: Option<Instant>,
     revision: Option<u64>,
@@ -137,6 +143,8 @@ pub struct MapCanvas<'a> {
     reduced_motion: bool,
     /// Redraw interval while arcs grow; `None` follows the renderer's own frame rate.
     pace: Option<FramePace>,
+    /// Marker ringed because its row is selected in the table.
+    selected: Option<&'a str>,
 }
 
 impl<'a> MapCanvas<'a> {
@@ -155,6 +163,7 @@ impl<'a> MapCanvas<'a> {
             colors,
             reduced_motion,
             pace: None,
+            selected: state.selected_marker.as_deref(),
         }
     }
 
@@ -175,6 +184,7 @@ impl<'a> MapCanvas<'a> {
             colors,
             reduced_motion,
             pace,
+            selected: None,
         })
     }
 
@@ -246,6 +256,25 @@ impl<'a> MapCanvas<'a> {
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, marker)| marker.id.clone())
+    }
+
+    /// `None` when the button came up away from where it went down (a pan); otherwise the
+    /// marker under the click, itself `None` on empty map.
+    fn clicked(&self, pressed: Point, released: Point, size: Size) -> Option<Option<String>> {
+        if pressed.distance(released) > CLICK_SLOP_PX {
+            return None;
+        }
+        Some(self.hit(released, size))
+    }
+
+    fn draw_selection(&self, frame: &mut Frame, size: Size, marker: &Marker) {
+        let center = self.viewport.project(marker.position, size).to_point();
+        frame.stroke(
+            &Path::circle(center, Self::radius(marker, size) + 4.0),
+            Stroke::default()
+                .with_color(self.colors.selection)
+                .with_width(2.0),
+        );
     }
 
     fn draw_basemap(&self, frame: &mut Frame, size: Size) {
@@ -547,13 +576,27 @@ impl canvas::Program<Message> for MapCanvas<'_> {
             mouse::Event::ButtonPressed(Button::Left) => {
                 let position = cursor.position_over(bounds)?;
                 pointer.drag_from = Some(position);
+                pointer.pressed_at = Some(position);
                 pointer.hover = None;
                 Some(Action::request_redraw().and_capture())
             }
             mouse::Event::ButtonReleased(Button::Left) => {
                 pointer.drag_from.take()?;
+                let pressed = pointer.pressed_at.take();
                 pointer.hover = cursor.position_in(bounds).and_then(|p| self.hit(p, size));
-                Some(Action::request_redraw().and_capture())
+                let clicked = pressed
+                    .zip(cursor.position())
+                    .and_then(|(pressed, released)| {
+                        let origin = bounds.position();
+                        let local = |p: Point| Point::new(p.x - origin.x, p.y - origin.y);
+                        self.clicked(local(pressed), local(released), size)
+                    });
+                match clicked {
+                    Some(target) => {
+                        Some(Action::publish(Message::SelectMarker(target)).and_capture())
+                    }
+                    None => Some(Action::request_redraw().and_capture()),
+                }
             }
             mouse::Event::WheelScrolled { delta } => {
                 let anchor = cursor.position_in(bounds)?;
@@ -587,6 +630,11 @@ impl canvas::Program<Message> for MapCanvas<'_> {
     ) -> Vec<Geometry> {
         let size = bounds.size();
         let mut layers = self.layers(pointer, renderer, bounds);
+        if let Some(marker) = self.selected.and_then(|id| self.model.marker(id)) {
+            let mut frame = Frame::new(renderer, size);
+            self.draw_selection(&mut frame, size, marker);
+            layers.push(frame.into_geometry());
+        }
         if pointer.drag_from.is_none() {
             if let Some(marker) = pointer
                 .hover
@@ -820,6 +868,28 @@ mod tests {
             canvas::Program::<()>::mouse_interaction(&canvas, &pointer, bounds, inside),
             mouse::Interaction::default()
         );
+    }
+
+    #[test]
+    fn a_click_hits_the_marker_and_a_drag_does_not() {
+        let flows = [super::super::located_flow("1.1.1.1", 59.0, 18.0)];
+        let caches = MapCaches::default();
+        let model = MapModel::build(&flows, None);
+        let colors = MapColors::from_palette(&Palette::default());
+        let canvas = MapCanvas::embedded(&caches, &model, colors, false, None);
+        let size = Size::new(900.0, MAP_HEIGHT);
+        let at = Viewport::home()
+            .project(model.markers[0].position, size)
+            .to_point();
+        let nudge = Point::new(at.x + 2.0, at.y);
+        assert_eq!(
+            canvas.0.clicked(at, nudge, size),
+            Some(Some("1.1.1.1:443".to_owned()))
+        );
+        let far = Point::new(at.x + 40.0, at.y);
+        assert_eq!(canvas.0.clicked(at, far, size), None, "a drag is a pan");
+        let empty = Point::new(5.0, 5.0);
+        assert_eq!(canvas.0.clicked(empty, empty, size), Some(None));
     }
 
     #[test]
