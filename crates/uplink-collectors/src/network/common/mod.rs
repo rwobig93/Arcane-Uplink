@@ -11,12 +11,14 @@
 //! - [`source::FlowSource`] / [`source::DnsObserver`] - OS collection
 //!   backends feeding the aggregator and cache.
 //! - [`persist::FlowPersistence`] - identity, rollup and history storage.
+//! - [`persist_health::PersistHealth`] - windowed store-write health notes.
 //!
 //! Wire types are defined once in `uplink_proto::network` and re-exported.
 
 pub mod dns;
 pub mod flow;
 pub mod persist;
+pub mod persist_health;
 pub mod persist_queue;
 pub mod source;
 
@@ -26,6 +28,9 @@ pub use flow::{
     LiveFlow, OpenFlows,
 };
 pub use persist::FlowPersistence;
+pub use persist_health::{
+    PersistHealth, PersistHealthCounts, PersistTotals, WindowedCounter, HEALTH_WINDOW,
+};
 pub use persist_queue::{PersistJob, PersistQueue, PersistReport};
 pub use source::{DnsObserver, FlowSource};
 pub use uplink_proto::network::{

@@ -7,12 +7,12 @@
 //!   fails (access denied, provider error) it falls back to the tables and
 //!   carries the failure as the degraded reason.
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use uplink_core::collector::{CollectorHealth, PrivilegeMode};
 use uplink_proto::network::{CollectionMode, NetworkCapabilities};
 
+use super::super::common::{WindowedCounter, HEALTH_WINDOW};
 use super::etw::SESSION_NAME;
 use crate::error::SourceError;
 
@@ -86,36 +86,7 @@ impl SourceSelector {
 }
 
 /// Length of the window over which loss counters count towards health.
-pub const LOSS_WINDOW: Duration = Duration::from_secs(10 * 60);
-
-/// Change of a monotonically growing total over a trailing window.
-#[derive(Debug)]
-struct RecentCounter {
-    samples: VecDeque<(Instant, u64)>,
-}
-
-impl RecentCounter {
-    fn new(now: Instant, baseline: u64) -> Self {
-        Self {
-            samples: VecDeque::from([(now, baseline)]),
-        }
-    }
-
-    /// Records `total` and returns how much it grew within `window`. A total
-    /// below the previous one (a counter reset) restarts the baseline.
-    fn observe(&mut self, now: Instant, total: u64, window: Duration) -> u64 {
-        if self.samples.back().is_some_and(|&(_, last)| total < last) {
-            self.samples.clear();
-        }
-        self.samples.push_back((now, total));
-        // Keep the newest sample at or before the window start as the baseline.
-        while self.samples.len() > 1 && now.duration_since(self.samples[1].0) >= window {
-            self.samples.pop_front();
-        }
-        let baseline = self.samples.front().map_or(total, |&(_, value)| value);
-        total.saturating_sub(baseline)
-    }
-}
+pub const LOSS_WINDOW: Duration = HEALTH_WINDOW;
 
 /// Lifetime loss totals read at one point in time.
 #[derive(Debug, Clone, Copy, Default)]
@@ -123,7 +94,6 @@ pub struct LossTotals {
     pub queue_dropped: u64,
     pub events_lost: u64,
     pub flow_cap_dropped: u64,
-    pub persist_errors: u64,
 }
 
 /// Loss counts within the trailing window.
@@ -132,19 +102,15 @@ pub struct RecentLossCounts {
     pub queue_dropped: u64,
     pub events_lost: u64,
     pub flow_cap_dropped: u64,
-    pub persist_errors: u64,
 }
 
 impl RecentLossCounts {
     fn any(&self) -> bool {
-        self.queue_dropped > 0
-            || self.events_lost > 0
-            || self.flow_cap_dropped > 0
-            || self.persist_errors > 0
+        self.queue_dropped > 0 || self.events_lost > 0 || self.flow_cap_dropped > 0
     }
 
     /// Health notes for the counters that grew within the window.
-    pub fn notes(&self, last_persist_error: Option<&str>) -> Vec<String> {
+    pub fn notes(&self) -> Vec<String> {
         let span = format!("in the last {} min", LOSS_WINDOW.as_secs() / 60);
         let mut notes = Vec::new();
         if self.events_lost > 0 {
@@ -162,13 +128,6 @@ impl RecentLossCounts {
                 self.flow_cap_dropped
             ));
         }
-        if self.persist_errors > 0 {
-            notes.push(format!(
-                "persistence errors {span}: {} (last: {})",
-                self.persist_errors,
-                last_persist_error.unwrap_or("")
-            ));
-        }
         notes
     }
 }
@@ -178,10 +137,9 @@ impl RecentLossCounts {
 #[derive(Debug)]
 pub struct RecentLosses {
     window: Duration,
-    queue: RecentCounter,
-    lost: RecentCounter,
-    cap: RecentCounter,
-    persist: RecentCounter,
+    queue: WindowedCounter,
+    lost: WindowedCounter,
+    cap: WindowedCounter,
     last_warn: Option<Instant>,
 }
 
@@ -193,10 +151,9 @@ impl RecentLosses {
     fn with_window(now: Instant, baseline: LossTotals, window: Duration) -> Self {
         Self {
             window,
-            queue: RecentCounter::new(now, baseline.queue_dropped),
-            lost: RecentCounter::new(now, baseline.events_lost),
-            cap: RecentCounter::new(now, baseline.flow_cap_dropped),
-            persist: RecentCounter::new(now, baseline.persist_errors),
+            queue: WindowedCounter::new(now, baseline.queue_dropped),
+            lost: WindowedCounter::new(now, baseline.events_lost),
+            cap: WindowedCounter::new(now, baseline.flow_cap_dropped),
             last_warn: None,
         }
     }
@@ -208,9 +165,6 @@ impl RecentLosses {
             queue_dropped: self.queue.observe(now, totals.queue_dropped, self.window),
             events_lost: self.lost.observe(now, totals.events_lost, self.window),
             flow_cap_dropped: self.cap.observe(now, totals.flow_cap_dropped, self.window),
-            persist_errors: self
-                .persist
-                .observe(now, totals.persist_errors, self.window),
         };
         let due = self
             .last_warn
@@ -222,7 +176,6 @@ impl RecentLosses {
                 queue_dropped = counts.queue_dropped,
                 events_lost = counts.events_lost,
                 flow_cap_dropped = counts.flow_cap_dropped,
-                persist_errors = counts.persist_errors,
                 queue_dropped_total = totals.queue_dropped,
                 events_lost_total = totals.events_lost,
                 "network events lost within the window"
@@ -254,7 +207,7 @@ mod tests {
             },
         );
         assert_eq!(counts.queue_dropped, 40);
-        let notes = counts.notes(None);
+        let notes = counts.notes();
         assert_eq!(
             notes,
             vec!["events dropped in the last 10 min (queue full): 40"]
@@ -276,7 +229,7 @@ mod tests {
             .any());
         let later = losses.observe(start + Duration::from_secs(1_000), burst);
         assert_eq!(later, RecentLossCounts::default());
-        assert!(later.notes(None).is_empty());
+        assert!(later.notes().is_empty());
     }
 
     #[test]
@@ -297,7 +250,7 @@ mod tests {
         }
         assert_eq!(counts.events_lost, 100);
         assert_eq!(
-            counts.notes(None),
+            counts.notes(),
             vec!["ETW events lost in the last 10 min: 100"]
         );
     }

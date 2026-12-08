@@ -25,7 +25,8 @@ use uplink_proto::query::UnixMs;
 
 use super::super::common::{
     DnsObservation, DnsObserver, FlowAggregator, FlowBucket, FlowCounters, FlowEvent,
-    FlowPersistence, FlowSource, OpenFlows,
+    FlowPersistence, FlowSource, OpenFlows, PersistHealth, PersistJob, PersistQueue, PersistReport,
+    PersistTotals,
 };
 use super::super::enrich_worker::{EnrichedBatch, EnrichmentWorker};
 use super::attribution::{unknown_app_ref, AppAttributor, Attribution};
@@ -35,7 +36,6 @@ use super::hosts::HostResolver;
 use super::live::{ActivityDetector, LiveViewBuilder};
 use super::select::{LossTotals, RecentLosses, SourceKind, SourceSelector};
 use super::table::TableFlowSource;
-use crate::error::PersistError;
 use crate::network::throughput_watch::WatchThresholdFeed;
 use crate::service::{
     settings_key, AlertSink, BackendContext, Enricher, PillarBackend, PillarBuildContext,
@@ -48,6 +48,17 @@ pub const COLLECTOR_NAME: &str = "network.windows";
 const FLOW_CHANNEL_CAPACITY: usize = 262_144;
 const DNS_CHANNEL_CAPACITY: usize = 4_096;
 const EVENT_BURST: usize = 4_096;
+/// Store jobs queued ahead of the writer task. A job is a whole rollup batch
+/// or one attribution run's identities, so a full queue already means the
+/// store has stalled for many ticks; the pump then keeps the data as held
+/// buckets and pending identities instead, where it stays in commit order,
+/// merges into the next batch rather than piling up copies, and still reaches
+/// the final flush.
+const PERSIST_QUEUE_CAPACITY: usize = 64;
+/// Bound on how long a stop waits for the final store writes.
+const PERSIST_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause between pushes of the final flush while the queue is full.
+const PERSIST_RETRY: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone)]
 pub struct MonitorOptions {
@@ -349,43 +360,17 @@ impl Collector for WindowsNetworkMonitor {
         let note = (!notes.is_empty()).then(|| notes.join("; "));
         inner.restamp_live(&capabilities);
         inner.set_capabilities(capabilities, note);
-        let carried = inner
-            .carried_open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .unwrap_or_default();
 
         let (stop_tx, stop_rx) = watch::channel(false);
-        let pump = Pump {
-            inner: Arc::clone(inner),
-            aggregator: FlowAggregator::default().with_open(carried),
-            hosts: HostResolver::default(),
-            enrichment: EnrichmentWorker::spawn(Arc::clone(&inner.enricher)),
-            attributor: Some(AppAttributor::windows(inner.options.resolve_signers)),
-            attribution: None,
-            resolved: HashMap::new(),
-            attempted: HashSet::new(),
-            first_flush: true,
-            deferred: Vec::new(),
-            detector: ActivityDetector::new(known),
-            static_notes: notes,
-            persist_errors: 0,
-            last_persist_error: None,
-            recent_losses: RecentLosses::new(
-                Instant::now(),
-                LossTotals {
-                    queue_dropped: if uses_etw {
-                        inner.etw.counters().channel_dropped
-                    } else {
-                        0
-                    },
-                    ..LossTotals::default()
-                },
-            ),
+        let pump = Pump::new(
+            Arc::clone(inner),
+            AppAttributor::windows(inner.options.resolve_signers),
+            known,
+            notes,
             uses_etw,
-            _keepalive: (flow_tx, dns_tx),
-        };
+            PersistQueue::spawn(Arc::clone(&inner.store), PERSIST_QUEUE_CAPACITY),
+            (flow_tx, dns_tx),
+        );
         let handle = tokio::spawn(pump.run(flow_rx, dns_rx, stop_rx));
         *running = Some(Running {
             source,
@@ -585,8 +570,13 @@ struct Pump {
     deferred: Vec<FlowBucket>,
     detector: ActivityDetector,
     static_notes: Vec<String>,
-    persist_errors: u64,
-    last_persist_error: Option<String>,
+    /// Store writes run on the queue's writer task, never on the drain path.
+    persist: PersistQueue,
+    persist_report: Arc<PersistReport>,
+    persist_health: PersistHealth,
+    /// Identities the queue had no room for; they are pushed ahead of any
+    /// later batch so rows never commit before the identities they reference.
+    pending_identities: Vec<AppIdentity>,
     /// Loss counters over a trailing window; only recent loss degrades health.
     recent_losses: RecentLosses,
     uses_etw: bool,
@@ -598,6 +588,58 @@ impl Pump {
     /// How long a new pump's first flush waits for attribution so that its
     /// view is complete instead of replacing the previous one with fewer flows.
     const FIRST_ATTRIBUTION_WAIT: Duration = Duration::from_secs(1);
+
+    /// Takes over the open set a previous pump left in `inner`.
+    fn new(
+        inner: Arc<Inner>,
+        attributor: AppAttributor,
+        known: Vec<String>,
+        static_notes: Vec<String>,
+        uses_etw: bool,
+        persist: PersistQueue,
+        keepalive: (mpsc::Sender<FlowEvent>, mpsc::Sender<DnsObservation>),
+    ) -> Self {
+        let carried = inner
+            .carried_open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
+        let now = Instant::now();
+        let persist_report = persist.report();
+        let recent_losses = RecentLosses::new(
+            now,
+            LossTotals {
+                queue_dropped: if uses_etw {
+                    inner.etw.counters().channel_dropped
+                } else {
+                    0
+                },
+                ..LossTotals::default()
+            },
+        );
+        Self {
+            aggregator: FlowAggregator::default().with_open(carried),
+            hosts: HostResolver::default(),
+            enrichment: EnrichmentWorker::spawn(Arc::clone(&inner.enricher)),
+            attributor: Some(attributor),
+            attribution: None,
+            resolved: HashMap::new(),
+            attempted: HashSet::new(),
+            first_flush: true,
+            deferred: Vec::new(),
+            detector: ActivityDetector::new(known),
+            static_notes,
+            persist_health: PersistHealth::new(now, PersistTotals::read(&persist_report)),
+            persist,
+            persist_report,
+            pending_identities: Vec::new(),
+            recent_losses,
+            uses_etw,
+            _keepalive: keepalive,
+            inner,
+        }
+    }
 
     fn idle_prune_ms(&self) -> i64 {
         read(&self.inner.settings).live_idle_prune_ms()
@@ -658,8 +700,8 @@ impl Pump {
                 Some(batch) = self.enrichment.recv() => self.apply_enrichment(batch),
                 joined = Self::attribution_finished(&mut self.attribution) => {
                     self.attribution = None;
-                    self.apply_attribution(joined).await;
-                    self.write_deferred(false).await;
+                    self.apply_attribution(joined);
+                    self.write_deferred();
                 }
                 _ = live_tick.tick() => {
                     let window_ms = u32::try_from(window_start.elapsed().as_millis())
@@ -678,18 +720,26 @@ impl Pump {
                             delayed_interval(Duration::from_secs(u64::from(rollup_secs)));
                     }
                 }
-                _ = rollup_tick.tick() => self.flush_rollups(false).await,
+                _ = rollup_tick.tick() => self.flush_rollups(),
             }
         }
         while let Ok(event) = flows.try_recv() {
             self.aggregator.record(event);
         }
-        self.flush_rollups(true).await;
+        let deadline = tokio::time::Instant::now() + PERSIST_DRAIN_TIMEOUT;
+        self.flush_final(deadline).await;
         *self
             .inner
             .carried_open
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(self.aggregator.take_open());
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !self.persist.close_and_drain(remaining).await {
+            tracing::warn!(
+                timeout_ms = PERSIST_DRAIN_TIMEOUT.as_millis() as u64,
+                "network store writes still queued at stop were abandoned"
+            );
+        }
     }
 
     fn app_ref(&self, key: &ProcessKey) -> uplink_proto::network::AppRef {
@@ -735,12 +785,9 @@ impl Pump {
         }));
     }
 
-    /// Takes a finished attribution run's results and upserts the new
+    /// Takes a finished attribution run's results and queues the new
     /// identities.
-    async fn apply_attribution(
-        &mut self,
-        joined: Result<AttributionOutcome, tokio::task::JoinError>,
-    ) {
+    fn apply_attribution(&mut self, joined: Result<AttributionOutcome, tokio::task::JoinError>) {
         let outcome = match joined {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -769,15 +816,14 @@ impl Pump {
             self.attempted.clear();
         }
         self.attempted.extend(outcome.attempted);
-        for identity in outcome.created {
-            self.persist_identity(identity).await;
-        }
+        self.pending_identities.extend(outcome.created);
+        self.push_pending_identities();
     }
 
     /// Waits for a running attribution and applies it.
     async fn settle_attribution(&mut self) {
         if let Some(handle) = self.attribution.take() {
-            self.apply_attribution(handle.await).await;
+            self.apply_attribution(handle.await);
         }
     }
 
@@ -799,15 +845,47 @@ impl Pump {
         }
     }
 
-    async fn persist_identity(&mut self, identity: AppIdentity) {
-        if let Err(err) = self.inner.store.upsert_identity(identity).await {
-            self.note_persist_error(err);
+    /// Hands every pending identity to the writer as one job. `false` while
+    /// the queue is full; they stay pending for the next attempt.
+    fn push_pending_identities(&mut self) -> bool {
+        if self.pending_identities.is_empty() {
+            return true;
+        }
+        let identities = std::mem::take(&mut self.pending_identities);
+        match self.persist.try_push(PersistJob::Batch {
+            identities,
+            rows: Vec::new(),
+        }) {
+            Ok(()) => true,
+            Err(job) => {
+                if let PersistJob::Batch { identities, .. } = job {
+                    self.pending_identities = identities;
+                }
+                false
+            }
         }
     }
 
-    fn note_persist_error(&mut self, err: PersistError) {
-        self.persist_errors += 1;
-        self.last_persist_error = Some(err.to_string());
+    /// Retries `job` until the queue takes it or `deadline` passes. Only the
+    /// final flush waits like this; the drain path never does.
+    async fn push_until(
+        queue: &PersistQueue,
+        mut job: PersistJob,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        loop {
+            match queue.try_push(job) {
+                Ok(()) => return true,
+                Err(back) if tokio::time::Instant::now() < deadline => {
+                    job = back;
+                    tokio::time::sleep(PERSIST_RETRY).await;
+                }
+                Err(_) => {
+                    tracing::warn!("network store backlog at stop: final writes dropped");
+                    return false;
+                }
+            }
+        }
     }
 
     fn refresh_capabilities(&mut self) -> NetworkCapabilities {
@@ -815,7 +893,6 @@ impl Pump {
         let mut capabilities = read(&self.inner.state).capabilities.clone();
         let mut totals = LossTotals {
             flow_cap_dropped: self.aggregator.dropped_events(),
-            persist_errors: self.persist_errors,
             ..LossTotals::default()
         };
         if self.uses_etw {
@@ -839,8 +916,9 @@ impl Pump {
             totals.queue_dropped = counters.channel_dropped;
             capabilities.dns_names_available = self.inner.etw.dns_attached();
         }
-        let recent = self.recent_losses.observe(Instant::now(), totals);
-        notes.extend(recent.notes(self.last_persist_error.as_deref()));
+        let now = Instant::now();
+        notes.extend(self.recent_losses.observe(now, totals).notes());
+        notes.extend(self.persist_health.notes(now, &self.persist_report));
         let dropped = self.inner.alerts.take_interval_dropped();
         if dropped > 0 {
             notes.push(format!(
@@ -871,7 +949,7 @@ impl Pump {
                 match tokio::time::timeout(Self::FIRST_ATTRIBUTION_WAIT, job).await {
                     Ok(joined) => {
                         self.attribution = None;
-                        self.apply_attribution(joined).await;
+                        self.apply_attribution(joined);
                     }
                     Err(_) => return,
                 }
@@ -931,15 +1009,12 @@ impl Pump {
         }
     }
 
-    async fn flush_rollups(&mut self, all: bool) {
-        let now = unix_now_ms();
-        if all {
-            self.settle_attribution().await;
-            self.deferred.extend(self.aggregator.drain_all());
-        } else {
-            self.deferred.extend(self.aggregator.drain_completed(now));
-        }
+    /// Moves completed buckets to the held set and queues the ready ones.
+    fn flush_rollups(&mut self) {
+        self.deferred
+            .extend(self.aggregator.drain_completed(unix_now_ms()));
         if self.deferred.is_empty() {
+            self.push_pending_identities();
             return;
         }
         let keys: Vec<ProcessKey> = self
@@ -948,17 +1023,61 @@ impl Pump {
             .map(|bucket| bucket.key.process)
             .collect();
         self.request_attribution(keys);
-        if all {
-            self.settle_attribution().await;
-        }
-        self.write_deferred(all).await;
+        self.write_deferred();
     }
 
-    /// Persists the held-back buckets whose keys are attributed (all of them
-    /// on the final flush, unattributed keys as the unknown process). Pending
-    /// keys resolve or fall back to the unknown identity within the
-    /// attributor's retry window, which bounds how long buckets wait.
-    async fn write_deferred(&mut self, all: bool) {
+    /// Shutdown flush: settles attribution and queues every bucket, waiting
+    /// for queue room until `deadline`.
+    async fn flush_final(&mut self, deadline: tokio::time::Instant) {
+        self.settle_attribution().await;
+        self.deferred.extend(self.aggregator.drain_all());
+        if !self.deferred.is_empty() {
+            let keys: Vec<ProcessKey> = self
+                .deferred
+                .iter()
+                .map(|bucket| bucket.key.process)
+                .collect();
+            self.request_attribution(keys);
+            self.settle_attribution().await;
+        }
+        let identities = std::mem::take(&mut self.pending_identities);
+        if !identities.is_empty() {
+            let job = PersistJob::Batch {
+                identities,
+                rows: Vec::new(),
+            };
+            if !Self::push_until(&self.persist, job, deadline).await {
+                return;
+            }
+        }
+        if let Some((job, _)) = self.take_batch(true) {
+            Self::push_until(&self.persist, job, deadline).await;
+        }
+    }
+
+    /// Queues the held-back buckets whose keys are attributed. When the
+    /// queue is full they stay held (and the pending identities pending), so
+    /// the next tick retries them merged with newer buckets.
+    fn write_deferred(&mut self) {
+        // Identities queued earlier must commit before rows that reference them.
+        if !self.push_pending_identities() {
+            return;
+        }
+        let Some((job, buckets)) = self.take_batch(false) else {
+            return;
+        };
+        if self.persist.try_push(job).is_err() {
+            self.deferred.extend(buckets);
+        }
+    }
+
+    /// Takes the held-back buckets whose keys are attributed (all of them
+    /// when `all`, unattributed keys as the unknown process) out of the held
+    /// set and builds their store job; the buckets come back too so a
+    /// refused job can be held again. Pending keys resolve or fall back to
+    /// the unknown identity within the attributor's retry window, which
+    /// bounds how long buckets wait.
+    fn take_batch(&mut self, all: bool) -> Option<(PersistJob, Vec<FlowBucket>)> {
         let now = unix_now_ms();
         let held = std::mem::take(&mut self.deferred);
         let buckets = if all {
@@ -971,7 +1090,7 @@ impl Pump {
             ready
         };
         if buckets.is_empty() {
-            return;
+            return None;
         }
         let bytes = read(&self.inner.state).capabilities.byte_counts_available;
         type RowKey = (UnixMs, String, Transport, IpAddr, u16);
@@ -1023,11 +1142,358 @@ impl Pump {
                 Some(identity)
             })
             .collect();
-        for identity in identities {
-            self.persist_identity(identity).await;
+        Some((PersistJob::Batch { identities, rows }, buckets))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::Semaphore;
+    use uplink_proto::network::{
+        AppRef, Direction, FlowTable, FlowTableQuery, MapActivity, MapActivityQuery, MapSnapshot,
+        MapSnapshotQuery, TrafficHistory,
+    };
+    use uplink_proto::query::{EventQuery, HistoryQuery};
+
+    use super::*;
+    use crate::error::PersistError;
+    use crate::network::common::{FlowActivity, FlowKey};
+    use crate::network::windows::process::ProcessInfoProvider;
+    use crate::network::windows::services::ServiceMap;
+
+    /// Store that logs commits in order and can hold every write at a gate
+    /// or fail every write.
+    #[derive(Default)]
+    struct TestStore {
+        gate: Option<Arc<Semaphore>>,
+        fail: bool,
+        entered: AtomicUsize,
+        log: Mutex<Vec<String>>,
+        rows: Mutex<Vec<FlowRollup>>,
+    }
+
+    impl TestStore {
+        fn gated(gate: Arc<Semaphore>) -> Self {
+            Self {
+                gate: Some(gate),
+                ..Self::default()
+            }
         }
-        if let Err(err) = self.inner.store.record_rollups(rows).await {
-            self.note_persist_error(err);
+
+        async fn pass(&self) -> Result<(), PersistError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.gate {
+                drop(gate.acquire().await.expect("gate never closes"));
+            }
+            if self.fail {
+                return Err(PersistError("disk full".into()));
+            }
+            Ok(())
         }
+
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl FlowPersistence for TestStore {
+        async fn upsert_identity(&self, identity: AppIdentity) -> Result<(), PersistError> {
+            self.pass().await?;
+            self.log.lock().unwrap().push(format!("id:{}", identity.id));
+            Ok(())
+        }
+
+        async fn record_rollups(&self, rows: Vec<FlowRollup>) -> Result<(), PersistError> {
+            self.pass().await?;
+            let ids: Vec<&str> = rows
+                .iter()
+                .map(|row| row.app_identity_id.as_str())
+                .collect();
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("rows:{}", ids.join(",")));
+            self.rows.lock().unwrap().extend(rows);
+            Ok(())
+        }
+
+        async fn query_flows(
+            &self,
+            _: EventQuery,
+            _: Option<String>,
+        ) -> Result<Vec<FlowRollup>, PersistError> {
+            Ok(Vec::new())
+        }
+
+        async fn traffic_history(
+            &self,
+            _: Option<String>,
+            _: HistoryQuery,
+        ) -> Result<TrafficHistory, PersistError> {
+            Err(PersistError("unused".into()))
+        }
+
+        async fn list_apps(&self, _: EventQuery) -> Result<Vec<AppRef>, PersistError> {
+            Ok(Vec::new())
+        }
+
+        async fn map_snapshot(&self, _: MapSnapshotQuery) -> Result<MapSnapshot, PersistError> {
+            Err(PersistError("unused".into()))
+        }
+
+        async fn map_activity(&self, _: MapActivityQuery) -> Result<MapActivity, PersistError> {
+            Err(PersistError("unused".into()))
+        }
+
+        async fn flow_table(&self, _: FlowTableQuery) -> Result<FlowTable, PersistError> {
+            Err(PersistError("unused".into()))
+        }
+
+        async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Every pid is a distinct, readable executable.
+    struct FakeProcesses;
+
+    impl ProcessInfoProvider for FakeProcesses {
+        fn start_time_ticks(&self, _pid: u32) -> Option<u64> {
+            None
+        }
+
+        fn image_path(&self, pid: u32) -> Option<String> {
+            Some(format!(r"C:\apps\app{pid}.exe"))
+        }
+    }
+
+    /// A pump running without ETW or a flow source; the test feeds `flows`.
+    struct Harness {
+        inner: Arc<Inner>,
+        flows: mpsc::Sender<FlowEvent>,
+        stop: watch::Sender<bool>,
+        pump: JoinHandle<()>,
+    }
+
+    impl Harness {
+        fn start(store: Arc<TestStore>, flow_capacity: usize, queue_capacity: usize) -> Self {
+            let ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
+            let monitor = WindowsNetworkMonitor::new(
+                &ctx,
+                Arc::clone(&store) as Arc<dyn FlowPersistence>,
+                MonitorOptions {
+                    resolve_signers: false,
+                    ..MonitorOptions::default()
+                },
+            );
+            let inner = Arc::clone(&monitor.inner);
+            *write(&inner.settings) = normalize_settings(NetworkSettings {
+                live_interval_ms: MIN_LIVE_INTERVAL_MS,
+                rollup_interval_secs: 1,
+                ..NetworkSettings::default()
+            });
+            let capabilities =
+                TableFlowSource::new("test source", Duration::from_secs(1)).capabilities();
+            inner.set_capabilities(capabilities, None);
+            let (flow_tx, flow_rx) = mpsc::channel(flow_capacity);
+            let (dns_tx, dns_rx) = mpsc::channel(4);
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let attributor = AppAttributor::new(
+                Box::new(FakeProcesses),
+                Box::new(|| Ok(ServiceMap::default())),
+                None,
+            );
+            let pump = Pump::new(
+                Arc::clone(&inner),
+                attributor,
+                Vec::new(),
+                Vec::new(),
+                false,
+                PersistQueue::spawn(store, queue_capacity),
+                (flow_tx.clone(), dns_tx),
+            );
+            Self {
+                inner,
+                flows: flow_tx,
+                stop: stop_tx,
+                pump: tokio::spawn(pump.run(flow_rx, dns_rx, stop_rx)),
+            }
+        }
+
+        /// Sends `event`, retrying while the channel is full; panics once
+        /// `deadline` passes, which means the pump stopped draining.
+        async fn send(&self, event: FlowEvent, deadline: Instant) {
+            let mut event = event;
+            loop {
+                match self.flows.try_send(event) {
+                    Ok(()) => return,
+                    Err(mpsc::error::TrySendError::Full(back)) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "the pump stopped draining its flow channel"
+                        );
+                        event = back;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => panic!("pump gone"),
+                }
+            }
+        }
+
+        fn note(&self) -> String {
+            read(&self.inner.state).note.clone().unwrap_or_default()
+        }
+
+        fn live_ts(&self) -> UnixMs {
+            read(&self.inner.state).live.ts_unix_ms
+        }
+
+        async fn stop(self) {
+            self.stop.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(20), self.pump)
+                .await
+                .expect("pump stops")
+                .unwrap();
+        }
+    }
+
+    /// One connection by `pid`, in a bucket that is already complete so the
+    /// next rollup tick writes it.
+    fn connection(pid: u32) -> FlowEvent {
+        FlowEvent {
+            key: FlowKey {
+                process: ProcessKey {
+                    pid,
+                    start_time_ticks: 0,
+                },
+                transport: Transport::Tcp,
+                direction: Direction::Outbound,
+                remote_ip: IpAddr::from([10, 0, 0, 1]),
+                remote_port: 443,
+            },
+            activity: FlowActivity::Connected,
+            ts_unix_ms: unix_now_ms() - 120_000,
+        }
+    }
+
+    async fn wait_until(mut done: impl FnMut() -> bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !done() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    /// The store writes run off the drain path: while every store call is
+    /// blocked the pump keeps taking events and publishing views, the queue
+    /// backs up into held data, and everything lands in order once the
+    /// store moves again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blocked_store_does_not_stop_the_pump_draining() {
+        const FLOW_CAPACITY: usize = 64;
+        const APPS: u32 = 8;
+        let gate = Arc::new(Semaphore::new(0));
+        let store = Arc::new(TestStore::gated(Arc::clone(&gate)));
+        let harness = Harness::start(Arc::clone(&store), FLOW_CAPACITY, 2);
+        let deadline = Instant::now() + Duration::from_secs(15);
+
+        // The first attribution run creates an identity whose write blocks.
+        harness.send(connection(1_000), deadline).await;
+        let mut sent = 1u64;
+        assert!(
+            wait_until(
+                || store.entered.load(Ordering::SeqCst) > 0,
+                Duration::from_secs(10)
+            )
+            .await,
+            "an identity write reaches the store"
+        );
+
+        // Far more than the flow channel holds: a pump waiting on the store
+        // would leave the channel full and `send` would time out.
+        for i in 0..FLOW_CAPACITY * 32 {
+            harness
+                .send(connection(1_000 + i as u32 % APPS), deadline)
+                .await;
+            sent += 1;
+        }
+        let blocked_at = harness.live_ts();
+        let mut backlog = false;
+        while !backlog && Instant::now() < deadline {
+            harness
+                .send(connection(1_000 + sent as u32 % APPS), deadline)
+                .await;
+            sent += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            backlog = harness.note().contains("persistence backlog: ");
+        }
+        assert!(backlog, "deferrals surface as a note: {:?}", harness.note());
+        assert!(harness
+            .note()
+            .contains("writes deferred in the last 10 min"));
+        assert!(
+            harness.live_ts() > blocked_at,
+            "live view kept advancing while the store was blocked"
+        );
+        assert!(store.log().is_empty(), "nothing commits while gated");
+
+        gate.add_permits(1);
+        harness.stop().await;
+
+        let log = store.log();
+        let rows = store.rows.lock().unwrap().clone();
+        let connections: u64 = rows.iter().map(|row| row.connection_count).sum();
+        assert_eq!(connections, sent, "every connection lands exactly once");
+        let mut committed = HashSet::new();
+        for entry in &log {
+            if let Some(id) = entry.strip_prefix("id:") {
+                committed.insert(id.to_string());
+            } else if let Some(ids) = entry.strip_prefix("rows:") {
+                for id in ids.split(',') {
+                    assert!(
+                        committed.contains(id),
+                        "rows for {id} before its identity: {log:?}"
+                    );
+                }
+            }
+        }
+        let apps: HashSet<&str> = rows
+            .iter()
+            .map(|row| row.app_identity_id.as_str())
+            .collect();
+        assert_eq!(apps.len(), APPS as usize);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_store_surfaces_the_persistence_note() {
+        let store = Arc::new(TestStore {
+            fail: true,
+            ..TestStore::default()
+        });
+        let harness = Harness::start(Arc::clone(&store), 64, 8);
+        harness
+            .send(connection(2_000), Instant::now() + Duration::from_secs(5))
+            .await;
+        let noted = wait_until(
+            || {
+                let note = harness.note();
+                note.contains("persistence errors in the last 10 min: ")
+                    && note.contains("(last: persistence error: disk full)")
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(noted, "note: {:?}", harness.note());
+        match harness.inner.health() {
+            CollectorHealth::Degraded { reason } => assert!(reason.contains("persistence errors")),
+            other => panic!("expected degraded health, got {other:?}"),
+        }
+        harness.stop().await;
     }
 }
