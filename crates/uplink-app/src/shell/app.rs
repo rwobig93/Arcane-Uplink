@@ -269,7 +269,7 @@ fn init_tracing() {
 }
 
 fn main_window_settings(ctx: &AppCtx, glass: &GlassState) -> window::Settings {
-    use uplink_host::widgets::desktop::{platform_desktop_layer, DesktopLayer};
+    use uplink_host::widgets::desktop::platform_desktop_layer;
 
     let placement = WindowPlacement::resolve(
         ctx.ui.main_window().as_ref(),
