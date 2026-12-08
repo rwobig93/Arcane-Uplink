@@ -126,9 +126,9 @@ fn dispatch(event: FeedEvent, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
             );
         }
     }
-    tasks.push(Task::done(crate::shell::Message::Feature(
+    tasks.push(Task::done(crate::shell::Message::Feature(Box::new(
         FeatureMessage::Events(events::Message::Feed(event)),
-    )));
+    ))));
     Task::batch(tasks)
 }
 

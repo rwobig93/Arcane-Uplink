@@ -203,41 +203,41 @@ impl Features {
         Subscription::batch([
             self.overview
                 .subscription(ctx)
-                .map(|m| Message::Feature(FeatureMessage::Overview(m))),
+                .map(|m| wrap(FeatureMessage::Overview(m))),
             self.resources
                 .subscription(ctx)
-                .map(|m| Message::Feature(FeatureMessage::Resources(m))),
+                .map(|m| wrap(FeatureMessage::Resources(m))),
             self.installs
                 .subscription(ctx)
-                .map(|m| Message::Feature(FeatureMessage::Installs(m))),
+                .map(|m| wrap(FeatureMessage::Installs(m))),
             self.network
                 .subscription(ctx)
-                .map(|m| Message::Feature(FeatureMessage::Network(m))),
+                .map(|m| wrap(FeatureMessage::Network(m))),
             self.reachability
                 .subscription(ctx)
-                .map(|m| Message::Feature(FeatureMessage::Reachability(m))),
+                .map(|m| wrap(FeatureMessage::Reachability(m))),
             self.alerts
                 .subscription(ctx)
-                .map(|m| Message::Feature(FeatureMessage::Alerts(m))),
+                .map(|m| wrap(FeatureMessage::Alerts(m))),
             self.events
                 .subscription(ctx)
-                .map(|m| Message::Feature(FeatureMessage::Events(m))),
+                .map(|m| wrap(FeatureMessage::Events(m))),
             self.settings
                 .subscription(ctx)
-                .map(|m| Message::Feature(FeatureMessage::Settings(m))),
+                .map(|m| wrap(FeatureMessage::Settings(m))),
             self.updates
                 .subscription(ctx)
-                .map(|m| Message::Feature(FeatureMessage::Updates(m))),
+                .map(|m| wrap(FeatureMessage::Updates(m))),
             self.about
                 .subscription(ctx)
-                .map(|m| Message::Feature(FeatureMessage::About(m))),
+                .map(|m| wrap(FeatureMessage::About(m))),
             self.widgets
                 .subscription(ctx)
-                .map(|m| Message::Feature(FeatureMessage::Widgets(m))),
+                .map(|m| wrap(FeatureMessage::Widgets(m))),
         ])
     }
 }
 
 fn wrap(message: FeatureMessage) -> Message {
-    Message::Feature(message)
+    Message::Feature(Box::new(message))
 }

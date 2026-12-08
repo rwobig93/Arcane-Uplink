@@ -66,7 +66,7 @@ pub enum Message {
     Navigate(Route),
     ShowMain,
     HideMain,
-    Feature(FeatureMessage),
+    Feature(Box<FeatureMessage>),
     Sidebar(sidebar::Message),
     Toast(ToastMessage),
     ToastTick(Instant),
@@ -549,7 +549,7 @@ impl App {
             }
             Message::ShowMain => self.show_main(),
             Message::HideMain => self.hide_main(),
-            Message::Feature(message) => self.features.update(message, &mut self.ctx),
+            Message::Feature(message) => self.features.update(*message, &mut self.ctx),
             Message::Sidebar(message) => {
                 self.sidebar.update(message, &mut self.ctx);
                 Task::none()
@@ -1146,7 +1146,7 @@ fn pillar_message(owner: &str, event: PillarEvent) -> Option<Message> {
         super::events_feed::OWNER => Some(Message::EventsFeed(
             super::events_feed::Message::Pillar(event),
         )),
-        _ => Features::pillar_message(owner, event).map(Message::Feature),
+        _ => Features::pillar_message(owner, event).map(|m| Message::Feature(Box::new(m))),
     }
 }
 
