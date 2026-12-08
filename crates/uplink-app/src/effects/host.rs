@@ -21,7 +21,7 @@ use super::scene::{AmbientScene, SceneParams, SceneRegistry, SCENE_TIME_WRAP};
 use super::tier::{FrameMeter, Quality, TierPolicy};
 use crate::config::{BackgroundSpeed, EffectsTier};
 use crate::platform::renderer::{Backend, RendererInfo};
-use crate::shell::ctx::AppCtx;
+use crate::shell::ctx::{AppCtx, WindowSize};
 use crate::theme::spec::{Effects, SceneId, ThemeSpec};
 use crate::theme::Palette;
 
@@ -53,6 +53,8 @@ pub struct EffectsInputs<'a> {
     /// The theme palette is mid cross-fade.
     pub palette_fading: bool,
     pub now: Instant,
+    /// Where the host records the main window's size as it changes.
+    pub window_size: Option<&'a WindowSize>,
 }
 
 impl<'a> EffectsInputs<'a> {
@@ -65,6 +67,7 @@ impl<'a> EffectsInputs<'a> {
             visible: ctx.main_visible,
             palette_fading: ctx.theme.is_animating(ctx.clock.now()),
             now: ctx.clock.now(),
+            window_size: Some(&ctx.window_size),
         }
     }
 }
@@ -356,6 +359,7 @@ pub struct EffectsHost {
     /// Scene frames that arrived [`LATE_FRAME`] or more after the previous one
     /// while frames were scheduled throughout.
     late_frames: Cell<u64>,
+    window_size: Option<WindowSize>,
 }
 
 impl std::fmt::Debug for EffectsHost {
@@ -398,6 +402,7 @@ impl EffectsHost {
             window_signals: 0,
             pause: None,
             late_frames: Cell::new(0),
+            window_size: None,
         }
     }
 
@@ -416,6 +421,9 @@ impl EffectsHost {
 
     /// Applies theme, tier, reduced motion and visibility. Cheap when nothing changed.
     pub fn sync(&mut self, inputs: &EffectsInputs<'_>) {
+        if self.window_size.is_none() {
+            self.window_size = inputs.window_size.cloned();
+        }
         let setting = self.overrides.tier.unwrap_or(inputs.tier);
         if self.setting != Some(setting) {
             self.setting = Some(setting);
@@ -525,6 +533,9 @@ impl EffectsHost {
             EffectsMessage::Window(id, _) | EffectsMessage::Minimized(id, ..) if id != main => {}
             EffectsMessage::Window(_, WindowSignal::Resized(size)) => {
                 self.window_signals += 1;
+                if let Some(shared) = &self.window_size {
+                    shared.set(size);
+                }
                 self.set_minimized(size.width < 1.0 || size.height < 1.0);
             }
             EffectsMessage::Window(_, WindowSignal::Focused) => {
@@ -831,6 +842,7 @@ mod tests {
                 visible: self.visible,
                 palette_fading: self.palette_fading,
                 now: self.now,
+                window_size: None,
             };
             self.host.sync(&inputs);
         }
@@ -911,6 +923,25 @@ mod tests {
             .host
             .update(EffectsMessage::Window(main, WindowSignal::Focused), main);
         assert!(rig.host.tick_interval().is_some());
+    }
+
+    #[test]
+    fn main_window_resizes_update_the_shared_size_and_other_windows_do_not() {
+        let mut rig = Rig::new(DebugScene::ID, WGPU);
+        let shared = WindowSize::default();
+        rig.host.window_size = Some(shared.clone());
+        let main = window::Id::unique();
+        let widget = window::Id::unique();
+        let _ = rig.host.update(
+            EffectsMessage::Window(main, WindowSignal::Resized(Size::new(900.0, 640.0))),
+            main,
+        );
+        assert_eq!(shared.get(), Some(Size::new(900.0, 640.0)));
+        let _ = rig.host.update(
+            EffectsMessage::Window(widget, WindowSignal::Resized(Size::new(300.0, 100.0))),
+            main,
+        );
+        assert_eq!(shared.get(), Some(Size::new(900.0, 640.0)));
     }
 
     #[test]
@@ -1347,6 +1378,7 @@ mod tests {
                 visible: true,
                 palette_fading: false,
                 now: at,
+                window_size: None,
             });
             host.current.as_ref().unwrap().clock.at(ten)
         };
@@ -1392,6 +1424,7 @@ mod tests {
             visible: true,
             palette_fading: false,
             now: Instant::now(),
+            window_size: None,
         });
         assert_eq!(host.scene_id(), Some(&SceneId(DebugScene::ID.into())));
         assert_eq!(host.tick_interval(), Some(Quality::Low.interval()));

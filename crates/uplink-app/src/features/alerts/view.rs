@@ -74,10 +74,15 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     .width(Length::Fill)
     .height(Length::Fill)
     .into();
-    modals(state, p, page)
+    modals(state, p, page, ctx.window_size)
 }
 
-fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Element<'a, Message> {
+fn modals<'a>(
+    state: &'a State,
+    p: Palette,
+    page: Element<'a, Message>,
+    window_size: Option<iced::Size>,
+) -> Element<'a, Message> {
     let page = match state.detail_model(now_unix_ms()) {
         Some(model) => detail::view(page, &model, state.busy(), p),
         None => page,
@@ -110,6 +115,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
         .footer(editor.footer(p))
         .dismissible(!editor.is_saving())
         .size(ModalSize::Standard)
+        .window_size(window_size)
         .view(p);
     }
     if let Some(form) = &state.channel_form {
@@ -127,6 +133,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
         .footer(form.footer(p))
         .dismissible(!form.is_saving())
         .size(ModalSize::Standard)
+        .window_size(window_size)
         .view(p);
     }
     page

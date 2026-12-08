@@ -4,9 +4,11 @@
 //! cheap read-only borrow built for each `view` call. Features never touch windows or the
 //! config file directly: they queue effects here and the shell applies them after the update.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use iced::Size;
 use tokio::runtime::Handle;
 use uplink_host::ipc::HostHandle;
 use uplink_host::paths;
@@ -39,6 +41,36 @@ pub struct SidebarSlots {
     pub update_label: Option<String>,
 }
 
+/// The main window's size, shared with whatever observes window events. Degenerate sizes (a
+/// minimised window) are never stored.
+#[derive(Debug, Clone, Default)]
+pub struct WindowSize(Arc<(AtomicU32, AtomicU32)>);
+
+impl WindowSize {
+    pub fn new(size: Size) -> Self {
+        let shared = Self::default();
+        shared.set(size);
+        shared
+    }
+
+    /// Records `size`; sizes under one pixel are ignored.
+    pub fn set(&self, size: Size) {
+        if size.width >= 1.0 && size.height >= 1.0 {
+            self.0 .0.store(size.width.to_bits(), Ordering::Relaxed);
+            self.0 .1.store(size.height.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// The last known size, or `None` before the first one.
+    pub fn get(&self) -> Option<Size> {
+        let size = Size::new(
+            f32::from_bits(self.0 .0.load(Ordering::Relaxed)),
+            f32::from_bits(self.0 .1.load(Ordering::Relaxed)),
+        );
+        (size.width >= 1.0 && size.height >= 1.0).then_some(size)
+    }
+}
+
 pub struct AppCtx {
     pub host: Arc<HostHandle>,
     pub runtime: Handle,
@@ -67,6 +99,8 @@ pub struct AppCtx {
     pub widgets: WidgetsHandle,
     pub tray_settings: Option<Arc<TraySettingsStore>>,
     pub main_visible: bool,
+    /// Size of the main window, kept current by the effects host.
+    pub window_size: WindowSize,
     pub startup: StartupState,
     pub chrome: ChromeState,
     pub tray: tray::State,
@@ -97,6 +131,9 @@ impl AppCtx {
         let widgets = WidgetsHandle::new(paths::app_config_dir(), Arc::clone(&feed_hub));
         let tray_settings =
             paths::app_config_dir().map(|dir| Arc::new(TraySettingsStore::in_dir(&dir)));
+        let window_size = ui.main_window().map_or_else(WindowSize::default, |g| {
+            WindowSize::new(Size::new(g.width, g.height))
+        });
         Self {
             connection: host.connection_status(),
             host,
@@ -117,6 +154,7 @@ impl AppCtx {
             widgets,
             tray_settings,
             main_visible: false,
+            window_size,
             startup: StartupState::default(),
             chrome: ChromeState::default(),
             tray: tray::State::default(),
@@ -218,6 +256,8 @@ pub struct ViewCtx<'a> {
     pub degraded: DegradedMode,
     pub sidebar: &'a SidebarSlots,
     pub service_restarting: bool,
+    /// Main window size, when known.
+    pub window_size: Option<Size>,
 }
 
 impl<'a> ViewCtx<'a> {
@@ -232,6 +272,7 @@ impl<'a> ViewCtx<'a> {
             degraded: ctx.degraded(),
             sidebar: &ctx.sidebar,
             service_restarting: ctx.service_restart_since.is_some(),
+            window_size: ctx.window_size.get(),
         }
     }
 }
@@ -265,6 +306,16 @@ mod tests {
             Failure::Failed("io".into()),
             Failure::rejected("BadRequest", "Port must be 1024-65535."),
         ]
+    }
+
+    #[test]
+    fn window_size_is_unknown_until_set_and_ignores_minimised_sizes() {
+        let shared = WindowSize::default();
+        assert_eq!(shared.get(), None);
+        shared.set(Size::new(1000.0, 700.0));
+        assert_eq!(shared.get(), Some(Size::new(1000.0, 700.0)));
+        shared.set(Size::ZERO);
+        assert_eq!(shared.clone().get(), Some(Size::new(1000.0, 700.0)));
     }
 
     #[test]

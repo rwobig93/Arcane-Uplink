@@ -9,7 +9,7 @@ use iced::keyboard::key::Named;
 use iced::keyboard::Key;
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{column, container, mouse_area, opaque, row, scrollable, space, stack, text};
-use iced::{Alignment, Background, Border, Element, Length, Theme};
+use iced::{Alignment, Background, Border, Element, Length, Size, Theme};
 
 use crate::kit::focus_button::{focus_button, inert};
 use crate::kit::focus_reveal::MODAL_BODY;
@@ -84,10 +84,38 @@ fn panel_sizing(
     max_width: f32,
 ) -> (Length, f32, f32) {
     match (size, window_width) {
-        (Some(size), Some(w)) => (Length::Fixed(size.width_for(w)), size.bounds().1, 24.0),
+        (Some(size), Some(w)) => (
+            Length::Fixed(size.width_for(w)),
+            size.bounds().1,
+            SIZED_MARGIN,
+        ),
         (Some(size), None) => (Length::Fill, size.bounds().1, WINDOW_MARGIN),
-        (None, _) => (Length::Fill, max_width, 24.0),
+        (None, _) => (Length::Fill, max_width, SIZED_MARGIN),
     }
+}
+
+/// Panel padding on each side.
+const PANEL_PADDING: f32 = 22.0;
+/// Gap between the header, body and footer.
+const SECTION_SPACING: f32 = 14.0;
+/// Scrim margin around a panel whose window width is known (see [`panel_sizing`]).
+const SIZED_MARGIN: f32 = 24.0;
+/// Title row height: the 18 px title and the close button.
+const HEADER_HEIGHT: f32 = 32.0;
+/// Button row height of a footer.
+const FOOTER_HEIGHT: f32 = 40.0;
+/// A capped body never gets smaller than this, so it stays usable in very short windows.
+const MIN_BODY_HEIGHT: f32 = 120.0;
+
+/// Tallest a dialog body may be in a window `window_height` tall so the header and footer stay
+/// inside the window. Only the body scrolls beyond it.
+pub fn body_max_height(window_height: f32, has_header: bool, has_footer: bool) -> f32 {
+    let header = if has_header { HEADER_HEIGHT } else { 0.0 };
+    let footer = if has_footer { FOOTER_HEIGHT } else { 0.0 };
+    let gaps = f32::from(u8::from(has_header) + u8::from(has_footer));
+    let chrome =
+        2.0 * SIZED_MARGIN + 2.0 * PANEL_PADDING + header + footer + gaps * SECTION_SPACING;
+    (window_height - chrome).max(MIN_BODY_HEIGHT)
 }
 
 /// Panel height: an anchored dialog fills the space inside the scrim margin so its body can take
@@ -123,6 +151,7 @@ pub struct Modal<'a, M> {
     max_width: f32,
     size: Option<ModalSize>,
     window_width: Option<f32>,
+    window_height: Option<f32>,
 }
 
 impl<'a, M: Clone + 'a> Modal<'a, M> {
@@ -144,6 +173,7 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
             max_width: 440.0,
             size: None,
             window_width: None,
+            window_height: None,
         }
     }
 
@@ -196,6 +226,15 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
         self
     }
 
+    /// Window size, when known: resolves the [`Self::size`] preset exactly and, for a dialog that
+    /// is not [`Self::anchored`], caps the body (see [`body_max_height`]) so a tall body scrolls
+    /// instead of pushing the footer out of the window. `None` keeps the uncapped layout.
+    pub fn window_size(mut self, size: Option<Size>) -> Self {
+        self.window_width = size.map(|s| s.width);
+        self.window_height = size.map(|s| s.height);
+        self
+    }
+
     /// Message to dispatch when `source` asks to close, honouring [`Self::dismissible`].
     pub fn dismiss_message(&self, source: DismissSource) -> Option<M> {
         allows_dismiss(self.dismissible, source).then(|| self.on_close.clone())
@@ -203,7 +242,7 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
 
     pub fn view(self, p: Palette) -> Element<'a, M> {
         let scrim_close = self.dismiss_message(DismissSource::Scrim);
-        let mut dialog = column![].spacing(14);
+        let mut dialog = column![].spacing(SECTION_SPACING);
         if self.title.is_some() || self.dismissible {
             let mut header = row![].align_y(Alignment::Center);
             if let Some(title) = &self.title {
@@ -230,7 +269,14 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
                 dialog = dialog.push(divider(p)).push(footer);
             }
         } else {
-            dialog = dialog.push(self.body);
+            let has_header = self.title.is_some() || self.dismissible;
+            let body_cap = self
+                .window_height
+                .map(|h| body_max_height(h, has_header, self.footer.is_some()));
+            dialog = match body_cap {
+                Some(cap) => dialog.push(container(self.body).max_height(cap)),
+                None => dialog.push(self.body),
+            };
             if let Some(footer) = self.footer {
                 dialog = dialog.push(footer);
             }
@@ -239,7 +285,7 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
         let (panel_width, max_width, margin) =
             panel_sizing(self.size, self.window_width, self.max_width);
         let panel = container(dialog)
-            .padding(22)
+            .padding(PANEL_PADDING)
             .width(panel_width)
             .height(panel_height(self.anchored))
             .max_width(max_width)
@@ -353,6 +399,47 @@ mod tests {
                 .view(Palette::default());
             assert!(!dialog.as_widget().children().is_empty());
         }
+    }
+
+    #[test]
+    fn body_max_height_shrinks_with_the_window_and_keeps_a_floor() {
+        let tall = body_max_height(1000.0, true, true);
+        let short = body_max_height(600.0, true, true);
+        assert_eq!(tall - short, 400.0);
+        assert!(body_max_height(600.0, true, false) > short);
+        assert!(body_max_height(600.0, false, true) > short);
+        assert_eq!(body_max_height(100.0, true, true), MIN_BODY_HEIGHT);
+        assert_eq!(body_max_height(0.0, false, false), MIN_BODY_HEIGHT);
+        // 600 - 48 - 44 - 32 - 40 - 28
+        assert_eq!(short, 408.0);
+    }
+
+    #[test]
+    fn modal_builds_with_and_without_a_window_size() {
+        for size in [
+            None,
+            Some(Size::new(1000.0, 300.0)),
+            Some(Size::new(1000.0, 1200.0)),
+        ] {
+            let dialog = Modal::new(space(), body(Palette::default(), space()), Close)
+                .title("Edit")
+                .size(ModalSize::Standard)
+                .window_size(size)
+                .footer(space())
+                .view(Palette::default());
+            assert!(!dialog.as_widget().children().is_empty());
+        }
+    }
+
+    #[test]
+    fn window_size_sets_both_dimensions_and_none_clears_them() {
+        let m = modal(true).window_size(Some(Size::new(800.0, 500.0)));
+        assert_eq!(
+            (m.window_width, m.window_height),
+            (Some(800.0), Some(500.0))
+        );
+        let m = m.window_size(None);
+        assert_eq!((m.window_width, m.window_height), (None, None));
     }
 
     #[test]
