@@ -769,7 +769,7 @@ mod tests {
         let raw = ThemeStore::new(&f.dir).read_raw("glass-custom").unwrap();
         assert_eq!(
             raw["palette"]["accent"],
-            to_hex(f.ctx.theme.spec().palette.accent)
+            to_hex(f.state.editor.as_ref().unwrap().spec.palette.accent)
         );
         assert!(!f.state.editor.as_ref().unwrap().dirty());
     }
