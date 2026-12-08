@@ -81,6 +81,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
         .footer(editor.footer(p, Message::SaveTarget, Message::CloseEditor))
         .dismissible(!editor.is_saving())
         .size(ModalSize::Wide)
+        .anchored(true)
         .view(p);
     }
     if let Some(choice) = &state.pending_delete {

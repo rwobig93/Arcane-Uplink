@@ -90,11 +90,34 @@ fn panel_sizing(
     }
 }
 
+/// Panel height: an anchored dialog fills the space inside the scrim margin so its body can take
+/// the remainder between the fixed header and footer; otherwise it wraps its content.
+fn panel_height(anchored: bool) -> Length {
+    if anchored {
+        Length::Fill
+    } else {
+        Length::Shrink
+    }
+}
+
+fn divider<'a, M: 'a>(p: Palette) -> Element<'a, M> {
+    container(space())
+        .width(Length::Fill)
+        .height(1)
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(p.border)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
 pub struct Modal<'a, M> {
     base: Element<'a, M>,
     body: Element<'a, M>,
     title: Option<String>,
     footer: Option<Element<'a, M>>,
+    top_bar: Option<Element<'a, M>>,
+    anchored: bool,
     on_close: M,
     dismissible: bool,
     max_width: f32,
@@ -114,6 +137,8 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
             body: body.into(),
             title: None,
             footer: None,
+            top_bar: None,
+            anchored: false,
             on_close,
             dismissible: true,
             max_width: 440.0,
@@ -129,6 +154,21 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
 
     pub fn footer(mut self, footer: impl Into<Element<'a, M>>) -> Self {
         self.footer = Some(footer.into());
+        self
+    }
+
+    /// Bar kept directly under the title row, outside the scrolling body. Only shown when
+    /// [`Self::anchored`] is set.
+    pub fn top_bar(mut self, bar: impl Into<Element<'a, M>>) -> Self {
+        self.top_bar = Some(bar.into());
+        self
+    }
+
+    /// Fixes the title, [`Self::top_bar`] and footer in place and gives the body the remaining
+    /// height. The body should scroll (see [`body`]); a tall body then never pushes the footer
+    /// off screen. The dialog takes the full window height inside its margin.
+    pub fn anchored(mut self, anchored: bool) -> Self {
+        self.anchored = anchored;
         self
     }
 
@@ -181,9 +221,19 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
             }
             dialog = dialog.push(header);
         }
-        dialog = dialog.push(self.body);
-        if let Some(footer) = self.footer {
-            dialog = dialog.push(footer);
+        if self.anchored {
+            if let Some(bar) = self.top_bar {
+                dialog = dialog.push(bar).push(divider(p));
+            }
+            dialog = dialog.push(container(self.body).height(Length::Fill));
+            if let Some(footer) = self.footer {
+                dialog = dialog.push(divider(p)).push(footer);
+            }
+        } else {
+            dialog = dialog.push(self.body);
+            if let Some(footer) = self.footer {
+                dialog = dialog.push(footer);
+            }
         }
 
         let (panel_width, max_width, margin) =
@@ -191,6 +241,7 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
         let panel = container(dialog)
             .padding(22)
             .width(panel_width)
+            .height(panel_height(self.anchored))
             .max_width(max_width)
             .style(move |_: &Theme| container::Style {
                 text_color: Some(p.text),
@@ -282,6 +333,26 @@ mod tests {
         let (width, max, _) = panel_sizing(Some(ModalSize::Wide), None, 440.0);
         assert_eq!(width, Length::Fill);
         assert_eq!(max, 960.0);
+    }
+
+    #[test]
+    fn only_an_anchored_panel_fills_the_height() {
+        assert_eq!(panel_height(true), Length::Fill);
+        assert_eq!(panel_height(false), Length::Shrink);
+    }
+
+    #[test]
+    fn anchored_dialog_builds_with_top_bar_and_footer_at_both_window_sizes() {
+        for width in [600.0, 1600.0] {
+            let dialog = Modal::new(space(), body(Palette::default(), space()), Close)
+                .size(ModalSize::Wide)
+                .window_width(width)
+                .anchored(true)
+                .top_bar(space())
+                .footer(space())
+                .view(Palette::default());
+            assert!(!dialog.as_widget().children().is_empty());
+        }
     }
 
     #[test]
