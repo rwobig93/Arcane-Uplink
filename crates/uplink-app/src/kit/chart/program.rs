@@ -725,9 +725,15 @@ mod hover_tests {
             state.view(&clock, &Palette::default()).on_hover(|ms| ms);
         let mut pointer = Pointer::default();
 
-        assert_eq!(move_to(&chart, &mut pointer, x_at(&chart, 98)), Some(Some(100)));
+        assert_eq!(
+            move_to(&chart, &mut pointer, x_at(&chart, 98)),
+            Some(Some(100))
+        );
         assert_eq!(move_to(&chart, &mut pointer, x_at(&chart, 104)), None);
-        assert_eq!(move_to(&chart, &mut pointer, x_at(&chart, 296)), Some(Some(300)));
+        assert_eq!(
+            move_to(&chart, &mut pointer, x_at(&chart, 296)),
+            Some(Some(300))
+        );
     }
 
     #[test]

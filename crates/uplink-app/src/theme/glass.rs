@@ -1012,7 +1012,10 @@ mod tests {
             ] {
                 let s = mode.surface_palette(p, 0.6);
                 let control = s.control();
-                assert_eq!(control.a, CONTROL_SURFACE_ALPHA, "{id} {mode:?} control alpha");
+                assert_eq!(
+                    control.a, CONTROL_SURFACE_ALPHA,
+                    "{id} {mode:?} control alpha"
+                );
                 assert_eq!(CONTROL_SURFACE_ALPHA, 0.6);
                 assert_ne!(
                     (control.r, control.g, control.b),

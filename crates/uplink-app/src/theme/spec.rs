@@ -13,7 +13,15 @@ const MAX_EXTENDS_DEPTH: usize = 8;
 
 /// Ambient scene identifiers the effects layer can render. Custom themes may only pick from
 /// this list; anything else falls back to no scene.
-pub const KNOWN_SCENES: &[&str] = &["aurora", "bokeh", "code_rain", "grid", "bubbles", "runes", "embers"];
+pub const KNOWN_SCENES: &[&str] = &[
+    "aurora",
+    "bokeh",
+    "code_rain",
+    "grid",
+    "bubbles",
+    "runes",
+    "embers",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ThemeError {

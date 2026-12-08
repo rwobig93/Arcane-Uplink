@@ -970,7 +970,11 @@ mod tests {
         assert_eq!(clamp(u32::MAX).limit, MAP_SNAPSHOT_LIMIT);
         let within = clamp(50);
         assert_eq!(
-            (within.range, within.app_identity_id.as_deref(), within.limit),
+            (
+                within.range,
+                within.app_identity_id.as_deref(),
+                within.limit
+            ),
             (range, Some("a"), 50)
         );
     }

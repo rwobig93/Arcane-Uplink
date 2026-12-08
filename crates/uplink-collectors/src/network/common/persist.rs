@@ -5,8 +5,8 @@
 use async_trait::async_trait;
 use uplink_core::identity::AppIdentity;
 use uplink_proto::network::{
-    AppRef, FlowRollup, FlowTable, FlowTableQuery, MapActivity, MapActivityQuery, MapSnapshot, MapSnapshotQuery,
-    TrafficHistory,
+    AppRef, FlowRollup, FlowTable, FlowTableQuery, MapActivity, MapActivityQuery, MapSnapshot,
+    MapSnapshotQuery, TrafficHistory,
 };
 use uplink_proto::query::{EventQuery, HistoryQuery};
 

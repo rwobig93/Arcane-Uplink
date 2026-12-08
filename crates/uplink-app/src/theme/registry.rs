@@ -169,7 +169,14 @@ mod tests {
     fn every_builtin_resolves_and_differs_from_glass() {
         let reg = ThemeRegistry::builtin();
         let glass = reg.get("glass").palette;
-        for id in ["hacker", "tron", "bubblegum", "arcane", "haze", "dragonfire"] {
+        for id in [
+            "hacker",
+            "tron",
+            "bubblegum",
+            "arcane",
+            "haze",
+            "dragonfire",
+        ] {
             let theme = reg.get(id);
             assert_eq!(theme.id, id);
             assert_ne!(
