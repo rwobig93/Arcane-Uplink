@@ -97,6 +97,11 @@ fn frames_wanted(active: bool, main_shown: bool) -> bool {
 
 /// Frame subscription for main-window motion that exists only while `active` and the main
 /// window shows, so an idle or hidden app draws nothing.
+///
+/// The app shell owns the single frame stream: screens, toasts and shell chrome report whether
+/// they move and the shell ORs those into `active`. iced tells mapped subscriptions apart by
+/// their mapper, so each extra `frames(..).map(..)` would run as its own stream and redraw every
+/// window once more per frame.
 pub fn frames(active: bool) -> Subscription<Instant> {
     frames_for(
         frames_wanted(active, MAIN_SHOWN.load(Ordering::Relaxed)),
@@ -112,6 +117,39 @@ fn frames_for(active: bool, backend: Backend) -> Subscription<Instant> {
         None => window::frames(),
         Some(interval) => iced::time::every(interval),
     }
+}
+
+/// The identity of each recipe in `subscription`, as iced uses it to tell running streams apart.
+#[cfg(test)]
+pub(crate) fn recipe_ids<T: 'static>(subscription: Subscription<T>) -> Vec<u64> {
+    use iced::advanced::subscription::{into_recipes, Hasher};
+    use std::hash::Hasher as _;
+    into_recipes(subscription)
+        .iter()
+        .map(|recipe| {
+            let mut state = Hasher::default();
+            recipe.hash(&mut state);
+            state.finish()
+        })
+        .collect()
+}
+
+/// How many recipes in `subscription` are a frame stream mapped by `map`, on any renderer and
+/// whether or not the main window shows.
+#[cfg(test)]
+pub(crate) fn frame_stream_count<M, F>(subscription: Subscription<M>, map: F) -> usize
+where
+    M: 'static,
+    F: Fn(Instant) -> M + Clone + Send + 'static,
+{
+    let frame_ids: Vec<u64> = [Backend::TinySkia, Backend::Wgpu { low_power: false }]
+        .into_iter()
+        .flat_map(|backend| recipe_ids(frames_for(true, backend).map(map.clone())))
+        .collect();
+    recipe_ids(subscription)
+        .iter()
+        .filter(|id| frame_ids.contains(id))
+        .count()
 }
 
 #[cfg(test)]
@@ -141,26 +179,32 @@ mod tests {
         assert_eq!(capped, Duration::from_millis(33));
     }
 
-    fn recipe_id(subscription: Subscription<Instant>) -> Vec<u64> {
-        use iced::advanced::subscription::{into_recipes, Hasher};
-        use std::hash::Hasher as _;
-        into_recipes(subscription)
-            .iter()
-            .map(|recipe| {
-                let mut state = Hasher::default();
-                recipe.hash(&mut state);
-                state.finish()
-            })
-            .collect()
-    }
-
     #[test]
     fn concurrent_callers_resolve_to_one_frame_recipe() {
         for backend in [Backend::TinySkia, Backend::Wgpu { low_power: false }] {
-            let first = recipe_id(frames_for(true, backend));
-            let second = recipe_id(frames_for(true, backend));
+            let first = recipe_ids(frames_for(true, backend));
+            let second = recipe_ids(frames_for(true, backend));
             assert_eq!(first.len(), 1);
             assert_eq!(first, second);
         }
+    }
+
+    #[test]
+    fn frame_streams_are_counted_per_mapper() {
+        let first = |_: Instant| ();
+        let second = |_: Instant| ();
+        for backend in [Backend::TinySkia, Backend::Wgpu { low_power: false }] {
+            let ids = recipe_ids(Subscription::batch([
+                frames_for(true, backend).map(first),
+                frames_for(true, backend).map(second),
+            ]));
+            assert_ne!(ids[0], ids[1], "two mappers run two streams");
+            let one = Subscription::batch([
+                frames_for(true, backend).map(first),
+                iced::time::every(Duration::from_secs(1)).map(first),
+            ]);
+            assert_eq!(frame_stream_count(one, first), 1);
+        }
+        assert_eq!(frame_stream_count(Subscription::none(), first), 0);
     }
 }

@@ -10,7 +10,7 @@ mod footer;
 mod section;
 pub mod validation;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{Element, Subscription, Task};
@@ -20,7 +20,6 @@ use uplink_proto::updates::{Event, UpdateSettings, UpdateStatus};
 use self::client::{Failure, StreamMessage, UpdatesClient};
 pub use self::footer::FooterState;
 use crate::format::quiet_hours::{minutes_to_time_input, time_input_to_minutes};
-use crate::motion::frames;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 
@@ -52,7 +51,6 @@ pub enum Message {
     /// The agent connection came up (`true`) or went away.
     Connection(bool),
     Pillar(PillarEvent),
-    Frame(Instant),
     StatusLoaded(Result<Box<UpdateStatus>, Failure>),
     SettingsLoaded(Result<UpdateSettings, Failure>),
     CheckNow,
@@ -102,7 +100,6 @@ impl State {
                 self.on_pillar(&event);
                 Task::none()
             }
-            Message::Frame(_) => Task::none(),
             Message::StatusLoaded(result) => {
                 self.on_status(result);
                 Task::none()
@@ -200,12 +197,12 @@ impl State {
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
-        let sweeping =
-            matches!(self.footer_state(), FooterState::Downloading { .. }) && !ctx.clock.reduced();
-        Subscription::batch([
-            Subscription::run_with(connected, connection_changes),
-            frames(sweeping).map(Message::Frame),
-        ])
+        Subscription::run_with(connected, connection_changes)
+    }
+
+    /// Whether the sidebar footer's download sweep moves; the footer shows on every route.
+    pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
+        matches!(self.footer_state(), FooterState::Downloading { .. }) && !ctx.clock.reduced()
     }
 
     /// What the footer shows for the latest agent status.

@@ -16,7 +16,6 @@ use crate::features::Route;
 use crate::kit::last_updated::{now_ms, ticks, LastUpdated};
 use crate::kit::scroll::ScrollPage;
 use crate::kit::tabs::{TabItem, Tabs, TabsState};
-use crate::motion::frames;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::Palette;
 
@@ -69,7 +68,6 @@ pub struct State {
 pub enum Message {
     /// The live feed should run (`true`): connected, screen shown and window visible.
     Activity(bool),
-    Frame(Instant),
     Tick(Instant),
     Tab(usize),
     Live(live::Message),
@@ -101,7 +99,7 @@ impl State {
                 };
                 Task::batch([pressure, self.sync_visibility(ctx)])
             }
-            Message::Frame(_) | Message::Tick(_) => Task::none(),
+            Message::Tick(_) => Task::none(),
             Message::Tab(index) => {
                 let select = self.select(index, ctx);
                 Task::batch([select, self.sync_visibility(ctx)])
@@ -155,13 +153,8 @@ impl State {
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let active = Self::feed_wanted(ctx);
-        let animating = self.tabs.is_animating(&ctx.clock)
-            || self.live.is_animating(&ctx.clock)
-            || self.history.is_animating(&ctx.clock)
-            || self.processes.is_animating(&ctx.clock);
         Subscription::batch([
             Subscription::run_with(active, activity_changes).map(Message::Activity),
-            frames(animating).map(Message::Frame),
             if active {
                 ticks().map(Message::Tick)
             } else {
@@ -169,6 +162,14 @@ impl State {
             },
             self.processes.subscription().map(Message::Processes),
         ])
+    }
+
+    /// Whether the tab indicator or anything on the live, History or Processes tabs moves.
+    pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
+        self.tabs.is_animating(&ctx.clock)
+            || self.live.is_animating(&ctx.clock)
+            || self.history.is_animating(&ctx.clock)
+            || self.processes.is_animating(&ctx.clock)
     }
 
     /// The live feed only runs while somebody can see it and the agent can answer.

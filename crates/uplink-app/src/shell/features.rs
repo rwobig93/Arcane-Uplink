@@ -199,6 +199,27 @@ impl Features {
             .map(|m| wrap(FeatureMessage::Updates(m)))
     }
 
+    /// Whether any feature has motion on the main window. Each feature applies its own
+    /// visibility rule rather than the route alone: the updates sweep in the sidebar footer
+    /// shows on every route.
+    pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
+        self.overview.wants_frames(ctx)
+            || self.resources.wants_frames(ctx)
+            || self.installs.wants_frames(ctx)
+            || self.network.wants_frames(ctx)
+            || self.reachability.wants_frames(ctx)
+            || self.alerts.wants_frames(ctx)
+            || self.events.wants_frames(ctx)
+            || self.settings.wants_frames(ctx)
+            || self.updates.wants_frames(ctx)
+            || self.widgets.wants_frames(ctx)
+    }
+
+    /// Per-frame bookkeeping after a frame of the shell's stream.
+    pub fn on_frame(&mut self, ctx: &AppCtx) {
+        self.events.on_frame(ctx);
+    }
+
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         Subscription::batch([
             self.overview

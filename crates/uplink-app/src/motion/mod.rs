@@ -16,6 +16,8 @@ mod reduced;
 mod tokens;
 
 pub use animated::{Animated, AnimatedColor, AnimatedVec};
+#[cfg(test)]
+pub(crate) use clock::frame_stream_count;
 pub use clock::{
     frame_interval, frames, main_shown, set_main_shown, Animate, MotionClock, MotionPreference,
 };

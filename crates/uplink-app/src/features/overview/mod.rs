@@ -21,7 +21,7 @@ use self::client::{Failure, OverviewClient, StreamMessage};
 use self::tile::{Tile, Visual};
 use self::tiles::Feed;
 use crate::features::Route;
-use crate::motion::{frames, Animate};
+use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 
@@ -36,8 +36,9 @@ const SLOW_PULSE: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameDemand {
     None,
-    /// Low-rate timer that only keeps a loading skeleton pulsing.
+    /// Low-rate timer of its own that only keeps a loading skeleton pulsing.
     Slow,
+    /// The shell's frame stream.
     Full,
 }
 
@@ -108,7 +109,8 @@ pub enum Message {
         visible: bool,
     },
     Pillar(PillarEvent),
-    Frame(Instant),
+    /// Redraws the loading skeleton at [`SLOW_PULSE`].
+    Pulse(Instant),
     Resources(Result<Box<ResourceSnapshot>, Failure>),
     Network(Result<Box<LiveView>, Failure>),
     Targets(Result<Vec<TargetStatus>, Failure>),
@@ -141,7 +143,7 @@ impl State {
         match message {
             Message::Mode { connected, visible } => self.on_mode(connected, visible, ctx),
             Message::Pillar(event) => self.on_pillar(event, ctx),
-            Message::Frame(_) => Task::none(),
+            Message::Pulse(_) => Task::none(),
             Message::Resources(result) => {
                 absorb(&mut self.resources, result.map(|boxed| *boxed));
                 self.refresh_resource_tiles(ctx);
@@ -179,23 +181,31 @@ impl State {
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
         let visible = ctx.route == Route::Overview;
-        let demand = FrameDemand::decide(
-            visible,
-            ctx.clock.reduced(),
-            connected,
-            self.any_loading(),
-            ctx.clock
-                .any_active(self.tiles().map(|tile| tile as &dyn Animate)),
-        );
-        let frame_source = match demand {
-            FrameDemand::None => Subscription::none(),
-            FrameDemand::Slow => iced::time::every(SLOW_PULSE).map(Message::Frame),
-            FrameDemand::Full => frames(true).map(Message::Frame),
+        let pulse = if self.frame_demand(ctx) == FrameDemand::Slow {
+            iced::time::every(SLOW_PULSE).map(Message::Pulse)
+        } else {
+            Subscription::none()
         };
         Subscription::batch([
             Subscription::run_with((connected, visible), mode_changes),
-            frame_source,
+            pulse,
         ])
+    }
+
+    /// Whether a tile moves on screen; a loading skeleton alone pulses on its own timer.
+    pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
+        self.frame_demand(ctx) == FrameDemand::Full
+    }
+
+    fn frame_demand(&self, ctx: &AppCtx) -> FrameDemand {
+        FrameDemand::decide(
+            ctx.route == Route::Overview,
+            ctx.clock.reduced(),
+            matches!(ctx.connection, ConnectionStatus::Connected { .. }),
+            self.any_loading(),
+            ctx.clock
+                .any_active(self.tiles().map(|tile| tile as &dyn Animate)),
+        )
     }
 
     fn tiles(&self) -> impl Iterator<Item = &Tile> {

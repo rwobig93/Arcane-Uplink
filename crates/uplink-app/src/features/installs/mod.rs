@@ -8,8 +8,6 @@ mod reliability;
 mod timeline;
 mod view;
 
-use std::time::Instant;
-
 use iced::futures::{stream, Stream, StreamExt};
 use iced::keyboard;
 use iced::{Element, Subscription, Task};
@@ -33,7 +31,7 @@ use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::table::{Outcome, TableKey, TableMessage};
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
-use crate::motion::{frames, Animate};
+use crate::motion::Animate;
 use crate::platform::reveal::{Reveal, RevealError};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
@@ -111,7 +109,6 @@ pub enum Message {
     /// The agent connection came up (`true`) or went away.
     Connection(bool),
     Pillar(PillarEvent),
-    Frame(Instant),
     Tab(usize),
     CapabilitiesLoaded(Result<InstallsCapabilities, Failure>),
     InventoryLoaded {
@@ -201,7 +198,6 @@ impl State {
                 Task::none()
             }
             Message::Pillar(event) => self.on_pillar(event),
-            Message::Frame(_) => Task::none(),
             Message::Tab(index) => {
                 self.tabs.select(index, &ctx.clock);
                 if index == RELIABILITY_TAB && self.availability == Availability::Ready {
@@ -414,10 +410,6 @@ impl State {
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
-        let animating = self.tabs.is_animating(&ctx.clock)
-            || ctx
-                .clock
-                .any_active([self.timeline.chart() as &dyn Animate]);
         let keys = if self.availability == Availability::Ready
             && matches!(self.tabs.selected(), INVENTORY_TAB | RELIABILITY_TAB)
             && self.detail.is_none()
@@ -433,10 +425,17 @@ impl State {
         };
         Subscription::batch([
             Subscription::run_with(connected, connection_changes),
-            frames(animating).map(Message::Frame),
             keys,
             escape,
         ])
+    }
+
+    /// Whether the tab indicator or the timeline chart moves.
+    pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
+        self.tabs.is_animating(&ctx.clock)
+            || ctx
+                .clock
+                .any_active([self.timeline.chart() as &dyn Animate])
     }
 
     fn on_connected(&mut self, ctx: &mut AppCtx) -> Task<Message> {

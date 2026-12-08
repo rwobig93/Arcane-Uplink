@@ -19,8 +19,6 @@ mod startup;
 mod testing;
 pub mod validation;
 
-use std::time::Instant;
-
 use iced::futures::{stream, Stream, StreamExt};
 use iced::widget::{column, container, text};
 use iced::{Element, Length, Subscription, Task};
@@ -31,7 +29,6 @@ use self::form::{action, hint, panel, scroll_page, switch};
 use crate::features::{updates, Route};
 use crate::kit::modal;
 use crate::kit::tabs::{TabItem, Tabs, TabsState};
-use crate::motion::frames;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::ButtonKind;
 
@@ -92,7 +89,6 @@ pub enum Message {
     /// Settings was shown or the agent connection changed; reloads the visible tab.
     Entered,
     Tab(usize),
-    Frame(Instant),
     Appearance(appearance::Message),
     Updates(Box<updates::Message>),
     Data(data::Message),
@@ -138,7 +134,6 @@ impl State {
                     return self.enter_tab(ctx);
                 }
             }
-            Message::Frame(_) => {}
             Message::Appearance(appearance::Message::Hardware(m)) => {
                 return self
                     .hardware
@@ -260,10 +255,7 @@ impl State {
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let shown = ctx.route == Route::Settings;
         let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
-        let mut subscriptions = vec![
-            Subscription::run_with((connected, shown), entered),
-            frames(shown && self.tabs.is_animating(&ctx.clock)).map(Message::Frame),
-        ];
+        let mut subscriptions = vec![Subscription::run_with((connected, shown), entered)];
         if shown && self.tab == Tab::Appearance {
             subscriptions.push(self.appearance.subscription(ctx).map(Message::Appearance));
         }
@@ -271,6 +263,11 @@ impl State {
             subscriptions.push(iced::event::listen_with(restart_escape));
         }
         Subscription::batch(subscriptions)
+    }
+
+    /// Whether the shown tab indicator moves.
+    pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
+        ctx.route == Route::Settings && self.tabs.is_animating(&ctx.clock)
     }
 }
 

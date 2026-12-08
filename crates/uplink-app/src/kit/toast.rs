@@ -2,8 +2,9 @@
 //! sliding and fading in and out.
 //!
 //! The host is plain state. Render [`ToastHost::view`] as the last child of the root `stack`,
-//! route [`ToastMessage`] into [`ToastHost::update`], and feed every tick from
-//! [`ToastHost::subscription`] into [`ToastHost::tick`].
+//! route [`ToastMessage`] into [`ToastHost::update`], keep animation frames running while
+//! [`ToastHost::is_animating`], and call [`ToastHost::tick`] on every frame and every expiry from
+//! [`ToastHost::subscription`].
 
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Subsc
 
 use super::badge::Tone;
 use super::focus_button::focus_button;
-use crate::motion::{frames, Animate, Animated, Easing, MotionClock, MotionDuration};
+use crate::motion::{Animate, Animated, Easing, MotionClock, MotionDuration};
 use crate::theme::color::{lerp_color, with_alpha};
 use crate::theme::style::glow_shadow;
 use crate::theme::{ButtonKind, Palette};
@@ -274,13 +275,13 @@ impl ToastHost {
             .min()
     }
 
-    /// Frames only while sliding, plus a one-shot timer at the next expiry.
-    pub fn subscription(&self, clock: &MotionClock) -> Subscription<Instant> {
-        let expiry = match self.next_deadline() {
+    /// A one-shot timer at the next expiry. Frames while sliding come from the owner's frame
+    /// stream, driven by [`ToastHost::is_animating`].
+    pub fn subscription(&self) -> Subscription<Instant> {
+        match self.next_deadline() {
             Some(deadline) => Subscription::run_with(deadline, expiry_at),
             None => Subscription::none(),
-        };
-        Subscription::batch([frames(self.is_animating(clock)), expiry])
+        }
     }
 
     /// Visible toasts in one top-centre stack; the rest of the layer stays transparent to input.
@@ -629,21 +630,24 @@ mod tests {
     }
 
     #[test]
-    fn steady_toast_has_one_expiry_timer_and_no_frames() {
+    fn a_toast_has_one_expiry_timer_and_never_its_own_frames() {
         let t0 = Instant::now();
         let host = host_with(1, t0);
+        let sliding = clock(t0, 0, false);
+        assert!(host.is_animating(&sliding));
+        assert_eq!(host.subscription().units(), 1);
         let steady = clock(t0, 1_000, false);
-        assert_eq!(host.subscription(&steady).units(), 1);
+        assert!(!host.is_animating(&steady));
+        assert_eq!(host.subscription().units(), 1);
     }
 
     #[test]
     fn sticky_or_empty_host_has_no_subscription() {
         let t0 = Instant::now();
-        let steady = clock(t0, 1_000, false);
-        assert_eq!(ToastHost::new().subscription(&steady).units(), 0);
+        assert_eq!(ToastHost::new().subscription().units(), 0);
         let mut host = ToastHost::new();
         host.push(ToastOptions::info("x").duration(None), &clock(t0, 0, false));
-        assert_eq!(host.subscription(&steady).units(), 0);
+        assert_eq!(host.subscription().units(), 0);
     }
 
     #[test]

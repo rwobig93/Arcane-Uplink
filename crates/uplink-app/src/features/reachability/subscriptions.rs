@@ -1,5 +1,5 @@
-//! Subscriptions and live pillar events: activity tracking, the Runs and Events topics, and the
-//! frame clock.
+//! Subscriptions and live pillar events: activity tracking, the Runs and Events topics, and
+//! whether the screen needs animation frames.
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{keyboard, Subscription, Task};
@@ -11,7 +11,7 @@ use super::model::incident_events::live_incident_record;
 use super::{Loadable, Message, State, HISTORY_TAB, OWNER, PATH_TAB, STATUS_TAB};
 use crate::features::Route;
 use crate::kit::modal;
-use crate::motion::{frames, Animate, MotionClock};
+use crate::motion::{Animate, MotionClock};
 use crate::shell::ctx::AppCtx;
 use crate::shell::pillar::PillarEvent;
 
@@ -26,9 +26,13 @@ impl State {
         };
         Subscription::batch([
             Subscription::run_with((connected, visible), activity_changes),
-            frames(visible && self.needs_frames(&ctx.clock)).map(Message::Frame),
             escape,
         ])
+    }
+
+    /// Whether the shown screen moves.
+    pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
+        ctx.route == Route::Reachability && self.needs_frames(&ctx.clock)
     }
 
     pub(super) fn needs_frames(&self, clock: &MotionClock) -> bool {

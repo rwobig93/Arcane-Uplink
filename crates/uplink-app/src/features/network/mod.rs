@@ -47,7 +47,7 @@ use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::search_field::matches;
 use crate::kit::table::{TableKey, TableMessage};
 use crate::kit::tabs::{TabItem, TabsState};
-use crate::motion::{frames, Animate};
+use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 use uplink_core::time::now_unix_ms;
@@ -94,8 +94,6 @@ pub enum Message {
     Pillar(PillarEvent),
     /// The topics the screen should keep open changed.
     Active(Topics),
-    /// Animation frame while a chart or the tab indicator is moving.
-    Frame(Instant),
     /// Once a second while the screen is shown: keeps relative ages fresh. Off the screen, only
     /// while a wanted live topic has yet to open.
     Tick(Instant),
@@ -197,7 +195,6 @@ impl State {
         match message {
             Message::Pillar(event) => self.on_pillar(event, ctx),
             Message::Active(active) => self.set_active(active, ctx),
-            Message::Frame(_) => Task::none(),
             Message::Tick(_) => {
                 let load = self.ensure_subscribed(Self::topics(ctx), ctx);
                 self.sync_unit(ctx);
@@ -386,15 +383,10 @@ impl State {
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let topics = Self::topics(ctx);
         let shown = topics.activity;
-        let animating = self.tabs.is_animating(&ctx.clock)
-            || self.history.chart().is_animating(&ctx.clock)
-            || self.new_apps.chart().is_animating(&ctx.clock)
-            || (shown && self.tabs.selected() == MAP_TAB && self.map.is_animating(ctx));
         // Off the page the ticks only retry a live topic that failed to open.
         let retry = topics.live && self.live_sub.is_none();
         Subscription::batch([
             Subscription::run_with(topics, topic_changes).map(Message::Active),
-            frames(animating).map(Message::Frame),
             if shown || retry {
                 ticks().map(Message::Tick)
             } else {
@@ -407,6 +399,15 @@ impl State {
             },
             self.map.subscription(ctx).map(Message::Map),
         ])
+    }
+
+    /// Whether the tab indicator, a chart or, while the map tab shows, its timeline moves.
+    pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
+        let shown = Self::topics(ctx).activity;
+        self.tabs.is_animating(&ctx.clock)
+            || self.history.chart().is_animating(&ctx.clock)
+            || self.new_apps.chart().is_animating(&ctx.clock)
+            || (shown && self.tabs.selected() == MAP_TAB && self.map.is_animating(ctx))
     }
 
     fn topics(ctx: &AppCtx) -> Topics {

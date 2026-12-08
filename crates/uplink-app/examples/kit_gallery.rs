@@ -245,7 +245,7 @@ impl Gallery {
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             frames(self.animating()).map(Message::Frame),
-            self.toasts.subscription(&self.clock).map(Message::Frame),
+            self.toasts.subscription().map(Message::Frame),
             iced::event::listen_with(key_pressed),
         ])
     }

@@ -466,14 +466,23 @@ impl App {
         }
     }
 
+    /// Whether anything on the main window moves: the theme, the sidebar, a toast or a feature.
+    fn wants_frames(&self) -> bool {
+        let ctx = &self.ctx;
+        ctx.theme.is_animating(ctx.clock.now())
+            || self.sidebar.is_animating(&ctx.clock)
+            || ctx.toasts.is_animating(&ctx.clock)
+            || self.features.wants_frames(ctx)
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let ctx = &self.ctx;
-        let animating =
-            ctx.theme.is_animating(ctx.clock.now()) || self.sidebar.is_animating(&ctx.clock);
         Subscription::batch([
-            frames(animating).map(Message::Frame),
+            // The only frame stream: iced keys a mapped subscription by its mapper, so per-source
+            // streams would each run and redraw every window on every frame.
+            frames(self.wants_frames()).map(Message::Frame),
             crate::platform::frame_probe::subscription(),
-            ctx.toasts.subscription(&ctx.clock).map(Message::ToastTick),
+            ctx.toasts.subscription().map(Message::ToastTick),
             self.host_events.subscription().map(Message::Host),
             self.themes.subscription().map(Message::ThemeReload),
             window::close_requests().map(Message::CloseRequested),
@@ -579,7 +588,11 @@ impl App {
                 self.on_compositing_changed(compositing);
                 Task::none()
             }
-            Message::ToastTick(_) | Message::Frame(_) => Task::none(),
+            Message::ToastTick(_) => Task::none(),
+            Message::Frame(_) => {
+                self.features.on_frame(&self.ctx);
+                Task::none()
+            }
             Message::ThemeReload(_) => {
                 self.reload_themes();
                 Task::none()
@@ -596,7 +609,9 @@ impl App {
                 .map(Message::WidgetWindow),
             Message::Tray(message) => tray::update(message, &mut self.ctx),
             Message::Notifications(message) => notifications::update(message, &mut self.ctx),
-            Message::EventsFeed(message) => super::events_feed::update(message, &mut self.ctx),
+            Message::EventsFeed(message) => {
+                super::events_feed::update(message, &mut self.ctx, &mut self.features)
+            }
             Message::SingleInstance(message) => single_instance::update(message, &mut self.ctx),
             Message::UiTask(task) => {
                 task.run();
@@ -1208,6 +1223,50 @@ mod tests {
             host_events: bridge.slot,
         });
         app
+    }
+
+    #[test]
+    fn one_frame_stream_serves_every_animating_source() {
+        use crate::features::settings;
+        use crate::kit::toast::ToastOptions;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = app(&runtime);
+        let _guard = runtime.enter();
+        let settled = app.ctx.clock.now() + Duration::from_secs(60);
+        app.ctx.clock = crate::motion::MotionClock::new(settled, false);
+        let frame_streams =
+            |app: &App| crate::motion::frame_stream_count(app.subscription(), Message::Frame);
+        assert!(!app.wants_frames(), "an idle app wants no frames");
+        assert_eq!(frame_streams(&app), 0);
+
+        app.navigate(Route::Settings);
+        let _ = app.features.update(
+            FeatureMessage::Settings(settings::Message::Tab(1)),
+            &mut app.ctx,
+        );
+        app.ctx
+            .toasts
+            .push(ToastOptions::info("moving"), &app.ctx.clock);
+        assert!(app.sidebar.is_animating(&app.ctx.clock));
+        assert!(app.ctx.toasts.is_animating(&app.ctx.clock));
+        assert!(app.features.wants_frames(&app.ctx));
+        assert!(app.wants_frames());
+        // The hidden-window gate is process-wide state other tests flip, so only a window that
+        // showed throughout is held to exactly one stream.
+        let shown_before = crate::motion::main_shown();
+        let streams = frame_streams(&app);
+        if shown_before && crate::motion::main_shown() {
+            assert_eq!(streams, 1);
+        } else {
+            assert!(streams <= 1);
+        }
+
+        app.ctx
+            .clock
+            .tick(app.ctx.clock.now() + Duration::from_secs(60));
+        assert!(!app.wants_frames(), "settled sources stop the stream");
+        assert_eq!(frame_streams(&app), 0);
     }
 
     #[test]

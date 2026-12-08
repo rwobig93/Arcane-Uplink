@@ -32,7 +32,6 @@ use crate::widgets::lib::tiles::{build_tiles, ChartScale};
 /// How often the page looks for changes made elsewhere (a window closed by its own button,
 /// the tray's hide toggle) and for new feed frames.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 /// One edit of a widget's tile selection.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,7 +48,6 @@ pub enum TileEdit {
 #[derive(Debug, Clone)]
 pub enum Message {
     Poll,
-    Frame,
     PickKind(WidgetKind),
     PickMode(WidgetMode),
     Add,
@@ -150,7 +148,6 @@ impl State {
                     self.refresh(ctx);
                 }
             }
-            Message::Frame => {}
             Message::PickKind(kind) => self.add_kind = kind,
             Message::PickMode(mode) => {
                 if model::ModeChoices(&self.overview.modes).is_available(mode) {
@@ -289,22 +286,22 @@ impl State {
         view::page(self, ctx)
     }
 
+    /// Whether a tile preview on the shown page moves.
+    pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
+        ctx.route == Route::Widgets
+            && ctx.clock.any_active(
+                self.previews
+                    .values()
+                    .flatten()
+                    .flatten()
+                    .map(|preview| preview as &dyn Animate),
+            )
+    }
+
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
-        let animating = ctx.clock.any_active(
-            self.previews
-                .values()
-                .flatten()
-                .flatten()
-                .map(|preview| preview as &dyn Animate),
-        );
         Subscription::batch([
             if ctx.route == Route::Widgets {
                 iced::time::every(POLL_INTERVAL).map(|_| Message::Poll)
-            } else {
-                Subscription::none()
-            },
-            if animating {
-                iced::time::every(FRAME_INTERVAL).map(|_| Message::Frame)
             } else {
                 Subscription::none()
             },

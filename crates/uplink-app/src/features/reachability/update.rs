@@ -31,7 +31,6 @@ impl State {
         match message {
             Message::Activity { connected, visible } => self.on_activity(connected, visible, ctx),
             Message::Pillar(event) => self.on_pillar(event, ctx),
-            Message::Frame(_) => Task::none(),
             Message::Escape => {
                 if self.pending_delete.is_some() && !self.deleting {
                     self.pending_delete = None;

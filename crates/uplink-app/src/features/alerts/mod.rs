@@ -16,8 +16,6 @@ pub mod rule_validation;
 mod selection;
 mod view;
 
-use std::time::Instant;
-
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{keyboard, Element, Subscription, Task};
 use uplink_proto::alerts::{
@@ -42,7 +40,6 @@ use crate::kit::snooze_dialog::{SnoozeDraft, SnoozeMessage, SnoozeOption};
 use crate::kit::spinner::Spinner;
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
-use crate::motion::frames;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 use uplink_core::time::now_unix_ms;
@@ -161,7 +158,6 @@ pub enum Message {
     /// The agent connection came up (`true`) or went away.
     Connection(bool),
     Pillar(PillarEvent),
-    Frame(Instant),
     Escape,
     /// Enter pressed while an editor is open.
     Enter,
@@ -617,7 +613,6 @@ impl State {
                 Task::none()
             }
             Message::Pillar(event) => self.on_pillar(event),
-            Message::Frame(_) => Task::none(),
             Message::Escape => {
                 self.close_editors();
                 Task::none()
@@ -975,8 +970,6 @@ impl State {
             ctx.connection,
             uplink_proto::client::ConnectionStatus::Connected { .. }
         );
-        let animating = self.tabs.is_animating(&ctx.clock)
-            || (self.busy() && Spinner::is_animating(&ctx.clock));
         let escape = if self.rule_editor.is_some()
             || self.channel_form.is_some()
             || self.snooze_dialog.is_some()
@@ -988,9 +981,13 @@ impl State {
         };
         Subscription::batch([
             Subscription::run_with(connected, connection_changes),
-            frames(animating).map(Message::Frame),
             escape,
         ])
+    }
+
+    /// Whether the tab indicator or a busy spinner moves.
+    pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
+        self.tabs.is_animating(&ctx.clock) || (self.busy() && Spinner::is_animating(&ctx.clock))
     }
 
     fn on_connected(&mut self, ctx: &mut AppCtx) -> Task<Message> {

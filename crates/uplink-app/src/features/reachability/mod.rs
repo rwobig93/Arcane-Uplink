@@ -22,7 +22,6 @@ mod view;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
-use std::time::Instant;
 
 use iced::Element;
 use uplink_proto::query::SeriesPoint;
@@ -201,7 +200,6 @@ pub enum Message {
         visible: bool,
     },
     Pillar(PillarEvent),
-    Frame(Instant),
     Escape,
     Tab(usize),
     Filter(String),

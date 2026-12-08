@@ -10,6 +10,7 @@ use uplink_proto::client::ConnectionStatus;
 use uplink_proto::events::Topic;
 
 use super::ctx::AppCtx;
+use super::features::Features;
 use super::pillar::PillarEvent;
 use crate::features::events::unread::{self, UnreadWatch};
 use crate::features::events::{EventsClient, StreamMessage};
@@ -86,10 +87,15 @@ pub fn subscription(ctx: &AppCtx) -> Subscription<Message> {
     Subscription::run_with(connected, connection_changes)
 }
 
-pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
+/// Applies `message`; feed events reach the Events feature in `features` directly.
+pub fn update(
+    message: Message,
+    ctx: &mut AppCtx,
+    features: &mut Features,
+) -> Task<crate::shell::Message> {
     match message {
         Message::Pillar(event) => match ctx.events_feed.classify(&event) {
-            Some(feed_event) => dispatch(feed_event, ctx),
+            Some(feed_event) => dispatch(feed_event, ctx, features),
             None => Task::none(),
         },
         Message::Connection(_) => {
@@ -105,7 +111,11 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
     }
 }
 
-fn dispatch(event: FeedEvent, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
+fn dispatch(
+    event: FeedEvent,
+    ctx: &mut AppCtx,
+    features: &mut Features,
+) -> Task<crate::shell::Message> {
     let mut tasks = Vec::new();
     match &event {
         FeedEvent::Stream(message) => {
@@ -126,9 +136,7 @@ fn dispatch(event: FeedEvent, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
             );
         }
     }
-    tasks.push(Task::done(crate::shell::Message::Feature(Box::new(
-        FeatureMessage::Events(events::Message::Feed(event)),
-    ))));
+    tasks.push(features.update(FeatureMessage::Events(events::Message::Feed(event)), ctx));
     Task::batch(tasks)
 }
 

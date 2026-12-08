@@ -10,7 +10,6 @@ pub mod unread;
 mod view;
 
 use std::collections::HashMap;
-use std::time::Instant;
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{keyboard, Element, Subscription, Task};
@@ -33,7 +32,7 @@ use crate::kit::modal;
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
-use crate::motion::{frames, Animate, Animated, Easing, MotionDuration};
+use crate::motion::{Animate, Animated, Easing, MotionDuration};
 use crate::platform::reveal::{Reveal, RevealError};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::events_feed::FeedEvent;
@@ -79,7 +78,6 @@ pub enum Message {
     Connection(bool),
     /// A message of the shell's shared events subscriptions.
     Feed(FeedEvent),
-    Frame(Instant),
     Tab(usize),
     Types(types::Message),
     ToggleGroup(KindGroup),
@@ -169,12 +167,6 @@ impl State {
                 Task::none()
             }
             Message::Feed(event) => self.on_feed(event, ctx),
-            Message::Frame(_) => {
-                let clock = ctx.clock;
-                self.highlights
-                    .retain(|_, highlight| highlight.is_animating(&clock));
-                Task::none()
-            }
             Message::Tab(index) => {
                 self.tabs.select(index, &ctx.clock);
                 if index == TYPES_TAB {
@@ -357,13 +349,6 @@ impl State {
             ctx.connection,
             uplink_proto::client::ConnectionStatus::Connected { .. }
         );
-        let animating = self.tabs.is_animating(&ctx.clock)
-            || ctx.clock.any_active(
-                self.highlights
-                    .values()
-                    .map(|highlight| highlight as &dyn Animate)
-                    .chain([self.timeline.chart() as &dyn Animate]),
-            );
         let escape = if self.detail.is_some() {
             iced::event::listen_with(escape_pressed)
         } else {
@@ -371,9 +356,26 @@ impl State {
         };
         Subscription::batch([
             Subscription::run_with(connected, connection_changes),
-            frames(animating).map(Message::Frame),
             escape,
         ])
+    }
+
+    /// Whether the tab indicator, a new-row highlight or the Timeline chart moves.
+    pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
+        self.tabs.is_animating(&ctx.clock)
+            || ctx.clock.any_active(
+                self.highlights
+                    .values()
+                    .map(|highlight| highlight as &dyn Animate)
+                    .chain([self.timeline.chart() as &dyn Animate]),
+            )
+    }
+
+    /// Drops new-row highlights that finished fading.
+    pub fn on_frame(&mut self, ctx: &AppCtx) {
+        let clock = ctx.clock;
+        self.highlights
+            .retain(|_, highlight| highlight.is_animating(&clock));
     }
 
     /// Loads the page; the shell keeps the live subscriptions across reconnects.
@@ -961,6 +963,27 @@ mod tests {
         );
         assert_eq!(state.log.len(), 2);
         assert_eq!(state.log.unread(), 2);
+    }
+
+    #[test]
+    fn a_shell_frame_prunes_highlights_once_they_finish() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        ctx.clock.set_reduced(false);
+        let _ = state.update(
+            feed(StreamMessage::Event(Event::Appended(record(
+                1,
+                Criticality::Event,
+                None,
+            )))),
+            &mut ctx,
+        );
+        state.on_frame(&ctx);
+        assert!(state.highlights.contains_key(&1), "still fading");
+        assert!(state.wants_frames(&ctx));
+        ctx.clock
+            .tick(ctx.clock.now() + std::time::Duration::from_secs(60));
+        state.on_frame(&ctx);
+        assert!(state.highlights.is_empty());
     }
 
     #[test]
