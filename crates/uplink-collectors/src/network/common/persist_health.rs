@@ -46,6 +46,7 @@ impl WindowedCounter {
 pub struct PersistTotals {
     pub persist_errors: u64,
     pub deferrals: u64,
+    pub dropped_rows: u64,
 }
 
 impl PersistTotals {
@@ -53,6 +54,7 @@ impl PersistTotals {
         Self {
             persist_errors: report.persist_errors(),
             deferrals: report.deferrals(),
+            dropped_rows: report.dropped_rows(),
         }
     }
 }
@@ -62,11 +64,12 @@ impl PersistTotals {
 pub struct PersistHealthCounts {
     pub persist_errors: u64,
     pub deferrals: u64,
+    pub dropped_rows: u64,
 }
 
 impl PersistHealthCounts {
     pub fn any(&self) -> bool {
-        self.persist_errors > 0 || self.deferrals > 0
+        self.persist_errors > 0 || self.deferrals > 0 || self.dropped_rows > 0
     }
 
     /// Health notes for the counters that grew within the window.
@@ -86,16 +89,24 @@ impl PersistHealthCounts {
                 self.deferrals
             ));
         }
+        if self.dropped_rows > 0 {
+            notes.push(format!(
+                "persistence backlog: {} rows dropped in the last {minutes} min",
+                self.dropped_rows
+            ));
+        }
         notes
     }
 }
 
-/// Tracks a persist queue's errors and deferrals over [`HEALTH_WINDOW`].
+/// Tracks a persist queue's errors, deferrals and dropped held rows over
+/// [`HEALTH_WINDOW`].
 #[derive(Debug)]
 pub struct PersistHealth {
     window: Duration,
     errors: WindowedCounter,
     deferrals: WindowedCounter,
+    dropped_rows: WindowedCounter,
     last_warn: Option<Instant>,
 }
 
@@ -110,6 +121,7 @@ impl PersistHealth {
             window,
             errors: WindowedCounter::new(now, baseline.persist_errors),
             deferrals: WindowedCounter::new(now, baseline.deferrals),
+            dropped_rows: WindowedCounter::new(now, baseline.dropped_rows),
             last_warn: None,
         }
     }
@@ -120,6 +132,9 @@ impl PersistHealth {
         let counts = PersistHealthCounts {
             persist_errors: self.errors.observe(now, totals.persist_errors, self.window),
             deferrals: self.deferrals.observe(now, totals.deferrals, self.window),
+            dropped_rows: self
+                .dropped_rows
+                .observe(now, totals.dropped_rows, self.window),
         };
         let due = self
             .last_warn
@@ -130,8 +145,10 @@ impl PersistHealth {
                 window_secs = self.window.as_secs(),
                 persist_errors = counts.persist_errors,
                 deferrals = counts.deferrals,
+                dropped_rows = counts.dropped_rows,
                 persist_errors_total = totals.persist_errors,
                 deferrals_total = totals.deferrals,
+                dropped_rows_total = totals.dropped_rows,
                 "network store writes failing or backlogged within the window"
             );
         }
@@ -153,19 +170,27 @@ mod tests {
         PersistTotals {
             persist_errors,
             deferrals,
+            dropped_rows: 0,
         }
     }
 
     #[test]
-    fn errors_and_deferrals_in_the_window_become_notes() {
+    fn errors_deferrals_and_dropped_rows_in_the_window_become_notes() {
         let start = Instant::now();
         let mut health = PersistHealth::new(start, PersistTotals::default());
-        let counts = health.observe(start + Duration::from_secs(5), totals(2, 7));
+        let counts = health.observe(
+            start + Duration::from_secs(5),
+            PersistTotals {
+                dropped_rows: 120,
+                ..totals(2, 7)
+            },
+        );
         assert_eq!(
             counts.notes(Some("disk full"), HEALTH_WINDOW),
             vec![
                 "persistence errors in the last 10 min: 2 (last: disk full)",
                 "persistence backlog: 7 writes deferred in the last 10 min",
+                "persistence backlog: 120 rows dropped in the last 10 min",
             ]
         );
     }
@@ -174,10 +199,12 @@ mod tests {
     fn notes_clear_once_the_window_passes_quietly() {
         let start = Instant::now();
         let mut health = PersistHealth::new(start, PersistTotals::default());
-        assert!(health
-            .observe(start + Duration::from_secs(1), totals(1, 3))
-            .any());
-        let later = health.observe(start + Duration::from_secs(700), totals(1, 3));
+        let busy = PersistTotals {
+            dropped_rows: 5,
+            ..totals(1, 3)
+        };
+        assert!(health.observe(start + Duration::from_secs(1), busy).any());
+        let later = health.observe(start + Duration::from_secs(700), busy);
         assert_eq!(later, PersistHealthCounts::default());
         assert!(later.notes(Some("x"), HEALTH_WINDOW).is_empty());
     }
@@ -191,7 +218,7 @@ mod tests {
             counts,
             PersistHealthCounts {
                 persist_errors: 1,
-                deferrals: 0
+                ..PersistHealthCounts::default()
             }
         );
     }

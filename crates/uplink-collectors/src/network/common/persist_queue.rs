@@ -13,6 +13,17 @@ use uplink_proto::network::FlowRollup;
 
 use super::persist::FlowPersistence;
 
+/// Store jobs queued ahead of the writer task. A job is a whole rollup batch
+/// or one batch of identities, so a full queue already means the store has
+/// stalled for many ticks; a pump then keeps the data held instead, where it
+/// stays in commit order, merges into the next batch rather than piling up
+/// copies, and still reaches the final flush.
+pub const PERSIST_QUEUE_CAPACITY: usize = 64;
+/// Bound on how long a stop waits for the final store writes.
+pub const PERSIST_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause between pushes of a final flush while the queue is full.
+const PERSIST_RETRY: Duration = Duration::from_millis(10);
+
 /// One unit of store work.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PersistJob {
@@ -30,6 +41,7 @@ pub enum PersistJob {
 pub struct PersistReport {
     persist_errors: AtomicU64,
     deferrals: AtomicU64,
+    dropped_rows: AtomicU64,
     last_error: Mutex<Option<String>>,
 }
 
@@ -42,6 +54,16 @@ impl PersistReport {
     /// Lifetime count of pushes handed back because the queue was full.
     pub fn deferrals(&self) -> u64 {
         self.deferrals.load(Ordering::Relaxed)
+    }
+
+    /// Lifetime count of held rollup rows dropped to keep a stalled store's
+    /// backlog bounded.
+    pub fn dropped_rows(&self) -> u64 {
+        self.dropped_rows.load(Ordering::Relaxed)
+    }
+
+    pub fn record_dropped_rows(&self, rows: u64) {
+        self.dropped_rows.fetch_add(rows, Ordering::Relaxed);
     }
 
     /// Text of the most recent store error.
@@ -100,6 +122,24 @@ impl PersistQueue {
             Err(_) => {
                 self.report.deferrals.fetch_add(1, Ordering::Relaxed);
                 Err(job)
+            }
+        }
+    }
+
+    /// Retries `job` until the queue takes it or `deadline` passes. Only a
+    /// final flush waits like this; a pump's drain path uses [`Self::try_push`].
+    pub async fn push_until(&self, mut job: PersistJob, deadline: tokio::time::Instant) -> bool {
+        loop {
+            match self.try_push(job) {
+                Ok(()) => return true,
+                Err(back) if tokio::time::Instant::now() < deadline => {
+                    job = back;
+                    tokio::time::sleep(PERSIST_RETRY).await;
+                }
+                Err(_) => {
+                    tracing::warn!("network store backlog at stop: final writes dropped");
+                    return false;
+                }
             }
         }
     }
@@ -317,6 +357,43 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         }
+        assert!(queue.close_and_drain(Duration::from_secs(5)).await);
+        assert_eq!(log(&store), ["id:a", "id:b", "id:c"]);
+    }
+
+    #[tokio::test]
+    async fn push_until_waits_for_room_then_gives_up_at_the_deadline() {
+        let gate = Arc::new(Semaphore::new(0));
+        let store = Arc::new(FakeStore {
+            gate: Some(Arc::clone(&gate)),
+            ..FakeStore::default()
+        });
+        let queue = PersistQueue::spawn(store.clone(), 1);
+        queue.try_push(PersistJob::Identity(identity("a"))).unwrap();
+        tokio::task::yield_now().await;
+        queue.try_push(PersistJob::Identity(identity("b"))).unwrap();
+
+        let soon = tokio::time::Instant::now() + Duration::from_millis(30);
+        assert!(
+            !queue
+                .push_until(PersistJob::Identity(identity("x")), soon)
+                .await
+        );
+
+        let releaser = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                gate.add_permits(3);
+            }
+        });
+        let later = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(
+            queue
+                .push_until(PersistJob::Identity(identity("c")), later)
+                .await
+        );
+        releaser.await.unwrap();
         assert!(queue.close_and_drain(Duration::from_secs(5)).await);
         assert_eq!(log(&store), ["id:a", "id:b", "id:c"]);
     }

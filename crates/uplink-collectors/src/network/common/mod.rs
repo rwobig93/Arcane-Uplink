@@ -1,7 +1,7 @@
 //! Cross-platform network contracts shared by `network::windows`
 //! (ETW / TCP-UDP tables) and `network::linux` (eBPF / sock_diag).
-//! Frozen for OS items: implement these traits in your OS module; do not
-//! edit files in `common/`.
+//! OS modules implement these traits; pump helpers shared by both OSes
+//! live here too.
 //!
 //! - [`flow::FlowAggregator`] - OS-agnostic per-flow counters with a live
 //!   (1s) window, an open-connection set with idle pruning (the live view is
@@ -11,6 +11,9 @@
 //! - [`source::FlowSource`] / [`source::DnsObserver`] - OS collection
 //!   backends feeding the aggregator and cache.
 //! - [`persist::FlowPersistence`] - identity, rollup and history storage.
+//! - [`persist_queue::PersistQueue`] - bounded single-writer store queue.
+//! - [`persist_backlog::HeldRowCap`] / [`persist_backlog::PendingIdentities`] -
+//!   data a pump holds while the queue is full, and its bound.
 //! - [`persist_health::PersistHealth`] - windowed store-write health notes.
 //!
 //! Wire types are defined once in `uplink_proto::network` and re-exported.
@@ -18,9 +21,12 @@
 pub mod dns;
 pub mod flow;
 pub mod persist;
+pub mod persist_backlog;
 pub mod persist_health;
 pub mod persist_queue;
 pub mod source;
+#[cfg(test)]
+pub mod test_store;
 
 pub use dns::{DnsCache, DnsObservation};
 pub use flow::{
@@ -28,10 +34,13 @@ pub use flow::{
     LiveFlow, OpenFlows,
 };
 pub use persist::FlowPersistence;
+pub use persist_backlog::{HeldRowCap, PendingIdentities, MAX_HELD_ROWS};
 pub use persist_health::{
     PersistHealth, PersistHealthCounts, PersistTotals, WindowedCounter, HEALTH_WINDOW,
 };
-pub use persist_queue::{PersistJob, PersistQueue, PersistReport};
+pub use persist_queue::{
+    PersistJob, PersistQueue, PersistReport, PERSIST_DRAIN_TIMEOUT, PERSIST_QUEUE_CAPACITY,
+};
 pub use source::{DnsObserver, FlowSource};
 pub use uplink_proto::network::{
     ActivityEvent, AppRef, CollectionMode, Direction, FlowRollup, FlowStat, HostSource, LiveView,

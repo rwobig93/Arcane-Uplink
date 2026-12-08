@@ -9,11 +9,13 @@ use async_trait::async_trait;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
+use uplink_core::identity::AppIdentity;
 use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::RemoteError;
 use uplink_proto::network::{
-    ActivityEvent, CollectionMode, Command, ConfigureCommand, Event, LiveView, NetworkCapabilities,
-    NetworkSettings, ReadCommand, Response, Topic, MIN_LIVE_INTERVAL_MS, PILLAR,
+    ActivityEvent, CollectionMode, Command, ConfigureCommand, Event, FlowRollup, LiveView,
+    NetworkCapabilities, NetworkSettings, ReadCommand, Response, Topic, MIN_LIVE_INTERVAL_MS,
+    PILLAR,
 };
 
 use super::dns::capture::RawDnsCapture;
@@ -26,7 +28,11 @@ use super::now_unix_ms;
 use super::probe::{DnsBackend, EnvProbe, FlowBackend, SourcePlan};
 use super::procfs::ProcFs;
 use super::sockets::SocketTableSource;
-use crate::network::common::{DnsObserver, FlowPersistence, FlowSource};
+use crate::network::common::{
+    DnsObserver, FlowPersistence, FlowSource, HeldRowCap, PendingIdentities, PersistHealth,
+    PersistJob, PersistQueue, PersistReport, PersistTotals, PERSIST_DRAIN_TIMEOUT,
+    PERSIST_QUEUE_CAPACITY,
+};
 use crate::network::enrich_worker::{EnrichedBatch, EnrichmentWorker};
 use crate::service::{settings_key, BackendContext, PillarBackend, PillarBuildContext};
 
@@ -188,6 +194,7 @@ impl Shared {
         failures: &[String],
         dns_ok: bool,
         dropped: u64,
+        persist_notes: &[String],
     ) -> NetworkCapabilities {
         let Some(flow) = flow else {
             return NetworkCapabilities::unavailable(
@@ -208,6 +215,7 @@ impl Shared {
         }
         reasons.extend(plan.warnings.iter().cloned());
         reasons.extend(caps.degraded_reason.take());
+        reasons.extend(persist_notes.iter().cloned());
         caps.degraded_reason = join_reasons(reasons);
         caps.dns_names_available = dns_ok;
         caps.events_lost = caps.events_lost.saturating_add(dropped);
@@ -402,7 +410,8 @@ impl Collector for LinuxNetworkCollector {
         let (dns_tx, dns_rx) = mpsc::channel(4_096);
         let dns_ok = dns.start(dns_tx).await.is_ok();
 
-        let capabilities = shared.compose_capabilities(&plan, flow.as_ref(), &failures, dns_ok, 0);
+        let capabilities =
+            shared.compose_capabilities(&plan, flow.as_ref(), &failures, dns_ok, 0, &[]);
         shared.publish_capabilities(capabilities.clone());
         let engine = NetworkEngine::new(settings, known, capabilities);
 
@@ -459,19 +468,99 @@ struct RunInputs {
     stop: watch::Receiver<bool>,
 }
 
-async fn persist(shared: &Shared, engine: &Mutex<NetworkEngine>, flush_all: bool) {
-    let (rows, identities) = match engine.lock() {
+/// Completed (or, with `flush_all`, every) rollup row and the identities
+/// active since the last call. The engine lock is released on return.
+fn drain_engine(
+    engine: &Mutex<NetworkEngine>,
+    flush_all: bool,
+) -> (Vec<FlowRollup>, Vec<AppIdentity>) {
+    match engine.lock() {
         Ok(mut e) => (
             e.drain_rollups(now_unix_ms(), flush_all),
             e.take_identities(uplink_core::time::now()),
         ),
-        Err(_) => return,
-    };
-    for identity in identities {
-        let _ = shared.store.upsert_identity(identity).await;
+        Err(_) => (Vec::new(), Vec::new()),
     }
-    if !rows.is_empty() {
-        let _ = shared.store.record_rollups(rows).await;
+}
+
+/// Hands rollups and identities to the store writer task without ever
+/// waiting on the store. Whatever the queue has no room for stays held and
+/// goes with the next tick, identities ahead of rows; past the held cap the
+/// oldest rows are dropped.
+struct Persister {
+    queue: PersistQueue,
+    report: Arc<PersistReport>,
+    health: PersistHealth,
+    pending_identities: PendingIdentities,
+    held: Vec<FlowRollup>,
+    cap: HeldRowCap,
+}
+
+impl Persister {
+    fn new(queue: PersistQueue, now: Instant) -> Self {
+        let report = queue.report();
+        Self {
+            health: PersistHealth::new(now, PersistTotals::read(&report)),
+            queue,
+            report,
+            pending_identities: PendingIdentities::default(),
+            held: Vec::new(),
+            cap: HeldRowCap::default(),
+        }
+    }
+
+    fn submit(&mut self, rows: Vec<FlowRollup>, identities: Vec<AppIdentity>) {
+        self.pending_identities.extend(identities);
+        self.held.extend(rows);
+        if let Some(job) = self.take_job() {
+            if let Err(job) = self.queue.try_push(job) {
+                self.put_back(job);
+            }
+        }
+        self.cap
+            .enforce(&mut self.held, |row| row.bucket_start_unix_ms, &self.report);
+    }
+
+    /// One batch with every pending identity ahead of every held row.
+    fn take_job(&mut self) -> Option<PersistJob> {
+        if self.pending_identities.is_empty() && self.held.is_empty() {
+            return None;
+        }
+        Some(PersistJob::Batch {
+            identities: self.pending_identities.take(),
+            rows: std::mem::take(&mut self.held),
+        })
+    }
+
+    fn put_back(&mut self, job: PersistJob) {
+        if let PersistJob::Batch { identities, rows } = job {
+            self.pending_identities.restore(identities);
+            let newer = std::mem::replace(&mut self.held, rows);
+            self.held.extend(newer);
+        }
+    }
+
+    /// Health notes for the store writes within the trailing window.
+    fn notes(&mut self, now: Instant) -> Vec<String> {
+        self.health.notes(now, &self.report)
+    }
+
+    /// Final flush: queues everything still held, waiting for room, then
+    /// waits for the writer, all within [`PERSIST_DRAIN_TIMEOUT`].
+    async fn finish(mut self, rows: Vec<FlowRollup>, identities: Vec<AppIdentity>) {
+        let deadline = tokio::time::Instant::now() + PERSIST_DRAIN_TIMEOUT;
+        self.pending_identities.extend(identities);
+        self.held.extend(rows);
+        if let Some(job) = self.take_job() {
+            self.queue.push_until(job, deadline).await;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !self.queue.close_and_drain(remaining).await {
+            tracing::warn!(
+                timeout_ms = PERSIST_DRAIN_TIMEOUT.as_millis() as u64,
+                "network store writes still queued at stop were abandoned"
+            );
+        }
     }
 }
 
@@ -506,6 +595,10 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
     let mut flow_open = true;
     let mut dns_open = true;
     let mut enrichment = EnrichmentWorker::spawn(Arc::clone(&shared.ctx.enricher));
+    let mut persister = Persister::new(
+        PersistQueue::spawn(Arc::clone(&shared.store), PERSIST_QUEUE_CAPACITY),
+        Instant::now(),
+    );
     loop {
         tokio::select! {
             _ = inputs.stop.changed() => break,
@@ -541,6 +634,7 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
             }
             _ = live.tick() => {
                 let started = Instant::now();
+                let persist_notes = persister.notes(started);
                 let tick = {
                     let Ok(mut e) = engine.lock() else { break };
                     let caps = shared.compose_capabilities(
@@ -549,6 +643,7 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
                         &inputs.failures,
                         inputs.dns_ok,
                         e.dropped_events(),
+                        &persist_notes,
                     );
                     e.set_capabilities(caps);
                     e.set_watch_thresholds(shared.ctx.throughput_watch.thresholds());
@@ -572,8 +667,226 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
                     tracing::warn!(elapsed_ms = elapsed.as_millis() as u64, "slow network live flush");
                 }
             }
-            _ = rollup.tick() => persist(&shared, &engine, false).await,
+            _ = rollup.tick() => {
+                let (rows, identities) = drain_engine(&engine, false);
+                persister.submit(rows, identities);
+            }
         }
     }
-    persist(&shared, &engine, true).await;
+    let (rows, identities) = drain_engine(&engine, true);
+    persister.finish(rows, identities).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::Semaphore;
+    use uplink_proto::network::{HostSource, RemoteEndpoint, Transport};
+
+    use super::*;
+    use crate::error::SourceError;
+    use crate::network::common::test_store::TestStore;
+    use crate::network::common::{FlowEvent, HEALTH_WINDOW};
+
+    /// A source with full visibility, so only persistence can degrade health.
+    struct FullSource;
+
+    #[async_trait]
+    impl FlowSource for FullSource {
+        fn name(&self) -> &str {
+            "network.test"
+        }
+
+        fn capabilities(&self) -> NetworkCapabilities {
+            NetworkCapabilities {
+                mode: CollectionMode::Full,
+                byte_counts_available: true,
+                all_processes_visible: true,
+                dns_names_available: true,
+                service_attribution_available: true,
+                degraded_reason: None,
+                ..NetworkCapabilities::unavailable("")
+            }
+        }
+
+        async fn start(&self, _: mpsc::Sender<FlowEvent>) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<(), SourceError> {
+            Ok(())
+        }
+    }
+
+    fn health_with(shared: &Shared, persist_notes: &[String]) -> CollectorHealth {
+        let plan = SourcePlan {
+            flow: Vec::new(),
+            dns: Vec::new(),
+            ebpf_blockers: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let source: Arc<dyn FlowSource> = Arc::new(FullSource);
+        health_from(&shared.compose_capabilities(&plan, Some(&source), &[], true, 0, persist_notes))
+    }
+
+    fn identity(id: &str) -> AppIdentity {
+        AppIdentity {
+            id: id.into(),
+            exe_path: format!("/usr/bin/{id}"),
+            file_hash: None,
+            signer: None,
+            windows_service: None,
+            systemd_unit: None,
+            cgroup_path: None,
+            first_seen: time::OffsetDateTime::UNIX_EPOCH,
+            last_seen: time::OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn row(app: &str, minute: i64) -> FlowRollup {
+        FlowRollup {
+            bucket_start_unix_ms: minute * 60_000,
+            app_identity_id: app.into(),
+            transport: Transport::Tcp,
+            remote: RemoteEndpoint::new([10, 0, 0, 1].into(), 443, None, HostSource::None),
+            bytes_sent: None,
+            bytes_recv: None,
+            connection_count: 1,
+        }
+    }
+
+    async fn wait_until(done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        true
+    }
+
+    /// A persister whose writer has taken a first job and hangs in the
+    /// store, with the queue's single slot filled by a second job.
+    async fn stalled(store: &Arc<TestStore>, start: Instant) -> Persister {
+        let mut persister = Persister::new(
+            PersistQueue::spawn(Arc::clone(store) as Arc<dyn FlowPersistence>, 1),
+            start,
+        );
+        persister.submit(vec![row("a", 0)], vec![identity("a")]);
+        assert!(wait_until(|| store.entered.load(Ordering::SeqCst) > 0).await);
+        persister.submit(vec![row("b", 1)], vec![identity("b")]);
+        assert!(persister.held.is_empty() && persister.pending_identities.is_empty());
+        persister
+    }
+
+    #[tokio::test]
+    async fn persist_errors_degrade_health_until_the_window_passes() {
+        let store = Arc::new(TestStore::failing());
+        let start = Instant::now();
+        let mut persister = Persister::new(
+            PersistQueue::spawn(Arc::clone(&store) as Arc<dyn FlowPersistence>, 4),
+            start,
+        );
+        let report = Arc::clone(&persister.report);
+        persister.submit(vec![row("a", 0)], vec![identity("a")]);
+        assert!(wait_until(|| report.persist_errors() == 2).await);
+
+        let notes = persister.notes(start + Duration::from_secs(1));
+        assert_eq!(
+            notes,
+            ["persistence errors in the last 10 min: 2 (last: persistence error: disk full)"]
+        );
+        let shared = Shared::new(
+            PillarBuildContext::in_memory(PrivilegeMode::Privileged),
+            Arc::clone(&store) as Arc<dyn FlowPersistence>,
+        );
+        match health_with(&shared, &notes) {
+            CollectorHealth::Degraded { reason } => {
+                assert!(reason.contains("persistence errors in the last 10 min: 2"))
+            }
+            other => panic!("expected degraded health, got {other:?}"),
+        }
+
+        let later = persister.notes(start + HEALTH_WINDOW + Duration::from_secs(60));
+        assert!(later.is_empty(), "{later:?}");
+        assert_eq!(health_with(&shared, &later), CollectorHealth::Healthy);
+        persister.finish(Vec::new(), Vec::new()).await;
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_holds_the_data_and_commits_it_in_order_later() {
+        let gate = Arc::new(Semaphore::new(0));
+        let store = Arc::new(TestStore::gated(Arc::clone(&gate)));
+        let start = Instant::now();
+        let mut persister = stalled(&store, start).await;
+
+        persister.submit(vec![row("a", 2)], vec![identity("a")]);
+        persister.submit(vec![row("c", 3)], vec![identity("c"), identity("a")]);
+        assert_eq!(persister.report.deferrals(), 2);
+        assert_eq!(persister.held.len(), 2);
+        assert_eq!(persister.pending_identities.len(), 2);
+        assert_eq!(
+            persister.notes(start + Duration::from_secs(1)),
+            ["persistence backlog: 2 writes deferred in the last 10 min"]
+        );
+        assert!(store.log().is_empty());
+
+        gate.add_permits(1);
+        persister.finish(vec![row("c", 4)], Vec::new()).await;
+        assert_eq!(
+            store.log(),
+            [
+                "id:a",
+                "rows:a",
+                "id:b",
+                "rows:b",
+                "id:a",
+                "id:c",
+                "rows:a,c,c"
+            ]
+        );
+        assert_eq!(store.rows().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_hanging_store_sheds_the_oldest_held_rows_past_the_cap() {
+        const CAP: usize = 4;
+        let gate = Arc::new(Semaphore::new(0));
+        let store = Arc::new(TestStore::gated(Arc::clone(&gate)));
+        let start = Instant::now();
+        let mut persister = stalled(&store, start).await;
+        persister.cap = HeldRowCap::new(CAP);
+
+        for minute in 2..12 {
+            persister.submit(vec![row("a", minute)], vec![identity("a")]);
+        }
+        assert_eq!(persister.report.dropped_rows(), 6);
+        let held: Vec<i64> = persister
+            .held
+            .iter()
+            .map(|row| row.bucket_start_unix_ms / 60_000)
+            .collect();
+        assert_eq!(held, [8, 9, 10, 11], "the newest rows stay held");
+        assert_eq!(
+            persister.pending_identities.len(),
+            1,
+            "the identity the held rows reference stays"
+        );
+        let notes = persister.notes(start + Duration::from_secs(1));
+        assert!(
+            notes.contains(&"persistence backlog: 6 rows dropped in the last 10 min".to_string()),
+            "{notes:?}"
+        );
+
+        gate.add_permits(1);
+        persister.finish(Vec::new(), Vec::new()).await;
+        let mut landed: Vec<i64> = store
+            .rows()
+            .iter()
+            .map(|row| row.bucket_start_unix_ms / 60_000)
+            .collect();
+        landed.sort_unstable();
+        assert_eq!(landed, [0, 1, 8, 9, 10, 11]);
+        assert_eq!(store.log().first().map(String::as_str), Some("id:a"));
+    }
 }

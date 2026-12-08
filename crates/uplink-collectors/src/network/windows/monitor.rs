@@ -25,8 +25,9 @@ use uplink_proto::query::UnixMs;
 
 use super::super::common::{
     DnsObservation, DnsObserver, FlowAggregator, FlowBucket, FlowCounters, FlowEvent,
-    FlowPersistence, FlowSource, OpenFlows, PersistHealth, PersistJob, PersistQueue, PersistReport,
-    PersistTotals,
+    FlowPersistence, FlowSource, HeldRowCap, OpenFlows, PendingIdentities, PersistHealth,
+    PersistJob, PersistQueue, PersistReport, PersistTotals, PERSIST_DRAIN_TIMEOUT,
+    PERSIST_QUEUE_CAPACITY,
 };
 use super::super::enrich_worker::{EnrichedBatch, EnrichmentWorker};
 use super::attribution::{unknown_app_ref, AppAttributor, Attribution};
@@ -48,17 +49,6 @@ pub const COLLECTOR_NAME: &str = "network.windows";
 const FLOW_CHANNEL_CAPACITY: usize = 262_144;
 const DNS_CHANNEL_CAPACITY: usize = 4_096;
 const EVENT_BURST: usize = 4_096;
-/// Store jobs queued ahead of the writer task. A job is a whole rollup batch
-/// or one attribution run's identities, so a full queue already means the
-/// store has stalled for many ticks; the pump then keeps the data as held
-/// buckets and pending identities instead, where it stays in commit order,
-/// merges into the next batch rather than piling up copies, and still reaches
-/// the final flush.
-const PERSIST_QUEUE_CAPACITY: usize = 64;
-/// Bound on how long a stop waits for the final store writes.
-const PERSIST_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
-/// Pause between pushes of the final flush while the queue is full.
-const PERSIST_RETRY: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone)]
 pub struct MonitorOptions {
@@ -566,8 +556,10 @@ struct Pump {
     /// `true` until this pump has published a view.
     first_flush: bool,
     /// Completed rollup buckets whose attribution has not resolved yet, held
-    /// back so their traffic lands on the resolved app.
+    /// back so their traffic lands on the resolved app, plus buckets the
+    /// queue had no room for. Bounded by `held_cap`.
     deferred: Vec<FlowBucket>,
+    held_cap: HeldRowCap,
     detector: ActivityDetector,
     static_notes: Vec<String>,
     /// Store writes run on the queue's writer task, never on the drain path.
@@ -576,7 +568,7 @@ struct Pump {
     persist_health: PersistHealth,
     /// Identities the queue had no room for; they are pushed ahead of any
     /// later batch so rows never commit before the identities they reference.
-    pending_identities: Vec<AppIdentity>,
+    pending_identities: PendingIdentities,
     /// Loss counters over a trailing window; only recent loss degrades health.
     recent_losses: RecentLosses,
     uses_etw: bool,
@@ -628,12 +620,13 @@ impl Pump {
             attempted: HashSet::new(),
             first_flush: true,
             deferred: Vec::new(),
+            held_cap: HeldRowCap::default(),
             detector: ActivityDetector::new(known),
             static_notes,
             persist_health: PersistHealth::new(now, PersistTotals::read(&persist_report)),
             persist,
             persist_report,
-            pending_identities: Vec::new(),
+            pending_identities: PendingIdentities::default(),
             recent_losses,
             uses_etw,
             _keepalive: keepalive,
@@ -851,7 +844,7 @@ impl Pump {
         if self.pending_identities.is_empty() {
             return true;
         }
-        let identities = std::mem::take(&mut self.pending_identities);
+        let identities = self.pending_identities.take();
         match self.persist.try_push(PersistJob::Batch {
             identities,
             rows: Vec::new(),
@@ -859,31 +852,9 @@ impl Pump {
             Ok(()) => true,
             Err(job) => {
                 if let PersistJob::Batch { identities, .. } = job {
-                    self.pending_identities = identities;
+                    self.pending_identities.restore(identities);
                 }
                 false
-            }
-        }
-    }
-
-    /// Retries `job` until the queue takes it or `deadline` passes. Only the
-    /// final flush waits like this; the drain path never does.
-    async fn push_until(
-        queue: &PersistQueue,
-        mut job: PersistJob,
-        deadline: tokio::time::Instant,
-    ) -> bool {
-        loop {
-            match queue.try_push(job) {
-                Ok(()) => return true,
-                Err(back) if tokio::time::Instant::now() < deadline => {
-                    job = back;
-                    tokio::time::sleep(PERSIST_RETRY).await;
-                }
-                Err(_) => {
-                    tracing::warn!("network store backlog at stop: final writes dropped");
-                    return false;
-                }
             }
         }
     }
@@ -1040,25 +1011,35 @@ impl Pump {
             self.request_attribution(keys);
             self.settle_attribution().await;
         }
-        let identities = std::mem::take(&mut self.pending_identities);
+        let identities = self.pending_identities.take();
         if !identities.is_empty() {
             let job = PersistJob::Batch {
                 identities,
                 rows: Vec::new(),
             };
-            if !Self::push_until(&self.persist, job, deadline).await {
+            if !self.persist.push_until(job, deadline).await {
                 return;
             }
         }
         if let Some((job, _)) = self.take_batch(true) {
-            Self::push_until(&self.persist, job, deadline).await;
+            self.persist.push_until(job, deadline).await;
         }
     }
 
     /// Queues the held-back buckets whose keys are attributed. When the
     /// queue is full they stay held (and the pending identities pending), so
-    /// the next tick retries them merged with newer buckets.
+    /// the next tick retries them merged with newer buckets; past the held
+    /// cap the oldest buckets are dropped.
     fn write_deferred(&mut self) {
+        self.push_deferred();
+        self.held_cap.enforce(
+            &mut self.deferred,
+            |bucket| bucket.bucket_start_unix_ms,
+            &self.persist_report,
+        );
+    }
+
+    fn push_deferred(&mut self) {
         // Identities queued earlier must commit before rows that reference them.
         if !self.push_pending_identities() {
             return;
@@ -1148,114 +1129,16 @@ impl Pump {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
 
     use tokio::sync::Semaphore;
-    use uplink_proto::network::{
-        AppRef, Direction, FlowTable, FlowTableQuery, MapActivity, MapActivityQuery, MapSnapshot,
-        MapSnapshotQuery, TrafficHistory,
-    };
-    use uplink_proto::query::{EventQuery, HistoryQuery};
+    use uplink_proto::network::Direction;
 
     use super::*;
-    use crate::error::PersistError;
+    use crate::network::common::test_store::TestStore;
     use crate::network::common::{FlowActivity, FlowKey};
     use crate::network::windows::process::ProcessInfoProvider;
     use crate::network::windows::services::ServiceMap;
-
-    /// Store that logs commits in order and can hold every write at a gate
-    /// or fail every write.
-    #[derive(Default)]
-    struct TestStore {
-        gate: Option<Arc<Semaphore>>,
-        fail: bool,
-        entered: AtomicUsize,
-        log: Mutex<Vec<String>>,
-        rows: Mutex<Vec<FlowRollup>>,
-    }
-
-    impl TestStore {
-        fn gated(gate: Arc<Semaphore>) -> Self {
-            Self {
-                gate: Some(gate),
-                ..Self::default()
-            }
-        }
-
-        async fn pass(&self) -> Result<(), PersistError> {
-            self.entered.fetch_add(1, Ordering::SeqCst);
-            if let Some(gate) = &self.gate {
-                drop(gate.acquire().await.expect("gate never closes"));
-            }
-            if self.fail {
-                return Err(PersistError("disk full".into()));
-            }
-            Ok(())
-        }
-
-        fn log(&self) -> Vec<String> {
-            self.log.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait]
-    impl FlowPersistence for TestStore {
-        async fn upsert_identity(&self, identity: AppIdentity) -> Result<(), PersistError> {
-            self.pass().await?;
-            self.log.lock().unwrap().push(format!("id:{}", identity.id));
-            Ok(())
-        }
-
-        async fn record_rollups(&self, rows: Vec<FlowRollup>) -> Result<(), PersistError> {
-            self.pass().await?;
-            let ids: Vec<&str> = rows
-                .iter()
-                .map(|row| row.app_identity_id.as_str())
-                .collect();
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("rows:{}", ids.join(",")));
-            self.rows.lock().unwrap().extend(rows);
-            Ok(())
-        }
-
-        async fn query_flows(
-            &self,
-            _: EventQuery,
-            _: Option<String>,
-        ) -> Result<Vec<FlowRollup>, PersistError> {
-            Ok(Vec::new())
-        }
-
-        async fn traffic_history(
-            &self,
-            _: Option<String>,
-            _: HistoryQuery,
-        ) -> Result<TrafficHistory, PersistError> {
-            Err(PersistError("unused".into()))
-        }
-
-        async fn list_apps(&self, _: EventQuery) -> Result<Vec<AppRef>, PersistError> {
-            Ok(Vec::new())
-        }
-
-        async fn map_snapshot(&self, _: MapSnapshotQuery) -> Result<MapSnapshot, PersistError> {
-            Err(PersistError("unused".into()))
-        }
-
-        async fn map_activity(&self, _: MapActivityQuery) -> Result<MapActivity, PersistError> {
-            Err(PersistError("unused".into()))
-        }
-
-        async fn flow_table(&self, _: FlowTableQuery) -> Result<FlowTable, PersistError> {
-            Err(PersistError("unused".into()))
-        }
-
-        async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {
-            Ok(Vec::new())
-        }
-    }
 
     /// Every pid is a distinct, readable executable.
     struct FakeProcesses;
@@ -1276,10 +1159,20 @@ mod tests {
         flows: mpsc::Sender<FlowEvent>,
         stop: watch::Sender<bool>,
         pump: JoinHandle<()>,
+        report: Arc<PersistReport>,
     }
 
     impl Harness {
         fn start(store: Arc<TestStore>, flow_capacity: usize, queue_capacity: usize) -> Self {
+            Self::start_with_cap(store, flow_capacity, queue_capacity, HeldRowCap::default())
+        }
+
+        fn start_with_cap(
+            store: Arc<TestStore>,
+            flow_capacity: usize,
+            queue_capacity: usize,
+            held_cap: HeldRowCap,
+        ) -> Self {
             let ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
             let monitor = WindowsNetworkMonitor::new(
                 &ctx,
@@ -1306,20 +1199,24 @@ mod tests {
                 Box::new(|| Ok(ServiceMap::default())),
                 None,
             );
-            let pump = Pump::new(
+            let queue = PersistQueue::spawn(store, queue_capacity);
+            let report = queue.report();
+            let mut pump = Pump::new(
                 Arc::clone(&inner),
                 attributor,
                 Vec::new(),
                 Vec::new(),
                 false,
-                PersistQueue::spawn(store, queue_capacity),
+                queue,
                 (flow_tx.clone(), dns_tx),
             );
+            pump.held_cap = held_cap;
             Self {
                 inner,
                 flows: flow_tx,
                 stop: stop_tx,
                 pump: tokio::spawn(pump.run(flow_rx, dns_rx, stop_rx)),
+                report,
             }
         }
 
@@ -1363,6 +1260,11 @@ mod tests {
     /// One connection by `pid`, in a bucket that is already complete so the
     /// next rollup tick writes it.
     fn connection(pid: u32) -> FlowEvent {
+        connection_at(pid, 443, unix_now_ms() - 120_000)
+    }
+
+    /// One connection by `pid` to `port` at `ts_unix_ms`.
+    fn connection_at(pid: u32, port: u16, ts_unix_ms: UnixMs) -> FlowEvent {
         FlowEvent {
             key: FlowKey {
                 process: ProcessKey {
@@ -1372,10 +1274,10 @@ mod tests {
                 transport: Transport::Tcp,
                 direction: Direction::Outbound,
                 remote_ip: IpAddr::from([10, 0, 0, 1]),
-                remote_port: 443,
+                remote_port: port,
             },
             activity: FlowActivity::Connected,
-            ts_unix_ms: unix_now_ms() - 120_000,
+            ts_unix_ms,
         }
     }
 
@@ -1468,6 +1370,102 @@ mod tests {
             .map(|row| row.app_identity_id.as_str())
             .collect();
         assert_eq!(apps.len(), APPS as usize);
+    }
+
+    /// A store that never returns fills the queue and then the held set;
+    /// past the cap the oldest buckets go, counted and noted, while the
+    /// newest stay and still land once the store moves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hanging_store_sheds_the_oldest_held_rows_past_the_cap() {
+        const CAP: usize = 8;
+        const NEWEST: u16 = 4;
+        const NEWEST_PORT: u16 = 50_000;
+        let gate = Arc::new(Semaphore::new(0));
+        let store = Arc::new(TestStore::gated(Arc::clone(&gate)));
+        let harness = Harness::start_with_cap(Arc::clone(&store), 64, 1, HeldRowCap::new(CAP));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let now = unix_now_ms();
+        let old = now - 30 * 60_000;
+        let newest = now - 5 * 60_000;
+
+        // The writer takes the first job and hangs in the store; the queue's
+        // single slot then fills once and refuses everything after.
+        harness.send(connection_at(1_000, 1, old), deadline).await;
+        let mut sent = 1u64;
+        assert!(
+            wait_until(
+                || store.entered.load(Ordering::SeqCst) > 0,
+                Duration::from_secs(10)
+            )
+            .await,
+            "a write reaches the store"
+        );
+        let mut port = 2u16;
+        while harness.report.dropped_rows() == 0 {
+            assert!(Instant::now() < deadline, "held rows never hit the cap");
+            for _ in 0..CAP {
+                harness
+                    .send(connection_at(1_000, port, old), deadline)
+                    .await;
+                port += 1;
+                sent += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        // Several refused rollup ticks after the last send: every old bucket
+        // is held (and capped) before the newest arrive.
+        let deferrals = harness.report.deferrals();
+        assert!(
+            wait_until(
+                || harness.report.deferrals() >= deferrals + 3,
+                Duration::from_secs(10)
+            )
+            .await
+        );
+        let before = harness.report.dropped_rows();
+        for offset in 0..NEWEST {
+            harness
+                .send(connection_at(1_000, NEWEST_PORT + offset, newest), deadline)
+                .await;
+            sent += 1;
+        }
+        assert!(
+            wait_until(
+                || harness.report.dropped_rows() >= before + u64::from(NEWEST),
+                Duration::from_secs(10)
+            )
+            .await,
+            "the newest buckets push the oldest out"
+        );
+        assert!(
+            wait_until(
+                || harness.note().contains("rows dropped in the last 10 min"),
+                Duration::from_secs(10)
+            )
+            .await,
+            "note: {:?}",
+            harness.note()
+        );
+        assert!(harness.note().contains("persistence backlog: "));
+        assert!(store.log().is_empty(), "nothing commits while hanging");
+
+        gate.add_permits(1);
+        let report = Arc::clone(&harness.report);
+        harness.stop().await;
+
+        let rows = store.rows.lock().unwrap().clone();
+        let committed: u64 = rows.iter().map(|row| row.connection_count).sum();
+        assert_eq!(
+            committed + report.dropped_rows(),
+            sent,
+            "every connection either lands or is counted as dropped"
+        );
+        let newest_landed: u64 = rows
+            .iter()
+            .filter(|row| row.remote.port >= NEWEST_PORT)
+            .map(|row| row.connection_count)
+            .sum();
+        assert_eq!(newest_landed, u64::from(NEWEST), "the newest rows are kept");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
