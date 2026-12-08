@@ -7,6 +7,7 @@ use iced::widget::{column, container, row, scrollable, space, text, toggler};
 use iced::{keyboard, theme, Alignment, Element, Font, Length, Subscription, Task, Theme};
 
 use uplink_app::features::network::lib::geolocation::parse_pair;
+use uplink_app::format::time::LocalOffset;
 use uplink_app::kit::badge::{Badge, Tone};
 use uplink_app::kit::chart::Tone as GaugeTone;
 use uplink_app::kit::checkbox;
@@ -36,6 +37,9 @@ use uplink_app::kit::stat_card::{StatCard, TrendDirection};
 use uplink_app::kit::status_glyph::StatusGlyph;
 use uplink_app::kit::table::{table, Column, TableMessage, TableState};
 use uplink_app::kit::tabs::{TabItem, Tabs, TabsState};
+use uplink_app::kit::time_scrubber::{
+    self, ScrubBucket, ScrubSeries, ScrubSpan, ScrubberState, STEP_MS,
+};
 use uplink_app::kit::toast::{ToastHost, ToastKind, ToastMessage, ToastOptions};
 use uplink_app::kit::tooltip::Tooltip;
 use uplink_app::motion::{frames, MotionClock};
@@ -89,6 +93,11 @@ enum Message {
     PagerStatic,
     ColorPicker(ColorPickerEvent),
     ColorSwatch,
+    ScrubDrag(usize, i64),
+    ScrubCommit,
+    ScrubStep(usize, i32),
+    ScrubLive(usize),
+    ScrubSpan(usize, ScrubSpan),
 }
 
 const PAGER_SIZES: [usize; 3] = [25, 50, 100];
@@ -124,6 +133,7 @@ struct Gallery {
     pager: PagerState,
     color: ColorPickerState,
     color_custom: bool,
+    scrubbers: Vec<(&'static str, ScrubberState)>,
 }
 
 impl Gallery {
@@ -203,6 +213,7 @@ impl Gallery {
             },
             color: ColorPickerState::new(Palette::default().accent),
             color_custom: false,
+            scrubbers: sample_scrubbers(&MotionClock::new(now, false)),
         }
     }
 
@@ -322,6 +333,11 @@ impl Gallery {
                 Some(ColorPickerOutput::Dragging(_)) | None => {}
             },
             Message::ColorSwatch => {}
+            Message::ScrubDrag(i, ms) => self.scrubbers[i].1.drag_to(ms),
+            Message::ScrubCommit => {}
+            Message::ScrubStep(i, delta) => self.scrubbers[i].1.step(delta),
+            Message::ScrubLive(i) => self.scrubbers[i].1.go_live(),
+            Message::ScrubSpan(i, span) => self.scrubbers[i].1.set_span(span),
         }
         Task::none()
     }
@@ -588,6 +604,25 @@ impl Gallery {
             .style(p.table_frame()),
         );
 
+        let offset = LocalOffset::current();
+        let scrubbers = self.scrubbers.iter().enumerate().fold(
+            column![].spacing(14),
+            |col, (i, (title, state))| {
+                col.push(
+                    column![
+                        text(*title).size(12).color(p.text_muted),
+                        time_scrubber::view(state, &p, clock, offset)
+                            .on_drag(move |ms| Message::ScrubDrag(i, ms))
+                            .on_commit(Message::ScrubCommit)
+                            .on_step(move |delta| Message::ScrubStep(i, delta))
+                            .on_live(Message::ScrubLive(i))
+                            .on_span(move |span| Message::ScrubSpan(i, span)),
+                    ]
+                    .spacing(6),
+                )
+            },
+        );
+
         let color_picker: Element<'_, Message> = column![
             row![
                 swatch_button(self.color.color(), false, Some(Message::ColorSwatch), p),
@@ -700,6 +735,7 @@ impl Gallery {
             section(p, intensity, "List and list row", list.view()),
             section(p, intensity, "Pager", pagers.into()),
             section(p, intensity, "Color picker", color_picker),
+            section(p, intensity, "Time scrubber", scrubbers.into()),
             section(
                 p,
                 intensity,
@@ -766,6 +802,71 @@ fn table_id_cell<'a>(row: &'a (u32, &'static str)) -> Element<'a, Message> {
 
 fn table_name_cell<'a>(row: &'a (u32, &'static str)) -> Element<'a, Message> {
     text(row.1).size(13).into()
+}
+
+/// Series of `minutes` one-minute buckets ending at `end_ms`, shaped by `shape(index)`.
+fn scrub_series(end_ms: i64, minutes: usize, shape: impl Fn(usize) -> (f32, u32)) -> ScrubSeries {
+    ScrubSeries {
+        bucket_ms: STEP_MS,
+        start_unix_ms: end_ms - minutes as i64 * STEP_MS,
+        buckets: (0..minutes)
+            .map(|i| {
+                let (bytes, entries) = shape(i);
+                ScrubBucket {
+                    bytes: Some(bytes),
+                    entries,
+                }
+            })
+            .collect(),
+    }
+}
+
+fn sample_scrubbers(clock: &MotionClock) -> Vec<(&'static str, ScrubberState)> {
+    let now = last_updated::now_ms() as i64;
+    let wave = |i: usize| {
+        let x = i as f32 / 9.0;
+        (
+            (x.sin() + 1.2) * 4.0e6 + (i % 7) as f32 * 3.0e5,
+            ((x * 0.7).cos().abs() * 40.0) as u32,
+        )
+    };
+    let build = |span: ScrubSpan, floor_ms: i64, series: Option<ScrubSeries>| {
+        let mut state = ScrubberState::new(span);
+        state.set_bounds(now - floor_ms, now);
+        state.set_series(series, clock);
+        state
+    };
+    let day = 24 * 60 * STEP_MS;
+    let mut past = build(
+        ScrubSpan::SixHours,
+        7 * day,
+        Some(scrub_series(now, 360, wave)),
+    );
+    past.drag_to(now - 95 * STEP_MS);
+    vec![
+        (
+            "Live, 1 h, with a series",
+            build(ScrubSpan::Hour, 7 * day, Some(scrub_series(now, 60, wave))),
+        ),
+        ("Historical, 6 h, with a series", past),
+        ("24 h, no series yet", build(ScrubSpan::Day, 7 * day, None)),
+        (
+            "7 d, flat series",
+            build(
+                ScrubSpan::Week,
+                7 * day,
+                Some(scrub_series(now, 7 * 24 * 60, |_| (1.0e6, 3))),
+            ),
+        ),
+        (
+            "Two hours of history: longer spans disabled",
+            build(
+                ScrubSpan::Hour,
+                120 * STEP_MS,
+                Some(scrub_series(now, 60, wave)),
+            ),
+        ),
+    ]
 }
 
 fn sample_menu() -> ContextMenu<&'static str> {

@@ -61,6 +61,10 @@ pub mod alpha {
     pub const MAP_MARKER_EDGE: f32 = 0.9;
     /// Ring around the home marker.
     pub const MAP_HOME_RING: f32 = 0.55;
+    /// Time scrubber heat band at the lowest non-zero level.
+    pub const HEAT_BAND_MIN: f32 = 0.1;
+    /// Time scrubber heat band at the highest level.
+    pub const HEAT_BAND_MAX: f32 = 0.6;
 }
 
 fn border(color: Color, width: f32, radius: f32) -> Border {
@@ -537,6 +541,51 @@ impl Palette {
                     background: Background::Color(self.text),
                     border_width: 2.0,
                     border_color: self.accent,
+                },
+            }
+        }
+    }
+
+    /// Accent wash for a 0-100 level in a heat band; zero is clear.
+    pub fn heat_band(self, pct: f32) -> Color {
+        let t = if pct.is_finite() {
+            (pct / 100.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if t <= 0.0 {
+            return Color::TRANSPARENT;
+        }
+        with_alpha(
+            self.accent,
+            alpha::HEAT_BAND_MIN + (alpha::HEAT_BAND_MAX - alpha::HEAT_BAND_MIN) * t,
+        )
+    }
+
+    /// Slider that shows only a thin vertical cursor, for layering over a chart.
+    pub fn scrubber_slider(self) -> impl Fn(&Theme, slider::Status) -> slider::Style {
+        move |_, status| {
+            let width = match status {
+                slider::Status::Active => 3,
+                slider::Status::Hovered | slider::Status::Dragged => 4,
+            };
+            slider::Style {
+                rail: slider::Rail {
+                    backgrounds: (
+                        Background::Color(Color::TRANSPARENT),
+                        Background::Color(Color::TRANSPARENT),
+                    ),
+                    width: 4.0,
+                    border: border(Color::TRANSPARENT, 0.0, 0.0),
+                },
+                handle: slider::Handle {
+                    shape: slider::HandleShape::Rectangle {
+                        width,
+                        border_radius: 1.5.into(),
+                    },
+                    background: Background::Color(self.text),
+                    border_width: 0.0,
+                    border_color: Color::TRANSPARENT,
                 },
             }
         }
