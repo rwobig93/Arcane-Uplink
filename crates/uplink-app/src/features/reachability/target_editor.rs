@@ -26,6 +26,8 @@ use crate::kit::panel::Section;
 use crate::theme::color::with_alpha;
 use crate::theme::{ButtonKind, Palette};
 
+const ENABLED_LABEL: &str = "Enabled";
+
 /// A numeric form field with its explanation and the default a new target starts with.
 struct NumberField<'a> {
     label: &'static str,
@@ -311,97 +313,77 @@ impl TargetEditor {
     ) -> Element<'a, TargetEdit> {
         let v = self.form.draft();
         let errors = v.validate(modes);
+        let probe_fields = v.check.kind.uses_probe_fields();
         let mut body = column![].spacing(12).width(Length::Fill);
 
         if let Some(reason) = degraded_reason {
             body = body.push(warning_text(p, reason.to_owned()));
         }
+        if !probe_fields {
+            body = body.push(self.check_section(p));
+        }
 
-        body = body.push(with_error(
-            p,
-            field(
+        let mut target = column![
+            with_error(
                 p,
-                "Name",
-                None,
-                input(p, "Example", &v.name, TargetEdit::Name),
+                field(
+                    p,
+                    "Name",
+                    None,
+                    input(p, "Example", &v.name, TargetEdit::Name),
+                ),
+                self.shown(&errors, TargetField::Name),
             ),
-            self.shown(&errors, TargetField::Name),
-        ));
-        body = body.push(with_error(
-            p,
-            field(
+            with_error(
                 p,
-                "Host",
-                Some("Hostname or IP address to probe"),
-                input(p, "example.com or 1.1.1.1", &v.host, TargetEdit::Host),
+                field(
+                    p,
+                    "Host",
+                    Some("Hostname or IP address to probe"),
+                    input(p, "example.com or 1.1.1.1", &v.host, TargetEdit::Host),
+                ),
+                self.shown(&errors, TargetField::Host),
             ),
-            self.shown(&errors, TargetField::Host),
-        ));
-
-        let choices: Vec<ProtocolChoice> = ProtocolKind::ALL
-            .into_iter()
-            .map(|kind| ProtocolChoice {
-                kind,
-                available: kind.is_available(modes),
-            })
-            .collect();
-        let selected = choices.iter().copied().find(|c| c.kind == v.protocol);
-        let protocol = pick_list(choices, selected, TargetEdit::Protocol)
-            .text_size(13)
-            .padding([6, 10])
-            .style(p.pick_list())
-            .menu_style(p.menu())
-            .width(Length::Fill);
-        let mut protocol_row = row![with_error(
-            p,
-            field(p, "Protocol", None, protocol),
-            self.shown(&errors, TargetField::Protocol)
-        )]
+        ]
         .spacing(12);
-        if v.protocol != ProtocolKind::Icmp {
-            protocol_row = protocol_row.push(with_error(
+        if probe_fields {
+            target = target.push(with_error(
                 p,
-                field(p, "Port", None, input(p, "443", &v.port, TargetEdit::Port)),
-                self.shown(&errors, TargetField::Port),
+                column![
+                    caption(
+                        p,
+                        "Internet protocol versions",
+                        Some("Choose the versions to probe over. Default: IPv4 only."),
+                    ),
+                    row![
+                        switch(p, "IPv4", v.ipv4, TargetEdit::Ipv4),
+                        switch(p, "IPv6", v.ipv6, TargetEdit::Ipv6)
+                    ]
+                    .spacing(24),
+                ]
+                .spacing(6),
+                self.shown(&errors, TargetField::Ipv4),
             ));
         }
-        body = body.push(protocol_row);
-
-        body = body.push(with_error(
-            p,
-            column![
-                caption(
-                    p,
-                    "Internet protocol versions",
-                    Some("Choose the versions to probe over. Default: IPv4 only."),
-                ),
-                row![
-                    switch(p, "IPv4", v.ipv4, TargetEdit::Ipv4),
-                    switch(p, "IPv6", v.ipv6, TargetEdit::Ipv6)
-                ]
-                .spacing(24),
-            ]
-            .spacing(6),
-            self.shown(&errors, TargetField::Ipv4),
-        ));
+        body = body.push(Section::new("Target", target).view(p));
 
         let defaults = TargetFormValues::empty();
-        let mut probing = column![].spacing(12);
-        probing = probing.push(pair(
-            self.number(
-                p,
-                &errors,
-                NumberField {
-                    label: "Check every (seconds)",
-                    help: "How often the target is pinged to measure speed and packet loss.",
-                    field: TargetField::PingIntervalSecs,
-                    default: &defaults.ping_interval_secs,
-                    unit: "seconds",
-                },
-                &v.ping_interval_secs,
-                TargetEdit::PingInterval,
-            ),
-            self.number(
+        let mut probing = Vec::new();
+        probing.push(self.number(
+            p,
+            &errors,
+            NumberField {
+                label: "Check every (seconds)",
+                help: "How often the target is pinged to measure speed and packet loss.",
+                field: TargetField::PingIntervalSecs,
+                default: &defaults.ping_interval_secs,
+                unit: "seconds",
+            },
+            &v.ping_interval_secs,
+            TargetEdit::PingInterval,
+        ));
+        if probe_fields {
+            probing.push(self.number(
                 p,
                 &errors,
                 NumberField {
@@ -413,10 +395,8 @@ impl TargetEditor {
                 },
                 &v.trace_interval_secs,
                 TargetEdit::TraceInterval,
-            ),
-        ));
-        probing = probing.push(pair(
-            self.number(
+            ));
+            probing.push(self.number(
                 p,
                 &errors,
                 NumberField {
@@ -428,23 +408,23 @@ impl TargetEditor {
                 },
                 &v.ping_count,
                 TargetEdit::PingCount,
-            ),
-            self.number(
-                p,
-                &errors,
-                NumberField {
-                    label: "Wait for a reply (ms)",
-                    help: "How long to wait for a reply before counting a ping as lost.",
-                    field: TargetField::TimeoutMs,
-                    default: &defaults.timeout_ms,
-                    unit: "ms",
-                },
-                &v.timeout_ms,
-                TargetEdit::Timeout,
-            ),
+            ));
+        }
+        probing.push(self.number(
+            p,
+            &errors,
+            NumberField {
+                label: "Wait for a reply (ms)",
+                help: "How long to wait for a reply before counting a ping as lost.",
+                field: TargetField::TimeoutMs,
+                default: &defaults.timeout_ms,
+                unit: "ms",
+            },
+            &v.timeout_ms,
+            TargetEdit::Timeout,
         ));
-        probing = probing.push(pair(
-            self.number(
+        if probe_fields {
+            probing.push(self.number(
                 p,
                 &errors,
                 NumberField {
@@ -456,23 +436,23 @@ impl TargetEditor {
                 },
                 &v.max_hops,
                 TargetEdit::MaxHops,
-            ),
-            self.number(
-                p,
-                &errors,
-                NumberField {
-                    label: "Alert after this many failed checks",
-                    help: "The target counts as down after this many failed checks in a row.",
-                    field: TargetField::ConsecutiveFailures,
-                    default: &defaults.consecutive_failures,
-                    unit: "",
-                },
-                &v.consecutive_failures,
-                TargetEdit::ConsecutiveFailures,
-            ),
-        ));
-        body = body.push(Section::new("Probing", probing).view(p));
+            ));
+        }
+        body = body.push(Section::new("Probe", pairs(probing)).view(p));
         let mut alerting = column![].spacing(12);
+        alerting = alerting.push(self.number(
+            p,
+            &errors,
+            NumberField {
+                label: "Alert after this many failed checks",
+                help: "The target counts as down after this many failed checks in a row.",
+                field: TargetField::ConsecutiveFailures,
+                default: &defaults.consecutive_failures,
+                unit: "",
+            },
+            &v.consecutive_failures,
+            TargetEdit::ConsecutiveFailures,
+        ));
         alerting = alerting.push(pair(
             self.number(
                 p,
@@ -501,9 +481,7 @@ impl TargetEditor {
                 TargetEdit::LossPct,
             ),
         ));
-        body = body.push(Section::new("Alerting", alerting).view(p));
-        body = body.push(switch(p, "Target is on", v.enabled, TargetEdit::Enabled));
-        body = body.push(self.check_section(p));
+        body = body.push(Section::new("Alerts", alerting).view(p));
 
         if let Some(message) = self.capacity_error(configured) {
             body = body.push(error_text(p, message));
@@ -546,21 +524,7 @@ impl TargetEditor {
     fn check_section<'a>(&'a self, p: Palette) -> Element<'a, TargetEdit> {
         let check = &self.form.draft().check;
         let errors = check.validate();
-        let kinds = pick_list(CheckKindId::ALL, Some(check.kind), TargetEdit::CheckKind)
-            .text_size(13)
-            .padding([6, 10])
-            .style(p.pick_list())
-            .menu_style(p.menu())
-            .width(Length::Fill);
-        let mut section = column![field(p, "Check type", None, kinds)].spacing(10);
-
-        if check.kind == CheckKindId::None {
-            section = section.push(muted_text(
-                p,
-                "This target uses only the standard ping and route check.",
-            ));
-            return Section::new("Service check", section).view(p);
-        }
+        let mut section = column![].spacing(10);
 
         if check.kind == CheckKindId::Http {
             let placeholder = if check.stored_url.is_some() {
@@ -696,7 +660,60 @@ impl TargetEditor {
                 "Unencrypted addresses can be read by anyone on the network path. Default: off.",
             ));
         }
-        Section::new("Service check", section).view(p)
+        Section::new(check.kind.label(), section).view(p)
+    }
+
+    /// Enabled switch, check type and, for a plain probe, protocol and port. The dialog keeps
+    /// this bar fixed under the title.
+    pub fn top_bar<'a>(
+        &'a self,
+        p: Palette,
+        modes: Option<&ProbeModes>,
+    ) -> Element<'a, TargetEdit> {
+        let v = self.form.draft();
+        let errors = v.validate(modes);
+        let kinds = pick_list(CheckKindId::ALL, Some(v.check.kind), TargetEdit::CheckKind)
+            .text_size(13)
+            .padding([6, 10])
+            .style(p.pick_list())
+            .menu_style(p.menu())
+            .width(Length::Fill);
+        let mut bar = row![
+            switch(p, ENABLED_LABEL, v.enabled, TargetEdit::Enabled),
+            field(p, "Check type", None, kinds),
+        ]
+        .spacing(16)
+        .align_y(Alignment::End);
+
+        if v.check.kind.uses_probe_fields() {
+            let choices: Vec<ProtocolChoice> = ProtocolKind::ALL
+                .into_iter()
+                .map(|kind| ProtocolChoice {
+                    kind,
+                    available: kind.is_available(modes),
+                })
+                .collect();
+            let selected = choices.iter().copied().find(|c| c.kind == v.protocol);
+            let protocol = pick_list(choices, selected, TargetEdit::Protocol)
+                .text_size(13)
+                .padding([6, 10])
+                .style(p.pick_list())
+                .menu_style(p.menu())
+                .width(Length::Fill);
+            bar = bar.push(with_error(
+                p,
+                field(p, "Protocol", None, protocol),
+                self.shown(&errors, TargetField::Protocol),
+            ));
+            if v.protocol != ProtocolKind::Icmp {
+                bar = bar.push(with_error(
+                    p,
+                    field(p, "Port", None, input(p, "443", &v.port, TargetEdit::Port)),
+                    self.shown(&errors, TargetField::Port),
+                ));
+            }
+        }
+        bar.into()
     }
 
     pub fn footer<'a, M: Clone + 'a>(&self, p: Palette, save: M, cancel: M) -> Element<'a, M> {
@@ -738,6 +755,19 @@ fn with_error<'a>(
 
 fn pair<'a>(a: Element<'a, TargetEdit>, b: Element<'a, TargetEdit>) -> Element<'a, TargetEdit> {
     row![a, b].spacing(12).into()
+}
+
+/// Lays fields out two to a row; a last odd field gets an empty cell so widths stay equal.
+fn pairs<'a>(fields: Vec<Element<'a, TargetEdit>>) -> Element<'a, TargetEdit> {
+    let mut rows = column![].spacing(12);
+    let mut fields = fields.into_iter();
+    while let Some(first) = fields.next() {
+        let second = fields
+            .next()
+            .unwrap_or_else(|| iced::widget::space().width(Length::Fill).into());
+        rows = rows.push(pair(first, second));
+    }
+    rows.into()
 }
 
 fn editor_style(p: Palette) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
@@ -803,20 +833,48 @@ mod tests {
         use crate::kit::modal::{Modal, ModalSize};
 
         let p = Palette::default();
-        for editor in [TargetEditor::blank(), {
-            let mut e = TargetEditor::blank();
-            e.apply(TargetEdit::CheckKind(CheckKindId::Http));
-            e
-        }] {
+        for kind in CheckKindId::ALL {
+            let mut editor = TargetEditor::blank();
+            editor.apply(TargetEdit::CheckKind(kind));
             for width in [600.0, 1600.0] {
                 let body = editor.view(p, None, Some("ICMP only"), 0);
                 let dialog = Modal::new(iced::widget::space(), body, TargetEdit::Enabled(false))
                     .size(ModalSize::Wide)
                     .window_width(width)
+                    .anchored(true)
+                    .top_bar(editor.top_bar(p, None))
                     .view(p);
                 assert!(!dialog.as_widget().children().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn the_top_bar_offers_the_protocol_only_for_a_plain_probe() {
+        let p = Palette::default();
+        let cells = |kind| {
+            let mut editor = TargetEditor::blank();
+            editor.apply(TargetEdit::CheckKind(kind));
+            let bar = editor.top_bar(p, None);
+            let count = bar.as_widget().children().len();
+            count
+        };
+        let plain = cells(CheckKindId::None);
+        for kind in CheckKindId::ALL
+            .into_iter()
+            .filter(|k| *k != CheckKindId::None)
+        {
+            assert_eq!(cells(kind), plain - 1, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_enabled_switch_is_labelled_enabled_and_toggles_the_draft() {
+        assert_eq!(ENABLED_LABEL, "Enabled");
+        let mut editor = TargetEditor::blank();
+        assert!(editor.form.draft().enabled);
+        editor.apply(TargetEdit::Enabled(false));
+        assert!(!editor.form.draft().enabled);
     }
 
     #[test]

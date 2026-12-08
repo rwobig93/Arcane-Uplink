@@ -57,6 +57,13 @@ impl CheckKindId {
         }
     }
 
+    /// Whether the target form shows the settings only the plain ping and route probe uses
+    /// (protocol, port, IP versions, route interval, pings per check, maximum hops). A service
+    /// check runs on the check interval and reply wait alone.
+    pub fn uses_probe_fields(self) -> bool {
+        self == Self::None
+    }
+
     pub fn needs_port(self) -> bool {
         matches!(self, Self::Tls | Self::TcpPort)
     }
@@ -580,6 +587,17 @@ mod tests {
             ..form(CheckKindId::Dns)
         };
         assert_eq!(dns.validate().get(CheckField::Port), None);
+    }
+
+    #[test]
+    fn only_a_target_without_a_service_check_uses_the_probe_fields() {
+        for kind in CheckKindId::ALL {
+            assert_eq!(
+                kind.uses_probe_fields(),
+                kind == CheckKindId::None,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

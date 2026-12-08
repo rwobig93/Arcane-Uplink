@@ -78,6 +78,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
             Message::CloseEditor,
         )
         .title(title)
+        .top_bar(editor.top_bar(p, state.probe_modes()).map(Message::Editor))
         .footer(editor.footer(p, Message::SaveTarget, Message::CloseEditor))
         .dismissible(!editor.is_saving())
         .size(ModalSize::Wide)

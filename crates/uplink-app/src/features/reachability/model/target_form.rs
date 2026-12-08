@@ -76,6 +76,21 @@ pub enum TargetField {
     Check,
 }
 
+impl TargetField {
+    /// Fields that configure only the plain ping and route probe, hidden for a service check.
+    pub fn is_probe_only(self) -> bool {
+        matches!(
+            self,
+            Self::Protocol
+                | Self::Port
+                | Self::Ipv4
+                | Self::TraceIntervalSecs
+                | Self::PingCount
+                | Self::MaxHops
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetFormValues {
     pub id: Option<String>,
@@ -177,7 +192,26 @@ impl TargetFormValues {
     /// Host/IP syntax, port range (TCP/UDP only), the agent's probe bounds, at least one address
     /// family, and a protocol the active capabilities can actually probe (degraded mode is ICMP
     /// only) rather than accepting a silently failing target.
+    ///
+    /// Fields only the plain probe uses are ignored once a service check is chosen, because the
+    /// form hides them.
     pub fn validate_with(
+        &self,
+        probe_modes: Option<&ProbeModes>,
+        bounds: &ProbeBounds,
+    ) -> FieldErrors<TargetField> {
+        let all = self.raw_errors(probe_modes, bounds);
+        if self.check.kind.uses_probe_fields() {
+            return all;
+        }
+        let mut kept = FieldErrors::default();
+        for (field, message) in all.iter().filter(|(f, _)| !f.is_probe_only()) {
+            kept.set(field, message);
+        }
+        kept
+    }
+
+    fn raw_errors(
         &self,
         probe_modes: Option<&ProbeModes>,
         bounds: &ProbeBounds,
@@ -298,6 +332,14 @@ impl TargetFormValues {
     /// The wire target. Only meaningful once [`Self::validate`] is clean; unparsable numbers
     /// become 0, which the agent refuses rather than adjusts.
     pub fn to_target(&self) -> Target {
+        if self.check.kind.uses_probe_fields() {
+            self.build_target()
+        } else {
+            self.with_valid_probe_fields().build_target()
+        }
+    }
+
+    fn build_target(&self) -> Target {
         let port = self.port.trim().parse::<u16>().unwrap_or(0);
         let protocol = match self.protocol {
             ProtocolKind::Icmp => ProbeProtocol::Icmp,
@@ -328,6 +370,36 @@ impl TargetFormValues {
             enabled: self.enabled,
             check: self.check.to_service_check(),
         }
+    }
+}
+
+impl TargetFormValues {
+    /// A copy whose hidden probe-only fields hold the defaults wherever the typed value is
+    /// invalid, so a service-check target never reaches the agent with a value the user could
+    /// not see or fix. Valid values stay as typed.
+    fn with_valid_probe_fields(&self) -> Self {
+        let defaults = Self::empty();
+        let errors = self.raw_errors(None, &ProbeBounds::DEFAULT);
+        let bad = |field| errors.get(field).is_some();
+        let mut values = self.clone();
+        if bad(TargetField::Protocol) || bad(TargetField::Port) {
+            values.protocol = defaults.protocol;
+            values.port = defaults.port;
+        }
+        if bad(TargetField::Ipv4) {
+            values.ipv4 = defaults.ipv4;
+            values.ipv6 = defaults.ipv6;
+        }
+        if bad(TargetField::TraceIntervalSecs) {
+            values.trace_interval_secs = defaults.trace_interval_secs;
+        }
+        if bad(TargetField::PingCount) {
+            values.ping_count = defaults.ping_count;
+        }
+        if bad(TargetField::MaxHops) {
+            values.max_hops = defaults.max_hops;
+        }
+        values
     }
 }
 
@@ -641,6 +713,81 @@ mod tests {
             error(&values, TargetField::Check).as_deref(),
             Some("Port must be a number from 1 to 65535.")
         );
+    }
+
+    fn with_hidden_garbage(kind: super::super::check_form::CheckKindId) -> TargetFormValues {
+        let mut values = TargetFormValues {
+            protocol: ProtocolKind::Tcp,
+            port: "nope".into(),
+            ipv4: false,
+            ipv6: false,
+            trace_interval_secs: "x".into(),
+            ping_count: "0".into(),
+            max_hops: "999".into(),
+            ..valid()
+        };
+        values.check.kind = kind;
+        values.check.port = "443".into();
+        values.check.url = "https://example.com".into();
+        values.check.conditions = "[STATUS] == 200".into();
+        values
+    }
+
+    #[test]
+    fn hidden_probe_fields_never_block_a_service_check_target() {
+        use super::super::check_form::CheckKindId;
+        for kind in CheckKindId::ALL {
+            let no_tcp = ProbeModes {
+                tcp: false,
+                ..modes()
+            };
+            let errors = with_hidden_garbage(kind).validate(Some(&no_tcp));
+            for field in [
+                TargetField::Protocol,
+                TargetField::Port,
+                TargetField::Ipv4,
+                TargetField::TraceIntervalSecs,
+                TargetField::PingCount,
+                TargetField::MaxHops,
+            ] {
+                assert_eq!(
+                    errors.get(field).is_some(),
+                    kind.uses_probe_fields(),
+                    "{kind:?} {field:?}"
+                );
+            }
+            assert_eq!(errors.is_empty(), !kind.uses_probe_fields(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn visible_fields_still_validate_for_a_service_check() {
+        use super::super::check_form::CheckKindId;
+        let values = TargetFormValues {
+            ping_interval_secs: "abc".into(),
+            host: String::new(),
+            ..with_hidden_garbage(CheckKindId::Http)
+        };
+        let errors = values.validate(None);
+        assert!(errors.get(TargetField::PingIntervalSecs).is_some());
+        assert!(errors.get(TargetField::Host).is_some());
+    }
+
+    #[test]
+    fn a_service_check_target_is_saved_with_defaults_for_invalid_hidden_fields() {
+        use super::super::check_form::CheckKindId;
+        let target = with_hidden_garbage(CheckKindId::Http).to_target();
+        assert_eq!(target.protocol, ProbeProtocol::Icmp);
+        assert_eq!(target.family, AddressFamily::V4Only);
+        assert_eq!(target.trace_interval_secs, 300);
+        assert_eq!(target.ping_count, 10);
+        assert_eq!(target.max_hops, 30);
+
+        let kept = TargetFormValues {
+            ping_count: "5".into(),
+            ..with_hidden_garbage(CheckKindId::Http)
+        };
+        assert_eq!(kept.to_target().ping_count, 5);
     }
 
     #[test]
