@@ -12,6 +12,7 @@ Format: `path - what lives here / when to look here`.
 - `.gitlab-ci.yml` + `.gitlab/ci/` - GitLab CI (modular `include:local`): `templates.yml` (runner tags `general` docker / `windows` shell), `checks.yml` (lint/test both OSes, version check plus git-cliff notes render, privileged dind suites run locally via `cargo xtask verify --full`), `commits.yml` (Conventional Commits MR gate), `build.yml`, `release.yml` (`release:plan` -> dynamic child trigger behind `resource_group: release`) + `release-pipeline.yml` (version, builds, sign, manifest, publish, `glab release create`) + `release-skip.yml` (no-op child). Offline validator `scripts/ci/check-gitlab-ci.py`.
 - `scripts/ci/` - CI job logic (`*.sh` Linux, `*.ps1` Windows PowerShell 5.1): build, release steps, `Assert-WindowsRunner.ps1`, `Enter-WindowsCi.ps1` (forces LF checkout on the Windows runner), `nsis-3.13.sha256` (per-file NSIS toolset manifest `Build-Windows.ps1` verifies; regenerate with `-Action WriteNsisManifest`).
 - `scripts/ci/tests/` - hand-run shell tests for CI release scripts (release-idempotency.sh, fake glab/git/curl).
+- `scripts/ci/release-pawnio-sources.sh` - builds reproducible PawnIO and PawnIO.Modules source archives (pinned commits, submodules included) that `release-publish.sh` attaches to every release.
 - `scripts/publish-ui-build-image.{sh,ps1}` - human/agent-run build and push of the ui-build CI image; updates UI_BUILD_TAG/UI_BUILD_DIGEST in `templates.yml`, refuses an existing tag without `--force`; `scripts/tests/` - Pester specs for root scripts.
 - `scripts/ci/linux-runtime/` - Linux tray/notification/device runtime harness (Docker).
 - `xtask/src/version.rs` - `cargo xtask version current|next|write|check|lint` (Conventional Commits bump since latest `v*` tag; exit 3 = nothing to release); wrappers `scripts/version.{ps1,sh}`. `xtask/src/{sign_artifacts,minisign_sign,updater_manifest}.rs` - in-process minisign signing of installers and `latest.json`; `xtask/src/notices.rs` - `cargo xtask notices` generates `THIRD_PARTY_NOTICES` (also run by `cargo xtask lint`).
@@ -38,7 +39,8 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-agent/tests/read_tier_url_redaction.rs` - proves check URLs never leave in full over IPC or the local REST API.
 - `crates/uplink-agent/tests/runtime_wiring.rs` - end-to-end runtime integration test (pillars registered, persistence, alert fan-in, shutdown).
 - `crates/uplink-collectors/` - per-pillar collectors in `<pillar>/{common,windows,linux}`; `src/service.rs` is the pillar service seam (PillarBackend, PillarParts, PillarBuildContext).
-- `crates/uplink-collectors/src/<pillar>/common/` - OS-agnostic contracts and logic per pillar; do not edit from OS items.
+- `crates/uplink-collectors/src/<pillar>/common/` - OS-agnostic contracts and logic per pillar shared by both OSes.
+- `crates/uplink-collectors/src/network/common/persist_{queue,health,backlog}.rs` - non-blocking network flow write queue (single FIFO writer), windowed persist health notes, held-row cap shared by the Windows and Linux pumps.
 - `crates/uplink-collectors/src/reachability/checks/` - HTTP/TLS/DNS/TCP check execution (HTTP+TLS behind the default-off `https-checks` feature).
 - `crates/uplink-collectors/src/reachability/checks/url_contract.rs` - `WriteOnlyUrl`: check URLs redacted at Read tier, `url_set` keeps the stored value on edit.
 - `crates/uplink-collectors/src/reachability/common/analysis.rs` - path analysis, drop localisation, incident summaries.
@@ -125,7 +127,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/src/{theme,motion,config}/` - palette/fonts/theme runtime, animation clock (`Animated*`), `ui.json` config handle.
 - `crates/uplink-app/src/motion/pace.rs` - per-window animation frame pacing.
 - `crates/uplink-app/src/copy.rs` - shared UI phrases.
-- `crates/uplink-app/src/effects/` - ambient scene host plus `scenes/` (aurora ribbons for the glass theme, soft bokeh for the haze theme, code rain, grid, bubbles, runes); `UPLINK_EFFECTS_SCENE`/`UPLINK_EFFECTS_TIER` diagnostics.
+- `crates/uplink-app/src/effects/` - ambient scene host plus `scenes/` (aurora ribbons for the glass theme, soft bokeh for the haze theme, code rain, grid, bubbles, runes, embers for Dragonfire); `UPLINK_EFFECTS_SCENE`/`UPLINK_EFFECTS_TIER` diagnostics.
 - `crates/uplink-app/src/platform/` - tray, notifications, single instance, autostart, renderer selection, icon, UI-thread bridge.
 - `crates/uplink-app/src/platform/relaunch.rs` - unelevated self-restart (AppImage, "(deleted)" exe, start-up environment); `platform/elevation.rs` holds `ProcessToken`, `AdminAccess` and the off-thread UAC relaunch.
 - `crates/uplink-app/src/platform/display_server.rs` - applies the XWayland opt-in (clears Wayland env vars) before iced starts
@@ -141,6 +143,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/src/widgets/` and `format/` - widget windows and bodies; rate/unit/time/quiet-hours/export formatters.
 - `crates/uplink-app/src/features/network/shared_feed.rs` - Network page live feed shared with the network map widget (`ctx.network_live`, `ctx.network_map_widgets` keep the live topic open); `network/map/embedded.rs` draws the map outside the page
 - `crates/uplink-app/src/features/network/map/` - map tab: `history.rs` + `timeline.rs` (history scrubber, snapshot/activity loading), `entries.rs` ("Servers on the map" table following live or historical view).
+- `crates/uplink-app/src/features/network/history_entries.rs` - History tab entries table for the visible range or the hovered minute (`NetworkClient::flow_table`).
 - `crates/uplink-app/src/features/events/timeline.rs` - Events Timeline tab (stacked per-group chart, brush, export); `features/events/types/` Event types page incl. excluded apps.
 - `crates/uplink-app/src/features/installs/reliability.rs` - Software > Reliability tab; `installs/detail.rs` troubleshooting dialog; `installs/lib/reliability_lookup.rs` Event Viewer path and journalctl command.
 - `crates/uplink-app/src/features/alerts/selection.rs` - alerts paging selection (page vs all matching) and banner text.
