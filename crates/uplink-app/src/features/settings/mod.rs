@@ -29,6 +29,7 @@ use uplink_proto::client::ConnectionStatus;
 use self::client::SettingsClient;
 use self::form::{action, hint, panel, scroll_page, switch};
 use crate::features::{updates, Route};
+use crate::kit::modal;
 use crate::kit::tabs::{TabItem, Tabs, TabsState};
 use crate::motion::frames;
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -248,7 +249,11 @@ impl State {
                 p,
             ),
         };
-        column![header, body].height(Length::Fill).into()
+        let page: Element<'a, Message> = column![header, body].height(Length::Fill).into();
+        if self.agent.confirm_dialog() {
+            return self.agent.confirm_modal(page, p, Message::Agent);
+        }
+        page
     }
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
@@ -261,7 +266,26 @@ impl State {
         if shown && self.tab == Tab::Appearance {
             subscriptions.push(self.appearance.subscription(ctx).map(Message::Appearance));
         }
+        if shown && self.agent.confirm_dialog() {
+            subscriptions.push(iced::event::listen_with(restart_escape));
+        }
         Subscription::batch(subscriptions)
+    }
+}
+
+/// Escape dismisses the restart confirmation.
+fn restart_escape(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. })
+            if modal::is_escape(&key) =>
+        {
+            Some(Message::Agent(agent::Message::RestartCancel))
+        }
+        _ => None,
     }
 }
 
@@ -346,6 +370,22 @@ mod tests {
         let _guard = rt.enter();
         let _ = state.update(Message::Entered, &mut ctx);
         assert!(state.hardware.is_loading());
+    }
+
+    #[test]
+    fn the_service_tab_builds_with_the_restart_dialog_open() {
+        let (rt, mut ctx, mut state) = fixture();
+        let _guard = rt.enter();
+        ctx.connection = ConnectionStatus::Connected {
+            protocol_version: 1,
+            agent_version: "0.1.0".into(),
+        };
+        let updates = updates::State::new(&ctx);
+        state.tab = Tab::Service;
+        let _ = state.update(Message::Agent(agent::Message::RestartAsk), &mut ctx);
+        assert!(state.agent.confirm_dialog());
+        let view = ViewCtx::new(&ctx);
+        let _ = state.view(&view, &updates);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use super::client::{Failure, SettingsClient};
 use super::form::{action, choices, error_line, field, hint, panel, Save};
 use crate::copy;
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::modal::{Modal, ModalSize};
 use crate::kit::spinner::{Spinner, SpinnerSize};
 use crate::kit::status_glyph::StatusGlyph;
 use crate::kit::toast::ToastOptions;
@@ -516,29 +517,48 @@ impl State {
 }
 
 impl State {
-    /// The restart button with its hint, or the confirmation or fallback that replaces it.
+    /// Whether the restart confirmation is open.
+    pub fn confirm_dialog(&self) -> bool {
+        matches!(self.restart, RestartPhase::Confirming)
+    }
+
+    /// The restart confirmation as a dialog over `page`; `wrap` lifts this screen's messages
+    /// into the caller's message type.
+    pub fn confirm_modal<'a, M: Clone + 'a>(
+        &self,
+        page: Element<'a, M>,
+        p: crate::theme::Palette,
+        wrap: fn(Message) -> M,
+    ) -> Element<'a, M> {
+        let footer: Element<'a, Message> = row![
+            action(
+                copy::RESTART_SERVICE,
+                Some(Message::RestartConfirm),
+                ButtonKind::Primary,
+                p
+            ),
+            action("Cancel", Some(Message::RestartCancel), ButtonKind::Ghost, p),
+        ]
+        .spacing(8)
+        .into();
+        Modal::new(
+            page,
+            hint(copy::RESTART_CONFIRM_BODY, p),
+            wrap(Message::RestartCancel),
+        )
+        .title(copy::RESTART_CONFIRM_TITLE)
+        .footer(footer.map(wrap))
+        .size(ModalSize::Narrow)
+        .view(p)
+    }
+
+    /// The restart button with its hint, or the fallback that replaces it.
     fn restart_view<'a>(
         &'a self,
         p: crate::theme::Palette,
         clock: &MotionClock,
     ) -> Element<'a, Message> {
         match self.restart {
-            RestartPhase::Confirming => column![
-                text(copy::RESTART_CONFIRM_TITLE).size(13).color(p.text),
-                hint(copy::RESTART_CONFIRM_BODY, p),
-                row![
-                    action(
-                        copy::RESTART_SERVICE,
-                        Some(Message::RestartConfirm),
-                        ButtonKind::Primary,
-                        p
-                    ),
-                    action("Cancel", Some(Message::RestartCancel), ButtonKind::Ghost, p),
-                ]
-                .spacing(8),
-            ]
-            .spacing(6)
-            .into(),
             RestartPhase::Unsupported => column![
                 hint(copy::RESTART_UNSUPPORTED, p),
                 self.guidance
@@ -805,6 +825,31 @@ mod tests {
         phase.cancel();
         assert_eq!(phase, RestartPhase::Idle);
         assert!(!phase.confirm());
+    }
+
+    #[test]
+    fn the_confirm_dialog_shows_only_while_confirming() {
+        let mut state = State::default();
+        assert!(!state.confirm_dialog());
+        state.restart = RestartPhase::Confirming;
+        assert!(state.confirm_dialog());
+        state.restart = RestartPhase::Sending;
+        assert!(!state.confirm_dialog());
+    }
+
+    #[test]
+    fn escape_cancels_the_restart_confirm() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut ctx = crate::shell::ctx::AppCtx::detached(runtime.handle().clone());
+        let _guard = runtime.enter();
+        let client = SettingsClient::new(ctx.host.clone());
+        let mut state = State {
+            restart: RestartPhase::Confirming,
+            ..State::default()
+        };
+        let _ = state.update(Message::RestartCancel, &client, &mut ctx);
+        assert_eq!(state.restart, RestartPhase::Idle);
+        assert!(!state.confirm_dialog());
     }
 
     #[test]
