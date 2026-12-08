@@ -98,6 +98,17 @@ pub fn reveal_focused<T: Send + 'static>() -> Task<T> {
     })
 }
 
+/// Scrolls the modal body back to its first field.
+pub fn scroll_body_to_top<T: Send + 'static>() -> Task<T> {
+    scroll_to(
+        MODAL_BODY,
+        AbsoluteOffset {
+            x: None,
+            y: Some(0.0),
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

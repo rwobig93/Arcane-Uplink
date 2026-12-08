@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use iced::widget::{column, pick_list, row, text_editor};
+use iced::widget::{column, container, pick_list, row, text_editor};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 use uplink_proto::reachability::{DnsRecordType, HttpMethod, ProbeModes, Target};
 
@@ -292,6 +292,25 @@ impl TargetEditor {
         Some(self.form.begin_save().to_target())
     }
 
+    /// Reason a save was refused, for the anchored footer so it stays visible while the form
+    /// scrolls: the agent's rejection, the capacity limit, or a prompt to fix the marked fields.
+    pub fn footer_message(&self, modes: Option<&ProbeModes>, configured: usize) -> Option<String> {
+        if let Some(failure) = self
+            .form
+            .error()
+            .filter(|f| matches!(f, Failure::Rejected { .. }))
+        {
+            return Some(failure.message());
+        }
+        if !self.show_all {
+            return None;
+        }
+        self.capacity_error(configured).or_else(|| {
+            (!self.form.draft().validate(modes).is_empty())
+                .then(|| "Fix the highlighted fields to save".to_owned())
+        })
+    }
+
     fn shown(&self, errors: &FieldErrors<TargetField>, field: TargetField) -> Option<String> {
         (self.show_all || self.touched.contains(&field))
             .then(|| errors.get(field).map(str::to_owned))
@@ -309,7 +328,6 @@ impl TargetEditor {
         p: Palette,
         modes: Option<&ProbeModes>,
         degraded_reason: Option<&str>,
-        configured: usize,
     ) -> Element<'a, TargetEdit> {
         let v = self.form.draft();
         let errors = v.validate(modes);
@@ -482,17 +500,6 @@ impl TargetEditor {
             ),
         ));
         body = body.push(Section::new("Alerts", alerting).view(p));
-
-        if let Some(message) = self.capacity_error(configured) {
-            body = body.push(error_text(p, message));
-        }
-        if let Some(failure) = self
-            .form
-            .error()
-            .filter(|f| matches!(f, Failure::Rejected { .. }))
-        {
-            body = body.push(error_text(p, failure.message()));
-        }
 
         modal::body(p, body)
     }
@@ -716,14 +723,24 @@ impl TargetEditor {
         bar.into()
     }
 
-    pub fn footer<'a, M: Clone + 'a>(&self, p: Palette, save: M, cancel: M) -> Element<'a, M> {
+    pub fn footer<'a, M: Clone + 'a>(
+        &self,
+        p: Palette,
+        message: Option<String>,
+        save: M,
+        cancel: M,
+    ) -> Element<'a, M> {
         let label = if self.form.is_saving() {
             "Saving..."
         } else {
             "Save"
         };
+        let summary: Element<'a, M> = match message {
+            Some(message) => container(error_text(p, message)).width(Length::Fill).into(),
+            None => iced::widget::space().width(Length::Fill).into(),
+        };
         row![
-            iced::widget::space().width(Length::Fill),
+            summary,
             action_button(
                 p,
                 "Cancel",
@@ -813,6 +830,28 @@ mod tests {
     }
 
     #[test]
+    fn the_footer_message_appears_only_after_a_refused_save() {
+        let mut editor = TargetEditor::blank();
+        assert_eq!(editor.footer_message(None, 0), None);
+        assert!(editor.submit(None, 0).is_none());
+        assert_eq!(
+            editor.footer_message(None, 0).as_deref(),
+            Some("Fix the highlighted fields to save")
+        );
+    }
+
+    #[test]
+    fn the_footer_message_reports_the_capacity_limit() {
+        let mut editor = TargetEditor::blank();
+        editor.apply(TargetEdit::Name("a".into()));
+        editor.apply(TargetEdit::Host("example.com".into()));
+        let cap = ProbeBounds::DEFAULT.max_targets;
+        assert!(editor.submit(None, cap).is_none());
+        assert_eq!(editor.footer_message(None, cap), editor.capacity_error(cap));
+        assert!(editor.footer_message(None, cap).is_some());
+    }
+
+    #[test]
     fn an_error_does_not_change_the_shape_around_the_control() {
         let p = Palette::default();
         let shape = |error: Option<String>| {
@@ -837,7 +876,7 @@ mod tests {
             let mut editor = TargetEditor::blank();
             editor.apply(TargetEdit::CheckKind(kind));
             for width in [600.0, 1600.0] {
-                let body = editor.view(p, None, Some("ICMP only"), 0);
+                let body = editor.view(p, None, Some("ICMP only"));
                 let dialog = Modal::new(iced::widget::space(), body, TargetEdit::Enabled(false))
                     .size(ModalSize::Wide)
                     .window_width(width)

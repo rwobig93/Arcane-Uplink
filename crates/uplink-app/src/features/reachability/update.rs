@@ -20,6 +20,7 @@ use super::{
 use crate::format::{ExportFormat, ExportTable};
 use crate::kit::chart::{ChartData, ChartState, PointCountOptions, Series};
 use crate::kit::export::{save_export, ExportOutcome};
+use crate::kit::focus_reveal::scroll_body_to_top;
 use crate::kit::toast::ToastOptions;
 use crate::motion::MotionClock;
 use crate::shell::ctx::AppCtx;
@@ -211,7 +212,8 @@ impl State {
                         self.client.clone().upsert_target(target),
                         Message::TargetSaved,
                     ),
-                    None => Task::none(),
+                    None if editor.is_saving() => Task::none(),
+                    None => scroll_body_to_top(),
                 }
             }
             Message::TargetSaved(result) => {

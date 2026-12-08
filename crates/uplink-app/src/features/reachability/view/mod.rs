@@ -73,13 +73,18 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
         return Modal::new(
             page,
             editor
-                .view(p, state.probe_modes(), reason, state.configured_count())
+                .view(p, state.probe_modes(), reason)
                 .map(Message::Editor),
             Message::CloseEditor,
         )
         .title(title)
         .top_bar(editor.top_bar(p, state.probe_modes()).map(Message::Editor))
-        .footer(editor.footer(p, Message::SaveTarget, Message::CloseEditor))
+        .footer(editor.footer(
+            p,
+            editor.footer_message(state.probe_modes(), state.configured_count()),
+            Message::SaveTarget,
+            Message::CloseEditor,
+        ))
         .dismissible(!editor.is_saving())
         .size(ModalSize::Wide)
         .anchored(true)

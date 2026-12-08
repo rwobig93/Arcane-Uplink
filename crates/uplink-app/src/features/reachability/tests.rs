@@ -169,6 +169,18 @@ fn a_refused_save_keeps_the_editor_with_the_agent_message() {
 }
 
 #[test]
+fn saving_an_invalid_form_keeps_the_editor_open_and_idle() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(Message::AddTarget, &mut ctx);
+    let _ = state.update(Message::SaveTarget, &mut ctx);
+    let editor = state.editor.as_ref().expect("stays open");
+    assert!(!editor.is_saving());
+    assert!(editor
+        .footer_message(state.probe_modes(), state.configured_count())
+        .is_some());
+}
+
+#[test]
 fn a_live_run_updates_the_status_card_and_the_selected_path() {
     let (_rt, mut ctx, mut state) = state();
     let _ = state.update(
