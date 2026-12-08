@@ -8,6 +8,7 @@
 //! `net_link` reads link speed and the primary (default route) interface
 //! through IP Helper on a slow cadence.
 
+mod d3dkmt;
 mod dxgi;
 mod gpu;
 mod net_link;

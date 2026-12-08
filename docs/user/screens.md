@@ -24,7 +24,7 @@ Tabs:
 
 ![Resources, Overview tab](images/resources-live.png)
 
-On Windows, CPU temperature comes from the thermal zones your PC firmware reports. This is a coarse board reading rather than the processor die temperature, and it needs no driver. Many desktops report no zone or a fixed value, and the Temperatures tab then shows that no temperature is available.
+On Windows, CPU temperature comes from the thermal zones your PC firmware reports. This is a coarse board reading rather than the processor die temperature, and it needs no driver. Many desktops report no zone or a fixed value, and the Temperatures tab then shows that no temperature is available. GPU temperature comes from the graphics driver for any vendor that reports it (the same reading Task Manager shows); a GPU whose driver reports none shows as unknown.
 
 ## Installs
 

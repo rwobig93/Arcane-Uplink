@@ -27,7 +27,8 @@
 //! - **Per-process usage**: still `\GPU Process Memory(*)`, which is what
 //!   that counter is for.
 //! - **Temperature / NVIDIA detail**: [`super::nvml::NvmlSource`], matched to
-//!   an adapter by PCI id rather than by index.
+//!   an adapter by PCI id rather than by index. Adapters NVML does not cover
+//!   fall back to the WDDM adapter perf data ([`super::d3dkmt`]), keyed by LUID.
 //!
 //! [`AdapterTable`] owns adapter identity. Slots are append-only and keyed by
 //! LUID, so `gpus[i]` refers to the same physical adapter for the life of the
@@ -40,6 +41,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use uplink_proto::resources::GpuStats;
 use windows::Win32::System::Performance::PDH_HCOUNTER;
 
+use super::d3dkmt::AdapterPerf;
 use super::dxgi::{AdapterLuid, DxgiAdapter};
 use super::nvml::{NvmlDevice, NvmlSource};
 use super::pdh::{
@@ -66,6 +68,9 @@ pub struct GpuTick {
     /// Adapter-wide dedicated VRAM in use. An adapter absent from this map is
     /// unknown for this tick, never zero.
     pub dedicated_used_bytes: HashMap<AdapterLuid, u64>,
+    /// Kernel-reported adapter temperature, Celsius. Only used where NVML has
+    /// no reading for the adapter.
+    pub temperature_c: HashMap<AdapterLuid, f64>,
     pub nvml: Vec<NvmlDevice>,
     pub per_process: HashMap<u32, ProcessGpuUsage>,
 }
@@ -75,6 +80,7 @@ impl GpuTick {
         self.util_pct
             .keys()
             .chain(self.dedicated_used_bytes.keys())
+            .chain(self.temperature_c.keys())
             .copied()
     }
 }
@@ -113,6 +119,11 @@ impl AdapterTable {
 
     pub fn has_known_adapters(&self) -> bool {
         !self.slots.is_empty()
+    }
+
+    /// LUIDs of every remembered (non-software) adapter.
+    pub fn luids(&self) -> Vec<AdapterLuid> {
+        self.slots.iter().map(|slot| slot.luid).collect()
     }
 
     /// Folds a DXGI enumeration in: new hardware adapters are appended in
@@ -200,7 +211,11 @@ impl AdapterTable {
                     memory_total_bytes: slot
                         .memory_total_bytes
                         .or_else(|| nvml.and_then(|device| device.stats.memory_total_bytes)),
-                    temperature_c: nvml.and_then(|device| device.stats.temperature_c),
+                    // NVML stays authoritative for NVIDIA; the kernel perf data
+                    // covers every other vendor.
+                    temperature_c: nvml
+                        .and_then(|device| device.stats.temperature_c)
+                        .or_else(|| tick.temperature_c.get(&slot.luid).copied()),
                 }
             })
             .collect()
@@ -275,6 +290,7 @@ pub struct PdhGpuSource {
     adapter_memory_counters: HashMap<String, PDH_HCOUNTER>,
     adapters: AdapterTable,
     nvml: Option<NvmlSource>,
+    adapter_perf: AdapterPerf,
 }
 
 // Counter handles are opaque pointers owned exclusively by this struct and
@@ -300,6 +316,7 @@ impl PdhGpuSource {
             adapter_memory_counters: HashMap::new(),
             adapters,
             nvml: NvmlSource::probe(),
+            adapter_perf: AdapterPerf::new(),
         })
     }
 
@@ -328,7 +345,7 @@ impl PdhGpuSource {
         self.query.collect()
     }
 
-    fn read_tick(&self) -> Result<GpuTick, SourceError> {
+    fn read_tick(&mut self) -> Result<GpuTick, SourceError> {
         let mut tick = GpuTick::default();
         let mut util_by_pid: HashMap<u32, f64> = HashMap::new();
         let mut engine_readings: Vec<(AdapterLuid, &str, f64)> = Vec::new();
@@ -381,6 +398,8 @@ impl PdhGpuSource {
             .as_ref()
             .and_then(|nvml| nvml.sample().ok())
             .unwrap_or_default();
+
+        tick.temperature_c = self.adapter_perf.temperatures(&self.adapters.luids());
 
         for (pid, pct) in util_by_pid {
             tick.per_process.entry(pid).or_default().gpu_pct = Some(pct);
@@ -706,6 +725,47 @@ mod tests {
         let flat_max = values.iter().copied().fold(0.0_f64, f64::max);
         assert_eq!(flat_max, 60.0);
         assert_ne!(result.get(&luid).copied(), Some(flat_max));
+    }
+
+    /// A non-NVIDIA adapter takes its temperature from the kernel perf data.
+    #[test]
+    fn kernel_temperature_fills_an_adapter_without_nvml() {
+        let mut table = table_with_real_gpu();
+
+        let gpus = table.build(&GpuTick {
+            temperature_c: HashMap::from([(REAL_GPU, 52.3)]),
+            ..GpuTick::default()
+        });
+
+        assert_eq!(gpus[0].temperature_c, Some(52.3));
+    }
+
+    /// NVML wins over the kernel reading when both exist, and an adapter with
+    /// neither stays unknown.
+    #[test]
+    fn nvml_temperature_wins_over_the_kernel_reading() {
+        let mut table = table_with_real_gpu();
+        let nvml = NvmlDevice {
+            pci_device_id: Some((0x2B85 << 16) | 0x10DE),
+            stats: GpuStats {
+                index: 0,
+                name: "NVIDIA GeForce RTX 5090".to_string(),
+                util_pct: None,
+                memory_used_bytes: None,
+                memory_total_bytes: None,
+                temperature_c: Some(61.0),
+            },
+        };
+
+        let both = table.build(&GpuTick {
+            nvml: vec![nvml],
+            temperature_c: HashMap::from([(REAL_GPU, 52.3)]),
+            ..GpuTick::default()
+        });
+        let neither = table.build(&GpuTick::default());
+
+        assert_eq!(both[0].temperature_c, Some(61.0));
+        assert_eq!(neither[0].temperature_c, None);
     }
 
     /// NVML detail lands on the adapter with the matching PCI id rather than

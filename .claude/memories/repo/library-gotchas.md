@@ -39,3 +39,6 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 
 ## Windows thermal zones
 - `\Thermal Zone Information(*)\Temperature` is whole Kelvin; a real zone can hold one value for 12+ s, so zones latch as trusted after they first vary (`ZoneTracker`). `High Precision Temperature` is read when present and its unit is picked by magnitude (>= 1000 is tenths of Kelvin). The on-machine unit/flicker diagnostic (item 28-4 step 1) is still unrecorded; add its outcome here once run on physical hardware.
+
+## Windows D3DKMT adapter perf data
+- `windows` 0.62.2 exposes `D3DKMTOpenAdapterFromLuid`, `D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERPERFDATA)` and `D3DKMT_ADAPTER_PERFDATA` under the `Wdk_Graphics_Direct3D` feature (not `Win32_*`); the handle is a plain `u32` closed with `D3DKMTCloseAdapter`. `Temperature` is deci-Celsius and 0 means the driver reports none. Whether the open succeeds from the LocalSystem service session is unverified; the source disables itself when every adapter is refused.
