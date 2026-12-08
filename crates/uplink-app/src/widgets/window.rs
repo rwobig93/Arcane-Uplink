@@ -1195,6 +1195,29 @@ mod tests {
         assert_eq!(display_to_pin(None, &[], on_second), None);
     }
 
+    #[test]
+    fn a_restored_dock_without_a_monitor_pins_the_display_under_its_saved_geometry() {
+        let displays = [
+            display(r"\\.\DISPLAY1", true, 0, 1920),
+            display(r"\\.\DISPLAY2", false, 1920, 1920),
+        ];
+        let saved = geometry(Some(2400.0), Some(100.0));
+        let window = to_physical(
+            Point::new(saved.x.unwrap() as f32, saved.y.unwrap() as f32),
+            Size::new(saved.width as f32, saved.height as f32),
+            1.0,
+        );
+        assert_eq!(
+            display_to_pin(None, &displays, window).as_deref(),
+            Some(r"\\.\DISPLAY2")
+        );
+        assert_eq!(
+            display_to_pin(Some(r"\\.\DISPLAY1"), &displays, window),
+            None,
+            "a saved display is kept"
+        );
+    }
+
     fn geometry(x: Option<f64>, y: Option<f64>) -> WidgetGeometry {
         WidgetGeometry {
             x,

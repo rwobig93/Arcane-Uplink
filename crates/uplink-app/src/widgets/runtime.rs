@@ -349,7 +349,16 @@ impl Runtime {
         self.windows.insert(config.id.clone(), entry);
 
         let mut steps = vec![opened.discard()];
-        if matches!(layer, WidgetMode::OnDesktop | WidgetMode::Dock) {
+        if restores_to_current_display(layer, &config) {
+            steps.push(dock_on_current_display(
+                &config.id,
+                window_id,
+                WidgetMode::Window,
+                &desktop,
+                &Placement::of(&config),
+                self.handle.manager(),
+            ));
+        } else if matches!(layer, WidgetMode::OnDesktop | WidgetMode::Dock) {
             steps.push(relayer(
                 &config.id,
                 window_id,
@@ -683,6 +692,12 @@ fn follow_min_size(manager: &WidgetManager, entry: &WidgetWindow) {
     }
 }
 
+/// Whether a restored widget docks on the display its saved floating geometry sits on: it is
+/// docked with no saved display, so the dock would otherwise fall back to the primary one.
+fn restores_to_current_display(layer: WidgetMode, config: &WidgetConfig) -> bool {
+    layer == WidgetMode::Dock && config.monitor.is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -735,6 +750,36 @@ mod tests {
         fn dock_availability(&self) -> uplink_host::widgets::ModeAvailability {
             uplink_host::widgets::ModeAvailability::available()
         }
+    }
+
+    #[test]
+    fn only_a_dock_without_a_saved_display_restores_to_its_current_display() {
+        let view = |mode, monitor: Option<&str>| WidgetConfig {
+            id: "a".into(),
+            kind: "full".into(),
+            mode,
+            open: true,
+            geometry: uplink_host::widgets::config::WidgetGeometry {
+                x: Some(2400.0),
+                y: Some(100.0),
+                width: 940.0,
+                height: 48.0,
+            },
+            min_size: None,
+            settings: json!({}),
+            click_through: false,
+            monitor: monitor.map(str::to_owned),
+        };
+        let unpinned = view(WidgetMode::Dock, None);
+        assert!(restores_to_current_display(WidgetMode::Dock, &unpinned));
+        assert!(!restores_to_current_display(
+            WidgetMode::OnDesktop,
+            &unpinned
+        ));
+        assert!(!restores_to_current_display(
+            WidgetMode::Dock,
+            &view(WidgetMode::Dock, Some("HDMI-1"))
+        ));
     }
 
     #[test]
