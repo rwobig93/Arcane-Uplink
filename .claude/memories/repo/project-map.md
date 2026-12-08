@@ -127,6 +127,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/src/features/reachability/model/status_detail.rs` - tooltip text explaining a target's state.
 - `crates/uplink-app/src/platform/reveal.rs` - "Open directory" (explorer /select).
 - `crates/uplink-app/src/widgets/` and `format/` - widget windows and bodies; rate/unit/time/quiet-hours/export formatters.
+- `crates/uplink-app/src/features/network/shared_feed.rs` - Network page live feed shared with the network map widget (`ctx.network_live`, `ctx.network_map_widgets` keep the live topic open); `network/map/embedded.rs` draws the map outside the page
 - `crates/uplink-app/assets/` - `themes/` (incl. `haze.json`, sixth builtin theme with the bokeh scene), `fonts/`, `icons/`, `map/`; every non-theme file must be claimed in `features/about/attribution.rs`.
 - `crates/uplink-agent/src/events/` - events pillar: `hub`, `sink`, `routing`, `service`, `adapters` (+ `adapters_updates`), `names` (event names), `throughput` (throughput watch).
 - `crates/uplink-agent/src/http_clients.rs` - shared HTTPS clients.

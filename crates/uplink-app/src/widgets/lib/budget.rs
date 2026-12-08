@@ -3,6 +3,9 @@
 //! The figures are the marginal cost of one more widget once the shared once-per-second feed
 //! is running; the one-time feed start-up is budgeted separately and not charged per widget.
 //! There is no cap on the number of widgets.
+//!
+//! A network map widget adds no feed of its own: it reuses the Network screen's live
+//! subscription, which stays open while a map shows even when the screen does not.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetEstimate {

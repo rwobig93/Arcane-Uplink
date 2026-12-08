@@ -8,6 +8,8 @@
 //! before the first real frame, so the empty-table text means "no traffic" and never "not yet
 //! loaded".
 
+use std::sync::Arc;
+
 use uplink_host::ipc::RouteMode;
 use uplink_proto::network::LiveView;
 
@@ -16,7 +18,7 @@ pub const SOURCE_FLIP_GRACE_TICKS: u32 = 2;
 
 #[derive(Debug, Clone)]
 struct Settled {
-    view: LiveView,
+    view: Arc<LiveView>,
     source: RouteMode,
     /// Receive time of the newest frame whose agent timestamp advanced.
     fresh_ms: u64,
@@ -101,7 +103,7 @@ impl LiveFeed {
             _ => received_ms,
         };
         self.settled = Some(Settled {
-            view,
+            view: Arc::new(view),
             source,
             fresh_ms,
         });
@@ -120,8 +122,14 @@ impl LiveFeed {
     }
 
     /// The view to show: the latest fresh one, or the last good one while stale.
+    #[cfg(test)]
     pub fn view(&self) -> Option<&LiveView> {
-        self.settled.as_ref().map(|s| &s.view)
+        self.settled.as_ref().map(|s| &*s.view)
+    }
+
+    /// The view to show: the latest fresh one, or the last good one while stale.
+    pub fn shared_view(&self) -> Option<Arc<LiveView>> {
+        self.settled.as_ref().map(|s| Arc::clone(&s.view))
     }
 
     #[cfg(test)]

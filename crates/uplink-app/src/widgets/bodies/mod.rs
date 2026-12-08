@@ -5,6 +5,7 @@ pub mod compact_horizontal;
 pub mod compact_vertical;
 pub mod full;
 pub mod gauges;
+pub mod network_map;
 pub mod per_core;
 pub mod strip;
 pub mod tile;
@@ -14,12 +15,14 @@ use iced::{Color, Element, Length};
 use serde_json::Value;
 
 use self::gauges::{GaugeTile, GaugesBody};
+use self::network_map::NetworkMapBody;
 use self::per_core::PerCoreBody;
 use self::strip::StripBody;
 use self::tile::{TileSize, TileState};
 use super::kind::WidgetKind;
 use super::layout::TileArrangement;
-use crate::config::NetworkRateUnit;
+use crate::config::{HomeLocation, NetworkRateUnit};
+use crate::features::network::LiveSnapshot;
 use crate::motion::{Animate, FramePace, MotionClock};
 use crate::theme::Palette;
 use crate::widgets::lib::feed::FeedState;
@@ -31,19 +34,25 @@ pub enum Body {
     Strip(StripBody),
     Gauges(GaugesBody),
     PerCore(Box<PerCoreBody>),
+    NetworkMap(Box<NetworkMapBody>),
     /// A kind this build does not know (e.g. written by a newer build).
     Unknown(String),
 }
 
 impl Body {
     pub fn new(kind: &str, settings: &Value) -> Self {
-        match WidgetKind::from_id(kind) {
-            Some(kind) => match kind.strip() {
-                Some(spec) => Self::Strip(StripBody::new(spec, settings)),
-                None if kind == WidgetKind::Gauges => Self::Gauges(GaugesBody::new(settings)),
-                None => Self::PerCore(Box::default()),
-            },
-            None => Self::Unknown(kind.to_owned()),
+        let Some(known) = WidgetKind::from_id(kind) else {
+            return Self::Unknown(kind.to_owned());
+        };
+        match (known, known.strip()) {
+            (_, Some(spec)) => Self::Strip(StripBody::new(spec, settings)),
+            (WidgetKind::Gauges, None) => Self::Gauges(GaugesBody::new(settings)),
+            (WidgetKind::PerCore, None) => Self::PerCore(Box::default()),
+            (WidgetKind::NetworkMap, None) => Self::NetworkMap(Box::default()),
+            (
+                WidgetKind::Full | WidgetKind::CompactHorizontal | WidgetKind::CompactVertical,
+                None,
+            ) => Self::Unknown(kind.to_owned()),
         }
     }
 
@@ -51,7 +60,7 @@ impl Body {
         match self {
             Self::Strip(body) => body.set_settings(settings),
             Self::Gauges(body) => body.set_settings(settings),
-            Self::PerCore(_) | Self::Unknown(_) => {}
+            Self::PerCore(_) | Self::NetworkMap(_) | Self::Unknown(_) => {}
         }
     }
 
@@ -69,7 +78,28 @@ impl Body {
             Self::Strip(body) => body.apply(feed, unit, clock),
             Self::Gauges(body) => body.apply(feed, unit, clock),
             Self::PerCore(body) => body.apply(feed, clock),
-            Self::Unknown(_) => {}
+            Self::NetworkMap(_) | Self::Unknown(_) => {}
+        }
+    }
+
+    /// Takes the Network screen's live feed; only the network map reads it.
+    pub fn apply_network(&mut self, live: &LiveSnapshot, home: Option<HomeLocation>) {
+        if let Self::NetworkMap(body) = self {
+            body.apply(live, home);
+        }
+    }
+
+    /// Whether this body draws from the Network screen's live feed.
+    pub fn reads_network(&self) -> bool {
+        matches!(self, Self::NetworkMap(_))
+    }
+
+    /// The feed problem the window badges: the live network feed's for the map, the resource
+    /// feed's for every other body.
+    pub fn problem<'a>(&'a self, feed: &'a FeedState) -> Option<&'a str> {
+        match self {
+            Self::NetworkMap(body) => body.problem(),
+            _ => feed.problem.as_deref(),
         }
     }
 
@@ -84,6 +114,7 @@ impl Body {
             Self::Strip(body) => body.view(palette, clock, pace),
             Self::Gauges(body) => body.view(palette, clock, pace),
             Self::PerCore(body) => body.view(palette, clock, pace),
+            Self::NetworkMap(body) => body.view(palette, clock, pace),
             Self::Unknown(kind) => container(
                 text(format!("Unknown widget type \"{kind}\""))
                     .size(12)
@@ -101,7 +132,8 @@ impl Animate for Body {
             Self::Strip(body) => body.is_animating(clock),
             Self::Gauges(body) => body.is_animating(clock),
             Self::PerCore(body) => body.is_animating(clock),
-            Self::Unknown(_) => false,
+            // The map paces its own window while arcs grow in.
+            Self::NetworkMap(_) | Self::Unknown(_) => false,
         }
     }
 }
@@ -170,5 +202,49 @@ impl Animate for TilePreview {
             Self::Strip { tile, .. } => tile.is_animating(clock),
             Self::Gauge(gauge) => gauge.is_animating(clock),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn each_known_kind_gets_its_own_body() {
+        let body = |kind: WidgetKind| Body::new(kind.id(), &kind.default_settings());
+        assert!(matches!(body(WidgetKind::NetworkMap), Body::NetworkMap(_)));
+        assert!(matches!(body(WidgetKind::PerCore), Body::PerCore(_)));
+        assert!(matches!(body(WidgetKind::Gauges), Body::Gauges(_)));
+        for kind in [
+            WidgetKind::Full,
+            WidgetKind::CompactHorizontal,
+            WidgetKind::CompactVertical,
+        ] {
+            assert!(matches!(body(kind), Body::Strip(_)), "{kind:?}");
+        }
+        assert!(matches!(
+            Body::new("network-graph", &json!({ "tiles": null })),
+            Body::Unknown(kind) if kind == "network-graph"
+        ));
+    }
+
+    #[test]
+    fn only_the_network_map_reads_the_live_network_feed_and_badges_its_problem() {
+        let feed = FeedState {
+            problem: Some("resources offline".into()),
+            ..FeedState::default()
+        };
+        let map = Body::new("network-map", &Value::Null);
+        assert!(map.reads_network());
+        assert_eq!(
+            map.problem(&feed),
+            None,
+            "the resource feed is not the map's"
+        );
+        let per_core = Body::new("per-core", &Value::Null);
+        assert!(!per_core.reads_network());
+        assert_eq!(per_core.problem(&feed), Some("resources offline"));
     }
 }

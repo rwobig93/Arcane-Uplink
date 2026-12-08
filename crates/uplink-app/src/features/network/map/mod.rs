@@ -3,6 +3,7 @@
 
 mod arcs;
 mod basemap;
+mod embedded;
 mod endpoints;
 mod model;
 mod projection;
@@ -12,6 +13,9 @@ use iced::widget::column;
 use iced::{Element, Point, Size, Subscription, Task, Vector};
 use uplink_proto::network::FlowStat;
 
+#[cfg(test)]
+pub(crate) use self::embedded::tests::located_flow;
+pub(crate) use self::embedded::EmbeddedMap;
 use self::model::MapModel;
 use self::projection::{ScreenPoint, Viewport};
 use self::view::{MapCaches, MapCanvas, MapColors};

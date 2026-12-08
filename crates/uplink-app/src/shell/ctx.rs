@@ -22,6 +22,7 @@ use super::startup::StartupState;
 use super::theming::ThemeSource;
 use crate::client::Failure;
 use crate::config::{ConfigChanged, ConfigHandle, ConfigStore, ReducedMotion, UiConfig};
+use crate::features::network::SharedLiveFeed;
 use crate::features::Route;
 use crate::kit::toast::{ToastActionKind, ToastHost, ToastOptions};
 use crate::motion::{system_prefers_reduced_motion, MotionClock, MotionPreference};
@@ -58,6 +59,10 @@ pub struct AppCtx {
     pub events_feed: EventsFeed,
     /// Widget feed shared by every widget window; the shell routes its pillar events.
     pub feed_hub: Arc<WidgetFeedHub>,
+    /// The Network screen's live feed, which the network map widgets read.
+    pub network_live: SharedLiveFeed,
+    /// Network map widget windows showing; while any does, the live network topic stays open.
+    pub network_map_widgets: usize,
     /// Widget manager (config, modes, visibility); the Widgets page manages widgets through it.
     pub widgets: WidgetsHandle,
     pub tray_settings: Option<Arc<TraySettingsStore>>,
@@ -105,6 +110,8 @@ impl AppCtx {
             sidebar: SidebarSlots::default(),
             events_feed: EventsFeed::default(),
             feed_hub,
+            network_live: SharedLiveFeed::default(),
+            network_map_widgets: 0,
             widgets,
             tray_settings,
             main_visible: false,

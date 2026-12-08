@@ -2,6 +2,9 @@
 //!
 //! Each configured widget runs in its own frameless window fed only by the host's widget
 //! broadcast; widget windows never call the agent or open pillar subscriptions themselves.
+//! The network map is the one exception to the broadcast: it draws the Network screen's shared
+//! live feed ([`crate::features::network::SharedLiveFeed`]), whose one subscription the screen
+//! keeps open while a map shows.
 //! The host [`uplink_host::widgets::WidgetManager`] owns config, modes and visibility and
 //! drives windows through [`host::QueuedWindowHost`]; [`Runtime`] turns its queued calls into
 //! window tasks after every update.

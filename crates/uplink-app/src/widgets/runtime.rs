@@ -22,6 +22,8 @@ use super::window::{
     min_size_for, passthrough, relayer, to_min_size, Placement, WidgetWindow,
 };
 use super::{MenuRequest, Message, WindowEvent};
+use crate::config::HomeLocation;
+use crate::features::network::SharedLiveFeed;
 use crate::features::Route;
 use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -56,6 +58,10 @@ pub struct Runtime {
     click_through_confirmed: bool,
     /// Tags each "Refreshed" note so an older timer cannot hide a newer note.
     refresh_tag: u64,
+    /// The Network screen's live feed, drawn by network map windows.
+    network: SharedLiveFeed,
+    /// Feed version and home location the map windows last took.
+    network_seen: Option<(u64, Option<HomeLocation>)>,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -83,6 +89,8 @@ impl Runtime {
             keep_open: None,
             click_through_confirmed: false,
             refresh_tag: 0,
+            network: ctx.network_live.clone(),
+            network_seen: None,
         }
     }
 
@@ -142,7 +150,31 @@ impl Runtime {
                 self.keep_open = Some(keep);
             }
         }
+        self.follow_network(ctx);
         Task::batch(tasks)
+    }
+
+    /// Hands a changed live network feed or home location to the map windows, and tells the
+    /// Network screen how many maps show: its one live subscription stays open while any does.
+    fn follow_network(&mut self, ctx: &mut AppCtx) {
+        ctx.network_map_widgets = self
+            .windows
+            .values()
+            .filter(|entry| entry.visible && entry.reads_network())
+            .count();
+        let seen = (self.network.version(), ctx.ui.home_location);
+        if self.network_seen == Some(seen) {
+            return;
+        }
+        self.network_seen = Some(seen);
+        let live = self.network.snapshot();
+        for entry in self
+            .windows
+            .values_mut()
+            .filter(|entry| entry.reads_network())
+        {
+            entry.apply_network(&live, seen.1);
+        }
     }
 
     fn apply(
@@ -290,6 +322,9 @@ impl Runtime {
         );
         for frame in self.handle.manager().feed_replay() {
             entry.feed.reduce_replay(&FeedFrame::decode(frame));
+        }
+        if entry.reads_network() {
+            entry.apply_network(&self.network.snapshot(), ctx.ui.home_location);
         }
         entry.refresh(ctx.ui.network_rate_unit, &ctx.clock);
         if let Some(wanted) = entry.wanted_min_size() {
@@ -852,6 +887,114 @@ mod tests {
         let _ = widgets.sync(&mut ctx, &mut shell);
         assert!(!widgets.windows[&view.id].click_through());
         assert!(!ctx.widgets.manager().any_click_through());
+    }
+
+    fn map_widget() -> NewWidget {
+        NewWidget {
+            kind: "network-map".into(),
+            mode: WidgetMode::AlwaysOnTop,
+            width: 360.0,
+            height: 180.0,
+            min_size: Some(WidgetMinSize {
+                width: 200.0,
+                height: 110.0,
+            }),
+            settings: serde_json::Value::Null,
+        }
+    }
+
+    fn plotted(widgets: &Runtime, id: &str) -> bool {
+        match widgets.windows[id].body() {
+            crate::widgets::bodies::Body::NetworkMap(body) => body.plotted(),
+            other => panic!("not a map body: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_map_count_follows_map_windows_and_is_zero_once_the_last_closes() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let mut ctx = scratch_ctx(&runtime, "map-count");
+        let mut widgets = Runtime::new(&ctx);
+        let mut shell = HashMap::new();
+        let strip = ctx.widgets.manager().add(full_widget()).unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert_eq!(ctx.network_map_widgets, 0, "a strip reads no network feed");
+
+        let first = ctx.widgets.manager().add(map_widget()).unwrap();
+        let second = ctx.widgets.manager().add(map_widget()).unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert_eq!(ctx.network_map_widgets, 2);
+
+        ctx.widgets.manager().set_keep_open(false);
+        ctx.main_visible = true;
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        ctx.main_visible = false;
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert_eq!(ctx.network_map_widgets, 0, "hidden maps show nothing");
+        ctx.main_visible = true;
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert_eq!(ctx.network_map_widgets, 2);
+
+        let _ = widgets.update(Message::Close(first.id.clone()), &mut ctx);
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert_eq!(ctx.network_map_widgets, 1);
+        let window = widgets.windows[&second.id].window;
+        let _ = widgets.update(Message::Window(window, WindowEvent::Closed), &mut ctx);
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert_eq!(ctx.network_map_widgets, 0);
+        assert!(widgets.windows.contains_key(&strip.id));
+    }
+
+    #[test]
+    fn map_windows_draw_what_the_network_screen_writes_whether_or_not_it_shows() {
+        use uplink_host::ipc::RouteMode;
+
+        use crate::features::network::live_view_fixture as live_view;
+        use crate::features::network::map::located_flow;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let mut ctx = scratch_ctx(&runtime, "map-feed");
+        ctx.route = Route::Overview;
+        // The page wrote a frame before the widget opened; the new window shows it at once.
+        ctx.network_live.on_event(
+            RouteMode::Agent,
+            live_view(vec![located_flow("1.1.1.1", 59.0, 18.0)], 1),
+            10,
+        );
+        let mut widgets = Runtime::new(&ctx);
+        let mut shell = HashMap::new();
+        let map = ctx.widgets.manager().add(map_widget()).unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert!(plotted(&widgets, &map.id));
+
+        ctx.network_live
+            .on_event(RouteMode::Agent, live_view(vec![], 2), 11);
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert!(
+            !plotted(&widgets, &map.id),
+            "off the page, the next frame lands"
+        );
+
+        ctx.route = Route::Network;
+        ctx.main_visible = true;
+        ctx.network_live.on_event(
+            RouteMode::Agent,
+            live_view(vec![located_flow("8.8.8.8", 37.0, -122.0)], 3),
+            12,
+        );
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert!(plotted(&widgets, &map.id), "with the page open as well");
+
+        ctx.network_live.on_degraded("collector stopped".into());
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        let entry = &widgets.windows[&map.id];
+        assert!(entry
+            .body()
+            .problem(&entry.feed)
+            .is_some_and(|problem| problem.contains("collector stopped")));
+        assert!(plotted(&widgets, &map.id), "the last view stays");
     }
 
     #[test]

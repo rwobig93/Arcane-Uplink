@@ -287,6 +287,37 @@ mod tests {
     }
 
     #[test]
+    fn home_view_fits_the_whole_world_centred_on_any_canvas_shape() {
+        let home = Viewport::home();
+        for size in [
+            Size::new(200.0, 110.0),
+            Size::new(1600.0, 300.0),
+            Size::new(300.0, 900.0),
+            SIZE,
+        ] {
+            let (width, height) = (f64::from(size.width), f64::from(size.height));
+            let north_west = home.project(GeoPoint::new(-180.0, HOME_NORTH), size);
+            let south_east = home.project(GeoPoint::new(180.0, HOME_SOUTH), size);
+            assert!(north_west.x >= -1e-9 && north_west.y >= -1e-9, "{size:?}");
+            assert!(
+                south_east.x <= width + 1e-9 && south_east.y <= height + 1e-9,
+                "{size:?}"
+            );
+            assert!(
+                close(north_west.x, width - south_east.x, 1e-6),
+                "{size:?} centred across"
+            );
+            assert!(
+                close(north_west.y, height - south_east.y, 1e-6),
+                "{size:?} centred down"
+            );
+            let fits_width = close(south_east.x - north_west.x, width, 1e-6);
+            let fits_height = close(south_east.y - north_west.y, height, 1e-6);
+            assert!(fits_width || fits_height, "{size:?} uses the space it has");
+        }
+    }
+
+    #[test]
     fn north_is_up_and_east_is_right() {
         let home = Viewport::home();
         let stockholm = home.project(GeoPoint::new(18.0, 59.0), SIZE);

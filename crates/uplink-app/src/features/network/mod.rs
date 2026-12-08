@@ -11,6 +11,7 @@ pub mod map;
 mod new_apps;
 mod retained;
 mod rows;
+mod shared_feed;
 mod view;
 
 use std::time::Instant;
@@ -33,8 +34,10 @@ use self::history::History;
 use self::home::HomeLocationPrompt;
 use self::lib::degraded_labels::NetworkDataAvailability;
 use self::new_apps::{NewAppFeed, HISTORY_LIMIT};
-use self::retained::LiveFeed;
 use self::rows::{EndpointRow, HostRow, LiveRow};
+#[cfg(test)]
+pub(crate) use self::shared_feed::tests::live_view as live_view_fixture;
+pub use self::shared_feed::{LiveSnapshot, SharedLiveFeed};
 pub use self::view::AppChoice;
 use crate::config::{HomeLocation, NetworkRateUnit};
 use crate::features::Route;
@@ -63,7 +66,10 @@ pub struct State {
     client: NetworkClient,
     tabs: TabsState,
     tab_items: Vec<TabItem>,
-    feed: LiveFeed,
+    /// What `shared` showed after this screen last wrote to it; views borrow from it.
+    feed: LiveSnapshot,
+    /// The live feed this screen fills, shared with the network map widgets.
+    shared: SharedLiveFeed,
     capabilities: Option<NetworkCapabilities>,
     live_sub: Option<u64>,
     activity_sub: Option<u64>,
@@ -86,11 +92,12 @@ pub struct State {
 #[derive(Debug, Clone)]
 pub enum Message {
     Pillar(PillarEvent),
-    /// Whether the screen is shown in a visible main window; subscriptions follow it.
-    Active(bool),
+    /// The topics the screen should keep open changed.
+    Active(Topics),
     /// Animation frame while a chart or the tab indicator is moving.
     Frame(Instant),
-    /// Once a second while the screen is shown: keeps relative ages fresh.
+    /// Once a second while the screen is shown: keeps relative ages fresh. Off the screen, only
+    /// while a wanted live topic has yet to open.
     Tick(Instant),
     Key(TableKey),
     Tab(usize),
@@ -142,7 +149,8 @@ impl State {
                 .into_iter()
                 .map(TabItem::new)
                 .collect(),
-            feed: LiveFeed::default(),
+            feed: ctx.network_live.snapshot(),
+            shared: ctx.network_live.clone(),
             capabilities: None,
             live_sub: None,
             activity_sub: None,
@@ -191,7 +199,7 @@ impl State {
             Message::Active(active) => self.set_active(active, ctx),
             Message::Frame(_) => Task::none(),
             Message::Tick(_) => {
-                let load = self.ensure_subscribed(ctx);
+                let load = self.ensure_subscribed(Self::topics(ctx), ctx);
                 self.sync_unit(ctx);
                 load
             }
@@ -362,18 +370,23 @@ impl State {
     }
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
-        let active = Self::feed_wanted(ctx);
+        let topics = Self::topics(ctx);
+        let shown = topics.activity;
         let animating = self.tabs.is_animating(&ctx.clock)
             || self.history.chart().is_animating(&ctx.clock)
             || self.new_apps.chart().is_animating(&ctx.clock);
+        // Off the page the ticks only retry a live topic that failed to open.
+        let retry = topics.live && self.live_sub.is_none();
         Subscription::batch([
-            Subscription::run_with(active, activity_changes).map(Message::Active),
+            Subscription::run_with(topics, topic_changes).map(Message::Active),
             frames(animating).map(Message::Frame),
-            if active {
-                Subscription::batch([
-                    ticks().map(Message::Tick),
-                    iced::event::listen_with(key_event),
-                ])
+            if shown || retry {
+                ticks().map(Message::Tick)
+            } else {
+                Subscription::none()
+            },
+            if shown {
+                iced::event::listen_with(key_event)
             } else {
                 Subscription::none()
             },
@@ -381,23 +394,24 @@ impl State {
         ])
     }
 
-    /// The live and activity topics only run while the screen is on show in a visible window.
-    fn feed_wanted(ctx: &AppCtx) -> bool {
-        wanted(ctx.route, ctx.main_visible)
+    fn topics(ctx: &AppCtx) -> Topics {
+        wanted(ctx.route, ctx.main_visible, ctx.network_map_widgets > 0)
     }
 
-    /// Opens or closes the pillar subscriptions with the screen's visibility.
-    fn set_active(&mut self, active: bool, ctx: &AppCtx) -> Task<Message> {
-        if active {
-            return self.ensure_subscribed(ctx);
-        }
-        for id in [self.live_sub.take(), self.activity_sub.take()]
-            .into_iter()
-            .flatten()
-        {
+    /// Opens and closes the pillar subscriptions to match `topics`.
+    fn set_active(&mut self, topics: Topics, ctx: &AppCtx) -> Task<Message> {
+        let closing = [
+            (!topics.live).then(|| self.live_sub.take()),
+            (!topics.activity).then(|| self.activity_sub.take()),
+        ];
+        for id in closing.into_iter().flatten().flatten() {
             self.client.unsubscribe(id);
         }
-        Task::none()
+        // Frames that arrived while the page was hidden only updated the shared feed.
+        if topics.activity {
+            self.rebuild(ctx);
+        }
+        self.ensure_subscribed(topics, ctx)
     }
 
     /// Loads recorded first-seen events; a failure leaves the live entries as they are.
@@ -421,11 +435,11 @@ impl State {
         NetworkDataAvailability::derive(self.capabilities.as_ref())
     }
 
-    /// Opens whichever topics are not open yet; a failed attempt is retried on the next tick.
-    /// Reloads the first-seen history whenever the activity topic is newly opened.
-    fn ensure_subscribed(&mut self, ctx: &AppCtx) -> Task<Message> {
+    /// Opens whichever wanted topics are not open yet; a failed attempt is retried on the next
+    /// tick. Reloads the first-seen history whenever the activity topic is newly opened.
+    fn ensure_subscribed(&mut self, topics: Topics, ctx: &AppCtx) -> Task<Message> {
         let _guard = ctx.runtime.enter();
-        if self.live_sub.is_none() {
+        if topics.live && self.live_sub.is_none() {
             self.live_sub = self.client.subscribe(
                 OWNER,
                 &Topic::Live {
@@ -433,7 +447,7 @@ impl State {
                 },
             );
         }
-        if self.activity_sub.is_none() {
+        if topics.activity && self.activity_sub.is_none() {
             self.activity_sub = self.client.subscribe(OWNER, &Topic::Activity);
             if self.activity_sub.is_some() {
                 return self.load_new_apps();
@@ -454,7 +468,12 @@ impl State {
             StreamMessage::Event(event) => match event {
                 NetworkEvent::Live(view) if is_live => {
                     self.capabilities = Some(view.capabilities.clone());
-                    self.feed.on_event(source, view, now_ms());
+                    self.shared.on_event(source, view, now_ms());
+                    self.feed = self.shared.snapshot();
+                    // Kept open for a map widget only: the tables catch up when the page shows.
+                    if !Self::topics(ctx).activity {
+                        return Task::none();
+                    }
                     self.rebuild(ctx);
                     self.load_history_if_needed(ctx)
                 }
@@ -473,7 +492,8 @@ impl State {
             StreamMessage::Degraded(_) => {
                 let reason = Failure::NotConnected.message();
                 if is_live {
-                    self.feed.on_degraded(reason);
+                    self.shared.on_degraded(reason);
+                    self.feed = self.shared.snapshot();
                 } else {
                     self.new_apps.set_degraded(Some(reason));
                 }
@@ -481,7 +501,8 @@ impl State {
             }
             StreamMessage::Error(failure) => {
                 if is_live {
-                    self.feed.on_error(failure.message());
+                    self.shared.on_error(failure.message());
+                    self.feed = self.shared.snapshot();
                 } else {
                     self.new_apps.set_degraded(Some(failure.message()));
                 }
@@ -583,13 +604,27 @@ fn key_event(event: Event, status: Status, _window: iced::window::Id) -> Option<
     }
 }
 
-fn activity_changes(active: &bool) -> impl Stream<Item = bool> + use<> {
-    stream::once(std::future::ready(*active)).chain(stream::pending())
+fn topic_changes(topics: &Topics) -> impl Stream<Item = Topics> + use<> {
+    stream::once(std::future::ready(*topics)).chain(stream::pending())
 }
 
-/// Whether the Network screen needs its pillar subscriptions.
-fn wanted(route: Route, main_visible: bool) -> bool {
-    route == Route::Network && main_visible
+/// The pillar topics the Network screen keeps open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Topics {
+    /// Live traffic, which also feeds the network map widgets.
+    live: bool,
+    /// New-app activity; only while the screen itself is on show, which it also stands for.
+    activity: bool,
+}
+
+/// Live runs while the screen shows in a visible main window or a map widget shows; activity
+/// only with the screen.
+fn wanted(route: Route, main_visible: bool, map_widgets_open: bool) -> Topics {
+    let shown = route == Route::Network && main_visible;
+    Topics {
+        live: shown || map_widgets_open,
+        activity: shown,
+    }
 }
 
 #[cfg(test)]
@@ -645,8 +680,9 @@ mod tests {
         let mut state = State::new(&ctx);
         let names = ["alpha one", "beta two"];
         state
-            .feed
+            .shared
             .on_event(RouteMode::Agent, live_view(&names, 1), 10);
+        state.feed = state.shared.snapshot();
         state.rebuild(&ctx);
         assert_eq!(state.live.len(), 2);
 
@@ -655,8 +691,9 @@ mod tests {
         assert!(!state.live_filtered_out);
 
         state
-            .feed
+            .shared
             .on_event(RouteMode::Agent, live_view(&names, 2), 20);
+        state.feed = state.shared.snapshot();
         state.rebuild(&ctx);
         assert_eq!(state.live.len(), 1);
 
@@ -669,11 +706,84 @@ mod tests {
         assert!(!state.live_filtered_out);
     }
 
+    fn topics(live: bool, activity: bool) -> Topics {
+        Topics { live, activity }
+    }
+
     #[test]
-    fn subscriptions_follow_route_and_window_visibility() {
-        assert!(wanted(Route::Network, true));
-        assert!(!wanted(Route::Network, false));
-        assert!(!wanted(Route::Overview, true));
+    fn subscriptions_follow_route_window_visibility_and_map_widgets() {
+        assert_eq!(wanted(Route::Network, true, false), topics(true, true));
+        assert_eq!(wanted(Route::Network, false, false), topics(false, false));
+        assert_eq!(wanted(Route::Overview, true, false), topics(false, false));
+        assert_eq!(wanted(Route::Network, true, true), topics(true, true));
+        assert_eq!(
+            wanted(Route::Overview, true, true),
+            topics(true, false),
+            "a map widget keeps live traffic off the page, never activity"
+        );
+        assert_eq!(
+            wanted(Route::Network, false, true),
+            topics(true, false),
+            "and while the main window is hidden"
+        );
+        assert_eq!(wanted(Route::Overview, false, true), topics(true, false));
+    }
+
+    fn live_event(subscription: u64, view: LiveView) -> Message {
+        let message = uplink_host::ipc::PillarMessage::Event {
+            source: RouteMode::Agent,
+            data: serde_json::to_value(NetworkEvent::Live(view)).unwrap(),
+        };
+        Message::Pillar(PillarEvent {
+            subscription,
+            data: serde_json::to_value(message).unwrap(),
+        })
+    }
+
+    #[test]
+    fn a_live_frame_off_the_page_feeds_the_map_widgets_and_the_tables_catch_up_later() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        ctx.route = Route::Overview;
+        ctx.main_visible = false;
+        ctx.network_map_widgets = 1;
+        state.live_sub = Some(41);
+
+        let _ = state.update(live_event(41, live_view(&["alpha", "beta"], 5)), &mut ctx);
+        let shared = ctx.network_live.snapshot();
+        assert_eq!(shared.view().map(|v| v.ts_unix_ms), Some(5));
+        assert_eq!(state.feed.view().map(|v| v.ts_unix_ms), Some(5));
+        assert!(state.live.is_empty(), "hidden tables are not rebuilt");
+
+        let _ = state.update(live_event(99, live_view(&["other"], 6)), &mut ctx);
+        assert_eq!(
+            ctx.network_live.snapshot().view().map(|v| v.ts_unix_ms),
+            Some(5),
+            "a frame of another subscription is not applied"
+        );
+
+        ctx.route = Route::Network;
+        ctx.main_visible = true;
+        let _ = state.update(Message::Active(State::topics(&ctx)), &mut ctx);
+        assert_eq!(state.live.len(), 2);
+    }
+
+    #[test]
+    fn closing_the_last_reader_closes_the_live_topic_and_a_map_widget_never_opens_activity() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        state.live_sub = Some(41);
+        state.activity_sub = Some(42);
+
+        let _ = state.update(Message::Active(topics(true, false)), &mut ctx);
+        assert_eq!(state.live_sub, Some(41), "the open live topic is kept");
+        assert_eq!(state.activity_sub, None);
+
+        let _ = state.update(Message::Active(topics(false, false)), &mut ctx);
+        assert_eq!(state.live_sub, None);
+        assert_eq!(state.activity_sub, None);
     }
 
     #[test]

@@ -330,6 +330,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_existing_file_gains_a_network_map_without_touching_the_older_widgets() {
+        let store = ConfigStore::in_dir(&scratch_dir("network-map"));
+        let existing = json!({
+            "version": CONFIG_VERSION,
+            "keepOpenWhenMainClosed": true,
+            "widgets": [
+                {
+                    "id": "a",
+                    "kind": "full",
+                    "mode": "alwaysOnTop",
+                    "geometry": { "width": 940.0, "height": 48.0 },
+                    "settings": { "tiles": null }
+                },
+                {
+                    "id": "b",
+                    "kind": "per-core",
+                    "mode": "window",
+                    "geometry": { "width": 360.0, "height": 80.0 }
+                }
+            ]
+        });
+        fs::write(store.path(), serde_json::to_vec(&existing).unwrap()).unwrap();
+        let mut file = store.load();
+        assert_eq!(file.widgets.len(), 2);
+        let before = file.widgets.clone();
+
+        file.widgets.push(WidgetConfig {
+            kind: "network-map".to_string(),
+            geometry: WidgetGeometry::sized(360.0, 180.0, None),
+            min_size: Some(WidgetMinSize {
+                width: 200.0,
+                height: 110.0,
+            }),
+            settings: Value::Null,
+            ..sample_widget("c", WidgetMode::Window)
+        });
+        store.save(&file).unwrap();
+
+        let loaded = store.load();
+        assert_eq!(loaded.widgets[..2], before[..]);
+        let map = &loaded.widgets[2];
+        assert_eq!(map.kind, "network-map");
+        assert_eq!(map.settings, Value::Null);
+        assert_eq!(map.geometry.width, 360.0);
+        assert_eq!(
+            map.min_size.map(|m| (m.width, m.height)),
+            Some((200.0, 110.0))
+        );
+    }
+
+    #[test]
     fn settings_keep_fields_the_host_does_not_know() {
         let store = ConfigStore::in_dir(&scratch_dir("opaque-settings"));
         let settings = json!({

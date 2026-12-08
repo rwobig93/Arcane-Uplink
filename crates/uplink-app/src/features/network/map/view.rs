@@ -1,10 +1,13 @@
 //! Map canvas: cached basemap, endpoint and arc layer, hover tooltip, drag pan and wheel zoom.
+//! The embedded form draws the same layers at the home view and leaves every mouse event to
+//! whatever contains it.
 //!
 //! The basemap and the data layer each sit in a [`KeyedCache`], so an idle map reuses its
 //! tessellated geometry and redraws nothing. Arcs grow in when an endpoint first appears; that
 //! animation is driven from the canvas's own redraw events and stops requesting frames as soon
 //! as the last arc settles.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -27,7 +30,7 @@ use crate::kit::badge::{Badge, Tone};
 use crate::kit::chart::{tooltip_origin, KeyedCache};
 use crate::kit::focus_button::focus_button;
 use crate::kit::tooltip::Tooltip;
-use crate::motion::{frame_interval, Easing};
+use crate::motion::{frame_interval, Easing, FramePace};
 use crate::platform::renderer::RendererInfo;
 use crate::theme::color::{lerp_color, with_alpha};
 use crate::theme::style::alpha;
@@ -42,6 +45,13 @@ const HIT_SLOP_PX: f64 = 4.0;
 const LABEL_SIZE: f32 = 12.0;
 /// Rough advance of a 12 px glyph; canvas text cannot be measured before drawing.
 const CHAR_WIDTH: f32 = LABEL_SIZE * 0.6;
+/// The canvas size marks and strokes are drawn at full size for: the page map at its usual width.
+const FULL_SCALE_SIZE: Size = Size::new(900.0, MAP_HEIGHT);
+const MIN_MARK_SCALE: f32 = 0.4;
+/// Smallest dot radius after scaling, so a tiny map still shows every endpoint.
+const MIN_SCALED_RADIUS: f32 = 1.5;
+/// Below this canvas height arcs appear at once rather than growing in.
+const MIN_ANIMATED_HEIGHT: f32 = 90.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MapColors {
@@ -121,10 +131,12 @@ pub struct Pointer {
 pub struct MapCanvas<'a> {
     viewport: Viewport,
     caches: &'a MapCaches,
-    model: MapModel,
+    model: Cow<'a, MapModel>,
     flows: &'a [FlowStat],
     colors: MapColors,
     reduced_motion: bool,
+    /// Redraw interval while arcs grow; `None` follows the renderer's own frame rate.
+    pace: Option<FramePace>,
 }
 
 impl<'a> MapCanvas<'a> {
@@ -138,11 +150,32 @@ impl<'a> MapCanvas<'a> {
         Self {
             viewport: state.viewport,
             caches: &state.caches,
-            model,
+            model: Cow::Owned(model),
             flows,
             colors,
             reduced_motion,
+            pace: None,
         }
+    }
+
+    /// A map that always shows the whole world and takes no pointer input: no pan, zoom,
+    /// hover or tooltip.
+    pub fn embedded(
+        caches: &'a MapCaches,
+        model: &'a MapModel,
+        colors: MapColors,
+        reduced_motion: bool,
+        pace: Option<FramePace>,
+    ) -> EmbeddedCanvas<'a> {
+        EmbeddedCanvas(Self {
+            viewport: Viewport::home(),
+            caches,
+            model: Cow::Borrowed(model),
+            flows: &[],
+            colors,
+            reduced_motion,
+            pace,
+        })
     }
 
     pub fn view(self) -> Element<'a, Message> {
@@ -152,9 +185,14 @@ impl<'a> MapCanvas<'a> {
             .into()
     }
 
+    /// Whether arcs grow in on a canvas of `size`; a tiny map shows them settled.
+    fn animates(&self, size: Size) -> bool {
+        !self.reduced_motion && size.height >= MIN_ANIMATED_HEIGHT
+    }
+
     /// Eased 0..=1 appearance of the marker `id`.
-    fn progress(&self, pointer: &Pointer, id: &str) -> f32 {
-        if self.reduced_motion {
+    fn progress(&self, pointer: &Pointer, id: &str, size: Size) -> f32 {
+        if !self.animates(size) {
             return 1.0;
         }
         match (pointer.now, pointer.appeared.get(id)) {
@@ -164,18 +202,23 @@ impl<'a> MapCanvas<'a> {
         }
     }
 
-    fn animating(&self, pointer: &Pointer) -> bool {
+    fn animating(&self, pointer: &Pointer, size: Size) -> bool {
         let Some(now) = pointer.now else {
             return false;
         };
-        !self.reduced_motion
+        self.animates(size)
             && pointer
                 .appeared
                 .values()
                 .any(|start| now.saturating_duration_since(*start) < APPEAR)
     }
 
-    fn on_frame(&self, pointer: &mut Pointer, now: Instant) -> Option<Action<Message>> {
+    /// Dot radius of `marker` on a canvas of `size`.
+    fn radius(marker: &Marker, size: Size) -> f32 {
+        (marker.radius() * mark_scale(size)).max(MIN_SCALED_RADIUS)
+    }
+
+    fn on_frame<M>(&self, pointer: &mut Pointer, now: Instant, size: Size) -> Option<Action<M>> {
         pointer.now = Some(now);
         if pointer.revision != Some(self.model.revision) {
             pointer.revision = Some(self.model.revision);
@@ -187,7 +230,8 @@ impl<'a> MapCanvas<'a> {
                 pointer.appeared.entry(marker.id.clone()).or_insert(now);
             }
         }
-        self.animating(pointer).then(|| next_frame(now))
+        self.animating(pointer, size)
+            .then(|| next_frame(now, self.pace))
     }
 
     fn hit(&self, at: Point, size: Size) -> Option<String> {
@@ -197,7 +241,8 @@ impl<'a> MapCanvas<'a> {
             .iter()
             .filter_map(|marker| {
                 let distance = self.viewport.project(marker.position, size).distance(at);
-                (distance <= f64::from(marker.radius()) + HIT_SLOP_PX).then_some((distance, marker))
+                (distance <= f64::from(Self::radius(marker, size)) + HIT_SLOP_PX)
+                    .then_some((distance, marker))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, marker)| marker.id.clone())
@@ -252,22 +297,23 @@ impl<'a> MapCanvas<'a> {
             &outlines,
             Stroke::default()
                 .with_color(self.colors.outline)
-                .with_width(0.6),
+                .with_width(0.6 * mark_scale(size)),
         );
     }
 
     fn draw_layer(&self, frame: &mut Frame, size: Size, pointer: &Pointer) {
         let viewport = self.viewport;
         let project = |geo: GeoPoint| viewport.project(geo, size).to_point();
+        let scale = mark_scale(size);
 
         for arc in &self.model.arcs {
-            let progress = self.progress(pointer, &arc.id);
+            let progress = self.progress(pointer, &arc.id, size);
             if progress <= 0.0 {
                 continue;
             }
             let start = project(arc.source());
             let end = project(arc.target());
-            let width = (1.2 + 0.6 * (arc.count.max(1) as f32).log2()).min(4.0);
+            let width = (1.2 + 0.6 * (arc.count.max(1) as f32).log2()).min(4.0) * scale;
             let style = if start.distance(end) >= 1.0 {
                 Style::Gradient(Gradient::Linear(
                     Linear::new(start, end)
@@ -300,9 +346,9 @@ impl<'a> MapCanvas<'a> {
         }
 
         for marker in &self.model.markers {
-            let progress = self.progress(pointer, &marker.id);
+            let progress = self.progress(pointer, &marker.id, size);
             let center = project(marker.position);
-            let radius = marker.radius() * (0.35 + 0.65 * progress);
+            let radius = Self::radius(marker, size) * (0.35 + 0.65 * progress);
             let color = if marker.clustered {
                 self.colors.cluster
             } else {
@@ -317,18 +363,18 @@ impl<'a> MapCanvas<'a> {
                         self.colors.marker_edge,
                         alpha::MAP_MARKER_EDGE * progress,
                     ))
-                    .with_width(1.0),
+                    .with_width(scale),
             );
         }
 
         if let Some(home) = self.model.home {
             let center = project(home);
-            frame.fill(&Path::circle(center, 4.5), self.colors.home);
+            frame.fill(&Path::circle(center, 4.5 * scale), self.colors.home);
             frame.stroke(
-                &Path::circle(center, 8.0),
+                &Path::circle(center, 8.0 * scale),
                 Stroke::default()
                     .with_color(with_alpha(self.colors.home, alpha::MAP_HOME_RING))
-                    .with_width(1.5),
+                    .with_width(1.5 * scale),
             );
         }
     }
@@ -336,7 +382,7 @@ impl<'a> MapCanvas<'a> {
     fn draw_tooltip(&self, frame: &mut Frame, size: Size, marker: &Marker) {
         let center = self.viewport.project(marker.position, size).to_point();
         frame.stroke(
-            &Path::circle(center, marker.radius() + 3.0),
+            &Path::circle(center, Self::radius(marker, size) + 3.0),
             Stroke::default()
                 .with_color(self.colors.hover)
                 .with_width(1.5),
@@ -373,12 +419,91 @@ impl<'a> MapCanvas<'a> {
             });
         }
     }
+
+    /// The cached basemap and data layer for a canvas of `bounds`.
+    fn layers(&self, pointer: &Pointer, renderer: &Renderer, bounds: Rectangle) -> Vec<Geometry> {
+        let size = bounds.size();
+        let basemap_key = BasemapKey {
+            viewport: self.viewport,
+            size,
+            colors: self.colors,
+        };
+        let layer_key = LayerKey {
+            revision: self.model.revision,
+            viewport: self.viewport,
+            size,
+            colors: self.colors,
+            moving: pointer.now.filter(|_| self.animating(pointer, size)),
+        };
+        vec![
+            self.caches
+                .basemap
+                .draw(renderer, size, basemap_key, |f| self.draw_basemap(f, size)),
+            self.caches.layer.draw(renderer, size, layer_key, |f| {
+                self.draw_layer(f, size, pointer)
+            }),
+        ]
+    }
 }
 
-fn next_frame(now: Instant) -> Action<Message> {
-    match frame_interval(RendererInfo::current().backend) {
+/// Size factor for dots, arcs and outlines: 1 from the page map's usual size up, smaller on a
+/// smaller canvas so the marks keep their proportion to the land.
+pub fn mark_scale(size: Size) -> f32 {
+    (size.width / FULL_SCALE_SIZE.width)
+        .min(size.height / FULL_SCALE_SIZE.height)
+        .clamp(MIN_MARK_SCALE, 1.0)
+}
+
+fn next_frame<M>(now: Instant, pace: Option<FramePace>) -> Action<M> {
+    let interval = pace
+        .map(FramePace::interval)
+        .or_else(|| frame_interval(RendererInfo::current().backend));
+    match interval {
         Some(interval) => Action::request_redraw_at(now + interval),
         None => Action::request_redraw(),
+    }
+}
+
+/// [`MapCanvas::embedded`]: the same drawing with no pointer handling, so a press, drag,
+/// double-click or right-click reaches the window around it.
+pub struct EmbeddedCanvas<'a>(MapCanvas<'a>);
+
+impl<'a> EmbeddedCanvas<'a> {
+    pub fn view<M: 'a>(self) -> Element<'a, M> {
+        Canvas::new(self)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+}
+
+impl<M> canvas::Program<M> for EmbeddedCanvas<'_> {
+    type State = Pointer;
+
+    fn update(
+        &self,
+        pointer: &mut Pointer,
+        event: &Event,
+        bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Option<Action<M>> {
+        match event {
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                self.0.on_frame(pointer, *now, bounds.size())
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        pointer: &Pointer,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Vec<Geometry> {
+        self.0.layers(pointer, renderer, bounds)
     }
 }
 
@@ -395,7 +520,7 @@ impl canvas::Program<Message> for MapCanvas<'_> {
         let size = bounds.size();
         let event = match event {
             Event::Window(window::Event::RedrawRequested(now)) => {
-                return self.on_frame(pointer, *now);
+                return self.on_frame(pointer, *now, size);
             }
             Event::Mouse(event) => event,
             _ => return None,
@@ -461,26 +586,7 @@ impl canvas::Program<Message> for MapCanvas<'_> {
         _cursor: Cursor,
     ) -> Vec<Geometry> {
         let size = bounds.size();
-        let basemap_key = BasemapKey {
-            viewport: self.viewport,
-            size,
-            colors: self.colors,
-        };
-        let layer_key = LayerKey {
-            revision: self.model.revision,
-            viewport: self.viewport,
-            size,
-            colors: self.colors,
-            moving: pointer.now.filter(|_| self.animating(pointer)),
-        };
-        let mut layers = vec![
-            self.caches
-                .basemap
-                .draw(renderer, size, basemap_key, |f| self.draw_basemap(f, size)),
-            self.caches.layer.draw(renderer, size, layer_key, |f| {
-                self.draw_layer(f, size, pointer)
-            }),
-        ];
+        let mut layers = self.layers(pointer, renderer, bounds);
         if pointer.drag_from.is_none() {
             if let Some(marker) = pointer
                 .hover
@@ -611,6 +717,108 @@ mod tests {
         assert_eq!(
             colors.tooltip_background,
             with_alpha(p.panel, alpha::MAP_TOOLTIP)
+        );
+    }
+
+    #[test]
+    fn marks_scale_down_with_the_canvas_within_bounds() {
+        assert_eq!(mark_scale(FULL_SCALE_SIZE), 1.0);
+        assert_eq!(mark_scale(Size::new(1600.0, 900.0)), 1.0, "never enlarged");
+        assert_eq!(mark_scale(Size::new(200.0, 110.0)), MIN_MARK_SCALE);
+        assert_eq!(mark_scale(Size::ZERO), MIN_MARK_SCALE);
+        let mid = mark_scale(Size::new(540.0, 400.0));
+        assert!((mid - 0.6).abs() < 1e-6, "{mid}");
+        assert_eq!(
+            mark_scale(Size::new(1600.0, 230.0)),
+            0.5,
+            "a wide, short canvas follows its height"
+        );
+        let mut last = 0.0;
+        for step in 0..=40 {
+            let width = 100.0 + step as f32 * 30.0;
+            let scale = mark_scale(Size::new(width, width / 2.0));
+            assert!(scale >= last, "monotonic at {width}");
+            last = scale;
+        }
+    }
+
+    #[test]
+    fn a_small_canvas_keeps_dots_visible_and_settles_arcs_at_once() {
+        let marker = Marker {
+            id: "a".into(),
+            position: GeoPoint::new(0.0, 0.0),
+            region_label: String::new(),
+            endpoints: 1,
+            clustered: false,
+            flows: vec![],
+            bytes: None,
+            connections: 0,
+        };
+        let full = MapCanvas::radius(&marker, FULL_SCALE_SIZE);
+        let small = MapCanvas::radius(&marker, Size::new(200.0, 110.0));
+        assert_eq!(full, marker.radius());
+        assert!(small < full && small >= MIN_SCALED_RADIUS);
+
+        let caches = MapCaches::default();
+        let model = MapModel::build(&[], None);
+        let canvas = MapCanvas::embedded(
+            &caches,
+            &model,
+            MapColors::from_palette(&Palette::default()),
+            false,
+            None,
+        );
+        let mut pointer = Pointer::default();
+        let start = Instant::now();
+        pointer.now = Some(start);
+        pointer.appeared.insert("a".into(), start);
+        assert!(canvas.0.animating(&pointer, Size::new(300.0, 160.0)));
+        assert!(!canvas.0.animating(&pointer, Size::new(300.0, 80.0)));
+        assert_eq!(
+            canvas.0.progress(&pointer, "a", Size::new(300.0, 80.0)),
+            1.0
+        );
+    }
+
+    #[test]
+    fn an_embedded_map_leaves_every_mouse_event_to_the_window() {
+        let caches = MapCaches::default();
+        let model = MapModel::build(&[], None);
+        let canvas = MapCanvas::embedded(
+            &caches,
+            &model,
+            MapColors::from_palette(&Palette::default()),
+            false,
+            None,
+        );
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(360.0, 180.0));
+        let inside = Cursor::Available(Point::new(180.0, 90.0));
+        let mut pointer = Pointer::default();
+        let events = [
+            mouse::Event::ButtonPressed(Button::Left),
+            mouse::Event::CursorMoved {
+                position: Point::new(200.0, 100.0),
+            },
+            mouse::Event::ButtonReleased(Button::Left),
+            mouse::Event::ButtonPressed(Button::Right),
+            mouse::Event::WheelScrolled {
+                delta: ScrollDelta::Lines { x: 0.0, y: 2.0 },
+            },
+        ];
+        for event in events {
+            let action: Option<Action<()>> = canvas::Program::update(
+                &canvas,
+                &mut pointer,
+                &Event::Mouse(event),
+                bounds,
+                inside,
+            );
+            assert!(action.is_none(), "{event:?} was taken");
+        }
+        assert!(pointer.drag_from.is_none() && pointer.hover.is_none());
+        assert_eq!(
+            canvas::Program::<()>::mouse_interaction(&canvas, &pointer, bounds, inside),
+            mouse::Interaction::default()
         );
     }
 

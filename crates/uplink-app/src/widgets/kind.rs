@@ -6,7 +6,7 @@ use iced::Size;
 use serde_json::{json, Value};
 
 use super::bodies::strip::StripSpec;
-use super::bodies::{compact_horizontal, compact_vertical, full, gauges, per_core};
+use super::bodies::{compact_horizontal, compact_vertical, full, gauges, network_map, per_core};
 use super::layout::floored;
 use super::lib::tiles::resolve_tile_ids;
 
@@ -38,16 +38,18 @@ pub enum WidgetKind {
     CompactVertical,
     Gauges,
     PerCore,
+    NetworkMap,
 }
 
 impl WidgetKind {
     /// Picker order: by `order`, then label.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Full,
         Self::CompactHorizontal,
         Self::CompactVertical,
         Self::PerCore,
         Self::Gauges,
+        Self::NetworkMap,
     ];
 
     /// The id stored in the widget config.
@@ -58,6 +60,7 @@ impl WidgetKind {
             Self::CompactVertical => "compact-vertical",
             Self::Gauges => "gauges",
             Self::PerCore => "per-core",
+            Self::NetworkMap => "network-map",
         }
     }
 
@@ -72,6 +75,7 @@ impl WidgetKind {
             Self::CompactVertical => "Compact (vertical)",
             Self::Gauges => "Gauges",
             Self::PerCore => "Per-core load",
+            Self::NetworkMap => "Network map",
         }
     }
 
@@ -82,6 +86,7 @@ impl WidgetKind {
             Self::CompactVertical => "The same values stacked in a narrow column",
             Self::Gauges => "Circular gauges for CPU load, memory and GPU load",
             Self::PerCore => "A labelled grid of each CPU core's current load",
+            Self::NetworkMap => "A world map of the servers this PC talks to",
         }
     }
 
@@ -92,10 +97,11 @@ impl WidgetKind {
             Self::CompactHorizontal => 110,
             Self::CompactVertical | Self::PerCore => 120,
             Self::Gauges => 130,
+            Self::NetworkMap => 140,
         }
     }
 
-    /// The smallest usable size, and the size a new widget is created at.
+    /// The smallest usable size.
     pub fn min_size(self) -> Size {
         match self {
             Self::Full => full::MIN_SIZE,
@@ -103,11 +109,16 @@ impl WidgetKind {
             Self::CompactVertical => compact_vertical::MIN_SIZE,
             Self::Gauges => gauges::MIN_SIZE,
             Self::PerCore => per_core::MIN_SIZE,
+            Self::NetworkMap => network_map::MIN_SIZE,
         }
     }
 
+    /// The size a new widget is created at.
     pub fn default_size(self) -> Size {
-        self.min_size()
+        match self {
+            Self::NetworkMap => network_map::DEFAULT_SIZE,
+            _ => self.min_size(),
+        }
     }
 
     /// The minimum while `tile_count` tiles are shown: tile rows grow with their tile count,
@@ -132,7 +143,7 @@ impl WidgetKind {
     /// Settings of a new widget of this kind.
     pub fn default_settings(self) -> Value {
         match self {
-            Self::PerCore => Value::Null,
+            Self::PerCore | Self::NetworkMap => Value::Null,
             _ => json!({ "tiles": null }),
         }
     }
@@ -151,7 +162,7 @@ impl WidgetKind {
                 chart_scale_applies: false,
                 preview_size: Size::new(gauges::GAUGE_SIZE, gauges::GAUGE_SIZE),
             }),
-            Self::PerCore => None,
+            Self::PerCore | Self::NetworkMap => None,
         };
         Capabilities { tile_picker }
     }
@@ -162,7 +173,7 @@ impl WidgetKind {
             Self::Full => Some(full::SPEC),
             Self::CompactHorizontal => Some(compact_horizontal::SPEC),
             Self::CompactVertical => Some(compact_vertical::SPEC),
-            Self::Gauges | Self::PerCore => None,
+            Self::Gauges | Self::PerCore | Self::NetworkMap => None,
         }
     }
 
@@ -217,6 +228,36 @@ mod tests {
             WidgetKind::CompactVertical.live_min_size(4),
             compact_vertical::MIN_SIZE
         );
+    }
+
+    #[test]
+    fn every_kind_opens_at_least_at_its_minimum() {
+        for kind in WidgetKind::ALL {
+            let (default, min) = (kind.default_size(), kind.min_size());
+            assert!(
+                default.width >= min.width && default.height >= min.height,
+                "{kind:?}"
+            );
+        }
+        let map = WidgetKind::NetworkMap;
+        assert!(map.default_size().width > map.min_size().width);
+        assert!(map.default_size().height > map.min_size().height);
+    }
+
+    #[test]
+    fn the_network_map_is_a_plain_kind_without_tiles_or_settings() {
+        let map = WidgetKind::from_id("network-map").expect("known");
+        assert_eq!(map, WidgetKind::NetworkMap);
+        assert_eq!(map.label(), "Network map");
+        assert_eq!(map.default_settings(), Value::Null);
+        assert!(map.capabilities().tile_picker.is_none());
+        assert!(map.strip().is_none());
+        assert!(!map.expands_to_display_width());
+        assert_eq!(
+            map.min_size_for_settings(&Value::Null),
+            floored(map.min_size())
+        );
+        assert_eq!(WidgetKind::ALL.last(), Some(&map));
     }
 
     #[test]

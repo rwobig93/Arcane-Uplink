@@ -22,7 +22,8 @@ use super::kind::WidgetKind;
 use super::layout::{floored, frame_padding, FRAME_BORDER};
 use super::lib::feed::FeedState;
 use super::{MenuRequest, Message};
-use crate::config::NetworkRateUnit;
+use crate::config::{HomeLocation, NetworkRateUnit};
+use crate::features::network::LiveSnapshot;
 use crate::kit::context_area::ContextArea;
 use crate::kit::resize_edges::ResizeEdges;
 use crate::motion::{FramePace, MotionClock};
@@ -872,6 +873,21 @@ impl WidgetWindow {
         false
     }
 
+    #[cfg(test)]
+    pub fn body(&self) -> &Body {
+        &self.body
+    }
+
+    /// Whether the body draws the Network screen's live feed.
+    pub fn reads_network(&self) -> bool {
+        self.body.reads_network()
+    }
+
+    /// Takes the Network screen's live feed; bodies that do not draw it ignore it.
+    pub fn apply_network(&mut self, live: &LiveSnapshot, home: Option<HomeLocation>) {
+        self.body.apply_network(live, home);
+    }
+
     /// Re-derives the body from the window's feed.
     pub fn refresh(&mut self, unit: NetworkRateUnit, clock: &MotionClock) {
         self.body.apply(&self.feed, unit, clock);
@@ -1055,7 +1071,7 @@ impl WidgetWindow {
                 ..container::Style::default()
             });
         let mut base = stack![framed];
-        if let Some(problem) = &self.feed.problem {
+        if let Some(problem) = self.body.problem(&self.feed) {
             base = base.push(status_badge(problem, p.warning, &p));
         } else if self.refreshed.is_some() {
             base = base.push(status_badge(REFRESHED, p.success, &p));

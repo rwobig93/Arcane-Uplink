@@ -22,6 +22,7 @@ Layouts:
 | Compact (vertical) | The same values stacked in a narrow column |
 | Gauges | Circular gauges for CPU load, memory and GPU load |
 | Per-core load | A labelled grid of each CPU core's current load |
+| Network map | A world map of the servers this PC talks to |
 
 Window behavior:
 
@@ -33,6 +34,16 @@ Window behavior:
 | Docked at top | Spans the full width of the top of a display you choose, and other windows and maximized apps stay below it. Not available on Wayland unless XWayland is turned on; see [Dock a widget at the top of a display](#dock-a-widget-at-the-top-of-a-display) |
 
 Widgets use the active [theme](themes.md).
+
+## Network map widget
+
+The Network map widget shows the same world map as the Map tab on the **Network** page: one dot per remote server, or per region when there are many, and arcs from your home location. It shows live traffic only, even while the Map tab shows an earlier time.
+
+- The whole world always fits the window. Resize the widget and the map, dots and arcs scale with it
+- The map does not pan, zoom or show details on hover. Drag it to move the widget and right-click it for the widget menu. For details, open the Map tab on the Network page
+- Without a home location there are no arcs. Set one on the Network page
+- The widget uses the Network page's live data, so it adds no data feed of its own. While a map widget shows, Arcane Uplink keeps receiving live network data even when the Network page is not open
+- If live data stops, the widget keeps the last map and shows why at the bottom
 
 ## Manage your widgets
 
