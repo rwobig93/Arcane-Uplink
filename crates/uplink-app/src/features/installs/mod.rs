@@ -256,7 +256,7 @@ impl State {
                 Task::none()
             }
             Message::ToggleSeries(index) => {
-                self.timeline.chart_mut().toggle_series(index, &ctx.clock);
+                self.timeline.toggle_series(index, &ctx.clock);
                 Task::none()
             }
             Message::Export(target, format) => {

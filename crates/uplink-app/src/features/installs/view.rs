@@ -308,7 +308,12 @@ fn timeline_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Eleme
 fn details<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     let timeline = &state.timeline;
     if timeline.list().is_empty() {
-        return EmptyState::new("No install activity in this range").view(p);
+        let message = if timeline.all_series_hidden() && timeline.selection_total() > 0 {
+            "All series are hidden - select a legend entry to show them"
+        } else {
+            "No install activity in this range"
+        };
+        return EmptyState::new(message).view(p);
     }
     let mut list = Column::new().spacing(4).width(Length::Fill);
     for item in timeline.list() {

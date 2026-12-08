@@ -1,6 +1,6 @@
 //! Timeline tab state: the loaded events, their buckets for the chart and the brushed detail list.
 
-use uplink_proto::installs::{InstallEvent, ReliabilityEvent};
+use uplink_proto::installs::{InstallEvent, InstallEventKind, ReliabilityEvent};
 use uplink_proto::query::TimeRange;
 
 use super::lib::buckets::{
@@ -24,6 +24,37 @@ use crate::theme::Palette;
 pub const LIST_LIMIT: usize = 400;
 
 pub const DEFAULT_PRESET: TimeRangePreset = TimeRangePreset::SevenDays;
+
+/// Chart series in legend order. The labels are the keys the chart stores its hidden state by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineSeries {
+    Installed,
+    Updated,
+    Removed,
+    Failed,
+    Reliability,
+}
+
+impl TimelineSeries {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Installed => "Installed",
+            Self::Updated => "Updated",
+            Self::Removed => "Removed",
+            Self::Failed => "Install failed",
+            Self::Reliability => "Reliability",
+        }
+    }
+
+    pub fn of(kind: &InstallEventKind) -> Self {
+        match kind {
+            InstallEventKind::Installed => Self::Installed,
+            InstallEventKind::Uninstalled => Self::Removed,
+            InstallEventKind::Updated { .. } => Self::Updated,
+            InstallEventKind::Failed { .. } => Self::Failed,
+        }
+    }
+}
 
 /// One install event as shown in the day-grouped list.
 #[derive(Debug, Clone, PartialEq)]
@@ -99,8 +130,10 @@ pub struct TimelineState {
     chart: ChartState,
     selection: Option<TimeRange>,
     list: Vec<ListItem>,
-    /// Rows the selection holds before the list limit.
+    /// Rows the selection holds after the list limit, with hidden series left out.
     list_total: usize,
+    /// Rows the selection holds before any series is hidden.
+    selection_total: usize,
 }
 
 impl TimelineState {
@@ -118,6 +151,7 @@ impl TimelineState {
             selection: None,
             list: Vec::new(),
             list_total: 0,
+            selection_total: 0,
         }
     }
 
@@ -133,8 +167,16 @@ impl TimelineState {
         &self.chart
     }
 
-    pub fn chart_mut(&mut self) -> &mut ChartState {
-        &mut self.chart
+    /// Shows or hides a chart series and filters the list to match.
+    pub fn toggle_series(&mut self, index: usize, clock: &MotionClock) {
+        self.chart.toggle_series(index, clock);
+        self.rebuild_list();
+    }
+
+    /// Whether every chart series is hidden, which leaves the list empty.
+    pub fn all_series_hidden(&self) -> bool {
+        let series = self.chart.data().series.len();
+        series > 0 && (0..series).all(|i| self.chart.is_hidden(i))
     }
 
     pub fn selection(&self) -> Option<TimeRange> {
@@ -147,6 +189,10 @@ impl TimelineState {
 
     pub fn list_total(&self) -> usize {
         self.list_total
+    }
+
+    pub fn selection_total(&self) -> usize {
+        self.selection_total
     }
 
     pub fn show_reliability(&self) -> bool {
@@ -251,11 +297,21 @@ impl TimelineState {
             self.buckets.iter().map(|b| Some(f(b) as f32)).collect()
         };
         let mut data = ChartData::new(xs)
-            .with_series(Series::new("Installed", column(|b| b.installed)).tone(ChartTone::Success))
-            .with_series(Series::new("Updated", column(|b| b.updated)).tone(ChartTone::Info))
-            .with_series(Series::new("Removed", column(|b| b.uninstalled)).tone(ChartTone::Warning))
             .with_series(
-                Series::new("Install failed", column(|b| b.failed)).tone(ChartTone::Danger),
+                Series::new(TimelineSeries::Installed.label(), column(|b| b.installed))
+                    .tone(ChartTone::Success),
+            )
+            .with_series(
+                Series::new(TimelineSeries::Updated.label(), column(|b| b.updated))
+                    .tone(ChartTone::Info),
+            )
+            .with_series(
+                Series::new(TimelineSeries::Removed.label(), column(|b| b.uninstalled))
+                    .tone(ChartTone::Warning),
+            )
+            .with_series(
+                Series::new(TimelineSeries::Failed.label(), column(|b| b.failed))
+                    .tone(ChartTone::Danger),
             );
         if self.show_reliability {
             let counts = count_reliability(
@@ -266,7 +322,7 @@ impl TimelineState {
             );
             data = data.with_series(
                 Series::new(
-                    "Reliability",
+                    TimelineSeries::Reliability.label(),
                     counts.into_iter().map(|c| Some(c as f32)).collect(),
                 )
                 .tone(ChartTone::Accent),
@@ -285,18 +341,41 @@ impl TimelineState {
         self.chart.set_window(window, clock);
     }
 
+    /// Whether the chart hides the series; a series absent from the chart data is not hidden.
+    fn series_hidden(&self, series: TimelineSeries) -> bool {
+        self.chart
+            .data()
+            .series
+            .iter()
+            .position(|s| s.label == series.label())
+            .is_some_and(|i| self.chart.is_hidden(i))
+    }
+
     fn rebuild_list(&mut self) {
         let in_selection = |ts: i64| self.selection.is_none_or(|s| s.contains(ts));
-        let installs = self
+        let crash_rows = if self.show_reliability {
+            self.reliability
+                .iter()
+                .filter(|e| in_selection(e.ts_unix_ms))
+                .count()
+        } else {
+            0
+        };
+        self.selection_total = self
             .events
             .iter()
-            .enumerate()
-            .filter(|(_, e)| in_selection(e.ts_unix_ms));
-        let crashes = self
-            .reliability
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| self.show_reliability && in_selection(e.ts_unix_ms));
+            .filter(|e| in_selection(e.ts_unix_ms))
+            .count()
+            + crash_rows;
+
+        let installs = self.events.iter().enumerate().filter(|(_, e)| {
+            in_selection(e.ts_unix_ms) && !self.series_hidden(TimelineSeries::of(&e.kind))
+        });
+        let crashes = self.reliability.iter().enumerate().filter(|(_, e)| {
+            self.show_reliability
+                && in_selection(e.ts_unix_ms)
+                && !self.series_hidden(TimelineSeries::Reliability)
+        });
         let days = group_timeline_by_day(installs, crashes, display_offset());
 
         self.list_total = days
@@ -453,5 +532,127 @@ mod tests {
         assert_eq!(seen, 2);
         assert!(state.event_at(2).is_none());
         assert!(state.reliability_at(2).is_none());
+    }
+
+    #[test]
+    fn hiding_a_series_removes_its_rows_from_the_list() {
+        let (mut state, clock, palette) = setup();
+        let late = NOW - 2 * HOUR_MS;
+        state.set_events(
+            vec![
+                event(InstallEventKind::Installed, late - HOUR_MS),
+                event(InstallEventKind::Updated { from_version: None }, late),
+            ],
+            &clock,
+            &palette,
+        );
+        assert_eq!(state.list_total(), 2);
+
+        state.toggle_series(1, &clock);
+        assert!(state.chart().is_hidden(1));
+        assert_eq!(state.list_total(), 1);
+        assert_eq!(state.selection_total(), 2);
+
+        state.toggle_series(1, &clock);
+        assert_eq!(state.list_total(), 2);
+    }
+
+    #[test]
+    fn hidden_series_survive_a_reload() {
+        let (mut state, clock, palette) = setup();
+        let late = NOW - 2 * HOUR_MS;
+        state.set_events(
+            vec![event(
+                InstallEventKind::Updated { from_version: None },
+                late,
+            )],
+            &clock,
+            &palette,
+        );
+        state.toggle_series(1, &clock);
+        assert_eq!(state.list_total(), 0);
+
+        state.set_events(
+            vec![
+                event(InstallEventKind::Installed, late),
+                event(InstallEventKind::Updated { from_version: None }, late),
+            ],
+            &clock,
+            &palette,
+        );
+        assert_eq!(state.list_total(), 1);
+    }
+
+    #[test]
+    fn hiding_reliability_removes_crash_rows() {
+        let (mut state, clock, palette) = setup();
+        state.set_events(
+            vec![event(InstallEventKind::Installed, NOW - 2 * HOUR_MS)],
+            &clock,
+            &palette,
+        );
+        state.set_show_reliability(true, &clock, &palette);
+        state.set_reliability(vec![reliability(NOW - HOUR_MS)], &clock, &palette);
+        assert_eq!(state.list_total(), 2);
+
+        state.toggle_series(4, &clock);
+        assert_eq!(state.list_total(), 1);
+        assert!(state
+            .list()
+            .iter()
+            .all(|item| !matches!(item, ListItem::Reliability(_))));
+    }
+
+    #[test]
+    fn all_hidden_gives_empty_list() {
+        let (mut state, clock, palette) = setup();
+        state.set_events(
+            vec![
+                event(InstallEventKind::Installed, NOW - 2 * HOUR_MS),
+                event(
+                    InstallEventKind::Updated { from_version: None },
+                    NOW - HOUR_MS,
+                ),
+            ],
+            &clock,
+            &palette,
+        );
+        for index in 0..4 {
+            state.toggle_series(index, &clock);
+        }
+        assert!(state.all_series_hidden());
+        assert!(state.list().is_empty());
+        assert_eq!(state.list_total(), 0);
+        assert_eq!(state.selection_total(), 2);
+    }
+
+    #[test]
+    fn filtered_rows_still_point_at_their_source_record() {
+        let (mut state, clock, palette) = setup();
+        let late = NOW - 2 * HOUR_MS;
+        state.set_events(
+            vec![
+                event(InstallEventKind::Installed, NOW - 20 * HOUR_MS),
+                event(InstallEventKind::Updated { from_version: None }, late),
+                event(InstallEventKind::Installed, late - HOUR_MS),
+            ],
+            &clock,
+            &palette,
+        );
+        state.toggle_series(1, &clock);
+
+        let lines: Vec<usize> = state
+            .list()
+            .iter()
+            .filter_map(|item| match item {
+                ListItem::Event(line) => Some(line.index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, vec![2, 0]);
+        for index in lines {
+            let record = state.event_at(index).unwrap();
+            assert!(matches!(record.kind, InstallEventKind::Installed));
+        }
     }
 }
