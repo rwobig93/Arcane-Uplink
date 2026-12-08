@@ -61,7 +61,7 @@ Fix:
 
 Cause: closing the window keeps the app in the tray, but your desktop does not show the icon.
 
-Fix: on GNOME, install the "AppIndicator and KStatusNotifierItem Support" extension. If the app is still running, start Arcane Uplink again from the Start menu or application menu: the running copy shows its window. Then turn off "Closing the window keeps Arcane Uplink running in the tray" in **Settings > OS**.
+Fix: on GNOME, choose **Install tray extension** in **Settings > OS**, or install the "AppIndicator and KStatusNotifierItem Support" extension yourself. If the app is still running, start Arcane Uplink again from the Start menu or application menu: the running copy shows its window. Then turn off "Closing the window keeps Arcane Uplink running in the tray" in **Settings > OS**.
 
 ## A widget ignores right-clicks
 

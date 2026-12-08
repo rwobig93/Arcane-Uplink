@@ -23,14 +23,14 @@ Quit closes the app and its widgets. It does not stop the Arcane Uplink service,
 
 By default, closing the window quits the app. To keep it in the tray instead, in **Settings > OS**:
 
-1. Under Tray icon, turn on "I can see the tray icon". This is a safety check: if you cannot see the icon, you may not be able to reopen the window
+1. On GNOME only, under Tray icon, turn on "I can see the tray icon" once you can see the Arcane Uplink icon in the top bar. This is a safety check: if you cannot see the icon, you may not be able to reopen the window. Other desktops skip this step
 2. Turn on "Closing the window keeps Arcane Uplink running in the tray"
 
 ![Settings, OS tab](images/settings-os.png)
 
 If the system has no tray icon, the tab says "No tray icon available" and closing the window quits the app.
 
-On GNOME, the tray icon needs the "AppIndicator and KStatusNotifierItem Support" extension. Without it, keep the setting off.
+On GNOME, the tray icon needs the "AppIndicator and KStatusNotifierItem Support" extension. When the extension is not found, the tab says "Tray extension not found" and offers **Install tray extension**. GNOME Shell asks you to confirm, then downloads and installs it from extensions.gnome.org. If the tab asks you to log out and back in, do that to finish. If GNOME does not allow installing extensions, install your distribution's package instead (`gnome-shell-extension-appindicator` on Debian, Ubuntu and Fedora). Without the extension, keep the setting off.
 
 Widgets stay open while the app is in the tray only if "Keep widgets open while the app is in the tray" is on, on the Widgets page. See [Widgets](widgets.md#widgets-and-the-tray).
 

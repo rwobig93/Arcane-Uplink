@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use iced::widget::{column, row, text};
-use iced::{Alignment, Element};
+use iced::{Alignment, Element, Task};
 use uplink_host::hostlog::HostLog;
+use uplink_host::tray_extension::{InstallOutcome, TrayHost, TrayHostState};
 
 use super::form::{action, choices, error_line, hint, panel, scroll_page, setting_row, switch};
 use crate::config::{ClickTarget, ConfigStore, UiConfig};
@@ -35,6 +36,9 @@ pub enum Message {
     RunElevated(bool),
     TrayVisibleConfirmed(bool),
     CloseToTray(bool),
+    InstallExtension,
+    ExtensionInstalled(InstallOutcome),
+    HostDetected(TrayHostState),
     ClickTarget(ClickTarget),
     AskClear,
     CancelClear,
@@ -114,6 +118,9 @@ pub struct State {
     autostart: Option<bool>,
     autostart_error: Option<String>,
     tray_created: bool,
+    tray_host: TrayHostState,
+    installing: bool,
+    install_result: Option<InstallOutcome>,
     close_to_tray: bool,
     confirm_clear: bool,
     clear_result: Option<Result<Option<PathBuf>, String>>,
@@ -140,6 +147,9 @@ impl State {
             .map(|a| Box::new(a) as Box<dyn LoginItem>)
             .map_err(|e| e.to_string());
         let mut state = Self::with_login(login, admin, ctx);
+        if TrayHost::is_gnome() {
+            state.tray_host = TrayHostState::GnomeWithHost;
+        }
         state.sync_at_start(ctx.ui.run_elevated);
         state
     }
@@ -156,6 +166,9 @@ impl State {
             autostart: None,
             autostart_error: None,
             tray_created: false,
+            tray_host: TrayHostState::NotGnome,
+            installing: false,
+            install_result: None,
             close_to_tray: false,
             confirm_clear: false,
             clear_result: None,
@@ -172,6 +185,31 @@ impl State {
             .as_ref()
             .is_some_and(|store| store.requested());
         self.refresh_login();
+    }
+
+    /// Looks for a tray host on the session bus; GNOME is assumed to have one until it answers.
+    pub fn detect_tray_host(&self) -> Task<Message> {
+        if self.tray_host.is_gnome() {
+            Task::perform(TrayHost::detect(), Message::HostDetected)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Whether the page asks the user to confirm they can see the tray icon.
+    fn asks_confirmation(&self) -> bool {
+        self.tray_created && self.tray_host.is_gnome()
+    }
+
+    /// Whether the page offers to install the tray extension.
+    fn offers_install(&self) -> bool {
+        self.tray_created && self.tray_host.extension_needed()
+    }
+
+    /// Whether the tray icon is known to be visible: always, except on GNOME where the user
+    /// confirms it because the icon can exist with no host to show it.
+    fn icon_confirmed(&self, confirmed_by_user: bool) -> bool {
+        !self.tray_host.is_gnome() || confirmed_by_user
     }
 
     fn refresh_login(&mut self) {
@@ -275,7 +313,7 @@ impl State {
         self.plan(entries, entries.enabled(), run_elevated).pending
     }
 
-    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) {
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
         match message {
             Message::Autostart(enabled) => {
                 self.autostart_error = None;
@@ -295,10 +333,27 @@ impl State {
                 }
             }
             Message::CloseToTray(enabled) => {
-                if ctx.ui.tray_visible_confirmed && self.tray_created {
+                if self.icon_confirmed(ctx.ui.tray_visible_confirmed) && self.tray_created {
                     self.set_close_to_tray(enabled, ctx);
                 }
             }
+            Message::InstallExtension => {
+                if self.installing || !self.offers_install() {
+                    return Task::none();
+                }
+                self.installing = true;
+                self.install_result = None;
+                return Task::perform(TrayHost::install(), Message::ExtensionInstalled);
+            }
+            Message::ExtensionInstalled(outcome) => {
+                self.installing = false;
+                if let InstallOutcome::Failed(detail) | InstallOutcome::Blocked(detail) = &outcome {
+                    HostLog::record(format_args!("tray extension: install failed ({detail})"));
+                }
+                self.install_result = Some(outcome);
+                return self.detect_tray_host();
+            }
+            Message::HostDetected(state) => self.tray_host = state,
             Message::ClickTarget(target) => ctx.update_config(|c| c.click_target = target),
             Message::AskClear => {
                 self.clear_result = None;
@@ -310,6 +365,7 @@ impl State {
                 self.clear_result = Some(self.clear_preferences(ctx));
             }
         }
+        Task::none()
     }
 
     /// Whether the page shows "Always run as administrator".
@@ -503,35 +559,89 @@ impl State {
             .spacing(8)
             .into();
         }
-        let confirmed = ctx.config.tray_visible_confirmed;
-        column![
-            switch(
-                "I can see the tray icon",
-                confirmed,
-                Some(Message::TrayVisibleConfirmed),
-                p,
-            ),
-            hint(
-                "Confirm this before turning on the setting below. If you cannot see the \
-                 icon you may not be able to reopen the window. On GNOME the tray icon needs \
-                 the \"AppIndicator and KStatusNotifierItem Support\" extension; without it, \
-                 keep the setting below off.",
-                p,
-            ),
-            switch(
-                "Closing the window keeps Arcane Uplink running in the tray",
-                self.close_to_tray && confirmed,
-                confirmed.then_some(Message::CloseToTray),
-                p,
-            ),
-            hint(
-                "When this is off, closing the window quits Arcane Uplink and closes your widgets.",
-                p,
-            ),
-        ]
-        .spacing(10)
-        .align_x(Alignment::Start)
+        let confirmed = self.icon_confirmed(ctx.config.tray_visible_confirmed);
+        let mut body = column![].spacing(10).align_x(Alignment::Start);
+        if self.asks_confirmation() {
+            if self.offers_install() {
+                body = body.push(self.install_controls(p));
+            }
+            body = body
+                .push(switch(
+                    "I can see the tray icon",
+                    ctx.config.tray_visible_confirmed,
+                    Some(Message::TrayVisibleConfirmed),
+                    p,
+                ))
+                .push(hint(
+                    "GNOME does not show tray icons by itself. Turn this on only after you can \
+                     see the Arcane Uplink icon in the top bar. If you cannot see it, keep the \
+                     setting below off or the window may be hard to reopen.",
+                    p,
+                ));
+        }
+        body.push(switch(
+            "Closing the window keeps Arcane Uplink running in the tray",
+            self.close_to_tray && confirmed,
+            confirmed.then_some(Message::CloseToTray),
+            p,
+        ))
+        .push(hint(
+            "When this is off, closing the window quits Arcane Uplink and closes your widgets.",
+            p,
+        ))
         .into()
+    }
+
+    /// The missing-extension notice, the install button and the result of the last attempt.
+    fn install_controls<'a>(&'a self, p: crate::theme::Palette) -> Element<'a, Message> {
+        let label = if self.installing {
+            "Installing..."
+        } else {
+            "Install tray extension"
+        };
+        let mut controls = column![
+            Badge::new("Tray extension not found")
+                .tone(Tone::Warning)
+                .view(p),
+            hint(
+                "GNOME needs the \"AppIndicator and KStatusNotifierItem Support\" extension to \
+                 show the tray icon. GNOME Shell asks you to confirm before it installs it.",
+                p,
+            ),
+            row![action(
+                label,
+                (!self.installing).then_some(Message::InstallExtension),
+                ButtonKind::Primary,
+                p,
+            )],
+        ]
+        .spacing(8);
+        controls = match &self.install_result {
+            Some(InstallOutcome::Installed) => controls.push(
+                Badge::new("Tray extension installed")
+                    .tone(Tone::Success)
+                    .view(p),
+            ),
+            Some(InstallOutcome::Cancelled) => {
+                controls.push(hint("Installation cancelled. Nothing was changed.", p))
+            }
+            Some(InstallOutcome::NeedsRelogin) => controls.push(hint(
+                "Log out and back in to finish installing the tray extension.",
+                p,
+            )),
+            Some(InstallOutcome::Blocked(_)) => controls.push(error_line(
+                "GNOME does not allow installing extensions on this system. Ask your \
+                 administrator, or install your distribution's AppIndicator extension package.",
+                p,
+            )),
+            Some(InstallOutcome::Failed(_)) => controls.push(error_line(
+                "Could not install the tray extension. Check your internet connection and try \
+                 again.",
+                p,
+            )),
+            None => controls,
+        };
+        controls.into()
     }
 }
 
@@ -637,19 +747,19 @@ mod tests {
             state_with(&ctx, false, AdminAccess::Elevated, entries(true, false));
         assert_eq!(state.autostart, Some(true));
 
-        state.update(Message::RunElevated(true), &mut ctx);
+        let _ = state.update(Message::RunElevated(true), &mut ctx);
         assert_eq!(live.get(), entries(false, true));
         assert_eq!(state.autostart, Some(true));
 
-        state.update(Message::RunElevated(false), &mut ctx);
+        let _ = state.update(Message::RunElevated(false), &mut ctx);
         assert_eq!(live.get(), entries(true, false));
 
-        state.update(Message::RunElevated(true), &mut ctx);
-        state.update(Message::Autostart(false), &mut ctx);
+        let _ = state.update(Message::RunElevated(true), &mut ctx);
+        let _ = state.update(Message::Autostart(false), &mut ctx);
         assert_eq!(live.get(), entries(false, false));
         assert_eq!(state.autostart, Some(false));
 
-        state.update(Message::Autostart(true), &mut ctx);
+        let _ = state.update(Message::Autostart(true), &mut ctx);
         assert_eq!(live.get(), entries(false, true));
         assert_eq!(ctx.toasts.options().count(), 0);
     }
@@ -664,7 +774,7 @@ mod tests {
             AdminAccess::Administrator,
             entries(true, false),
         );
-        state.update(Message::RunElevated(true), &mut ctx);
+        let _ = state.update(Message::RunElevated(true), &mut ctx);
         assert_eq!(live.get(), entries(true, false));
         assert_eq!(state.pending_task(true), Some(PendingTask::Create));
         let toasts: Vec<_> = ctx.toasts.options().cloned().collect();
@@ -682,7 +792,7 @@ mod tests {
         let (_rt, mut ctx) = ctx();
         ctx.update_config(|c| c.run_elevated = true);
         let (mut state, live) = state(&ctx, false);
-        state.update(Message::Autostart(true), &mut ctx);
+        let _ = state.update(Message::Autostart(true), &mut ctx);
         assert_eq!(live.get(), entries(true, false));
         assert_eq!(state.autostart, Some(true));
         let toasts: Vec<_> = ctx.toasts.options().collect();
@@ -700,7 +810,7 @@ mod tests {
             AdminAccess::Administrator,
             entries(false, true),
         );
-        state.update(Message::Autostart(false), &mut ctx);
+        let _ = state.update(Message::Autostart(false), &mut ctx);
         assert_eq!(live.get(), entries(false, true));
         assert_eq!(state.autostart, Some(true));
         let toasts: Vec<_> = ctx.toasts.options().collect();
@@ -736,7 +846,7 @@ mod tests {
         let (_rt, mut ctx) = ctx();
         ctx.update_config(|c| c.run_elevated = true);
         let (mut state, live) = state_with(&ctx, true, AdminAccess::Elevated, entries(true, false));
-        state.update(Message::Autostart(true), &mut ctx);
+        let _ = state.update(Message::Autostart(true), &mut ctx);
         assert_eq!(live.get(), entries(true, false));
         assert_eq!(state.autostart, Some(true));
         let toasts: Vec<_> = ctx.toasts.options().collect();
@@ -773,13 +883,13 @@ mod tests {
         let (_rt, mut ctx) = ctx();
         for admin in [AdminAccess::Unsupported, AdminAccess::Standard] {
             let (mut hidden, _) = state_as(&ctx, false, admin);
-            hidden.update(Message::RunElevated(true), &mut ctx);
+            let _ = hidden.update(Message::RunElevated(true), &mut ctx);
             assert!(!ctx.ui.run_elevated, "{admin:?}");
         }
         let (mut state, _) = state(&ctx, false);
-        state.update(Message::RunElevated(true), &mut ctx);
+        let _ = state.update(Message::RunElevated(true), &mut ctx);
         assert!(ctx.ui.run_elevated);
-        state.update(Message::RunElevated(false), &mut ctx);
+        let _ = state.update(Message::RunElevated(false), &mut ctx);
         assert!(!ctx.ui.run_elevated);
     }
 
@@ -793,7 +903,7 @@ mod tests {
             ClickTarget::Overview,
             ClickTarget::Events,
         ] {
-            state.update(Message::ClickTarget(target), &mut ctx);
+            let _ = state.update(Message::ClickTarget(target), &mut ctx);
             assert_eq!(ctx.ui.click_target, target);
         }
     }
@@ -802,7 +912,8 @@ mod tests {
     fn tray_confirmation_writes_its_field() {
         let (_rt, mut ctx) = ctx();
         let (mut state, _) = state(&ctx, false);
-        state.update(Message::TrayVisibleConfirmed(true), &mut ctx);
+        state.tray_host = TrayHostState::GnomeWithHost;
+        let _ = state.update(Message::TrayVisibleConfirmed(true), &mut ctx);
         assert!(ctx.ui.tray_visible_confirmed);
     }
 
@@ -811,7 +922,7 @@ mod tests {
         let (_rt, mut ctx) = ctx();
         let (mut state, flag) = state(&ctx, false);
         assert_eq!(state.autostart, Some(false));
-        state.update(Message::Autostart(true), &mut ctx);
+        let _ = state.update(Message::Autostart(true), &mut ctx);
         assert_eq!(flag.get(), entries(true, false));
         assert_eq!(state.autostart, Some(true));
     }
@@ -820,7 +931,7 @@ mod tests {
     fn a_failed_autostart_change_toasts_the_error_and_keeps_the_state() {
         let (_rt, mut ctx) = ctx();
         let (mut state, flag) = state(&ctx, true);
-        state.update(Message::Autostart(true), &mut ctx);
+        let _ = state.update(Message::Autostart(true), &mut ctx);
         assert!(!flag.get().enabled());
         assert_eq!(state.autostart, Some(false));
         assert_eq!(state.autostart_error, None);
@@ -831,13 +942,108 @@ mod tests {
         assert!(toasts[0].action.is_none());
     }
 
+    /// A context whose close-to-tray choice is stored in a scratch directory.
+    fn tray_ctx(name: &str) -> (tokio::runtime::Runtime, AppCtx, PathBuf) {
+        let (rt, mut ctx) = ctx();
+        let dir = std::env::temp_dir().join(format!("uplink-tray-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        ctx.tray_settings = Some(std::sync::Arc::new(
+            uplink_host::tray_settings::TraySettingsStore::in_dir(&dir),
+        ));
+        (rt, ctx, dir)
+    }
+
     #[test]
-    fn close_to_tray_needs_a_tray_and_a_confirmed_icon() {
-        let (_rt, mut ctx) = ctx();
-        ctx.tray_settings = None;
+    fn close_to_tray_needs_a_tray() {
+        let (_rt, mut ctx, dir) = tray_ctx("no-tray");
         let (mut state, _) = state(&ctx, false);
-        state.update(Message::CloseToTray(true), &mut ctx);
+        assert_eq!(state.tray_host, TrayHostState::NotGnome);
+        let _ = state.update(Message::CloseToTray(true), &mut ctx);
         assert!(!state.close_to_tray);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn close_to_tray_needs_no_confirmation_off_gnome() {
+        let (_rt, mut ctx, dir) = tray_ctx("off-gnome");
+        let (mut state, _) = state(&ctx, false);
+        state.tray_created = true;
+        assert!(!ctx.ui.tray_visible_confirmed);
+        let _ = state.update(Message::CloseToTray(true), &mut ctx);
+        assert!(state.close_to_tray);
+        assert!(!state.asks_confirmation());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn close_to_tray_on_gnome_needs_the_confirmed_icon() {
+        let (_rt, mut ctx, dir) = tray_ctx("gnome");
+        let (mut state, _) = state(&ctx, false);
+        state.tray_created = true;
+        state.tray_host = TrayHostState::GnomeWithHost;
+        assert!(state.asks_confirmation());
+        let _ = state.update(Message::CloseToTray(true), &mut ctx);
+        assert!(!state.close_to_tray, "an unconfirmed icon vetoes it");
+
+        let _ = state.update(Message::TrayVisibleConfirmed(true), &mut ctx);
+        let _ = state.update(Message::CloseToTray(true), &mut ctx);
+        assert!(state.close_to_tray);
+
+        let _ = state.update(Message::TrayVisibleConfirmed(false), &mut ctx);
+        assert!(
+            !state.close_to_tray,
+            "withdrawing the confirmation turns it off"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_install_button_shows_only_on_gnome_without_the_extension() {
+        let (_rt, ctx) = ctx();
+        let (mut state, _) = state(&ctx, false);
+        state.tray_created = true;
+        for (host, offered) in [
+            (TrayHostState::NotGnome, false),
+            (TrayHostState::GnomeWithHost, false),
+            (TrayHostState::GnomeMissing, true),
+            (TrayHostState::GnomeInstalledDisabled, true),
+        ] {
+            state.tray_host = host;
+            assert_eq!(state.offers_install(), offered, "{host:?}");
+        }
+        state.tray_host = TrayHostState::GnomeMissing;
+        state.tray_created = false;
+        assert!(!state.offers_install(), "no tray, nothing to install for");
+        assert!(!state.asks_confirmation());
+    }
+
+    #[test]
+    fn installing_the_extension_runs_once_and_records_the_outcome() {
+        let (_rt, mut ctx) = ctx();
+        let (mut state, _) = state(&ctx, false);
+        state.tray_created = true;
+
+        let _ = state.update(Message::InstallExtension, &mut ctx);
+        assert!(!state.installing, "not offered off GNOME");
+
+        state.tray_host = TrayHostState::GnomeMissing;
+        let _ = state.update(Message::InstallExtension, &mut ctx);
+        assert!(state.installing);
+
+        let _ = state.update(
+            Message::ExtensionInstalled(InstallOutcome::Cancelled),
+            &mut ctx,
+        );
+        assert!(!state.installing);
+        assert_eq!(state.install_result, Some(InstallOutcome::Cancelled));
+        assert_eq!(state.tray_host, TrayHostState::GnomeMissing);
+
+        let _ = state.update(
+            Message::HostDetected(TrayHostState::GnomeWithHost),
+            &mut ctx,
+        );
+        assert!(!state.offers_install());
     }
 
     #[test]

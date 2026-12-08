@@ -177,7 +177,7 @@ impl State {
                     .update(m, &self.client, ctx)
                     .map(Message::LocalApi);
             }
-            Message::Startup(m) => self.startup.update(m, ctx),
+            Message::Startup(m) => return self.startup.update(m, ctx).map(Message::Startup),
             Message::OpenAlerts => ctx.navigate(Route::Alerts),
             Message::SystemNotifications(enabled) => {
                 ctx.update_config(|c| c.system_notifications = enabled)
@@ -201,7 +201,7 @@ impl State {
             Tab::Data => self.data.load(&self.client).map(Message::Data),
             Tab::Os => {
                 self.startup.refresh(ctx);
-                Task::none()
+                self.startup.detect_tray_host().map(Message::Startup)
             }
             _ => Task::none(),
         }
