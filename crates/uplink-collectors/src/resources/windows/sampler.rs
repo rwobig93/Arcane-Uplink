@@ -20,6 +20,7 @@ use uplink_proto::resources::{
     TemperatureReading,
 };
 
+use super::battery_temp::BatteryTemperatureSource;
 use super::drive_temp::DriveTemperatureSource;
 use super::gpu::{GpuSource, PdhGpuSource};
 use super::net_link::IpHelperLinkSource;
@@ -47,6 +48,7 @@ pub struct WindowsResourceSampler {
     disk_busy: Option<Box<dyn DiskBusySource>>,
     temps: Option<ThermalZoneSource>,
     drive_temps: Option<DriveTemperatureSource>,
+    battery_temps: Option<BatteryTemperatureSource>,
     /// Link speed + primary interface, re-read on a slow cadence.
     links: LinkRefresher,
     /// `%SystemDrive%` as a [`logical_disk_instance`] key, resolved once.
@@ -84,6 +86,7 @@ impl WindowsResourceSampler {
         // CPU temperature series.
         let temps = ThermalZoneSource::open().ok();
         let drive_temps = DriveTemperatureSource::open().ok();
+        let battery_temps = BatteryTemperatureSource::open().ok();
         Ok(Self {
             system: System::new_with_specifics(refresh),
             disks: Disks::new(),
@@ -95,6 +98,7 @@ impl WindowsResourceSampler {
             disk_busy,
             temps,
             drive_temps,
+            battery_temps,
             links: LinkRefresher::new(Box::new(IpHelperLinkSource::new())),
             system_drive: system_drive(),
             physical_cores: System::physical_core_count().and_then(|n| u32::try_from(n).ok()),
@@ -334,6 +338,9 @@ impl ResourceSampler for WindowsResourceSampler {
         if let Some(drives) = self.drive_temps.as_mut() {
             temperatures.extend(drives.sample());
         }
+        if let Some(batteries) = self.battery_temps.as_mut() {
+            temperatures.extend(batteries.sample());
+        }
         let mut capabilities = self.capabilities();
         apply_temperature_readings(&mut capabilities, &temperatures);
 
@@ -497,6 +504,7 @@ mod tests {
             disk_busy,
             temps: None,
             drive_temps: None,
+            battery_temps: None,
             links: LinkRefresher::new(Box::new(FakeLinkSource(LinkTable::default()))),
             system_drive: system_drive(),
             physical_cores: None,

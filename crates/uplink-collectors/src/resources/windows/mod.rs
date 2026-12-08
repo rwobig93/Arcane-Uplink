@@ -5,10 +5,12 @@
 //! `pid_<PID>` out of them without ever calling into WMI on the poll loop.
 //! `nvml` adds optional NVIDIA detail (name/temperature/total memory) when
 //! `nvml.dll` is present. CPU temperatures come from `thermal_zone`.
-//! Drive temperatures come from `drive_temp` (storage IOCTL, SSD/NVMe only).
+//! Drive temperatures come from `drive_temp` (storage IOCTL, SSD/NVMe only);
+//! battery pack temperatures come from `battery_temp` (battery IOCTL).
 //! `net_link` reads link speed and the primary (default route) interface
 //! through IP Helper on a slow cadence.
 
+mod battery_temp;
 mod d3dkmt;
 mod drive_temp;
 mod dxgi;
