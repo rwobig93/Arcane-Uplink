@@ -27,12 +27,13 @@ use uplink_proto::alerts::{
 use self::channel_form::{ChannelEdit, ChannelForm};
 use self::client::{AlertsClient, BulkOp, BulkOutcome, BulkTarget, Failure, StreamMessage};
 use self::detail::{DetailModel, DetailOrigin};
-use self::format::{bulk_summary, is_alert_snoozed, snooze_options};
+use self::format::{bulk_summary, is_alert_snoozed, snooze_options, BulkProgress};
 use self::options::{Lookups, PickOption};
 use self::quiet_hours::{QuietHoursEdit, QuietHoursForm};
 use self::rule_editor::{RuleEdit, RuleEditor};
 use crate::kit::modal;
 use crate::kit::snooze_dialog::{SnoozeDraft, SnoozeMessage, SnoozeOption};
+use crate::kit::spinner::Spinner;
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
 use crate::motion::frames;
@@ -78,8 +79,8 @@ pub struct State {
     lookups: Lookups,
     /// Ids ticked on the Active list; only those still visible are acted on.
     selected: HashSet<i64>,
-    /// A bulk run is in flight.
-    busy: bool,
+    /// The bulk run in flight, if any.
+    bulk: Option<BulkProgress>,
     snooze_dialog: Option<SnoozeDraft>,
     /// The one alert the open snooze dialog applies to; `None` means the selection.
     snooze_for: Option<i64>,
@@ -188,7 +189,7 @@ impl State {
             quiet_form: QuietHoursForm::new(QuietHours::default()),
             lookups: Lookups::default(),
             selected: HashSet::new(),
-            busy: false,
+            bulk: None,
             snooze_dialog: None,
             snooze_for: None,
             detail: None,
@@ -297,21 +298,29 @@ impl State {
         self.detail_model(now_unix_ms())?.actions.map(|_| id)
     }
 
+    /// Whether a bulk run is in flight.
+    fn busy(&self) -> bool {
+        self.bulk.is_some()
+    }
+
     /// Runs `op` on the detail alert without disturbing the ticked rows.
     fn start_detail_run(&mut self, op: BulkOp, id: i64) -> Task<Message> {
-        if self.busy {
+        if self.busy() {
             return Task::none();
         }
         let task = self.start_bulk(op, vec![id]);
-        self.keep_selection = self.busy;
+        self.keep_selection = self.busy();
         task
     }
 
     fn start_bulk(&mut self, op: BulkOp, ids: Vec<i64>) -> Task<Message> {
-        if self.busy || ids.is_empty() {
+        if self.busy() || ids.is_empty() {
             return Task::none();
         }
-        self.busy = true;
+        self.bulk = Some(BulkProgress {
+            op,
+            total: ids.len(),
+        });
         let client = self.client.clone();
         let total = ids.len();
         Task::perform(
@@ -366,7 +375,7 @@ impl State {
         if !std::mem::take(&mut self.keep_selection) {
             self.selected.clear();
         }
-        self.busy = false;
+        self.bulk = None;
         let summary = bulk_summary(op, outcome.done, total);
         match outcome.first_failure() {
             None => {
@@ -479,7 +488,7 @@ impl State {
                 self.start_bulk(BulkOp::Acknowledge, ids)
             }
             Message::SnoozeSelected => {
-                if self.busy {
+                if self.busy() {
                     return Task::none();
                 }
                 let ids: Vec<i64> = self.effective_selection().iter().map(|r| r.id).collect();
@@ -548,7 +557,7 @@ impl State {
                     .detail_record()
                     .is_some_and(|record| is_alert_snoozed(record, now_unix_ms()));
                 match self.detail_actionable() {
-                    Some(_) if self.busy => Task::none(),
+                    Some(_) if self.busy() => Task::none(),
                     Some(id) if snoozed => self.start_detail_run(BulkOp::Unsnooze, id),
                     Some(id) => {
                         self.snooze_for = Some(id);
@@ -731,8 +740,9 @@ impl State {
             ctx.connection,
             uplink_proto::client::ConnectionStatus::Connected { .. }
         );
-        let animating =
-            self.tabs.is_animating(&ctx.clock) || self.alert_tabs.is_animating(&ctx.clock);
+        let animating = self.tabs.is_animating(&ctx.clock)
+            || self.alert_tabs.is_animating(&ctx.clock)
+            || (self.busy() && Spinner::is_animating(&ctx.clock));
         let escape = if self.rule_editor.is_some()
             || self.channel_form.is_some()
             || self.snooze_dialog.is_some()
@@ -1386,7 +1396,7 @@ mod tests {
         let _ = state.update(Message::CancelSnooze, &mut ctx);
         assert!(state.snooze_dialog.is_none());
         assert_eq!(selected_ids(&state), vec![1, 2, 3]);
-        assert!(!state.busy);
+        assert!(!state.busy());
     }
 
     #[test]
@@ -1395,9 +1405,67 @@ mod tests {
         load_active(&mut state, &mut ctx, three_alerts());
         let _ = state.update(Message::SelectAll(true), &mut ctx);
         let _ = state.update(Message::AcknowledgeSelected, &mut ctx);
-        assert!(state.busy);
+        assert!(state.busy());
         let _ = state.update(Message::SnoozeSelected, &mut ctx);
         assert!(state.snooze_dialog.is_none());
+    }
+
+    #[test]
+    fn a_bulk_run_exposes_its_progress_label_until_it_finishes() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_active(&mut state, &mut ctx, three_alerts());
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        let _ = state.update(Message::AcknowledgeSelected, &mut ctx);
+        let progress = state.bulk.expect("progress recorded");
+        assert_eq!(progress.label(), "Acknowledging 3 alerts...");
+        assert_eq!(
+            selected_ids(&state),
+            vec![1, 2, 3],
+            "selection kept while running"
+        );
+        let outcome = BulkOutcome {
+            done: 3,
+            failed: Vec::new(),
+            failure: None,
+        };
+        let _ = state.update(
+            Message::BulkFinished {
+                op: BulkOp::Acknowledge,
+                total: 3,
+                outcome,
+                reloaded: Ok((three_alerts(), Vec::new())),
+            },
+            &mut ctx,
+        );
+        assert!(state.bulk.is_none());
+        assert!(state.selected.is_empty());
+    }
+
+    #[test]
+    fn a_failed_bulk_run_clears_the_progress() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_active(&mut state, &mut ctx, three_alerts());
+        let _ = state.update(Message::ToggleSelected(1, true), &mut ctx);
+        let _ = state.update(Message::AcknowledgeSelected, &mut ctx);
+        assert_eq!(
+            state.bulk.expect("progress").label(),
+            "Acknowledging 1 alert..."
+        );
+        let outcome = BulkOutcome {
+            done: 0,
+            failed: vec![(1, Failure::Denied)],
+            failure: None,
+        };
+        let _ = state.update(
+            Message::BulkFinished {
+                op: BulkOp::Acknowledge,
+                total: 1,
+                outcome,
+                reloaded: Err(Failure::NotConnected),
+            },
+            &mut ctx,
+        );
+        assert!(state.bulk.is_none());
     }
 
     #[test]
@@ -1405,7 +1473,10 @@ mod tests {
         let (_runtime, mut ctx, mut state) = state();
         load_active(&mut state, &mut ctx, three_alerts());
         let _ = state.update(Message::SelectAll(true), &mut ctx);
-        state.busy = true;
+        state.bulk = Some(BulkProgress {
+            op: BulkOp::Acknowledge,
+            total: 3,
+        });
         let outcome = BulkOutcome {
             done: 1,
             failed: vec![(2, Failure::Denied), (3, Failure::NotConnected)],
@@ -1424,7 +1495,7 @@ mod tests {
         let toast = ctx.toasts.options().next().expect("toast");
         assert_eq!(toast.kind, ToastOptions::error("").kind);
         assert!(state.selected.is_empty());
-        assert!(!state.busy);
+        assert!(!state.busy());
     }
 
     #[test]
@@ -1525,7 +1596,7 @@ mod tests {
         let _ = state.update(Message::ToggleSelected(1, true), &mut ctx);
         let _ = state.update(Message::OpenDetail(2), &mut ctx);
         let _ = state.update(Message::DetailAcknowledge, &mut ctx);
-        assert!(state.busy);
+        assert!(state.busy());
         let outcome = BulkOutcome {
             done: 1,
             failed: Vec::new(),
@@ -1540,7 +1611,7 @@ mod tests {
             },
             &mut ctx,
         );
-        assert!(!state.busy);
+        assert!(!state.busy());
         assert_eq!(selected_ids(&state), vec![1]);
         assert_eq!(state.detail, Some((2, DetailOrigin::Active)));
     }
@@ -1553,7 +1624,7 @@ mod tests {
         let _ = state.update(Message::OpenDetail(9), &mut ctx);
         let _ = state.update(Message::DetailAcknowledge, &mut ctx);
         let _ = state.update(Message::DetailSnooze, &mut ctx);
-        assert!(!state.busy);
+        assert!(!state.busy());
         assert!(state.snooze_dialog.is_none());
     }
 

@@ -180,6 +180,33 @@ pub fn snooze_options() -> Vec<SnoozeOption> {
         .collect()
 }
 
+fn alert_count(n: usize) -> String {
+    if n == 1 {
+        "1 alert".to_owned()
+    } else {
+        format!("{n} alerts")
+    }
+}
+
+/// A bulk run in flight: what it does and to how many alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkProgress {
+    pub op: BulkOp,
+    pub total: usize,
+}
+
+impl BulkProgress {
+    /// The present-tense line shown while the run is in flight.
+    pub fn label(&self) -> String {
+        let verb = match self.op {
+            BulkOp::Acknowledge => "Acknowledging",
+            BulkOp::Snooze { .. } => "Snoozing",
+            BulkOp::Unsnooze => "Cancelling snooze on",
+        };
+        format!("{verb} {}...", alert_count(self.total))
+    }
+}
+
 /// One line for the toast after a bulk run of `total` alerts of which `done` succeeded.
 pub fn bulk_summary(op: BulkOp, done: usize, total: usize) -> String {
     let verb = match op {
@@ -187,15 +214,8 @@ pub fn bulk_summary(op: BulkOp, done: usize, total: usize) -> String {
         BulkOp::Snooze { .. } => "Snoozed",
         BulkOp::Unsnooze => "Cancelled snooze on",
     };
-    let alerts = |n: usize| {
-        if n == 1 {
-            "1 alert".to_owned()
-        } else {
-            format!("{n} alerts")
-        }
-    };
     if done == total {
-        format!("{verb} {}", alerts(total))
+        format!("{verb} {}", alert_count(total))
     } else {
         let plural = if total == 1 { "alert" } else { "alerts" };
         format!("{verb} {done} of {total} {plural}, {} failed", total - done)
@@ -230,6 +250,32 @@ mod tests {
         assert_eq!(
             bulk_summary(BulkOp::Acknowledge, 0, 1),
             "Acknowledged 0 of 1 alert, 1 failed"
+        );
+    }
+
+    #[test]
+    fn progress_labels_use_the_present_tense_and_count() {
+        let label = |op, total| BulkProgress { op, total }.label();
+        assert_eq!(
+            label(BulkOp::Acknowledge, 200),
+            "Acknowledging 200 alerts..."
+        );
+        assert_eq!(label(BulkOp::Acknowledge, 1), "Acknowledging 1 alert...");
+        assert_eq!(
+            label(BulkOp::Snooze { until_unix_ms: 1 }, 2),
+            "Snoozing 2 alerts..."
+        );
+        assert_eq!(
+            label(BulkOp::Snooze { until_unix_ms: 1 }, 1),
+            "Snoozing 1 alert..."
+        );
+        assert_eq!(
+            label(BulkOp::Unsnooze, 3),
+            "Cancelling snooze on 3 alerts..."
+        );
+        assert_eq!(
+            label(BulkOp::Unsnooze, 1),
+            "Cancelling snooze on 1 alert..."
         );
     }
 

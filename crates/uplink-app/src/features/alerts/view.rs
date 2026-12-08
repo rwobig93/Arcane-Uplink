@@ -25,6 +25,7 @@ use crate::kit::modal::{Modal, ModalSize};
 use crate::kit::scroll::{gutter_padding, ScrollPage};
 use crate::kit::search_field::SearchField;
 use crate::kit::snooze_dialog::SnoozeDialog;
+use crate::kit::spinner::{Spinner, SpinnerSize};
 use crate::kit::status_glyph::StatusGlyph;
 use crate::kit::tabs::Tabs;
 use crate::kit::tooltip::Tooltip;
@@ -75,7 +76,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
 
 fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Element<'a, Message> {
     let page = match state.detail_model(now_unix_ms()) {
-        Some(model) => detail::view(page, &model, state.busy, p),
+        Some(model) => detail::view(page, &model, state.busy(), p),
         None => page,
     };
     if let Some(draft) = &state.snooze_dialog {
@@ -264,7 +265,7 @@ fn alerts_tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Me
     };
     column![
         Tabs::new(&state.alert_tab_items, &state.alert_tabs, Message::AlertTab).view(p, ctx.clock),
-        filter_bar(state, p, mode, shown, total),
+        filter_bar(state, p, ctx, mode, shown, total),
         list,
     ]
     .spacing(10)
@@ -276,7 +277,7 @@ fn alert_header<'a>(state: &State, p: Palette, mode: AlertMode) -> Element<'a, M
     let mut cells = row![].spacing(10);
     if mode.has_selection() {
         let all = state.all_visible_selected();
-        let select_all = if state.busy {
+        let select_all = if state.busy() {
             checkbox::disabled(&p, all, None)
         } else {
             checkbox::checkbox(&p, all, Message::SelectAll)
@@ -294,6 +295,7 @@ fn alert_header<'a>(state: &State, p: Palette, mode: AlertMode) -> Element<'a, M
 fn filter_bar<'a>(
     state: &'a State,
     p: Palette,
+    ctx: &ViewCtx,
     mode: AlertMode,
     shown: usize,
     total: usize,
@@ -306,18 +308,18 @@ fn filter_bar<'a>(
     }
     if mode.has_selection() {
         bar = bar.push(space().width(Length::Fill));
-        bar = bar.push(bulk_buttons(state, p));
+        bar = bar.push(bulk_buttons(state, p, ctx));
     }
     bar.into()
 }
 
-fn bulk_buttons<'a>(state: &State, p: Palette) -> Element<'a, Message> {
+fn bulk_buttons<'a>(state: &State, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
     let selected = state.effective_selection().len();
     let ack_count = state.acknowledge_ids().len();
     let cancel = state.selection_is_snoozed(now_unix_ms());
-    let idle = !state.busy;
+    let idle = !state.busy();
     let snooze_label = if cancel { "Cancel snooze" } else { "Snooze" };
-    row![
+    let mut buttons = row![
         action_button(
             p,
             format!("Acknowledge ({ack_count})"),
@@ -332,8 +334,17 @@ fn bulk_buttons<'a>(state: &State, p: Palette) -> Element<'a, Message> {
         ),
     ]
     .spacing(8)
-    .align_y(Alignment::Center)
-    .into()
+    .align_y(Alignment::Center);
+    if let Some(progress) = &state.bulk {
+        let status = row![
+            Spinner::new().size(SpinnerSize::Small).view(p, ctx.clock),
+            text(progress.label()).size(12).color(p.text_secondary),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        buttons = row![status, buttons].spacing(12).align_y(Alignment::Center);
+    }
+    buttons.into()
 }
 
 fn alert_row<'a>(
@@ -399,7 +410,7 @@ fn alert_row<'a>(
     if mode.has_selection() {
         let selected = state.selected.contains(&record.id);
         let id = record.id;
-        let tick = if state.busy {
+        let tick = if state.busy() {
             checkbox::disabled(&p, selected, None)
         } else {
             checkbox::checkbox(&p, selected, move |on| Message::ToggleSelected(id, on))
