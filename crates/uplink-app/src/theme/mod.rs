@@ -3,6 +3,7 @@
 pub mod color;
 pub mod fonts;
 pub mod glass;
+pub mod hsv;
 pub mod loader;
 pub mod palette;
 pub mod registry;

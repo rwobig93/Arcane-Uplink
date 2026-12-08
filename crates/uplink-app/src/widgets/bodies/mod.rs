@@ -10,7 +10,7 @@ pub mod strip;
 pub mod tile;
 
 use iced::widget::{container, text};
-use iced::{Element, Length};
+use iced::{Color, Element, Length};
 use serde_json::Value;
 
 use self::gauges::{GaugeTile, GaugesBody};
@@ -116,16 +116,33 @@ pub enum TilePreview {
 }
 
 impl TilePreview {
-    /// `None` for kinds without a tile picker.
-    pub fn new(kind: WidgetKind, tile: TileValue, config: ChartConfig) -> Option<Self> {
+    /// `None` for kinds without a tile picker. `color` is the item colour, if one was chosen.
+    pub fn new(
+        kind: WidgetKind,
+        tile: TileValue,
+        config: ChartConfig,
+        color: Option<Color>,
+    ) -> Option<Self> {
         kind.capabilities().tile_picker?;
         Some(match kind.strip() {
-            Some(spec) => Self::Strip {
-                tile: TileState::new(tile, config),
-                size: spec.size,
-            },
-            None => Self::Gauge(GaugeTile::new(tile)),
+            Some(spec) => {
+                let mut state = TileState::new(tile, config);
+                state.set_color(color);
+                Self::Strip {
+                    tile: state,
+                    size: spec.size,
+                }
+            }
+            None => Self::Gauge(GaugeTile::new(tile, color)),
         })
+    }
+
+    /// Takes a new item colour; `None` returns to the default colour.
+    pub fn set_color(&mut self, color: Option<Color>, clock: &MotionClock) {
+        match self {
+            Self::Strip { tile, .. } => tile.set_color(color),
+            Self::Gauge(gauge) => gauge.set_color(color, clock),
+        }
     }
 
     /// Takes a new tile value (e.g. the chart scale or the example snapshot changed).

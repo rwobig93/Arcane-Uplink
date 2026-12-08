@@ -16,7 +16,8 @@ use crate::widgets::layout::{column_tile_height, RowLayout, TileArrangement, TIL
 use crate::widgets::lib::feed::FeedState;
 use crate::widgets::lib::tile_seed::TileSeeds;
 use crate::widgets::lib::tiles::{
-    build_tiles, resolve_chart_config, resolve_tile_ids, ChartConfig,
+    build_tiles, resolve_chart_config, resolve_item_colors, resolve_tile_ids, ChartConfig,
+    ItemColors,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +48,7 @@ pub struct StripBody {
     spec: StripSpec,
     settings: Value,
     config: ChartConfig,
+    colors: ItemColors,
     tiles: Vec<TileState>,
     seeded: Option<SeedMark>,
 }
@@ -57,6 +59,7 @@ impl StripBody {
             spec,
             settings: settings.clone(),
             config: resolve_chart_config(settings),
+            colors: resolve_item_colors(settings),
             tiles: Vec::new(),
             seeded: None,
         }
@@ -69,6 +72,7 @@ impl StripBody {
     pub fn set_settings(&mut self, settings: &Value) {
         self.settings = settings.clone();
         self.config = resolve_chart_config(settings);
+        self.colors = resolve_item_colors(settings);
     }
 
     /// Rebuilds the tiles from the feed, keeping each tile's history by id.
@@ -91,6 +95,7 @@ impl StripBody {
             let mut tile = previous
                 .remove(&value.id)
                 .unwrap_or_else(|| TileState::windowed(value.clone(), self.config));
+            tile.set_color(self.colors.get(&value.id).map(|c| c.color()));
             tile.set_value(value, ts, self.config, clock);
             self.tiles.push(tile);
         }

@@ -3,16 +3,19 @@
 
 use std::fmt;
 
+use iced::Color;
 use serde_json::Value;
 use uplink_host::widgets::manager::ModeInfo;
 use uplink_host::widgets::{DisplayInfo, NewWidget, WidgetMode, WidgetView};
 use uplink_proto::resources::ResourceSnapshot;
 
+use crate::theme::Palette;
 use crate::widgets::kind::{TilePicker, WidgetKind};
 use crate::widgets::lib::budget::WidgetBudget;
 use crate::widgets::lib::tiles::{
     available_tile_ids, is_percent_tile_id, is_temperature_tile_id, resolve_chart_config,
-    resolve_tile_ids, ChartConfig, ChartScale, TempRange, TileSettings, GAUGE_DEFAULT_TILE_IDS,
+    resolve_item_colors, resolve_tile_ids, ChartConfig, ChartScale, ItemColor, ItemColors,
+    TempRange, TileGroup, TileSettings, GAUGE_DEFAULT_TILE_IDS,
 };
 
 /// Furthest a temperature bound can be stepped from zero, in degrees Celsius.
@@ -209,6 +212,7 @@ pub struct TileEditor {
     pub addable: Vec<String>,
     pub chart_scale: Option<ChartScale>,
     pub temp_range: TempRange,
+    pub colors: ItemColors,
 }
 
 impl TileEditor {
@@ -233,6 +237,7 @@ impl TileEditor {
             addable,
             chart_scale: config.scale,
             temp_range: config.temp_range,
+            colors: resolve_item_colors(settings),
         })
     }
 
@@ -298,12 +303,45 @@ impl TileEditor {
         self.chart_scale = Some(scale);
     }
 
-    /// The settings to persist.
+    /// The colour chosen for `id`, if any.
+    pub fn color_for(&self, id: &str) -> Option<Color> {
+        self.colors.get(id).map(|color| color.color())
+    }
+
+    /// What `id` is drawn with: its chosen colour, else its group colour.
+    pub fn effective_color(&self, id: &str, palette: &Palette) -> Color {
+        self.color_for(id).unwrap_or_else(|| {
+            TileGroup::of(id).map_or(palette.text_muted, |group| group.tone().color(palette))
+        })
+    }
+
+    /// Chooses a colour for a selected item; `None` returns it to its group colour.
+    pub fn set_color(&mut self, id: &str, color: Option<Color>) {
+        if !self.selected.iter().any(|selected| selected == id) {
+            return;
+        }
+        match color {
+            Some(color) => {
+                self.colors.insert(id.to_owned(), ItemColor::new(color));
+            }
+            None => {
+                self.colors.remove(id);
+            }
+        }
+    }
+
+    /// The settings to persist. Colours of items no longer selected are dropped.
     pub fn settings(&self) -> Value {
         TileSettings {
             tiles: Some(self.selected.clone()),
             chart_scale: self.chart_scale,
             temp_range: self.temp_range,
+            colors: self
+                .colors
+                .iter()
+                .filter(|(id, _)| self.selected.contains(id))
+                .map(|(id, color)| (id.clone(), *color))
+                .collect(),
         }
         .to_value()
     }
@@ -582,6 +620,67 @@ mod tests {
         let reread = TileEditor::new(WidgetKind::Full, &editor.settings(), None).unwrap();
         assert_eq!(reread.chart_scale, Some(ChartScale::Dynamic));
         assert_eq!(reread.selected, editor.selected);
+    }
+
+    fn reread(editor: &TileEditor) -> TileEditor {
+        TileEditor::new(WidgetKind::Full, &editor.settings(), None).unwrap()
+    }
+
+    #[test]
+    fn an_item_color_persists_and_reset_returns_to_the_group_color() {
+        let p = Palette::default();
+        let orange = Color::from_rgb8(255, 136, 0);
+        let mut editor = editor(&["cpu-load", "memory"]);
+        assert_eq!(editor.effective_color("memory", &p), p.accent2);
+        editor.set_color("memory", Some(orange));
+        assert_eq!(
+            editor.settings(),
+            json!({ "tiles": ["cpu-load", "memory"], "colors": { "memory": "#ff8800" } })
+        );
+        let reread = reread(&editor);
+        assert_eq!(reread, editor);
+        assert_eq!(reread.effective_color("memory", &p), orange);
+        assert_eq!(reread.effective_color("cpu-load", &p), p.accent);
+
+        editor.set_color("memory", None);
+        assert_eq!(editor.color_for("memory"), None);
+        assert_eq!(editor.effective_color("memory", &p), p.accent2);
+        assert_eq!(editor.settings().get("colors"), None);
+
+        editor.set_color("network-in", Some(orange));
+        assert!(editor.colors.is_empty());
+    }
+
+    #[test]
+    fn item_colors_survive_reordering_toggles_and_a_scale_change() {
+        let teal = Color::from_rgb8(0, 128, 128);
+        let mut editor = editor(&["cpu-load", "memory", "network-in"]);
+        editor.set_color("memory", Some(teal));
+        editor = reread(&editor);
+        editor.move_by("memory", -1);
+        editor = reread(&editor);
+        editor.toggle("gpu-load");
+        editor = reread(&editor);
+        editor.toggle("cpu-load");
+        editor = reread(&editor);
+        editor.set_chart_scale(ChartScale::Dynamic);
+        editor = reread(&editor);
+        editor.step_temp_bound(true, -10.0);
+        editor = reread(&editor);
+        assert_eq!(editor.selected, ids(&["memory", "network-in", "gpu-load"]));
+        assert_eq!(editor.color_for("memory"), Some(teal));
+    }
+
+    #[test]
+    fn removing_an_item_drops_its_color() {
+        let mut editor = editor(&["cpu-load", "memory"]);
+        editor.set_color("cpu-load", Some(Color::from_rgb8(1, 2, 3)));
+        editor.set_color("memory", Some(Color::from_rgb8(4, 5, 6)));
+        editor.toggle("cpu-load");
+        assert_eq!(editor.settings()["colors"], json!({ "memory": "#040506" }));
+        let mut editor = reread(&editor);
+        editor.toggle("cpu-load");
+        assert_eq!(editor.color_for("cpu-load"), None);
     }
 
     #[test]

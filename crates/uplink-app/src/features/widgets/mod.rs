@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use iced::event::{self, Event};
-use iced::{mouse, Element, Subscription, Task};
+use iced::{keyboard, mouse, Color, Element, Subscription, Task};
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::Receiver;
 use uplink_host::hostlog::HostLog;
@@ -20,6 +20,7 @@ use uplink_host::widgets::{DisplayInfo, WidgetFeed, WidgetMode, WidgetsOverview}
 use self::model::{new_widget, TileEditor};
 use crate::client::Failure;
 use crate::features::Route;
+use crate::kit::color_picker::{ColorPickerEvent, ColorPickerOutput, ColorPickerState};
 use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::widgets::bodies::TilePreview;
@@ -34,13 +35,15 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 /// One edit of a widget's tile selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TileEdit {
     Toggle(String),
     MoveBy(String, isize),
     Scale(ChartScale),
     /// Steps a temperature bound by whole degrees: `(upper, delta)`.
     TempBound(bool, i32),
+    /// An item's colour; `None` returns it to its group colour.
+    Color(String, Option<Color>),
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +71,20 @@ pub enum Message {
     DragOver(String, String),
     /// Pointer released anywhere; drops on the row last entered.
     DragEnd,
+    /// Opens the colour picker under an item row, or closes it when already open there:
+    /// `(widget, tile)`.
+    ToggleColorPicker(String, String),
+    /// A control of the open colour picker.
+    ColorPicker(ColorPickerEvent),
+    CloseColorPicker,
+}
+
+/// The colour picker open under one item row.
+#[derive(Debug, Clone, PartialEq)]
+struct OpenColorPicker {
+    widget: String,
+    tile: String,
+    picker: ColorPickerState,
 }
 
 /// A tile being dragged within one widget's list.
@@ -89,6 +106,7 @@ pub struct State {
     error: Option<String>,
     expanded: HashSet<String>,
     drag: Option<Drag>,
+    color_picker: Option<OpenColorPicker>,
     feed: FeedState,
     frames: Receiver<WidgetFeed>,
     /// Per widget, one preview per selected tile (`None` where the example data has no such
@@ -112,6 +130,7 @@ impl State {
             error: None,
             expanded: HashSet::new(),
             drag: None,
+            color_picker: None,
             feed,
             frames,
             previews: HashMap::new(),
@@ -179,7 +198,9 @@ impl State {
             }
             Message::UseXWayland(enabled) => ctx.update_config(|c| c.use_xwayland = enabled),
             Message::ToggleTiles(id) => {
-                if !self.expanded.remove(&id) {
+                if self.expanded.remove(&id) {
+                    self.color_picker.take_if(|open| open.widget == id);
+                } else {
                     self.expanded.insert(id);
                 }
             }
@@ -201,8 +222,67 @@ impl State {
                     self.drop_tile(&drag, ctx);
                 }
             }
+            Message::ToggleColorPicker(widget, tile) => {
+                self.toggle_color_picker(widget, tile, ctx);
+            }
+            Message::ColorPicker(event) => self.color_picker_event(event, ctx),
+            Message::CloseColorPicker => self.color_picker = None,
         }
         Task::none()
+    }
+
+    fn toggle_color_picker(&mut self, widget: String, tile: String, ctx: &AppCtx) {
+        if self
+            .color_picker
+            .take_if(|open| open.widget == widget && open.tile == tile)
+            .is_some()
+        {
+            return;
+        }
+        let Some((_, editor)) = self.editor_for(&widget) else {
+            return;
+        };
+        let color = editor.effective_color(&tile, &ctx.palette());
+        self.color_picker = Some(OpenColorPicker {
+            widget,
+            tile,
+            picker: ColorPickerState::new(color),
+        });
+    }
+
+    /// A settled choice is saved; a slider still being dragged only recolours the preview.
+    fn color_picker_event(&mut self, event: ColorPickerEvent, ctx: &mut AppCtx) {
+        let Some(open) = self.color_picker.as_mut() else {
+            return;
+        };
+        let Some(output) = open.picker.update(event) else {
+            return;
+        };
+        let (widget, tile) = (open.widget.clone(), open.tile.clone());
+        match output {
+            ColorPickerOutput::Dragging(color) => {
+                let index = self
+                    .editor_for(&widget)
+                    .and_then(|(_, editor)| editor.selected.iter().position(|id| *id == tile));
+                let preview = index
+                    .and_then(|index| self.previews.get_mut(&widget)?.get_mut(index)?.as_mut());
+                if let Some(preview) = preview {
+                    preview.set_color(Some(color), &ctx.clock);
+                }
+            }
+            ColorPickerOutput::Changed(color) => {
+                self.edit_tiles(&widget, &TileEdit::Color(tile, Some(color)), ctx);
+            }
+            ColorPickerOutput::Reset => {
+                self.edit_tiles(&widget, &TileEdit::Color(tile.clone(), None), ctx);
+                if let Some((_, editor)) = self.editor_for(&widget) {
+                    let color = editor.effective_color(&tile, &ctx.palette());
+                    if let Some(open) = self.color_picker.as_mut() {
+                        open.picker = ColorPickerState::new(color);
+                    }
+                }
+            }
+        }
     }
 
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
@@ -230,6 +310,11 @@ impl State {
             },
             if self.drag.is_some() {
                 event::listen_with(drag_release)
+            } else {
+                Subscription::none()
+            },
+            if self.color_picker.is_some() && ctx.route == Route::Widgets {
+                event::listen_with(escape_closes_picker)
             } else {
                 Subscription::none()
             },
@@ -267,6 +352,14 @@ impl State {
         self.displays = ctx.widgets.desktop().displays();
         self.expanded
             .retain(|id| self.overview.widgets.iter().any(|w| &w.id == id));
+        let picker_gone = self.color_picker.as_ref().is_some_and(|open| {
+            !self
+                .editor_for(&open.widget)
+                .is_some_and(|(_, editor)| editor.selected.contains(&open.tile))
+        });
+        if picker_gone {
+            self.color_picker = None;
+        }
         self.rebuild_previews(ctx);
     }
 
@@ -286,6 +379,7 @@ impl State {
             TileEdit::MoveBy(tile, delta) => editor.move_by(tile, *delta),
             TileEdit::Scale(scale) => editor.set_chart_scale(*scale),
             TileEdit::TempBound(upper, delta) => editor.step_temp_bound(*upper, f64::from(*delta)),
+            TileEdit::Color(tile, color) => editor.set_color(tile, *color),
         }
         self.save_tiles(id, &editor, ctx);
     }
@@ -331,7 +425,7 @@ impl State {
                     let tile = build_tiles(Some(&snapshot), std::slice::from_ref(id), unit)
                         .into_iter()
                         .next()?;
-                    TilePreview::new(kind, tile, editor.chart_config())
+                    TilePreview::new(kind, tile, editor.chart_config(), editor.color_for(id))
                 })
                 .collect();
             previews.insert(widget.id.clone(), built);
@@ -347,6 +441,21 @@ fn drag_release(
 ) -> Option<Message> {
     match event {
         Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::DragEnd),
+        _ => None,
+    }
+}
+
+/// Escape closes the picker even while its hex field has focus, which captures the key.
+fn escape_closes_picker(
+    event: Event,
+    _status: event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        }) => Some(Message::CloseColorPicker),
         _ => None,
     }
 }
@@ -465,6 +574,119 @@ mod tests {
             state.overview.widgets[0].settings["chartScale"],
             json!("dynamic")
         );
+    }
+
+    fn preview_color(state: &State, id: &str, index: usize, p: &crate::theme::Palette) -> Color {
+        match &state.previews[id][index] {
+            Some(TilePreview::Strip { tile, .. }) => tile.color(p),
+            other => panic!("expected a strip preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_color_edit_persists_and_the_preview_follows() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "color-edit");
+        let _ = state.update(Message::PickKind(WidgetKind::CompactHorizontal), &mut ctx);
+        let _ = state.update(Message::Add, &mut ctx);
+        let id = state.overview.widgets[0].id.clone();
+        let p = ctx.palette();
+        let orange = Color::from_rgb8(255, 136, 0);
+        assert_eq!(preview_color(&state, &id, 1, &p), p.accent2);
+
+        let _ = state.update(
+            Message::Tiles(id.clone(), TileEdit::Color("memory".into(), Some(orange))),
+            &mut ctx,
+        );
+        assert_eq!(
+            state.overview.widgets[0].settings["colors"],
+            json!({ "memory": "#ff8800" })
+        );
+        assert_eq!(preview_color(&state, &id, 1, &p), orange);
+
+        let _ = state.update(
+            Message::Tiles(id.clone(), TileEdit::MoveBy("memory".into(), -1)),
+            &mut ctx,
+        );
+        assert_eq!(preview_color(&state, &id, 0, &p), orange);
+        let _ = state.update(
+            Message::Tiles(id.clone(), TileEdit::Color("memory".into(), None)),
+            &mut ctx,
+        );
+        assert_eq!(state.overview.widgets[0].settings.get("colors"), None);
+        assert_eq!(preview_color(&state, &id, 0, &p), p.accent2);
+    }
+
+    #[test]
+    fn the_color_picker_saves_settled_choices_and_previews_drags() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "color-picker");
+        let _ = state.update(Message::PickKind(WidgetKind::CompactHorizontal), &mut ctx);
+        let _ = state.update(Message::Add, &mut ctx);
+        let id = state.overview.widgets[0].id.clone();
+        let p = ctx.palette();
+        let open = |state: &mut State, ctx: &mut AppCtx| {
+            let _ = state.update(
+                Message::ToggleColorPicker(id.clone(), "cpu-load".into()),
+                ctx,
+            );
+        };
+
+        open(&mut state, &mut ctx);
+        let picker = &state.color_picker.as_ref().unwrap().picker;
+        assert_eq!(picker.hex(), crate::theme::color::to_hex(p.accent));
+
+        let _ = state.update(
+            Message::ColorPicker(ColorPickerEvent::Hex("#12345".into())),
+            &mut ctx,
+        );
+        assert_eq!(state.overview.widgets[0].settings.get("colors"), None);
+        let _ = state.update(
+            Message::ColorPicker(ColorPickerEvent::Hex("123456".into())),
+            &mut ctx,
+        );
+        assert_eq!(
+            state.overview.widgets[0].settings["colors"],
+            json!({ "cpu-load": "#123456" })
+        );
+
+        let _ = state.update(
+            Message::ColorPicker(ColorPickerEvent::Channel(
+                crate::theme::hsv::Channel::Value,
+                1.0,
+            )),
+            &mut ctx,
+        );
+        let dragged = state.color_picker.as_ref().unwrap().picker.color();
+        assert_eq!(preview_color(&state, &id, 0, &p), dragged);
+        assert_eq!(
+            state.overview.widgets[0].settings["colors"],
+            json!({ "cpu-load": "#123456" })
+        );
+        let _ = state.update(Message::ColorPicker(ColorPickerEvent::Released), &mut ctx);
+        assert_eq!(
+            state.overview.widgets[0].settings["colors"]["cpu-load"],
+            json!(crate::theme::color::to_hex(dragged))
+        );
+
+        let _ = state.update(Message::ColorPicker(ColorPickerEvent::Reset), &mut ctx);
+        assert_eq!(state.overview.widgets[0].settings.get("colors"), None);
+        assert_eq!(
+            state.color_picker.as_ref().unwrap().picker.hex(),
+            crate::theme::color::to_hex(p.accent)
+        );
+
+        let _ = state.update(Message::CloseColorPicker, &mut ctx);
+        assert!(state.color_picker.is_none());
+        open(&mut state, &mut ctx);
+        open(&mut state, &mut ctx);
+        assert!(state.color_picker.is_none());
+        open(&mut state, &mut ctx);
+        let _ = state.update(
+            Message::Tiles(id.clone(), TileEdit::Toggle("cpu-load".into())),
+            &mut ctx,
+        );
+        assert!(state.color_picker.is_none());
     }
 
     #[test]

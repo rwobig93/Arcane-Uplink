@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use iced::widget::{column, container, row, space, text};
-use iced::{Background, Border, Element, Length};
+use iced::{Background, Border, Color, Element, Length};
 
 use crate::kit::sparkline::{SparkRange, SparklineState};
 use crate::motion::{Animate, FramePace, MotionClock};
@@ -103,6 +103,8 @@ pub struct TileState {
     spark: SparklineState,
     range: SparkRange,
     scroll: Option<Duration>,
+    /// The item colour chosen for this tile; `None` uses its group colour.
+    color: Option<Color>,
 }
 
 impl TileState {
@@ -128,6 +130,7 @@ impl TileState {
             spark: new_spark(range, scroll),
             range,
             scroll,
+            color: None,
         }
     }
 
@@ -137,6 +140,17 @@ impl TileState {
 
     pub fn history(&self) -> &TileHistory {
         &self.history
+    }
+
+    /// Draws the border and sparkline in `color`; `None` returns to the group colour.
+    pub fn set_color(&mut self, color: Option<Color>) {
+        self.color = color;
+    }
+
+    /// The colour of the border and sparkline.
+    pub fn color(&self, palette: &Palette) -> Color {
+        self.color
+            .unwrap_or_else(|| self.value.group.tone().color(palette))
     }
 
     /// Takes the tile's newest value; `ts` is the snapshot time the reading belongs to.
@@ -184,7 +198,7 @@ impl TileState {
         pace: Option<FramePace>,
     ) -> Element<'a, M> {
         let p = *palette;
-        let color = self.value.group.tone().color(&p);
+        let color = self.color(&p);
         let label = text(self.value.label.as_str())
             .size(LABEL_SIZE)
             .color(p.text_secondary)
@@ -351,6 +365,26 @@ mod tests {
         tile.set_value(value(Some(20.0), true), Some(3_000), cfg, &clock);
         assert_eq!(tile.history().len(), 2);
         assert_eq!(tile.spark.len(), 2);
+    }
+
+    #[test]
+    fn an_item_color_replaces_the_group_color_until_cleared() {
+        let p = Palette::default();
+        let mut tile = TileState::new(value(None, true), ChartConfig::default());
+        assert_eq!(tile.color(&p), p.accent);
+        let orange = Color::from_rgb8(255, 136, 0);
+        tile.set_color(Some(orange));
+        assert_eq!(tile.color(&p), orange);
+        let clock = MotionClock::new(Instant::now(), true);
+        tile.set_value(
+            value(Some(5.0), true),
+            Some(1_000),
+            ChartConfig::default(),
+            &clock,
+        );
+        assert_eq!(tile.color(&p), orange);
+        tile.set_color(None);
+        assert_eq!(tile.color(&p), p.accent);
     }
 
     #[test]

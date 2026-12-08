@@ -43,8 +43,20 @@ The "Your widgets" list shows each widget as Open or Closed and the mode it runs
 - Choose the display a docked widget spans
 - Turn on "Let clicks pass through to windows below" (click-through)
 - Choose which items it shows under "Items to show": switch items on or off, reorder them with the arrow buttons or by dragging, and pick a chart scale (Fixed 0-100% or Automatic) where it applies
+- Give each item its own color; see [Item colors](#item-colors)
 
 The Resource budget panel shows a plain estimate of what your open widgets cost.
+
+## Item colors
+
+Each row under "Items to show" has a color button showing the color the item uses now. Press it to open the color picker under the row, and press it again or press Escape to close it.
+
+- **Theme colors:** pick one of the theme's colors with one press. The color is saved as it looks now, so it does not change when you switch themes later
+- **H, S and V sliders:** set the hue, saturation and brightness. The preview follows while you drag, and the widget changes when you let go
+- **Hex field:** type a color as `#rrggbb` (the `#` is optional). A field with a red border does not hold a valid color and is not applied
+- **Reset:** return the item to its default color
+
+The color is used for the item's border and chart in strip layouts, and for the ring in the Gauges layout. A gauge still turns to the warning or danger color when its reading crosses 70% or 90%, and returns to your color when the reading drops again. Removing an item from the widget also removes its color.
 
 ## Widget right-click menu
 

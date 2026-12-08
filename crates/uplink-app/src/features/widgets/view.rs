@@ -5,7 +5,7 @@ use std::fmt;
 use iced::widget::{
     column, container, mouse_area, pick_list, row, scrollable, text, toggler, Column,
 };
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Padding};
 use uplink_host::widgets::{WidgetMode, WidgetView};
 
 use super::model::{
@@ -13,6 +13,8 @@ use super::model::{
 };
 use super::{Message, State, TileEdit};
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::chart::Tone as ChartTone;
+use crate::kit::color_picker::{swatch_button, ColorPicker, ColorPickerState};
 use crate::kit::disclosure::Disclosure;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
@@ -26,6 +28,8 @@ use crate::widgets::lib::tiles::{tile_label, ChartScale};
 
 /// Degrees a temperature bound moves per click.
 const TEMP_STEP: i32 = 5;
+/// Lines the colour picker up under the item preview, past the drag grip.
+const PICKER_INDENT: f32 = 34.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct KindChoice(WidgetKind);
@@ -400,6 +404,10 @@ fn tile_editor<'a>(
         )
         .on_press(Message::DragStart(id.clone(), tile.clone()))
         .interaction(iced::mouse::Interaction::Grab);
+        let picker = state
+            .color_picker
+            .as_ref()
+            .filter(|open| open.widget == widget.id && &open.tile == tile);
         let dragging = drag.is_some_and(|d| &d.tile == tile);
         let target =
             drag.is_some_and(|d| d.over.as_deref() == Some(tile.as_str()) && &d.tile != tile);
@@ -416,6 +424,16 @@ fn tile_editor<'a>(
                     move |_| Message::Tiles(id.clone(), TileEdit::Toggle(tile.clone()))
                 })
                 .width(Length::Fill),
+            Tooltip::new(
+                swatch_button(
+                    editor.effective_color(tile, &p),
+                    picker.is_some(),
+                    Some(Message::ToggleColorPicker(id.clone(), tile.clone())),
+                    p,
+                ),
+                "Item color",
+            )
+            .view(p),
             small_button(
                 "\u{2191}",
                 (index > 0).then(|| Message::Tiles(id.clone(), TileEdit::MoveBy(tile.clone(), -1))),
@@ -444,6 +462,13 @@ fn tile_editor<'a>(
             8.0,
         ));
         body = body.push(mouse_area(framed).on_enter(Message::DragOver(id.clone(), tile.clone())));
+        if let Some(open) = picker {
+            body = body.push(color_picker(
+                &open.picker,
+                editor.color_for(tile).is_some(),
+                p,
+            ));
+        }
     }
 
     if !editor.addable.is_empty() {
@@ -465,6 +490,42 @@ fn tile_editor<'a>(
     }
 
     Some(Disclosure::new("Items to show", open, Message::ToggleTiles(id), body).view(p))
+}
+
+/// The theme colours offered as quick picks.
+const QUICK_PICKS: [(ChartTone, &str); 7] = [
+    (ChartTone::Accent, "Accent"),
+    (ChartTone::Accent2, "Second accent"),
+    (ChartTone::Success, "Success"),
+    (ChartTone::Warning, "Warning"),
+    (ChartTone::Danger, "Danger"),
+    (ChartTone::Info, "Info"),
+    (ChartTone::Muted, "Muted"),
+];
+
+/// The colour picker shown under an item row; `has_color` enables Reset.
+fn color_picker<'a>(
+    picker: &'a ColorPickerState,
+    has_color: bool,
+    p: Palette,
+) -> Element<'a, Message> {
+    let picks = QUICK_PICKS.map(|(tone, label)| (label, tone.color(&p)));
+    let body = column![
+        ColorPicker::new(picker, Message::ColorPicker)
+            .quick_picks(picks)
+            .reset(has_color)
+            .view(p),
+        hint(
+            "Theme colors are saved as they look now and do not follow later theme changes. \
+             Reset returns to the default color. Gauges still show the warning and danger colors",
+            p,
+        ),
+    ]
+    .spacing(6);
+    container(body)
+        .padding(Padding::ZERO.left(PICKER_INDENT).top(4.0).bottom(8.0))
+        .width(Length::Fill)
+        .into()
 }
 
 fn keep_open_section<'a>(state: &'a State, ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {

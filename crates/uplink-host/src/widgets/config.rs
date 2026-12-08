@@ -330,6 +330,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn settings_keep_fields_the_host_does_not_know() {
+        let store = ConfigStore::in_dir(&scratch_dir("opaque-settings"));
+        let settings = json!({
+            "tiles": ["cpu-load", "memory"],
+            "colors": { "memory": "#ff8800" },
+            "fromANewerBuild": [1, 2]
+        });
+        let file = WidgetsFile {
+            version: CONFIG_VERSION,
+            keep_open_when_main_closed: true,
+            widgets: vec![WidgetConfig {
+                settings: settings.clone(),
+                ..sample_widget("a", WidgetMode::Window)
+            }],
+        };
+        store.save(&file).unwrap();
+        assert_eq!(store.load().widgets[0].settings, settings);
+    }
+
+    #[test]
     fn missing_file_loads_defaults_with_keep_open_on() {
         let store = ConfigStore::in_dir(&scratch_dir("missing"));
         let file = store.load();

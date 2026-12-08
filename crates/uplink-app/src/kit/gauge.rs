@@ -16,7 +16,7 @@ use crate::kit::chart::{is_moving, AnimatedTone, ChartColors, KeyedCache, Tone};
 use crate::motion::{
     Animate, Animated, Easing, FramePace, MotionClock, MotionDuration, PacedFrame,
 };
-use crate::theme::color::with_alpha;
+use crate::theme::color::{lerp_color, with_alpha};
 use crate::theme::Palette;
 
 const EASING: Easing = Easing::EaseOutCubic;
@@ -34,11 +34,16 @@ struct GaugeKey {
     thickness: f32,
 }
 
-/// Owned gauge state: the eased reading and its tone.
+/// Owned gauge state: the eased reading, its tone and an optional colour shown instead of the
+/// tone.
 #[derive(Debug)]
 pub struct GaugeState {
     value: Animated,
     tone: AnimatedTone,
+    /// The last colour set with [`GaugeState::set_color`]; kept while it fades back to the tone.
+    custom: Color,
+    /// How much of `custom` shows over the tone, 0 to 1.
+    custom_weight: Animated,
     cache: KeyedCache<GaugeKey>,
 }
 
@@ -48,7 +53,41 @@ impl GaugeState {
         Self {
             value: Animated::new(value.clamp(0.0, 100.0), duration, EASING),
             tone: AnimatedTone::new(tone, duration, EASING),
+            custom: Color::TRANSPARENT,
+            custom_weight: Animated::new(0.0, duration, EASING),
             cache: KeyedCache::default(),
+        }
+    }
+
+    /// Starts showing `color` instead of the tone; `None` shows the tone.
+    pub fn with_color(mut self, color: Option<Color>) -> Self {
+        if let Some(color) = color {
+            self.custom = color;
+        }
+        let weight = if color.is_some() { 1.0 } else { 0.0 };
+        self.custom_weight = Animated::new(weight, MotionDuration::Gauge, EASING);
+        self
+    }
+
+    /// Eases to `color` shown instead of the tone, or back to the tone for `None`. A different
+    /// colour replaces the current one at once.
+    pub fn set_color(&mut self, color: Option<Color>, clock: &MotionClock) {
+        match color {
+            Some(color) => {
+                self.custom = color;
+                self.custom_weight.set(1.0, clock);
+            }
+            None => self.custom_weight.set(0.0, clock),
+        }
+    }
+
+    /// The ring colour on screen now.
+    pub fn color(&self, palette: &Palette, clock: &MotionClock) -> Color {
+        let tone = self.tone.color(palette, clock);
+        match self.custom_weight.value(clock) {
+            w if w <= 0.0 => tone,
+            w if w >= 1.0 => self.custom,
+            w => lerp_color(tone, self.custom, w),
         }
     }
 
@@ -87,7 +126,9 @@ impl GaugeState {
 
 impl Animate for GaugeState {
     fn is_animating(&self, clock: &MotionClock) -> bool {
-        is_moving(&self.value, clock) || self.tone.is_animating(clock)
+        is_moving(&self.value, clock)
+            || self.tone.is_animating(clock)
+            || is_moving(&self.custom_weight, clock)
     }
 }
 
@@ -136,7 +177,7 @@ impl Gauge<'_> {
         GaugeKey {
             moving: self.state.is_animating(clock).then(|| clock.now()),
             value: self.state.value(clock),
-            color: self.state.tone.color(&self.palette, clock),
+            color: self.state.color(&self.palette, clock),
             track: colors.track,
             text: self.palette.text,
             muted: self.palette.text_secondary,
@@ -286,5 +327,38 @@ mod tests {
         assert_eq!(g.target(), 100.0);
         g.set(f32::NAN, Tone::Info, &clock);
         assert_eq!(g.target(), 0.0);
+    }
+
+    #[test]
+    fn a_set_color_replaces_the_tone_until_cleared() {
+        let p = Palette::default();
+        let custom = Color::from_rgb8(255, 136, 0);
+        let clock = MotionClock::new(Instant::now(), true);
+        let mut g = GaugeState::new(40.0, Tone::Success);
+        assert_eq!(g.color(&p, &clock), p.success);
+        g.set_color(Some(custom), &clock);
+        assert_eq!(g.color(&p, &clock), custom);
+        g.set(40.0, Tone::Danger, &clock);
+        assert_eq!(g.color(&p, &clock), custom);
+        g.set_color(None, &clock);
+        assert_eq!(g.color(&p, &clock), p.danger);
+        let started = GaugeState::new(40.0, Tone::Success).with_color(Some(custom));
+        assert_eq!(started.color(&p, &clock), custom);
+    }
+
+    #[test]
+    fn a_color_change_eases_from_the_tone() {
+        let p = Palette::default();
+        let custom = Color::from_rgb8(255, 136, 0);
+        let t0 = Instant::now();
+        let mut g = GaugeState::new(40.0, Tone::Success);
+        g.set_color(Some(custom), &MotionClock::new(t0, false));
+        let mid = MotionClock::new(t0 + Duration::from_millis(250), false);
+        assert!(g.is_animating(&mid));
+        assert_ne!(g.color(&p, &mid), custom);
+        assert_ne!(g.color(&p, &mid), p.success);
+        let end = MotionClock::new(t0 + Duration::from_millis(500), false);
+        assert_eq!(g.color(&p, &end), custom);
+        assert!(!g.is_animating(&end));
     }
 }

@@ -107,6 +107,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/src/kit/focus_button.rs` - focusable button wrapper (Tab stops).
 - `crates/uplink-app/src/kit/focus_reveal.rs` - scroll the focused field into view in modals.
 - `crates/uplink-app/src/kit/context_menu.rs` - right-click menus (widgets, tray popup).
+- `crates/uplink-app/src/kit/color_picker.rs` - inline colour picker (quick picks, HSV sliders over `theme/hsv.rs`, `#rrggbb` field, Reset) and `swatch_button`; used by widget item colours.
 - `crates/uplink-app/src/kit/form_draft.rs` - form draft/save state.
 - `crates/uplink-app/src/{theme,motion,config}/` - palette/fonts/theme runtime, animation clock (`Animated*`), `ui.json` config handle.
 - `crates/uplink-app/src/motion/pace.rs` - per-window animation frame pacing.

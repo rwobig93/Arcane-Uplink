@@ -19,6 +19,14 @@ pub fn parse_hex(value: &str) -> Result<Color, String> {
     ))
 }
 
+/// An opaque `#rrggbb` colour; `#rrggbbaa` and anything without the `#` is rejected.
+pub fn parse_opaque_hex(value: &str) -> Option<Color> {
+    if value.len() != 7 {
+        return None;
+    }
+    parse_hex(value).ok()
+}
+
 pub fn to_hex(color: Color) -> String {
     let [r, g, b, a] = color.into_rgba8();
     if a == 255 {
@@ -67,6 +75,25 @@ mod tests {
     fn rejects_malformed() {
         for bad in ["ff0000", "#ff00", "#gg0000", "#ff00000", ""] {
             assert!(parse_hex(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn opaque_hex_takes_only_hash_and_six_digits() {
+        assert_eq!(
+            parse_opaque_hex("#ff8800"),
+            Some(Color::from_rgb8(255, 136, 0))
+        );
+        for bad in [
+            "#ff880080",
+            "ff8800",
+            "#ff880",
+            "#gg8800",
+            " #ff8800",
+            "#ff8800 ",
+            "",
+        ] {
+            assert_eq!(parse_opaque_hex(bad), None, "{bad}");
         }
     }
 

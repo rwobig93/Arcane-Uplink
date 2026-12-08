@@ -5,12 +5,16 @@
 //! Tiles for hardware the snapshot does not report (no GPU, an unplugged drive) are dropped
 //! rather than shown as unknown.
 
+use std::collections::BTreeMap;
+
+use iced::Color;
 use serde_json::Value;
 use uplink_proto::resources::{ResourceSnapshot, TemperatureReading};
 
 use crate::config::NetworkRateUnit;
 use crate::format::rate::format_network_rate;
 use crate::kit::chart::Tone;
+use crate::theme::color::{parse_opaque_hex, to_hex};
 
 /// Shown for a reading that is not available.
 pub const UNKNOWN_VALUE: &str = "-";
@@ -40,7 +44,50 @@ impl TileGroup {
             Self::Disk => Tone::Warning,
         }
     }
+
+    /// The group a tile id belongs to; `None` for ids this build does not know.
+    pub fn of(id: &str) -> Option<Self> {
+        if disk_name_from_tile_id(id).is_some() || disk_busy_name_from_tile_id(id).is_some() {
+            return Some(Self::Disk);
+        }
+        Some(match id {
+            "cpu-load" | "cpu-temp" => Self::Cpu,
+            "memory" => Self::Memory,
+            "gpu-load" | "gpu-vram" | "gpu-temp" => Self::Gpu,
+            "network-in" | "network-out" => Self::Network,
+            _ => return None,
+        })
+    }
 }
+
+/// A colour chosen for one item, used instead of its group colour. Always opaque and
+/// persisted as `#rrggbb`, so it does not follow later theme switches.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ItemColor(Color);
+
+impl ItemColor {
+    /// Rounds to what `#rrggbb` can hold, so a fresh colour equals its persisted form.
+    pub fn new(color: Color) -> Self {
+        let [r, g, b, _] = color.into_rgba8();
+        Self(Color::from_rgb8(r, g, b))
+    }
+
+    /// `None` for anything but `#rrggbb`.
+    pub fn parse(hex: &str) -> Option<Self> {
+        parse_opaque_hex(hex).map(Self)
+    }
+
+    pub fn to_hex(self) -> String {
+        to_hex(self.0)
+    }
+
+    pub fn color(self) -> Color {
+        self.0
+    }
+}
+
+/// Item colours by tile id.
+pub type ItemColors = BTreeMap<String, ItemColor>;
 
 /// One tile's display state, rebuilt from each snapshot by [`build_tiles`].
 #[derive(Debug, Clone, PartialEq)]
@@ -119,13 +166,14 @@ pub struct ChartConfig {
 }
 
 /// Every tile-based kind's settings:
-/// `{ "tiles": string[] | null, "chartScale"?: .., "tempMin"?: number, "tempMax"?: number }`.
-/// `tiles: None` means the kind's own default set.
+/// `{ "tiles": string[] | null, "chartScale"?: .., "tempMin"?: number, "tempMax"?: number,
+/// "colors"?: { [tile id]: "#rrggbb" } }`. `tiles: None` means the kind's own default set.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TileSettings {
     pub tiles: Option<Vec<String>>,
     pub chart_scale: Option<ChartScale>,
     pub temp_range: TempRange,
+    pub colors: ItemColors,
 }
 
 impl TileSettings {
@@ -154,10 +202,22 @@ impl TileSettings {
             bound("tempMin", TempRange::DEFAULT.min),
             bound("tempMax", TempRange::DEFAULT.max),
         );
+        // A bad colour entry only loses that item's colour, never the whole selection.
+        let colors = object
+            .get("colors")
+            .and_then(Value::as_object)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(id, hex)| Some((id.clone(), ItemColor::parse(hex.as_str()?)?)))
+                    .collect()
+            })
+            .unwrap_or_default();
         Some(Self {
             tiles,
             chart_scale,
             temp_range,
+            colors,
         })
     }
 
@@ -175,6 +235,14 @@ impl TileSettings {
         if self.temp_range != TempRange::DEFAULT {
             object.insert("tempMin".into(), Value::from(self.temp_range.min));
             object.insert("tempMax".into(), Value::from(self.temp_range.max));
+        }
+        if !self.colors.is_empty() {
+            let colors = self
+                .colors
+                .iter()
+                .map(|(id, color)| (id.clone(), Value::from(color.to_hex())))
+                .collect();
+            object.insert("colors".into(), Value::Object(colors));
         }
         Value::Object(object)
     }
@@ -270,6 +338,13 @@ pub fn resolve_chart_config(settings: &Value) -> ChartConfig {
         scale: s.chart_scale,
         temp_range: s.temp_range,
     })
+}
+
+/// The widget's item colours; empty when unset or the settings are malformed.
+pub fn resolve_item_colors(settings: &Value) -> ItemColors {
+    TileSettings::parse(settings)
+        .map(|s| s.colors)
+        .unwrap_or_default()
 }
 
 /// Whether a tile reads degrees Celsius and so scales by the widget's temperature range.
@@ -754,9 +829,71 @@ mod tests {
             tiles: Some(ids(&["memory"])),
             chart_scale: Some(ChartScale::Dynamic),
             temp_range: TempRange::new(20.0, 90.0),
+            colors: [("memory".to_owned(), ItemColor::parse("#ff8800").unwrap())].into(),
         };
+        assert_eq!(
+            settings.to_value()["colors"],
+            json!({ "memory": "#ff8800" })
+        );
         assert_eq!(TileSettings::parse(&settings.to_value()), Some(settings));
         assert_eq!(TileSettings::default().to_value(), json!({ "tiles": null }));
+    }
+
+    #[test]
+    fn settings_without_colors_load_and_write_back_unchanged() {
+        let old = json!({ "tiles": ["cpu-load", "memory"], "chartScale": "dynamic" });
+        let parsed = TileSettings::parse(&old).unwrap();
+        assert!(parsed.colors.is_empty());
+        assert_eq!(parsed.to_value(), old);
+    }
+
+    #[test]
+    fn invalid_color_entries_are_dropped_and_the_tiles_still_parse() {
+        let parsed = TileSettings::parse(&json!({
+            "tiles": ["cpu-load", "memory", "gpu-load", "network-in"],
+            "colors": {
+                "cpu-load": "#00ff00",
+                "memory": "#00ff0080",
+                "gpu-load": "00ff00",
+                "network-in": 7,
+                "disk:C:": "teal"
+            }
+        }))
+        .unwrap();
+        assert_eq!(parsed.tiles.as_ref().map(Vec::len), Some(4));
+        assert_eq!(
+            parsed.colors.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["cpu-load"]
+        );
+        let not_a_map = TileSettings::parse(&json!({ "tiles": null, "colors": "red" })).unwrap();
+        assert!(not_a_map.colors.is_empty());
+    }
+
+    #[test]
+    fn item_colors_are_opaque_and_round_trip_as_hex() {
+        let color = ItemColor::parse("#3fd0ff").unwrap();
+        assert_eq!(color.to_hex(), "#3fd0ff");
+        assert_eq!(color.color(), Color::from_rgb8(0x3f, 0xd0, 0xff));
+        for bad in ["#3fd0ff80", "3fd0ff", "#3fd0f", "#zzzzzz", ""] {
+            assert_eq!(ItemColor::parse(bad), None, "{bad}");
+        }
+        let translucent = Color::from_rgba8(255, 0, 0, 0.5);
+        assert_eq!(ItemColor::new(translucent).to_hex(), "#ff0000");
+    }
+
+    #[test]
+    fn every_known_tile_id_reports_the_group_its_tile_uses() {
+        let mut snap = snapshot();
+        snap.gpus = vec![gpu(55.0, 2 * GIB, 8 * GIB, 61.0)];
+        snap.disks = vec![disk("C:", Some("C:\\"), 100, 25)];
+        let mut wanted = ids(&STATIC_TILE_IDS);
+        wanted.extend([disk_tile_id("C:"), disk_busy_tile_id("C:")]);
+        let tiles = build_tiles(Some(&snap), &wanted, BITS);
+        assert_eq!(tiles.len(), wanted.len());
+        for tile in &tiles {
+            assert_eq!(TileGroup::of(&tile.id), Some(tile.group), "{}", tile.id);
+        }
+        assert_eq!(TileGroup::of("not-a-real-tile"), None);
     }
 
     #[test]

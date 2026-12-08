@@ -5,6 +5,7 @@ pub mod bar;
 pub mod chart;
 pub mod checkbox;
 pub mod collapsible;
+pub mod color_picker;
 pub mod combobox;
 pub mod command_block;
 pub mod context_area;

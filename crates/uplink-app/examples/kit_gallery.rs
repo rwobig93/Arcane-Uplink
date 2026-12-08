@@ -11,6 +11,9 @@ use uplink_app::kit::badge::{Badge, Tone};
 use uplink_app::kit::chart::Tone as GaugeTone;
 use uplink_app::kit::checkbox;
 use uplink_app::kit::collapsible::{Collapsible, UiStateToggle};
+use uplink_app::kit::color_picker::{
+    swatch_button, ColorPicker, ColorPickerEvent, ColorPickerOutput, ColorPickerState,
+};
 use uplink_app::kit::combobox::{Combobox, ComboboxMessage, ComboboxState};
 use uplink_app::kit::context_menu::{ContextMenu, MenuItem, MenuKey, MenuMessage};
 use uplink_app::kit::coordinate_field::{self, CoordinateInput};
@@ -84,6 +87,8 @@ enum Message {
     Pager(usize),
     PagerSize(usize),
     PagerStatic,
+    ColorPicker(ColorPickerEvent),
+    ColorSwatch,
 }
 
 const PAGER_SIZES: [usize; 3] = [25, 50, 100];
@@ -117,6 +122,8 @@ struct Gallery {
     table_columns: Vec<Column<(u32, &'static str), Message>>,
     gauges: [GaugeState; 3],
     pager: PagerState,
+    color: ColorPickerState,
+    color_custom: bool,
 }
 
 impl Gallery {
@@ -194,6 +201,8 @@ impl Gallery {
                 pager.go_to(1);
                 pager
             },
+            color: ColorPickerState::new(Palette::default().accent),
+            color_custom: false,
         }
     }
 
@@ -304,6 +313,15 @@ impl Gallery {
             Message::Pager(page) => self.pager.go_to(page),
             Message::PagerSize(size) => self.pager.set_page_size(size),
             Message::PagerStatic => {}
+            Message::ColorPicker(event) => match self.color.update(event) {
+                Some(ColorPickerOutput::Changed(_)) => self.color_custom = true,
+                Some(ColorPickerOutput::Reset) => {
+                    self.color = ColorPickerState::new(self.palette().accent);
+                    self.color_custom = false;
+                }
+                Some(ColorPickerOutput::Dragging(_)) | None => {}
+            },
+            Message::ColorSwatch => {}
         }
         Task::none()
     }
@@ -570,6 +588,26 @@ impl Gallery {
             .style(p.table_frame()),
         );
 
+        let color_picker: Element<'_, Message> = column![
+            row![
+                swatch_button(self.color.color(), false, Some(Message::ColorSwatch), p),
+                swatch_button(self.color.color(), true, Some(Message::ColorSwatch), p),
+                swatch_button::<Message>(self.color.color(), false, None, p),
+            ]
+            .spacing(8),
+            ColorPicker::new(&self.color, Message::ColorPicker)
+                .quick_picks([
+                    ("Accent", p.accent),
+                    ("Success", p.success),
+                    ("Warning", p.warning),
+                    ("Danger", p.danger),
+                ])
+                .reset(self.color_custom)
+                .view(p),
+        ]
+        .spacing(10)
+        .into();
+
         let page = column![
             themes,
             section(p, intensity, "Context menu", context_menu.into()),
@@ -661,6 +699,7 @@ impl Gallery {
             ),
             section(p, intensity, "List and list row", list.view()),
             section(p, intensity, "Pager", pagers.into()),
+            section(p, intensity, "Color picker", color_picker),
             section(
                 p,
                 intensity,
