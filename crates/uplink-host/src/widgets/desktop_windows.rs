@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
-use super::desktop::{DesktopLayer, DisplayInfo, DockRequest, ModeAvailability};
+use super::desktop::{DesktopLayer, DisplayInfo, DisplayRect, DockRequest, ModeAvailability};
 use super::dock_windows;
 
 pub fn layer() -> Arc<dyn DesktopLayer> {
@@ -90,6 +90,14 @@ impl DesktopLayer for WindowsDesktopLayer {
 
     fn undock(&self, window: RawWindowHandle) -> Result<(), String> {
         dock_windows::undock(window)
+    }
+
+    fn hold_width(&self, window: RawWindowHandle, area: DisplayRect) -> Result<(), String> {
+        dock_windows::hold_width(window, area)
+    }
+
+    fn release_width(&self, window: RawWindowHandle) -> Result<(), String> {
+        dock_windows::release_width(window)
     }
 }
 

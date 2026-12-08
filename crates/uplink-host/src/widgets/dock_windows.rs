@@ -42,7 +42,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError
 
 use raw_window_handle::RawWindowHandle;
 use windows::core::{w, BOOL};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
@@ -53,10 +53,10 @@ use windows::Win32::UI::Shell::{
     ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindowVisible, RegisterWindowMessageW, SetWindowPos, HWND_BOTTOM, HWND_TOPMOST,
+    GetCursorPos, IsWindowVisible, RegisterWindowMessageW, SetWindowPos, HWND_BOTTOM, HWND_TOPMOST,
     MONITORINFOF_PRIMARY, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPOS, WM_ACTIVATE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_NCDESTROY, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WM_DPICHANGED, WM_MOVING, WM_NCDESTROY, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
 };
 
 use super::desktop::{DisplayInfo, DisplayRect, DockRequest};
@@ -259,6 +259,7 @@ fn hwnd_of(handle: RawWindowHandle) -> Result<HWND, String> {
 /// thread.
 pub fn dock(handle: RawWindowHandle, request: &DockRequest) -> Result<(), String> {
     let hwnd = hwnd_of(handle)?;
+    release_hold(hwnd);
     let fresh = {
         let mut map = docked();
         match map.get_mut(&key(hwnd)) {
@@ -529,6 +530,126 @@ unsafe extern "system" fn dock_proc(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
+/// Subclass id for the fit-width hold; distinct from the dock's.
+const HOLD_SUBCLASS_ID: usize = 0x0617;
+
+/// Work areas fit-width strips are held to while dragged, keyed by window handle.
+static HELD: LazyLock<Mutex<HashMap<isize, RECT>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn held() -> MutexGuard<'static, HashMap<isize, RECT>> {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Pure rules for dragging a fit-width strip, kept free of Win32 calls so they can be
+/// unit-tested.
+pub(crate) struct FitWidthRules;
+
+impl FitWidthRules {
+    /// The rectangle a `WM_MOVING` proposal becomes while the strip is held to `area`: left
+    /// edge and width stay those of the area, the top follows the drag inside it. A pointer
+    /// outside the area (another display) or a parked window passes untouched, as does an
+    /// empty area.
+    pub(crate) fn moving(area: RECT, proposed: RECT, pointer: Option<(i32, i32)>) -> RECT {
+        if area.right <= area.left
+            || area.bottom <= area.top
+            || proposed.left <= PARKED_COORDINATE
+            || proposed.top <= PARKED_COORDINATE
+        {
+            return proposed;
+        }
+        if pointer.is_some_and(|(x, y)| {
+            x < area.left || x >= area.right || y < area.top || y >= area.bottom
+        }) {
+            return proposed;
+        }
+        let height = proposed.bottom - proposed.top;
+        let top = proposed
+            .top
+            .min(area.bottom.saturating_sub(height))
+            .max(area.top);
+        RECT {
+            left: area.left,
+            top,
+            right: area.right,
+            bottom: top.saturating_add(height),
+        }
+    }
+}
+
+/// Holds the strip to the horizontal extent of `area` (physical pixels) while it is dragged,
+/// so it moves only vertically; replaces an earlier hold. A docked window is left to the dock.
+/// Must run on the window's thread.
+pub fn hold_width(handle: RawWindowHandle, area: DisplayRect) -> Result<(), String> {
+    let hwnd = hwnd_of(handle)?;
+    if docked().contains_key(&key(hwnd)) {
+        return Ok(());
+    }
+    let rect = RECT {
+        left: area.x,
+        top: area.y,
+        right: area.x.saturating_add_unsigned(area.width),
+        bottom: area.y.saturating_add_unsigned(area.height),
+    };
+    let fresh = held().insert(key(hwnd), rect).is_none();
+    if fresh {
+        // SAFETY: called on the owning thread; the procedure is a `'static` fn and removes
+        // itself on `WM_NCDESTROY`.
+        let subclassed = unsafe { SetWindowSubclass(hwnd, Some(hold_proc), HOLD_SUBCLASS_ID, 0) };
+        if !subclassed.as_bool() {
+            held().remove(&key(hwnd));
+            return Err("could not hold the widget across the display".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Stops holding the strip. A no-op when it is not held.
+pub fn release_width(handle: RawWindowHandle) -> Result<(), String> {
+    release_hold(hwnd_of(handle)?);
+    Ok(())
+}
+
+fn release_hold(hwnd: HWND) {
+    if held().remove(&key(hwnd)).is_some() {
+        // SAFETY: removes our own subclass on the owning thread.
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(hold_proc), HOLD_SUBCLASS_ID) };
+    }
+}
+
+unsafe extern "system" fn hold_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_MOVING => {
+            // SAFETY: for this message lParam points to a writable RECT.
+            if let Some(rect) = unsafe { (lparam.0 as *mut RECT).as_mut() } {
+                let area = held().get(&key(hwnd)).copied();
+                if let Some(area) = area {
+                    let mut cursor = POINT::default();
+                    // SAFETY: fills a local POINT.
+                    let pointer = unsafe { GetCursorPos(&mut cursor) }
+                        .is_ok()
+                        .then_some((cursor.x, cursor.y));
+                    *rect = FitWidthRules::moving(area, *rect, pointer);
+                }
+            }
+        }
+        WM_NCDESTROY => {
+            held().remove(&key(hwnd));
+            // SAFETY: the window is going away; drop our subclass with it.
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(hold_proc), HOLD_SUBCLASS_ID) };
+        }
+        _ => {}
+    }
+    // SAFETY: forwards to the next procedure in the subclass chain.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,6 +731,66 @@ mod tests {
         };
         let parked = (-32000, -32000, 160, 28);
         assert_eq!(AppBarRules::pinned(0, parked, placed), parked);
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn proposed_rect_keeps_left_and_width_and_clamps_top() {
+        let area = rect(0, 0, 1920, 1040);
+        let sideways = rect(300, 700, 2220, 1000);
+        assert_eq!(
+            FitWidthRules::moving(area, sideways, Some((500, 900))),
+            rect(0, 700, 1920, 1000)
+        );
+        let low = rect(300, 1000, 2220, 1300);
+        assert_eq!(
+            FitWidthRules::moving(area, low, Some((500, 1030))),
+            rect(0, 740, 1920, 1040)
+        );
+        let high = rect(-20, -50, 1900, 250);
+        assert_eq!(
+            FitWidthRules::moving(area, high, Some((500, 10))),
+            rect(0, 0, 1920, 300)
+        );
+    }
+
+    #[test]
+    fn a_pointer_beyond_the_area_moves_the_strip_freely() {
+        let area = rect(0, 0, 1920, 1040);
+        let proposed = rect(1800, 10, 3720, 60);
+        assert_eq!(
+            FitWidthRules::moving(area, proposed, Some((2500, 30))),
+            proposed
+        );
+    }
+
+    #[test]
+    fn parked_windows_and_unknown_areas_pass_through() {
+        let area = rect(0, 0, 1920, 1040);
+        let parked = rect(-32000, -32000, -31000, -31950);
+        assert_eq!(FitWidthRules::moving(area, parked, None), parked);
+        let proposed = rect(300, 10, 2220, 60);
+        assert_eq!(
+            FitWidthRules::moving(rect(0, 0, 0, 0), proposed, None),
+            proposed
+        );
+    }
+
+    #[test]
+    fn releasing_a_window_that_was_never_held_is_a_no_op() {
+        use raw_window_handle::Win32WindowHandle;
+        use std::num::NonZeroIsize;
+
+        let handle = RawWindowHandle::Win32(Win32WindowHandle::new(NonZeroIsize::new(2).unwrap()));
+        assert!(release_width(handle).is_ok());
     }
 
     #[test]

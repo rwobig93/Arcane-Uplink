@@ -364,15 +364,57 @@ impl PinJob {
         if !self.pin.is_latest(self.turn) {
             return Task::none();
         }
-        let Some(target) = self.pin.settle(area, position, size, self.min_width) else {
-            return Task::none();
-        };
-        let mut steps = vec![window::move_to(self.window, target.position())];
-        if (target.width - size.width).abs() > PIN_TOLERANCE {
-            steps.push(window::resize(self.window, target.size()));
+        let target = self.pin.settle(area, position, size, self.min_width);
+        let mut steps = Vec::new();
+        if let Some(target) = target {
+            steps.push(window::move_to(self.window, target.position()));
+            if (target.width - size.width).abs() > PIN_TOLERANCE {
+                steps.push(window::resize(self.window, target.size()));
+            }
         }
+        steps.push(hold_fit_width(
+            self.window,
+            &self.desktop,
+            self.pin.fitted().is_some(),
+        ));
         chain(steps)
     }
+}
+
+/// Holds the strip across the work area of the display it is on while the user drags it
+/// (`hold`), or lets it move freely again. The settle pin stays the fallback for display and
+/// scale changes and for drags to another display.
+#[cfg(windows)]
+fn hold_fit_width(id: window::Id, desktop: &Arc<dyn DesktopLayer>, hold: bool) -> Task<Message> {
+    let desktop = Arc::clone(desktop);
+    window::run(id, move |handle| {
+        use iced::window::raw_window_handle::RawWindowHandle;
+        let Ok(raw) = handle.window_handle().map(|handle| handle.as_raw()) else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = raw else {
+            return;
+        };
+        let area = hold
+            .then(|| monitor::work_area(win32.hwnd.get()))
+            .flatten()
+            .map(|[left, top, right, bottom]| DisplayRect {
+                x: left,
+                y: top,
+                width: (right - left).max(0) as u32,
+                height: (bottom - top).max(0) as u32,
+            });
+        let _ = match area {
+            Some(area) => desktop.hold_width(raw, area),
+            None => desktop.release_width(raw),
+        };
+    })
+    .discard()
+}
+
+#[cfg(not(windows))]
+fn hold_fit_width(_id: window::Id, _desktop: &Arc<dyn DesktopLayer>, _hold: bool) -> Task<Message> {
+    Task::none()
 }
 
 /// Reads where window `id` is and the area it should span; `None` where positions cannot be

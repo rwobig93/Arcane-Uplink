@@ -226,6 +226,19 @@ pub trait DesktopLayer: Send + Sync {
     fn undock(&self, _window: RawWindowHandle) -> Result<(), String> {
         Ok(())
     }
+
+    /// Keeps a fit-width strip across `area` (physical pixels, the work area of its display)
+    /// while the user drags it, so it only moves vertically. Pointer positions outside the
+    /// area are not held, so a drag to another display still goes there. A no-op where the
+    /// platform cannot hold a window during a drag, and for a docked window.
+    fn hold_width(&self, _window: RawWindowHandle, _area: DisplayRect) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Stops the hold of [`Self::hold_width`]. Must be a no-op when not held.
+    fn release_width(&self, _window: RawWindowHandle) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Gives back every strip reserved by a docked widget in this process. Safe to call from
