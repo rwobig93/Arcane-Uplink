@@ -58,6 +58,28 @@ impl MapEntryRow {
         &self.key
     }
 
+    fn for_flow(
+        flow: &FlowStat,
+        endpoint: EndpointRow,
+        marker_id: &str,
+        inputs: &EntryInputs,
+    ) -> Self {
+        let sent = availability_gated(flow.bytes_sent, &inputs.availability);
+        let received = availability_gated(flow.bytes_recv, &inputs.availability);
+        let total = total_bytes(flow.bytes_sent, flow.bytes_recv, &inputs.availability);
+        Self {
+            key: format!("{marker_id}|{}", endpoint.id),
+            app: flow.app.display_name.clone(),
+            marker_id: marker_id.to_owned(),
+            clustered: false,
+            total: size_or_unknown(total),
+            total_sort: total,
+            sent_sort: sent,
+            received_sort: received,
+            endpoint,
+        }
+    }
+
     /// The text the table filter matches.
     pub fn search_text(&self) -> String {
         let e = &self.endpoint;
@@ -98,22 +120,11 @@ impl EntrySet {
                 inputs.unit,
                 inputs.geoip_missing,
             );
-            rows.extend(members.iter().zip(details).map(|(flow, endpoint)| {
-                let sent = availability_gated(flow.bytes_sent, &inputs.availability);
-                let received = availability_gated(flow.bytes_recv, &inputs.availability);
-                let total = total_bytes(flow.bytes_sent, flow.bytes_recv, &inputs.availability);
-                MapEntryRow {
-                    key: format!("{}|{}", marker.id, endpoint.id),
-                    app: flow.app.display_name.clone(),
-                    marker_id: marker.id.clone(),
-                    clustered: false,
-                    total: size_or_unknown(total),
-                    total_sort: total,
-                    sent_sort: sent,
-                    received_sort: received,
-                    endpoint,
-                }
-            }));
+            rows.extend(
+                members.iter().zip(details).map(|(flow, endpoint)| {
+                    MapEntryRow::for_flow(flow, endpoint, &marker.id, inputs)
+                }),
+            );
         }
         let unplaced: HashSet<String> = flows
             .iter()
@@ -129,6 +140,23 @@ impl EntrySet {
             markers: model.markers.iter().map(|m| m.id.clone()).collect(),
         }
     }
+}
+
+/// One row per flow, without a map: the rows of a recorded range listed on their own.
+pub fn flow_rows(flows: &[FlowStat], inputs: &EntryInputs) -> Vec<MapEntryRow> {
+    let details = EndpointRow::build(
+        flows,
+        &inputs.availability,
+        inputs.unit,
+        inputs.geoip_missing,
+    );
+    flows
+        .iter()
+        .zip(details)
+        .map(|(flow, endpoint)| {
+            MapEntryRow::for_flow(flow, endpoint, &endpoint_id(&flow.remote), inputs)
+        })
+        .collect()
 }
 
 fn availability_gated(value: Option<u64>, availability: &NetworkDataAvailability) -> Option<u64> {
@@ -197,59 +225,59 @@ fn cluster_row(
     }
 }
 
-fn app_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn app_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     cell(&row.app)
 }
 
-fn ip_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn ip_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     cell(&row.endpoint.ip)
 }
 
-fn host_name_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn host_name_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     let source = (!row.clustered).then_some(row.endpoint.host_source);
     host_cell(&row.endpoint.host, row.endpoint.encrypted_dns, source)
 }
 
-fn asn_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn asn_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     enrichment_cell(&row.endpoint.asn, row.endpoint.no_database)
 }
 
-fn country_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn country_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     enrichment_cell(&row.endpoint.country, row.endpoint.no_database)
 }
 
-fn port_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn port_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     if row.clustered {
         return cell("");
     }
     text(row.endpoint.port.to_string()).size(CELL_TEXT).into()
 }
 
-fn protocol_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn protocol_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     cell(row.endpoint.protocol)
 }
 
-fn up_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn up_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     cell(&row.endpoint.up)
 }
 
-fn down_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn down_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     cell(&row.endpoint.down)
 }
 
-fn total_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn total_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     cell(&row.total)
 }
 
-fn sent_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn sent_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     cell(&row.endpoint.sent)
 }
 
-fn received_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn received_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     cell(&row.endpoint.received)
 }
 
-fn connections_cell(row: &MapEntryRow) -> Element<'_, Message> {
+fn connections_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     text(row.endpoint.connections.to_string())
         .size(CELL_TEXT)
         .into()
@@ -257,7 +285,7 @@ fn connections_cell(row: &MapEntryRow) -> Element<'_, Message> {
 
 /// Columns for a live map (with speeds) or a recorded one (speeds are window averages there,
 /// so they are left out).
-pub fn columns(historical: bool) -> Vec<Column<MapEntryRow, Message>> {
+pub fn columns<M: 'static>(historical: bool) -> Vec<Column<MapEntryRow, M>> {
     let mut columns = vec![
         Column::new("app", "App", app_cell)
             .fill(3)
@@ -632,8 +660,8 @@ mod tests {
 
     #[test]
     fn recorded_maps_leave_out_the_speed_columns() {
-        let live: Vec<_> = columns(false).iter().map(|c| c.id).collect();
-        let past: Vec<_> = columns(true).iter().map(|c| c.id).collect();
+        let live: Vec<_> = columns::<Message>(false).iter().map(|c| c.id).collect();
+        let past: Vec<_> = columns::<Message>(true).iter().map(|c| c.id).collect();
         assert!(live.contains(&"up") && live.contains(&"down"));
         assert!(!past.contains(&"up") && !past.contains(&"down"));
     }

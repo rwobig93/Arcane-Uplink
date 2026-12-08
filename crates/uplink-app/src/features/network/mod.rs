@@ -5,6 +5,7 @@ mod client;
 mod geoip;
 mod grid;
 mod history;
+mod history_entries;
 mod home;
 pub mod lib;
 pub mod map;
@@ -22,15 +23,17 @@ use iced::futures::StreamExt;
 use iced::{Element, Event, Subscription, Task};
 use uplink_proto::agent::GeoIpView;
 use uplink_proto::network::{
-    AppRef, Event as NetworkEvent, GeoIpStatus, NetworkCapabilities, Topic, TrafficHistory,
+    AppRef, Event as NetworkEvent, FlowTable, GeoIpStatus, NetworkCapabilities, Topic,
+    TrafficHistory,
 };
-use uplink_proto::query::TimeRange;
+use uplink_proto::query::{TimeRange, UnixMs};
 
 pub use self::client::LIVE_INTERVAL_MS;
 use self::client::{stream_source, Failure, FirstSeenHistory, NetworkClient, StreamMessage};
 use self::geoip::{database_missing, GeoIp};
 use self::grid::Grid;
 use self::history::History;
+use self::history_entries::{HistoryEntries, Slot};
 use self::home::HomeLocationPrompt;
 use self::lib::degraded_labels::NetworkDataAvailability;
 use self::new_apps::{NewAppFeed, HISTORY_LIMIT};
@@ -79,6 +82,7 @@ pub struct State {
     hosts: Grid<HostRow>,
     host_detail: Grid<EndpointRow>,
     history: History,
+    history_entries: HistoryEntries,
     new_apps: NewAppFeed,
     home: HomeLocationPrompt,
     geoip: GeoIp,
@@ -117,6 +121,20 @@ pub enum Message {
     HistoryLoaded {
         generation: u64,
         result: Result<TrafficHistory, Failure>,
+    },
+    HistoryTable(TableMessage),
+    HistoryFilter(String),
+    /// The chart point under the pointer, or `None` once it leaves the plot.
+    HistoryHover(Option<UnixMs>),
+    /// A debounce for the entries table elapsed.
+    HistoryEntriesSettled {
+        generation: u64,
+        slot: Slot,
+    },
+    HistoryEntriesLoaded {
+        generation: u64,
+        slot: Slot,
+        result: Result<FlowTable, Failure>,
     },
     HomeLocate,
     HomeLocated(Result<HomeLocation, String>),
@@ -182,6 +200,7 @@ impl State {
                 "No connections yet",
             ),
             history: History::default(),
+            history_entries: HistoryEntries::default(),
             new_apps: NewAppFeed::new(now_unix_ms()),
             home: HomeLocationPrompt::default(),
             geoip: GeoIp::default(),
@@ -274,19 +293,55 @@ impl State {
             }
             Message::HistoryBrush(window) => {
                 self.history.brush(window, &ctx.clock);
-                Task::none()
+                self.history_entries.schedule_range()
             }
             Message::HistoryLegend(index) => {
                 self.history.chart_mut().toggle_series(index, &ctx.clock);
                 Task::none()
             }
             Message::HistoryLoaded { generation, result } => {
-                self.history.on_loaded(
+                let applied = self.history.on_loaded(
                     generation,
                     result,
                     ctx.ui.network_rate_unit,
                     now_unix_ms(),
                     &ctx.clock,
+                );
+                if applied {
+                    self.sync_history_entries(ctx);
+                    self.history_entries.schedule_range()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::HistoryTable(message) => self.history_entries.update(message),
+            Message::HistoryFilter(query) => {
+                self.history_entries.set_filter(query);
+                Task::none()
+            }
+            Message::HistoryHover(point) => self
+                .history_entries
+                .on_hover(point, self.history.selected_app()),
+            Message::HistoryEntriesSettled { generation, slot } => {
+                let window = self.history.visible_range(now_unix_ms());
+                self.history_entries.on_settled(
+                    generation,
+                    slot,
+                    &self.client,
+                    window,
+                    self.history.selected_app(),
+                )
+            }
+            Message::HistoryEntriesLoaded {
+                generation,
+                slot,
+                result,
+            } => {
+                self.history_entries.on_loaded(
+                    generation,
+                    slot,
+                    result,
+                    self.history.selected_app(),
                 );
                 Task::none()
             }
@@ -576,6 +631,16 @@ impl State {
         }
         self.rebuild_details(ctx);
         self.sync_map(ctx, true);
+        self.sync_history_entries(ctx);
+    }
+
+    /// Brings the History entries table's row inputs in line with the current settings.
+    fn sync_history_entries(&mut self, ctx: &AppCtx) {
+        self.history_entries.set_inputs(map::EntryInputs {
+            availability: self.availability(),
+            unit: ctx.ui.network_rate_unit,
+            geoip_missing: database_missing(self.geoip_status()),
+        });
     }
 
     /// Brings the map's entries table in line with the flows it shows; `live_changed` says the

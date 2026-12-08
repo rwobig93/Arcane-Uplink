@@ -52,7 +52,7 @@ Tabs:
 |---|---|
 | Live | Apps using the network right now, with their speeds. Connections that stop sending data stay listed with an idle time, then are hidden after the delay set in [Settings](settings.md#network) |
 | Remote servers | The servers your computer is talking to |
-| History | Traffic over time by app |
+| History | Traffic over time by app, with a table of the servers behind the chart (see [History entries](#history-entries)) |
 | Map | Remote servers on a world map, with lines from your home location |
 | New apps | Apps that connected to the network for the first time |
 
@@ -61,6 +61,16 @@ Per-app speeds need the Arcane Uplink service. Connections that cannot be matche
 ![Network, Live tab](images/network-live.png)
 
 ![Network, Map tab](images/network-map.png)
+
+### History entries
+
+Below the History chart, "Entries" lists the servers the chart's traffic went to, for the app chosen above the chart.
+
+- The table follows the visible time range. Picking another range, another app or dragging across the chart to zoom reloads it
+- Point at a chart point to see that minute: the title changes to "Entries at HH:MM" and the table lists only that minute. Move the pointer off the chart to return to the whole range
+- One row per app and server, with the same columns as "Servers on the map" (without live speeds). Click a column heading to sort. The table starts sorted by total data, largest first
+- Very busy ranges list the largest servers only, and the heading says "Showing x of N entries"
+- Use the filter box to narrow the rows by app, host, IP or country
 
 ### Servers on the map
 

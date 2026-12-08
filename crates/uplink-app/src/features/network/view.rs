@@ -267,7 +267,8 @@ fn history_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
                 .chart()
                 .view(ctx.clock, &p)
                 .height(CHART_HEIGHT)
-                .on_select(Message::HistoryBrush),
+                .on_select(Message::HistoryBrush)
+                .on_hover(Message::HistoryHover),
             state.history.chart().legend(p, Message::HistoryLegend),
         ]
         .spacing(8)
@@ -298,7 +299,13 @@ fn history_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .width(Length::Fill)
         .view(p);
 
-    Panel::new(column![picker, chart].spacing(12))
+    let mut content = column![picker, chart].spacing(12);
+    if matches!(state.history.status(), Status::Ready)
+        && !state.history.chart().data().xs.is_empty()
+    {
+        content = content.push(state.history_entries.view(p));
+    }
+    Panel::new(content)
         .title("Traffic history by app")
         .width(Length::Fill)
         .view(p)

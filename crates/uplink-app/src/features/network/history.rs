@@ -217,21 +217,33 @@ impl History {
         unit: NetworkRateUnit,
         now_ms: i64,
         clock: &MotionClock,
-    ) {
+    ) -> bool {
         if generation != self.generation {
-            return;
+            return false;
         }
         match result {
             Ok(history) => {
                 self.data = Some(history);
                 self.status = Status::Ready;
                 self.rebuild(unit, now_ms, clock);
+                true
             }
             Err(failure) if failure.is_unavailable() => {
                 self.status = Status::Unavailable(failure.message());
+                false
             }
-            Err(failure) => self.status = Status::Failed(failure.message()),
+            Err(failure) => {
+                self.status = Status::Failed(failure.message());
+                false
+            }
         }
+    }
+
+    /// The window the chart shows: the active preset's, else the brushed one.
+    pub fn visible_range(&self, now_ms: i64) -> Option<TimeRange> {
+        self.preset
+            .map(|preset| preset.window_ending_at(now_ms))
+            .or_else(|| self.chart.window())
     }
 
     /// Re-renders the loaded data, for a changed rate unit.

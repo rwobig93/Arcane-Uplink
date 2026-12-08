@@ -23,8 +23,8 @@ use uplink_proto::network::{FlowStat, MapActivity, MapSnapshot};
 #[cfg(test)]
 pub(crate) use self::embedded::tests::located_flow;
 pub(crate) use self::embedded::EmbeddedMap;
-pub(super) use self::entries::EntryInputs;
 use self::entries::MapEntries;
+pub(super) use self::entries::{columns as entry_columns, flow_rows, EntryInputs, MapEntryRow};
 use self::history::{MapHistory, SeriesRequest, SnapshotRequest, SnapshotWindow};
 use self::model::MapModel;
 use self::projection::{ScreenPoint, Viewport};
