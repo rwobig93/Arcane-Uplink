@@ -8,7 +8,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use super::hsv::Channel;
 use super::roles::{Role, GROUPS};
 use super::{Card, Editor, Message, State};
-use crate::config::{BackgroundSpeed, ControlFill, Renderer, TitleBar, TrayBadgeColours};
+use crate::config::{BackgroundSpeed, ControlFill, Renderer, TitleBar, TrayBadgeColours, UiConfig};
 use crate::features::settings::{general, hardware};
 use crate::kit::badge::Badge;
 use crate::kit::focus_button::focus_button;
@@ -17,6 +17,7 @@ use crate::kit::modal::Modal;
 use crate::kit::panel::Panel;
 use crate::kit::tooltip::Tooltip;
 use crate::platform::renderer::RendererInfo;
+use crate::platform::window_shape::CornerSupport;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::color::parse_hex;
 use crate::theme::{ButtonKind, Palette};
@@ -412,6 +413,7 @@ fn window_panel<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
                 title_bar,
                 p
             ),
+            corners_row(ctx, p),
             container(space()).height(Length::Fixed(1.0)).width(Length::Fill).style(
                 move |_: &Theme| container::Style {
                     background: Some(Background::Color(p.border)),
@@ -450,6 +452,59 @@ fn window_panel<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
     )
     .title("Window")
     .view(p)
+}
+
+/// The rounded corners toggle and, while it is on, the radius slider. Systems that cannot shape
+/// the window show the toggle disabled with the reason.
+fn corners_row<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
+    const TITLE: &str = "Rounded window corners";
+    let config = ctx.config;
+    let toggle = toggler(config.rounded_corners).size(18).style(p.toggler());
+    let detail = match CornerSupport::detect(config) {
+        CornerSupport::Live => {
+            "Rounds the corners of the app window. Applies immediately; maximised and snapped windows stay square."
+        }
+        CornerSupport::AfterRestart => {
+            "Rounds the corners of the app window after the app restarts."
+        }
+        CornerSupport::Unavailable(reason) => {
+            return setting_row(TITLE, reason, toggle.into(), p);
+        }
+    };
+    let toggle = setting_row(
+        TITLE,
+        detail,
+        toggle.on_toggle(Message::RoundedCorners).into(),
+        p,
+    );
+    if !config.rounded_corners {
+        return toggle;
+    }
+    let radius = config.effective_corner_radius();
+    let slider = row![
+        slider(
+            UiConfig::CORNER_RADIUS_MIN..=UiConfig::CORNER_RADIUS_MAX,
+            radius,
+            Message::CornerRadius
+        )
+        .step(1u8)
+        .style(p.slider())
+        .width(Length::Fixed(160.0)),
+        text(format!("{radius} px")).size(13).color(p.text),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    column![
+        toggle,
+        setting_row(
+            "Corner radius",
+            "How far the corners curve, in pixels",
+            slider.into(),
+            p
+        ),
+    ]
+    .spacing(12)
+    .into()
 }
 
 fn issues_panel<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {

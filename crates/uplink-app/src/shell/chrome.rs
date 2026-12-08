@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced::widget::stack;
 use iced::window::{self, Direction};
-use iced::{Element, Task};
+use iced::{event, Element, Subscription, Task};
 
 use super::ctx::{AppCtx, ViewCtx};
 use super::Message;
 use crate::config::{TitleBar as TitleBarMode, UiConfig};
 use crate::kit::resize_edges::ResizeEdges;
 use crate::kit::title_bar::{TitleBar, TitleBarActions};
+use crate::platform::window_shape::{CornerShape, WindowShape};
 
 const TITLE: &str = "Arcane Uplink";
 
@@ -33,6 +34,8 @@ pub enum ChromeMessage {
     SystemMenu,
     Close,
     Maximized(bool),
+    /// A window was resized or rescaled; the main window's corner shape is refitted.
+    Geometry(window::Id),
 }
 
 /// Remembers whether the native frame is shown so a toggle is issued only on a real change.
@@ -60,6 +63,7 @@ impl DecorationTracker {
 #[derive(Debug, Default)]
 pub struct ChromeState {
     decorations: DecorationTracker,
+    shape: Option<CornerShape>,
 }
 
 fn wants_native(config: &UiConfig) -> bool {
@@ -104,6 +108,7 @@ pub fn wrap_main_view<'a>(content: Element<'a, Message>, ctx: &ViewCtx) -> Eleme
     .view();
     let framed = iced::widget::column![bar, content];
     let edges = ResizeEdges::new(|d| Message::Chrome(ChromeMessage::Resize(d)))
+        .corner_radius(CornerShape::for_config(ctx.config).radius())
         .enabled(!maximized)
         .view();
     stack![framed, edges].into()
@@ -113,15 +118,49 @@ pub fn wrap_main_view<'a>(content: Element<'a, Message>, ctx: &ViewCtx) -> Eleme
 pub fn on_config_changed(ctx: &mut AppCtx, main: window::Id, config: &UiConfig) -> Task<Message> {
     let native = wants_native(config);
     let created = CREATED_NATIVE.load(Ordering::Relaxed);
-    if ctx.chrome.decorations.sync(native, created) {
+    let frame = if ctx.chrome.decorations.sync(native, created) {
         window::toggle_decorations(main)
     } else {
         Task::none()
+    };
+    let shape = CornerShape::for_config(config);
+    if ctx.chrome.shape.replace(shape) == Some(shape) {
+        return frame;
     }
+    // The frame change resizes the client area, so the shape is fitted after it.
+    frame.chain(reshape(main, config))
+}
+
+/// Fits the corner shape once the main window exists.
+pub fn on_main_opened(ctx: &mut AppCtx, main: window::Id) -> Task<Message> {
+    ctx.chrome.shape = Some(CornerShape::for_config(&ctx.ui));
+    reshape(main, &ctx.ui)
+}
+
+/// Window geometry events that can change the main window's corner shape.
+pub fn subscription() -> Subscription<Message> {
+    event::listen_with(|event, _status, id| match event {
+        iced::Event::Window(window::Event::Resized(_) | window::Event::Rescaled(_)) => {
+            Some(Message::Chrome(ChromeMessage::Geometry(id)))
+        }
+        _ => None,
+    })
+}
+
+/// Applies the configured corner shape to the main window; repeated calls with nothing new are
+/// cheap because the platform layer skips unchanged shapes.
+fn reshape(main: window::Id, config: &UiConfig) -> Task<Message> {
+    let shape = CornerShape::for_config(config);
+    window::run(main, move |w| {
+        if let Err(error) = WindowShape::apply(w, shape) {
+            tracing::debug!(%error, ?shape, "window corner shape not applied");
+        }
+    })
+    .discard()
 }
 
 /// Applies a window action from the themed chrome to the main window.
-pub fn update(message: ChromeMessage, main: window::Id) -> Task<Message> {
+pub fn update(message: ChromeMessage, main: window::Id, config: &UiConfig) -> Task<Message> {
     match message {
         ChromeMessage::Drag => window::drag(main),
         ChromeMessage::Resize(direction) => window::drag_resize(main, direction),
@@ -133,8 +172,10 @@ pub fn update(message: ChromeMessage, main: window::Id) -> Task<Message> {
         ChromeMessage::Close => Task::done(Message::CloseRequested(main)),
         ChromeMessage::Maximized(state) => {
             MAXIMIZED.store(state, Ordering::Relaxed);
-            Task::none()
+            reshape(main, config)
         }
+        ChromeMessage::Geometry(id) if id == main => reshape(main, config),
+        ChromeMessage::Geometry(_) => Task::none(),
     }
 }
 

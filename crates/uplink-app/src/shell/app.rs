@@ -377,6 +377,7 @@ impl App {
             self.themes.subscription().map(Message::ThemeReload),
             window::close_requests().map(Message::CloseRequested),
             window::close_events().map(Message::WindowClosed),
+            chrome::subscription(),
             self.features.subscription(ctx),
             tray::subscription(ctx).map(Message::Tray),
             notifications::subscription(ctx).map(Message::Notifications),
@@ -469,7 +470,7 @@ impl App {
                 task.run();
                 Task::none()
             }
-            Message::Chrome(message) => chrome::update(message, self.main),
+            Message::Chrome(message) => chrome::update(message, self.main, &self.ctx.ui),
             Message::Effects(message) => self
                 .effects
                 .update(message, self.main)
@@ -723,10 +724,11 @@ impl App {
             .glass
             .on_main_opened(id, SurfaceAlphaProbe::observed())
             .map(Message::Glass);
+        let opened = Task::batch([glass, chrome::on_main_opened(&mut self.ctx, id)]);
         if startup::plan(&self.ctx).show_main {
-            return Task::batch([glass, self.show_main()]);
+            return Task::batch([opened, self.show_main()]);
         }
-        glass
+        opened
     }
 
     fn on_window_closed(&mut self, id: window::Id) -> Task<Message> {

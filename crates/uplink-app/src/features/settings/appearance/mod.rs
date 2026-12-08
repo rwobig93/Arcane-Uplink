@@ -19,7 +19,7 @@ use self::draft::{with_custom, without_custom, ParentIndex, ThemeDraft};
 use self::hsv::{Channel, Hsv};
 use self::roles::Role;
 use self::store::{to_pretty, ThemeStore};
-use crate::config::{BackgroundSpeed, ControlFill, Renderer, TitleBar, TrayBadgeColours};
+use crate::config::{BackgroundSpeed, ControlFill, Renderer, TitleBar, TrayBadgeColours, UiConfig};
 use crate::kit::modal;
 use crate::kit::toast::{ToastKind, ToastOptions};
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -110,6 +110,8 @@ pub enum Message {
     TitleBar(TitleBar),
     Renderer(Renderer),
     SmoothChartScroll(bool),
+    RoundedCorners(bool),
+    CornerRadius(u8),
     BackgroundSpeed(BackgroundSpeed),
     ControlFill(ControlFill),
     TrayBadgeColours(TrayBadgeColours),
@@ -266,6 +268,10 @@ impl State {
             Message::TitleBar(mode) => ctx.update_config(|c| c.title_bar = mode),
             Message::Renderer(renderer) => ctx.update_config(|c| c.renderer = renderer),
             Message::SmoothChartScroll(on) => ctx.update_config(|c| c.smooth_chart_scroll = on),
+            Message::RoundedCorners(on) => ctx.update_config(|c| c.rounded_corners = on),
+            Message::CornerRadius(radius) => {
+                ctx.update_config(|c| c.corner_radius = UiConfig::clamp_corner_radius(radius))
+            }
             Message::BackgroundSpeed(level) => ctx.update_config(|c| c.background_speed = level),
             Message::ControlFill(level) => ctx.update_config(|c| c.control_fill = level),
             Message::TrayBadgeColours(colours) => {
@@ -640,6 +646,27 @@ mod tests {
         );
         let changed = f.ctx.take_config_change().expect("config change broadcast");
         assert_eq!(changed.0.tray_badge_colours, TrayBadgeColours::HighContrast);
+    }
+
+    #[test]
+    fn rounded_corners_writes_the_flag_and_broadcasts_the_change() {
+        let mut f = Fixture::new("rounded");
+        assert!(!f.ctx.ui.rounded_corners);
+        let _ = f.state.update(Message::RoundedCorners(true), &mut f.ctx);
+        let changed = f.ctx.take_config_change().expect("config change broadcast");
+        assert!(changed.0.rounded_corners);
+        assert!(f.ctx.ui.rounded_corners);
+    }
+
+    #[test]
+    fn corner_radius_stores_the_clamped_value() {
+        let mut f = Fixture::new("radius");
+        let _ = f.state.update(Message::CornerRadius(99), &mut f.ctx);
+        assert_eq!(f.ctx.ui.corner_radius, 24);
+        let _ = f.state.update(Message::CornerRadius(1), &mut f.ctx);
+        assert_eq!(f.ctx.ui.corner_radius, 4);
+        let _ = f.state.update(Message::CornerRadius(17), &mut f.ctx);
+        assert_eq!(f.ctx.ui.corner_radius, 17);
     }
 
     #[test]

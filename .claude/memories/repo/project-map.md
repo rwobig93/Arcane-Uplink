@@ -117,6 +117,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/src/platform/frame_probe.rs` - frame timing probe (`UPLINK_FRAME_PROBE`) incl. per-window tallies.
 - `crates/uplink-app/src/platform/elevation.rs` - `Elevation::is_elevated` and UAC `relaunch_elevated` (ShellExecuteExW runas), quoting, `ElevationError`.
 - `crates/uplink-app/src/platform/single_instance.rs` - single-instance guard, Show forwarding, `--replace-pid` takeover, `release_for_replacement`.
+- `crates/uplink-app/src/platform/window_shape.rs` - main window corner shape: `CornerSupport` (per-platform availability), `CornerShape` from `UiConfig`, Windows `SetWindowRgn` + `DWMWA_WINDOW_CORNER_PREFERENCE`; driven by `shell/chrome.rs` on config, open, resize and DPI change.
 - `crates/uplink-app/src/config/ui_state.rs` - persisted ui_state key/value store (typed getters/setters, `keys` module).
 - `crates/uplink-app/src/effects/tier.rs` - tier controller incl. parked (Off floor) state and retry back-off.
 - `crates/uplink-app/src/features/resources/history/` - History tab: `combined.rs` `ChartGroup`/`ChartSpec`, `layout.rs` sections plus persisted open state, `groups.rs` grouping and natural sort.

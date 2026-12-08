@@ -11,6 +11,7 @@ pub mod reveal;
 pub mod single_instance;
 pub mod tray;
 pub mod ui_thread;
+pub mod window_shape;
 
 /// Wayland app id / X11 class; must match `StartupWMClass` in `uplink-ui.desktop`.
 #[cfg(target_os = "linux")]
