@@ -221,6 +221,11 @@ pub fn extract_event_id(xml: &str) -> Option<u32> {
     extract_element_text(xml, "EventID")?.trim().parse().ok()
 }
 
+/// Extracts `<Level>N</Level>` (1 critical, 2 error, 3 warning, 4 information).
+pub fn extract_level(xml: &str) -> Option<u32> {
+    extract_element_text(xml, "Level")?.trim().parse().ok()
+}
+
 /// Extracts the `SystemTime` attribute of `<TimeCreated SystemTime="..."/>`
 /// as Unix milliseconds.
 pub fn extract_time_created_unix_ms(xml: &str) -> Option<i64> {
@@ -324,6 +329,12 @@ mod tests {
     #[test]
     fn extracts_event_id() {
         assert_eq!(extract_event_id(SAMPLE), Some(11707));
+    }
+
+    #[test]
+    fn extracts_level() {
+        assert_eq!(extract_level("<System><Level>3</Level></System>"), Some(3));
+        assert_eq!(extract_level(SAMPLE), None);
     }
 
     #[test]

@@ -34,7 +34,7 @@ use super::attribution;
 use super::msi_log::{self, MsiLogWatcher};
 use super::msix::{self, MsixSource};
 use super::registry::RegistrySource;
-use super::reliability::ReliabilityLog;
+use super::reliability::{self, Coalescer, ReliabilityLog};
 
 /// How close an MSI log event's timestamp must be to a registry-diff event
 /// to be treated as the same change (see [`msi_log::correlate`]).
@@ -199,28 +199,53 @@ impl Inner {
         Ok(events)
     }
 
-    /// Appends Application log reliability records newer than the saved
-    /// `EventRecordID` cursor.
+    /// Appends reliability records from every event log channel newer than
+    /// its saved `EventRecordID` cursor. An unreadable channel is skipped
+    /// without affecting the others. Cursors advance past records the noise
+    /// control drops.
     async fn sync_reliability(&self) {
-        let source = ReliabilityLog::source();
-        let after = self
-            .store
-            .load_cursor(&source)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|cursor| cursor.parse::<u64>().ok());
-        let Ok(Ok(events)) =
-            tokio::task::spawn_blocking(move || ReliabilityLog::read_after(after)).await
-        else {
-            return;
-        };
-        let Some(last) = events.iter().map(|event| event.source_record_id).max() else {
-            return;
-        };
-        if self.store.record_reliability(events).await.is_ok() {
-            let _ = self.store.save_cursor(&source, last.to_string()).await;
+        let noise_source = reliability::noise_source();
+        let mut noise = Coalescer::deserialize(
+            &self
+                .store
+                .load_cursor(&noise_source)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        );
+        for channel in ReliabilityLog::channels() {
+            let source = channel.source();
+            let after = self
+                .store
+                .load_cursor(&source)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|cursor| cursor.parse::<u64>().ok());
+            let Ok(Ok(records)) =
+                tokio::task::spawn_blocking(move || channel.read_after(after)).await
+            else {
+                continue;
+            };
+            let Some(last) = records
+                .iter()
+                .map(|record| record.event.source_record_id)
+                .max()
+            else {
+                continue;
+            };
+            let mut next_noise = noise.clone();
+            let events = next_noise.admit(records, now_unix_ms());
+            if self.store.record_reliability(events).await.is_ok() {
+                noise = next_noise;
+                let _ = self.store.save_cursor(&source, last.to_string()).await;
+            }
         }
+        let _ = self
+            .store
+            .save_cursor(&noise_source, noise.serialize())
+            .await;
     }
 
     async fn capabilities_snapshot(&self) -> InstallsCapabilities {
@@ -252,12 +277,17 @@ impl Inner {
             chocolatey,
         ));
         statuses.push(attribution_status(PackageSourceKind::Scoop, scoop));
-        let reliability = tokio::task::spawn_blocking(ReliabilityLog::status)
-            .await
-            .ok();
+        let reliability = tokio::task::spawn_blocking(|| {
+            ReliabilityLog::channels()
+                .iter()
+                .map(|channel| channel.status())
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
         let reliability_available = reliability
-            .as_ref()
-            .is_some_and(|status| status.availability == SourceAvailability::Available);
+            .iter()
+            .any(|status| status.availability == SourceAvailability::Available);
         statuses.extend(reliability);
 
         InstallsCapabilities {

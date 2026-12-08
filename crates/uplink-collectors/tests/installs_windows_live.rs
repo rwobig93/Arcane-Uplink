@@ -178,6 +178,42 @@ async fn live_inventory_counts_by_source() {
     collector.stop().await.expect("collector should stop");
 }
 
+/// Both reliability event logs (Application and System) must report a
+/// readable status on an unelevated process. Read-only.
+#[tokio::test]
+#[ignore = "reads real machine state; run manually with --ignored"]
+async fn live_reliability_reads_application_and_system_logs() {
+    let (backend, collector) = start_collector().await;
+    let ctx = BackendContext::in_process();
+    let response = backend
+        .handle(Command::Read(ReadCommand::Capabilities), &ctx)
+        .await
+        .expect("capabilities read should succeed");
+    let Response::Capabilities(capabilities) = response else {
+        panic!("expected Response::Capabilities");
+    };
+    assert!(capabilities.reliability_available);
+    for label in ["reliability", "reliability-system"] {
+        let status = capabilities
+            .sources
+            .iter()
+            .find(|status| status.source.label() == label)
+            .unwrap_or_else(|| panic!("missing source status {label}"));
+        println!("{label}: {:?}", status.availability);
+    }
+
+    // A rescan runs one reliability sync over both channels.
+    backend
+        .handle(
+            Command::Configure(uplink_proto::installs::ConfigureCommand::Rescan),
+            &ctx,
+        )
+        .await
+        .expect("rescan should succeed");
+
+    collector.stop().await.expect("collector should stop");
+}
+
 /// Full round-trip verification: installs a tiny per-user package via
 /// `winget install --scope user`, asserts the collector emits exactly one
 /// `Installed` event, then uninstalls it and asserts exactly one
