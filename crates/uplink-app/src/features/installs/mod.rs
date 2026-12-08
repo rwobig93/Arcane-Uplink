@@ -1,9 +1,10 @@
-//! Software screen: the package inventory and the install timeline.
+//! Software screen: the package inventory, the install timeline and the reliability history.
 
 mod client;
 mod detail;
 mod inventory;
 pub mod lib;
+mod reliability;
 mod timeline;
 mod view;
 
@@ -15,19 +16,20 @@ use iced::{Element, Subscription, Task};
 use uplink_proto::client::ConnectionStatus;
 use uplink_proto::installs::{
     Event, InstallEvent, InstallsCapabilities, PackageRecord, PackageSourceKind, ReliabilityEvent,
-    Topic,
+    ReliabilityKind, Topic,
 };
 use uplink_proto::query::TimeRange;
 
 use self::client::{Failure, InstallsClient, StreamMessage};
 use self::detail::Detail;
 use self::inventory::InventoryState;
+use self::reliability::{unavailable_description, ReliabilityState};
 use self::timeline::TimelineState;
 use crate::format::ExportFormat;
 use crate::kit::export::{save_export, ExportOutcome};
 use crate::kit::modal;
 use crate::kit::range_picker::TimeRangePreset;
-use crate::kit::table::{TableKey, TableMessage};
+use crate::kit::table::{Outcome, TableKey, TableMessage};
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::motion::{frames, Animate};
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -36,6 +38,7 @@ use uplink_core::time::now_unix_ms;
 
 pub(crate) const OWNER: &str = "installs";
 const INVENTORY_TAB: usize = 0;
+const RELIABILITY_TAB: usize = 2;
 
 /// What the page can currently show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +68,7 @@ impl Load {
 pub enum ExportTarget {
     Inventory,
     Timeline,
+    Reliability,
 }
 
 impl ExportTarget {
@@ -72,6 +76,7 @@ impl ExportTarget {
         match self {
             Self::Inventory => "software-inventory",
             Self::Timeline => "software-timeline",
+            Self::Reliability => "software-reliability",
         }
     }
 }
@@ -87,8 +92,11 @@ pub struct State {
     inventory_load: Load,
     timeline: TimelineState,
     timeline_load: Load,
+    reliability: ReliabilityState,
+    reliability_load: Load,
     inventory_generation: u64,
     timeline_generation: u64,
+    reliability_generation: u64,
     subscription: Option<u64>,
     detail: Option<Detail>,
 }
@@ -113,7 +121,16 @@ pub enum Message {
         generation: u64,
         result: Result<Vec<ReliabilityEvent>, Failure>,
     },
+    ReliabilityTabLoaded {
+        generation: u64,
+        result: Result<Vec<ReliabilityEvent>, Failure>,
+    },
     Table(TableMessage),
+    ReliabilityTable(TableMessage),
+    ReliabilitySearch(String),
+    ToggleReliabilityKind(ReliabilityKind),
+    ReliabilityRange(TimeRangePreset),
+    RefreshReliability,
     TableKey(TableKey),
     Search(String),
     ToggleSource(PackageSourceKind),
@@ -138,15 +155,22 @@ impl State {
         Self {
             client: InstallsClient::new(ctx.host.clone()),
             tabs: TabsState::new(INVENTORY_TAB),
-            tab_items: vec![TabItem::new("Inventory"), TabItem::new("Timeline")],
+            tab_items: vec![
+                TabItem::new("Inventory"),
+                TabItem::new("Timeline"),
+                TabItem::new("Reliability"),
+            ],
             availability: Availability::Loading,
             capabilities: None,
             inventory: InventoryState::new(),
             inventory_load: Load::Loading,
             timeline: TimelineState::new(now()),
             timeline_load: Load::Loading,
+            reliability: ReliabilityState::new(),
+            reliability_load: Load::Loading,
             inventory_generation: 0,
             timeline_generation: 0,
+            reliability_generation: 0,
             subscription: None,
             detail: None,
         }
@@ -166,7 +190,11 @@ impl State {
             Message::Frame(_) => Task::none(),
             Message::Tab(index) => {
                 self.tabs.select(index, &ctx.clock);
-                Task::none()
+                if index == RELIABILITY_TAB && self.availability == Availability::Ready {
+                    self.load_reliability_tab()
+                } else {
+                    Task::none()
+                }
             }
             Message::CapabilitiesLoaded(result) => self.on_capabilities(result, ctx),
             Message::InventoryLoaded { generation, result } => {
@@ -203,17 +231,49 @@ impl State {
                 }
                 Task::none()
             }
+            Message::ReliabilityTabLoaded { generation, result } => {
+                if generation == self.reliability_generation {
+                    match result {
+                        Ok(events) => {
+                            self.reliability.set_events(events);
+                            self.reliability_load = Load::Ready;
+                        }
+                        Err(failure) => self.reliability_load = Load::from_failure(&failure),
+                    }
+                }
+                Task::none()
+            }
+            Message::ReliabilityTable(message) => {
+                let outcome = self.reliability.update_table(message);
+                self.open_activated(outcome);
+                self.reliability.scroll_task()
+            }
+            Message::ReliabilitySearch(search) => {
+                self.reliability.set_search(search);
+                Task::none()
+            }
+            Message::ToggleReliabilityKind(kind) => {
+                self.reliability.toggle_kind(kind);
+                Task::none()
+            }
+            Message::ReliabilityRange(preset) => {
+                self.reliability.set_preset(preset);
+                self.load_reliability_tab()
+            }
+            Message::RefreshReliability => self.load_reliability_tab(),
             Message::Table(message) => {
                 self.inventory.update_table(message);
                 self.inventory.scroll_task()
             }
-            Message::TableKey(key) => {
-                if self.tabs.selected() == INVENTORY_TAB {
-                    self.inventory.navigate(key)
-                } else {
-                    Task::none()
+            Message::TableKey(key) => match self.tabs.selected() {
+                INVENTORY_TAB => self.inventory.navigate(key),
+                RELIABILITY_TAB => {
+                    let outcome = self.reliability.navigate(key);
+                    self.open_activated(outcome);
+                    self.reliability.scroll_task()
                 }
-            }
+                _ => Task::none(),
+            },
             Message::Search(search) => {
                 self.inventory.set_search(search);
                 Task::none()
@@ -263,6 +323,7 @@ impl State {
                 let table = match target {
                     ExportTarget::Inventory => self.inventory.export_table(),
                     ExportTarget::Timeline => self.timeline.export_table(),
+                    ExportTarget::Reliability => self.reliability.export_table(),
                 };
                 Task::perform(
                     save_export(table, target.base_name().to_owned(), format),
@@ -305,7 +366,7 @@ impl State {
                 .clock
                 .any_active([self.timeline.chart() as &dyn Animate]);
         let keys = if self.availability == Availability::Ready
-            && self.tabs.selected() == INVENTORY_TAB
+            && matches!(self.tabs.selected(), INVENTORY_TAB | RELIABILITY_TAB)
             && self.detail.is_none()
         {
             iced::event::listen_with(key_pressed)
@@ -340,7 +401,10 @@ impl State {
         }
         match StreamMessage::parse(&event.data) {
             StreamMessage::Event(event) => match event {
-                Event::Install(_) => self.reload_data(),
+                Event::Install(_) => {
+                    let data = self.reload_data();
+                    Task::batch([data, self.reload_reliability_if_selected()])
+                }
                 Event::CapabilitiesChanged(capabilities) => {
                     self.capabilities = Some(capabilities);
                     Task::none()
@@ -374,7 +438,8 @@ impl State {
                 }
                 self.capabilities = Some(capabilities);
                 self.availability = Availability::Ready;
-                self.reload_data()
+                let data = self.reload_data();
+                Task::batch([data, self.reload_reliability_if_selected()])
             }
             Err(failure) if failure.is_unavailable() => {
                 self.availability = Availability::Unavailable(failure.message());
@@ -391,6 +456,41 @@ impl State {
         self.capabilities
             .as_ref()
             .is_some_and(|c| c.reliability_available)
+    }
+
+    fn reliability_unavailable_text(&self) -> String {
+        unavailable_description(self.capabilities.as_ref())
+    }
+
+    fn open_activated(&mut self, outcome: Outcome) {
+        if let Outcome::Activated(row) = outcome {
+            if let Some(event) = self.reliability.event_at_row(row) {
+                self.detail = Some(Detail::Reliability(event.clone()));
+            }
+        }
+    }
+
+    fn reload_reliability_if_selected(&mut self) -> Task<Message> {
+        if self.tabs.selected() == RELIABILITY_TAB {
+            self.load_reliability_tab()
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Reads the reliability history for the tab's own range. Nothing is requested while no
+    /// source is readable; the tab explains why instead.
+    fn load_reliability_tab(&mut self) -> Task<Message> {
+        if !self.reliability_available() {
+            self.reliability_load = Load::Ready;
+            return Task::none();
+        }
+        self.reliability_generation += 1;
+        let generation = self.reliability_generation;
+        let range = self.reliability.preset().window_ending_at(now());
+        Task::perform(self.client.clone().reliability(range), move |result| {
+            Message::ReliabilityTabLoaded { generation, result }
+        })
     }
 
     /// Re-reads capabilities, which on success re-reads the data.
@@ -536,6 +636,74 @@ mod tests {
         );
         assert_eq!(state.timeline.event_count(), 0);
         assert_eq!(state.detail, before);
+    }
+
+    fn ready(state: &mut State, reliability_available: bool) {
+        state.availability = Availability::Ready;
+        state.capabilities = Some(InstallsCapabilities {
+            reliability_available,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn selecting_the_reliability_tab_starts_a_load() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        ready(&mut state, true);
+        let before = state.reliability_generation;
+        let _ = state.update(Message::Tab(RELIABILITY_TAB), &mut ctx);
+        assert_eq!(state.reliability_generation, before + 1);
+        let _ = state.update(Message::ReliabilityRange(TimeRangePreset::OneDay), &mut ctx);
+        assert_eq!(state.reliability_generation, before + 2);
+    }
+
+    #[test]
+    fn a_stale_reliability_result_is_ignored() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        ready(&mut state, true);
+        let _ = state.update(Message::RefreshReliability, &mut ctx);
+        let stale = state.reliability_generation - 1;
+        let _ = state.update(
+            Message::ReliabilityTabLoaded {
+                generation: stale,
+                result: Ok(vec![reliability(1)]),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.reliability.total(), 0);
+        assert_eq!(state.reliability_load, Load::Loading);
+
+        let _ = state.update(
+            Message::ReliabilityTabLoaded {
+                generation: state.reliability_generation,
+                result: Ok(vec![reliability(1)]),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.reliability.total(), 1);
+        assert_eq!(state.reliability_load, Load::Ready);
+    }
+
+    #[test]
+    fn an_unreadable_source_loads_nothing_and_explains_why() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        ready(&mut state, false);
+        let _ = state.update(Message::Tab(RELIABILITY_TAB), &mut ctx);
+        assert_eq!(state.reliability_generation, 0);
+        assert_eq!(state.reliability_load, Load::Ready);
+        assert!(!state.reliability_unavailable_text().is_empty());
+    }
+
+    #[test]
+    fn activating_a_reliability_row_opens_its_detail() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        ready(&mut state, true);
+        state.reliability.set_events(vec![reliability(5)]);
+        state.open_activated(Outcome::Activated(0));
+        assert!(matches!(state.detail, Some(Detail::Reliability(_))));
+        let _ = state.update(Message::Escape, &mut ctx);
+        state.open_activated(Outcome::Activated(4));
+        assert!(state.detail.is_none());
     }
 
     #[test]

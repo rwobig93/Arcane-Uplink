@@ -6,6 +6,7 @@ pub mod distinct_sources;
 pub mod inventory_export;
 pub mod inventory_filter;
 pub mod precision;
+pub mod reliability_export;
 pub mod reliability_labels;
 pub mod size;
 pub mod source_labels;

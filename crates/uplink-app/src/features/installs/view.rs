@@ -5,9 +5,10 @@ use iced::{Alignment, Element, Length};
 
 use super::detail;
 use super::lib::calendar::{display_offset, format_short};
+use super::lib::reliability_labels::reliability_kind_label;
 use super::lib::source_labels::source_label;
 use super::timeline::{EventLine, ListItem, ReliabilityLine, LIST_LIMIT};
-use super::{Availability, ExportTarget, Load, Message, State, INVENTORY_TAB};
+use super::{Availability, ExportTarget, Load, Message, State, INVENTORY_TAB, RELIABILITY_TAB};
 use crate::copy;
 use crate::features::resources::live::metrics::group_thousands;
 use crate::kit::badge::{Badge, Tone};
@@ -18,6 +19,7 @@ use crate::kit::list::ListRow;
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::scroll::ScrollPage;
+use crate::kit::search_field::SearchField;
 use crate::kit::skeleton::Skeleton;
 use crate::kit::table::table;
 use crate::kit::tabs::Tabs;
@@ -40,10 +42,10 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
             .description(message.clone())
             .view(p),
         Availability::Ready => {
-            let tab = if state.tabs.selected() == INVENTORY_TAB {
-                inventory_tab(state, p, ctx.clock)
-            } else {
-                timeline_tab(state, p, ctx.clock)
+            let tab = match state.tabs.selected() {
+                INVENTORY_TAB => inventory_tab(state, p, ctx.clock),
+                RELIABILITY_TAB => reliability_tab(state, p, ctx.clock),
+                _ => timeline_tab(state, p, ctx.clock),
             };
             column![
                 Tabs::new(&state.tab_items, &state.tabs, Message::Tab).view(p, ctx.clock),
@@ -199,6 +201,119 @@ fn filter_bar<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     column![second, sources].spacing(8).into()
 }
 
+fn reliability_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
+    let reliability = &state.reliability;
+    let content: Element<'a, Message> = if !state.reliability_available() {
+        EmptyState::new("Reliability records are not available")
+            .description(state.reliability_unavailable_text())
+            .view(p)
+    } else {
+        let picker = RangePicker::new(
+            TimeRangePreset::UP_TO_30_DAYS,
+            Some(reliability.preset()),
+            p,
+            Message::ReliabilityRange,
+        )
+        .view();
+        let controls = row![
+            picker,
+            SearchField::new(
+                "Application, source, message or detail",
+                reliability.search(),
+                Message::ReliabilitySearch
+            )
+            .view(p),
+            small_button(
+                p,
+                "Refresh",
+                ButtonKind::Ghost,
+                Some(Message::RefreshReliability)
+            ),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center);
+
+        let body: Element<'a, Message> = match &state.reliability_load {
+            Load::Loading => skeleton_rows(p, clock),
+            Load::Error(message) => EmptyState::new("Could not load reliability records")
+                .description(message.clone())
+                .view(p),
+            Load::Ready => reliability_body(state, p),
+        };
+        column![controls, kind_chips(state, p), body]
+            .spacing(10)
+            .height(Length::Fill)
+            .into()
+    };
+    Panel::new(content)
+        .title("Reliability history")
+        .height(Length::Fill)
+        .view(p)
+}
+
+fn kind_chips<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+    let reliability = &state.reliability;
+    let chips = reliability.kind_choices().into_iter().map(|kind| {
+        chip(
+            p,
+            reliability_kind_label(kind),
+            reliability.is_selected(kind),
+            Message::ToggleReliabilityKind(kind),
+        )
+    });
+    Row::with_children(chips)
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .wrap()
+        .into()
+}
+
+fn reliability_body<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+    let reliability = &state.reliability;
+    let list: Element<'a, Message> = if reliability.rows().is_empty() {
+        if reliability.total() == 0 {
+            EmptyState::new("No problems recorded in this range")
+                .description("Crashes, failures and system problems appear here when they happen.")
+                .view(p)
+        } else {
+            EmptyState::new("No records match the current filters")
+                .description("Change the kind or search filters to see more records.")
+                .view(p)
+        }
+    } else {
+        table(
+            reliability.table(),
+            reliability.rows(),
+            reliability.columns(),
+            p,
+            None,
+            Message::ReliabilityTable,
+        )
+    };
+    let count = format!(
+        "{} of {} events",
+        group_thousands(reliability.shown() as u64),
+        group_thousands(reliability.total() as u64)
+    );
+    let export = ExportButtons::new(p, |format| {
+        Message::Export(ExportTarget::Reliability, format)
+    })
+    .enabled(reliability.shown() > 0)
+    .view();
+    column![
+        container(list).height(Length::Fill),
+        row![
+            text(count).size(12).color(p.text_secondary),
+            space().width(Length::Fill),
+            export
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10)
+    .height(Length::Fill)
+    .into()
+}
+
 fn timeline_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
     let timeline = &state.timeline;
     let reliability_available = state
@@ -222,10 +337,7 @@ fn timeline_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Elemen
             .style(p.toggler())
             .into()
     } else {
-        text(
-            "Crash and hang information is not available because the Windows Application log \
-             could not be read.",
-        )
+        text("Crash and hang information is not available because no reliability source on this device could be read.")
         .size(12)
         .color(p.text_muted)
         .into()

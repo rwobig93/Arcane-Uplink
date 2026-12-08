@@ -33,9 +33,14 @@ Tabs:
 | Tab | What it shows |
 |---|---|
 | Inventory | Installed programs and packages, with search by name, publisher or version and a date range |
-| Timeline | Installs, updates, removals and failures over time. On Windows, a switch adds application crashes and hangs to the chart |
+| Timeline | Installs, updates, removals and failures over time. When crash records can be read, a switch adds application crashes and hangs to the chart |
+| Reliability | Crashes, hangs, failed services, unexpected shutdowns, hardware and disk errors and other system problems, newest first, for the last 5 minutes up to 30 days (30 days by default) |
 
-Both tabs can export what you see as CSV or JSON.
+Each tab can export what you see as CSV or JSON.
+
+The Reliability tab can be filtered by kind (only kinds that occurred in the range are offered) and searched by application, source, message or any detail. Double-click a row, or select it and press Enter, to open every detail the service captured for troubleshooting, such as exception codes, the faulting module, bugcheck codes, exit status or core file paths. The exports flatten the details into one column.
+
+Where the records come from depends on the system. On Windows they come from the Application and System event logs, including hardware errors (WHEA), disk and file system errors, service failures, unexpected shutdowns and bugchecks. On Linux they come from the systemd journal, so the service needs access to it (see [Troubleshooting](troubleshooting.md)). When no source can be read, the tab says why. When a source can be read but nothing happened in the range, it says no problems were recorded.
 
 ![Software, Inventory tab](images/software-inventory.png)
 

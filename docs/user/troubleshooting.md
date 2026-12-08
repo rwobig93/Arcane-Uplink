@@ -113,7 +113,9 @@ On Linux, full network monitoring needs the optional kernel component (eBPF) tha
 
 ## Reliability shows nothing on Linux
 
-On Linux, the Software page's Reliability records come from the systemd journal: app crashes caught by systemd-coredump, failed services, out-of-memory kills, kernel faults and unexpected shutdowns. The service reads the journal through the `systemd-journal` group, which the installed service unit adds. If the page says the journal is not readable, check that the service runs with that group:
+The Software page's Reliability tab explains why when no source can be read, and says nothing was recorded when a source is readable but the chosen range is empty. Pick a longer range before assuming a source is broken.
+
+On Linux, the Reliability records come from the systemd journal: app crashes caught by systemd-coredump, failed services, out-of-memory kills, kernel faults and unexpected shutdowns. The service reads the journal through the `systemd-journal` group, which the installed service unit adds. If the page says the journal is not readable, check that the service runs with that group:
 
 ```bash
 systemctl show arcane-uplink-agent -p SupplementaryGroups
