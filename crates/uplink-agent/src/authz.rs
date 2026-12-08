@@ -191,6 +191,13 @@ impl ConsentPolicy {
         ("alerts", "AcknowledgeAlert", ConsentClass::LocalSetting),
         ("alerts", "SnoozeAlert", ConsentClass::LocalSetting),
         ("alerts", "UnsnoozeAlert", ConsentClass::LocalSetting),
+        // The many-alert forms of the three above.
+        ("alerts", "AcknowledgeAlerts", ConsentClass::LocalSetting),
+        ("alerts", "SnoozeAlerts", ConsentClass::LocalSetting),
+        ("alerts", "UnsnoozeAlerts", ConsentClass::LocalSetting),
+        ("alerts", "AcknowledgeMatching", ConsentClass::LocalSetting),
+        ("alerts", "SnoozeMatching", ConsentClass::LocalSetting),
+        ("alerts", "UnsnoozeMatching", ConsentClass::LocalSetting),
         // events: read state is per calling user. SetSettings changes kinds
         // and throughput thresholds only; `EventsService` refuses one that
         // changes the watched paths or silences System file changed, which
@@ -414,6 +421,12 @@ impl ConsentClassified for uplink_proto::alerts::ConfigureCommand {
             C::AcknowledgeAlert { .. } => "AcknowledgeAlert",
             C::SnoozeAlert { .. } => "SnoozeAlert",
             C::UnsnoozeAlert { .. } => "UnsnoozeAlert",
+            C::AcknowledgeAlerts { .. } => "AcknowledgeAlerts",
+            C::SnoozeAlerts { .. } => "SnoozeAlerts",
+            C::UnsnoozeAlerts { .. } => "UnsnoozeAlerts",
+            C::AcknowledgeMatching { .. } => "AcknowledgeMatching",
+            C::SnoozeMatching { .. } => "SnoozeMatching",
+            C::UnsnoozeMatching { .. } => "UnsnoozeMatching",
         }
     }
 
@@ -928,6 +941,47 @@ mod tests {
             ),
             (
                 a::ConfigureCommand::UnsnoozeAlert { alert_id: 1 },
+                ConsentClass::LocalSetting,
+            ),
+            (
+                a::ConfigureCommand::AcknowledgeAlerts {
+                    alert_ids: vec![1, 2],
+                },
+                ConsentClass::LocalSetting,
+            ),
+            (
+                a::ConfigureCommand::SnoozeAlerts {
+                    alert_ids: vec![1, 2],
+                    until_unix_ms: 2,
+                },
+                ConsentClass::LocalSetting,
+            ),
+            (
+                a::ConfigureCommand::UnsnoozeAlerts {
+                    alert_ids: vec![1, 2],
+                },
+                ConsentClass::LocalSetting,
+            ),
+            (
+                a::ConfigureCommand::AcknowledgeMatching {
+                    filter: a::AlertFilter::default(),
+                    range: uplink_proto::query::TimeRange::new(0, 1),
+                },
+                ConsentClass::LocalSetting,
+            ),
+            (
+                a::ConfigureCommand::SnoozeMatching {
+                    filter: a::AlertFilter::default(),
+                    range: uplink_proto::query::TimeRange::new(0, 1),
+                    until_unix_ms: 2,
+                },
+                ConsentClass::LocalSetting,
+            ),
+            (
+                a::ConfigureCommand::UnsnoozeMatching {
+                    filter: a::AlertFilter::default(),
+                    range: uplink_proto::query::TimeRange::new(0, 1),
+                },
                 ConsentClass::LocalSetting,
             ),
         ];

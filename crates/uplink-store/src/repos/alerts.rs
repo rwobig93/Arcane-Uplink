@@ -2,7 +2,7 @@
 //! lifecycle rows and action-audit rows - rule evaluation (deciding when an
 //! alert should fire) is out of scope here.
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
 use uplink_core::action::ActionOutcome;
 use uplink_core::time::Timestamp;
 
@@ -59,6 +59,9 @@ pub struct AlertPageRows {
 const SELECTION_WHERE: &str = "fired_at_unix_ms >= ?1 AND fired_at_unix_ms < ?2
      AND (?3 IS NULL OR (resolved_at_unix_ms IS NOT NULL) = ?3)
      AND (?4 = 0 OR acknowledged_at_unix_ms IS NULL)";
+
+/// Ids bound per `IN` list, well under SQLite's bound-variable limit.
+const ID_CHUNK: usize = 500;
 
 /// An `actions_log` row including the alert rule and outcome columns. Only
 /// notify-style actions (alert notifications) write here today.
@@ -130,6 +133,66 @@ impl AlertsRepo {
         )
         .optional()
         .map_err(StoreError::from)
+    }
+
+    /// The alerts of `alert_ids` that exist, by ascending id.
+    pub fn get_many(&self, alert_ids: &[i64]) -> Result<Vec<Alert>, StoreError> {
+        let conn = self.pool.get()?;
+        let mut alerts = Vec::with_capacity(alert_ids.len());
+        for chunk in alert_ids.chunks(ID_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {ALERT_COLUMNS} FROM alerts WHERE id IN ({placeholders})"
+            ))?;
+            let rows = stmt.query_map(params_from_iter(chunk), Self::alert_from_row)?;
+            for row in rows {
+                alerts.push(row?);
+            }
+        }
+        alerts.sort_by_key(|alert| alert.id);
+        alerts.dedup_by_key(|alert| alert.id);
+        Ok(alerts)
+    }
+
+    /// Acknowledges every alert of `alert_ids` and appends `audits`, in one transaction.
+    pub async fn acknowledge_many(
+        &self,
+        alert_ids: Vec<i64>,
+        at_unix_ms: i64,
+        by: Option<String>,
+        audits: Vec<ActionLogRecord>,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .submit_rows(alert_ids.len() + audits.len(), move |tx| {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE alerts SET acknowledged_at_unix_ms = ?1, acknowledged_by = ?2 WHERE id = ?3",
+                )?;
+                for alert_id in alert_ids {
+                    stmt.execute(params![at_unix_ms, by, alert_id])?;
+                }
+                Self::insert_actions(tx, &audits)
+            })
+            .await
+    }
+
+    /// Sets or clears the snooze deadline of every alert of `alert_ids` and appends `audits`, in
+    /// one transaction.
+    pub async fn set_snooze_many(
+        &self,
+        alert_ids: Vec<i64>,
+        until_unix_ms: Option<i64>,
+        audits: Vec<ActionLogRecord>,
+    ) -> Result<(), StoreError> {
+        self.writer
+            .submit_rows(alert_ids.len() + audits.len(), move |tx| {
+                let mut stmt = tx
+                    .prepare_cached("UPDATE alerts SET snoozed_until_unix_ms = ?1 WHERE id = ?2")?;
+                for alert_id in alert_ids {
+                    stmt.execute(params![until_unix_ms, alert_id])?;
+                }
+                Self::insert_actions(tx, &audits)
+            })
+            .await
     }
 
     /// Marks an alert acknowledged; `by` identifies the acknowledging peer.
@@ -340,28 +403,32 @@ impl AlertsRepo {
     /// Appends an audit row with its rule id and outcome (including a failure reason).
     pub async fn record_action(&self, record: ActionLogRecord) -> Result<(), StoreError> {
         self.writer
-            .submit(move |tx| {
-                let (outcome, failure_reason) = match &record.outcome {
-                    ActionOutcome::Succeeded => ("succeeded", None),
-                    ActionOutcome::Failed { reason } => ("failed", Some(reason.as_str())),
-                };
-                tx.execute(
-                    "INSERT INTO actions_log
-                        (rule_id, app_identity_id, action_kind, fired_at_unix_ms, outcome, failure_reason, context_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        record.rule_id,
-                        record.app_identity_id,
-                        record.action_kind,
-                        record.fired_at_unix_ms,
-                        outcome,
-                        failure_reason,
-                        record.context_json
-                    ],
-                )?;
-                Ok(())
-            })
+            .submit(move |tx| Self::insert_actions(tx, std::slice::from_ref(&record)))
             .await
+    }
+
+    fn insert_actions(tx: &Transaction<'_>, records: &[ActionLogRecord]) -> rusqlite::Result<()> {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO actions_log
+                (rule_id, app_identity_id, action_kind, fired_at_unix_ms, outcome, failure_reason, context_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for record in records {
+            let (outcome, failure_reason) = match &record.outcome {
+                ActionOutcome::Succeeded => ("succeeded", None),
+                ActionOutcome::Failed { reason } => ("failed", Some(reason.as_str())),
+            };
+            stmt.execute(params![
+                record.rule_id,
+                record.app_identity_id,
+                record.action_kind,
+                record.fired_at_unix_ms,
+                outcome,
+                failure_reason,
+                record.context_json
+            ])?;
+        }
+        Ok(())
     }
 
     /// Lists audit rows in `query`'s range newest first, optionally for one
@@ -656,6 +723,149 @@ mod tests {
         assert_eq!(ids(9_500), vec![acked, snoozed]);
         repo.set_snooze(snoozed, None).await.expect("unsnooze");
         assert_eq!(ids(0), vec![acked, expired]);
+    }
+
+    /// Inserts `count` firing alerts in one write and returns their ids, ascending.
+    async fn insert_alerts(store: &crate::Store, count: i64) -> Vec<i64> {
+        store
+            .writer()
+            .submit(move |tx| {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO alerts (rule_id, fired_at_unix_ms, severity) VALUES ('r', ?1, 'warning')",
+                )?;
+                for n in 0..count {
+                    stmt.execute(params![1_000 + n])?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("insert alerts");
+        let all = RowQuery::new(TimeRange::from_unix_ms(0, i64::MAX), u32::MAX);
+        let mut ids: Vec<i64> = store
+            .alerts()
+            .query_alerts(all, None)
+            .expect("ids")
+            .into_iter()
+            .map(|alert| alert.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn audit(kind: &str, app_identity_id: Option<&str>) -> ActionLogRecord {
+        ActionLogRecord {
+            rule_id: Some("r".into()),
+            app_identity_id: app_identity_id.map(str::to_string),
+            action_kind: kind.into(),
+            fired_at_unix_ms: 7_000,
+            outcome: ActionOutcome::Succeeded,
+            context_json: None,
+        }
+    }
+
+    fn audit_count(repo: &AlertsRepo, kind: &str) -> usize {
+        let all = RowQuery::new(TimeRange::from_unix_ms(0, i64::MAX), u32::MAX);
+        repo.query_actions(None, Some(kind), all)
+            .expect("audits")
+            .len()
+    }
+
+    #[tokio::test]
+    async fn get_many_reads_across_id_chunks_and_skips_missing_ids() {
+        let store = open_test_store().await;
+        let repo = store.alerts();
+        let ids = insert_alerts(&store, 1_203).await;
+        let mut wanted = ids.clone();
+        wanted.extend([-1, ids[0], i64::MAX]);
+        wanted.reverse();
+
+        let alerts = repo.get_many(&wanted).expect("get many");
+        assert_eq!(alerts.iter().map(|a| a.id).collect::<Vec<_>>(), ids);
+        assert_eq!(alerts[700], repo.get(ids[700]).expect("get").expect("row"));
+        assert!(repo.get_many(&[]).expect("none").is_empty());
+    }
+
+    #[tokio::test]
+    async fn acknowledge_many_updates_every_alert_and_audits_each_in_one_transaction() {
+        let store = open_test_store().await;
+        let repo = store.alerts();
+        let ids = insert_alerts(&store, 600).await;
+        let (chosen, untouched) = ids.split_at(550);
+
+        repo.acknowledge_many(
+            chosen.to_vec(),
+            5_000,
+            Some("S-1-5-21-9".into()),
+            chosen.iter().map(|_| audit("acknowledge", None)).collect(),
+        )
+        .await
+        .expect("acknowledge many");
+        for alert in repo.get_many(&ids).expect("rows") {
+            let expected = match chosen.contains(&alert.id) {
+                true => (Some(5_000), Some("S-1-5-21-9")),
+                false => (None, None),
+            };
+            assert_eq!(
+                (
+                    alert.acknowledged_at_unix_ms,
+                    alert.acknowledged_by.as_deref()
+                ),
+                expected
+            );
+        }
+        assert_eq!(audit_count(&repo, "acknowledge"), 550);
+
+        // An audit row the schema refuses rolls back the updates written with it.
+        let refused = repo
+            .acknowledge_many(
+                untouched.to_vec(),
+                6_000,
+                None,
+                vec![audit("acknowledge", Some("no-such-identity"))],
+            )
+            .await;
+        assert!(matches!(refused, Err(StoreError::WriteFailed(_))));
+        assert!(repo
+            .get_many(untouched)
+            .expect("rows")
+            .iter()
+            .all(|alert| alert.acknowledged_at_unix_ms.is_none()));
+        assert_eq!(audit_count(&repo, "acknowledge"), 550);
+    }
+
+    #[tokio::test]
+    async fn set_snooze_many_sets_and_clears_deadlines_with_their_audits() {
+        let store = open_test_store().await;
+        let repo = store.alerts();
+        let ids = insert_alerts(&store, 30).await;
+        let (chosen, rest) = ids.split_at(20);
+
+        repo.set_snooze_many(
+            chosen.to_vec(),
+            Some(9_000),
+            chosen.iter().map(|_| audit("snooze", None)).collect(),
+        )
+        .await
+        .expect("snooze many");
+        let snoozed = |alert_ids: &[i64]| -> Vec<Option<i64>> {
+            repo.get_many(alert_ids)
+                .expect("rows")
+                .into_iter()
+                .map(|alert| alert.snoozed_until_unix_ms)
+                .collect()
+        };
+        assert_eq!(snoozed(chosen), vec![Some(9_000); 20]);
+        assert_eq!(snoozed(rest), vec![None; 10]);
+
+        repo.set_snooze_many(chosen[..5].to_vec(), None, vec![audit("unsnooze", None)])
+            .await
+            .expect("unsnooze many");
+        assert_eq!(snoozed(&chosen[..5]), vec![None; 5]);
+        assert_eq!(snoozed(&chosen[5..]), vec![Some(9_000); 15]);
+        assert_eq!(
+            (audit_count(&repo, "snooze"), audit_count(&repo, "unsnooze")),
+            (20, 1)
+        );
     }
 
     #[tokio::test]

@@ -14,11 +14,13 @@ use tokio::sync::{broadcast, mpsc, Mutex};
 use uplink_collectors::error::PersistError;
 use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_proto::alerts::{
-    AlertInput, AlertRecord, AlertState, ChannelConfig, ChannelView, Command, ConfigureCommand,
-    Event, ExclusionField, ExclusionPattern, QuietHours, ReadCommand, Response, Rule, RuleKind,
-    SeriesName, Severity, ToastNotification, Topic, PILLAR,
+    AlertFilter, AlertInput, AlertRecord, AlertState, BulkAlertFailure, BulkAlertResult,
+    ChannelConfig, ChannelView, Command, ConfigureCommand, Event, ExclusionField, ExclusionPattern,
+    QuietHours, ReadCommand, Response, Rule, RuleKind, SeriesName, Severity, ToastNotification,
+    Topic, MAX_BULK_ALERT_IDS, PILLAR,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
+use uplink_proto::query::{TimeRange, UnixMs};
 use uplink_proto::transport::PeerCredentials;
 
 use crate::events::names::EventNames;
@@ -499,14 +501,25 @@ impl AlertsHub {
             .map_err(|err| RemoteError::new(ErrorCode::Internal, err.to_string()))
     }
 
-    /// `actor` identifies the requesting peer for acknowledgements and audits.
+    /// [`Self::configure_reply`] without its reply.
+    #[cfg(test)]
     async fn configure(
         &self,
         command: ConfigureCommand,
         actor: Option<String>,
     ) -> Result<(), RemoteError> {
+        self.configure_reply(command, actor).await.map(|_| ())
+    }
+
+    /// `actor` identifies the requesting peer for acknowledgements and audits. Many-alert
+    /// commands answer with [`Response::BulkResult`], the rest with [`Response::Ack`].
+    async fn configure_reply(
+        &self,
+        command: ConfigureCommand,
+        actor: Option<String>,
+    ) -> Result<Response, RemoteError> {
         if let ConfigureCommand::TestChannel { channel_id } = &command {
-            return self.test_channel(channel_id).await;
+            return self.test_channel(channel_id).await.map(|()| Response::Ack);
         }
         let _guard = self.config_lock.lock().await;
         match command {
@@ -631,8 +644,203 @@ impl AlertsHub {
             }
             // Handled above, outside the config lock.
             ConfigureCommand::TestChannel { .. } => {}
+            ConfigureCommand::AcknowledgeAlerts { alert_ids } => {
+                return self
+                    .bulk_by_ids(alert_ids, BulkAction::Acknowledge, actor)
+                    .await;
+            }
+            ConfigureCommand::SnoozeAlerts {
+                alert_ids,
+                until_unix_ms,
+            } => {
+                return self
+                    .bulk_by_ids(alert_ids, BulkAction::Snooze(until_unix_ms), actor)
+                    .await;
+            }
+            ConfigureCommand::UnsnoozeAlerts { alert_ids } => {
+                return self
+                    .bulk_by_ids(alert_ids, BulkAction::Unsnooze, actor)
+                    .await;
+            }
+            ConfigureCommand::AcknowledgeMatching { filter, range } => {
+                return self
+                    .bulk_matching(filter, range, BulkAction::Acknowledge, actor)
+                    .await;
+            }
+            ConfigureCommand::SnoozeMatching {
+                filter,
+                range,
+                until_unix_ms,
+            } => {
+                return self
+                    .bulk_matching(filter, range, BulkAction::Snooze(until_unix_ms), actor)
+                    .await;
+            }
+            ConfigureCommand::UnsnoozeMatching { filter, range } => {
+                return self
+                    .bulk_matching(filter, range, BulkAction::Unsnooze, actor)
+                    .await;
+            }
         }
-        Ok(())
+        Ok(Response::Ack)
+    }
+
+    /// Runs `action` on the alerts of `alert_ids`; ids with no alert are reported as failed.
+    async fn bulk_by_ids(
+        &self,
+        mut alert_ids: Vec<i64>,
+        action: BulkAction,
+        actor: Option<String>,
+    ) -> Result<Response, RemoteError> {
+        if alert_ids.len() > MAX_BULK_ALERT_IDS {
+            return Err(RemoteError::new(
+                ErrorCode::BadRequest,
+                format!("Choose at most {MAX_BULK_ALERT_IDS} alerts at a time."),
+            ));
+        }
+        action.check(uplink_core::time::now_unix_ms())?;
+        alert_ids.sort_unstable();
+        alert_ids.dedup();
+        let records = self
+            .persistence
+            .records(&alert_ids)
+            .map_err(AlertsService::read_error)?;
+        let missing = alert_ids
+            .into_iter()
+            .filter(|id| {
+                records
+                    .binary_search_by_key(id, |record| record.id)
+                    .is_err()
+            })
+            .map(|alert_id| BulkAlertFailure {
+                alert_id,
+                reason: "That alert no longer exists.".into(),
+            })
+            .collect();
+        self.apply_bulk(records, action, actor, missing).await
+    }
+
+    /// Runs `action` on every firing alert a paged read with `filter` and `range` lists, resolved
+    /// while the config lock is held.
+    async fn bulk_matching(
+        &self,
+        filter: AlertFilter,
+        range: TimeRange,
+        action: BulkAction,
+        actor: Option<String>,
+    ) -> Result<Response, RemoteError> {
+        action.check(uplink_core::time::now_unix_ms())?;
+        let records = match filter.state {
+            Some(AlertState::Resolved) => Vec::new(),
+            _ => {
+                let firing = AlertFilter {
+                    state: Some(AlertState::Firing),
+                    ..filter
+                };
+                self.persistence
+                    .matching(&firing, range, &self.pillar.rules())
+                    .map_err(AlertsService::read_error)?
+            }
+        };
+        self.apply_bulk(records, action, actor, Vec::new()).await
+    }
+
+    /// Applies `action` to `records` in one store write that also holds every audit row, then
+    /// to the engine's suppressions. `failed` carries refusals found before the records loaded.
+    async fn apply_bulk(
+        &self,
+        records: Vec<AlertRecord>,
+        action: BulkAction,
+        actor: Option<String>,
+        mut failed: Vec<BulkAlertFailure>,
+    ) -> Result<Response, RemoteError> {
+        let (records, cleared): (Vec<_>, Vec<_>) = records.into_iter().partition(|record| {
+            action != BulkAction::Acknowledge || record.state != AlertState::Resolved
+        });
+        failed.extend(cleared.into_iter().map(|record| BulkAlertFailure {
+            alert_id: record.id,
+            reason: "That alert has already cleared.".into(),
+        }));
+        failed.sort_by_key(|failure| failure.alert_id);
+        if !records.is_empty() {
+            let now = uplink_core::time::now_unix_ms();
+            let ids: Vec<i64> = records.iter().map(|record| record.id).collect();
+            let audits = records
+                .iter()
+                .map(|record| {
+                    StoreAlertsPersistence::suppression_audit(
+                        action.kind(),
+                        record,
+                        now,
+                        action.context(record.id, &actor),
+                    )
+                })
+                .collect();
+            let written = match action {
+                BulkAction::Acknowledge => {
+                    self.persistence
+                        .acknowledge_many(ids, now, actor.clone(), audits)
+                        .await
+                }
+                BulkAction::Snooze(until) => {
+                    self.persistence.snooze_many(ids, Some(until), audits).await
+                }
+                BulkAction::Unsnooze => self.persistence.snooze_many(ids, None, audits).await,
+            };
+            written.map_err(AlertsService::read_error)?;
+            for record in &records {
+                let key = &record.context.dedup_key;
+                match action {
+                    BulkAction::Acknowledge => self.pillar.acknowledge(key),
+                    BulkAction::Snooze(until) => self.pillar.snooze(key, Some(until)),
+                    BulkAction::Unsnooze => self.pillar.snooze(key, None),
+                }
+            }
+        }
+        Ok(Response::BulkResult(BulkAlertResult {
+            done: u32::try_from(records.len()).unwrap_or(u32::MAX),
+            failed,
+        }))
+    }
+}
+
+/// The suppression change a many-alert command makes to each of its alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkAction {
+    Acknowledge,
+    Snooze(UnixMs),
+    Unsnooze,
+}
+
+impl BulkAction {
+    /// Refuses the whole command the way the single-alert command would.
+    fn check(self, now_unix_ms: UnixMs) -> Result<(), RemoteError> {
+        match self {
+            Self::Snooze(until) if until <= now_unix_ms => Err(RemoteError::new(
+                ErrorCode::BadRequest,
+                "Choose a snooze end time in the future.",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The `actions_log` kind the single-alert command audits under.
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Acknowledge => "acknowledge",
+            Self::Snooze(_) => "snooze",
+            Self::Unsnooze => "unsnooze",
+        }
+    }
+
+    /// The audit context the single-alert command records.
+    fn context(self, alert_id: i64, actor: &Option<String>) -> serde_json::Value {
+        match self {
+            Self::Snooze(until_unix_ms) => {
+                json!({ "alert_id": alert_id, "until_unix_ms": until_unix_ms, "by": actor })
+            }
+            Self::Acknowledge | Self::Unsnooze => json!({ "alert_id": alert_id, "by": actor }),
+        }
     }
 }
 
@@ -773,8 +981,9 @@ impl PillarService for AlertsService {
                 if let AuthzDecision::Deny { reason } = ConsentGate::check(&ctx.peer, class) {
                     return Err(RemoteError::new(ErrorCode::PermissionDenied, reason));
                 }
-                self.hub.configure(command, Some(Self::actor(ctx))).await?;
-                Ok(Response::Ack)
+                self.hub
+                    .configure_reply(command, Some(Self::actor(ctx)))
+                    .await
             }
         }
     }
@@ -1320,6 +1529,390 @@ mod tests {
         refire(3_000).await;
         assert!(matches!(lifecycle.try_recv().unwrap(), Event::Resolved(_)));
         assert!(!fired(lifecycle.try_recv().unwrap()).notifications_suppressed);
+    }
+
+    /// Inserts one firing alert per `(rule_id, summary)` in a single store write; returns their
+    /// ids in the same order. Each gets its own dedup key.
+    async fn insert_alerts(
+        store: &uplink_store::Store,
+        rows: Vec<(&'static str, String)>,
+    ) -> Vec<i64> {
+        store
+            .writer()
+            .submit_returning(move |tx| {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO alerts (rule_id, fired_at_unix_ms, severity, context_json)
+                     VALUES (?1, ?2, 'warning', ?3)",
+                )?;
+                let mut ids = Vec::with_capacity(rows.len());
+                for (n, (rule_id, summary)) in rows.into_iter().enumerate() {
+                    let context = json!({
+                        "context": {
+                            "summary": summary,
+                            "dedup_key": format!("{rule_id}|{n}"),
+                            "details": {},
+                        },
+                        "notifications_suppressed": false,
+                    });
+                    stmt.execute(rusqlite::params![
+                        rule_id,
+                        1_000 + n as i64,
+                        context.to_string()
+                    ])?;
+                    ids.push(tx.last_insert_rowid());
+                }
+                Ok(ids)
+            })
+            .await
+            .unwrap()
+    }
+
+    fn bulk_result(response: Response) -> BulkAlertResult {
+        match response {
+            Response::BulkResult(result) => result,
+            other => panic!("expected a bulk result, got {other:?}"),
+        }
+    }
+
+    fn audits(store: &uplink_store::Store, kind: &str) -> Vec<serde_json::Value> {
+        let all = StoreBridge::rows(EventQuery::new(TimeRange::new(0, i64::MAX), u32::MAX));
+        store
+            .alerts()
+            .query_actions(None, Some(kind), all)
+            .unwrap()
+            .into_iter()
+            .map(|row| serde_json::from_str(&row.record.context_json.unwrap()).unwrap())
+            .collect()
+    }
+
+    /// With the production writer batch (1 s flush) a per-alert commit would take minutes; a
+    /// many-alert command must wait for one commit.
+    #[tokio::test]
+    async fn bulk_commands_on_200_alerts_commit_once_with_the_production_flush_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = uplink_store::StoreConfig::at_path(dir.path().join("store.db"));
+        assert_eq!(config.writer_batch.flush_interval.as_secs(), 1);
+        let store = Arc::new(uplink_store::Store::open(config).await.unwrap());
+        let hub = AlertsHub::load(AlertsHubDeps {
+            persistence: StoreAlertsPersistence::new(store.alerts()),
+            settings: Arc::new(MemorySettingsStore::default()),
+            secrets: Arc::new(FileSecretStore::new(dir.path().join("secrets.json"))),
+            clock: Arc::new(LocalClock::utc()),
+        })
+        .await
+        .unwrap();
+        let rows = (0..200).map(|n| ("cpu", format!("load {n}"))).collect();
+        let ids = insert_alerts(&store, rows).await;
+        let actor = Some("S-1-5-21-1-2-3-1001".to_string());
+        let until_unix_ms = uplink_core::time::now_unix_ms() + 3_600_000;
+
+        for command in [
+            ConfigureCommand::AcknowledgeAlerts {
+                alert_ids: ids.clone(),
+            },
+            ConfigureCommand::SnoozeAlerts {
+                alert_ids: ids.clone(),
+                until_unix_ms,
+            },
+            ConfigureCommand::UnsnoozeAlerts {
+                alert_ids: ids.clone(),
+            },
+        ] {
+            let started = std::time::Instant::now();
+            let result = bulk_result(hub.configure_reply(command, actor.clone()).await.unwrap());
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "200 alerts took {elapsed:?}"
+            );
+            assert_eq!((result.done, result.failed.len()), (200, 0));
+        }
+
+        for record in hub.persistence.records(&ids).unwrap() {
+            assert_eq!(record.acknowledged_by, actor);
+            assert!(record.acknowledged_at_unix_ms.is_some());
+            assert_eq!(record.snoozed_until_unix_ms, None);
+        }
+        let acknowledged = audits(&store, "acknowledge");
+        assert_eq!(acknowledged.len(), 200, "one audit row per alert");
+        assert!(acknowledged
+            .iter()
+            .all(|context| context["by"] == json!(actor)));
+        assert_eq!(audits(&store, "snooze").len(), 200);
+        assert_eq!(audits(&store, "unsnooze").len(), 200);
+    }
+
+    fn install(package: &str, ts_unix_ms: i64) -> AlertInput {
+        use uplink_proto::installs::{
+            InstallEvent, InstallEventKind, PackageKey, PackageRecord, PackageSourceKind,
+            TimestampPrecision,
+        };
+        AlertInput::Install(Box::new(InstallEvent {
+            package: PackageRecord::new(
+                PackageKey::source_name(&PackageSourceKind::Pacman, package),
+                package,
+                PackageSourceKind::Pacman,
+            ),
+            kind: InstallEventKind::Installed,
+            ts_unix_ms,
+            precision: TimestampPrecision::Exact,
+            detected_by: PackageSourceKind::Pacman,
+        }))
+    }
+
+    #[tokio::test]
+    async fn bulk_acknowledge_reports_missing_and_cleared_alerts_and_suppresses_the_rest() {
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        let installs = Rule {
+            id: "installs".into(),
+            name: "Installs".into(),
+            kind: RuleKind::InstallChange {
+                kinds: vec![InstallChangeKind::Installed],
+                source: None,
+                exclude: vec![],
+            },
+            ..rule()
+        };
+        for rule in [rule(), installs] {
+            hub.configure(ConfigureCommand::UpsertRule(rule), None)
+                .await
+                .unwrap();
+        }
+        let mut lifecycle = hub.lifecycle.subscribe();
+        let fire = |input: AlertInput| {
+            let hub = hub.clone();
+            async move { hub.handle_input(&input).await }
+        };
+        fire(install("git", 1_000)).await;
+        fire(install("vim", 1_001)).await;
+        fire(install("curl", 1_002)).await;
+        fire(cpu(95.0, 1_003)).await;
+        fire(cpu(10.0, 1_004)).await;
+        let git = fired(lifecycle.try_recv().unwrap()).id;
+        let vim = fired(lifecycle.try_recv().unwrap()).id;
+        let curl = fired(lifecycle.try_recv().unwrap()).id;
+        let cleared = fired(lifecycle.try_recv().unwrap()).id;
+        assert!(matches!(lifecycle.try_recv().unwrap(), Event::Resolved(_)));
+        let missing = cleared + 1_000;
+
+        let service = AlertsService::new(hub.clone());
+        let command = ConfigureCommand::AcknowledgeAlerts {
+            alert_ids: vec![missing, vim, cleared, git, vim],
+        };
+        let result = bulk_result(
+            service
+                .handle(Command::Configure(command), &ctx(false))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(result.done, 2);
+        assert_eq!(
+            result.failed,
+            vec![
+                BulkAlertFailure {
+                    alert_id: cleared,
+                    reason: "That alert has already cleared.".into(),
+                },
+                BulkAlertFailure {
+                    alert_id: missing,
+                    reason: "That alert no longer exists.".into(),
+                },
+            ]
+        );
+        let actor = Some("S-1-5-21-1-2-3-1001".to_string());
+        for (id, acknowledged) in [(git, true), (vim, true), (curl, false), (cleared, false)] {
+            let record = hub.persistence.record(id).unwrap().unwrap();
+            assert_eq!(
+                record.acknowledged_at_unix_ms.is_some(),
+                acknowledged,
+                "{id}"
+            );
+            assert_eq!(record.acknowledged_by.is_some(), acknowledged, "{id}");
+            if acknowledged {
+                assert_eq!(record.acknowledged_by, actor);
+            }
+        }
+        let logged: Vec<_> = audits(&temp.store, "acknowledge")
+            .into_iter()
+            .map(|context| context["alert_id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(logged.len(), 2);
+        assert!(logged.contains(&git) && logged.contains(&vim));
+
+        fire(install("git", 2_000)).await;
+        fire(install("vim", 2_001)).await;
+        fire(install("curl", 2_002)).await;
+        let suppressed: Vec<bool> = (0..3)
+            .map(|_| fired(lifecycle.try_recv().unwrap()).notifications_suppressed)
+            .collect();
+        assert_eq!(
+            suppressed,
+            vec![true, true, false],
+            "only acknowledged contexts are suppressed"
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_commands_refuse_oversized_lists_and_past_snoozes_without_changing_anything() {
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        let ids = insert_alerts(&temp.store, vec![("cpu", "load".into())]).await;
+        let oversized = ConfigureCommand::AcknowledgeAlerts {
+            alert_ids: (1..=MAX_BULK_ALERT_IDS as i64 + 1).collect(),
+        };
+        let err = hub.configure_reply(oversized, None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(err.message, "Choose at most 500 alerts at a time.");
+        let at_cap = ConfigureCommand::UnsnoozeAlerts {
+            alert_ids: (ids[0]..ids[0] + MAX_BULK_ALERT_IDS as i64).collect(),
+        };
+        let result = bulk_result(hub.configure_reply(at_cap, None).await.unwrap());
+        assert_eq!(
+            (result.done, result.failed.len()),
+            (1, MAX_BULK_ALERT_IDS - 1)
+        );
+
+        let range = TimeRange::new(0, i64::MAX);
+        for past in [
+            ConfigureCommand::SnoozeAlerts {
+                alert_ids: ids.clone(),
+                until_unix_ms: 1,
+            },
+            ConfigureCommand::SnoozeMatching {
+                filter: AlertFilter::default(),
+                range,
+                until_unix_ms: 1,
+            },
+        ] {
+            let err = hub.configure_reply(past, None).await.unwrap_err();
+            assert_eq!(err.message, "Choose a snooze end time in the future.");
+        }
+        assert_eq!(
+            hub.persistence
+                .record(ids[0])
+                .unwrap()
+                .unwrap()
+                .snoozed_until_unix_ms,
+            None
+        );
+        assert!(audits(&temp.store, "snooze").is_empty());
+        assert_eq!(audits(&temp.store, "unsnooze").len(), 1);
+    }
+
+    /// "All matching" must act on exactly the alerts the paged list shows for the same filter,
+    /// free text included.
+    #[tokio::test]
+    async fn acknowledge_matching_acts_on_exactly_the_listed_alerts() {
+        use uplink_proto::alerts::AlertPageRequest;
+
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        hub.configure(ConfigureCommand::UpsertRule(rule()), None)
+            .await
+            .unwrap();
+        let rows = (0..1_000)
+            .map(|n| match n % 4 {
+                0 => ("disk", format!("disk full {n}")),
+                1 => ("disk", format!("CPU throttled {n}")),
+                _ => ("cpu", format!("load {n}")),
+            })
+            .collect();
+        let ids = insert_alerts(&temp.store, rows).await;
+        let repo = temp.store.alerts();
+        let previously = ids.iter().step_by(3).copied().collect::<Vec<_>>();
+        repo.acknowledge_many(previously.clone(), 500, Some("earlier".into()), vec![])
+            .await
+            .unwrap();
+        let resolved = ids.iter().skip(1).step_by(10).copied().collect::<Vec<_>>();
+        for id in &resolved {
+            repo.resolve(
+                *id,
+                uplink_core::time::Timestamp::from_unix_timestamp(5).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let service = AlertsService::new(hub.clone());
+        let range = TimeRange::new(0, i64::MAX);
+        let filter = AlertFilter {
+            state: Some(AlertState::Firing),
+            unacknowledged_only: true,
+            text: Some("cpu".into()),
+        };
+        let listed = |filter: AlertFilter| {
+            let service = &service;
+            async move {
+                let mut ids = Vec::new();
+                loop {
+                    let request = AlertPageRequest {
+                        filter: filter.clone(),
+                        range,
+                        offset: ids.len() as u32,
+                        limit: 200,
+                    };
+                    let page = match service
+                        .handle(Command::Read(ReadCommand::AlertsPage(request)), &ctx(false))
+                        .await
+                        .unwrap()
+                    {
+                        Response::AlertsPage(page) => page,
+                        other => panic!("unexpected response {other:?}"),
+                    };
+                    if page.records.is_empty() {
+                        return ids;
+                    }
+                    ids.extend(page.records.iter().map(|record| record.id));
+                }
+            }
+        };
+        let mut expected = listed(filter.clone()).await;
+        expected.sort_unstable();
+        let by_hand: Vec<i64> = ids
+            .iter()
+            .enumerate()
+            .filter(|(n, id)| n % 4 != 0 && !previously.contains(id) && !resolved.contains(id))
+            .map(|(_, id)| *id)
+            .collect();
+        assert_eq!(
+            expected, by_hand,
+            "the listing applies range, state, acknowledgement and text"
+        );
+
+        let command = ConfigureCommand::AcknowledgeMatching {
+            filter: filter.clone(),
+            range,
+        };
+        let result = bulk_result(
+            service
+                .handle(Command::Configure(command), &ctx(false))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(result.done as usize, expected.len());
+        assert!(result.failed.is_empty());
+        let now_acknowledged: Vec<i64> = hub
+            .persistence
+            .records(&ids)
+            .unwrap()
+            .into_iter()
+            .filter(|record| record.acknowledged_by.as_deref() == Some("S-1-5-21-1-2-3-1001"))
+            .map(|record| record.id)
+            .collect();
+        assert_eq!(now_acknowledged, expected);
+        assert_eq!(audits(&temp.store, "acknowledge").len(), expected.len());
+        assert!(listed(filter.clone()).await.is_empty());
+
+        let resolved_only = ConfigureCommand::UnsnoozeMatching {
+            filter: AlertFilter {
+                state: Some(AlertState::Resolved),
+                ..AlertFilter::default()
+            },
+            range,
+        };
+        let result = bulk_result(hub.configure_reply(resolved_only, None).await.unwrap());
+        assert_eq!(result.done, 0, "matching commands cover firing alerts only");
     }
 
     /// F1: a failed delivery must not persist the channel secret - for a

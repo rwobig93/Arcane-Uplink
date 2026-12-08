@@ -17,10 +17,10 @@ use thiserror::Error;
 use uplink_core::action::{Action, ActionOutcome};
 use uplink_core::time::Timestamp;
 use uplink_proto::alerts::{
-    ActionLogEntry, AlertContext, AlertPage, AlertPageRequest, AlertRecord, AlertState, Rule,
-    Severity,
+    ActionLogEntry, AlertContext, AlertFilter, AlertPage, AlertPageRequest, AlertRecord,
+    AlertState, Rule, Severity,
 };
-use uplink_proto::query::{EventQuery, UnixMs};
+use uplink_proto::query::{EventQuery, TimeRange, UnixMs};
 use uplink_store::repos::alerts::{
     ActionLogRecord, ActionLogRow, Alert, AlertSelection, AlertsRepo, NewAlert,
 };
@@ -95,6 +95,15 @@ impl StoreAlertsPersistence {
         self.repo.get(alert_id)?.map(Self::alert_record).transpose()
     }
 
+    /// The records of `alert_ids` that exist, by ascending id.
+    pub fn records(&self, alert_ids: &[i64]) -> Result<Vec<AlertRecord>, PersistenceError> {
+        self.repo
+            .get_many(alert_ids)?
+            .into_iter()
+            .map(Self::alert_record)
+            .collect()
+    }
+
     /// Alerts fired in `query`'s range, newest first, optionally in one state.
     pub fn alerts(
         &self,
@@ -116,22 +125,10 @@ impl StoreAlertsPersistence {
         request: &AlertPageRequest,
         rules: &[Rule],
     ) -> Result<AlertPage, PersistenceError> {
-        let selection = AlertSelection {
-            range: StoreBridge::range(request.range),
-            resolved: request
-                .filter
-                .state
-                .map(|state| state == AlertState::Resolved),
-            unacknowledged_only: request.filter.unacknowledged_only,
-        };
+        let selection = Self::selection(&request.filter, request.range);
         let offset = request.offset as usize;
         let limit = request.effective_limit() as usize;
-        let terms = request
-            .filter
-            .text
-            .as_deref()
-            .filter(|text| !text.trim().is_empty());
-        let Some(terms) = terms else {
+        if Self::terms(&request.filter).is_none() {
             let rows =
                 self.repo
                     .query_page(selection, request.offset, request.effective_limit())?;
@@ -144,23 +141,54 @@ impl StoreAlertsPersistence {
                 total: rows.total,
                 unfiltered_total: rows.unfiltered_total,
             });
-        };
-        let matching = self
-            .repo
-            .query_selection(selection)?
-            .into_iter()
-            .map(Self::alert_record)
-            .filter(|record| {
-                record
-                    .as_ref()
-                    .map_or(true, |record| Self::text_matches(record, rules, terms))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        }
+        let matching = self.matching(&request.filter, request.range, rules)?;
         Ok(AlertPage {
             total: u32::try_from(matching.len()).unwrap_or(u32::MAX),
             records: matching.into_iter().skip(offset).take(limit).collect(),
             unfiltered_total: self.repo.count_ignoring_acknowledgement(selection)?,
         })
+    }
+
+    /// Every alert fired in `range` that `filter` selects, newest first: the rows a paged read
+    /// with the same filter and range lists across all its pages.
+    pub fn matching(
+        &self,
+        filter: &AlertFilter,
+        range: TimeRange,
+        rules: &[Rule],
+    ) -> Result<Vec<AlertRecord>, PersistenceError> {
+        let records = self
+            .repo
+            .query_selection(Self::selection(filter, range))?
+            .into_iter()
+            .map(Self::alert_record);
+        let Some(terms) = Self::terms(filter) else {
+            return records.collect();
+        };
+        records
+            .filter(|record| {
+                record
+                    .as_ref()
+                    .map_or(true, |record| Self::text_matches(record, rules, terms))
+            })
+            .collect()
+    }
+
+    fn selection(filter: &AlertFilter, range: TimeRange) -> AlertSelection {
+        AlertSelection {
+            range: StoreBridge::range(range),
+            resolved: filter.state.map(|state| state == AlertState::Resolved),
+            unacknowledged_only: filter.unacknowledged_only,
+        }
+    }
+
+    /// The filter's free text, unless it has no terms.
+    fn terms(filter: &AlertFilter) -> Option<&str> {
+        filter
+            .text
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
     }
 
     /// Whether every whitespace-separated term of `terms` appears, ignoring case, in one of the
@@ -222,6 +250,34 @@ impl StoreAlertsPersistence {
         Ok(self.repo.set_snooze(alert_id, until_unix_ms).await?)
     }
 
+    /// Acknowledges every alert of `alert_ids` and writes `audits` in one store write.
+    pub async fn acknowledge_many(
+        &self,
+        alert_ids: Vec<i64>,
+        at_unix_ms: UnixMs,
+        by: Option<String>,
+        audits: Vec<ActionLogRecord>,
+    ) -> Result<(), PersistenceError> {
+        Ok(self
+            .repo
+            .acknowledge_many(alert_ids, at_unix_ms, by, audits)
+            .await?)
+    }
+
+    /// Sets or clears the snooze deadline of every alert of `alert_ids` and writes `audits` in one
+    /// store write.
+    pub async fn snooze_many(
+        &self,
+        alert_ids: Vec<i64>,
+        until_unix_ms: Option<UnixMs>,
+        audits: Vec<ActionLogRecord>,
+    ) -> Result<(), PersistenceError> {
+        Ok(self
+            .repo
+            .set_snooze_many(alert_ids, until_unix_ms, audits)
+            .await?)
+    }
+
     /// Alerts whose acknowledgement or snooze still applies at
     /// `now_unix_ms`, oldest first.
     pub fn suppressions(&self, now_unix_ms: UnixMs) -> Result<Vec<AlertRecord>, PersistenceError> {
@@ -242,16 +298,31 @@ impl StoreAlertsPersistence {
         context: serde_json::Value,
     ) -> Result<(), PersistenceError> {
         self.repo
-            .record_action(ActionLogRecord {
-                rule_id: Some(record.rule_id.clone()),
-                app_identity_id: None,
-                action_kind: action_kind.to_string(),
-                fired_at_unix_ms: at_unix_ms,
-                outcome: ActionOutcome::Succeeded,
-                context_json: Some(context.to_string()),
-            })
+            .record_action(Self::suppression_audit(
+                action_kind,
+                record,
+                at_unix_ms,
+                context,
+            ))
             .await?;
         Ok(())
+    }
+
+    /// The `actions_log` row [`Self::audit_suppression`] writes.
+    pub fn suppression_audit(
+        action_kind: &str,
+        record: &AlertRecord,
+        at_unix_ms: UnixMs,
+        context: serde_json::Value,
+    ) -> ActionLogRecord {
+        ActionLogRecord {
+            rule_id: Some(record.rule_id.clone()),
+            app_identity_id: None,
+            action_kind: action_kind.to_string(),
+            fired_at_unix_ms: at_unix_ms,
+            outcome: ActionOutcome::Succeeded,
+            context_json: Some(context.to_string()),
+        }
     }
 
     fn alert_record(alert: Alert) -> Result<AlertRecord, PersistenceError> {

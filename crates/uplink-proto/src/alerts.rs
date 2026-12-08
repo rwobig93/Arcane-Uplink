@@ -144,6 +144,54 @@ pub enum ConfigureCommand {
     UnsnoozeAlert {
         alert_id: i64,
     },
+    /// [`Self::AcknowledgeAlert`] for at most [`MAX_BULK_ALERT_IDS`] alerts in one store write;
+    /// answered with [`Response::BulkResult`].
+    AcknowledgeAlerts {
+        alert_ids: Vec<i64>,
+    },
+    /// [`Self::SnoozeAlert`] for at most [`MAX_BULK_ALERT_IDS`] alerts.
+    SnoozeAlerts {
+        alert_ids: Vec<i64>,
+        until_unix_ms: UnixMs,
+    },
+    /// [`Self::UnsnoozeAlert`] for at most [`MAX_BULK_ALERT_IDS`] alerts.
+    UnsnoozeAlerts {
+        alert_ids: Vec<i64>,
+    },
+    /// Acknowledges every firing alert fired in `range` that `filter` matches, exactly as
+    /// [`ReadCommand::AlertsPage`] selects them; answered with [`Response::BulkResult`].
+    AcknowledgeMatching {
+        filter: AlertFilter,
+        range: TimeRange,
+    },
+    /// [`Self::AcknowledgeMatching`]'s selection, snoozed until `until_unix_ms`.
+    SnoozeMatching {
+        filter: AlertFilter,
+        range: TimeRange,
+        until_unix_ms: UnixMs,
+    },
+    /// [`Self::AcknowledgeMatching`]'s selection, unsnoozed.
+    UnsnoozeMatching {
+        filter: AlertFilter,
+        range: TimeRange,
+    },
+}
+
+/// Most ids one `AcknowledgeAlerts`, `SnoozeAlerts` or `UnsnoozeAlerts` carries.
+pub const MAX_BULK_ALERT_IDS: usize = 500;
+
+/// How a many-alert command went: alerts changed, and the ones refused with the reason the
+/// single-alert command would give.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkAlertResult {
+    pub done: u32,
+    pub failed: Vec<BulkAlertFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkAlertFailure {
+    pub alert_id: i64,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,6 +205,7 @@ pub enum Response {
     /// One entry per metric rule.
     RuleActivity(Vec<RuleActivity>),
     AlertsPage(AlertPage),
+    BulkResult(BulkAlertResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -637,6 +686,31 @@ mod tests {
                 until_unix_ms: 99,
             }),
             Command::Configure(ConfigureCommand::UnsnoozeAlert { alert_id: 1 }),
+            Command::Configure(ConfigureCommand::AcknowledgeAlerts {
+                alert_ids: vec![1, 2, 3],
+            }),
+            Command::Configure(ConfigureCommand::SnoozeAlerts {
+                alert_ids: vec![4],
+                until_unix_ms: 99,
+            }),
+            Command::Configure(ConfigureCommand::UnsnoozeAlerts { alert_ids: vec![] }),
+            Command::Configure(ConfigureCommand::AcknowledgeMatching {
+                filter: AlertFilter {
+                    state: Some(AlertState::Firing),
+                    unacknowledged_only: true,
+                    text: Some("disk".into()),
+                },
+                range: TimeRange::new(5, 50),
+            }),
+            Command::Configure(ConfigureCommand::SnoozeMatching {
+                filter: AlertFilter::default(),
+                range: TimeRange::new(0, 1),
+                until_unix_ms: 99,
+            }),
+            Command::Configure(ConfigureCommand::UnsnoozeMatching {
+                filter: AlertFilter::default(),
+                range: TimeRange::new(0, 1),
+            }),
         ] {
             assert_round_trip(&command);
         }
@@ -669,6 +743,13 @@ mod tests {
                 records: vec![record()],
                 total: 51,
                 unfiltered_total: 80,
+            }),
+            Response::BulkResult(BulkAlertResult {
+                done: 198,
+                failed: vec![BulkAlertFailure {
+                    alert_id: 7,
+                    reason: "That alert has already cleared.".into(),
+                }],
             }),
             Response::RuleActivity(vec![
                 RuleActivity {

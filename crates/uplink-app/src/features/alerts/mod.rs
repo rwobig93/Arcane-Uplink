@@ -25,7 +25,7 @@ use uplink_proto::alerts::{
 };
 
 use self::channel_form::{ChannelEdit, ChannelForm};
-use self::client::{AlertsClient, BulkOp, BulkOutcome, Failure, StreamMessage};
+use self::client::{AlertsClient, BulkOp, BulkOutcome, BulkTarget, Failure, StreamMessage};
 use self::detail::{DetailModel, DetailOrigin};
 use self::format::{bulk_summary, is_alert_snoozed, snooze_options};
 use self::options::{Lookups, PickOption};
@@ -316,7 +316,7 @@ impl State {
         let total = ids.len();
         Task::perform(
             async move {
-                let outcome = client.clone().bulk(ids, op).await;
+                let outcome = client.clone().bulk(BulkTarget::Ids(ids), op).await;
                 let reloaded = load_alerts(client).await;
                 (outcome, reloaded)
             },
@@ -368,11 +368,11 @@ impl State {
         }
         self.busy = false;
         let summary = bulk_summary(op, outcome.done, total);
-        match outcome.failed.first() {
+        match outcome.first_failure() {
             None => {
                 ctx.toast(ToastOptions::success(summary));
             }
-            Some((_, first)) => {
+            Some(first) => {
                 ctx.toast_failure(&summary, first);
             }
         }
@@ -1410,6 +1410,7 @@ mod tests {
         let outcome = BulkOutcome {
             done: 1,
             failed: vec![(2, Failure::Denied), (3, Failure::NotConnected)],
+            failure: None,
         };
         let _ = state.update(
             Message::BulkFinished {
@@ -1433,6 +1434,7 @@ mod tests {
         let outcome = BulkOutcome {
             done: 2,
             failed: Vec::new(),
+            failure: None,
         };
         let _ = state.update(
             Message::BulkFinished {
@@ -1528,6 +1530,7 @@ mod tests {
         let outcome = BulkOutcome {
             done: 1,
             failed: Vec::new(),
+            failure: None,
         };
         let _ = state.update(
             Message::BulkFinished {
