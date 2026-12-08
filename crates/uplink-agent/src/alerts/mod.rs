@@ -69,6 +69,7 @@ pub mod lifecycle;
 /// Shared with updates; re-exported so alerts paths are unchanged.
 pub use crate::local_clock;
 pub mod notify;
+pub mod peer_names;
 pub mod persistence;
 pub mod secrets;
 pub mod service;

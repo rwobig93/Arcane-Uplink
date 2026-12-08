@@ -25,6 +25,7 @@ use uplink_store::repos::alerts::{
     ActionLogRecord, ActionLogRow, Alert, AlertSelection, AlertsRepo, NewAlert,
 };
 
+use super::peer_names::PeerNames;
 use crate::runtime::persistence::StoreBridge;
 
 #[derive(Debug, Error)]
@@ -211,6 +212,7 @@ impl StoreAlertsPersistence {
                 AlertState::Resolved => "Cleared",
             },
             record.acknowledged_by.as_deref().unwrap_or_default(),
+            record.acknowledged_by_name.as_deref().unwrap_or_default(),
             record.context.dedup_key.as_str(),
         ];
         haystack.extend(record.context.details.values().map(String::as_str));
@@ -330,6 +332,10 @@ impl StoreAlertsPersistence {
             Some(json) => serde_json::from_str(json)?,
             None => StoredContext::default(),
         };
+        let acknowledged_by_name = alert
+            .acknowledged_by
+            .as_deref()
+            .and_then(|actor| PeerNames::global().resolve(actor));
         Ok(AlertRecord {
             id: alert.id,
             rule_id: alert.rule_id,
@@ -346,6 +352,7 @@ impl StoreAlertsPersistence {
             acknowledged_at_unix_ms: alert.acknowledged_at_unix_ms,
             acknowledged_by: alert.acknowledged_by,
             snoozed_until_unix_ms: alert.snoozed_until_unix_ms,
+            acknowledged_by_name,
         })
     }
 

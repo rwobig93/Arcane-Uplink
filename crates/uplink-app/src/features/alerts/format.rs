@@ -108,23 +108,93 @@ impl AlertStatus {
     }
 }
 
-/// The name of the rule behind a record, or its id once the rule has been deleted.
-pub fn rule_name<'a>(record: &'a AlertRecord, rules: &'a [Rule]) -> &'a str {
-    rules
-        .iter()
-        .find(|rule| rule.id == record.rule_id)
-        .map_or(record.rule_id.as_str(), |rule| rule.name.as_str())
+/// Rule id prefix of alerts the agent raises itself; no user rule exists for them.
+const BUILTIN_RULE_PREFIX: &str = "builtin:";
+const BUILTIN_EVENT_PREFIX: &str = "builtin:events:";
+
+const BUILTIN_TITLES: [(&str, &str); 14] = [
+    ("network_first_seen", "New network connection"),
+    ("network_service_first_seen", "New service connection"),
+    ("network_throughput", "High network throughput"),
+    ("install_added", "Install added"),
+    ("install_updated", "Install updated"),
+    ("install_removed", "Install removed"),
+    ("install_failed", "Install failed"),
+    ("agent_update_available", "Agent update available"),
+    ("agent_version_changed", "Agent version changed"),
+    ("system_file_changed", "System file changed"),
+    ("device_added", "Device added"),
+    ("device_removed", "Device removed"),
+    ("hardware_changed", "Hardware changed"),
+    ("reachability_incident", "Reachability incident"),
+];
+
+/// How an alert's rule is named: a user rule, an agent-defined built-in, or one since deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleLabel<'a> {
+    Named(&'a str),
+    Builtin(String),
+    Deleted,
+}
+
+impl<'a> RuleLabel<'a> {
+    pub fn of(record: &AlertRecord, rules: &'a [Rule]) -> Self {
+        if let Some(rule) = rules.iter().find(|rule| rule.id == record.rule_id) {
+            Self::Named(rule.name.as_str())
+        } else if record.rule_id.starts_with(BUILTIN_RULE_PREFIX) {
+            Self::Builtin(builtin_title(&record.rule_id))
+        } else {
+            Self::Deleted
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Named(name) => name,
+            Self::Builtin(title) => title,
+            Self::Deleted => "Deleted rule",
+        }
+    }
+}
+
+/// A readable title for a built-in rule id; unknown kinds are humanised from the id.
+fn builtin_title(rule_id: &str) -> String {
+    let kind = rule_id
+        .strip_prefix(BUILTIN_EVENT_PREFIX)
+        .unwrap_or_else(|| rule_id.trim_start_matches(BUILTIN_RULE_PREFIX));
+    let family = kind.split('.').next().unwrap_or(kind);
+    if let Some((_, title)) = BUILTIN_TITLES.iter().find(|(id, _)| *id == family) {
+        return (*title).to_owned();
+    }
+    let spaced = kind.replace(['_', '.', ':'], " ");
+    let mut chars = spaced.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_else(|| "Built-in alert".to_owned())
+}
+
+/// Who acknowledged a record: the account name, else the raw peer id, else a placeholder.
+pub fn acknowledger(record: &AlertRecord) -> &str {
+    record
+        .acknowledged_by_name
+        .as_deref()
+        .or(record.acknowledged_by.as_deref())
+        .unwrap_or("Unknown user")
 }
 
 /// Every text a filter query is matched against for one record.
 pub fn haystack(record: &AlertRecord, rules: &[Rule]) -> String {
+    let rule_label = RuleLabel::of(record, rules);
     let mut parts = vec![
         record.context.summary.as_str(),
-        rule_name(record, rules),
+        rule_label.text(),
+        record.rule_id.as_str(),
         severity_label(record.severity),
         state_label(record.state),
         AlertStatus::of(record, now_unix_ms()).label(),
         record.acknowledged_by.as_deref().unwrap_or_default(),
+        record.acknowledged_by_name.as_deref().unwrap_or_default(),
         record.context.dedup_key.as_str(),
     ];
     parts.extend(record.context.details.values().map(String::as_str));
@@ -271,6 +341,39 @@ pub fn bulk_summary(op: BulkOp, done: usize, total: usize) -> String {
 mod tests {
     use super::*;
     use uplink_proto::alerts::{AlertContext, RuleKind};
+
+    #[test]
+    fn rule_labels_cover_user_builtin_and_deleted_rules() {
+        let rules = [rule("r1", "Gateway down")];
+        let label = |id: &str| RuleLabel::of(&detailed(1, id, "s"), &rules);
+        assert_eq!(label("r1"), RuleLabel::Named("Gateway down"));
+        assert_eq!(
+            label("builtin:events:install_failed").text(),
+            "Install failed"
+        );
+        assert_eq!(
+            label("builtin:events:hardware_changed.gpu").text(),
+            "Hardware changed"
+        );
+        assert_eq!(
+            label("builtin:events:some_new_kind").text(),
+            "Some new kind"
+        );
+        assert_eq!(label("rule-1a-2-3"), RuleLabel::Deleted);
+        assert_eq!(label("rule-1a-2-3").text(), "Deleted rule");
+    }
+
+    #[test]
+    fn the_acknowledger_prefers_the_name_then_the_raw_id_then_a_placeholder() {
+        let mut r = detailed(1, "r1", "s");
+        r.acknowledged_by = Some("S-1-5-21-9".into());
+        r.acknowledged_by_name = Some("HOST\\alice".into());
+        assert_eq!(acknowledger(&r), "HOST\\alice");
+        r.acknowledged_by_name = None;
+        assert_eq!(acknowledger(&r), "S-1-5-21-9");
+        r.acknowledged_by = None;
+        assert_eq!(acknowledger(&r), "Unknown user");
+    }
 
     #[test]
     fn bulk_summaries_name_the_action_and_count() {
@@ -428,6 +531,7 @@ mod tests {
             acknowledged_at_unix_ms: None,
             acknowledged_by: None,
             snoozed_until_unix_ms: snoozed_until,
+            acknowledged_by_name: None,
         }
     }
 

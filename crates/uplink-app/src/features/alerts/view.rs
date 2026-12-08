@@ -6,7 +6,8 @@ use uplink_proto::alerts::{AlertRecord, ChannelView, Rule};
 
 use super::detail;
 use super::format::{
-    filter_count_text, format_date_time, severity_label, severity_tone, AlertStatus, UNKNOWN_VALUE,
+    acknowledger, filter_count_text, format_date_time, severity_label, severity_tone, AlertStatus,
+    UNKNOWN_VALUE,
 };
 use super::options::Lookups;
 use super::rule_kinds::RuleKindTag;
@@ -337,11 +338,7 @@ fn alert_row<'a>(
     let status = AlertStatus::of(record, now_unix_ms());
 
     let acknowledged_text = match record.acknowledged_at_unix_ms {
-        Some(at) => format!(
-            "{} @ {}",
-            record.acknowledged_by.as_deref().unwrap_or("unknown"),
-            format_date_time(Some(at))
-        ),
+        Some(at) => format!("{} @ {}", acknowledger(record), format_date_time(Some(at))),
         None => UNKNOWN_VALUE.to_owned(),
     };
 

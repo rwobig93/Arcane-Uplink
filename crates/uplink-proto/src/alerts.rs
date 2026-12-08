@@ -532,6 +532,10 @@ pub struct AlertRecord {
     pub acknowledged_by: Option<String>,
     #[serde(default)]
     pub snoozed_until_unix_ms: Option<UnixMs>,
+    /// Account name of [`Self::acknowledged_by`] (`DOMAIN\user` or the Unix
+    /// user name) when the agent could resolve it; absent from older agents.
+    #[serde(default)]
+    pub acknowledged_by_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,6 +599,7 @@ mod tests {
             acknowledged_at_unix_ms: Some(11),
             acknowledged_by: Some("S-1-5-21-1".into()),
             snoozed_until_unix_ms: None,
+            acknowledged_by_name: Some("HOST\\alice".into()),
         }
     }
 
@@ -837,6 +842,18 @@ mod tests {
         ] {
             assert_eq!(SeriesName::parse(bad), Err(error), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_record_without_the_acknowledger_name_still_decodes() {
+        let mut value = serde_json::to_value(record()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("acknowledged_by_name");
+        let decoded: AlertRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.acknowledged_by_name, None);
+        assert_eq!(decoded.acknowledged_by.as_deref(), Some("S-1-5-21-1"));
     }
 
     #[test]

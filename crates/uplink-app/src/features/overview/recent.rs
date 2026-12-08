@@ -48,6 +48,7 @@ mod tests {
             acknowledged_at_unix_ms: None,
             acknowledged_by: None,
             snoozed_until_unix_ms: None,
+            acknowledged_by_name: None,
         }
     }
 

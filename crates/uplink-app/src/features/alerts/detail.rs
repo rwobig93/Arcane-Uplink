@@ -5,8 +5,8 @@ use iced::{Alignment, Element};
 use uplink_proto::alerts::{AlertRecord, AlertState, Rule, Severity};
 
 use super::format::{
-    detail_label, detail_value, format_date_time, is_alert_snoozed, rule_name, severity_label,
-    severity_tone, AlertStatus, UNKNOWN_VALUE,
+    acknowledger, detail_label, detail_value, format_date_time, is_alert_snoozed, severity_label,
+    severity_tone, AlertStatus, RuleLabel, UNKNOWN_VALUE,
 };
 use super::rule_preview::spoken_duration;
 use super::Message;
@@ -113,7 +113,7 @@ impl DetailModel {
         }];
 
         let mut rule_fields = vec![
-            Field::new("Rule", rule_name(record, rules)),
+            Field::new("Rule", RuleLabel::of(record, rules).text()),
             Field::new("Rule id", record.rule_id.as_str()),
             Field::new("Alert id", record.id.to_string()),
         ];
@@ -126,15 +126,18 @@ impl DetailModel {
         });
 
         if let Some(at) = record.acknowledged_at_unix_ms {
+            let mut fields = vec![
+                Field::new("Acknowledged by", acknowledger(record)),
+                Field::new("Acknowledged at", format_date_time(Some(at))),
+            ];
+            if let (Some(_), Some(account_id)) =
+                (&record.acknowledged_by_name, &record.acknowledged_by)
+            {
+                fields.insert(1, Field::new("Account id", account_id.as_str()));
+            }
             sections.push(Section {
                 title: "Acknowledgement",
-                fields: vec![
-                    Field::new(
-                        "Acknowledged by",
-                        record.acknowledged_by.as_deref().unwrap_or("unknown"),
-                    ),
-                    Field::new("Acknowledged at", format_date_time(Some(at))),
-                ],
+                fields,
             });
         }
         if is_alert_snoozed(record, now_unix_ms) {
@@ -335,6 +338,7 @@ mod tests {
             acknowledged_at_unix_ms: None,
             acknowledged_by: None,
             snoozed_until_unix_ms: None,
+            acknowledged_by_name: None,
         }
     }
 
@@ -356,15 +360,21 @@ mod tests {
     }
 
     #[test]
-    fn the_rule_name_is_resolved_and_a_deleted_rule_falls_back_to_its_id() {
+    fn the_rule_name_is_resolved_with_titles_for_builtin_and_deleted_rules() {
         let alert = record();
         let known = model(&alert, DetailOrigin::Active, 5_000);
         assert_eq!(value(&known, "Rule"), Some("Gateway"));
         assert_eq!(known.edit_rule.as_deref(), Some("r1"));
 
         let gone = DetailModel::from_record(&alert, DetailOrigin::Active, &[], 5_000);
-        assert_eq!(value(&gone, "Rule"), Some("r1"));
+        assert_eq!(value(&gone, "Rule"), Some("Deleted rule"));
+        assert_eq!(value(&gone, "Rule id"), Some("r1"));
         assert_eq!(gone.edit_rule, None);
+
+        let mut builtin = alert.clone();
+        builtin.rule_id = "builtin:events:install_failed".into();
+        let builtin = DetailModel::from_record(&builtin, DetailOrigin::Active, &[], 5_000);
+        assert_eq!(value(&builtin, "Rule"), Some("Install failed"));
     }
 
     #[test]
@@ -406,6 +416,26 @@ mod tests {
         let m = model(&alert, DetailOrigin::Active, 0);
         assert!(m.suppressed);
         assert!(m.copy_text().contains(SUPPRESSED_NOTICE));
+    }
+
+    #[test]
+    fn the_acknowledger_shows_the_name_with_the_account_id_else_the_raw_id_else_unknown() {
+        let mut alert = record();
+        alert.acknowledged_at_unix_ms = Some(2_000);
+        alert.acknowledged_by = Some("S-1-5-21-9".into());
+        alert.acknowledged_by_name = Some("HOST\\alice".into());
+        let named = model(&alert, DetailOrigin::Active, 5_000);
+        assert_eq!(value(&named, "Acknowledged by"), Some("HOST\\alice"));
+        assert_eq!(value(&named, "Account id"), Some("S-1-5-21-9"));
+
+        alert.acknowledged_by_name = None;
+        let raw = model(&alert, DetailOrigin::Active, 5_000);
+        assert_eq!(value(&raw, "Acknowledged by"), Some("S-1-5-21-9"));
+        assert_eq!(value(&raw, "Account id"), None);
+
+        alert.acknowledged_by = None;
+        let unknown = model(&alert, DetailOrigin::Active, 5_000);
+        assert_eq!(value(&unknown, "Acknowledged by"), Some("Unknown user"));
     }
 
     #[test]
