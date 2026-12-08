@@ -6,11 +6,11 @@ use uplink_proto::alerts::{AlertRecord, AlertState, Rule, Severity};
 
 use super::format::{
     detail_label, detail_value, format_date_time, is_alert_snoozed, rule_name, severity_label,
-    severity_tone, state_label, UNKNOWN_VALUE,
+    severity_tone, AlertStatus, UNKNOWN_VALUE,
 };
 use super::rule_preview::spoken_duration;
 use super::Message;
-use crate::kit::badge::{Badge, Tone};
+use crate::kit::badge::Badge;
 use crate::kit::field_list::FieldList;
 use crate::kit::form::{action_button, spacer};
 use crate::kit::modal::{self, Modal, ModalSize};
@@ -62,7 +62,7 @@ pub struct Actions {
 pub struct DetailModel {
     pub available: bool,
     pub summary: String,
-    pub badges: Option<(Severity, AlertState)>,
+    pub badges: Option<(Severity, AlertStatus)>,
     pub suppressed: bool,
     pub sections: Vec<Section>,
     /// The rule behind the alert while it still exists.
@@ -165,7 +165,7 @@ impl DetailModel {
         Self {
             available: true,
             summary: record.context.summary.clone(),
-            badges: Some((record.severity, record.state)),
+            badges: Some((record.severity, AlertStatus::of(record, now_unix_ms))),
             suppressed: record.notifications_suppressed,
             sections,
             edit_rule: rule.map(|rule| rule.id.clone()),
@@ -176,12 +176,8 @@ impl DetailModel {
     /// Plain text of the whole dialog for the clipboard.
     pub fn copy_text(&self) -> String {
         let mut lines = vec![self.summary.clone()];
-        if let Some((severity, state)) = self.badges {
-            lines.push(format!(
-                "{} - {}",
-                severity_label(severity),
-                state_label(state)
-            ));
+        if let Some((severity, status)) = self.badges {
+            lines.push(format!("{} - {}", severity_label(severity), status.label()));
         }
         if self.suppressed {
             lines.push(SUPPRESSED_NOTICE.to_owned());
@@ -210,17 +206,13 @@ pub fn view<'a>(
     p: Palette,
 ) -> Element<'a, Message> {
     let mut body = column![].spacing(14);
-    if let Some((severity, state)) = model.badges {
-        let state_tone = match state {
-            AlertState::Firing => Tone::Danger,
-            AlertState::Resolved => Tone::Success,
-        };
+    if let Some((severity, status)) = model.badges {
         body = body.push(
             row![
                 Badge::new(severity_label(severity))
                     .tone(severity_tone(severity))
                     .view(p),
-                Badge::new(state_label(state)).tone(state_tone).view(p),
+                Badge::new(status.label()).tone(status.tone()).view(p),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -476,6 +468,33 @@ mod tests {
         let m = model(&alert, DetailOrigin::Active, 5_000);
         assert_eq!(m.sections.len(), 3);
         assert_eq!(section_views(&m, Palette::default()).len(), 3);
+    }
+
+    #[test]
+    fn the_badge_reflects_acknowledgement_and_snooze() {
+        let mut alert = record();
+        assert_eq!(
+            model(&alert, DetailOrigin::Active, 5_000).badges,
+            Some((Severity::Critical, AlertStatus::Active))
+        );
+
+        alert.snoozed_until_unix_ms = Some(9_000);
+        assert_eq!(
+            model(&alert, DetailOrigin::Active, 5_000).badges,
+            Some((Severity::Critical, AlertStatus::Snoozed))
+        );
+
+        alert.acknowledged_at_unix_ms = Some(2_000);
+        assert_eq!(
+            model(&alert, DetailOrigin::Active, 5_000).badges,
+            Some((Severity::Critical, AlertStatus::Acknowledged))
+        );
+
+        alert.state = AlertState::Resolved;
+        assert_eq!(
+            model(&alert, DetailOrigin::History, 5_000).badges,
+            Some((Severity::Critical, AlertStatus::Cleared))
+        );
     }
 
     #[test]

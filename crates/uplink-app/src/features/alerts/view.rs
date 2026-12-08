@@ -2,11 +2,11 @@
 
 use iced::widget::{column, container, responsive, row, scrollable, space, text};
 use iced::{Alignment, Element, Length, Padding};
-use uplink_proto::alerts::{AlertRecord, AlertState, ChannelView, Rule};
+use uplink_proto::alerts::{AlertRecord, ChannelView, Rule};
 
 use super::detail;
 use super::format::{
-    filter_count_text, format_date_time, severity_label, severity_tone, state_label, UNKNOWN_VALUE,
+    filter_count_text, format_date_time, severity_label, severity_tone, AlertStatus, UNKNOWN_VALUE,
 };
 use super::options::Lookups;
 use super::rule_kinds::RuleKindTag;
@@ -334,10 +334,7 @@ fn alert_row<'a>(
     mode: AlertList,
     p: Palette,
 ) -> Element<'a, Message> {
-    let state_tone = match record.state {
-        AlertState::Firing => Tone::Danger,
-        _ => Tone::Success,
-    };
+    let status = AlertStatus::of(record, now_unix_ms());
 
     let acknowledged_text = match record.acknowledged_at_unix_ms {
         Some(at) => format!(
@@ -363,8 +360,8 @@ fn alert_row<'a>(
         ),
         cell(
             Length::Fixed(STATE_WIDTH),
-            StatusGlyph::new(state_tone)
-                .label(state_label(record.state))
+            StatusGlyph::new(status.tone())
+                .label(status.label())
                 .view(p),
         ),
         cell(

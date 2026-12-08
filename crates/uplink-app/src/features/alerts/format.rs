@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use uplink_core::time::now_unix_ms;
 use uplink_proto::alerts::{AlertRecord, AlertState, Rule, Severity};
 
 use super::client::BulkOp;
@@ -64,6 +65,49 @@ pub fn state_label(state: AlertState) -> &'static str {
     }
 }
 
+/// The status shown for an alert; acknowledgement and snooze refine a firing alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertStatus {
+    Active,
+    Acknowledged,
+    Snoozed,
+    Cleared,
+}
+
+impl AlertStatus {
+    /// A cleared alert is `Cleared` whatever else applies; an acknowledged one is
+    /// `Acknowledged` even while snoozed.
+    pub fn of(record: &AlertRecord, now_ms: i64) -> Self {
+        if record.state == AlertState::Resolved {
+            Self::Cleared
+        } else if record.acknowledged_at_unix_ms.is_some() {
+            Self::Acknowledged
+        } else if is_alert_snoozed(record, now_ms) {
+            Self::Snoozed
+        } else {
+            Self::Active
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Acknowledged => "Acknowledged",
+            Self::Snoozed => "Snoozed",
+            Self::Cleared => "Cleared",
+        }
+    }
+
+    pub fn tone(self) -> Tone {
+        match self {
+            Self::Active => Tone::Danger,
+            Self::Acknowledged => Tone::Warning,
+            Self::Snoozed => Tone::Info,
+            Self::Cleared => Tone::Success,
+        }
+    }
+}
+
 /// The name of the rule behind a record, or its id once the rule has been deleted.
 pub fn rule_name<'a>(record: &'a AlertRecord, rules: &'a [Rule]) -> &'a str {
     rules
@@ -79,6 +123,7 @@ pub fn haystack(record: &AlertRecord, rules: &[Rule]) -> String {
         rule_name(record, rules),
         severity_label(record.severity),
         state_label(record.state),
+        AlertStatus::of(record, now_unix_ms()).label(),
         record.acknowledged_by.as_deref().unwrap_or_default(),
         record.context.dedup_key.as_str(),
     ];
@@ -327,6 +372,14 @@ mod tests {
     }
 
     #[test]
+    fn the_haystack_includes_the_acknowledged_status_of_a_firing_alert() {
+        let mut alert = detailed(1, "r1", "Gateway unreachable");
+        alert.state = AlertState::Firing;
+        alert.acknowledged_at_unix_ms = Some(2_000);
+        assert!(haystack(&alert, &[]).contains("Acknowledged"));
+    }
+
+    #[test]
     fn the_haystack_falls_back_to_the_rule_id_for_a_deleted_rule() {
         let text = haystack(
             &detailed(1, "gone-rule", "x"),
@@ -383,6 +436,44 @@ mod tests {
         assert!(is_alert_snoozed(&record(Some(101)), 100));
         assert!(!is_alert_snoozed(&record(Some(100)), 100));
         assert!(!is_alert_snoozed(&record(None), 100));
+    }
+
+    #[test]
+    fn the_status_precedence_is_cleared_then_acknowledged_then_snoozed() {
+        let cases = [
+            (AlertState::Firing, None, None, AlertStatus::Active),
+            (AlertState::Firing, None, Some(200), AlertStatus::Snoozed),
+            (AlertState::Firing, None, Some(100), AlertStatus::Active),
+            (
+                AlertState::Firing,
+                Some(50),
+                None,
+                AlertStatus::Acknowledged,
+            ),
+            (
+                AlertState::Firing,
+                Some(50),
+                Some(200),
+                AlertStatus::Acknowledged,
+            ),
+            (AlertState::Resolved, None, None, AlertStatus::Cleared),
+            (
+                AlertState::Resolved,
+                Some(50),
+                Some(200),
+                AlertStatus::Cleared,
+            ),
+        ];
+        for (state, acknowledged_at, snoozed_until, expected) in cases {
+            let mut alert = record(snoozed_until);
+            alert.state = state;
+            alert.acknowledged_at_unix_ms = acknowledged_at;
+            assert_eq!(
+                AlertStatus::of(&alert, 100),
+                expected,
+                "{state:?} acknowledged {acknowledged_at:?} snoozed {snoozed_until:?}"
+            );
+        }
     }
 
     #[test]
