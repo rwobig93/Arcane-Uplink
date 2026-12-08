@@ -33,7 +33,7 @@ use super::etw::{EtwDnsObserver, EtwFlowSource, EtwSession, SESSION_NAME};
 use super::events::unix_now_ms;
 use super::hosts::HostResolver;
 use super::live::{ActivityDetector, LiveViewBuilder};
-use super::select::{SourceKind, SourceSelector};
+use super::select::{LossTotals, RecentLosses, SourceKind, SourceSelector};
 use super::table::TableFlowSource;
 use crate::error::PersistError;
 use crate::network::throughput_watch::WatchThresholdFeed;
@@ -44,7 +44,8 @@ use crate::service::{
 
 pub const COLLECTOR_NAME: &str = "network.windows";
 
-const FLOW_CHANNEL_CAPACITY: usize = 65_536;
+/// Burst headroom for the kernel event queue (about 16 MB worst case).
+const FLOW_CHANNEL_CAPACITY: usize = 262_144;
 const DNS_CHANNEL_CAPACITY: usize = 4_096;
 const EVENT_BURST: usize = 4_096;
 
@@ -371,6 +372,17 @@ impl Collector for WindowsNetworkMonitor {
             static_notes: notes,
             persist_errors: 0,
             last_persist_error: None,
+            recent_losses: RecentLosses::new(
+                Instant::now(),
+                LossTotals {
+                    queue_dropped: if uses_etw {
+                        inner.etw.counters().channel_dropped
+                    } else {
+                        0
+                    },
+                    ..LossTotals::default()
+                },
+            ),
             uses_etw,
             _keepalive: (flow_tx, dns_tx),
         };
@@ -572,6 +584,8 @@ struct Pump {
     static_notes: Vec<String>,
     persist_errors: u64,
     last_persist_error: Option<String>,
+    /// Loss counters over a trailing window; only recent loss degrades health.
+    recent_losses: RecentLosses,
     uses_etw: bool,
     /// Keeps both channels open for the pump's lifetime.
     _keepalive: (mpsc::Sender<FlowEvent>, mpsc::Sender<DnsObservation>),
@@ -796,10 +810,16 @@ impl Pump {
     fn refresh_capabilities(&mut self) -> NetworkCapabilities {
         let mut notes = self.static_notes.clone();
         let mut capabilities = read(&self.inner.state).capabilities.clone();
+        let mut totals = LossTotals {
+            flow_cap_dropped: self.aggregator.dropped_events(),
+            persist_errors: self.persist_errors,
+            ..LossTotals::default()
+        };
         if self.uses_etw {
             match self.inner.etw.refresh_stats() {
                 Ok(stats) => {
                     capabilities.events_lost = u64::from(stats.events_lost);
+                    totals.events_lost = capabilities.events_lost;
                     if stats.real_time_buffers_lost > 0 {
                         notes.push(format!(
                             "ETW real-time buffers lost: {}",
@@ -813,27 +833,11 @@ impl Pump {
             if counters.decode_errors > 0 {
                 notes.push(format!("ETW decode errors: {}", counters.decode_errors));
             }
-            if counters.channel_dropped > 0 {
-                notes.push(format!(
-                    "events dropped (queue full): {}",
-                    counters.channel_dropped
-                ));
-            }
+            totals.queue_dropped = counters.channel_dropped;
             capabilities.dns_names_available = self.inner.etw.dns_attached();
         }
-        if self.aggregator.dropped_events() > 0 {
-            notes.push(format!(
-                "events dropped (flow cap): {}",
-                self.aggregator.dropped_events()
-            ));
-        }
-        if self.persist_errors > 0 {
-            notes.push(format!(
-                "persistence errors: {} (last: {})",
-                self.persist_errors,
-                self.last_persist_error.as_deref().unwrap_or("")
-            ));
-        }
+        let recent = self.recent_losses.observe(Instant::now(), totals);
+        notes.extend(recent.notes(self.last_persist_error.as_deref()));
         let dropped = self.inner.alerts.take_interval_dropped();
         if dropped > 0 {
             notes.push(format!(
