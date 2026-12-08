@@ -3,7 +3,10 @@
 //! A degraded or error message keeps the last live view, marked stale, instead of blanking the
 //! page. A switch between the agent and the in-process fallback whose first frames are empty
 //! keeps it too: a fresh fallback collector's first tick is valid but empty, so its empty view is
-//! only believed after a short grace period.
+//! only believed after a short grace period. A frame the agent publishes before its first real
+//! flush (empty, zero window) is never believed over rows already shown, and shows nothing at all
+//! before the first real frame, so the empty-table text means "no traffic" and never "not yet
+//! loaded".
 
 use uplink_host::ipc::RouteMode;
 use uplink_proto::network::LiveView;
@@ -15,7 +18,8 @@ pub const SOURCE_FLIP_GRACE_TICKS: u32 = 2;
 struct Settled {
     view: LiveView,
     source: RouteMode,
-    received_ms: u64,
+    /// Receive time of the newest frame whose agent timestamp advanced.
+    fresh_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,15 +42,25 @@ fn is_empty(view: &LiveView) -> bool {
     view.apps.is_empty() && view.flows.is_empty()
 }
 
+/// An empty frame with no sampling window: the agent's placeholder, not a measured view.
+fn is_placeholder(view: &LiveView) -> bool {
+    view.window_ms == 0 && is_empty(view)
+}
+
 impl LiveFeed {
     /// A fresh frame from `source`.
     pub fn on_event(&mut self, source: RouteMode, view: LiveView, received_ms: u64) {
         self.degraded = None;
         self.error = None;
 
+        if self.settled.is_none() && is_placeholder(&view) {
+            return;
+        }
         let hold = match &self.settled {
             Some(settled) => {
-                source != settled.source && is_empty(&view) && !is_empty(&settled.view)
+                is_empty(&view)
+                    && !is_empty(&settled.view)
+                    && (source != settled.source || is_placeholder(&view))
             }
             None => false,
         };
@@ -78,10 +92,18 @@ impl LiveFeed {
     }
 
     fn settle(&mut self, source: RouteMode, view: LiveView, received_ms: u64) {
+        let fresh_ms = match &self.settled {
+            Some(previous)
+                if previous.source == source && view.ts_unix_ms <= previous.view.ts_unix_ms =>
+            {
+                previous.fresh_ms
+            }
+            _ => received_ms,
+        };
         self.settled = Some(Settled {
             view,
             source,
-            received_ms,
+            fresh_ms,
         });
         self.pending = None;
         self.held = false;
@@ -107,9 +129,10 @@ impl LiveFeed {
         self.settled.as_ref().map(|s| s.source)
     }
 
-    /// When the shown view was received.
-    pub fn received_ms(&self) -> Option<u64> {
-        self.settled.as_ref().map(|s| s.received_ms)
+    /// When the shown view last advanced: a frame the agent re-sent unchanged does not count, so
+    /// a stalled collector reads as aging rather than "just now".
+    pub fn fresh_ms(&self) -> Option<u64> {
+        self.settled.as_ref().map(|s| s.fresh_ms)
     }
 
     /// The shown view is a retained one rather than what the current route just served.
@@ -223,6 +246,51 @@ mod tests {
         assert_eq!(feed.problem(), Some("collector starting"));
         assert_eq!(feed.source(), Some(RouteMode::Agent));
         assert_eq!(app_count(&feed), 3);
+    }
+
+    #[test]
+    fn a_repeated_frame_does_not_refresh_the_fresh_time() {
+        let mut feed = LiveFeed::default();
+        feed.on_event(RouteMode::Agent, view(1, 5), 100);
+        feed.on_event(RouteMode::Agent, view(1, 5), 200);
+        assert_eq!(feed.fresh_ms(), Some(100));
+    }
+
+    #[test]
+    fn an_advancing_frame_refreshes_it() {
+        let mut feed = LiveFeed::default();
+        feed.on_event(RouteMode::Agent, view(1, 5), 100);
+        feed.on_event(RouteMode::Agent, view(1, 6), 200);
+        assert_eq!(feed.fresh_ms(), Some(200));
+    }
+
+    #[test]
+    fn an_unprimed_empty_frame_keeps_the_previous_rows() {
+        let mut feed = LiveFeed::default();
+        feed.on_event(RouteMode::Agent, view(3, 1), 10);
+        let mut placeholder = view(0, 2);
+        placeholder.window_ms = 0;
+        feed.on_event(RouteMode::Agent, placeholder.clone(), 11);
+        assert_eq!(app_count(&feed), 3);
+        assert!(feed.is_stale());
+        assert_eq!(feed.fresh_ms(), Some(10));
+
+        let mut empty = LiveFeed::default();
+        empty.on_event(RouteMode::Agent, placeholder, 11);
+        assert!(
+            empty.view().is_none(),
+            "nothing is shown before a real frame"
+        );
+    }
+
+    #[test]
+    fn a_real_empty_frame_after_a_flush_is_believed() {
+        let mut feed = LiveFeed::default();
+        feed.on_event(RouteMode::Agent, view(3, 1), 10);
+        feed.on_event(RouteMode::Agent, view(0, 2), 11);
+        assert!(!feed.is_stale());
+        assert_eq!(app_count(&feed), 0);
+        assert_eq!(feed.fresh_ms(), Some(11));
     }
 
     #[test]

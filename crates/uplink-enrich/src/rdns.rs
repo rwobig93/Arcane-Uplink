@@ -59,6 +59,10 @@ impl HickoryPtrLookupBackend {
         // and cache-hit tests reason about; keeping a single cache layer
         // avoids surprising double-caching semantics.
         opts.cache_size = 0;
+        // A dead or slow resolver must not hold a lookup for the default
+        // multi-second timeout and retries.
+        opts.timeout = Duration::from_secs(2);
+        opts.attempts = 1;
         let mut builder =
             Resolver::builder_tokio().map_err(|e| RdnsError::BuildResolver(e.to_string()))?;
         *builder.options_mut() = opts;

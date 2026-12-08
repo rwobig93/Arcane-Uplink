@@ -4,6 +4,7 @@
 //! `service` is a frozen cfg-dispatch to the OS module's `build`.
 
 pub mod common;
+pub mod enrich_worker;
 pub mod service;
 pub mod throughput_watch;
 

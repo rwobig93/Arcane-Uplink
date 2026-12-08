@@ -16,6 +16,7 @@ time = { workspace = true, features = ["macros"] }
 uuid = { workspace = true }
 parking_lot = { workspace = true }
 async-trait = "0.1"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 # MaxMind DB reader; also reads DB-IP Lite's mmdb files (same on-disk format).
 maxminddb = "0.32"
 # rDNS (PTR) resolution.

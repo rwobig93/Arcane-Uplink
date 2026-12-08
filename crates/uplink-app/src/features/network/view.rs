@@ -75,7 +75,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
 }
 
 fn header<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
-    let mut updated = LastUpdated::new(state.feed.received_ms(), now_ms()).stale_after(STALE_AFTER);
+    let mut updated = LastUpdated::new(state.feed.fresh_ms(), now_ms()).stale_after(STALE_AFTER);
     if let Some(view) = state.feed.view() {
         updated = updated.sampled_at(u64::try_from(view.ts_unix_ms).ok());
     }

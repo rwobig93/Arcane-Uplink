@@ -1351,3 +1351,102 @@ async fn degraded_monitor_restart_keeps_the_live_view_and_takes_the_idle_thresho
     collector.stop().await.unwrap();
     drop(listener);
 }
+
+/// Enricher whose lookups never finish.
+#[derive(Default)]
+struct BlockedEnricher {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl uplink_collectors::service::Enricher for BlockedEnricher {
+    async fn enrich(&self, _ips: &[IpAddr]) -> Vec<uplink_proto::reachability::HopEnrichment> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::future::pending().await
+    }
+}
+
+/// Slow reverse DNS must not hold up the pump: the live view keeps getting
+/// new timestamps while an enrichment batch never returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_enricher_does_not_stop_the_live_view_advancing() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let enricher = Arc::new(BlockedEnricher::default());
+    let mut ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
+    ctx.enricher = enricher.clone();
+    let monitor = Arc::new(WindowsNetworkMonitor::new(
+        &ctx,
+        Arc::new(MemoryStore::default()),
+        MonitorOptions {
+            resolve_signers: false,
+            ..MonitorOptions::default()
+        },
+    ));
+    let collector: Arc<dyn Collector> = monitor.clone();
+    let backend: SharedBackend<Command, Topic> = monitor;
+    let bctx = BackendContext::in_process();
+    backend
+        .handle(
+            Command::Configure(ConfigureCommand::SetSettings(NetworkSettings {
+                live_interval_ms: 500,
+                ..NetworkSettings::default()
+            })),
+            &bctx,
+        )
+        .await
+        .unwrap();
+    collector.start().await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while enricher.calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        enricher.calls.load(Ordering::SeqCst) > 0,
+        "the loopback connection must reach the enricher"
+    );
+
+    let blocked_at = live_view(&backend, &bctx).await.ts_unix_ms;
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    let later = live_view(&backend, &bctx).await.ts_unix_ms;
+    assert!(
+        later >= blocked_at + 1_500,
+        "live view stalled behind enrichment: {blocked_at} -> {later}"
+    );
+    collector.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_subscriber_gets_no_frame_before_the_first_flush() {
+    let ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
+    let monitor = Arc::new(WindowsNetworkMonitor::new(
+        &ctx,
+        Arc::new(MemoryStore::default()),
+        MonitorOptions {
+            resolve_signers: false,
+            ..MonitorOptions::default()
+        },
+    ));
+    let collector: Arc<dyn Collector> = monitor.clone();
+    let backend: SharedBackend<Command, Topic> = monitor;
+    let bctx = BackendContext::in_process();
+    let mut live = backend
+        .subscribe(Topic::Live { interval_ms: 500 }, &bctx)
+        .await
+        .unwrap();
+
+    let early = tokio::time::timeout(Duration::from_millis(1_200), live.recv()).await;
+    assert!(early.is_err(), "no frame before the first flush: {early:?}");
+
+    collector.start().await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), live.recv())
+        .await
+        .expect("a frame after the first flush")
+        .expect("open stream");
+    let uplink_proto::network::Event::Live(view) = first else {
+        panic!("expected a live frame");
+    };
+    assert_eq!(view.capabilities.mode, CollectionMode::ConnectionsOnly);
+    collector.stop().await.unwrap();
+}

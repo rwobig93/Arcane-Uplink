@@ -1,8 +1,9 @@
 //! Linux network pillar backend + collector: source selection, the event
 //! loop (1s live / rollup cadence), persistence and subscriptions.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -26,6 +27,7 @@ use super::probe::{DnsBackend, EnvProbe, FlowBackend, SourcePlan};
 use super::procfs::ProcFs;
 use super::sockets::SocketTableSource;
 use crate::network::common::{DnsObserver, FlowPersistence, FlowSource};
+use crate::network::enrich_worker::{EnrichedBatch, EnrichmentWorker};
 use crate::service::{settings_key, BackendContext, PillarBackend, PillarBuildContext};
 
 pub const COLLECTOR_NAME: &str = "network.linux";
@@ -69,6 +71,9 @@ pub struct Shared {
     proc: ProcFs,
     resolver: SharedResolver,
     latest: Mutex<LiveView>,
+    /// Set once the run loop has published a real view; `latest` is a
+    /// placeholder before that and must not reach subscribers.
+    primed: AtomicBool,
     capabilities: Mutex<NetworkCapabilities>,
     settings: watch::Sender<NetworkSettings>,
     events: broadcast::Sender<Event>,
@@ -90,6 +95,7 @@ impl Shared {
                 flows: Vec::new(),
                 capabilities: capabilities.clone(),
             }),
+            primed: AtomicBool::new(false),
             capabilities: Mutex::new(capabilities),
             settings: watch::Sender::new(NetworkSettings::default()),
             events: broadcast::channel(1_024).0,
@@ -279,11 +285,22 @@ impl PillarBackend for LinuxNetworkBackend {
                     Duration::from_millis(u64::from(interval_ms.max(MIN_LIVE_INTERVAL_MS)));
                 tokio::spawn(async move {
                     let mut ticker = tokio::time::interval(period);
+                    // Sent only when the loop produced something new, so a
+                    // stalled loop reads as silence, not as fresh data.
+                    let mut last_sent = None;
                     loop {
                         ticker.tick().await;
+                        if !shared.primed.load(Ordering::Acquire) {
+                            continue;
+                        }
                         let Ok(view) = shared.latest.lock().map(|l| l.clone()) else {
                             break;
                         };
+                        let stamp = (view.ts_unix_ms, view.capabilities.clone());
+                        if last_sent.as_ref() == Some(&stamp) {
+                            continue;
+                        }
+                        last_sent = Some(stamp);
                         if tx.send(Event::Live(view)).await.is_err() {
                             break;
                         }
@@ -449,6 +466,20 @@ async fn persist(shared: &Shared, engine: &Mutex<NetworkEngine>, flush_all: bool
     }
 }
 
+/// Logs how long a background enrichment batch took, warning when it exceeded
+/// twice the live interval.
+fn log_enrichment(batch: &EnrichedBatch, live_ms: u32) {
+    let elapsed_ms = batch.elapsed.as_millis() as u64;
+    tracing::debug!(
+        ips = batch.ips.len(),
+        elapsed_ms,
+        "network enrichment finished"
+    );
+    if batch.elapsed > Duration::from_millis(u64::from(live_ms) * 2) {
+        tracing::warn!(ips = batch.ips.len(), elapsed_ms, "slow network enrichment");
+    }
+}
+
 async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInputs) {
     let engine = Mutex::new(engine);
     let mut settings_rx = shared.settings.subscribe();
@@ -465,6 +496,7 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
     let mut window_ms = initial.live_interval_ms;
     let mut flow_open = true;
     let mut dns_open = true;
+    let mut enrichment = EnrichmentWorker::spawn(Arc::clone(&shared.ctx.enricher));
     loop {
         tokio::select! {
             _ = inputs.stop.changed() => break,
@@ -494,7 +526,12 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
                 }
                 None => dns_open = false,
             },
+            Some(batch) = enrichment.recv() => {
+                log_enrichment(&batch, window_ms);
+                if let Ok(mut e) = engine.lock() { e.apply_enrichment(&batch.ips, batch.results); }
+            }
             _ = live.tick() => {
+                let started = Instant::now();
                 let tick = {
                     let Ok(mut e) = engine.lock() else { break };
                     let caps = shared.compose_capabilities(
@@ -511,12 +548,19 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
                 };
                 shared.publish_capabilities(tick.view.capabilities.clone());
                 if let Ok(mut latest) = shared.latest.lock() { *latest = tick.view; }
+                shared.primed.store(true, Ordering::Release);
                 for activity in tick.activities {
                     shared.publish_activity(activity);
                 }
                 if !tick.enrich.is_empty() {
-                    let results = shared.ctx.enricher.enrich(&tick.enrich).await;
-                    if let Ok(mut e) = engine.lock() { e.apply_enrichment(&tick.enrich, results); }
+                    if let Err(rejected) = enrichment.submit(tick.enrich) {
+                        if let Ok(mut e) = engine.lock() { e.release_enrichment(&rejected); }
+                    }
+                }
+                let elapsed = started.elapsed();
+                tracing::debug!(elapsed_ms = elapsed.as_millis() as u64, "network live flush");
+                if elapsed > Duration::from_millis(u64::from(window_ms) * 2) {
+                    tracing::warn!(elapsed_ms = elapsed.as_millis() as u64, "slow network live flush");
                 }
             }
             _ = rollup.tick() => persist(&shared, &engine, false).await,

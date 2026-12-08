@@ -511,23 +511,19 @@ impl State {
     fn rebuild(&mut self, ctx: &AppCtx) {
         self.unit = ctx.ui.network_rate_unit;
         let availability = self.availability();
-        match self.feed.view() {
-            Some(view) => {
-                self.live.set_rows(LiveRow::build(
-                    &view.apps,
-                    &view.flows,
-                    &availability,
-                    self.unit,
-                ));
-                let hosts = lib::aggregate_by_host::aggregate_flows_by_host(&view.flows);
-                let mut rows = HostRow::build(&hosts, &availability);
-                rows.retain(|row| matches(&self.filter, &row.host));
-                self.hosts.set_rows(rows);
-            }
-            None => {
-                self.live.set_rows(Vec::new());
-                self.hosts.set_rows(Vec::new());
-            }
+        // Rows already shown stay when there is no view; only a feed that never had
+        // one starts empty.
+        if let Some(view) = self.feed.view() {
+            self.live.set_rows(LiveRow::build(
+                &view.apps,
+                &view.flows,
+                &availability,
+                self.unit,
+            ));
+            let hosts = lib::aggregate_by_host::aggregate_flows_by_host(&view.flows);
+            let mut rows = HostRow::build(&hosts, &availability);
+            rows.retain(|row| matches(&self.filter, &row.host));
+            self.hosts.set_rows(rows);
         }
         self.rebuild_details(ctx);
     }

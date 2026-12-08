@@ -6,6 +6,7 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::bogon::{self, AddressClass};
@@ -56,6 +57,9 @@ pub struct EnrichmentService {
 }
 
 impl EnrichmentService {
+    /// Lookups in flight at once within one `enrich_many` call.
+    const CONCURRENCY: usize = 8;
+
     pub fn new(geoip: GeoIpResolver, rdns: Option<Arc<ReverseDnsResolver>>) -> Self {
         Self { geoip, rdns }
     }
@@ -65,11 +69,16 @@ impl EnrichmentService {
     /// wasted lookups and to avoid leaking private IPs to an external
     /// resolver). Never panics, including on an empty slice.
     pub async fn enrich_many(&self, ips: &[IpAddr]) -> Vec<EnrichmentResult> {
-        let mut results = Vec::with_capacity(ips.len());
-        for &ip in ips {
-            results.push(self.enrich_one(ip).await);
-        }
-        results
+        // `buffered` keeps input order; the rDNS rate limiter bounds the
+        // query rate, so concurrency only stops one slow lookup from
+        // holding up the rest.
+        // Futures are built eagerly into a Vec so the stream holds no closure
+        // over borrowed items, which breaks `Send` inference for callers.
+        let lookups: Vec<_> = ips.iter().copied().map(|ip| self.enrich_one(ip)).collect();
+        futures_util::stream::iter(lookups)
+            .buffered(Self::CONCURRENCY)
+            .collect()
+            .await
     }
 
     async fn enrich_one(&self, ip: IpAddr) -> EnrichmentResult {
@@ -215,6 +224,84 @@ mod tests {
         let service = EnrichmentService::new(geoip, None);
         let results = service.enrich_many(&["8.8.8.8".parse().unwrap()]).await;
         assert_eq!(results[0].hostname, None);
+    }
+
+    /// Resolves after a per-IP delay (milliseconds from the last octet),
+    /// recording how many lookups ran at once.
+    struct DelayedBackend {
+        running: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PtrLookupBackend for DelayedBackend {
+        async fn ptr_lookup(&self, ip: IpAddr) -> Result<Option<String>, RdnsError> {
+            use std::sync::atomic::Ordering;
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            let delay = match ip {
+                IpAddr::V4(v4) => u64::from(v4.octets()[3]),
+                IpAddr::V6(_) => 0,
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            Ok(Some(format!("host-{ip}")))
+        }
+    }
+
+    fn delayed_service() -> (EnrichmentService, Arc<DelayedBackend>) {
+        let backend = Arc::new(DelayedBackend {
+            running: Default::default(),
+            peak: Default::default(),
+        });
+        let config = ReverseDnsConfig {
+            rate_limit_burst: 1_000,
+            rate_limit_per_sec: 1_000,
+            ..ReverseDnsConfig::default()
+        };
+        let rdns = ReverseDnsResolver::new(backend.clone(), config);
+        (
+            EnrichmentService::new(GeoIpResolver::empty(), Some(Arc::new(rdns))),
+            backend,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enrich_many_keeps_input_order_with_concurrent_lookups() {
+        let (service, backend) = delayed_service();
+        // Later inputs finish first.
+        let ips: Vec<IpAddr> = (1..=6u8)
+            .map(|i| IpAddr::from([8, 8, 8, 70 - i * 10]))
+            .collect();
+        let results = service.enrich_many(&ips).await;
+        let got: Vec<IpAddr> = results.iter().map(|r| r.ip).collect();
+        assert_eq!(got, ips);
+        for result in &results {
+            assert_eq!(result.hostname, Some(format!("host-{}", result.ip)));
+        }
+        assert!(
+            backend.peak.load(std::sync::atomic::Ordering::SeqCst) > 1,
+            "lookups must overlap"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_lookup_does_not_delay_the_others() {
+        let (service, _) = delayed_service();
+        let slow = IpAddr::from([8, 8, 8, 200]);
+        let ips: Vec<IpAddr> = std::iter::once(slow)
+            .chain((1..=7u8).map(|i| IpAddr::from([8, 8, 4, i])))
+            .collect();
+        let started = tokio::time::Instant::now();
+        let results = service.enrich_many(&ips).await;
+        assert_eq!(results.len(), 8);
+        // Serial lookups would take 200 + 28 ms; concurrent ones only the
+        // slowest.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(220),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

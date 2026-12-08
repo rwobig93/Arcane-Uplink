@@ -326,6 +326,14 @@ impl NetworkEngine {
         }
     }
 
+    /// Forgets the placeholder entries of IPs that could not be handed to the
+    /// enricher, so the next tick queues them again.
+    pub fn release_enrichment(&mut self, ips: &[IpAddr]) {
+        for ip in ips {
+            self.enrichment.remove(ip);
+        }
+    }
+
     pub fn apply_enrichment(&mut self, ips: &[IpAddr], results: Vec<HopEnrichment>) {
         for (ip, mut result) in ips.iter().zip(results) {
             result.rdns = result.rdns.filter(|name| !name.is_empty());

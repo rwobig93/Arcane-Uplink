@@ -7340,6 +7340,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "flate2",
+ "futures-util",
  "hickory-resolver",
  "lru 0.18.4",
  "maxminddb",

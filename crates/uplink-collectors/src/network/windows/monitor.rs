@@ -27,7 +27,8 @@ use super::super::common::{
     DnsObservation, DnsObserver, FlowAggregator, FlowBucket, FlowCounters, FlowEvent,
     FlowPersistence, FlowSource, OpenFlows,
 };
-use super::attribution::{unknown_app_ref, AppAttributor};
+use super::super::enrich_worker::{EnrichedBatch, EnrichmentWorker};
+use super::attribution::{unknown_app_ref, AppAttributor, Attribution};
 use super::etw::{EtwDnsObserver, EtwFlowSource, EtwSession, SESSION_NAME};
 use super::events::unix_now_ms;
 use super::hosts::HostResolver;
@@ -107,6 +108,9 @@ fn immediate_interval(period: Duration) -> Interval {
 
 struct State {
     live: LiveView,
+    /// `false` until the pump has flushed a real view: `live` is a placeholder
+    /// before that and must not reach subscribers.
+    live_flushed: bool,
     capabilities: NetworkCapabilities,
     note: Option<String>,
     last_health: Option<CollectorHealth>,
@@ -218,6 +222,7 @@ impl WindowsNetworkMonitor {
                 settings: RwLock::new(NetworkSettings::default()),
                 state: RwLock::new(State {
                     live: empty_live(&capabilities),
+                    live_flushed: false,
                     capabilities,
                     note: None,
                     last_health: None,
@@ -235,6 +240,18 @@ impl WindowsNetworkMonitor {
 
     pub fn live_view(&self) -> LiveView {
         read(&self.inner.state).live.clone()
+    }
+
+    /// The flushed live view unless it equals the one last sent.
+    fn unsent_live(
+        inner: &Inner,
+        last_sent: &Option<(UnixMs, NetworkCapabilities)>,
+    ) -> Option<LiveView> {
+        let state = read(&inner.state);
+        let unchanged = last_sent.as_ref().is_some_and(|(ts, capabilities)| {
+            *ts == state.live.ts_unix_ms && *capabilities == state.live.capabilities
+        });
+        (state.live_flushed && !unchanged).then(|| state.live.clone())
     }
 
     pub fn etw_session(&self) -> &Arc<EtwSession> {
@@ -343,7 +360,12 @@ impl Collector for WindowsNetworkMonitor {
             inner: Arc::clone(inner),
             aggregator: FlowAggregator::default().with_open(carried),
             hosts: HostResolver::default(),
+            enrichment: EnrichmentWorker::spawn(Arc::clone(&inner.enricher)),
             attributor: Some(AppAttributor::windows(inner.options.resolve_signers)),
+            attribution: None,
+            resolved: HashMap::new(),
+            attempted: HashSet::new(),
+            first_flush: true,
             deferred: Vec::new(),
             detector: ActivityDetector::new(known),
             static_notes: notes,
@@ -463,11 +485,17 @@ impl PillarBackend for WindowsNetworkMonitor {
                 tokio::spawn(async move {
                     let mut tick = tokio::time::interval(period);
                     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    // Sent only when the pump produced something new, so a
+                    // stalled pump reads as silence, not as fresh data.
+                    let mut last_sent: Option<(UnixMs, NetworkCapabilities)> = None;
                     loop {
                         tokio::select! {
                             _ = tx.closed() => break,
                             _ = tick.tick() => {
-                                let view = read(&inner.state).live.clone();
+                                let Some(view) = Self::unsent_live(&inner, &last_sent) else {
+                                    continue;
+                                };
+                                last_sent = Some((view.ts_unix_ms, view.capabilities.clone()));
                                 if tx.send(Event::Live(view)).await.is_err() {
                                     break;
                                 }
@@ -502,15 +530,37 @@ impl PillarBackend for WindowsNetworkMonitor {
     }
 }
 
+/// Result of one background attribution run; the attributor travels with it
+/// because the blocking thread owns it while it works.
+struct AttributionOutcome {
+    attributor: AppAttributor,
+    created: Vec<AppIdentity>,
+    resolved: Vec<(ProcessKey, Attribution)>,
+    /// Every key the run looked at, attributed or still pending.
+    attempted: Vec<ProcessKey>,
+    elapsed: Duration,
+}
+
 /// Single task owning aggregation state.
 struct Pump {
     inner: Arc<Inner>,
     aggregator: FlowAggregator,
     hosts: HostResolver,
-    /// `None` only while moved into a blocking attribution call.
+    enrichment: EnrichmentWorker,
+    /// `None` only while moved into a background attribution run.
     attributor: Option<AppAttributor>,
-    /// Completed rollup buckets of keys whose attribution is still pending,
-    /// held back so their traffic lands on the resolved app.
+    attribution: Option<JoinHandle<AttributionOutcome>>,
+    /// Every attribution the pump has received, readable while the
+    /// attributor is away; keys missing here show as the unknown process.
+    resolved: HashMap<ProcessKey, Attribution>,
+    /// Keys an attribution run has looked at. A live flow whose key is in
+    /// neither map is new and joins the view once the run answers, rather
+    /// than showing as the unknown process first.
+    attempted: HashSet<ProcessKey>,
+    /// `true` until this pump has published a view.
+    first_flush: bool,
+    /// Completed rollup buckets whose attribution has not resolved yet, held
+    /// back so their traffic lands on the resolved app.
     deferred: Vec<FlowBucket>,
     detector: ActivityDetector,
     static_notes: Vec<String>,
@@ -522,6 +572,10 @@ struct Pump {
 }
 
 impl Pump {
+    /// How long a new pump's first flush waits for attribution so that its
+    /// view is complete instead of replacing the previous one with fewer flows.
+    const FIRST_ATTRIBUTION_WAIT: Duration = Duration::from_secs(1);
+
     fn idle_prune_ms(&self) -> i64 {
         read(&self.inner.settings).live_idle_prune_ms()
     }
@@ -529,6 +583,21 @@ impl Pump {
     fn intervals(&self) -> (u32, u32) {
         let settings = read(&self.inner.settings);
         (settings.live_interval_ms, settings.rollup_interval_secs)
+    }
+
+    /// Duration past which a flush or background job is logged as slow.
+    fn slow_threshold(&self) -> Duration {
+        Duration::from_millis(u64::from(self.intervals().0) * 2)
+    }
+
+    /// Resolves when the running attribution finishes; never while none runs.
+    async fn attribution_finished(
+        job: &mut Option<JoinHandle<AttributionOutcome>>,
+    ) -> Result<AttributionOutcome, tokio::task::JoinError> {
+        match job {
+            Some(handle) => handle.await,
+            None => std::future::pending().await,
+        }
     }
 
     async fn run(
@@ -563,6 +632,12 @@ impl Pump {
                     }
                 }
                 Some(observation) = dns.recv() => self.hosts.observe_dns(&observation),
+                Some(batch) = self.enrichment.recv() => self.apply_enrichment(batch),
+                joined = Self::attribution_finished(&mut self.attribution) => {
+                    self.attribution = None;
+                    self.apply_attribution(joined).await;
+                    self.write_deferred(false).await;
+                }
                 _ = live_tick.tick() => {
                     let window_ms = u32::try_from(window_start.elapsed().as_millis())
                         .unwrap_or(u32::MAX)
@@ -595,23 +670,24 @@ impl Pump {
     }
 
     fn app_ref(&self, key: &ProcessKey) -> uplink_proto::network::AppRef {
-        self.attributor
-            .as_ref()
-            .and_then(|attributor| attributor.get(key))
+        self.resolved
+            .get(key)
             .map(|attribution| attribution.app.clone())
             .unwrap_or_else(|| unknown_app_ref(key))
     }
 
-    /// Attributes unknown keys on a blocking thread and upserts new
-    /// identities.
-    async fn attribute(&mut self, keys: HashSet<ProcessKey>) {
+    /// Starts attributing the unknown keys among `keys` on a blocking
+    /// thread. Does nothing while a run is active; the keys are offered
+    /// again by the next flush.
+    fn request_attribution(&mut self, keys: impl IntoIterator<Item = ProcessKey>) {
+        if self.attribution.is_some() {
+            return;
+        }
         let missing: Vec<ProcessKey> = keys
             .into_iter()
-            .filter(|key| {
-                self.attributor
-                    .as_ref()
-                    .is_some_and(|attributor| attributor.get(key).is_none())
-            })
+            .filter(|key| !self.resolved.contains_key(key))
+            .collect::<HashSet<_>>()
+            .into_iter()
             .collect();
         if missing.is_empty() {
             return;
@@ -619,23 +695,84 @@ impl Pump {
         let Some(mut attributor) = self.attributor.take() else {
             return;
         };
-        let joined = tokio::task::spawn_blocking(move || {
-            let created = attributor.resolve_all(missing, Instant::now());
-            (attributor, created)
-        })
-        .await;
-        let created = match joined {
-            Ok((attributor, created)) => {
-                self.attributor = Some(attributor);
-                created
+        self.attribution = Some(tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let created = attributor.resolve_all(missing.iter().copied(), started);
+            let resolved = missing
+                .iter()
+                .filter_map(|key| attributor.get(key).map(|found| (*key, found.clone())))
+                .collect();
+            AttributionOutcome {
+                attributor,
+                created,
+                resolved,
+                attempted: missing,
+                elapsed: started.elapsed(),
             }
-            Err(_) => {
+        }));
+    }
+
+    /// Takes a finished attribution run's results and upserts the new
+    /// identities.
+    async fn apply_attribution(
+        &mut self,
+        joined: Result<AttributionOutcome, tokio::task::JoinError>,
+    ) {
+        let outcome = match joined {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                tracing::warn!(%err, "network attribution task failed");
                 self.attributor = Some(AppAttributor::windows(self.inner.options.resolve_signers));
-                Vec::new()
+                return;
             }
         };
-        for identity in created {
+        tracing::debug!(
+            keys = outcome.resolved.len(),
+            elapsed_ms = outcome.elapsed.as_millis() as u64,
+            "network attribution finished"
+        );
+        if outcome.elapsed > self.slow_threshold() {
+            tracing::warn!(
+                elapsed_ms = outcome.elapsed.as_millis() as u64,
+                "slow network attribution"
+            );
+        }
+        self.attributor = Some(outcome.attributor);
+        if self.resolved.len() + outcome.resolved.len() > AppAttributor::MAX_PROCESSES {
+            self.resolved.clear();
+        }
+        self.resolved.extend(outcome.resolved);
+        if self.attempted.len() + outcome.attempted.len() > AppAttributor::MAX_PROCESSES {
+            self.attempted.clear();
+        }
+        self.attempted.extend(outcome.attempted);
+        for identity in outcome.created {
             self.persist_identity(identity).await;
+        }
+    }
+
+    /// Waits for a running attribution and applies it.
+    async fn settle_attribution(&mut self) {
+        if let Some(handle) = self.attribution.take() {
+            self.apply_attribution(handle.await).await;
+        }
+    }
+
+    fn apply_enrichment(&mut self, batch: EnrichedBatch) {
+        tracing::debug!(
+            ips = batch.ips.len(),
+            elapsed_ms = batch.elapsed.as_millis() as u64,
+            "network enrichment finished"
+        );
+        if batch.elapsed > self.slow_threshold() {
+            tracing::warn!(
+                ips = batch.ips.len(),
+                elapsed_ms = batch.elapsed.as_millis() as u64,
+                "slow network enrichment"
+            );
+        }
+        for (ip, result) in batch.ips.iter().zip(batch.results) {
+            self.hosts.record_enrichment(*ip, result);
         }
     }
 
@@ -703,14 +840,35 @@ impl Pump {
     }
 
     async fn flush_live(&mut self, window_ms: u32) {
+        let started = Instant::now();
         let now = unix_now_ms();
         let capabilities = self.refresh_capabilities();
         let measurable = capabilities.byte_counts_available;
-        let flows = self
+        let mut flows = self
             .aggregator
             .live_snapshot(now, self.idle_prune_ms(), |_| measurable);
-        self.attribute(flows.iter().map(|flow| flow.key.process).collect())
-            .await;
+        let keys: HashSet<ProcessKey> = flows
+            .iter()
+            .map(|flow| flow.key.process)
+            .chain(self.deferred.iter().map(|bucket| bucket.key.process))
+            .collect();
+        self.request_attribution(keys);
+        if self.first_flush {
+            if let Some(job) = self.attribution.as_mut() {
+                match tokio::time::timeout(Self::FIRST_ATTRIBUTION_WAIT, job).await {
+                    Ok(joined) => {
+                        self.attribution = None;
+                        self.apply_attribution(joined).await;
+                    }
+                    Err(_) => return,
+                }
+            }
+            self.first_flush = false;
+        }
+        flows.retain(|flow| {
+            self.resolved.contains_key(&flow.key.process)
+                || self.attempted.contains(&flow.key.process)
+        });
         self.hosts.purge_expired(now);
         self.hosts
             .sync_enrichment_generation(self.inner.enricher.generation());
@@ -718,9 +876,9 @@ impl Pump {
             .hosts
             .needs_enrichment(flows.iter().map(|flow| flow.key.remote_ip));
         if !needs_enrichment.is_empty() {
-            let results = self.inner.enricher.enrich(&needs_enrichment).await;
-            for (ip, result) in needs_enrichment.iter().zip(results) {
-                self.hosts.record_enrichment(*ip, result);
+            self.hosts.mark_in_flight(&needs_enrichment);
+            if let Err(rejected) = self.enrichment.submit(needs_enrichment) {
+                self.hosts.release_in_flight(&rejected);
             }
         }
         let view = LiveViewBuilder.build_live(
@@ -735,41 +893,72 @@ impl Pump {
         self.detector
             .set_watch_thresholds(self.inner.throughput_watch.thresholds());
         let activity = self.detector.detect(&view, &settings);
-        write(&self.inner.state).live = view;
+        {
+            let mut state = write(&self.inner.state);
+            state.live = view;
+            state.live_flushed = true;
+        }
         for event in activity {
             let _ = self.inner.events.send(Event::Activity(event.clone()));
             self.inner.alerts.emit(AlertInput::Network(event));
         }
         self.inner.emit_health();
+        let elapsed = started.elapsed();
+        tracing::debug!(
+            flows = flows.len(),
+            elapsed_ms = elapsed.as_millis() as u64,
+            "network live flush"
+        );
+        if elapsed > self.slow_threshold() {
+            tracing::warn!(
+                flows = flows.len(),
+                elapsed_ms = elapsed.as_millis() as u64,
+                "slow network live flush"
+            );
+        }
     }
 
     async fn flush_rollups(&mut self, all: bool) {
         let now = unix_now_ms();
-        let mut buckets = std::mem::take(&mut self.deferred);
         if all {
-            buckets.extend(self.aggregator.drain_all());
+            self.settle_attribution().await;
+            self.deferred.extend(self.aggregator.drain_all());
         } else {
-            buckets.extend(self.aggregator.drain_completed(now));
+            self.deferred.extend(self.aggregator.drain_completed(now));
         }
-        if buckets.is_empty() {
+        if self.deferred.is_empty() {
             return;
         }
-        self.attribute(buckets.iter().map(|bucket| bucket.key.process).collect())
-            .await;
-        // Pending keys resolve or fall back to the unknown identity within
-        // the attributor's retry window, which bounds how long buckets wait.
-        // The final flush writes everything as currently attributed.
-        if !all {
-            if let Some(attributor) = &self.attributor {
-                let (pending, ready): (Vec<FlowBucket>, Vec<FlowBucket>) = buckets
-                    .into_iter()
-                    .partition(|bucket| attributor.is_pending(&bucket.key.process));
-                self.deferred = pending;
-                buckets = ready;
-            }
-            if buckets.is_empty() {
-                return;
-            }
+        let keys: Vec<ProcessKey> = self
+            .deferred
+            .iter()
+            .map(|bucket| bucket.key.process)
+            .collect();
+        self.request_attribution(keys);
+        if all {
+            self.settle_attribution().await;
+        }
+        self.write_deferred(all).await;
+    }
+
+    /// Persists the held-back buckets whose keys are attributed (all of them
+    /// on the final flush, unattributed keys as the unknown process). Pending
+    /// keys resolve or fall back to the unknown identity within the
+    /// attributor's retry window, which bounds how long buckets wait.
+    async fn write_deferred(&mut self, all: bool) {
+        let now = unix_now_ms();
+        let held = std::mem::take(&mut self.deferred);
+        let buckets = if all {
+            held
+        } else {
+            let (ready, waiting): (Vec<FlowBucket>, Vec<FlowBucket>) = held
+                .into_iter()
+                .partition(|bucket| self.resolved.contains_key(&bucket.key.process));
+            self.deferred = waiting;
+            ready
+        };
+        if buckets.is_empty() {
+            return;
         }
         let bytes = read(&self.inner.state).capabilities.byte_counts_available;
         type RowKey = (UnixMs, String, Transport, IpAddr, u16);
@@ -812,11 +1001,7 @@ impl Pump {
         let identities: Vec<AppIdentity> = apps
             .iter()
             .filter_map(|(app_id, key)| {
-                let attributed = self
-                    .attributor
-                    .as_ref()
-                    .and_then(|attributor| attributor.get(key));
-                let mut identity = match attributed {
+                let mut identity = match self.resolved.get(key) {
                     Some(attribution) => attribution.identity.clone(),
                     None if AppIdentity::is_unknown_id(app_id) => AppIdentity::unknown(seen_at),
                     None => return None,

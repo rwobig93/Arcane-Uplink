@@ -2,7 +2,7 @@
 //! from the enrichment service, otherwise unlabeled. DoH/DoT
 //! lookups never reach the DNS-Client provider and fall through to rDNS.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use uplink_proto::network::{HostSource, RemoteEndpoint};
@@ -18,6 +18,8 @@ pub struct HostResolver {
     /// `None` means enrichment answered without a name (do not ask again).
     enrichment: HashMap<IpAddr, HopEnrichment>,
     enrichment_generation: u64,
+    /// IPs handed to the enrichment worker whose answer has not arrived.
+    in_flight: HashSet<IpAddr>,
 }
 
 impl HostResolver {
@@ -55,7 +57,11 @@ impl HostResolver {
             if out.len() >= Self::ENRICH_BATCH {
                 break;
             }
-            if ip.is_unspecified() || out.contains(&ip) || self.enrichment.contains_key(&ip) {
+            if ip.is_unspecified()
+                || out.contains(&ip)
+                || self.enrichment.contains_key(&ip)
+                || self.in_flight.contains(&ip)
+            {
                 continue;
             }
             out.push(ip);
@@ -69,10 +75,25 @@ impl HostResolver {
         if self.enrichment_generation != generation {
             self.enrichment_generation = generation;
             self.enrichment.clear();
+            self.in_flight.clear();
+        }
+    }
+
+    /// Marks `ips` as handed to the enrichment worker so they are not
+    /// requested again before it answers.
+    pub fn mark_in_flight(&mut self, ips: &[IpAddr]) {
+        self.in_flight.extend(ips.iter().copied());
+    }
+
+    /// Forgets `ips` that could not be handed over, so a later flush asks again.
+    pub fn release_in_flight(&mut self, ips: &[IpAddr]) {
+        for ip in ips {
+            self.in_flight.remove(ip);
         }
     }
 
     pub fn record_enrichment(&mut self, ip: IpAddr, mut enrichment: HopEnrichment) {
+        self.in_flight.remove(&ip);
         if self.enrichment.len() >= Self::MAX_ENRICHMENT_ENTRIES
             && !self.enrichment.contains_key(&ip)
         {
@@ -101,6 +122,26 @@ mod tests {
         hosts.sync_enrichment_generation(0);
         assert!(hosts.needs_enrichment([ip]).is_empty());
 
+        hosts.sync_enrichment_generation(1);
+        assert_eq!(hosts.needs_enrichment([ip]), vec![ip]);
+    }
+
+    #[test]
+    fn in_flight_ips_are_not_requested_again() {
+        let ip = IpAddr::from([89, 160, 20, 112]);
+        let other = IpAddr::from([89, 160, 20, 113]);
+        let mut hosts = HostResolver::default();
+        assert_eq!(hosts.needs_enrichment([ip, other]), vec![ip, other]);
+
+        hosts.mark_in_flight(&[ip]);
+        assert_eq!(hosts.needs_enrichment([ip, other]), vec![other]);
+
+        hosts.release_in_flight(&[ip]);
+        assert_eq!(hosts.needs_enrichment([ip]), vec![ip]);
+
+        hosts.mark_in_flight(&[ip]);
+        hosts.record_enrichment(ip, HopEnrichment::default());
+        assert!(hosts.needs_enrichment([ip]).is_empty());
         hosts.sync_enrichment_generation(1);
         assert_eq!(hosts.needs_enrichment([ip]), vec![ip]);
     }
