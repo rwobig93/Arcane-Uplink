@@ -32,6 +32,9 @@ pub const TIER_ENV: &str = "UPLINK_EFFECTS_TIER";
 
 /// A redraw this close to the scheduled time counts as the scheduled frame.
 const REDRAW_SLACK: Duration = Duration::from_millis(2);
+/// A scene frame this long after the previous one, with frames scheduled the
+/// whole time, means the UI thread stalled or the redraw chain was lost.
+const LATE_FRAME: Duration = Duration::from_secs(2);
 
 fn smoothstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -102,7 +105,9 @@ impl DevOverrides {
 #[derive(Debug, Clone)]
 pub enum EffectsMessage {
     Window(window::Id, WindowSignal),
-    Minimized(window::Id, Option<bool>),
+    /// Reply to a minimised query sent when the host had seen the given number
+    /// of size and focus signals.
+    Minimized(window::Id, u64, Option<bool>),
     /// The canvas saw a cross-fade finish; the old scene can be dropped.
     FadeComplete,
 }
@@ -273,6 +278,44 @@ impl Fade {
 pub struct FrameState {
     frame: Option<Instant>,
     next_at: Option<Instant>,
+    /// The host's run count when `frame` was drawn.
+    run: u64,
+}
+
+/// The settings and window state that decide whether the scene may animate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PauseInputs {
+    reduced: bool,
+    hidden: bool,
+    minimized: bool,
+    effects_off: bool,
+    animated_scene: bool,
+}
+
+impl PauseInputs {
+    fn may_animate(self) -> bool {
+        !self.reduced && !self.hidden && !self.minimized && !self.effects_off && self.animated_scene
+    }
+
+    /// Names of the inputs that differ from `before`.
+    fn changed_from(self, before: Option<Self>) -> Vec<&'static str> {
+        let Some(before) = before else {
+            return vec!["initial"];
+        };
+        [
+            ("reduced", self.reduced != before.reduced),
+            ("hidden", self.hidden != before.hidden),
+            ("minimized", self.minimized != before.minimized),
+            ("effects_off", self.effects_off != before.effects_off),
+            (
+                "animated_scene",
+                self.animated_scene != before.animated_scene,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect()
+    }
 }
 
 /// The next frame time on a fixed cadence, resynchronising after an overrun.
@@ -305,6 +348,14 @@ pub struct EffectsHost {
     fade: Option<Fade>,
     fade_reported: Cell<bool>,
     was_running: bool,
+    /// Incremented each time frames start being scheduled again.
+    runs: u64,
+    /// Size and focus signals seen, to spot minimised replies that are already stale.
+    window_signals: u64,
+    pause: Option<PauseInputs>,
+    /// Scene frames that arrived [`LATE_FRAME`] or more after the previous one
+    /// while frames were scheduled throughout.
+    late_frames: Cell<u64>,
 }
 
 impl std::fmt::Debug for EffectsHost {
@@ -343,6 +394,10 @@ impl EffectsHost {
             fade: None,
             fade_reported: Cell::new(false),
             was_running: false,
+            runs: 0,
+            window_signals: 0,
+            pause: None,
+            late_frames: Cell::new(0),
         }
     }
 
@@ -397,11 +452,22 @@ impl EffectsHost {
     /// Whether settings and window state allow frames, ignoring a suspension
     /// caused by overload.
     fn may_animate(&self) -> bool {
-        !self.reduced
-            && !self.hidden
-            && !self.minimized
-            && self.policy != TierPolicy::Off
-            && self.layers().any(SceneLayer::animated)
+        self.pause_inputs().may_animate()
+    }
+
+    fn pause_inputs(&self) -> PauseInputs {
+        PauseInputs {
+            reduced: self.reduced,
+            hidden: self.hidden,
+            minimized: self.minimized,
+            effects_off: self.policy == TierPolicy::Off,
+            animated_scene: self.layers().any(SceneLayer::animated),
+        }
+    }
+
+    /// Scene frames that arrived far later than scheduled; see [`LATE_FRAME`].
+    pub fn late_frames(&self) -> u64 {
+        self.late_frames.get()
     }
 
     /// The palette the scene is drawn with. A static scene keeps the palette it
@@ -456,17 +522,29 @@ impl EffectsHost {
 
     pub fn update(&mut self, message: EffectsMessage, main: window::Id) -> Task<EffectsMessage> {
         match message {
-            EffectsMessage::Window(id, _) | EffectsMessage::Minimized(id, _) if id != main => {}
+            EffectsMessage::Window(id, _) | EffectsMessage::Minimized(id, ..) if id != main => {}
             EffectsMessage::Window(_, WindowSignal::Resized(size)) => {
+                self.window_signals += 1;
                 self.set_minimized(size.width < 1.0 || size.height < 1.0);
             }
-            EffectsMessage::Window(_, WindowSignal::Focused) => self.set_minimized(false),
-            EffectsMessage::Window(id, WindowSignal::Unfocused) => {
-                return window::is_minimized(id)
-                    .map(move |minimized| EffectsMessage::Minimized(id, minimized));
+            EffectsMessage::Window(_, WindowSignal::Focused) => {
+                self.window_signals += 1;
+                self.set_minimized(false);
             }
-            EffectsMessage::Minimized(_, minimized) => {
-                if let Some(minimized) = minimized {
+            EffectsMessage::Window(id, WindowSignal::Unfocused) => {
+                let asked = self.window_signals;
+                return window::is_minimized(id)
+                    .map(move |minimized| EffectsMessage::Minimized(id, asked, minimized));
+            }
+            EffectsMessage::Minimized(_, asked, minimized) => {
+                if asked != self.window_signals {
+                    // A restore or resize arrived after the query, so its answer is out of date.
+                    tracing::info!(
+                        ?minimized,
+                        newer_signals = self.window_signals - asked,
+                        "effects ignored a stale minimised reply"
+                    );
+                } else if let Some(minimized) = minimized {
                     self.set_minimized(minimized);
                 }
             }
@@ -550,14 +628,54 @@ impl EffectsHost {
     /// Cross-fades need frames; without them switch instantly. Restarts frame
     /// sampling when frames resume so the pause does not read as overload.
     fn settle(&mut self) {
+        let pause = self.pause_inputs();
+        if self.pause != Some(pause) {
+            tracing::info!(
+                changed = ?pause.changed_from(self.pause),
+                may_animate = pause.may_animate(),
+                reduced = pause.reduced,
+                hidden = pause.hidden,
+                minimized = pause.minimized,
+                effects_off = pause.effects_off,
+                animated_scene = pause.animated_scene,
+                "effects pause inputs changed"
+            );
+            self.pause = Some(pause);
+        }
         let running = self.is_running();
         if !running && self.fade.is_some() {
             self.finish_fade();
         }
         if running && !self.was_running {
+            self.runs += 1;
             self.meter.get_mut().restart();
         }
         self.was_running = running;
+    }
+
+    /// Counts and logs a scene frame that follows the previous one by
+    /// [`LATE_FRAME`] or more although frames stayed scheduled.
+    fn note_late_frame(&self, state: &FrameState, now: Instant) {
+        if state.run != self.runs {
+            return;
+        }
+        let Some(previous) = state.frame else {
+            return;
+        };
+        let gap = now.saturating_duration_since(previous);
+        if gap < LATE_FRAME {
+            return;
+        }
+        let late = state
+            .next_at
+            .map_or(gap, |at| now.saturating_duration_since(at));
+        self.late_frames.set(self.late_frames.get() + 1);
+        tracing::info!(
+            gap_ms = gap.as_millis() as u64,
+            late_ms = late.as_millis() as u64,
+            late_frames = self.late_frames.get(),
+            "effects scene frame arrived late: the UI thread stalled or no redraw came"
+        );
     }
 
     fn on_redraw(&self, state: &mut FrameState, now: Instant) -> Option<Action<EffectsMessage>> {
@@ -565,6 +683,7 @@ impl EffectsHost {
             return None;
         }
         let parked_until = self.meter.borrow().retry_at();
+        let resumed = parked_until.is_some();
         if let Some(retry_at) = parked_until {
             if now + REDRAW_SLACK < retry_at {
                 return Some(Action::request_redraw_at(retry_at));
@@ -573,7 +692,11 @@ impl EffectsHost {
             state.next_at = None;
         }
         if state.next_at.is_none_or(|at| now + REDRAW_SLACK >= at) {
+            if !resumed {
+                self.note_late_frame(state, now);
+            }
             state.frame = Some(now);
+            state.run = self.runs;
             let quality = self.meter.borrow_mut().record_frame(now);
             let parked_until = self.meter.borrow().retry_at();
             if let Some(retry_at) = parked_until {
@@ -651,6 +774,7 @@ impl canvas::Program<EffectsMessage> for SceneCanvas<'_> {
 mod tests {
     use super::super::debug::DebugScene;
     use super::super::scene::NullScene;
+    use super::super::tier::MAX_PARK;
     use super::*;
 
     const WGPU: Backend = Backend::Wgpu { low_power: true };
@@ -778,9 +902,10 @@ mod tests {
             main,
         );
         assert!(rig.host.tick_interval().is_some());
+        let asked = rig.host.window_signals;
         let _ = rig
             .host
-            .update(EffectsMessage::Minimized(main, Some(true)), main);
+            .update(EffectsMessage::Minimized(main, asked, Some(true)), main);
         assert_eq!(rig.host.tick_interval(), None);
         let _ = rig
             .host
@@ -952,6 +1077,7 @@ mod tests {
         assert_eq!(rig.host.tick_interval(), None);
 
         let retry_at = rig.host.meter.borrow().retry_at().unwrap();
+        assert!(retry_at <= parked_at + MAX_PARK);
         let frame = state.frame;
         assert!(rig
             .host
@@ -963,6 +1089,149 @@ mod tests {
         let _ = rig.host.on_redraw(&mut state, resumed);
         assert!(!rig.host.meter.borrow().is_off());
         assert_eq!(state.frame, Some(resumed));
+        assert_eq!(rig.host.late_frames(), 0, "a park is not a lost frame");
+    }
+
+    #[test]
+    fn repeated_overruns_never_park_the_scene_past_the_cap() {
+        let mut rig = Rig::new(DebugScene::ID, Backend::TinySkia);
+        rig.tier = EffectsTier::Low;
+        rig.sync();
+        let mut state = FrameState::default();
+        let slow = Quality::Low.interval() * 3;
+        let mut at = rig.now;
+        let mut parks = 0;
+        while parks < 6 {
+            let _ = rig.host.on_redraw(&mut state, at);
+            let retry_at = rig.host.meter.borrow().retry_at();
+            if let Some(retry_at) = retry_at {
+                parks += 1;
+                assert!(retry_at <= at + MAX_PARK, "park {parks} too long");
+                at = retry_at;
+            } else {
+                at += slow;
+            }
+        }
+    }
+
+    #[test]
+    fn a_stale_minimized_reply_is_ignored_after_restore() {
+        let mut rig = Rig::new(DebugScene::ID, WGPU);
+        let main = window::Id::unique();
+        // The query goes out on focus loss; the window is restored before the reply lands.
+        let _ = rig
+            .host
+            .update(EffectsMessage::Window(main, WindowSignal::Unfocused), main);
+        let asked = rig.host.window_signals;
+        let _ = rig.host.update(
+            EffectsMessage::Window(main, WindowSignal::Resized(Size::new(800.0, 600.0))),
+            main,
+        );
+        let _ = rig
+            .host
+            .update(EffectsMessage::Minimized(main, asked, Some(true)), main);
+        assert!(rig.host.tick_interval().is_some());
+
+        let _ = rig
+            .host
+            .update(EffectsMessage::Window(main, WindowSignal::Unfocused), main);
+        let _ = rig
+            .host
+            .update(EffectsMessage::Window(main, WindowSignal::Focused), main);
+        let _ = rig.host.update(
+            EffectsMessage::Minimized(main, rig.host.window_signals - 1, Some(true)),
+            main,
+        );
+        assert!(rig.host.tick_interval().is_some(), "focus also outdates it");
+    }
+
+    #[test]
+    fn a_stale_not_minimized_reply_does_not_undo_a_minimise() {
+        let mut rig = Rig::new(DebugScene::ID, WGPU);
+        let main = window::Id::unique();
+        let asked = rig.host.window_signals;
+        let _ = rig.host.update(
+            EffectsMessage::Window(main, WindowSignal::Resized(Size::ZERO)),
+            main,
+        );
+        let _ = rig
+            .host
+            .update(EffectsMessage::Minimized(main, asked, Some(false)), main);
+        assert_eq!(rig.host.tick_interval(), None);
+    }
+
+    #[test]
+    fn a_lost_deadline_restarts_the_chain_on_the_next_redraw_and_is_counted() {
+        let rig = Rig::new(DebugScene::ID, WGPU);
+        let mut state = FrameState::default();
+        let t0 = rig.now;
+        let interval = Quality::High.interval();
+        let _ = rig.host.on_redraw(&mut state, t0);
+        assert_eq!(state.next_at, Some(t0 + interval));
+
+        // The redraw at `t0 + interval` never came; an unrelated one does much later.
+        let revived = t0 + Duration::from_secs(30);
+        let action = rig.host.on_redraw(&mut state, revived);
+        assert!(action.is_some());
+        assert_eq!(state.frame, Some(revived));
+        assert_eq!(state.next_at, Some(revived + interval));
+        assert_eq!(rig.host.late_frames(), 1);
+
+        // Back on cadence: nothing more is counted.
+        let _ = rig.host.on_redraw(&mut state, revived + interval);
+        assert_eq!(rig.host.late_frames(), 1);
+    }
+
+    #[test]
+    fn frames_after_a_pause_are_not_counted_late() {
+        let mut rig = Rig::new(DebugScene::ID, WGPU);
+        let main = window::Id::unique();
+        let mut state = FrameState::default();
+        let _ = rig.host.on_redraw(&mut state, rig.now);
+        let _ = rig.host.update(
+            EffectsMessage::Window(main, WindowSignal::Resized(Size::ZERO)),
+            main,
+        );
+        let _ = rig.host.update(
+            EffectsMessage::Window(main, WindowSignal::Resized(Size::new(800.0, 600.0))),
+            main,
+        );
+        let later = rig.advance(Duration::from_secs(60));
+        let _ = rig.host.on_redraw(&mut state, later);
+        assert_eq!(state.frame, Some(later));
+        assert_eq!(rig.host.late_frames(), 0);
+    }
+
+    #[test]
+    fn pause_inputs_name_what_changed() {
+        let running = PauseInputs {
+            reduced: false,
+            hidden: false,
+            minimized: false,
+            effects_off: false,
+            animated_scene: true,
+        };
+        assert!(running.may_animate());
+        assert_eq!(running.changed_from(None), ["initial"]);
+        let minimized = PauseInputs {
+            minimized: true,
+            ..running
+        };
+        assert!(!minimized.may_animate());
+        assert_eq!(minimized.changed_from(Some(running)), ["minimized"]);
+        assert!(running.changed_from(Some(running)).is_empty());
+    }
+
+    #[test]
+    fn scene_time_keeps_advancing_after_many_wraps() {
+        let t0 = Instant::now();
+        let clock = SceneClock::new(8.0, t0);
+        let late = t0 + Duration::from_secs(72 * 3600) + Duration::from_millis(123);
+        let step = Duration::from_millis(100);
+        let a = clock.at(late);
+        let b = clock.at(late + step);
+        let advanced = (b - a).rem_euclid(SCENE_TIME_WRAP as f32);
+        assert!((advanced - 0.8).abs() < 1e-3, "{a} -> {b}");
     }
 
     #[test]

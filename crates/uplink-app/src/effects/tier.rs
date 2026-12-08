@@ -19,12 +19,25 @@ pub const DOWNGRADE_SUSTAIN: Duration = Duration::from_secs(3);
 pub const UPGRADE_RATIO: f32 = 0.92;
 /// Must stay at or above [`UPGRADE_RATIO`] for this long before stepping up.
 pub const UPGRADE_SUSTAIN: Duration = Duration::from_secs(15);
-/// Upper bound for the upgrade window after repeated downgrades.
+/// Upper bound for the upgrade window after repeated downgrades. A full window
+/// with no overrun also resets the back-off to [`UPGRADE_SUSTAIN`].
 pub const MAX_UPGRADE_SUSTAIN: Duration = Duration::from_secs(240);
+/// Longest single park; the back-off beyond it only delays upgrades.
+pub const MAX_PARK: Duration = Duration::from_secs(60);
 /// How often the frame meter feeds the controller.
 pub const SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 /// A gap this long between frames is a pause (hidden, covered, debugger), not load.
 pub const RESUME_GAP: Duration = Duration::from_millis(1500);
+/// A frame gap above this many intervals, and above [`STALL_GAP_FLOOR`], is a
+/// UI-thread stall rather than scene cost.
+pub const STALL_GAP_FRAMES: u32 = 3;
+/// Lower bound of the stall gap.
+pub const STALL_GAP_FLOOR: Duration = Duration::from_millis(300);
+
+/// The frame gap above which the sampler discards its window as a stall.
+pub fn stall_gap(interval: Duration) -> Duration {
+    (interval * STALL_GAP_FRAMES).max(STALL_GAP_FLOOR)
+}
 
 /// Animated scene quality. Scenes may lower density at [`Quality::Low`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -99,6 +112,7 @@ pub struct TierController {
     above_since: Option<Instant>,
     off_since: Option<Instant>,
     upgrade_sustain: Duration,
+    last_overrun: Option<Instant>,
 }
 
 impl TierController {
@@ -110,6 +124,7 @@ impl TierController {
             above_since: None,
             off_since: None,
             upgrade_sustain: UPGRADE_SUSTAIN,
+            last_overrun: None,
         }
     }
 
@@ -132,6 +147,7 @@ impl TierController {
         if self.is_off() {
             return self.quality;
         }
+        self.decay_back_off(now);
         if ratio < DOWNGRADE_RATIO {
             self.above_since = None;
             let since = *self.below_since.get_or_insert(now);
@@ -146,6 +162,7 @@ impl TierController {
                 // Each overrun makes the next recovery attempt wait longer, so a
                 // machine that cannot hold the ceiling does not flap between tiers.
                 self.upgrade_sustain = (self.upgrade_sustain * 2).min(MAX_UPGRADE_SUSTAIN);
+                self.last_overrun = Some(now);
             }
             return self.quality;
         }
@@ -172,9 +189,30 @@ impl TierController {
         self.off_since.is_some()
     }
 
-    /// When a parked scene may try again, using the current back-off window.
+    /// Without this the back-off would stay at its maximum for the rest of the
+    /// session after a few load spikes.
+    fn decay_back_off(&mut self, now: Instant) {
+        let healthy = self
+            .last_overrun
+            .is_some_and(|at| now.saturating_duration_since(at) >= MAX_UPGRADE_SUSTAIN);
+        if !healthy {
+            return;
+        }
+        self.last_overrun = None;
+        if self.upgrade_sustain != UPGRADE_SUSTAIN {
+            tracing::info!(
+                from_s = self.upgrade_sustain.as_secs(),
+                to_s = UPGRADE_SUSTAIN.as_secs(),
+                "effects back-off reset after a period without overruns"
+            );
+            self.upgrade_sustain = UPGRADE_SUSTAIN;
+        }
+    }
+
+    /// When a parked scene may try again: the back-off window, capped at [`MAX_PARK`].
     pub fn retry_at(&self) -> Option<Instant> {
-        self.off_since.map(|since| since + self.upgrade_sustain)
+        self.off_since
+            .map(|since| since + self.upgrade_sustain.min(MAX_PARK))
     }
 
     /// Leaves the parked state once the back-off has elapsed. Returns whether it did.
@@ -195,20 +233,34 @@ impl TierController {
 }
 
 /// Rolling one-second frame counter fed with the instants scene frames were drawn.
+///
+/// An isolated gap above [`stall_gap`] means the UI thread was busy with other
+/// work, so the window holding it is discarded instead of read as overload. Gaps
+/// that keep coming for [`DOWNGRADE_SUSTAIN`] are counted again: a scene whose
+/// every frame takes that long is overrunning.
 #[derive(Debug, Clone, Default)]
 pub struct FrameSampler {
     frames: VecDeque<Instant>,
     since: Option<Instant>,
+    /// Start of the current unbroken run of stall gaps.
+    stalled_since: Option<Instant>,
 }
 
 impl FrameSampler {
-    pub fn record(&mut self, at: Instant) {
-        if self
-            .frames
-            .back()
-            .is_some_and(|last| at.saturating_duration_since(*last) >= RESUME_GAP)
-        {
-            self.reset();
+    /// Records a frame drawn at `at` while frames are scheduled every `interval`.
+    pub fn record(&mut self, at: Instant, interval: Duration) {
+        let last = self.frames.back().copied();
+        let gap = last.map(|last| at.saturating_duration_since(last));
+        match (last, gap) {
+            (_, Some(gap)) if gap >= RESUME_GAP => self.reset(),
+            (Some(last), Some(gap)) if gap > stall_gap(interval) => {
+                let since = *self.stalled_since.get_or_insert(last);
+                if at.saturating_duration_since(since) < DOWNGRADE_SUSTAIN {
+                    self.frames.clear();
+                    self.since = None;
+                }
+            }
+            _ => self.stalled_since = None,
         }
         self.since.get_or_insert(at);
         self.frames.push_back(at);
@@ -238,6 +290,7 @@ impl FrameSampler {
     pub fn reset(&mut self) {
         self.frames.clear();
         self.since = None;
+        self.stalled_since = None;
     }
 }
 
@@ -268,7 +321,7 @@ impl FrameMeter {
 
     /// Records a drawn scene frame and returns the quality for the next one.
     pub fn record_frame(&mut self, at: Instant) -> Quality {
-        self.sampler.record(at);
+        self.sampler.record(at, self.quality().interval());
         let due = self
             .last_sample
             .is_none_or(|last| at.saturating_duration_since(last) >= SAMPLE_PERIOD);
@@ -280,7 +333,27 @@ impl FrameMeter {
         };
         self.last_sample = Some(at);
         let before = self.quality();
+        let was_off = self.controller.is_off();
         let after = self.controller.record_sample(fps / before.fps() as f32, at);
+        if after != before {
+            tracing::info!(
+                from = ?before,
+                to = ?after,
+                fps,
+                target = before.fps(),
+                "effects quality changed"
+            );
+        } else if !was_off && self.controller.is_off() {
+            tracing::info!(
+                fps,
+                target = before.fps(),
+                park_s = self
+                    .retry_at()
+                    .map(|retry| retry.saturating_duration_since(at).as_secs()),
+                back_off_s = self.controller.upgrade_sustain().as_secs(),
+                "effects scene parked: the floor rate overran"
+            );
+        }
         if after != before || self.controller.is_off() {
             // Frames counted at the old rate say nothing about the new one.
             self.sampler.reset();
@@ -303,6 +376,10 @@ impl FrameMeter {
     pub fn retry(&mut self, now: Instant) -> bool {
         let resumed = self.controller.retry(now);
         if resumed {
+            tracing::info!(
+                quality = ?self.quality(),
+                "effects scene resumed after its park"
+            );
             self.restart();
         }
         resumed
@@ -572,13 +649,13 @@ mod tests {
     fn sampler_needs_a_full_second_and_counts_the_trailing_window() {
         let mut sampler = FrameSampler::default();
         let mut clock = Clock::new();
-        sampler.record(clock.advance(Duration::ZERO));
+        sampler.record(clock.advance(Duration::ZERO), Quality::Low.interval());
         for _ in 0..9 {
-            sampler.record(clock.advance(100 * MS));
+            sampler.record(clock.advance(100 * MS), Quality::Low.interval());
         }
         assert_eq!(sampler.fps(clock.0), None);
         let at = clock.advance(100 * MS);
-        sampler.record(at);
+        sampler.record(at, Quality::Low.interval());
         assert_eq!(sampler.fps(at), Some(10.0));
     }
 
@@ -587,10 +664,10 @@ mod tests {
         let mut sampler = FrameSampler::default();
         let mut clock = Clock::new();
         for _ in 0..20 {
-            sampler.record(clock.advance(100 * MS));
+            sampler.record(clock.advance(100 * MS), Quality::Low.interval());
         }
         let at = clock.advance(RESUME_GAP);
-        sampler.record(at);
+        sampler.record(at, Quality::Low.interval());
         assert_eq!(sampler.fps(at), None);
     }
 
@@ -617,5 +694,108 @@ mod tests {
             meter.record_frame(clock.advance(Quality::High.interval()));
         }
         assert_eq!(meter.quality(), Quality::High);
+    }
+
+    /// A controller at Low whose back-off reached [`MAX_UPGRADE_SUSTAIN`]; the
+    /// last overrun happened at the clock's current time.
+    fn escalated(clock: &mut Clock) -> TierController {
+        let mut controller = TierController::new(Quality::High, Quality::High);
+        for _ in 0..8 {
+            controller.quality = Quality::High;
+            controller.record_sample(LOW, clock.advance(MS));
+            controller.record_sample(LOW, clock.advance(DOWNGRADE_SUSTAIN));
+        }
+        assert_eq!(controller.quality(), Quality::Low);
+        assert_eq!(controller.upgrade_sustain(), MAX_UPGRADE_SUSTAIN);
+        controller
+    }
+
+    #[test]
+    fn back_off_decays_after_a_healthy_period() {
+        let mut clock = Clock::new();
+        let mut controller = escalated(&mut clock);
+        let last_overrun = clock.0;
+        // Samples in the hysteresis band neither overrun nor upgrade.
+        controller.record_sample(BAND, clock.advance(MAX_UPGRADE_SUSTAIN - MS));
+        assert_eq!(controller.upgrade_sustain(), MAX_UPGRADE_SUSTAIN);
+        controller.record_sample(BAND, last_overrun + MAX_UPGRADE_SUSTAIN);
+        assert_eq!(controller.upgrade_sustain(), UPGRADE_SUSTAIN);
+
+        // Recovery is quick again, and the next overrun doubles from the base.
+        controller.record_sample(HIGH, clock.advance(MS));
+        controller.record_sample(HIGH, clock.advance(UPGRADE_SUSTAIN));
+        assert_eq!(controller.quality(), Quality::High);
+        controller.record_sample(LOW, clock.advance(MS));
+        controller.record_sample(LOW, clock.advance(DOWNGRADE_SUSTAIN));
+        assert_eq!(controller.upgrade_sustain(), UPGRADE_SUSTAIN * 2);
+    }
+
+    #[test]
+    fn back_off_holds_while_overruns_keep_coming() {
+        let mut clock = Clock::new();
+        let mut controller = escalated(&mut clock);
+        controller.record_sample(BAND, clock.advance(MAX_UPGRADE_SUSTAIN / 2));
+        controller.quality = Quality::High;
+        controller.record_sample(LOW, clock.advance(MS));
+        controller.record_sample(LOW, clock.advance(DOWNGRADE_SUSTAIN));
+        // A full window has passed since the first overrun but not since the latest.
+        controller.record_sample(BAND, clock.advance(MAX_UPGRADE_SUSTAIN / 2 + MS));
+        assert_eq!(controller.upgrade_sustain(), MAX_UPGRADE_SUSTAIN);
+    }
+
+    #[test]
+    fn a_single_park_never_exceeds_the_cap() {
+        let mut clock = Clock::new();
+        let mut controller = escalated(&mut clock);
+        controller.record_sample(LOW, clock.advance(MS));
+        let parked_at = clock.advance(DOWNGRADE_SUSTAIN);
+        controller.record_sample(LOW, parked_at);
+        assert!(controller.is_off());
+        assert_eq!(controller.upgrade_sustain(), MAX_UPGRADE_SUSTAIN);
+        assert_eq!(controller.retry_at(), Some(parked_at + MAX_PARK));
+        assert!(!controller.retry(parked_at + MAX_PARK - MS));
+        assert!(controller.retry(parked_at + MAX_PARK));
+    }
+
+    #[test]
+    fn a_long_gap_resets_sampling_instead_of_counting_as_overrun() {
+        let mut meter = FrameMeter::new(Quality::Low);
+        let mut clock = Clock::new();
+        let interval = Quality::Low.interval();
+        let stall = stall_gap(interval) + 100 * MS;
+        // Six frames on time, then a stall: 7 frames a second, below the
+        // downgrade ratio if the stalls were counted.
+        for _ in 0..60 {
+            for _ in 0..6 {
+                meter.record_frame(clock.advance(interval));
+            }
+            meter.record_frame(clock.advance(stall));
+            assert!(!meter.is_off());
+        }
+        assert_eq!(meter.quality(), Quality::Low);
+    }
+
+    #[test]
+    fn sustained_long_gaps_still_count_as_overrun() {
+        let mut meter = FrameMeter::new(Quality::Low);
+        let mut clock = Clock::new();
+        let slow = stall_gap(Quality::Low.interval()) + 100 * MS;
+        for _ in 0..60 {
+            meter.record_frame(clock.advance(slow));
+            if meter.is_off() {
+                break;
+            }
+        }
+        assert!(meter.is_off(), "every frame this slow is scene cost");
+    }
+
+    #[test]
+    fn stall_gap_scales_with_the_interval_above_its_floor() {
+        assert_eq!(stall_gap(Quality::High.interval()), STALL_GAP_FLOOR);
+        assert_eq!(stall_gap(Quality::Low.interval()), STALL_GAP_FLOOR);
+        assert_eq!(
+            stall_gap(Duration::from_millis(250)),
+            Duration::from_millis(750)
+        );
     }
 }
