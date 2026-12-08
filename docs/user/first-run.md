@@ -9,6 +9,8 @@ When the app opens it connects to the Arcane Uplink service. If the connection w
 - Windows: Start menu, "Arcane Uplink"
 - Linux: your application menu, "Arcane Uplink" (the program is `uplink-ui`)
 
+The window opens centred the first time. After that it remembers its size, position and whether it was maximised, and opens centred on the main display again if the display it was on is gone. On Wayland only the size is remembered, because the compositor places the window.
+
 The left sidebar lists the pages: Overview, Resources, Software, Network, Reachability, Alerts, Events, Widgets, Settings and About. [Screens](screens.md) describes each one.
 
 ## Check that the service is connected

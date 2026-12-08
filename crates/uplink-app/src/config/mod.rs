@@ -3,8 +3,10 @@
 mod model;
 mod store;
 mod ui_state;
+mod window_state;
 
 pub use ui_state::keys;
+pub use window_state::{Anchor, Placement, WindowGeometry, WindowPlacement, WindowSample};
 
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};

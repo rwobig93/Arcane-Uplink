@@ -11,6 +11,8 @@ pub mod keys {
     pub const RESOURCES_LIVE_CORES_OPEN: &str = "resources.live.cores_open";
     /// Prefix of the per-section open flags on the History tab; the section id follows.
     pub const RESOURCES_HISTORY_SECTION_PREFIX: &str = "resources.history.section.";
+    /// Last normal size and position of the main window, and whether it was maximised.
+    pub const MAIN_WINDOW: &str = "window.main";
 }
 
 impl UiConfig {

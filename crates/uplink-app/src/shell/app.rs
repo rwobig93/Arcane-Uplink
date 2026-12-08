@@ -22,7 +22,9 @@ use super::popup::{PopupEnv, PopupHost, PopupMessage};
 use super::sidebar::{self, SidebarState};
 use super::startup::{self, AdminAccess, CloseDecision, LaunchArgs};
 use super::theming::ThemeSource;
-use crate::config::{ConfigChanged, ConfigHandle};
+use crate::config::{
+    keys, Anchor, ConfigChanged, ConfigHandle, WindowGeometry, WindowPlacement, WindowSample,
+};
 use crate::effects::{EffectsHost, EffectsInputs, EffectsMessage};
 use crate::features::{FeatureMessage, Route};
 use crate::kit::toast::{ToastActionKind, ToastMessage, ToastOptions};
@@ -37,6 +39,8 @@ use crate::widgets;
 const MAIN_SIZE: Size = Size::new(1280.0, 800.0);
 const MAIN_MIN_SIZE: Size = Size::new(960.0, 640.0);
 const APP_TITLE: &str = "Arcane Uplink";
+/// Quiet time after the last move or resize before the window geometry is saved.
+const GEOMETRY_SETTLE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowKind {
@@ -70,6 +74,11 @@ pub enum Message {
     SingleInstance(single_instance::Message),
     UiTask(crate::platform::ui_thread::UiTask),
     Chrome(chrome::ChromeMessage),
+    /// A window moved, resized or changed scale; only the main window's is of interest.
+    GeometryChanged(window::Id),
+    /// The geometry timer tagged with this generation ran out.
+    GeometrySettled(u64),
+    GeometrySampled(WindowSample),
     Effects(EffectsMessage),
     Glass(GlassEvent),
     Popup(PopupMessage),
@@ -108,6 +117,15 @@ fn focus_move(
 ) -> Option<Message> {
     let tab = matches!(key, keyboard::Key::Named(keyboard::key::Named::Tab));
     (tab && status == event::Status::Ignored).then(|| Message::FocusMove(modifiers.shift()))
+}
+
+fn geometry_event(event: iced::Event, _status: event::Status, id: window::Id) -> Option<Message> {
+    match event {
+        iced::Event::Window(
+            window::Event::Moved(_) | window::Event::Resized(_) | window::Event::Rescaled(_),
+        ) => Some(Message::GeometryChanged(id)),
+        _ => None,
+    }
 }
 
 fn focus_move_for_event(
@@ -156,6 +174,7 @@ pub struct App {
     relaunch: Relaunch,
     elevating: Elevating,
     held_start: HeldStart,
+    geometry_generation: u64,
 }
 
 /// Start-up work held back while a relaunch as administrator at start hands over, so the
@@ -250,8 +269,22 @@ fn init_tracing() {
 }
 
 fn main_window_settings(ctx: &AppCtx, glass: &GlassState) -> window::Settings {
+    use uplink_host::widgets::desktop::{platform_desktop_layer, DesktopLayer};
+
+    let placement = WindowPlacement::resolve(
+        ctx.ui.main_window().as_ref(),
+        &platform_desktop_layer().displays(),
+        MAIN_SIZE,
+        MAIN_MIN_SIZE,
+    );
     let mut settings = window::Settings {
-        size: MAIN_SIZE,
+        size: placement.size,
+        position: match placement.anchor {
+            Anchor::Default => window::Position::Default,
+            Anchor::Centered => window::Position::Centered,
+            Anchor::At(point) => window::Position::Specific(point),
+        },
+        maximized: placement.maximized,
         min_size: Some(MAIN_MIN_SIZE),
         // Revealed by the startup plan once the host has decided.
         visible: false,
@@ -319,6 +352,7 @@ impl App {
             relaunch: Elevation::relaunch_elevated,
             elevating: Elevating::Idle,
             held_start: HeldStart::default(),
+            geometry_generation: 0,
         };
         // Unit tests share a detached `ui.json` and must never reach a real UAC prompt.
         let elevating = if cfg!(test) {
@@ -379,6 +413,7 @@ impl App {
             window::close_requests().map(Message::CloseRequested),
             window::close_events().map(Message::WindowClosed),
             chrome::subscription(),
+            event::listen_with(geometry_event),
             self.features.subscription(ctx),
             tray::subscription(ctx).map(Message::Tray),
             notifications::subscription(ctx).map(Message::Notifications),
@@ -472,6 +507,12 @@ impl App {
                 Task::none()
             }
             Message::Chrome(message) => chrome::update(message, self.main, &self.ctx.ui),
+            Message::GeometryChanged(id) => self.on_geometry_changed(id),
+            Message::GeometrySettled(generation) => self.on_geometry_settled(generation),
+            Message::GeometrySampled(sample) => {
+                self.on_geometry_sampled(&sample);
+                Task::none()
+            }
             Message::Effects(message) => self
                 .effects
                 .update(message, self.main)
@@ -701,6 +742,52 @@ impl App {
         iced::exit()
     }
 
+    /// Restarts the quiet timer; geometry is only read once the window stops moving.
+    fn on_geometry_changed(&mut self, id: window::Id) -> Task<Message> {
+        if id != self.main || !self.ctx.main_visible {
+            return Task::none();
+        }
+        self.geometry_generation += 1;
+        let generation = self.geometry_generation;
+        Task::perform(tokio::time::sleep(GEOMETRY_SETTLE), move |()| {
+            Message::GeometrySettled(generation)
+        })
+    }
+
+    /// Reads the live geometry. Events also report the maximised size and the minimised
+    /// sentinel, so the window itself is asked for the state to save.
+    fn on_geometry_settled(&mut self, generation: u64) -> Task<Message> {
+        if generation != self.geometry_generation || !self.ctx.main_visible {
+            return Task::none();
+        }
+        let main = self.main;
+        window::position(main).then(move |position| {
+            window::size(main).then(move |size| {
+                window::scale_factor(main).then(move |scale| {
+                    window::is_maximized(main).map(move |maximized| {
+                        Message::GeometrySampled(WindowSample {
+                            position,
+                            size,
+                            scale,
+                            maximized,
+                        })
+                    })
+                })
+            })
+        })
+    }
+
+    fn on_geometry_sampled(&mut self, sample: &WindowSample) {
+        if !self.ctx.main_visible {
+            return;
+        }
+        let previous = self.ctx.ui.main_window();
+        if let Some(geometry) = WindowGeometry::record(previous.as_ref(), sample) {
+            self.ctx
+                .set_ui_state(keys::MAIN_WINDOW, Some(geometry), None);
+        }
+    }
+
     fn show_main(&mut self) -> Task<Message> {
         self.ctx.main_visible = true;
         Task::batch([
@@ -850,7 +937,10 @@ fn toast_action_message(kind: ToastActionKind) -> Message {
 
 /// Frame and toast ticks only advance animations, so the tray and glass sync can skip them.
 fn is_animation_tick(message: &Message) -> bool {
-    matches!(message, Message::Frame(_) | Message::ToastTick(_))
+    matches!(
+        message,
+        Message::Frame(_) | Message::ToastTick(_) | Message::GeometryChanged(_)
+    )
 }
 
 /// The message that delivers `event` to the consumer that opened subscriptions as `owner`.
