@@ -201,7 +201,12 @@ impl State {
             Message::Tick(_) => {
                 let load = self.ensure_subscribed(Self::topics(ctx), ctx);
                 self.sync_unit(ctx);
-                load
+                let map = if Self::topics(ctx).activity {
+                    self.tick_map()
+                } else {
+                    Task::none()
+                };
+                Task::batch([load, map])
             }
             Message::Key(key) => self.on_key(key, ctx),
             Message::Tab(index) => {
@@ -225,7 +230,8 @@ impl State {
                 } else {
                     Task::none()
                 };
-                Task::batch([self.load_history_if_needed(ctx), new_apps, apps, geoip])
+                let map = self.tick_map();
+                Task::batch([self.load_history_if_needed(ctx), new_apps, apps, geoip, map])
             }
             Message::Filter(query) => {
                 self.filter = query;
@@ -311,7 +317,10 @@ impl State {
                 self.home.submit(ctx);
                 Task::none()
             }
-            Message::Map(message) => self.map.update(message, ctx).map(Message::Map),
+            Message::Map(message) => self
+                .map
+                .update(message, &self.client, ctx)
+                .map(Message::Map),
             Message::NewAppsLoaded(result) => {
                 if let Ok(history) = result {
                     // A reply for a range the user has since left must not replace the list.
@@ -374,7 +383,8 @@ impl State {
         let shown = topics.activity;
         let animating = self.tabs.is_animating(&ctx.clock)
             || self.history.chart().is_animating(&ctx.clock)
-            || self.new_apps.chart().is_animating(&ctx.clock);
+            || self.new_apps.chart().is_animating(&ctx.clock)
+            || (shown && self.tabs.selected() == MAP_TAB && self.map.is_animating(ctx));
         // Off the page the ticks only retry a live topic that failed to open.
         let retry = topics.live && self.live_sub.is_none();
         Subscription::batch([
@@ -412,6 +422,16 @@ impl State {
             self.rebuild(ctx);
         }
         self.ensure_subscribed(topics, ctx)
+    }
+
+    /// Refreshes the map timeline's bounds and bar series while the Map tab is selected.
+    fn tick_map(&mut self) -> Task<Message> {
+        if self.tabs.selected() != MAP_TAB {
+            return Task::none();
+        }
+        self.map
+            .on_tick(&self.client, now_unix_ms())
+            .map(Message::Map)
     }
 
     /// Loads recorded first-seen events; a failure leaves the live entries as they are.
@@ -784,6 +804,38 @@ mod tests {
         let _ = state.update(Message::Active(topics(false, false)), &mut ctx);
         assert_eq!(state.live_sub, None);
         assert_eq!(state.activity_sub, None);
+    }
+
+    #[test]
+    fn a_live_frame_in_history_mode_keeps_the_map_and_still_feeds_the_tables_and_widgets() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        ctx.route = Route::Network;
+        ctx.main_visible = true;
+        state.live_sub = Some(41);
+        let now = now_unix_ms();
+        let recorded = vec![map::located_flow("9.9.9.9", 10.0, 20.0)];
+        state.map.pin_history(now, now - 5 * 60_000, recorded);
+        assert!(state.map.is_historical());
+
+        let mut view = live_view(&["alpha"], 7);
+        view.flows = vec![map::located_flow("1.1.1.1", 1.0, 2.0)];
+        let _ = state.update(live_event(41, view), &mut ctx);
+
+        let live = state.feed.view().expect("live view").flows.clone();
+        assert_eq!(live.len(), 1);
+        let shown = state.map.flows(&live);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].remote.ip.to_string(), "9.9.9.9");
+        assert_eq!(state.live.len(), 1, "the Live tab keeps updating");
+        let widget = ctx.network_live.snapshot();
+        let widget_flows = &widget.view().expect("shared view").flows;
+        assert_eq!(
+            widget_flows[0].remote.ip.to_string(),
+            "1.1.1.1",
+            "map widgets keep reading the live feed"
+        );
     }
 
     #[test]

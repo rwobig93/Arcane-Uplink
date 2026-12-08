@@ -91,7 +91,6 @@ impl NetworkClient {
     }
 
     /// The endpoints active in the `window_ms` before `at`, busiest first, at most `limit`.
-    #[allow(dead_code)]
     pub async fn map_snapshot(
         self,
         at: UnixMs,
@@ -104,7 +103,6 @@ impl NetworkClient {
     }
 
     /// Traffic and endpoint count per bucket over `range`, at most `max_points` buckets.
-    #[allow(dead_code)]
     pub async fn map_activity(
         self,
         range: TimeRange,

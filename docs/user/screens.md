@@ -57,6 +57,19 @@ Per-app speeds need the Arcane Uplink service. Connections that cannot be matche
 
 ![Network, Map tab](images/network-map.png)
 
+### Map history
+
+A timeline bar above the map lets you see which servers your computer was talking to in the past.
+
+- The bar shows traffic over the chosen span (1 h, 6 h, 24 h or 7 d) with a band underneath that is darker when more connections were active. Spans longer than the recorded history are unavailable
+- Drag the marker, or use the back and forward buttons to move a minute at a time. The map loads when you let go, and the previous map stays visible until the new one arrives
+- "Connections shown for" sets how much traffic before the chosen time the map covers: the last minute, 5 minutes (the default), 15 minutes or the last hour
+- A banner above the map tells you which time it shows. While you look at the past the map does not update with live traffic. If the agent returns more than 2,000 servers the banner says how many are shown
+- Press Live, or drag the marker to the right end, to return to the live map. The Map tab always opens on Live
+- Places are shown as they were looked up when recorded, so they need the GeoIP database like the live map does
+
+How far back you can go depends on the "Network connection history kept for" setting in [Settings > Data storage](settings.md#data-storage).
+
 ## Reachability
 
 Reachability watches servers you choose, called targets. For each target it measures how quickly it replies, how many pings are lost and which route the traffic takes.

@@ -7,7 +7,7 @@ use iced::widget::{column, container, row, scrollable, space, text, toggler};
 use iced::{Alignment, Element, Length};
 use uplink_proto::network::{AppRef, FlowStat};
 
-use super::geoip::Hint;
+use super::geoip::{database_missing, Hint};
 use super::history::Status;
 use super::home::HomeLocationPrompt;
 use super::lib::live_activity::stale_label;
@@ -94,15 +94,35 @@ fn body<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         LIVE_TAB => live_tab(state, p),
         HOSTS_TAB => hosts_tab(state, p),
         HISTORY_TAB => history_tab(state, ctx),
-        MAP_TAB => {
-            let flows: &[FlowStat] = state.feed.view().map_or(&[], |v| v.flows.as_slice());
-            state
-                .map
-                .view(ctx, flows, ctx.config.home_location)
-                .map(Message::Map)
-        }
+        MAP_TAB => map_tab(state, ctx),
         NEW_APPS_TAB => new_apps_tab(state, ctx),
         _ => space().into(),
+    }
+}
+
+/// The map, with the GeoIP guidance above a historical map none of whose endpoints has a position.
+fn map_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
+    let live: &[FlowStat] = state.feed.view().map_or(&[], |v| v.flows.as_slice());
+    let map = state
+        .map
+        .view(ctx, live, ctx.config.home_location)
+        .map(Message::Map);
+    let flows = state.map.flows(live);
+    let unplaced = !flows.is_empty()
+        && flows.iter().all(|flow| {
+            flow.remote
+                .geo
+                .as_ref()
+                .is_none_or(|geo| geo.coordinates().is_none())
+        });
+    let hint = (state.map.is_historical() && unplaced && database_missing(state.geoip_status()))
+        .then(|| state.geoip.hint(state.geoip_status()))
+        .flatten();
+    match hint {
+        Some(hint) => column![geoip_hint(hint, ctx.palette), map]
+            .spacing(12)
+            .into(),
+        None => map,
     }
 }
 
