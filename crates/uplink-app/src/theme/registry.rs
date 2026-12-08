@@ -21,6 +21,10 @@ const BUILTIN_SOURCES: &[(&str, &str)] = &[
     ),
     ("arcane", include_str!("../../assets/themes/arcane.json")),
     ("haze", include_str!("../../assets/themes/haze.json")),
+    (
+        "dragonfire",
+        include_str!("../../assets/themes/dragonfire.json"),
+    ),
 ];
 
 /// A problem found while loading a custom theme, shown in the appearance settings.
@@ -144,12 +148,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ships_exactly_the_six_builtins() {
+    fn ships_exactly_the_seven_builtins() {
         let reg = ThemeRegistry::builtin();
         let ids: Vec<_> = reg.all().map(|t| t.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["glass", "hacker", "tron", "bubblegum", "arcane", "haze"]
+            [
+                "glass",
+                "hacker",
+                "tron",
+                "bubblegum",
+                "arcane",
+                "haze",
+                "dragonfire"
+            ]
         );
     }
 
@@ -157,7 +169,7 @@ mod tests {
     fn every_builtin_resolves_and_differs_from_glass() {
         let reg = ThemeRegistry::builtin();
         let glass = reg.get("glass").palette;
-        for id in ["hacker", "tron", "bubblegum", "arcane", "haze"] {
+        for id in ["hacker", "tron", "bubblegum", "arcane", "haze", "dragonfire"] {
             let theme = reg.get(id);
             assert_eq!(theme.id, id);
             assert_ne!(

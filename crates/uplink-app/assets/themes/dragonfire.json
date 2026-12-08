@@ -1,0 +1,29 @@
+{
+  "id": "dragonfire",
+  "name": "Dragonfire",
+  "extends": "glass",
+  "palette": {
+    "base": "#050102",
+    "raised": "#0d0405",
+    "panel": "#170708",
+    "border": "#ff4a2a73",
+    "border_strong": "#ff5a36d9",
+    "text": "#fff1eb",
+    "text_secondary": "#e0a89a",
+    "text_muted": "#b57d70",
+    "text_inverse": "#050102",
+    "accent": "#ff4a2a",
+    "accent2": "#ffb000",
+    "success": "#5ee08a",
+    "warning": "#ffd24a",
+    "danger": "#ff6b8a",
+    "info": "#5cb8ff",
+    "glow": "#ff3a1a",
+    "glow2": "#ffb000",
+    "focus_ring": "#ffb000"
+  },
+  "typography": { "family": "Inter", "mono": "JetBrains Mono", "display": "Orbitron", "scale": 1.0 },
+  "effects": { "scene": "embers", "params": {}, "intensity": 1.1 },
+  "glass": { "enabled": false, "material": "blur", "tint_alpha": 0.88 },
+  "motion": { "transition_ms": 350, "speed": 1.0 }
+}

@@ -587,8 +587,9 @@ mod tests {
     }
 
     /// Lowest contrast the chosen digit colour may reach per built-in theme.
-    const THEME_CONTRAST_FLOOR: [(&str, f32); 6] = [
+    const THEME_CONTRAST_FLOOR: [(&str, f32); 7] = [
         ("arcane", 5.5),
+        ("dragonfire", 6.9),
         ("bubblegum", 6.0),
         ("glass", 6.3),
         ("hacker", 5.3),
@@ -616,7 +617,15 @@ mod tests {
     fn high_contrast_ignores_the_theme_and_keeps_white_legible() {
         let registry = crate::theme::ThemeRegistry::builtin();
         let fixed = BadgeStyle::high_contrast();
-        for id in ["arcane", "bubblegum", "glass", "hacker", "haze", "tron"] {
+        for id in [
+            "arcane",
+            "bubblegum",
+            "dragonfire",
+            "glass",
+            "hacker",
+            "haze",
+            "tron",
+        ] {
             let palette = registry.get(id).palette;
             let style = BadgeStyle::for_setting(TrayBadgeColours::HighContrast, &palette);
             assert_eq!(style, fixed, "{id}");
@@ -627,7 +636,15 @@ mod tests {
     #[test]
     fn theme_setting_follows_the_palette() {
         let registry = crate::theme::ThemeRegistry::builtin();
-        for id in ["arcane", "bubblegum", "glass", "hacker", "haze", "tron"] {
+        for id in [
+            "arcane",
+            "bubblegum",
+            "dragonfire",
+            "glass",
+            "hacker",
+            "haze",
+            "tron",
+        ] {
             let palette = registry.get(id).palette;
             let style = BadgeStyle::for_setting(TrayBadgeColours::Theme, &palette);
             assert_eq!(style, BadgeStyle::from_palette(&palette), "{id}");

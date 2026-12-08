@@ -3,7 +3,8 @@
 use uplink_app::effects::SceneRegistry;
 use uplink_app::theme::{Palette, ThemeRegistry};
 
-const THEMES: [(&str, &str); 4] = [
+const THEMES: [(&str, &str); 5] = [
+    ("dragonfire", "embers"),
     ("hacker", "code_rain"),
     ("tron", "grid"),
     ("bubblegum", "bubbles"),

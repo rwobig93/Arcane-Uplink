@@ -926,7 +926,15 @@ mod tests {
     #[test]
     fn outside_real_glass_the_window_is_painted_opaque() {
         let registry = ThemeRegistry::builtin();
-        for id in ["glass", "arcane", "hacker", "tron", "bubblegum", "haze"] {
+        for id in [
+            "glass",
+            "arcane",
+            "hacker",
+            "tron",
+            "bubblegum",
+            "haze",
+            "dragonfire",
+        ] {
             let mut palette = registry.get(id).palette;
             palette.base = with_alpha(palette.base, 0.3);
             palette.panel = with_alpha(palette.panel, 0.3);
@@ -987,7 +995,15 @@ mod tests {
     #[test]
     fn control_fill_is_translucent_in_every_mode() {
         let registry = ThemeRegistry::builtin();
-        for id in ["glass", "arcane", "hacker", "tron", "bubblegum", "haze"] {
+        for id in [
+            "glass",
+            "arcane",
+            "hacker",
+            "tron",
+            "bubblegum",
+            "haze",
+            "dragonfire",
+        ] {
             let p = registry.get(id).palette;
             for mode in [
                 GlassMode::Off,
