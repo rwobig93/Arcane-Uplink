@@ -1,4 +1,4 @@
-//! Rendering for the installs screen.
+//! Rendering for the software screen.
 
 use iced::widget::{column, container, row, space, text, text_input, toggler, Column, Row};
 use iced::{Alignment, Element, Length};
@@ -30,10 +30,12 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
     let body: Element<'a, Message> = match &state.availability {
         Availability::Loading => skeleton_page(p, ctx.clock),
-        Availability::Unavailable(reason) => EmptyState::new(copy::service_needed("Installs"))
-            .description(reason.clone())
-            .view(p),
-        Availability::Error(message) => EmptyState::new("Could not load installs")
+        Availability::Unavailable(reason) => {
+            EmptyState::new(copy::service_needed_singular("Software"))
+                .description(reason.clone())
+                .view(p)
+        }
+        Availability::Error(message) => EmptyState::new("Could not load software")
             .description(message.clone())
             .view(p),
         Availability::Ready => {
@@ -51,7 +53,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
             .into()
         }
     };
-    column![text("Installs").size(22).color(p.text), body]
+    column![text("Software").size(22).color(p.text), body]
         .spacing(12)
         .padding(16)
         .width(Length::Fill)

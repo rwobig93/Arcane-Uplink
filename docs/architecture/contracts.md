@@ -60,7 +60,7 @@ Frozen after this step (no item edits them): `<pillar>/common/**` (except 2-6 ad
 ## Append-only rules
 
 - `crates/uplink-proto/src/lib.rs` - add one `pub mod <name>;` line only. `cargo fmt` sorts these lines, so do not hand-order them.
-- `crates/uplink-proto/src/{installs,network}.rs` - shared by two OS items. Prefer `PackageRecord::extra` (installs) and optional fields that already exist. When a new field is unavoidable, append it at the end of its struct with `#[serde(default)]`, or append a new enum variant at the end. Never reorder, rename or remove anything.
+- `crates/uplink-proto/src/{installs,network}.rs` (the Installs page is shown as "Software"; its `installs` route alias, pillar id and proto module stay) - shared by two OS items. Prefer `PackageRecord::extra` (installs) and optional fields that already exist. When a new field is unavoidable, append it at the end of its struct with `#[serde(default)]`, or append a new enum variant at the end. Never reorder, rename or remove anything.
 - Other proto pillar files - the owning item may append in the same way. Existing names are a contract for UI items (phase 3).
 - `crates/uplink-proto/src/resources.rs` hardware facts - `CpuStats::physical_cores` and `MemoryStats::speed_mts` are appended `#[serde(default)] Option<u32>` fields (`None` = unknown, never `Some(0)`), so payloads from an older agent decode.
 - `crates/uplink-collectors/src/reachability/common/mod.rs` - 2-6 appends `pub mod analysis;` and a re-export line only.

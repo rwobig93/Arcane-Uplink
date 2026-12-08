@@ -44,7 +44,7 @@ Turn on "Closing the window keeps Arcane Uplink running in the tray" in Settings
 
 ## How do I get my data out?
 
-Installs, Reachability targets, history and incidents can be exported as CSV or JSON from their pages.
+Software, Reachability targets, history and incidents can be exported as CSV or JSON from their pages.
 
 ## How do I update?
 

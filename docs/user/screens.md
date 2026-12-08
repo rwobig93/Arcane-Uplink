@@ -2,11 +2,11 @@
 
 Audience: people using Arcane Uplink day to day.
 
-The sidebar on the left switches between pages. Pages that need the Arcane Uplink service show a message such as "Installs need the Arcane Uplink service" while it is not running (see [First run](first-run.md)). Tabs inside a page can be selected with the mouse, or with Tab and Enter, and the Left, Right, Home and End keys move between tabs.
+The sidebar on the left switches between pages. Pages that need the Arcane Uplink service show a message such as "Software needs the Arcane Uplink service" while it is not running (see [First run](first-run.md)). Tabs inside a page can be selected with the mouse, or with Tab and Enter, and the Left, Right, Home and End keys move between tabs.
 
 ## Overview
 
-A summary of the machine: tiles for CPU, Memory, Disk activity, Disk space, Network and Reachability, plus the Recent alerts and Recent installs lists. Selecting a tile opens the page behind it. "View all alerts" and "View all installs" open the full lists. Choose which disk the tiles measure in [Settings](settings.md#display).
+A summary of the machine: tiles for CPU, Memory, Disk activity, Disk space, Network and Reachability, plus the Recent alerts and Recent software changes lists. Selecting a tile opens the page behind it. "View all alerts" and "View all software" open the full lists. Choose which disk the tiles measure in [Settings](settings.md#display).
 
 ![The Overview page](images/overview.png)
 
@@ -26,7 +26,7 @@ Tabs:
 
 On Windows, CPU temperature comes from the thermal zones your PC firmware reports. This is a coarse board reading rather than the processor die temperature, and it needs no driver. Many desktops report no zone or a fixed value, and the Temperatures tab then shows that no temperature is available. GPU temperature comes from the graphics driver for any vendor that reports it (the same reading Task Manager shows); a GPU whose driver reports none shows as unknown.
 
-## Installs
+## Software
 
 Tabs:
 
@@ -37,7 +37,7 @@ Tabs:
 
 Both tabs can export what you see as CSV or JSON.
 
-![Installs, Inventory tab](images/installs-inventory.png)
+![Software, Inventory tab](images/software-inventory.png)
 
 ## Network
 

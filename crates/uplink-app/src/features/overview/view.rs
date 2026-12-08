@@ -125,9 +125,9 @@ fn alerts_panel<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, 
 fn installs_panel<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
     let content = list_body(
         &state.installs,
-        "Installs unavailable",
-        "Loading installs...",
-        "No recent installs",
+        "Software unavailable",
+        "Loading software...",
+        "No recent software changes",
         p,
         ctx,
         |events| {
@@ -149,7 +149,7 @@ fn installs_panel<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a
         },
     );
     Panel::new(content)
-        .title("Recent installs")
-        .footer(link("View all installs", Route::Installs, p))
+        .title("Recent software changes")
+        .footer(link("View all software", Route::Installs, p))
         .view(p)
 }

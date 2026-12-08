@@ -38,6 +38,11 @@ pub fn service_needed(feature: &str) -> String {
     format!("{feature} need the Arcane Uplink service")
 }
 
+/// [`service_needed`] for a feature named by a singular noun.
+pub fn service_needed_singular(feature: &str) -> String {
+    format!("{feature} needs the Arcane Uplink service")
+}
+
 /// Message when the connected service does not offer a feature.
 pub fn feature_unsupported(feature: &str) -> String {
     format!("This version of the service does not provide {feature}. Update the service.")
@@ -229,6 +234,10 @@ mod tests {
         assert_eq!(
             service_needed("Events"),
             "Events need the Arcane Uplink service"
+        );
+        assert_eq!(
+            service_needed_singular("Software"),
+            "Software needs the Arcane Uplink service"
         );
     }
 }

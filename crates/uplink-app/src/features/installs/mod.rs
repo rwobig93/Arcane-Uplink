@@ -1,4 +1,4 @@
-//! Installs screen: the package inventory and the install timeline.
+//! Software screen: the package inventory and the install timeline.
 
 mod client;
 mod inventory;
@@ -67,8 +67,8 @@ pub enum ExportTarget {
 impl ExportTarget {
     fn base_name(self) -> &'static str {
         match self {
-            Self::Inventory => "installs-inventory",
-            Self::Timeline => "installs-timeline",
+            Self::Inventory => "software-inventory",
+            Self::Timeline => "software-timeline",
         }
     }
 }

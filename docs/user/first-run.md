@@ -9,7 +9,7 @@ When the app opens it connects to the Arcane Uplink service. If the connection w
 - Windows: Start menu, "Arcane Uplink"
 - Linux: your application menu, "Arcane Uplink" (the program is `uplink-ui`)
 
-The left sidebar lists the pages: Overview, Resources, Installs, Network, Reachability, Alerts, Events, Widgets, Settings and About. [Screens](screens.md) describes each one.
+The left sidebar lists the pages: Overview, Resources, Software, Network, Reachability, Alerts, Events, Widgets, Settings and About. [Screens](screens.md) describes each one.
 
 ## Check that the service is connected
 

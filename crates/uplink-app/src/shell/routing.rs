@@ -22,7 +22,7 @@ pub fn label(route: Route) -> &'static str {
     match route {
         Route::Overview => "Overview",
         Route::Resources => "Resources",
-        Route::Installs => "Installs",
+        Route::Installs => "Software",
         Route::Network => "Network",
         Route::Reachability => "Reachability",
         Route::Alerts => "Alerts",
@@ -86,6 +86,15 @@ mod tests {
         for (i, route) in ROUTES.iter().enumerate() {
             assert_eq!(index(*route), i);
         }
+    }
+
+    #[test]
+    fn installs_route_is_labelled_software() {
+        assert_eq!(label(Route::Installs), "Software");
+        assert_eq!(
+            tooltip(Route::Installs, 0, true).as_deref(),
+            Some("Software")
+        );
     }
 
     #[test]

@@ -131,7 +131,7 @@ pub fn route_name(route: Route) -> &'static str {
     match route {
         Route::Overview => "overview",
         Route::Resources => "resources",
-        Route::Installs => "installs",
+        Route::Installs => "software",
         Route::Network => "network",
         Route::Reachability => "reachability",
         Route::Alerts => "alerts",
@@ -142,11 +142,20 @@ pub fn route_name(route: Route) -> &'static str {
     }
 }
 
+/// Former route names that still select a route.
+const ROUTE_ALIASES: &[(&str, Route)] = &[("installs", Route::Installs)];
+
 pub fn route_from_name(name: &str) -> Option<Route> {
     let name = name.trim();
     ROUTES
         .into_iter()
         .find(|route| route_name(*route).eq_ignore_ascii_case(name))
+        .or_else(|| {
+            ROUTE_ALIASES
+                .iter()
+                .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+                .map(|(_, route)| *route)
+        })
 }
 
 /// Whether failure toasts may offer an elevated relaunch: only to an unelevated Windows
@@ -545,7 +554,19 @@ mod tests {
     fn route_names_round_trip() {
         for route in ROUTES {
             assert_eq!(route_from_name(route_name(route)), Some(route));
+            assert_eq!(
+                route_from_name(&route_name(route).to_uppercase()),
+                Some(route)
+            );
         }
+    }
+
+    #[test]
+    fn installs_is_accepted_as_an_alias_for_software() {
+        assert_eq!(route_name(Route::Installs), "software");
+        assert_eq!(route_from_name("installs"), Some(Route::Installs));
+        assert_eq!(route_from_name(" Installs "), Some(Route::Installs));
+        assert_eq!(route_from_name("Software"), Some(Route::Installs));
     }
 
     #[test]

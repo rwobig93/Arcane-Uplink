@@ -61,7 +61,7 @@ Buttons in the dialog:
 
 - **Copy all** copies the event as text
 - **Open directory** and **Copy path** appear for events that involve a file or folder. Open directory is disabled when the path no longer exists
-- **Go to ...** opens the related page, such as Installs or Reachability, when the event has one
+- **Go to ...** opens the related page, such as Software or Reachability, when the event has one
 - **Close**
 
 ## Choose what is recorded
