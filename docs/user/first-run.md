@@ -47,7 +47,7 @@ Pages that need the service show a message such as "Events need the Arcane Uplin
 ## Things to set up early
 
 - Pick a theme in **Settings > Appearance** ([Themes](themes.md))
-- Set a home location in **Settings > Location** so the Network map can draw connection lines
+- Set a home location in **Settings > Network** so the Network map can draw connection lines
 - Add the servers you care about on **Reachability** (the Targets tab)
 - Add a notification channel and a rule on **Alerts** ([Alerts and channels](alerts-and-channels.md))
 - Decide how closing the window behaves in **Settings > OS** ([Tray icon](tray.md))

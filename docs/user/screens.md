@@ -118,7 +118,7 @@ Manage the small windows you can place on your desktop. See [Widgets](widgets.md
 
 ## Settings
 
-Eight tabs: Appearance, Data storage, Location, Network, Notifications, Service, OS and Updates. Data storage sets how long readings, events, route changes, probe details and network connection history are kept. See [Settings](settings.md).
+Seven tabs: Appearance, Data storage, Network, Notifications, Service, OS and Updates. Data storage sets how long readings, events, route changes, probe details and network connection history are kept. See [Settings](settings.md).
 
 ## About
 

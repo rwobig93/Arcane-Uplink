@@ -1,4 +1,4 @@
-//! Location tab: the home location that anchors the Network map's arcs.
+//! Home location panel: the home location that anchors the Network map's arcs.
 //!
 //! "Use my current location" asks the operating system's location service; manual entry always
 //! works, including where that service is unavailable or denied.
@@ -6,7 +6,7 @@
 use iced::widget::{column, row};
 use iced::{Alignment, Element, Task};
 
-use super::form::{action, error_line, hint, panel, scroll_page};
+use super::form::{action, error_line, hint, panel};
 use crate::config::HomeLocation;
 use crate::features::network::lib::geolocation::{parse_pair, resolve_current_location};
 use crate::kit::badge::{Badge, Tone};
@@ -69,7 +69,7 @@ impl State {
         Task::none()
     }
 
-    pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+    pub fn view_panel<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
         let current = match ctx.config.home_location {
             Some(location) => {
@@ -127,9 +127,18 @@ impl State {
                 ButtonKind::Primary,
                 p,
             ));
-        let page = scroll_page(panel("Home location", body, p), p);
+        panel("Home location", body, p)
+    }
+
+    /// Layers the coordinate help dialog over the whole page that hosts the panel.
+    pub fn wrap_help<'a, M: Clone + 'a>(
+        &self,
+        page: Element<'a, M>,
+        ctx: &ViewCtx,
+        on_close: M,
+    ) -> Element<'a, M> {
         if self.coordinates.help_open {
-            help_modal(page, p, Message::CloseHelp)
+            help_modal(page, ctx.palette, on_close)
         } else {
             page
         }

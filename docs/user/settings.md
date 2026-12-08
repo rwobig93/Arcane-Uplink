@@ -2,14 +2,13 @@
 
 Audience: people changing how Arcane Uplink behaves.
 
-Open **Settings** in the sidebar. It has eight tabs. Settings that belong to the app (theme, animations, tray) apply immediately and are stored for your account only. Settings that belong to the service (data storage, local API, logging, updates) are loaded from the service when you open the tab and need the service to be connected.
+Open **Settings** in the sidebar. It has seven tabs. Settings that belong to the app (theme, animations, tray) apply immediately and are stored for your account only. Settings that belong to the service (data storage, local API, logging, updates) are loaded from the service when you open the tab and need the service to be connected.
 
 | Tab | What it controls |
 |---|---|
 | [Appearance](#appearance) | Theme, window frame, graphics mode, animations, background effects, the disk shown on Overview |
 | [Data storage](#data-storage) | How long history is kept and how often readings are taken |
-| [Location](#location) | Your home location for the Network map |
-| [Network](#network) | Idle connections, speed units, adapter speeds |
+| [Network](#network) | Home location, idle connections, speed units, adapter speeds |
 | [Notifications](#notifications) | Desktop notifications |
 | [Service](#service) | Service status, logging detail, the local API |
 | [OS](#os) | Start at sign-in, running as administrator, tray icon, what a click opens, reset preferences |
@@ -57,12 +56,9 @@ Each field shows its allowed range. Detailed readings cannot be kept longer than
 
 Changing these settings needs administrator rights (see [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights)). If the app is not allowed, it shows "Changing how long history is kept needs Arcane Uplink started as administrator."
 
-## Location
-
-Your home location is used to draw connection lines on the Network map. Choose **Use my current location** to ask your operating system (which may use Wi-Fi to find you) or paste both coordinates into the one field, for example 27.447334, -41.846271, and choose **Save location**. Degrees-minutes-seconds also work. **How to get coordinates** shows how to copy them from Google Maps: right-click the spot and click the coordinates at the top of the menu. **Clear** removes it. Arcane Uplink does not send your location anywhere.
-
 ## Network
 
+- **Home location**: used to draw connection lines on the Network map. Choose **Use my current location** to ask your operating system (which may use Wi-Fi to find you) or paste both coordinates into the one field, for example 27.447334, -41.846271, and choose **Save location**. Degrees-minutes-seconds also work. **How to get coordinates** shows how to copy them from Google Maps: right-click the spot and click the coordinates at the top of the menu. **Clear** removes it. Arcane Uplink does not send your location anywhere.
 - **Network live view**: "Hide idle connections after (seconds)". Connections that stop sending data stay on the Network > Live tab and show how long they have been idle, then are hidden after this time. The default is 15 seconds. Needs the service
 - **Network speed units**: show speeds in bits per second (Kbps, Mbps, Gbps) or bytes per second (KiB/s, MiB/s, GiB/s). It applies throughout the app. Byte units are binary, so 1 MiB/s is 1024 KiB/s
 - **Network adapter speed**: the app uses each adapter's speed to work out how busy each connection is. If the detected speed is wrong, type the correct speed in Mbps for that adapter and choose **Save**. **Clear** goes back to the detected speed (or 1 Gbps if none was detected)

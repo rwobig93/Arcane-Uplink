@@ -40,7 +40,6 @@ use crate::theme::ButtonKind;
 pub enum Tab {
     Appearance,
     Data,
-    Location,
     Network,
     Notifications,
     Service,
@@ -49,10 +48,9 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Appearance,
         Tab::Data,
-        Tab::Location,
         Tab::Network,
         Tab::Notifications,
         Tab::Service,
@@ -64,7 +62,6 @@ impl Tab {
         match self {
             Tab::Appearance => "Appearance",
             Tab::Data => "Data storage",
-            Tab::Location => "Location",
             Tab::Network => "Network",
             Tab::Notifications => "Notifications",
             Tab::Service => "Service",
@@ -222,16 +219,20 @@ impl State {
                 .view(ctx, &self.hardware)
                 .map(Message::Appearance),
             Tab::Data => self.data.view(ctx).map(Message::Data),
-            Tab::Location => self.location.view(ctx).map(Message::Location),
-            Tab::Network => scroll_page(
-                column![
-                    self.network.view_idle(ctx).map(Message::Network),
-                    self.network.view_unit(ctx).map(Message::Network),
-                    self.hardware.view_link_speed(ctx).map(Message::Hardware),
-                ]
-                .spacing(16),
-                p,
-            ),
+            Tab::Network => {
+                let page = scroll_page(
+                    column![
+                        self.location.view_panel(ctx).map(Message::Location),
+                        self.network.view_idle(ctx).map(Message::Network),
+                        self.network.view_unit(ctx).map(Message::Network),
+                        self.hardware.view_link_speed(ctx).map(Message::Hardware),
+                    ]
+                    .spacing(16),
+                    p,
+                );
+                self.location
+                    .wrap_help(page, ctx, Message::Location(location::Message::CloseHelp))
+            }
             Tab::Notifications => scroll_page(notifications_view(ctx), p),
             Tab::Service => scroll_page(
                 column![
@@ -359,7 +360,7 @@ mod tests {
     fn tabs_cover_every_section_once() {
         let mut seen = Tab::ALL.to_vec();
         seen.dedup();
-        assert_eq!(seen.len(), 8);
+        assert_eq!(seen.len(), 7);
         assert_eq!(Tab::ALL[0], Tab::Appearance);
         assert!(Tab::ALL.iter().all(|t| t.label() != "Display"));
     }
@@ -419,6 +420,21 @@ mod tests {
         );
         let _ = state.update(Message::Tab(99), &mut ctx);
         assert_eq!(state.tab(), Tab::Network);
+    }
+
+    #[test]
+    fn home_location_saves_from_the_network_tab() {
+        let (rt, mut ctx, mut state) = fixture();
+        let _guard = rt.enter();
+        state.tab = Tab::Network;
+        let _ = state.update(
+            Message::Location(location::Message::Coordinates("1.0, 2.0".into())),
+            &mut ctx,
+        );
+        let _ = state.update(Message::Location(location::Message::Submit), &mut ctx);
+        assert_eq!(state.tab(), Tab::Network);
+        assert!(ctx.ui.home_location.is_some());
+        assert!(Tab::ALL.iter().all(|t| t.label() != "Location"));
     }
 
     #[test]
