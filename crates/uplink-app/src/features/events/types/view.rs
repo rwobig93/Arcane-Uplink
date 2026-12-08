@@ -38,7 +38,7 @@ pub fn tab<'a>(state: &'a TypesState, p: Palette, config: &UiConfig) -> Element<
     if matches!(state.load, Load::Idle | Load::Loading) {
         return EmptyState::new("Loading event types...").view(p);
     }
-    let mut body = column![toolbar(state, p), levels_panel(p)].spacing(12);
+    let mut body = column![toolbar(state, config, p), levels_panel(p)].spacing(12);
     if let Load::ReadOnly(reason) = &state.load {
         body = body.push(
             Panel::new(
@@ -90,6 +90,7 @@ fn group_sections<'a>(
             if visible.is_empty() {
                 return None;
             }
+            let visible_count = visible.len();
             let mut content = column![].spacing(6);
             for row in visible {
                 let header = kind_row(row, editable, p);
@@ -102,7 +103,22 @@ fn group_sections<'a>(
                     None => header,
                 });
             }
-            Some(Section::new(group.label(), content).view(p))
+            let count = text(format!("{visible_count} types"))
+                .size(12)
+                .color(p.text_muted);
+            let header = row![text(group.label()).size(14).color(p.text_secondary), count]
+                .spacing(8)
+                .align_y(Alignment::Center);
+            // A search shows its matches regardless of the saved state, which stays untouched.
+            let open = !query.is_empty()
+                || config.ui_state_bool(group.section_key(), group.section_default_open());
+            Some(
+                Panel::new(
+                    Collapsible::new(group.section_key(), open, header, content)
+                        .view(p, Message::Section),
+                )
+                .view(p),
+            )
         })
         .collect()
 }
@@ -204,7 +220,23 @@ fn save_status(state: &TypesState, p: Palette) -> Element<'_, Message> {
     }
 }
 
-fn toolbar(state: &TypesState, p: Palette) -> Element<'_, Message> {
+fn toolbar<'a>(state: &'a TypesState, config: &UiConfig, p: Palette) -> Element<'a, Message> {
+    let open = TypeGroup::ALL
+        .into_iter()
+        .filter(|group| config.ui_state_bool(group.section_key(), group.section_default_open()))
+        .count();
+    let expand = small_button(
+        p,
+        "Expand all",
+        ButtonKind::Ghost,
+        (open < TypeGroup::ALL.len()).then_some(Message::ExpandAll),
+    );
+    let collapse = small_button(
+        p,
+        "Collapse all",
+        ButtonKind::Ghost,
+        (open > 0).then_some(Message::CollapseAll),
+    );
     let search = SearchField::new("Search event types", &state.search, Message::Search).view(p);
     let reset = small_button(
         p,
@@ -215,6 +247,8 @@ fn toolbar(state: &TypesState, p: Palette) -> Element<'_, Message> {
     row![
         search,
         container(save_status(state, p)).width(Length::Fill),
+        expand,
+        collapse,
         reset
     ]
     .spacing(12)
@@ -466,6 +500,21 @@ mod tests {
             .iter()
             .all(|row| !event_kind_label(&row.kind).contains("Alert raised")));
         let _ = tab(&state, Palette::default(), &UiConfig::default());
+    }
+
+    #[test]
+    fn sections_build_with_all_open_and_all_closed_and_the_toolbar_follows() {
+        let state = ready();
+        let p = Palette::default();
+        let mut config = UiConfig::default();
+        for group in TypeGroup::ALL {
+            config.set_ui_state_bool(group.section_key(), false, true);
+        }
+        assert_eq!(group_sections(&state, &config, p).len(), 6);
+        let _ = toolbar(&state, &config, p);
+        let _ = tab(&state, p, &config);
+        assert_eq!(group_sections(&state, &UiConfig::default(), p).len(), 6);
+        let _ = toolbar(&state, &UiConfig::default(), p);
     }
 
     #[test]

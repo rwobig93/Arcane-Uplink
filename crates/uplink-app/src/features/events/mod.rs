@@ -152,7 +152,20 @@ impl State {
                     .find(|group| group.ui_key() == toggle.key)
                 {
                     UiStateToggle::apply(ctx, &toggle, group.default_open());
+                } else if let Some(group) = types::TypeGroup::ALL
+                    .into_iter()
+                    .find(|group| group.section_key() == toggle.key)
+                {
+                    UiStateToggle::apply(ctx, &toggle, group.section_default_open());
                 }
+                Task::none()
+            }
+            Message::Types(types::Message::ExpandAll) => {
+                set_all_sections(ctx, true);
+                Task::none()
+            }
+            Message::Types(types::Message::CollapseAll) => {
+                set_all_sections(ctx, false);
                 Task::none()
             }
             Message::Types(message) => self
@@ -468,6 +481,17 @@ impl State {
         };
         self.log.mark_all_read(up_to_id);
         Task::perform(self.client.clone().mark_all_read(up_to_id), Message::Marked)
+    }
+}
+
+/// Opens or closes every group section on the Event types page.
+fn set_all_sections(ctx: &mut AppCtx, open: bool) {
+    for group in types::TypeGroup::ALL {
+        let toggle = UiStateToggle {
+            key: group.section_key().to_owned(),
+            open,
+        };
+        UiStateToggle::apply(ctx, &toggle, group.section_default_open());
     }
 }
 
@@ -891,6 +915,42 @@ mod tests {
         assert_eq!(shown, [2]);
         let _ = state.update(Message::ClearFilters, &mut ctx);
         assert_eq!(state.visible.rows(&state.log).count(), 2);
+    }
+
+    fn section_open(ctx: &AppCtx, group: types::TypeGroup) -> bool {
+        ctx.ui
+            .ui_state_bool(group.section_key(), group.section_default_open())
+    }
+
+    #[test]
+    fn collapse_all_closes_every_section_and_expand_all_drops_the_keys() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let _ = state.update(Message::Types(types::Message::CollapseAll), &mut ctx);
+        for group in types::TypeGroup::ALL {
+            assert!(!section_open(&ctx, group));
+            assert!(ctx.ui.ui_state::<bool>(group.section_key()).is_some());
+        }
+        let _ = state.update(Message::Types(types::Message::ExpandAll), &mut ctx);
+        for group in types::TypeGroup::ALL {
+            assert!(section_open(&ctx, group));
+            assert!(ctx.ui.ui_state::<bool>(group.section_key()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_section_toggle_is_persisted_without_touching_the_option_body_key() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let group = types::TypeGroup::Network;
+        let toggle = UiStateToggle {
+            key: group.section_key().to_owned(),
+            open: false,
+        };
+        let _ = state.update(Message::Types(types::Message::Section(toggle)), &mut ctx);
+        assert!(!section_open(&ctx, group));
+        assert_eq!(
+            ctx.ui.ui_state_bool(group.ui_key(), group.default_open()),
+            group.default_open()
+        );
     }
 
     #[test]

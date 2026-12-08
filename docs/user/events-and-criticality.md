@@ -74,6 +74,8 @@ Open the **Event types** tab to change each type. See [Event types settings](#ev
 
 For each type you can switch it on or off and choose Log, Event, Notify or Alert. "Default: ..." shows the shipped value and **Reset to default** restores it. **Reset all to defaults** restores every type.
 
+Each group is a section you can collapse or expand with its + or - button. **Expand all** and **Collapse all** next to the search do every section at once, and the choice is remembered. While you search, the sections with matches stay open.
+
 Extra options:
 
 - **Ignore system processes** is on by default for New app on the network and New service on the network, with one switch for each. While it is on, the first connection of a system process is not recorded. Switch it off to record them. A connection skipped while it was on is not recorded later when you switch it off. **Reset to default** for the type turns it back on

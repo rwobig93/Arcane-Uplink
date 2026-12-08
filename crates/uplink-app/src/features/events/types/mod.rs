@@ -75,6 +75,10 @@ pub enum Message {
     IgnoreSystem(EventKind, bool),
     /// A section chevron was pressed; the events screen persists the state.
     Section(UiStateToggle),
+    /// Open every group section; the events screen persists the state.
+    ExpandAll,
+    /// Close every group section; the events screen persists the state.
+    CollapseAll,
     Flush(u64),
     Saved(u64, SaveOutcome),
 }
@@ -195,7 +199,7 @@ impl TypesState {
                 Task::none()
             }
             // Persisted by the events screen, which owns the UI state.
-            Message::Section(_) => Task::none(),
+            Message::Section(_) | Message::ExpandAll | Message::CollapseAll => Task::none(),
             edit => self.apply_edit(edit),
         }
     }

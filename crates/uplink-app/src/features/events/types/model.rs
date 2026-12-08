@@ -57,6 +57,23 @@ impl TypeGroup {
         }
     }
 
+    /// Persisted `ui_state` key of the group's whole section, separate from the option bodies.
+    pub fn section_key(self) -> &'static str {
+        match self {
+            TypeGroup::Network => "events.types.section.network",
+            TypeGroup::Installs => "events.types.section.installs",
+            TypeGroup::Updates => "events.types.section.updates",
+            TypeGroup::Devices => "events.types.section.devices",
+            TypeGroup::SystemFiles => "events.types.section.system_files",
+            TypeGroup::Reachability => "events.types.section.reachability",
+        }
+    }
+
+    /// Sections are open before the user has collapsed them.
+    pub fn section_default_open(self) -> bool {
+        true
+    }
+
     /// Whether the group's configuration is open before the user has toggled it.
     pub fn default_open(self) -> bool {
         !self.has_options()
@@ -673,6 +690,18 @@ mod tests {
             TypeGroup::ALL.iter().map(|g| g.ui_key()).collect();
         assert_eq!(keys.len(), 6);
         assert!(keys.contains("events.types.system_files"));
+    }
+
+    #[test]
+    fn section_keys_are_unique_and_distinct_from_option_keys() {
+        let section: std::collections::HashSet<_> =
+            TypeGroup::ALL.iter().map(|g| g.section_key()).collect();
+        assert_eq!(section.len(), 6);
+        for group in TypeGroup::ALL {
+            assert_ne!(group.section_key(), group.ui_key());
+            assert!(section.iter().all(|key| *key != group.ui_key()));
+            assert!(group.section_default_open());
+        }
     }
 
     #[test]
