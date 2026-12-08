@@ -20,7 +20,7 @@ use super::features::Features;
 use super::pillar::PillarEvent;
 use super::popup::{PopupEnv, PopupHost, PopupMessage};
 use super::sidebar::{self, SidebarState};
-use super::startup::{self, AdminAccess, CloseDecision, LaunchArgs};
+use super::startup::{self, CloseDecision, LaunchArgs};
 use super::theming::ThemeSource;
 use crate::config::{
     keys, Anchor, ConfigChanged, ConfigHandle, WindowGeometry, WindowPlacement, WindowSample,
@@ -29,7 +29,7 @@ use crate::effects::{EffectsHost, EffectsInputs, EffectsMessage};
 use crate::features::{FeatureMessage, Route};
 use crate::kit::toast::{ToastActionKind, ToastMessage, ToastOptions};
 use crate::motion::frames;
-use crate::platform::elevation::{ElevatedChild, Elevation, ElevationError};
+use crate::platform::elevation::{AdminAccess, ElevatedChild, Elevation, ElevationError};
 use crate::platform::frame_probe::{self, WorkKind};
 use crate::platform::{display_server, icon, notifications, renderer, single_instance, tray};
 use crate::theme::fonts;

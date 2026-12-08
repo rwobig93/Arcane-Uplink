@@ -74,6 +74,54 @@ impl ElevatedChild {
     }
 }
 
+/// What running Arcane Uplink as administrator means for the signed-in user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminAccess {
+    /// Not Windows: the agent asks for administrator rights per action through polkit instead.
+    Unsupported,
+    /// A standard user: elevating would run the app as a different account, with its own
+    /// preferences and single-instance guard.
+    Standard,
+    /// An administrator running unelevated; elevating shows a UAC consent prompt.
+    Administrator,
+    /// This process already has administrator rights.
+    Elevated,
+}
+
+impl AdminAccess {
+    pub fn current() -> Self {
+        #[cfg(windows)]
+        {
+            let limited_admin = ProcessToken::open().is_ok_and(|token| token.is_limited_admin());
+            Self::classify(
+                true,
+                Elevation::is_elevated() || token::administrators_enabled(),
+                limited_admin,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            Self::classify(false, Elevation::is_elevated(), false)
+        }
+    }
+
+    /// `admin_rights`: the token is elevated or has the Administrators group enabled.
+    /// `limited_admin`: the token is the filtered half of an administrator's UAC split token.
+    pub fn classify(windows: bool, admin_rights: bool, limited_admin: bool) -> Self {
+        match (windows, admin_rights, limited_admin) {
+            (false, _, _) => Self::Unsupported,
+            (true, true, _) => Self::Elevated,
+            (true, false, true) => Self::Administrator,
+            (true, false, false) => Self::Standard,
+        }
+    }
+
+    /// Whether Settings offers "Always run as administrator".
+    pub fn offers_run_elevated(self) -> bool {
+        matches!(self, Self::Administrator | Self::Elevated)
+    }
+}
+
 /// Elevation queries and the elevated relaunch entry point.
 pub struct Elevation;
 
@@ -120,34 +168,147 @@ impl Elevation {
 }
 
 #[cfg(windows)]
+mod token {
+    use std::io;
+
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{
+        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, TokenElevation,
+        TokenElevationType, TokenElevationTypeLimited, TokenUser, WinBuiltinAdministratorsSid,
+        PSID, SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE,
+        TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// The query-access token of the current process, closed on drop.
+    pub struct ProcessToken(HANDLE);
+
+    impl ProcessToken {
+        pub fn open() -> io::Result<Self> {
+            let mut token = HANDLE::default();
+            // SAFETY: `token` is a valid out pointer; the handle is closed on drop.
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+                .map_err(io::Error::other)?;
+            Ok(Self(token))
+        }
+
+        /// Reads a fixed-size token information class.
+        fn query<T: Default>(&self, class: TOKEN_INFORMATION_CLASS) -> Option<T> {
+            let mut value = T::default();
+            let mut returned = 0u32;
+            // SAFETY: `value` is a writable `T` of the size passed.
+            unsafe {
+                GetTokenInformation(
+                    self.0,
+                    class,
+                    Some((&mut value as *mut T).cast()),
+                    std::mem::size_of::<T>() as u32,
+                    &mut returned,
+                )
+            }
+            .ok()
+            .map(|()| value)
+        }
+
+        pub fn is_elevated(&self) -> bool {
+            self.query::<TOKEN_ELEVATION>(TokenElevation)
+                .is_some_and(|e| e.TokenIsElevated != 0)
+        }
+
+        /// Whether this is the limited token of an administrator under UAC.
+        pub fn is_limited_admin(&self) -> bool {
+            self.query::<TOKEN_ELEVATION_TYPE>(TokenElevationType)
+                .is_some_and(|kind| kind == TokenElevationTypeLimited)
+        }
+
+        /// The SID of the token's user in string form.
+        pub fn user_sid(&self) -> io::Result<String> {
+            let mut len = 0u32;
+            // SAFETY: a null buffer asks for the required size.
+            unsafe {
+                let _ = GetTokenInformation(self.0, TokenUser, None, 0, &mut len);
+            }
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buffer = vec![0u8; len as usize];
+            // SAFETY: `buffer` holds `len` writable bytes.
+            unsafe {
+                GetTokenInformation(
+                    self.0,
+                    TokenUser,
+                    Some(buffer.as_mut_ptr().cast()),
+                    len,
+                    &mut len,
+                )
+            }
+            .map_err(io::Error::other)?;
+            // SAFETY: the buffer now holds a TOKEN_USER whose SID points into the same buffer.
+            let sid: PSID = unsafe { buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned() }
+                .User
+                .Sid;
+            sid_string(sid)
+        }
+    }
+
+    impl Drop for ProcessToken {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by `open` and is closed once.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// The string form of `sid`, which the caller keeps valid for the call.
+    pub fn sid_string(sid: PSID) -> io::Result<String> {
+        let mut text = windows::core::PWSTR::null();
+        // SAFETY: the caller keeps `sid` valid for the call.
+        unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(io::Error::other)?;
+        // SAFETY: on success `text` is a LocalAlloc'd, nul-terminated string.
+        let value = unsafe { text.to_string() }.map_err(io::Error::other);
+        // SAFETY: `text` was allocated by ConvertSidToStringSidW.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        }
+        value
+    }
+
+    /// Whether the Administrators group is enabled in this thread's effective token; it is
+    /// deny-only in the filtered token of a UAC split administrator.
+    pub fn administrators_enabled() -> bool {
+        let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut size = SECURITY_MAX_SID_SIZE;
+        let mut member = BOOL(0);
+        // SAFETY: `sid` holds `size` writable bytes; a `None` token checks the caller's own.
+        let checked = unsafe {
+            CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                None,
+                Some(PSID(sid.as_mut_ptr().cast())),
+                &mut size,
+            )
+            .and_then(|()| CheckTokenMembership(None, PSID(sid.as_mut_ptr().cast()), &mut member))
+        };
+        checked.is_ok() && member.as_bool()
+    }
+}
+
+#[cfg(windows)]
+pub use token::{sid_string, ProcessToken};
+
+#[cfg(windows)]
 impl Elevation {
     /// Whether the process token is elevated.
     pub fn is_elevated() -> bool {
-        use windows::Win32::Foundation::{CloseHandle, HANDLE};
-        use windows::Win32::Security::{
-            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-        };
-        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        ProcessToken::open().is_ok_and(|token| token.is_elevated())
+    }
 
-        let mut token = HANDLE::default();
-        // SAFETY: `token` is a valid out pointer; the handle is closed below.
-        unsafe {
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-                return false;
-            }
-            let mut elevation = TOKEN_ELEVATION::default();
-            let mut returned = 0u32;
-            let ok = GetTokenInformation(
-                token,
-                TokenElevation,
-                Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
-                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-                &mut returned,
-            )
-            .is_ok();
-            let _ = CloseHandle(token);
-            ok && elevation.TokenIsElevated != 0
-        }
+    /// The SID of the user this process runs as, from its token rather than the environment.
+    pub fn current_user_sid() -> std::io::Result<String> {
+        ProcessToken::open()?.user_sid()
     }
 
     /// Starts this executable elevated through UAC with `args`; does not exit. Blocks until the
@@ -277,6 +438,36 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!child.is_running());
+    }
+
+    #[test]
+    fn admin_access_follows_the_platform_and_the_token() {
+        use AdminAccess::*;
+        assert_eq!(AdminAccess::classify(false, true, true), Unsupported);
+        assert_eq!(AdminAccess::classify(false, false, false), Unsupported);
+        assert_eq!(AdminAccess::classify(true, true, false), Elevated);
+        assert_eq!(AdminAccess::classify(true, true, true), Elevated);
+        assert_eq!(AdminAccess::classify(true, false, true), Administrator);
+        assert_eq!(AdminAccess::classify(true, false, false), Standard);
+        let offered: Vec<_> = [Unsupported, Standard, Administrator, Elevated]
+            .into_iter()
+            .filter(|a| a.offers_run_elevated())
+            .collect();
+        assert_eq!(offered, [Administrator, Elevated]);
+        #[cfg(not(windows))]
+        assert_eq!(AdminAccess::current(), Unsupported);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn user_sid_is_a_well_formed_sid_and_is_stable() {
+        let sid = Elevation::current_user_sid().expect("sid");
+        assert!(sid.starts_with("S-1-"), "{sid}");
+        assert!(
+            sid[4..].chars().all(|c| c.is_ascii_digit() || c == '-'),
+            "{sid}"
+        );
+        assert_eq!(Elevation::current_user_sid().expect("stable"), sid);
     }
 
     #[test]

@@ -143,9 +143,8 @@ fn subscribe(ctx: &mut AppCtx) {
 
 pub fn subscription(ctx: &AppCtx) -> Subscription<Message> {
     let state = &ctx.notifications;
-    let mut subscriptions = vec![
-        Bridge::subscription().map(|activation| Message::Activated(activation.target)),
-    ];
+    let mut subscriptions =
+        vec![Bridge::subscription().map(|activation| Message::Activated(activation.target))];
     if state.subscription.is_none() || state.limiter.has_pending() {
         subscriptions.push(iced::time::every(TICK).map(Message::Tick));
     }

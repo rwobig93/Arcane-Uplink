@@ -17,8 +17,8 @@ use crate::kit::toast::{ToastActionKind, ToastOptions};
 use crate::platform::autostart::{
     LaunchAtLogin, LoginEntries, LoginMechanism, LoginPlan, PendingTask,
 };
+use crate::platform::elevation::AdminAccess;
 use crate::shell::ctx::{AppCtx, ViewCtx};
-use crate::shell::startup::AdminAccess;
 use crate::theme::ButtonKind;
 
 const AUTOSTART_FAILED: &str = "Could not change launch at sign-in";

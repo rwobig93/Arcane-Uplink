@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 
 use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 
+use crate::platform::elevation::AdminAccess;
 use crate::platform::elevation::Elevation;
-use crate::shell::startup::{AdminAccess, AUTOSTART_ARG};
+use crate::shell::startup::AUTOSTART_ARG;
 
 const APP_NAME: &str = "Arcane Uplink";
 
@@ -386,63 +387,17 @@ mod os {
     use std::process::{Command, Stdio};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use windows::core::{w, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
-    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows::core::w;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    use super::{AutostartError, SignInTask};
+    use super::{AutostartError, Elevation, SignInTask};
 
     /// Keeps `schtasks.exe` from flashing a console window from this GUI process.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     /// The SID of the user this process runs as, from its token rather than the environment.
     pub fn current_user_sid() -> Result<String, AutostartError> {
-        let failed = |e: windows::core::Error| AutostartError::Task(e.message());
-        let mut token = HANDLE::default();
-        // SAFETY: `token` is a valid out pointer; the handle is closed below.
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
-            .map_err(failed)?;
-        let mut len = 0u32;
-        // SAFETY: a null buffer asks for the required size.
-        unsafe {
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        }
-        let mut buffer = vec![0u8; len as usize];
-        // SAFETY: `buffer` holds `len` writable bytes.
-        let queried = unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buffer.as_mut_ptr().cast()),
-                len,
-                &mut len,
-            )
-        };
-        // SAFETY: the handle was opened above and is closed once.
-        unsafe {
-            let _ = CloseHandle(token);
-        }
-        queried.map_err(failed)?;
-        if buffer.len() < std::mem::size_of::<TOKEN_USER>() {
-            return Err(AutostartError::Task("the token has no user".into()));
-        }
-        // SAFETY: the buffer holds a TOKEN_USER whose SID points into the same buffer.
-        let sid = unsafe { buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned() }
-            .User
-            .Sid;
-        let mut text = PWSTR::null();
-        // SAFETY: `sid` stays valid while `buffer` lives.
-        unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(failed)?;
-        // SAFETY: on success `text` is a LocalAlloc'd, nul-terminated string.
-        let value = unsafe { text.to_string() };
-        // SAFETY: `text` was allocated by ConvertSidToStringSidW.
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-        }
-        value.map_err(|e| AutostartError::Task(e.to_string()))
+        Elevation::current_user_sid().map_err(|e| AutostartError::Task(e.to_string()))
     }
 
     /// The Windows directory from the machine registry, which only administrators can change;

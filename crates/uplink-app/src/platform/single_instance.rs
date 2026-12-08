@@ -193,16 +193,12 @@ mod os {
     use interprocess::os::windows::security_descriptor::SecurityDescriptor;
     use widestring::U16CString;
     use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
-    use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
-    };
-    use windows::Win32::Security::{
-        GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        TOKEN_QUERY, TOKEN_USER,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken};
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    use windows::Win32::System::Threading::OpenProcess;
 
     use super::SOCKET_STEM;
+    use crate::platform::elevation::{sid_string, Elevation};
 
     type Stream = interprocess::local_socket::tokio::Stream;
 
@@ -217,54 +213,8 @@ mod os {
         }
     }
 
-    fn sid_string(sid: PSID) -> io::Result<String> {
-        let mut text = windows::core::PWSTR::null();
-        // SAFETY: the caller keeps `sid` valid for the call.
-        unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(io::Error::other)?;
-        // SAFETY: on success `text` is a LocalAlloc'd, nul-terminated string.
-        let value = unsafe { text.to_string() }.map_err(io::Error::other);
-        // SAFETY: `text` was allocated by ConvertSidToStringSidW.
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-        }
-        value
-    }
-
-    fn token_sid(token: HANDLE) -> io::Result<String> {
-        let mut len = 0u32;
-        // SAFETY: a null buffer asks for the required size.
-        unsafe {
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        }
-        if len == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut buffer = vec![0u8; len as usize];
-        // SAFETY: `buffer` holds `len` writable bytes.
-        unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buffer.as_mut_ptr().cast()),
-                len,
-                &mut len,
-            )
-        }
-        .map_err(io::Error::other)?;
-        // SAFETY: the buffer now holds a TOKEN_USER whose SID points into the same buffer.
-        let sid: PSID = unsafe { buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned() }
-            .User
-            .Sid;
-        sid_string(sid)
-    }
-
     pub fn user_key() -> io::Result<String> {
-        let mut token = HANDLE::default();
-        // SAFETY: the current-process pseudo handle needs no closing.
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
-            .map_err(io::Error::other)?;
-        let token = Handle(token);
-        token_sid(token.0)
+        Elevation::current_user_sid()
     }
 
     /// Owner SID of the pipe behind a client stream.
@@ -759,6 +709,11 @@ mod tests {
             assert!(key.chars().all(|c| c.is_ascii_digit()), "{key}");
         }
         assert_eq!(os::user_key().expect("stable"), key);
+        #[cfg(windows)]
+        assert_eq!(
+            crate::platform::elevation::Elevation::current_user_sid().expect("sid"),
+            key
+        );
     }
 
     #[test]
