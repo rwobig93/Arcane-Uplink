@@ -119,7 +119,18 @@ fn live_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
         }
         return empty.view(p);
     }
-    let mut tab = column![state.live.view(p)].spacing(12);
+    let table: Element<'a, Message> = if state.live_filtered_out {
+        EmptyState::new("No matches")
+            .description("No app matches the filter.")
+            .view(p)
+    } else {
+        state.live.view(p)
+    };
+    let mut tab = column![
+        SearchField::new("Filter by app or service", &state.filter, Message::Filter).view(p),
+        table,
+    ]
+    .spacing(12);
     if let Some(selected) = state.live.selected_row() {
         tab = tab.push(detail(
             format!("Connections - {}", selected.name),

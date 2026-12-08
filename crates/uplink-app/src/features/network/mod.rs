@@ -77,8 +77,10 @@ pub struct State {
     home: HomeLocationPrompt,
     geoip: GeoIp,
     map: map::State,
-    /// Filter query of the Remote servers and New apps tabs; cleared when the tab changes.
+    /// Filter query of the Live, Remote servers and New apps tabs; cleared when the tab changes.
     filter: String,
+    /// The filter hides every live app, so the table shows "No matches" instead of its empty text.
+    live_filtered_out: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +181,7 @@ impl State {
             geoip: GeoIp::default(),
             map: map::State::new(),
             filter: String::new(),
+            live_filtered_out: false,
         }
     }
 
@@ -513,12 +516,11 @@ impl State {
         // Rows already shown stay when there is no view; only a feed that never had
         // one starts empty.
         if let Some(view) = self.feed.view() {
-            self.live.set_rows(LiveRow::build(
-                &view.apps,
-                &view.flows,
-                &availability,
-                self.unit,
-            ));
+            let mut rows = LiveRow::build(&view.apps, &view.flows, &availability, self.unit);
+            let total = rows.len();
+            rows.retain(|row| matches(&self.filter, &row.search_text()));
+            self.live_filtered_out = total > 0 && rows.is_empty();
+            self.live.set_rows(rows);
             let hosts = lib::aggregate_by_host::aggregate_flows_by_host(&view.flows);
             let mut rows = HostRow::build(&hosts, &availability);
             rows.retain(|row| matches(&self.filter, &row.host));
@@ -592,7 +594,80 @@ fn wanted(route: Route, main_visible: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use uplink_host::ipc::RouteMode;
+    use uplink_proto::network::{
+        AppRef, AppTraffic, CollectionMode, LiveView, NetworkCapabilities,
+    };
+
     use super::*;
+
+    fn live_view(names: &[&str], ts: i64) -> LiveView {
+        LiveView {
+            ts_unix_ms: ts,
+            window_ms: 1000,
+            apps: names
+                .iter()
+                .map(|name| AppTraffic {
+                    app: AppRef {
+                        app_identity_id: format!("id-{name}"),
+                        display_name: (*name).into(),
+                        exe_path: None,
+                        pid: None,
+                        services: vec![],
+                        systemd_unit: None,
+                        system_process: false,
+                    },
+                    tx_bps: Some(1.0),
+                    rx_bps: Some(1.0),
+                    bytes_sent: Some(1),
+                    bytes_recv: Some(1),
+                    active_flows: 1,
+                })
+                .collect(),
+            flows: vec![],
+            capabilities: NetworkCapabilities {
+                mode: CollectionMode::Full,
+                byte_counts_available: true,
+                all_processes_visible: true,
+                dns_names_available: true,
+                service_attribution_available: true,
+                events_lost: 0,
+                degraded_reason: None,
+                geoip: Default::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn the_live_filter_applies_through_rebuild_and_survives_a_refresh() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        let names = ["alpha one", "beta two"];
+        state
+            .feed
+            .on_event(RouteMode::Agent, live_view(&names, 1), 10);
+        state.rebuild(&ctx);
+        assert_eq!(state.live.len(), 2);
+
+        let _ = state.update(Message::Filter("one".into()), &mut ctx);
+        assert_eq!(state.live.len(), 1);
+        assert!(!state.live_filtered_out);
+
+        state
+            .feed
+            .on_event(RouteMode::Agent, live_view(&names, 2), 20);
+        state.rebuild(&ctx);
+        assert_eq!(state.live.len(), 1);
+
+        let _ = state.update(Message::Filter("nothing".into()), &mut ctx);
+        assert!(state.live.is_empty());
+        assert!(state.live_filtered_out);
+
+        let _ = state.update(Message::Filter(String::new()), &mut ctx);
+        assert_eq!(state.live.len(), 2);
+        assert!(!state.live_filtered_out);
+    }
 
     #[test]
     fn subscriptions_follow_route_and_window_visibility() {

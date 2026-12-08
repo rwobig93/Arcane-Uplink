@@ -157,6 +157,11 @@ impl LiveRow {
         &self.app_id
     }
 
+    /// The text the table filter matches: the app name and its service label.
+    pub fn search_text(&self) -> String {
+        format!("{} {}", self.name, self.service)
+    }
+
     pub fn build(
         apps: &[AppTraffic],
         flows: &[FlowStat],
@@ -404,6 +409,7 @@ mod tests {
 
     use super::super::lib::aggregate_by_host::{aggregate_flows_by_host, tests::flow};
     use super::*;
+    use crate::kit::search_field::matches;
 
     fn availability(byte_counts: bool) -> NetworkDataAvailability {
         NetworkDataAvailability::derive(Some(&NetworkCapabilities {
@@ -441,6 +447,32 @@ mod tests {
         assert_eq!(rows[0].up, "2.0 KiB/s");
         assert_eq!(rows[0].total, "2.0 KiB");
         assert_eq!(rows[0].service, "unknown");
+    }
+
+    #[test]
+    fn a_two_term_filter_matches_only_the_app_and_service_it_names() {
+        let f = flow();
+        let mut chrome = app(&f, Some(1.0), Some(1), Some(1));
+        chrome.app.display_name = "Chrome".into();
+        chrome.app.services = vec!["web-proxy".into()];
+        let mut chrome_helper = app(&f, Some(1.0), Some(1), Some(1));
+        chrome_helper.app.display_name = "Chrome Helper".into();
+        chrome_helper.app.services = vec!["sshd".into()];
+        let rows = LiveRow::build(
+            &[chrome, chrome_helper],
+            &[f],
+            &availability(true),
+            NetworkRateUnit::Bytes,
+        );
+        assert!(rows[0].search_text().contains("Chrome"));
+        assert!(rows[0].search_text().contains("web-proxy"));
+
+        let hits: Vec<&str> = rows
+            .iter()
+            .filter(|row| matches("chrome web", &row.search_text()))
+            .map(|row| row.name.as_str())
+            .collect();
+        assert_eq!(hits, ["Chrome"]);
     }
 
     #[test]

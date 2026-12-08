@@ -51,6 +51,16 @@ impl<R> Grid<R> {
         self.state.select(position);
     }
 
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     /// Key of the row the user picked, even while it is momentarily absent from the data.
     pub fn selected_key(&self) -> Option<&str> {
         self.selected.as_deref()
