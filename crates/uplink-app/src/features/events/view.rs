@@ -20,9 +20,6 @@ use crate::theme::color::with_alpha;
 use crate::theme::style::alpha;
 use crate::theme::{ButtonKind, Palette};
 
-/// Fill strength of the flash on a freshly arrived row at full highlight.
-const HIGHLIGHT_ALPHA: f32 = 0.3;
-
 pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
     let body = if state.tabs.selected() == LOG_TAB {
@@ -290,7 +287,7 @@ fn event_row<'a>(
     let list_row = ListRow::new(line)
         .selected(expanded)
         .on_press(Message::Open(record.id))
-        .highlight(highlight * HIGHLIGHT_ALPHA)
+        .highlight(highlight * alpha::ROW_FLASH)
         .view(p);
 
     mouse_area(list_row)

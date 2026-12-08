@@ -30,6 +30,7 @@ use crate::kit::tooltip::Tooltip;
 use crate::motion::{frame_interval, Easing};
 use crate::platform::renderer::RendererInfo;
 use crate::theme::color::{lerp_color, with_alpha};
+use crate::theme::style::alpha;
 use crate::theme::{ButtonKind, Palette};
 
 pub const MAP_HEIGHT: f32 = 460.0;
@@ -63,17 +64,17 @@ pub struct MapColors {
 impl MapColors {
     pub fn from_palette(p: &Palette) -> Self {
         Self {
-            ocean: with_alpha(p.accent, 0.05),
+            ocean: with_alpha(p.accent, alpha::MAP_OCEAN),
             land: lerp_color(p.raised, p.text_muted, 0.18),
-            outline: with_alpha(p.border_strong, 0.7),
-            arc_from: with_alpha(p.accent2, 0.85),
-            arc_to: with_alpha(p.accent, 0.85),
+            outline: with_alpha(p.border_strong, alpha::MAP_OUTLINE),
+            arc_from: with_alpha(p.accent2, alpha::MAP_ARC),
+            arc_to: with_alpha(p.accent, alpha::MAP_ARC),
             marker: p.accent,
             cluster: p.accent2,
             marker_edge: p.base,
             home: p.success,
             hover: p.text,
-            tooltip_background: with_alpha(p.panel, 0.96),
+            tooltip_background: with_alpha(p.panel, alpha::MAP_TOOLTIP),
             tooltip_border: p.border_strong,
             tooltip_title: p.text,
             tooltip_text: p.text_secondary,
@@ -308,11 +309,14 @@ impl<'a> MapCanvas<'a> {
                 self.colors.marker
             };
             let dot = Path::circle(center, radius);
-            frame.fill(&dot, with_alpha(color, 0.85 * progress));
+            frame.fill(&dot, with_alpha(color, alpha::MAP_MARKER * progress));
             frame.stroke(
                 &dot,
                 Stroke::default()
-                    .with_color(with_alpha(self.colors.marker_edge, 0.9 * progress))
+                    .with_color(with_alpha(
+                        self.colors.marker_edge,
+                        alpha::MAP_MARKER_EDGE * progress,
+                    ))
                     .with_width(1.0),
             );
         }
@@ -323,7 +327,7 @@ impl<'a> MapCanvas<'a> {
             frame.stroke(
                 &Path::circle(center, 8.0),
                 Stroke::default()
-                    .with_color(with_alpha(self.colors.home, 0.55))
+                    .with_color(with_alpha(self.colors.home, alpha::MAP_HOME_RING))
                     .with_width(1.5),
             );
         }
@@ -591,6 +595,23 @@ mod tests {
         assert_eq!(colors.marker, p.accent);
         assert_eq!(colors.home, p.success);
         assert_ne!(colors.land, p.raised);
+    }
+
+    #[test]
+    fn map_colors_use_the_shared_alpha_tokens() {
+        let p = Palette::default();
+        let colors = MapColors::from_palette(&p);
+        assert_eq!(colors.ocean, with_alpha(p.accent, alpha::MAP_OCEAN));
+        assert_eq!(
+            colors.outline,
+            with_alpha(p.border_strong, alpha::MAP_OUTLINE)
+        );
+        assert_eq!(colors.arc_from, with_alpha(p.accent2, alpha::MAP_ARC));
+        assert_eq!(colors.arc_to, with_alpha(p.accent, alpha::MAP_ARC));
+        assert_eq!(
+            colors.tooltip_background,
+            with_alpha(p.panel, alpha::MAP_TOOLTIP)
+        );
     }
 
     #[test]

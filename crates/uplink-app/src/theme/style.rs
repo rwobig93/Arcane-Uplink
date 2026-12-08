@@ -45,6 +45,22 @@ pub mod alpha {
     pub const TABLE_STRIPE: f32 = 0.5;
     /// Share of the text colour mixed into the raised colour for the table header.
     pub const TABLE_HEADER_MIX: f32 = 0.06;
+    /// Fill strength of the flash on a freshly arrived row at full highlight.
+    pub const ROW_FLASH: f32 = 0.3;
+    /// Map ocean wash over the card.
+    pub const MAP_OCEAN: f32 = 0.05;
+    /// Map country outline strength.
+    pub const MAP_OUTLINE: f32 = 0.7;
+    /// Map route arc strength at both ends.
+    pub const MAP_ARC: f32 = 0.85;
+    /// Map tooltip background strength.
+    pub const MAP_TOOLTIP: f32 = 0.96;
+    /// Map marker fill at full reveal.
+    pub const MAP_MARKER: f32 = 0.85;
+    /// Map marker edge at full reveal.
+    pub const MAP_MARKER_EDGE: f32 = 0.9;
+    /// Ring around the home marker.
+    pub const MAP_HOME_RING: f32 = 0.55;
 }
 
 fn border(color: Color, width: f32, radius: f32) -> Border {
@@ -661,6 +677,18 @@ mod tests {
         assert_eq!(inset, with_alpha(p.base, alpha::INSET_FILL));
         let tint = bg(&p.tinted(p.danger)(&Theme::Dark));
         assert_eq!(tint, with_alpha(p.danger, alpha::TINT_FILL));
+    }
+
+    #[test]
+    fn map_and_flash_alphas_are_pinned() {
+        assert_eq!(alpha::ROW_FLASH, 0.3);
+        assert_eq!(alpha::MAP_OCEAN, 0.05);
+        assert_eq!(alpha::MAP_OUTLINE, 0.7);
+        assert_eq!(alpha::MAP_ARC, 0.85);
+        assert_eq!(alpha::MAP_TOOLTIP, 0.96);
+        assert_eq!(alpha::MAP_MARKER, 0.85);
+        assert_eq!(alpha::MAP_MARKER_EDGE, 0.9);
+        assert_eq!(alpha::MAP_HOME_RING, 0.55);
     }
 
     #[test]

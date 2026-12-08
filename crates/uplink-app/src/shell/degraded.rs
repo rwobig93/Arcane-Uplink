@@ -1,7 +1,7 @@
 //! Degraded-mode derivation and the banner shown above every route while no agent is connected.
 
 use iced::widget::{column, container, row, space, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Task, Theme};
+use iced::{Alignment, Color, Element, Length, Task};
 use uplink_proto::client::ConnectionStatus;
 
 use super::ctx::AppCtx;
@@ -10,7 +10,6 @@ use crate::kit::badge::{Badge, Tone};
 use crate::kit::command_block::{self, CommandBlock};
 use crate::kit::focus_button::focus_button;
 use crate::kit::modal::Modal;
-use crate::theme::color::with_alpha;
 use crate::theme::{ButtonKind, Palette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,15 +346,7 @@ pub fn banner<'a>(info: &DegradedMode, p: Palette) -> Option<Element<'a, Message
         container(content)
             .width(Length::Fill)
             .padding([10, 14])
-            .style(move |_: &Theme| container::Style {
-                background: Some(Background::Color(with_alpha(accent, 0.1))),
-                border: Border {
-                    color: with_alpha(accent, 0.5),
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..Default::default()
-            })
+            .style(p.tinted(accent))
             .into(),
     )
 }
