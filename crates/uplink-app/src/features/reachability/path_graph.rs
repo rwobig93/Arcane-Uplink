@@ -8,14 +8,24 @@
 //! for frames.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use iced::advanced::layout;
+use iced::advanced::renderer::{self, Quad};
+use iced::advanced::text::{self as core_text, LineHeight, Shaping, Wrapping};
+use iced::advanced::widget::{self, tree::Tree};
+use iced::advanced::{overlay, Clipboard, Layout, Shell, Widget};
+use iced::advanced::{text::Renderer as _, Renderer as _};
 use iced::alignment::Vertical;
 use iced::mouse::{self, Button, Cursor, ScrollDelta};
 use iced::widget::canvas::{self, Action, Event, Frame, Geometry, LineDash, Path, Stroke, Text};
 use iced::widget::text::Alignment as TextAlign;
 use iced::widget::Canvas;
-use iced::{Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
+use iced::{
+    Border, Color, Element, Font, Length, Pixels, Point, Rectangle, Renderer, Shadow, Size, Theme,
+    Vector,
+};
 
 use super::hop_format::{
     asn_label, format_loss, format_ms, host_label, location_label, severity_tone,
@@ -106,6 +116,16 @@ pub struct PathGraph {
     motion: HashMap<String, NodeMotion>,
     revision: u64,
     cache: KeyedCache<GraphKey>,
+    /// The node under the cursor, shared with the overlay that draws its details. Hover is
+    /// not part of the cached picture, so changing it never invalidates the cache.
+    hover: Arc<Mutex<Option<NodeHover>>>,
+}
+
+/// The node under the cursor and where the cursor is inside the canvas.
+#[derive(Debug, Clone, PartialEq)]
+struct NodeHover {
+    node: String,
+    cursor: Point,
 }
 
 impl PathGraph {
@@ -171,20 +191,45 @@ impl PathGraph {
         self.has_danger_edges() && FramePace::for_chart().scroll_allowed(gate, clock.reduced())
     }
 
+    /// The canvas wrapped so the hovered node's details draw in an overlay layer above every
+    /// node's text: a canvas draws all its geometry into one layer, where text always lands
+    /// over meshes, so a tooltip drawn inside it would sit under the nodes' text.
     pub fn view<'a, M: 'a>(
         &'a self,
         palette: Palette,
         clock: &MotionClock,
         height: f32,
     ) -> Element<'a, M> {
-        Canvas::new(GraphProgram {
+        let canvas = Canvas::new(GraphProgram {
             graph: self,
             palette,
             clock: *clock,
         })
         .width(Length::Fill)
-        .height(height)
+        .height(height);
+        HoverHost {
+            content: canvas.into(),
+            graph: self,
+            palette,
+            clock: *clock,
+        }
         .into()
+    }
+
+    fn hover(&self) -> Option<NodeHover> {
+        self.hover.lock().ok().and_then(|hover| hover.clone())
+    }
+
+    /// Records the hovered node and reports whether it changed.
+    fn set_hover(&self, next: Option<NodeHover>) -> bool {
+        let Ok(mut hover) = self.hover.lock() else {
+            return false;
+        };
+        if *hover == next {
+            return false;
+        }
+        *hover = next;
+        true
     }
 
     fn position(&self, node: &PathNode, clock: &MotionClock) -> Point {
@@ -283,7 +328,6 @@ pub struct ViewState {
     zoom: f32,
     pan: Vector,
     drag: Option<(Point, Vector)>,
-    hover: Option<Point>,
     paced: PacedFrame,
 }
 
@@ -293,7 +337,6 @@ impl Default for ViewState {
             zoom: 1.0,
             pan: Vector::ZERO,
             drag: None,
-            hover: None,
             paced: PacedFrame::default(),
         }
     }
@@ -588,101 +631,6 @@ impl GraphProgram<'_> {
             );
         }
     }
-
-    fn draw_tooltip(&self, frame: &mut Frame, node: &PathNode, cursor: Point) {
-        let p = &self.palette;
-        let mut lines: Vec<(String, Color)> = Vec::new();
-        let color = self.graph.color(node, p, &self.clock);
-        if node.is_origin() {
-            lines.push(("This device".into(), p.text));
-            lines.push(("Where every trace starts".into(), p.text_secondary));
-        } else {
-            lines.push((format!("Hop {}", node.ttl), color));
-        }
-        if let Some(hop) = &node.hop {
-            let enrichment = hop.enrichment.as_ref();
-            lines.push((format!("Host     {}", host_label(hop)), p.text));
-            if let Some(address) = hop.address {
-                lines.push((format!("Address  {address}"), p.text_secondary));
-            }
-            lines.push((
-                format!("ASN      {}", asn_label(enrichment)),
-                p.text_secondary,
-            ));
-            if let Some(location) = location_label(enrichment) {
-                lines.push((format!("Location {location}"), p.text_secondary));
-            }
-            lines.push((
-                format!(
-                    "Loss     {} ({} of {} replied)",
-                    format_loss(hop.loss_pct),
-                    hop.received,
-                    hop.sent
-                ),
-                color,
-            ));
-            lines.push((
-                format!("Last     {}", format_ms(hop.last_rtt_ms)),
-                p.text_secondary,
-            ));
-            lines.push((
-                format!("Avg      {}", format_ms(hop.rtt_avg_ms)),
-                p.text_secondary,
-            ));
-            lines.push((
-                format!("Best     {}", format_ms(hop.rtt_min_ms)),
-                p.text_secondary,
-            ));
-            lines.push((
-                format!("Worst    {}", format_ms(hop.rtt_max_ms)),
-                p.text_secondary,
-            ));
-            lines.push((
-                format!("Jitter   {}", format_ms(hop.jitter_ms)),
-                p.text_secondary,
-            ));
-        }
-        if let Some(diff) = node.diff {
-            lines.push((
-                format!("Route    {} since the last check", diff.label()),
-                p.info,
-            ));
-        }
-        if node.blamed {
-            lines.push(("Likely cause of the latest problem".into(), p.danger));
-        }
-
-        let line_height = TIP_SIZE + 5.0;
-        let widest = lines
-            .iter()
-            .map(|(l, _)| l.chars().count())
-            .max()
-            .unwrap_or(0);
-        let size = Size::new(
-            widest as f32 * TIP_CHAR_W + 18.0,
-            lines.len() as f32 * line_height + 12.0,
-        );
-        let area = Rectangle::new(Point::ORIGIN, frame.size());
-        let origin = tooltip_origin(cursor, size, area);
-        let panel = Path::rounded_rectangle(origin, size, 6.0.into());
-        frame.fill(&panel, with_alpha(p.panel, 0.97));
-        frame.stroke(
-            &panel,
-            Stroke::default()
-                .with_color(p.border_strong)
-                .with_width(1.0),
-        );
-        for (row, (content, color)) in lines.into_iter().enumerate() {
-            let mut t = text_at(
-                content,
-                Point::new(origin.x + 9.0, origin.y + 6.0 + row as f32 * line_height),
-                TIP_SIZE,
-                color,
-            );
-            t.font = Font::MONOSPACE;
-            frame.fill_text(t);
-        }
-    }
 }
 
 impl<M> canvas::Program<M> for GraphProgram<'_> {
@@ -703,6 +651,7 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
             mouse::Event::ButtonPressed(Button::Left) => {
                 let p = position?;
                 view.drag = Some((p, view.pan));
+                self.graph.set_hover(None);
                 Some(Action::request_redraw().and_capture())
             }
             mouse::Event::ButtonReleased(Button::Left) => {
@@ -712,6 +661,7 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
                 position?;
                 view.zoom = 1.0;
                 view.pan = Vector::ZERO;
+                self.graph.set_hover(None);
                 Some(Action::request_redraw().and_capture())
             }
             mouse::Event::CursorMoved { .. } => {
@@ -722,15 +672,18 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
                     view.pan = pan + (p - anchor);
                     return Some(Action::request_redraw());
                 }
-                if position == view.hover {
-                    return None;
-                }
-                view.hover = position;
-                Some(Action::request_redraw())
+                let vp = self.viewport(bounds.size(), view);
+                let hover = position.and_then(|p| {
+                    self.node_at(vp, p).map(|node| NodeHover {
+                        node: node.id.clone(),
+                        cursor: p,
+                    })
+                });
+                self.graph.set_hover(hover).then(Action::request_redraw)
             }
             mouse::Event::CursorLeft => {
                 view.drag = None;
-                view.hover.take().map(|_| Action::request_redraw())
+                self.graph.set_hover(None).then(Action::request_redraw)
             }
             mouse::Event::WheelScrolled { delta } => {
                 let p = position?;
@@ -749,6 +702,7 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
                 // Keep the world point under the cursor fixed.
                 let world = before.to_world(p);
                 let offset = Vector::new(p.x - world.x * scale, p.y - world.y * scale);
+                self.graph.set_hover(None);
                 view.zoom = zoom;
                 view.pan = Vector::new(
                     offset.x - base.offset.x * zoom,
@@ -766,7 +720,7 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
-        cursor: Cursor,
+        _cursor: Cursor,
     ) -> Vec<Geometry> {
         let size = bounds.size();
         let vp = self.viewport(size, view);
@@ -790,21 +744,9 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
             });
         })];
 
-        let hovered = cursor
-            .position_in(bounds)
-            .filter(|_| view.drag.is_none())
-            .and_then(|p| self.node_at(vp, p).map(|n| (n, p)));
-        let pulses = !self.clock.reduced() && self.graph.has_danger_edges();
-        if pulses || hovered.is_some() {
+        if !self.clock.reduced() && self.graph.has_danger_edges() {
             let mut frame = Frame::new(renderer, size);
-            if pulses {
-                self.draw_pulses(&mut frame, vp, &view.paced.clock(&self.clock));
-            }
-            if let Some((node, p)) = hovered {
-                frame.with_clip(Rectangle::with_size(size), |frame| {
-                    self.draw_tooltip(frame, node, p);
-                });
-            }
+            self.draw_pulses(&mut frame, vp, &view.paced.clock(&self.clock));
             layers.push(frame.into_geometry());
         }
         layers
@@ -822,6 +764,303 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
             mouse::Interaction::Grab
         } else {
             mouse::Interaction::default()
+        }
+    }
+}
+
+/// Which colour a tooltip row takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TipTone {
+    Primary,
+    Secondary,
+    /// The hovered node's own severity colour.
+    Node,
+    Info,
+    Danger,
+}
+
+/// The rows of the details tooltip for `node`.
+fn tooltip_lines(node: &PathNode) -> Vec<(String, TipTone)> {
+    let mut lines: Vec<(String, TipTone)> = Vec::new();
+    if node.is_origin() {
+        lines.push(("This device".into(), TipTone::Primary));
+        lines.push(("Where every trace starts".into(), TipTone::Secondary));
+    } else {
+        lines.push((format!("Hop {}", node.ttl), TipTone::Node));
+    }
+    if let Some(hop) = &node.hop {
+        let enrichment = hop.enrichment.as_ref();
+        lines.push((format!("Host     {}", host_label(hop)), TipTone::Primary));
+        if let Some(address) = hop.address {
+            lines.push((format!("Address  {address}"), TipTone::Secondary));
+        }
+        lines.push((
+            format!("ASN      {}", asn_label(enrichment)),
+            TipTone::Secondary,
+        ));
+        if let Some(location) = location_label(enrichment) {
+            lines.push((format!("Location {location}"), TipTone::Secondary));
+        }
+        lines.push((
+            format!(
+                "Loss     {} ({} of {} replied)",
+                format_loss(hop.loss_pct),
+                hop.received,
+                hop.sent
+            ),
+            TipTone::Node,
+        ));
+        for (label, value) in [
+            ("Last    ", hop.last_rtt_ms),
+            ("Avg     ", hop.rtt_avg_ms),
+            ("Best    ", hop.rtt_min_ms),
+            ("Worst   ", hop.rtt_max_ms),
+            ("Jitter  ", hop.jitter_ms),
+        ] {
+            lines.push((format!("{label} {}", format_ms(value)), TipTone::Secondary));
+        }
+    }
+    if let Some(diff) = node.diff {
+        lines.push((
+            format!("Route    {} since the last check", diff.label()),
+            TipTone::Info,
+        ));
+    }
+    if node.blamed {
+        lines.push(("Likely cause of the latest problem".into(), TipTone::Danger));
+    }
+    lines
+}
+
+const TIP_LINE_H: f32 = TIP_SIZE + 5.0;
+
+/// Estimated card size for `lines` in the monospace tooltip font.
+fn tooltip_size(lines: &[(String, TipTone)]) -> Size {
+    let widest = lines
+        .iter()
+        .map(|(l, _)| l.chars().count())
+        .max()
+        .unwrap_or(0);
+    Size::new(
+        widest as f32 * TIP_CHAR_W + 18.0,
+        lines.len() as f32 * TIP_LINE_H + 12.0,
+    )
+}
+
+/// The path canvas plus an overlay for the hovered node's details. Layout, drawing and events
+/// all belong to the canvas.
+struct HoverHost<'a, M> {
+    content: Element<'a, M>,
+    graph: &'a PathGraph,
+    palette: Palette,
+    clock: MotionClock,
+}
+
+impl<'a, M: 'a> Widget<M, Theme, Renderer> for HoverHost<'a, M> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        _tree: &'b mut Tree,
+        layout: Layout<'b>,
+        _renderer: &Renderer,
+        _viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
+        let bounds = layout.bounds();
+        Some(overlay::Element::new(Box::new(HoverOverlay {
+            graph: self.graph,
+            palette: self.palette,
+            clock: self.clock,
+            canvas: Rectangle::new(
+                Point::new(bounds.x + translation.x, bounds.y + translation.y),
+                bounds.size(),
+            ),
+        })))
+    }
+}
+
+impl<'a, M: 'a> From<HoverHost<'a, M>> for Element<'a, M> {
+    fn from(host: HoverHost<'a, M>) -> Self {
+        Element::new(host)
+    }
+}
+
+/// Draws the hovered node's details card. Its layout is always the whole window, so hover
+/// changes never need a relayout; the card is placed from the hover at draw time.
+struct HoverOverlay<'b> {
+    graph: &'b PathGraph,
+    palette: Palette,
+    clock: MotionClock,
+    canvas: Rectangle,
+}
+
+impl<M> overlay::Overlay<M, Theme, Renderer> for HoverOverlay<'_> {
+    fn layout(&mut self, _renderer: &Renderer, bounds: Size) -> layout::Node {
+        layout::Node::new(bounds)
+    }
+
+    fn draw(
+        &self,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        _layout: Layout<'_>,
+        cursor: Cursor,
+    ) {
+        // Hover is kept while the tab is away; only show it with the cursor on the canvas.
+        if !cursor.is_over(self.canvas) {
+            return;
+        }
+        let Some(hover) = self.graph.hover() else {
+            return;
+        };
+        let Some(node) = self.graph.layout.node(&hover.node) else {
+            return;
+        };
+
+        let p = &self.palette;
+        let node_color = self.graph.color(node, p, &self.clock);
+        let lines = tooltip_lines(node);
+        let size = tooltip_size(&lines);
+        let anchor = Point::new(
+            self.canvas.x + hover.cursor.x,
+            self.canvas.y + hover.cursor.y,
+        );
+        let origin = tooltip_origin(anchor, size, self.canvas);
+        let card = Rectangle::new(origin, size);
+
+        renderer.fill_quad(
+            Quad {
+                bounds: card,
+                border: Border {
+                    color: p.border_strong,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                shadow: Shadow::default(),
+                snap: false,
+            },
+            p.panel,
+        );
+        for (row, (content, tone)) in lines.into_iter().enumerate() {
+            let color = match tone {
+                TipTone::Primary => p.text,
+                TipTone::Secondary => p.text_secondary,
+                TipTone::Node => node_color,
+                TipTone::Info => p.info,
+                TipTone::Danger => p.danger,
+            };
+            renderer.fill_text(
+                core_text::Text {
+                    content,
+                    bounds: Size::new(size.width - 18.0, TIP_LINE_H),
+                    size: Pixels(TIP_SIZE),
+                    line_height: LineHeight::Absolute(Pixels(TIP_LINE_H)),
+                    font: Font::MONOSPACE,
+                    align_x: core_text::Alignment::Default,
+                    align_y: Vertical::Top,
+                    shaping: Shaping::Advanced,
+                    wrapping: Wrapping::None,
+                },
+                Point::new(origin.x + 9.0, origin.y + 6.0 + row as f32 * TIP_LINE_H),
+                color,
+                card,
+            );
         }
     }
 }
@@ -924,7 +1163,7 @@ fn bezier_at([a, b, c, d]: [Point; 4], t: f32) -> Point {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use uplink_proto::reachability::HopStat;
+    use uplink_proto::reachability::{HopRef, HopStat};
 
     use super::*;
     use crate::features::reachability::model::path_layout::compute_path_layout;
@@ -1165,6 +1404,92 @@ mod tests {
             Point::new(200.0, 140.0),
         );
         assert_eq!(view.pan, Vector::ZERO);
+    }
+
+    fn single_hop_graph(clock: &MotionClock) -> PathGraph {
+        let mut graph = PathGraph::new();
+        graph.set_layout(compute_path_layout(&[hop(1, 0.0)], None, None), clock);
+        graph
+    }
+
+    fn texts(lines: &[(String, TipTone)]) -> Vec<&str> {
+        lines.iter().map(|(t, _)| t.as_str()).collect()
+    }
+
+    #[test]
+    fn the_origin_tooltip_explains_the_start_of_the_trace() {
+        let layout = compute_path_layout(&[hop(1, 0.0)], None, None);
+        let origin = layout.nodes.iter().find(|n| n.is_origin()).unwrap();
+        let lines = tooltip_lines(origin);
+        assert_eq!(texts(&lines), ["This device", "Where every trace starts"]);
+    }
+
+    #[test]
+    fn a_hop_tooltip_lists_its_measurements_and_the_blamed_hop_says_so() {
+        let blamed = HopRef {
+            ttl: 1,
+            address: None,
+            enrichment: None,
+        };
+        let layout = compute_path_layout(&[hop(1, 80.0)], Some(&blamed), None);
+        let node = layout.nodes.iter().find(|n| !n.is_origin()).unwrap();
+        let lines = tooltip_lines(node);
+        let rows = texts(&lines);
+        assert_eq!(rows[0], "Hop 1");
+        assert!(rows.iter().any(|r| r.starts_with("Address  10.0.0.1")));
+        assert!(rows.iter().any(|r| r.starts_with("Loss     80")));
+        assert!(rows.iter().any(|r| r.starts_with("Jitter   ")));
+        assert_eq!(
+            lines.last(),
+            Some(&(
+                "Likely cause of the latest problem".to_owned(),
+                TipTone::Danger
+            ))
+        );
+        let size = tooltip_size(&lines);
+        assert!(size.height > lines.len() as f32 * TIP_LINE_H);
+    }
+
+    #[test]
+    fn hovering_a_node_publishes_once_and_leaving_clears_it() {
+        let clock = MotionClock::new(Instant::now(), false);
+        let graph = single_hop_graph(&clock);
+        let program = GraphProgram {
+            graph: &graph,
+            palette: Palette::default(),
+            clock,
+        };
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 300.0));
+        let mut view = ViewState::default();
+        let vp = program.viewport(bounds.size(), &view);
+        let origin = &graph.layout().nodes[0];
+        let over = vp.to_screen(Point::new(origin.x, origin.y));
+        let mut send = |event: mouse::Event, at: Point| {
+            canvas::Program::<()>::update(
+                &program,
+                &mut view,
+                &Event::Mouse(event),
+                bounds,
+                Cursor::Available(at),
+            )
+        };
+        let moved = |position| mouse::Event::CursorMoved { position };
+
+        assert!(send(moved(over), over).is_some());
+        assert_eq!(graph.hover().map(|h| h.node), Some(origin.id.clone()));
+        assert!(
+            send(moved(over), over).is_none(),
+            "an unchanged hover asks for nothing"
+        );
+
+        send(mouse::Event::ButtonPressed(Button::Left), over);
+        assert!(graph.hover().is_none(), "a drag hides the details");
+
+        send(mouse::Event::ButtonReleased(Button::Left), over);
+        send(moved(over), over);
+        assert!(graph.hover().is_some());
+        assert!(send(mouse::Event::CursorLeft, over).is_some());
+        assert!(graph.hover().is_none());
     }
 
     #[test]
