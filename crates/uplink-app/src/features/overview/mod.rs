@@ -25,7 +25,7 @@ use crate::motion::{frames, Animate};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 
-const OWNER: &str = "overview";
+pub(crate) const OWNER: &str = "overview";
 /// Minimum gap between target reloads triggered by probe runs.
 const TARGET_RELOAD_GAP: Duration = Duration::from_secs(5);
 
@@ -194,7 +194,6 @@ impl State {
         };
         Subscription::batch([
             Subscription::run_with((connected, visible), mode_changes),
-            ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
             frame_source,
         ])
     }

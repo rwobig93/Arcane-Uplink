@@ -26,7 +26,6 @@ impl State {
         };
         Subscription::batch([
             Subscription::run_with((connected, visible), activity_changes),
-            ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
             frames(visible && self.needs_frames(&ctx.clock)).map(Message::Frame),
             escape,
         ])

@@ -18,7 +18,6 @@ use crate::kit::scroll::ScrollPage;
 use crate::kit::tabs::{TabItem, Tabs, TabsState};
 use crate::motion::frames;
 use crate::shell::ctx::{AppCtx, ViewCtx};
-use crate::shell::pillar::PillarEvent;
 use crate::theme::Palette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,9 +161,6 @@ impl State {
             || self.processes.is_animating(&ctx.clock);
         Subscription::batch([
             Subscription::run_with(active, activity_changes).map(Message::Activity),
-            ctx.pillars
-                .subscription_for(live::OWNER)
-                .map(|event: PillarEvent| Message::Live(live::Message::Pillar(event))),
             frames(animating).map(Message::Frame),
             if active {
                 ticks().map(Message::Tick)

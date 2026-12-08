@@ -17,6 +17,7 @@ use super::chrome;
 use super::ctx::{AppCtx, ViewCtx};
 use super::degraded::{self, GuidanceBlocks, GuidanceMessage, Platform};
 use super::features::Features;
+use super::pillar::PillarEvent;
 use super::popup::{PopupEnv, PopupHost, PopupMessage};
 use super::sidebar::{self, SidebarState};
 use super::startup::{self, AdminAccess, CloseDecision, LaunchArgs};
@@ -660,23 +661,27 @@ impl App {
             HostEvent::PillarMode { agent } => self.ctx.pillars_via_agent = agent,
             HostEvent::Pillar { subscription, data } => {
                 if !self.ctx.feed_hub.ingest(subscription, &data) {
-                    if let Some(owner) = self.ctx.host.subscription_owner(subscription) {
-                        self.ctx
-                            .pillars
-                            .publish(&owner, super::pillar::PillarEvent { subscription, data });
-                    }
+                    return self.deliver_pillar(subscription, PillarEvent { subscription, data });
                 }
             }
             HostEvent::PillarLagged { subscription } => {
-                if let Some(owner) = self.ctx.host.subscription_owner(subscription) {
-                    self.ctx
-                        .pillars
-                        .publish(&owner, super::pillar::PillarEvent::resync());
-                }
+                return self.deliver_pillar(subscription, PillarEvent::resync());
             }
             HostEvent::ExitForUpdate => return self.exit_for_update(),
         }
         Task::none()
+    }
+
+    /// Hands `event` to whoever opened `subscription` within the current update. An ended
+    /// subscription or an unknown owner drops it.
+    fn deliver_pillar(&mut self, subscription: u64, event: PillarEvent) -> Task<Message> {
+        let Some(owner) = self.ctx.host.subscription_owner(subscription) else {
+            return Task::none();
+        };
+        match pillar_message(&owner, event) {
+            Some(message) => self.handle(message),
+            None => Task::none(),
+        }
     }
 
     fn exit_for_update(&mut self) -> Task<Message> {
@@ -848,6 +853,19 @@ fn is_animation_tick(message: &Message) -> bool {
     matches!(message, Message::Frame(_) | Message::ToastTick(_))
 }
 
+/// The message that delivers `event` to the consumer that opened subscriptions as `owner`.
+fn pillar_message(owner: &str, event: PillarEvent) -> Option<Message> {
+    match owner {
+        notifications::OWNER => Some(Message::Notifications(notifications::Message::Pillar(
+            event,
+        ))),
+        super::events_feed::OWNER => Some(Message::EventsFeed(
+            super::events_feed::Message::Pillar(event),
+        )),
+        _ => Features::pillar_message(owner, event).map(Message::Feature),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::features::FeatureId;
@@ -989,6 +1007,75 @@ mod tests {
         assert!(app.ctx.pillars_via_agent);
         let _ = app.update(Message::Host(vec![connected, disconnected]));
         assert!(app.ctx.degraded().degraded);
+    }
+
+    fn unread_event(subscription: u64, count: u32) -> HostEvent {
+        use uplink_host::ipc::{PillarMessage, RouteMode};
+        use uplink_proto::events::Event;
+        let message = PillarMessage::Event {
+            source: RouteMode::Agent,
+            data: serde_json::to_value(Event::UnreadCount(count)).unwrap(),
+        };
+        HostEvent::Pillar {
+            subscription,
+            data: serde_json::to_value(message).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_pillar_batch_reaches_each_owner_in_order_within_one_update() {
+        use uplink_proto::client::ConnectionStatus;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = app(&runtime);
+        let unread = app
+            .ctx
+            .events_feed
+            .unread_subscription()
+            .expect("the unread subscription opens detached");
+        let _ = app.update(Message::Host(vec![
+            HostEvent::Connection(ConnectionStatus::Connected {
+                protocol_version: 1,
+                agent_version: "x".into(),
+            }),
+            unread_event(unread, 3),
+            unread_event(unread, 7),
+        ]));
+        assert_eq!(app.ctx.sidebar.events_unread, 7);
+        let _ = app.update(Message::Host(vec![
+            unread_event(unread, 9),
+            HostEvent::PillarLagged {
+                subscription: unread,
+            },
+        ]));
+        assert_eq!(app.ctx.sidebar.events_unread, 9);
+    }
+
+    #[test]
+    fn pillar_events_route_to_the_owner_that_opened_the_subscription() {
+        let event = || PillarEvent::resync();
+        for owner in [
+            "alerts",
+            "installs",
+            "network",
+            "overview",
+            "reachability",
+            "resources",
+            "updates",
+        ] {
+            assert!(
+                matches!(pillar_message(owner, event()), Some(Message::Feature(_))),
+                "{owner}"
+            );
+        }
+        assert!(matches!(
+            pillar_message("notifications", event()),
+            Some(Message::Notifications(_))
+        ));
+        assert!(matches!(
+            pillar_message("events-feed", event()),
+            Some(Message::EventsFeed(_))
+        ));
+        assert!(pillar_message("nobody", event()).is_none());
     }
 
     mod elevation {

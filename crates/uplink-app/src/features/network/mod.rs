@@ -49,7 +49,7 @@ use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 use uplink_core::time::now_unix_ms;
 
-const OWNER: &str = "network";
+pub(crate) const OWNER: &str = "network";
 const LIVE_TAB: usize = 0;
 const HOSTS_TAB: usize = 1;
 const HISTORY_TAB: usize = 2;
@@ -365,7 +365,6 @@ impl State {
             || self.new_apps.chart().is_animating(&ctx.clock);
         Subscription::batch([
             Subscription::run_with(active, activity_changes).map(Message::Active),
-            ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
             frames(animating).map(Message::Frame),
             if active {
                 Subscription::batch([

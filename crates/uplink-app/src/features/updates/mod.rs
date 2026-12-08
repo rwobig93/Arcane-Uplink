@@ -24,7 +24,7 @@ use crate::motion::frames;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 
-const OWNER: &str = "updates";
+pub(crate) const OWNER: &str = "updates";
 /// One sweep of the download progress bar.
 const SWEEP_PERIOD: Duration = Duration::from_millis(1600);
 
@@ -204,7 +204,6 @@ impl State {
             matches!(self.footer_state(), FooterState::Downloading { .. }) && !ctx.clock.reduced();
         Subscription::batch([
             Subscription::run_with(connected, connection_changes),
-            ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
             frames(sweeping).map(Message::Frame),
         ])
     }

@@ -6,7 +6,7 @@
 //! way and shows the same text for them.
 //!
 //! This sits beside `shell/` rather than in it: it wraps `HostHandle` requests and subscriptions,
-//! while `shell::pillar::PillarBus` only fans the resulting events out to features.
+//! while `shell::pillar` only carries the resulting events to features.
 
 mod failure;
 mod stream;
@@ -52,7 +52,7 @@ impl PillarClient {
     }
 
     /// Opens a subscription to `topic`; its events reach the feature registered under `owner`
-    /// through `PillarBus`. A failure is logged here before it is returned.
+    /// through the shell's pillar routing. A failure is logged here before it is returned.
     pub fn subscribe<T: PillarTopic>(&self, owner: &str, topic: &T) -> Result<u64, Failure> {
         let opened = serde_json::to_value(topic)
             .map_err(|error| Failure::Failed(error.to_string()))

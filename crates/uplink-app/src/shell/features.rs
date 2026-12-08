@@ -3,6 +3,7 @@
 use iced::{Element, Subscription, Task};
 
 use super::ctx::{AppCtx, ViewCtx};
+use super::pillar::PillarEvent;
 use super::Message;
 use crate::features::{
     about, alerts, events, installs, network, overview, reachability, resources, settings, updates,
@@ -71,6 +72,25 @@ impl Features {
             about: about::State::new(ctx),
             widgets: widgets::State::new(ctx),
         }
+    }
+
+    /// The message that delivers `event` to the feature owning the subscription, `None` when no
+    /// feature opened subscriptions under `owner`.
+    pub fn pillar_message(owner: &str, event: PillarEvent) -> Option<FeatureMessage> {
+        Some(match owner {
+            alerts::OWNER => FeatureMessage::Alerts(alerts::Message::Pillar(event)),
+            installs::OWNER => FeatureMessage::Installs(installs::Message::Pillar(event)),
+            network::OWNER => FeatureMessage::Network(network::Message::Pillar(event)),
+            overview::OWNER => FeatureMessage::Overview(overview::Message::Pillar(event)),
+            reachability::OWNER => {
+                FeatureMessage::Reachability(reachability::Message::Pillar(event))
+            }
+            resources::live::OWNER => FeatureMessage::Resources(resources::Message::Live(
+                resources::live::Message::Pillar(event),
+            )),
+            updates::OWNER => FeatureMessage::Updates(updates::Message::Pillar(event)),
+            _ => return None,
+        })
     }
 
     pub fn update(&mut self, message: FeatureMessage, ctx: &mut AppCtx) -> Task<Message> {

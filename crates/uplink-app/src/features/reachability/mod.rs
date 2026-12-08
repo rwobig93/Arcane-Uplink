@@ -47,7 +47,7 @@ use crate::kit::tabs::{TabItem, TabsState};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 
-const OWNER: &str = "reachability";
+pub(crate) const OWNER: &str = "reachability";
 pub(crate) const STATUS_TAB: usize = 0;
 pub(crate) const TARGETS_TAB: usize = 1;
 pub(crate) const PATH_TAB: usize = 2;

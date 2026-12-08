@@ -30,7 +30,7 @@ use crate::shell::ctx::AppCtx;
 use crate::shell::pillar::PillarEvent;
 use crate::shell::routing;
 
-const OWNER: &str = "notifications";
+pub(crate) const OWNER: &str = "notifications";
 /// Poll interval for retrying the subscription and for flushing the burst summary.
 const TICK: Duration = Duration::from_secs(5);
 
@@ -144,7 +144,6 @@ fn subscribe(ctx: &mut AppCtx) {
 pub fn subscription(ctx: &AppCtx) -> Subscription<Message> {
     let state = &ctx.notifications;
     let mut subscriptions = vec![
-        ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
         Bridge::subscription().map(|activation| Message::Activated(activation.target)),
     ];
     if state.subscription.is_none() || state.limiter.has_pending() {

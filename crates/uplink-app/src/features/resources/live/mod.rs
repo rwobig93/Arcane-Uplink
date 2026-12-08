@@ -31,7 +31,7 @@ use crate::shell::pillar::PillarEvent;
 use crate::theme::Palette;
 use uplink_core::time::now_unix_ms;
 
-pub(super) const OWNER: &str = "resources";
+pub(crate) const OWNER: &str = "resources";
 const GAUGE_SPACING: f32 = 16.0;
 const CORES_DEFAULT_OPEN: bool = false;
 

@@ -40,7 +40,7 @@ use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 use uplink_core::time::now_unix_ms;
 
-const OWNER: &str = "alerts";
+pub(crate) const OWNER: &str = "alerts";
 const ALERTS_TAB: usize = 0;
 const RULES_TAB: usize = 1;
 const CHANNELS_TAB: usize = 2;
@@ -744,7 +744,6 @@ impl State {
         };
         Subscription::batch([
             Subscription::run_with(connected, connection_changes),
-            ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
             frames(animating).map(Message::Frame),
             escape,
         ])

@@ -31,7 +31,7 @@ use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 use uplink_core::time::now_unix_ms;
 
-const OWNER: &str = "installs";
+pub(crate) const OWNER: &str = "installs";
 const INVENTORY_TAB: usize = 0;
 
 /// What the page can currently show.
@@ -287,7 +287,6 @@ impl State {
             };
         Subscription::batch([
             Subscription::run_with(connected, connection_changes),
-            ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
             frames(animating).map(Message::Frame),
             keys,
         ])

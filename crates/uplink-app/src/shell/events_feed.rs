@@ -15,7 +15,7 @@ use crate::features::events::unread::{self, UnreadWatch};
 use crate::features::events::{EventsClient, StreamMessage};
 use crate::features::{events, FeatureMessage};
 
-const OWNER: &str = "events-feed";
+pub(crate) const OWNER: &str = "events-feed";
 
 /// One message of the shared events subscriptions as consumers see it.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +55,11 @@ impl EventsFeed {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn unread_subscription(&self) -> Option<u64> {
+        self.unread
+    }
+
     fn classify(&self, event: &PillarEvent) -> Option<FeedEvent> {
         if event.is_resync() {
             return Some(FeedEvent::Resync);
@@ -78,10 +83,7 @@ pub fn init(ctx: &mut AppCtx) -> Task<crate::shell::Message> {
 
 pub fn subscription(ctx: &AppCtx) -> Subscription<Message> {
     let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
-    Subscription::batch([
-        ctx.pillars.subscription_for(OWNER).map(Message::Pillar),
-        Subscription::run_with(connected, connection_changes),
-    ])
+    Subscription::run_with(connected, connection_changes)
 }
 
 pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
