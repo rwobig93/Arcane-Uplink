@@ -18,7 +18,8 @@ use tokio::time::Instant;
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::events::{
     Command, ConfigureCommand, Criticality, DirectionWatch, Event, EventKind, EventSettings,
-    ReadCommand, Response, ThroughputDirection, Topic, WatchGuard, MAX_MARK_READ_IDS, PILLAR,
+    ExclusionList, ReadCommand, Response, ThroughputDirection, Topic, WatchGuard,
+    MAX_MARK_READ_IDS, PILLAR,
 };
 
 use super::hub::EventsHub;
@@ -69,6 +70,10 @@ pub struct SettingsChange {
     /// `(kind, ignore)` for each first-seen kind whose ignore-system-processes
     /// option changed.
     pub ignore_system: Vec<(EventKind, bool)>,
+    /// `(kind, added, removed)` app exclusion counts for each kind whose
+    /// exclusions changed. Counts only: app names and paths stay out of the
+    /// log.
+    pub exclusions: Vec<(EventKind, usize, usize)>,
 }
 
 impl SettingsChange {
@@ -124,12 +129,29 @@ impl SettingsChange {
                 change.ignore_system.push((kind, to));
             }
         }
+        let kinds: BTreeSet<&EventKind> = current
+            .exclusions
+            .keys()
+            .chain(requested.exclusions.keys())
+            .collect();
+        for kind in kinds {
+            let (from, to) = (current.exclusions_for(kind), requested.exclusions_for(kind));
+            let missing_from = |list: &ExclusionList, other: &ExclusionList| {
+                list.iter()
+                    .filter(|entry| !other.contains(&entry.app_identity_id))
+                    .count()
+            };
+            let (added, removed) = (missing_from(to, from), missing_from(from, to));
+            if added > 0 || removed > 0 {
+                change.exclusions.push((kind.clone(), added, removed));
+            }
+        }
         change
     }
 }
 
 /// One line for the agent log: section names, kind ids and counts, never
-/// path values.
+/// path values or app names.
 impl fmt::Display for SettingsChange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut parts = Vec::new();
@@ -185,6 +207,9 @@ impl fmt::Display for SettingsChange {
         for (kind, ignore) in &self.ignore_system {
             let state = if *ignore { "on" } else { "off" };
             parts.push(format!("{} ignore system processes {state}", kind.id()));
+        }
+        for (kind, added, removed) in &self.exclusions {
+            parts.push(format!("exclusions {} +{added} -{removed}", kind.id()));
         }
         if parts.is_empty() {
             f.write_str("no changes")
@@ -1290,6 +1315,128 @@ mod tests {
         );
         assert_eq!(change.throughput.len(), 2);
         assert_eq!(change.throughput[0].0, ThroughputDirection::Inbound);
+    }
+
+    fn exclusion(id: &str) -> uplink_proto::events::AppExclusion {
+        uplink_proto::events::AppExclusion::new(
+            id,
+            format!("Secret-App-{id}"),
+            Some(format!(r"C:\Secret-Folder\{id}.exe")),
+        )
+    }
+
+    #[test]
+    fn an_exclusion_change_counts_entries_and_names_no_app() {
+        let kind = EventKind::NetworkThroughput;
+        let current = EventSettings::default()
+            .with_exclusion(&kind, exclusion("app-1"))
+            .with_exclusion(&kind, exclusion("app-2"));
+        let requested = current
+            .without_exclusion(&kind, "app-1")
+            .with_exclusion(&kind, exclusion("app-3"))
+            .with_exclusion(&kind, exclusion("app-4"));
+        let change = SettingsChange::between(&current, &requested);
+        assert_eq!(change.exclusions, [(kind.clone(), 2, 1)]);
+        let line = change.to_string();
+        assert_eq!(line, "exclusions network_throughput +2 -1");
+        assert!(!line.contains("Secret") && !line.contains("app-"), "{line}");
+
+        assert_eq!(
+            SettingsChange::between(&current, &EventSettings::default()).to_string(),
+            "exclusions network_throughput +0 -2"
+        );
+        assert!(SettingsChange::between(&current, &current)
+            .exclusions
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unelevated_user_may_exclude_an_app_and_is_audited_by_count() {
+        let (fixture, service) = service().await;
+        let captured = Captured::default();
+        let _guard = captured.install();
+        let standard = windows_peer("S-1-5-21-1-1003", false);
+        let excluded = EventSettings::default()
+            .with_exclusion(&EventKind::NetworkThroughput, exclusion("app-1"));
+        configure(
+            &service,
+            &standard,
+            ConfigureCommand::SetSettings(excluded.clone()),
+        )
+        .await
+        .expect("an exclusion needs no elevation");
+        assert_eq!(fixture.hub.settings(), excluded);
+        configure(
+            &service,
+            &unix_user(1000),
+            ConfigureCommand::SetSettings(EventSettings::default()),
+        )
+        .await
+        .expect("removing it needs no elevation either");
+        assert_eq!(fixture.hub.settings(), EventSettings::default());
+
+        let audit: Vec<String> = captured
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("event settings changed over ipc"))
+            .collect();
+        assert_eq!(audit.len(), 2, "{audit:?}");
+        assert!(audit[0].contains("LocalSetting"), "{}", audit[0]);
+        assert!(
+            audit[0].contains("exclusions network_throughput +1 -0"),
+            "{}",
+            audit[0]
+        );
+        assert!(
+            audit[1].contains("exclusions network_throughput +0 -1"),
+            "{}",
+            audit[1]
+        );
+        assert!(
+            audit.iter().all(|line| !line.contains("Secret")),
+            "{audit:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exclusions_for_system_file_changed_are_a_bad_request_for_every_caller() {
+        let (fixture, service) = service().await;
+        let mut settings = EventSettings::default();
+        settings.exclusions.insert(
+            EventKind::SystemFileChanged,
+            [exclusion("app-1")].into_iter().collect(),
+        );
+        for ctx in [
+            windows_peer("S-1-5-21-1-1001", false),
+            windows_peer("S-1-5-21-1-1001", true),
+            unix_user(1000),
+        ] {
+            let err = configure(
+                &service,
+                &ctx,
+                ConfigureCommand::SetSettings(settings.clone()),
+            )
+            .await
+            .expect_err("unsupported kind");
+            assert_eq!(err.code, ErrorCode::BadRequest);
+        }
+        let unknown = EventSettings::default().with_exclusion(
+            &EventKind::NetworkThroughput,
+            uplink_proto::events::AppExclusion::new(
+                uplink_core::identity::UNKNOWN_PROCESS_ID,
+                "Unknown process",
+                None,
+            ),
+        );
+        let err = configure(
+            &service,
+            &unix_user(1000),
+            ConfigureCommand::SetSettings(unknown),
+        )
+        .await
+        .expect_err("the shared unknown process cannot be excluded");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(fixture.hub.settings(), EventSettings::default());
     }
 
     #[test]

@@ -1384,8 +1384,8 @@ mod tests {
 
     /// Paths, ignores, and turning System file changed off or lowering it
     /// need elevation on Windows; every other kind's switch and criticality,
-    /// raising or re-enabling System file changed and the per-direction
-    /// throughput thresholds do not.
+    /// raising or re-enabling System file changed, the per-direction
+    /// throughput thresholds and app exclusions do not.
     #[test]
     fn event_settings_class_guards_paths_and_the_system_file_signal() {
         use uplink_proto::events::{Criticality, EventKind, EventSettings, KindSetting};
@@ -1430,7 +1430,7 @@ mod tests {
             assert_eq!(class(edit), ConsentClass::Privileged, "{name}");
         }
 
-        let local: [Case; 11] = [
+        let local: [Case; 13] = [
             ("nothing changed", &|_| {}),
             ("kind turned off", &|s| {
                 s.kinds.insert(
@@ -1478,10 +1478,28 @@ mod tests {
                 s.network_throughput.outbound.enabled = false;
             }),
             ("map emptied to the same defaults", &|s| s.kinds.clear()),
+            ("throughput app excluded", &|s| {
+                *s = s.with_exclusion(
+                    &EventKind::NetworkThroughput,
+                    uplink_proto::events::AppExclusion::new("app-1", "App", None),
+                );
+            }),
+            ("first-seen system apps recorded", &|s| {
+                s.network_first_seen.ignore_system_apps = false;
+            }),
         ];
         for (name, edit) in local {
             assert_eq!(class(edit), ConsentClass::LocalSetting, "{name}");
         }
+        let excluded = current.with_exclusion(
+            &EventKind::NetworkThroughput,
+            uplink_proto::events::AppExclusion::new("app-1", "App", None),
+        );
+        assert_eq!(
+            ConsentPolicy::event_settings_class(&excluded, &current),
+            ConsentClass::LocalSetting,
+            "throughput exclusion removed"
+        );
 
         // Turning a kind back on from an off state is unelevated, System file
         // changed included, and taking a path or an ignore away still needs

@@ -1,9 +1,10 @@
 //! Pure model of the event type settings: grouped rows and the editable draft.
 
 use uplink_proto::events::{
-    Criticality, DirectionWatch, EventKind, EventSettings, EventSettingsError, KindSetting,
-    NetworkFirstSeenOptions, PathProblem, PathStyle, ThroughputDirection, ThroughputWatch,
-    WatchGuard, WatchList, MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
+    Criticality, DirectionWatch, EventKind, EventSettings, EventSettingsError, ExclusionList,
+    KindSetting, NetworkFirstSeenOptions, PathProblem, PathStyle, ThroughputDirection,
+    ThroughputWatch, WatchGuard, WatchList, MAX_EXCLUSIONS, MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS,
+    MIN_THROUGHPUT_MBPS,
 };
 
 use crate::copy::event_kind_label;
@@ -126,6 +127,7 @@ impl TypeGroup {
 /// Whether the kind has configuration shown under its row.
 pub fn kind_has_options(kind: &EventKind) -> bool {
     NetworkFirstSeenOptions::applies_to(kind)
+        || kind.supports_exclusions()
         || matches!(
             kind,
             EventKind::NetworkThroughput | EventKind::SystemFileChanged
@@ -161,7 +163,8 @@ pub struct Row {
     pub setting: KindSetting,
     pub default: KindSetting,
     /// The kind's ignore-system-processes option, if it has one, is at its
-    /// default; "Reset to default" restores it with the setting.
+    /// default and it excludes no apps; "Reset to default" restores both with
+    /// the setting.
     pub options_default: bool,
 }
 
@@ -194,7 +197,8 @@ pub fn effective_rows(settings: &EventSettings) -> Vec<Row> {
                     setting: settings.effective(&kind),
                     default: KindSetting::default_for(&kind),
                     options_default: settings.network_first_seen.ignores_system(&kind)
-                        == default_options.ignores_system(&kind),
+                        == default_options.ignores_system(&kind)
+                        && settings.exclusions_for(&kind).is_empty(),
                     kind,
                 });
             }
@@ -281,20 +285,39 @@ impl Draft {
     }
 
     /// Drops the override so the shipped default applies again, including
-    /// the kind's ignore-system-processes option.
+    /// the kind's ignore-system-processes option and its excluded apps.
     pub fn reset_kind(&mut self, kind: &EventKind) {
         self.settings.kinds.remove(kind);
         let default = NetworkFirstSeenOptions::default().ignores_system(kind);
         self.set_ignore_system(kind, default);
+        self.settings.exclusions.remove(kind);
     }
 
     /// Resets every kind this build defines; overrides for unknown kinds stay.
     pub fn reset_all(&mut self) {
-        self.settings
-            .kinds
-            .retain(|kind, _| matches!(kind, EventKind::Other(_)));
+        let unknown = |kind: &EventKind| matches!(kind, EventKind::Other(_));
+        self.settings.kinds.retain(|kind, _| unknown(kind));
+        self.settings.exclusions.retain(|kind, _| unknown(kind));
         self.settings.network_first_seen = NetworkFirstSeenOptions::default();
         self.reset_threshold();
+    }
+
+    /// The apps excluded from `kind`.
+    pub fn exclusions(&self, kind: &EventKind) -> &ExclusionList {
+        self.settings.exclusions_for(kind)
+    }
+
+    /// Removes the excluded app at `index` of `kind`'s list; an index past
+    /// the end changes nothing.
+    pub fn remove_exclusion(&mut self, kind: &EventKind, index: usize) {
+        if let Some(entry) = self.exclusions(kind).get(index) {
+            let app = entry.app_identity_id.clone();
+            self.settings = self.settings.without_exclusion(kind, &app);
+        }
+    }
+
+    pub fn exclusions_are_default(&self, kind: &EventKind) -> bool {
+        self.exclusions(kind).is_empty()
     }
 
     pub fn all_default(&self) -> bool {
@@ -469,7 +492,7 @@ fn copy_system_file_changed(target: &mut EventSettings, from: &EventSettings) {
 /// The calls one save makes, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavePlan {
-    /// `SetSettings`: kinds and thresholds.
+    /// `SetSettings`: kinds, thresholds, options and excluded apps.
     pub settings: Option<EventSettings>,
     /// `SetWatchPaths`: the paths, and System file changed when it is turned off or lowered.
     pub watch: Option<WatchGuard>,
@@ -500,6 +523,16 @@ pub fn parse_threshold(raw: &str) -> Result<u32, String> {
 pub fn error_message(error: &EventSettingsError) -> String {
     match error {
         EventSettingsError::ThroughputOutOfRange { .. } => threshold_problem(),
+        EventSettingsError::ExclusionsNotSupported { kind } => {
+            format!("{} cannot have excluded apps.", event_kind_label(kind))
+        }
+        EventSettingsError::TooManyExclusions { kind, .. } => format!(
+            "{} can have up to {MAX_EXCLUSIONS} excluded apps.",
+            event_kind_label(kind)
+        ),
+        EventSettingsError::InvalidExclusion { kind, problem, .. } => {
+            format!("An app excluded from {} {problem}.", event_kind_label(kind))
+        }
         other => other.to_string(),
     }
 }
@@ -901,6 +934,96 @@ mod tests {
         assert_eq!(payload.system_files.ignore_paths, ["/etc/*.bak"]);
         draft.remove_path(WatchList::IgnorePaths, 0);
         assert!(draft.paths(WatchList::IgnorePaths).is_empty());
+    }
+
+    fn with_excluded(ids: &[&str]) -> EventSettings {
+        ids.iter().fold(EventSettings::default(), |settings, id| {
+            settings.with_exclusion(
+                &EventKind::NetworkThroughput,
+                uplink_proto::events::AppExclusion::new(*id, format!("{id}.exe"), None),
+            )
+        })
+    }
+
+    fn excluded_ids(draft: &Draft) -> Vec<String> {
+        draft
+            .exclusions(&EventKind::NetworkThroughput)
+            .iter()
+            .map(|entry| entry.app_identity_id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn removing_an_exclusion_by_index_keeps_the_others() {
+        let kind = EventKind::NetworkThroughput;
+        let mut draft = Draft::new(with_excluded(&["app-1", "app-2", "app-3"]));
+        assert!(!draft.exclusions_are_default(&kind));
+        assert!(!row(&draft, &kind).is_default());
+        assert!(!draft.all_default());
+
+        draft.remove_exclusion(&kind, 1);
+        assert_eq!(excluded_ids(&draft), ["app-1", "app-3"]);
+        draft.remove_exclusion(&kind, 9);
+        assert_eq!(excluded_ids(&draft), ["app-1", "app-3"]);
+        draft.remove_exclusion(&kind, 0);
+        draft.remove_exclusion(&kind, 0);
+        assert!(draft.exclusions_are_default(&kind));
+        assert!(draft.settings().exclusions.is_empty());
+        assert!(draft.all_default());
+    }
+
+    #[test]
+    fn reset_kind_and_reset_all_empty_the_exclusions() {
+        let kind = EventKind::NetworkThroughput;
+        let mut draft = Draft::new(with_excluded(&["app-1"]));
+        draft.reset_kind(&EventKind::InstallAdded);
+        assert_eq!(excluded_ids(&draft), ["app-1"]);
+        draft.reset_kind(&kind);
+        assert!(draft.exclusions_are_default(&kind));
+        assert!(row(&draft, &kind).is_default());
+
+        let mut draft = Draft::new(with_excluded(&["app-1", "app-2"]));
+        draft.reset_all();
+        assert!(draft.exclusions_are_default(&kind));
+        assert!(draft.all_default());
+    }
+
+    #[test]
+    fn exclusions_travel_in_set_settings_only_when_changed() {
+        let stored = with_excluded(&["app-1", "app-2"]);
+        let draft = Draft::new(stored.clone());
+        assert!(draft.plan(&stored).unwrap().is_empty());
+
+        let mut draft = Draft::new(stored.clone());
+        draft.remove_exclusion(&EventKind::NetworkThroughput, 0);
+        let plan = draft.plan(&stored).unwrap();
+        assert!(plan.watch.is_none());
+        let settings = plan.settings.unwrap();
+        assert!(!settings.is_excluded(&EventKind::NetworkThroughput, "app-1"));
+        assert!(settings.is_excluded(&EventKind::NetworkThroughput, "app-2"));
+    }
+
+    #[test]
+    fn exclusion_errors_are_plain_sentences() {
+        let kind = EventKind::NetworkThroughput;
+        let message = error_message(&EventSettingsError::TooManyExclusions {
+            kind: kind.clone(),
+            count: MAX_EXCLUSIONS + 1,
+        });
+        assert!(message.starts_with("High network throughput"), "{message}");
+        assert!(message.ends_with('.'), "{message}");
+        let message = error_message(&EventSettingsError::InvalidExclusion {
+            kind,
+            index: 0,
+            problem: uplink_proto::events::ExclusionProblem::UnknownProcess,
+        });
+        assert!(message.contains("cannot be excluded"), "{message}");
+    }
+
+    #[test]
+    fn only_kinds_with_exclusions_or_other_options_have_options() {
+        assert!(kind_has_options(&EventKind::NetworkThroughput));
+        assert!(!kind_has_options(&EventKind::InstallAdded));
     }
 
     #[test]

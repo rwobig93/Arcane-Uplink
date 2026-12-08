@@ -1,4 +1,5 @@
-//! Event types tab: enable and criticality per kind, plus the system-file watch lists.
+//! Event types tab: enable and criticality per kind, plus the system-file watch lists and the
+//! apps excluded per kind.
 
 mod model;
 mod view;
@@ -73,6 +74,8 @@ pub enum Message {
     Search(String),
     /// The ignore-system-processes switch of a first-seen network kind.
     IgnoreSystem(EventKind, bool),
+    /// The X of the excluded app at this index of the kind's list.
+    RemoveExclusion(EventKind, usize),
     /// A section chevron was pressed; the events screen persists the state.
     Section(UiStateToggle),
     /// Open every group section; the events screen persists the state.
@@ -330,6 +333,12 @@ impl TypesState {
             Message::Toggle(kind, enabled) => self.draft.set_enabled(&kind, enabled),
             Message::Level(kind, level) => self.draft.set_criticality(&kind, level),
             Message::IgnoreSystem(kind, ignore) => self.draft.set_ignore_system(&kind, ignore),
+            Message::RemoveExclusion(kind, index) => {
+                if self.draft.exclusions(&kind).get(index).is_none() {
+                    return Task::none();
+                }
+                self.draft.remove_exclusion(&kind, index);
+            }
             Message::ResetKind(kind) => self.draft.reset_kind(&kind),
             Message::ResetAll => {
                 self.draft.reset_all();
@@ -499,6 +508,63 @@ mod tests {
         assert!(state.draft.ignores_system(&EventKind::NetworkFirstSeen));
         let _ = state.apply_edit(Message::ResetKind(kind.clone()));
         assert!(state.draft.ignores_system(&kind));
+    }
+
+    fn loaded_with_exclusions() -> (TypesState, EventSettings) {
+        let stored = EventSettings::default()
+            .with_exclusion(
+                &EventKind::NetworkThroughput,
+                uplink_proto::events::AppExclusion::new("app-1", "one.exe", None),
+            )
+            .with_exclusion(
+                &EventKind::NetworkThroughput,
+                uplink_proto::events::AppExclusion::new("app-2", "two.exe", None),
+            );
+        let mut state = TypesState::new();
+        state.load = Load::Loading;
+        state.on_loaded(Ok(stored.clone()));
+        (state, stored)
+    }
+
+    #[test]
+    fn removing_an_exclusion_schedules_a_save_of_the_shorter_list() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::NetworkThroughput;
+        let (mut state, stored) = loaded_with_exclusions();
+        let _ = state.apply_edit(Message::RemoveExclusion(kind.clone(), 5));
+        assert_eq!(state.revision, 0, "a stale index changes nothing");
+
+        let _ = state.apply_edit(Message::RemoveExclusion(kind.clone(), 0));
+        assert_eq!(state.revision, 1);
+        assert_eq!(state.save, Save::Pending);
+        let plan = state.draft.plan(&stored).unwrap();
+        let settings = plan.settings.expect("a SetSettings call");
+        assert!(!settings.is_excluded(&kind, "app-1"));
+        assert!(settings.is_excluded(&kind, "app-2"));
+        assert!(plan.watch.is_none());
+    }
+
+    #[test]
+    fn a_denied_exclusion_removal_puts_the_app_back() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::NetworkThroughput;
+        let (mut state, stored) = loaded_with_exclusions();
+        let _ = state.apply_edit(Message::RemoveExclusion(kind.clone(), 1));
+        state.save = Save::Saving;
+        let failures = state.on_saved(state.revision, settings_reply(Err(Failure::Denied)));
+        assert_eq!(failures.len(), 1);
+        assert_eq!(state.draft.exclusions(&kind), stored.exclusions_for(&kind));
+    }
+
+    #[test]
+    fn edits_while_read_only_leave_the_exclusions_alone() {
+        let (mut state, stored) = loaded_with_exclusions();
+        state.load = Load::ReadOnly("x".into());
+        let _ = state.apply_edit(Message::RemoveExclusion(EventKind::NetworkThroughput, 0));
+        assert_eq!(state.draft.settings(), &stored);
+        assert_eq!(state.revision, 0);
     }
 
     fn settings_reply(result: Result<EventSettings, Failure>) -> SaveOutcome {

@@ -6,7 +6,8 @@
 //! the next save.
 //!
 //! Per draft: the kind's effective setting decides whether it is dropped
-//! (disabled kinds never reach the store) and its criticality; repeats of a
+//! (disabled kinds never reach the store) and its criticality, and a draft
+//! about an app excluded from its kind is dropped the same way; repeats of a
 //! `dedup_key` inside the dedup window are dropped atomically with the
 //! insert; the stored record is published on `Topic::Stream` and routed by
 //! criticality ([`EventRouter`]).
@@ -193,18 +194,17 @@ impl EventsHub {
     }
 
     /// [`Self::record_batch`] that empties `drafts` but keeps its capacity.
-    /// A dropped system-process draft is not kept, so turning the ignore
-    /// option off later does not bring it back.
+    /// A draft [`DraftFilter`] refuses is not kept, so turning an ignore
+    /// option off or removing an exclusion later does not bring it back.
     async fn record_drained(&self, drafts: &mut Vec<EventDraft>) -> Vec<EventRecord> {
         let accepted: Vec<(EventDraft, Criticality)> = {
             let settings = self.settings.read();
+            let filter = DraftFilter::new(&settings);
             drafts
                 .drain(..)
                 .filter_map(|draft| {
-                    let setting = settings.effective(&draft.kind);
-                    let ignored = draft.system_process
-                        && settings.network_first_seen.ignores_system(&draft.kind);
-                    (setting.enabled && !ignored).then_some((draft, setting.criticality))
+                    let criticality = filter.admits(&draft)?;
+                    Some((draft, criticality))
                 })
                 .collect()
         };
@@ -436,6 +436,38 @@ impl EventsHub {
 
     fn store_error(err: StoreError) -> RemoteError {
         RemoteError::new(ErrorCode::Internal, err.to_string())
+    }
+}
+
+/// The settings rules that decide whether a draft is recorded, ahead of
+/// names, dedup and storage.
+struct DraftFilter<'a> {
+    settings: &'a EventSettings,
+}
+
+impl<'a> DraftFilter<'a> {
+    fn new(settings: &'a EventSettings) -> Self {
+        Self { settings }
+    }
+
+    /// The criticality to record `draft` at, or `None` when its kind is off,
+    /// it is a system process its kind ignores, or its app is excluded from
+    /// its kind.
+    fn admits(&self, draft: &EventDraft) -> Option<Criticality> {
+        let setting = self.settings.effective(&draft.kind);
+        if !setting.enabled {
+            return None;
+        }
+        if draft.system_process && self.settings.network_first_seen.ignores_system(&draft.kind) {
+            return None;
+        }
+        if draft
+            .app_subject()
+            .is_some_and(|app| self.settings.is_excluded(&draft.kind, app))
+        {
+            return None;
+        }
+        Some(setting.criticality)
     }
 }
 
@@ -689,6 +721,126 @@ mod tests {
                 .network_first_seen
                 .ignore_system_services
         );
+    }
+
+    fn about_app(kind: EventKind, app: &str) -> EventDraft {
+        draft(kind).with_source_ref(SourceRef::NetworkApp {
+            app_identity_id: app.into(),
+        })
+    }
+
+    fn excluding(app: &str) -> EventSettings {
+        EventSettings::default().with_exclusion(
+            &EventKind::NetworkThroughput,
+            uplink_proto::events::AppExclusion::new(app, "Excluded app", None),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_excluded_apps_throughput_draft_is_dropped_and_others_are_kept() {
+        let fixture = Fixture::open().await;
+        fixture
+            .hub
+            .set_settings(excluding("app-1"))
+            .await
+            .expect("settings");
+        let mut stream = fixture.hub.subscribe_stream();
+
+        for direction in ["combined", "inbound", "outbound"] {
+            let excluded = about_app(EventKind::NetworkThroughput, "app-1")
+                .with_dedup_key(format!("thr:app-1:{direction}"));
+            assert_eq!(fixture.hub.record(excluded).await, None, "{direction}");
+        }
+        assert!(stream.try_recv().is_err(), "nothing is streamed");
+
+        let other_app = fixture
+            .hub
+            .record(about_app(EventKind::NetworkThroughput, "app-2"))
+            .await;
+        assert!(other_app.is_some());
+        let first_seen = fixture
+            .hub
+            .record(about_app(EventKind::NetworkFirstSeen, "app-1"))
+            .await;
+        assert!(first_seen.is_some(), "other kinds of the same app are kept");
+        let stored = fixture
+            .hub
+            .list(&user("unix:1"), &everything())
+            .await
+            .expect("list");
+        assert_eq!(stored.len(), 2);
+        assert!(fixture.alerts.raised().is_empty());
+
+        fixture
+            .hub
+            .set_settings(EventSettings::default())
+            .await
+            .expect("settings");
+        assert!(fixture
+            .hub
+            .record(about_app(EventKind::NetworkThroughput, "app-1"))
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn exclusions_and_the_system_filter_apply_independently() {
+        let fixture = Fixture::open().await;
+        let mut settings = excluding("app-1");
+        settings.network_first_seen.ignore_system_apps = false;
+        fixture.hub.set_settings(settings).await.expect("settings");
+
+        let system_throughput =
+            about_app(EventKind::NetworkThroughput, "app-2").with_system_process(true);
+        assert!(fixture.hub.record(system_throughput).await.is_some());
+        let excluded_system =
+            about_app(EventKind::NetworkThroughput, "app-1").with_system_process(true);
+        assert_eq!(fixture.hub.record(excluded_system).await, None);
+        let system_first_seen =
+            about_app(EventKind::NetworkFirstSeen, "app-1").with_system_process(true);
+        assert!(fixture.hub.record(system_first_seen).await.is_some());
+        assert_eq!(
+            fixture
+                .hub
+                .record(
+                    about_app(EventKind::NetworkServiceFirstSeen, "app-1")
+                        .with_system_process(true)
+                )
+                .await,
+            None,
+            "the service kind still ignores system processes"
+        );
+
+        let reloaded = Fixture::hub(&fixture.temp, &fixture.settings, &fixture.alerts).await;
+        assert!(reloaded
+            .settings()
+            .is_excluded(&EventKind::NetworkThroughput, "app-1"));
+        assert_eq!(
+            reloaded
+                .record(about_app(EventKind::NetworkThroughput, "app-1"))
+                .await,
+            None,
+            "the exclusion persists across a reload"
+        );
+    }
+
+    #[tokio::test]
+    async fn exclusions_for_an_unsupported_kind_are_refused() {
+        let fixture = Fixture::open().await;
+        let mut settings = EventSettings::default();
+        settings.exclusions.insert(
+            EventKind::SystemFileChanged,
+            [uplink_proto::events::AppExclusion::new("app-1", "x", None)]
+                .into_iter()
+                .collect(),
+        );
+        let err = fixture
+            .hub
+            .set_settings(settings)
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(fixture.hub.settings(), EventSettings::default());
     }
 
     #[tokio::test]

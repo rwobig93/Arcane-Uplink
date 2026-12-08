@@ -3,8 +3,9 @@
 use iced::widget::{column, container, row, space, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 use uplink_proto::events::{
-    Criticality, EventKind, ThroughputDirection, WatchList, DEFAULT_COMBINED_THROUGHPUT_MBPS,
-    DEFAULT_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS, MIN_THROUGHPUT_MBPS,
+    Criticality, EventKind, NetworkFirstSeenOptions, ThroughputDirection, WatchList,
+    DEFAULT_COMBINED_THROUGHPUT_MBPS, DEFAULT_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS,
+    MIN_THROUGHPUT_MBPS,
 };
 
 use super::super::view::criticality_tone as tone;
@@ -18,6 +19,7 @@ use crate::copy::{event_kind_label, CriticalityLabels};
 use crate::kit::badge::Badge;
 use crate::kit::collapsible::Collapsible;
 use crate::kit::empty_state::EmptyState;
+use crate::kit::exclusion_list::{ExclusionItem, ExclusionList as ExclusionListView};
 use crate::kit::form::small_button;
 use crate::kit::panel::{Panel, Section};
 use crate::kit::scroll::ScrollPage;
@@ -136,7 +138,16 @@ fn options_body<'a>(
     Some(match kind {
         EventKind::NetworkThroughput => throughput_threshold(state, editable, p),
         EventKind::SystemFileChanged => system_files(state, editable, p),
-        _ => ignore_system(state, kind, editable, p),
+        _ => {
+            let mut body = column![].spacing(14);
+            if NetworkFirstSeenOptions::applies_to(kind) {
+                body = body.push(ignore_system(state, kind, editable, p));
+            }
+            if kind.supports_exclusions() {
+                body = body.push(exclusions_block(state, kind, editable, p));
+            }
+            body.into()
+        }
     })
 }
 
@@ -350,7 +361,57 @@ fn throughput_threshold(state: &TypesState, editable: bool, p: Palette) -> Eleme
     for direction in DIRECTIONS {
         block = block.push(direction_row(state, direction, editable, p));
     }
-    block.into()
+    column![
+        block,
+        exclusions_block(state, &EventKind::NetworkThroughput, editable, p)
+    ]
+    .spacing(14)
+    .into()
+}
+
+/// The apps excluded from `kind`, each with an X that removes it. Apps are added from an event's
+/// details, since their ids are opaque hashes.
+fn exclusions_block<'a>(
+    state: &'a TypesState,
+    kind: &EventKind,
+    editable: bool,
+    p: Palette,
+) -> Element<'a, Message> {
+    let items = state
+        .draft
+        .exclusions(kind)
+        .iter()
+        .map(|entry| {
+            let subtitle = entry
+                .exe_path
+                .clone()
+                .unwrap_or_else(|| entry.app_identity_id.clone());
+            ExclusionItem::new(entry.label.clone(), subtitle)
+        })
+        .collect();
+    let remove_kind = kind.clone();
+    let list = ExclusionListView::new(items, move |index| {
+        Message::RemoveExclusion(remove_kind.clone(), index)
+    })
+    .editable(editable)
+    .empty_text("No apps are excluded")
+    .view(p);
+    column![
+        text("Excluded apps").size(13).color(p.text),
+        text(format!(
+            "Apps listed here never raise {} events. Add one from an event's details, or \
+             remove it here.",
+            event_kind_label(kind)
+        ))
+        .size(12)
+        .color(p.text_secondary),
+        list,
+        text("Add from an event's details")
+            .size(12)
+            .color(p.text_muted),
+    ]
+    .spacing(6)
+    .into()
 }
 
 fn direction_row(
@@ -577,6 +638,34 @@ mod tests {
             let _ = ignore_system(&state, &kind, true, Palette::default());
             let _ = ignore_system(&state, &kind, false, Palette::default());
         }
+    }
+
+    #[test]
+    fn the_exclusions_block_builds_with_and_without_entries() {
+        let p = Palette::default();
+        let kind = EventKind::NetworkThroughput;
+        let mut state = ready();
+        let _ = exclusions_block(&state, &kind, true, p);
+        let _ = throughput_threshold(&state, true, p);
+        let settings = uplink_proto::events::EventSettings::default()
+            .with_exclusion(
+                &kind,
+                uplink_proto::events::AppExclusion::new(
+                    "app-1",
+                    "chrome.exe",
+                    Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into()),
+                ),
+            )
+            .with_exclusion(
+                &kind,
+                uplink_proto::events::AppExclusion::new("app-2", "backup", None),
+            );
+        state.draft = super::super::Draft::new(settings);
+        for editable in [true, false] {
+            let _ = exclusions_block(&state, &kind, editable, p);
+            let _ = options_body(&state, &kind, editable, p).expect("a body");
+        }
+        let _ = tab(&state, p, &UiConfig::default());
     }
 
     #[test]

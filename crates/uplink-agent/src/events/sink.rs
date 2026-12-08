@@ -122,6 +122,14 @@ impl EventDraft {
         self.system_process = system_process;
         self
     }
+
+    /// The app identity id the event is about, when it is about one app.
+    pub fn app_subject(&self) -> Option<&str> {
+        match &self.source_ref {
+            Some(SourceRef::NetworkApp { app_identity_id }) => Some(app_identity_id),
+            _ => None,
+        }
+    }
 }
 
 /// Never blocks the emitting task: when the hub's queue is full the draft is
@@ -264,6 +272,21 @@ mod tests {
         assert_eq!(draft.details.as_deref(), Some("vid 046d"));
         assert_eq!(draft.dedup_key.as_deref(), Some("device:usb:1"));
         assert!(draft.source_ref.is_some());
+        assert_eq!(draft.app_subject(), None);
+    }
+
+    #[test]
+    fn the_app_subject_is_the_network_app_identity() {
+        let draft = EventDraft::new(EventKind::NetworkThroughput, 1, "t", "s").with_source_ref(
+            SourceRef::NetworkApp {
+                app_identity_id: "app-1".into(),
+            },
+        );
+        assert_eq!(draft.app_subject(), Some("app-1"));
+        assert_eq!(
+            EventDraft::new(EventKind::NetworkThroughput, 1, "t", "s").app_subject(),
+            None
+        );
     }
 
     #[test]

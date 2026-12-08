@@ -56,7 +56,8 @@ pub enum ConfigureCommand {
     /// events appended after the click stay unread.
     MarkAllRead { up_to_id: i64 },
     /// Machine-wide; refused unless [`EventSettings::validate`] passes. Sets
-    /// the kinds and throughput thresholds only: a request whose
+    /// the kinds, the throughput thresholds, the first-seen options and the
+    /// app exclusions only: a request whose
     /// `system_files` differ from the stored ones, or that turns
     /// [`EventKind::SystemFileChanged`] off or lowers it, is refused with
     /// `BadRequest`; those changes go through [`Self::SetWatchPaths`].
@@ -307,6 +308,29 @@ impl EventKind {
                 .and_then(HardwareClass::from_id)
                 .map(EventKind::HardwareChanged)
                 .unwrap_or_else(|| EventKind::Other(other.to_string())),
+        }
+    }
+
+    /// Whether [`EventSettings::exclusions`] may hold app exclusions for this
+    /// kind. Only kinds whose subject is one app opt in; System file changed
+    /// never does, since silencing it needs elevation.
+    pub fn supports_exclusions(&self) -> bool {
+        match self {
+            EventKind::NetworkThroughput => true,
+            EventKind::NetworkFirstSeen
+            | EventKind::NetworkServiceFirstSeen
+            | EventKind::InstallAdded
+            | EventKind::InstallUpdated
+            | EventKind::InstallRemoved
+            | EventKind::InstallFailed
+            | EventKind::AgentUpdateAvailable
+            | EventKind::AgentVersionChanged
+            | EventKind::SystemFileChanged
+            | EventKind::DeviceAdded
+            | EventKind::DeviceRemoved
+            | EventKind::HardwareChanged(_)
+            | EventKind::ReachabilityIncident
+            | EventKind::Other(_) => false,
         }
     }
 }
@@ -583,6 +607,12 @@ pub struct EventSettings {
     pub system_files: SystemFileWatch,
     pub network_throughput: ThroughputWatch,
     pub network_first_seen: NetworkFirstSeenOptions,
+    /// Apps whose events of a kind are dropped instead of recorded, only for
+    /// kinds where [`EventKind::supports_exclusions`] holds. Kinds without
+    /// exclusions have no entry; edit through [`Self::with_exclusion`] and
+    /// [`Self::without_exclusion`], which keep it that way.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exclusions: BTreeMap<EventKind, ExclusionList>,
 }
 
 impl Default for EventSettings {
@@ -593,6 +623,7 @@ impl Default for EventSettings {
             system_files: SystemFileWatch::default(),
             network_throughput: ThroughputWatch::default(),
             network_first_seen: NetworkFirstSeenOptions::default(),
+            exclusions: BTreeMap::new(),
         }
     }
 }
@@ -608,6 +639,7 @@ struct StoredEventSettings {
     system_files: SystemFileWatch,
     network_throughput: ThroughputWatch,
     network_first_seen: NetworkFirstSeenOptions,
+    exclusions: BTreeMap<EventKind, ExclusionList>,
 }
 
 /// Kinds an earlier build defined and this one dropped. Their saved entries
@@ -642,12 +674,15 @@ impl From<StoredEventSettings> for EventSettings {
                 kinds
             }
         };
+        let mut exclusions = stored.exclusions;
+        exclusions.retain(|_, list| !list.is_empty());
         Self {
             schema_version: version.max(EVENT_SETTINGS_SCHEMA),
             kinds,
             system_files: stored.system_files,
             network_throughput: stored.network_throughput,
             network_first_seen: stored.network_first_seen,
+            exclusions,
         }
     }
 }
@@ -671,6 +706,46 @@ impl EventSettings {
             .unwrap_or_else(|| KindSetting::default_for(kind))
     }
 
+    /// The apps excluded from `kind`; empty when it has none.
+    pub fn exclusions_for(&self, kind: &EventKind) -> &ExclusionList {
+        static EMPTY: ExclusionList = ExclusionList(Vec::new());
+        self.exclusions.get(kind).unwrap_or(&EMPTY)
+    }
+
+    /// Whether events of `kind` about the app `app_identity_id` are dropped.
+    pub fn is_excluded(&self, kind: &EventKind, app_identity_id: &str) -> bool {
+        self.exclusions
+            .get(kind)
+            .is_some_and(|list| list.contains(app_identity_id))
+    }
+
+    /// These settings with `entry` excluded from `kind`. Unchanged when the
+    /// app is already excluded or `kind` does not support exclusions.
+    pub fn with_exclusion(&self, kind: &EventKind, entry: AppExclusion) -> EventSettings {
+        let mut settings = self.clone();
+        if kind.supports_exclusions() {
+            settings
+                .exclusions
+                .entry(kind.clone())
+                .or_default()
+                .add(entry);
+        }
+        settings
+    }
+
+    /// These settings without the exclusion of `app_identity_id` from
+    /// `kind`; a list left empty is removed.
+    pub fn without_exclusion(&self, kind: &EventKind, app_identity_id: &str) -> EventSettings {
+        let mut settings = self.clone();
+        if let Some(list) = settings.exclusions.get_mut(kind) {
+            list.remove(app_identity_id);
+            if list.is_empty() {
+                settings.exclusions.remove(kind);
+            }
+        }
+        settings
+    }
+
     /// Checks the user-supplied watch lists against this host's path style.
     pub fn validate(&self) -> Result<(), EventSettingsError> {
         self.validate_for(PathStyle::native())
@@ -679,6 +754,7 @@ impl EventSettings {
     /// [`Self::validate`] for an explicit path style.
     pub fn validate_for(&self, style: PathStyle) -> Result<(), EventSettingsError> {
         self.network_throughput.validate()?;
+        self.validate_exclusions()?;
         let lists = [
             (WatchList::ExtraPaths, &self.system_files.extra_paths),
             (WatchList::IgnorePaths, &self.system_files.ignore_paths),
@@ -701,6 +777,212 @@ impl EventSettings {
             }
         }
         Ok(())
+    }
+
+    fn validate_exclusions(&self) -> Result<(), EventSettingsError> {
+        for (kind, list) in &self.exclusions {
+            if list.is_empty() {
+                continue;
+            }
+            if !kind.supports_exclusions() {
+                return Err(EventSettingsError::ExclusionsNotSupported { kind: kind.clone() });
+            }
+            if list.len() > MAX_EXCLUSIONS {
+                return Err(EventSettingsError::TooManyExclusions {
+                    kind: kind.clone(),
+                    count: list.len(),
+                });
+            }
+            for (index, entry) in list.iter().enumerate() {
+                let duplicate = list.0[..index]
+                    .iter()
+                    .any(|earlier| earlier.app_identity_id == entry.app_identity_id);
+                let problem = if duplicate {
+                    Some(ExclusionProblem::Duplicate)
+                } else {
+                    entry.problem()
+                };
+                if let Some(problem) = problem {
+                    return Err(EventSettingsError::InvalidExclusion {
+                        kind: kind.clone(),
+                        index,
+                        problem,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Upper bound on apps in one kind's [`ExclusionList`].
+pub const MAX_EXCLUSIONS: usize = 256;
+
+/// Longest [`AppExclusion::app_identity_id`] in bytes.
+pub const MAX_EXCLUSION_ID_BYTES: usize = 64;
+
+/// Longest [`AppExclusion::label`] in bytes.
+pub const MAX_EXCLUSION_LABEL_BYTES: usize = 256;
+
+/// One excluded app. Matching is by `app_identity_id` alone; `label` and
+/// `exe_path` are what the user saw when adding it, kept for display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppExclusion {
+    /// [`crate::network::AppRef::app_identity_id`] of the app. The shared
+    /// unknown-process identity cannot be excluded.
+    pub app_identity_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<String>,
+}
+
+impl AppExclusion {
+    pub fn new(
+        app_identity_id: impl Into<String>,
+        label: impl Into<String>,
+        exe_path: Option<String>,
+    ) -> Self {
+        Self {
+            app_identity_id: app_identity_id.into(),
+            label: label.into(),
+            exe_path,
+        }
+    }
+
+    /// Why this entry may not be stored, if it may not. Duplicates are
+    /// checked by the list.
+    pub fn problem(&self) -> Option<ExclusionProblem> {
+        let id = self.app_identity_id.as_str();
+        if id.is_empty() {
+            Some(ExclusionProblem::EmptyId)
+        } else if id.len() > MAX_EXCLUSION_ID_BYTES {
+            Some(ExclusionProblem::IdTooLong)
+        } else if id.chars().any(char::is_control) {
+            Some(ExclusionProblem::IdContainsControl)
+        } else if id == uplink_core::identity::UNKNOWN_PROCESS_ID {
+            Some(ExclusionProblem::UnknownProcess)
+        } else if self.label.len() > MAX_EXCLUSION_LABEL_BYTES {
+            Some(ExclusionProblem::LabelTooLong)
+        } else if self
+            .exe_path
+            .as_ref()
+            .is_some_and(|path| path.len() > limits::MAX_PATH_BYTES)
+        {
+            Some(ExclusionProblem::PathTooLong)
+        } else {
+            None
+        }
+    }
+}
+
+/// The apps excluded from one event kind, in the order they were added, at
+/// most one entry per app identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ExclusionList(Vec<AppExclusion>);
+
+impl ExclusionList {
+    pub fn contains(&self, app_identity_id: &str) -> bool {
+        self.0
+            .iter()
+            .any(|entry| entry.app_identity_id == app_identity_id)
+    }
+
+    /// Appends `entry` unless its app is already listed; returns whether the
+    /// list changed.
+    pub fn add(&mut self, entry: AppExclusion) -> bool {
+        if self.contains(&entry.app_identity_id) {
+            return false;
+        }
+        self.0.push(entry);
+        true
+    }
+
+    /// Removes the entry of `app_identity_id`; returns whether the list
+    /// changed.
+    pub fn remove(&mut self, app_identity_id: &str) -> bool {
+        let before = self.0.len();
+        self.0
+            .retain(|entry| entry.app_identity_id != app_identity_id);
+        self.0.len() != before
+    }
+
+    pub fn get(&self, index: usize) -> Option<&AppExclusion> {
+        self.0.get(index)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, AppExclusion> {
+        self.0.iter()
+    }
+}
+
+impl FromIterator<AppExclusion> for ExclusionList {
+    /// Keeps every entry, duplicates included, so validation sees exactly
+    /// what was sent.
+    fn from_iter<I: IntoIterator<Item = AppExclusion>>(entries: I) -> Self {
+        Self(entries.into_iter().collect())
+    }
+}
+
+impl<'a> IntoIterator for &'a ExclusionList {
+    type Item = &'a AppExclusion;
+    type IntoIter = std::slice::Iter<'a, AppExclusion>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+/// Why an [`AppExclusion`] was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExclusionProblem {
+    EmptyId,
+    IdTooLong,
+    IdContainsControl,
+    /// The shared identity of processes whose image could not be read.
+    UnknownProcess,
+    Duplicate,
+    LabelTooLong,
+    PathTooLong,
+}
+
+impl fmt::Display for ExclusionProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExclusionProblem::EmptyId => f.write_str("has no app id"),
+            ExclusionProblem::IdTooLong => {
+                write!(
+                    f,
+                    "has an app id longer than {MAX_EXCLUSION_ID_BYTES} bytes"
+                )
+            }
+            ExclusionProblem::IdContainsControl => {
+                f.write_str("has an app id with an invalid character")
+            }
+            ExclusionProblem::UnknownProcess => {
+                f.write_str("is the shared unknown process, which cannot be excluded")
+            }
+            ExclusionProblem::Duplicate => f.write_str("lists an app that is already excluded"),
+            ExclusionProblem::LabelTooLong => {
+                write!(
+                    f,
+                    "has a name longer than {MAX_EXCLUSION_LABEL_BYTES} bytes"
+                )
+            }
+            ExclusionProblem::PathTooLong => write!(
+                f,
+                "has a program path longer than {} bytes",
+                limits::MAX_PATH_BYTES
+            ),
+        }
     }
 }
 
@@ -1083,6 +1365,16 @@ pub enum EventSettingsError {
         "throughput threshold {mbps} Mbps is outside {MIN_THROUGHPUT_MBPS}..={MAX_THROUGHPUT_MBPS}"
     )]
     ThroughputOutOfRange { mbps: u32 },
+    #[error("{kind} does not support app exclusions")]
+    ExclusionsNotSupported { kind: EventKind },
+    #[error("{kind} has {count} app exclusions; at most {MAX_EXCLUSIONS} are allowed")]
+    TooManyExclusions { kind: EventKind, count: usize },
+    #[error("{kind} app exclusion {index} {problem}")]
+    InvalidExclusion {
+        kind: EventKind,
+        index: usize,
+        problem: ExclusionProblem,
+    },
 }
 
 impl PillarCommand for Command {
@@ -1849,6 +2141,175 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn excluded(id: &str) -> AppExclusion {
+        AppExclusion::new(id, format!("{id}.exe"), Some(format!(r"C:\Apps\{id}.exe")))
+    }
+
+    #[test]
+    fn an_exclusion_list_dedupes_by_app_and_removes_by_app() {
+        let mut list = ExclusionList::default();
+        assert!(list.add(excluded("app-1")));
+        assert!(list.add(AppExclusion::new("app-2", "Two", None)));
+        assert!(!list.add(AppExclusion::new("app-1", "Renamed", None)));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.get(0).map(|e| e.label.as_str()), Some("app-1.exe"));
+        assert!(list.contains("app-2") && !list.contains("app-3"));
+        assert!(list.remove("app-1"));
+        assert!(!list.remove("app-1"));
+        assert_eq!(
+            list.iter()
+                .map(|e| e.app_identity_id.as_str())
+                .collect::<Vec<_>>(),
+            ["app-2"]
+        );
+    }
+
+    #[test]
+    fn with_and_without_exclusion_are_idempotent_and_leave_no_empty_list() {
+        let kind = EventKind::NetworkThroughput;
+        let base = EventSettings::default();
+        let once = base.with_exclusion(&kind, excluded("app-1"));
+        assert_eq!(once.with_exclusion(&kind, excluded("app-1")), once);
+        assert!(once.is_excluded(&kind, "app-1"));
+        assert!(!once.is_excluded(&kind, "app-2"));
+        assert!(!once.is_excluded(&EventKind::NetworkFirstSeen, "app-1"));
+        assert_eq!(once.exclusions_for(&kind).len(), 1);
+
+        let removed = once.without_exclusion(&kind, "app-1");
+        assert_eq!(removed, base);
+        assert!(removed.exclusions.is_empty());
+        assert_eq!(removed.without_exclusion(&kind, "app-1"), base);
+        assert!(removed.exclusions_for(&kind).is_empty());
+
+        assert_eq!(
+            base.with_exclusion(&EventKind::SystemFileChanged, excluded("app-1")),
+            base,
+            "a kind without exclusions is left alone"
+        );
+    }
+
+    #[test]
+    fn only_the_throughput_kind_supports_exclusions() {
+        let supported: Vec<_> = every_kind()
+            .into_iter()
+            .filter(EventKind::supports_exclusions)
+            .collect();
+        assert_eq!(supported, [EventKind::NetworkThroughput]);
+    }
+
+    #[test]
+    fn exclusions_round_trip_and_older_settings_decode_without_any() {
+        let settings = EventSettings::default()
+            .with_exclusion(&EventKind::NetworkThroughput, excluded("app-1"))
+            .with_exclusion(
+                &EventKind::NetworkThroughput,
+                AppExclusion::new("app-2", "Two", None),
+            );
+        assert_round_trip(&settings);
+        let json = serde_json::to_string(&settings).expect("json encode");
+        assert!(json.contains(r#""exclusions":{"network_throughput":[{"app_identity_id":"app-1""#));
+        let back: EventSettings = serde_json::from_str(&json).expect("json decode");
+        assert_eq!(back, settings);
+
+        let default_json = serde_json::to_string(&EventSettings::default()).expect("encode");
+        assert!(
+            !default_json.contains("exclusions"),
+            "no exclusions are not written"
+        );
+
+        for old in [
+            r#"{"kinds":{"install_added":{"enabled":true,"criticality":"Event"}}}"#,
+            r#"{"schema_version":2,"kinds":{}}"#,
+            r#"{"schema_version":3,"kinds":{},"system_files":{},"network_throughput":{}}"#,
+        ] {
+            let decoded: EventSettings = serde_json::from_str(old).expect("decode");
+            assert!(decoded.exclusions.is_empty(), "{old}");
+            assert_eq!(decoded.schema_version, 3);
+        }
+        let emptied: EventSettings =
+            serde_json::from_str(r#"{"exclusions":{"network_throughput":[]}}"#).expect("decode");
+        assert!(emptied.exclusions.is_empty(), "empty lists are dropped");
+    }
+
+    #[test]
+    fn validate_refuses_bad_exclusions() {
+        let kind = EventKind::NetworkThroughput;
+        let with = |kind: EventKind, entries: Vec<AppExclusion>| {
+            let mut settings = EventSettings::default();
+            settings
+                .exclusions
+                .insert(kind, entries.into_iter().collect());
+            settings.validate()
+        };
+        assert_eq!(with(kind.clone(), vec![excluded("app-1")]), Ok(()));
+        assert_eq!(with(EventKind::SystemFileChanged, Vec::new()), Ok(()));
+
+        for unsupported in [
+            EventKind::SystemFileChanged,
+            EventKind::NetworkFirstSeen,
+            EventKind::Other("future".into()),
+        ] {
+            assert_eq!(
+                with(unsupported.clone(), vec![excluded("app-1")]),
+                Err(EventSettingsError::ExclusionsNotSupported { kind: unsupported })
+            );
+        }
+
+        let many: Vec<_> = (0..=MAX_EXCLUSIONS)
+            .map(|i| excluded(&format!("app-{i}")))
+            .collect();
+        assert_eq!(with(kind.clone(), many[..MAX_EXCLUSIONS].to_vec()), Ok(()));
+        assert_eq!(
+            with(kind.clone(), many),
+            Err(EventSettingsError::TooManyExclusions {
+                kind: kind.clone(),
+                count: MAX_EXCLUSIONS + 1
+            })
+        );
+
+        let cases = [
+            (AppExclusion::new("", "x", None), ExclusionProblem::EmptyId),
+            (
+                AppExclusion::new("a".repeat(MAX_EXCLUSION_ID_BYTES + 1), "x", None),
+                ExclusionProblem::IdTooLong,
+            ),
+            (
+                AppExclusion::new("app-\n1", "x", None),
+                ExclusionProblem::IdContainsControl,
+            ),
+            (
+                AppExclusion::new(uplink_core::identity::UNKNOWN_PROCESS_ID, "Unknown", None),
+                ExclusionProblem::UnknownProcess,
+            ),
+            (
+                AppExclusion::new("app-9", "n".repeat(MAX_EXCLUSION_LABEL_BYTES + 1), None),
+                ExclusionProblem::LabelTooLong,
+            ),
+            (
+                AppExclusion::new("app-9", "x", Some("p".repeat(limits::MAX_PATH_BYTES + 1))),
+                ExclusionProblem::PathTooLong,
+            ),
+            (excluded("app-0"), ExclusionProblem::Duplicate),
+        ];
+        for (entry, problem) in cases {
+            assert_eq!(
+                with(kind.clone(), vec![excluded("app-0"), entry.clone()]),
+                Err(EventSettingsError::InvalidExclusion {
+                    kind: kind.clone(),
+                    index: 1,
+                    problem
+                }),
+                "{entry:?}"
+            );
+        }
+        let at_limits = AppExclusion::new(
+            "a".repeat(MAX_EXCLUSION_ID_BYTES),
+            "n".repeat(MAX_EXCLUSION_LABEL_BYTES),
+            Some("p".repeat(limits::MAX_PATH_BYTES)),
+        );
+        assert_eq!(with(kind, vec![at_limits]), Ok(()));
     }
 
     /// The UI sends the newest id it has shown; an event appended after the

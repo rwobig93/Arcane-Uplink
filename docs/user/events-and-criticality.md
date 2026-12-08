@@ -95,11 +95,14 @@ Extra options:
   - Windows: a process running as SYSTEM, Local Service, Network Service or a service account, and the System process. When the account cannot be read, a program in the Windows folder counts as a system process
   - Linux: a process running as root or another system account (user ID below 1000), and kernel threads. Programs you start with `sudo` run as root, so they count too
 - **Throughput thresholds (Mbps)** set when High network throughput is recorded. There is one threshold for Combined (an app's upload and download together), one for Inbound and one for Outbound, each with its own switch. The defaults are 1000 for Combined and 500 for Inbound and Outbound, from 1 to 100000. It needs full network monitoring, which requires the Arcane Uplink service or elevated access
+- **Excluded apps** under High network throughput lists apps that never raise that event, in any direction. Other apps are still recorded, and the same app still shows up for other types such as New app on the network. An exclusion matches the app itself (its program, plus the service or unit it runs as), so it keeps working after restarts and updates that keep the same program path. Events already in the log stay there; an exclusion only stops new ones, and removing it does not bring back events skipped while it was in place
+  - Add an app from the details of one of its High network throughput events. Processes whose program could not be read share one "Unknown process" entry, which cannot be excluded
+  - Remove an app with the X on its row. **Reset to default** for High network throughput and **Reset all to defaults** remove every excluded app
 - **System files**: the page lists the files and folders that are always watched. You can add more under "Extra files and folders to watch" and exclude some under "Files and folders to ignore". A path with `*` or `?` is a pattern
 
 ### Changes that need administrator rights
 
-Any user can turn event types on or off, change criticality, change the throughput thresholds and switch Ignore system processes. Two changes apply to the whole machine and need administrator rights, because they decide what the service reads and can hide tampering:
+Any user can turn event types on or off, change criticality, change the throughput thresholds, switch Ignore system processes and add or remove excluded apps. Two changes apply to the whole machine and need administrator rights, because they decide what the service reads and can hide tampering:
 
 - Changing the watched files and folders (extra paths and ignored paths)
 - Turning System file changed off or lowering its criticality
