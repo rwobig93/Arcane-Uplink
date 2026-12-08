@@ -76,6 +76,35 @@ fn rolling_hops_replace_the_seed_and_stale_replies_are_dropped() {
 }
 
 #[test]
+fn a_lossy_path_holds_app_frames_only_while_its_layout_eases() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(Message::Tab(PATH_TAB), &mut ctx);
+    let seeded = run_for("a", 1, vec![hop(1, ip(1), 0.0, Some(2.0))]);
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", Some(seeded))])),
+        &mut ctx,
+    );
+    let start = ctx.clock.now();
+    for minute in 0..60u64 {
+        // A rate-limiting transit hop whose rolling loss wobbles above half.
+        let lossy = vec![
+            hop(1, ip(1), 0.0, Some(2.0)),
+            hop(2, ip(2), 55.0 + (minute % 7) as f64, Some(9.0)),
+        ];
+        let now = start + std::time::Duration::from_secs(minute * 60);
+        ctx.clock.tick(now);
+        let _ = state.update(Message::RollingHopsLoaded("a".into(), Ok(lossy)), &mut ctx);
+        assert!(state.path_graph.has_danger_edges());
+        let settled =
+            crate::motion::MotionClock::new(now + std::time::Duration::from_secs(2), false);
+        assert!(
+            !state.needs_frames(&settled),
+            "minute {minute}: a settled danger pulse must not keep app frames running"
+        );
+    }
+}
+
+#[test]
 fn a_blamed_hop_from_the_incident_context_is_highlighted() {
     let (_rt, mut ctx, mut state) = state();
     let seeded = run_for("a", 1, vec![hop(1, ip(1), 0.0, Some(2.0))]);

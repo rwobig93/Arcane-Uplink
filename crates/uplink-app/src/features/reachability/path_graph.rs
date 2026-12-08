@@ -4,7 +4,8 @@
 //! Node colours, positions and appearance ease when a new run changes the layout (snapping
 //! under reduced motion). Drag pans, the wheel zooms around the cursor, right-click resets the
 //! view, and hovering a node shows its details. Danger edges carry a travelling pulse while
-//! motion is allowed.
+//! motion is allowed; the canvas paces its own window for it, so the pulse never asks the app
+//! for frames.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -22,7 +23,9 @@ use super::hop_format::{
 use super::model::path_layout::{HopSeverity, PathLayout, PathNode};
 use crate::kit::chart::{is_moving, tooltip_origin, AnimatedTone, KeyedCache, Tone};
 use crate::kit::spinner::loop_phase;
-use crate::motion::{Animate, Animated, Easing, MotionClock, MotionDuration};
+use crate::motion::{
+    Animate, Animated, Easing, FramePace, MotionClock, MotionDuration, PacedFrame, ScrollGate,
+};
 use crate::theme::color::with_alpha;
 use crate::theme::Palette;
 
@@ -150,9 +153,21 @@ impl PathGraph {
             .any(|e| e.severity == HopSeverity::Danger)
     }
 
-    /// Whether the graph needs animation frames: easing, or a danger pulse while motion is on.
+    /// Whether the graph needs app frames: only while nodes ease. Danger pulses run for as long
+    /// as the path stays lossy, and an app frame rebuilds and redraws every open window, so the
+    /// canvas paces its own window for them instead.
     pub fn needs_frames(&self, clock: &MotionClock) -> bool {
-        self.is_animating(clock) || (!clock.reduced() && self.has_danger_edges())
+        self.is_animating(clock)
+    }
+
+    /// Whether danger pulses travel under `gate`: they follow the main window's chart pace,
+    /// but are not chart scrolling, so the smooth-scroll setting does not stop them.
+    fn pulses_move(&self, clock: &MotionClock, gate: ScrollGate) -> bool {
+        let gate = ScrollGate {
+            smooth_scroll: true,
+            ..gate
+        };
+        self.has_danger_edges() && FramePace::for_chart().scroll_allowed(gate, clock.reduced())
     }
 
     pub fn view<'a, M: 'a>(
@@ -261,13 +276,14 @@ impl Viewport {
     }
 }
 
-/// Pan and zoom kept by the canvas between events.
+/// Pan, zoom and the pulse redraw pacing kept by the canvas between events.
 #[derive(Debug, Clone, Copy)]
 pub struct ViewState {
     zoom: f32,
     pan: Vector,
     drag: Option<(Point, Vector)>,
     hover: Option<Point>,
+    paced: PacedFrame,
 }
 
 impl Default for ViewState {
@@ -277,6 +293,7 @@ impl Default for ViewState {
             pan: Vector::ZERO,
             drag: None,
             hover: None,
+            paced: PacedFrame::default(),
         }
     }
 }
@@ -290,6 +307,20 @@ struct GraphProgram<'a> {
 impl GraphProgram<'_> {
     fn base(&self, size: Size) -> Viewport {
         Viewport::fit(size, self.graph.content_bounds())
+    }
+
+    /// Records a redraw of the canvas's window and asks that window alone for the next one
+    /// while the pulses travel.
+    fn pace_pulses<M>(
+        &self,
+        view: &mut ViewState,
+        event: &Event,
+        gate: ScrollGate,
+    ) -> Option<Action<M>> {
+        view.paced
+            .on_event(Some(FramePace::for_chart()), event, &self.clock, |clock| {
+                self.graph.pulses_move(clock, gate)
+            })
     }
 
     fn viewport(&self, size: Size, view: &ViewState) -> Viewport {
@@ -529,11 +560,13 @@ impl GraphProgram<'_> {
         }
     }
 
-    fn draw_pulses(&self, frame: &mut Frame, vp: Viewport) {
-        if self.clock.reduced() {
+    /// Draws the pulses at `clock`, the time of the redraw, which runs ahead of the app clock
+    /// the nodes are placed with.
+    fn draw_pulses(&self, frame: &mut Frame, vp: Viewport, clock: &MotionClock) {
+        if clock.reduced() {
             return;
         }
-        let t = loop_phase(&self.clock, PULSE_PERIOD);
+        let t = loop_phase(clock, PULSE_PERIOD);
         let layout = &self.graph.layout;
         for edge in layout
             .edges
@@ -662,7 +695,7 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
         cursor: Cursor,
     ) -> Option<Action<M>> {
         let Event::Mouse(event) = event else {
-            return None;
+            return self.pace_pulses(view, event, ScrollGate::current());
         };
         let position = cursor.position_in(bounds);
         match event {
@@ -764,7 +797,7 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
         if pulses || hovered.is_some() {
             let mut frame = Frame::new(renderer, size);
             if pulses {
-                self.draw_pulses(&mut frame, vp);
+                self.draw_pulses(&mut frame, vp, &view.paced.clock(&self.clock));
             }
             if let Some((node, p)) = hovered {
                 frame.with_clip(Rectangle::with_size(size), |frame| {
@@ -963,14 +996,127 @@ mod tests {
         assert!(!graph.is_animating(&later));
     }
 
+    const OPEN: ScrollGate = ScrollGate {
+        main_shown: true,
+        focused: true,
+        effects_off: false,
+        smooth_scroll: true,
+    };
+
+    /// A settled graph whose only hop is lossy enough to carry a danger pulse.
+    fn danger_graph(clock: &MotionClock) -> PathGraph {
+        let mut graph = PathGraph::new();
+        graph.set_layout(compute_path_layout(&[hop(1, 80.0)], None, None), clock);
+        assert!(graph.has_danger_edges());
+        graph
+    }
+
+    /// The redraw the graph canvas asks its window for when that window redraws at `at`.
+    fn pulse_redraw(
+        graph: &PathGraph,
+        clock: MotionClock,
+        view: &mut ViewState,
+        at: Instant,
+        gate: ScrollGate,
+    ) -> Option<iced::window::RedrawRequest> {
+        let program = GraphProgram {
+            graph,
+            palette: Palette::default(),
+            clock,
+        };
+        let event = Event::Window(iced::window::Event::RedrawRequested(at));
+        program
+            .pace_pulses::<()>(view, &event, gate)
+            .map(|action| action.into_inner().1)
+    }
+
     #[test]
-    fn danger_pulses_need_frames_only_while_motion_is_allowed() {
+    fn danger_pulses_ask_the_canvas_window_for_frames_not_the_app() {
         let t0 = Instant::now();
         let clock = MotionClock::new(t0, false);
-        let mut graph = PathGraph::new();
-        graph.set_layout(compute_path_layout(&[hop(1, 80.0)], None, None), &clock);
+        let graph = danger_graph(&clock);
+        assert!(
+            !graph.needs_frames(&clock),
+            "a settled lossy path must not hold an app frame subscription"
+        );
+
+        let mut view = ViewState::default();
+        let pace = FramePace::for_chart().interval();
+        for step in 0..3u32 {
+            let at = t0 + pace * step;
+            assert_eq!(
+                pulse_redraw(&graph, clock, &mut view, at, OPEN),
+                Some(iced::window::RedrawRequest::At(at + pace)),
+                "every redraw schedules the next one on the same window"
+            );
+            assert_eq!(
+                view.paced.clock(&clock).now(),
+                at,
+                "the pulse is drawn at the redraw's time, ahead of the app clock"
+            );
+        }
+
+        let calm = {
+            let mut graph = PathGraph::new();
+            graph.set_layout(compute_path_layout(&[hop(1, 0.0)], None, None), &clock);
+            graph
+        };
+        assert_eq!(
+            pulse_redraw(&calm, clock, &mut ViewState::default(), t0, OPEN),
+            None,
+            "a loss-free path asks for nothing"
+        );
+    }
+
+    #[test]
+    fn reduced_motion_stops_paced_pulses() {
+        let t0 = Instant::now();
+        let graph = danger_graph(&MotionClock::new(t0, false));
+        let reduced = MotionClock::new(t0, true);
+        assert!(!graph.needs_frames(&reduced));
+        assert_eq!(
+            pulse_redraw(&graph, reduced, &mut ViewState::default(), t0, OPEN),
+            None
+        );
+    }
+
+    #[test]
+    fn paced_pulses_stop_while_the_main_window_is_away_but_ignore_smooth_scroll() {
+        let t0 = Instant::now();
+        let clock = MotionClock::new(t0, false);
+        let graph = danger_graph(&clock);
+        let redraw = |gate| pulse_redraw(&graph, clock, &mut ViewState::default(), t0, gate);
+        for away in [
+            ScrollGate {
+                main_shown: false,
+                ..OPEN
+            },
+            ScrollGate {
+                focused: false,
+                ..OPEN
+            },
+            ScrollGate {
+                effects_off: true,
+                ..OPEN
+            },
+        ] {
+            assert_eq!(redraw(away), None, "{away:?}");
+        }
+        assert!(redraw(ScrollGate {
+            smooth_scroll: false,
+            ..OPEN
+        })
+        .is_some());
+    }
+
+    #[test]
+    fn a_new_layout_still_eases_on_app_frames_until_it_settles() {
+        let t0 = Instant::now();
+        let clock = MotionClock::new(t0, false);
+        let mut graph = danger_graph(&clock);
+        graph.set_layout(compute_path_layout(&[hop(1, 0.0)], None, None), &clock);
         assert!(graph.needs_frames(&clock));
-        assert!(!graph.needs_frames(&MotionClock::new(t0, true)));
+        assert!(!graph.needs_frames(&MotionClock::new(t0 + Duration::from_secs(2), false)));
     }
 
     #[test]

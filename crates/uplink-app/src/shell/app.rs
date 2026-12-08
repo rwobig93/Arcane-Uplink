@@ -27,6 +27,7 @@ use crate::features::{FeatureMessage, Route};
 use crate::kit::toast::{ToastActionKind, ToastMessage, ToastOptions};
 use crate::motion::frames;
 use crate::platform::elevation::{ElevatedChild, Elevation, ElevationError};
+use crate::platform::frame_probe::{self, WorkKind};
 use crate::platform::{display_server, icon, notifications, renderer, single_instance, tray};
 use crate::theme::fonts;
 use crate::theme::glass::{GlassEvent, GlassPlatform, GlassState, SurfaceAlphaProbe};
@@ -390,6 +391,10 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        frame_probe::timed(WorkKind::Update, || self.update_untimed(message))
+    }
+
+    fn update_untimed(&mut self, message: Message) -> Task<Message> {
         // Animations started by this message must begin now, not at the last frame.
         self.ctx.clock.tick(Instant::now());
         // Animation ticks change no tray or window-material input.
@@ -739,6 +744,10 @@ impl App {
     }
 
     fn view(&self, id: window::Id) -> Element<'_, Message> {
+        frame_probe::timed(WorkKind::View, || self.view_untimed(id))
+    }
+
+    fn view_untimed(&self, id: window::Id) -> Element<'_, Message> {
         let content = match self.windows.get(&id) {
             Some(WindowKind::Main) => self.view_main(),
             Some(WindowKind::Widget(widget)) => self

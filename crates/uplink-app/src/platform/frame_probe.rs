@@ -12,6 +12,9 @@
 //! and the delay from a press in the window to its next redraw. A main window
 //! whose presses wait seconds for a redraw while a widget window keeps redrawing
 //! is starved of paint messages rather than busy.
+//!
+//! App updates and view builds are timed too ([`timed`]): many short updates per second on an
+//! idle screen are an app-level frame loop, a few long ones are slow work on the UI thread.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -33,6 +36,9 @@ const MISSED_FACTOR: f64 = 1.5;
 const LONG_GAP: Duration = Duration::from_secs(1);
 /// Press-to-redraw delays kept per window for the percentiles (the newest ones).
 const INPUT_CAPACITY: usize = 1024;
+/// An update or view build at least this long counts as long; a few of them in a row are a
+/// visible stall.
+const LONG_WORK: Duration = Duration::from_millis(100);
 
 static PROBE: OnceLock<Option<FrameProbe>> = OnceLock::new();
 
@@ -69,6 +75,26 @@ pub fn subscription<M: Send + 'static>() -> Subscription<M> {
     event::listen_raw(observe::<M>)
 }
 
+/// The app work [`timed`] measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkKind {
+    /// One `update` call, which handles one message.
+    Update,
+    /// One window's `view` build.
+    View,
+}
+
+/// Runs `work` and records how long it took; only a lookup of the probe when it is off.
+pub fn timed<T>(kind: WorkKind, work: impl FnOnce() -> T) -> T {
+    let Some(probe) = global() else {
+        return work();
+    };
+    let started = Instant::now();
+    let output = work();
+    probe.work(kind, started, Instant::now());
+    output
+}
+
 /// The window loop broadcasts a press before the redraw it causes, and this filter sees events
 /// in broadcast order, so a press always pairs with a later redraw.
 fn observe<M>(event: iced::Event, _status: event::Status, id: window::Id) -> Option<M> {
@@ -100,6 +126,8 @@ struct Ring {
     max_micros: u32,
     /// One tally per window, in the order the windows first redrew or took input.
     windows: Vec<WindowTally>,
+    updates: WorkTally,
+    views: WorkTally,
 }
 
 impl Ring {
@@ -196,6 +224,45 @@ impl WindowTally {
     }
 }
 
+/// Time the UI thread spent in one kind of app work.
+#[derive(Debug, Default)]
+struct WorkTally {
+    count: u64,
+    total_micros: u64,
+    max_micros: u32,
+    long: u64,
+}
+
+impl WorkTally {
+    fn record(&mut self, took: Duration) {
+        let micros = micros_of(took);
+        self.count += 1;
+        self.total_micros = self.total_micros.saturating_add(u64::from(micros));
+        self.max_micros = self.max_micros.max(micros);
+        if took >= LONG_WORK {
+            self.long += 1;
+        }
+    }
+
+    fn summary(&self, measured_seconds: f64) -> WorkSummary {
+        let (per_second, busy_percent) = if measured_seconds > 0.0 {
+            (
+                round(self.count as f64 / measured_seconds, 2),
+                round(self.total_micros as f64 / 1e6 / measured_seconds * 100.0, 2),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        WorkSummary {
+            count: self.count,
+            per_second,
+            busy_percent,
+            max_ms: millis(self.max_micros),
+            long: self.long,
+        }
+    }
+}
+
 fn micros_of(duration: Duration) -> u32 {
     u32::try_from(duration.as_micros()).unwrap_or(u32::MAX)
 }
@@ -213,7 +280,22 @@ impl FrameProbe {
                 frames: 0,
                 max_micros: 0,
                 windows: Vec::new(),
+                updates: WorkTally::default(),
+                views: WorkTally::default(),
             }),
+        }
+    }
+
+    fn work(&self, kind: WorkKind, started: Instant, finished: Instant) {
+        if started.saturating_duration_since(self.started) < WARMUP {
+            return;
+        }
+        if let Ok(mut ring) = self.state.lock() {
+            let tally = match kind {
+                WorkKind::Update => &mut ring.updates,
+                WorkKind::View => &mut ring.views,
+            };
+            tally.record(finished.saturating_duration_since(started));
         }
     }
 
@@ -272,19 +354,27 @@ impl FrameProbe {
     fn summary(&self) -> Summary {
         let elapsed = self.started.elapsed().as_secs_f64();
         let measured = (elapsed - WARMUP.as_secs_f64()).max(0.0);
-        let (mut intervals, frames, max_micros, windows) = match self.state.lock() {
+        let (mut intervals, frames, max_micros, windows, work) = match self.state.lock() {
             Ok(ring) => {
                 let windows = ring
                     .windows
                     .iter()
                     .map(|tally| tally.summary(Some(tally.id) == ring.source, measured))
                     .collect();
-                (ring.micros.clone(), ring.frames, ring.max_micros, windows)
+                let work = (ring.updates.summary(measured), ring.views.summary(measured));
+                (
+                    ring.micros.clone(),
+                    ring.frames,
+                    ring.max_micros,
+                    windows,
+                    work,
+                )
             }
-            Err(_) => (Vec::new(), 0, 0, Vec::new()),
+            Err(_) => (Vec::new(), 0, 0, Vec::new(), Default::default()),
         };
         let mut summary = Summary::from_intervals(&mut intervals, frames, max_micros, elapsed);
         summary.windows = windows;
+        (summary.updates, summary.views) = work;
         summary
     }
 
@@ -322,6 +412,23 @@ pub struct Summary {
     pub missed_frames: usize,
     /// Per-window tallies in the order the windows were first seen.
     pub windows: Vec<WindowSummary>,
+    /// App updates, one per message.
+    pub updates: WorkSummary,
+    /// View builds, one per window per update batch.
+    pub views: WorkSummary,
+}
+
+/// Time spent in one kind of app work since the warmup ended.
+#[derive(Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkSummary {
+    pub count: u64,
+    pub per_second: f64,
+    /// Share of the measured wall time spent in this work.
+    pub busy_percent: f64,
+    pub max_ms: f64,
+    /// Calls of at least 100 ms.
+    pub long: u64,
 }
 
 /// One window's tally since the warmup ended.
@@ -356,7 +463,7 @@ impl Summary {
         let p50 = percentile(intervals, 50.0);
         let missed_over = f64::from(p50) * MISSED_FACTOR;
         Self {
-            version: 2,
+            version: 3,
             elapsed_seconds: round(elapsed_seconds, 2),
             measured_seconds: round((elapsed_seconds - WARMUP.as_secs_f64()).max(0.0), 2),
             frames,
@@ -370,6 +477,8 @@ impl Summary {
                 .filter(|&&micros| f64::from(micros) > missed_over)
                 .count(),
             windows: Vec::new(),
+            updates: WorkSummary::default(),
+            views: WorkSummary::default(),
         }
     }
 }
@@ -511,6 +620,28 @@ mod tests {
         );
         assert_eq!(summary.input_to_redraw_max_ms, 1_800.0);
         assert_eq!(summary.input_to_redraw_p50_ms, 20.0);
+    }
+
+    #[test]
+    fn updates_and_views_are_tallied_with_their_long_calls() {
+        let probe = FrameProbe::new(PathBuf::from("unused"));
+        let start = probe.started + WARMUP;
+        probe.work(WorkKind::Update, probe.started, probe.started + LONG_WORK);
+        for step in 0..60u64 {
+            let at = start + Duration::from_millis(step * 16);
+            probe.work(WorkKind::Update, at, at + Duration::from_millis(4));
+        }
+        probe.work(WorkKind::View, start, start + Duration::from_millis(2_500));
+
+        let ring = probe.state.lock().unwrap();
+        let updates = ring.updates.summary(2.0);
+        assert_eq!(updates.count, 60, "warmup work is not counted");
+        assert_eq!(updates.per_second, 30.0);
+        assert_eq!(updates.busy_percent, 12.0);
+        assert_eq!(updates.max_ms, 4.0);
+        assert_eq!(updates.long, 0);
+        let views = ring.views.summary(2.0);
+        assert_eq!((views.count, views.long, views.max_ms), (1, 1, 2_500.0));
     }
 
     #[test]

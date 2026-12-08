@@ -118,13 +118,17 @@ pub fn latest_path_change(
         })
 }
 
+/// Records one feed keeps: what a single history query returns, so a long session of live
+/// appends shows the same depth as a fresh load.
+const FEED_LIMIT: usize = crate::features::reachability::client::EVENTS_LIMIT as usize;
+
 /// History for one query (a target or all of them, over a range) plus live appends since it
-/// was loaded. A new query drops the appends: they belong to the previous one.
+/// was loaded, newest first and capped at the query limit. A new query drops the appends: they
+/// belong to the previous one.
 #[derive(Debug, Clone, Default)]
 pub struct IncidentFeed {
     target: Option<String>,
-    history: Vec<ReachabilityEventRecord>,
-    appended: Vec<ReachabilityEventRecord>,
+    /// Keys of exactly the retained records.
     seen: HashSet<EventKey>,
     merged: Vec<ReachabilityEventRecord>,
 }
@@ -143,12 +147,14 @@ impl IncidentFeed {
     }
 
     pub fn set_history(&mut self, history: Vec<ReachabilityEventRecord>) {
-        self.seen.extend(history.iter().map(EventKey::of));
-        self.history = history;
-        self.remerge();
+        let mut merged = merge_event_records(&history, &self.merged);
+        merged.truncate(FEED_LIMIT);
+        self.seen = merged.iter().map(EventKey::of).collect();
+        self.merged = merged;
     }
 
-    /// Appends a live record when it belongs to the query and is new; returns whether it did.
+    /// Inserts a live record at its place by time when it belongs to the query, is new and is
+    /// not older than every retained record of a full feed; returns whether it did.
     pub fn append(&mut self, record: &ReachabilityEventRecord) -> bool {
         if self
             .target
@@ -157,21 +163,28 @@ impl IncidentFeed {
         {
             return false;
         }
-        if !self.seen.insert(EventKey::of(record)) {
+        let key = EventKey::of(record);
+        if self.seen.contains(&key) {
             return false;
         }
-        self.appended.push(record.clone());
-        self.remerge();
+        let ts = record.event.ts_unix_ms();
+        let at = self.merged.partition_point(|r| r.event.ts_unix_ms() >= ts);
+        if at >= FEED_LIMIT {
+            return false;
+        }
+        self.merged.insert(at, record.clone());
+        self.seen.insert(key);
+        if self.merged.len() > FEED_LIMIT {
+            if let Some(dropped) = self.merged.pop() {
+                self.seen.remove(&EventKey::of(&dropped));
+            }
+        }
         true
     }
 
     /// History and appends merged, newest first.
     pub fn records(&self) -> &[ReachabilityEventRecord] {
         &self.merged
-    }
-
-    fn remerge(&mut self) {
-        self.merged = merge_event_records(&self.history, &self.appended);
     }
 }
 
@@ -352,5 +365,71 @@ mod tests {
             "a new query drops the old appends"
         );
         assert!(feed.append(&record(endpoint_down(2000, "t2"))));
+    }
+
+    fn timestamps(feed: &IncidentFeed) -> Vec<i64> {
+        feed.records()
+            .iter()
+            .map(|r| r.event.ts_unix_ms())
+            .collect()
+    }
+
+    #[test]
+    fn a_feed_keeps_at_most_the_query_limit_newest_first() {
+        let mut feed = IncidentFeed::default();
+        feed.reset(Some("t1".into()));
+        feed.set_history(
+            (0..FEED_LIMIT as i64)
+                .map(|i| record(endpoint_down(i * 10, "t1")))
+                .collect(),
+        );
+        // Hours of live records for a flapping target, one every few seconds.
+        let live = 5_000_i64;
+        for i in 0..live {
+            assert!(feed.append(&record(endpoint_recovered(100_000 + i * 3_000, "t1"))));
+        }
+        assert_eq!(feed.records().len(), FEED_LIMIT);
+        assert_eq!(feed.seen.len(), FEED_LIMIT, "keys track what is retained");
+        let ts = timestamps(&feed);
+        assert_eq!(ts[0], 100_000 + (live - 1) * 3_000);
+        assert!(ts.windows(2).all(|pair| pair[0] > pair[1]), "newest first");
+
+        assert!(
+            !feed.append(&record(endpoint_down(5, "t1"))),
+            "older than everything a full feed keeps"
+        );
+        let newest = record(endpoint_recovered(100_000 + (live - 1) * 3_000, "t1"));
+        assert!(
+            !feed.append(&newest),
+            "a retained record is not added twice"
+        );
+        assert_eq!(feed.records().len(), FEED_LIMIT);
+    }
+
+    #[test]
+    fn a_live_append_lands_in_sorted_position() {
+        let mut feed = IncidentFeed::default();
+        feed.reset(None);
+        feed.set_history(vec![
+            record(endpoint_down(3000, "t1")),
+            record(endpoint_down(1000, "t2")),
+        ]);
+        assert!(feed.append(&record(endpoint_recovered(2000, "t1"))));
+        assert!(feed.append(&record(endpoint_recovered(4000, "t2"))));
+        assert!(feed.append(&record(endpoint_recovered(500, "t2"))));
+        assert_eq!(timestamps(&feed), [4000, 3000, 2000, 1000, 500]);
+    }
+
+    #[test]
+    fn history_arriving_after_live_records_merges_without_duplicates() {
+        let mut feed = IncidentFeed::default();
+        feed.reset(Some("t1".into()));
+        assert!(feed.append(&record(endpoint_recovered(3000, "t1"))));
+        feed.set_history(vec![
+            record(endpoint_recovered(3000, "t1")),
+            record(endpoint_down(1000, "t1")),
+        ]);
+        assert_eq!(timestamps(&feed), [3000, 1000]);
+        assert!(!feed.append(&record(endpoint_down(1000, "t1"))));
     }
 }
