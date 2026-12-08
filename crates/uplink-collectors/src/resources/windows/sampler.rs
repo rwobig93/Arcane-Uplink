@@ -2,7 +2,8 @@
 //! process/uptime; PDH plus DXGI (via [`super::gpu::GpuSource`]) cover the
 //! GPU, which sysinfo cannot see at all.
 //! CPU temperatures come from [`super::thermal_zone::ThermalZoneSource`]
-//! (ACPI thermal zones via PDH, no driver); `System::load_average` is a Unix concept and
+//! (ACPI thermal zones via PDH, no driver) and drive temperatures from
+//! [`super::drive_temp::DriveTemperatureSource`]; `System::load_average` is a Unix concept and
 //! is always `None` on Windows (see [`ResourceCapabilities::load_average_available`]).
 
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ use uplink_proto::resources::{
     TemperatureReading,
 };
 
+use super::drive_temp::DriveTemperatureSource;
 use super::gpu::{GpuSource, PdhGpuSource};
 use super::net_link::IpHelperLinkSource;
 use super::pdh::{
@@ -44,6 +46,7 @@ pub struct WindowsResourceSampler {
     cpu_freq: Option<Box<dyn CpuFrequencySource>>,
     disk_busy: Option<Box<dyn DiskBusySource>>,
     temps: Option<ThermalZoneSource>,
+    drive_temps: Option<DriveTemperatureSource>,
     /// Link speed + primary interface, re-read on a slow cadence.
     links: LinkRefresher,
     /// `%SystemDrive%` as a [`logical_disk_instance`] key, resolved once.
@@ -80,6 +83,7 @@ impl WindowsResourceSampler {
         // Same reasoning: a missing thermal-zone counter set only costs the
         // CPU temperature series.
         let temps = ThermalZoneSource::open().ok();
+        let drive_temps = DriveTemperatureSource::open().ok();
         Ok(Self {
             system: System::new_with_specifics(refresh),
             disks: Disks::new(),
@@ -90,6 +94,7 @@ impl WindowsResourceSampler {
             cpu_freq,
             disk_busy,
             temps,
+            drive_temps,
             links: LinkRefresher::new(Box::new(IpHelperLinkSource::new())),
             system_drive: system_drive(),
             physical_cores: System::physical_core_count().and_then(|n| u32::try_from(n).ok()),
@@ -321,11 +326,14 @@ impl ResourceSampler for WindowsResourceSampler {
         };
 
         // Empty when the firmware exposes no usable thermal zone; never an error.
-        let temperatures = self
+        let mut temperatures = self
             .temps
             .as_mut()
             .map(ThermalZoneSource::sample)
             .unwrap_or_default();
+        if let Some(drives) = self.drive_temps.as_mut() {
+            temperatures.extend(drives.sample());
+        }
         let mut capabilities = self.capabilities();
         apply_temperature_readings(&mut capabilities, &temperatures);
 
@@ -488,6 +496,7 @@ mod tests {
             cpu_freq,
             disk_busy,
             temps: None,
+            drive_temps: None,
             links: LinkRefresher::new(Box::new(FakeLinkSource(LinkTable::default()))),
             system_drive: system_drive(),
             physical_cores: None,

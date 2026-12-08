@@ -229,6 +229,7 @@ remains **NOT MEASURED**.
   (`network/windows/select.rs:53`). So the network collector was running in
   connection-table mode without byte counts. An elevated run will measure more work.
 - CPU-temperature sampling was inactive (logged at startup).
+- Drive-temperature polling (storage IOCTL, SSD and NVMe only, one query per drive every 30 s) is not included in these numbers; its sampler CPU cost is NOT MEASURED.
 - **The load scenario is not the 1 Gbps budget.** It generates 40 long-lived processes
   plus a loopback TCP transfer. It does not sustain or measure 1 Gbps of attributed
   traffic.
