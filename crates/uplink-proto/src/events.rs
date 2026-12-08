@@ -183,6 +183,8 @@ impl EventListQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EventKind {
     NetworkFirstSeen,
+    /// First connection of an app that is a service.
+    NetworkServiceFirstSeen,
     /// One app's combined throughput rose above [`ThroughputWatch`].
     NetworkThroughput,
     InstallAdded,
@@ -243,6 +245,7 @@ impl EventKind {
     pub fn known() -> Vec<EventKind> {
         let mut kinds = vec![
             EventKind::NetworkFirstSeen,
+            EventKind::NetworkServiceFirstSeen,
             EventKind::NetworkThroughput,
             EventKind::InstallAdded,
             EventKind::InstallUpdated,
@@ -263,6 +266,7 @@ impl EventKind {
     pub fn id(&self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
             EventKind::NetworkFirstSeen => "network_first_seen",
+            EventKind::NetworkServiceFirstSeen => "network_service_first_seen",
             EventKind::NetworkThroughput => "network_throughput",
             EventKind::InstallAdded => "install_added",
             EventKind::InstallUpdated => "install_updated",
@@ -286,6 +290,7 @@ impl EventKind {
     pub fn from_id(id: &str) -> Self {
         match id {
             "network_first_seen" => EventKind::NetworkFirstSeen,
+            "network_service_first_seen" => EventKind::NetworkServiceFirstSeen,
             "network_throughput" => EventKind::NetworkThroughput,
             "install_added" => EventKind::InstallAdded,
             "install_updated" => EventKind::InstallUpdated,
@@ -511,6 +516,7 @@ impl KindSetting {
                 Criticality::Log
             }
             EventKind::NetworkFirstSeen
+            | EventKind::NetworkServiceFirstSeen
             | EventKind::NetworkThroughput
             | EventKind::InstallAdded
             | EventKind::InstallUpdated
@@ -549,11 +555,18 @@ impl KindSetting {
 }
 
 /// [`EventSettings::schema_version`] written by this build.
-pub const EVENT_SETTINGS_SCHEMA: u32 = 2;
+pub const EVENT_SETTINGS_SCHEMA: u32 = 3;
 
 /// Schema assumed when `schema_version` is missing: settings saved before
 /// the marker existed used the three-level `Log`/`Event`/`Alert` scale.
 const THREE_LEVEL_SCHEMA: u32 = 1;
+
+/// First schema on the four-level `Log`/`Event`/`Notify`/`Alert` scale.
+const FOUR_LEVEL_SCHEMA: u32 = 2;
+
+/// First schema with a separate network service kind, which starts as a copy
+/// of the saved network app setting.
+const SERVICE_SPLIT_SCHEMA: u32 = 3;
 
 /// Machine-wide event log settings.
 ///
@@ -605,16 +618,24 @@ impl From<StoredEventSettings> for EventSettings {
         let version = stored.schema_version.unwrap_or(THREE_LEVEL_SCHEMA);
         let kinds = match stored.kinds {
             None => Self::default_kinds(),
-            Some(kinds) if version < EVENT_SETTINGS_SCHEMA => kinds
-                .into_iter()
-                .filter(|(kind, _)| !is_removed_kind(kind))
-                .map(|(kind, saved)| {
-                    let setting = KindSetting::from_three_level(&kind, saved);
-                    (kind, setting)
-                })
-                .collect(),
             Some(mut kinds) => {
                 kinds.retain(|kind, _| !is_removed_kind(kind));
+                if version < FOUR_LEVEL_SCHEMA {
+                    kinds = kinds
+                        .into_iter()
+                        .map(|(kind, saved)| {
+                            let setting = KindSetting::from_three_level(&kind, saved);
+                            (kind, setting)
+                        })
+                        .collect();
+                }
+                if version < SERVICE_SPLIT_SCHEMA {
+                    if let Some(app_setting) = kinds.get(&EventKind::NetworkFirstSeen).copied() {
+                        kinds
+                            .entry(EventKind::NetworkServiceFirstSeen)
+                            .or_insert(app_setting);
+                    }
+                }
                 kinds
             }
         };
@@ -1091,6 +1112,10 @@ mod tests {
     fn kind_ids_are_stable() {
         let expected = [
             (EventKind::NetworkFirstSeen, "network_first_seen"),
+            (
+                EventKind::NetworkServiceFirstSeen,
+                "network_service_first_seen",
+            ),
             (EventKind::NetworkThroughput, "network_throughput"),
             (EventKind::InstallAdded, "install_added"),
             (EventKind::InstallUpdated, "install_updated"),
@@ -1145,7 +1170,7 @@ mod tests {
         assert_eq!(settings.schema_version, EVENT_SETTINGS_SCHEMA);
         assert_eq!(settings.kinds.len(), EventKind::known().len());
         assert!(!EventKind::known().iter().any(|k| k.id() == "alert_fired"));
-        assert_eq!(EVENT_SETTINGS_SCHEMA, 2);
+        assert_eq!(EVENT_SETTINGS_SCHEMA, 3);
         for kind in EventKind::known() {
             let expected = if matches!(
                 kind,
@@ -1242,6 +1267,56 @@ mod tests {
         assert_eq!(
             settings.effective(&EventKind::DeviceAdded),
             KindSetting::new(true, Criticality::Notify)
+        );
+    }
+
+    #[test]
+    fn schema_two_settings_copy_the_app_setting_to_the_service_kind() {
+        let json = r#"{"schema_version":2,"kinds":{"network_first_seen":{"enabled":false,"criticality":"Alert"}}}"#;
+        let settings: EventSettings = serde_json::from_str(json).expect("decode");
+        assert_eq!(settings.schema_version, 3);
+        let expected = KindSetting::new(false, Criticality::Alert);
+        assert_eq!(
+            settings.kinds.get(&EventKind::NetworkFirstSeen),
+            Some(&expected)
+        );
+        assert_eq!(
+            settings.kinds.get(&EventKind::NetworkServiceFirstSeen),
+            Some(&expected)
+        );
+        assert_eq!(settings.kinds.len(), 2);
+    }
+
+    #[test]
+    fn schema_one_settings_upgrade_through_both_steps() {
+        let json = r#"{"kinds":{"network_first_seen":{"enabled":false,"criticality":"Event"}}}"#;
+        let settings: EventSettings = serde_json::from_str(json).expect("decode");
+        assert_eq!(settings.schema_version, 3);
+        let expected = KindSetting::new(false, Criticality::Notify);
+        assert_eq!(
+            settings.kinds.get(&EventKind::NetworkFirstSeen),
+            Some(&expected)
+        );
+        assert_eq!(
+            settings.kinds.get(&EventKind::NetworkServiceFirstSeen),
+            Some(&expected)
+        );
+    }
+
+    #[test]
+    fn schema_three_settings_keep_their_own_service_entry() {
+        let json = r#"{"schema_version":3,"kinds":{"network_first_seen":{"enabled":false,"criticality":"Alert"},"network_service_first_seen":{"enabled":true,"criticality":"Log"}}}"#;
+        let settings: EventSettings = serde_json::from_str(json).expect("decode");
+        assert_eq!(
+            settings.kinds.get(&EventKind::NetworkServiceFirstSeen),
+            Some(&KindSetting::new(true, Criticality::Log))
+        );
+        let only_app = r#"{"schema_version":3,"kinds":{"network_first_seen":{"enabled":false,"criticality":"Alert"}}}"#;
+        let settings: EventSettings = serde_json::from_str(only_app).expect("decode");
+        assert_eq!(settings.kinds.len(), 1);
+        assert_eq!(
+            settings.effective(&EventKind::NetworkServiceFirstSeen),
+            KindSetting::default_for(&EventKind::NetworkServiceFirstSeen)
         );
     }
 
@@ -1411,7 +1486,7 @@ mod tests {
         );
         assert_round_trip(&settings);
         let json = serde_json::to_string(&settings).expect("json encode");
-        assert!(json.contains("\"schema_version\":2"));
+        assert!(json.contains("\"schema_version\":3"));
         let back: EventSettings = serde_json::from_str(&json).expect("json decode");
         assert_eq!(back, settings);
     }

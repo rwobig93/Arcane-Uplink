@@ -23,11 +23,13 @@ An event type set to Alert adds an extra alert. Your own alert rules keep workin
 
 Updating from a version with three levels keeps what you chose: types that showed a desktop notification are set to Notify.
 
+New service on the network starts with the same on or off choice and criticality you saved for New app on the network. Events recorded before the split stay as New app on the network; only new events are sorted into apps and services. A Windows program that hosts services, or a Linux program running in a systemd service, counts as a service
+
 ## Event types
 
 | Group | Event types |
 |---|---|
-| Network | New app on the network, High network throughput |
+| Network | New app on the network, New service on the network, High network throughput |
 | Installs | Program installed, Program updated, Program removed, Install failed |
 | Updates | Arcane Uplink update available, Arcane Uplink updated |
 | Devices and hardware | Device connected, Device disconnected, Hardware changed (per hardware type: GPU, disk, network adapter, monitor, memory) |

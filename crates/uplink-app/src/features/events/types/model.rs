@@ -85,7 +85,9 @@ impl TypeGroup {
 
     pub fn of(kind: &EventKind) -> Option<TypeGroup> {
         Some(match kind {
-            EventKind::NetworkFirstSeen | EventKind::NetworkThroughput => TypeGroup::Network,
+            EventKind::NetworkFirstSeen
+            | EventKind::NetworkServiceFirstSeen
+            | EventKind::NetworkThroughput => TypeGroup::Network,
             EventKind::InstallAdded
             | EventKind::InstallUpdated
             | EventKind::InstallRemoved
@@ -112,7 +114,8 @@ pub fn kind_has_options(kind: &EventKind) -> bool {
 /// One-line explanation shown under a row's label.
 pub fn kind_description(kind: &EventKind) -> &'static str {
     match kind {
-        EventKind::NetworkFirstSeen => "An app makes its first network connection",
+        EventKind::NetworkFirstSeen => "An app (not a service) makes its first network connection",
+        EventKind::NetworkServiceFirstSeen => "A service makes its first network connection",
         EventKind::NetworkThroughput => "An app's network speed is above a threshold",
         EventKind::InstallAdded => "A new program or package appears",
         EventKind::InstallUpdated => "An installed program changes version",

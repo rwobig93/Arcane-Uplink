@@ -19,7 +19,7 @@ pub const HISTORY_LIMIT: u32 = MAX_EVENTS_LIMIT;
 pub const LIST_LIMIT: usize = 400;
 pub const DEFAULT_PRESET: TimeRangePreset = TimeRangePreset::ThirtyDays;
 
-const TITLE_PREFIX: &str = "New network app: ";
+const TITLE_PREFIXES: [&str; 2] = ["New network app: ", "New network service: "];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewApp {
@@ -48,9 +48,9 @@ impl NewApp {
                 _ => None,
             })
             .unwrap_or_else(|| format!("event:{}", record.id));
-        let app = record
-            .title
-            .strip_prefix(TITLE_PREFIX)
+        let app = TITLE_PREFIXES
+            .iter()
+            .find_map(|prefix| record.title.strip_prefix(prefix))
             .unwrap_or(&record.title)
             .to_owned();
         let remote = match (value(field::REMOTE_IP), value(field::REMOTE_PORT)) {
@@ -373,6 +373,14 @@ mod tests {
         assert_eq!(app.remote, "example.test:443");
         assert_eq!(app.transport, "udp");
         assert_eq!(app.ts_unix_ms, 5);
+    }
+
+    #[test]
+    fn strips_the_service_title_prefix() {
+        let mut service = record(1, 5, &[]);
+        service.kind = EventKind::NetworkServiceFirstSeen;
+        service.title = "New network service: Dnscache".into();
+        assert_eq!(NewApp::from_record(&service).app, "Dnscache");
     }
 
     #[test]

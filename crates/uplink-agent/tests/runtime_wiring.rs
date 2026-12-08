@@ -914,6 +914,10 @@ fn network_sink_factories(
 }
 
 fn first_seen_connection() -> alerts::AlertInput {
+    first_seen_connection_hosting(Vec::new())
+}
+
+fn first_seen_connection_hosting(services: Vec<String>) -> alerts::AlertInput {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -924,7 +928,7 @@ fn first_seen_connection() -> alerts::AlertInput {
             display_name: "Curl".into(),
             exe_path: None,
             pid: None,
-            services: Vec::new(),
+            services,
             systemd_unit: None,
         },
         remote: network::RemoteEndpoint {
@@ -978,4 +982,43 @@ async fn a_first_seen_network_app_is_stored_as_one_event_and_counted_unread() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].kind, EventKind::NetworkFirstSeen);
     assert_eq!(events[0].title, "New network app: Curl");
+}
+
+/// A service's first connection is stored under its own kind and title.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_seen_network_service_is_stored_under_the_service_kind() {
+    use uplink_proto::events::{self as ev, EventKind};
+
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let agent = TestAgent::start_in(
+        "runtime-events-network-service",
+        tempfile::tempdir().unwrap(),
+        network_sink_factories(slot.clone()),
+    )
+    .await;
+    let mut unread = agent.conn.subscribe(&ev::Topic::UnreadCount).await.unwrap();
+    let first = unread.next().await.expect("stream open").expect("decodes");
+    assert_eq!(first, ev::Event::UnreadCount(0));
+
+    let sink = slot.lock().unwrap().clone().expect("network factory ran");
+    assert!(sink.emit(first_seen_connection_hosting(vec!["Dnscache".into()])));
+    let next = tokio::time::timeout(TIMEOUT, unread.next())
+        .await
+        .expect("the unread count is published")
+        .expect("stream open")
+        .expect("decodes");
+    assert_eq!(next, ev::Event::UnreadCount(1));
+
+    let query = ev::EventListQuery::new(TimeRange::new(0, i64::MAX), 10);
+    let ev::Response::Events(events) = agent
+        .conn
+        .request(&ev::Command::Read(ev::ReadCommand::List(query)))
+        .await
+        .unwrap()
+    else {
+        panic!("expected events");
+    };
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].kind, EventKind::NetworkServiceFirstSeen);
+    assert_eq!(events[0].title, "New network service: Curl");
 }

@@ -35,16 +35,19 @@ pub fn stream_source(data: &Value) -> RouteMode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FirstSeenHistory {
     pub records: Vec<EventRecord>,
-    /// `false` when the event kind is switched off in the event settings.
+    /// `false` when both event kinds are switched off in the event settings.
     pub recorded: bool,
     /// The range the events were requested for.
     pub range: TimeRange,
 }
 
-/// Events of the first-seen kind inside `range`, newest first.
+/// Events of the first-seen kinds inside `range`, newest first.
 fn first_seen_query(range: TimeRange, limit: u32) -> EventListQuery {
     let mut query = EventListQuery::new(range, limit);
-    query.kinds = vec![EventKind::NetworkFirstSeen];
+    query.kinds = vec![
+        EventKind::NetworkFirstSeen,
+        EventKind::NetworkServiceFirstSeen,
+    ];
     query
 }
 
@@ -108,6 +111,9 @@ impl NetworkClient {
         {
             Ok(EventsResponse::Settings(settings)) => {
                 settings.effective(&EventKind::NetworkFirstSeen).enabled
+                    || settings
+                        .effective(&EventKind::NetworkServiceFirstSeen)
+                        .enabled
             }
             _ => true,
         };
@@ -211,7 +217,13 @@ mod tests {
         let query = first_seen_query(range, 5_000);
         assert_eq!(query.range, range);
         assert_eq!(query.limit, 5_000);
-        assert_eq!(query.kinds, vec![EventKind::NetworkFirstSeen]);
+        assert_eq!(
+            query.kinds,
+            vec![
+                EventKind::NetworkFirstSeen,
+                EventKind::NetworkServiceFirstSeen
+            ]
+        );
     }
 
     #[test]

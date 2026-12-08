@@ -260,12 +260,17 @@ fn from_network(event: &ActivityEvent) -> Option<EventDraft> {
         Some(host) => format!("{host}:{}", remote.port),
         None => format!("{}:{}", remote.ip, remote.port),
     };
+    let (kind, noun) = if app.is_service() {
+        (EventKind::NetworkServiceFirstSeen, "service")
+    } else {
+        (EventKind::NetworkFirstSeen, "app")
+    };
     let mut draft = EventDraft::new(
-        EventKind::NetworkFirstSeen,
+        kind,
         *ts_unix_ms,
-        format!("New network app: {}", app.display_name),
+        format!("New network {noun}: {}", app.display_name),
         format!(
-            "{} made its first {} connection, to {target}",
+            "{} ({noun}) made its first {} connection, to {target}",
             app.display_name,
             transport.label()
         ),
@@ -721,6 +726,7 @@ mod tests {
         assert_eq!(draft.kind, EventKind::NetworkFirstSeen);
         assert_eq!(draft.ts_unix_ms, 42);
         assert_eq!(draft.title, "New network app: Curl");
+        assert!(draft.summary.contains("Curl (app)"));
         assert!(draft.summary.contains("example.test:443"));
         assert_eq!(draft.dedup_key.as_deref(), Some("net:app-1"));
         assert_eq!(
@@ -729,6 +735,53 @@ mod tests {
                 app_identity_id: "app-1".into()
             })
         );
+    }
+
+    fn new_connection_draft(app: AppRef) -> EventDraft {
+        from_alert_input(&AlertInput::Network(ActivityEvent::NewAppConnection {
+            app,
+            remote: remote(),
+            transport: Transport::Tcp,
+            ts_unix_ms: 42,
+        }))
+        .expect("draft")
+    }
+
+    #[test]
+    fn a_service_app_is_a_network_service_first_seen_event() {
+        let windows = AppRef {
+            services: vec!["Dnscache".into()],
+            ..app()
+        };
+        let linux = AppRef {
+            systemd_unit: Some("sshd.service".into()),
+            ..app()
+        };
+        for service in [windows, linux] {
+            let draft = new_connection_draft(service);
+            assert_eq!(draft.kind, EventKind::NetworkServiceFirstSeen);
+            assert_eq!(draft.title, "New network service: Curl");
+            assert!(draft.summary.contains("Curl (service)"));
+            assert_eq!(draft.dedup_key.as_deref(), Some("net:app-1"));
+        }
+    }
+
+    #[test]
+    fn a_scope_unit_or_plain_app_stays_a_network_app_event() {
+        let scope = AppRef {
+            systemd_unit: Some("app-firefox.scope".into()),
+            ..app()
+        };
+        let kernel_thread = AppRef {
+            exe_path: None,
+            pid: Some(2),
+            ..app()
+        };
+        for plain in [app(), scope, kernel_thread] {
+            let draft = new_connection_draft(plain);
+            assert_eq!(draft.kind, EventKind::NetworkFirstSeen);
+            assert_eq!(draft.title, "New network app: Curl");
+        }
     }
 
     fn crossing(source: ThresholdSource, above: bool) -> AlertInput {

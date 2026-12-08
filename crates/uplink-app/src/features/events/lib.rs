@@ -48,7 +48,9 @@ impl KindGroup {
     /// The group a kind belongs to; kinds from a newer agent have none.
     pub fn of(kind: &EventKind) -> Option<KindGroup> {
         Some(match kind {
-            EventKind::NetworkFirstSeen | EventKind::NetworkThroughput => KindGroup::Network,
+            EventKind::NetworkFirstSeen
+            | EventKind::NetworkServiceFirstSeen
+            | EventKind::NetworkThroughput => KindGroup::Network,
             EventKind::InstallAdded
             | EventKind::InstallUpdated
             | EventKind::InstallRemoved
@@ -74,7 +76,9 @@ impl KindGroup {
 /// Icon shown beside an event of this kind.
 pub fn kind_icon(kind: &EventKind) -> Icon {
     match kind {
-        EventKind::NetworkFirstSeen | EventKind::NetworkThroughput => Icon::Network,
+        EventKind::NetworkFirstSeen
+        | EventKind::NetworkServiceFirstSeen
+        | EventKind::NetworkThroughput => Icon::Network,
         EventKind::InstallAdded
         | EventKind::InstallUpdated
         | EventKind::InstallRemoved

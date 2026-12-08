@@ -190,6 +190,18 @@ pub struct AppRef {
     pub systemd_unit: Option<String>,
 }
 
+impl AppRef {
+    /// Whether the app is a service: it hosts Windows services, or runs in a
+    /// systemd `.service` unit (a `.scope` unit is not a service).
+    pub fn is_service(&self) -> bool {
+        !self.services.is_empty()
+            || self
+                .systemd_unit
+                .as_deref()
+                .is_some_and(|unit| unit.ends_with(".service"))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostSource {
     /// Observed DNS answer (ETW DNS-Client / resolved varlink / port 53).
