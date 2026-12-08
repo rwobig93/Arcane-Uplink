@@ -6,6 +6,7 @@ pub mod elevation;
 pub mod frame_probe;
 pub mod icon;
 pub mod notifications;
+pub mod relaunch;
 pub mod renderer;
 pub mod reveal;
 pub mod single_instance;

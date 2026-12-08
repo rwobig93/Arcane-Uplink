@@ -6,9 +6,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use iced::widget::stack;
+use iced::widget::{container, stack};
 use iced::window::{self, Direction};
-use iced::{event, Element, Subscription, Task};
+use iced::{event, Background, Border, Element, Subscription, Task, Theme};
 
 use super::ctx::{AppCtx, ViewCtx};
 use super::Message;
@@ -16,6 +16,10 @@ use crate::config::{TitleBar as TitleBarMode, UiConfig};
 use crate::kit::resize_edges::ResizeEdges;
 use crate::kit::title_bar::{TitleBar, TitleBarActions};
 use crate::platform::window_shape::{CornerShape, WindowShape};
+use crate::theme::color::with_alpha;
+
+#[path = "rounded_surface.rs"]
+pub mod rounded_surface;
 
 const TITLE: &str = "Arcane Uplink";
 
@@ -64,6 +68,24 @@ impl DecorationTracker {
 pub struct ChromeState {
     decorations: DecorationTracker,
     shape: Option<CornerShape>,
+    restart: Option<String>,
+}
+
+impl ChromeState {
+    /// Asks the shell to offer a restart because `reason` (the setting's name) only applies to
+    /// a newly created window; the latest request wins.
+    pub fn request_restart(&mut self, reason: impl Into<String>) {
+        self.restart = Some(reason.into());
+    }
+
+    pub fn take_restart_request(&mut self) -> Option<String> {
+        self.restart.take()
+    }
+}
+
+/// Whether the main window is maximised, as last reported to the chrome.
+pub fn is_maximized() -> bool {
+    MAXIMIZED.load(Ordering::Relaxed)
 }
 
 fn wants_native(config: &UiConfig) -> bool {
@@ -87,8 +109,14 @@ pub fn configure_main_window(settings: &mut window::Settings, config: &UiConfig)
     settings.resizable = true;
 }
 
-/// Wraps the whole main window content, e.g. with a themed title bar.
-pub fn wrap_main_view<'a>(content: Element<'a, Message>, ctx: &ViewCtx) -> Element<'a, Message> {
+/// Wraps the whole main window content, e.g. with a themed title bar. A `radius` above zero
+/// paints the window background as a rounded rectangle on a transparent window; zero leaves the
+/// background to the window's clear colour.
+pub fn wrap_main_view<'a>(
+    content: Element<'a, Message>,
+    ctx: &ViewCtx,
+    radius: f32,
+) -> Element<'a, Message> {
     if wants_native(ctx.config) {
         return content;
     }
@@ -108,10 +136,25 @@ pub fn wrap_main_view<'a>(content: Element<'a, Message>, ctx: &ViewCtx) -> Eleme
     .view();
     let framed = iced::widget::column![bar, content];
     let edges = ResizeEdges::new(|d| Message::Chrome(ChromeMessage::Resize(d)))
-        .corner_radius(CornerShape::for_config(ctx.config).radius())
+        .corner_radius(radius.max(CornerShape::for_config(ctx.config).radius()))
         .enabled(!maximized)
         .view();
-    stack![framed, edges].into()
+    let window = stack![framed, edges];
+    if radius <= 0.0 {
+        return window.into();
+    }
+    let p = ctx.palette;
+    container(window)
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(p.base)),
+            border: Border {
+                color: with_alpha(p.border, p.border.a * 0.55),
+                width: 1.0,
+                radius: radius.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
 }
 
 /// Runs after every configuration change that was applied to the shell.
@@ -131,10 +174,21 @@ pub fn on_config_changed(ctx: &mut AppCtx, main: window::Id, config: &UiConfig) 
     frame.chain(reshape(main, config))
 }
 
-/// Fits the corner shape once the main window exists.
-pub fn on_main_opened(ctx: &mut AppCtx, main: window::Id) -> Task<Message> {
+/// Fits the corner shape once the main window exists. With `track_maximized` (a painted rounded
+/// window, which must turn square when maximised) the maximised state is read now, since the
+/// window may open maximised.
+pub fn on_main_opened(ctx: &mut AppCtx, main: window::Id, track_maximized: bool) -> Task<Message> {
     ctx.chrome.shape = Some(CornerShape::for_config(&ctx.ui));
-    reshape(main, &ctx.ui)
+    let shape = reshape(main, &ctx.ui);
+    if track_maximized {
+        shape.chain(read_maximized(main))
+    } else {
+        shape
+    }
+}
+
+fn read_maximized(main: window::Id) -> Task<Message> {
+    window::is_maximized(main).map(|m| Message::Chrome(ChromeMessage::Maximized(m)))
 }
 
 /// Window geometry events that can change the main window's corner shape.
@@ -159,20 +213,31 @@ fn reshape(main: window::Id, config: &UiConfig) -> Task<Message> {
     .discard()
 }
 
-/// Applies a window action from the themed chrome to the main window.
-pub fn update(message: ChromeMessage, main: window::Id, config: &UiConfig) -> Task<Message> {
+/// Applies a window action from the themed chrome to the main window. With `track_maximized`,
+/// resizes also re-read the maximised state, so maximising through the window manager squares a
+/// painted rounded window too.
+pub fn update(
+    message: ChromeMessage,
+    main: window::Id,
+    config: &UiConfig,
+    track_maximized: bool,
+) -> Task<Message> {
     match message {
         ChromeMessage::Drag => window::drag(main),
         ChromeMessage::Resize(direction) => window::drag_resize(main, direction),
         ChromeMessage::Minimize => window::minimize(main, true),
-        ChromeMessage::ToggleMaximize => window::toggle_maximize(main).chain(
-            window::is_maximized(main).map(|m| Message::Chrome(ChromeMessage::Maximized(m))),
-        ),
+        ChromeMessage::ToggleMaximize => window::toggle_maximize(main).chain(read_maximized(main)),
         ChromeMessage::SystemMenu => window::show_system_menu(main),
         ChromeMessage::Close => Task::done(Message::CloseRequested(main)),
         ChromeMessage::Maximized(state) => {
-            MAXIMIZED.store(state, Ordering::Relaxed);
+            let changed = MAXIMIZED.swap(state, Ordering::Relaxed) != state;
+            if track_maximized && !changed {
+                return Task::none();
+            }
             reshape(main, config)
+        }
+        ChromeMessage::Geometry(id) if id == main && track_maximized => {
+            reshape(main, config).chain(read_maximized(main))
         }
         ChromeMessage::Geometry(id) if id == main => reshape(main, config),
         ChromeMessage::Geometry(_) => Task::none(),
@@ -198,6 +263,19 @@ mod tests {
         assert!(!tracker.sync(true, true));
         let mut tracker = DecorationTracker::default();
         assert!(tracker.sync(false, true));
+    }
+
+    #[test]
+    fn the_latest_restart_request_wins_and_is_taken_once() {
+        let mut state = ChromeState::default();
+        assert_eq!(state.take_restart_request(), None);
+        state.request_restart("Graphics mode");
+        state.request_restart("Rounded window corners");
+        assert_eq!(
+            state.take_restart_request().as_deref(),
+            Some("Rounded window corners")
+        );
+        assert_eq!(state.take_restart_request(), None);
     }
 
     #[test]

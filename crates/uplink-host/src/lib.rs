@@ -1,6 +1,7 @@
 //! Desktop host logic shared by the UI shell, independent of any GUI framework.
 //! Everything the host pushes toward the UI goes through [`events::HostEvents`].
 
+pub mod compositor;
 pub mod events;
 pub mod geolocation;
 pub mod hostlog;

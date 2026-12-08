@@ -422,6 +422,16 @@ impl GlassState {
             .surface_palette_with_control(palette, self.tint_alpha, control_alpha)
     }
 
+    /// As [`GlassState::palette`] but never see-through: real glass falls back to frosted, for a
+    /// transparent window that has lost its compositor.
+    pub fn opaque_palette(&self, palette: Palette, control_alpha: f32) -> Palette {
+        let mode = match self.mode() {
+            GlassMode::Real(_) => GlassMode::Frosted,
+            mode => mode,
+        };
+        mode.surface_palette_with_control(palette, self.tint_alpha, control_alpha)
+    }
+
     /// True when the active theme wants glass but the window was created opaque for a theme
     /// without it; real glass then needs a restart.
     pub fn needs_restart(&self) -> bool {
@@ -805,6 +815,30 @@ mod tests {
         assert_eq!(failed.record(&GlassEvent::Applied(Err("x".into()))), None);
         assert_eq!(failed.mode(), GlassMode::Frosted);
         assert_eq!(failed.retarget(&glass_spec()), None, "never retried");
+    }
+
+    #[test]
+    fn the_opaque_palette_paints_real_glass_frosted() {
+        let mut state = launched(true);
+        state.after_open(SurfaceAlpha::Composited);
+        state.record(&GlassEvent::Applied(Ok(GlassMaterial::Mica)));
+        assert_eq!(state.mode(), GlassMode::Real(GlassMaterial::Mica));
+        let p = glass_spec().palette;
+        let real = state.palette(p, CONTROL_SURFACE_ALPHA);
+        assert!(real.base.a < 1.0);
+        let opaque = state.opaque_palette(p, CONTROL_SURFACE_ALPHA);
+        assert_eq!(
+            opaque,
+            GlassMode::Frosted.surface_palette(p, glass_spec().glass.tint_alpha)
+        );
+        assert_eq!(opaque.base.a, 1.0);
+        assert_eq!(opaque.panel.a, 1.0);
+
+        let frosted = launched(false);
+        assert_eq!(
+            frosted.opaque_palette(p, CONTROL_SURFACE_ALPHA),
+            frosted.palette(p, CONTROL_SURFACE_ALPHA)
+        );
     }
 
     #[test]

@@ -151,6 +151,13 @@ Shutdowns before this change cannot be checked. Things to know about these recor
 - In **Settings > Appearance**, set "Background effects" to Low or Off and "Animations" to Off
 - In **Settings > Appearance**, set "Graphics mode" to Software or GPU and restart. Software works on any computer but is slower. The About page shows which mode is in use
 
+## The window has black corners on Linux
+
+Rounded window corners are see-through, and only a running desktop compositor can show that. The app turns the window square within a second of compositing being turned off. If black corners stay:
+
+- Turn compositing back on in your desktop settings, or restart the app
+- To keep the window square, turn off **Rounded window corners** in **Settings > Appearance**
+
 ## Reset your preferences
 
 Use **Settings > OS > Reset preferences**. It resets your theme, window and display options, home location and tray choice, and saves a backup of your previous preferences next to them first. Alerts, history and service settings are not changed.

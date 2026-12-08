@@ -5,8 +5,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use iced::futures::stream::{self, Stream};
 use iced::widget::{column, container, row, space, stack};
-use iced::{event, keyboard, theme, window, Element, Length, Size, Subscription, Task, Theme};
+use iced::{
+    event, keyboard, theme, window, Element, Length, Padding, Size, Subscription, Task, Theme,
+};
+use uplink_host::compositor::{Compositing, CompositorWatch};
 use uplink_host::events::HostEvent;
 use uplink_host::hostlog::HostLog;
 use uplink_host::ipc::HostHandle;
@@ -14,6 +18,7 @@ use uplink_host::update_exit::UpdateExit;
 
 use super::bridge::{HostBridge, ReceiverSlot};
 use super::chrome;
+use super::chrome::rounded_surface::{self, RoundedSurface, Transition};
 use super::ctx::{AppCtx, ViewCtx};
 use super::degraded::{self, GuidanceBlocks, GuidanceMessage, Platform};
 use super::features::Features;
@@ -27,13 +32,16 @@ use crate::config::{
 };
 use crate::effects::{EffectsHost, EffectsInputs, EffectsMessage};
 use crate::features::{FeatureMessage, Route};
+use crate::kit::restart_prompt::RestartPrompt;
 use crate::kit::toast::{ToastActionKind, ToastMessage, ToastOptions};
 use crate::motion::frames;
 use crate::platform::elevation::{AdminAccess, ElevatedChild, Elevation, ElevationError};
 use crate::platform::frame_probe::{self, WorkKind};
+use crate::platform::relaunch::{self, RelaunchedChild};
 use crate::platform::{display_server, icon, notifications, renderer, single_instance, tray};
 use crate::theme::fonts;
 use crate::theme::glass::{GlassEvent, GlassPlatform, GlassState, SurfaceAlphaProbe};
+use crate::theme::Palette;
 use crate::widgets;
 
 const MAIN_SIZE: Size = Size::new(1280.0, 800.0);
@@ -90,21 +98,39 @@ pub enum Message {
     GuidanceBlock(GuidanceMessage),
     /// Relaunch elevated on the current route and hand this instance over to it.
     Elevate,
-    /// The single-instance handover to the elevated relaunch finished.
+    /// The single-instance handover to a relaunched instance finished.
     Handover(single_instance::Handover),
+    /// "Restart now" in the restart prompt.
+    RestartNow,
+    /// "Later" in the restart prompt, or the prompt was dismissed.
+    RestartLater,
+    /// The X11 compositor started or stopped.
+    CompositingChanged(Compositing),
 }
 
 /// Starts this executable elevated with the given arguments.
 type Relaunch = fn(&[String]) -> Result<ElevatedChild, ElevationError>;
 
-/// Progress of a relaunch as administrator.
+/// Starts this executable again, unelevated, with the given arguments.
+type Restart = fn(&[String]) -> std::io::Result<RelaunchedChild>;
+
+/// Why this instance is handing over to a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelaunchKind {
+    /// Relaunch as administrator.
+    Elevate,
+    /// Restart to apply a setting that needs a new window.
+    Restart,
+}
+
+/// Progress of a relaunch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Elevating {
+enum Relaunching {
     #[default]
     Idle,
-    /// The elevated instance runs; waiting for it to own the single-instance socket.
-    HandingOver,
-    /// The elevated instance took over and this one is shutting down.
+    /// The new instance runs; waiting for it to own the single-instance socket.
+    HandingOver(RelaunchKind),
+    /// The new instance took over and this one is shutting down.
     Exiting,
 }
 
@@ -168,11 +194,14 @@ pub struct App {
     effects: EffectsHost,
     widgets: widgets::Runtime,
     glass: GlassState,
+    rounded: RoundedSurface,
     popup: PopupHost,
     guidance_open: bool,
     guidance: GuidanceBlocks,
     relaunch: Relaunch,
-    elevating: Elevating,
+    restart: Restart,
+    restart_prompt: Option<RestartPrompt>,
+    relaunching: Relaunching,
     held_start: HeldStart,
     geometry_generation: u64,
 }
@@ -191,6 +220,7 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Starts the host, builds the shell and runs the iced daemon until exit.
 pub fn run() -> iced::Result {
+    relaunch::Relaunch::capture_environment();
     crate::format::time::LocalOffset::init();
     HostLog::install("iced shell");
     init_tracing();
@@ -268,7 +298,11 @@ fn init_tracing() {
         .try_init();
 }
 
-fn main_window_settings(ctx: &AppCtx, glass: &GlassState) -> window::Settings {
+fn main_window_settings(
+    ctx: &AppCtx,
+    glass: &GlassState,
+    rounded: &RoundedSurface,
+) -> window::Settings {
     use uplink_host::widgets::desktop::platform_desktop_layer;
 
     let placement = WindowPlacement::resolve(
@@ -299,6 +333,7 @@ fn main_window_settings(ctx: &AppCtx, glass: &GlassState) -> window::Settings {
     }
     chrome::configure_main_window(&mut settings, &ctx.ui);
     glass.configure_window(&mut settings);
+    rounded.configure_window(&mut settings);
     settings
 }
 
@@ -309,12 +344,14 @@ impl App {
             themes,
             host_events,
         } = boot;
-        let glass = GlassState::launch(
-            GlassPlatform::current(),
-            renderer::RendererInfo::current(),
-            ctx.theme.spec(),
+        let renderer_info = renderer::RendererInfo::current();
+        let glass = GlassState::launch(GlassPlatform::current(), renderer_info, ctx.theme.spec());
+        let rounded = RoundedSurface::launch(
+            &ctx.ui,
+            renderer_info,
+            RoundedSurface::detect_compositing(renderer_info),
         );
-        let (main, open) = window::open(main_window_settings(&ctx, &glass));
+        let (main, open) = window::open(main_window_settings(&ctx, &glass, &rounded));
         let features = Features::new(&ctx);
         let sidebar = SidebarState::new(&ctx);
         let mut windows = HashMap::new();
@@ -346,11 +383,14 @@ impl App {
             effects,
             widgets,
             glass,
+            rounded,
             popup: PopupHost::new(),
             guidance_open: false,
             guidance: GuidanceBlocks::for_platform(Platform::current()),
             relaunch: Elevation::relaunch_elevated,
-            elevating: Elevating::Idle,
+            restart: relaunch::Relaunch::spawn,
+            restart_prompt: None,
+            relaunching: Relaunching::Idle,
             held_start: HeldStart::default(),
             geometry_generation: 0,
         };
@@ -360,7 +400,7 @@ impl App {
         } else {
             app.elevate_at_start(admin)
         };
-        let restored = if app.elevating == Elevating::Idle {
+        let restored = if app.relaunching == Relaunching::Idle {
             restored
         } else {
             app.held_start.widgets = Some(restored);
@@ -381,15 +421,35 @@ impl App {
     }
 
     /// The main window carries the glass surface palette, so its backdrop can be translucent
-    /// over a confirmed material; widget windows never get an OS material.
+    /// over a confirmed material; widget windows never get an OS material. A rounded main window
+    /// clears to transparent and paints its own rounded background.
     fn theme(&self, id: window::Id) -> Theme {
         match self.windows.get(&id) {
-            Some(WindowKind::Main) => self
-                .glass
-                .palette(self.ctx.palette(), self.ctx.ui.control_fill.alpha())
-                .to_theme(),
+            Some(WindowKind::Main) => {
+                let theme = self.main_palette(self.ctx.palette()).to_theme();
+                if self.main_radius() > 0.0 {
+                    rounded_surface::clear_background(&theme)
+                } else {
+                    theme
+                }
+            }
             _ => self.ctx.theme.iced_theme(self.ctx.clock.now()),
         }
+    }
+
+    /// The surface palette the main window paints with; fully opaque while a transparent window
+    /// has no compositor.
+    fn main_palette(&self, palette: Palette) -> Palette {
+        let control = self.ctx.ui.control_fill.alpha();
+        if self.rounded.paints_opaque() {
+            self.glass.opaque_palette(palette, control)
+        } else {
+            self.glass.palette(palette, control)
+        }
+    }
+
+    fn main_radius(&self) -> f32 {
+        self.rounded.radius(&self.ctx.ui, chrome::is_maximized())
     }
 
     fn style(&self, theme: &Theme) -> theme::Style {
@@ -429,7 +489,23 @@ impl App {
             } else {
                 Subscription::none()
             },
+            if self.restart_prompt.is_some() {
+                iced::event::listen_with(restart_escape)
+            } else {
+                Subscription::none()
+            },
+            self.compositor_subscription(),
         ])
+    }
+
+    /// Follows an X11 compositor while the main window is open.
+    fn compositor_subscription(&self) -> Subscription<Message> {
+        let main_open = self.windows.get(&self.main) == Some(&WindowKind::Main);
+        if self.rounded.watches_compositor() && main_open {
+            Subscription::run(compositor_changes).map(Message::CompositingChanged)
+        } else {
+            Subscription::none()
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -483,6 +559,15 @@ impl App {
                 .map_or_else(Task::none, Task::done),
             Message::Elevate => self.elevate(),
             Message::Handover(handover) => self.on_handover(handover),
+            Message::RestartNow => self.restart_now(),
+            Message::RestartLater => {
+                self.restart_prompt = None;
+                Task::none()
+            }
+            Message::CompositingChanged(compositing) => {
+                self.on_compositing_changed(compositing);
+                Task::none()
+            }
             Message::ToastTick(_) | Message::Frame(_) => Task::none(),
             Message::ThemeReload(_) => {
                 self.reload_themes();
@@ -506,7 +591,12 @@ impl App {
                 task.run();
                 Task::none()
             }
-            Message::Chrome(message) => chrome::update(message, self.main, &self.ctx.ui),
+            Message::Chrome(message) => chrome::update(
+                message,
+                self.main,
+                &self.ctx.ui,
+                self.rounded.created_transparent(),
+            ),
             Message::GeometryChanged(id) => self.on_geometry_changed(id),
             Message::GeometrySettled(generation) => self.on_geometry_settled(generation),
             Message::GeometrySampled(sample) => {
@@ -560,7 +650,7 @@ impl App {
     /// Relaunches elevated, then exits once the new instance owns the single-instance socket.
     /// The UAC prompt blocks this thread until it is answered.
     fn elevate(&mut self) -> Task<Message> {
-        if !self.ctx.can_request_elevation || self.elevating != Elevating::Idle {
+        if !self.ctx.can_request_elevation || self.relaunching != Relaunching::Idle {
             return Task::none();
         }
         self.relaunch_elevated(LaunchArgs::handover(
@@ -578,7 +668,7 @@ impl App {
             admin,
             self.ctx.can_request_elevation,
         );
-        if !wanted || self.elevating != Elevating::Idle {
+        if !wanted || self.relaunching != Relaunching::Idle {
             return Task::none();
         }
         HostLog::record(format_args!(
@@ -595,7 +685,7 @@ impl App {
                     "elevation: relaunched as administrator (pid {:?})",
                     child.pid()
                 ));
-                self.elevating = Elevating::HandingOver;
+                self.relaunching = Relaunching::HandingOver(RelaunchKind::Elevate);
                 single_instance::hand_over(&mut self.ctx, move || child.is_running())
                     .map(Message::Handover)
             }
@@ -613,19 +703,76 @@ impl App {
         }
     }
 
+    /// Starts a new instance on the current route and exits once it owns the single-instance
+    /// socket. The configuration is written first so the new instance reads every change.
+    fn restart_now(&mut self) -> Task<Message> {
+        self.restart_prompt = None;
+        if self.relaunching != Relaunching::Idle {
+            return Task::none();
+        }
+        self.ctx.config.flush();
+        self.widgets.flush();
+        let args = LaunchArgs::handover(Some(self.ctx.route), std::process::id()).to_args();
+        match (self.restart)(&args) {
+            Ok(mut child) => {
+                HostLog::record(format_args!(
+                    "restart: started a new instance (pid {:?})",
+                    child.pid()
+                ));
+                self.relaunching = Relaunching::HandingOver(RelaunchKind::Restart);
+                single_instance::hand_over(&mut self.ctx, move || child.is_running())
+                    .map(Message::Handover)
+            }
+            Err(error) => {
+                HostLog::record(format_args!(
+                    "restart: could not start a new instance: {error}"
+                ));
+                self.ctx
+                    .toast(ToastOptions::error(error.to_string()).title("Could not restart"));
+                Task::none()
+            }
+        }
+    }
+
+    fn on_compositing_changed(&mut self, compositing: Compositing) {
+        let transition = self
+            .rounded
+            .on_compositing_changed(compositing, &self.ctx.ui);
+        if transition == Transition::NeedsRestart {
+            self.ctx
+                .chrome
+                .request_restart(rounded_surface::RESTART_REASON);
+        }
+    }
+
     fn on_handover(&mut self, handover: single_instance::Handover) -> Task<Message> {
         match handover {
             single_instance::Handover::Done => {
-                self.elevating = Elevating::Exiting;
+                self.relaunching = Relaunching::Exiting;
                 self.shutdown()
             }
             single_instance::Handover::Abandoned => {
-                self.elevating = Elevating::Idle;
-                self.ctx.toast(
-                    ToastOptions::error("The administrator instance did not take over")
-                        .title("Could not run as administrator"),
-                );
-                self.release_held_start()
+                let kind = match self.relaunching {
+                    Relaunching::HandingOver(kind) => kind,
+                    Relaunching::Idle | Relaunching::Exiting => RelaunchKind::Elevate,
+                };
+                self.relaunching = Relaunching::Idle;
+                match kind {
+                    RelaunchKind::Elevate => {
+                        self.ctx.toast(
+                            ToastOptions::error("The administrator instance did not take over")
+                                .title("Could not run as administrator"),
+                        );
+                        self.release_held_start()
+                    }
+                    RelaunchKind::Restart => {
+                        self.ctx.toast(
+                            ToastOptions::error("The restarted app did not take over")
+                                .title("Could not restart"),
+                        );
+                        Task::none()
+                    }
+                }
             }
         }
     }
@@ -649,6 +796,11 @@ impl App {
         if let Some(route) = self.ctx.take_route_request() {
             self.navigate(route);
         }
+        if let Some(reason) = self.ctx.chrome.take_restart_request() {
+            if self.relaunching == Relaunching::Idle {
+                self.restart_prompt = Some(RestartPrompt::new(reason));
+            }
+        }
         Task::batch(tasks)
     }
 
@@ -662,6 +814,9 @@ impl App {
         }
         self.sidebar
             .set_collapsed(ui.sidebar_collapsed, &self.ctx.clock);
+        if let Some(reason) = self.rounded.on_config(&ui) {
+            self.ctx.chrome.request_restart(reason);
+        }
         chrome::on_config_changed(&mut self.ctx, self.main, &ui)
     }
 
@@ -806,17 +961,17 @@ impl App {
         if id != self.main {
             return Task::none();
         }
-        if self.elevating != Elevating::Idle {
+        if self.relaunching != Relaunching::Idle {
             self.held_start.main_opened = true;
             return Task::none();
         }
         // The plan depends on whether a tray exists, so it has to be attempted first.
         tray::ensure_created(&mut self.ctx);
-        let glass = self
-            .glass
-            .on_main_opened(id, SurfaceAlphaProbe::observed())
-            .map(Message::Glass);
-        let opened = Task::batch([glass, chrome::on_main_opened(&mut self.ctx, id)]);
+        let alpha = SurfaceAlphaProbe::observed();
+        let glass = self.glass.on_main_opened(id, alpha).map(Message::Glass);
+        self.rounded.on_main_opened(alpha);
+        let chrome = chrome::on_main_opened(&mut self.ctx, id, self.rounded.created_transparent());
+        let opened = Task::batch([glass, chrome]);
         if startup::plan(&self.ctx).show_main {
             return Task::batch([opened, self.show_main()]);
         }
@@ -865,10 +1020,9 @@ impl App {
 
     fn view_main(&self) -> Element<'_, Message> {
         let mut ctx = ViewCtx::new(&self.ctx);
-        ctx.palette = self
-            .glass
-            .palette(ctx.palette, self.ctx.ui.control_fill.alpha());
+        ctx.palette = self.main_palette(ctx.palette);
         let p = ctx.palette;
+        let radius = self.main_radius();
 
         let mut page = column![]
             .spacing(12)
@@ -883,6 +1037,11 @@ impl App {
                 .height(Length::Fill),
         );
 
+        // Inside the page padding, so the dialog's backdrop stays clear of rounded corners.
+        let page: Element<'_, Message> = match &self.restart_prompt {
+            Some(prompt) => prompt.view(page, Message::RestartNow, Message::RestartLater, p),
+            None => page.into(),
+        };
         let body = row![
             self.sidebar.view(&ctx, self.features.footer(&ctx)),
             container(page)
@@ -890,7 +1049,19 @@ impl App {
                 .width(Length::Fill)
                 .height(Length::Fill),
         ];
-        let layered = stack![body].push_under(self.effects.view(p).map(Message::Effects));
+        // A canvas cannot be clipped to a rounded shape, so the scene keeps clear of the bottom
+        // corners instead.
+        let inset = rounded_surface::corner_inset(radius);
+        let scene = container(self.effects.view(p).map(Message::Effects))
+            .padding(Padding {
+                top: 0.0,
+                right: inset,
+                bottom: inset,
+                left: inset,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let layered = stack![body].push_under(scene);
         let layered: Element<'_, Message> = if self.guidance_open && ctx.degraded.degraded {
             degraded::guidance_modal(
                 layered.into(),
@@ -903,7 +1074,7 @@ impl App {
         } else {
             layered.into()
         };
-        let framed = chrome::wrap_main_view(layered, &ctx);
+        let framed = chrome::wrap_main_view(layered, &ctx, radius);
         // Outermost layer so toasts stay readable over modal backdrops.
         let toasts = self
             .ctx
@@ -927,6 +1098,29 @@ fn guidance_escape(
         }
         _ => None,
     }
+}
+
+fn restart_escape(
+    event: iced::Event,
+    _status: event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => {
+            RestartPrompt::on_key(&key, Message::RestartLater)
+        }
+        _ => None,
+    }
+}
+
+/// Compositor states from a watch thread; ends at once where there is nothing to watch.
+fn compositor_changes() -> impl Stream<Item = Compositing> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    CompositorWatch::start(move |compositing| tx.send(compositing).is_ok());
+    stream::unfold(rx, |mut rx| async move {
+        let compositing = rx.recv().await?;
+        Some((compositing, rx))
+    })
 }
 
 fn toast_action_message(kind: ToastActionKind) -> Message {
@@ -1265,7 +1459,10 @@ mod tests {
             let mut app = elevatable(&runtime, relaunch_ok);
             let _ = app.update(Message::Navigate(Route::Settings));
             let _ = app.update(Message::Elevate);
-            assert_eq!(app.elevating, Elevating::HandingOver);
+            assert_eq!(
+                app.relaunching,
+                Relaunching::HandingOver(RelaunchKind::Elevate)
+            );
             assert_eq!(
                 relaunched(),
                 vec![LaunchArgs::handover(Some(Route::Settings), std::process::id()).to_args()]
@@ -1275,7 +1472,7 @@ mod tests {
             assert_eq!(relaunched().len(), 1, "one relaunch per handover");
 
             let _ = app.update(Message::Handover(single_instance::Handover::Done));
-            assert_eq!(app.elevating, Elevating::Exiting);
+            assert_eq!(app.relaunching, Relaunching::Exiting);
         }
 
         #[test]
@@ -1284,7 +1481,7 @@ mod tests {
             let mut app = elevatable(&runtime, relaunch_ok);
             let _ = app.update(Message::Elevate);
             let _ = app.update(Message::Handover(single_instance::Handover::Abandoned));
-            assert_eq!(app.elevating, Elevating::Idle);
+            assert_eq!(app.relaunching, Relaunching::Idle);
             assert_eq!(toasts_of(&app, ToastKind::Error).len(), 1);
         }
 
@@ -1293,7 +1490,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let mut app = elevatable(&runtime, relaunch_cancelled);
             let _ = app.update(Message::Elevate);
-            assert_eq!(app.elevating, Elevating::Idle);
+            assert_eq!(app.relaunching, Relaunching::Idle);
             let infos = toasts_of(&app, ToastKind::Info);
             assert_eq!(infos.len(), 1);
             assert_eq!(infos[0].message, "Administrator request was cancelled");
@@ -1305,7 +1502,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let mut app = elevatable(&runtime, relaunch_failed);
             let _ = app.update(Message::Elevate);
-            assert_eq!(app.elevating, Elevating::Idle);
+            assert_eq!(app.relaunching, Relaunching::Idle);
             let errors = toasts_of(&app, ToastKind::Error);
             assert_eq!(errors.len(), 1);
             assert_eq!(errors[0].message, "no shell");
@@ -1317,7 +1514,7 @@ mod tests {
             let mut app = elevatable(&runtime, relaunch_forbidden);
             app.ctx.can_request_elevation = false;
             let _ = app.update(Message::Elevate);
-            assert_eq!(app.elevating, Elevating::Idle);
+            assert_eq!(app.relaunching, Relaunching::Idle);
         }
 
         fn running_elevated(runtime: &tokio::runtime::Runtime, relaunch: Relaunch) -> App {
@@ -1331,7 +1528,10 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let mut app = running_elevated(&runtime, relaunch_ok);
             let _ = app.elevate_at_start(AdminAccess::Administrator);
-            assert_eq!(app.elevating, Elevating::HandingOver);
+            assert_eq!(
+                app.relaunching,
+                Relaunching::HandingOver(RelaunchKind::Elevate)
+            );
             assert_eq!(
                 relaunched(),
                 vec![app
@@ -1347,7 +1547,7 @@ mod tests {
             assert!(!app.ctx.main_visible);
 
             let _ = app.update(Message::Handover(single_instance::Handover::Done));
-            assert_eq!(app.elevating, Elevating::Exiting);
+            assert_eq!(app.relaunching, Relaunching::Exiting);
         }
 
         #[test]
@@ -1357,7 +1557,7 @@ mod tests {
             let _ = app.elevate_at_start(AdminAccess::Administrator);
             app.held_start.widgets = Some(Task::none());
             let _ = app.update(Message::Handover(single_instance::Handover::Abandoned));
-            assert_eq!(app.elevating, Elevating::Idle);
+            assert_eq!(app.relaunching, Relaunching::Idle);
             assert!(app.held_start.widgets.is_none());
             assert!(!app.held_start.main_opened);
             assert_eq!(toasts_of(&app, ToastKind::Error).len(), 1);
@@ -1368,7 +1568,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let mut app = running_elevated(&runtime, relaunch_cancelled);
             let _ = app.elevate_at_start(AdminAccess::Administrator);
-            assert_eq!(app.elevating, Elevating::Idle);
+            assert_eq!(app.relaunching, Relaunching::Idle);
             assert!(!app.held_start.main_opened);
             assert_eq!(toasts_of(&app, ToastKind::Info).len(), 1);
             assert!(toasts_of(&app, ToastKind::Error).is_empty());
@@ -1380,12 +1580,205 @@ mod tests {
             let mut off = elevatable(&runtime, relaunch_forbidden);
             off.ctx.ui.run_elevated = false;
             let _ = off.elevate_at_start(AdminAccess::Administrator);
-            assert_eq!(off.elevating, Elevating::Idle);
+            assert_eq!(off.relaunching, Relaunching::Idle);
 
             let mut unavailable = running_elevated(&runtime, relaunch_forbidden);
             unavailable.ctx.can_request_elevation = false;
             let _ = unavailable.elevate_at_start(AdminAccess::Administrator);
-            assert_eq!(unavailable.elevating, Elevating::Idle);
+            assert_eq!(unavailable.relaunching, Relaunching::Idle);
+        }
+    }
+
+    mod restart {
+        use std::cell::RefCell;
+
+        use super::*;
+        use crate::config::{TitleBar, UiConfig};
+        use crate::kit::toast::ToastKind;
+
+        thread_local! {
+            static SPAWNED: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn spawned() -> Vec<Vec<String>> {
+            SPAWNED.with(|calls| calls.borrow().clone())
+        }
+
+        fn spawn_ok(args: &[String]) -> std::io::Result<RelaunchedChild> {
+            SPAWNED.with(|calls| calls.borrow_mut().push(args.to_vec()));
+            Ok(RelaunchedChild::untracked())
+        }
+
+        fn spawn_failed(_: &[String]) -> std::io::Result<RelaunchedChild> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "executable missing",
+            ))
+        }
+
+        fn restartable(runtime: &tokio::runtime::Runtime, restart: Restart) -> App {
+            let mut app = app(runtime);
+            app.restart = restart;
+            app
+        }
+
+        fn errors(app: &App) -> Vec<ToastOptions> {
+            app.ctx
+                .toasts
+                .options()
+                .filter(|o| o.kind == ToastKind::Error)
+                .cloned()
+                .collect()
+        }
+
+        fn tick(app: &mut App) {
+            let _ = app.update(Message::ToastTick(Instant::now()));
+        }
+
+        #[test]
+        fn a_restart_request_opens_the_prompt_and_later_closes_it() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = restartable(&runtime, spawn_ok);
+            app.ctx.chrome.request_restart("Graphics mode");
+            tick(&mut app);
+            assert_eq!(
+                app.restart_prompt,
+                Some(RestartPrompt::new("Graphics mode"))
+            );
+            let _ = app.update(Message::RestartLater);
+            assert_eq!(app.restart_prompt, None);
+            assert!(spawned().is_empty());
+        }
+
+        #[test]
+        fn restart_now_spawns_once_on_the_current_route_and_exits_after_the_handover() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = restartable(&runtime, spawn_ok);
+            let _ = app.update(Message::Navigate(Route::Settings));
+            app.ctx.chrome.request_restart("Rounded window corners");
+            tick(&mut app);
+            let _ = app.update(Message::RestartNow);
+            assert_eq!(app.restart_prompt, None);
+            assert_eq!(
+                app.relaunching,
+                Relaunching::HandingOver(RelaunchKind::Restart)
+            );
+            let pid = std::process::id().to_string();
+            assert_eq!(
+                spawned(),
+                vec![vec![
+                    "--route".to_owned(),
+                    "settings".to_owned(),
+                    "--replace-pid".to_owned(),
+                    pid,
+                    "--no-elevate".to_owned(),
+                ]]
+            );
+
+            let _ = app.update(Message::RestartNow);
+            let _ = app.update(Message::Elevate);
+            assert_eq!(spawned().len(), 1, "one relaunch per handover");
+
+            let _ = app.update(Message::Handover(single_instance::Handover::Done));
+            assert_eq!(app.relaunching, Relaunching::Exiting);
+        }
+
+        #[test]
+        fn an_abandoned_restart_keeps_running_with_its_own_toast() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = restartable(&runtime, spawn_ok);
+            let _ = app.update(Message::RestartNow);
+            let _ = app.update(Message::Handover(single_instance::Handover::Abandoned));
+            assert_eq!(app.relaunching, Relaunching::Idle);
+            let errors = errors(&app);
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].message, "The restarted app did not take over");
+            assert_eq!(errors[0].title.as_deref(), Some("Could not restart"));
+        }
+
+        #[test]
+        fn a_failed_spawn_keeps_running_with_the_reason() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = restartable(&runtime, spawn_failed);
+            let _ = app.update(Message::RestartNow);
+            assert_eq!(app.relaunching, Relaunching::Idle);
+            let errors = errors(&app);
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].message, "executable missing");
+            assert_eq!(errors[0].title.as_deref(), Some("Could not restart"));
+        }
+
+        fn linux_surface(rounded: bool, compositing: Compositing) -> RoundedSurface {
+            let config = UiConfig {
+                rounded_corners: rounded,
+                title_bar: TitleBar::Themed,
+                ..UiConfig::default()
+            };
+            RoundedSurface::decide(true, &config, true, compositing, true)
+        }
+
+        #[test]
+        fn turning_rounded_corners_on_after_an_opaque_launch_asks_to_restart() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = restartable(&runtime, spawn_ok);
+            app.ctx.update_config(|c| {
+                c.rounded_corners = false;
+                c.title_bar = TitleBar::Themed;
+            });
+            tick(&mut app);
+            app.rounded = linux_surface(false, Compositing::Composited);
+            app.ctx.update_config(|c| c.rounded_corners = true);
+            tick(&mut app);
+            assert_eq!(
+                app.restart_prompt,
+                Some(RestartPrompt::new(rounded_surface::RESTART_REASON))
+            );
+            let _ = app.update(Message::RestartLater);
+            app.ctx.update_config(|c| c.rounded_corners = false);
+            tick(&mut app);
+            assert_eq!(app.restart_prompt, None, "turning off never asks");
+        }
+
+        #[test]
+        fn a_compositor_appearing_after_an_opaque_launch_asks_to_restart() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = restartable(&runtime, spawn_ok);
+            app.ctx.update_config(|c| {
+                c.rounded_corners = true;
+                c.title_bar = TitleBar::Themed;
+            });
+            tick(&mut app);
+            app.rounded = linux_surface(true, Compositing::NotComposited);
+            let _ = app.update(Message::CompositingChanged(Compositing::Composited));
+            assert_eq!(
+                app.restart_prompt,
+                Some(RestartPrompt::new(rounded_surface::RESTART_REASON))
+            );
+        }
+
+        #[test]
+        fn a_transparent_window_paints_square_and_opaque_while_the_compositor_is_off() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = restartable(&runtime, spawn_ok);
+            app.ctx.update_config(|c| {
+                c.rounded_corners = true;
+                c.title_bar = TitleBar::Themed;
+                c.corner_radius = 12;
+            });
+            tick(&mut app);
+            app.rounded = linux_surface(true, Compositing::Composited);
+            app.rounded
+                .on_main_opened(crate::theme::glass::SurfaceAlpha::Composited);
+            assert_eq!(app.main_radius(), 12.0);
+            assert_eq!(app.theme(app.main).palette().background.a, 0.0);
+
+            let _ = app.update(Message::CompositingChanged(Compositing::NotComposited));
+            assert_eq!(app.main_radius(), 0.0);
+            assert_eq!(app.theme(app.main).palette().background.a, 1.0);
+            assert_eq!(app.restart_prompt, None);
+
+            let _ = app.update(Message::CompositingChanged(Compositing::Composited));
+            assert_eq!(app.main_radius(), 12.0);
         }
     }
 }

@@ -1,5 +1,7 @@
 //! Rendering for the appearance tab.
 
+use std::borrow::Cow;
+
 use iced::widget::{
     column, container, row, scrollable, slider, space, text, text_input, toggler, Row,
 };
@@ -18,6 +20,7 @@ use crate::kit::panel::Panel;
 use crate::kit::tooltip::Tooltip;
 use crate::platform::renderer::RendererInfo;
 use crate::platform::window_shape::CornerSupport;
+use crate::shell::chrome::rounded_surface::RoundedSurface;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::color::parse_hex;
 use crate::theme::{ButtonKind, Palette};
@@ -362,7 +365,7 @@ fn choices<'a, T: Copy + PartialEq + 'a>(
 
 fn setting_row<'a>(
     title: &'a str,
-    detail: &'a str,
+    detail: impl text::IntoFragment<'a>,
     control: Element<'a, Message>,
     p: Palette,
 ) -> Element<'a, Message> {
@@ -454,23 +457,57 @@ fn window_panel<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
     .view(p)
 }
 
+const LINUX_CORNERS_NOTE: &str =
+    "On Linux this needs a desktop compositor and applies after a restart";
+
+/// The detail line of the rounded corners setting. Linux always adds what the setting needs
+/// there, plus why a rounded window is square for now.
+fn corners_detail(
+    support: CornerSupport,
+    rounded: bool,
+    note: Option<&'static str>,
+    linux: bool,
+) -> Cow<'static, str> {
+    let base = match support {
+        CornerSupport::Live if linux => {
+            "Rounds the corners of the app window; maximised windows stay square"
+        }
+        CornerSupport::Live => {
+            "Rounds the corners of the app window. Applies immediately; maximised and snapped windows stay square."
+        }
+        CornerSupport::AfterRestart if rounded => "Applies after a restart",
+        CornerSupport::AfterRestart => {
+            "Rounds the corners of the app window after the app restarts."
+        }
+        CornerSupport::Unavailable(reason) => reason,
+    };
+    if !linux {
+        return Cow::Borrowed(base);
+    }
+    let sentences: Vec<&str> = [Some(base), note, Some(LINUX_CORNERS_NOTE)]
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim_end_matches('.'))
+        .collect();
+    Cow::Owned(format!("{}.", sentences.join(". ")))
+}
+
 /// The rounded corners toggle and, while it is on, the radius slider. Systems that cannot shape
 /// the window show the toggle disabled with the reason.
 fn corners_row<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
     const TITLE: &str = "Rounded window corners";
     let config = ctx.config;
     let toggle = toggler(config.rounded_corners).size(18).style(p.toggler());
-    let detail = match CornerSupport::detect(config) {
-        CornerSupport::Live => {
-            "Rounds the corners of the app window. Applies immediately; maximised and snapped windows stay square."
-        }
-        CornerSupport::AfterRestart => {
-            "Rounds the corners of the app window after the app restarts."
-        }
-        CornerSupport::Unavailable(reason) => {
-            return setting_row(TITLE, reason, toggle.into(), p);
-        }
-    };
+    let support = RoundedSurface::support(config);
+    let detail = corners_detail(
+        support,
+        config.rounded_corners,
+        RoundedSurface::note(config),
+        cfg!(target_os = "linux"),
+    );
+    if let CornerSupport::Unavailable(_) = support {
+        return setting_row(TITLE, detail, toggle.into(), p);
+    }
     let toggle = setting_row(
         TITLE,
         detail,
@@ -720,6 +757,8 @@ fn value_slider<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::window_shape::SYSTEM_FRAME_REASON;
+    use crate::shell::chrome::rounded_surface;
 
     #[test]
     fn theme_cards_build_active_and_inactive() {
@@ -738,6 +777,53 @@ mod tests {
         assert_eq!(
             tile_actions(false),
             vec![TileAction::Duplicate, TileAction::Export]
+        );
+    }
+
+    #[test]
+    fn corner_details_elsewhere_are_the_plain_sentences() {
+        assert_eq!(
+            corners_detail(CornerSupport::Live, true, None, false),
+            "Rounds the corners of the app window. Applies immediately; maximised and snapped windows stay square."
+        );
+        assert_eq!(
+            corners_detail(
+                CornerSupport::Unavailable(SYSTEM_FRAME_REASON),
+                true,
+                None,
+                false
+            ),
+            SYSTEM_FRAME_REASON
+        );
+    }
+
+    #[test]
+    fn corner_details_on_linux_always_say_what_the_setting_needs() {
+        assert_eq!(
+            corners_detail(CornerSupport::Live, true, None, true),
+            "Rounds the corners of the app window; maximised windows stay square. On Linux this needs a desktop compositor and applies after a restart."
+        );
+        assert_eq!(
+            corners_detail(
+                CornerSupport::Live,
+                true,
+                Some(rounded_surface::COMPOSITOR_OFF_NOTE),
+                true
+            ),
+            "Rounds the corners of the app window; maximised windows stay square. Square while the desktop compositor is off. On Linux this needs a desktop compositor and applies after a restart."
+        );
+        assert_eq!(
+            corners_detail(CornerSupport::AfterRestart, true, None, true),
+            "Applies after a restart. On Linux this needs a desktop compositor and applies after a restart."
+        );
+        assert_eq!(
+            corners_detail(
+                CornerSupport::Unavailable(rounded_surface::GPU_REASON),
+                false,
+                None,
+                true
+            ),
+            "Rounded corners need the GPU graphics mode. On Linux this needs a desktop compositor and applies after a restart."
         );
     }
 
