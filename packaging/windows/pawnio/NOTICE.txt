@@ -53,18 +53,20 @@ contributors. GNU Lesser General Public License version 2.1 or later
 Source code
 -----------
 
-The complete corresponding source code of the bundled PawnIO components is
-published by its author:
+The complete corresponding source code of the bundled PawnIO components,
+including the PawnPP submodule, is attached to every Arcane Uplink GitLab
+release as:
 
-  PawnIO driver, PawnIOLib and PawnIOUtil 2.2.0:
-    https://github.com/namazso/PawnIO/tree/2.2.0
-  PawnIO.Modules 0.2.12:
-    https://github.com/namazso/PawnIO.Modules/tree/0.2.12
+  PawnIO-2.2.0-source.tar.gz
+    PawnIO driver, PawnIOLib and PawnIOUtil 2.2.0
+  PawnIO.Modules-0.2.12-source.tar.gz
+    PawnIO.Modules 0.2.12
 
-For at least three years from the date you received this copy, the Arcane
-Uplink maintainers will also provide that source code on request, for no
-more than the cost of physically distributing it, through the issue
-tracker of the Arcane Uplink project.
+The components are unmodified. Their upstream sources are also published by
+the author:
+
+  https://github.com/namazso/PawnIO/tree/2.2.0
+  https://github.com/namazso/PawnIO.Modules/tree/0.2.12
 
 These components are provided WITHOUT ANY WARRANTY; without even the
 implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.

@@ -94,6 +94,13 @@ repo="$work/repo"
 mkdir -p "$repo/scripts/ci" "$work/dist" "$work/remote" "$work/out"
 cp "$here/scripts/ci/release-publish.sh" "$here/scripts/ci/lib.sh" "$repo/scripts/ci/"
 printf '#!/bin/sh\nprintf notes >"$1"\n' >"$repo/scripts/ci/release-notes.sh"
+# The sources helper clones from GitHub; the stub writes fixed archives.
+cat >"$repo/scripts/ci/release-pawnio-sources.sh" <<'EOF'
+#!/bin/sh
+for f in PawnIO-2.2.0-source.tar.gz PawnIO.Modules-0.2.12-source.tar.gz; do
+	printf 'source of %s\n' "$f" >"$1/$f"
+done
+EOF
 export FAKE_CURL_LOG="$work/curl.log" FAKE_REMOTE="$work/remote"
 version=1.2.3
 # shellcheck source=scripts/ci/lib.sh
@@ -115,6 +122,12 @@ run_publish() {
 run_publish FAKE_GIT_LSREMOTE=2
 check "publish: new tag uploads" 0 "$rc"
 [[ -s "$FAKE_CURL_LOG" ]] || { echo "FAIL publish: nothing uploaded"; failures=$((failures + 1)); }
+
+for archive in $(ci_release_sources); do
+	grep -qx "$archive" "$FAKE_CURL_LOG" || { echo "FAIL publish: $archive not uploaded"; failures=$((failures + 1)); }
+	grep -q "\"name\":\"$archive\".*\"link_type\":\"other\"" "$work/out/assets-links.json" ||
+		{ echo "FAIL publish: $archive not linked as other"; failures=$((failures + 1)); }
+done
 
 cp "$work/dist/"* "$work/remote/"
 run_publish FAKE_GIT_LSREMOTE=0

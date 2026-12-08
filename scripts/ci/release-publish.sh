@@ -5,7 +5,8 @@
 # release:create needs:
 #   <out>/assets-links.json  glab --assets-links (direct_asset_path /<file>)
 #   <out>/notes.md           release notes
-# Fails before uploading anything if any expected file is missing. When the tag
+# The PawnIO source archives are generated into <dist-dir> first and published
+# like the other files (link_type other). Fails before uploading anything if any expected file is missing. When the tag
 # already exists (a retry), uploads are skipped if the registry packages match
 # dist byte for byte, and the job fails otherwise.
 #
@@ -33,7 +34,8 @@ ci_require_env CI_PROJECT_ID
 version="$RELEASE_VERSION"
 ci_is_semver "$version" || ci_die "RELEASE_VERSION '$version' is not X.Y.Z"
 
-mapfile -t files < <(ci_release_files "$version")
+bash scripts/ci/release-pawnio-sources.sh "$dist" || ci_die "generating the PawnIO source archives failed"
+mapfile -t files < <(ci_release_files "$version"; ci_release_sources)
 for file in "${files[@]}"; do
 	[[ "$file" =~ ^[A-Za-z0-9._-]+$ ]] || ci_die "asset name '$file' has characters unsafe for package/link URLs"
 	ci_require_file "$dist/$file"
@@ -83,7 +85,7 @@ for file in "${files[@]}"; do
 			"$package_url/$file" >/dev/null || ci_die "upload of $file to $package_url failed"
 	fi
 	case "$file" in
-		*.sha256 | *.sig | *.asc | *.txt | latest.json) link_type="other" ;;
+		*-source.tar.gz | *.sha256 | *.sig | *.asc | *.txt | latest.json) link_type="other" ;;
 		*) link_type="package" ;;
 	esac
 	printf '%s{"name":"%s","url":"%s/%s","direct_asset_path":"/%s","link_type":"%s"}' \

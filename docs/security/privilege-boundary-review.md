@@ -1338,7 +1338,7 @@ Windows exposes the CPU's digital thermal sensor only through model-specific reg
 
 - PawnIO's code and its signing key are outside this project's control. Its earlier signing certificate was blocked by an anti-cheat vendor (reported fixed in 2.1.0); whether current Defender, Smart App Control or anti-cheat products flag 2.2.0 is not verified
 - The agent holds the device handle while it runs, so uninstalling PawnIO while the service runs may need a restart
-- The licence exception covers programs that talk to PawnIO only through its IOCTL interface, which is all the agent does; redistributing the unmodified installer is GPL redistribution, handled by `packaging/windows/pawnio/NOTICE.txt` (licence texts, source links and a written offer)
+- The licence exception covers programs that talk to PawnIO only through its IOCTL interface, which is all the agent does; redistributing the unmodified installer is GPL redistribution, handled by `packaging/windows/pawnio/NOTICE.txt` (licence texts and source links; the complete source archives are attached to each release)
 
 Tests: `resources::windows::cpu_die_temp::tests` (decoding, IOCTL codes, module pinning, VM and signing refusal, retry state machine), `resources::windows::sampler::tests::missing_pawnio_is_appended_to_the_reason_only_when_flagged`, `the_unprivileged_fallback_never_builds_the_pawnio_source`; `platform::elevation::tests` (`ElevatedLaunch`, `wait`); `features::resources::live::temperatures::tests` (enable action visibility, exit codes). Not verified live: no driver was installed or loaded and no installer was run while writing this section.
 
