@@ -31,6 +31,7 @@ use self::format::{bulk_summary, is_alert_snoozed, snooze_options, BulkProgress}
 use self::options::{Lookups, PickOption};
 use self::quiet_hours::{QuietHoursEdit, QuietHoursForm};
 use self::rule_editor::{RuleEdit, RuleEditor};
+use crate::config::keys::ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY;
 use crate::kit::modal;
 use crate::kit::snooze_dialog::{SnoozeDraft, SnoozeMessage, SnoozeOption};
 use crate::kit::spinner::Spinner;
@@ -47,6 +48,7 @@ const HISTORY_TAB: usize = 1;
 const RULES_TAB: usize = 2;
 const CHANNELS_TAB: usize = 3;
 const QUIET_HOURS_TAB: usize = 4;
+const UNACKNOWLEDGED_ONLY_DEFAULT: bool = true;
 /// Longest snooze the dialog accepts.
 const SNOOZE_MAX_DAYS: u32 = 14;
 
@@ -97,6 +99,8 @@ pub struct State {
     snooze_presets: Vec<SnoozeOption>,
     /// One query shared by the Active and History lists.
     filter: String,
+    /// Hides acknowledged alerts on the Active list; persisted.
+    unacknowledged_only: bool,
     rule_editor: Option<RuleEditor>,
     channel_form: Option<ChannelForm>,
     lifecycle_sub: Option<u64>,
@@ -113,6 +117,7 @@ pub enum Message {
     Enter,
     Tab(usize),
     Filter(String),
+    UnacknowledgedOnly(bool),
 
     AlertsLoaded(LoadedAlerts),
     RulesLoaded(Result<Vec<Rule>, Failure>),
@@ -200,6 +205,10 @@ impl State {
             keep_selection: false,
             snooze_presets: snooze_options(),
             filter: String::new(),
+            unacknowledged_only: ctx.ui.ui_state_bool(
+                ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY,
+                UNACKNOWLEDGED_ONLY_DEFAULT,
+            ),
             rule_editor: None,
             channel_form: None,
             lifecycle_sub: None,
@@ -217,20 +226,21 @@ impl State {
 
     /// The records of the selected alert list that match the filter, with the unfiltered count.
     pub fn visible_alerts(&self) -> (Vec<&AlertRecord>, usize) {
-        let records = if self.alert_list() == Some(AlertList::History) {
-            &self.history
-        } else {
-            &self.active
-        };
-        (
-            format::filter_records(records, &self.rules, &self.filter),
-            records.len(),
-        )
+        if self.alert_list() == Some(AlertList::History) {
+            return (
+                format::filter_records(&self.history, &self.rules, &self.filter),
+                self.history.len(),
+            );
+        }
+        (self.visible_active(), self.active.len())
     }
 
-    /// The Active alerts that match the filter, whichever sub-tab is showing.
+    /// The Active alerts that match the filter and the acknowledgement switch, whichever
+    /// sub-tab is showing.
     fn visible_active(&self) -> Vec<&AlertRecord> {
-        format::filter_records(&self.active, &self.rules, &self.filter)
+        let mut records = format::filter_records(&self.active, &self.rules, &self.filter);
+        records.retain(|r| format::matches_ack_filter(r, self.unacknowledged_only));
+        records
     }
 
     /// The ticked alerts that are still visible, by ascending id.
@@ -353,9 +363,8 @@ impl State {
 
     /// Keeps the selection to alerts that are still on the Active list.
     fn prune_selection(&mut self) {
-        let active = &self.active;
-        self.selected
-            .retain(|id| active.iter().any(|record| record.id == *id));
+        let visible: HashSet<i64> = self.visible_active().iter().map(|r| r.id).collect();
+        self.selected.retain(|id| visible.contains(id));
     }
 
     fn apply_loaded(&mut self, result: LoadedAlerts, ctx: &mut AppCtx) {
@@ -431,6 +440,16 @@ impl State {
                 self.filter = query;
                 let visible: HashSet<i64> = self.visible_active().iter().map(|r| r.id).collect();
                 self.selected.retain(|id| visible.contains(id));
+                Task::none()
+            }
+            Message::UnacknowledgedOnly(on) => {
+                self.unacknowledged_only = on;
+                ctx.set_ui_state(
+                    ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY,
+                    on,
+                    UNACKNOWLEDGED_ONLY_DEFAULT,
+                );
+                self.prune_selection();
                 Task::none()
             }
 
@@ -1323,6 +1342,65 @@ mod tests {
         load_active(&mut state, &mut ctx, vec![record(2, "CPU hot")]);
         assert_eq!(selected_ids(&state), vec![2]);
         assert_eq!(state.selected.len(), 1);
+    }
+
+    fn acknowledged(id: i64) -> AlertRecord {
+        let mut record = record(id, "acked");
+        record.acknowledged_at_unix_ms = Some(5);
+        record
+    }
+
+    #[test]
+    fn unacknowledged_only_is_on_by_default_and_hides_acknowledged_rows() {
+        let (_runtime, mut ctx, mut state) = state();
+        assert!(state.unacknowledged_only);
+        load_active(&mut state, &mut ctx, vec![record(1, "a"), acknowledged(2)]);
+        let (shown, total) = state.visible_alerts();
+        assert_eq!((shown.len(), total), (1, 2));
+        assert_eq!(state.tab_items[ACTIVE_TAB], TabItem::new("Active (2)"));
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        assert_eq!(selected_ids(&state), vec![1]);
+    }
+
+    #[test]
+    fn turning_it_off_persists_and_shows_acknowledged_rows_and_on_removes_the_key() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_active(&mut state, &mut ctx, vec![record(1, "a"), acknowledged(2)]);
+        let _ = state.update(Message::UnacknowledgedOnly(false), &mut ctx);
+        assert!(!ctx
+            .ui
+            .ui_state_bool(ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY, true));
+        assert_eq!(state.visible_alerts().0.len(), 2);
+        assert!(!State::new(&ctx).unacknowledged_only);
+        let _ = state.update(Message::UnacknowledgedOnly(true), &mut ctx);
+        assert!(!ctx
+            .ui
+            .ui_state
+            .contains_key(ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY));
+        assert_eq!(state.visible_alerts().0.len(), 1);
+    }
+
+    #[test]
+    fn turning_it_on_drops_hidden_acknowledged_rows_from_the_selection() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(Message::UnacknowledgedOnly(false), &mut ctx);
+        load_active(&mut state, &mut ctx, vec![record(1, "a"), acknowledged(2)]);
+        let _ = state.update(Message::SelectAll(true), &mut ctx);
+        assert_eq!(selected_ids(&state), vec![1, 2]);
+        let _ = state.update(Message::UnacknowledgedOnly(true), &mut ctx);
+        assert_eq!(state.selected.len(), 1);
+        assert_eq!(selected_ids(&state), vec![1]);
+    }
+
+    #[test]
+    fn the_switch_does_not_touch_history() {
+        let (_runtime, mut ctx, mut state) = state();
+        let _ = state.update(
+            Message::AlertsLoaded(Ok((Vec::new(), vec![acknowledged(9)]))),
+            &mut ctx,
+        );
+        let _ = state.update(Message::Tab(HISTORY_TAB), &mut ctx);
+        assert_eq!(state.visible_alerts().0.len(), 1);
     }
 
     #[test]

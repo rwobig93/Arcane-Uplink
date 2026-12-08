@@ -13,6 +13,8 @@ pub mod keys {
     pub const RESOURCES_HISTORY_SECTION_PREFIX: &str = "resources.history.section.";
     /// Last normal size and position of the main window, and whether it was maximised.
     pub const MAIN_WINDOW: &str = "window.main";
+    /// Whether the Active alerts list hides acknowledged alerts; on unless stored as `false`.
+    pub const ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY: &str = "alerts.active.unacknowledged_only";
 }
 
 impl UiConfig {

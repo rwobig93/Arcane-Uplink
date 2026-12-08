@@ -339,6 +339,17 @@ mod tests {
     }
 
     #[test]
+    fn a_default_on_flag_is_stored_only_when_off() {
+        let key = keys::ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY;
+        let mut config = UiConfig::default();
+        assert!(config.ui_state_bool(key, true));
+        config.set_ui_state_bool(key, false, true);
+        assert!(!config.ui_state_bool(key, true));
+        config.set_ui_state_bool(key, true, true);
+        assert!(config.ui_state.is_empty());
+    }
+
+    #[test]
     fn ui_state_absent_key_returns_default() {
         let config = UiConfig::default();
         assert!(config.ui_state_bool("missing", true));

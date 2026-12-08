@@ -1,6 +1,6 @@
 //! Rendering for the alerts screen.
 
-use iced::widget::{column, container, responsive, row, scrollable, space, text};
+use iced::widget::{column, container, responsive, row, scrollable, space, text, toggler};
 use iced::{Alignment, Element, Length, Padding};
 use uplink_proto::alerts::{AlertRecord, ChannelView, Rule};
 
@@ -208,8 +208,13 @@ fn alerts_list<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, M
         }
         .view(p)
     } else if records.is_empty() {
+        let hint = if mode.has_selection() && state.unacknowledged_only {
+            "Turn off Unacknowledged only or change the filter."
+        } else {
+            "Try different words, or clear the filter."
+        };
         EmptyState::new("No alerts match")
-            .description("Try different words, or clear the filter.")
+            .description(hint)
             .action_button(
                 "Clear filter",
                 ButtonKind::Ghost,
@@ -289,6 +294,14 @@ fn filter_bar<'a>(
         bar = bar.push(text(count).size(12).color(p.text_secondary));
     }
     if mode.has_selection() {
+        bar = bar.push(
+            toggler(state.unacknowledged_only)
+                .label("Unacknowledged only")
+                .size(18)
+                .text_size(13)
+                .on_toggle(Message::UnacknowledgedOnly)
+                .style(p.toggler()),
+        );
         bar = bar.push(space().width(Length::Fill));
         bar = bar.push(bulk_buttons(state, p, ctx));
     }

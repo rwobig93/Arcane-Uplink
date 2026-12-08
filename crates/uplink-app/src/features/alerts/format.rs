@@ -213,6 +213,11 @@ pub fn filter_records<'a>(
         .collect()
 }
 
+/// Whether `record` passes the Active list's "Unacknowledged only" switch.
+pub fn matches_ack_filter(record: &AlertRecord, unacknowledged_only: bool) -> bool {
+    !unacknowledged_only || record.acknowledged_at_unix_ms.is_none()
+}
+
 /// The "n of m" text beside the search field; absent while no query is active.
 pub fn filter_count_text(query: &str, shown: usize, total: usize) -> Option<String> {
     (!query.trim().is_empty()).then(|| format!("{shown} of {total}"))
