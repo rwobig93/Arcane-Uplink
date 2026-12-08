@@ -7,8 +7,9 @@ use uplink_collectors::error::PersistError;
 use uplink_collectors::network::common::FlowPersistence;
 use uplink_core::identity::AppIdentity;
 use uplink_proto::network::{
-    ActivityPoint, AppRef, Direction, EndpointAsn, EndpointGeo, FlowRollup, FlowStat, MapActivity,
-    MapActivityQuery, MapSnapshot, MapSnapshotQuery, RemoteEndpoint, TrafficHistory, Transport,
+    ActivityPoint, AppRef, Direction, EndpointAsn, EndpointGeo, FlowRollup, FlowStat, FlowTable,
+    FlowTableQuery, MapActivity, MapActivityQuery, MapSnapshot, MapSnapshotQuery, RemoteEndpoint,
+    TrafficHistory, Transport,
 };
 use uplink_proto::query::{EventQuery, HistoryQuery, TimeRange};
 use uplink_store::repos::app_identity::AppIdentityRepo;
@@ -273,6 +274,32 @@ impl FlowPersistence for StoreFlowPersistence {
         })
     }
 
+    async fn flow_table(&self, query: FlowTableQuery) -> Result<FlowTable, PersistError> {
+        let query = query.clamped();
+        let range = query.range;
+        let snapshot = self
+            .network
+            .flow_table(
+                StoreBridge::range(range),
+                query.app_identity_id.as_deref(),
+                query.limit,
+            )
+            .map_err(StoreBridge::error)?;
+        let range_secs = (range.duration_ms().max(1) as f64) / 1_000.0;
+        let flows = snapshot
+            .flows
+            .into_iter()
+            .map(|flow| Self::snapshot_flow(flow, range_secs))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(FlowTable {
+            range,
+            truncated: (flows.len() as u32) < snapshot.total_endpoints,
+            total_endpoints: snapshot.total_endpoints,
+            flows,
+            oldest_unix_ms: self.network.oldest_bucket().map_err(StoreBridge::error)?,
+        })
+    }
+
     async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {
         self.network.known_app_ids().map_err(StoreBridge::error)
     }
@@ -462,6 +489,20 @@ mod tests {
             .unwrap();
         assert!(before_data.flows.is_empty());
         assert_eq!(before_data.oldest_unix_ms, Some(0));
+
+        let wide = TimeRange::new(0, 1_000_000);
+        let table = flows
+            .flow_table(FlowTableQuery::new(wide, Some(a.id.clone()), 10))
+            .await
+            .unwrap();
+        assert_eq!((table.total_endpoints, table.flows.len()), (2, 2));
+        assert_eq!(table.flows[0].bytes_sent, Some(18_000));
+        assert_eq!(table.flows[0].tx_bps, Some(18.0));
+        let other = flows
+            .flow_table(FlowTableQuery::new(wide, Some("missing".into()), 10))
+            .await
+            .unwrap();
+        assert!(other.flows.is_empty() && !other.truncated);
     }
 
     #[tokio::test]

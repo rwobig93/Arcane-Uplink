@@ -107,6 +107,13 @@ impl FlowPersistence for NoPersistence {
         no_history()
     }
 
+    async fn flow_table(
+        &self,
+        _query: network::FlowTableQuery,
+    ) -> Result<network::FlowTable, PersistError> {
+        no_history()
+    }
+
     async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {
         Ok(Vec::new())
     }

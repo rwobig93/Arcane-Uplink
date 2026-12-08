@@ -234,10 +234,11 @@ const SNAPSHOT_SQL: &str = "
                COALESCE(SUM(bytes_sent), 0) + COALESCE(SUM(bytes_recv), 0) AS total
         FROM network_flows_1m
         WHERE bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2
+          AND (?3 IS NULL OR app_identity_id = ?3)
           AND remote_ip IS NOT NULL AND remote_port IS NOT NULL
         GROUP BY app_identity_id, remote_ip, remote_port, proto
         ORDER BY total DESC, conns DESC, app_identity_id, remote_ip, remote_port, proto
-        LIMIT ?3
+        LIMIT ?4
     ) f
     LEFT JOIN app_identity i ON i.id = f.app_identity_id
     ORDER BY f.total DESC, f.conns DESC, f.app_identity_id, f.remote_ip, f.remote_port, f.proto";
@@ -246,6 +247,7 @@ const SNAPSHOT_COUNT_SQL: &str = "
     SELECT COUNT(*) FROM (
         SELECT 1 FROM network_flows_1m
         WHERE bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2
+          AND (?3 IS NULL OR app_identity_id = ?3)
           AND remote_ip IS NOT NULL AND remote_port IS NOT NULL
         GROUP BY app_identity_id, remote_ip, remote_port, proto)";
 
@@ -415,13 +417,27 @@ impl NetworkRepo {
     /// `range`, summed across its buckets, with the count of all endpoints in
     /// the range. Reads on the reader pool.
     pub fn snapshot_flows(&self, range: TimeRange, limit: u32) -> Result<FlowSnapshot, StoreError> {
+        self.flow_table(range, None, limit)
+    }
+
+    /// [`Self::snapshot_flows`] restricted to one app when `app_identity_id`
+    /// is set; the endpoint count covers the same filter.
+    pub fn flow_table(
+        &self,
+        range: TimeRange,
+        app_identity_id: Option<&str>,
+        limit: u32,
+    ) -> Result<FlowSnapshot, StoreError> {
         let conn = self.pool.get()?;
         let (start, end) = (range.start_unix_ms(), range.end_unix_ms());
-        let total_endpoints: i64 =
-            conn.query_row(SNAPSHOT_COUNT_SQL, params![start, end], |row| row.get(0))?;
+        let total_endpoints: i64 = conn.query_row(
+            SNAPSHOT_COUNT_SQL,
+            params![start, end, app_identity_id],
+            |row| row.get(0),
+        )?;
         let mut stmt = conn.prepare_cached(SNAPSHOT_SQL)?;
         let flows = stmt
-            .query_map(params![start, end, limit], |row| {
+            .query_map(params![start, end, app_identity_id, limit], |row| {
                 let id: String = row.get(0)?;
                 let exe_path: Option<String> = row.get(14)?;
                 let windows_service: Option<String> = row.get(15)?;
@@ -1021,18 +1037,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flow_table_filters_by_app_and_counts_only_that_app() {
+        let store = open_test_store().await;
+        let a = app(&store, "/usr/bin/a").await;
+        let b = app(&store, "/usr/bin/b").await;
+        let repo = store.network();
+        repo.accumulate(vec![
+            flow(&a, 0, 1, 443, Some(100), Some(100)),
+            flow(&a, 60_000, 1, 443, Some(100), Some(100)),
+            flow(&a, 60_000, 2, 80, Some(1), Some(1)),
+            flow(&b, 0, 1, 443, Some(5), Some(5)),
+            flow(&a, 120_000, 3, 3, Some(9), Some(9)),
+        ])
+        .await
+        .expect("accumulate");
+
+        let only_a = repo
+            .flow_table(window(0, 120_000), Some(&a), 10)
+            .expect("app a");
+        assert_eq!(only_a.total_endpoints, 2, "range end is exclusive");
+        assert!(only_a.flows.iter().all(|f| f.app.app_identity_id == a));
+        assert_eq!(only_a.flows[0].bytes_sent, Some(200));
+
+        let cut = repo
+            .flow_table(window(0, 180_000), Some(&a), 1)
+            .expect("cut");
+        assert_eq!((cut.flows.len(), cut.total_endpoints), (1, 3));
+
+        let everyone = repo.flow_table(window(0, 120_000), None, 10).expect("all");
+        assert_eq!(everyone.total_endpoints, 3);
+        assert_eq!(
+            everyone,
+            repo.snapshot_flows(window(0, 120_000), 10).expect("same")
+        );
+        let none = repo
+            .flow_table(window(0, 120_000), Some("missing"), 10)
+            .expect("missing app");
+        assert_eq!(none, FlowSnapshot::default());
+    }
+
+    #[tokio::test]
     async fn snapshot_and_activity_read_through_the_bucket_index() {
         let store = open_test_store().await;
         let conn = store.network().pool.get().expect("reader");
         for (sql, params) in [
-            (SNAPSHOT_SQL, 3),
-            (SNAPSHOT_COUNT_SQL, 2),
+            (SNAPSHOT_SQL, 4),
+            (SNAPSHOT_COUNT_SQL, 3),
             (ACTIVITY_SQL, 3),
         ] {
             let mut stmt = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .expect("plan");
-            let args: Vec<i64> = vec![0, 3_600_000, 60_000];
+            let args: Vec<i64> = vec![0, 3_600_000, 60_000, 10];
             let details: Vec<String> = stmt
                 .query_map(rusqlite::params_from_iter(&args[..params]), |r| r.get(3))
                 .expect("plan rows")

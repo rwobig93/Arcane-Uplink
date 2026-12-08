@@ -471,6 +471,9 @@ impl PillarBackend for WindowsNetworkMonitor {
             Command::Read(ReadCommand::MapActivity { query }) => Ok(Response::MapActivity(
                 inner.store.map_activity(query).await?,
             )),
+            Command::Read(ReadCommand::FlowTable { query }) => {
+                Ok(Response::FlowTable(inner.store.flow_table(query).await?))
+            }
             Command::Read(ReadCommand::Capabilities) => {
                 Ok(Response::Capabilities(self.capabilities()))
             }

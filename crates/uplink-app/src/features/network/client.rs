@@ -10,8 +10,8 @@ use uplink_proto::events::{
     Response as EventsResponse, PILLAR as EVENTS_PILLAR,
 };
 use uplink_proto::network::{
-    AppRef, Command, Event, MapActivity, MapActivityQuery, MapSnapshot, MapSnapshotQuery,
-    ReadCommand, Response, Topic, TrafficHistory, PILLAR,
+    AppRef, Command, Event, FlowTable, FlowTableQuery, MapActivity, MapActivityQuery, MapSnapshot,
+    MapSnapshotQuery, ReadCommand, Response, Topic, TrafficHistory, PILLAR,
 };
 use uplink_proto::query::{EventQuery, HistoryQuery, TimeRange, UnixMs};
 
@@ -113,6 +113,19 @@ impl NetworkClient {
         map_activity_reply(self.pillar.request(command).await?)
     }
 
+    /// The endpoints active over `range`, busiest first, at most `limit`, for one app when
+    /// `app_identity_id` is set.
+    pub async fn flow_table(
+        self,
+        range: TimeRange,
+        app_identity_id: Option<String>,
+        limit: u32,
+    ) -> Result<FlowTable, Failure> {
+        let query = FlowTableQuery::new(range, app_identity_id, limit);
+        let command = Command::Read(ReadCommand::FlowTable { query });
+        flow_table_reply(self.pillar.request(command).await?)
+    }
+
     /// The newest first-seen events inside `range` and whether that event kind is recorded at all.
     pub async fn first_seen_history(
         self,
@@ -190,6 +203,14 @@ fn map_snapshot_reply(response: Response) -> Result<MapSnapshot, Failure> {
 fn map_activity_reply(response: Response) -> Result<MapActivity, Failure> {
     match response {
         Response::MapActivity(activity) => Ok(activity),
+        other => Err(Failure::unexpected(PILLAR, &other)),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn flow_table_reply(response: Response) -> Result<FlowTable, Failure> {
+    match response {
+        Response::FlowTable(table) => Ok(table),
         other => Err(Failure::unexpected(PILLAR, &other)),
     }
 }

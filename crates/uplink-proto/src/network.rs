@@ -78,6 +78,11 @@ pub enum ReadCommand {
     MapActivity {
         query: MapActivityQuery,
     },
+    /// The endpoints active over any stored range, aggregated per app and
+    /// endpoint, optionally for one app.
+    FlowTable {
+        query: FlowTableQuery,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -96,6 +101,7 @@ pub enum Response {
     Apps(Vec<AppRef>),
     MapSnapshot(MapSnapshot),
     MapActivity(MapActivity),
+    FlowTable(FlowTable),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -434,6 +440,48 @@ pub struct MapSnapshot {
     pub window_ms: u32,
     pub flows: Vec<FlowStat>,
     /// Endpoints active in the window, before the limit cut.
+    pub total_endpoints: u32,
+    pub truncated: bool,
+    /// Start of the oldest stored bucket; `None` when nothing is stored.
+    pub oldest_unix_ms: Option<UnixMs>,
+}
+
+/// Request for the endpoints active in `range`, for one app when
+/// `app_identity_id` is set. Unlike [`MapSnapshotQuery`] the range is bounded
+/// only by what is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowTableQuery {
+    pub range: TimeRange,
+    pub app_identity_id: Option<String>,
+    pub limit: u32,
+}
+
+impl FlowTableQuery {
+    pub fn new(range: TimeRange, app_identity_id: Option<String>, limit: u32) -> Self {
+        Self {
+            range,
+            app_identity_id,
+            limit,
+        }
+    }
+
+    /// `limit` clamped to `1..=`[`MAP_SNAPSHOT_LIMIT`].
+    pub fn clamped(self) -> Self {
+        Self {
+            limit: self.limit.clamp(1, MAP_SNAPSHOT_LIMIT),
+            ..self
+        }
+    }
+}
+
+/// Endpoints over a [`FlowTableQuery`] range, ordered by traffic, with the
+/// stored (not re-resolved) geo and ASN of [`MapSnapshot`]; `tx_bps`/`rx_bps`
+/// average the whole range.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowTable {
+    pub range: TimeRange,
+    pub flows: Vec<FlowStat>,
+    /// Endpoints active in the range, before the limit cut.
     pub total_endpoints: u32,
     pub truncated: bool,
     /// Start of the oldest stored bucket; `None` when nothing is stored.
@@ -813,6 +861,12 @@ mod tests {
             Command::Read(ReadCommand::MapActivity {
                 query: MapActivityQuery::new(range, 200),
             }),
+            Command::Read(ReadCommand::FlowTable {
+                query: FlowTableQuery::new(range, Some("app-1".into()), 500),
+            }),
+            Command::Read(ReadCommand::FlowTable {
+                query: FlowTableQuery::new(range, None, 2_000),
+            }),
             Command::Configure(ConfigureCommand::SetSettings(NetworkSettings {
                 bandwidth_thresholds: vec![BandwidthThreshold {
                     app_identity_id: None,
@@ -872,6 +926,13 @@ mod tests {
                 ],
                 oldest_unix_ms: None,
             }),
+            Response::FlowTable(FlowTable {
+                range,
+                flows: live.flows.clone(),
+                total_endpoints: 9,
+                truncated: true,
+                oldest_unix_ms: Some(60_000),
+            }),
         ] {
             assert_round_trip(&response);
         }
@@ -898,6 +959,19 @@ mod tests {
         assert_eq!(
             (within.at_unix_ms, within.window_ms, within.limit),
             (7, 300_000, 50)
+        );
+    }
+
+    #[test]
+    fn flow_table_query_clamps_only_the_limit() {
+        let range = TimeRange::new(0, 90 * 86_400_000);
+        let clamp = |limit| FlowTableQuery::new(range, Some("a".into()), limit).clamped();
+        assert_eq!(clamp(0).limit, 1);
+        assert_eq!(clamp(u32::MAX).limit, MAP_SNAPSHOT_LIMIT);
+        let within = clamp(50);
+        assert_eq!(
+            (within.range, within.app_identity_id.as_deref(), within.limit),
+            (range, Some("a"), 50)
         );
     }
 

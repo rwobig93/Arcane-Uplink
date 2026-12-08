@@ -1269,6 +1269,19 @@ impl FlowPersistence for MemoryStore {
         })
     }
 
+    async fn flow_table(
+        &self,
+        query: uplink_proto::network::FlowTableQuery,
+    ) -> Result<uplink_proto::network::FlowTable, PersistError> {
+        Ok(uplink_proto::network::FlowTable {
+            range: query.range,
+            flows: Vec::new(),
+            total_endpoints: 0,
+            truncated: false,
+            oldest_unix_ms: None,
+        })
+    }
+
     async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {
         Ok(Vec::new())
     }

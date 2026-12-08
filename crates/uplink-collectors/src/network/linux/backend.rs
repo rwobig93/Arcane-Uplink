@@ -259,6 +259,9 @@ impl PillarBackend for LinuxNetworkBackend {
             Command::Read(ReadCommand::MapActivity { query }) => {
                 Response::MapActivity(shared.store.map_activity(query).await?)
             }
+            Command::Read(ReadCommand::FlowTable { query }) => {
+                Response::FlowTable(shared.store.flow_table(query).await?)
+            }
             Command::Read(ReadCommand::Capabilities) => {
                 Response::Capabilities(shared.capabilities())
             }

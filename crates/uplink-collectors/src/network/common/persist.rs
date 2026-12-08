@@ -5,7 +5,7 @@
 use async_trait::async_trait;
 use uplink_core::identity::AppIdentity;
 use uplink_proto::network::{
-    AppRef, FlowRollup, MapActivity, MapActivityQuery, MapSnapshot, MapSnapshotQuery,
+    AppRef, FlowRollup, FlowTable, FlowTableQuery, MapActivity, MapActivityQuery, MapSnapshot, MapSnapshotQuery,
     TrafficHistory,
 };
 use uplink_proto::query::{EventQuery, HistoryQuery};
@@ -40,6 +40,9 @@ pub trait FlowPersistence: Send + Sync {
 
     /// Traffic and endpoint count per time bucket over the query's range.
     async fn map_activity(&self, query: MapActivityQuery) -> Result<MapActivity, PersistError>;
+
+    /// The busiest endpoints over the query's range, optionally for one app.
+    async fn flow_table(&self, query: FlowTableQuery) -> Result<FlowTable, PersistError>;
 
     /// Every app identity id with recorded traffic, used to preload
     /// `FirstSeenTracker` so restarts do not re-announce known apps.
