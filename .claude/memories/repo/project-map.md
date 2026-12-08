@@ -49,6 +49,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-collectors/src/resources/common/net_link.rs` - `LinkRefresher` (30s link table cache), `DefaultRoute::primary`, stamping of `InterfaceStats` link speed / primary / effective speed after `link_speed_overrides` (20-1).
 - `crates/uplink-collectors/src/resources/{windows,linux}/net_link.rs` - per-OS link table: IP Helper `GetIfTable2`/`GetIpForwardTable2` (Windows), `/sys/class/net/*/speed` + `/proc/net/*route` (Linux, fixtures in `tests/fixtures/resources/proc_net_*`).
 - `crates/uplink-collectors/src/resources/windows/thermal_zone.rs` - ACPI thermal-zone CPU temperature via PDH counter (Windows CPU temp source).
+- `crates/uplink-collectors/src/resources/windows/{drive_temp,battery_temp}.rs` - SSD/NVMe drive temperatures (storage IOCTL) and laptop battery temperature (battery IOCTL); `resources/common/virt.rs` VM detection for the no-sensor explanation.
 - `crates/uplink-collectors/tests/fixtures/installs/` - install tracker fixtures (Windows reliability event XML, Linux package DB samples, `linux/journal/` journalctl JSON and `--list-boots` samples).
 - `crates/uplink-collectors/src/installs/linux/mod.rs` - Linux installs engine; per-source reconcile loop with hourly or on-signal inventory refresh for journal sources
 - `crates/uplink-collectors/src/installs/linux/reliability/` - Linux reliability records from journalctl (coredumps, failed units, OOM, kernel faults; unexpected shutdowns from `--list-boots` + stop markers); message ids in `mod.rs`
@@ -89,14 +90,16 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-host/src/widgets/dock_windows.rs` - Windows AppBar dock (SHAppBarMessage, subclass, display list, exit and panic release).
 - `crates/uplink-host/src/widgets/dock_x11.rs` - X11 dock (`_NET_WM_WINDOW_TYPE_DOCK`, `_NET_WM_STRUT_PARTIAL`, RandR displays).
 - `crates/uplink-host/src/widgets/desktop_linux.rs` - Linux session detection (shared `SessionType`), XWayland forcing, On desktop and Always on top availability
+- `crates/uplink-host/src/compositor.rs` - Linux compositing probe (Wayland, X11 `_NET_WM_CM_S<n>` owner) and polling X11 `CompositorWatch`.
 - `crates/uplink-app/` - the iced desktop app (package `uplink-app`, binary `uplink-ui`); `build.rs`, `resources/` (icon, Windows manifest), `tests/`, `[package.metadata.packager]` for cargo-packager.
 - `crates/uplink-app/src/client/` - shared pillar client (request/stream/failure mapping).
 - `crates/uplink-app/src/shell/` - app shell: `app.rs` (update/view/subscriptions), `startup.rs` (visibility, close-to-tray, `--route`), `chrome.rs` (window/title bar), `sidebar.rs`, `degraded.rs` (degraded banner, `GuidanceKind` not running / no access, `Guidance` prose plus command blocks, "How to fix this" modal).
 - `crates/uplink-app/src/shell/events_feed.rs` - unread events feed for tray badge and notifications.
 - `crates/uplink-app/src/shell/popup.rs` - themed popup windows (tray menu).
+- `crates/uplink-app/src/shell/rounded_surface.rs` - Linux rounded main window state and live compositor transitions.
 - `crates/uplink-app/src/features/<route>/` - one directory per screen (overview, resources, installs, network, reachability, alerts, events, widgets, settings incl. `appearance/`, about, updates); `features/mod.rs` holds `Route` and `FeatureMessage`.
 - `crates/uplink-app/src/kit/` - shared components: table (`table/`), charts (`chart/`), gauge, bar, sparkline, heatgrid, range picker, modal, tabs, toast, combobox, title bar, `form.rs`, `icon.rs`, `export.rs`; examples `kit_gallery`, `chart_gallery`, `table_bench` in `crates/uplink-app/examples/`.
-- `crates/uplink-app/src/kit/modal.rs` - `ModalSize` presets, `body()` scroll helper with gutter.
+- `crates/uplink-app/src/kit/modal.rs` - `ModalSize` presets, `body()` scroll helper with gutter, `anchored`/`top_bar`/`footer`, `window_size` body height cap.
 - `crates/uplink-app/src/kit/collapsible.rs` - `Collapsible::new(key, open, header, body)` with header slot, chevron, persisted open state via `UiStateToggle`.
 - `crates/uplink-app/src/kit/coordinate_field.rs` - single paste-friendly lat/lon input with help dialog; parses via `features/network/lib/geolocation.rs` `parse_pair`.
 - `crates/uplink-app/src/kit/timeline.rs` - generic time bucketing and day grouping.
@@ -111,11 +114,20 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/src/kit/context_menu.rs` - right-click menus (widgets, tray popup).
 - `crates/uplink-app/src/kit/color_picker.rs` - inline colour picker (quick picks, HSV sliders over `theme/hsv.rs`, `#rrggbb` field, Reset) and `swatch_button`; used by widget item colours.
 - `crates/uplink-app/src/kit/form_draft.rs` - form draft/save state.
+- `crates/uplink-app/src/kit/field_list.rs` - shared label/value rows (`FieldList`, `field_row`) for detail dialogs.
+- `crates/uplink-app/src/kit/list.rs` - bordered `ListRow` and `List`; zebra rule in `kit/table/state.rs` `is_striped`.
+- `crates/uplink-app/src/kit/scroll.rs` - `GUTTER`, `gutter_padding`, `ScrollPage` (standard page scroll with right gutter).
+- `crates/uplink-app/src/kit/gauge_card.rs` - fixed-size `GaugeCard` with title bar; `format/text.rs` `truncate_chars`.
+- `crates/uplink-app/src/kit/pager.rs` - `PagerState` + pager view (page math, size picker, "Showing x-y of N").
+- `crates/uplink-app/src/kit/restart_prompt.rs` - "Restart now?" dialog, queued with `ctx.chrome.request_restart`.
+- `crates/uplink-app/src/kit/exclusion_list.rs` - removable exclusion list (title, subtitle, X per row).
+- `crates/uplink-app/src/kit/time_scrubber.rs` - history timeline scrubber (span pills, marker, Live).
 - `crates/uplink-app/src/{theme,motion,config}/` - palette/fonts/theme runtime, animation clock (`Animated*`), `ui.json` config handle.
 - `crates/uplink-app/src/motion/pace.rs` - per-window animation frame pacing.
 - `crates/uplink-app/src/copy.rs` - shared UI phrases.
 - `crates/uplink-app/src/effects/` - ambient scene host plus `scenes/` (aurora ribbons for the glass theme, soft bokeh for the haze theme, code rain, grid, bubbles, runes); `UPLINK_EFFECTS_SCENE`/`UPLINK_EFFECTS_TIER` diagnostics.
 - `crates/uplink-app/src/platform/` - tray, notifications, single instance, autostart, renderer selection, icon, UI-thread bridge.
+- `crates/uplink-app/src/platform/relaunch.rs` - unelevated self-restart (AppImage, "(deleted)" exe, start-up environment); `platform/elevation.rs` holds `ProcessToken`, `AdminAccess` and the off-thread UAC relaunch.
 - `crates/uplink-app/src/platform/display_server.rs` - applies the XWayland opt-in (clears Wayland env vars) before iced starts
 - `crates/uplink-app/src/platform/frame_probe.rs` - frame timing probe (`UPLINK_FRAME_PROBE`) incl. per-window tallies.
 - `crates/uplink-app/src/platform/elevation.rs` - `Elevation::is_elevated` and UAC `relaunch_elevated` (ShellExecuteExW runas), quoting, `ElevationError`.
@@ -128,6 +140,11 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/src/platform/reveal.rs` - "Open directory" (explorer /select).
 - `crates/uplink-app/src/widgets/` and `format/` - widget windows and bodies; rate/unit/time/quiet-hours/export formatters.
 - `crates/uplink-app/src/features/network/shared_feed.rs` - Network page live feed shared with the network map widget (`ctx.network_live`, `ctx.network_map_widgets` keep the live topic open); `network/map/embedded.rs` draws the map outside the page
+- `crates/uplink-app/src/features/network/map/` - map tab: `history.rs` + `timeline.rs` (history scrubber, snapshot/activity loading), `entries.rs` ("Servers on the map" table following live or historical view).
+- `crates/uplink-app/src/features/events/timeline.rs` - Events Timeline tab (stacked per-group chart, brush, export); `features/events/types/` Event types page incl. excluded apps.
+- `crates/uplink-app/src/features/installs/reliability.rs` - Software > Reliability tab; `installs/detail.rs` troubleshooting dialog; `installs/lib/reliability_lookup.rs` Event Viewer path and journalctl command.
+- `crates/uplink-app/src/features/alerts/selection.rs` - alerts paging selection (page vs all matching) and banner text.
+- `crates/uplink-app/src/features/reachability/view/path_history.rs` + `model/path_history.rs` - route change history dialog.
 - `crates/uplink-app/assets/` - `themes/` (incl. `haze.json`, sixth builtin theme with the bokeh scene), `fonts/`, `icons/`, `map/`; every non-theme file must be claimed in `features/about/attribution.rs`.
 - `crates/uplink-agent/src/events/` - events pillar: `hub`, `sink`, `routing`, `service`, `adapters` (+ `adapters_updates`), `names` (event names), `throughput` (throughput watch).
 - `crates/uplink-agent/src/http_clients.rs` - shared HTTPS clients.
