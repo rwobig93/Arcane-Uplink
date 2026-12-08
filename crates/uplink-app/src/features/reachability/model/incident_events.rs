@@ -8,7 +8,7 @@ use std::net::IpAddr;
 
 use uplink_proto::query::UnixMs;
 use uplink_proto::reachability::{
-    Event, HopRef, ReachabilityEvent, ReachabilityEventKind, ReachabilityEventRecord,
+    Event, HopLabel, HopRef, ReachabilityEvent, ReachabilityEventKind, ReachabilityEventRecord,
 };
 
 /// The summarised incident carried by a live `Events` topic message, or `None` for the legacy
@@ -84,14 +84,41 @@ pub fn latest_blamed_hop<'a>(
         .find_map(|r| blamed_hop_of(&r.event))
 }
 
-/// The baseline and observed hop addresses of a `PathChanged` event, rendered directly by the
-/// path graph rather than diffed against a client-side baseline.
+/// The baseline and observed hops of a `PathChanged` event, rendered directly by the path graph
+/// and the route history rather than diffed against a client-side baseline. The label vectors
+/// run parallel to the address vectors and are empty for events recorded without them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PathChange {
     pub target_id: String,
     pub baseline: Vec<Option<IpAddr>>,
     pub observed: Vec<Option<IpAddr>>,
+    pub baseline_labels: Vec<Option<HopLabel>>,
+    pub observed_labels: Vec<Option<HopLabel>>,
     pub ts_unix_ms: UnixMs,
+}
+
+impl PathChange {
+    /// The change a `PathChanged` event records, `None` for any other event.
+    pub fn from_event(event: &ReachabilityEvent) -> Option<Self> {
+        match event {
+            ReachabilityEvent::PathChanged {
+                target_id,
+                baseline,
+                observed,
+                baseline_labels,
+                observed_labels,
+                ts_unix_ms,
+            } => Some(Self {
+                target_id: target_id.clone(),
+                baseline: baseline.clone(),
+                observed: observed.clone(),
+                baseline_labels: baseline_labels.clone(),
+                observed_labels: observed_labels.clone(),
+                ts_unix_ms: *ts_unix_ms,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// The most recent `PathChanged` for a target in records ordered newest first.
@@ -102,21 +129,7 @@ pub fn latest_path_change(
     records
         .iter()
         .filter(|r| r.event.target_id() == target_id)
-        .find_map(|r| match &r.event {
-            ReachabilityEvent::PathChanged {
-                target_id,
-                baseline,
-                observed,
-                ts_unix_ms,
-                ..
-            } => Some(PathChange {
-                target_id: target_id.clone(),
-                baseline: baseline.clone(),
-                observed: observed.clone(),
-                ts_unix_ms: *ts_unix_ms,
-            }),
-            _ => None,
-        })
+        .find_map(|r| PathChange::from_event(&r.event))
 }
 
 /// Records one feed keeps: what a single history query returns, so a long session of live
@@ -331,6 +344,8 @@ mod tests {
                 target_id: "t1".into(),
                 baseline: vec![ip(1)],
                 observed: vec![ip(2)],
+                baseline_labels: Vec::new(),
+                observed_labels: Vec::new(),
                 ts_unix_ms: 1000,
             })
         );

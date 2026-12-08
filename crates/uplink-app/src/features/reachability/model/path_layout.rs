@@ -225,6 +225,8 @@ mod tests {
             target_id: "t1".into(),
             baseline,
             observed,
+            baseline_labels: Vec::new(),
+            observed_labels: Vec::new(),
             ts_unix_ms: 0,
         }
     }

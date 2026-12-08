@@ -35,6 +35,7 @@ use self::client::{Failure, ReachabilityClient};
 use self::hop_table::HopRow;
 use self::model::export::{time_series_table, NamedSeries};
 use self::model::incident_events::{EventKey, IncidentFeed};
+use self::model::path_history::PathHistory;
 use self::path_graph::PathGraph;
 use self::target_editor::{TargetEdit, TargetEditor};
 use crate::format::{ExportFormat, ExportTable};
@@ -55,6 +56,8 @@ pub(crate) const HISTORY_TAB: usize = 3;
 pub(crate) const INCIDENTS_TAB: usize = 4;
 /// Incident lookback for the blamed hop and path diff, independent of the incident log range.
 const CONTEXT_RANGE: TimeRangePreset = TimeRangePreset::OneDay;
+/// Lookback for the route change history, the longest the agent retains events.
+const PATH_HISTORY_RANGE: TimeRangePreset = TimeRangePreset::OneYear;
 /// Width the latency history request is sized for; the chart decimates anything denser.
 const HISTORY_CHART_WIDTH: f32 = 1_200.0;
 const HISTORY_MAX_POINTS: u32 = 2_000;
@@ -161,6 +164,7 @@ pub struct State {
     hop_rows: Vec<HopRow>,
     hop_columns: Vec<Column<HopRow, Message>>,
     hop_table: TableState,
+    path_history: PathHistory,
     path_graph: PathGraph,
 
     history_range: TimeRangePreset,
@@ -208,6 +212,10 @@ pub enum Message {
     TargetsLoaded(Result<Vec<TargetStatus>, Failure>),
     RollingHopsLoaded(String, Result<Vec<HopStat>, Failure>),
     ContextLoaded(String, Result<Vec<ReachabilityEventRecord>, Failure>),
+    OpenPathHistory,
+    ClosePathHistory,
+    PathHistoryLoaded(String, Result<Vec<ReachabilityEventRecord>, Failure>),
+    PathHistoryPage(usize),
     HopTable(TableMessage),
 
     HistoryRange(TimeRangePreset),
@@ -298,6 +306,7 @@ impl State {
             hop_rows: Vec::new(),
             hop_columns: hop_table::columns(),
             hop_table: TableState::default(),
+            path_history: PathHistory::default(),
             path_graph: PathGraph::new(),
             history_range: TimeRangePreset::OneHour,
             latency: Loadable::Idle,

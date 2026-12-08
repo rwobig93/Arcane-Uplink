@@ -3,6 +3,7 @@
 mod history;
 mod incidents;
 mod path;
+mod path_history;
 pub(super) mod status;
 mod targets;
 
@@ -126,6 +127,9 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
             .footer(footer)
             .dismissible(!state.deleting)
             .view(p);
+    }
+    if state.path_history.is_open() {
+        return path_history::dialog(state, p, page);
     }
     page
 }

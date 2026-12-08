@@ -2,7 +2,7 @@
 //! at this ttl, a stat not computed yet, or a hop read back from the store, which keeps no last
 //! RTT) read "unknown", never 0.
 
-use uplink_proto::reachability::{HopEnrichment, HopStat, ProbeProtocol};
+use uplink_proto::reachability::{HopEnrichment, HopLabel, HopStat, ProbeProtocol};
 
 use super::model::path_layout::HopSeverity;
 use crate::format::UNKNOWN;
@@ -35,6 +35,20 @@ pub fn asn_label(enrichment: Option<&HopEnrichment>) -> String {
         Some((asn, Some(name))) => format!("AS{asn} ({name})"),
         Some((asn, None)) => format!("AS{asn}"),
     }
+}
+
+/// ASN with organisation and country code of a stored label, joined with `-`. `None` when the
+/// label records neither, so a hop without them shows no placeholder.
+pub fn label_detail(label: &HopLabel) -> Option<String> {
+    let asn = label.asn.map(|asn| {
+        asn_label(Some(&HopEnrichment {
+            asn: Some(asn),
+            as_name: label.as_name.clone(),
+            ..HopEnrichment::default()
+        }))
+    });
+    let parts: Vec<String> = asn.into_iter().chain(label.country.clone()).collect();
+    (!parts.is_empty()).then(|| parts.join(" - "))
 }
 
 /// City and country, when either is known.
@@ -86,6 +100,35 @@ mod tests {
         assert_eq!(format_ms(None), "unknown");
         assert_eq!(format_ms(Some(1.25)), "1.2 ms");
         assert_eq!(asn_label(None), "unknown");
+    }
+
+    #[test]
+    fn label_detail_joins_what_is_recorded_without_stray_separators() {
+        let full = HopLabel {
+            rdns: Some("edge.example.net".into()),
+            asn: Some(64500),
+            as_name: Some("Example".into()),
+            country: Some("NL".into()),
+        };
+        assert_eq!(
+            label_detail(&full).as_deref(),
+            Some("AS64500 (Example) - NL")
+        );
+        let asn_only = HopLabel {
+            asn: Some(64500),
+            ..HopLabel::default()
+        };
+        assert_eq!(label_detail(&asn_only).as_deref(), Some("AS64500"));
+        let country_only = HopLabel {
+            country: Some("NL".into()),
+            ..HopLabel::default()
+        };
+        assert_eq!(label_detail(&country_only).as_deref(), Some("NL"));
+        let host_only = HopLabel {
+            rdns: Some("edge.example.net".into()),
+            ..HopLabel::default()
+        };
+        assert_eq!(label_detail(&host_only), None);
     }
 
     #[test]

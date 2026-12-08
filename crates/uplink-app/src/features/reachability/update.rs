@@ -15,7 +15,7 @@ use super::model::runs_history::{
 use super::target_editor::TargetEditor;
 use super::{
     HopChoice, Loadable, Message, State, TargetChoice, CONTEXT_RANGE, HISTORY_CHART_WIDTH,
-    HISTORY_MAX_POINTS, HISTORY_TAB,
+    HISTORY_MAX_POINTS, HISTORY_TAB, PATH_HISTORY_RANGE,
 };
 use crate::format::{ExportFormat, ExportTable};
 use crate::kit::chart::{ChartData, ChartState, PointCountOptions, Series};
@@ -37,6 +37,8 @@ impl State {
                     self.pending_delete = None;
                 } else if self.editor.as_ref().is_some_and(|e| !e.is_saving()) {
                     self.editor = None;
+                } else if self.pending_delete.is_none() && self.editor.is_none() {
+                    self.path_history.close();
                 }
                 Task::none()
             }
@@ -74,6 +76,30 @@ impl State {
                         self.recompute_path(&ctx.clock);
                     }
                 }
+                Task::none()
+            }
+            Message::OpenPathHistory => {
+                let Some(target_id) = self.selected.clone() else {
+                    return Task::none();
+                };
+                self.path_history.open(target_id.clone());
+                let range = PATH_HISTORY_RANGE.window_ending_at(now_unix_ms());
+                let reply_id = target_id.clone();
+                Task::perform(
+                    self.client.clone().path_changes(target_id, range),
+                    move |r| Message::PathHistoryLoaded(reply_id, r),
+                )
+            }
+            Message::ClosePathHistory => {
+                self.path_history.close();
+                Task::none()
+            }
+            Message::PathHistoryLoaded(target_id, result) => {
+                self.path_history.set_result(&target_id, result);
+                Task::none()
+            }
+            Message::PathHistoryPage(page) => {
+                self.path_history.go_to_page(page);
                 Task::none()
             }
             Message::HopTable(message) => {
@@ -405,6 +431,7 @@ impl State {
         self.latest_run = self.selected_target().and_then(|s| s.last_run.clone());
         self.rolling_hops = Loadable::Idle;
         self.context.reset(id.clone());
+        self.path_history.close();
         self.path_graph.clear();
         self.hop_table.select(None);
         self.history_hop = None;

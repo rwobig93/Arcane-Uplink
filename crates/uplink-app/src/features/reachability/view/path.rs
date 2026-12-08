@@ -8,12 +8,13 @@ use super::super::{Loadable, Message, State};
 use super::target_picker;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
-use crate::kit::form::{muted_text, warning_text};
+use crate::kit::focus_button::focus_button;
+use crate::kit::form::{action_button, muted_text, warning_text};
 use crate::kit::last_updated::format_absolute;
 use crate::kit::panel::Section;
 use crate::kit::table::table;
 use crate::shell::ctx::ViewCtx;
-use crate::theme::Palette;
+use crate::theme::{ButtonKind, Palette};
 
 const GRAPH_HEIGHT: f32 = 330.0;
 
@@ -61,11 +62,23 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
     if let Some(change) = latest_path_change(state.context.records(), target_id) {
         let at = format_absolute(u64::try_from(change.ts_unix_ms).unwrap_or(0));
         context = context.push(
-            Badge::new(format!("Path changed {at}"))
-                .tone(Tone::Info)
-                .view(p),
+            focus_button(
+                p,
+                Badge::new(format!("Path changed {at}"))
+                    .tone(Tone::Info)
+                    .view(p),
+            )
+            .padding(0)
+            .on_press(Message::OpenPathHistory)
+            .style(p.text_hover_button()),
         );
     }
+    context = context.push(action_button(
+        p,
+        "Route history",
+        ButtonKind::Ghost,
+        Some(Message::OpenPathHistory),
+    ));
     context = context.push(space().width(Length::Fill));
     context = context.push(muted_text(
         p,

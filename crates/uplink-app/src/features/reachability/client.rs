@@ -6,11 +6,11 @@
 use std::sync::Arc;
 
 use uplink_host::ipc::HostHandle;
-use uplink_proto::query::{EventQuery, HistoryQuery, SeriesPoint, TimeRange};
+use uplink_proto::query::{EventQuery, HistoryQuery, SeriesPoint, TimeRange, MAX_EVENTS_LIMIT};
 use uplink_proto::reachability::{
     Command, ConfigureCommand, Event, HopStat, IncidentReportDoc, ProbeRun,
-    ReachabilityCapabilities, ReachabilityEventRecord, ReadCommand, ReportFormat, Response, Target,
-    TargetStatus, Topic, PILLAR,
+    ReachabilityCapabilities, ReachabilityEvent, ReachabilityEventRecord, ReadCommand,
+    ReportFormat, Response, Target, TargetStatus, Topic, PILLAR,
 };
 
 use super::model::incident_events::EventKey;
@@ -128,6 +128,26 @@ impl ReachabilityClient {
         };
         match self.read(command).await? {
             Response::Events(records) => Ok(records),
+            other => Err(Failure::unexpected(PILLAR, &other)),
+        }
+    }
+
+    /// Every `PathChanged` record of one target in `range`, as deep as one read goes. The agent
+    /// has no per-kind filter, so other kinds are dropped here.
+    pub async fn path_changes(
+        self,
+        target_id: String,
+        range: TimeRange,
+    ) -> Result<Vec<ReachabilityEventRecord>, Failure> {
+        let command = ReadCommand::Events {
+            target_id: Some(target_id),
+            query: EventQuery::new(range, MAX_EVENTS_LIMIT),
+        };
+        match self.read(command).await? {
+            Response::Events(records) => Ok(records
+                .into_iter()
+                .filter(|r| matches!(r.event, ReachabilityEvent::PathChanged { .. }))
+                .collect()),
             other => Err(Failure::unexpected(PILLAR, &other)),
         }
     }

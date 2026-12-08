@@ -337,3 +337,45 @@ mod status_detail_tests {
         assert!(text.contains("last check failed: timed out"), "{text}");
     }
 }
+
+#[test]
+fn opening_the_route_history_starts_loading_and_a_stale_reply_is_ignored() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", None), status("b", None)])),
+        &mut ctx,
+    );
+    let _ = state.update(Message::OpenPathHistory, &mut ctx);
+    assert!(state.path_history.is_open());
+    assert!(state.path_history.changes().is_loading());
+
+    let _ = state.update(
+        Message::PathHistoryLoaded("b".into(), Ok(Vec::new())),
+        &mut ctx,
+    );
+    assert!(
+        state.path_history.changes().is_loading(),
+        "a reply for another target is ignored"
+    );
+    let _ = state.update(
+        Message::PathHistoryLoaded("a".into(), Ok(Vec::new())),
+        &mut ctx,
+    );
+    assert_eq!(state.path_history.changes().ready().map(Vec::len), Some(0));
+}
+
+#[test]
+fn escape_and_switching_target_close_the_route_history() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", None), status("b", None)])),
+        &mut ctx,
+    );
+    let _ = state.update(Message::OpenPathHistory, &mut ctx);
+    let _ = state.update(Message::Escape, &mut ctx);
+    assert!(!state.path_history.is_open());
+
+    let _ = state.update(Message::OpenPathHistory, &mut ctx);
+    let _ = state.update(Message::Select("b".into()), &mut ctx);
+    assert!(!state.path_history.is_open());
+}
