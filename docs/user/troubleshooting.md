@@ -111,6 +111,41 @@ The service groups every process it cannot identify under one app called "Unknow
 
 On Linux, full network monitoring needs the optional kernel component (eBPF) that ships with the service. When it cannot load on your system, the service falls back to reading socket tables, which only covers the service's own connections. The Network page then shows the notice "Connections from other accounts are hidden because full network monitoring is unavailable". Other apps are missing from the tables until the kernel component loads. Check that your kernel allows eBPF and restart the service, then see the service log for the reason.
 
+## Reliability shows nothing on Linux
+
+On Linux, the Software page's Reliability records come from the systemd journal: app crashes caught by systemd-coredump, failed services, out-of-memory kills, kernel faults and unexpected shutdowns. The service reads the journal through the `systemd-journal` group, which the installed service unit adds. If the page says the journal is not readable, check that the service runs with that group:
+
+```bash
+systemctl show arcane-uplink-agent -p SupplementaryGroups
+```
+
+The result should be `SupplementaryGroups=systemd-journal`. If it is empty, reinstall the package, or add the line `SupplementaryGroups=systemd-journal` to the `[Service]` section with `sudo systemctl edit arcane-uplink-agent`, then restart the service:
+
+```bash
+sudo systemctl restart arcane-uplink-agent
+```
+
+App crashes only appear when systemd-coredump handles crashes. It does by default on Fedora and Arch; on Debian and Ubuntu install the `systemd-coredump` package.
+
+### Unexpected shutdowns are not checked
+
+Unexpected shutdowns are found by reading the logs of earlier boots, so the journal must keep logs across reboots. When it does not, the page says the journal is not persistent. Create the journal folder and restart the journal service:
+
+```bash
+sudo mkdir -p /var/log/journal
+```
+
+```bash
+sudo systemctl restart systemd-journald
+```
+
+Shutdowns before this change cannot be checked. Things to know about these records:
+
+- A shutdown is reported the next time the computer starts, not when it happens
+- A forced restart or power-off (`systemctl reboot -ff` or `poweroff -ff`) skips the clean shutdown steps and is reported as unexpected
+- A computer that loses power while suspended or hibernated is reported as unexpected only if the last boot never started a clean shutdown
+- Only boots from the last 30 days are checked
+
 ## The app is slow or the window is blank
 
 - In **Settings > Appearance**, set "Background effects" to Low or Off and "Animations" to Off

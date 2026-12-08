@@ -9,7 +9,10 @@
 //! - persists events, inventories and journal cursors through
 //!   [`InstallsPersistence`] so a restart resumes without re-emitting
 //!   already-processed events;
-//! - fans new [`InstallEvent`]s out to every `Topic::Events` subscriber.
+//! - fans new [`InstallEvent`]s out to every `Topic::Events` subscriber;
+//! - records reliability records (crashes, failed units, out-of-memory
+//!   kills, kernel faults, unexpected shutdowns) from the systemd journal
+//!   in its own loop (see `reliability/`).
 //!
 //! PackageKit is handled separately from the generic per-source loop: it
 //! never contributes inventory (see `packagekit.rs`), it only wakes every
@@ -22,6 +25,7 @@ mod exec;
 mod flatpak;
 mod packagekit;
 mod pacman;
+mod reliability;
 mod rpm_ostree;
 mod snap;
 mod watch;
@@ -49,6 +53,7 @@ use self::dpkg::DpkgSource;
 use self::flatpak::FlatpakSource;
 use self::packagekit::PackageKitSource;
 use self::pacman::PacmanSource;
+use self::reliability::ReliabilityMonitor;
 use self::rpm_ostree::RpmOstreeSource;
 use self::snap::SnapSource;
 use self::zypper::ZypperSource;
@@ -66,6 +71,10 @@ const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Journal sources only re-read their full inventory this often when
 /// nothing signalled a change, since listing every package is expensive.
 const INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Previous boots only appear after a reboot, which restarts the agent, so
+/// the boot history is checked at start and then rarely.
+const BOOT_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 pub fn build(
     ctx: &PillarBuildContext,
@@ -107,6 +116,7 @@ pub fn build(
         alerts: ctx.alerts.for_source(),
         snapshot_seen: Mutex::new(Vec::new()),
         global_rescan: Arc::new(Notify::new()),
+        reliability: Arc::new(ReliabilityMonitor::system()),
     });
 
     let backend = LinuxInstallsBackend {
@@ -139,6 +149,7 @@ struct Shared {
     /// Notified by the PackageKit watcher; wakes every other source's loop
     /// for an immediate re-check instead of waiting for `POLL_INTERVAL`.
     global_rescan: Arc<Notify>,
+    reliability: Arc<ReliabilityMonitor>,
 }
 
 impl Shared {
@@ -174,13 +185,16 @@ impl Shared {
             .filter(move |s| filter.is_none_or(|f| s.kind() == *f))
     }
 
-    fn capabilities(&self) -> InstallsCapabilities {
+    async fn capabilities(&self) -> InstallsCapabilities {
         let mut sources: Vec<SourceStatus> = self.sources.iter().map(|s| s.detect()).collect();
         sources.push(self.packagekit.detect());
+        let reliability = self.reliability.statuses().await;
+        let reliability_available = ReliabilityMonitor::available(&reliability);
+        sources.extend(reliability);
         InstallsCapabilities {
             sources,
             other_users_visible: false,
-            reliability_available: false,
+            reliability_available,
         }
     }
 }
@@ -297,6 +311,34 @@ async fn run_source_loop(
     }
 }
 
+/// Reads new journal reliability records every poll (or on a rescan) and
+/// checks the boot history at start and every `BOOT_CHECK_INTERVAL`.
+async fn run_reliability_loop(shared: Arc<Shared>, mut stop_rx: watch_channel::Receiver<bool>) {
+    let mut last_boot_check: Option<Instant> = None;
+    loop {
+        shared.reliability.sync_journal(shared.store.as_ref()).await;
+        if last_boot_check.is_none_or(|at| at.elapsed() >= BOOT_CHECK_INTERVAL) {
+            shared
+                .reliability
+                .sync_boots(shared.store.as_ref(), now_unix_ms())
+                .await;
+            last_boot_check = Some(Instant::now());
+        }
+        tokio::select! {
+            _ = shared.global_rescan.notified() => {}
+            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+            result = stop_rx.changed() => {
+                if result.is_err() || *stop_rx.borrow() {
+                    return;
+                }
+            }
+        }
+        if *stop_rx.borrow() {
+            return;
+        }
+    }
+}
+
 async fn wait_for(signal: Option<&Arc<Notify>>) {
     match signal {
         Some(signal) => signal.notified().await,
@@ -362,6 +404,12 @@ impl Collector for LinuxInstallsCollector {
         for source in self.shared.sources.clone() {
             tokio::spawn(run_source_loop(
                 source,
+                self.shared.clone(),
+                self.stop_rx.clone(),
+            ));
+        }
+        if self.shared.reliability.enabled() {
+            tokio::spawn(run_reliability_loop(
                 self.shared.clone(),
                 self.stop_rx.clone(),
             ));
@@ -436,7 +484,7 @@ impl PillarBackend for LinuxInstallsBackend {
                 Ok(Response::Events(events))
             }
             Command::Read(ReadCommand::Capabilities) => {
-                Ok(Response::Capabilities(self.shared.capabilities()))
+                Ok(Response::Capabilities(self.shared.capabilities().await))
             }
             Command::Read(ReadCommand::Reliability { query }) => Ok(Response::Reliability(
                 self.shared.store.query_reliability(query).await?,
@@ -491,6 +539,7 @@ mod tests {
     use crate::installs::common::{
         InstallEvent, InstallEventKind, PackageKey, PackageRecord, SourceStatus,
     };
+    use crate::installs::linux::exec::FixedCommandRunner;
     use crate::service::MemorySettingsStore;
     use std::collections::HashMap;
     use tokio::sync::Mutex as AsyncMutex;
@@ -628,6 +677,7 @@ mod tests {
             alerts: AlertSink::disconnected(),
             snapshot_seen: Mutex::new(Vec::new()),
             global_rescan: Arc::new(Notify::new()),
+            reliability: unreadable_journal(),
         };
 
         // First reconcile: nothing installed yet -> no events.
@@ -669,6 +719,7 @@ mod tests {
             alerts: AlertSink::disconnected(),
             snapshot_seen: Mutex::new(Vec::new()),
             global_rescan: Arc::new(Notify::new()),
+            reliability: unreadable_journal(),
         };
         let dpkg = PackageSourceKind::Dpkg;
         let mut last_refresh = None;
@@ -701,6 +752,7 @@ mod tests {
             alerts: AlertSink::new(tx),
             snapshot_seen: Mutex::new(Vec::new()),
             global_rescan: Arc::new(Notify::new()),
+            reliability: unreadable_journal(),
         };
         (shared, rx)
     }
@@ -777,14 +829,63 @@ mod tests {
             alerts: AlertSink::disconnected(),
             snapshot_seen: Mutex::new(Vec::new()),
             global_rescan: Arc::new(Notify::new()),
+            reliability: unreadable_journal(),
         };
-        let capabilities = shared.capabilities();
-        assert_eq!(capabilities.sources.len(), 2);
-        assert!(!capabilities.reliability_available);
+        let capabilities = shared.capabilities().await;
+        assert_eq!(capabilities.sources.len(), 3);
         assert!(capabilities
             .sources
             .iter()
             .any(|s| s.source == PackageSourceKind::PackageKit));
+    }
+
+    fn shared_with_reliability(reliability: ReliabilityMonitor) -> Shared {
+        Shared {
+            sources: Vec::new(),
+            packagekit: Arc::new(PackageKitSource::new()),
+            store: Arc::new(MemoryStore::default()),
+            diff: InventoryDiff::new(),
+            events_tx: broadcast::channel(4).0,
+            alerts: AlertSink::disconnected(),
+            snapshot_seen: Mutex::new(Vec::new()),
+            global_rescan: Arc::new(Notify::new()),
+            reliability: Arc::new(reliability),
+        }
+    }
+
+    #[tokio::test]
+    async fn reliability_availability_follows_the_journal_probe() {
+        let unreadable = shared_with_reliability(reliability_with(FixedCommandRunner::new()));
+        let capabilities = unreadable.capabilities().await;
+        assert!(!capabilities.reliability_available);
+        let journal = capabilities
+            .sources
+            .iter()
+            .find(|s| s.source == PackageSourceKind::Other("reliability-journal".into()))
+            .expect("journal source status");
+        assert!(matches!(
+            &journal.availability,
+            SourceAvailability::Unavailable { reason } if reason.contains("systemd-journal group")
+        ));
+
+        let probe = "journalctl -o json -n 1 --no-pager _PID=1 + _TRANSPORT=kernel";
+        let entry = r#"{"__CURSOR":"c","_PID":"1","MESSAGE":"Started foo.service."}"#;
+        let readable = shared_with_reliability(reliability_with(
+            FixedCommandRunner::new().with(probe, entry),
+        ));
+        assert!(readable.capabilities().await.reliability_available);
+    }
+
+    fn reliability_with(runner: FixedCommandRunner) -> ReliabilityMonitor {
+        let runner: Arc<dyn exec::CommandRunner> = Arc::new(runner);
+        ReliabilityMonitor::new(
+            reliability::JournalReliability::new(runner.clone(), true),
+            reliability::JournalBoots::new(runner),
+        )
+    }
+
+    fn unreadable_journal() -> Arc<ReliabilityMonitor> {
+        Arc::new(reliability_with(FixedCommandRunner::new()))
     }
 
     #[tokio::test]
@@ -798,6 +899,7 @@ mod tests {
             alerts: AlertSink::disconnected(),
             snapshot_seen: Mutex::new(Vec::new()),
             global_rescan: Arc::new(Notify::new()),
+            reliability: unreadable_journal(),
         });
         let backend = LinuxInstallsBackend {
             shared,

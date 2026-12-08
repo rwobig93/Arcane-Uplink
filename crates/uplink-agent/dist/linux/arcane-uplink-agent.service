@@ -15,6 +15,10 @@ Type=notify
 ExecStart=/usr/bin/uplink-agent service
 User=arcane-uplink
 Group=arcane-uplink
+# Read access to the system journal for the Software > Reliability records
+# (crashes, failed units, out-of-memory kills, unexpected shutdowns). The
+# group is created by systemd itself on every systemd distribution.
+SupplementaryGroups=systemd-journal
 AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_NET_RAW CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_RAW CAP_NET_ADMIN
 NoNewPrivileges=yes
