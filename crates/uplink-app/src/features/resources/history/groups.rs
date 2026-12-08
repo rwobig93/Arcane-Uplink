@@ -103,7 +103,8 @@ pub const fn is_network_rate_metric(metric: ResourceMetric) -> bool {
 
 /// Shown in the temperatures section when no sensor series exist.
 pub const NO_TEMPERATURE_SENSORS_NOTE: &str = "No temperature sensors are reported on this PC. \
-On Windows, temperatures come from the ACPI thermal zones, which many PCs do not expose.";
+Temperatures come from the sensors a PC exposes (firmware thermal zones, GPU, drive and battery), \
+and many PCs expose none, including virtual machines.";
 
 /// Orders series by metric (first appearance) and then by instance, comparing instances as
 /// numbers when they parse as such so `core (2)` precedes `core (29)`. Non-numeric instances

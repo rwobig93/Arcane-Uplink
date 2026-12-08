@@ -8,6 +8,8 @@
 //! - [`persist::MetricSink`] - series storage and history queries.
 //! - [`net_link::LinkRefresher`] - slow-cadence link speed / primary
 //!   interface cache over a per-OS [`net_link::LinkTableSource`].
+//! - [`virt::VirtualMachine`] - hypervisor detection from the SMBIOS system
+//!   identity.
 //!
 //! Wire types are defined once in `uplink_proto::resources` and re-exported.
 
@@ -15,6 +17,7 @@ pub mod net_link;
 pub mod persist;
 pub mod rate;
 pub mod sampler;
+pub mod virt;
 
 pub use net_link::{DefaultRoute, LinkRefresher, LinkTable, LinkTableSource};
 pub use persist::MetricSink;

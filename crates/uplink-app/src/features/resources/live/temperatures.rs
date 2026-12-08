@@ -16,6 +16,9 @@ const ZONE_LABEL_PREFIX: &str = "Thermal zone";
 const ZONE_HINT: &str = "Approximate board temperature, not the CPU die temperature";
 const NO_SENSOR_TITLE: &str = "No usable temperature sensor reported by this PC";
 const NO_SENSOR_DETAIL: &str = "Windows reads the thermal zones the firmware reports.\nMany desktop boards do not report a CPU temperature.";
+/// Start of the reason the agent sends on a virtual machine.
+const VIRTUAL_MACHINE_REASON_PREFIX: &str = "This PC is a virtual machine";
+const VIRTUAL_MACHINE_TITLE: &str = "No CPU temperature sensor in a virtual machine";
 
 /// What the CPU / motherboard panel shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +31,8 @@ pub enum CpuSection {
     Unavailable {
         title: &'static str,
         detail: String,
+        /// False when rechecking cannot help, as on a virtual machine.
+        check_again: bool,
     },
 }
 
@@ -71,15 +76,24 @@ impl TemperatureSections {
                 hint,
             }
         } else {
-            let detail = match capabilities.cpu_temps_requires.as_deref() {
-                Some(reason) if !reason.trim().is_empty() => {
-                    format!("{reason}\n{NO_SENSOR_DETAIL}")
+            match capabilities.cpu_temps_requires.as_deref().map(str::trim) {
+                Some(reason) if reason.starts_with(VIRTUAL_MACHINE_REASON_PREFIX) => {
+                    CpuSection::Unavailable {
+                        title: VIRTUAL_MACHINE_TITLE,
+                        detail: reason.to_string(),
+                        check_again: false,
+                    }
                 }
-                _ => NO_SENSOR_DETAIL.to_string(),
-            };
-            CpuSection::Unavailable {
-                title: NO_SENSOR_TITLE,
-                detail,
+                Some(reason) if !reason.is_empty() => CpuSection::Unavailable {
+                    title: NO_SENSOR_TITLE,
+                    detail: format!("{reason}\n{NO_SENSOR_DETAIL}"),
+                    check_again: true,
+                },
+                _ => CpuSection::Unavailable {
+                    title: NO_SENSOR_TITLE,
+                    detail: NO_SENSOR_DETAIL.to_string(),
+                    check_again: true,
+                },
             }
         };
         Self {
@@ -111,10 +125,20 @@ pub fn view<'a, M: Clone + 'a>(
             }
             body.into()
         }
-        CpuSection::Unavailable { title, detail } => EmptyState::new(title)
-            .description(detail)
-            .action_button(CHECK_AGAIN_LABEL, ButtonKind::Ghost, check_again)
-            .view(p),
+        CpuSection::Unavailable {
+            title,
+            detail,
+            check_again: recheck,
+        } => {
+            let empty = EmptyState::new(title).description(detail);
+            if recheck {
+                empty
+                    .action_button(CHECK_AGAIN_LABEL, ButtonKind::Ghost, check_again)
+                    .view(p)
+            } else {
+                empty.view(p)
+            }
+        }
     };
 
     let gpu: Element<'a, M> = if gpus.is_empty() && sections.gpu.is_empty() {
@@ -250,12 +274,42 @@ mod tests {
     fn unavailable_with_a_reason_explains_it_without_driver_wording() {
         let mut c = caps();
         c.cpu_temps_requires = Some(ZONE_REASON.into());
-        let CpuSection::Unavailable { title, detail } = cpu_of(&[], &c) else {
+        let CpuSection::Unavailable { title, detail, .. } = cpu_of(&[], &c) else {
             panic!("expected the unavailable panel");
         };
         assert_eq!(title, NO_SENSOR_TITLE);
         assert!(detail.contains(ZONE_REASON) && detail.contains(NO_SENSOR_DETAIL));
         assert!(!has_forbidden_wording(title) && !has_forbidden_wording(&detail));
+    }
+
+    #[test]
+    fn a_virtual_machine_reason_is_shown_alone_without_a_check_again_action() {
+        let reason = "This PC is a virtual machine (QEMU); virtual machines do not pass the \
+                      host's temperature sensors through";
+        let mut c = caps();
+        c.temperatures_available = true;
+        c.cpu_temps_requires = Some(reason.into());
+        let sections =
+            TemperatureSections::of(&[kinded("ssd", 35.0, TemperatureKind::Storage)], &c);
+        assert_eq!(
+            sections.cpu,
+            CpuSection::Unavailable {
+                title: VIRTUAL_MACHINE_TITLE,
+                detail: reason.into(),
+                check_again: false,
+            }
+        );
+        assert_eq!(sections.drives.len(), 1);
+    }
+
+    #[test]
+    fn a_firmware_reason_keeps_the_check_again_action() {
+        let mut c = caps();
+        c.cpu_temps_requires = Some(ZONE_REASON.into());
+        let CpuSection::Unavailable { check_again, .. } = cpu_of(&[], &c) else {
+            panic!("expected the unavailable panel");
+        };
+        assert!(check_again);
     }
 
     #[test]
@@ -268,6 +322,7 @@ mod tests {
                 CpuSection::Unavailable {
                     title: NO_SENSOR_TITLE,
                     detail: NO_SENSOR_DETAIL.into(),
+                    check_again: true,
                 }
             );
         }
@@ -311,7 +366,7 @@ mod tests {
         c.cpu_temps_requires = Some(ZONE_REASON.into());
         let sections =
             TemperatureSections::of(&[kinded("ssd", 35.0, TemperatureKind::Storage)], &c);
-        let CpuSection::Unavailable { title, detail } = sections.cpu else {
+        let CpuSection::Unavailable { title, detail, .. } = sections.cpu else {
             panic!("expected the unavailable panel");
         };
         assert_eq!(title, NO_SENSOR_TITLE);

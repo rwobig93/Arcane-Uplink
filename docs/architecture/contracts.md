@@ -51,6 +51,14 @@ Frozen after this step (no item edits them): `<pillar>/common/**` (except 2-6 ad
 - Consumers: `reachability/service.rs` and the Windows and Linux ICMP and trippy probe modules.
 - The scheduler is OS-agnostic, so it belongs in `common`. Change it only through a contracts update.
 
+### Addition: `resources/common/virt.rs`
+
+`resources/common/virt.rs` was added to the frozen resources `common` directory, following the `net_link.rs` precedent, and is frozen like the rest of it:
+
+- Public surface: `VirtualMachine` (`detect(manufacturer, product)`, `vendor()`, `no_sensor_reason()`) and `VIRTUAL_MACHINE_REASON_PREFIX`.
+- Consumers: `resources/windows/thermal_zone.rs` (SMBIOS system identity) and `resources/linux/sampler.rs` (`/sys/class/dmi/id`). Both put the reason in `ResourceCapabilities::cpu_temps_requires`, and the Temperatures tab recognises it by the prefix.
+- Matching is pure and OS-agnostic. Change it only through a contracts update.
+
 ## Shared pillars with two OS items (installs, network)
 
 - `installs/service.rs` and `network/service.rs` are cfg-dispatch files written by the contracts step. They call `platform::build(ctx, store)`, where `platform` is `windows` or `linux`.

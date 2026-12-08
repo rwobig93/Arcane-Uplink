@@ -93,6 +93,8 @@ On Ubuntu 22.04 the polkit version ignores the rule that lets the service start 
 
 Arcane Uplink reads CPU temperature from the thermal zones your PC firmware reports. Many desktop boards report no zone or a fixed value, so the Resources > Temperatures tab shows no temperature. Nothing needs installing, and the firmware or board vendor decides whether a zone is exposed ([Screens](screens.md#resources)).
 
+On a virtual machine (QEMU, KVM, VMware, VirtualBox, Hyper-V, Xen, Parallels or a cloud instance) no CPU temperature exists, because the host does not pass its sensors through. The tab then says the PC is a virtual machine, names the hypervisor and offers no "Check again" button. Drive and battery temperatures can still appear if the virtual hardware reports them.
+
 ## Route traces show no hops
 
 TCP and UDP route traces need the Windows Firewall rules the installer adds. Check that the group "Arcane Uplink" exists:

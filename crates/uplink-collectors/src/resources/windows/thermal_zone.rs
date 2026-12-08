@@ -6,12 +6,15 @@
 //! keeps reporting however long the value holds still.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::OnceLock;
 
 use uplink_proto::resources::{TemperatureKind, TemperatureReading};
 use windows::Win32::System::Performance::PDH_HCOUNTER;
 
 use super::pdh::{sync_wildcard_counters, PdhQuery};
+use super::smbios::SmbiosTable;
 use crate::error::SourceError;
+use crate::resources::common::virt::VirtualMachine;
 
 pub const THERMAL_ZONE_PATH: &str = r"\Thermal Zone Information(*)\Temperature";
 
@@ -138,10 +141,32 @@ pub fn zone_label(instance: &str, zone_count: usize) -> String {
     }
 }
 
+/// The hypervisor this machine runs under, read from the SMBIOS system
+/// identity once per process.
+fn host_virtual_machine() -> Option<VirtualMachine> {
+    static HOST: OnceLock<Option<VirtualMachine>> = OnceLock::new();
+    *HOST.get_or_init(|| {
+        let identity = SmbiosTable::read().ok()?.system_identity()?;
+        VirtualMachine::detect(
+            identity.manufacturer.as_deref().unwrap_or_default(),
+            identity.product.as_deref().unwrap_or_default(),
+        )
+    })
+}
+
 /// Capability reason for a source that does (`None`) or does not produce a
-/// plausible reading.
+/// plausible reading on this machine.
 pub fn unavailable_reason(available: bool) -> Option<String> {
-    (!available).then(|| NO_USABLE_ZONE_REASON.to_string())
+    unavailable_reason_on(available, host_virtual_machine())
+}
+
+/// [`unavailable_reason`] for a given machine: a virtual machine never gets
+/// a sensor, so it is told apart from firmware that merely exposes no zone.
+pub fn unavailable_reason_on(available: bool, vm: Option<VirtualMachine>) -> Option<String> {
+    (!available).then(|| match vm {
+        Some(vm) => vm.no_sensor_reason(),
+        None => NO_USABLE_ZONE_REASON.to_string(),
+    })
 }
 
 pub struct ThermalZoneSource {
@@ -334,10 +359,20 @@ mod tests {
 
     #[test]
     fn capability_reason_is_absent_when_available_and_has_no_install_hint_otherwise() {
-        assert_eq!(unavailable_reason(true), None);
+        assert_eq!(unavailable_reason_on(true, None), None);
         assert_eq!(
-            unavailable_reason(false).as_deref(),
+            unavailable_reason_on(false, None).as_deref(),
             Some("No usable thermal zone reported by this PC's firmware")
         );
+    }
+
+    #[test]
+    fn the_reason_on_a_virtual_machine_names_the_hypervisor() {
+        assert_eq!(
+            unavailable_reason_on(true, Some(VirtualMachine::Qemu)),
+            None
+        );
+        let reason = unavailable_reason_on(false, Some(VirtualMachine::Qemu)).unwrap();
+        assert!(reason.starts_with("This PC is a virtual machine (QEMU)"));
     }
 }

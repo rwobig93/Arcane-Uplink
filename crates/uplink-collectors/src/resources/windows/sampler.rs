@@ -1075,7 +1075,7 @@ mod tests {
         assert!(!caps.temperatures_available);
         assert_eq!(
             caps.cpu_temps_requires.as_deref(),
-            Some("No usable thermal zone reported by this PC's firmware")
+            unavailable_reason(false).as_deref()
         );
         assert_eq!(caps.cpu_temps_action_url, None);
     }

@@ -36,7 +36,7 @@ Releases are built for Windows and Linux only.
 
 ## Why is the CPU temperature missing on Windows?
 
-Windows reads CPU temperature from the thermal zones your PC firmware reports. Many desktops report none or a fixed value, so the reading can be missing. No driver is needed. See [Troubleshooting](troubleshooting.md#cpu-temperature-is-missing-or-constant-on-windows).
+Windows reads CPU temperature from the thermal zones your PC firmware reports. Many desktops report none or a fixed value, so the reading can be missing. A virtual machine never shows one, because the host's sensors are not passed through; the Temperatures tab says so and names the hypervisor. No driver is needed. See [Troubleshooting](troubleshooting.md#cpu-temperature-is-missing-or-constant-on-windows).
 
 ## How do I keep widgets running when I close the window?
 

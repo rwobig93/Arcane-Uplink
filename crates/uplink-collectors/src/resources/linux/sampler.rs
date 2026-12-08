@@ -33,6 +33,7 @@ use super::nvml::NvmlSource;
 use super::psi::read_pressure_file;
 use super::smart::query_smart_health;
 use crate::error::SourceError;
+use crate::resources::common::virt::VirtualMachine;
 use crate::resources::common::{CounterRates, LinkRefresher, ResourceSampler};
 use crate::service::{BuildError, PillarBuildContext};
 
@@ -53,6 +54,7 @@ pub struct LinuxResourceSampler {
     /// Static hardware facts, resolved once at construction.
     physical_cores: Option<u32>,
     memory_speed_mts: Option<u32>,
+    virtual_machine: Option<VirtualMachine>,
     /// Link speed + primary interface, re-read on a slow cadence.
     links: LinkRefresher,
 }
@@ -76,6 +78,7 @@ impl LinuxResourceSampler {
             sys_root: PathBuf::from("/sys"),
             physical_cores: System::physical_core_count().and_then(|n| u32::try_from(n).ok()),
             memory_speed_mts: read_memory_speed_mts(Path::new("/run")),
+            virtual_machine: read_virtual_machine(Path::new("/sys")),
             links: LinkRefresher::new(Box::new(SysfsLinkSource::new(
                 PathBuf::from("/sys"),
                 PathBuf::from("/proc"),
@@ -93,9 +96,9 @@ impl LinuxResourceSampler {
             load_average_available: true,
             temperatures_available: true,
             smart_available: self.smart_enabled_capable,
-            // No extra dependency on Linux; temperatures come
-            // straight from `hwmon`.
-            cpu_temps_requires: None,
+            // Temperatures come straight from `hwmon`; the reason is only
+            // set where no sensor can exist (a virtual machine).
+            cpu_temps_requires: self.virtual_machine.map(VirtualMachine::no_sensor_reason),
             cpu_temps_action_url: None,
         }
     }
@@ -122,6 +125,14 @@ impl LinuxResourceSampler {
         let ns_per_sec = self.gpu_engine_rates.update(pid, ns, ts)?;
         Some((ns_per_sec / 1_000_000_000.0 * 100.0).clamp(0.0, 100.0))
     }
+}
+
+/// The hypervisor named by the world-readable DMI system identity.
+fn read_virtual_machine(sys_root: &Path) -> Option<VirtualMachine> {
+    let read = |name: &str| {
+        std::fs::read_to_string(sys_root.join("class/dmi/id").join(name)).unwrap_or_default()
+    };
+    VirtualMachine::detect(&read("sys_vendor"), &read("product_name"))
 }
 
 fn has_amdgpu(sys_root: &Path) -> bool {
