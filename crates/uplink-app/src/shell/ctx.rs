@@ -330,13 +330,23 @@ mod tests {
     }
 
     #[test]
+    fn a_denial_with_a_reason_offers_elevation_too() {
+        let failure = Failure::DeniedBecause("turning it off needs an administrator".into());
+        let options = failure_toast("Could not save", &failure, true);
+        let action = options.action.expect("action");
+        assert_eq!(action.kind, ToastActionKind::RunAsAdministrator);
+        assert_eq!(options.message, failure.message());
+        assert_eq!(failure_toast("t", &failure, false).action, None);
+    }
+
+    #[test]
     fn a_denial_has_no_action_when_elevation_is_unavailable() {
         assert_eq!(failure_toast("t", &Failure::Denied, false).action, None);
     }
 
     #[test]
     fn other_failures_never_have_an_action() {
-        for failure in failures().iter().filter(|f| **f != Failure::Denied) {
+        for failure in failures().iter().filter(|f| !f.is_denied()) {
             assert_eq!(
                 failure_toast("t", failure, true).action,
                 None,

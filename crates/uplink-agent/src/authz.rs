@@ -592,11 +592,7 @@ impl ConsentGate {
     }
 }
 
-/// Refusal for turning System file changed off or lowering its criticality
-/// without an elevated token.
-pub const NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES: &str =
-    "turning off System file changed or lowering its criticality hides changes to watched \
-     system files and requires an elevated administrator token";
+pub use uplink_proto::events::NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES;
 
 /// polkit action guarding a tier when the command's class is not known: the
 /// strictest action for that tier.

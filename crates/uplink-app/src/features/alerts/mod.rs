@@ -1024,7 +1024,7 @@ impl State {
                 self.availability = Availability::Ready;
                 Some(value)
             }
-            Err(failure) if failure.is_unavailable() || failure == Failure::Denied => {
+            Err(failure) if failure.is_unavailable() || failure.is_denied() => {
                 self.availability = Availability::Unavailable(failure.message());
                 None
             }

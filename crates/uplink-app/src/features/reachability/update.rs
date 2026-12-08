@@ -410,7 +410,7 @@ impl State {
             Err(failure)
                 if self.targets.ready().is_some()
                     && !failure.is_unavailable()
-                    && failure != Failure::Denied =>
+                    && !failure.is_denied() =>
             {
                 tracing::debug!(?failure, "reachability target refresh failed");
             }

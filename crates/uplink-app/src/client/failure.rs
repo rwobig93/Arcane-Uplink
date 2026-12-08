@@ -3,11 +3,15 @@
 use std::fmt::Debug;
 
 use uplink_host::ipc::{IpcCommandError, PillarError};
+use uplink_proto::events::NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES;
 
 use crate::copy;
 
 /// `ErrorCode::PermissionDenied` as the host forwards it in `PillarError::Rejected::code`.
 const PERMISSION_DENIED_CODE: &str = "PermissionDenied";
+
+/// Denial reasons written for the user; any other denial text shows the generic wording.
+const USER_GRADE_DENIALS: &[&str] = &[NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES];
 
 const FAILED: &str =
     "Could not complete the request. Try again, and restart Arcane Uplink if it keeps failing.";
@@ -27,6 +31,8 @@ pub enum Failure {
     Unsupported { feature: &'static str },
     /// The service refused the call for lack of permission.
     Denied,
+    /// Like [`Failure::Denied`], with a reason the service gave that is safe to show.
+    DeniedBecause(String),
     /// The service refused the call. `message` is the service's own text, written for the user
     /// (for example a validation message).
     Rejected { code: String, message: String },
@@ -43,6 +49,9 @@ impl Failure {
             Failure::NotConnected => copy::NOT_CONNECTED.to_owned(),
             Failure::Unsupported { feature } => copy::feature_unsupported(feature),
             Failure::Denied => copy::permission_denied().to_owned(),
+            Failure::DeniedBecause(reason) => {
+                format!("{}. {}", sentence_case(reason), copy::permission_denied())
+            }
             Failure::Rejected { message, .. } if !message.trim().is_empty() => message.clone(),
             Failure::Rejected { .. } | Failure::Failed(_) => FAILED.to_owned(),
             Failure::UnexpectedReply => UNEXPECTED_REPLY.to_owned(),
@@ -57,14 +66,25 @@ impl Failure {
     /// Running with more privileges could resolve this failure. Says nothing about whether the
     /// platform can offer that.
     pub fn requires_elevation(&self) -> bool {
-        matches!(self, Failure::Denied)
+        self.is_denied()
     }
 
-    /// Classifies a refusal by its error code.
+    /// The service refused the call for lack of permission, with or without a reason.
+    pub fn is_denied(&self) -> bool {
+        matches!(self, Failure::Denied | Failure::DeniedBecause(_))
+    }
+
+    /// Classifies a refusal by its error code. Only allow-listed denial reasons are kept, since
+    /// other denial texts are not written for the user.
     pub fn rejected(code: impl Into<String>, message: impl Into<String>) -> Self {
         let code = code.into();
         if code == PERMISSION_DENIED_CODE {
-            Failure::Denied
+            let message = message.into();
+            if USER_GRADE_DENIALS.contains(&message.as_str()) {
+                Failure::DeniedBecause(message)
+            } else {
+                Failure::Denied
+            }
         } else {
             Failure::Rejected {
                 code,
@@ -128,6 +148,15 @@ fn feature_name(pillar: &str) -> &'static str {
     }
 }
 
+/// `text` with its first letter capitalised.
+fn sentence_case(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// The leading identifier of a Debug rendering, such as `Settings` for `Settings(..)`.
 fn variant_name(value: &impl Debug) -> String {
     let rendered = format!("{value:?}");
@@ -152,6 +181,7 @@ mod tests {
             Failure::unsupported("events"),
             Failure::unsupported("something-new"),
             Failure::Denied,
+            Failure::DeniedBecause(NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES.into()),
             Failure::rejected("BadRequest", "Port must be 1024-65535."),
             Failure::rejected("Internal", ""),
             Failure::Failed("serde: missing field `x` at line 1".into()),
@@ -245,10 +275,35 @@ mod tests {
         for failure in every_failure() {
             assert_eq!(
                 failure.requires_elevation(),
-                failure == Failure::Denied,
+                failure.is_denied(),
                 "{failure:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_system_file_refusal_keeps_its_reason() {
+        let failure =
+            Failure::rejected("PermissionDenied", NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES);
+        assert_eq!(
+            failure,
+            Failure::DeniedBecause(NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES.into())
+        );
+        assert!(failure.is_denied());
+        assert!(failure.requires_elevation());
+        let message = failure.message();
+        assert!(
+            message.starts_with("Turning off System file changed"),
+            "{message}"
+        );
+        assert!(message.contains(copy::permission_denied()), "{message}");
+    }
+
+    #[test]
+    fn an_unknown_denial_reason_stays_generic() {
+        let failure = Failure::rejected("PermissionDenied", "polkit denied configure");
+        assert_eq!(failure, Failure::Denied);
+        assert_eq!(failure.message(), copy::permission_denied());
     }
 
     #[test]

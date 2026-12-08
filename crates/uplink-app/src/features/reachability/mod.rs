@@ -77,7 +77,7 @@ impl<T> Loadable<T> {
     fn from_result(result: Result<T, Failure>) -> Self {
         match result {
             Ok(value) => Self::Ready(value),
-            Err(failure) if failure.is_unavailable() || failure == Failure::Denied => {
+            Err(failure) if failure.is_unavailable() || failure.is_denied() => {
                 Self::Unavailable(failure.message())
             }
             Err(failure) => Self::Failed(failure.message()),

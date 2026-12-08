@@ -327,7 +327,7 @@ impl TypesState {
             match result {
                 Some(Ok(stored)) => self.stored = stored,
                 Some(Err(failure)) => {
-                    *denied = failure == Failure::Denied;
+                    *denied = failure.is_denied();
                     failures.push(SaveFailure { title, failure });
                 }
                 None => {}
@@ -767,6 +767,34 @@ mod tests {
         let toast = ctx.toasts.options().next().expect("toast");
         assert_eq!(toast.kind, ToastOptions::error("").kind);
         assert_eq!(toast.title.as_deref(), Some(WATCH_NOT_SAVED));
+        assert!(toast.action.is_some());
+    }
+
+    #[test]
+    fn silencing_system_file_changes_without_elevation_toasts_the_reason() {
+        let runtime = runtime();
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        ctx.can_request_elevation = true;
+        let client = EventsClient::new(ctx.host.clone());
+        let mut state = state();
+        state.revision = 1;
+        state.save = Save::Saving;
+        let denial = Failure::rejected(
+            "PermissionDenied",
+            uplink_proto::events::NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES,
+        );
+        let _ = state.update(
+            Message::Saved(1, watch_reply(Err(denial))),
+            &client,
+            &mut ctx,
+        );
+        let toast = ctx.toasts.options().next().expect("toast");
+        assert!(
+            toast.message.contains("System file changed"),
+            "{}",
+            toast.message
+        );
+        assert!(toast.message.contains("administrator"), "{}", toast.message);
         assert!(toast.action.is_some());
     }
 
