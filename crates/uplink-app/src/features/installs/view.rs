@@ -13,6 +13,7 @@ use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
 use crate::kit::form::{chip, small_button};
+use crate::kit::list::ListRow;
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::scroll::ScrollPage;
@@ -342,10 +343,10 @@ fn event_row<'a>(line: &'a EventLine, p: Palette) -> Element<'a, Message> {
     if let Some(diff) = &line.diff {
         cells = cells.push(text(diff.as_str()).size(12).color(p.accent));
     }
-    cells
+    let cells = cells
         .push(Badge::new(line.precision).tone(line.precision_tone).view(p))
-        .push(text(line.via.as_str()).size(12).color(p.text_muted))
-        .into()
+        .push(text(line.via.as_str()).size(12).color(p.text_muted));
+    ListRow::new(cells).view(p)
 }
 
 fn reliability_row<'a>(line: &'a ReliabilityLine, p: Palette) -> Element<'a, Message> {
@@ -359,12 +360,35 @@ fn reliability_row<'a>(line: &'a ReliabilityLine, p: Palette) -> Element<'a, Mes
     if let Some(message) = &line.message {
         cells = cells.push(text(message.as_str()).size(12).color(p.text_muted));
     }
-    cells.into()
+    ListRow::new(cells).view(p)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_and_reliability_rows_build() {
+        let p = Palette::default();
+        let event = EventLine {
+            time: "10:00".into(),
+            muted: false,
+            kind: "Installed",
+            package: "pkg".into(),
+            diff: Some("1.0 -> 2.0".into()),
+            precision: "Exact",
+            precision_tone: Tone::Success,
+            via: "winget".into(),
+        };
+        let _ = event_row(&event, p);
+        let crash = ReliabilityLine {
+            time: "10:01".into(),
+            kind: "Crash",
+            app: "app".into(),
+            message: Some("boom".into()),
+        };
+        let _ = reliability_row(&crash, p);
+    }
 
     #[test]
     fn an_empty_inventory_is_not_blamed_on_filters() {

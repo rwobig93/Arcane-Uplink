@@ -9,7 +9,8 @@ use super::super::{Loadable, Message, State};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
-use crate::kit::form::{action_button, card, small_button};
+use crate::kit::form::{action_button, small_button};
+use crate::kit::list::ListRow;
 use crate::kit::scroll::ScrollPage;
 use crate::kit::search_field::SearchField;
 use crate::theme::{ButtonKind, Palette};
@@ -110,8 +111,7 @@ fn target_row<'a>(state: &'a State, status: &'a TargetStatus, p: Palette) -> Ele
     ]
     .spacing(6);
 
-    card(
-        p,
+    ListRow::new(
         row![
             column![
                 text(target.name.as_str()).size(14).color(p.text),
@@ -125,10 +125,34 @@ fn target_row<'a>(state: &'a State, status: &'a TargetStatus, p: Palette) -> Ele
         .spacing(12)
         .align_y(Alignment::Center),
     )
+    .view(p)
 }
 
 fn container_badges(badges: Element<'_, Message>) -> Element<'_, Message> {
     iced::widget::container(badges)
         .width(Length::FillPortion(3))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::runtime::Runtime;
+    use uplink_proto::reachability::{Target, TargetState};
+
+    use super::*;
+    use crate::shell::ctx::AppCtx;
+
+    #[test]
+    fn a_target_row_builds_for_a_sample_target() {
+        let runtime = Runtime::new().expect("runtime");
+        let ctx = AppCtx::detached(runtime.handle().clone());
+        let state = State::new(&ctx);
+        let status = TargetStatus {
+            target: Target::new("web", "10.0.0.5"),
+            state: TargetState::Up,
+            consecutive_failures: 0,
+            last_run: None,
+        };
+        let _ = target_row(&state, &status, Palette::default());
+    }
 }

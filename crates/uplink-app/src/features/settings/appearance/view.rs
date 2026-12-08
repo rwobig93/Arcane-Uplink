@@ -275,9 +275,10 @@ fn card_view<'a>(card: &'a Card, active: bool, p: Palette) -> Element<'a, Messag
     let body = column![mini_preview(&card.palette), title].spacing(8);
     let select = focus_button(p, body)
         .padding(8)
+        .ring_radius(8.0)
         .width(Length::Fixed(CARD_WIDTH))
         .on_press(Message::Select(card.id.clone()))
-        .style(p.row_button(active));
+        .style(p.list_row(active));
     let actions: Vec<Element<'a, Message>> = tile_actions(card.custom)
         .into_iter()
         .map(|a| icon_action(a, card.id.clone(), p))
@@ -664,6 +665,18 @@ fn value_slider<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_cards_build_active_and_inactive() {
+        let card = Card {
+            id: "t".into(),
+            name: "Theme".into(),
+            palette: Palette::default(),
+            custom: true,
+        };
+        let _ = card_view(&card, true, Palette::default());
+        let _ = card_view(&card, false, Palette::default());
+    }
 
     #[test]
     fn built_in_tiles_have_two_actions() {

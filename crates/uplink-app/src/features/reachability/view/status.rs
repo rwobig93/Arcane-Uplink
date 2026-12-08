@@ -139,8 +139,8 @@ fn card<'a>(
             container::Style {
                 border: Border {
                     color: if selected { p.accent } else { p.border },
-                    width: if selected { 1.5 } else { 1.0 },
-                    ..card.border
+                    width: 1.0,
+                    radius: 8.0.into(),
                 },
                 shadow: glow_shadow(
                     accent,

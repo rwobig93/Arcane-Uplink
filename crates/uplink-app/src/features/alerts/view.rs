@@ -19,7 +19,7 @@ use crate::copy;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::checkbox;
 use crate::kit::empty_state::EmptyState;
-use crate::kit::form::{action_button, caption, card, cell, small_button};
+use crate::kit::form::{action_button, caption, cell, small_button};
 use crate::kit::list::ListRow;
 use crate::kit::modal::{Modal, ModalSize};
 use crate::kit::scroll::{gutter_padding, ScrollPage};
@@ -466,8 +466,7 @@ fn rule_row<'a>(
     lookups: &Lookups,
     p: Palette,
 ) -> Element<'a, Message> {
-    card(
-        p,
+    ListRow::new(
         row![
             cell(
                 Length::FillPortion(2),
@@ -522,6 +521,7 @@ fn rule_row<'a>(
         .spacing(10)
         .align_y(Alignment::Center),
     )
+    .view(p)
 }
 
 fn channels_tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
@@ -568,8 +568,7 @@ fn channel_row<'a>(channel: &'a ChannelView, p: Palette) -> Element<'a, Message>
     } else {
         badge(p, "Missing", Tone::Warning)
     };
-    card(
-        p,
+    ListRow::new(
         row![
             cell(
                 Length::FillPortion(3),
@@ -606,6 +605,7 @@ fn channel_row<'a>(channel: &'a ChannelView, p: Palette) -> Element<'a, Message>
         .spacing(10)
         .align_y(Alignment::Center),
     )
+    .view(p)
 }
 
 #[cfg(test)]

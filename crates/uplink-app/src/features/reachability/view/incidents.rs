@@ -11,8 +11,9 @@ use super::super::{Loadable, Message, State};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
-use crate::kit::form::{card, error_text, small_button};
+use crate::kit::form::{error_text, small_button};
 use crate::kit::last_updated::format_absolute;
+use crate::kit::list::ListRow;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::scroll::ScrollPage;
 use crate::theme::{ButtonKind, Palette};
@@ -105,5 +106,31 @@ fn incident_row<'a>(
     if let Some(error) = state.report_errors.get(&key) {
         content = content.push(error_text(p, error.clone()));
     }
-    card(p, content)
+    ListRow::new(content).view(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::runtime::Runtime;
+    use uplink_proto::reachability::ReachabilityEvent;
+
+    use super::*;
+    use crate::shell::ctx::AppCtx;
+
+    #[test]
+    fn an_incident_row_builds_for_a_sample_record() {
+        let runtime = Runtime::new().expect("runtime");
+        let ctx = AppCtx::detached(runtime.handle().clone());
+        let state = State::new(&ctx);
+        let record = ReachabilityEventRecord {
+            event: ReachabilityEvent::EndpointDown {
+                target_id: "web".into(),
+                consecutive_failures: 3,
+                blamed_hop: None,
+                ts_unix_ms: 1_000,
+            },
+            summary: "web is down".into(),
+        };
+        let _ = incident_row(&state, &record, Palette::default());
+    }
 }

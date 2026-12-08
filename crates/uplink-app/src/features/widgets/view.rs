@@ -16,6 +16,7 @@ use crate::kit::badge::{Badge, Tone};
 use crate::kit::disclosure::Disclosure;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
+use crate::kit::list::ListRow;
 use crate::kit::panel::Panel;
 use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
@@ -200,11 +201,7 @@ fn widget_item<'a>(
     if let Some(editor) = tile_editor(state, widget, ctx) {
         item = item.push(editor);
     }
-    container(item)
-        .padding(12)
-        .width(Length::Fill)
-        .style(p.fill(p.raised, 10.0))
-        .into()
+    ListRow::new(item).padding(12).view(p)
 }
 
 /// Where a docked widget goes. A display that is no longer connected stays listed, and the
