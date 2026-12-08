@@ -1,18 +1,26 @@
 //! Rendering for the events screen.
 
-use iced::widget::{column, container, mouse_area, row, space, text, text_input, toggler};
+use iced::widget::{column, container, mouse_area, row, space, text, text_input, toggler, Column};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use uplink_proto::events::{Criticality, EventRecord};
 
 use super::lib::{is_unread, kind_icon, KindGroup};
-use super::{detail, Availability, Message, State, LOG_TAB};
+use super::timeline::{ListItem, LIST_LIMIT, LOAD_LIMIT};
+use super::{detail, Availability, Message, State, LOG_TAB, TIMELINE_TAB};
 use crate::copy::{service_needed, CriticalityLabels};
+use crate::features::installs::lib::calendar::{display_offset, format_short};
+use crate::features::resources::live::metrics::group_thousands;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
+use crate::kit::export::ExportButtons;
 use crate::kit::focus_button::focus_button;
+use crate::kit::form::small_button;
 use crate::kit::last_updated::{format_relative_age, now_ms};
 use crate::kit::list::ListRow;
+use crate::kit::panel::Panel;
+use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::scroll::ScrollPage;
+use crate::kit::skeleton::Skeleton;
 use crate::kit::tabs::Tabs;
 use crate::motion::MotionClock;
 use crate::shell::ctx::ViewCtx;
@@ -22,10 +30,10 @@ use crate::theme::{ButtonKind, Palette};
 
 pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
-    let body = if state.tabs.selected() == LOG_TAB {
-        log_tab(state, p, ctx.clock)
-    } else {
-        state.types.view(p, ctx.config).map(Message::Types)
+    let body = match state.tabs.selected() {
+        LOG_TAB => log_tab(state, p, ctx.clock),
+        TIMELINE_TAB => timeline_tab(state, p, ctx.clock),
+        _ => state.types.view(p, ctx.config).map(Message::Types),
     };
     let page = column![
         header(state, p),
@@ -205,6 +213,156 @@ fn log_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a
         );
     }
     ScrollPage::new(list).view(p)
+}
+
+fn timeline_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
+    let timeline = &state.timeline;
+    let picker = RangePicker::new(
+        TimeRangePreset::UP_TO_30_DAYS,
+        Some(timeline.preset()),
+        p,
+        Message::Range,
+    )
+    .view();
+
+    let body: Element<'a, Message> = match &state.timeline_availability {
+        Availability::Unavailable(reason) => {
+            return EmptyState::new(service_needed("Events"))
+                .description(reason.clone())
+                .view(p);
+        }
+        Availability::Error(message) => EmptyState::new("Could not load events")
+            .description(message.clone())
+            .view(p),
+        Availability::Loading => column![
+            Skeleton::chart(220.0).view(p, clock),
+            Skeleton::text(2).view(p, clock)
+        ]
+        .spacing(12)
+        .into(),
+        Availability::Ready => timeline_body(state, p, clock),
+    };
+
+    let export = ExportButtons::new(p, Message::Export)
+        .enabled(timeline.event_count() > 0)
+        .view();
+    let content = column![picker, body, export]
+        .spacing(12)
+        .height(Length::Fill);
+    Panel::new(content)
+        .title("Event timeline")
+        .height(Length::Fill)
+        .view(p)
+}
+
+fn timeline_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
+    let timeline = &state.timeline;
+    let chart = timeline
+        .chart()
+        .view(clock, &p)
+        .height(220)
+        .wheel_zoom(false)
+        .on_select(Message::Brushed);
+
+    let mut footer = row![].spacing(10).align_y(Alignment::Center);
+    if let Some(selection) = timeline.selection() {
+        footer = footer
+            .push(
+                text(format!(
+                    "{} - {}",
+                    format_short(selection.start_unix_ms, display_offset()),
+                    format_short(selection.end_unix_ms, display_offset())
+                ))
+                .size(12)
+                .color(p.text_secondary),
+            )
+            .push(small_button(
+                p,
+                "Clear selection",
+                ButtonKind::Ghost,
+                Some(Message::ClearSelection),
+            ));
+    }
+    if timeline.capped() {
+        footer = footer.push(
+            text(format!(
+                "Showing the newest {} events",
+                group_thousands(u64::from(LOAD_LIMIT))
+            ))
+            .size(12)
+            .color(p.text_muted),
+        );
+    }
+
+    column![
+        chart,
+        timeline.chart().legend(p, Message::ToggleSeries),
+        footer,
+        timeline_list(state, p),
+    ]
+    .spacing(8)
+    .height(Length::Fill)
+    .into()
+}
+
+fn timeline_list<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+    let timeline = &state.timeline;
+    if timeline.list().is_empty() {
+        let message = if timeline.all_series_hidden() && timeline.selection_total() > 0 {
+            "All series are hidden - select a legend entry to show them"
+        } else {
+            "No events in this range"
+        };
+        return EmptyState::new(message).view(p);
+    }
+    let mut list = Column::new().spacing(4).width(Length::Fill);
+    for item in timeline.list() {
+        match item {
+            ListItem::Day(label) => {
+                list = list
+                    .push(container(text(label.as_str()).size(14).color(p.text)).padding([8, 0]));
+            }
+            ListItem::Event(line) => {
+                if let Some(record) = timeline.event_at(line.index) {
+                    list = list.push(timeline_row(line.time.as_str(), record, p));
+                }
+            }
+        }
+    }
+    if timeline.list_total() > LIST_LIMIT {
+        list = list.push(
+            text(format!(
+                "Showing the newest {LIST_LIMIT} of {} events. Select part of the chart or choose \
+                 a shorter time range to see fewer.",
+                group_thousands(timeline.list_total() as u64)
+            ))
+            .size(12)
+            .color(p.text_muted),
+        );
+    }
+    ScrollPage::new(list).view(p)
+}
+
+fn timeline_row<'a>(time: &'a str, record: &'a EventRecord, p: Palette) -> Element<'a, Message> {
+    let tone = criticality_tone(record.criticality);
+    let line = row![
+        text(time).size(12).color(p.text_secondary),
+        kind_icon(&record.kind).view(14.0, tone.color(&p)),
+        Badge::new(CriticalityLabels::name(record.criticality))
+            .tone(tone)
+            .view(p),
+        column![
+            text(&record.title).size(14).color(p.text),
+            text(&record.summary).size(12).color(p.text_secondary),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    ListRow::new(line)
+        .on_press(Message::Open(record.id))
+        .view(p)
 }
 
 /// Badge and icon tone per level, rising with the level so the four stay

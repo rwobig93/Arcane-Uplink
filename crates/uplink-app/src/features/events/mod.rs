@@ -4,6 +4,7 @@ mod client;
 mod detail;
 mod fields;
 mod lib;
+mod timeline;
 pub mod types;
 pub mod unread;
 mod view;
@@ -13,18 +14,22 @@ use std::time::Instant;
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{keyboard, Element, Subscription, Task};
-use uplink_proto::events::{Criticality, Event, EventRecord};
+use uplink_proto::events::{Criticality, Event, EventListQuery, EventRecord};
 use uplink_proto::query::TimeRange;
 
 pub use self::client::{EventsClient, Failure, StreamMessage};
 use self::detail::Detail;
 use self::lib::VisibleRows;
 pub use self::lib::{route_for, EventFilter, EventLog, KindGroup};
+use self::timeline::TimelineState;
 use crate::features::Route;
 use crate::format::time::LocalOffset;
+use crate::format::ExportFormat;
 use crate::kit::collapsible::UiStateToggle;
+use crate::kit::export::{save_export, ExportOutcome};
 use crate::kit::last_updated::now_ms;
 use crate::kit::modal;
+use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
 use crate::motion::{frames, Animate, Animated, Easing, MotionDuration};
@@ -33,7 +38,8 @@ use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::events_feed::FeedEvent;
 
 const LOG_TAB: usize = 0;
-const TYPES_TAB: usize = 1;
+const TIMELINE_TAB: usize = 1;
+const TYPES_TAB: usize = 2;
 const DAY_MS: i64 = 86_400_000;
 
 /// What the page can currently show.
@@ -59,6 +65,9 @@ pub struct State {
     has_more: bool,
     loading_more: bool,
     generation: u64,
+    timeline: TimelineState,
+    timeline_availability: Availability,
+    timeline_generation: u64,
     detail: Option<Detail>,
     highlights: HashMap<i64, Animated>,
 }
@@ -101,6 +110,16 @@ pub enum Message {
     /// Flips one event between read and unread.
     ToggleRead(i64),
     Marked(Result<(), Failure>),
+    Range(TimeRangePreset),
+    Brushed(TimeRange),
+    ClearSelection,
+    ToggleSeries(usize),
+    TimelineLoaded {
+        generation: u64,
+        result: Result<Vec<EventRecord>, Failure>,
+    },
+    Export(ExportFormat),
+    Exported(ExportOutcome),
 }
 
 impl State {
@@ -108,7 +127,11 @@ impl State {
         Self {
             client: EventsClient::new(ctx.host.clone()),
             tabs: TabsState::new(LOG_TAB),
-            tab_items: vec![TabItem::new("Log"), TabItem::new("Event types")],
+            tab_items: vec![
+                TabItem::new("Log"),
+                TabItem::new("Timeline"),
+                TabItem::new("Event types"),
+            ],
             types: types::TypesState::new(),
             log: EventLog::default(),
             filter: EventFilter::default(),
@@ -117,6 +140,9 @@ impl State {
             has_more: false,
             loading_more: false,
             generation: 0,
+            timeline: TimelineState::new(Self::now()),
+            timeline_availability: Availability::Loading,
+            timeline_generation: 0,
             detail: None,
             highlights: HashMap::new(),
         }
@@ -262,6 +288,40 @@ impl State {
                     Task::perform(self.client.clone().unread_count(), Message::UnreadLoaded),
                 ])
             }
+            Message::Range(preset) => {
+                self.timeline.set_preset(preset, Self::now());
+                self.load_timeline()
+            }
+            Message::Brushed(range) => {
+                self.timeline.brush(range);
+                Task::none()
+            }
+            Message::ClearSelection => {
+                self.timeline.clear_selection();
+                Task::none()
+            }
+            Message::ToggleSeries(index) => {
+                self.timeline.toggle_series(index, &ctx.clock);
+                Task::none()
+            }
+            Message::TimelineLoaded { generation, result } => {
+                self.on_timeline_loaded(generation, result, ctx);
+                Task::none()
+            }
+            Message::Export(format) => Task::perform(
+                save_export(
+                    self.timeline.export_table(),
+                    "events-timeline".to_owned(),
+                    format,
+                ),
+                Message::Exported,
+            ),
+            Message::Exported(outcome) => {
+                if let Some(toast) = outcome.toast() {
+                    ctx.toast(toast);
+                }
+                Task::none()
+            }
         };
         self.visible.refresh(
             &self.log,
@@ -284,7 +344,8 @@ impl State {
             || ctx.clock.any_active(
                 self.highlights
                     .values()
-                    .map(|highlight| highlight as &dyn Animate),
+                    .map(|highlight| highlight as &dyn Animate)
+                    .chain([self.timeline.chart() as &dyn Animate]),
             );
         let escape = if self.detail.is_some() {
             iced::event::listen_with(escape_pressed)
@@ -305,8 +366,10 @@ impl State {
 
     /// Re-reads the rows and the unread count, e.g. after missed stream messages.
     fn resync(&mut self) -> Task<Message> {
+        self.timeline.refresh_range(Self::now());
         Task::batch([
             self.reload(),
+            self.load_timeline(),
             Task::perform(self.client.clone().unread_count(), Message::UnreadLoaded),
         ])
     }
@@ -351,6 +414,12 @@ impl State {
     }
 
     fn on_appended(&mut self, record: EventRecord, ctx: &AppCtx) {
+        if self.timeline_availability == Availability::Ready
+            && record.ts_unix_ms >= self.timeline.range().start_unix_ms
+        {
+            self.timeline
+                .append(record.clone(), Self::now(), &ctx.clock);
+        }
         let id = record.id;
         let shown = self.filter.matches(&record);
         if !self.log.prepend(record) {
@@ -389,6 +458,44 @@ impl State {
             }
             Err(failure) => self.availability = Availability::Error(failure.message()),
         }
+    }
+
+    fn on_timeline_loaded(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<EventRecord>, Failure>,
+        ctx: &AppCtx,
+    ) {
+        if generation != self.timeline_generation {
+            return;
+        }
+        match result {
+            Ok(records) => {
+                self.timeline_availability = Availability::Ready;
+                let capped = records.len() >= timeline::LOAD_LIMIT as usize;
+                self.timeline.set_events(records, capped, &ctx.clock);
+            }
+            Err(failure) if failure.is_unavailable() => {
+                self.timeline_availability = Availability::Unavailable(failure.message());
+            }
+            Err(failure) => {
+                self.timeline_availability = Availability::Error(failure.message());
+            }
+        }
+    }
+
+    fn now() -> i64 {
+        i64::try_from(now_ms()).unwrap_or(i64::MAX - DAY_MS)
+    }
+
+    /// Loads every event of the timeline range, whatever its criticality or kind.
+    fn load_timeline(&mut self) -> Task<Message> {
+        self.timeline_generation += 1;
+        let generation = self.timeline_generation;
+        let query = EventListQuery::new(self.timeline.range(), timeline::LOAD_LIMIT);
+        Task::perform(self.client.clone().list(query), move |result| {
+            Message::TimelineLoaded { generation, result }
+        })
     }
 
     fn range() -> TimeRange {
@@ -432,7 +539,7 @@ impl State {
 
     /// Shows the detail dialog for a loaded event; an unread event is marked read.
     fn open_detail(&mut self, id: i64) -> Task<Message> {
-        let Some(record) = self.log.get(id) else {
+        let Some(record) = self.log.get(id).or_else(|| self.timeline.get(id)) else {
             return Task::none();
         };
         let path = record.path.clone();
@@ -444,7 +551,9 @@ impl State {
                 move |available| Message::PathChecked { id, available },
             ));
         }
-        if self.log.mark_read(id) {
+        let marked_in_log = self.log.mark_read(id);
+        let marked_in_timeline = self.timeline.mark_read(id);
+        if marked_in_log || marked_in_timeline {
             tasks.push(Task::perform(
                 self.client.clone().mark_read(vec![id]),
                 Message::Marked,
@@ -951,6 +1060,41 @@ mod tests {
             ctx.ui.ui_state_bool(group.ui_key(), group.default_open()),
             group.default_open()
         );
+    }
+
+    #[test]
+    fn the_tabs_keep_their_order_and_the_types_tab_still_loads_settings() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        assert_eq!(state.tab_items.len(), 3);
+        let _ = state.update(Message::Tab(TIMELINE_TAB), &mut ctx);
+        assert_eq!(state.tabs.selected(), TIMELINE_TAB);
+        let _ = state.update(Message::Tab(TYPES_TAB), &mut ctx);
+        assert_eq!(state.tabs.selected(), TYPES_TAB);
+    }
+
+    #[test]
+    fn a_stale_timeline_load_is_ignored() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let _ = state.load_timeline();
+        let stale = state.timeline_generation - 1;
+        let _ = state.update(
+            Message::TimelineLoaded {
+                generation: stale,
+                result: Ok(vec![record(9, Criticality::Log, None)]),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.timeline.event_count(), 0);
+        assert_eq!(state.timeline_availability, Availability::Loading);
+        let _ = state.update(
+            Message::TimelineLoaded {
+                generation: state.timeline_generation,
+                result: Ok(vec![record(9, Criticality::Log, None)]),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.timeline.event_count(), 1);
+        assert_eq!(state.timeline_availability, Availability::Ready);
     }
 
     #[test]

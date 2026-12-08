@@ -94,7 +94,7 @@ Active and past alerts, the rules that raise them, the channels that deliver the
 
 ## Events
 
-The activity log of what changed on the machine. See [Events and criticality levels](events-and-criticality.md).
+The activity log of what changed on the machine, a timeline chart of events over time and the settings for each event type. See [Events and criticality levels](events-and-criticality.md).
 
 ## Widgets
 

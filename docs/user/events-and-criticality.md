@@ -51,6 +51,19 @@ Open **Events** and stay on the **Log** tab.
 
 Read and unread state is kept per user. Another account on the same machine has its own unread list.
 
+## See events over time
+
+Open the **Timeline** tab for a chart of the events in a time range, one colour per kind of event: Network, Installs, Updates, System files, Devices and hardware, and Reachability. The range picker offers 5m, 1h, 24h, 7d (the default) and 30d.
+
+- Drag across the chart to select part of the range. The list below narrows to that selection. **Clear selection** removes it
+- Select a legend entry to hide or show one kind of event in the chart and the list
+- Events are listed by day, newest first, and include Log level events. Select one to open the same details dialog as the Log tab
+- New events inside the range appear without reloading
+- The list shows the newest 400 events. When the range holds more than 5,000 events, the timeline loads the newest 5,000 and says so
+- **Export** saves every event loaded for the range as CSV or JSON, whatever you have selected or hidden
+
+The Timeline ignores the filters of the Log tab.
+
 ## Event details
 
 Selecting an event opens a dialog with the title, the type, the criticality level, when it happened (hover for the UTC time) and whether you have read it. Below that are the summary, extra details and the recorded fields.
