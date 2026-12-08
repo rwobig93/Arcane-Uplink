@@ -44,7 +44,7 @@ Animations and the animated background effects are set on **Settings > Appearanc
 
 ## Control fill
 
-Buttons, inputs and chips are drawn slightly see-through over the glass background. "Control fill" under **Settings > Appearance** sets how much: Glassy, Default or Solid (see [Settings](settings.md#appearance)). Text stays readable at every level. Themes without glass always draw solid controls.
+Buttons, inputs and chips are drawn slightly see-through over the surface behind them, on every theme. "Control fill" under **Settings > Appearance** sets how much: Glassy, Default or Solid (see [Settings](settings.md#appearance)). Text stays readable at every level.
 
 ## Next steps
 

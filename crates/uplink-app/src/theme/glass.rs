@@ -308,8 +308,8 @@ impl GlassMode {
         self.surface_palette_with_control(palette, tint_alpha, CONTROL_SURFACE_ALPHA)
     }
 
-    /// As [`Self::surface_palette`] with an explicit control fill alpha; ignored in `Off`, where
-    /// no scene shows through and controls stay opaque.
+    /// As [`Self::surface_palette`] with an explicit control fill alpha. In `Off` the fill is
+    /// composited over the opaque surface behind the control instead of a scene.
     pub fn surface_palette_with_control(
         self,
         palette: Palette,
@@ -321,7 +321,7 @@ impl GlassMode {
         match self {
             Self::Off => Palette {
                 base: with_alpha(palette.base, 1.0),
-                control_alpha: 1.0,
+                control_alpha,
                 ..palette
             },
             Self::Frosted => Palette {
@@ -985,18 +985,18 @@ mod tests {
     }
 
     #[test]
-    fn control_fill_is_translucent_over_scenes_and_opaque_when_off() {
+    fn control_fill_is_translucent_in_every_mode() {
         let registry = ThemeRegistry::builtin();
         for id in ["glass", "arcane", "hacker", "tron", "bubblegum", "haze"] {
             let p = registry.get(id).palette;
-            for (mode, alpha) in [
-                (GlassMode::Off, 1.0),
-                (GlassMode::Frosted, CONTROL_SURFACE_ALPHA),
-                (GlassMode::Real(GlassMaterial::Mica), CONTROL_SURFACE_ALPHA),
+            for mode in [
+                GlassMode::Off,
+                GlassMode::Frosted,
+                GlassMode::Real(GlassMaterial::Mica),
             ] {
                 let s = mode.surface_palette(p, 0.6);
                 let control = s.control();
-                assert_eq!(control.a, alpha, "{id} {mode:?} control alpha");
+                assert_eq!(control.a, CONTROL_SURFACE_ALPHA, "{id} {mode:?} control alpha");
                 assert_eq!(CONTROL_SURFACE_ALPHA, 0.6);
                 assert_ne!(
                     (control.r, control.g, control.b),
@@ -1014,19 +1014,30 @@ mod tests {
     fn every_control_fill_level_maps_to_its_alpha_and_keeps_text_readable() {
         use crate::config::ControlFill;
         let registry = ThemeRegistry::builtin();
-        for id in ["glass", "arcane", "hacker", "tron", "bubblegum", "haze"] {
-            let p = registry.get(id).palette;
+        for theme in registry.all() {
+            let id = &theme.id;
+            let p = theme.palette;
             for level in ControlFill::ALL {
-                for (mode, alpha) in [
-                    (GlassMode::Off, 1.0),
-                    (GlassMode::Frosted, level.alpha()),
-                    (GlassMode::Real(GlassMaterial::Mica), level.alpha()),
+                for mode in [
+                    GlassMode::Off,
+                    GlassMode::Frosted,
+                    GlassMode::Real(GlassMaterial::Mica),
                 ] {
                     let s = mode.surface_palette_with_control(p, 0.6, level.alpha());
-                    assert_eq!(s.control().a, alpha, "{id} {mode:?} {level:?}");
-                    let backdrop = with_alpha(s.base, 1.0);
-                    let ratio = contrast_ratio(s.text, composite(s.control(), backdrop));
-                    assert!(ratio >= 4.5, "{id} {mode:?} {level:?}: {ratio:.2}");
+                    assert_eq!(s.control().a, level.alpha(), "{id} {mode:?} {level:?}");
+                    let base = with_alpha(s.base, 1.0);
+                    let surfaces = [
+                        ("base", base),
+                        ("raised", composite(s.raised, base)),
+                        ("panel", composite(s.panel, base)),
+                    ];
+                    for (name, under) in surfaces {
+                        let ratio = contrast_ratio(s.text, composite(s.control(), under));
+                        assert!(
+                            ratio >= 4.5,
+                            "{id} {mode:?} {level:?} over {name}: {ratio:.2}"
+                        );
+                    }
                 }
             }
         }
@@ -1035,10 +1046,10 @@ mod tests {
     #[test]
     fn control_alpha_follows_the_requested_strength() {
         let p = glass_spec().palette;
-        let s = GlassMode::Frosted.surface_palette_with_control(p, 0.6, 0.3);
-        assert_eq!(s.control().a, 0.3);
-        let off = GlassMode::Off.surface_palette_with_control(p, 0.6, 0.3);
-        assert_eq!(off.control().a, 1.0);
+        for mode in [GlassMode::Off, GlassMode::Frosted] {
+            let s = mode.surface_palette_with_control(p, 0.6, 0.3);
+            assert_eq!(s.control().a, 0.3, "{mode:?}");
+        }
     }
 
     #[test]

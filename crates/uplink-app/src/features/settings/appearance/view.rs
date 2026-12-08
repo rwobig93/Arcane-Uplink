@@ -182,7 +182,7 @@ fn gallery<'a>(
             .color(p.text_secondary),
         setting_row(
             "Control fill",
-            "How see-through buttons, inputs and chips are over the glass background.",
+            "How solid buttons, inputs and chips look. Glassy lets more of the surface behind them show through",
             choices(
                 &ControlFill::ALL.map(|level| (level, level.label())),
                 fill,
