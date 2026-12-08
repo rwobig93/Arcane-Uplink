@@ -12,8 +12,8 @@ use super::options::Lookups;
 use super::rule_kinds::RuleKindTag;
 use super::rule_preview::describe_rule;
 use super::{
-    Availability, Message, State, ALERTS_TAB, CHANNELS_TAB, QUIET_HOURS_TAB, RULES_TAB,
-    SNOOZE_MAX_DAYS,
+    AlertList, Availability, Message, State, ACTIVE_TAB, CHANNELS_TAB, HISTORY_TAB,
+    QUIET_HOURS_TAB, RULES_TAB, SNOOZE_MAX_DAYS,
 };
 use crate::copy;
 use crate::kit::badge::{Badge, Tone};
@@ -131,7 +131,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
 
 fn tab_body<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
     match state.tabs.selected() {
-        ALERTS_TAB => alerts_tab(state, p, ctx),
+        ACTIVE_TAB | HISTORY_TAB => alerts_list(state, p, ctx),
         RULES_TAB => rules_tab(state, p),
         CHANNELS_TAB => channels_tab(state, p),
         QUIET_HOURS_TAB => ScrollPage::new(state.quiet_form.view(p)).view(p),
@@ -156,22 +156,7 @@ fn header_row<'a>(p: Palette, columns: Vec<(Length, &'static str)>) -> Element<'
         .into()
 }
 
-/// Which alerts sub-tab a list or row belongs to. History is read-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AlertMode {
-    Active,
-    History,
-}
-
-impl AlertMode {
-    fn of(state: &State) -> Self {
-        if state.alert_tabs.selected() == 0 {
-            Self::Active
-        } else {
-            Self::History
-        }
-    }
-
+impl AlertList {
     fn min_width(self) -> f32 {
         match self {
             Self::Active => ALERT_TABLE_MIN_WIDTH,
@@ -210,8 +195,8 @@ impl AlertMode {
     }
 }
 
-fn alerts_tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
-    let mode = AlertMode::of(state);
+fn alerts_list<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
+    let mode = state.alert_list().unwrap_or(AlertList::Active);
     let (records, total) = state.visible_alerts();
     let shown = records.len();
     let list: Element<'a, Message> = if total == 0 {
@@ -263,17 +248,13 @@ fn alerts_tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Me
         })
         .into()
     };
-    column![
-        Tabs::new(&state.alert_tab_items, &state.alert_tabs, Message::AlertTab).view(p, ctx.clock),
-        filter_bar(state, p, ctx, mode, shown, total),
-        list,
-    ]
-    .spacing(10)
-    .height(Length::Fill)
-    .into()
+    column![filter_bar(state, p, ctx, mode, shown, total), list,]
+        .spacing(10)
+        .height(Length::Fill)
+        .into()
 }
 
-fn alert_header<'a>(state: &State, p: Palette, mode: AlertMode) -> Element<'a, Message> {
+fn alert_header<'a>(state: &State, p: Palette, mode: AlertList) -> Element<'a, Message> {
     let mut cells = row![].spacing(10);
     if mode.has_selection() {
         let all = state.all_visible_selected();
@@ -296,7 +277,7 @@ fn filter_bar<'a>(
     state: &'a State,
     p: Palette,
     ctx: &ViewCtx,
-    mode: AlertMode,
+    mode: AlertList,
     shown: usize,
     total: usize,
 ) -> Element<'a, Message> {
@@ -350,7 +331,7 @@ fn bulk_buttons<'a>(state: &State, p: Palette, ctx: &ViewCtx) -> Element<'a, Mes
 fn alert_row<'a>(
     state: &'a State,
     record: &'a AlertRecord,
-    mode: AlertMode,
+    mode: AlertList,
     p: Palette,
 ) -> Element<'a, Message> {
     let state_tone = match record.state {
@@ -625,10 +606,10 @@ mod tests {
 
     #[test]
     fn only_the_active_list_has_a_selection_column() {
-        assert!(AlertMode::Active.has_selection());
-        assert!(!AlertMode::History.has_selection());
-        assert!(AlertMode::History.min_width() < AlertMode::Active.min_width());
-        for mode in [AlertMode::Active, AlertMode::History] {
+        assert!(AlertList::Active.has_selection());
+        assert!(!AlertList::History.has_selection());
+        assert!(AlertList::History.min_width() < AlertList::Active.min_width());
+        for mode in [AlertList::Active, AlertList::History] {
             assert!(!mode.columns().iter().any(|(_, l)| *l == "Actions"));
         }
     }
@@ -636,9 +617,9 @@ mod tests {
     #[test]
     fn the_empty_texts_differ_per_list() {
         assert_eq!(
-            AlertMode::History.empty_title(),
+            AlertList::History.empty_title(),
             "No alerts in the last 90 days"
         );
-        assert_eq!(AlertMode::Active.empty_title(), "No active alerts");
+        assert_eq!(AlertList::Active.empty_title(), "No active alerts");
     }
 }

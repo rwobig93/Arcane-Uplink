@@ -42,14 +42,22 @@ use crate::shell::pillar::PillarEvent;
 use uplink_core::time::now_unix_ms;
 
 pub(crate) const OWNER: &str = "alerts";
-const ALERTS_TAB: usize = 0;
-const RULES_TAB: usize = 1;
-const CHANNELS_TAB: usize = 2;
-const QUIET_HOURS_TAB: usize = 3;
+const ACTIVE_TAB: usize = 0;
+const HISTORY_TAB: usize = 1;
+const RULES_TAB: usize = 2;
+const CHANNELS_TAB: usize = 3;
+const QUIET_HOURS_TAB: usize = 4;
 /// Longest snooze the dialog accepts.
 const SNOOZE_MAX_DAYS: u32 = 14;
 
 type LoadedAlerts = Result<(Vec<AlertRecord>, Vec<AlertRecord>), Failure>;
+
+/// Which alert list a tab shows. History is read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertList {
+    Active,
+    History,
+}
 
 /// What the screen can currently show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,8 +74,6 @@ pub struct State {
     client: AlertsClient,
     tabs: TabsState,
     tab_items: Vec<TabItem>,
-    alert_tabs: TabsState,
-    alert_tab_items: Vec<TabItem>,
     availability: Availability,
     active: Vec<AlertRecord>,
     history: Vec<AlertRecord>,
@@ -106,7 +112,6 @@ pub enum Message {
     /// Enter pressed while an editor is open.
     Enter,
     Tab(usize),
-    AlertTab(usize),
     Filter(String),
 
     AlertsLoaded(LoadedAlerts),
@@ -171,15 +176,14 @@ impl State {
     pub fn new(ctx: &AppCtx) -> Self {
         Self {
             client: AlertsClient::new(ctx.host.clone()),
-            tabs: TabsState::new(ALERTS_TAB),
+            tabs: TabsState::new(ACTIVE_TAB),
             tab_items: vec![
-                TabItem::new("Alerts"),
+                TabItem::new("Active (0)"),
+                TabItem::new("History"),
                 TabItem::new("Rules"),
                 TabItem::new("Channels"),
                 TabItem::new("Quiet hours"),
             ],
-            alert_tabs: TabsState::new(0),
-            alert_tab_items: vec![TabItem::new("Active (0)"), TabItem::new("History")],
             availability: Availability::Loading,
             active: Vec::new(),
             history: Vec::new(),
@@ -202,12 +206,21 @@ impl State {
         }
     }
 
-    /// The records of the selected alerts sub-tab that match the filter, with the unfiltered count.
+    /// The alert list the selected tab shows, or `None` on the other tabs.
+    fn alert_list(&self) -> Option<AlertList> {
+        match self.tabs.selected() {
+            ACTIVE_TAB => Some(AlertList::Active),
+            HISTORY_TAB => Some(AlertList::History),
+            _ => None,
+        }
+    }
+
+    /// The records of the selected alert list that match the filter, with the unfiltered count.
     pub fn visible_alerts(&self) -> (Vec<&AlertRecord>, usize) {
-        let records = if self.alert_tabs.selected() == 0 {
-            &self.active
-        } else {
+        let records = if self.alert_list() == Some(AlertList::History) {
             &self.history
+        } else {
+            &self.active
         };
         (
             format::filter_records(records, &self.rules, &self.filter),
@@ -348,7 +361,7 @@ impl State {
     fn apply_loaded(&mut self, result: LoadedAlerts, ctx: &mut AppCtx) {
         match result {
             Ok((active, history)) => {
-                self.alert_tab_items[0] = TabItem::new(format!("Active ({})", active.len()));
+                self.tab_items[ACTIVE_TAB] = TabItem::new(format!("Active ({})", active.len()));
                 self.active = active;
                 self.history = history;
                 self.prune_selection();
@@ -412,10 +425,6 @@ impl State {
                 if index == RULES_TAB {
                     return self.reload_rule_activity();
                 }
-                Task::none()
-            }
-            Message::AlertTab(index) => {
-                self.alert_tabs.select(index, &ctx.clock);
                 Task::none()
             }
             Message::Filter(query) => {
@@ -525,10 +534,10 @@ impl State {
                 Task::none()
             }
             Message::OpenDetail(id) => {
-                let origin = if self.alert_tabs.selected() == 0 {
-                    DetailOrigin::Active
-                } else {
+                let origin = if self.alert_list() == Some(AlertList::History) {
                     DetailOrigin::History
+                } else {
+                    DetailOrigin::Active
                 };
                 let records = match origin {
                     DetailOrigin::Active => &self.active,
@@ -741,7 +750,6 @@ impl State {
             uplink_proto::client::ConnectionStatus::Connected { .. }
         );
         let animating = self.tabs.is_animating(&ctx.clock)
-            || self.alert_tabs.is_animating(&ctx.clock)
             || (self.busy() && Spinner::is_animating(&ctx.clock));
         let escape = if self.rule_editor.is_some()
             || self.channel_form.is_some()
@@ -1028,10 +1036,31 @@ mod tests {
     }
 
     #[test]
-    fn the_screen_starts_loading_on_the_alerts_tab() {
+    fn the_screen_starts_loading_on_the_active_tab() {
         let (_runtime, _ctx, state) = state();
         assert_eq!(state.availability, Availability::Loading);
-        assert_eq!(state.tabs.selected(), ALERTS_TAB);
+        assert_eq!(state.tabs.selected(), ACTIVE_TAB);
+        assert_eq!(state.alert_list(), Some(AlertList::Active));
+        assert_eq!(state.tab_items.len(), 5);
+    }
+
+    #[test]
+    fn the_active_label_carries_the_count_and_each_tab_maps_to_its_list() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_both(&mut state, &mut ctx);
+        assert_eq!(state.tab_items[ACTIVE_TAB], TabItem::new("Active (3)"));
+        assert_eq!(state.tab_items[HISTORY_TAB], TabItem::new("History"));
+        let _ = state.update(Message::Tab(HISTORY_TAB), &mut ctx);
+        assert_eq!(state.alert_list(), Some(AlertList::History));
+        let _ = state.update(Message::Tab(CHANNELS_TAB), &mut ctx);
+        assert_eq!(state.alert_list(), None);
+    }
+
+    #[test]
+    fn opening_the_rules_tab_reloads_rule_activity_and_others_do_not() {
+        let (_runtime, mut ctx, mut state) = state();
+        assert_eq!(state.update(Message::Tab(RULES_TAB), &mut ctx).units(), 1);
+        assert_eq!(state.update(Message::Tab(HISTORY_TAB), &mut ctx).units(), 0);
     }
 
     #[test]
@@ -1224,7 +1253,7 @@ mod tests {
         assert_eq!(state.visible_alerts().0.len(), 1);
         assert_eq!(state.visible_alerts().1, 2);
 
-        let _ = state.update(Message::AlertTab(1), &mut ctx);
+        let _ = state.update(Message::Tab(HISTORY_TAB), &mut ctx);
         assert_eq!(state.filter, "disk");
         let (shown, total) = state.visible_alerts();
         assert_eq!((shown.len(), total), (2, 3));
@@ -1542,7 +1571,7 @@ mod tests {
         let _ = state.update(Message::CloseDetail, &mut ctx);
         assert_eq!(state.detail, None);
 
-        let _ = state.update(Message::AlertTab(1), &mut ctx);
+        let _ = state.update(Message::Tab(HISTORY_TAB), &mut ctx);
         let _ = state.update(Message::OpenDetail(9), &mut ctx);
         assert_eq!(state.detail, Some((9, DetailOrigin::History)));
         assert!(state.detail_model(0).expect("model").actions.is_none());
@@ -1620,7 +1649,7 @@ mod tests {
     fn a_history_dialog_cannot_acknowledge_or_snooze() {
         let (_runtime, mut ctx, mut state) = state();
         load_both(&mut state, &mut ctx);
-        let _ = state.update(Message::AlertTab(1), &mut ctx);
+        let _ = state.update(Message::Tab(HISTORY_TAB), &mut ctx);
         let _ = state.update(Message::OpenDetail(9), &mut ctx);
         let _ = state.update(Message::DetailAcknowledge, &mut ctx);
         let _ = state.update(Message::DetailSnooze, &mut ctx);

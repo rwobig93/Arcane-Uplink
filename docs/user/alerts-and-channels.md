@@ -2,7 +2,7 @@
 
 Audience: people who want to be told when something needs attention.
 
-An alert is raised when a rule you set up is triggered. A channel is where the alert is sent. The **Alerts** page has four tabs: Alerts, Rules, Channels and Quiet hours.
+An alert is raised when a rule you set up is triggered. A channel is where the alert is sent. The **Alerts** page has five tabs: Active, History, Rules, Channels and Quiet hours.
 
 ![The Alerts page](images/alerts-active.png)
 
@@ -10,18 +10,18 @@ An alert is raised when a rule you set up is triggered. A channel is where the a
 
 1. Open **Alerts > Channels** and choose **Add channel**. Pick a type, fill it in and choose **Save channel**. Use **Send test notification** to check it
 2. Open the **Rules** tab and choose **Add rule**. Pick a rule type, set when it should alert and tick the channels to notify, then choose **Save rule**
-3. When the rule triggers, the alert appears under **Alerts** and is sent to the channels you picked. It is sent again when the alert clears
+3. When the rule triggers, the alert appears under **Active** and is sent to the channels you picked. It is sent again when the alert clears
 
 A rule needs at least one channel, so add a channel first.
 
-## Alerts tab
+## Active and History tabs
 
-The tab has two lists: **Active** (with the number of active alerts) and **History**, which holds alerts that have cleared.
+The **Active** tab (with the number of active alerts) lists alerts that are firing now. The **History** tab holds alerts that have cleared. Both show the same columns and share one filter.
 
 Each alert shows its Severity (Info, Warning or Critical), a summary, its Status (Active or Cleared), when it Started, who acknowledged it and when it is snoozed until.
 
-- **Active** lets you act on alerts that are firing now
-- **History** is read-only: you can look at cleared alerts and open their details, but not acknowledge or snooze them
+- The Active tab lets you act on alerts that are firing now
+- The History tab is read-only: you can look at cleared alerts and open their details, but not acknowledge or snooze them
 
 ### Filter alerts
 
@@ -39,7 +39,7 @@ If some alerts fail, you get one toast for the whole action, for example "Acknow
 
 ### Alert details
 
-Click a row on Active or History to open the **Alert details** dialog. It shows the timing, the rule, who acknowledged the alert and any snooze, and the details recorded with it. Choose **Edit rule** to open the rule that raised it, **Copy** to copy the details, or **Close** (or press Escape) to leave. **Acknowledge** and **Snooze** appear only when you open a firing alert from Active.
+Click a row on the Active or History tab to open the **Alert details** dialog. It shows the timing, the rule, who acknowledged the alert and any snooze, and the details recorded with it. Choose **Edit rule** to open the rule that raised it, **Copy** to copy the details, or **Close** (or press Escape) to leave. **Acknowledge** and **Snooze** appear only when you open a firing alert from the Active tab.
 
 ## Rules tab
 
