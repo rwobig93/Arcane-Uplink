@@ -81,6 +81,8 @@ pub struct State {
     issues: Vec<ThemeIssue>,
     editor: Option<Editor>,
     confirm_delete: Option<String>,
+    /// Set while the dialog asks whether to drop unsaved edits.
+    confirm_discard: bool,
     /// The Graphics mode choice the running process started with; it only changes on restart.
     launch_renderer: Renderer,
 }
@@ -105,7 +107,12 @@ pub enum Message {
     TintAlpha(f32),
     Save,
     Revert,
-    CloseEditor,
+    /// Close was asked for (header X, scrim or Escape); a dirty draft asks first.
+    RequestCloseEditor,
+    DiscardChanges,
+    KeepEditing,
+    /// Escape, resolved against whichever confirm or dialog is on top.
+    Escape,
     AskDelete,
     CancelDelete,
     ConfirmDelete,
@@ -145,6 +152,7 @@ impl State {
             issues: Vec::new(),
             editor: None,
             confirm_delete: None,
+            confirm_discard: false,
             launch_renderer: ctx.ui.renderer,
         };
         state.sync_lists(ctx);
@@ -267,7 +275,18 @@ impl State {
                     }
                 }
             }
-            Message::CloseEditor => self.close_editor(ctx),
+            Message::RequestCloseEditor => self.request_close(ctx),
+            Message::DiscardChanges => self.close_editor(ctx),
+            Message::KeepEditing => self.confirm_discard = false,
+            Message::Escape => {
+                if self.confirm_delete.is_some() {
+                    self.confirm_delete = None;
+                } else if self.confirm_discard {
+                    self.confirm_discard = false;
+                } else {
+                    self.request_close(ctx);
+                }
+            }
             Message::AskDelete => {
                 self.confirm_delete = self.editor.as_ref().map(|e| e.draft.id().to_owned());
             }
@@ -306,10 +325,10 @@ impl State {
 
     pub fn subscription(&self, _ctx: &AppCtx) -> Subscription<Message> {
         let mut subscriptions = vec![iced::time::every(REFRESH).map(|_| Message::Refresh)];
-        if self.confirm_delete.is_some() {
+        if self.editor.is_some() || self.confirm_delete.is_some() {
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
                 Event::Keyboard(KeyEvent::KeyPressed { key, .. }) if modal::is_escape(&key) => {
-                    Some(Message::CancelDelete)
+                    Some(Message::Escape)
                 }
                 _ => None,
             }));
@@ -385,11 +404,21 @@ impl State {
         ctx.update_config(|c| c.theme_id = id);
     }
 
+    /// Closes a clean editor at once; a dirty one asks before the draft is dropped.
+    fn request_close(&mut self, ctx: &mut AppCtx) {
+        match &self.editor {
+            Some(editor) if editor.dirty() => self.confirm_discard = true,
+            Some(_) => self.close_editor(ctx),
+            None => {}
+        }
+    }
+
     fn close_editor(&mut self, ctx: &mut AppCtx) {
         let Some(editor) = self.editor.take() else {
             return;
         };
         self.confirm_delete = None;
+        self.confirm_discard = false;
         let parents = ParentIndex::from_registry(ctx.theme.registry());
         let registry = match parents.resolve(&editor.saved) {
             Ok(saved) => with_custom(ctx.theme.registry(), saved.spec),
@@ -479,6 +508,7 @@ impl State {
             }
         }
         self.editor = None;
+        self.confirm_discard = false;
         let registry = without_custom(ctx.theme.registry(), &id);
         ctx.theme.replace_registry(registry, ctx.clock.now());
         if ctx.ui.theme_id == id {
@@ -742,6 +772,59 @@ mod tests {
             to_hex(f.ctx.theme.spec().palette.accent)
         );
         assert!(!f.state.editor.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    fn closing_a_clean_editor_closes_it_and_keeps_the_saved_theme() {
+        let mut f = Fixture::new("close-clean");
+        f.send(Message::Duplicate("glass".into()));
+        f.send(Message::RequestCloseEditor);
+        assert!(f.state.editor.is_none());
+        assert!(!f.state.confirm_discard);
+        assert_eq!(f.ctx.theme.id(), "glass-custom");
+    }
+
+    #[test]
+    fn closing_a_dirty_editor_asks_first_and_keeps_the_draft() {
+        let mut f = Fixture::new("close-dirty");
+        f.send(Message::Duplicate("glass".into()));
+        f.send(Message::HexInput(Role::Accent, "#ff00aa".into()));
+        f.send(Message::RequestCloseEditor);
+        assert!(f.state.confirm_discard);
+        assert!(f.state.editor.as_ref().unwrap().dirty());
+        assert_eq!(to_hex(f.ctx.theme.spec().palette.accent), "#ff00aa");
+        f.send(Message::KeepEditing);
+        assert!(!f.state.confirm_discard);
+        assert!(f.state.editor.is_some());
+    }
+
+    #[test]
+    fn discarding_reverts_the_live_preview() {
+        let mut f = Fixture::new("discard");
+        f.send(Message::Duplicate("glass".into()));
+        let before = f.ctx.theme.spec().palette.accent;
+        f.send(Message::HexInput(Role::Accent, "#ff00aa".into()));
+        f.send(Message::RequestCloseEditor);
+        f.send(Message::DiscardChanges);
+        assert!(f.state.editor.is_none());
+        assert!(!f.state.confirm_discard);
+        assert_eq!(f.ctx.theme.spec().palette.accent, before);
+    }
+
+    #[test]
+    fn escape_closes_the_topmost_layer_first() {
+        let mut f = Fixture::new("escape");
+        f.send(Message::Duplicate("glass".into()));
+        f.send(Message::HexInput(Role::Accent, "#ff00aa".into()));
+        f.send(Message::AskDelete);
+        f.send(Message::Escape);
+        assert!(f.state.confirm_delete.is_none());
+        assert!(f.state.editor.is_some() && !f.state.confirm_discard);
+        f.send(Message::Escape);
+        assert!(f.state.confirm_discard);
+        f.send(Message::Escape);
+        assert!(!f.state.confirm_discard);
+        assert!(f.state.editor.is_some());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use iced::widget::{
     column, container, row, scrollable, slider, space, text, text_input, toggler, Row,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Length, Size, Theme};
 
 use super::hsv::Channel;
 use super::roles::{Role, GROUPS};
@@ -15,7 +15,7 @@ use crate::features::settings::{general, hardware};
 use crate::kit::badge::Badge;
 use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
-use crate::kit::modal::Modal;
+use crate::kit::modal::{self, Modal, ModalSize};
 use crate::kit::panel::Panel;
 use crate::kit::tooltip::Tooltip;
 use crate::platform::renderer::RendererInfo;
@@ -43,9 +43,6 @@ pub(super) fn page<'a>(
         p
     )]
     .spacing(16);
-    if let Some(editor) = &state.editor {
-        sections = sections.push(editor_panel(editor, p));
-    }
     sections = sections.push(window_panel(state, ctx, p));
     sections = sections.push(general::view(ctx).map(Message::Motion));
     sections = sections.push(hardware.view_disk(ctx).map(Message::Hardware));
@@ -57,6 +54,16 @@ pub(super) fn page<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
+
+    if state.confirm_delete.is_none() {
+        if let Some(editor) = &state.editor {
+            return if state.confirm_discard {
+                discard_dialog(base, ctx.window_size, p)
+            } else {
+                editor_dialog(base, editor, ctx.window_size, p)
+            };
+        }
+    }
 
     match &state.confirm_delete {
         Some(id) => {
@@ -87,6 +94,7 @@ pub(super) fn page<'a>(
             )
             .title("Delete theme")
             .footer(footer)
+            .window_size(ctx.window_size)
             .view(p)
         }
         None => base,
@@ -125,7 +133,6 @@ fn action_icon(label: &str) -> Option<Icon> {
         "Export" | "Export file" => Some(Icon::Download),
         "Edit" => Some(Icon::Pencil),
         "Delete" => Some(Icon::Trash),
-        "Close" => Some(Icon::X),
         _ => None,
     }
 }
@@ -587,7 +594,73 @@ fn issues_panel<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     .view(p)
 }
 
-fn editor_panel<'a>(editor: &'a Editor, p: Palette) -> Element<'a, Message> {
+fn discard_dialog<'a>(
+    base: Element<'a, Message>,
+    window_size: Option<Size>,
+    p: Palette,
+) -> Element<'a, Message> {
+    let footer = row![
+        space().width(Length::Fill),
+        action("Keep editing", Message::KeepEditing, ButtonKind::Ghost, p),
+        action("Discard", Message::DiscardChanges, ButtonKind::Danger, p),
+    ]
+    .spacing(8);
+    Modal::new(
+        base,
+        column![
+            text("Discard unsaved changes?").size(14).color(p.text),
+            text("Your edits to this theme will be lost.")
+                .size(13)
+                .color(p.text_secondary),
+        ]
+        .spacing(6),
+        Message::KeepEditing,
+    )
+    .title("Unsaved changes")
+    .footer(footer)
+    .window_size(window_size)
+    .view(p)
+}
+
+fn editor_dialog<'a>(
+    base: Element<'a, Message>,
+    editor: &'a Editor,
+    window_size: Option<Size>,
+    p: Palette,
+) -> Element<'a, Message> {
+    let dirty = editor.dirty();
+    let footer = row![
+        maybe_action(
+            "Save",
+            dirty.then_some(Message::Save),
+            ButtonKind::Primary,
+            p
+        ),
+        maybe_action(
+            "Revert",
+            dirty.then_some(Message::Revert),
+            ButtonKind::Ghost,
+            p
+        ),
+        action("Export file", Message::ExportDraft, ButtonKind::Ghost, p),
+        space().width(Length::Fill),
+        action("Delete", Message::AskDelete, ButtonKind::Danger, p),
+    ]
+    .spacing(8);
+    Modal::new(
+        base,
+        modal::body(p, editor_body(editor, p)),
+        Message::RequestCloseEditor,
+    )
+    .title("Edit theme")
+    .size(ModalSize::Wide)
+    .anchored(true)
+    .footer(footer)
+    .window_size(window_size)
+    .view(p)
+}
+
+fn editor_body<'a>(editor: &'a Editor, p: Palette) -> Element<'a, Message> {
     let dirty = editor.dirty();
     let header = row![
         text("Name")
@@ -646,29 +719,7 @@ fn editor_panel<'a>(editor: &'a Editor, p: Palette) -> Element<'a, Message> {
     ]
     .spacing(8);
 
-    let buttons = row![
-        maybe_action(
-            "Save",
-            dirty.then_some(Message::Save),
-            ButtonKind::Primary,
-            p
-        ),
-        maybe_action(
-            "Revert",
-            dirty.then_some(Message::Revert),
-            ButtonKind::Ghost,
-            p
-        ),
-        action("Export file", Message::ExportDraft, ButtonKind::Ghost, p),
-        space().width(Length::Fill),
-        action("Delete", Message::AskDelete, ButtonKind::Danger, p),
-        action("Close", Message::CloseEditor, ButtonKind::Ghost, p),
-    ]
-    .spacing(8);
-
-    Panel::new(column![header, roles, effects, buttons].spacing(16))
-        .title("Edit theme")
-        .view(p)
+    column![header, roles, effects].spacing(16).into()
 }
 
 fn role_row<'a>(editor: &'a Editor, role: Role, p: Palette) -> Element<'a, Message> {
@@ -777,6 +828,40 @@ mod tests {
         };
         let _ = card_view(&card, true, Palette::default());
         let _ = card_view(&card, false, Palette::default());
+    }
+
+    fn sample_editor() -> Editor {
+        use crate::features::settings::appearance::draft::{ParentIndex, ThemeDraft};
+        use crate::theme::ThemeRegistry;
+
+        let registry = ThemeRegistry::builtin();
+        let draft = ThemeDraft::duplicate(registry.get("glass"), &|_| false);
+        let spec = draft
+            .resolve(&ParentIndex::from_registry(&registry))
+            .unwrap();
+        Editor {
+            saved: draft.raw(),
+            draft,
+            spec,
+            selected: Some(Role::Accent),
+            hex: Default::default(),
+            hsv: None,
+        }
+    }
+
+    #[test]
+    fn the_editor_and_confirm_dialogs_build_at_small_and_large_windows() {
+        let p = Palette::default();
+        let editor = sample_editor();
+        for size in [
+            None,
+            Some(Size::new(600.0, 400.0)),
+            Some(Size::new(1600.0, 1000.0)),
+        ] {
+            let base = || -> Element<'_, Message> { space().into() };
+            let _ = editor_dialog(base(), &editor, size, p);
+            let _ = discard_dialog(base(), size, p);
+        }
     }
 
     #[test]
