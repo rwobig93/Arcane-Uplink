@@ -177,6 +177,11 @@ pub fn run() -> iced::Result {
     crate::platform::frame_probe::start();
 
     let config = ConfigHandle::load();
+    if let Err(error) =
+        crate::format::time::TimeZoneSetting::apply(config.get().time_zone.as_deref())
+    {
+        tracing::warn!("{error}; using the system time zone");
+    }
     display_server::apply_before_boot(&config.get());
     renderer::apply_before_boot(&config.get());
 

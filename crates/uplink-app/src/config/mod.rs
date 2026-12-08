@@ -210,6 +210,21 @@ mod tests {
     }
 
     #[test]
+    fn time_zone_defaults_to_system_for_an_older_file_and_round_trips() {
+        let dir = scratch("time-zone");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"version":1,"theme_id":"x"}"#).unwrap();
+        let store = ConfigStore::new(path);
+        assert_eq!(store.load().time_zone, None);
+        let berlin = UiConfig {
+            time_zone: Some("Europe/Berlin".into()),
+            ..UiConfig::default()
+        };
+        store.save(&berlin).unwrap();
+        assert_eq!(store.load().time_zone.as_deref(), Some("Europe/Berlin"));
+    }
+
+    #[test]
     fn run_elevated_defaults_off_for_an_older_file_and_round_trips_on() {
         let dir = scratch("run-elevated");
         let path = dir.join(FILE_NAME);

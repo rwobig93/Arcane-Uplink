@@ -31,7 +31,7 @@ fn parse_time(text: &str) -> Option<u16> {
 
 /// The machine's local minute of the day, the clock the agent applies quiet hours in.
 fn local_minute_of_day() -> u16 {
-    let now = OffsetDateTime::now_utc().to_offset(LocalOffset::current());
+    let now = OffsetDateTime::now_utc().to_offset(LocalOffset::system());
     minute_of_day(now.hour(), now.minute())
 }
 

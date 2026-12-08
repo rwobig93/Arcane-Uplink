@@ -538,6 +538,7 @@ impl State {
 /// Puts every UI preference back to its default and applies it live.
 pub fn reset_ui_config(ctx: &mut AppCtx) {
     ctx.update_config(|c| *c = UiConfig::default());
+    let _ = crate::format::time::TimeZoneSetting::apply(None);
 }
 
 fn unix_seconds() -> u64 {

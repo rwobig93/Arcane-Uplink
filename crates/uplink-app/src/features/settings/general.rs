@@ -1,22 +1,62 @@
-//! General tab: motion and effects preferences, applied live.
+//! General preferences: motion and effects, and the time zone, applied live.
 
-use iced::widget::column;
+use std::fmt;
+use std::sync::OnceLock;
+
+use iced::widget::{column, pick_list};
 use iced::Element;
 
-use super::form::{choices, panel, setting_row};
+use super::form::{choices, hint, panel, setting_row};
 use crate::config::{EffectsTier, ReducedMotion};
+use crate::format::time::TimeZoneSetting;
 use crate::shell::ctx::{AppCtx, ViewCtx};
+
+/// One entry of the time zone list; `id` is `None` for the system zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneChoice {
+    id: Option<String>,
+    label: String,
+}
+
+impl fmt::Display for ZoneChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// "System default" first, then every IANA zone; built once because the list is long.
+fn zone_choices() -> &'static [ZoneChoice] {
+    static CHOICES: OnceLock<Vec<ZoneChoice>> = OnceLock::new();
+    CHOICES.get_or_init(|| {
+        let system = ZoneChoice {
+            id: None,
+            label: format!("System default ({})", TimeZoneSetting::system_id()),
+        };
+        let zones = TimeZoneSetting::available()
+            .into_iter()
+            .map(|id| ZoneChoice {
+                label: id.clone(),
+                id: Some(id),
+            });
+        std::iter::once(system).chain(zones).collect()
+    })
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
     ReducedMotion(ReducedMotion),
     EffectsTier(EffectsTier),
+    TimeZone(Option<String>),
 }
 
 pub fn update(message: Message, ctx: &mut AppCtx) {
     match message {
         Message::ReducedMotion(value) => ctx.update_config(|c| c.reduced_motion = value),
         Message::EffectsTier(value) => ctx.update_config(|c| c.effects_tier = value),
+        Message::TimeZone(id) => match TimeZoneSetting::apply(id.as_deref()) {
+            Ok(()) => ctx.update_config(|c| c.time_zone = id),
+            Err(error) => tracing::warn!("{error}"),
+        },
     }
 }
 
@@ -43,7 +83,7 @@ pub fn view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
         Message::EffectsTier,
         p,
     );
-    panel(
+    let motion_panel = panel(
         "Motion and effects",
         column![
             setting_row(
@@ -61,7 +101,27 @@ pub fn view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
         ]
         .spacing(16),
         p,
-    )
+    );
+    let zones = zone_choices();
+    let selected = zones.iter().find(|c| c.id == ctx.config.time_zone).cloned();
+    let picker = pick_list(zones, selected, |c: ZoneChoice| Message::TimeZone(c.id))
+        .text_size(13)
+        .padding([6, 10])
+        .style(p.pick_list())
+        .menu_style(p.menu());
+    let zone_panel = panel(
+        "Time zone",
+        column![
+            picker,
+            hint(
+                "Every time in the app is shown in this zone. Exports stay in UTC. Quiet hours keep using this computer's own time zone.",
+                p,
+            ),
+        ]
+        .spacing(8),
+        p,
+    );
+    column![motion_panel, zone_panel].spacing(16).into()
 }
 
 #[cfg(test)]
@@ -75,6 +135,27 @@ mod tests {
         update(Message::ReducedMotion(ReducedMotion::Reduce), &mut ctx);
         assert_eq!(ctx.ui.reduced_motion, ReducedMotion::Reduce);
         assert_eq!(ctx.config.get().reduced_motion, ReducedMotion::Reduce);
+    }
+
+    #[test]
+    fn time_zone_writes_its_field_and_applies_it() {
+        let (_rt, mut ctx) = ctx();
+        update(Message::TimeZone(Some("Europe/Berlin".into())), &mut ctx);
+        assert_eq!(ctx.ui.time_zone.as_deref(), Some("Europe/Berlin"));
+        assert_eq!(crate::format::time::LocalOffset::label(), "Europe/Berlin");
+        update(Message::TimeZone(None), &mut ctx);
+        assert_eq!(ctx.ui.time_zone, None);
+        assert_eq!(crate::format::time::LocalOffset::label(), "System");
+    }
+
+    #[test]
+    fn unknown_time_zone_leaves_config_unchanged() {
+        let (_rt, mut ctx) = ctx();
+        update(
+            Message::TimeZone(Some("Mars/Olympus_Mons".into())),
+            &mut ctx,
+        );
+        assert_eq!(ctx.ui.time_zone, None);
     }
 
     #[test]

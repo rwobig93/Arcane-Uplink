@@ -15,7 +15,93 @@ const REFRESH_AFTER: Duration = Duration::from_secs(60 * 60);
 static CACHE: Mutex<Option<(UtcOffset, Instant)>> = Mutex::new(None);
 static ZONE: Mutex<Option<(jiff::tz::TimeZone, Instant)>> = Mutex::new(None);
 
-/// The machine's current UTC offset.
+type ZoneOverride = Option<(String, jiff::tz::TimeZone)>;
+
+/// The zone chosen in settings. Tests keep it per thread so parallel tests never see each
+/// other's zone.
+#[cfg(not(test))]
+static OVERRIDE: std::sync::RwLock<ZoneOverride> = std::sync::RwLock::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static OVERRIDE: std::cell::RefCell<ZoneOverride> = const { std::cell::RefCell::new(None) };
+}
+
+fn override_zone() -> Option<jiff::tz::TimeZone> {
+    with_override(|zone| zone.as_ref().map(|(_, zone)| zone.clone()))
+}
+
+#[cfg(not(test))]
+fn with_override<R>(read: impl FnOnce(&ZoneOverride) -> R) -> R {
+    read(
+        &OVERRIDE
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+#[cfg(test)]
+fn with_override<R>(read: impl FnOnce(&ZoneOverride) -> R) -> R {
+    OVERRIDE.with(|zone| read(&zone.borrow()))
+}
+
+#[cfg(not(test))]
+fn set_override(value: ZoneOverride) {
+    *OVERRIDE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+}
+
+#[cfg(test)]
+fn set_override(value: ZoneOverride) {
+    OVERRIDE.with(|zone| *zone.borrow_mut() = value);
+}
+
+/// The time zone chosen in settings, which every time display follows.
+pub struct TimeZoneSetting;
+
+impl TimeZoneSetting {
+    /// Switches to the IANA zone `id`, or back to the system zone for `None`. An unknown id
+    /// returns an error and leaves the current zone unchanged.
+    pub fn apply(id: Option<&str>) -> Result<(), String> {
+        let value = match id {
+            None => None,
+            Some(id) => {
+                let zone = jiff::tz::TimeZone::get(id)
+                    .map_err(|e| format!("unknown time zone \"{id}\": {e}"))?;
+                Some((id.to_owned(), zone))
+            }
+        };
+        set_override(value);
+        *CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *ZONE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        Ok(())
+    }
+
+    /// Every IANA zone id the app can resolve, sorted.
+    pub fn available() -> Vec<String> {
+        let mut ids: Vec<String> = jiff::tz::db()
+            .available()
+            .map(|name| name.to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// The id of the system zone, or `UTC` when it has no IANA name.
+    pub fn system_id() -> String {
+        jiff::tz::TimeZone::system()
+            .iana_name()
+            .unwrap_or("UTC")
+            .to_owned()
+    }
+}
+
+/// The machine's current UTC offset, or the offset of the zone chosen in settings.
 ///
 /// On Linux the zone comes from `jiff` (`TZ` or `/etc/localtime`), which is safe to read from
 /// any thread. Elsewhere `time` reads it, and on Unix it refuses once a process has more than
@@ -30,6 +116,14 @@ impl LocalOffset {
     }
 
     pub fn current() -> UtcOffset {
+        if let Some(zone) = override_zone() {
+            return zone_offset_at(&zone, now_ms()).unwrap_or(UtcOffset::UTC);
+        }
+        Self::system()
+    }
+
+    /// The machine's offset, ignoring the zone chosen in settings.
+    pub fn system() -> UtcOffset {
         let mut cache = CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -53,8 +147,18 @@ impl LocalOffset {
             .unwrap_or_else(Self::current)
     }
 
-    /// The system zone, re-read after [`REFRESH_AFTER`] so zone changes are picked up.
+    /// The zone shown in settings: its id, or `System` when there is no override.
+    pub fn label() -> String {
+        with_override(|zone| zone.as_ref().map(|(id, _)| id.clone()))
+            .unwrap_or_else(|| "System".to_owned())
+    }
+
+    /// The chosen zone, else the system zone re-read after [`REFRESH_AFTER`] so zone changes
+    /// are picked up.
     fn zone() -> jiff::tz::TimeZone {
+        if let Some(zone) = override_zone() {
+            return zone;
+        }
         let mut cache = ZONE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -233,6 +337,75 @@ mod tests {
             "06:32:03 UTC+05:30"
         );
         assert_eq!(format_time_of_day_at(-1000, UtcOffset::UTC), "23:59:59 UTC");
+    }
+
+    fn berlin_applied() -> bool {
+        TimeZoneSetting::apply(Some("Europe/Berlin")).is_ok()
+    }
+
+    #[test]
+    fn applied_zone_gives_each_timestamp_its_own_offset() {
+        if !berlin_applied() {
+            return;
+        }
+        let at = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        let winter = at("2026-03-28T12:00:00Z");
+        let summer = at("2026-03-30T12:00:00Z");
+        assert_eq!(
+            LocalOffset::offset_at(winter),
+            UtcOffset::from_hms(1, 0, 0).unwrap()
+        );
+        assert_eq!(
+            LocalOffset::offset_at(summer),
+            UtcOffset::from_hms(2, 0, 0).unwrap()
+        );
+        assert_eq!(
+            format_absolute(winter as u64),
+            "2026-03-28 13:00:00 UTC+01:00"
+        );
+        assert_eq!(
+            format_absolute(summer as u64),
+            "2026-03-30 14:00:00 UTC+02:00"
+        );
+        assert_eq!(LocalOffset::label(), "Europe/Berlin");
+    }
+
+    #[test]
+    fn applying_none_restores_the_system_zone() {
+        if !berlin_applied() {
+            return;
+        }
+        TimeZoneSetting::apply(None).unwrap();
+        assert_eq!(LocalOffset::offset_at(1_796_047_643_000), UtcOffset::UTC);
+        assert_eq!(LocalOffset::current(), UtcOffset::UTC);
+        assert_eq!(LocalOffset::label(), "System");
+    }
+
+    #[test]
+    fn applying_an_unknown_zone_errors_and_keeps_the_current_zone() {
+        if !berlin_applied() {
+            return;
+        }
+        assert!(TimeZoneSetting::apply(Some("Mars/Olympus_Mons")).is_err());
+        assert_eq!(LocalOffset::label(), "Europe/Berlin");
+        assert_ne!(LocalOffset::offset_at(1_796_047_643_000), UtcOffset::UTC);
+    }
+
+    #[test]
+    fn current_offset_follows_the_applied_zone() {
+        if !berlin_applied() {
+            return;
+        }
+        let offset = LocalOffset::current();
+        assert!(
+            offset == UtcOffset::from_hms(1, 0, 0).unwrap()
+                || offset == UtcOffset::from_hms(2, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn available_zones_include_berlin() {
+        assert!(TimeZoneSetting::available().contains(&"Europe/Berlin".to_owned()));
     }
 
     #[test]

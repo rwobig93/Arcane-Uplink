@@ -170,6 +170,8 @@ pub struct UiConfig {
     pub smooth_chart_scroll: bool,
     /// Windows: relaunch elevated through a UAC prompt at start when not already elevated.
     pub run_elevated: bool,
+    /// IANA zone id (`Europe/Berlin`) every timestamp is shown in; `None` follows the system zone.
+    pub time_zone: Option<String>,
     /// Feature-owned UI state such as expanded sections, keyed by dotted names in `config::keys`.
     pub ui_state: BTreeMap<String, serde_json::Value>,
 }
@@ -197,6 +199,7 @@ impl Default for UiConfig {
             use_xwayland: false,
             smooth_chart_scroll: true,
             run_elevated: false,
+            time_zone: None,
             ui_state: BTreeMap::new(),
         }
     }

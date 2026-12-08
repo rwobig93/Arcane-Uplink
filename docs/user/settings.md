@@ -25,6 +25,7 @@ Themes, the window frame, the graphics mode, motion and effects, and the Overvie
 - **Smooth chart scrolling**: on by default. Live charts glide between samples. Charts stay still when reduced motion is on or effects are Off. Turn it off to save CPU on slower computers
 - **Animations**: "Match system" follows your operating system's reduce-motion setting, "Off" replaces animations with instant changes, "On" always animates
 - **Background effects**: Automatic, Off, Low or High. These are the animated backgrounds some themes draw, such as rain or grids. Automatic picks a level that suits your graphics hardware. Lower it if the app feels slow
+- **Time zone**: System default or any IANA zone such as Europe/Berlin. Every time shown in the app, including chart axes and day groupings, uses this zone and follows daylight saving per timestamp. Exports stay in UTC. Quiet hours keep using this computer's own time zone
 - **Disk shown on Overview**: which disk the Overview page measures for disk activity and disk space. The default is your system disk
 
 ## Data storage
