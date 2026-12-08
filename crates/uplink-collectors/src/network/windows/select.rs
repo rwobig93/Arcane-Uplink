@@ -214,7 +214,7 @@ impl RecentLosses {
         };
         let due = self
             .last_warn
-            .map_or(true, |at| now.duration_since(at) >= self.window);
+            .is_none_or(|at| now.duration_since(at) >= self.window);
         if counts.any() && due {
             self.last_warn = Some(now);
             tracing::warn!(
