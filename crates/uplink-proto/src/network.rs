@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use uplink_core::tier::PermissionTier;
 
 use crate::pillar::{PillarCommand, PillarTopic};
-use crate::query::{EventQuery, HistoryQuery, SeriesPoint, UnixMs};
+use crate::query::{EventQuery, HistoryQuery, SeriesPoint, TimeRange, UnixMs};
 use crate::reachability::HopEnrichment;
 
 pub const PILLAR: &str = "network";
@@ -27,6 +27,19 @@ pub const DEFAULT_LIVE_IDLE_PRUNE_SECS: u32 = 15;
 pub const MIN_LIVE_IDLE_PRUNE_SECS: u32 = 5;
 /// Largest accepted idle prune threshold; higher values are clamped.
 pub const MAX_LIVE_IDLE_PRUNE_SECS: u32 = 300;
+
+/// Upper bound on flows in one [`MapSnapshot`]; larger requests are clamped.
+pub const MAP_SNAPSHOT_LIMIT: u32 = 2_000;
+/// Narrowest and widest [`MapSnapshotQuery::window_ms`]; the rollup bucket
+/// is one minute wide, so a narrower window could hold no bucket.
+pub const MIN_MAP_WINDOW_MS: u32 = 60_000;
+pub const MAX_MAP_WINDOW_MS: u32 = 3_600_000;
+/// Width of one stored rollup bucket and the granularity of
+/// [`MapActivity::bucket_ms`].
+pub const ROLLUP_BUCKET_MS: i64 = 60_000;
+/// Default and upper bound on [`MapActivityQuery::max_points`].
+pub const DEFAULT_MAP_ACTIVITY_POINTS: u32 = 200;
+pub const MAX_MAP_ACTIVITY_POINTS: u32 = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
@@ -55,6 +68,16 @@ pub enum ReadCommand {
     Apps {
         query: EventQuery,
     },
+    /// The endpoints active in the window ending at `query.at_unix_ms`,
+    /// aggregated per app and endpoint from stored rollups.
+    MapSnapshot {
+        query: MapSnapshotQuery,
+    },
+    /// Traffic and endpoint count per time bucket over a range, for the map
+    /// history bar.
+    MapActivity {
+        query: MapActivityQuery,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +94,8 @@ pub enum Response {
     Settings(NetworkSettings),
     Ack,
     Apps(Vec<AppRef>),
+    MapSnapshot(MapSnapshot),
+    MapActivity(MapActivity),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -371,6 +396,105 @@ pub struct FlowRollup {
     pub connection_count: u64,
 }
 
+/// Request for the endpoints active in `[at_unix_ms - window_ms, at_unix_ms)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapSnapshotQuery {
+    pub at_unix_ms: UnixMs,
+    pub window_ms: u32,
+    pub limit: u32,
+}
+
+impl MapSnapshotQuery {
+    pub const fn new(at_unix_ms: UnixMs, window_ms: u32, limit: u32) -> Self {
+        Self {
+            at_unix_ms,
+            window_ms,
+            limit,
+        }
+    }
+
+    /// `window_ms` clamped to [`MIN_MAP_WINDOW_MS`]..=[`MAX_MAP_WINDOW_MS`] and
+    /// `limit` to `1..=`[`MAP_SNAPSHOT_LIMIT`].
+    pub fn clamped(self) -> Self {
+        Self {
+            at_unix_ms: self.at_unix_ms,
+            window_ms: self.window_ms.clamp(MIN_MAP_WINDOW_MS, MAX_MAP_WINDOW_MS),
+            limit: self.limit.clamp(1, MAP_SNAPSHOT_LIMIT),
+        }
+    }
+}
+
+/// What the map showed over a past window. Flows are ordered by traffic and
+/// carry stored (not re-resolved) geo and ASN; `direction` is
+/// [`Direction::Unknown`] and `pid` is `None` because neither is stored, and
+/// `tx_bps`/`rx_bps` are the window average.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MapSnapshot {
+    pub at_unix_ms: UnixMs,
+    pub window_ms: u32,
+    pub flows: Vec<FlowStat>,
+    /// Endpoints active in the window, before the limit cut.
+    pub total_endpoints: u32,
+    pub truncated: bool,
+    /// Start of the oldest stored bucket; `None` when nothing is stored.
+    pub oldest_unix_ms: Option<UnixMs>,
+}
+
+/// Request for the history bar series over `range`, at most `max_points` wide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapActivityQuery {
+    pub range: TimeRange,
+    pub max_points: u32,
+}
+
+impl MapActivityQuery {
+    pub const fn new(range: TimeRange, max_points: u32) -> Self {
+        Self { range, max_points }
+    }
+
+    /// `max_points` with `0` mapped to [`DEFAULT_MAP_ACTIVITY_POINTS`] and the
+    /// result clamped to `1..=`[`MAX_MAP_ACTIVITY_POINTS`].
+    pub fn effective_max_points(&self) -> u32 {
+        let requested = if self.max_points == 0 {
+            DEFAULT_MAP_ACTIVITY_POINTS
+        } else {
+            self.max_points
+        };
+        requested.clamp(1, MAX_MAP_ACTIVITY_POINTS)
+    }
+
+    /// The smallest whole number of rollup buckets per point that keeps the
+    /// range within [`Self::effective_max_points`] points.
+    pub fn bucket_ms(&self) -> u32 {
+        let span = self.range.duration_ms().max(1).unsigned_abs();
+        let points = u64::from(self.effective_max_points());
+        let per_point = span.div_ceil(points);
+        let buckets = per_point.div_ceil(ROLLUP_BUCKET_MS.unsigned_abs()).max(1);
+        u32::try_from(buckets.saturating_mul(ROLLUP_BUCKET_MS.unsigned_abs())).unwrap_or(u32::MAX)
+    }
+}
+
+/// One bucket of the history bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityPoint {
+    pub bucket_start_unix_ms: UnixMs,
+    /// Sent plus received; `None` when no byte count is known for the bucket.
+    pub bytes: Option<u64>,
+    /// Distinct (app, endpoint, transport) flows seen in the bucket. Counts
+    /// every stored flow, including ones with no map position.
+    pub entries: u32,
+}
+
+/// The history bar series: contiguous buckets over the requested range, empty
+/// ones included with zero entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapActivity {
+    pub bucket_ms: u32,
+    pub points: Vec<ActivityPoint>,
+    /// Start of the oldest stored bucket; `None` when nothing is stored.
+    pub oldest_unix_ms: Option<UnixMs>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrafficHistory {
     pub app_identity_id: Option<String>,
@@ -504,7 +628,6 @@ mod tests {
     use super::*;
     use crate::envelope::Request;
     use crate::query::test_support::assert_round_trip;
-    use crate::query::TimeRange;
 
     fn app() -> AppRef {
         AppRef {
@@ -684,6 +807,12 @@ mod tests {
             Command::Read(ReadCommand::Apps {
                 query: EventQuery::new(range, 500),
             }),
+            Command::Read(ReadCommand::MapSnapshot {
+                query: MapSnapshotQuery::new(600_000, 300_000, 2_000),
+            }),
+            Command::Read(ReadCommand::MapActivity {
+                query: MapActivityQuery::new(range, 200),
+            }),
             Command::Configure(ConfigureCommand::SetSettings(NetworkSettings {
                 bandwidth_thresholds: vec![BandwidthThreshold {
                     app_identity_id: None,
@@ -719,6 +848,30 @@ mod tests {
             Response::Settings(NetworkSettings::default()),
             Response::Ack,
             Response::Apps(vec![app()]),
+            Response::MapSnapshot(MapSnapshot {
+                at_unix_ms: 600_000,
+                window_ms: 300_000,
+                flows: live.flows.clone(),
+                total_endpoints: 5,
+                truncated: true,
+                oldest_unix_ms: Some(60_000),
+            }),
+            Response::MapActivity(MapActivity {
+                bucket_ms: 60_000,
+                points: vec![
+                    ActivityPoint {
+                        bucket_start_unix_ms: 0,
+                        bytes: Some(10),
+                        entries: 2,
+                    },
+                    ActivityPoint {
+                        bucket_start_unix_ms: 60_000,
+                        bytes: None,
+                        entries: 0,
+                    },
+                ],
+                oldest_unix_ms: None,
+            }),
         ] {
             assert_round_trip(&response);
         }
@@ -729,6 +882,56 @@ mod tests {
         assert_round_trip(&Event::Activity(activity));
         assert_round_trip(&Event::CapabilitiesChanged(degraded()));
         assert_round_trip(&remote().with_enrichment(Some(&public_enrichment())));
+    }
+
+    #[test]
+    fn map_snapshot_query_clamps_window_and_limit() {
+        let clamp = |window_ms, limit| MapSnapshotQuery::new(7, window_ms, limit).clamped();
+        let low = clamp(0, 0);
+        assert_eq!((low.window_ms, low.limit), (MIN_MAP_WINDOW_MS, 1));
+        let high = clamp(u32::MAX, u32::MAX);
+        assert_eq!(
+            (high.window_ms, high.limit),
+            (MAX_MAP_WINDOW_MS, MAP_SNAPSHOT_LIMIT)
+        );
+        let within = clamp(300_000, 50);
+        assert_eq!(
+            (within.at_unix_ms, within.window_ms, within.limit),
+            (7, 300_000, 50)
+        );
+    }
+
+    #[test]
+    fn map_activity_query_clamps_points_and_picks_whole_minute_buckets() {
+        let hours = |h: i64| TimeRange::new(0, h * 3_600_000);
+        let query = MapActivityQuery::new;
+        assert_eq!(
+            query(hours(1), 0).effective_max_points(),
+            DEFAULT_MAP_ACTIVITY_POINTS
+        );
+        assert_eq!(
+            query(hours(1), u32::MAX).effective_max_points(),
+            MAX_MAP_ACTIVITY_POINTS
+        );
+        assert_eq!(query(hours(1), 200).bucket_ms(), 60_000);
+        assert_eq!(query(hours(24), 200).bucket_ms(), 480_000);
+        assert_eq!(query(hours(24 * 7), 200).bucket_ms(), 3_060_000);
+        assert_eq!(query(TimeRange::new(5, 5), 200).bucket_ms(), 60_000);
+        for max in [1, 7, 200, 1_000] {
+            for h in [1, 6, 24, 168] {
+                let q = query(hours(h), max);
+                let slots = q
+                    .range
+                    .duration_ms()
+                    .unsigned_abs()
+                    .div_ceil(u64::from(q.bucket_ms()));
+                assert!(
+                    slots <= u64::from(q.effective_max_points()),
+                    "{h}h at {max}"
+                );
+                assert_eq!(q.bucket_ms() % 60_000, 0);
+            }
+        }
     }
 
     #[test]

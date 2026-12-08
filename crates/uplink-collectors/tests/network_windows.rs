@@ -45,11 +45,12 @@ use uplink_collectors::service::{BackendContext, PillarBuildContext, SharedBacke
 use uplink_core::collector::{Collector, CollectorHealth, PrivilegeMode};
 use uplink_core::identity::{AppIdentity, ProcessKey};
 use uplink_proto::network::{
-    ActivityEvent, AppRef, BandwidthThreshold, CollectionMode, Command, ConfigureCommand,
-    Direction, FlowRollup, HostSource, LiveView, NetworkCapabilities, NetworkSettings, ReadCommand,
-    Response, Topic, TrafficHistory, Transport,
+    ActivityEvent, ActivityPoint, AppRef, BandwidthThreshold, CollectionMode, Command,
+    ConfigureCommand, Direction, FlowRollup, HostSource, LiveView, MapActivity, MapActivityQuery,
+    MapSnapshot, MapSnapshotQuery, NetworkCapabilities, NetworkSettings, ReadCommand, Response,
+    Topic, TrafficHistory, Transport,
 };
-use uplink_proto::query::{EventQuery, HistoryQuery};
+use uplink_proto::query::{EventQuery, HistoryQuery, TimeRange};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -1237,9 +1238,75 @@ impl FlowPersistence for MemoryStore {
     ) -> Result<Vec<uplink_proto::network::AppRef>, PersistError> {
         Ok(Vec::new())
     }
+
+    async fn map_snapshot(&self, query: MapSnapshotQuery) -> Result<MapSnapshot, PersistError> {
+        Ok(MapSnapshot {
+            at_unix_ms: query.at_unix_ms,
+            window_ms: query.window_ms,
+            flows: Vec::new(),
+            total_endpoints: 42,
+            truncated: true,
+            oldest_unix_ms: Some(7),
+        })
+    }
+
+    async fn map_activity(&self, query: MapActivityQuery) -> Result<MapActivity, PersistError> {
+        Ok(MapActivity {
+            bucket_ms: query.bucket_ms(),
+            points: vec![ActivityPoint {
+                bucket_start_unix_ms: query.range.start_unix_ms,
+                bytes: Some(9),
+                entries: 3,
+            }],
+            oldest_unix_ms: Some(7),
+        })
+    }
+
     async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {
         Ok(Vec::new())
     }
+}
+
+#[tokio::test]
+async fn map_commands_return_the_store_result() {
+    let store = Arc::new(MemoryStore::default());
+    let ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
+    let parts = build(&ctx, store as Arc<dyn FlowPersistence>).unwrap();
+    let bctx = BackendContext::in_process();
+
+    let snapshot = parts
+        .backend
+        .handle(
+            Command::Read(ReadCommand::MapSnapshot {
+                query: MapSnapshotQuery::new(600_000, 300_000, 10),
+            }),
+            &bctx,
+        )
+        .await
+        .unwrap();
+    let Response::MapSnapshot(snapshot) = snapshot else {
+        panic!("expected a map snapshot, got {snapshot:?}");
+    };
+    assert_eq!(
+        (
+            snapshot.at_unix_ms,
+            snapshot.total_endpoints,
+            snapshot.oldest_unix_ms
+        ),
+        (600_000, 42, Some(7))
+    );
+
+    let query = MapActivityQuery::new(TimeRange::new(0, 3_600_000), 200);
+    let activity = parts
+        .backend
+        .handle(Command::Read(ReadCommand::MapActivity { query }), &bctx)
+        .await
+        .unwrap();
+    let Response::MapActivity(activity) = activity else {
+        panic!("expected map activity, got {activity:?}");
+    };
+    assert_eq!(activity.bucket_ms, 60_000);
+    assert_eq!(activity.points[0].entries, 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

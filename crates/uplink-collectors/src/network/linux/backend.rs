@@ -253,6 +253,12 @@ impl PillarBackend for LinuxNetworkBackend {
             Command::Read(ReadCommand::Apps { query }) => {
                 Response::Apps(shared.store.list_apps(query).await?)
             }
+            Command::Read(ReadCommand::MapSnapshot { query }) => {
+                Response::MapSnapshot(shared.store.map_snapshot(query).await?)
+            }
+            Command::Read(ReadCommand::MapActivity { query }) => {
+                Response::MapActivity(shared.store.map_activity(query).await?)
+            }
             Command::Read(ReadCommand::Capabilities) => {
                 Response::Capabilities(shared.capabilities())
             }

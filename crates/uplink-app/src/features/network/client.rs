@@ -10,9 +10,10 @@ use uplink_proto::events::{
     Response as EventsResponse, PILLAR as EVENTS_PILLAR,
 };
 use uplink_proto::network::{
-    AppRef, Command, Event, ReadCommand, Response, Topic, TrafficHistory, PILLAR,
+    AppRef, Command, Event, MapActivity, MapActivityQuery, MapSnapshot, MapSnapshotQuery,
+    ReadCommand, Response, Topic, TrafficHistory, PILLAR,
 };
-use uplink_proto::query::{EventQuery, HistoryQuery, TimeRange};
+use uplink_proto::query::{EventQuery, HistoryQuery, TimeRange, UnixMs};
 
 pub use crate::client::Failure;
 use crate::client::PillarClient;
@@ -89,6 +90,31 @@ impl NetworkClient {
         }
     }
 
+    /// The endpoints active in the `window_ms` before `at`, busiest first, at most `limit`.
+    #[allow(dead_code)]
+    pub async fn map_snapshot(
+        self,
+        at: UnixMs,
+        window_ms: u32,
+        limit: u32,
+    ) -> Result<MapSnapshot, Failure> {
+        let query = MapSnapshotQuery::new(at, window_ms, limit);
+        let command = Command::Read(ReadCommand::MapSnapshot { query });
+        map_snapshot_reply(self.pillar.request(command).await?)
+    }
+
+    /// Traffic and endpoint count per bucket over `range`, at most `max_points` buckets.
+    #[allow(dead_code)]
+    pub async fn map_activity(
+        self,
+        range: TimeRange,
+        max_points: u32,
+    ) -> Result<MapActivity, Failure> {
+        let query = MapActivityQuery::new(range, max_points);
+        let command = Command::Read(ReadCommand::MapActivity { query });
+        map_activity_reply(self.pillar.request(command).await?)
+    }
+
     /// The newest first-seen events inside `range` and whether that event kind is recorded at all.
     pub async fn first_seen_history(
         self,
@@ -154,6 +180,22 @@ impl NetworkClient {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn map_snapshot_reply(response: Response) -> Result<MapSnapshot, Failure> {
+    match response {
+        Response::MapSnapshot(snapshot) => Ok(snapshot),
+        other => Err(Failure::unexpected(PILLAR, &other)),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn map_activity_reply(response: Response) -> Result<MapActivity, Failure> {
+    match response {
+        Response::MapActivity(activity) => Ok(activity),
+        other => Err(Failure::unexpected(PILLAR, &other)),
+    }
+}
+
 fn geoip_view(response: agent::Response) -> Result<GeoIpView, Failure> {
     match response {
         agent::Response::Geoip(view) => Ok(view),
@@ -209,6 +251,39 @@ mod tests {
         assert!(is_unimplemented(&Failure::rejected("Unimplemented", "x")));
         assert!(!is_unimplemented(&Failure::rejected("BadRequest", "x")));
         assert!(!is_unimplemented(&Failure::NotConnected));
+    }
+
+    #[test]
+    fn map_replies_accept_their_own_variant_and_refuse_any_other() {
+        let snapshot = MapSnapshot {
+            at_unix_ms: 1,
+            window_ms: 60_000,
+            flows: Vec::new(),
+            total_endpoints: 0,
+            truncated: false,
+            oldest_unix_ms: None,
+        };
+        let activity = MapActivity {
+            bucket_ms: 60_000,
+            points: Vec::new(),
+            oldest_unix_ms: None,
+        };
+        assert_eq!(
+            map_snapshot_reply(Response::MapSnapshot(snapshot.clone())),
+            Ok(snapshot)
+        );
+        assert_eq!(
+            map_activity_reply(Response::MapActivity(activity.clone())),
+            Ok(activity.clone())
+        );
+        assert_eq!(
+            map_snapshot_reply(Response::MapActivity(activity)),
+            Err(Failure::UnexpectedReply)
+        );
+        assert_eq!(
+            map_activity_reply(Response::Ack),
+            Err(Failure::UnexpectedReply)
+        );
     }
 
     #[test]

@@ -460,6 +460,29 @@ impl FlowPersistence for MemoryStore {
     ) -> Result<Vec<uplink_proto::network::AppRef>, PersistError> {
         Ok(Vec::new())
     }
+    async fn map_snapshot(
+        &self,
+        query: uplink_proto::network::MapSnapshotQuery,
+    ) -> Result<uplink_proto::network::MapSnapshot, PersistError> {
+        Ok(uplink_proto::network::MapSnapshot {
+            at_unix_ms: query.at_unix_ms,
+            window_ms: query.window_ms,
+            flows: vec![],
+            total_endpoints: 0,
+            truncated: false,
+            oldest_unix_ms: None,
+        })
+    }
+    async fn map_activity(
+        &self,
+        query: uplink_proto::network::MapActivityQuery,
+    ) -> Result<uplink_proto::network::MapActivity, PersistError> {
+        Ok(uplink_proto::network::MapActivity {
+            bucket_ms: query.bucket_ms(),
+            points: vec![],
+            oldest_unix_ms: None,
+        })
+    }
     async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {
         Ok(vec![])
     }

@@ -7,11 +7,14 @@ use uplink_collectors::error::PersistError;
 use uplink_collectors::network::common::FlowPersistence;
 use uplink_core::identity::AppIdentity;
 use uplink_proto::network::{
-    AppRef, EndpointAsn, EndpointGeo, FlowRollup, RemoteEndpoint, TrafficHistory, Transport,
+    ActivityPoint, AppRef, Direction, EndpointAsn, EndpointGeo, FlowRollup, FlowStat, MapActivity,
+    MapActivityQuery, MapSnapshot, MapSnapshotQuery, RemoteEndpoint, TrafficHistory, Transport,
 };
-use uplink_proto::query::{EventQuery, HistoryQuery};
+use uplink_proto::query::{EventQuery, HistoryQuery, TimeRange};
 use uplink_store::repos::app_identity::AppIdentityRepo;
-use uplink_store::repos::network::{EndpointEnrichmentRow, FlowKey, FlowRow, NetworkRepo};
+use uplink_store::repos::network::{
+    EndpointEnrichmentRow, FlowKey, FlowRow, NetworkRepo, SnapshotFlow, FLOW_BUCKET_MS,
+};
 
 use super::labels::{HostSourceColumn, StoreLabel};
 use super::StoreBridge;
@@ -90,6 +93,44 @@ impl StoreFlowPersistence {
             org: row.asn_org,
         });
         (geo, asn)
+    }
+
+    /// `tx_bps`/`rx_bps` average the window total over `window_secs`;
+    /// direction, pid and idle time are not stored. The last bucket's end
+    /// is the last-seen time.
+    fn snapshot_flow(flow: SnapshotFlow, window_secs: f64) -> Result<FlowStat, PersistError> {
+        let (geo, asn) = Self::geo_and_asn(flow.enrichment);
+        let mut remote = RemoteEndpoint::new(
+            flow.remote_ip,
+            flow.remote_port,
+            flow.remote_host,
+            HostSourceColumn::read(flow.remote_host_source.as_deref())?,
+        );
+        remote.geo = geo;
+        remote.asn = asn;
+        let rate = |bytes: Option<u64>| bytes.map(|b| b as f64 / window_secs);
+        Ok(FlowStat {
+            app: AppRef {
+                app_identity_id: flow.app.app_identity_id,
+                display_name: flow.app.display_name,
+                exe_path: flow.app.exe_path,
+                pid: None,
+                services: flow.app.windows_service.into_iter().collect(),
+                systemd_unit: flow.app.systemd_unit,
+                system_process: false,
+            },
+            transport: Transport::from_store_label(&flow.proto)?,
+            direction: Direction::Unknown,
+            remote,
+            bytes_sent: flow.bytes_sent,
+            bytes_recv: flow.bytes_recv,
+            tx_bps: rate(flow.bytes_sent),
+            rx_bps: rate(flow.bytes_recv),
+            connection_count: flow.connection_count,
+            first_seen_unix_ms: flow.first_bucket_unix_ms,
+            last_seen_unix_ms: flow.last_bucket_unix_ms + FLOW_BUCKET_MS,
+            idle_secs: None,
+        })
     }
 
     fn rollup(row: FlowRow) -> Result<FlowRollup, PersistError> {
@@ -188,6 +229,50 @@ impl FlowPersistence for StoreFlowPersistence {
             .collect())
     }
 
+    async fn map_snapshot(&self, query: MapSnapshotQuery) -> Result<MapSnapshot, PersistError> {
+        let query = query.clamped();
+        let end = query.at_unix_ms;
+        let start = end.saturating_sub(i64::from(query.window_ms));
+        let snapshot = self
+            .network
+            .snapshot_flows(StoreBridge::range(TimeRange::new(start, end)), query.limit)
+            .map_err(StoreBridge::error)?;
+        let window_secs = f64::from(query.window_ms) / 1_000.0;
+        let flows = snapshot
+            .flows
+            .into_iter()
+            .map(|flow| Self::snapshot_flow(flow, window_secs))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(MapSnapshot {
+            at_unix_ms: query.at_unix_ms,
+            window_ms: query.window_ms,
+            truncated: (flows.len() as u32) < snapshot.total_endpoints,
+            total_endpoints: snapshot.total_endpoints,
+            flows,
+            oldest_unix_ms: self.network.oldest_bucket().map_err(StoreBridge::error)?,
+        })
+    }
+
+    async fn map_activity(&self, query: MapActivityQuery) -> Result<MapActivity, PersistError> {
+        let bucket_ms = query.bucket_ms();
+        let points = self
+            .network
+            .activity(StoreBridge::range(query.range), i64::from(bucket_ms))
+            .map_err(StoreBridge::error)?
+            .into_iter()
+            .map(|row| ActivityPoint {
+                bucket_start_unix_ms: row.bucket_start_unix_ms,
+                bytes: row.bytes,
+                entries: row.entries,
+            })
+            .collect();
+        Ok(MapActivity {
+            bucket_ms,
+            points,
+            oldest_unix_ms: self.network.oldest_bucket().map_err(StoreBridge::error)?,
+        })
+    }
+
     async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {
         self.network.known_app_ids().map_err(StoreBridge::error)
     }
@@ -198,7 +283,7 @@ mod tests {
     use super::*;
     use crate::runtime::test_support::TempStore;
     use uplink_proto::network::HostSource;
-    use uplink_proto::query::{SeriesPoint, TimeRange};
+    use uplink_proto::query::SeriesPoint;
 
     fn rollup(identity: &AppIdentity, bucket: i64, bytes: Option<u64>) -> FlowRollup {
         FlowRollup {
@@ -281,6 +366,128 @@ mod tests {
         let mut ids = vec![a.id, b.id];
         ids.sort();
         assert_eq!(flows.known_app_ids().await.unwrap(), ids);
+    }
+
+    #[tokio::test]
+    async fn a_map_snapshot_maps_stored_flows_to_window_average_flow_stats() {
+        let temp = TempStore::open().await;
+        let flows = StoreFlowPersistence::new(temp.store.app_identities(), temp.store.network());
+        let a = AppIdentity::new("/usr/bin/a", None, None, uplink_core::time::now());
+        flows.upsert_identity(a.clone()).await.unwrap();
+        let located = RemoteEndpoint {
+            geo: Some(EndpointGeo {
+                lat: Some(59.3247),
+                lon: Some(18.056),
+                country_code: Some("SE".into()),
+                city: Some("Stockholm".into()),
+            }),
+            asn: Some(EndpointAsn {
+                number: 29_518,
+                org: Some("Bredband2".into()),
+            }),
+            ..RemoteEndpoint::new(
+                [93, 184, 216, 34].into(),
+                443,
+                Some("edge.example".into()),
+                HostSource::DnsObserved,
+            )
+        };
+        let busy = |bucket, remote: &RemoteEndpoint| FlowRollup {
+            remote: remote.clone(),
+            bytes_sent: Some(6_000),
+            bytes_recv: Some(30_000),
+            ..rollup(&a, bucket, None)
+        };
+        let quiet = FlowRollup {
+            remote: RemoteEndpoint::new([1, 1, 1, 1].into(), 53, None, HostSource::None),
+            ..rollup(&a, 240_000, None)
+        };
+        flows
+            .record_rollups(vec![
+                busy(0, &located),
+                busy(60_000, &located),
+                quiet,
+                busy(900_000, &located),
+            ])
+            .await
+            .unwrap();
+
+        let snapshot = flows
+            .map_snapshot(MapSnapshotQuery::new(300_000, 300_000, 10))
+            .await
+            .unwrap();
+        assert_eq!(snapshot.at_unix_ms, 300_000);
+        assert_eq!(snapshot.window_ms, 300_000);
+        assert_eq!(snapshot.total_endpoints, 2);
+        assert!(!snapshot.truncated);
+        assert_eq!(snapshot.oldest_unix_ms, Some(0));
+
+        let [first, second] = &snapshot.flows[..] else {
+            panic!("two flows expected: {:?}", snapshot.flows);
+        };
+        assert_eq!(first.remote, located);
+        assert_eq!(first.direction, Direction::Unknown);
+        assert_eq!(first.app.pid, None);
+        assert_eq!(first.app.display_name, "a");
+        assert_eq!(
+            (first.bytes_sent, first.bytes_recv),
+            (Some(12_000), Some(60_000))
+        );
+        assert_eq!((first.tx_bps, first.rx_bps), (Some(40.0), Some(200.0)));
+        assert_eq!(first.connection_count, 2);
+        assert_eq!(
+            (first.first_seen_unix_ms, first.last_seen_unix_ms),
+            (0, 120_000)
+        );
+        assert_eq!(first.idle_secs, None);
+        assert_eq!(second.remote.geo, None);
+        assert_eq!(
+            (second.bytes_sent, second.tx_bps, second.rx_bps),
+            (None, None, None),
+            "unknown bytes stay unknown"
+        );
+
+        let cut = flows
+            .map_snapshot(MapSnapshotQuery::new(300_000, 300_000, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            (cut.flows.len(), cut.total_endpoints, cut.truncated),
+            (1, 2, true)
+        );
+
+        let before_data = flows
+            .map_snapshot(MapSnapshotQuery::new(-1_000_000, 300_000, 10))
+            .await
+            .unwrap();
+        assert!(before_data.flows.is_empty());
+        assert_eq!(before_data.oldest_unix_ms, Some(0));
+    }
+
+    #[tokio::test]
+    async fn map_activity_reports_whole_minute_buckets_with_the_oldest_row() {
+        let temp = TempStore::open().await;
+        let flows = StoreFlowPersistence::new(temp.store.app_identities(), temp.store.network());
+        let a = AppIdentity::new("/usr/bin/a", None, None, uplink_core::time::now());
+        flows.upsert_identity(a.clone()).await.unwrap();
+        flows
+            .record_rollups(vec![rollup(&a, 60_000, Some(5))])
+            .await
+            .unwrap();
+
+        let query = MapActivityQuery::new(TimeRange::new(0, 180_000), 200);
+        let activity = flows.map_activity(query).await.unwrap();
+        assert_eq!(activity.bucket_ms, 60_000);
+        assert_eq!(activity.oldest_unix_ms, Some(60_000));
+        let got: Vec<_> = activity
+            .points
+            .iter()
+            .map(|p| (p.bucket_start_unix_ms, p.bytes, p.entries))
+            .collect();
+        assert_eq!(
+            got,
+            [(0, None, 0), (60_000, Some(10), 1), (120_000, None, 0)]
+        );
     }
 
     /// A flow rollup persisted with full geo/ASN enrichment reads back

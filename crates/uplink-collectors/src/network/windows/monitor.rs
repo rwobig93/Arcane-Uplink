@@ -453,6 +453,12 @@ impl PillarBackend for WindowsNetworkMonitor {
             Command::Read(ReadCommand::Apps { query }) => {
                 Ok(Response::Apps(inner.store.list_apps(query).await?))
             }
+            Command::Read(ReadCommand::MapSnapshot { query }) => Ok(Response::MapSnapshot(
+                inner.store.map_snapshot(query).await?,
+            )),
+            Command::Read(ReadCommand::MapActivity { query }) => Ok(Response::MapActivity(
+                inner.store.map_activity(query).await?,
+            )),
             Command::Read(ReadCommand::Capabilities) => {
                 Ok(Response::Capabilities(self.capabilities()))
             }

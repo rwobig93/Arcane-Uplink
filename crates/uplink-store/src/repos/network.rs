@@ -177,6 +177,86 @@ pub struct TrafficSeries {
     pub rx_bps: Vec<Point>,
 }
 
+/// One endpoint's traffic summed over a snapshot window. Unknown byte totals
+/// stay `None`; `first_bucket_unix_ms`/`last_bucket_unix_ms` are bucket
+/// starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotFlow {
+    pub app: AppListRow,
+    pub proto: String,
+    pub remote_ip: IpAddr,
+    pub remote_port: u16,
+    pub remote_host: Option<String>,
+    pub remote_host_source: Option<String>,
+    pub bytes_sent: Option<u64>,
+    pub bytes_recv: Option<u64>,
+    pub connection_count: u64,
+    pub first_bucket_unix_ms: i64,
+    pub last_bucket_unix_ms: i64,
+    pub enrichment: Option<EndpointEnrichmentRow>,
+}
+
+/// The busiest endpoints in a window plus how many there were in all.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FlowSnapshot {
+    pub flows: Vec<SnapshotFlow>,
+    pub total_endpoints: u32,
+}
+
+/// One bucket of the activity series. Empty buckets have `entries` 0 and
+/// unknown bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivityRow {
+    pub bucket_start_unix_ms: i64,
+    pub bytes: Option<u64>,
+    pub entries: u32,
+}
+
+/// Most buckets one [`NetworkRepo::activity`] call returns.
+pub const MAX_ACTIVITY_BUCKETS: i64 = 10_000;
+
+/// Endpoints with a known address and port only: a row without one cannot be
+/// placed or told apart.
+const SNAPSHOT_SQL: &str = "
+    SELECT f.app_identity_id, f.remote_ip, f.remote_port, f.proto, f.host, f.host_source,
+           f.sent, f.recv, f.conns, f.first_bucket, f.last_bucket, f.country, f.asn, f.enrichment,
+           i.exe_path, i.windows_service, i.systemd_unit
+    FROM (
+        SELECT app_identity_id, remote_ip, remote_port, proto,
+               MAX(remote_host) AS host, MAX(remote_host_source) AS host_source,
+               SUM(bytes_sent) AS sent, SUM(bytes_recv) AS recv,
+               SUM(connection_count) AS conns,
+               MIN(bucket_start_unix_ms) AS first_bucket, MAX(bucket_start_unix_ms) AS last_bucket,
+               MAX(remote_country_code) AS country, MAX(remote_asn) AS asn,
+               MAX(remote_enrichment_json) AS enrichment,
+               COALESCE(SUM(bytes_sent), 0) + COALESCE(SUM(bytes_recv), 0) AS total
+        FROM network_flows_1m
+        WHERE bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2
+          AND remote_ip IS NOT NULL AND remote_port IS NOT NULL
+        GROUP BY app_identity_id, remote_ip, remote_port, proto
+        ORDER BY total DESC, conns DESC, app_identity_id, remote_ip, remote_port, proto
+        LIMIT ?3
+    ) f
+    LEFT JOIN app_identity i ON i.id = f.app_identity_id
+    ORDER BY f.total DESC, f.conns DESC, f.app_identity_id, f.remote_ip, f.remote_port, f.proto";
+
+const SNAPSHOT_COUNT_SQL: &str = "
+    SELECT COUNT(*) FROM (
+        SELECT 1 FROM network_flows_1m
+        WHERE bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2
+          AND remote_ip IS NOT NULL AND remote_port IS NOT NULL
+        GROUP BY app_identity_id, remote_ip, remote_port, proto)";
+
+/// Slots are counted from the range start so a point always begins at the
+/// requested start.
+const ACTIVITY_SQL: &str = "
+    SELECT (bucket_start_unix_ms - ?1) / ?3 AS slot, SUM(bytes_sent), SUM(bytes_recv),
+           COUNT(DISTINCT app_identity_id || '|' || COALESCE(remote_ip, '') || '|' ||
+                          COALESCE(remote_port, '') || '|' || proto)
+    FROM network_flows_1m
+    WHERE bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2
+    GROUP BY slot ORDER BY slot";
+
 #[derive(Clone)]
 pub struct NetworkRepo {
     pub(crate) writer: StoreWriter,
@@ -327,6 +407,120 @@ impl NetworkRepo {
             tx_bps: lttb(&tx, max_points),
             rx_bps: lttb(&rx, max_points),
         })
+    }
+
+    /// The `limit` busiest endpoints (by bytes, then connections) over
+    /// `range`, summed across its buckets, with the count of all endpoints in
+    /// the range. Reads on the reader pool.
+    pub fn snapshot_flows(&self, range: TimeRange, limit: u32) -> Result<FlowSnapshot, StoreError> {
+        let conn = self.pool.get()?;
+        let (start, end) = (range.start_unix_ms(), range.end_unix_ms());
+        let total_endpoints: i64 =
+            conn.query_row(SNAPSHOT_COUNT_SQL, params![start, end], |row| row.get(0))?;
+        let mut stmt = conn.prepare_cached(SNAPSHOT_SQL)?;
+        let flows = stmt
+            .query_map(params![start, end, limit], |row| {
+                let id: String = row.get(0)?;
+                let exe_path: Option<String> = row.get(14)?;
+                let windows_service: Option<String> = row.get(15)?;
+                let systemd_unit: Option<String> = row.get(16)?;
+                let ip: Option<IpAddr> = ColumnCodec::ip(1, row.get(1)?)?;
+                let port: Option<u16> = row.get(2)?;
+                let (Some(remote_ip), Some(remote_port)) = (ip, port) else {
+                    return Err(rusqlite::Error::InvalidColumnType(
+                        1,
+                        "remote_ip".into(),
+                        rusqlite::types::Type::Null,
+                    ));
+                };
+                Ok(SnapshotFlow {
+                    app: AppListRow {
+                        display_name: AppListRow::display_name(
+                            &id,
+                            exe_path.as_deref(),
+                            windows_service.as_deref(),
+                            systemd_unit.as_deref(),
+                        ),
+                        app_identity_id: id,
+                        exe_path: exe_path.filter(|p| p != UNKNOWN_PROCESS_EXE),
+                        windows_service,
+                        systemd_unit,
+                    },
+                    proto: row.get(3)?,
+                    remote_ip,
+                    remote_port,
+                    remote_host: row.get(4)?,
+                    remote_host_source: row.get(5)?,
+                    bytes_sent: row.get::<_, Option<i64>>(6)?.map(|b| b as u64),
+                    bytes_recv: row.get::<_, Option<i64>>(7)?.map(|b| b as u64),
+                    connection_count: row.get::<_, i64>(8)? as u64,
+                    first_bucket_unix_ms: row.get(9)?,
+                    last_bucket_unix_ms: row.get(10)?,
+                    enrichment: EndpointEnrichmentRow::from_columns(
+                        13,
+                        row.get(11)?,
+                        row.get::<_, Option<i64>>(12)?.map(|n| n as u32),
+                        row.get(13)?,
+                    )?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(FlowSnapshot {
+            flows,
+            total_endpoints: total_endpoints as u32,
+        })
+    }
+
+    /// One point per `bucket_ms` slot from `range`'s start, empty slots
+    /// included, at most [`MAX_ACTIVITY_BUCKETS`] of them. Bytes are sent plus
+    /// received over the slot's known counts and `None` when none is known;
+    /// `entries` counts distinct flows, so a wide slot does not count one flow
+    /// once per minute. Reads on the reader pool.
+    pub fn activity(
+        &self,
+        range: TimeRange,
+        bucket_ms: i64,
+    ) -> Result<Vec<ActivityRow>, StoreError> {
+        let bucket_ms = bucket_ms.max(1);
+        let start = range.start_unix_ms();
+        let span = range.end_unix_ms().saturating_sub(start).max(0);
+        let slots = (span / bucket_ms + i64::from(span % bucket_ms != 0)).min(MAX_ACTIVITY_BUCKETS);
+        let end = start.saturating_add(slots * bucket_ms);
+        let mut rows: Vec<ActivityRow> = (0..slots)
+            .map(|slot| ActivityRow {
+                bucket_start_unix_ms: start + slot * bucket_ms,
+                bytes: None,
+                entries: 0,
+            })
+            .collect();
+        if rows.is_empty() {
+            return Ok(rows);
+        }
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare_cached(ACTIVITY_SQL)?;
+        let mut found = stmt.query(params![start, end, bucket_ms])?;
+        while let Some(row) = found.next()? {
+            let slot: i64 = row.get(0)?;
+            let sent: Option<i64> = row.get(1)?;
+            let recv: Option<i64> = row.get(2)?;
+            let Some(out) = usize::try_from(slot).ok().and_then(|s| rows.get_mut(s)) else {
+                continue;
+            };
+            out.bytes = (sent.is_some() || recv.is_some())
+                .then(|| (sent.unwrap_or(0) + recv.unwrap_or(0)) as u64);
+            out.entries = row.get::<_, i64>(3)? as u32;
+        }
+        Ok(rows)
+    }
+
+    /// Start of the oldest stored bucket, `None` when the table is empty.
+    pub fn oldest_bucket(&self) -> Result<Option<i64>, StoreError> {
+        let conn = self.pool.get()?;
+        Ok(conn.query_row(
+            "SELECT MIN(bucket_start_unix_ms) FROM network_flows_1m",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     /// Apps with at least one flow bucket in `query`'s range, ordered by
@@ -621,6 +815,228 @@ mod tests {
             rows[0].enrichment, enriched.enrichment,
             "enrichment must survive an unenriched follow-up accumulate call"
         );
+    }
+
+    fn flow(
+        app: &str,
+        bucket: i64,
+        host: u8,
+        port: u16,
+        sent: Option<u64>,
+        recv: Option<u64>,
+    ) -> FlowRow {
+        FlowRow {
+            key: FlowKey {
+                remote_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 1, 1, host))),
+                ..row(app, bucket, port).key
+            },
+            bytes_sent: sent,
+            bytes_recv: recv,
+            connection_count: 1,
+            ..row(app, bucket, port)
+        }
+    }
+
+    fn window(start: i64, end: i64) -> TimeRange {
+        TimeRange::from_unix_ms(start, end)
+    }
+
+    #[tokio::test]
+    async fn snapshot_sums_per_endpoint_and_keeps_unknown_bytes_unknown() {
+        let store = open_test_store().await;
+        let a = app(&store, "/usr/bin/a").await;
+        let b = app(&store, "/usr/bin/b").await;
+        let repo = store.network();
+        repo.accumulate(vec![
+            flow(&a, 0, 1, 443, Some(100), Some(1_000)),
+            flow(&a, 60_000, 1, 443, Some(50), None),
+            flow(&a, 120_000, 1, 443, None, Some(500)),
+            flow(&b, 0, 1, 443, Some(7), Some(8)),
+            flow(&a, 0, 2, 80, None, None),
+            flow(&a, 60_000, 2, 80, None, None),
+        ])
+        .await
+        .expect("accumulate");
+
+        let snapshot = repo
+            .snapshot_flows(window(0, 180_000), 10)
+            .expect("snapshot");
+        assert_eq!(snapshot.total_endpoints, 3);
+        let busiest = &snapshot.flows[0];
+        assert_eq!(busiest.app.app_identity_id, a);
+        assert_eq!(busiest.app.display_name, "a");
+        assert_eq!(busiest.remote_port, 443);
+        assert_eq!(busiest.bytes_sent, Some(150));
+        assert_eq!(busiest.bytes_recv, Some(1_500));
+        assert_eq!(busiest.connection_count, 3);
+        assert_eq!(busiest.first_bucket_unix_ms, 0);
+        assert_eq!(busiest.last_bucket_unix_ms, 120_000);
+        assert_eq!(busiest.remote_host.as_deref(), Some("example.com"));
+        assert_eq!(busiest.remote_host_source.as_deref(), Some("dns_observed"));
+        let enrichment = busiest.enrichment.as_ref().expect("enrichment survives");
+        assert_eq!(enrichment.country_code.as_deref(), Some("US"));
+        assert_eq!(enrichment.asn, Some(15_133));
+        assert_eq!(enrichment.lat, Some(34.0522));
+        assert_eq!(enrichment.city.as_deref(), Some("Los Angeles"));
+
+        let unknown = snapshot.flows.last().expect("last");
+        assert_eq!(unknown.remote_port, 80);
+        assert_eq!(unknown.bytes_sent, None, "unknown must never become 0");
+        assert_eq!(unknown.bytes_recv, None);
+        assert_eq!(unknown.connection_count, 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_window_includes_its_start_and_excludes_its_end() {
+        let store = open_test_store().await;
+        let a = app(&store, "/usr/bin/a").await;
+        let repo = store.network();
+        repo.accumulate(vec![
+            flow(&a, 59_999, 1, 1, Some(1), Some(1)),
+            flow(&a, 60_000, 2, 2, Some(1), Some(1)),
+            flow(&a, 119_999, 3, 3, Some(1), Some(1)),
+            flow(&a, 120_000, 4, 4, Some(1), Some(1)),
+        ])
+        .await
+        .expect("accumulate");
+
+        let snapshot = repo
+            .snapshot_flows(window(60_000, 120_000), 10)
+            .expect("snapshot");
+        let mut ports: Vec<_> = snapshot.flows.iter().map(|f| f.remote_port).collect();
+        ports.sort();
+        assert_eq!(ports, [2, 3]);
+        assert_eq!(snapshot.total_endpoints, 2);
+        assert_eq!(repo.oldest_bucket().expect("oldest"), Some(59_999));
+        let empty = repo
+            .snapshot_flows(window(500_000, 600_000), 10)
+            .expect("empty");
+        assert_eq!(empty, FlowSnapshot::default());
+    }
+
+    #[tokio::test]
+    async fn snapshot_orders_by_traffic_then_connections_and_limits_with_the_full_count() {
+        let store = open_test_store().await;
+        let a = app(&store, "/usr/bin/a").await;
+        let repo = store.network();
+        let mut chatty = flow(&a, 0, 4, 4, None, None);
+        chatty.connection_count = 9;
+        repo.accumulate(vec![
+            flow(&a, 0, 1, 1, Some(10), Some(10)),
+            flow(&a, 0, 2, 2, Some(500), None),
+            flow(&a, 0, 3, 3, Some(40), Some(40)),
+            flow(&a, 0, 5, 5, None, None),
+            chatty,
+        ])
+        .await
+        .expect("accumulate");
+
+        let all = repo.snapshot_flows(window(0, 60_000), 10).expect("all");
+        let ports: Vec<_> = all.flows.iter().map(|f| f.remote_port).collect();
+        assert_eq!(ports, [2, 3, 1, 4, 5]);
+
+        let cut = repo.snapshot_flows(window(0, 60_000), 2).expect("cut");
+        let ports: Vec<_> = cut.flows.iter().map(|f| f.remote_port).collect();
+        assert_eq!(ports, [2, 3]);
+        assert_eq!(cut.total_endpoints, 5, "the count ignores the limit");
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_activity_read_through_the_bucket_index() {
+        let store = open_test_store().await;
+        let conn = store.network().pool.get().expect("reader");
+        for (sql, params) in [
+            (SNAPSHOT_SQL, 3),
+            (SNAPSHOT_COUNT_SQL, 2),
+            (ACTIVITY_SQL, 3),
+        ] {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("plan");
+            let args: Vec<i64> = vec![0, 3_600_000, 60_000];
+            let details: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(&args[..params]), |r| r.get(3))
+                .expect("plan rows")
+                .collect::<rusqlite::Result<_>>()
+                .expect("plan details");
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("USING INDEX idx_network_flows_1m_bucket")
+                        || d.contains("USING COVERING INDEX idx_network_flows_1m_bucket")),
+                "bucket index unused: {details:?}"
+            );
+            assert!(
+                !details
+                    .iter()
+                    .any(|d| d.starts_with("SCAN network_flows_1m")),
+                "full scan: {details:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_buckets_start_at_the_range_start_and_include_empty_ones() {
+        let store = open_test_store().await;
+        let a = app(&store, "/usr/bin/a").await;
+        let repo = store.network();
+        repo.accumulate(vec![
+            flow(&a, 60_000, 1, 1, Some(10), Some(20)),
+            flow(&a, 60_000, 2, 2, None, Some(5)),
+            flow(&a, 300_000, 3, 3, None, None),
+            flow(&a, 360_000, 3, 3, Some(1), None),
+        ])
+        .await
+        .expect("accumulate");
+
+        let rows = repo.activity(window(0, 420_000), 60_000).expect("activity");
+        assert_eq!(rows.len(), 7);
+        let at = |i: usize| (rows[i].bucket_start_unix_ms, rows[i].bytes, rows[i].entries);
+        assert_eq!(at(0), (0, None, 0));
+        assert_eq!(at(1), (60_000, Some(35), 2));
+        assert_eq!(at(2), (120_000, None, 0));
+        assert_eq!(at(5), (300_000, None, 1), "unknown bytes stay None");
+        assert_eq!(at(6), (360_000, Some(1), 1));
+    }
+
+    #[tokio::test]
+    async fn activity_counts_a_flow_once_per_wide_bucket() {
+        let store = open_test_store().await;
+        let a = app(&store, "/usr/bin/a").await;
+        let repo = store.network();
+        repo.accumulate(vec![
+            flow(&a, 0, 1, 1, Some(1), Some(1)),
+            flow(&a, 60_000, 1, 1, Some(1), Some(1)),
+            flow(&a, 120_000, 1, 1, Some(1), Some(1)),
+            flow(&a, 120_000, 2, 2, Some(1), Some(1)),
+            flow(&a, 180_000, 1, 1, Some(1), Some(1)),
+        ])
+        .await
+        .expect("accumulate");
+
+        let rows = repo
+            .activity(window(0, 240_000), 180_000)
+            .expect("activity");
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.bucket_start_unix_ms, r.bytes, r.entries))
+            .collect();
+        assert_eq!(got, [(0, Some(8), 2), (180_000, Some(2), 1)]);
+    }
+
+    #[tokio::test]
+    async fn activity_caps_the_bucket_count() {
+        let store = open_test_store().await;
+        let rows = store
+            .network()
+            .activity(window(0, i64::MAX / 4), 1)
+            .expect("activity");
+        assert_eq!(rows.len() as i64, MAX_ACTIVITY_BUCKETS);
+        assert!(store
+            .network()
+            .activity(window(10, 10), 60_000)
+            .expect("empty range")
+            .is_empty());
     }
 
     #[tokio::test]

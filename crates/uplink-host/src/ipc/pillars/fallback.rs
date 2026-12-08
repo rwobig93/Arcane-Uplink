@@ -93,6 +93,20 @@ impl FlowPersistence for NoPersistence {
         no_history()
     }
 
+    async fn map_snapshot(
+        &self,
+        _query: network::MapSnapshotQuery,
+    ) -> Result<network::MapSnapshot, PersistError> {
+        no_history()
+    }
+
+    async fn map_activity(
+        &self,
+        _query: network::MapActivityQuery,
+    ) -> Result<network::MapActivity, PersistError> {
+        no_history()
+    }
+
     async fn known_app_ids(&self) -> Result<Vec<String>, PersistError> {
         Ok(Vec::new())
     }
