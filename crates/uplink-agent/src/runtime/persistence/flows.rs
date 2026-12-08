@@ -183,6 +183,7 @@ impl FlowPersistence for StoreFlowPersistence {
                 pid: None,
                 services: row.windows_service.into_iter().collect(),
                 systemd_unit: row.systemd_unit,
+                system_process: false,
             })
             .collect())
     }

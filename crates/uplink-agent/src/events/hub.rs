@@ -193,6 +193,8 @@ impl EventsHub {
     }
 
     /// [`Self::record_batch`] that empties `drafts` but keeps its capacity.
+    /// A dropped system-process draft is not kept, so turning the ignore
+    /// option off later does not bring it back.
     async fn record_drained(&self, drafts: &mut Vec<EventDraft>) -> Vec<EventRecord> {
         let accepted: Vec<(EventDraft, Criticality)> = {
             let settings = self.settings.read();
@@ -200,7 +202,9 @@ impl EventsHub {
                 .drain(..)
                 .filter_map(|draft| {
                     let setting = settings.effective(&draft.kind);
-                    setting.enabled.then_some((draft, setting.criticality))
+                    let ignored = draft.system_process
+                        && settings.network_first_seen.ignores_system(&draft.kind);
+                    (setting.enabled && !ignored).then_some((draft, setting.criticality))
                 })
                 .collect()
         };
@@ -618,6 +622,73 @@ mod tests {
             .await
             .expect("list")
             .is_empty());
+    }
+
+    fn system(kind: EventKind) -> EventDraft {
+        draft(kind).with_system_process(true)
+    }
+
+    #[tokio::test]
+    async fn system_process_first_seen_drafts_are_dropped_by_default() {
+        let fixture = Fixture::open().await;
+        for kind in [
+            EventKind::NetworkFirstSeen,
+            EventKind::NetworkServiceFirstSeen,
+        ] {
+            assert_eq!(fixture.hub.record(system(kind.clone())).await, None);
+            assert!(fixture.hub.record(draft(kind)).await.is_some());
+        }
+        for other in [EventKind::NetworkThroughput, EventKind::InstallAdded] {
+            assert!(
+                fixture.hub.record(system(other.clone())).await.is_some(),
+                "{other:?} has no ignore option"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn each_ignore_option_covers_only_its_own_kind() {
+        let fixture = Fixture::open().await;
+        let mut settings = EventSettings::default();
+        settings.network_first_seen.ignore_system_apps = false;
+        fixture.hub.set_settings(settings).await.expect("settings");
+        assert!(fixture
+            .hub
+            .record(system(EventKind::NetworkFirstSeen))
+            .await
+            .is_some());
+        assert_eq!(
+            fixture
+                .hub
+                .record(system(EventKind::NetworkServiceFirstSeen))
+                .await,
+            None
+        );
+
+        let mut settings = EventSettings::default();
+        settings.network_first_seen.ignore_system_services = false;
+        fixture.hub.set_settings(settings).await.expect("settings");
+        assert!(fixture
+            .hub
+            .record(system(EventKind::NetworkServiceFirstSeen))
+            .await
+            .is_some());
+        assert_eq!(
+            fixture
+                .hub
+                .record(system(EventKind::NetworkFirstSeen))
+                .await,
+            None
+        );
+
+        let reloaded = Fixture::hub(&fixture.temp, &fixture.settings, &fixture.alerts).await;
+        assert!(reloaded.settings().network_first_seen.ignore_system_apps);
+        assert!(
+            !reloaded
+                .settings()
+                .network_first_seen
+                .ignore_system_services
+        );
     }
 
     #[tokio::test]

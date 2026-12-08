@@ -582,6 +582,7 @@ pub struct EventSettings {
     pub kinds: BTreeMap<EventKind, KindSetting>,
     pub system_files: SystemFileWatch,
     pub network_throughput: ThroughputWatch,
+    pub network_first_seen: NetworkFirstSeenOptions,
 }
 
 impl Default for EventSettings {
@@ -591,6 +592,7 @@ impl Default for EventSettings {
             kinds: Self::default_kinds(),
             system_files: SystemFileWatch::default(),
             network_throughput: ThroughputWatch::default(),
+            network_first_seen: NetworkFirstSeenOptions::default(),
         }
     }
 }
@@ -605,6 +607,7 @@ struct StoredEventSettings {
     kinds: Option<BTreeMap<EventKind, KindSetting>>,
     system_files: SystemFileWatch,
     network_throughput: ThroughputWatch,
+    network_first_seen: NetworkFirstSeenOptions,
 }
 
 /// Kinds an earlier build defined and this one dropped. Their saved entries
@@ -644,6 +647,7 @@ impl From<StoredEventSettings> for EventSettings {
             kinds,
             system_files: stored.system_files,
             network_throughput: stored.network_throughput,
+            network_first_seen: stored.network_first_seen,
         }
     }
 }
@@ -708,6 +712,57 @@ impl EventSettings {
 pub struct SystemFileWatch {
     pub extra_paths: Vec<String>,
     pub ignore_paths: Vec<String>,
+}
+
+/// Options of the first-seen network kinds: whether a first connection by a
+/// system process ([`crate::network::AppRef::system_process`]) is dropped
+/// instead of recorded. Both default to on, also when settings saved before
+/// the options existed are decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkFirstSeenOptions {
+    /// Applies to [`EventKind::NetworkFirstSeen`].
+    pub ignore_system_apps: bool,
+    /// Applies to [`EventKind::NetworkServiceFirstSeen`].
+    pub ignore_system_services: bool,
+}
+
+impl Default for NetworkFirstSeenOptions {
+    fn default() -> Self {
+        Self {
+            ignore_system_apps: true,
+            ignore_system_services: true,
+        }
+    }
+}
+
+impl NetworkFirstSeenOptions {
+    /// Whether `kind` has an ignore-system-processes option.
+    pub fn applies_to(kind: &EventKind) -> bool {
+        matches!(
+            kind,
+            EventKind::NetworkFirstSeen | EventKind::NetworkServiceFirstSeen
+        )
+    }
+
+    /// Whether system processes are ignored for `kind`; `false` for kinds
+    /// without the option.
+    pub fn ignores_system(&self, kind: &EventKind) -> bool {
+        match kind {
+            EventKind::NetworkFirstSeen => self.ignore_system_apps,
+            EventKind::NetworkServiceFirstSeen => self.ignore_system_services,
+            _ => false,
+        }
+    }
+
+    /// Sets the option of `kind`; kinds without one are left alone.
+    pub fn set_ignores_system(&mut self, kind: &EventKind, ignore: bool) {
+        match kind {
+            EventKind::NetworkFirstSeen => self.ignore_system_apps = ignore,
+            EventKind::NetworkServiceFirstSeen => self.ignore_system_services = ignore,
+            _ => {}
+        }
+    }
 }
 
 /// Per-app throughput thresholds above which a `NetworkThroughput` event
@@ -1318,6 +1373,46 @@ mod tests {
             settings.effective(&EventKind::NetworkServiceFirstSeen),
             KindSetting::default_for(&EventKind::NetworkServiceFirstSeen)
         );
+    }
+
+    #[test]
+    fn ignoring_system_processes_is_on_by_default_and_per_kind() {
+        let options = EventSettings::default().network_first_seen;
+        assert!(options.ignore_system_apps && options.ignore_system_services);
+        assert!(options.ignores_system(&EventKind::NetworkFirstSeen));
+        assert!(options.ignores_system(&EventKind::NetworkServiceFirstSeen));
+        assert!(!options.ignores_system(&EventKind::NetworkThroughput));
+        assert!(!NetworkFirstSeenOptions::applies_to(
+            &EventKind::NetworkThroughput
+        ));
+
+        let mut options = NetworkFirstSeenOptions::default();
+        options.set_ignores_system(&EventKind::NetworkServiceFirstSeen, false);
+        options.set_ignores_system(&EventKind::InstallAdded, false);
+        assert!(options.ignores_system(&EventKind::NetworkFirstSeen));
+        assert!(!options.ignores_system(&EventKind::NetworkServiceFirstSeen));
+    }
+
+    #[test]
+    fn settings_saved_before_the_first_seen_options_decode_with_them_on() {
+        let old = r#"{"schema_version":3,"kinds":{},"system_files":{},"network_throughput":{}}"#;
+        let settings: EventSettings = serde_json::from_str(old).expect("json");
+        assert_eq!(
+            settings.network_first_seen,
+            NetworkFirstSeenOptions::default()
+        );
+        let partial: EventSettings =
+            serde_json::from_str(r#"{"network_first_seen":{"ignore_system_apps":false}}"#)
+                .expect("partial");
+        assert!(!partial.network_first_seen.ignore_system_apps);
+        assert!(partial.network_first_seen.ignore_system_services);
+
+        let mut changed = EventSettings::default();
+        changed.network_first_seen.ignore_system_services = false;
+        assert_round_trip(&changed);
+        let json = serde_json::to_string(&changed).expect("json encode");
+        let back: EventSettings = serde_json::from_str(&json).expect("json decode");
+        assert_eq!(back, changed);
     }
 
     #[test]

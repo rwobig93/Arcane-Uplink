@@ -28,6 +28,9 @@ pub struct EventDraft {
     pub fields: Vec<EventField>,
     /// Absolute local path the event concerns; see [`EventDraft::with_path`].
     pub path: Option<String>,
+    /// The event is about a system process, which the hub may drop by
+    /// setting. Not stored.
+    pub system_process: bool,
 }
 
 impl EventDraft {
@@ -47,6 +50,7 @@ impl EventDraft {
             dedup_key: None,
             fields: Vec::new(),
             path: None,
+            system_process: false,
         }
     }
 
@@ -111,6 +115,11 @@ impl EventDraft {
 
     pub fn with_dedup_key(mut self, dedup_key: impl Into<String>) -> Self {
         self.dedup_key = Some(dedup_key.into());
+        self
+    }
+
+    pub fn with_system_process(mut self, system_process: bool) -> Self {
+        self.system_process = system_process;
         self
     }
 }

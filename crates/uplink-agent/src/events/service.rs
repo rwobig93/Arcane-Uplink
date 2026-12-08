@@ -66,6 +66,9 @@ pub struct SettingsChange {
     /// `(direction, from, to)` for each throughput direction whose switch or
     /// threshold changed.
     pub throughput: Vec<(ThroughputDirection, DirectionWatch, DirectionWatch)>,
+    /// `(kind, ignore)` for each first-seen kind whose ignore-system-processes
+    /// option changed.
+    pub ignore_system: Vec<(EventKind, bool)>,
 }
 
 impl SettingsChange {
@@ -110,6 +113,15 @@ impl SettingsChange {
             let to = *requested.network_throughput.direction(direction);
             if from != to {
                 change.throughput.push((direction, from, to));
+            }
+        }
+        for kind in [
+            EventKind::NetworkFirstSeen,
+            EventKind::NetworkServiceFirstSeen,
+        ] {
+            let to = requested.network_first_seen.ignores_system(&kind);
+            if current.network_first_seen.ignores_system(&kind) != to {
+                change.ignore_system.push((kind, to));
             }
         }
         change
@@ -169,6 +181,10 @@ impl fmt::Display for SettingsChange {
                     from.threshold_mbps, to.threshold_mbps
                 ));
             }
+        }
+        for (kind, ignore) in &self.ignore_system {
+            let state = if *ignore { "on" } else { "off" };
+            parts.push(format!("{} ignore system processes {state}", kind.id()));
         }
         if parts.is_empty() {
             f.write_str("no changes")
@@ -1274,5 +1290,31 @@ mod tests {
         );
         assert_eq!(change.throughput.len(), 2);
         assert_eq!(change.throughput[0].0, ThroughputDirection::Inbound);
+    }
+
+    #[test]
+    fn an_ignore_system_change_names_the_kind() {
+        let current = EventSettings::default();
+        let mut requested = current.clone();
+        requested.network_first_seen.ignore_system_services = false;
+        let change = SettingsChange::between(&current, &requested);
+        assert_eq!(
+            change.ignore_system,
+            [(EventKind::NetworkServiceFirstSeen, false)]
+        );
+        assert_eq!(
+            change.to_string(),
+            format!(
+                "{} ignore system processes off",
+                EventKind::NetworkServiceFirstSeen.id()
+            )
+        );
+        assert_eq!(
+            SettingsChange::between(&requested, &current).to_string(),
+            format!(
+                "{} ignore system processes on",
+                EventKind::NetworkServiceFirstSeen.id()
+            )
+        );
     }
 }

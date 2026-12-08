@@ -69,6 +69,8 @@ pub enum Message {
     Threshold(ThroughputDirection, String),
     ThresholdEnabled(ThroughputDirection, bool),
     ResetThreshold(ThroughputDirection),
+    /// The ignore-system-processes switch of a first-seen network kind.
+    IgnoreSystem(EventKind, bool),
     /// A section chevron was pressed; the events screen persists the state.
     Section(UiStateToggle),
     Flush(u64),
@@ -314,6 +316,7 @@ impl TypesState {
         match edit {
             Message::Toggle(kind, enabled) => self.draft.set_enabled(&kind, enabled),
             Message::Level(kind, level) => self.draft.set_criticality(&kind, level),
+            Message::IgnoreSystem(kind, ignore) => self.draft.set_ignore_system(&kind, ignore),
             Message::ResetKind(kind) => self.draft.reset_kind(&kind),
             Message::ResetAll => {
                 self.draft.reset_all();
@@ -464,6 +467,25 @@ mod tests {
                 failure: Failure::rejected("BadRequest", "agent said no"),
             }]
         );
+    }
+
+    #[test]
+    fn the_ignore_system_switch_edits_the_draft_and_reset_kind_restores_it() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::NetworkServiceFirstSeen;
+        let mut read_only = TypesState::new();
+        read_only.load = Load::ReadOnly("x".into());
+        let _ = read_only.apply_edit(Message::IgnoreSystem(kind.clone(), false));
+        assert!(read_only.draft.ignores_system(&kind));
+
+        let mut state = state();
+        let _ = state.apply_edit(Message::IgnoreSystem(kind.clone(), false));
+        assert_eq!(state.revision, 1);
+        assert!(!state.draft.ignores_system(&kind));
+        assert!(state.draft.ignores_system(&EventKind::NetworkFirstSeen));
+        let _ = state.apply_edit(Message::ResetKind(kind.clone()));
+        assert!(state.draft.ignores_system(&kind));
     }
 
     fn settings_reply(result: Result<EventSettings, Failure>) -> SaveOutcome {

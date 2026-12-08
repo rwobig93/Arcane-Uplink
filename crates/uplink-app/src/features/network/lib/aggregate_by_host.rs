@@ -77,6 +77,7 @@ pub(crate) mod tests {
                 pid: Some(1),
                 services: vec![],
                 systemd_unit: None,
+                system_process: false,
             },
             transport: Transport::Tcp,
             direction: Direction::Outbound,

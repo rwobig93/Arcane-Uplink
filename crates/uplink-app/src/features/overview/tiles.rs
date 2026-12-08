@@ -375,6 +375,7 @@ mod tests {
                 pid: None,
                 services: Vec::new(),
                 systemd_unit: None,
+                system_process: false,
             },
             tx_bps: tx,
             rx_bps: rx,

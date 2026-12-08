@@ -76,12 +76,15 @@ For each type you can switch it on or off and choose Log, Event, Notify or Alert
 
 Extra options:
 
+- **Ignore system processes** is on by default for New app on the network and New service on the network, with one switch for each. While it is on, the first connection of a system process is not recorded. Switch it off to record them. A connection skipped while it was on is not recorded later when you switch it off. **Reset to default** for the type turns it back on
+  - Windows: a process running as SYSTEM, Local Service, Network Service or a service account, and the System process. When the account cannot be read, a program in the Windows folder counts as a system process
+  - Linux: a process running as root or another system account (user ID below 1000), and kernel threads. Programs you start with `sudo` run as root, so they count too
 - **Throughput thresholds (Mbps)** set when High network throughput is recorded. There is one threshold for Combined (an app's upload and download together), one for Inbound and one for Outbound, each with its own switch. The defaults are 1000 for Combined and 500 for Inbound and Outbound, from 1 to 100000. It needs full network monitoring, which requires the Arcane Uplink service or elevated access
 - **System files**: the page lists the files and folders that are always watched. You can add more under "Extra files and folders to watch" and exclude some under "Files and folders to ignore". A path with `*` or `?` is a pattern
 
 ### Changes that need administrator rights
 
-Any user can turn event types on or off, change criticality and change the throughput thresholds. Two changes apply to the whole machine and need administrator rights, because they decide what the service reads and can hide tampering:
+Any user can turn event types on or off, change criticality, change the throughput thresholds and switch Ignore system processes. Two changes apply to the whole machine and need administrator rights, because they decide what the service reads and can hide tampering:
 
 - Changing the watched files and folders (extra paths and ignored paths)
 - Turning System file changed off or lowering its criticality

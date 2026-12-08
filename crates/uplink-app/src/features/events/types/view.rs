@@ -96,8 +96,54 @@ fn options_body<'a>(
     }
     Some(match kind {
         EventKind::NetworkThroughput => throughput_threshold(state, editable, p),
-        _ => system_files(state, editable, p),
+        EventKind::SystemFileChanged => system_files(state, editable, p),
+        _ => ignore_system(state, kind, editable, p),
     })
+}
+
+/// Which processes count as system processes on this OS.
+const SYSTEM_PROCESSES: &str = if cfg!(windows) {
+    "System processes are those running as SYSTEM, Local Service, Network Service or a \
+     service account; when the account cannot be read, programs in the Windows folder count."
+} else {
+    "System processes are those running as root or another system account (user ID below \
+     1000), and kernel threads."
+};
+
+fn ignore_system<'a>(
+    state: &'a TypesState,
+    kind: &EventKind,
+    editable: bool,
+    p: Palette,
+) -> Element<'a, Message> {
+    let subject = if *kind == EventKind::NetworkServiceFirstSeen {
+        "service"
+    } else {
+        "app"
+    };
+    let toggle_kind = kind.clone();
+    let switch = toggler(state.draft.ignores_system(kind))
+        .size(18)
+        .on_toggle_maybe(
+            editable.then_some(move |on| Message::IgnoreSystem(toggle_kind.clone(), on)),
+        )
+        .style(p.toggler());
+    column![
+        row![
+            switch,
+            text("Ignore system processes").size(13).color(p.text),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+        text(format!(
+            "When on, the first connection of a {subject} that is a system process is not \
+             recorded. {SYSTEM_PROCESSES}"
+        ))
+        .size(12)
+        .color(p.text_secondary),
+    ]
+    .spacing(6)
+    .into()
 }
 
 fn levels_panel(p: Palette) -> Element<'static, Message> {
@@ -418,8 +464,25 @@ mod tests {
             .collect();
         assert_eq!(
             with_body,
-            [EventKind::NetworkThroughput, EventKind::SystemFileChanged]
+            [
+                EventKind::NetworkFirstSeen,
+                EventKind::NetworkServiceFirstSeen,
+                EventKind::NetworkThroughput,
+                EventKind::SystemFileChanged
+            ]
         );
+    }
+
+    #[test]
+    fn the_first_seen_kinds_render_the_ignore_switch() {
+        let state = ready();
+        for kind in [
+            EventKind::NetworkFirstSeen,
+            EventKind::NetworkServiceFirstSeen,
+        ] {
+            let _ = ignore_system(&state, &kind, true, Palette::default());
+            let _ = ignore_system(&state, &kind, false, Palette::default());
+        }
     }
 
     #[test]

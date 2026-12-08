@@ -29,7 +29,9 @@ use uplink_collectors::network::windows::events::{
 };
 use uplink_collectors::network::windows::hosts::HostResolver;
 use uplink_collectors::network::windows::live::{ActivityDetector, LiveViewBuilder};
-use uplink_collectors::network::windows::process::{ProcessInfoProvider, ProcessKeyCache};
+use uplink_collectors::network::windows::process::{
+    format_sid, ProcessInfoProvider, ProcessKeyCache, SystemProcessRule, Win32ProcessInfo,
+};
 use uplink_collectors::network::windows::select::{SourceKind, SourceSelector};
 use uplink_collectors::network::windows::services::{ServiceEntry, ServiceMap};
 use uplink_collectors::network::windows::table::{
@@ -518,6 +520,100 @@ fn attributor_treats_a_reused_pid_as_a_different_app_instance() {
 }
 
 // ---------------------------------------------------------------------------
+// System process classification
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_sids_are_the_built_in_service_accounts_and_service_sids() {
+    for sid in [
+        "S-1-5-18",
+        "S-1-5-19",
+        "S-1-5-20",
+        "s-1-5-18",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    ] {
+        assert!(SystemProcessRule::is_system_sid(sid), "{sid}");
+    }
+    for sid in [
+        "S-1-5-21-1004336348-1177238915-682003330-1001",
+        "S-1-5-21-1004336348-1177238915-682003330-500",
+        "S-1-5-32-544",
+        "S-1-5-180",
+        "S-1-5-80",
+        "S-1-5-82-1-2-3",
+        "",
+    ] {
+        assert!(!SystemProcessRule::is_system_sid(sid), "{sid}");
+    }
+}
+
+#[test]
+fn the_token_decides_and_the_windows_folder_is_only_the_fallback() {
+    let rule = SystemProcessRule::new(Some(r"C:\Windows\"));
+    let svchost = Some(r"C:\Windows\System32\svchost.exe");
+    let user_app = Some(r"C:\Users\me\AppData\Local\app.exe");
+    assert!(rule.classify(4, None, None), "System");
+    assert!(rule.classify(0, Some("S-1-5-21-1-2-3-1001"), None), "Idle");
+    assert!(rule.classify(900, Some("S-1-5-19"), user_app));
+    assert!(!rule.classify(900, Some("S-1-5-21-1-2-3-1001"), svchost));
+    assert!(rule.classify(900, None, svchost));
+    assert!(!rule.classify(900, None, user_app));
+    assert!(!rule.classify(900, None, None));
+}
+
+#[test]
+fn the_windows_folder_prefix_is_case_insensitive_and_normalised() {
+    let rule = SystemProcessRule::new(Some(r"C:\Windows"));
+    for image in [
+        r"c:\windows\system32\lsass.exe",
+        r"\\?\C:\Windows\System32\lsass.exe",
+        "C:/Windows/explorer.exe",
+    ] {
+        assert!(rule.is_under_system_root(image), "{image}");
+    }
+    for image in [
+        r"C:\WindowsApps\app.exe",
+        r"C:\Windows",
+        r"D:\Windows\System32\x.exe",
+        r"\Device\HarddiskVolume3\Windows\System32\x.exe",
+    ] {
+        assert!(!rule.is_under_system_root(image), "{image}");
+    }
+    assert!(!SystemProcessRule::new(None).is_under_system_root(r"C:\Windows\x.exe"));
+    assert!(!SystemProcessRule::new(Some("  ")).is_under_system_root(r"\x.exe"));
+}
+
+#[test]
+fn sids_format_like_convert_sid_to_string_sid() {
+    assert_eq!(format_sid([0, 0, 0, 0, 0, 5], &[18]), "S-1-5-18");
+    assert_eq!(
+        format_sid([0, 0, 0, 0, 0, 5], &[21, 1, 2, 4_294_967_295]),
+        "S-1-5-21-1-2-4294967295"
+    );
+    assert_eq!(format_sid([0, 0, 0, 0, 0, 1], &[0]), "S-1-1-0");
+    assert_eq!(format_sid([1, 0, 0, 0, 0, 0], &[]), "S-1-0x010000000000");
+}
+
+#[test]
+fn the_own_token_user_sid_is_read() {
+    let pid = std::process::id();
+    let sid = Win32ProcessInfo
+        .token_user_sid(pkey(pid, 0))
+        .expect("own token is readable");
+    assert!(sid.starts_with("S-1-5-"), "{sid}");
+    let started = Win32ProcessInfo.start_time_ticks(pid).expect("start time");
+    assert_eq!(
+        Win32ProcessInfo.token_user_sid(pkey(pid, started)),
+        Some(sid)
+    );
+    assert_eq!(
+        Win32ProcessInfo.token_user_sid(pkey(pid, started + 1)),
+        None,
+        "a different start time names another process"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // svchost service mapping
 // ---------------------------------------------------------------------------
 
@@ -892,6 +988,7 @@ fn app_ref(key: &ProcessKey) -> AppRef {
         pid: Some(key.pid),
         services: Vec::new(),
         systemd_unit: None,
+        system_process: false,
     }
 }
 

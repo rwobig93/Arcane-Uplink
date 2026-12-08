@@ -930,6 +930,7 @@ fn first_seen_connection_hosting(services: Vec<String>) -> alerts::AlertInput {
             pid: None,
             services,
             systemd_unit: None,
+            system_process: false,
         },
         remote: network::RemoteEndpoint {
             ip: "203.0.113.9".parse().unwrap(),

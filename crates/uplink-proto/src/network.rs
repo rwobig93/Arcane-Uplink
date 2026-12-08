@@ -188,6 +188,12 @@ pub struct AppRef {
     /// several).
     pub services: Vec<String>,
     pub systemd_unit: Option<String>,
+    /// Runs as a built-in system account: on Windows a system pseudo-process
+    /// or SYSTEM, LocalService, NetworkService or a service SID; on Linux a
+    /// uid below 1000 (root included) or a kernel thread. Live attribution
+    /// only: rebuilt from storage it is `false`.
+    #[serde(default)]
+    pub system_process: bool,
 }
 
 impl AppRef {
@@ -508,6 +514,7 @@ mod tests {
             pid: Some(2128),
             services: vec!["RpcSs".into(), "RpcEptMapper".into()],
             systemd_unit: None,
+            system_process: true,
         }
     }
 
@@ -568,6 +575,26 @@ mod tests {
             crate::codec::FrameCodec::decode(&encoded).expect("legacy caps decode");
         assert_eq!(caps.geoip, GeoIpStatus::default());
         assert_eq!(caps.events_lost, 3);
+    }
+
+    #[test]
+    fn an_app_ref_without_system_process_decodes_as_not_system() {
+        let mut legacy = serde_json::to_value(app()).expect("encode");
+        legacy
+            .as_object_mut()
+            .expect("object")
+            .remove("system_process");
+        let encoded = crate::codec::FrameCodec::encode(&legacy).expect("legacy encode");
+        let decoded: AppRef = crate::codec::FrameCodec::decode(&encoded).expect("legacy decode");
+        assert!(!decoded.system_process);
+        assert_eq!(
+            decoded,
+            AppRef {
+                system_process: false,
+                ..app()
+            }
+        );
+        assert_round_trip(&app());
     }
 
     #[test]

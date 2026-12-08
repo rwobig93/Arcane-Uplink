@@ -326,6 +326,7 @@ mod tests {
                 pid: None,
                 services: vec![],
                 systemd_unit: None,
+                system_process: false,
             },
             remote: RemoteEndpoint::new("10.0.0.1".parse().unwrap(), 443, None, HostSource::None),
             transport: Transport::Tcp,

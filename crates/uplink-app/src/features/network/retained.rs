@@ -165,6 +165,7 @@ mod tests {
                         pid: None,
                         services: vec![],
                         systemd_unit: None,
+                        system_process: false,
                     },
                     tx_bps: None,
                     rx_bps: None,

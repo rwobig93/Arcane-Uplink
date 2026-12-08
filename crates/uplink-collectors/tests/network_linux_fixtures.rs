@@ -143,6 +143,7 @@ fn identity_uses_normalized_unit_for_stable_id() {
         4242,
         Some("/usr/lib/firefox/firefox".into()),
         Some("firefox".into()),
+        Some(1000),
         Some(CgroupInfo::from_path(path)),
         now,
     );
@@ -150,6 +151,7 @@ fn identity_uses_normalized_unit_for_stable_id() {
         5151,
         Some("/usr/lib/firefox/firefox".into()),
         None,
+        Some(1000),
         Some(CgroupInfo::from_path(&path.replace("4242", "5151"))),
         now,
     );
@@ -173,7 +175,7 @@ fn identity_uses_normalized_unit_for_stable_id() {
     assert_eq!(a.app.display_name, "firefox");
     assert_eq!(a.app.pid, Some(4242));
 
-    let exited = build_app(77, None, None, None, now);
+    let exited = build_app(77, None, None, None, None, now);
     assert_eq!(exited.identity.exe_path, "unknown");
     assert_eq!(exited.app.exe_path, None);
 }
@@ -1090,6 +1092,7 @@ fn app(pid: u32, exe: &str) -> ResolvedApp {
         pid,
         Some(exe.into()),
         None,
+        Some(0),
         Some(CgroupInfo::from_path("/system.slice/demo.service")),
         uplink_core::time::now(),
     )

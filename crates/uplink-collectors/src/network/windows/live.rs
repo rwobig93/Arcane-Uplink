@@ -369,6 +369,7 @@ mod tests {
             pid: Some(key.pid),
             services: Vec::new(),
             systemd_unit: None,
+            system_process: false,
         }
     }
 
@@ -474,6 +475,7 @@ mod tests {
             pid: Some(key.pid),
             services: Vec::new(),
             systemd_unit: None,
+            system_process: false,
         };
         let hosts = HostResolver::default();
         let input = [(key_a, counters(100)), (key_b, counters(100))];

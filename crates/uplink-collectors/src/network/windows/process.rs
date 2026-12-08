@@ -20,8 +20,12 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, NTSTATUS, STILL_ACTIVE, UNICODE_STRING,
     WIN32_ERROR,
 };
+use windows::Win32::Security::{
+    GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+    IsValidSid, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER,
+};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
@@ -70,6 +74,12 @@ pub trait ProcessInfoProvider: Send + Sync {
     /// File name of the process that started `key` (`powershell.exe`), when
     /// known.
     fn parent_name(&self, _key: ProcessKey) -> Option<String> {
+        None
+    }
+
+    /// String SID of the account the process `key` names runs as
+    /// (`S-1-5-18`), when its token is readable.
+    fn token_user_sid(&self, _key: ProcessKey) -> Option<String> {
         None
     }
 
@@ -126,6 +136,85 @@ pub fn lookup_image_in_order(
         Some(image) => Ok(image.as_str().to_string()),
         None => Err(failure),
     }
+}
+
+/// Decides whether a process is a system process: the System Idle and
+/// System pseudo-processes, or a token user of SYSTEM, LocalService,
+/// NetworkService or a per-service SID. When the token cannot be read, an
+/// image under `%SystemRoot%` counts instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemProcessRule {
+    /// Normalised `%SystemRoot%` (see [`Self::normalise`]).
+    system_root: Option<String>,
+}
+
+impl SystemProcessRule {
+    const SYSTEM_SIDS: [&'static str; 3] = ["S-1-5-18", "S-1-5-19", "S-1-5-20"];
+    const SERVICE_SID_PREFIX: &'static str = "S-1-5-80-";
+
+    pub fn new(system_root: Option<&str>) -> Self {
+        Self {
+            system_root: system_root
+                .map(Self::normalise)
+                .filter(|root| !root.is_empty()),
+        }
+    }
+
+    /// The rule for this machine's `%SystemRoot%`.
+    pub fn from_env() -> Self {
+        Self::new(std::env::var("SystemRoot").ok().as_deref())
+    }
+
+    pub fn is_system_sid(sid: &str) -> bool {
+        let sid = sid.trim().to_ascii_uppercase();
+        Self::SYSTEM_SIDS.contains(&sid.as_str()) || sid.starts_with(Self::SERVICE_SID_PREFIX)
+    }
+
+    /// Case-insensitive, `/` read as `\`, without a `\\?\` prefix or a
+    /// trailing separator.
+    fn normalise(path: &str) -> String {
+        let path = path.trim().replace('/', "\\");
+        let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+        path.trim_end_matches('\\').to_lowercase()
+    }
+
+    pub fn is_under_system_root(&self, image: &str) -> bool {
+        let Some(root) = &self.system_root else {
+            return false;
+        };
+        Self::normalise(image)
+            .strip_prefix(root.as_str())
+            .is_some_and(|rest| rest.starts_with('\\'))
+    }
+
+    /// `token_sid` decides when known; otherwise the image path does.
+    pub fn classify(&self, pid: u32, token_sid: Option<&str>, image: Option<&str>) -> bool {
+        if matches!(pid, 0 | 4) {
+            return true;
+        }
+        match token_sid {
+            Some(sid) => Self::is_system_sid(sid),
+            None => image.is_some_and(|image| self.is_under_system_root(image)),
+        }
+    }
+}
+
+/// `S-1-<authority>-<sub>...` as `ConvertSidToStringSidW` writes it: the
+/// 48-bit big-endian authority in decimal below 2^32, else in hex.
+pub fn format_sid(authority: [u8; 6], sub_authorities: &[u32]) -> String {
+    let value = authority
+        .iter()
+        .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
+    let mut sid = if value < 1 << 32 {
+        format!("S-1-{value}")
+    } else {
+        format!("S-1-0x{value:012X}")
+    };
+    for sub in sub_authorities {
+        sid.push('-');
+        sid.push_str(&sub.to_string());
+    }
+    sid
 }
 
 /// Win32 implementation. Some system processes deny
@@ -285,6 +374,65 @@ impl ProcessHandle {
         unsafe { GetExitCodeProcess(self.0, &mut code) }
             .is_ok_and(|()| code != STILL_ACTIVE.0 as u32)
     }
+
+    /// The token user's SID string; `None` when the token is not readable.
+    fn token_user_sid(&self) -> Option<String> {
+        let mut raw = HANDLE::default();
+        // SAFETY: valid process handle and an out pointer to a live value;
+        // the token handle is closed by `TokenHandle`.
+        unsafe { OpenProcessToken(self.0, TOKEN_QUERY, &mut raw) }.ok()?;
+        let token = TokenHandle(raw);
+        let mut len = 0u32;
+        // SAFETY: size query with no buffer; the expected failure is
+        // ERROR_INSUFFICIENT_BUFFER with `len` set.
+        let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut len) };
+        if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return None;
+        }
+        // u64 storage keeps TOKEN_USER and the SID after it aligned.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: `buf` holds at least `len` bytes.
+        unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                len,
+                &mut len,
+            )
+        }
+        .ok()?;
+        // SAFETY: the call filled `buf` with a TOKEN_USER whose SID points
+        // into the same buffer, which outlives this read.
+        let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+        sid_string(user.User.Sid)
+    }
+}
+
+/// Formats a SID read from a live buffer.
+fn sid_string(sid: PSID) -> Option<String> {
+    // SAFETY: `sid` points into a buffer the caller keeps alive; it is
+    // checked with IsValidSid before any other accessor reads it.
+    unsafe {
+        if sid.is_invalid() || !IsValidSid(sid).as_bool() {
+            return None;
+        }
+        let authority = (*GetSidIdentifierAuthority(sid)).Value;
+        let count = u32::from(*GetSidSubAuthorityCount(sid));
+        let subs: Vec<u32> = (0..count).map(|i| *GetSidSubAuthority(sid, i)).collect();
+        Some(format_sid(authority, &subs))
+    }
+}
+
+struct TokenHandle(HANDLE);
+
+impl Drop for TokenHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid handle returned by `OpenProcessToken`.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
 }
 
 fn win32_code(err: &windows::core::Error) -> u32 {
@@ -311,6 +459,14 @@ impl ProcessInfoProvider for Win32ProcessInfo {
 
     fn lookup_image(&self, key: ProcessKey) -> Result<String, ImageLookupFailure> {
         lookup_image_in_order(self, key)
+    }
+
+    fn token_user_sid(&self, key: ProcessKey) -> Option<String> {
+        let handle = ProcessHandle::open(key.pid)?;
+        if key.start_time_ticks != 0 && handle.start_time_ticks()? != key.start_time_ticks {
+            return None;
+        }
+        handle.token_user_sid()
     }
 
     /// From the recorded start event: the parent's own record, else the

@@ -126,6 +126,7 @@ pub(super) mod tests {
                 pid: None,
                 services: Vec::new(),
                 systemd_unit: None,
+                system_process: false,
             },
             transport: Transport::Tcp,
             direction: Direction::Outbound,

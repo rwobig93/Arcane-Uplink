@@ -2,8 +2,8 @@
 
 use uplink_proto::events::{
     Criticality, DirectionWatch, EventKind, EventSettings, EventSettingsError, KindSetting,
-    PathProblem, PathStyle, ThroughputDirection, ThroughputWatch, WatchGuard, WatchList,
-    MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
+    NetworkFirstSeenOptions, PathProblem, PathStyle, ThroughputDirection, ThroughputWatch,
+    WatchGuard, WatchList, MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
 };
 
 /// The throughput directions in display order.
@@ -105,10 +105,11 @@ impl TypeGroup {
 
 /// Whether the kind has configuration shown under its row.
 pub fn kind_has_options(kind: &EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::NetworkThroughput | EventKind::SystemFileChanged
-    )
+    NetworkFirstSeenOptions::applies_to(kind)
+        || matches!(
+            kind,
+            EventKind::NetworkThroughput | EventKind::SystemFileChanged
+        )
 }
 
 /// One-line explanation shown under a row's label.
@@ -139,16 +140,20 @@ pub struct Row {
     pub group: TypeGroup,
     pub setting: KindSetting,
     pub default: KindSetting,
+    /// The kind's ignore-system-processes option, if it has one, is at its
+    /// default; "Reset to default" restores it with the setting.
+    pub options_default: bool,
 }
 
 impl Row {
     pub fn is_default(&self) -> bool {
-        self.setting == self.default
+        self.setting == self.default && self.options_default
     }
 }
 
 /// A row for every kind this build defines, in display order.
 pub fn effective_rows(settings: &EventSettings) -> Vec<Row> {
+    let default_options = NetworkFirstSeenOptions::default();
     let mut rows = Vec::new();
     for group in TypeGroup::ALL {
         for kind in EventKind::known() {
@@ -157,6 +162,8 @@ pub fn effective_rows(settings: &EventSettings) -> Vec<Row> {
                     group,
                     setting: settings.effective(&kind),
                     default: KindSetting::default_for(&kind),
+                    options_default: settings.network_first_seen.ignores_system(&kind)
+                        == default_options.ignores_system(&kind),
                     kind,
                 });
             }
@@ -231,9 +238,23 @@ impl Draft {
             .insert(kind.clone(), KindSetting::new(current.enabled, criticality));
     }
 
-    /// Drops the override so the shipped default applies again.
+    /// Whether first connections of system processes are dropped for `kind`.
+    pub fn ignores_system(&self, kind: &EventKind) -> bool {
+        self.settings.network_first_seen.ignores_system(kind)
+    }
+
+    pub fn set_ignore_system(&mut self, kind: &EventKind, ignore: bool) {
+        self.settings
+            .network_first_seen
+            .set_ignores_system(kind, ignore);
+    }
+
+    /// Drops the override so the shipped default applies again, including
+    /// the kind's ignore-system-processes option.
     pub fn reset_kind(&mut self, kind: &EventKind) {
         self.settings.kinds.remove(kind);
+        let default = NetworkFirstSeenOptions::default().ignores_system(kind);
+        self.set_ignore_system(kind, default);
     }
 
     /// Resets every kind this build defines; overrides for unknown kinds stay.
@@ -241,6 +262,7 @@ impl Draft {
         self.settings
             .kinds
             .retain(|kind, _| matches!(kind, EventKind::Other(_)));
+        self.settings.network_first_seen = NetworkFirstSeenOptions::default();
         self.reset_threshold();
     }
 
@@ -500,6 +522,56 @@ mod tests {
         assert!(!draft.all_default());
         draft.reset_all();
         assert!(draft.all_default());
+    }
+
+    fn row(draft: &Draft, kind: &EventKind) -> Row {
+        draft
+            .rows()
+            .into_iter()
+            .find(|row| row.kind == *kind)
+            .unwrap()
+    }
+
+    #[test]
+    fn ignore_system_starts_on_and_each_reset_turns_it_back_on() {
+        let app = EventKind::NetworkFirstSeen;
+        let service = EventKind::NetworkServiceFirstSeen;
+        let mut draft = Draft::default();
+        assert!(draft.ignores_system(&app) && draft.ignores_system(&service));
+        draft.set_ignore_system(&app, false);
+        draft.set_ignore_system(&service, false);
+        assert!(!draft.ignores_system(&app));
+        assert!(!row(&draft, &app).is_default());
+        assert!(!draft.all_default());
+        assert!(
+            !draft
+                .payload()
+                .unwrap()
+                .network_first_seen
+                .ignore_system_apps
+        );
+
+        draft.reset_kind(&app);
+        assert!(draft.ignores_system(&app));
+        assert!(row(&draft, &app).is_default());
+        assert!(!draft.ignores_system(&service), "other kind untouched");
+        draft.reset_kind(&EventKind::InstallAdded);
+        assert!(!draft.ignores_system(&service));
+
+        draft.reset_all();
+        assert!(draft.ignores_system(&service));
+        assert!(draft.all_default());
+    }
+
+    #[test]
+    fn an_ignore_system_change_is_an_ordinary_settings_save() {
+        let plan = plan_of(|draft| {
+            draft.set_ignore_system(&EventKind::NetworkServiceFirstSeen, false);
+        });
+        assert!(plan.watch.is_none());
+        let settings = plan.settings.unwrap();
+        assert!(!settings.network_first_seen.ignore_system_services);
+        assert!(settings.network_first_seen.ignore_system_apps);
     }
 
     #[test]

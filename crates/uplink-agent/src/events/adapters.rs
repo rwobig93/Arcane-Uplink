@@ -278,7 +278,8 @@ fn from_network(event: &ActivityEvent) -> Option<EventDraft> {
     .with_source_ref(SourceRef::NetworkApp {
         app_identity_id: app.app_identity_id.clone(),
     })
-    .with_dedup_key(format!("net:{}", app.app_identity_id));
+    .with_dedup_key(format!("net:{}", app.app_identity_id))
+    .with_system_process(app.system_process);
     draft = draft
         .with_field(field::APP_ID, app.app_identity_id.clone())
         .with_field(field::TRANSPORT, transport.label())
@@ -476,6 +477,7 @@ mod tests {
             pid: Some(7),
             services: Vec::new(),
             systemd_unit: None,
+            system_process: false,
         }
     }
 
@@ -782,6 +784,23 @@ mod tests {
             assert_eq!(draft.kind, EventKind::NetworkFirstSeen);
             assert_eq!(draft.title, "New network app: Curl");
         }
+    }
+
+    #[test]
+    fn the_draft_carries_the_system_process_flag() {
+        assert!(!new_connection_draft(app()).system_process);
+        let system = new_connection_draft(AppRef {
+            system_process: true,
+            ..app()
+        });
+        assert!(system.system_process);
+        let service = new_connection_draft(AppRef {
+            services: vec!["Dnscache".into()],
+            system_process: true,
+            ..app()
+        });
+        assert_eq!(service.kind, EventKind::NetworkServiceFirstSeen);
+        assert!(service.system_process);
     }
 
     fn crossing(source: ThresholdSource, above: bool) -> AlertInput {

@@ -21,7 +21,9 @@ use uplink_core::identity::{AppIdentity, ProcessKey, UNKNOWN_PROCESS_ID, UNKNOWN
 use uplink_core::time::{self as core_time, Timestamp};
 use uplink_proto::network::AppRef;
 
-use super::process::{ImageLookupFailure, ProcessInfoProvider, Win32ProcessInfo};
+use super::process::{
+    ImageLookupFailure, ProcessInfoProvider, SystemProcessRule, Win32ProcessInfo,
+};
 use super::services::ServiceMap;
 use super::signer::{authenticode_signer, SignerCache};
 use crate::error::SourceError;
@@ -91,6 +93,7 @@ pub struct AppAttributor {
     by_process: HashMap<ProcessKey, Attribution>,
     pending: HashMap<ProcessKey, PendingLookup>,
     failures: LookupFailureLog,
+    system_rule: SystemProcessRule,
 }
 
 impl AppAttributor {
@@ -119,7 +122,14 @@ impl AppAttributor {
             by_process: HashMap::new(),
             pending: HashMap::new(),
             failures: LookupFailureLog::default(),
+            system_rule: SystemProcessRule::from_env(),
         }
+    }
+
+    /// Replaces the `%SystemRoot%`-based rule taken from the environment.
+    pub fn with_system_rule(mut self, rule: SystemProcessRule) -> Self {
+        self.system_rule = rule;
+        self
     }
 
     /// Win32-backed attributor; `resolve_signers` enables `WinVerifyTrust`.
@@ -244,6 +254,10 @@ impl AppAttributor {
                 display = with_parent(display, &parent);
             }
         }
+        let token_sid = self.processes.token_user_sid(key);
+        let system_process =
+            self.system_rule
+                .classify(key.pid, token_sid.as_deref(), image.as_deref());
         let app = AppRef {
             app_identity_id: identity.id.clone(),
             display_name: display,
@@ -251,6 +265,7 @@ impl AppAttributor {
             pid: Some(key.pid),
             services,
             systemd_unit: None,
+            system_process,
         };
         Some(Attribution { app, identity })
     }
@@ -301,6 +316,7 @@ pub fn unknown_app_ref(key: &ProcessKey) -> AppRef {
         pid: Some(key.pid),
         services: Vec::new(),
         systemd_unit: None,
+        system_process: false,
     }
 }
 
@@ -371,6 +387,7 @@ mod tests {
         starts: Mutex<HashMap<u32, u64>>,
         denied: Mutex<HashSet<u32>>,
         parents: Mutex<HashMap<u32, String>>,
+        tokens: Mutex<HashMap<u32, String>>,
     }
 
     impl FakeProcesses {
@@ -409,6 +426,10 @@ mod tests {
 
         fn parent_name(&self, key: ProcessKey) -> Option<String> {
             self.0.parents.lock().unwrap().get(&key.pid).cloned()
+        }
+
+        fn token_user_sid(&self, key: ProcessKey) -> Option<String> {
+            self.0.tokens.lock().unwrap().get(&key.pid).cloned()
         }
 
         fn lookup_image(&self, key: ProcessKey) -> Result<String, ImageLookupFailure> {
@@ -567,5 +588,32 @@ mod tests {
             "System"
         );
         assert!(!attributor.is_pending(&key(4, 1)));
+        assert!(attributor.get(&key(4, 1)).unwrap().app.system_process);
+    }
+
+    #[test]
+    fn the_token_account_decides_system_process_with_the_path_as_fallback() {
+        let fake = Arc::new(FakeProcesses::default());
+        fake.spawn(100, 1, r"C:\Program Files\Agent\agent.exe", false);
+        fake.spawn(104, 1, r"C:\Windows\System32\notepad.exe", false);
+        fake.spawn(108, 1, r"C:\Windows\System32\svchost.exe", false);
+        fake.spawn(112, 1, r"C:\Program Files\Tool\tool.exe", false);
+        let mut tokens = fake.tokens.lock().unwrap();
+        tokens.insert(100, "S-1-5-18".into());
+        tokens.insert(104, "S-1-5-21-1-2-3-1001".into());
+        drop(tokens);
+        let mut attributor =
+            attributor(&fake).with_system_rule(SystemProcessRule::new(Some(r"C:\Windows")));
+        let keys = [key(100, 1), key(104, 1), key(108, 1), key(112, 1)];
+        attributor.resolve_all(keys, Instant::now());
+        let system: Vec<bool> = keys
+            .iter()
+            .map(|key| attributor.get(key).unwrap().app.system_process)
+            .collect();
+        assert_eq!(
+            system,
+            [true, false, true, false],
+            "SYSTEM token, user token under the Windows folder, no token under it, no token elsewhere"
+        );
     }
 }
