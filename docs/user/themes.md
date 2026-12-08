@@ -36,7 +36,7 @@ Custom themes are JSON files in the `themes` folder inside the app's config fold
 The Window panel on the same tab has two more choices:
 
 - **Window frame**: "Match theme" draws the window frame in the app theme, "System" uses your operating system's frame. It applies immediately
-- **Graphics mode**: Automatic, GPU or Software. Software is slower but works on any computer. Changing it needs a restart. The panel shows which mode is currently in use
+- **Graphics mode**: Automatic, GPU or Software. Software is slower but works on any computer. Changing it offers to restart the app now or later. The panel shows which mode is currently in use
 
 ## Animations and effects
 
