@@ -7,7 +7,7 @@
 
 use uplink_proto::resources::{
     CpuStats, DiskStats, GpuStats, InterfaceStats, MemoryStats, ResourceCapabilities,
-    ResourceSnapshot, SystemStats, TemperatureReading,
+    ResourceSnapshot, SystemStats, TemperatureKind, TemperatureReading,
 };
 
 use super::tiles::{disk_busy_name_from_tile_id, disk_name_from_tile_id};
@@ -76,6 +76,7 @@ pub fn example_snapshot() -> ResourceSnapshot {
         temperatures: vec![TemperatureReading {
             label: "CPU Package".to_owned(),
             celsius: 47.0,
+            kind: TemperatureKind::Cpu,
         }],
         capabilities: ResourceCapabilities::default(),
     }

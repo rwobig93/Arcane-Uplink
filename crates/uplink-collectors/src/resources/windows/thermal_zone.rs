@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use uplink_proto::resources::TemperatureReading;
+use uplink_proto::resources::{TemperatureKind, TemperatureReading};
 use windows::Win32::System::Performance::PDH_HCOUNTER;
 
 use super::pdh::{sync_wildcard_counters, PdhQuery};
@@ -227,6 +227,7 @@ impl ThermalZoneSource {
                 readings.push(TemperatureReading {
                     label: zone_label(instance, zone_count),
                     celsius,
+                    kind: TemperatureKind::Board,
                 });
             }
         }

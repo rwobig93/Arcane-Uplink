@@ -166,7 +166,9 @@ fn summed(series: &[SeedSeries], source: &TileSource) -> Option<SparklineSeed> {
 mod tests {
     use uplink_proto::resources::SeriesKey;
 
-    use super::super::fixtures::{disk, gpu, snapshot, temperature};
+    use uplink_proto::resources::TemperatureKind;
+
+    use super::super::fixtures::{disk, gpu, snapshot, temperature, temperature_of_kind};
     use super::super::tiles::{build_tiles, disk_busy_tile_id, disk_tile_id};
     use super::*;
     use crate::config::NetworkRateUnit;
@@ -249,6 +251,17 @@ mod tests {
                 1.0
             ))
         );
+    }
+
+    #[test]
+    fn cpu_temp_history_has_no_source_when_only_a_drive_reports() {
+        let mut s = snap();
+        s.temperatures = vec![temperature_of_kind(
+            "nvme/Composite",
+            33.0,
+            TemperatureKind::Storage,
+        )];
+        assert_eq!(tile_source("cpu-temp", &s), None);
     }
 
     #[test]

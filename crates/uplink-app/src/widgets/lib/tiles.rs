@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use iced::Color;
 use serde_json::Value;
-use uplink_proto::resources::{ResourceSnapshot, TemperatureReading};
+use uplink_proto::resources::{ResourceSnapshot, TemperatureKind, TemperatureReading};
 
 use crate::config::NetworkRateUnit;
 use crate::format::rate::format_network_rate;
@@ -418,16 +418,22 @@ fn ratio_pct(used: Option<f64>, total: Option<f64>) -> Option<f64> {
     }
 }
 
-/// The CPU/board sensor the CPU temperature tile shows: the first whose label mentions "cpu",
-/// else the first reading. Shared with the sparkline seed so history reads the same sensor.
+/// The sensor the CPU temperature tile shows: the first `Cpu` reading, else the first `Board`
+/// one, else an unclassified (older agent) reading whose label mentions "cpu". GPU, drive and
+/// battery readings never qualify, so the tile is unknown rather than wrong.
+/// Shared with the sparkline seed so history reads the same sensor.
 pub fn cpu_temp_reading(snapshot: Option<&ResourceSnapshot>) -> Option<&TemperatureReading> {
     let readings = snapshot
         .map(|s| s.temperatures.as_slice())
         .unwrap_or_default();
-    readings
-        .iter()
-        .find(|t| t.label.to_ascii_lowercase().contains("cpu"))
-        .or_else(|| readings.first())
+    let of_kind = |kind| readings.iter().find(|t| t.kind == kind);
+    of_kind(TemperatureKind::Cpu)
+        .or_else(|| of_kind(TemperatureKind::Board))
+        .or_else(|| {
+            readings.iter().find(|t| {
+                t.kind == TemperatureKind::Other && t.label.to_ascii_lowercase().contains("cpu")
+            })
+        })
 }
 
 fn tile(id: &str, group: TileGroup, label: String, value: String, raw: Option<f64>) -> TileValue {
@@ -593,10 +599,44 @@ pub fn build_tiles(
 mod tests {
     use serde_json::json;
 
-    use super::super::fixtures::{disk, gpu, interface, snapshot, temperature, GIB};
+    use super::super::fixtures::{
+        disk, gpu, interface, snapshot, temperature, temperature_of_kind, GIB,
+    };
     use super::*;
 
     const BITS: NetworkRateUnit = NetworkRateUnit::Bits;
+
+    #[test]
+    fn cpu_temp_reading_never_picks_a_drive_gpu_or_battery_sensor() {
+        let mut snap = snapshot();
+        snap.temperatures = vec![
+            temperature_of_kind("nvme/Composite", 33.0, TemperatureKind::Storage),
+            temperature_of_kind("Battery", 30.0, TemperatureKind::Battery),
+            temperature_of_kind("GPU 0", 60.0, TemperatureKind::Gpu),
+            temperature("mystery", 20.0),
+        ];
+        assert_eq!(cpu_temp_reading(Some(&snap)), None);
+        let tiles = build_tiles(Some(&snap), &["cpu-temp".to_owned()], BITS);
+        assert_eq!(tiles[0].raw, None);
+    }
+
+    #[test]
+    fn cpu_temp_reading_prefers_cpu_then_board_then_a_cpu_labelled_other() {
+        let mut snap = snapshot();
+        snap.temperatures = vec![
+            temperature("cpu/Package 0", 55.0),
+            temperature_of_kind("Thermal zone", 40.0, TemperatureKind::Board),
+        ];
+        assert_eq!(cpu_temp_reading(Some(&snap)).unwrap().celsius, 40.0);
+        snap.temperatures.push(temperature_of_kind(
+            "k10temp/Tctl",
+            50.0,
+            TemperatureKind::Cpu,
+        ));
+        assert_eq!(cpu_temp_reading(Some(&snap)).unwrap().celsius, 50.0);
+        snap.temperatures.truncate(1);
+        assert_eq!(cpu_temp_reading(Some(&snap)).unwrap().celsius, 55.0);
+    }
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|id| (*id).to_owned()).collect()

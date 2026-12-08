@@ -2,7 +2,7 @@
 
 use uplink_proto::resources::{
     CpuStats, DiskStats, GpuStats, InterfaceStats, MemoryStats, ResourceCapabilities,
-    ResourceSnapshot, SystemStats, TemperatureReading,
+    ResourceSnapshot, SystemStats, TemperatureKind, TemperatureReading,
 };
 
 pub const GIB: u64 = 1024 * 1024 * 1024;
@@ -77,8 +77,13 @@ pub fn interface(name: &str, rx: Option<f64>, tx: Option<f64>) -> InterfaceStats
 }
 
 pub fn temperature(label: &str, celsius: f64) -> TemperatureReading {
+    temperature_of_kind(label, celsius, TemperatureKind::Other)
+}
+
+pub fn temperature_of_kind(label: &str, celsius: f64, kind: TemperatureKind) -> TemperatureReading {
     TemperatureReading {
         label: label.to_owned(),
         celsius,
+        kind,
     }
 }

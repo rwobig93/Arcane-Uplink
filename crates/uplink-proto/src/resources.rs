@@ -484,6 +484,22 @@ pub struct PressureStats {
 pub struct TemperatureReading {
     pub label: String,
     pub celsius: f64,
+    /// What the sensor measures; absent in payloads from older agents.
+    #[serde(default)]
+    pub kind: TemperatureKind,
+}
+
+/// What a [`TemperatureReading`] measures. Every variant exists from the
+/// start so an older app can decode readings from a newer agent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TemperatureKind {
+    Cpu,
+    Board,
+    Gpu,
+    Storage,
+    Battery,
+    #[default]
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -935,6 +951,32 @@ mod tests {
         }))
         .unwrap();
         assert!(!disk.is_system);
+    }
+
+    #[test]
+    fn temperature_reading_without_kind_decodes_as_other() {
+        let old: TemperatureReading = serde_json::from_value(serde_json::json!({
+            "label": "coretemp/Package id 0",
+            "celsius": 41.5,
+        }))
+        .unwrap();
+        assert_eq!(old.kind, TemperatureKind::Other);
+
+        let bytes = rmp_serde::to_vec_named(&serde_json::json!({
+            "label": "x",
+            "celsius": 1.0,
+        }))
+        .unwrap();
+        let old: TemperatureReading = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(old.kind, TemperatureKind::Other);
+
+        let new: TemperatureReading = serde_json::from_value(serde_json::json!({
+            "label": "nvme/Composite",
+            "celsius": 30.0,
+            "kind": "Storage",
+        }))
+        .unwrap();
+        assert_eq!(new.kind, TemperatureKind::Storage);
     }
 
     /// Settings saved before `link_speed_overrides` existed (MessagePack,

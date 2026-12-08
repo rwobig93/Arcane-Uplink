@@ -15,7 +15,8 @@ use sysinfo::{
 use uplink_core::time::now_unix_ms;
 use uplink_proto::resources::{
     CpuStats, DiskStats, InterfaceStats, MemoryStats, ProcessSort, ProcessStats,
-    ResourceCapabilities, ResourceSettings, ResourceSnapshot, SystemStats,
+    ResourceCapabilities, ResourceSettings, ResourceSnapshot, SystemStats, TemperatureKind,
+    TemperatureReading,
 };
 
 use super::gpu::{GpuSource, PdhGpuSource};
@@ -171,6 +172,20 @@ impl WindowsResourceSampler {
     }
 }
 
+/// Availability follows what this tick actually read from any source; the
+/// "no CPU temperature" reason stays until a CPU or board reading exists, so
+/// drive or battery readings alone never silence it.
+fn apply_temperature_readings(
+    capabilities: &mut ResourceCapabilities,
+    readings: &[TemperatureReading],
+) {
+    capabilities.temperatures_available |= !readings.is_empty();
+    let has_cpu_or_board = readings
+        .iter()
+        .any(|r| matches!(r.kind, TemperatureKind::Cpu | TemperatureKind::Board));
+    capabilities.cpu_temps_requires = unavailable_reason(has_cpu_or_board);
+}
+
 impl ResourceSampler for WindowsResourceSampler {
     fn capabilities(&self) -> ResourceCapabilities {
         WindowsResourceSampler::capabilities(self)
@@ -311,7 +326,8 @@ impl ResourceSampler for WindowsResourceSampler {
             .as_mut()
             .map(ThermalZoneSource::sample)
             .unwrap_or_default();
-        let capabilities = self.capabilities();
+        let mut capabilities = self.capabilities();
+        apply_temperature_readings(&mut capabilities, &temperatures);
 
         let processes = if gather_processes {
             let top_n = settings.top_n_processes.max(1) as usize;
@@ -1045,5 +1061,31 @@ mod tests {
             Some("No usable thermal zone reported by this PC's firmware")
         );
         assert_eq!(caps.cpu_temps_action_url, None);
+    }
+
+    fn reading(kind: TemperatureKind) -> TemperatureReading {
+        TemperatureReading {
+            label: "x".into(),
+            celsius: 40.0,
+            kind,
+        }
+    }
+
+    #[test]
+    fn storage_readings_alone_keep_the_cpu_reason_but_mark_temperatures_available() {
+        let mut caps = sampler().capabilities();
+        apply_temperature_readings(&mut caps, &[reading(TemperatureKind::Storage)]);
+
+        assert!(caps.temperatures_available);
+        assert!(caps.cpu_temps_requires.is_some());
+    }
+
+    #[test]
+    fn a_board_reading_clears_the_cpu_reason() {
+        let mut caps = sampler().capabilities();
+        apply_temperature_readings(&mut caps, &[reading(TemperatureKind::Board)]);
+
+        assert!(caps.temperatures_available);
+        assert_eq!(caps.cpu_temps_requires, None);
     }
 }

@@ -4,7 +4,27 @@
 
 use std::path::Path;
 
-use uplink_proto::resources::TemperatureReading;
+use uplink_proto::resources::{TemperatureKind, TemperatureReading};
+
+/// Classifies a hwmon chip `name` by what it measures; chips this does not
+/// recognise are [`TemperatureKind::Other`].
+pub fn kind_from_hwmon_chip(chip: &str) -> TemperatureKind {
+    let chip = chip.to_ascii_lowercase();
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| chip.starts_with(p));
+    if starts(&["coretemp", "k10temp", "zenpower", "k8temp", "cpu_thermal"]) {
+        TemperatureKind::Cpu
+    } else if starts(&["nvme", "drivetemp"]) {
+        TemperatureKind::Storage
+    } else if starts(&["amdgpu", "nouveau", "radeon"]) {
+        TemperatureKind::Gpu
+    } else if starts(&["acpitz", "nct", "it87", "it86", "pch_", "w83"]) {
+        TemperatureKind::Board
+    } else if starts(&["bat"]) {
+        TemperatureKind::Battery
+    } else {
+        TemperatureKind::Other
+    }
+}
 
 /// Parses one hwmon directory's entries (as `(file_name, contents)` pairs -
 /// real reads happen in [`read_hwmon_dir`]; this half is exercised directly
@@ -33,6 +53,7 @@ pub fn parse_hwmon_entries(
         readings.push(TemperatureReading {
             label: format!("{chip_name}/{label}"),
             celsius: millidegrees as f64 / 1000.0,
+            kind: kind_from_hwmon_chip(chip_name),
         });
     }
     readings.sort_by(|a, b| a.label.cmp(&b.label));
@@ -91,13 +112,47 @@ mod tests {
                 TemperatureReading {
                     label: "coretemp/Package id 0".into(),
                     celsius: 45.123,
+                    kind: TemperatureKind::Cpu,
                 },
                 TemperatureReading {
                     label: "coretemp/temp2".into(),
                     celsius: 39.0,
+                    kind: TemperatureKind::Cpu,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn classifies_chips_by_what_they_measure() {
+        let table = [
+            ("coretemp", TemperatureKind::Cpu),
+            ("k10temp", TemperatureKind::Cpu),
+            ("zenpower", TemperatureKind::Cpu),
+            ("nvme", TemperatureKind::Storage),
+            ("drivetemp", TemperatureKind::Storage),
+            ("amdgpu", TemperatureKind::Gpu),
+            ("nouveau", TemperatureKind::Gpu),
+            ("radeon", TemperatureKind::Gpu),
+            ("acpitz", TemperatureKind::Board),
+            ("nct6798", TemperatureKind::Board),
+            ("it8688", TemperatureKind::Board),
+            ("pch_cannonlake", TemperatureKind::Board),
+            ("BAT0", TemperatureKind::Battery),
+            ("iwlwifi_1", TemperatureKind::Other),
+            ("mystery", TemperatureKind::Other),
+            ("", TemperatureKind::Other),
+        ];
+        for (chip, expected) in table {
+            assert_eq!(kind_from_hwmon_chip(chip), expected, "chip {chip:?}");
+        }
+    }
+
+    #[test]
+    fn readings_carry_the_chip_kind() {
+        let entries = vec![("temp1_input".to_string(), "30000".to_string())];
+        let readings = parse_hwmon_entries("nvme", &entries);
+        assert_eq!(readings[0].kind, TemperatureKind::Storage);
     }
 
     #[test]

@@ -19,7 +19,7 @@ Tabs:
 | Overview | Live CPU, memory, disk, GPU and network readings |
 | History | Charts of past readings, for the metrics the service has recorded |
 | Processes | Running processes with a name filter, "Show as tree" or "Show as list", and sorting by CPU, Memory, Disk activity or GPU |
-| Temperatures | CPU / motherboard and GPU temperatures |
+| Temperatures | Temperatures grouped into CPU / motherboard, GPU, Drives and Battery panels; Drives and Battery appear only when your PC reports them |
 | Waiting | Linux only: how much time work spends waiting for CPU, memory or disk, shown when the service reports it |
 
 ![Resources, Overview tab](images/resources-live.png)

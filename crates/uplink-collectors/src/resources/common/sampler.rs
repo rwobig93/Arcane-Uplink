@@ -266,6 +266,7 @@ mod tests {
         snapshot.temperatures = vec![TemperatureReading {
             label: "Thermal zone (board)".into(),
             celsius: 40.0,
+            kind: Default::default(),
         }];
         let temps: Vec<_> = metric_samples(&snapshot)
             .into_iter()

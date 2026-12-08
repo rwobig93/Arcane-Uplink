@@ -1,8 +1,10 @@
-//! Temperatures tab: CPU and motherboard sensors, and per-GPU readings.
+//! Temperatures tab: CPU and motherboard, GPU, drive and battery sensors.
 
 use iced::widget::{column, row, space, text};
 use iced::{Element, Length};
-use uplink_proto::resources::{GpuStats, ResourceCapabilities, TemperatureReading};
+use uplink_proto::resources::{
+    GpuStats, ResourceCapabilities, TemperatureKind, TemperatureReading,
+};
 
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
@@ -29,28 +31,62 @@ pub enum CpuSection {
     },
 }
 
-impl CpuSection {
+/// `(label, formatted value)` rows of one panel.
+type Rows = Vec<(String, String)>;
+
+/// Every panel of the Temperatures tab, with readings bucketed by kind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemperatureSections {
+    pub cpu: CpuSection,
+    /// `Gpu`-kind readings; the view lists them after the `GpuStats` rows.
+    pub gpu: Rows,
+    pub drives: Rows,
+    pub battery: Rows,
+}
+
+impl TemperatureSections {
     pub fn of(temperatures: &[TemperatureReading], capabilities: &ResourceCapabilities) -> Self {
-        if capabilities.temperatures_available && !temperatures.is_empty() {
-            let hint = temperatures
+        let rows_of = |keep: fn(TemperatureKind) -> bool| -> Vec<&TemperatureReading> {
+            temperatures.iter().filter(|t| keep(t.kind)).collect()
+        };
+        let format_rows = |readings: &[&TemperatureReading]| -> Rows {
+            readings
+                .iter()
+                .map(|t| (t.label.clone(), format_celsius(t.celsius)))
+                .collect()
+        };
+        let cpu_readings = rows_of(|k| {
+            matches!(
+                k,
+                TemperatureKind::Cpu | TemperatureKind::Board | TemperatureKind::Other
+            )
+        });
+        let cpu = if capabilities.temperatures_available && !cpu_readings.is_empty() {
+            let hint = cpu_readings
                 .iter()
                 .any(|t| t.label.starts_with(ZONE_LABEL_PREFIX))
                 .then_some(ZONE_HINT);
-            return Self::Readings {
-                rows: temperatures
-                    .iter()
-                    .map(|t| (t.label.clone(), format_celsius(t.celsius)))
-                    .collect(),
+            CpuSection::Readings {
+                rows: format_rows(&cpu_readings),
                 hint,
+            }
+        } else {
+            let detail = match capabilities.cpu_temps_requires.as_deref() {
+                Some(reason) if !reason.trim().is_empty() => {
+                    format!("{reason}\n{NO_SENSOR_DETAIL}")
+                }
+                _ => NO_SENSOR_DETAIL.to_string(),
             };
-        }
-        let detail = match capabilities.cpu_temps_requires.as_deref() {
-            Some(reason) if !reason.trim().is_empty() => format!("{reason}\n{NO_SENSOR_DETAIL}"),
-            _ => NO_SENSOR_DETAIL.to_string(),
+            CpuSection::Unavailable {
+                title: NO_SENSOR_TITLE,
+                detail,
+            }
         };
-        Self::Unavailable {
-            title: NO_SENSOR_TITLE,
-            detail,
+        Self {
+            cpu,
+            gpu: format_rows(&rows_of(|k| k == TemperatureKind::Gpu)),
+            drives: format_rows(&rows_of(|k| k == TemperatureKind::Storage)),
+            battery: format_rows(&rows_of(|k| k == TemperatureKind::Battery)),
         }
     }
 }
@@ -66,15 +102,10 @@ pub fn view<'a, M: Clone + 'a>(
     check_again: M,
     p: Palette,
 ) -> Element<'a, M> {
-    let cpu = match CpuSection::of(temperatures, capabilities) {
+    let sections = TemperatureSections::of(temperatures, capabilities);
+    let cpu = match sections.cpu {
         CpuSection::Readings { rows, hint } => {
-            let lines = rows.into_iter().map(|(label, value)| {
-                reading_row(
-                    text(label).size(13).color(p.text).into(),
-                    text(value).size(13).color(p.text).into(),
-                )
-            });
-            let mut body = column(lines).spacing(4);
+            let mut body = rows_column(rows, p);
             if let Some(hint) = hint {
                 body = body.push(text(hint).size(12).color(p.text_muted));
             }
@@ -86,20 +117,26 @@ pub fn view<'a, M: Clone + 'a>(
             .view(p),
     };
 
-    let gpu: Element<'a, M> = if gpus.is_empty() {
+    let gpu: Element<'a, M> = if gpus.is_empty() && sections.gpu.is_empty() {
         EmptyState::new("No GPU detected").view(p)
     } else {
-        let rows = gpus.iter().map(|g| {
+        let adapters = gpus.iter().map(|g| {
             let value: Element<'a, M> = match g.temperature_c {
                 Some(c) => text(format_celsius(c)).size(13).color(p.text).into(),
                 None => Badge::new("Unknown").tone(Tone::Neutral).view(p),
             };
             reading_row(text(g.name.as_str()).size(13).color(p.text).into(), value)
         });
-        column(rows).spacing(4).into()
+        let sensors = sections.gpu.into_iter().map(|(label, value)| {
+            reading_row(
+                text(label).size(13).color(p.text).into(),
+                text(value).size(13).color(p.text).into(),
+            )
+        });
+        column(adapters.chain(sensors)).spacing(4).into()
     };
 
-    row![
+    let top = row![
         Panel::new(cpu)
             .title("CPU / motherboard")
             .width(Length::FillPortion(1))
@@ -109,8 +146,38 @@ pub fn view<'a, M: Clone + 'a>(
             .width(Length::FillPortion(1))
             .view(p),
     ]
-    .spacing(16)
-    .into()
+    .spacing(16);
+    let mut extra = Vec::new();
+    for (title, rows) in [("Drives", sections.drives), ("Battery", sections.battery)] {
+        if !rows.is_empty() {
+            extra.push(
+                Panel::new(rows_column(rows, p))
+                    .title(title)
+                    .width(Length::FillPortion(1))
+                    .view(p),
+            );
+        }
+    }
+    if extra.is_empty() {
+        return top.into();
+    }
+    // Keeps a lone Drives or Battery panel the same width as the panels above.
+    let single = extra.len() == 1;
+    let mut lower = row(extra).spacing(16);
+    if single {
+        lower = lower.push(space().width(Length::FillPortion(1)));
+    }
+    column![top, lower].spacing(16).into()
+}
+
+fn rows_column<'a, M: 'a>(rows: Vec<(String, String)>, p: Palette) -> iced::widget::Column<'a, M> {
+    column(rows.into_iter().map(|(label, value)| {
+        reading_row(
+            text(label).size(13).color(p.text).into(),
+            text(value).size(13).color(p.text).into(),
+        )
+    }))
+    .spacing(4)
 }
 
 fn reading_row<'a, M: 'a>(label: Element<'a, M>, value: Element<'a, M>) -> Element<'a, M> {
@@ -130,10 +197,19 @@ mod tests {
     }
 
     fn reading(label: &str, celsius: f64) -> TemperatureReading {
+        kinded(label, celsius, TemperatureKind::Other)
+    }
+
+    fn kinded(label: &str, celsius: f64, kind: TemperatureKind) -> TemperatureReading {
         TemperatureReading {
             label: label.into(),
             celsius,
+            kind,
         }
+    }
+
+    fn cpu_of(temperatures: &[TemperatureReading], c: &ResourceCapabilities) -> CpuSection {
+        TemperatureSections::of(temperatures, c).cpu
     }
 
     fn has_forbidden_wording(text: &str) -> bool {
@@ -148,7 +224,7 @@ mod tests {
         let mut c = caps();
         c.temperatures_available = true;
         assert_eq!(
-            CpuSection::of(&[reading("Thermal zone (board)", 41.0)], &c),
+            cpu_of(&[reading("Thermal zone (board)", 41.0)], &c),
             CpuSection::Readings {
                 rows: vec![("Thermal zone (board)".into(), "41\u{b0}C".into())],
                 hint: Some(ZONE_HINT),
@@ -162,7 +238,7 @@ mod tests {
         c.temperatures_available = true;
         c.cpu_temps_requires = Some(ZONE_REASON.into());
         assert_eq!(
-            CpuSection::of(&[reading("Package", 55.2)], &c),
+            cpu_of(&[reading("Package", 55.2)], &c),
             CpuSection::Readings {
                 rows: vec![("Package".into(), "55\u{b0}C".into())],
                 hint: None,
@@ -174,7 +250,7 @@ mod tests {
     fn unavailable_with_a_reason_explains_it_without_driver_wording() {
         let mut c = caps();
         c.cpu_temps_requires = Some(ZONE_REASON.into());
-        let CpuSection::Unavailable { title, detail } = CpuSection::of(&[], &c) else {
+        let CpuSection::Unavailable { title, detail } = cpu_of(&[], &c) else {
             panic!("expected the unavailable panel");
         };
         assert_eq!(title, NO_SENSOR_TITLE);
@@ -188,13 +264,75 @@ mod tests {
             let mut c = caps();
             c.temperatures_available = available;
             assert_eq!(
-                CpuSection::of(&[], &c),
+                cpu_of(&[], &c),
                 CpuSection::Unavailable {
                     title: NO_SENSOR_TITLE,
                     detail: NO_SENSOR_DETAIL.into(),
                 }
             );
         }
+    }
+
+    #[test]
+    fn readings_are_bucketed_by_kind() {
+        let mut c = caps();
+        c.temperatures_available = true;
+        let sections = TemperatureSections::of(
+            &[
+                kinded("cpu", 50.0, TemperatureKind::Cpu),
+                kinded("board", 40.0, TemperatureKind::Board),
+                kinded("legacy", 41.0, TemperatureKind::Other),
+                kinded("gpu", 60.0, TemperatureKind::Gpu),
+                kinded("ssd", 35.0, TemperatureKind::Storage),
+                kinded("pack", 30.0, TemperatureKind::Battery),
+            ],
+            &c,
+        );
+        let CpuSection::Readings { rows, .. } = sections.cpu else {
+            panic!("expected CPU readings");
+        };
+        let labels: Vec<_> = rows.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, ["cpu", "board", "legacy"]);
+        assert_eq!(sections.gpu, vec![("gpu".to_string(), "60\u{b0}C".into())]);
+        assert_eq!(
+            sections.drives,
+            vec![("ssd".to_string(), "35\u{b0}C".into())]
+        );
+        assert_eq!(
+            sections.battery,
+            vec![("pack".to_string(), "30\u{b0}C".into())]
+        );
+    }
+
+    #[test]
+    fn only_drive_readings_leave_the_cpu_panel_empty_with_its_reason() {
+        let mut c = caps();
+        c.temperatures_available = true;
+        c.cpu_temps_requires = Some(ZONE_REASON.into());
+        let sections =
+            TemperatureSections::of(&[kinded("ssd", 35.0, TemperatureKind::Storage)], &c);
+        let CpuSection::Unavailable { title, detail } = sections.cpu else {
+            panic!("expected the unavailable panel");
+        };
+        assert_eq!(title, NO_SENSOR_TITLE);
+        assert!(detail.contains(ZONE_REASON));
+        assert_eq!(sections.drives.len(), 1);
+        assert!(sections.gpu.is_empty() && sections.battery.is_empty());
+    }
+
+    #[test]
+    fn reason_is_hidden_once_a_cpu_or_board_reading_exists() {
+        let mut c = caps();
+        c.temperatures_available = true;
+        c.cpu_temps_requires = Some(ZONE_REASON.into());
+        let sections = TemperatureSections::of(
+            &[
+                kinded("ssd", 35.0, TemperatureKind::Storage),
+                kinded("board", 40.0, TemperatureKind::Board),
+            ],
+            &c,
+        );
+        assert!(matches!(sections.cpu, CpuSection::Readings { .. }));
     }
 
     #[test]
