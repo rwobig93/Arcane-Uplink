@@ -25,6 +25,7 @@ pub mod icon;
 pub mod last_updated;
 pub mod list;
 pub mod modal;
+pub mod pager;
 pub mod panel;
 pub mod range_picker;
 pub mod resize_edges;

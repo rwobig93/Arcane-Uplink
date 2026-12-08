@@ -24,6 +24,7 @@ use uplink_app::kit::icon::Icon;
 use uplink_app::kit::last_updated::{self, LastUpdated};
 use uplink_app::kit::list::{List, ListRow};
 use uplink_app::kit::modal::{self, DismissSource, Modal, ModalSize};
+use uplink_app::kit::pager::{self, PagerState};
 use uplink_app::kit::panel::{Panel, Section};
 use uplink_app::kit::skeleton::Skeleton;
 use uplink_app::kit::snooze_dialog::{SnoozeDialog, SnoozeDraft, SnoozeMessage, SnoozeOption};
@@ -80,7 +81,13 @@ enum Message {
     Snooze(SnoozeMessage),
     ListPicked(usize),
     Table(TableMessage),
+    Pager(usize),
+    PagerSize(usize),
+    PagerStatic(usize),
 }
+
+const PAGER_SIZES: [usize; 3] = [25, 50, 100];
+const PAGER_STATIC_TOTALS: [usize; 4] = [0, 20, 25, 26];
 
 struct Gallery {
     theme: ThemeRuntime,
@@ -109,6 +116,7 @@ struct Gallery {
     table_rows: Vec<(u32, &'static str)>,
     table_columns: Vec<Column<(u32, &'static str), Message>>,
     gauges: [GaugeState; 3],
+    pager: PagerState,
 }
 
 impl Gallery {
@@ -180,6 +188,12 @@ impl Gallery {
                 GaugeState::new(78.0, GaugeTone::Warning),
                 GaugeState::new(95.0, GaugeTone::Danger),
             ],
+            pager: {
+                let mut pager = PagerState::new(25);
+                pager.set_total(1000);
+                pager.go_to(1);
+                pager
+            },
         }
     }
 
@@ -287,6 +301,9 @@ impl Gallery {
                 self.table
                     .update(message, &self.table_rows, &self.table_columns);
             }
+            Message::Pager(page) => self.pager.go_to(page),
+            Message::PagerSize(size) => self.pager.set_page_size(size),
+            Message::PagerStatic(_) => {}
         }
         Task::none()
     }
@@ -525,6 +542,34 @@ impl Gallery {
         ))
         .height(220);
 
+        let pagers = PAGER_STATIC_TOTALS.iter().fold(
+            column![text(
+                "Totals 0, 20, 25 and 26 shown with always_show, then 1,000 inside a frame"
+            )
+            .size(12)
+            .color(p.text_muted)]
+            .spacing(8),
+            |pagers, total| {
+                let mut state = PagerState::new(25);
+                state.set_total(*total);
+                pagers.push(
+                    pager::view(&state, p)
+                        .on_page(Message::PagerStatic)
+                        .always_show(true)
+                        .bare(),
+                )
+            },
+        );
+        let pagers = pagers.push(
+            container(
+                pager::view(&self.pager, p)
+                    .on_page(Message::Pager)
+                    .on_page_size(Message::PagerSize)
+                    .page_sizes(&PAGER_SIZES),
+            )
+            .style(p.table_frame()),
+        );
+
         let page = column![
             themes,
             section(p, intensity, "Context menu", context_menu.into()),
@@ -615,6 +660,7 @@ impl Gallery {
                     .view(p)
             ),
             section(p, intensity, "List and list row", list.view()),
+            section(p, intensity, "Pager", pagers.into()),
             section(
                 p,
                 intensity,

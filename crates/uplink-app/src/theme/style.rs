@@ -236,6 +236,14 @@ impl Palette {
         }
     }
 
+    /// One-pixel rule that separates a pager footer from the table or list above it.
+    pub fn pager_divider(self) -> impl Fn(&Theme) -> container::Style {
+        move |_| container::Style {
+            background: Some(Background::Color(self.border)),
+            ..Default::default()
+        }
+    }
+
     /// Borderless secondary-text button that lights up on hover (modal close, disclosure header).
     pub fn text_hover_button(self) -> impl Fn(&Theme, button::Status) -> button::Style {
         move |_, status| {
