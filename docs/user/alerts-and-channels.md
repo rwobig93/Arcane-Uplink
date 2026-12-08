@@ -16,30 +16,54 @@ A rule needs at least one channel, so add a channel first.
 
 ## Active and History tabs
 
-The **Active** tab (with the number of active alerts) lists alerts that are firing now. The **History** tab holds alerts that have cleared. Both show the same columns and share one filter.
+The **Active** tab (with the number of active alerts) lists alerts that are firing now. The **History** tab holds alerts that have cleared in the last 90 days. Both show the same columns and share one filter.
 
-Each alert shows its Severity (Info, Warning or Critical), a summary, its Status (Active or Cleared), when it Started, who acknowledged it and when it is snoozed until.
+Each alert shows its Severity (Info, Warning or Critical), a summary, its Status, when it Started, who acknowledged it and when it is snoozed until. Status is one of:
 
-- The Active tab lets you act on alerts that are firing now
-- The History tab is read-only: you can look at cleared alerts and open their details, but not acknowledge or snooze them
+- **Active**: firing and not yet acknowledged or snoozed
+- **Acknowledged**: firing and someone has acknowledged it, even if it is also snoozed
+- **Snoozed**: firing, not acknowledged and silenced for now
+- **Cleared**: the alert is over, whatever else was set on it
+
+The Active tab lets you act on alerts that are firing now. The History tab is read-only: you can look at cleared alerts and open their details, but not acknowledge or snooze them.
 
 ### Filter alerts
 
 Type in the **Filter alerts** box above either list to narrow it. It matches the summary, rule, severity, status, who acknowledged the alert and the values in its details. Choose **Clear filter** to show everything again.
 
+The Active tab also has an **Unacknowledged only** switch. It hides alerts that someone has already acknowledged. It is on by default and the app remembers your choice. If the list looks empty, check this switch first.
+
+### Pages
+
+Both lists show 25 alerts per page. The footer reads "Showing x-y of N" and has page controls. Changing the filter or the **Unacknowledged only** switch returns you to page 1.
+
 ### Acknowledge and snooze
 
-Active alerts have a checkbox on each row and a select-all checkbox in the header. Select-all picks only the rows the filter currently shows, and rows a later filter change hides are dropped from the selection. To act on every shown alert, select all first.
+Active alerts have a checkbox on each row and a select-all checkbox in the header. Ticked rows stay ticked when you change page.
 
-- **Acknowledge (n)** marks the selected alerts as seen. It keeps them but records you as the person who looked
+- The header checkbox selects the alerts on the current page
+- When more alerts match than fit on the page, a banner says "All 25 alerts on this page are selected." Choose **Select all N matching alerts** in the banner to select every match, on every page. Choose **Clear selection** to undo it
+- Changing the filter or the **Unacknowledged only** switch clears the selection
+
+Actions apply to the selection:
+
+- **Acknowledge (n)** marks the selected alerts as seen. It keeps them but records you as the person who looked. If you selected all matching alerts and there are more than 100, it asks "Acknowledge all N matching alerts?" Choose **Confirm** to go ahead or **Cancel** to stop
 - **Snooze (n)** opens a dialog where you pick how long to silence the selected alerts: 15 minutes, 1 hour, 4 hours, 24 hours or **Custom**. Custom takes any whole number of minutes, hours or days, up to 14 days
 - **Cancel snooze (n)** replaces Snooze when every selected alert is snoozed, and ends the snooze early
 
-If some alerts fail, you get one toast for the whole action, for example "Acknowledged 3 of 5 alerts, 2 failed".
+While a large action runs, a progress line such as "Acknowledging all 2000 matching alerts..." shows next to the buttons. If some alerts fail, you get one toast for the whole action, for example "Acknowledged 3 of 5 alerts, 2 failed".
 
 ### Alert details
 
-Click a row on the Active or History tab to open the **Alert details** dialog. It shows the timing, the rule, who acknowledged the alert and any snooze, and the details recorded with it. Choose **Edit rule** to open the rule that raised it, **Copy** to copy the details, or **Close** (or press Escape) to leave. **Acknowledge** and **Snooze** appear only when you open a firing alert from the Active tab.
+Click a row on the Active or History tab to open the **Alert details** dialog. It has these sections:
+
+- **Timing**: when it started and, once cleared, when it cleared. Duration shows how long it lasted, or how long it has been going so far
+- **Rule**: the rule name, the rule id and the alert id. Alerts the app raises itself show a built-in title such as "Install failed" or "Hardware changed". If the rule has since been deleted, the name reads "Deleted rule"
+- **Acknowledgement**: who acknowledged it and when. It shows the person's name, or "Unknown user" when the name is not known
+- **Snooze**: when the snooze ends, while one is active
+- **Details**: the values recorded with the alert
+
+Choose **Edit rule** to open the rule that raised it, **Copy** to copy the details, or **Close** (or press Escape) to leave. **Acknowledge** and **Snooze** appear only when you open a firing alert from the Active tab. **Cancel snooze** replaces Snooze when the alert is snoozed.
 
 ## Rules tab
 
