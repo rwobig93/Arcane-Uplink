@@ -214,6 +214,7 @@ fn throughput_draft(
     })
     .with_dedup_key(format!("thr:{}:{label}", app.app_identity_id))
     .with_field(field::APP_ID, app.app_identity_id.clone())
+    .with_field(field::APP_NAME, app.display_name.clone())
     .with_field(field::OBSERVED_MBPS, observed)
     .with_field(field::THRESHOLD_MBPS, threshold)
     .with_field(field::DIRECTION, label);
@@ -874,6 +875,8 @@ mod tests {
         assert_eq!(value(field::DIRECTION), Some("Combined"));
         assert_eq!(value(field::EXE_PATH), Some("/usr/bin/curl"));
         assert_eq!(value(field::PID), Some("7"));
+        assert_eq!(value(field::APP_NAME), Some("Curl"));
+        assert_eq!(value(field::APP_ID), Some("app-1"));
     }
 
     #[test]

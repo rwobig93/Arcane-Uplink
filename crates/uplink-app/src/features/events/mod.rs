@@ -14,14 +14,15 @@ use std::time::Instant;
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{keyboard, Element, Subscription, Task};
-use uplink_proto::events::{Criticality, Event, EventListQuery, EventRecord};
+use uplink_proto::events::{Criticality, Event, EventListQuery, EventRecord, EventSettings};
 use uplink_proto::query::TimeRange;
 
 pub use self::client::{EventsClient, Failure, StreamMessage};
-use self::detail::Detail;
+use self::detail::{Detail, ExclusionState, ExclusionTarget};
 use self::lib::VisibleRows;
 pub use self::lib::{route_for, EventFilter, EventLog, KindGroup};
 use self::timeline::TimelineState;
+use crate::copy::event_kind_label;
 use crate::features::Route;
 use crate::format::time::LocalOffset;
 use crate::format::ExportFormat;
@@ -105,6 +106,16 @@ pub enum Message {
     DirectoryOpened(Result<(), RevealError>),
     CopyPath,
     CopyAll,
+    /// Reply to the settings read made when the dialog opened.
+    ExclusionChecked {
+        id: i64,
+        result: Result<EventSettings, Failure>,
+    },
+    ExcludeApp,
+    Excluded {
+        target: ExclusionTarget,
+        result: Result<EventSettings, Failure>,
+    },
     GoTo(Route),
     MarkAll,
     /// Flips one event between read and unread.
@@ -271,6 +282,12 @@ impl State {
                 }
                 None => Task::none(),
             },
+            Message::ExclusionChecked { id, result } => {
+                self.on_exclusion_checked(id, result);
+                Task::none()
+            }
+            Message::ExcludeApp => self.exclude_open_app(),
+            Message::Excluded { target, result } => self.on_excluded(target, result, ctx),
             Message::GoTo(route) => {
                 self.detail = None;
                 ctx.navigate(route);
@@ -543,8 +560,15 @@ impl State {
             return Task::none();
         };
         let path = record.path.clone();
-        self.detail = Some(Detail::new(record.clone()));
+        let detail = Detail::new(record.clone());
         let mut tasks = Vec::new();
+        if detail.target().is_some() {
+            tasks.push(Task::perform(
+                self.client.clone().settings(),
+                move |result| Message::ExclusionChecked { id, result },
+            ));
+        }
+        self.detail = Some(detail);
         if let Some(path) = path {
             tasks.push(Task::perform(
                 Reveal::is_available_async(path),
@@ -560,6 +584,76 @@ impl State {
             ));
         }
         Task::batch(tasks)
+    }
+
+    fn on_exclusion_checked(&mut self, id: i64, result: Result<EventSettings, Failure>) {
+        let Some(open) = self.detail.as_mut().filter(|open| open.id == id) else {
+            return;
+        };
+        // A save in flight owns the state until its reply arrives.
+        if open.exclusion == ExclusionState::Saving {
+            return;
+        }
+        open.exclusion = match (open.target(), result) {
+            (Some(target), Ok(settings)) => {
+                if settings.is_excluded(&target.kind, &target.entry.app_identity_id) {
+                    ExclusionState::Excluded
+                } else {
+                    ExclusionState::Available
+                }
+            }
+            _ => ExclusionState::Unavailable,
+        };
+    }
+
+    fn exclude_open_app(&mut self) -> Task<Message> {
+        let Some(open) = self.detail.as_mut() else {
+            return Task::none();
+        };
+        let Some(target) = open.target() else {
+            return Task::none();
+        };
+        if open.exclusion != ExclusionState::Available {
+            return Task::none();
+        }
+        open.exclusion = ExclusionState::Saving;
+        let client = self.client.clone();
+        let sent = target.clone();
+        Task::perform(exclude(client, sent), move |result| Message::Excluded {
+            target: target.clone(),
+            result,
+        })
+    }
+
+    fn on_excluded(
+        &mut self,
+        target: ExclusionTarget,
+        result: Result<EventSettings, Failure>,
+        ctx: &mut AppCtx,
+    ) -> Task<Message> {
+        let same_app = |open: &Detail| open.target().as_ref() == Some(&target);
+        match result {
+            Ok(stored) => {
+                if let Some(open) = self.detail.as_mut().filter(|open| same_app(open)) {
+                    open.exclusion = ExclusionState::Excluded;
+                }
+                ctx.toast(ToastOptions::success(format!(
+                    "{} will no longer raise {} events",
+                    target.label(),
+                    event_kind_label(&target.kind)
+                )));
+                self.types
+                    .on_external_exclusion(stored, &target.kind, target.entry)
+                    .map(Message::Types)
+            }
+            Err(failure) => {
+                if let Some(open) = self.detail.as_mut().filter(|open| same_app(open)) {
+                    open.exclusion = ExclusionState::Available;
+                }
+                ctx.toast_failure("Exclusion not saved", &failure);
+                Task::none()
+            }
+        }
     }
 
     fn open_record(&self) -> Option<&EventRecord> {
@@ -591,6 +685,14 @@ impl State {
         self.log.mark_all_read(up_to_id);
         Task::perform(self.client.clone().mark_all_read(up_to_id), Message::Marked)
     }
+}
+
+/// Adds `target` to the stored settings, which are read again first so other changes survive.
+async fn exclude(client: EventsClient, target: ExclusionTarget) -> Result<EventSettings, Failure> {
+    let current = client.clone().settings().await?;
+    client
+        .set_settings(current.with_exclusion(&target.kind, target.entry))
+        .await
 }
 
 /// Opens or closes every group section on the Event types page.
@@ -1095,6 +1197,87 @@ mod tests {
         );
         assert_eq!(state.timeline.event_count(), 1);
         assert_eq!(state.timeline_availability, Availability::Ready);
+    }
+
+    fn throughput_record(id: i64) -> EventRecord {
+        let mut record = record(id, Criticality::Event, None);
+        record.kind = EventKind::NetworkThroughput;
+        record.fields = vec![
+            uplink_proto::events::EventField::new(uplink_proto::events::field::APP_ID, "app-1"),
+            uplink_proto::events::EventField::new(uplink_proto::events::field::APP_NAME, "Curl"),
+        ];
+        record
+    }
+
+    fn exclusion_of(state: &State) -> ExclusionState {
+        state.detail.as_ref().expect("detail").exclusion
+    }
+
+    #[test]
+    fn opening_a_throughput_event_reads_the_exclusion_state() {
+        let (_rt, mut ctx, mut state) = state_with(vec![throughput_record(1)]);
+        let _ = state.update(Message::Open(1), &mut ctx);
+        assert_eq!(exclusion_of(&state), ExclusionState::Unknown);
+        let settings = EventSettings::default();
+        let check = |id, result| Message::ExclusionChecked { id, result };
+        let _ = state.update(check(9, Ok(settings.clone())), &mut ctx);
+        assert_eq!(exclusion_of(&state), ExclusionState::Unknown);
+        let _ = state.update(check(1, Ok(settings.clone())), &mut ctx);
+        assert_eq!(exclusion_of(&state), ExclusionState::Available);
+        let target = state.detail.as_ref().unwrap().target().unwrap();
+        let excluded = settings.with_exclusion(&target.kind, target.entry);
+        let _ = state.update(check(1, Ok(excluded)), &mut ctx);
+        assert_eq!(exclusion_of(&state), ExclusionState::Excluded);
+        let _ = state.update(check(1, Err(Failure::NotConnected)), &mut ctx);
+        assert_eq!(exclusion_of(&state), ExclusionState::Unavailable);
+    }
+
+    #[test]
+    fn excluding_saves_toasts_and_refreshes_the_types_page() {
+        let (_rt, mut ctx, mut state) = state_with(vec![throughput_record(1)]);
+        let _ = state.update(Message::Open(1), &mut ctx);
+        let _ = state.update(Message::ExcludeApp, &mut ctx);
+        assert_eq!(exclusion_of(&state), ExclusionState::Unknown);
+        let _ = state.update(
+            Message::ExclusionChecked {
+                id: 1,
+                result: Ok(EventSettings::default()),
+            },
+            &mut ctx,
+        );
+        let _ = state.update(Message::ExcludeApp, &mut ctx);
+        assert_eq!(exclusion_of(&state), ExclusionState::Saving);
+
+        state.types.load = types::Load::Ready;
+        let target = state.detail.as_ref().unwrap().target().unwrap();
+        let stored = EventSettings::default().with_exclusion(&target.kind, target.entry.clone());
+        let _ = state.update(
+            Message::Excluded {
+                target: target.clone(),
+                result: Ok(stored.clone()),
+            },
+            &mut ctx,
+        );
+        assert_eq!(exclusion_of(&state), ExclusionState::Excluded);
+        assert_eq!(ctx.toasts.options().count(), 1);
+        assert!(state.types.draft.exclusions(&target.kind).contains("app-1"));
+    }
+
+    #[test]
+    fn a_failed_exclusion_reverts_and_toasts() {
+        let (_rt, mut ctx, mut state) = state_with(vec![throughput_record(1)]);
+        let _ = state.update(Message::Open(1), &mut ctx);
+        state.detail.as_mut().unwrap().exclusion = ExclusionState::Saving;
+        let target = state.detail.as_ref().unwrap().target().unwrap();
+        let _ = state.update(
+            Message::Excluded {
+                target,
+                result: Err(Failure::Denied),
+            },
+            &mut ctx,
+        );
+        assert_eq!(exclusion_of(&state), ExclusionState::Available);
+        assert_eq!(ctx.toasts.options().count(), 1);
     }
 
     #[test]

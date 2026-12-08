@@ -25,6 +25,7 @@ const HIDDEN_KEYS: [&str; 4] = [
 /// The label for a field key; unknown keys are humanised.
 pub fn label(key: &str) -> String {
     let known = match key {
+        field::APP_NAME => "Application",
         field::EXE_PATH => "Executable",
         field::PID => "Process ID",
         field::PARENT => "Parent process",

@@ -20,6 +20,7 @@ use uplink_app::kit::context_menu::{ContextMenu, MenuItem, MenuKey, MenuMessage}
 use uplink_app::kit::coordinate_field::{self, CoordinateInput};
 use uplink_app::kit::disclosure::Disclosure;
 use uplink_app::kit::empty_state::EmptyState;
+use uplink_app::kit::exclusion_list::{ExclusionItem, ExclusionList};
 use uplink_app::kit::focus_button::focus_button;
 use uplink_app::kit::form;
 use uplink_app::kit::gauge::GaugeState;
@@ -391,6 +392,21 @@ impl Gallery {
         let title_section = Section::new("Section title", fixed_badges)
             .header(text("header slot").size(12).color(p.text_muted))
             .view(p);
+        let exclusion_list = column![
+            ExclusionList::new(
+                vec![
+                    ExclusionItem::new("curl.exe", r"C:\tools\curl.exe"),
+                    ExclusionItem::new("Backup agent", ""),
+                ],
+                |_| Message::FocusPressed("Remove exclusion"),
+            )
+            .view(p),
+            ExclusionList::new(Vec::new(), |_| Message::FocusPressed("Remove exclusion"))
+                .empty_text("No apps are excluded")
+                .editable(false)
+                .view(p),
+        ]
+        .spacing(10);
         let glyphs = row![
             StatusGlyph::new(Tone::Success).label("Healthy").view(p),
             StatusGlyph::new(Tone::Warning).label("Degraded").view(p),
@@ -648,6 +664,7 @@ impl Gallery {
             section(p, intensity, "Context menu", context_menu.into()),
             section(p, intensity, "Badge", badges.into()),
             section(p, intensity, "Section and fixed badge", title_section),
+            section(p, intensity, "Exclusion list", exclusion_list.into()),
             section(
                 p,
                 intensity,

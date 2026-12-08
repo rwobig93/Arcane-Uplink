@@ -7,7 +7,9 @@ mod view;
 use std::time::Duration;
 
 use iced::{Element, Task};
-use uplink_proto::events::{Criticality, EventKind, EventSettings, ThroughputDirection, WatchList};
+use uplink_proto::events::{
+    AppExclusion, Criticality, EventKind, EventSettings, ThroughputDirection, WatchList,
+};
 
 use self::model::SavePlan;
 pub use self::model::{curated_paths, effective_rows, Draft, Row, TypeGroup, DIRECTIONS};
@@ -159,6 +161,37 @@ impl TypesState {
         }
         self.load = Load::Loading;
         Task::perform(client.clone().settings(), Message::Loaded)
+    }
+
+    /// An exclusion was stored from outside this page. A clean draft is replaced by
+    /// `stored`; a pending edit keeps its changes, gains the exclusion and is saved again.
+    pub fn on_external_exclusion(
+        &mut self,
+        stored: EventSettings,
+        kind: &EventKind,
+        entry: AppExclusion,
+    ) -> Task<Message> {
+        match self.load {
+            Load::Ready => {}
+            // A load already in flight may predate the change, so it is dropped.
+            _ => {
+                self.load = Load::Idle;
+                return Task::none();
+            }
+        }
+        if matches!(self.save, Save::Idle | Save::Saved) {
+            self.draft = Draft::new(stored.clone());
+            self.stored = stored;
+            for direction in DIRECTIONS {
+                if self.thresholds[direction_slot(direction)].error.is_none() {
+                    self.sync_direction_input(direction);
+                }
+            }
+            return Task::none();
+        }
+        self.stored = stored;
+        self.draft.add_exclusion(kind, entry);
+        self.changed()
     }
 
     pub fn update(
@@ -565,6 +598,50 @@ mod tests {
         let _ = state.apply_edit(Message::RemoveExclusion(EventKind::NetworkThroughput, 0));
         assert_eq!(state.draft.settings(), &stored);
         assert_eq!(state.revision, 0);
+    }
+
+    fn external_stored(kind: &EventKind, stored: &EventSettings) -> (EventSettings, AppExclusion) {
+        let entry = AppExclusion::new("app-3", "three.exe", None);
+        (stored.with_exclusion(kind, entry.clone()), entry)
+    }
+
+    #[test]
+    fn an_external_exclusion_replaces_a_clean_draft() {
+        let kind = EventKind::NetworkThroughput;
+        let (mut state, stored) = loaded_with_exclusions();
+        let (next, entry) = external_stored(&kind, &stored);
+        let _ = state.on_external_exclusion(next.clone(), &kind, entry);
+        assert_eq!(state.draft.settings(), &next);
+        assert_eq!(state.stored, next);
+        assert_eq!(state.revision, 0);
+    }
+
+    #[test]
+    fn an_external_exclusion_keeps_a_pending_edit_and_saves_both() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::NetworkThroughput;
+        let (mut state, stored) = loaded_with_exclusions();
+        let _ = state.apply_edit(Message::Toggle(EventKind::InstallAdded, false));
+        let (next, entry) = external_stored(&kind, &stored);
+        let _ = state.on_external_exclusion(next.clone(), &kind, entry);
+        assert_eq!(state.save, Save::Pending);
+        assert_eq!(state.revision, 2);
+        let settings = state.draft.plan(&next).unwrap().settings.expect("a save");
+        assert!(settings.is_excluded(&kind, "app-3"));
+        assert!(!settings.effective(&EventKind::InstallAdded).enabled);
+    }
+
+    #[test]
+    fn an_external_exclusion_drops_a_load_in_flight() {
+        let kind = EventKind::NetworkThroughput;
+        let mut state = TypesState::new();
+        state.load = Load::Loading;
+        let (next, entry) = external_stored(&kind, &EventSettings::default());
+        let _ = state.on_external_exclusion(next.clone(), &kind, entry);
+        assert_eq!(state.load, Load::Idle);
+        state.on_loaded(Ok(EventSettings::default()));
+        assert_eq!(state.load, Load::Idle);
     }
 
     fn settings_reply(result: Result<EventSettings, Failure>) -> SaveOutcome {

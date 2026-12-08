@@ -490,6 +490,8 @@ pub mod field {
     pub const VERSION: &str = "version";
     pub const CURRENT_VERSION: &str = "current_version";
     pub const NOTES: &str = "notes";
+    /// Display name of the app a network event is about.
+    pub const APP_NAME: &str = "app_name";
     /// Prefix of alert context entries (`detail.<key>`).
     pub const DETAIL_PREFIX: &str = "detail.";
 }

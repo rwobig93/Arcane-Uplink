@@ -1,10 +1,10 @@
 //! Pure model of the event type settings: grouped rows and the editable draft.
 
 use uplink_proto::events::{
-    Criticality, DirectionWatch, EventKind, EventSettings, EventSettingsError, ExclusionList,
-    KindSetting, NetworkFirstSeenOptions, PathProblem, PathStyle, ThroughputDirection,
-    ThroughputWatch, WatchGuard, WatchList, MAX_EXCLUSIONS, MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS,
-    MIN_THROUGHPUT_MBPS,
+    AppExclusion, Criticality, DirectionWatch, EventKind, EventSettings, EventSettingsError,
+    ExclusionList, KindSetting, NetworkFirstSeenOptions, PathProblem, PathStyle,
+    ThroughputDirection, ThroughputWatch, WatchGuard, WatchList, MAX_EXCLUSIONS,
+    MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
 };
 
 use crate::copy::event_kind_label;
@@ -305,6 +305,11 @@ impl Draft {
     /// The apps excluded from `kind`.
     pub fn exclusions(&self, kind: &EventKind) -> &ExclusionList {
         self.settings.exclusions_for(kind)
+    }
+
+    /// Excludes `entry` from `kind`; unchanged when it is already excluded.
+    pub fn add_exclusion(&mut self, kind: &EventKind, entry: AppExclusion) {
+        self.settings = self.settings.with_exclusion(kind, entry);
     }
 
     /// Removes the excluded app at `index` of `kind`'s list; an index past
