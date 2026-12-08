@@ -49,5 +49,6 @@ pub fn reliability(ts_unix_ms: i64) -> ReliabilityEvent {
         source_record_id: 1,
         provider: "Application Error".into(),
         message: None,
+        details: BTreeMap::new(),
     }
 }

@@ -13,6 +13,8 @@
 //! [`ReliabilityLog::parse`] is pure; [`ReliabilityLog::read_after`] and
 //! [`ReliabilityLog::status`] touch the live log.
 
+use std::collections::BTreeMap;
+
 use uplink_core::identity::AppIdentity;
 use uplink_proto::installs::{
     PackageSourceKind, ReliabilityEvent, ReliabilityKind, SourceAvailability, SourceStatus,
@@ -111,6 +113,7 @@ impl ReliabilityLog {
             source_record_id: extract_record_id(xml)?,
             provider,
             message,
+            details: BTreeMap::new(),
         })
     }
 
@@ -170,6 +173,7 @@ mod tests {
                 source_record_id: 309_721,
                 provider: "Application Error".into(),
                 message: Some("exception 0xc0000602 in unknown".into()),
+                details: BTreeMap::new(),
             })
         );
     }

@@ -300,8 +300,8 @@ pub struct InstallsCapabilities {
     pub sources: Vec<SourceStatus>,
     /// Windows: other users' hives via `HKU` (agent only).
     pub other_users_visible: bool,
-    /// Windows Application log crash/hang/installer-failure events are
-    /// readable; always `false` on Linux.
+    /// At least one reliability source (Windows event logs, Linux journal or
+    /// crash dumps) is readable; each source is also listed in `sources`.
     #[serde(default)]
     pub reliability_available: bool,
 }
@@ -311,9 +311,22 @@ pub enum ReliabilityKind {
     Crash,
     Hang,
     InstallFailure,
+    /// Bugcheck, kernel oops or kernel panic.
+    SystemCrash,
+    UnexpectedShutdown,
+    /// A service or unit failed or crashed.
+    ServiceFailure,
+    /// Windows Update failure.
+    UpdateFailure,
+    OutOfMemory,
+    /// Hardware error, corrected or fatal (WHEA, Windows).
+    HardwareError,
+    /// Disk or file system error (Windows).
+    DiskError,
 }
 
-/// One application reliability record (Windows Application log).
+/// One reliability record from a per-OS source (Windows event logs, Linux
+/// journal and crash dumps).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReliabilityEvent {
     pub kind: ReliabilityKind,
@@ -324,11 +337,18 @@ pub struct ReliabilityEvent {
     pub exe_path: Option<String>,
     pub app_version: Option<String>,
     pub ts_unix_ms: UnixMs,
-    /// Event log `EventRecordID`.
+    /// Event log `EventRecordID` or an equivalent per-source handle.
     pub source_record_id: u64,
     /// Event log provider (e.g. `Application Error`).
     pub provider: String,
     pub message: Option<String>,
+    /// Ordered troubleshooting facts (`Exception code`, `Faulting module`,
+    /// `Bugcheck code`, `Signal`, `Unit`, `Exit status`, `Core file`,
+    /// `Report path`, `Boot id`). Collectors also write `Severity`
+    /// (`Corrected`, `Fatal`, `Warning`, `Error`) and, when identical events
+    /// were coalesced, `Occurrences`, `First seen` and `Last seen`.
+    #[serde(default)]
+    pub details: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,6 +460,7 @@ mod tests {
             source_record_id: 309_311,
             provider: "Application Hang".into(),
             message: None,
+            details: BTreeMap::from([("Severity".to_string(), "Error".to_string())]),
         };
         for command in [
             Command::Read(ReadCommand::Inventory { source: None }),
@@ -518,6 +539,57 @@ mod tests {
         assert_eq!(record.last_updated_unix_ms, None);
         assert_eq!(record.installed_at_unix_ms, Some(1_700_000_000_000));
         assert_eq!(record.name, "Test App");
+    }
+
+    /// The pre-change [`ReliabilityEvent`], which had no `details`.
+    #[derive(Serialize)]
+    struct LegacyReliabilityEvent {
+        kind: ReliabilityKind,
+        app_name: String,
+        app_identity_id: Option<String>,
+        exe_path: Option<String>,
+        app_version: Option<String>,
+        ts_unix_ms: UnixMs,
+        source_record_id: u64,
+        provider: String,
+        message: Option<String>,
+    }
+
+    #[test]
+    fn reliability_events_without_details_decode_with_an_empty_map() {
+        let legacy = LegacyReliabilityEvent {
+            kind: ReliabilityKind::Crash,
+            app_name: "app.exe".into(),
+            app_identity_id: None,
+            exe_path: None,
+            app_version: None,
+            ts_unix_ms: 7,
+            source_record_id: 42,
+            provider: "Application Error".into(),
+            message: Some("boom".into()),
+        };
+        let encoded = crate::codec::FrameCodec::encode(&legacy).expect("legacy event encodes");
+        let event: ReliabilityEvent =
+            crate::codec::FrameCodec::decode(&encoded).expect("legacy event decodes");
+
+        assert!(event.details.is_empty());
+        assert_eq!(event.source_record_id, 42);
+        assert_eq!(event.message.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn new_reliability_kinds_round_trip() {
+        for kind in [
+            ReliabilityKind::SystemCrash,
+            ReliabilityKind::UnexpectedShutdown,
+            ReliabilityKind::ServiceFailure,
+            ReliabilityKind::UpdateFailure,
+            ReliabilityKind::OutOfMemory,
+            ReliabilityKind::HardwareError,
+            ReliabilityKind::DiskError,
+        ] {
+            assert_round_trip(&kind);
+        }
     }
 
     #[test]

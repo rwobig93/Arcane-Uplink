@@ -5,6 +5,13 @@ pub fn reliability_kind_label(kind: ReliabilityKind) -> &'static str {
         ReliabilityKind::Crash => "Crash",
         ReliabilityKind::Hang => "Hang",
         ReliabilityKind::InstallFailure => "Install failure",
+        ReliabilityKind::SystemCrash => "System crash",
+        ReliabilityKind::UnexpectedShutdown => "Unexpected shutdown",
+        ReliabilityKind::ServiceFailure => "Service failure",
+        ReliabilityKind::UpdateFailure => "Update failure",
+        ReliabilityKind::OutOfMemory => "Out of memory",
+        ReliabilityKind::HardwareError => "Hardware error",
+        ReliabilityKind::DiskError => "Disk error",
     }
 }
 
@@ -14,10 +21,17 @@ mod tests {
 
     use super::*;
 
-    const ALL: [ReliabilityKind; 3] = [
+    const ALL: [ReliabilityKind; 10] = [
         ReliabilityKind::Crash,
         ReliabilityKind::Hang,
         ReliabilityKind::InstallFailure,
+        ReliabilityKind::SystemCrash,
+        ReliabilityKind::UnexpectedShutdown,
+        ReliabilityKind::ServiceFailure,
+        ReliabilityKind::UpdateFailure,
+        ReliabilityKind::OutOfMemory,
+        ReliabilityKind::HardwareError,
+        ReliabilityKind::DiskError,
     ];
 
     #[test]
@@ -30,6 +44,6 @@ mod tests {
     #[test]
     fn labels_are_distinct() {
         let labels: HashSet<_> = ALL.into_iter().map(reliability_kind_label).collect();
-        assert_eq!(labels.len(), 3);
+        assert_eq!(labels.len(), ALL.len());
     }
 }

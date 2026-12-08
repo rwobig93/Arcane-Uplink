@@ -168,6 +168,13 @@ impl StoreLabel for ReliabilityKind {
         ReliabilityKind::Crash,
         ReliabilityKind::Hang,
         ReliabilityKind::InstallFailure,
+        ReliabilityKind::SystemCrash,
+        ReliabilityKind::UnexpectedShutdown,
+        ReliabilityKind::ServiceFailure,
+        ReliabilityKind::UpdateFailure,
+        ReliabilityKind::OutOfMemory,
+        ReliabilityKind::HardwareError,
+        ReliabilityKind::DiskError,
     ];
 
     fn store_label(&self) -> &str {
@@ -175,6 +182,13 @@ impl StoreLabel for ReliabilityKind {
             ReliabilityKind::Crash => "crash",
             ReliabilityKind::Hang => "hang",
             ReliabilityKind::InstallFailure => "install_failure",
+            ReliabilityKind::SystemCrash => "system_crash",
+            ReliabilityKind::UnexpectedShutdown => "unexpected_shutdown",
+            ReliabilityKind::ServiceFailure => "service_failure",
+            ReliabilityKind::UpdateFailure => "update_failure",
+            ReliabilityKind::OutOfMemory => "out_of_memory",
+            ReliabilityKind::HardwareError => "hardware_error",
+            ReliabilityKind::DiskError => "disk_error",
         }
     }
 }

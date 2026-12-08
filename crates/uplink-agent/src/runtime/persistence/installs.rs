@@ -104,6 +104,7 @@ impl InstallRows {
             exe_path: event.exe_path,
             app_version: event.app_version,
             message: event.message,
+            details: event.details,
         })
     }
 
@@ -120,6 +121,7 @@ impl InstallRows {
             app_version: row.app_version,
             ts_unix_ms: row.ts_unix_ms,
             message: row.message,
+            details: row.details,
         })
     }
 
@@ -409,9 +411,10 @@ mod tests {
             source_record_id: 309_311,
             provider: "Application Hang".into(),
             message: Some("Top level window is idle".into()),
+            details: BTreeMap::from([("Severity".to_string(), "Error".to_string())]),
         };
         let failure = ReliabilityEvent {
-            kind: ReliabilityKind::InstallFailure,
+            kind: ReliabilityKind::HardwareError,
             app_name: "Tool".into(),
             app_identity_id: None,
             exe_path: None,
@@ -420,6 +423,7 @@ mod tests {
             source_record_id: 12,
             provider: "MsiInstaller".into(),
             message: None,
+            details: BTreeMap::new(),
         };
         store
             .record_reliability(vec![failure.clone(), hang.clone()])

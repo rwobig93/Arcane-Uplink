@@ -66,6 +66,8 @@ pub struct ReliabilityEventRow {
     pub exe_path: Option<String>,
     pub app_version: Option<String>,
     pub message: Option<String>,
+    /// Troubleshooting facts; stored inside `details_json`.
+    pub details: BTreeMap<String, String>,
 }
 
 /// `ReliabilityEventRow` fields stored in `details_json`.
@@ -74,6 +76,8 @@ struct ReliabilityDetails {
     exe_path: Option<String>,
     app_version: Option<String>,
     message: Option<String>,
+    #[serde(default)]
+    details: BTreeMap<String, String>,
 }
 
 /// What changed in an [`InstallEventRow`].
@@ -409,6 +413,7 @@ impl InstallsRepo {
                     exe_path: event.exe_path.clone(),
                     app_version: event.app_version.clone(),
                     message: event.message.clone(),
+                    details: event.details.clone(),
                 })?;
                 Ok((details, event))
             })
@@ -468,6 +473,7 @@ impl InstallsRepo {
                         exe_path: details.exe_path,
                         app_version: details.app_version,
                         message: details.message,
+                        details: details.details,
                     })
                 },
             )?
@@ -663,10 +669,14 @@ mod tests {
             exe_path: Some(r"C:\app.exe".into()),
             app_version: Some("1.0".into()),
             message: Some("c0000005".into()),
+            details: BTreeMap::from([
+                ("Exception code".to_string(), "c0000005".to_string()),
+                ("Severity".to_string(), "Error".to_string()),
+            ]),
         };
         let failure = ReliabilityEventRow {
             ts_unix_ms: 2_000,
-            kind: "install_failure".into(),
+            kind: "disk_error".into(),
             provider: "MsiInstaller".into(),
             source_record_id: 309_721,
             app_name: "Tool".into(),
@@ -674,6 +684,7 @@ mod tests {
             exe_path: None,
             app_version: None,
             message: None,
+            details: BTreeMap::new(),
         };
         repo.record_reliability(vec![crash.clone(), failure.clone()])
             .await
@@ -690,6 +701,30 @@ mod tests {
         );
         let window = RowQuery::new(TimeRange::from_unix_ms(0, 2_000), 10);
         assert_eq!(repo.query_reliability(window).expect("window"), vec![crash]);
+    }
+
+    #[tokio::test]
+    async fn reliability_rows_saved_without_details_read_back_with_an_empty_map() {
+        let store = open_test_store().await;
+        store
+            .writer()
+            .submit(|tx| {
+                tx.execute(
+                    "INSERT INTO reliability_events (ts_unix_ms, kind, provider, source_record_id, app_name, app_identity_id, details_json)
+                     VALUES (5, 'crash', 'Application Error', 1, 'old.exe', NULL, ?1)",
+                    [r#"{"exe_path":null,"app_version":null,"message":"m"}"#],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("legacy row");
+        let rows = store
+            .installs()
+            .query_reliability(all_range())
+            .expect("query");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].details.is_empty());
+        assert_eq!(rows[0].message.as_deref(), Some("m"));
     }
 
     #[tokio::test]
