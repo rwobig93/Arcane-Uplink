@@ -1038,8 +1038,15 @@ fn health_surfaces_events_lost_and_degraded_mode() {
         selector.health(&full_caps(0), None),
         CollectorHealth::Healthy
     );
-    match selector.health(&full_caps(3), None) {
-        CollectorHealth::Degraded { reason } => assert!(reason.contains("ETW events lost: 3")),
+    // Lifetime losses are info only; health follows the recent-window note.
+    assert_eq!(
+        selector.health(&full_caps(3), None),
+        CollectorHealth::Healthy
+    );
+    match selector.health(&full_caps(3), Some("ETW events lost in the last 10 min: 3")) {
+        CollectorHealth::Degraded { reason } => {
+            assert!(reason.contains("ETW events lost in the last 10 min: 3"))
+        }
         other => panic!("{other:?}"),
     }
     let table = TableFlowSource::new("connections only: x", Duration::from_secs(1));
