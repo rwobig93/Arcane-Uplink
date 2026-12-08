@@ -26,12 +26,15 @@ use self::inventory::InventoryState;
 use self::reliability::{unavailable_description, ReliabilityState};
 use self::timeline::TimelineState;
 use crate::format::ExportFormat;
+use crate::kit::command_block::Copied;
 use crate::kit::export::{save_export, ExportOutcome};
 use crate::kit::modal;
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::table::{Outcome, TableKey, TableMessage};
 use crate::kit::tabs::{TabItem, TabsState};
+use crate::kit::toast::ToastOptions;
 use crate::motion::{frames, Animate};
+use crate::platform::reveal::{Reveal, RevealError};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 use uplink_core::time::now_unix_ms;
@@ -99,6 +102,8 @@ pub struct State {
     reliability_generation: u64,
     subscription: Option<u64>,
     detail: Option<Detail>,
+    /// Whether the open record's executable folder exists.
+    detail_path_available: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +153,14 @@ pub enum Message {
     OpenReliability(usize),
     CloseDetail,
     Escape,
+    CopyDetails,
+    CopyCommand,
+    OpenExeFolder,
+    ExeFolderOpened(Result<(), RevealError>),
+    ExePathChecked {
+        path: String,
+        available: bool,
+    },
 }
 
 impl State {
@@ -173,6 +186,7 @@ impl State {
             reliability_generation: 0,
             subscription: None,
             detail: None,
+            detail_path_available: false,
         }
     }
 
@@ -245,8 +259,8 @@ impl State {
             }
             Message::ReliabilityTable(message) => {
                 let outcome = self.reliability.update_table(message);
-                self.open_activated(outcome);
-                self.reliability.scroll_task()
+                let open = self.open_activated(outcome);
+                Task::batch([open, self.reliability.scroll_task()])
             }
             Message::ReliabilitySearch(search) => {
                 self.reliability.set_search(search);
@@ -269,8 +283,8 @@ impl State {
                 INVENTORY_TAB => self.inventory.navigate(key),
                 RELIABILITY_TAB => {
                     let outcome = self.reliability.navigate(key);
-                    self.open_activated(outcome);
-                    self.reliability.scroll_task()
+                    let open = self.open_activated(outcome);
+                    Task::batch([open, self.reliability.scroll_task()])
                 }
                 _ => Task::none(),
             },
@@ -338,18 +352,57 @@ impl State {
             }
             Message::OpenEvent(index) => {
                 if let Some(event) = self.timeline.event_at(index) {
-                    self.detail = Some(Detail::Install(event.clone()));
+                    self.open_detail(Detail::Install(event.clone()))
+                } else {
+                    Task::none()
                 }
-                Task::none()
             }
             Message::OpenReliability(index) => {
                 if let Some(event) = self.timeline.reliability_at(index) {
-                    self.detail = Some(Detail::Reliability(event.clone()));
+                    self.open_detail(Detail::Reliability(event.clone()))
+                } else {
+                    Task::none()
                 }
-                Task::none()
             }
             Message::CloseDetail | Message::Escape => {
                 self.detail = None;
+                self.detail_path_available = false;
+                Task::none()
+            }
+            Message::CopyDetails => match &self.detail {
+                Some(detail) => self.copy(detail.copy_text(), ctx),
+                None => Task::none(),
+            },
+            Message::CopyCommand => match &self.detail {
+                Some(Detail::Reliability(event)) => {
+                    match detail::reliability_sections(event).command {
+                        Some(command) => self.copy(command, ctx),
+                        None => Task::none(),
+                    }
+                }
+                _ => Task::none(),
+            },
+            Message::ExePathChecked { path, available } => {
+                if self.detail.as_ref().and_then(Detail::exe_path) == Some(path.as_str()) {
+                    self.detail_path_available = available;
+                }
+                Task::none()
+            }
+            Message::OpenExeFolder => match self.detail.as_ref().and_then(Detail::exe_path) {
+                Some(path) => Task::perform(
+                    Reveal::show_in_folder_async(path.to_owned()),
+                    Message::ExeFolderOpened,
+                ),
+                None => Task::none(),
+            },
+            Message::ExeFolderOpened(result) => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "could not open the executable directory");
+                    ctx.toast(
+                        ToastOptions::error("Check that the folder still exists and try again.")
+                            .title("Could not open the folder"),
+                    );
+                }
                 Task::none()
             }
         }
@@ -462,12 +515,34 @@ impl State {
         unavailable_description(self.capabilities.as_ref())
     }
 
-    fn open_activated(&mut self, outcome: Outcome) {
+    fn open_activated(&mut self, outcome: Outcome) -> Task<Message> {
         if let Outcome::Activated(row) = outcome {
             if let Some(event) = self.reliability.event_at_row(row) {
-                self.detail = Some(Detail::Reliability(event.clone()));
+                return self.open_detail(Detail::Reliability(event.clone()));
             }
         }
+        Task::none()
+    }
+
+    /// Opens the dialog and checks whether the record's executable folder exists.
+    fn open_detail(&mut self, detail: Detail) -> Task<Message> {
+        self.detail_path_available = false;
+        let check = detail.exe_path().map(str::to_owned).map(|path| {
+            Task::perform(Reveal::is_available_async(path.clone()), move |available| {
+                Message::ExePathChecked {
+                    path: path.clone(),
+                    available,
+                }
+            })
+        });
+        self.detail = Some(detail);
+        check.unwrap_or_else(Task::none)
+    }
+
+    fn copy(&self, text: String, ctx: &mut AppCtx) -> Task<Message> {
+        let copied = Copied(text);
+        ctx.toast(copied.toast());
+        copied.write()
     }
 
     fn reload_reliability_if_selected(&mut self) -> Task<Message> {
@@ -699,10 +774,10 @@ mod tests {
         let (_rt, mut ctx, mut state) = state_with_records();
         ready(&mut state, true);
         state.reliability.set_events(vec![reliability(5)]);
-        state.open_activated(Outcome::Activated(0));
+        let _ = state.open_activated(Outcome::Activated(0));
         assert!(matches!(state.detail, Some(Detail::Reliability(_))));
         let _ = state.update(Message::Escape, &mut ctx);
-        state.open_activated(Outcome::Activated(4));
+        let _ = state.open_activated(Outcome::Activated(4));
         assert!(state.detail.is_none());
     }
 

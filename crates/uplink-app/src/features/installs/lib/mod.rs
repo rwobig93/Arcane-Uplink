@@ -8,6 +8,7 @@ pub mod inventory_filter;
 pub mod precision;
 pub mod reliability_export;
 pub mod reliability_labels;
+pub mod reliability_lookup;
 pub mod size;
 pub mod source_labels;
 pub mod timeline;

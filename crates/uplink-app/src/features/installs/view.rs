@@ -63,7 +63,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .height(Length::Fill)
         .into();
     match &state.detail {
-        Some(open) => detail::view(page, open, p),
+        Some(open) => detail::view(page, open, state.detail_path_available, p),
         None => page,
     }
 }
