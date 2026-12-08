@@ -11,9 +11,13 @@
 	     `cargo xtask version write`) or `cargo xtask version current`
 	     (manual MR build).
 	  3. `cargo build --release` of uplink-app (uplink-ui.exe) and
-	     uplink-agent, then `cargo packager --formats nsis` with the
+	     uplink-agent, stage the PawnIO payload (official installer and the
+	     two signed modules, each pinned by SHA-256, plus the notices in
+	     packaging/windows/pawnio) into target\pawnio-stage, then
+	     `cargo packager --formats nsis` with the
 	     [package.metadata.packager] config of crates/uplink-app/Cargo.toml
-	     (custom template packaging/windows/installer.nsi).
+	     (custom template packaging/windows/installer.nsi, which reads the
+	     payload through UPLINK_PAWNIO_DIR and fails without it).
 	  4. Exactly one target/release/packager/*-setup.exe carrying the version
 	     -> dist/arcane-uplink_<V>_windows_x86_64-setup.exe.
 	  5. `cargo xtask checksums dist` (before release:sign adds the .sig).
@@ -104,11 +108,13 @@ class WindowsBuild {
 	[string]$Dist
 	[string]$Version
 	[NsisToolset]$Nsis
+	[PawnIoPayload]$PawnIo
 
 	WindowsBuild([string]$RepoRoot, [string]$Dist) {
 		$this.RepoRoot = $RepoRoot
 		$this.Dist = $Dist
 		$this.Nsis = [NsisToolset]::new([NsisToolset]::DefaultRoot(), (Join-Path $RepoRoot "target\nsis-download"), [NsisToolset]::DefaultManifest((Join-Path $RepoRoot "scripts\ci")))
+		$this.PawnIo = [PawnIoPayload]::new($RepoRoot)
 	}
 
 	[string] InstallerName() {
@@ -168,6 +174,7 @@ class WindowsBuild {
 		}
 		New-Item -ItemType Directory -Path $this.Dist -Force | Out-Null
 		Invoke-CiNative cargo build --release --locked -p uplink-app -p uplink-agent --features uplink-agent/https-checks
+		$this.PawnIo.Stage()
 		$this.Nsis.Ensure()
 		$this.EnsurePackager()
 		# cargo-packager globs **/packager.{toml,json} from the working
@@ -208,6 +215,82 @@ class WindowsBuild {
 		}
 		Get-ChildItem -Path $this.Dist -File | ForEach-Object { Write-CiLog "dist: $($_.Name) ($($_.Length) bytes)" -Level Debug }
 		Write-CiLog "Windows artifacts ready in $($this.Dist)" -Level Success
+	}
+}
+
+# Payload of the optional CPU temperature component: the unmodified official
+# PawnIO installer and the two signed modules the agent loads, each pinned by
+# SHA-256 (the installer digest matches the one GitHub and the winget manifest
+# publish for the release). The module digests must equal
+# CpuModule::sha256_hex in
+# crates/uplink-collectors/src/resources/windows/cpu_die_temp.rs, or the agent
+# refuses the shipped blobs. Stage() fills StageDir and points
+# UPLINK_PAWNIO_DIR at it for makensis; nothing here runs the installer.
+class PawnIoPayload {
+	static [string]$SetupUrl = "https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe"
+	static [string]$SetupSha256 = "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032"
+	static [string]$ModulesUrl = "https://github.com/namazso/PawnIO.Modules/releases/download/0.2.12/release_0_2_12.zip"
+	static [string]$ModulesSha256 = "09698897CE19B92F1043A2E322CFCF0B1FE823E0B576971B178A65244FB0AF9D"
+	static [hashtable]$Modules = @{
+		"IntelMSR.bin"    = "30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12"
+		"AMDFamily17.bin" = "DAE74615761B78BDF064DFB3E136252DDCC6FC727D88F14738D0E5800D427A91"
+	}
+	static [string[]]$Notices = @("NOTICE.txt", "GPL-2.0.txt", "LGPL-2.1.txt")
+
+	[string]$DownloadDir
+	[string]$StageDir
+	[string]$NoticeDir
+
+	PawnIoPayload([string]$RepoRoot) {
+		$this.DownloadDir = Join-Path $RepoRoot "target\pawnio-download"
+		$this.StageDir = Join-Path $RepoRoot "target\pawnio-stage"
+		$this.NoticeDir = Join-Path $RepoRoot "packaging\windows\pawnio"
+	}
+
+	[void] Stage() {
+		foreach ($path in @($this.DownloadDir, $this.StageDir)) {
+			if (Test-Path -LiteralPath $path) {
+				Remove-Item -LiteralPath $path -Recurse -Force
+			}
+			New-Item -ItemType Directory -Path $path -Force | Out-Null
+		}
+		$setup = [PawnIoPayload]::Fetch([PawnIoPayload]::SetupUrl, (Join-Path $this.DownloadDir "PawnIO_setup.exe"), [PawnIoPayload]::SetupSha256)
+		Copy-Item -LiteralPath $setup -Destination (Join-Path $this.StageDir "PawnIO_setup.exe") -Force
+
+		$zip = [PawnIoPayload]::Fetch([PawnIoPayload]::ModulesUrl, (Join-Path $this.DownloadDir "modules.zip"), [PawnIoPayload]::ModulesSha256)
+		$extracted = Join-Path $this.DownloadDir "modules"
+		Expand-Archive -LiteralPath $zip -DestinationPath $extracted -Force
+		foreach ($name in [PawnIoPayload]::Modules.Keys) {
+			$module = Join-Path $extracted $name
+			if (-not (Test-Path -LiteralPath $module -PathType Leaf)) {
+				throw "$name missing from $([PawnIoPayload]::ModulesUrl)"
+			}
+			[PawnIoPayload]::AssertSha256($module, [PawnIoPayload]::Modules[$name])
+			Copy-Item -LiteralPath $module -Destination (Join-Path $this.StageDir $name) -Force
+		}
+
+		foreach ($name in [PawnIoPayload]::Notices) {
+			Copy-Item -LiteralPath (Join-Path $this.NoticeDir $name) -Destination (Join-Path $this.StageDir $name) -Force
+		}
+		$env:UPLINK_PAWNIO_DIR = $this.StageDir
+		Write-CiLog "staged PawnIO payload in $($this.StageDir)"
+	}
+
+	static [string] Fetch([string]$Url, [string]$Path, [string]$Sha256) {
+		Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing
+		[PawnIoPayload]::AssertSha256($Path, $Sha256)
+		return $Path
+	}
+
+	# An empty pin fails loudly rather than shipping an unverified file.
+	static [void] AssertSha256([string]$Path, [string]$Sha256) {
+		if ([string]::IsNullOrWhiteSpace($Sha256)) {
+			throw "no SHA-256 pinned for $Path"
+		}
+		$actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+		if ($actual -ne $Sha256) {
+			throw "SHA-256 mismatch for $Path - expected $Sha256, got $actual"
+		}
 	}
 }
 

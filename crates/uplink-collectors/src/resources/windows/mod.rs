@@ -7,10 +7,13 @@
 //! `nvml.dll` is present. CPU temperatures come from `thermal_zone`.
 //! Drive temperatures come from `drive_temp` (storage IOCTL, SSD/NVMe only);
 //! battery pack temperatures come from `battery_temp` (battery IOCTL).
+//! The CPU package temperature comes from `cpu_die_temp` when PawnIO is
+//! installed (privileged agent only).
 //! `net_link` reads link speed and the primary (default route) interface
 //! through IP Helper on a slow cadence.
 
 mod battery_temp;
+mod cpu_die_temp;
 mod d3dkmt;
 mod drive_temp;
 mod dxgi;

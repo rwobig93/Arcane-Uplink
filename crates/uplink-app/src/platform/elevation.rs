@@ -1,6 +1,7 @@
-//! Process elevation query and UAC relaunch.
+//! Process elevation query, UAC relaunch and elevated launches of other programs.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 /// Win32 `ERROR_CANCELLED`: the user dismissed the UAC prompt.
 const ERROR_CANCELLED: u32 = 1223;
@@ -36,7 +37,7 @@ impl ElevationError {
     }
 }
 
-/// The process started by [`Elevation::relaunch_elevated`].
+/// The process started by [`Elevation::run_elevated`] or [`Elevation::relaunch_elevated`].
 #[derive(Debug)]
 pub struct ElevatedChild {
     pid: Option<u32>,
@@ -71,6 +72,31 @@ impl ElevatedChild {
             return state == WAIT_TIMEOUT;
         }
         true
+    }
+
+    /// Blocks until the child exits and returns its exit code; `None` when it cannot be
+    /// observed. Call it from a worker thread, never the UI thread.
+    pub fn wait(self) -> Option<u32> {
+        #[cfg(windows)]
+        if let Some(process) = &self.process {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+            use windows::Win32::System::Threading::{
+                GetExitCodeProcess, WaitForSingleObject, INFINITE,
+            };
+
+            let handle = HANDLE(process.as_raw_handle());
+            // SAFETY: the handle is owned by `self` and open for the duration of both calls.
+            if unsafe { WaitForSingleObject(handle, INFINITE) } != WAIT_OBJECT_0 {
+                return None;
+            }
+            let mut code = 0u32;
+            // SAFETY: as above; `code` is a valid out pointer.
+            return unsafe { GetExitCodeProcess(handle, &mut code) }
+                .ok()
+                .map(|()| code);
+        }
+        None
     }
 }
 
@@ -122,7 +148,49 @@ impl AdminAccess {
     }
 }
 
-/// Elevation queries and the elevated relaunch entry point.
+/// A program to start elevated, with its arguments and window visibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElevatedLaunch {
+    program: PathBuf,
+    args: Vec<String>,
+    visible: bool,
+}
+
+impl ElevatedLaunch {
+    pub fn new(program: impl Into<PathBuf>, args: &[String]) -> Self {
+        Self {
+            program: program.into(),
+            args: args.to_vec(),
+            visible: true,
+        }
+    }
+
+    /// This executable with `args`, as [`Elevation::relaunch_elevated`] starts it.
+    pub fn relaunch(args: &[String]) -> std::io::Result<Self> {
+        Ok(Self::new(std::env::current_exe()?, args))
+    }
+
+    /// Starts the program without showing its window.
+    pub fn hidden(mut self) -> Self {
+        self.visible = false;
+        self
+    }
+
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// The quoted parameter string passed to the program.
+    pub fn parameters(&self) -> String {
+        Elevation::join_args(&self.args)
+    }
+
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
+}
+
+/// Elevation queries and the elevated launch entry points.
 pub struct Elevation;
 
 impl Elevation {
@@ -340,11 +408,19 @@ impl Elevation {
     /// Starts this executable elevated through UAC with `args`; does not exit. Blocks until the
     /// prompt has been answered, so call it from a worker thread, never the UI thread.
     pub fn relaunch_elevated(args: &[String]) -> Result<ElevatedChild, ElevationError> {
-        let _com = ComApartment::enter();
-        Self::shell_execute_runas(args)
+        let launch =
+            ElevatedLaunch::relaunch(args).map_err(|e| ElevationError::Failed(e.to_string()))?;
+        Self::run_elevated(&launch)
     }
 
-    fn shell_execute_runas(args: &[String]) -> Result<ElevatedChild, ElevationError> {
+    /// Starts `launch` elevated through UAC. Blocks until the prompt has been answered, so call
+    /// it from a worker thread, never the UI thread.
+    pub fn run_elevated(launch: &ElevatedLaunch) -> Result<ElevatedChild, ElevationError> {
+        let _com = ComApartment::enter();
+        Self::shell_execute_runas(launch)
+    }
+
+    fn shell_execute_runas(launch: &ElevatedLaunch) -> Result<ElevatedChild, ElevationError> {
         use std::os::windows::io::{FromRawHandle, OwnedHandle};
         use widestring::U16CString;
         use windows::core::PCWSTR;
@@ -352,14 +428,18 @@ impl Elevation {
         use windows::Win32::UI::Shell::{
             ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
         };
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
-        let exe = std::env::current_exe().map_err(|e| ElevationError::Failed(e.to_string()))?;
         let to_wide =
             |s: &str| U16CString::from_str(s).map_err(|e| ElevationError::Failed(e.to_string()));
         let verb = to_wide("runas")?;
-        let file = to_wide(&exe.to_string_lossy())?;
-        let params = to_wide(&Self::join_args(args))?;
+        let file = to_wide(&launch.program().to_string_lossy())?;
+        let params = to_wide(&launch.parameters())?;
+        let show = if launch.visible() {
+            SW_SHOWNORMAL
+        } else {
+            SW_HIDE
+        };
 
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -367,7 +447,7 @@ impl Elevation {
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(params.as_ptr()),
-            nShow: SW_SHOWNORMAL.0,
+            nShow: show.0,
             ..Default::default()
         };
         // SAFETY: `info` and the wide strings it points to outlive the call.
@@ -402,6 +482,13 @@ impl Elevation {
     pub fn relaunch_elevated(_args: &[String]) -> Result<ElevatedChild, ElevationError> {
         Err(ElevationError::Failed(
             "elevated relaunch is not supported on this platform".into(),
+        ))
+    }
+
+    /// Unsupported off Windows.
+    pub fn run_elevated(_launch: &ElevatedLaunch) -> Result<ElevatedChild, ElevationError> {
+        Err(ElevationError::Failed(
+            "elevated launch is not supported on this platform".into(),
         ))
     }
 }
@@ -446,6 +533,33 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_quotes_its_arguments_and_shows_by_default() {
+        let args = vec!["-install".to_owned(), r"C:\My Dir\".to_owned()];
+        let launch = ElevatedLaunch::new(r"C:\Program Files\App\setup.exe", &args);
+        assert_eq!(
+            launch.program(),
+            Path::new(r"C:\Program Files\App\setup.exe")
+        );
+        assert_eq!(launch.parameters(), r#"-install "C:\My Dir\\""#);
+        assert!(launch.visible());
+        assert!(!launch.hidden().visible());
+    }
+
+    #[test]
+    fn the_relaunch_wrapper_targets_this_executable() {
+        let args = vec!["--route".to_owned(), "my route".to_owned()];
+        let launch = ElevatedLaunch::relaunch(&args).expect("current exe");
+        assert_eq!(launch.program(), std::env::current_exe().unwrap());
+        assert_eq!(launch.parameters(), Elevation::join_args(&args));
+        assert!(launch.visible());
+    }
+
+    #[test]
+    fn an_untracked_child_has_no_exit_code() {
+        assert_eq!(ElevatedChild::untracked(Some(7)).wait(), None);
+    }
+
+    #[test]
     fn an_untracked_child_counts_as_running() {
         let child = ElevatedChild::untracked(Some(42));
         assert_eq!(child.pid(), Some(42));
@@ -469,6 +583,20 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!child.is_running());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn waiting_on_a_tracked_child_returns_its_exit_code() {
+        let spawned = std::process::Command::new("cmd")
+            .args(["/C", "exit 3010"])
+            .spawn()
+            .expect("spawn");
+        let child = ElevatedChild {
+            pid: Some(spawned.id()),
+            process: Some(spawned.into()),
+        };
+        assert_eq!(child.wait(), Some(3010));
     }
 
     #[test]

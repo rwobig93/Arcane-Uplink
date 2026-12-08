@@ -44,3 +44,26 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 
 ## Windows D3DKMT adapter perf data
 - `windows` 0.62.2 exposes `D3DKMTOpenAdapterFromLuid`, `D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERPERFDATA)` and `D3DKMT_ADAPTER_PERFDATA` under the `Wdk_Graphics_Direct3D` feature (not `Win32_*`); the handle is a plain `u32` closed with `D3DKMTCloseAdapter`. `Temperature` is deci-Celsius and 0 means the driver reports none. Whether the open succeeds from the LocalSystem service session is unverified; the source disables itself when every adapter is refused.
+
+## PawnIO (CPU package temperature, `crates/uplink-collectors/src/resources/windows/cpu_die_temp.rs`)
+
+- PawnIOLib was folded into the main repo (`namazso/PawnIOLib` README: "Moved to the main PawnIO repository"). Read `PawnIO/include/pawnio_um.h` and `PawnIOLib/PawnIOLib.cpp` there.
+- Device: `\Device\PawnIO` (NT path, opened by PawnIOLib with `NtOpenFile`, GENERIC_READ|GENERIC_WRITE). From Win32 use `\\?\GLOBALROOT\Device\PawnIO`. `\DosDevices\PawnIO` (`\\.\PawnIO`) is "DEPRECATED", absent in 2.1.0 and restored in 2.2.0 only for broken third-party libs - do not rely on it.
+- IOCTLs: `CTL_CODE(41394, fn, METHOD_BUFFERED, FILE_ANY_ACCESS)` with fn 0x821 LOAD_BINARY, 0x841 EXECUTE_FN, 0x861 VERSION (= 0xA1B22084 / 0xA1B22104 / 0xA1B22184). Identical in 2.1.0 and 2.2.0.
+- One module per handle: LOAD_BINARY on a handle that already has one fails `STATUS_ALREADY_INITIALIZED`; the module is destroyed on handle close.
+- EXECUTE_FN input = function name zero-padded to 32 bytes, then u64 cells; output = u64 cells. Names must be < 32 bytes. VERSION output must be exactly 4 bytes: `major<<16 | minor<<8 | patch`.
+- Module blob layout: `u32 sig_len` + signature + AMX. Release blobs have sig_len 512 (RSA-4096). Signature check is in `vm.cpp` against a compiled-in namazso 2023 key; `PAWNIO_UNRESTRICTED` builds ignore the result.
+- Module functions (PawnIO.Modules 0.2.12): `IntelMSR.bin` `ioctl_read_msr` (1 in, 1 out; allow-list includes 0x1A2 and 0x1B1), `AMDFamily17.bin` `ioctl_read_smn` (1 in, 1 out; writes the address to PCI 0:0:0 offset 0x60, reads 0x64). `main` rejects other vendors and AMD families outside 17h-1Ah, so the load fails there.
+- `msr_read` runs on whatever CPU the calling thread is on; fine for package-scope MSRs on single-socket desktops.
+- Detection: service key `HKLM\SYSTEM\CurrentControlSet\Services\PawnIO` (INF `AddService = PawnIO`, demand start, SoftwareDevice class). winget `ProductCode: PawnIO`, Apps entry DisplayName `PawnIO`, Publisher `namazso`.
+- Editions: the "Unrestricted" edition is test-signed and loads only with BCD test signing; there is no cheap user-mode edition query, so the agent refuses whenever `SystemCodeIntegrityInformation` shows TESTSIGN or DEBUGMODE (or CI off).
+- Installer: `PawnIO_setup.exe`, 2.2.0 SHA-256 `1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032` (GitHub asset digest, winget manifest and a local hash agree). Silent switch `-install -silent` and success codes 0/3010 come from the winget manifest and the Chocolatey package, not upstream docs. Same exe for x64 and arm64.
+- Modules zip 0.2.12 SHA-256 `09698897ce19b92f1043a2e322cfcf0b1fe823e0b576971b178a65244fb0af9d`; `IntelMSR.bin` `30a5a302...ce12`, `AMDFamily17.bin` `dae74615...7a91` (full digests in `cpu_die_temp.rs` and `scripts/ci/Build-Windows.ps1`, keep both in sync).
+- Intel decode: Linux coretemp now masks the readout with 0xFF (bits 23:16, recent CPUs) and honours the bit 31 valid flag for package status too.
+- AMD decode (Linux k10temp): `(reg >> 21) * 0.125`, minus 49 when bit 19 or both bits 17:16 are set; Tdie offsets only for Ryzen 1600X/1700X/1800X (20), 2700X (10), Threadripper 19xx/29xx (27).
+- Coordination: LibreHardwareMonitor and others wrap PCI index/data accesses in the named mutex `Global\Access_PCI` (created with a World full-control ACL). Creating global objects needs SeCreateGlobalPrivilege, so standard users cannot squat it.
+
+## NSIS (`packaging/windows/installer.nsi`)
+
+- `${GetOptions} $CMDLINE "/P"` is a prefix match (FileFunc `GetOptionsBody`): any new switch starting with an existing one (`/P`, `/R`, `/NS`, `/UPDATE`, `/S`) is misread. That is why the PawnIO switch is `/CPUTEMP=1`, not `/PAWNIO=1`.
+- `$%VAR%` expands an environment variable at compile time, and `!if ! /FileExists "..."` + `!error` makes makensis fail when a staged payload is missing (checked with makensis from `%LOCALAPPDATA%\.cargo-packager\NSIS`).

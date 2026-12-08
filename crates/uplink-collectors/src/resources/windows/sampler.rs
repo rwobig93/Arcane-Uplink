@@ -3,7 +3,9 @@
 //! GPU, which sysinfo cannot see at all.
 //! CPU temperatures come from [`super::thermal_zone::ThermalZoneSource`]
 //! (ACPI thermal zones via PDH, no driver) and drive temperatures from
-//! [`super::drive_temp::DriveTemperatureSource`]; `System::load_average` is a Unix concept and
+//! [`super::drive_temp::DriveTemperatureSource`]; the privileged agent adds the CPU package
+//! temperature through [`super::cpu_die_temp::CpuDieTemperature`] (PawnIO, when installed).
+//! `System::load_average` is a Unix concept and
 //! is always `None` on Windows (see [`ResourceCapabilities::load_average_available`]).
 
 use std::collections::HashMap;
@@ -13,6 +15,7 @@ use sysinfo::{
     CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind,
     ProcessesToUpdate, RefreshKind, System,
 };
+use uplink_core::collector::PrivilegeMode;
 use uplink_core::time::now_unix_ms;
 use uplink_proto::resources::{
     CpuStats, DiskStats, InterfaceStats, MemoryStats, ProcessSort, ProcessStats,
@@ -21,6 +24,7 @@ use uplink_proto::resources::{
 };
 
 use super::battery_temp::BatteryTemperatureSource;
+use super::cpu_die_temp::{CpuDieTemperature, PAWNIO_MISSING_SUFFIX};
 use super::drive_temp::DriveTemperatureSource;
 use super::gpu::{GpuSource, PdhGpuSource};
 use super::net_link::IpHelperLinkSource;
@@ -31,6 +35,7 @@ use super::pdh::{
 use super::smbios::SmbiosTable;
 use super::thermal_zone::{unavailable_reason, ThermalZoneSource};
 use crate::error::SourceError;
+use crate::resources::common::virt::VirtualMachine;
 use crate::resources::common::{CounterRates, LinkRefresher, ResourceSampler};
 use crate::service::{BuildError, PillarBuildContext};
 
@@ -49,6 +54,9 @@ pub struct WindowsResourceSampler {
     temps: Option<ThermalZoneSource>,
     drive_temps: Option<DriveTemperatureSource>,
     battery_temps: Option<BatteryTemperatureSource>,
+    /// CPU package sensor through PawnIO; only the privileged agent on
+    /// physical hardware builds it.
+    cpu_die: Option<CpuDieTemperature>,
     /// Link speed + primary interface, re-read on a slow cadence.
     links: LinkRefresher,
     /// `%SystemDrive%` as a [`logical_disk_instance`] key, resolved once.
@@ -59,7 +67,7 @@ pub struct WindowsResourceSampler {
 }
 
 impl WindowsResourceSampler {
-    pub fn new(_ctx: &PillarBuildContext) -> Result<Self, BuildError> {
+    pub fn new(ctx: &PillarBuildContext) -> Result<Self, BuildError> {
         let refresh = RefreshKind::nothing()
             .with_cpu(CpuRefreshKind::everything())
             .with_memory(MemoryRefreshKind::everything());
@@ -87,6 +95,21 @@ impl WindowsResourceSampler {
         let temps = ThermalZoneSource::open().ok();
         let drive_temps = DriveTemperatureSource::open().ok();
         let battery_temps = BatteryTemperatureSource::open().ok();
+        let smbios = SmbiosTable::read().ok();
+        let virtual_machine = smbios
+            .as_ref()
+            .and_then(SmbiosTable::system_identity)
+            .and_then(|identity| {
+                VirtualMachine::detect(
+                    identity.manufacturer.as_deref().unwrap_or_default(),
+                    identity.product.as_deref().unwrap_or_default(),
+                )
+            });
+        // PawnIO's device admits only SYSTEM and Administrators, and a VM
+        // never exposes the thermal MSRs, so nothing else ever probes it.
+        let cpu_die = (ctx.privilege_mode == PrivilegeMode::Privileged
+            && virtual_machine.is_none())
+        .then(|| CpuDieTemperature::new(virtual_machine));
         Ok(Self {
             system: System::new_with_specifics(refresh),
             disks: Disks::new(),
@@ -99,12 +122,11 @@ impl WindowsResourceSampler {
             temps,
             drive_temps,
             battery_temps,
+            cpu_die,
             links: LinkRefresher::new(Box::new(IpHelperLinkSource::new())),
             system_drive: system_drive(),
             physical_cores: System::physical_core_count().and_then(|n| u32::try_from(n).ok()),
-            memory_speed_mts: SmbiosTable::read()
-                .ok()
-                .and_then(|table| table.memory_speed_mts()),
+            memory_speed_mts: smbios.and_then(|table| table.memory_speed_mts()),
         })
     }
 
@@ -183,16 +205,24 @@ impl WindowsResourceSampler {
 
 /// Availability follows what this tick actually read from any source; the
 /// "no CPU temperature" reason stays until a CPU or board reading exists, so
-/// drive or battery readings alone never silence it.
+/// drive or battery readings alone never silence it. `pawnio_missing` marks
+/// the reason so the app can offer to install PawnIO.
 fn apply_temperature_readings(
     capabilities: &mut ResourceCapabilities,
     readings: &[TemperatureReading],
+    pawnio_missing: bool,
 ) {
     capabilities.temperatures_available |= !readings.is_empty();
     let has_cpu_or_board = readings
         .iter()
         .any(|r| matches!(r.kind, TemperatureKind::Cpu | TemperatureKind::Board));
-    capabilities.cpu_temps_requires = unavailable_reason(has_cpu_or_board);
+    capabilities.cpu_temps_requires = unavailable_reason(has_cpu_or_board).map(|reason| {
+        if pawnio_missing {
+            format!("{reason}{PAWNIO_MISSING_SUFFIX}")
+        } else {
+            reason
+        }
+    });
 }
 
 impl ResourceSampler for WindowsResourceSampler {
@@ -329,12 +359,17 @@ impl ResourceSampler for WindowsResourceSampler {
             None => (Vec::new(), HashMap::new()),
         };
 
-        // Empty when the firmware exposes no usable thermal zone; never an error.
-        let mut temperatures = self
-            .temps
+        // The CPU package reading leads so it is the first CPU-kind reading;
+        // every source yields nothing rather than an error when unavailable.
+        let mut temperatures: Vec<TemperatureReading> = self
+            .cpu_die
             .as_mut()
-            .map(ThermalZoneSource::sample)
-            .unwrap_or_default();
+            .and_then(|die| die.sample(Instant::now()))
+            .into_iter()
+            .collect();
+        if let Some(zones) = self.temps.as_mut() {
+            temperatures.extend(zones.sample());
+        }
         if let Some(drives) = self.drive_temps.as_mut() {
             temperatures.extend(drives.sample());
         }
@@ -342,7 +377,11 @@ impl ResourceSampler for WindowsResourceSampler {
             temperatures.extend(batteries.sample());
         }
         let mut capabilities = self.capabilities();
-        apply_temperature_readings(&mut capabilities, &temperatures);
+        let pawnio_missing = self
+            .cpu_die
+            .as_ref()
+            .is_some_and(CpuDieTemperature::awaiting_install);
+        apply_temperature_readings(&mut capabilities, &temperatures, pawnio_missing);
 
         let processes = if gather_processes {
             let top_n = settings.top_n_processes.max(1) as usize;
@@ -505,6 +544,7 @@ mod tests {
             temps: None,
             drive_temps: None,
             battery_temps: None,
+            cpu_die: None,
             links: LinkRefresher::new(Box::new(FakeLinkSource(LinkTable::default()))),
             system_drive: system_drive(),
             physical_cores: None,
@@ -1091,7 +1131,7 @@ mod tests {
     #[test]
     fn storage_readings_alone_keep_the_cpu_reason_but_mark_temperatures_available() {
         let mut caps = sampler().capabilities();
-        apply_temperature_readings(&mut caps, &[reading(TemperatureKind::Storage)]);
+        apply_temperature_readings(&mut caps, &[reading(TemperatureKind::Storage)], false);
 
         assert!(caps.temperatures_available);
         assert!(caps.cpu_temps_requires.is_some());
@@ -1100,9 +1140,33 @@ mod tests {
     #[test]
     fn a_board_reading_clears_the_cpu_reason() {
         let mut caps = sampler().capabilities();
-        apply_temperature_readings(&mut caps, &[reading(TemperatureKind::Board)]);
+        apply_temperature_readings(&mut caps, &[reading(TemperatureKind::Board)], true);
 
         assert!(caps.temperatures_available);
         assert_eq!(caps.cpu_temps_requires, None);
+    }
+
+    #[test]
+    fn missing_pawnio_is_appended_to_the_reason_only_when_flagged() {
+        let mut caps = sampler().capabilities();
+        apply_temperature_readings(&mut caps, &[], true);
+        let reason = caps.cpu_temps_requires.clone().unwrap();
+        assert_eq!(
+            reason,
+            format!(
+                "{}{PAWNIO_MISSING_SUFFIX}",
+                unavailable_reason(false).unwrap()
+            )
+        );
+
+        apply_temperature_readings(&mut caps, &[], false);
+        assert_eq!(caps.cpu_temps_requires, unavailable_reason(false));
+    }
+
+    #[test]
+    fn the_unprivileged_fallback_never_builds_the_pawnio_source() {
+        let ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
+        let sampler = WindowsResourceSampler::new(&ctx).expect("sampler");
+        assert!(sampler.cpu_die.is_none());
     }
 }

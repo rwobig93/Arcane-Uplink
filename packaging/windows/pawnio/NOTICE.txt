@@ -1,0 +1,71 @@
+PawnIO components bundled with Arcane Uplink for Windows
+==========================================================
+
+Arcane Uplink can read the CPU package temperature through PawnIO, an
+input-output driver by namazso. The Windows installer carries these
+unmodified third-party files in the "pawnio" folder of the installation
+directory:
+
+  PawnIO_setup.exe   PawnIO 2.2.0 official installer (driver, PawnIOLib,
+                     PawnIOUtil), from
+                     https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0
+                     SHA-256 1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032
+  IntelMSR.bin       Signed PawnIO module from PawnIO.Modules 0.2.12
+  AMDFamily17.bin    Signed PawnIO module from PawnIO.Modules 0.2.12
+                     https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.12
+
+PawnIO is only installed when you tick "Show CPU temperature" in the
+Arcane Uplink installer, pass /PAWNIO=1 to a passive or silent install, or
+select "Enable CPU temperature" in the app and approve the Windows prompt.
+Removing Arcane Uplink does not remove PawnIO because other tools may use
+it; remove it from Windows Settings > Apps > Installed apps > PawnIO.
+
+Licences
+--------
+
+PawnIO driver: Copyright (C) namazso. GNU General Public License version 2
+or (at your option) any later version, with this exception from the
+PawnIO README and source headers:
+
+  In addition, as a special exception, the copyright holders of PawnIO give
+  you permission to combine PawnIO program with free software programs or
+  libraries that are released under the GNU LGPL and with independent
+  modules that communicate with PawnIO solely through the device IO control
+  interface. You may copy and distribute such a system following the terms
+  of the GNU GPL for PawnIO and the licenses of the other code concerned,
+  provided that you include the source code of that other code when and as
+  the GNU GPL requires distribution of source code.
+
+  Note that this exception does not include programs that communicate with
+  PawnIO over the Pawn interface. This means that all modules loaded into
+  PawnIO must be compatible with this licence, including the earlier
+  exception clause. We recommend using the GNU Lesser General Public
+  License version 2.1 to fulfill this requirement.
+
+Arcane Uplink communicates with PawnIO solely through the device IO control
+interface. The full GPL-2.0 text is in GPL-2.0.txt.
+
+PawnIOLib: GNU Lesser General Public License version 2.1 or later.
+PawnIO.Modules (IntelMSR, AMDFamily17): Copyright (C) namazso and
+contributors. GNU Lesser General Public License version 2.1 or later
+(SPDX: LGPL-2.1-or-later). The full LGPL-2.1 text is in LGPL-2.1.txt.
+
+Source code
+-----------
+
+The complete corresponding source code of the bundled PawnIO components is
+published by its author:
+
+  PawnIO driver, PawnIOLib and PawnIOUtil 2.2.0:
+    https://github.com/namazso/PawnIO/tree/2.2.0
+  PawnIO.Modules 0.2.12:
+    https://github.com/namazso/PawnIO.Modules/tree/0.2.12
+
+For at least three years from the date you received this copy, the Arcane
+Uplink maintainers will also provide that source code on request, for no
+more than the cost of physically distributing it, through the issue
+tracker of the Arcane Uplink project.
+
+These components are provided WITHOUT ANY WARRANTY; without even the
+implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+See the licence texts for details.

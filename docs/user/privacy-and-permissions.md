@@ -52,7 +52,23 @@ The service runs with elevated rights so it can see network activity per app, wa
 - The service runs as the local system account. The app talks to it over a local pipe, available to signed-in interactive users
 - Most settings changes need no extra rights for a normal user
 - These changes need Arcane Uplink started as administrator ("Run as administrator"): turning the local API on or off, changing its port or creating its token; changing how long history is kept or how often readings are taken; and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality. Turning other event types on or off and changing criticality or thresholds needs no extra rights. The app puts your old values back and tells you when a change is refused
-- CPU temperature on Windows comes from the firmware thermal zones and needs no driver or extra rights ([Screens](screens.md#resources))
+- CPU temperature on Windows comes from the firmware thermal zones and needs no driver or extra rights ([Screens](screens.md#resources)). Many desktop PCs report none; for those you can add the optional PawnIO driver, see [CPU temperature driver (Windows)](#cpu-temperature-driver-windows)
+
+### CPU temperature driver (Windows)
+
+Windows has no built-in way for programs to read the CPU's own temperature sensor. Arcane Uplink can read it through PawnIO, a free, signed driver by a third party (namazso, [pawnio.eu](https://pawnio.eu)). PawnIO is never installed unless you ask for it:
+
+- **During install.** Tick **Show CPU temperature (installs the PawnIO driver)** on the "Optional components" page. It is off by default. A passive or silent install adds PawnIO only when started with `/CPUTEMP=1`. Updates never add it
+- **Later, in the app.** When the CPU panel on **Resources > Temperatures** is empty on a PC that is not a virtual machine, select **Enable CPU temperature** and approve the Windows prompt. The panel usually shows "CPU package" within a few seconds; the app does not restart. If you decline the prompt, nothing is installed and the panel says so
+
+What it does and does not do:
+
+- PawnIO runs in the Windows kernel. Only the Arcane Uplink service, running as the local system account, opens it, and only to read the CPU package temperature through two small signed PawnIO modules (`IntelMSR` and `AMDFamily17`) shipped with Arcane Uplink. The app itself never talks to the driver
+- Windows lets only administrators and the system account open PawnIO. Nothing Arcane Uplink offers lets a standard user reach it
+- The service does not use PawnIO in a virtual machine, or while Windows test signing or kernel debugging is turned on
+- Uninstalling Arcane Uplink leaves PawnIO installed, because other monitoring tools may use it. To remove it, open **Windows Settings > Apps > Installed apps**, find **PawnIO** and choose **Uninstall**. Windows may ask for a restart if the Arcane Uplink service was using it
+
+The licences and source links for the bundled PawnIO files are in `NOTICE.txt` in the `pawnio` folder of the installation directory.
 
 ### Running the app as administrator (Windows)
 

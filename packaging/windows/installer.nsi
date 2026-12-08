@@ -62,6 +62,69 @@ ${StrLoc}
 ; session 0) would block forever on an invisible dialog.
 !define UPLINK_POWERSHELL '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File'
 
+; Arcane Uplink: optional PawnIO driver for the CPU package temperature.
+; scripts/ci/Build-Windows.ps1 stages the pinned official PawnIO installer,
+; the two signed modules the agent loads and their licence notices, and
+; names that directory in the UPLINK_PAWNIO_DIR environment variable read
+; here at compile time. The payload always lands in $INSTDIR\pawnio; the
+; driver itself is only installed when the user opts in (checkbox, or
+; /CPUTEMP=1 for passive and silent installs). The switch deliberately does
+; not start with P, R, S or NS: GetOptions matches by prefix, so "/PAWNIO"
+; would also read as the passive-mode "/P".
+!define UPLINK_PAWNIO_DIR "$%UPLINK_PAWNIO_DIR%"
+!if ! /FileExists "${UPLINK_PAWNIO_DIR}\PawnIO_setup.exe"
+  !error "UPLINK_PAWNIO_DIR does not name a staged PawnIO payload; package through scripts/ci/Build-Windows.ps1"
+!endif
+!define UPLINK_PAWNIO_SERVICE_KEY "SYSTEM\CurrentControlSet\Services\PawnIO"
+
+; Copies the PawnIO payload, then runs the official installer silently when
+; the user opted in and PawnIO is not installed yet. Exit codes 0 and 3010
+; (ERROR_SUCCESS_REBOOT_REQUIRED) are success; any other code is logged and
+; the Arcane Uplink install carries on. Never reboots.
+!macro UPLINK_PAWNIO_INSTALL
+  SetOutPath "$INSTDIR\pawnio"
+  File "${UPLINK_PAWNIO_DIR}\PawnIO_setup.exe"
+  File "${UPLINK_PAWNIO_DIR}\IntelMSR.bin"
+  File "${UPLINK_PAWNIO_DIR}\AMDFamily17.bin"
+  File "${UPLINK_PAWNIO_DIR}\NOTICE.txt"
+  File "${UPLINK_PAWNIO_DIR}\GPL-2.0.txt"
+  File "${UPLINK_PAWNIO_DIR}\LGPL-2.1.txt"
+  SetOutPath $INSTDIR
+
+  ${If} $UplinkInstallPawnIo == 1
+    Call UplinkPawnIoInstalled
+    Pop $0
+    ${If} $0 == 1
+      DetailPrint "Arcane Uplink: PawnIO is already installed."
+    ${Else}
+      DetailPrint "Arcane Uplink: installing the PawnIO driver for the CPU temperature..."
+      ClearErrors
+      ExecWait '"$INSTDIR\pawnio\PawnIO_setup.exe" -install -silent' $0
+      ${If} ${Errors}
+        DetailPrint "Arcane Uplink: PawnIO setup could not be started; CPU temperature stays off."
+      ${ElseIf} $0 == 0
+        DetailPrint "Arcane Uplink: PawnIO installed."
+      ${ElseIf} $0 == 3010
+        DetailPrint "Arcane Uplink: PawnIO installed; Windows needs a restart before it is used."
+      ${Else}
+        DetailPrint "Arcane Uplink: PawnIO setup failed (exit code $0); CPU temperature stays off."
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; Only Arcane Uplink's copy of the payload is removed. PawnIO itself stays,
+; since other tools may share it; Windows Settings > Apps removes it.
+!macro UPLINK_PAWNIO_UNINSTALL
+  Delete "$INSTDIR\pawnio\PawnIO_setup.exe"
+  Delete "$INSTDIR\pawnio\IntelMSR.bin"
+  Delete "$INSTDIR\pawnio\AMDFamily17.bin"
+  Delete "$INSTDIR\pawnio\NOTICE.txt"
+  Delete "$INSTDIR\pawnio\GPL-2.0.txt"
+  Delete "$INSTDIR\pawnio\LGPL-2.1.txt"
+  RMDir "$INSTDIR\pawnio"
+!macroend
+
 ; Before file copy: stop an existing service so its binary can be replaced.
 ; No-op on a fresh install (the script does not exist yet).
 !macro UPLINK_HOOK_PREINSTALL
@@ -365,6 +428,58 @@ FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_DIRECTORY
 
+; Arcane Uplink: optional components page. Unticked by default, skipped in
+; passive mode and when PawnIO is already installed; silent installs never
+; show pages and opt in with /CPUTEMP=1 instead.
+Var UplinkInstallPawnIo
+Var UplinkPawnIoCheckbox
+Page custom UplinkPawnIoPage UplinkPawnIoPageLeave
+Function UplinkPawnIoPage
+  Call SkipIfPassive
+  Call UplinkPawnIoInstalled
+  Pop $0
+  ${IfThen} $0 == 1 ${|} Abort ${|}
+
+  !insertmacro MUI_HEADER_TEXT "Optional components" "Choose extra features to install."
+  nsDialogs::Create 1018
+  Pop $0
+  ${IfThen} $0 == error ${|} Abort ${|}
+  ${IfThen} $(^RTL) == 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
+
+  ${NSD_CreateCheckbox} 0 0 100% 12u "Show CPU temperature (installs the PawnIO driver)"
+  Pop $UplinkPawnIoCheckbox
+  ${IfThen} $UplinkInstallPawnIo == 1 ${|} ${NSD_Check} $UplinkPawnIoCheckbox ${|}
+
+  ${NSD_CreateLabel} 12u 18u -12u 64u "Many desktop PCs do not report a CPU temperature to Windows. PawnIO is a signed driver by namazso that reads the CPU's own temperature sensor; the Arcane Uplink service only uses it to read that temperature.$\r$\n$\r$\nYou can also turn this on later from Resources > Temperatures. Remove PawnIO from Windows Settings > Apps."
+  Pop $0
+
+  ${NSD_SetFocus} $UplinkPawnIoCheckbox
+  nsDialogs::Show
+FunctionEnd
+Function UplinkPawnIoPageLeave
+  ${NSD_GetState} $UplinkPawnIoCheckbox $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $UplinkInstallPawnIo 1
+  ${Else}
+    StrCpy $UplinkInstallPawnIo 0
+  ${EndIf}
+FunctionEnd
+
+; Pushes 1 when PawnIO's driver service is registered, else 0. Every service
+; key carries a Type value, so a failed read means no service.
+Function UplinkPawnIoInstalled
+  Push $1
+  ClearErrors
+  ReadRegDWORD $1 HKLM "${UPLINK_PAWNIO_SERVICE_KEY}" "Type"
+  ${If} ${Errors}
+    StrCpy $1 0
+  ${Else}
+    StrCpy $1 1
+  ${EndIf}
+  ClearErrors
+  Exch $1
+FunctionEnd
+
 ; 6. Start menu shortcut page
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 Var AppStartMenuFolder
@@ -451,6 +566,16 @@ Function .onInit
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   IfErrors +2 0
     StrCpy $PassiveMode 1
+
+  ; Arcane Uplink: /CPUTEMP=1 opts a passive or silent install into PawnIO.
+  StrCpy $UplinkInstallPawnIo 0
+  ClearErrors
+  ${GetOptions} $CMDLINE "/CPUTEMP=" $R0
+  ${IfNot} ${Errors}
+  ${AndIf} $R0 == 1
+    StrCpy $UplinkInstallPawnIo 1
+  ${EndIf}
+  ClearErrors
 
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
     !insertmacro MUI_LANGDLL_DISPLAY
@@ -628,6 +753,10 @@ Section Install
       Call CreateStartMenuShortcut
   shortcuts_done:
 
+  ; Arcane Uplink: PawnIO payload, and the driver when opted in, before the
+  ; service starts so it finds the driver on its first probe.
+  !insertmacro UPLINK_PAWNIO_INSTALL
+
   ; Arcane Uplink: register and start the agent service.
   !insertmacro UPLINK_HOOK_POSTINSTALL
 
@@ -692,6 +821,9 @@ Section Uninstall
       DeleteRegKey SHCTX "Software\Classes\\{{protocol}}"
     !endif
   {{/each}}
+
+  ; Arcane Uplink: PawnIO payload only; PawnIO itself is left installed.
+  !insertmacro UPLINK_PAWNIO_UNINSTALL
 
   ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"

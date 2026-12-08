@@ -54,6 +54,7 @@ pub enum Message {
     },
     ToggleCores(UiStateToggle),
     CheckAgain,
+    EnableCpuTemperature(temperatures::EnableMessage),
     Rechecked(Result<Box<ResourceSnapshot>, Failure>),
     Pressure(pressure::Message),
 }
@@ -76,6 +77,7 @@ pub struct State {
     rings: Vec<Ring>,
     heat: HeatGridState,
     pressure: pressure::State,
+    enable_cpu_temperature: temperatures::EnableCpuTemperature,
 }
 
 impl State {
@@ -89,6 +91,7 @@ impl State {
             rings: RingKind::ALL.into_iter().map(Ring::new).collect(),
             heat: HeatGridState::new(),
             pressure: pressure::State::new(),
+            enable_cpu_temperature: Default::default(),
         }
     }
 
@@ -158,6 +161,10 @@ impl State {
             Message::CheckAgain => {
                 Task::perform(read_snapshot(self.client.clone()), Message::Rechecked)
             }
+            Message::EnableCpuTemperature(m) => self
+                .enable_cpu_temperature
+                .update(m)
+                .map(Message::EnableCpuTemperature),
             // A failed re-read keeps what the live feed last showed.
             Message::Rechecked(result) => match result {
                 Ok(snapshot) => self.ingest(snapshot, ctx),
@@ -306,11 +313,12 @@ impl State {
 
     pub fn temperatures<'a>(&'a self, p: Palette) -> Element<'a, Message> {
         match self.snapshot() {
-            Some(snapshot) => temperatures::view(
+            Some(snapshot) => temperatures::view_with_enable(
                 &snapshot.temperatures,
                 &snapshot.gpus,
                 &snapshot.capabilities,
                 Message::CheckAgain,
+                Some((&self.enable_cpu_temperature, Message::EnableCpuTemperature)),
                 p,
             ),
             None => self.feed_empty_state("Loading sensor data...", "Sensor data unavailable", p),
