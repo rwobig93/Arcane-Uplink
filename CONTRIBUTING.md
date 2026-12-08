@@ -227,3 +227,14 @@ Text that users read follows [docs/development/ui-text-style.md](docs/developmen
 
 The workspace uses the `time` crate (not `chrono`) for timestamps
 (`uplink_core::time::Timestamp`), pre-declared in `[workspace.dependencies]`.
+
+### Windows service restarts
+
+A requested restart of the Windows agent service (the app's Restart service
+button) stops the service with a clean exit and starts a detached PowerShell
+helper that waits for `SERVICE_STOPPED` and then starts the service again
+(`restart-helper.log` in the service log directory). It needs no SCM recovery
+actions, so a service installed with `cargo xtask agent-install` restarts the
+same way as an installed one. If the helper cannot start, the agent exits with
+code 75 and only the installer's SCM recovery actions bring it back. Real
+crashes always use the SCM recovery actions.

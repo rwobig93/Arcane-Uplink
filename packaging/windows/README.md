@@ -108,8 +108,15 @@ crate does not expose:
 - **Delayed auto-start**: `sc.exe config <name> start= delayed-auto`.
 - **Failure recovery**: `sc.exe failure <name> reset= 86400 actions=
   restart/5000/restart/60000/restart/60000` plus `sc.exe failureflag <name> 1` -
-  restart on a crash or on a non-zero exit (the agent exits 75 to restart), up to 3
-  times per day, first after 5 s and then after 60 s.
+  restart after a crash or a non-zero exit. The Nth failure uses the Nth action and
+  the last action repeats, so the first failure within 24 h waits 5 s and the
+  second and later ones wait 60 s; the count resets after 24 h without a failure.
+- **Requested restarts**: the agent does not rely on recovery for these. On a
+  restart request it starts a detached PowerShell helper (`restart-helper.log` in
+  the service log directory) and stops with a clean exit, so the SCM counts no
+  failure; the helper waits up to 60 s for `SERVICE_STOPPED` and starts the
+  service. Dev installs restart the same way. If the helper cannot start, the
+  agent exits 75 and the recovery actions above apply.
 
 `preuninstall.ps1` calls `uninstall`, which stops (polling for
 `SERVICE_STOPPED`) and deletes the service.

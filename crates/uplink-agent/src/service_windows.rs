@@ -1,7 +1,7 @@
 //! Windows Service host (`windows-service` 0.8) plus dev install/uninstall.
 
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -34,6 +34,7 @@ use crate::run::{endpoint, runtime};
 use crate::runtime::{PillarFactories, Runtime, RuntimeConfig};
 use crate::secure_dir;
 use crate::shutdown::{ShutdownSignal, StopReason};
+use crate::updates::install_windows::{DetachedSpawner, LaunchPlan, ProcessSpawner};
 
 pub const SERVICE_NAME: &str = "ArcaneUplinkAgent";
 pub const SERVICE_DISPLAY_NAME: &str = "Arcane Uplink Agent";
@@ -125,15 +126,52 @@ fn run_service(options: RunOptions) -> anyhow::Result<()> {
     result.map(|_| ())
 }
 
-/// The exit code reported with `Stopped`. Any non-zero code is a failure the
-/// SCM recovery actions can restart, which is how a restart request comes
-/// back.
-fn stopped_exit_code(result: &anyhow::Result<StopReason>) -> ServiceExitCode {
+/// How `serve` ended.
+struct ServeOutcome {
+    reason: StopReason,
+    /// A helper process was started that brings the service back after it
+    /// stops (only ever true for a requested restart).
+    restart_helper_started: bool,
+}
+
+/// The exit code reported with `Stopped`. A requested restart whose helper
+/// started is a clean stop, so the SCM counts no failure and runs no recovery
+/// action. Without a helper, the non-zero code is a failure the SCM recovery
+/// actions restart, which is how a restart request comes back.
+fn stopped_exit_code(result: &anyhow::Result<ServeOutcome>) -> ServiceExitCode {
     match result {
-        Ok(StopReason::Terminated) => ServiceExitCode::Win32(0),
-        Ok(reason) => ServiceExitCode::ServiceSpecific(u32::from(reason.exit_code())),
+        Ok(ServeOutcome {
+            reason: StopReason::Terminated,
+            ..
+        }) => ServiceExitCode::Win32(0),
+        Ok(ServeOutcome {
+            restart_helper_started: true,
+            ..
+        }) => ServiceExitCode::Win32(0),
+        Ok(outcome) => ServiceExitCode::ServiceSpecific(u32::from(outcome.reason.exit_code())),
         Err(_) => ServiceExitCode::ServiceSpecific(1),
     }
+}
+
+/// Starts the restart helper. Returns whether it started; on failure the
+/// caller falls back to the SCM recovery actions.
+fn start_restart_helper(spawner: &dyn ProcessSpawner, plan: &LaunchPlan) -> bool {
+    match spawner.spawn(plan) {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "restart helper could not start; falling back to the service recovery actions"
+            );
+            false
+        }
+    }
+}
+
+fn restart_helper_plan(log_dir: &Path) -> LaunchPlan {
+    let system_root =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+    LaunchPlan::service_restart(&system_root, log_dir)
 }
 
 fn secure_log_dir(options: &RunOptions) -> anyhow::Result<PathBuf> {
@@ -157,7 +195,7 @@ fn serve(
     handle: &ServiceStatusHandle,
     options: RunOptions,
     control_rx: &mut mpsc::UnboundedReceiver<Control>,
-) -> anyhow::Result<StopReason> {
+) -> anyhow::Result<ServeOutcome> {
     // Refuse to run with file logging in an insecure location.
     let log_dir = secure_log_dir(&options)?;
     debug_assert_eq!(
@@ -169,7 +207,7 @@ fn serve(
     );
     let (_guard, log_control) = logging::init(&LoggingConfig {
         stdout: false,
-        log_dir: Some(log_dir),
+        log_dir: Some(log_dir.clone()),
         level: options.log_level.unwrap_or(LogLevel::Info),
     })?;
 
@@ -252,7 +290,12 @@ fn serve(
             Duration::from_secs(10),
         )?;
         running.shutdown().await?;
-        Ok(reason)
+        let restart_helper_started = reason == StopReason::Restart
+            && start_restart_helper(&DetachedSpawner, &restart_helper_plan(&log_dir));
+        Ok(ServeOutcome {
+            reason,
+            restart_helper_started,
+        })
     })
 }
 
@@ -351,15 +394,84 @@ pub fn uninstall() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::updates::install_windows::RunningProcess;
+    use std::io;
+    use std::sync::Mutex;
+
+    struct FakeSpawner {
+        fail: bool,
+        plans: Mutex<Vec<LaunchPlan>>,
+    }
+
+    impl FakeSpawner {
+        fn new(fail: bool) -> Self {
+            Self {
+                fail,
+                plans: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ProcessSpawner for FakeSpawner {
+        fn spawn(&self, plan: &LaunchPlan) -> io::Result<Box<dyn RunningProcess>> {
+            self.plans.lock().unwrap().push(plan.clone());
+            if self.fail {
+                Err(io::Error::other("spawn refused"))
+            } else {
+                Ok(Box::new(Exited))
+            }
+        }
+    }
+
+    struct Exited;
+
+    impl RunningProcess for Exited {
+        fn pid(&self) -> u32 {
+            0
+        }
+        fn try_wait(&mut self) -> io::Result<Option<i32>> {
+            Ok(Some(0))
+        }
+        fn kill(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn outcome(reason: StopReason, restart_helper_started: bool) -> anyhow::Result<ServeOutcome> {
+        Ok(ServeOutcome {
+            reason,
+            restart_helper_started,
+        })
+    }
 
     #[test]
-    fn a_restart_request_reports_service_specific_75() {
+    fn a_requested_restart_reports_a_clean_stop_when_the_helper_started() {
+        let spawner = FakeSpawner::new(false);
+        let plan = restart_helper_plan(Path::new(r"C:\logs"));
+        let started = start_restart_helper(&spawner, &plan);
+        assert!(started);
+        assert_eq!(spawner.plans.lock().unwrap().as_slice(), &[plan]);
         assert_eq!(
-            stopped_exit_code(&Ok(StopReason::Restart)),
+            stopped_exit_code(&outcome(StopReason::Restart, started)),
+            ServiceExitCode::Win32(0)
+        );
+    }
+
+    #[test]
+    fn falls_back_to_exit_75_when_the_helper_cannot_start() {
+        let spawner = FakeSpawner::new(true);
+        let started = start_restart_helper(&spawner, &restart_helper_plan(Path::new(r"C:\logs")));
+        assert!(!started);
+        assert_eq!(
+            stopped_exit_code(&outcome(StopReason::Restart, started)),
             ServiceExitCode::ServiceSpecific(75)
         );
+    }
+
+    #[test]
+    fn other_stops_keep_their_exit_codes() {
         assert_eq!(
-            stopped_exit_code(&Ok(StopReason::Terminated)),
+            stopped_exit_code(&outcome(StopReason::Terminated, false)),
             ServiceExitCode::Win32(0)
         );
         assert_eq!(

@@ -67,6 +67,9 @@ const INSTALLER_SUFFIX: &str = "-setup.exe";
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ERROR_ACCESS_DENIED: i32 = 5;
+/// How long the restart helper waits for the service to reach `Stopped`.
+const RESTART_HELPER_WAIT_SECS: u32 = 60;
+const RESTART_HELPER_LOG: &str = "restart-helper.log";
 /// Status reported when the install directory could be tampered with by a
 /// standard user.
 const UNTRUSTED_INSTALL_DIR: &str = "Install directory is writable by non-administrators";
@@ -225,6 +228,45 @@ impl LaunchPlan {
             "Wait-Process -Id {installer_pid} -ErrorAction SilentlyContinue; \
              $s = Get-Service -Name '{SERVICE_NAME}' -ErrorAction SilentlyContinue; \
              if ($s -and $s.Status -eq 'Stopped') {{ Start-Service -Name '{SERVICE_NAME}' }}"
+        );
+        Self {
+            program: system_root
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+            args: [
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ]
+            .iter()
+            .map(OsString::from)
+            .collect(),
+            current_dir: system_root.join("System32"),
+            creation_flags: Self::DETACHED_FLAGS,
+        }
+    }
+
+    /// Waits (bounded) for the service to reach `Stopped`, then starts it.
+    /// Used for a requested restart: the service reports a clean stop, so the
+    /// SCM recovery actions do not run and this brings it back instead.
+    pub fn service_restart(system_root: &Path, log_dir: &Path) -> Self {
+        let log = log_dir
+            .join(RESTART_HELPER_LOG)
+            .to_string_lossy()
+            .replace('\'', "''");
+        let script = format!(
+            "$log = '{log}'; \
+             $deadline = (Get-Date).AddSeconds({RESTART_HELPER_WAIT_SECS}); \
+             $s = Get-Service -Name '{SERVICE_NAME}' -ErrorAction SilentlyContinue; \
+             while ($s -and $s.Status -ne 'Stopped' -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 250; $s.Refresh() }}; \
+             if (-not $s -or $s.Status -ne 'Stopped') {{ Add-Content -LiteralPath $log -Value 'restart helper gave up waiting for the service to stop'; exit 1 }}; \
+             try {{ Start-Service -Name '{SERVICE_NAME}' -ErrorAction Stop; Add-Content -LiteralPath $log -Value 'service restarted' }} \
+             catch {{ Add-Content -LiteralPath $log -Value ('restart helper could not start the service: ' + $_); exit 1 }}"
         );
         Self {
             program: system_root
@@ -846,6 +888,26 @@ mod tests {
             "only a stopped service is started: {script}"
         );
         assert_eq!(watchdog.creation_flags, LaunchPlan::DETACHED_FLAGS);
+    }
+
+    #[test]
+    fn the_restart_plan_waits_for_stopped_then_starts_and_is_detached() {
+        let plan = LaunchPlan::service_restart(
+            Path::new(r"C:\Windows"),
+            Path::new(r"C:\ProgramData\Arcane's\logs"),
+        );
+        let script = plan.args.last().unwrap().to_string_lossy().to_string();
+        assert!(script.contains("AddSeconds(60)"), "bounded wait: {script}");
+        assert!(script.contains("-ne 'Stopped'"), "{script}");
+        assert!(
+            script.find("-ne 'Stopped'").unwrap()
+                < script
+                    .find("Start-Service -Name 'ArcaneUplinkAgent'")
+                    .unwrap(),
+            "start only after the wait: {script}"
+        );
+        assert!(script.contains("Arcane''s"), "log path is quoted: {script}");
+        assert_eq!(plan.creation_flags, LaunchPlan::DETACHED_FLAGS);
     }
 
     /// Secures a temp tree the way the service secures ProgramData.
