@@ -738,6 +738,12 @@ impl PillarService for AlertsService {
                 .alerts(query, state)
                 .map(Response::Alerts)
                 .map_err(Self::read_error),
+            Command::Read(ReadCommand::AlertsPage(request)) => self
+                .hub
+                .persistence
+                .alerts_page(&request, &self.hub.pillar.rules())
+                .map(Response::AlertsPage)
+                .map_err(Self::read_error),
             Command::Read(ReadCommand::ActionsLog { query }) => self
                 .hub
                 .persistence
@@ -1152,6 +1158,106 @@ mod tests {
             fired(lifecycle.try_recv().unwrap()).notifications_suppressed,
             "the acknowledgement is restored from the store"
         );
+    }
+
+    #[tokio::test]
+    async fn an_alerts_page_counts_the_filter_and_the_state_separately() {
+        use uplink_proto::alerts::{AlertFilter, AlertPageRequest};
+
+        let temp = TempStore::open().await;
+        let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+        hub.configure(ConfigureCommand::UpsertRule(rule()), None)
+            .await
+            .unwrap();
+        let repo = temp.store.alerts();
+        let mut ids = Vec::new();
+        for n in 0..6_i64 {
+            let rule_id = if n < 5 { "cpu" } else { "gone" };
+            ids.push(
+                repo.fire(uplink_store::repos::alerts::NewAlert {
+                    rule_id: rule_id.into(),
+                    fired_at: uplink_core::time::Timestamp::from_unix_timestamp(1_000 + n).unwrap(),
+                    severity: "warning".into(),
+                    context_json: None,
+                })
+                .await
+                .unwrap(),
+            );
+        }
+        for id in &ids[..2] {
+            repo.acknowledge(*id, 9_000, None).await.unwrap();
+        }
+        repo.resolve(
+            ids[5],
+            uplink_core::time::Timestamp::from_unix_timestamp(5_000).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let service = AlertsService::new(hub);
+        let page = |filter: AlertFilter, offset: u32, limit: u32| {
+            let service = &service;
+            async move {
+                let request = AlertPageRequest {
+                    filter,
+                    range: TimeRange::new(0, i64::MAX),
+                    offset,
+                    limit,
+                };
+                match service
+                    .handle(Command::Read(ReadCommand::AlertsPage(request)), &ctx(false))
+                    .await
+                    .unwrap()
+                {
+                    Response::AlertsPage(page) => page,
+                    other => panic!("unexpected response {other:?}"),
+                }
+            }
+        };
+        let firing = AlertFilter {
+            state: Some(uplink_proto::alerts::AlertState::Firing),
+            ..AlertFilter::default()
+        };
+
+        let all = page(firing.clone(), 0, 2).await;
+        assert_eq!(
+            (all.total, all.unfiltered_total, all.records.len()),
+            (5, 5, 2)
+        );
+        let tail = page(firing.clone(), 4, 2).await;
+        assert_eq!(tail.records.len(), 1);
+
+        let unacknowledged = AlertFilter {
+            unacknowledged_only: true,
+            ..firing.clone()
+        };
+        let open = page(unacknowledged, 0, 25).await;
+        assert_eq!((open.total, open.unfiltered_total), (3, 5));
+        assert!(open
+            .records
+            .iter()
+            .all(|r| r.acknowledged_at_unix_ms.is_none()));
+
+        let by_rule_name = AlertFilter {
+            text: Some("cpu".into()),
+            unacknowledged_only: true,
+            ..AlertFilter::default()
+        };
+        let named = page(by_rule_name, 1, 25).await;
+        assert_eq!((named.total, named.unfiltered_total), (3, 6));
+        assert_eq!(named.records.len(), 2);
+        assert!(named.records.iter().all(|r| r.rule_id == "cpu"));
+
+        let none = page(
+            AlertFilter {
+                text: Some("nothing like this".into()),
+                ..AlertFilter::default()
+            },
+            0,
+            25,
+        )
+        .await;
+        assert_eq!((none.total, none.unfiltered_total), (0, 6));
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use uplink_core::time::Timestamp;
 
 use crate::error::StoreError;
 use crate::pool::ReaderPool;
-use crate::query::RowQuery;
+use crate::query::{RowQuery, TimeRange};
 use crate::timeutil::{from_unix_ms, to_unix_ms};
 use crate::writer::StoreWriter;
 
@@ -36,6 +36,29 @@ pub struct Alert {
 const ALERT_COLUMNS: &str =
     "id, rule_id, fired_at_unix_ms, resolved_at_unix_ms, severity, context_json,
      acknowledged_at_unix_ms, acknowledged_by, snoozed_until_unix_ms";
+
+/// Which alerts a paged or bulk query covers.
+#[derive(Debug, Clone, Copy)]
+pub struct AlertSelection {
+    pub range: TimeRange,
+    /// `Some(true)` resolved only, `Some(false)` firing only.
+    pub resolved: Option<bool>,
+    pub unacknowledged_only: bool,
+}
+
+/// One page of alerts with the counts that frame it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlertPageRows {
+    pub alerts: Vec<Alert>,
+    /// Rows in the selection.
+    pub total: u32,
+    /// Rows in the selection ignoring `unacknowledged_only`.
+    pub unfiltered_total: u32,
+}
+
+const SELECTION_WHERE: &str = "fired_at_unix_ms >= ?1 AND fired_at_unix_ms < ?2
+     AND (?3 IS NULL OR (resolved_at_unix_ms IS NOT NULL) = ?3)
+     AND (?4 = 0 OR acknowledged_at_unix_ms IS NULL)";
 
 /// An `actions_log` row including the alert rule and outcome columns. Only
 /// notify-style actions (alert notifications) write here today.
@@ -185,6 +208,119 @@ impl AlertsRepo {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// One page of `selection` newest first, with the row count of the
+    /// selection and of the selection without its acknowledgement filter.
+    pub fn query_page(
+        &self,
+        selection: AlertSelection,
+        offset: u32,
+        limit: u32,
+    ) -> Result<AlertPageRows, StoreError> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ALERT_COLUMNS} FROM alerts WHERE {SELECTION_WHERE}
+             ORDER BY fired_at_unix_ms DESC, id DESC LIMIT ?5 OFFSET ?6"
+        ))?;
+        let alerts = stmt
+            .query_map(
+                params![
+                    selection.range.start_unix_ms(),
+                    selection.range.end_unix_ms(),
+                    selection.resolved,
+                    selection.unacknowledged_only,
+                    limit,
+                    offset
+                ],
+                Self::alert_from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(AlertPageRows {
+            alerts,
+            total: Self::count_with(&conn, selection)?,
+            unfiltered_total: Self::count_with(
+                &conn,
+                AlertSelection {
+                    unacknowledged_only: false,
+                    ..selection
+                },
+            )?,
+        })
+    }
+
+    /// Every alert of `selection` newest first, for callers that filter further in memory.
+    pub fn query_selection(&self, selection: AlertSelection) -> Result<Vec<Alert>, StoreError> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ALERT_COLUMNS} FROM alerts WHERE {SELECTION_WHERE}
+             ORDER BY fired_at_unix_ms DESC, id DESC"
+        ))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    selection.range.start_unix_ms(),
+                    selection.range.end_unix_ms(),
+                    selection.resolved,
+                    selection.unacknowledged_only
+                ],
+                Self::alert_from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Ids of every alert of `selection`, newest first.
+    pub fn matching_ids(&self, selection: AlertSelection) -> Result<Vec<i64>, StoreError> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id FROM alerts WHERE {SELECTION_WHERE}
+             ORDER BY fired_at_unix_ms DESC, id DESC"
+        ))?;
+        let ids = stmt
+            .query_map(
+                params![
+                    selection.range.start_unix_ms(),
+                    selection.range.end_unix_ms(),
+                    selection.resolved,
+                    selection.unacknowledged_only
+                ],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
+    /// Rows of `selection` without its acknowledgement filter.
+    pub fn count_ignoring_acknowledgement(
+        &self,
+        selection: AlertSelection,
+    ) -> Result<u32, StoreError> {
+        let conn = self.pool.get()?;
+        Self::count_with(
+            &conn,
+            AlertSelection {
+                unacknowledged_only: false,
+                ..selection
+            },
+        )
+    }
+
+    fn count_with(
+        conn: &rusqlite::Connection,
+        selection: AlertSelection,
+    ) -> Result<u32, StoreError> {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM alerts WHERE {SELECTION_WHERE}"),
+            params![
+                selection.range.start_unix_ms(),
+                selection.range.end_unix_ms(),
+                selection.resolved,
+                selection.unacknowledged_only
+            ],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
     }
 
     fn alert_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Alert> {
@@ -386,6 +522,85 @@ mod tests {
             repo.query_alerts(all, Some(true)).expect("row")[0],
             repo.get(resolved).expect("get").expect("exists")
         );
+    }
+
+    #[tokio::test]
+    async fn pages_cover_the_selection_in_stable_order_with_both_totals() {
+        let store = open_test_store().await;
+        let repo = store.alerts();
+        let mut ids = Vec::new();
+        for n in 0..60_i64 {
+            let id = repo
+                .fire(NewAlert {
+                    rule_id: "r".into(),
+                    fired_at: crate::timeutil::from_unix_ms(1_000 + n / 2),
+                    severity: "warning".into(),
+                    context_json: None,
+                })
+                .await
+                .expect("fire");
+            ids.push(id);
+        }
+        // Newest first: even-indexed ids acknowledged, first ten resolved.
+        for (n, id) in ids.iter().enumerate() {
+            if n % 2 == 0 {
+                repo.acknowledge(*id, 5_000, None).await.expect("ack");
+            }
+            if n < 10 {
+                repo.resolve(*id, crate::timeutil::from_unix_ms(9_000))
+                    .await
+                    .expect("resolve");
+            }
+        }
+        let selection = AlertSelection {
+            range: TimeRange::from_unix_ms(0, 10_000),
+            resolved: None,
+            unacknowledged_only: false,
+        };
+        let newest_first: Vec<i64> = ids.iter().rev().copied().collect();
+
+        let first = repo.query_page(selection, 0, 25).expect("page 1");
+        let second = repo.query_page(selection, 25, 25).expect("page 2");
+        let last = repo.query_page(selection, 50, 25).expect("page 3");
+        let page_ids = |rows: &AlertPageRows| rows.alerts.iter().map(|a| a.id).collect::<Vec<_>>();
+        assert_eq!(page_ids(&first), newest_first[..25]);
+        assert_eq!(page_ids(&second), newest_first[25..50]);
+        assert_eq!(page_ids(&last), newest_first[50..]);
+        assert_eq!((last.total, last.unfiltered_total), (60, 60));
+
+        let beyond = repo.query_page(selection, 75, 25).expect("beyond");
+        assert!(beyond.alerts.is_empty());
+        assert_eq!((beyond.total, beyond.unfiltered_total), (60, 60));
+
+        let unacked = AlertSelection {
+            unacknowledged_only: true,
+            ..selection
+        };
+        let page = repo.query_page(unacked, 0, 25).expect("unacked");
+        assert_eq!((page.total, page.unfiltered_total), (30, 60));
+        assert!(page
+            .alerts
+            .iter()
+            .all(|a| a.acknowledged_at_unix_ms.is_none()));
+        let tail = repo.query_page(unacked, 25, 25).expect("unacked tail");
+        assert_eq!(tail.alerts.len(), 5);
+
+        let firing = AlertSelection {
+            resolved: Some(false),
+            unacknowledged_only: true,
+            ..selection
+        };
+        let page = repo.query_page(firing, 0, 100).expect("firing");
+        assert_eq!((page.total, page.unfiltered_total), (25, 50));
+        assert_eq!(repo.matching_ids(firing).expect("ids").len(), 25);
+        assert_eq!(repo.query_selection(firing).expect("rows").len(), 25);
+        assert_eq!(repo.count_ignoring_acknowledgement(firing).expect("n"), 50);
+
+        let resolved = AlertSelection {
+            resolved: Some(true),
+            ..selection
+        };
+        assert_eq!(repo.query_page(resolved, 0, 5).expect("resolved").total, 10);
     }
 
     #[tokio::test]

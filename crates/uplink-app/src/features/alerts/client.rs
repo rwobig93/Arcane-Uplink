@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use uplink_host::ipc::HostHandle;
 use uplink_proto::alerts::{
-    AlertRecord, AlertState, ChannelConfig, ChannelView, Command, ConfigureCommand, Event,
-    QuietHours, ReadCommand, Response, Rule, RuleActivity, Secret, Topic, PILLAR,
+    AlertFilter, AlertPage, AlertPageRequest, AlertRecord, AlertState, ChannelConfig, ChannelView,
+    Command, ConfigureCommand, Event, QuietHours, ReadCommand, Response, Rule, RuleActivity,
+    Secret, Topic, PILLAR,
 };
 use uplink_proto::network;
 use uplink_proto::query::{EventQuery, TimeRange};
@@ -22,6 +23,8 @@ use uplink_core::time::now_unix_ms;
 
 const HISTORY_LOOKBACK_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 const HISTORY_LIMIT: u32 = 200;
+/// Alerts shown per page.
+pub const PAGE_SIZE: u32 = 25;
 
 /// A command applied to every alert of a selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +86,15 @@ fn history_query(now_ms: i64) -> EventQuery {
     )
 }
 
+fn page_request(now_ms: i64, filter: AlertFilter, offset: u32, limit: u32) -> AlertPageRequest {
+    AlertPageRequest {
+        filter,
+        range: TimeRange::new(now_ms - HISTORY_LOOKBACK_MS, now_ms),
+        offset,
+        limit,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AlertsClient {
     pillar: PillarClient,
@@ -136,6 +148,20 @@ impl AlertsClient {
         };
         match self.read(command).await? {
             Response::Alerts(alerts) => Ok(alerts),
+            other => Err(Failure::unexpected(PILLAR, &other)),
+        }
+    }
+
+    /// One page of alerts newest first with the totals the filter and the state leave.
+    pub async fn alerts_page(
+        self,
+        filter: AlertFilter,
+        offset: u32,
+        limit: u32,
+    ) -> Result<AlertPage, Failure> {
+        let request = page_request(now_unix_ms(), filter, offset, limit);
+        match self.read(ReadCommand::AlertsPage(request)).await? {
+            Response::AlertsPage(page) => Ok(page),
             other => Err(Failure::unexpected(PILLAR, &other)),
         }
     }
@@ -307,6 +333,20 @@ mod tests {
         );
         let (_, sent) = run(vec![1], BulkOp::Unsnooze, &[]);
         assert_eq!(sent, vec![ConfigureCommand::UnsnoozeAlert { alert_id: 1 }]);
+    }
+
+    #[test]
+    fn a_page_request_carries_filter_offset_limit_and_the_lookback_range() {
+        let filter = AlertFilter {
+            state: Some(AlertState::Firing),
+            unacknowledged_only: true,
+            text: Some("cpu".into()),
+        };
+        let request = page_request(HISTORY_LOOKBACK_MS * 2, filter.clone(), 50, PAGE_SIZE);
+        assert_eq!(request.filter, filter);
+        assert_eq!((request.offset, request.limit), (50, 25));
+        assert_eq!(request.range.start_unix_ms, HISTORY_LOOKBACK_MS);
+        assert_eq!(request.range.end_unix_ms, HISTORY_LOOKBACK_MS * 2);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::host_changes::HostChange;
 use crate::installs::{InstallChangeKind, InstallEvent, PackageSourceKind};
 use crate::network::{ActivityEvent, ActivityKind};
 use crate::pillar::{PillarCommand, PillarTopic};
-use crate::query::{EventQuery, UnixMs};
+use crate::query::{EventQuery, TimeRange, UnixMs};
 use crate::reachability::{ReachabilityEvent, ReachabilityEventKind};
 
 pub const PILLAR: &str = "alerts";
@@ -52,6 +52,53 @@ pub enum ReadCommand {
     },
     /// When each metric rule's reading last matched a sample.
     RuleActivity,
+    /// One page of alerts newest first, filtered by the agent.
+    AlertsPage(AlertPageRequest),
+}
+
+/// Most rows one [`ReadCommand::AlertsPage`] returns; larger limits are clamped.
+pub const MAX_ALERT_PAGE: u32 = 200;
+
+/// Which alerts a paged read covers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AlertFilter {
+    #[serde(default)]
+    pub state: Option<AlertState>,
+    /// Leaves out alerts that have been acknowledged.
+    #[serde(default)]
+    pub unacknowledged_only: bool,
+    /// Whitespace-separated terms that must each appear, case-insensitively, in the
+    /// alert's summary, rule name, severity, state, acknowledging account, dedup key or details.
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertPageRequest {
+    #[serde(default)]
+    pub filter: AlertFilter,
+    /// Alerts fired in this range are covered.
+    pub range: TimeRange,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default)]
+    pub limit: u32,
+}
+
+impl AlertPageRequest {
+    /// `limit` clamped to `1..=MAX_ALERT_PAGE`.
+    pub fn effective_limit(&self) -> u32 {
+        self.limit.clamp(1, MAX_ALERT_PAGE)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlertPage {
+    pub records: Vec<AlertRecord>,
+    /// Alerts matching the whole filter.
+    pub total: u32,
+    /// Alerts matching the range and state only.
+    pub unfiltered_total: u32,
 }
 
 /// Per-rule match tracking for a metric rule; kept in memory by the agent,
@@ -109,6 +156,7 @@ pub enum Response {
     Ack,
     /// One entry per metric rule.
     RuleActivity(Vec<RuleActivity>),
+    AlertsPage(AlertPage),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,6 +605,16 @@ mod tests {
             }),
             Command::Read(ReadCommand::ActionsLog { query }),
             Command::Read(ReadCommand::RuleActivity),
+            Command::Read(ReadCommand::AlertsPage(AlertPageRequest {
+                filter: AlertFilter {
+                    state: Some(AlertState::Resolved),
+                    unacknowledged_only: true,
+                    text: Some("cpu hot".into()),
+                },
+                range: TimeRange::new(5, 50),
+                offset: 25,
+                limit: 25,
+            })),
             Command::Configure(ConfigureCommand::UpsertRule(rule.clone())),
             Command::Configure(ConfigureCommand::DeleteRule {
                 rule_id: "r1".into(),
@@ -607,6 +665,11 @@ mod tests {
                 dispatched_unix_ms: 11,
             }]),
             Response::Ack,
+            Response::AlertsPage(AlertPage {
+                records: vec![record()],
+                total: 51,
+                unfiltered_total: 80,
+            }),
             Response::RuleActivity(vec![
                 RuleActivity {
                     rule_id: "r1".into(),
@@ -630,6 +693,20 @@ mod tests {
             severity: Severity::Critical,
             resolved: false,
         }));
+    }
+
+    #[test]
+    fn a_page_request_without_optional_fields_reads_as_unfiltered() {
+        let request: AlertPageRequest =
+            serde_json::from_str(r#"{"range":{"start_unix_ms":1,"end_unix_ms":2}}"#).unwrap();
+        assert_eq!(request.filter, AlertFilter::default());
+        assert_eq!((request.offset, request.limit), (0, 0));
+        assert_eq!(request.effective_limit(), 1);
+        let huge = AlertPageRequest {
+            limit: u32::MAX,
+            ..request
+        };
+        assert_eq!(huge.effective_limit(), MAX_ALERT_PAGE);
     }
 
     #[test]

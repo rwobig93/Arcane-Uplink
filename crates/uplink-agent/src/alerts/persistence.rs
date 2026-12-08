@@ -16,9 +16,14 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uplink_core::action::{Action, ActionOutcome};
 use uplink_core::time::Timestamp;
-use uplink_proto::alerts::{ActionLogEntry, AlertContext, AlertRecord, AlertState, Severity};
+use uplink_proto::alerts::{
+    ActionLogEntry, AlertContext, AlertPage, AlertPageRequest, AlertRecord, AlertState, Rule,
+    Severity,
+};
 use uplink_proto::query::{EventQuery, UnixMs};
-use uplink_store::repos::alerts::{ActionLogRecord, ActionLogRow, Alert, AlertsRepo, NewAlert};
+use uplink_store::repos::alerts::{
+    ActionLogRecord, ActionLogRow, Alert, AlertSelection, AlertsRepo, NewAlert,
+};
 
 use crate::runtime::persistence::StoreBridge;
 
@@ -102,6 +107,89 @@ impl StoreAlertsPersistence {
             .into_iter()
             .map(Self::alert_record)
             .collect()
+    }
+
+    /// One page of the alerts `request` selects, newest first. Free text is matched here because
+    /// rule names live in the agent's configuration, not in the store.
+    pub fn alerts_page(
+        &self,
+        request: &AlertPageRequest,
+        rules: &[Rule],
+    ) -> Result<AlertPage, PersistenceError> {
+        let selection = AlertSelection {
+            range: StoreBridge::range(request.range),
+            resolved: request
+                .filter
+                .state
+                .map(|state| state == AlertState::Resolved),
+            unacknowledged_only: request.filter.unacknowledged_only,
+        };
+        let offset = request.offset as usize;
+        let limit = request.effective_limit() as usize;
+        let terms = request
+            .filter
+            .text
+            .as_deref()
+            .filter(|text| !text.trim().is_empty());
+        let Some(terms) = terms else {
+            let rows =
+                self.repo
+                    .query_page(selection, request.offset, request.effective_limit())?;
+            return Ok(AlertPage {
+                records: rows
+                    .alerts
+                    .into_iter()
+                    .map(Self::alert_record)
+                    .collect::<Result<_, _>>()?,
+                total: rows.total,
+                unfiltered_total: rows.unfiltered_total,
+            });
+        };
+        let matching = self
+            .repo
+            .query_selection(selection)?
+            .into_iter()
+            .map(Self::alert_record)
+            .filter(|record| {
+                record
+                    .as_ref()
+                    .map_or(true, |record| Self::text_matches(record, rules, terms))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(AlertPage {
+            total: u32::try_from(matching.len()).unwrap_or(u32::MAX),
+            records: matching.into_iter().skip(offset).take(limit).collect(),
+            unfiltered_total: self.repo.count_ignoring_acknowledgement(selection)?,
+        })
+    }
+
+    /// Whether every whitespace-separated term of `terms` appears, ignoring case, in one of the
+    /// record's searchable texts.
+    fn text_matches(record: &AlertRecord, rules: &[Rule], terms: &str) -> bool {
+        let rule_name = rules
+            .iter()
+            .find(|rule| rule.id == record.rule_id)
+            .map_or(record.rule_id.as_str(), |rule| rule.name.as_str());
+        let mut haystack = vec![
+            record.context.summary.as_str(),
+            rule_name,
+            match record.severity {
+                Severity::Info => "Info",
+                Severity::Warning => "Warning",
+                Severity::Critical => "Critical",
+            },
+            match record.state {
+                AlertState::Firing => "Active",
+                AlertState::Resolved => "Cleared",
+            },
+            record.acknowledged_by.as_deref().unwrap_or_default(),
+            record.context.dedup_key.as_str(),
+        ];
+        haystack.extend(record.context.details.values().map(String::as_str));
+        let haystack = haystack.join(" ").to_lowercase();
+        terms
+            .split_whitespace()
+            .all(|term| haystack.contains(&term.to_lowercase()))
     }
 
     /// Notification audit rows in `query`'s range, newest first.
