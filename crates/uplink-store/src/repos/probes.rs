@@ -354,6 +354,20 @@ impl ProbesRepo {
             .await
     }
 
+    /// Deletes `path_changed` rows older than `cutoff_unix_ms`; other event
+    /// kinds are kept. Returns how many rows went.
+    pub async fn prune_path_changes(&self, cutoff_unix_ms: i64) -> Result<u64, StoreError> {
+        self.writer
+            .submit_returning(move |tx| {
+                let n = tx.execute(
+                    "DELETE FROM reachability_events WHERE kind = 'path_changed' AND ts_unix_ms < ?1",
+                    params![cutoff_unix_ms],
+                )?;
+                Ok(n as u64)
+            })
+            .await
+    }
+
     /// Lists events in `query`'s range newest first, optionally for one target.
     pub fn query_events(
         &self,

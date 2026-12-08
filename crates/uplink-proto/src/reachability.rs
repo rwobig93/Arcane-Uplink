@@ -378,6 +378,27 @@ pub struct HopEnrichment {
     pub city: Option<String>,
 }
 
+/// The part of a hop's enrichment kept with a route change: what was known
+/// when the route changed, without coordinates or city.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HopLabel {
+    pub rdns: Option<String>,
+    pub asn: Option<u32>,
+    pub as_name: Option<String>,
+    pub country: Option<String>,
+}
+
+impl From<&HopEnrichment> for HopLabel {
+    fn from(e: &HopEnrichment) -> Self {
+        Self {
+            rdns: e.rdns.clone(),
+            asn: e.asn,
+            as_name: e.as_name.clone(),
+            country: e.country.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HopStat {
     pub ttl: u8,
@@ -496,6 +517,12 @@ pub enum ReachabilityEvent {
         target_id: String,
         baseline: Vec<Option<IpAddr>>,
         observed: Vec<Option<IpAddr>>,
+        /// Parallel to `baseline`; empty on rows written before labels existed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        baseline_labels: Vec<Option<HopLabel>>,
+        /// Parallel to `observed`; empty on rows written before labels existed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        observed_labels: Vec<Option<HopLabel>>,
         ts_unix_ms: UnixMs,
     },
     HopFailure {
@@ -796,6 +823,16 @@ mod tests {
                 target_id: "t1".into(),
                 baseline: vec![Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), None],
                 observed: vec![None],
+                baseline_labels: vec![
+                    Some(HopLabel {
+                        rdns: Some("gw.example".into()),
+                        asn: Some(64500),
+                        as_name: Some("Example".into()),
+                        country: Some("NL".into()),
+                    }),
+                    None,
+                ],
+                observed_labels: vec![None],
                 ts_unix_ms: 2,
             },
             ReachabilityEvent::HopFailure {
@@ -817,6 +854,25 @@ mod tests {
             })));
             assert_round_trip(&Event::Reachability(event));
         }
+    }
+
+    #[test]
+    fn legacy_path_change_json_decodes_with_empty_labels() {
+        let legacy = r#"{"PathChanged":{"target_id":"t1","baseline":["10.0.0.1",null],"observed":["10.0.0.2"],"ts_unix_ms":5}}"#;
+        let event: ReachabilityEvent = serde_json::from_str(legacy).expect("legacy row decodes");
+        let ReachabilityEvent::PathChanged {
+            baseline,
+            baseline_labels,
+            observed_labels,
+            ..
+        } = &event
+        else {
+            panic!("not a path change");
+        };
+        assert_eq!(baseline.len(), 2);
+        assert!(baseline_labels.is_empty() && observed_labels.is_empty());
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(!json.contains("labels"), "empty labels are not written");
     }
 
     fn incident_text(event: &ReachabilityEvent) -> String {

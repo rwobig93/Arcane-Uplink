@@ -96,6 +96,7 @@ pub const DETAILED_HISTORY_HOURS: std::ops::RangeInclusive<u32> = 1..=168;
 pub const MINUTE_HISTORY_DAYS: std::ops::RangeInclusive<u32> = 1..=365;
 pub const HOURLY_HISTORY_DAYS: std::ops::RangeInclusive<u32> = 30..=1825;
 pub const EVENT_LOG_DAYS: std::ops::RangeInclusive<u32> = 7..=365;
+pub const PATH_HISTORY_DAYS: std::ops::RangeInclusive<u32> = 7..=365;
 pub const MAX_DATABASE_GB: std::ops::RangeInclusive<u32> = 1..=64;
 
 /// How long history is kept and how large the database may grow. Applied by
@@ -111,6 +112,8 @@ pub struct StorageSettings {
     pub hourly_history_days: u32,
     /// Event log age limit, in days.
     pub event_log_days: u32,
+    /// Route change history age limit, in days.
+    pub path_history_days: u32,
     /// Database size cap, in GiB.
     pub max_database_gb: u32,
 }
@@ -122,6 +125,7 @@ impl Default for StorageSettings {
             minute_history_days: 30,
             hourly_history_days: 365,
             event_log_days: 90,
+            path_history_days: 90,
             max_database_gb: 4,
         }
     }
@@ -149,6 +153,11 @@ impl StorageSettings {
                 &HOURLY_HISTORY_DAYS,
             ),
             ("event log days", self.event_log_days, &EVENT_LOG_DAYS),
+            (
+                "route change history days",
+                self.path_history_days,
+                &PATH_HISTORY_DAYS,
+            ),
             ("max database GB", self.max_database_gb, &MAX_DATABASE_GB),
         ];
         for (name, value, range) in ranges {
@@ -489,6 +498,14 @@ mod tests {
                 ..base
             },
             StorageSettings {
+                path_history_days: 6,
+                ..base
+            },
+            StorageSettings {
+                path_history_days: 366,
+                ..base
+            },
+            StorageSettings {
                 max_database_gb: 0,
                 ..base
             },
@@ -517,9 +534,18 @@ mod tests {
             minute_history_days: 2,
             hourly_history_days: 30,
             event_log_days: 7,
+            path_history_days: 365,
             max_database_gb: 64,
         };
         assert!(edge.validate().is_ok(), "boundaries are inclusive");
+    }
+
+    #[test]
+    fn storage_settings_without_path_history_default_to_90_days() {
+        let settings: StorageSettings =
+            serde_json::from_str(r#"{"event_log_days":30}"#).expect("legacy settings decode");
+        assert_eq!(settings.path_history_days, 90);
+        assert_eq!(settings.event_log_days, 30);
     }
 
     #[test]

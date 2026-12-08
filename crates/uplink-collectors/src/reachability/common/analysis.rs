@@ -29,8 +29,8 @@ use std::net::IpAddr;
 
 use uplink_proto::query::UnixMs;
 use uplink_proto::reachability::{
-    HopEnrichment, HopRef, HopStat, PingSummary, ProbeFailureKind, ProbeRun, ReachabilityEvent,
-    Target, TargetState,
+    HopEnrichment, HopLabel, HopRef, HopStat, PingSummary, ProbeFailureKind, ProbeRun,
+    ReachabilityEvent, Target, TargetState,
 };
 
 use super::path::PathAnalyzer;
@@ -296,6 +296,26 @@ fn observed_path(hops: &[HopStat]) -> Vec<Option<IpAddr>> {
                 .and_then(|hop| hop.address)
         })
         .collect()
+}
+
+/// The label for one hop address: the enrichment of the triggering run, with
+/// any field it lacks (a missed reverse lookup, say) filled from the first
+/// earlier enrichment of the same address. `None` when nothing was ever known.
+fn label_for(
+    address: IpAddr,
+    current: Option<&HopEnrichment>,
+    earlier: [&HashMap<IpAddr, HopEnrichment>; 2],
+) -> Option<HopLabel> {
+    let mut label = current.map(HopLabel::from);
+    for known in earlier.into_iter().filter_map(|map| map.get(&address)) {
+        let known = HopLabel::from(known);
+        let label = label.get_or_insert_with(HopLabel::default);
+        label.rdns = label.rdns.take().or(known.rdns);
+        label.asn = label.asn.or(known.asn);
+        label.as_name = label.as_name.take().or(known.as_name);
+        label.country = label.country.take().or(known.country);
+    }
+    label
 }
 
 /// Rolling window of one TTL's per-run statistics.
@@ -659,10 +679,43 @@ impl TargetAnalysis {
         if self.candidate.runs < self.failure_threshold {
             return;
         }
+        let baseline = self.baseline.representative();
+        let observed = observed_path(&run.hops);
+        let baseline_labels = baseline
+            .iter()
+            .map(|address| {
+                let address = (*address)?;
+                label_for(
+                    address,
+                    None,
+                    [&self.baseline.enrichment, &self.candidate.enrichment],
+                )
+            })
+            .collect();
+        let observed_labels = observed
+            .iter()
+            .enumerate()
+            .map(|(index, address)| {
+                let address = (*address)?;
+                let ttl = u8::try_from(index + 1).ok()?;
+                let current = run
+                    .hops
+                    .iter()
+                    .find(|hop| hop.ttl == ttl && responded(hop))
+                    .and_then(|hop| hop.enrichment.as_ref());
+                label_for(
+                    address,
+                    current,
+                    [&self.candidate.enrichment, &self.baseline.enrichment],
+                )
+            })
+            .collect();
         events.push(ReachabilityEvent::PathChanged {
             target_id: target.id.clone(),
-            baseline: self.baseline.representative(),
-            observed: observed_path(&run.hops),
+            baseline,
+            observed,
+            baseline_labels,
+            observed_labels,
             ts_unix_ms: run.finished_unix_ms,
         });
         let mut replacement = std::mem::take(&mut self.candidate);
@@ -923,6 +976,136 @@ mod tests {
         assert_eq!(analyzer.state("t"), TargetState::Up);
         analyzer.forget("t");
         assert_eq!(analyzer.state("t"), TargetState::Unknown);
+    }
+
+    fn named(hop: HopStat, rdns: Option<&str>, asn: Option<u32>) -> HopStat {
+        HopStat {
+            enrichment: Some(HopEnrichment {
+                rdns: rdns.map(str::to_string),
+                asn,
+                as_name: asn.map(|n| format!("AS-{n}")),
+                country: asn.map(|_| "NL".to_string()),
+                lat: Some(1.0),
+                ..HopEnrichment::default()
+            }),
+            ..hop
+        }
+    }
+
+    /// Baseline path, observed path, baseline labels and observed labels.
+    type PathChangeParts = (
+        Vec<Option<IpAddr>>,
+        Vec<Option<IpAddr>>,
+        Vec<Option<HopLabel>>,
+        Vec<Option<HopLabel>>,
+    );
+
+    /// Feeds three baseline runs and then divergent runs until a path change
+    /// is emitted, returning that event's paths and labels.
+    fn path_change_labels(baseline: &[HopStat], divergent: &[Vec<HopStat>]) -> PathChangeParts {
+        let mut analyzer = HopPathAnalyzer::default();
+        let target = Target::new("t", "10.0.9.1");
+        for _ in 0..3 {
+            analyzer.ingest(&target, &run(baseline.to_vec(), 10));
+        }
+        for hops in divergent {
+            for event in analyzer.ingest(&target, &run(hops.clone(), 10)) {
+                if let ReachabilityEvent::PathChanged {
+                    baseline,
+                    observed,
+                    baseline_labels,
+                    observed_labels,
+                    ..
+                } = event
+                {
+                    return (baseline, observed, baseline_labels, observed_labels);
+                }
+            }
+        }
+        panic!("no path change emitted");
+    }
+
+    fn route_b(enriched: bool) -> Vec<HopStat> {
+        let b2 = hop(2, Some(ip(22)), 3);
+        let b3 = hop(3, Some(ip(23)), 3);
+        let dest = hop(4, Some(ip(9)), 3);
+        if enriched {
+            vec![
+                hop(1, Some(ip(1)), 3),
+                named(b2, Some("b2.example"), Some(222)),
+                named(b3, None, None),
+                dest,
+            ]
+        } else {
+            vec![hop(1, Some(ip(1)), 3), b2, b3, dest]
+        }
+    }
+
+    #[test]
+    fn path_change_labels_align_with_both_paths() {
+        let baseline = vec![
+            named(hop(1, Some(ip(1)), 3), Some("gw.example"), Some(111)),
+            hop(2, None, 0),
+            named(hop(3, Some(ip(3)), 3), Some("a3.example"), Some(333)),
+            hop(4, Some(ip(9)), 3),
+        ];
+        let divergent = vec![route_b(true); 3];
+        let (before, after, before_labels, after_labels) =
+            path_change_labels(&baseline, &divergent);
+        assert_eq!(before.len(), before_labels.len());
+        assert_eq!(after.len(), after_labels.len());
+        assert_eq!(before_labels[0].as_ref().unwrap().asn, Some(111));
+        assert_eq!(
+            before_labels[0].as_ref().unwrap().rdns.as_deref(),
+            Some("gw.example")
+        );
+        assert_eq!(before_labels[1], None, "silent hop has no label");
+        assert_eq!(before_labels[2].as_ref().unwrap().asn, Some(333));
+        assert_eq!(
+            after_labels[0].as_ref().and_then(|l| l.asn),
+            Some(111),
+            "a shared hop without enrichment in the run reuses the baseline's"
+        );
+        let b2 = after_labels[1].as_ref().unwrap();
+        assert_eq!(b2.rdns.as_deref(), Some("b2.example"));
+        assert_eq!(b2.as_name.as_deref(), Some("AS-222"));
+        assert_eq!(b2.country.as_deref(), Some("NL"));
+    }
+
+    #[test]
+    fn path_change_labels_fall_back_to_earlier_enrichment() {
+        let baseline = vec![
+            hop(1, Some(ip(1)), 3),
+            named(hop(2, Some(ip(2)), 3), Some("a2.example"), Some(222)),
+            hop(3, Some(ip(3)), 3),
+            hop(4, Some(ip(9)), 3),
+        ];
+        // The first divergent run is enriched; the triggering run is not.
+        let divergent = vec![route_b(true), route_b(true), route_b(false)];
+        let (_, after, _, after_labels) = path_change_labels(&baseline, &divergent);
+        assert_eq!(after_labels.len(), after.len());
+        assert_eq!(
+            after_labels[1].as_ref().and_then(|l| l.rdns.as_deref()),
+            Some("b2.example"),
+            "a run without enrichment reuses the candidate window"
+        );
+    }
+
+    #[test]
+    fn path_change_without_any_enrichment_still_emits() {
+        let baseline = vec![
+            hop(1, Some(ip(1)), 3),
+            hop(2, Some(ip(2)), 3),
+            hop(3, Some(ip(3)), 3),
+            hop(4, Some(ip(9)), 3),
+        ];
+        let divergent = vec![route_b(false); 3];
+        let (before, after, before_labels, after_labels) =
+            path_change_labels(&baseline, &divergent);
+        assert_eq!(before_labels.len(), before.len());
+        assert_eq!(after_labels.len(), after.len());
+        assert!(before_labels.iter().all(Option::is_none));
+        assert!(after_labels.iter().all(Option::is_none));
     }
 
     #[test]

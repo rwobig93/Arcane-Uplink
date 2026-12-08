@@ -378,19 +378,65 @@ mod tests {
             target_id: "t2".into(),
             ts_unix_ms: 3_000,
         };
-        for event in [&down, &recovered, &other] {
+        let changed = ReachabilityEvent::PathChanged {
+            target_id: "t3".into(),
+            baseline: vec![Some([10, 0, 0, 1].into()), None],
+            observed: vec![Some([10, 0, 0, 2].into())],
+            baseline_labels: vec![
+                Some(uplink_proto::reachability::HopLabel {
+                    rdns: Some("gw.lan".into()),
+                    asn: Some(7922),
+                    as_name: Some("Comcast".into()),
+                    country: Some("US".into()),
+                }),
+                None,
+            ],
+            observed_labels: vec![None],
+            ts_unix_ms: 4_000,
+        };
+        for event in [&down, &recovered, &other, &changed] {
             probes.record_event(event, "Home router").await.unwrap();
         }
+        // A row written before labels existed.
+        temp.store
+            .probes()
+            .record_event(uplink_store::repos::probes::ReachabilityEventRow {
+                target_id: "t4".into(),
+                ts_unix_ms: 500,
+                kind: "path_changed".into(),
+                summary: "old".into(),
+                event_json: r#"{"PathChanged":{"target_id":"t4","baseline":["10.0.0.1"],"observed":["10.0.0.9"],"ts_unix_ms":500}}"#.into(),
+            })
+            .await
+            .unwrap();
 
         let all = EventQuery::new(TimeRange::new(0, i64::MAX), 100);
         let record = |event: &ReachabilityEvent| ReachabilityEventRecord {
             event: event.clone(),
             summary: incident_summary_named(event, "Home router"),
         };
+        let all_events = probes.query_events(None, all).await.unwrap();
         assert_eq!(
-            probes.query_events(None, all).await.unwrap(),
-            vec![record(&recovered), record(&other), record(&down)]
+            all_events[..4],
+            [
+                record(&recovered),
+                record(&changed),
+                record(&other),
+                record(&down)
+            ]
         );
+        match &all_events[4].event {
+            ReachabilityEvent::PathChanged {
+                baseline,
+                baseline_labels,
+                observed_labels,
+                ..
+            } => {
+                assert_eq!(baseline.len(), 1);
+                assert!(baseline_labels.is_empty() && observed_labels.is_empty());
+            }
+            other => panic!("unexpected legacy event {other:?}"),
+        }
         let t1 = probes.query_events(Some("t1"), all).await.unwrap();
         assert_eq!(t1, vec![record(&recovered), record(&down)]);
         assert!(!t1[1].summary.is_empty());

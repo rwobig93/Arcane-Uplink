@@ -191,6 +191,34 @@ impl EventsRetention {
     }
 }
 
+/// Route change history retention: `path_changed` reachability events older
+/// than `max_age` are deleted; every other event kind is left alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathHistoryRetention {
+    pub max_age: time::Duration,
+}
+
+impl Default for PathHistoryRetention {
+    fn default() -> Self {
+        Self {
+            max_age: time::Duration::days(90),
+        }
+    }
+}
+
+impl PathHistoryRetention {
+    /// Prunes once against `now` (a parameter so tests can use synthetic
+    /// time). Returns the number of rows deleted.
+    pub async fn run_once(
+        &self,
+        repo: &crate::repos::probes::ProbesRepo,
+        now: Timestamp,
+    ) -> Result<u64, StoreError> {
+        repo.prune_path_changes(to_unix_ms(now - self.max_age))
+            .await
+    }
+}
+
 fn std_to_time_duration(d: std::time::Duration) -> time::Duration {
     time::Duration::try_from(d).unwrap_or(time::Duration::MAX)
 }
@@ -336,6 +364,52 @@ mod tests {
         assert_eq!(stats.aged_out, 1);
         assert_eq!(stats.over_cap, 0);
         assert_eq!(store.events().max_id().expect("max"), 2);
+    }
+
+    #[tokio::test]
+    async fn path_history_retention_prunes_only_old_path_changes() {
+        use crate::query::{RowQuery, TimeRange};
+        use crate::repos::probes::ReachabilityEventRow;
+
+        let policy = PathHistoryRetention::default();
+        assert_eq!(policy.max_age, time::Duration::days(90));
+
+        let store = crate::test_support::open_test_store().await;
+        let now = uplink_core::time::now();
+        let at = |days: i64| crate::timeutil::to_unix_ms(now - time::Duration::days(days));
+        for (kind, ts) in [
+            ("path_changed", at(91)),
+            ("path_changed", at(1)),
+            ("endpoint_down", at(91)),
+        ] {
+            store
+                .probes()
+                .record_event(ReachabilityEventRow {
+                    target_id: "t1".into(),
+                    ts_unix_ms: ts,
+                    kind: kind.into(),
+                    summary: "s".into(),
+                    event_json: "{}".into(),
+                })
+                .await
+                .expect("record");
+        }
+        let deleted = policy.run_once(&store.probes(), now).await.expect("prune");
+        assert_eq!(deleted, 1);
+        let range = TimeRange::from_unix_ms(at(400), crate::timeutil::to_unix_ms(now) + 1);
+        let left = store
+            .probes()
+            .query_events(None, RowQuery::new(range, 10))
+            .expect("query");
+        let mut kept: Vec<_> = left
+            .iter()
+            .map(|r| (r.kind.as_str(), r.ts_unix_ms))
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            vec![("endpoint_down", at(91)), ("path_changed", at(1))]
+        );
     }
 
     #[tokio::test]

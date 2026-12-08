@@ -108,6 +108,7 @@ pub fn latest_path_change(
                 baseline,
                 observed,
                 ts_unix_ms,
+                ..
             } => Some(PathChange {
                 target_id: target_id.clone(),
                 baseline: baseline.clone(),
@@ -320,6 +321,8 @@ mod tests {
             target_id: "t1".into(),
             baseline: vec![ip(1)],
             observed: vec![ip(2)],
+            baseline_labels: Vec::new(),
+            observed_labels: Vec::new(),
             ts_unix_ms: 1000,
         };
         assert_eq!(

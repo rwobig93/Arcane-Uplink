@@ -9,7 +9,7 @@ use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Task};
 use uplink_proto::agent::{
     StorageSettings, DETAILED_HISTORY_HOURS, EVENT_LOG_DAYS, HOURLY_HISTORY_DAYS, MAX_DATABASE_GB,
-    MINUTE_HISTORY_DAYS,
+    MINUTE_HISTORY_DAYS, PATH_HISTORY_DAYS,
 };
 use uplink_proto::resources::{ResourceSettings, MIN_SAMPLE_INTERVAL_MS};
 
@@ -40,6 +40,7 @@ pub enum Message {
     Minute(String),
     Hourly(String),
     EventLog(String),
+    PathHistory(String),
     MaxSize(String),
     Sampling(String),
     Save,
@@ -54,6 +55,7 @@ struct Inputs {
     minute: String,
     hourly: String,
     event_log: String,
+    path_history: String,
     max_size: String,
     sampling: String,
 }
@@ -65,6 +67,7 @@ impl Inputs {
             minute: storage.minute_history_days.to_string(),
             hourly: storage.hourly_history_days.to_string(),
             event_log: storage.event_log_days.to_string(),
+            path_history: storage.path_history_days.to_string(),
             max_size: storage.max_database_gb.to_string(),
             sampling: seconds_text(resources.sample_interval_ms),
         }
@@ -77,6 +80,7 @@ struct Checked {
     minute: Result<u32, String>,
     hourly: Result<u32, String>,
     event_log: Result<u32, String>,
+    path_history: Result<u32, String>,
     max_size: Result<u32, String>,
     sampling: Result<u32, String>,
     /// Set when every window is in range but their order is not.
@@ -97,6 +101,11 @@ impl Checked {
             minute: whole(&inputs.minute, "Minute history", &MINUTE_HISTORY_DAYS),
             hourly: whole(&inputs.hourly, "Hourly history", &HOURLY_HISTORY_DAYS),
             event_log: whole(&inputs.event_log, "Event log", &EVENT_LOG_DAYS),
+            path_history: whole(
+                &inputs.path_history,
+                "Route change history",
+                &PATH_HISTORY_DAYS,
+            ),
             max_size: whole(&inputs.max_size, "Maximum database size", &MAX_DATABASE_GB),
             sampling: validate_sampling_seconds(&inputs.sampling),
             order: None,
@@ -115,6 +124,7 @@ impl Checked {
             minute_history_days: *self.minute.as_ref().ok()?,
             hourly_history_days: *self.hourly.as_ref().ok()?,
             event_log_days: *self.event_log.as_ref().ok()?,
+            path_history_days: *self.path_history.as_ref().ok()?,
             max_database_gb: *self.max_size.as_ref().ok()?,
         })
     }
@@ -134,6 +144,7 @@ fn shrinks(old: &StorageSettings, new: &StorageSettings) -> bool {
         || new.minute_history_days < old.minute_history_days
         || new.hourly_history_days < old.hourly_history_days
         || new.event_log_days < old.event_log_days
+        || new.path_history_days < old.path_history_days
         || new.max_database_gb < old.max_database_gb
 }
 
@@ -209,6 +220,7 @@ impl State {
             Message::Minute(text) => self.edit(|i| i.minute = text),
             Message::Hourly(text) => self.edit(|i| i.hourly = text),
             Message::EventLog(text) => self.edit(|i| i.event_log = text),
+            Message::PathHistory(text) => self.edit(|i| i.path_history = text),
             Message::MaxSize(text) => self.edit(|i| i.max_size = text),
             Message::Sampling(text) => self.edit(|i| i.sampling = text),
             Message::Save => {
@@ -359,6 +371,19 @@ impl State {
                 &self.inputs.event_log,
                 input(Message::EventLog),
                 checked.event_log.as_ref().err(),
+                p,
+            ))
+            .push(storage_field(
+                "Route change history kept for (days)",
+                range_help(
+                    "How long route changes and the paths before them are listed.",
+                    &PATH_HISTORY_DAYS,
+                    "days",
+                    defaults.path_history_days,
+                ),
+                &self.inputs.path_history,
+                input(Message::PathHistory),
+                checked.path_history.as_ref().err(),
                 p,
             ))
             .push(storage_field(
@@ -574,6 +599,49 @@ mod tests {
         assert!(checked.sampling.is_err());
         let _ = state.update(Message::Save, &client, &mut ctx);
         assert!(!state.save.is_pending() && !state.confirming);
+    }
+
+    #[test]
+    fn route_change_history_parses_validates_and_asks_before_shrinking() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        assert_eq!(state.inputs.path_history, "90");
+
+        let _ = state.update(Message::PathHistory("6".into()), &client, &mut ctx);
+        assert_eq!(
+            Checked::new(&state.inputs).path_history.unwrap_err(),
+            "Route change history must be a whole number from 7 to 365."
+        );
+        assert!(state.pending_change().is_none());
+
+        let _ = state.update(Message::PathHistory("30".into()), &client, &mut ctx);
+        assert_eq!(
+            state.pending_change().map(|c| c.0.path_history_days),
+            Some(30)
+        );
+        let _ = state.update(Message::Save, &client, &mut ctx);
+        assert!(state.confirming);
+
+        let _ = state.update(Message::CancelSave, &client, &mut ctx);
+        let _ = state.update(Message::PathHistory("120".into()), &client, &mut ctx);
+        let _ = state.update(Message::Save, &client, &mut ctx);
+        assert!(!state.confirming);
+        assert!(state.save.is_pending());
+    }
+
+    #[test]
+    fn shrinks_only_when_route_history_gets_shorter() {
+        let old = StorageSettings::default();
+        let shorter = StorageSettings {
+            path_history_days: 30,
+            ..old
+        };
+        let longer = StorageSettings {
+            path_history_days: 365,
+            ..old
+        };
+        assert!(shrinks(&old, &shorter));
+        assert!(!shrinks(&old, &longer));
     }
 
     #[test]

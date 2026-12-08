@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_core::collector::PrivilegeMode;
 use uplink_proto::agent::{StorageSettings, PILLAR};
-use uplink_store::retention::{EventsRetention, RetentionJob};
+use uplink_store::retention::{EventsRetention, PathHistoryRetention, RetentionJob};
 use uplink_store::{StoreConfig, StoreError, StoreMode};
 
 use crate::agent_pillar::StorageControl;
@@ -269,6 +269,12 @@ impl StorageSettingsCell {
             ..EventsRetention::default()
         }
     }
+
+    pub fn path_history_retention(&self) -> PathHistoryRetention {
+        PathHistoryRetention {
+            max_age: time::Duration::days(i64::from(self.get().path_history_days)),
+        }
+    }
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -345,6 +351,7 @@ mod tests {
             minute_history_days: 3,
             hourly_history_days: 40,
             event_log_days: 10,
+            path_history_days: 20,
             max_database_gb: 2,
         })
         .await
@@ -355,6 +362,10 @@ mod tests {
         assert_eq!(job.rollup_1h_retention, time::Duration::days(40));
         assert_eq!(job.max_db_size_bytes, 2 * 1024 * 1024 * 1024);
         assert_eq!(cell.events_retention().max_age, time::Duration::days(10));
+        assert_eq!(
+            cell.path_history_retention().max_age,
+            time::Duration::days(20)
+        );
     }
 
     #[test]

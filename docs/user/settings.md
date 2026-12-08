@@ -41,8 +41,11 @@ Controls how long the service keeps data. Shorter periods save disk space.
 | Minute history kept for (days) | One summary per minute |
 | Hourly history kept for (days) | One summary per hour |
 | Event log kept for (days) | How long events and alert history are listed |
+| Route change history kept for (days) | How long route changes and the paths before them are listed |
 | Maximum database size (GB) | The most disk space history may use |
 | Take a reading every (seconds) | How often resource readings are taken |
+
+Route changes list the hop host names, networks (ASN) and countries as they were known when the route changed. They are not looked up again later, so a hop whose details could not be found at the time shows only its address, and an address reassigned afterwards is not corrected. Route changes recorded before this was added show addresses only.
 
 Each field shows its allowed range. Detailed readings cannot be kept longer than minute history, and minute history cannot be kept longer than hourly history. Choose **Save**. If the new settings shorten any period, a dialog titled "Delete older history?" warns that older readings are deleted at the next cleanup and that this cannot be undone.
 
