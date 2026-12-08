@@ -1,8 +1,6 @@
 //! Rendering for the installs screen.
 
-use iced::widget::{
-    column, container, row, scrollable, space, text, text_input, toggler, Column, Row,
-};
+use iced::widget::{column, container, row, space, text, text_input, toggler, Column, Row};
 use iced::{Alignment, Element, Length};
 
 use super::lib::calendar::{display_offset, format_short};
@@ -17,6 +15,7 @@ use crate::kit::export::ExportButtons;
 use crate::kit::form::{chip, small_button};
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
+use crate::kit::scroll::ScrollPage;
 use crate::kit::skeleton::Skeleton;
 use crate::kit::table::table;
 use crate::kit::tabs::Tabs;
@@ -324,10 +323,7 @@ fn details<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
             .color(p.text_muted),
         );
     }
-    scrollable(container(list).padding([0, 12]))
-        .style(p.scrollable())
-        .height(Length::Fill)
-        .into()
+    ScrollPage::new(list).view(p)
 }
 
 fn event_row<'a>(line: &'a EventLine, p: Palette) -> Element<'a, Message> {

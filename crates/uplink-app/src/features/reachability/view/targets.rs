@@ -1,6 +1,6 @@
 //! Targets tab: configured targets with add, edit, check-now and delete.
 
-use iced::widget::{column, row, scrollable, space, text};
+use iced::widget::{column, row, space, text};
 use iced::{Alignment, Element, Length};
 use uplink_proto::reachability::{CheckKind, TargetStatus};
 
@@ -10,6 +10,7 @@ use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
 use crate::kit::form::{action_button, card, small_button};
+use crate::kit::scroll::ScrollPage;
 use crate::kit::search_field::SearchField;
 use crate::theme::{ButtonKind, Palette};
 
@@ -39,14 +40,10 @@ pub fn tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
             let list: Element<'a, Message> = if shown.is_empty() {
                 super::no_matches(p)
             } else {
-                scrollable(
-                    column(shown.into_iter().map(|status| target_row(state, status, p)))
-                        .spacing(6)
-                        .padding([0, 12]),
+                ScrollPage::new(
+                    column(shown.into_iter().map(|status| target_row(state, status, p))).spacing(6),
                 )
-                .style(p.scrollable())
-                .height(Length::Fill)
-                .into()
+                .view(p)
             };
             column![
                 SearchField::new("Filter by name or host", &state.filter, Message::Filter).view(p),

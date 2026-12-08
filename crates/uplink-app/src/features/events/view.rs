@@ -1,8 +1,6 @@
 //! Rendering for the events screen.
 
-use iced::widget::{
-    column, container, mouse_area, row, scrollable, space, text, text_input, toggler,
-};
+use iced::widget::{column, container, mouse_area, row, space, text, text_input, toggler};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use uplink_proto::events::{Criticality, EventRecord};
 
@@ -14,6 +12,7 @@ use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
 use crate::kit::last_updated::{format_relative_age, now_ms};
 use crate::kit::list::ListRow;
+use crate::kit::scroll::ScrollPage;
 use crate::kit::tabs::Tabs;
 use crate::motion::MotionClock;
 use crate::shell::ctx::ViewCtx;
@@ -208,10 +207,7 @@ fn log_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Element<'a
             .padding(8),
         );
     }
-    scrollable(container(list).padding([0, 12]))
-        .style(p.scrollable())
-        .height(Length::Fill)
-        .into()
+    ScrollPage::new(list).view(p)
 }
 
 /// Badge and icon tone per level, rising with the level so the four stay

@@ -1,6 +1,6 @@
 //! History tab: round-trip latency and loss for the selected target, plus one hop's history.
 
-use iced::widget::{column, pick_list, row, scrollable, space, text};
+use iced::widget::{column, pick_list, row, space, text};
 use iced::{Alignment, Element, Length};
 
 use super::super::{HopChoice, Loadable, Message, State};
@@ -10,6 +10,7 @@ use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
 use crate::kit::panel::Section;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
+use crate::kit::scroll::ScrollPage;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::Palette;
 
@@ -63,8 +64,7 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
             )
         ),
     ]
-    .spacing(8)
-    .padding([0, 12]);
+    .spacing(8);
 
     if state.hop_choices.is_empty() {
         body = body.push(EmptyState::new("No hop data yet to chart per-hop history").view(p));
@@ -115,12 +115,9 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
         }
     }
 
-    column![
-        header,
-        scrollable(body).style(p.scrollable()).height(Length::Fill),
-    ]
-    .spacing(12)
-    .into()
+    column![header, ScrollPage::new(body).view(p),]
+        .spacing(12)
+        .into()
 }
 
 fn titled<'a>(

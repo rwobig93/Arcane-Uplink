@@ -27,6 +27,7 @@ pub mod modal;
 pub mod panel;
 pub mod range_picker;
 pub mod resize_edges;
+pub mod scroll;
 pub mod search_field;
 pub mod skeleton;
 pub mod snooze_dialog;

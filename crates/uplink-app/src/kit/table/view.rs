@@ -1,8 +1,9 @@
 use iced::alignment::Vertical;
-use iced::widget::{column, container, mouse_area, row, scrollable, space, text};
-use iced::{mouse, Element, Length};
+use iced::widget::{column, container, mouse_area, row, space, text};
+use iced::{mouse, Element, Length, Padding};
 
 use super::super::focus_button::focus_button;
+use super::super::scroll::{gutter_padding, ScrollPage};
 use super::column::{Column, ColumnWidth, SortDirection};
 use super::state::{is_striped, TableMessage, TableState};
 use super::tree::TreeInfo;
@@ -12,6 +13,11 @@ use crate::theme::Palette;
 const CELL_PADDING: f32 = 8.0;
 const RESIZE_HANDLE: f32 = 6.0;
 const INDENT: f32 = 16.0;
+
+/// Right inset shared by the header bar and the scrolling body so columns stay aligned.
+fn inset() -> Padding {
+    gutter_padding()
+}
 
 fn length(width: ColumnWidth) -> Length {
     match width {
@@ -115,6 +121,7 @@ where
     let bar = container(row(cells))
         .width(Length::Fill)
         .height(metrics.header_height)
+        .padding(inset())
         .style(palette.table_header());
 
     let mut area = mouse_area(bar).on_release(wrap(TableMessage::ResizeEnd));
@@ -158,13 +165,10 @@ where
     }
     lines = lines.push(space().height(bottom));
 
-    scrollable(lines)
+    ScrollPage::new(lines)
         .id(state.scroll_id().clone())
         .on_scroll(move |viewport| wrap(TableMessage::Scrolled(viewport)))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(palette.scrollable())
-        .into()
+        .view(palette)
 }
 
 fn data_row<'a, R, M>(
@@ -230,4 +234,17 @@ where
         .on_press(wrap(TableMessage::Select(source)))
         .on_double_click(wrap(TableMessage::Activate(source)))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kit::scroll::GUTTER;
+
+    #[test]
+    fn header_and_body_share_the_gutter() {
+        assert_eq!(inset(), gutter_padding());
+        assert_eq!(inset().right, GUTTER);
+        assert_eq!(inset().left, 0.0);
+    }
 }

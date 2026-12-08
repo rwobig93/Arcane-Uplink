@@ -22,6 +22,7 @@ use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, caption, card, cell, small_button};
 use crate::kit::list::ListRow;
 use crate::kit::modal::{Modal, ModalSize};
+use crate::kit::scroll::{gutter_padding, ScrollPage};
 use crate::kit::search_field::SearchField;
 use crate::kit::snooze_dialog::SnoozeDialog;
 use crate::kit::status_glyph::StatusGlyph;
@@ -132,19 +133,13 @@ fn tab_body<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Mess
         ALERTS_TAB => alerts_tab(state, p, ctx),
         RULES_TAB => rules_tab(state, p),
         CHANNELS_TAB => channels_tab(state, p),
-        QUIET_HOURS_TAB => scrollable(container(state.quiet_form.view(p)).padding([0, 12]))
-            .style(p.scrollable())
-            .height(Length::Fill)
-            .into(),
+        QUIET_HOURS_TAB => ScrollPage::new(state.quiet_form.view(p)).view(p),
         _ => space().into(),
     }
 }
 
 fn scroll_list<'a>(p: Palette, rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
-    scrollable(container(column(rows).spacing(6).width(Length::Fill)).padding([0, 12]))
-        .style(p.scrollable())
-        .height(Length::Fill)
-        .into()
+    ScrollPage::new(column(rows).spacing(6).width(Length::Fill)).view(p)
 }
 
 fn badge<'a>(p: Palette, label: &str, tone: Tone) -> Element<'a, Message> {
@@ -155,7 +150,7 @@ fn header_row<'a>(p: Palette, columns: Vec<(Length, &'static str)>) -> Element<'
     let cells = columns
         .into_iter()
         .map(|(width, label)| cell(width, caption(p, label, None)));
-    container(row(cells).spacing(10).padding([0, 12]))
+    container(row(cells).spacing(10).padding(gutter_padding()))
         .width(Length::Fill)
         .into()
 }
@@ -291,7 +286,7 @@ fn alert_header<'a>(state: &State, p: Palette, mode: AlertMode) -> Element<'a, M
     for (width, label) in mode.columns() {
         cells = cells.push(cell(width, caption(p, label, None)));
     }
-    container(cells.padding([0, 12]).align_y(Alignment::Center))
+    container(cells.padding(gutter_padding()).align_y(Alignment::Center))
         .width(Length::Fill)
         .into()
 }

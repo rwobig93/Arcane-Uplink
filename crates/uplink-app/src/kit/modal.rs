@@ -13,6 +13,7 @@ use iced::{Alignment, Background, Border, Element, Length, Theme};
 
 use crate::kit::focus_button::{focus_button, inert};
 use crate::kit::focus_reveal::MODAL_BODY;
+use crate::kit::scroll::GUTTER;
 use crate::theme::style::glow_shadow;
 use crate::theme::Palette;
 
@@ -69,7 +70,7 @@ pub fn body<'a, M: 'a>(p: Palette, content: impl Into<Element<'a, M>>) -> Elemen
     scrollable(container(content).padding([0, 16]))
         .id(MODAL_BODY)
         .direction(Direction::Vertical(
-            Scrollbar::new().width(8).scroller_width(6).spacing(12),
+            Scrollbar::new().width(8).scroller_width(6).spacing(GUTTER),
         ))
         .style(p.scrollable())
         .into()

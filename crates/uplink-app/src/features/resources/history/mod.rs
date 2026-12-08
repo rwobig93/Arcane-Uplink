@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 
-use iced::widget::{column, row, scrollable, space, text};
+use iced::widget::{column, row, space, text};
 use iced::{Element, Length, Task};
 use uplink_proto::query::TimeRange;
 use uplink_proto::resources::{
@@ -29,6 +29,7 @@ use crate::kit::empty_state::EmptyState;
 use crate::kit::form::small_button;
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
+use crate::kit::scroll::ScrollPage;
 use crate::kit::search_field::SearchField;
 use crate::motion::{Animate, MotionClock};
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -356,11 +357,7 @@ impl State {
                 };
                 sections.push(self.disclosure(&section, content, false, p));
             }
-            scrollable(column(sections).spacing(12).padding([0, 12]))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(p.scrollable())
-                .into()
+            ScrollPage::new(column(sections).spacing(12)).view(p)
         };
         column![picker, search, body]
             .spacing(12)

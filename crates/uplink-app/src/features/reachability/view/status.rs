@@ -1,6 +1,6 @@
 //! Status tab: one card per target with its current state.
 
-use iced::widget::{column, container, mouse_area, row, scrollable, text, Row};
+use iced::widget::{column, container, mouse_area, row, text, Row};
 use iced::{mouse, Alignment, Border, Element, Length, Theme};
 use uplink_proto::reachability::{ProbeModes, TargetState, TargetStatus};
 
@@ -11,6 +11,7 @@ use super::super::{Loadable, Message, State};
 use crate::format::time::LocalOffset;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
+use crate::kit::scroll::ScrollPage;
 use crate::kit::search_field::SearchField;
 use crate::kit::status_glyph::StatusGlyph;
 use crate::kit::tooltip::{Position, Tooltip};
@@ -46,9 +47,7 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
     });
     column![
         search,
-        scrollable(Row::with_children(cards).spacing(12).wrap())
-            .style(p.scrollable())
-            .height(Length::Fill),
+        ScrollPage::new(Row::with_children(cards).spacing(12).wrap()).view(p),
     ]
     .spacing(12)
     .into()

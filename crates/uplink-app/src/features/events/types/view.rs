@@ -1,6 +1,6 @@
 //! Rendering for the event types tab.
 
-use iced::widget::{column, container, row, scrollable, space, text, text_input, toggler};
+use iced::widget::{column, container, row, space, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 use uplink_proto::events::{
     Criticality, EventKind, ThroughputDirection, WatchList, DEFAULT_COMBINED_THROUGHPUT_MBPS,
@@ -20,6 +20,7 @@ use crate::kit::collapsible::Collapsible;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::small_button;
 use crate::kit::panel::{Panel, Section};
+use crate::kit::scroll::ScrollPage;
 use crate::kit::tooltip::Tooltip;
 use crate::theme::{ButtonKind, Palette};
 
@@ -52,10 +53,7 @@ pub fn tab<'a>(state: &'a TypesState, p: Palette, config: &UiConfig) -> Element<
     for section in group_sections(state, config, p) {
         body = body.push(section);
     }
-    scrollable(body.padding([0, 12]).width(Length::Fill))
-        .style(p.scrollable())
-        .height(Length::Fill)
-        .into()
+    ScrollPage::new(body).view(p)
 }
 
 /// One bordered section per kind group, in display order.

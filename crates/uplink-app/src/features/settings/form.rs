@@ -1,11 +1,12 @@
 //! View helpers shared by the settings sections.
 
-use iced::widget::{column, container, row, scrollable, text, text_input, toggler, Row};
+use iced::widget::{column, container, row, text, text_input, toggler, Row};
 use iced::{Alignment, Element, Length};
 
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
+use crate::kit::scroll::ScrollPage;
 use crate::shell::ctx::AppCtx;
 use crate::theme::{ButtonKind, Palette};
 
@@ -179,9 +180,7 @@ pub fn setting_row<'a, M: 'a>(
 
 /// Scrolls a tab's content inside the page padding.
 pub fn scroll_page<'a, M: 'a>(content: impl Into<Element<'a, M>>, p: Palette) -> Element<'a, M> {
-    scrollable(container(content.into()).padding(16).width(Length::Fill))
-        .style(p.scrollable())
-        .width(Length::Fill)
-        .height(Length::Fill)
+    container(ScrollPage::new(content).view(p))
+        .padding(16)
         .into()
 }

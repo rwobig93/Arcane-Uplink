@@ -8,16 +8,18 @@ pub mod processes;
 use std::time::Instant;
 
 use iced::futures::{stream, Stream, StreamExt};
-use iced::widget::{column, row, scrollable, space, text};
+use iced::widget::{column, row, space, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use uplink_proto::client::ConnectionStatus;
 
 use crate::features::Route;
 use crate::kit::last_updated::{now_ms, ticks, LastUpdated};
+use crate::kit::scroll::ScrollPage;
 use crate::kit::tabs::{TabItem, Tabs, TabsState};
 use crate::motion::frames;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
+use crate::theme::Palette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -134,9 +136,9 @@ impl State {
         .align_y(Alignment::Center);
 
         let body: Element<'a, Message> = match self.selected() {
-            Tab::Overview => live_tab(self.live.overview(p, ctx).map(Message::Live)),
-            Tab::Temperatures => live_tab(self.live.temperatures(p).map(Message::Live)),
-            Tab::Pressure => live_tab(self.live.pressure(p, ctx.clock).map(Message::Live)),
+            Tab::Overview => live_tab(self.live.overview(p, ctx).map(Message::Live), p),
+            Tab::Temperatures => live_tab(self.live.temperatures(p).map(Message::Live), p),
+            Tab::Pressure => live_tab(self.live.pressure(p, ctx.clock).map(Message::Live), p),
             Tab::History => self.history.view(ctx).map(Message::History),
             Tab::Processes => self.processes.view(ctx).map(Message::Processes),
         };
@@ -239,11 +241,8 @@ fn items(offered: &[Tab]) -> Vec<TabItem> {
         .collect()
 }
 
-fn live_tab(content: Element<'_, Message>) -> Element<'_, Message> {
-    scrollable(content)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+fn live_tab(content: Element<'_, Message>, p: Palette) -> Element<'_, Message> {
+    ScrollPage::new(content).view(p)
 }
 
 fn activity_changes(active: &bool) -> impl Stream<Item = bool> + use<> {

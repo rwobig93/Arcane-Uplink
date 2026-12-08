@@ -1,7 +1,7 @@
 //! Incidents tab: every target's incidents with the agent-built summary, and per-incident
 //! HTML/PDF reports rendered by the agent.
 
-use iced::widget::{column, row, scrollable, space, text};
+use iced::widget::{column, row, space, text};
 use iced::{Alignment, Element, Length};
 use uplink_proto::reachability::{ReachabilityEventKind, ReachabilityEventRecord};
 
@@ -14,6 +14,7 @@ use crate::kit::export::ExportButtons;
 use crate::kit::form::{card, error_text, small_button};
 use crate::kit::last_updated::format_absolute;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
+use crate::kit::scroll::ScrollPage;
 use crate::theme::{ButtonKind, Palette};
 
 pub fn tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
@@ -42,14 +43,10 @@ pub fn tab<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
             .view(p),
         Loadable::Loading if records.is_empty() => EmptyState::new("Loading incidents...").view(p),
         _ if records.is_empty() => EmptyState::new("No incidents recorded").view(p),
-        _ => scrollable(
-            column(records.iter().map(|record| incident_row(state, record, p)))
-                .spacing(6)
-                .padding([0, 12]),
+        _ => ScrollPage::new(
+            column(records.iter().map(|record| incident_row(state, record, p))).spacing(6),
         )
-        .style(p.scrollable())
-        .height(Length::Fill)
-        .into(),
+        .view(p),
     };
     column![header, body].spacing(12).into()
 }
