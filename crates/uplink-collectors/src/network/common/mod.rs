@@ -17,6 +17,7 @@
 pub mod dns;
 pub mod flow;
 pub mod persist;
+pub mod persist_queue;
 pub mod source;
 
 pub use dns::{DnsCache, DnsObservation};
@@ -25,6 +26,7 @@ pub use flow::{
     LiveFlow, OpenFlows,
 };
 pub use persist::FlowPersistence;
+pub use persist_queue::{PersistJob, PersistQueue, PersistReport};
 pub use source::{DnsObserver, FlowSource};
 pub use uplink_proto::network::{
     ActivityEvent, AppRef, CollectionMode, Direction, FlowRollup, FlowStat, HostSource, LiveView,
