@@ -21,6 +21,7 @@ use crate::kit::empty_state::EmptyState;
 use crate::kit::form::small_button;
 use crate::kit::panel::{Panel, Section};
 use crate::kit::scroll::ScrollPage;
+use crate::kit::search_field::{self, SearchField};
 use crate::kit::tooltip::Tooltip;
 use crate::theme::{ButtonKind, Palette};
 
@@ -37,7 +38,7 @@ pub fn tab<'a>(state: &'a TypesState, p: Palette, config: &UiConfig) -> Element<
     if matches!(state.load, Load::Idle | Load::Loading) {
         return EmptyState::new("Loading event types...").view(p);
     }
-    let mut body = column![levels_panel(p), toolbar(state, p)].spacing(12);
+    let mut body = column![toolbar(state, p), levels_panel(p)].spacing(12);
     if let Load::ReadOnly(reason) = &state.load {
         body = body.push(
             Panel::new(
@@ -50,13 +51,26 @@ pub fn tab<'a>(state: &'a TypesState, p: Palette, config: &UiConfig) -> Element<
             .view(p),
         );
     }
-    for section in group_sections(state, config, p) {
+    let sections = group_sections(state, config, p);
+    if sections.is_empty() {
+        body = body.push(
+            EmptyState::new("No event types match")
+                .action_button(
+                    "Clear search",
+                    ButtonKind::Ghost,
+                    Message::Search(String::new()),
+                )
+                .view(p),
+        );
+    }
+    for section in sections {
         body = body.push(section);
     }
     ScrollPage::new(body).view(p)
 }
 
-/// One bordered section per kind group, in display order.
+/// One bordered section per kind group, in display order, showing the rows the search matches.
+/// A group whose own name matches shows all of its rows.
 fn group_sections<'a>(
     state: &'a TypesState,
     config: &UiConfig,
@@ -64,11 +78,20 @@ fn group_sections<'a>(
 ) -> Vec<Element<'a, Message>> {
     let editable = state.editable();
     let rows = state.draft.rows();
+    let query = state.search.as_str();
     TypeGroup::ALL
         .into_iter()
-        .map(|group| {
+        .filter_map(|group| {
+            let whole_group = search_field::matches(query, group.label());
+            let visible: Vec<&Row> = rows
+                .iter()
+                .filter(|row| row.group == group && (whole_group || row.matches(query)))
+                .collect();
+            if visible.is_empty() {
+                return None;
+            }
             let mut content = column![].spacing(6);
-            for row in rows.iter().filter(|row| row.group == group) {
+            for row in visible {
                 let header = kind_row(row, editable, p);
                 content = content.push(match options_body(state, &row.kind, editable, p) {
                     Some(body) => {
@@ -79,7 +102,7 @@ fn group_sections<'a>(
                     None => header,
                 });
             }
-            Section::new(group.label(), content).view(p)
+            Some(Section::new(group.label(), content).view(p))
         })
         .collect()
 }
@@ -182,16 +205,21 @@ fn save_status(state: &TypesState, p: Palette) -> Element<'_, Message> {
 }
 
 fn toolbar(state: &TypesState, p: Palette) -> Element<'_, Message> {
+    let search = SearchField::new("Search event types", &state.search, Message::Search).view(p);
     let reset = small_button(
         p,
         "Reset all to defaults",
         ButtonKind::Ghost,
         (state.editable() && !state.draft.all_default()).then_some(Message::ResetAll),
     );
-    row![container(save_status(state, p)).width(Length::Fill), reset]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into()
+    row![
+        search,
+        container(save_status(state, p)).width(Length::Fill),
+        reset
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Message> {
@@ -437,6 +465,23 @@ mod tests {
             .rows()
             .iter()
             .all(|row| !event_kind_label(&row.kind).contains("Alert raised")));
+        let _ = tab(&state, Palette::default(), &UiConfig::default());
+    }
+
+    #[test]
+    fn a_filter_that_matches_one_group_shows_one_section() {
+        let mut state = ready();
+        state.search = "reachability".into();
+        let sections = group_sections(&state, &UiConfig::default(), Palette::default());
+        assert_eq!(sections.len(), 1);
+    }
+
+    #[test]
+    fn a_filter_with_no_match_shows_no_sections_and_the_empty_state() {
+        let mut state = ready();
+        state.search = "no such event type".into();
+        let sections = group_sections(&state, &UiConfig::default(), Palette::default());
+        assert!(sections.is_empty());
         let _ = tab(&state, Palette::default(), &UiConfig::default());
     }
 

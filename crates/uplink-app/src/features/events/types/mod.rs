@@ -69,6 +69,8 @@ pub enum Message {
     Threshold(ThroughputDirection, String),
     ThresholdEnabled(ThroughputDirection, bool),
     ResetThreshold(ThroughputDirection),
+    /// The whole event type filter query.
+    Search(String),
     /// The ignore-system-processes switch of a first-seen network kind.
     IgnoreSystem(EventKind, bool),
     /// A section chevron was pressed; the events screen persists the state.
@@ -94,6 +96,8 @@ pub struct TypesState {
     pub(super) inputs: [String; 2],
     pub(super) input_errors: [Option<String>; 2],
     pub(super) thresholds: [ThresholdInput; 3],
+    /// The event type filter; the view narrows the rows, the draft is untouched.
+    search: String,
 }
 
 /// The text field of one throughput direction.
@@ -135,6 +139,7 @@ impl TypesState {
             inputs: Default::default(),
             input_errors: Default::default(),
             thresholds: Default::default(),
+            search: String::new(),
         };
         state.sync_threshold_input();
         state
@@ -184,6 +189,10 @@ impl TypesState {
             Message::Threshold(direction, text) => self.edit_threshold(direction, text),
             Message::ThresholdEnabled(direction, enabled) => {
                 self.set_direction_enabled(direction, enabled)
+            }
+            Message::Search(query) => {
+                self.search = query;
+                Task::none()
             }
             // Persisted by the events screen, which owns the UI state.
             Message::Section(_) => Task::none(),
@@ -737,5 +746,21 @@ mod tests {
             ["1000", "500", "500"]
         );
         assert!(state.draft.all_default());
+    }
+
+    #[test]
+    fn search_changes_only_the_query() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let client = EventsClient::new(ctx.host.clone());
+        let mut state = state();
+        let _ = state.apply_edit(Message::Toggle(EventKind::InstallAdded, false));
+        let (save, revision, draft) = (state.save.clone(), state.revision, state.draft.clone());
+        let _ = state.update(Message::Search("disk".into()), &client, &mut ctx);
+        assert_eq!(state.search, "disk");
+        assert_eq!(state.save, save);
+        assert_eq!(state.revision, revision);
+        assert_eq!(state.draft, draft);
     }
 }

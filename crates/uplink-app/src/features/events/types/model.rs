@@ -6,6 +6,9 @@ use uplink_proto::events::{
     WatchGuard, WatchList, MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
 };
 
+use crate::copy::event_kind_label;
+use crate::kit::search_field;
+
 /// The throughput directions in display order.
 pub const DIRECTIONS: [ThroughputDirection; 3] = [
     ThroughputDirection::Combined,
@@ -148,6 +151,17 @@ pub struct Row {
 impl Row {
     pub fn is_default(&self) -> bool {
         self.setting == self.default && self.options_default
+    }
+
+    /// Whether every term of the query appears in the label, description or group name.
+    pub fn matches(&self, query: &str) -> bool {
+        let haystack = format!(
+            "{} {} {}",
+            event_kind_label(&self.kind),
+            kind_description(&self.kind),
+            self.group.label()
+        );
+        search_field::matches(query, &haystack)
     }
 }
 
@@ -858,5 +872,21 @@ mod tests {
         assert_eq!(payload.system_files.ignore_paths, ["/etc/*.bak"]);
         draft.remove_path(WatchList::IgnorePaths, 0);
         assert!(draft.paths(WatchList::IgnorePaths).is_empty());
+    }
+
+    #[test]
+    fn row_search_matches_label_description_and_group() {
+        let rows = effective_rows(&EventSettings::default());
+        let row = |kind: EventKind| rows.iter().find(|row| row.kind == kind).unwrap();
+        let service = row(EventKind::NetworkServiceFirstSeen);
+        assert!(service.matches("service"));
+        assert!(service.matches("connection"));
+        assert!(row(EventKind::InstallAdded).matches("installs"));
+        assert!(service.matches("network"));
+        assert!(service.matches("NETWORK SERVICE"));
+        assert!(!service.matches("network throughput"));
+        assert!(!service.matches("installs"));
+        assert!(service.matches(""));
+        assert!(service.matches("   "));
     }
 }
