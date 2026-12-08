@@ -6,7 +6,7 @@ use iced::widget::canvas::{self, Action, Event, Frame, Geometry, Path, Stroke, T
 use iced::widget::text::Alignment as TextAlign;
 use iced::widget::Canvas;
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
-use uplink_proto::query::TimeRange;
+use uplink_proto::query::{TimeRange, UnixMs};
 
 use super::decimate::{Decimator, Sample};
 use super::hover::{in_window, nearest_index, tooltip_origin};
@@ -83,6 +83,8 @@ impl Plot {
 #[derive(Debug, Default)]
 pub struct Pointer {
     hover: Option<Point>,
+    /// Index last reported through `on_hover`, so moves within one point stay silent.
+    hovered: Option<usize>,
     drag_from: Option<f32>,
     drag_to: f32,
 }
@@ -93,6 +95,7 @@ pub struct Chart<'a, M> {
     clock: MotionClock,
     colors: ChartColors,
     on_select: Option<Box<dyn Fn(TimeRange) -> M + 'a>>,
+    on_hover: Option<Box<dyn Fn(Option<UnixMs>) -> M + 'a>>,
     height: Length,
     axes: bool,
     wheel_zoom: bool,
@@ -106,6 +109,7 @@ impl<'a, M: 'a> Chart<'a, M> {
             clock,
             colors,
             on_select: None,
+            on_hover: None,
             height: Length::Fixed(180.0),
             axes: true,
             wheel_zoom: true,
@@ -116,6 +120,13 @@ impl<'a, M: 'a> Chart<'a, M> {
     /// Enables drag-to-brush and wheel zoom, both reporting the chosen x window.
     pub fn on_select(mut self, f: impl Fn(TimeRange) -> M + 'a) -> Self {
         self.on_select = Some(Box::new(f));
+        self
+    }
+
+    /// Reports the timestamp of the nearest visible point when the hovered point changes, and
+    /// `None` once the cursor leaves the plot area.
+    pub fn on_hover(mut self, f: impl Fn(Option<UnixMs>) -> M + 'a) -> Self {
+        self.on_hover = Some(Box::new(f));
         self
     }
 
@@ -160,6 +171,25 @@ impl<'a, M: 'a> Chart<'a, M> {
             true,
             (widest as f32 * CHAR_WIDTH + 12.0).clamp(28.0, 120.0),
         )
+    }
+
+    /// Index of the visible sample nearest to the chart-local `x`.
+    fn nearest_visible(&self, plot: Plot, x: f32) -> Option<usize> {
+        let window = self.state.window()?;
+        let xs = &self.state.data.xs;
+        let at = Decimator::new(window, plot.0.width).ms_at(x - plot.0.x);
+        nearest_index(xs, in_window(xs, window), at)
+    }
+
+    /// Message for a hover change; `None` while the nearest point is unchanged.
+    fn hover_message(&self, pointer: &mut Pointer, over: Option<Point>, plot: Plot) -> Option<M> {
+        let on_hover = self.on_hover.as_ref()?;
+        let index = over.and_then(|p| self.nearest_visible(plot, p.x));
+        if index == pointer.hovered {
+            return None;
+        }
+        pointer.hovered = index;
+        Some(on_hover(index.map(|i| self.state.data.xs[i])))
     }
 
     fn series_color(&self, index: usize) -> Color {
@@ -342,8 +372,7 @@ impl<'a, M: 'a> Chart<'a, M> {
         };
         let data = &self.state.data;
         let dec = Decimator::new(window, plot.0.width);
-        let at = dec.ms_at(cursor.x - plot.0.x);
-        let Some(index) = nearest_index(&data.xs, in_window(&data.xs, window), at) else {
+        let Some(index) = self.nearest_visible(plot, cursor.x) else {
             return;
         };
         let x = plot.0.x + dec.x_px(data.xs[index]);
@@ -489,13 +518,21 @@ impl<M> canvas::Program<M> for Chart<'_, M> {
                         .clamp(plot.0.x, plot.right());
                     return Some(Action::request_redraw());
                 }
+                let message = self.hover_message(pointer, in_plot, plot);
                 if in_plot == pointer.hover {
-                    return None;
+                    return message.map(Action::publish);
                 }
                 pointer.hover = in_plot;
-                Some(Action::request_redraw())
+                Some(message.map_or_else(Action::request_redraw, Action::publish))
             }
-            mouse::Event::CursorLeft => pointer.hover.take().map(|_| Action::request_redraw()),
+            mouse::Event::CursorLeft => {
+                let message = self.hover_message(pointer, None, plot);
+                let was_hovering = pointer.hover.take().is_some();
+                match message {
+                    Some(m) => Some(Action::publish(m)),
+                    None => was_hovering.then(Action::request_redraw),
+                }
+            }
             mouse::Event::ButtonPressed(Button::Left) => {
                 let p = in_plot?;
                 self.on_select.as_ref()?;
@@ -633,5 +670,107 @@ mod tests {
         let pts = [Point::new(-10.0, 0.0), Point::new(30.0, 40.0)];
         let out = clip_x(&pts, 0.0, 20.0);
         assert_eq!(out, vec![Point::new(0.0, 10.0), Point::new(20.0, 30.0)]);
+    }
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use std::time::Instant;
+
+    use iced::widget::canvas::Program;
+
+    use super::*;
+    use crate::kit::chart::{ChartData, Series};
+    use crate::theme::Palette;
+
+    const BOUNDS: Rectangle = Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 400.0,
+        height: 180.0,
+    };
+
+    fn state() -> (ChartState, MotionClock) {
+        let clock = MotionClock::new(Instant::now(), true);
+        let mut state = ChartState::new(ChartKind::Line);
+        let data = ChartData::new(vec![0, 100, 200, 300, 400])
+            .with_series(Series::new("a", vec![Some(1.0); 5]));
+        state.set_data(data, &clock);
+        (state, clock)
+    }
+
+    /// Cursor x inside the plot at `ms`.
+    fn x_at(chart: &Chart<'_, Option<UnixMs>>, ms: UnixMs) -> f32 {
+        let plot = chart.plot(BOUNDS.size());
+        let window = chart.state.window().unwrap();
+        plot.0.x + Decimator::new(window, plot.0.width).x_px(ms)
+    }
+
+    fn move_to(
+        chart: &Chart<'_, Option<UnixMs>>,
+        pointer: &mut Pointer,
+        x: f32,
+    ) -> Option<Option<UnixMs>> {
+        let plot = chart.plot(BOUNDS.size());
+        let at = Point::new(x, plot.0.y + plot.0.height / 2.0);
+        let event = Event::Mouse(mouse::Event::CursorMoved { position: at });
+        let action = chart.update(pointer, &event, BOUNDS, Cursor::Available(at))?;
+        action.into_inner().0
+    }
+
+    #[test]
+    fn publishes_only_when_the_nearest_point_changes() {
+        let (state, clock) = state();
+        let chart: Chart<'_, Option<UnixMs>> =
+            state.view(&clock, &Palette::default()).on_hover(|ms| ms);
+        let mut pointer = Pointer::default();
+
+        assert_eq!(move_to(&chart, &mut pointer, x_at(&chart, 98)), Some(Some(100)));
+        assert_eq!(move_to(&chart, &mut pointer, x_at(&chart, 104)), None);
+        assert_eq!(move_to(&chart, &mut pointer, x_at(&chart, 296)), Some(Some(300)));
+    }
+
+    #[test]
+    fn publishes_none_when_the_cursor_leaves() {
+        let (state, clock) = state();
+        let chart: Chart<'_, Option<UnixMs>> =
+            state.view(&clock, &Palette::default()).on_hover(|ms| ms);
+        let mut pointer = Pointer::default();
+        move_to(&chart, &mut pointer, x_at(&chart, 200));
+
+        let left = chart.update(
+            &mut pointer,
+            &Event::Mouse(mouse::Event::CursorLeft),
+            BOUNDS,
+            Cursor::Unavailable,
+        );
+        assert_eq!(left.and_then(|a| a.into_inner().0), Some(None));
+
+        let again = chart.update(
+            &mut pointer,
+            &Event::Mouse(mouse::Event::CursorLeft),
+            BOUNDS,
+            Cursor::Unavailable,
+        );
+        assert!(again.is_none());
+    }
+
+    #[test]
+    fn publishes_none_when_the_cursor_exits_the_plot_area() {
+        let (state, clock) = state();
+        let chart: Chart<'_, Option<UnixMs>> =
+            state.view(&clock, &Palette::default()).on_hover(|ms| ms);
+        let mut pointer = Pointer::default();
+        move_to(&chart, &mut pointer, x_at(&chart, 200));
+
+        assert_eq!(move_to(&chart, &mut pointer, -5.0), Some(None));
+    }
+
+    #[test]
+    fn charts_without_on_hover_publish_nothing() {
+        let (state, clock) = state();
+        let chart: Chart<'_, Option<UnixMs>> = state.view(&clock, &Palette::default());
+        let mut pointer = Pointer::default();
+        assert_eq!(move_to(&chart, &mut pointer, x_at(&chart, 200)), None);
     }
 }
