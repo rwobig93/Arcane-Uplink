@@ -3,6 +3,8 @@
 //! Enabled by `UPLINK_FRAME_PROBE=<path>`, read once at startup. It observes the
 //! `RedrawRequested` events of the main window through a raw event subscription
 //! that never publishes a message, so measuring adds no update or view work. The
+//! main window is registered with [`register_main`] at startup; without a registration
+//! the first window to redraw is measured. The
 //! effects scene schedules its own redraws, so redraw intervals are the cadence
 //! the user sees. Intervals go into a fixed ring; a writer thread dumps a JSON
 //! summary every 10 s and [`flush`] writes a last one on exit. With the variable
@@ -57,6 +59,13 @@ pub fn global() -> Option<&'static FrameProbe> {
 pub fn start() {
     if let Some(probe) = global() {
         probe.spawn_writer();
+    }
+}
+
+/// Makes `id` the window whose redraws are measured; a no-op when the probe is off.
+pub fn register_main(id: window::Id) {
+    if let Some(probe) = global() {
+        probe.set_main(id);
     }
 }
 
@@ -117,7 +126,8 @@ pub struct FrameProbe {
 }
 
 struct Ring {
-    /// The window whose redraws are measured: the first one seen, which is the main window.
+    /// The window whose redraws are measured: the one set by [`register_main`], or the first one
+    /// seen when no window was registered.
     source: Option<window::Id>,
     last: Option<Instant>,
     micros: Vec<u32>,
@@ -299,8 +309,8 @@ impl FrameProbe {
         }
     }
 
-    /// Windows are registered during the warmup too, so the source is the first window that ever
-    /// redrew (the main window, created before any widget window) and tallies keep that order.
+    /// The source is the registered main window; without a registration it is the first window that
+    /// ever redrew. Windows are registered during the warmup too, so tallies keep first-seen order.
     fn record(&self, id: window::Id, at: Instant) {
         let Ok(mut ring) = self.state.lock() else {
             return;
@@ -328,6 +338,13 @@ impl FrameProbe {
             ring.micros[slot] = micros;
         }
         ring.next = (ring.next + 1) % RING_CAPACITY;
+    }
+
+    fn set_main(&self, id: window::Id) {
+        if let Ok(mut ring) = self.state.lock() {
+            ring.source = Some(id);
+            ring.last = None;
+        }
     }
 
     fn input(&self, id: window::Id, at: Instant) {
@@ -549,6 +566,42 @@ mod tests {
         let ring = probe.state.lock().unwrap();
         assert_eq!(ring.frames, 2);
         assert_eq!(ring.micros, vec![16_000]);
+    }
+
+    #[test]
+    fn a_registered_main_window_is_the_source_even_when_a_widget_redraws_first() {
+        let probe = FrameProbe::new(PathBuf::from("unused"));
+        let (main, widget) = (window::Id::unique(), window::Id::unique());
+        let start = probe.started + WARMUP;
+        probe.record(widget, start);
+        probe.set_main(main);
+        probe.record(widget, start + Duration::from_millis(5));
+        probe.record(main, start + Duration::from_millis(16));
+        probe.record(main, start + Duration::from_millis(32));
+        probe.record(widget, start + Duration::from_millis(40));
+
+        let ring = probe.state.lock().unwrap();
+        assert_eq!(ring.source, Some(main));
+        assert_eq!(ring.micros, vec![16_000]);
+    }
+
+    #[test]
+    fn the_registered_main_window_is_flagged_in_the_summary() {
+        let probe = FrameProbe::new(PathBuf::from("unused"));
+        let (main, widget) = (window::Id::unique(), window::Id::unique());
+        let start = probe.started + WARMUP;
+        probe.record(widget, start);
+        probe.set_main(main);
+        probe.record(main, start + Duration::from_millis(16));
+
+        let summary = probe.summary();
+        let flagged: Vec<String> = summary
+            .windows
+            .iter()
+            .filter(|window| window.main)
+            .map(|window| window.window.clone())
+            .collect();
+        assert_eq!(flagged, vec![main.to_string()]);
     }
 
     #[test]

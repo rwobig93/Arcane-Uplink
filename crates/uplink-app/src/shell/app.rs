@@ -357,6 +357,7 @@ impl App {
             RoundedSurface::detect_compositing(renderer_info),
         );
         let (main, open) = window::open(main_window_settings(&ctx, &glass, &rounded));
+        frame_probe::register_main(main);
         let features = Features::new(&ctx);
         let sidebar = SidebarState::new(&ctx);
         let mut windows = HashMap::new();
