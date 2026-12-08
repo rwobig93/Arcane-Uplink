@@ -299,6 +299,32 @@ mod token {
 #[cfg(windows)]
 pub use token::{sid_string, ProcessToken};
 
+/// COM initialised as a single-threaded apartment on the current thread, which
+/// `ShellExecuteExW` needs on a thread that did not initialise it already.
+#[cfg(windows)]
+struct ComApartment(bool);
+
+#[cfg(windows)]
+impl ComApartment {
+    fn enter() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+        // SAFETY: balanced by `CoUninitialize` in `drop` only when this call succeeded; a
+        // thread already in another apartment mode fails and is left as it was.
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: pairs the successful `CoInitializeEx` in `enter` on this thread.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 #[cfg(windows)]
 impl Elevation {
     /// Whether the process token is elevated.
@@ -312,8 +338,13 @@ impl Elevation {
     }
 
     /// Starts this executable elevated through UAC with `args`; does not exit. Blocks until the
-    /// prompt has been answered.
+    /// prompt has been answered, so call it from a worker thread, never the UI thread.
     pub fn relaunch_elevated(args: &[String]) -> Result<ElevatedChild, ElevationError> {
+        let _com = ComApartment::enter();
+        Self::shell_execute_runas(args)
+    }
+
+    fn shell_execute_runas(args: &[String]) -> Result<ElevatedChild, ElevationError> {
         use std::os::windows::io::{FromRawHandle, OwnedHandle};
         use widestring::U16CString;
         use windows::core::PCWSTR;

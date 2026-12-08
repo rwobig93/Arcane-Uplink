@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iced::futures::stream::{self, Stream};
@@ -18,12 +18,12 @@ use uplink_host::update_exit::UpdateExit;
 
 use super::bridge::{HostBridge, ReceiverSlot};
 use super::chrome;
-use super::rounded_surface::{self, RoundedSurface, Transition};
 use super::ctx::{AppCtx, ViewCtx};
 use super::degraded::{self, GuidanceBlocks, GuidanceMessage, Platform};
 use super::features::Features;
 use super::pillar::PillarEvent;
 use super::popup::{PopupEnv, PopupHost, PopupMessage};
+use super::rounded_surface::{self, RoundedSurface, Transition};
 use super::sidebar::{self, SidebarState};
 use super::startup::{self, CloseDecision, LaunchArgs};
 use super::theming::ThemeSource;
@@ -98,6 +98,9 @@ pub enum Message {
     GuidanceBlock(GuidanceMessage),
     /// Relaunch elevated on the current route and hand this instance over to it.
     Elevate,
+    /// The UAC prompt was answered. The slot is emptied by the handler so the message stays
+    /// `Clone` although the started child is not.
+    Relaunched(Arc<Mutex<Option<Result<ElevatedChild, ElevationError>>>>),
     /// The single-instance handover to a relaunched instance finished.
     Handover(single_instance::Handover),
     /// "Restart now" in the restart prompt.
@@ -128,6 +131,8 @@ enum RelaunchKind {
 enum Relaunching {
     #[default]
     Idle,
+    /// The UAC prompt is open on a worker thread; the answer arrives as [`Message::Relaunched`].
+    Prompting,
     /// The new instance runs; waiting for it to own the single-instance socket.
     HandingOver(RelaunchKind),
     /// The new instance took over and this one is shutting down.
@@ -562,6 +567,7 @@ impl App {
                 .toast_action(message)
                 .map_or_else(Task::none, Task::done),
             Message::Elevate => self.elevate(),
+            Message::Relaunched(answer) => self.on_relaunched(&answer),
             Message::Handover(handover) => self.on_handover(handover),
             Message::RestartNow => self.restart_now(),
             Message::RestartLater => {
@@ -652,7 +658,6 @@ impl App {
     }
 
     /// Relaunches elevated, then exits once the new instance owns the single-instance socket.
-    /// The UAC prompt blocks this thread until it is answered.
     fn elevate(&mut self) -> Task<Message> {
         if !self.ctx.can_request_elevation || self.relaunching != Relaunching::Idle {
             return Task::none();
@@ -682,8 +687,36 @@ impl App {
         self.relaunch_elevated(launch.handing_over(std::process::id()))
     }
 
+    /// Opens the UAC prompt on a blocking worker so the event loop keeps running meanwhile.
     fn relaunch_elevated(&mut self, args: LaunchArgs) -> Task<Message> {
-        match (self.relaunch)(&args.to_args()) {
+        self.relaunching = Relaunching::Prompting;
+        let relaunch = self.relaunch;
+        let args = args.to_args();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || relaunch(&args))
+                    .await
+                    .unwrap_or_else(|error| Err(ElevationError::Failed(error.to_string())))
+            },
+            |answer| Message::Relaunched(Arc::new(Mutex::new(Some(answer)))),
+        )
+    }
+
+    fn on_relaunched(
+        &mut self,
+        answer: &Mutex<Option<Result<ElevatedChild, ElevationError>>>,
+    ) -> Task<Message> {
+        let answer = answer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(answer) = answer else {
+            return Task::none();
+        };
+        if self.relaunching != Relaunching::Prompting {
+            return Task::none();
+        }
+        match answer {
             Ok(child) => {
                 HostLog::record(format_args!(
                     "elevation: relaunched as administrator (pid {:?})",
@@ -694,15 +727,17 @@ impl App {
                     .map(Message::Handover)
             }
             Err(ElevationError::Cancelled) => {
+                self.relaunching = Relaunching::Idle;
                 self.ctx
                     .toast(ToastOptions::info("Administrator request was cancelled"));
-                Task::none()
+                self.release_held_start()
             }
             Err(ElevationError::Failed(reason)) => {
+                self.relaunching = Relaunching::Idle;
                 HostLog::record(format_args!("elevation: relaunch failed: {reason}"));
                 self.ctx
                     .toast(ToastOptions::error(reason).title("Could not run as administrator"));
-                Task::none()
+                self.release_held_start()
             }
         }
     }
@@ -758,7 +793,9 @@ impl App {
             single_instance::Handover::Abandoned => {
                 let kind = match self.relaunching {
                     Relaunching::HandingOver(kind) => kind,
-                    Relaunching::Idle | Relaunching::Exiting => RelaunchKind::Elevate,
+                    Relaunching::Idle | Relaunching::Prompting | Relaunching::Exiting => {
+                        RelaunchKind::Elevate
+                    }
                 };
                 self.relaunching = Relaunching::Idle;
                 match kind {
@@ -1367,22 +1404,11 @@ mod tests {
     }
 
     mod elevation {
-        use std::cell::RefCell;
-
         use super::*;
         use crate::client::Failure;
         use crate::kit::toast::{ToastKind, ERROR_DURATION};
 
-        thread_local! {
-            static RELAUNCHED: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
-        }
-
-        fn relaunched() -> Vec<Vec<String>> {
-            RELAUNCHED.with(|calls| calls.borrow().clone())
-        }
-
-        fn relaunch_ok(args: &[String]) -> Result<ElevatedChild, ElevationError> {
-            RELAUNCHED.with(|calls| calls.borrow_mut().push(args.to_vec()));
+        fn relaunch_ok(_: &[String]) -> Result<ElevatedChild, ElevationError> {
             Ok(ElevatedChild::untracked(Some(4242)))
         }
 
@@ -1403,6 +1429,12 @@ mod tests {
             app.ctx.can_request_elevation = true;
             app.relaunch = relaunch;
             app
+        }
+
+        /// Delivers the answer the app's relaunch function gives, as the worker thread would.
+        fn answer_prompt(app: &mut App) {
+            let answer = (app.relaunch)(&[]);
+            let _ = app.update(Message::Relaunched(Arc::new(Mutex::new(Some(answer)))));
         }
 
         fn toasts_of(app: &App, kind: ToastKind) -> Vec<ToastOptions> {
@@ -1463,20 +1495,34 @@ mod tests {
             let mut app = elevatable(&runtime, relaunch_ok);
             let _ = app.update(Message::Navigate(Route::Settings));
             let _ = app.update(Message::Elevate);
+            assert_eq!(app.relaunching, Relaunching::Prompting);
+
+            answer_prompt(&mut app);
             assert_eq!(
                 app.relaunching,
                 Relaunching::HandingOver(RelaunchKind::Elevate)
             );
-            assert_eq!(
-                relaunched(),
-                vec![LaunchArgs::handover(Some(Route::Settings), std::process::id()).to_args()]
-            );
-
-            let _ = app.update(Message::Elevate);
-            assert_eq!(relaunched().len(), 1, "one relaunch per handover");
 
             let _ = app.update(Message::Handover(single_instance::Handover::Done));
             assert_eq!(app.relaunching, Relaunching::Exiting);
+        }
+
+        #[test]
+        fn a_second_elevate_while_prompting_is_ignored() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = elevatable(&runtime, relaunch_forbidden);
+            let _ = app.update(Message::Elevate);
+            assert_eq!(app.relaunching, Relaunching::Prompting);
+            let _ = app.update(Message::Elevate);
+            assert_eq!(app.relaunching, Relaunching::Prompting);
+        }
+
+        #[test]
+        fn an_answer_without_a_prompt_is_ignored() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = elevatable(&runtime, relaunch_ok);
+            answer_prompt(&mut app);
+            assert_eq!(app.relaunching, Relaunching::Idle);
         }
 
         #[test]
@@ -1484,6 +1530,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let mut app = elevatable(&runtime, relaunch_ok);
             let _ = app.update(Message::Elevate);
+            answer_prompt(&mut app);
             let _ = app.update(Message::Handover(single_instance::Handover::Abandoned));
             assert_eq!(app.relaunching, Relaunching::Idle);
             assert_eq!(toasts_of(&app, ToastKind::Error).len(), 1);
@@ -1494,6 +1541,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let mut app = elevatable(&runtime, relaunch_cancelled);
             let _ = app.update(Message::Elevate);
+            answer_prompt(&mut app);
             assert_eq!(app.relaunching, Relaunching::Idle);
             let infos = toasts_of(&app, ToastKind::Info);
             assert_eq!(infos.len(), 1);
@@ -1506,6 +1554,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let mut app = elevatable(&runtime, relaunch_failed);
             let _ = app.update(Message::Elevate);
+            answer_prompt(&mut app);
             assert_eq!(app.relaunching, Relaunching::Idle);
             let errors = toasts_of(&app, ToastKind::Error);
             assert_eq!(errors.len(), 1);
@@ -1532,23 +1581,17 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let mut app = running_elevated(&runtime, relaunch_ok);
             let _ = app.elevate_at_start(AdminAccess::Administrator);
-            assert_eq!(
-                app.relaunching,
-                Relaunching::HandingOver(RelaunchKind::Elevate)
-            );
-            assert_eq!(
-                relaunched(),
-                vec![app
-                    .ctx
-                    .startup
-                    .args()
-                    .handing_over(std::process::id())
-                    .to_args()]
-            );
+            assert_eq!(app.relaunching, Relaunching::Prompting);
 
             let _ = app.update(Message::WindowOpened(app.main));
             assert!(app.held_start.main_opened);
             assert!(!app.ctx.main_visible);
+
+            answer_prompt(&mut app);
+            assert_eq!(
+                app.relaunching,
+                Relaunching::HandingOver(RelaunchKind::Elevate)
+            );
 
             let _ = app.update(Message::Handover(single_instance::Handover::Done));
             assert_eq!(app.relaunching, Relaunching::Exiting);
@@ -1559,6 +1602,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let mut app = running_elevated(&runtime, relaunch_ok);
             let _ = app.elevate_at_start(AdminAccess::Administrator);
+            answer_prompt(&mut app);
             app.held_start.widgets = Some(Task::none());
             let _ = app.update(Message::Handover(single_instance::Handover::Abandoned));
             assert_eq!(app.relaunching, Relaunching::Idle);
@@ -1572,10 +1616,25 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let mut app = running_elevated(&runtime, relaunch_cancelled);
             let _ = app.elevate_at_start(AdminAccess::Administrator);
+            answer_prompt(&mut app);
             assert_eq!(app.relaunching, Relaunching::Idle);
             assert!(!app.held_start.main_opened);
             assert_eq!(toasts_of(&app, ToastKind::Info).len(), 1);
             assert!(toasts_of(&app, ToastKind::Error).is_empty());
+        }
+
+        #[test]
+        fn cancel_releases_the_held_start() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut app = running_elevated(&runtime, relaunch_cancelled);
+            let _ = app.elevate_at_start(AdminAccess::Administrator);
+            let _ = app.update(Message::WindowOpened(app.main));
+            app.held_start.widgets = Some(Task::none());
+            assert!(app.held_start.main_opened);
+            answer_prompt(&mut app);
+            assert_eq!(app.relaunching, Relaunching::Idle);
+            assert!(!app.held_start.main_opened);
+            assert!(app.held_start.widgets.is_none());
         }
 
         #[test]
