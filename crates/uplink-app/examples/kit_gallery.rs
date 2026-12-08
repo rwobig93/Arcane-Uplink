@@ -83,7 +83,7 @@ enum Message {
     Table(TableMessage),
     Pager(usize),
     PagerSize(usize),
-    PagerStatic(usize),
+    PagerStatic,
 }
 
 const PAGER_SIZES: [usize; 3] = [25, 50, 100];
@@ -303,7 +303,7 @@ impl Gallery {
             }
             Message::Pager(page) => self.pager.go_to(page),
             Message::PagerSize(size) => self.pager.set_page_size(size),
-            Message::PagerStatic(_) => {}
+            Message::PagerStatic => {}
         }
         Task::none()
     }
@@ -554,7 +554,7 @@ impl Gallery {
                 state.set_total(*total);
                 pagers.push(
                     pager::view(&state, p)
-                        .on_page(Message::PagerStatic)
+                        .on_page(|_| Message::PagerStatic)
                         .always_show(true)
                         .bare(),
                 )
