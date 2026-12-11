@@ -104,7 +104,7 @@ pub fn console(options: RunOptions) -> anyhow::Result<StopReason> {
             .await?;
         tracing::info!(%endpoint, "agent running in console mode; press Ctrl+C to stop");
         let reason = wait_for_stop(&stop).await?;
-        running.shutdown().await?;
+        running.shutdown_for(reason).await?;
         Ok(reason)
     })
 }

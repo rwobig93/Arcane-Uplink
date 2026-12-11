@@ -869,7 +869,7 @@ async fn events_pillar_answers_list_and_unread_count_for_sunk_events() {
     .expect("the sunk event becomes unread");
 
     let query = ev::EventListQuery::new(TimeRange::new(0, i64::MAX), 10);
-    let ev::Response::Events(events) = agent
+    let ev::Response::Events(mut events) = agent
         .conn
         .request(&ev::Command::Read(ev::ReadCommand::List(query)))
         .await
@@ -877,6 +877,7 @@ async fn events_pillar_answers_list_and_unread_count_for_sunk_events() {
     else {
         panic!("expected events");
     };
+    events.retain(|event| event.kind != EventKind::AgentServiceChanged);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].title, "Installed");
     assert!(!events[0].read);
@@ -972,7 +973,7 @@ async fn a_first_seen_network_app_is_stored_as_one_event_and_counted_unread() {
     assert_eq!(next, ev::Event::UnreadCount(1));
 
     let query = ev::EventListQuery::new(TimeRange::new(0, i64::MAX), 10);
-    let ev::Response::Events(events) = agent
+    let ev::Response::Events(mut events) = agent
         .conn
         .request(&ev::Command::Read(ev::ReadCommand::List(query)))
         .await
@@ -980,6 +981,7 @@ async fn a_first_seen_network_app_is_stored_as_one_event_and_counted_unread() {
     else {
         panic!("expected events");
     };
+    events.retain(|event| event.kind != EventKind::AgentServiceChanged);
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].kind, EventKind::NetworkFirstSeen);
     assert_eq!(events[0].title, "New network app: Curl");
@@ -1011,7 +1013,7 @@ async fn a_first_seen_network_service_is_stored_under_the_service_kind() {
     assert_eq!(next, ev::Event::UnreadCount(1));
 
     let query = ev::EventListQuery::new(TimeRange::new(0, i64::MAX), 10);
-    let ev::Response::Events(events) = agent
+    let ev::Response::Events(mut events) = agent
         .conn
         .request(&ev::Command::Read(ev::ReadCommand::List(query)))
         .await
@@ -1019,6 +1021,7 @@ async fn a_first_seen_network_service_is_stored_under_the_service_kind() {
     else {
         panic!("expected events");
     };
+    events.retain(|event| event.kind != EventKind::AgentServiceChanged);
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].kind, EventKind::NetworkServiceFirstSeen);
     assert_eq!(events[0].title, "New network service: Curl");

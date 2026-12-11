@@ -3,7 +3,7 @@
 //! (Configure) and periodic status pushes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -111,12 +111,20 @@ impl GeoIpControl for UnavailableGeoIp {
     }
 }
 
+/// Receives agent lifecycle transitions as they happen; the events adapter
+/// implements it so the pillar carries no event logic.
+pub trait ServiceLifecycle: Send + Sync + 'static {
+    /// The agent entered (`true`) or left (`false`) the paused state.
+    fn paused_changed(&self, paused: bool);
+}
+
 /// Shared agent state observable over IPC.
 pub struct AgentState {
     started: Instant,
     registry: Arc<CollectorRegistry>,
     privilege_mode: PrivilegeMode,
     paused: AtomicBool,
+    lifecycle: OnceLock<Arc<dyn ServiceLifecycle>>,
 }
 
 impl AgentState {
@@ -126,6 +134,7 @@ impl AgentState {
             registry,
             privilege_mode,
             paused: AtomicBool::new(false),
+            lifecycle: OnceLock::new(),
         }
     }
 
@@ -133,8 +142,18 @@ impl AgentState {
         &self.registry
     }
 
+    /// Wires the lifecycle sink; the first one wins.
+    pub fn set_lifecycle(&self, lifecycle: Arc<dyn ServiceLifecycle>) {
+        let _ = self.lifecycle.set(lifecycle);
+    }
+
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::SeqCst);
+        let was = self.paused.swap(paused, Ordering::SeqCst);
+        if was != paused {
+            if let Some(lifecycle) = self.lifecycle.get() {
+                lifecycle.paused_changed(paused);
+            }
+        }
     }
 
     pub fn status(&self, protocol_version: u16) -> AgentStatus {

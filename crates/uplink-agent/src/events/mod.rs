@@ -2,8 +2,9 @@
 //!
 //! - [`sink`] - [`EventSink`], the non-blocking producer handle sources emit
 //!   [`EventDraft`]s into.
-//! - [`adapters`], [`adapters_updates`] - map existing pillar signals, alert
-//!   firings and agent version changes to drafts.
+//! - [`adapters`], [`adapters_updates`], [`adapters_service`] - map existing
+//!   pillar signals, alert firings, agent version changes and agent lifecycle
+//!   transitions to drafts.
 //! - [`hub`] - [`EventsHub`]: applies the per-kind settings, dedups,
 //!   persists, publishes and routes each draft; owns the settings and the
 //!   system-file watch channel.
@@ -15,6 +16,7 @@
 //!   scoped to the calling user ([`UserKey`]).
 
 pub mod adapters;
+pub mod adapters_service;
 pub mod adapters_updates;
 pub mod hub;
 pub mod names;

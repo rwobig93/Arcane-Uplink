@@ -40,12 +40,14 @@ use crate::alerts::local_clock::LocalClock;
 use crate::alerts::persistence::StoreAlertsPersistence;
 use crate::alerts::secrets::SecretStore;
 use crate::alerts::service::{AlertsHub, AlertsHubDeps, AlertsService};
+use crate::events::adapters_service::AgentServiceEvents;
 use crate::events::adapters_updates::AgentVersionEvents;
 use crate::events::sink::DEFAULT_EVENT_QUEUE;
 use crate::events::{EventSink, EventsHub, EventsHubDeps, EventsService};
 use crate::host::{AgentHostBuilder, RunningAgent};
 use crate::http_clients::HttpClients;
 use crate::local_api::control::LocalApiControl;
+use crate::shutdown::StopReason;
 use crate::updates::{UpdatesDeps, UpdatesHub, UpdatesService};
 use enrich::EnrichmentAdapter;
 use geoip_provisioner::{GeoIpControlService, GeoIpProvisioner};
@@ -206,6 +208,13 @@ impl Runtime {
             self.shutdown.clone(),
             Some(events.drop_counter()),
         ));
+        let service_events = AgentServiceEvents::new(self.settings.clone(), events.clone());
+        service_events
+            .record_start(mode, uplink_core::time::now_unix_ms())
+            .await;
+        agent
+            .state()
+            .set_lifecycle(Arc::new(service_events.clone()));
         tasks.spawn(
             AgentVersionEvents::new(self.settings.clone(), events.clone())
                 .run(updates.clone(), self.shutdown.clone()),
@@ -230,6 +239,7 @@ impl Runtime {
             store: self.store,
             local_api,
             events,
+            service_events,
             events_hub,
             geoip,
         })
@@ -254,6 +264,7 @@ pub struct RunningRuntime {
     store: Arc<Store>,
     local_api: Arc<LocalApiService>,
     events: EventSink,
+    service_events: AgentServiceEvents,
     events_hub: Arc<EventsHub>,
     geoip: Arc<GeoIpProvisioner>,
 }
@@ -298,9 +309,19 @@ impl RunningRuntime {
         self.agent.resume().await;
     }
 
-    /// Closes the local API port, then stops IPC and collectors, then
-    /// background jobs.
-    pub async fn shutdown(mut self) -> anyhow::Result<()> {
+    /// [`Self::shutdown_for`] a plain stop.
+    pub async fn shutdown(self) -> anyhow::Result<()> {
+        self.shutdown_for(StopReason::Terminated).await
+    }
+
+    /// Reports the stop or restart and clears the running marker, then
+    /// closes the local API port, stops IPC and collectors, and last the
+    /// background jobs. The event is queued first and the events hub writes
+    /// its queue before it exits, so it is stored before the process ends.
+    pub async fn shutdown_for(mut self, reason: StopReason) -> anyhow::Result<()> {
+        self.service_events
+            .record_stop(reason, uplink_core::time::now_unix_ms())
+            .await;
         // Deterministic ordering: the port is closed before IPC and the
         // collectors go away. `Listener`'s `Drop` would also abort the accept
         // task once the service is dropped, so this is defence in depth

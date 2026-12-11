@@ -289,7 +289,7 @@ fn serve(
             ServiceExitCode::Win32(0),
             Duration::from_secs(10),
         )?;
-        running.shutdown().await?;
+        running.shutdown_for(reason).await?;
         let restart_helper_started = reason == StopReason::Restart
             && start_restart_helper(&DetachedSpawner, &restart_helper_plan(&log_dir));
         Ok(ServeOutcome {

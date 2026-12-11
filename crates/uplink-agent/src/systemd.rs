@@ -110,7 +110,7 @@ pub fn run(options: RunOptions) -> anyhow::Result<StopReason> {
         if let Some(watchdog) = watchdog {
             watchdog.abort();
         }
-        running.shutdown().await?;
+        running.shutdown_for(reason).await?;
         Ok(reason)
     })
 }
