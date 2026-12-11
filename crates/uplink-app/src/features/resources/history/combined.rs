@@ -247,8 +247,10 @@ impl ChartGroup {
             })
             .collect();
         let (xs, values) = union_axis(&columns);
+        let data_xs = xs.clone();
         let mut data = ChartData::new(xs);
         for (member, values) in self.members.iter().zip(values) {
+            let values = fill_interior_gaps(&data_xs, &values);
             data = data.with_series(Series::new(member.label.clone(), values));
         }
         self.chart.set_data(data, clock);
@@ -319,6 +321,44 @@ fn union_axis(columns: &[Vec<(i64, f32)>]) -> (Vec<i64>, Vec<Vec<Option<f32>>>) 
         })
         .collect();
     (xs, values)
+}
+
+/// Neighbouring real points further apart than this many median steps are an outage.
+const MAX_FILL_STEPS: i64 = 3;
+
+/// Fills the `None` slots that sit between two real points of one series by linear
+/// interpolation. Members downsampled independently keep different timestamps, so the
+/// union axis leaves holes that would otherwise break the line. Slots beside a span wider
+/// than `MAX_FILL_STEPS` median steps, and leading or trailing slots, stay gaps.
+fn fill_interior_gaps(xs: &[i64], values: &[Option<f32>]) -> Vec<Option<f32>> {
+    let real: Vec<usize> = (0..values.len().min(xs.len()))
+        .filter(|&i| values[i].is_some())
+        .collect();
+    let mut steps: Vec<i64> = real.windows(2).map(|w| xs[w[1]] - xs[w[0]]).collect();
+    if steps.is_empty() {
+        return values.to_vec();
+    }
+    steps.sort_unstable();
+    let limit = steps[steps.len() / 2].saturating_mul(MAX_FILL_STEPS);
+    let mut out = values.to_vec();
+    for w in real.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let span = xs[b] - xs[a];
+        if b - a < 2 || span <= 0 || span > limit {
+            continue;
+        }
+        let (Some(va), Some(vb)) = (values[a], values[b]) else {
+            continue;
+        };
+        if !va.is_finite() || !vb.is_finite() {
+            continue;
+        }
+        for i in a + 1..b {
+            let t = (xs[i] - xs[a]) as f64 / span as f64;
+            out[i] = Some((f64::from(va) + (f64::from(vb) - f64::from(va)) * t) as f32);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -505,6 +545,29 @@ mod tests {
         assert_eq!(xs, [0, 1000, 2000]);
         assert_eq!(values[0], [Some(1.0), None, Some(3.0)]);
         assert_eq!(values[1], [None, Some(20.0), Some(30.0)]);
+    }
+
+    #[test]
+    fn misaligned_members_are_interpolated_across_foreign_timestamps() {
+        let (xs, values) = union_axis(&[
+            vec![(0, 0.0), (2000, 20.0), (4000, 40.0)],
+            vec![(1000, 5.0), (3000, 25.0)],
+        ]);
+        let a = fill_interior_gaps(&xs, &values[0]);
+        let b = fill_interior_gaps(&xs, &values[1]);
+        assert_eq!(a, [Some(0.0), Some(10.0), Some(20.0), Some(30.0), Some(40.0)]);
+        assert_eq!(b, [None, Some(5.0), Some(15.0), Some(25.0), None]);
+    }
+
+    #[test]
+    fn wide_outage_stays_a_gap() {
+        let (xs, values) = union_axis(&[
+            vec![(0, 1.0), (1000, 2.0), (2000, 3.0), (10_000, 4.0), (11_000, 5.0)],
+            vec![(5000, 9.0)],
+        ]);
+        let a = fill_interior_gaps(&xs, &values[0]);
+        assert_eq!(a[3], None);
+        assert_eq!(a[2], Some(3.0));
     }
 
     #[test]
