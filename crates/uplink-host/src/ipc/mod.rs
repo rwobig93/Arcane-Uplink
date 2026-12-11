@@ -11,6 +11,7 @@
 //!   subscription event, keyed by the subscription id.
 
 pub mod client;
+pub mod outage;
 pub mod pillars;
 
 use std::sync::Arc;

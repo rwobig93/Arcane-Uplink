@@ -17,6 +17,7 @@ use uplink_proto::client::{
 };
 use uplink_proto::transport::{Endpoint, PlatformTransport, ServerTrust, TransportOptions};
 
+use super::outage::OutageTracker;
 use crate::events::{HostEvent, HostEvents};
 
 const AGENT_STATUS_INTERVAL_MS: u32 = 2_000;
@@ -143,9 +144,15 @@ impl IpcClient {
         let mut status = self.client.watch_status();
         let mut agent_status_task: Option<JoinHandle<()>> = None;
         let mut update_exit_task: Option<JoinHandle<()>> = None;
+        let mut outages = OutageTracker::default();
         loop {
             let current = status.borrow_and_update().clone();
             events.emit(HostEvent::Connection(current.clone()));
+            if let Some(report) = outages.observe(&current, Self::now_ms()) {
+                if let Ok(connection) = self.connection() {
+                    tokio::spawn(Self::report_connection_loss(connection, report));
+                }
+            }
             // Leave cleanly when the agent starts an update install; only
             // Windows installs replace the running binary.
             if cfg!(windows)
@@ -176,6 +183,25 @@ impl IpcClient {
             if status.changed().await.is_err() {
                 break;
             }
+        }
+    }
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+            })
+    }
+
+    /// Sent once per outage; any rejection (older agent, consent denied, rate
+    /// limit) is final.
+    async fn report_connection_loss(connection: Connection, report: agent::ConnectionLossReport) {
+        let command = agent::Command::Configure(agent::ConfigureCommand::ReportConnectionLoss(
+            report,
+        ));
+        if let Err(err) = connection.request(&command).await {
+            tracing::debug!(error = %err, "agent did not accept the connection loss report");
         }
     }
 
