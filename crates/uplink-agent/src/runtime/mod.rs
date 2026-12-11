@@ -42,6 +42,7 @@ use crate::alerts::secrets::SecretStore;
 use crate::alerts::service::{AlertsHub, AlertsHubDeps, AlertsService};
 use crate::events::adapters_service::AgentServiceEvents;
 use crate::events::adapters_updates::AgentVersionEvents;
+use crate::events::service_health::ServiceHealthMonitor;
 use crate::events::sink::DEFAULT_EVENT_QUEUE;
 use crate::events::{EventSink, EventsHub, EventsHubDeps, EventsService};
 use crate::host::{AgentHostBuilder, RunningAgent};
@@ -215,6 +216,12 @@ impl Runtime {
         service_events
             .record_start(mode, uplink_core::time::now_unix_ms())
             .await;
+        // Its own token: shutdown stops it before the collectors stop.
+        let health_monitor = self.shutdown.child_token();
+        tasks.spawn(
+            ServiceHealthMonitor::new(agent.state().clone(), service_events.clone())
+                .run(health_monitor.clone()),
+        );
         tasks.spawn(
             AgentVersionEvents::new(self.settings.clone(), events.clone())
                 .run(updates.clone(), self.shutdown.clone()),
@@ -236,6 +243,7 @@ impl Runtime {
             agent,
             tasks,
             shutdown: self.shutdown,
+            health_monitor,
             store: self.store,
             local_api,
             events,
@@ -261,6 +269,7 @@ pub struct RunningRuntime {
     agent: RunningAgent,
     tasks: JoinSet<()>,
     shutdown: CancellationToken,
+    health_monitor: CancellationToken,
     store: Arc<Store>,
     local_api: Arc<LocalApiService>,
     events: EventSink,
@@ -314,11 +323,13 @@ impl RunningRuntime {
         self.shutdown_for(StopReason::Terminated).await
     }
 
-    /// Reports the stop or restart and clears the running marker, then
-    /// closes the local API port, stops IPC and collectors, and last the
+    /// Stops the health monitor, reports the stop or restart and clears the
+    /// running marker, then closes the local API port, stops IPC and
+    /// collectors, and last the
     /// background jobs. The event is queued first and the events hub writes
     /// its queue before it exits, so it is stored before the process ends.
     pub async fn shutdown_for(mut self, reason: StopReason) -> anyhow::Result<()> {
+        self.health_monitor.cancel();
         self.service_events
             .record_stop(reason, uplink_core::time::now_unix_ms())
             .await;

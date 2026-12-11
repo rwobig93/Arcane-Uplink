@@ -1,6 +1,7 @@
 //! Agent lifecycle events: started (and whether the last run ended without a
 //! clean stop), stopping, restarting, paused, resumed and a changed privilege
-//! mode, plus app-reported connection outages the agent accepted. A running
+//! mode, app-reported connection outages the agent accepted, and degraded
+//! and recovered components found by [`super::service_health`]. A running
 //! marker and the last privilege mode live in the settings
 //! store so the next start can tell what the previous run did.
 
@@ -11,6 +12,7 @@ use uplink_core::collector::PrivilegeMode;
 use uplink_proto::agent::ConnectionLossReason;
 use uplink_proto::events::{field, EventKind, PILLAR};
 
+use super::service_health::{HealthTransition, Severity};
 use super::{EventDraft, EventSink};
 use crate::agent_pillar::ServiceLifecycle;
 use crate::connection_loss::ConnectionOutage;
@@ -18,6 +20,8 @@ use crate::shutdown::StopReason;
 
 const RUNNING_SINCE: &str = "service_running_since";
 const STATUS_CONNECTION_LOST: &str = "connection_lost";
+const STATUS_DEGRADED: &str = "degraded";
+const STATUS_RECOVERED: &str = "recovered";
 const LAST_PRIVILEGE_MODE: &str = "service_last_privilege_mode";
 
 /// Reason code of a start that follows a run whose marker was never cleared.
@@ -165,6 +169,74 @@ impl AgentServiceEvents {
         self.sink.emit(draft);
     }
 
+    /// Reports a lasting change in a component's health. Title and summary
+    /// are fixed templates over the component name and bounded codes; the
+    /// component's own reason text is never copied. The key groups reports
+    /// of one condition by the minute it began.
+    pub fn record_health(&self, change: &HealthTransition, now: i64) {
+        self.sink.emit(Self::health_draft(change, now));
+    }
+
+    fn health_draft(change: &HealthTransition, now: i64) -> EventDraft {
+        match change {
+            HealthTransition::Degraded {
+                component,
+                severity,
+                since_ms,
+                escalated,
+            } => {
+                let title = match severity {
+                    Severity::Degraded => "Arcane Uplink component degraded",
+                    Severity::Unavailable => "Arcane Uplink component unavailable",
+                };
+                let summary = if *escalated {
+                    format!("{component} went from degraded to unavailable")
+                } else {
+                    format!("{component} is {}", severity.id())
+                };
+                EventDraft::new(EventKind::AgentServiceChanged, now, title, summary)
+                    .with_dedup_key(health_key(component, severity.id(), *since_ms))
+                    .with_field(field::SERVICE_STATUS, STATUS_DEGRADED)
+                    .with_field(field::COMPONENT, component.as_str())
+                    .with_field(field::REASON, severity.id())
+                    .with_field(field::SINCE_MS, since_ms.to_string())
+            }
+            HealthTransition::Recovered {
+                component,
+                severity,
+                since_ms,
+                duration_ms,
+                times,
+            } => {
+                let summary = if *times > 1 {
+                    format!(
+                        "{component} recovered after being {} {times} times in {}",
+                        severity.id(),
+                        duration_text(*duration_ms)
+                    )
+                } else {
+                    format!(
+                        "{component} recovered after being {} for {}",
+                        severity.id(),
+                        duration_text(*duration_ms)
+                    )
+                };
+                EventDraft::new(
+                    EventKind::AgentServiceChanged,
+                    now,
+                    "Arcane Uplink component recovered",
+                    summary,
+                )
+                .with_dedup_key(health_key(component, STATUS_RECOVERED, *since_ms))
+                .with_field(field::SERVICE_STATUS, STATUS_RECOVERED)
+                .with_field(field::COMPONENT, component.as_str())
+                .with_field(field::REASON, severity.id())
+                .with_field(field::SINCE_MS, since_ms.to_string())
+                .with_field(field::DURATION_MS, duration_ms.to_string())
+            }
+        }
+    }
+
     /// The key carries the instant so repeats of one status stay distinct
     /// inside the hub's dedup window.
     fn draft(
@@ -187,6 +259,15 @@ impl ServiceLifecycle for AgentServiceEvents {
     fn connection_lost(&self, outage: ConnectionOutage) {
         self.record_connection_loss(outage);
     }
+}
+
+/// `svc-health:<component>:<tag>:<since minute>`; the tag is the severity
+/// for a degraded event, so an escalation is not taken for a repeat.
+fn health_key(component: &str, tag: &str, since_ms: i64) -> String {
+    format!(
+        "svc-health:{component}:{tag}:{}",
+        since_ms.div_euclid(60_000)
+    )
 }
 
 fn mode_id(mode: PrivilegeMode) -> &'static str {
@@ -325,6 +406,102 @@ mod tests {
             "The app could not reach the Arcane Uplink service for 3 h 5 min (handshake failed)"
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn health_changes_carry_only_bounded_fields() {
+        let (events, mut rx) = watcher();
+        let since = 1_800_000_000_000;
+        let component = "resources.cpu.windows";
+        events.record_health(
+            &HealthTransition::Degraded {
+                component: component.into(),
+                severity: Severity::Degraded,
+                since_ms: since,
+                escalated: false,
+            },
+            since + 30_000,
+        );
+        events.record_health(
+            &HealthTransition::Degraded {
+                component: component.into(),
+                severity: Severity::Unavailable,
+                since_ms: since,
+                escalated: true,
+            },
+            since + 60_000,
+        );
+        events.record_health(
+            &HealthTransition::Recovered {
+                component: component.into(),
+                severity: Severity::Unavailable,
+                since_ms: since,
+                duration_ms: 25 * 60_000,
+                times: 3,
+            },
+            since + 26 * 60_000,
+        );
+
+        let degraded = rx.try_recv().expect("degraded");
+        assert_eq!(status(&degraded), "degraded");
+        assert_eq!(degraded.ts_unix_ms, since + 30_000);
+        assert_eq!(degraded.title, "Arcane Uplink component degraded");
+        assert_eq!(degraded.summary, "resources.cpu.windows is degraded");
+        assert_eq!(value(&degraded, field::COMPONENT), Some(component));
+        assert_eq!(value(&degraded, field::REASON), Some("degraded"));
+        assert_eq!(value(&degraded, field::SINCE_MS), Some("1800000000000"));
+        assert_eq!(degraded.fields.len(), 4);
+        let minute = since / 60_000;
+        assert_eq!(
+            degraded.dedup_key.as_deref(),
+            Some(format!("svc-health:{component}:degraded:{minute}").as_str())
+        );
+
+        let escalated = rx.try_recv().expect("escalated");
+        assert_eq!(status(&escalated), "degraded");
+        assert_eq!(escalated.title, "Arcane Uplink component unavailable");
+        assert_eq!(
+            escalated.summary,
+            "resources.cpu.windows went from degraded to unavailable"
+        );
+        assert_eq!(value(&escalated, field::REASON), Some("unavailable"));
+        assert_ne!(escalated.dedup_key, degraded.dedup_key);
+
+        let recovered = rx.try_recv().expect("recovered");
+        assert_eq!(status(&recovered), "recovered");
+        assert!(field::SERVICE_STATUSES.contains(&"recovered"));
+        assert_eq!(recovered.title, "Arcane Uplink component recovered");
+        assert_eq!(
+            recovered.summary,
+            "resources.cpu.windows recovered after being unavailable 3 times in 25 min"
+        );
+        assert_eq!(value(&recovered, field::SINCE_MS), Some("1800000000000"));
+        assert_eq!(value(&recovered, field::DURATION_MS), Some("1500000"));
+        assert_eq!(recovered.fields.len(), 5);
+        assert_eq!(
+            recovered.dedup_key.as_deref(),
+            Some(format!("svc-health:{component}:recovered:{minute}").as_str())
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_single_recovery_reads_as_a_duration() {
+        let (events, mut rx) = watcher();
+        events.record_health(
+            &HealthTransition::Recovered {
+                component: "alerts.fan_in".into(),
+                severity: Severity::Degraded,
+                since_ms: 0,
+                duration_ms: 90_000,
+                times: 1,
+            },
+            100_000,
+        );
+        assert_eq!(
+            rx.try_recv().expect("recovered").summary,
+            "alerts.fan_in recovered after being degraded for 1 min"
+        );
     }
 
     #[test]

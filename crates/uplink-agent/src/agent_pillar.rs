@@ -162,6 +162,10 @@ impl AgentState {
         }
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
     pub fn status(&self, protocol_version: u16) -> AgentStatus {
         AgentStatus {
             agent_version: env!("CARGO_PKG_VERSION").to_string(),

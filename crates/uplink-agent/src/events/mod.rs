@@ -8,7 +8,9 @@
 //! - [`hub`] - [`EventsHub`]: applies the per-kind settings, dedups,
 //!   persists, publishes and routes each draft; owns the settings and the
 //!   system-file watch channel.
-//! - [`throughput`] - [`throughput::ThroughputWatchFeed`], the network
+//! - [`service_health`] - [`service_health::ServiceHealthMonitor`]: polls
+//!   component health and reports lasting degraded and recovered states.
+//! - [`throughput`] -[`throughput::ThroughputWatchFeed`], the network
 //!   throughput threshold handed to the network collectors.
 //! - [`routing`] - what each criticality does beyond the stored row:
 //!   `Alert` raises a built-in alert through [`routing::BuiltinAlerts`].
@@ -22,6 +24,7 @@ pub mod hub;
 pub mod names;
 pub mod routing;
 pub mod service;
+pub mod service_health;
 pub mod sink;
 pub mod throughput;
 

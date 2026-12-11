@@ -154,6 +154,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/src/features/reachability/view/path_history.rs` + `model/path_history.rs` - route change history dialog.
 - `crates/uplink-app/assets/` - `themes/` (incl. `haze.json`, sixth builtin theme with the bokeh scene), `fonts/`, `icons/`, `map/`; every non-theme file must be claimed in `features/about/attribution.rs`.
 - `crates/uplink-agent/src/events/` - events pillar: `hub`, `sink`, `routing`, `service`, `adapters` (+ `adapters_updates`), `names` (event names), `throughput` (throughput watch).
+- `crates/uplink-agent/src/events/service_health.rs` - service health monitor: `HealthTracker` (hysteresis, grace, flap damping) and the `HealthSource` poller emitting degraded/recovered Service Change events through `adapters_service.rs`.
 - `crates/uplink-agent/src/http_clients.rs` - shared HTTPS clients.
 - `crates/uplink-proto/src/{events,host_changes}.rs` - events and host-change wire types; `Criticality` (Log/Event/Notify/Alert) and `EventSettings` with `schema_version` (old three-level scale upgraded during decoding); `PROTOCOL_VERSION` 2 in `handshake.rs`.
 - `crates/uplink-store/{migrations/0008_events.sql,src/repos/{events,device_baseline}.rs}` - events table and device baseline repos; `crates/uplink-agent/src/runtime/persistence/device_baseline.rs` is the agent adapter.
