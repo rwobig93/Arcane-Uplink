@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use iced::widget::text::Wrapping;
 use iced::widget::{
     column, container, mouse_area, pick_list, row, scrollable, text, toggler, Column,
 };
@@ -11,14 +12,15 @@ use uplink_host::widgets::{WidgetMode, WidgetView};
 use super::model::{
     mode_label, widget_label, BudgetText, DisplayChoice, ModeChoices, TileEditor, XWaylandOffer,
 };
-use super::{Message, State, TileEdit};
+use super::{row_key, Message, State, TileEdit, ROW_DEFAULT_OPEN};
+use crate::format::text::truncate_chars;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::chart::Tone as ChartTone;
+use crate::kit::collapsible::Collapsible;
 use crate::kit::color_picker::{swatch_button, ColorPicker, ColorPickerState};
 use crate::kit::disclosure::Disclosure;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
-use crate::kit::list::ListRow;
 use crate::kit::panel::Panel;
 use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
@@ -148,15 +150,26 @@ fn list_section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     Panel::new(list).title("Your widgets").view(p)
 }
 
-fn widget_item<'a>(
+/// Longest widget name shown in a row header before it is cut, so a narrow window keeps the
+/// header buttons visible.
+const NAME_MAX_CHARS: usize = 24;
+
+pub(super) fn widget_item<'a>(
     state: &'a State,
     widget: &'a WidgetView,
     index: usize,
     ctx: &ViewCtx,
 ) -> Element<'a, Message> {
     let p = ctx.palette;
-    let mut title = row![
-        text(widget_label(widget, index)).size(14),
+    let name = widget_label(widget, index);
+    let header = row![
+        container(
+            text(truncate_chars(&name, NAME_MAX_CHARS).into_owned())
+                .size(14)
+                .wrapping(Wrapping::None)
+        )
+        .width(Length::Fill)
+        .clip(true),
         Badge::new(if widget.open { "Open" } else { "Closed" })
             .tone(if widget.open {
                 Tone::Success
@@ -164,22 +177,24 @@ fn widget_item<'a>(
                 Tone::Neutral
             })
             .view(p),
+        widget_actions(widget, p),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
+
+    let mut body = column![].spacing(8);
     if let Some(effective) = widget.effective_mode.filter(|mode| *mode != widget.mode) {
-        title = title.push(
+        body = body.push(
             Badge::new(format!("Running as {}", mode_label(effective)))
                 .tone(Tone::Warning)
                 .view(p),
         );
     }
-    let mut item = column![title].spacing(8);
     if let Some(note) = &widget.mode_note {
-        item = item.push(hint(note.clone(), p));
+        body = body.push(hint(note.clone(), p));
     }
     let id = widget.id.clone();
-    item = item.push(
+    body = body.push(
         row![
             text("Window behavior").size(13).color(p.text_secondary),
             mode_select(
@@ -198,14 +213,15 @@ fn widget_item<'a>(
     if widget.mode == WidgetMode::Dock
         && ModeChoices(&state.overview.modes).is_available(WidgetMode::Dock)
     {
-        item = item.push(display_picker(state, widget, p));
+        body = body.push(display_picker(state, widget, p));
     }
-    item = item.push(widget_actions(widget, p));
-    item = item.push(click_through_toggle(widget, p));
+    body = body.push(click_through_toggle(widget, p));
     if let Some(editor) = tile_editor(state, widget, ctx) {
-        item = item.push(editor);
+        body = body.push(editor);
     }
-    ListRow::new(item).padding(12).view(p)
+    let key = row_key(&widget.id);
+    let open = ctx.config.ui_state_bool(&key, ROW_DEFAULT_OPEN);
+    Collapsible::new(key, open, header, body).view(p, Message::Row)
 }
 
 /// Where a docked widget goes. A display that is no longer connected stays listed, and the
@@ -235,8 +251,7 @@ fn display_picker<'a>(state: &State, widget: &WidgetView, p: Palette) -> Element
     .into()
 }
 
-/// Open/Close and Remove on their own line, so a narrow window can never push Remove out of
-/// view behind the three mode buttons.
+/// Open/Close and Remove in the row header, which stays visible while the row is collapsed.
 fn widget_actions<'a>(widget: &WidgetView, p: Palette) -> Element<'a, Message> {
     row![
         small_button(

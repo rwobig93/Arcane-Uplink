@@ -20,6 +20,7 @@ use uplink_host::widgets::{DisplayInfo, WidgetFeed, WidgetMode, WidgetsOverview}
 use self::model::{new_widget, TileEditor};
 use crate::client::Failure;
 use crate::features::Route;
+use crate::kit::collapsible::UiStateToggle;
 use crate::kit::color_picker::{ColorPickerEvent, ColorPickerOutput, ColorPickerState};
 use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -32,6 +33,14 @@ use crate::widgets::lib::tiles::{build_tiles, ChartScale};
 /// How often the page looks for changes made elsewhere (a window closed by its own button,
 /// the tray's hide toggle) and for new feed frames.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Rows start collapsed so the list stays short; the header keeps Open/Close and Remove.
+const ROW_DEFAULT_OPEN: bool = false;
+
+/// The persisted open-state key of a widget's row.
+fn row_key(id: &str) -> String {
+    format!("widgets.row.{id}")
+}
 
 /// One edit of a widget's tile selection.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +66,8 @@ pub enum Message {
     /// The display a docked widget spans; `None` for the main display.
     SetMonitor(String, Option<String>),
     Remove(String),
+    /// Expands or collapses a widget's row.
+    Row(UiStateToggle),
     KeepOpen(bool),
     /// Runs the app through XWayland on a Wayland session; applies after a restart.
     UseXWayland(bool),
@@ -186,9 +197,15 @@ impl State {
                 let result = ctx.widgets.manager().remove(&id);
                 if result.is_ok() {
                     self.expanded.remove(&id);
+                    let closed = UiStateToggle {
+                        key: row_key(&id),
+                        open: ROW_DEFAULT_OPEN,
+                    };
+                    UiStateToggle::apply(ctx, &closed, ROW_DEFAULT_OPEN);
                 }
                 self.finish(result, ctx);
             }
+            Message::Row(toggle) => UiStateToggle::apply(ctx, &toggle, ROW_DEFAULT_OPEN),
             Message::KeepOpen(enabled) => {
                 ctx.widgets.manager().set_keep_open(enabled);
                 self.finish(Ok(()), ctx);
@@ -511,6 +528,43 @@ mod tests {
             &mut ctx,
         );
         assert!(state.overview.widgets.is_empty());
+    }
+
+    #[test]
+    fn rows_default_closed_and_removing_clears_the_open_state() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "rows");
+        let _ = state.update(Message::PickMode(WidgetMode::Window), &mut ctx);
+        let _ = state.update(Message::Add, &mut ctx);
+        let id = state.overview.widgets[0].id.clone();
+        let key = row_key(&id);
+        assert!(!UiStateToggle::is_open(&ctx, &key, ROW_DEFAULT_OPEN));
+
+        let open = UiStateToggle {
+            key: key.clone(),
+            open: true,
+        };
+        let _ = state.update(Message::Row(open), &mut ctx);
+        assert!(UiStateToggle::is_open(&ctx, &key, ROW_DEFAULT_OPEN));
+
+        let _ = state.update(Message::Remove(id), &mut ctx);
+        assert!(!ctx.ui.ui_state.contains_key(&key));
+    }
+
+    #[test]
+    fn a_closed_row_still_builds_its_header_actions() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "row-view");
+        let _ = state.update(Message::PickMode(WidgetMode::Window), &mut ctx);
+        let _ = state.update(Message::Add, &mut ctx);
+        let widget = &state.overview.widgets[0];
+        assert!(!UiStateToggle::is_open(
+            &ctx,
+            &row_key(&widget.id),
+            ROW_DEFAULT_OPEN
+        ));
+        let view_ctx = ViewCtx::new(&ctx);
+        let _ = view::widget_item(&state, widget, 0, &view_ctx);
     }
 
     #[test]
