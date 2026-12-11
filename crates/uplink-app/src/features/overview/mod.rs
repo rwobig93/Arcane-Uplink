@@ -20,6 +20,7 @@ use uplink_proto::resources::{self, ResourceSnapshot};
 use self::client::{Failure, OverviewClient, StreamMessage};
 use self::tile::{Tile, Visual};
 use self::tiles::Feed;
+use crate::config::keys::OVERVIEW_ZEN;
 use crate::features::Route;
 use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -28,6 +29,8 @@ use crate::shell::pillar::PillarEvent;
 pub(crate) const OWNER: &str = "overview";
 /// Minimum gap between target reloads triggered by probe runs.
 const TARGET_RELOAD_GAP: Duration = Duration::from_secs(5);
+
+const ZEN_DEFAULT: bool = false;
 
 /// Frame rate of the loading-skeleton pulse (4 Hz).
 const SLOW_PULSE: Duration = Duration::from_millis(250);
@@ -93,6 +96,8 @@ pub struct State {
     alerts: Feed<Vec<AlertRecord>>,
     installs: Feed<Vec<InstallEvent>>,
     targets_loaded: Option<Instant>,
+    /// Compact layout without gauges, sparklines or long lists.
+    zen: bool,
     cpu: Tile,
     memory: Tile,
     disk: Tile,
@@ -117,6 +122,7 @@ pub enum Message {
     Alerts(Result<Vec<AlertRecord>, Failure>),
     Installs(Result<Vec<InstallEvent>, Failure>),
     Open(Route),
+    Zen(bool),
 }
 
 impl State {
@@ -130,6 +136,7 @@ impl State {
             alerts: Feed::default(),
             installs: Feed::default(),
             targets_loaded: None,
+            zen: ctx.ui.ui_state_bool(OVERVIEW_ZEN, ZEN_DEFAULT),
             cpu: Tile::new("CPU", Route::Resources, Visual::gauge()),
             memory: Tile::new("Memory", Route::Resources, Visual::gauge()),
             disk: Tile::new("Disk activity", Route::Resources, Visual::gauge()),
@@ -171,6 +178,11 @@ impl State {
                 ctx.navigate(route);
                 Task::none()
             }
+            Message::Zen(on) => {
+                self.zen = on;
+                ctx.set_ui_state(OVERVIEW_ZEN, on, ZEN_DEFAULT);
+                Task::none()
+            }
         }
     }
 
@@ -203,8 +215,11 @@ impl State {
             ctx.clock.reduced(),
             matches!(ctx.connection, ConnectionStatus::Connected { .. }),
             self.any_loading(),
-            ctx.clock
-                .any_active(self.tiles().map(|tile| tile as &dyn Animate)),
+            // Zen hides every gauge, bar and sparkline, so nothing on screen moves.
+            !self.zen
+                && ctx
+                    .clock
+                    .any_active(self.tiles().map(|tile| tile as &dyn Animate)),
         )
     }
 
@@ -383,6 +398,50 @@ fn mode_changes(key: &(bool, bool)) -> impl Stream<Item = Message> + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state() -> (tokio::runtime::Runtime, AppCtx, State) {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let ctx = AppCtx::detached(runtime.handle().clone());
+        let state = State::new(&ctx);
+        (runtime, ctx, state)
+    }
+
+    #[test]
+    fn the_zen_toggle_persists_and_is_restored() {
+        let (_runtime, mut ctx, mut state) = state();
+        assert!(!state.zen);
+        let _ = state.update(Message::Zen(true), &mut ctx);
+        assert!(state.zen);
+        assert!(ctx.ui.ui_state_bool(OVERVIEW_ZEN, ZEN_DEFAULT));
+        assert!(State::new(&ctx).zen);
+        let _ = state.update(Message::Zen(false), &mut ctx);
+        assert!(!ctx.ui.ui_state.contains_key(OVERVIEW_ZEN));
+        assert!(!State::new(&ctx).zen);
+    }
+
+    #[test]
+    fn both_layouts_build_with_and_without_data() {
+        let (_runtime, mut ctx, mut state) = state();
+        state.alerts.set(Vec::new());
+        state.installs.set(Vec::new());
+        for zen in [false, true] {
+            let _ = state.update(Message::Zen(zen), &mut ctx);
+            let _ = state.view(&ViewCtx::new(&ctx));
+        }
+    }
+
+    #[test]
+    fn zen_shows_one_item_per_list() {
+        assert_eq!(recent::ZEN_RECENT_LIMIT, 1);
+    }
+
+    #[test]
+    fn zen_tiles_request_no_frames() {
+        let (_runtime, mut ctx, mut state) = state();
+        ctx.route = Route::Overview;
+        let _ = state.update(Message::Zen(true), &mut ctx);
+        assert!(!state.wants_frames(&ctx));
+    }
 
     #[test]
     fn reads_fold_into_feeds() {

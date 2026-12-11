@@ -21,6 +21,9 @@ use crate::theme::Palette;
 
 /// Outer height shared by every stat tile; fits the gauge tiles plus the panel padding.
 pub const TILE_HEIGHT: f32 = 108.0;
+/// Outer height and padding of a tile in the compact Zen layout.
+pub const ZEN_TILE_HEIGHT: f32 = 40.0;
+const ZEN_PADDING: f32 = 6.0;
 const GAUGE_SIZE: f32 = 68.0;
 const GAUGE_THICKNESS: f32 = 7.0;
 const SPARK_SAMPLES: usize = 60;
@@ -105,8 +108,11 @@ impl Tile {
         self.content = view;
     }
 
-    pub fn view<'a>(&'a self, p: Palette, clock: &MotionClock) -> Element<'a, Route> {
+    pub fn view<'a>(&'a self, p: Palette, clock: &MotionClock, zen: bool) -> Element<'a, Route> {
         let content = &self.content;
+        if zen {
+            return self.wrap(self.compact_line(p, clock), p, ZEN_TILE_HEIGHT, ZEN_PADDING);
+        }
         let mut body = column![text(self.label)
             .size(12)
             .wrapping(Wrapping::None)
@@ -159,13 +165,57 @@ impl Tile {
             line = line.push(space().width(0));
         }
 
+        self.wrap(line.into(), p, TILE_HEIGHT, 14.0)
+    }
+
+    /// Label, value and detail on one line, with no gauge, bar or sparkline.
+    fn compact_line<'a>(&'a self, p: Palette, clock: &MotionClock) -> Element<'a, Route> {
+        let content = &self.content;
+        let mut line = row![text(self.label)
+            .size(12)
+            .wrapping(Wrapping::None)
+            .color(p.text_secondary)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if content.loading {
+            return line
+                .push(Skeleton::block(Length::Fixed(48.0), 12.0).view(p, clock))
+                .into();
+        }
+        line = line.push(
+            text(content.value.as_deref().unwrap_or("-").to_owned())
+                .size(15)
+                .wrapping(Wrapping::None)
+                .color(content.tone.value_color(&p)),
+        );
+        if let Some(detail) = &content.detail {
+            line = line.push(
+                text(detail.clone())
+                    .size(12)
+                    .wrapping(Wrapping::None)
+                    .color(p.text_muted),
+            );
+        }
+        line.into()
+    }
+
+    /// Clickable card of a fixed height around `line`, with the unavailable reason as tooltip.
+    fn wrap<'a>(
+        &'a self,
+        line: Element<'a, Route>,
+        p: Palette,
+        height: f32,
+        padding: f32,
+    ) -> Element<'a, Route> {
+        let content = &self.content;
         let centred = container(line)
             .height(Length::Fill)
             .align_y(Alignment::Center)
             .clip(true);
         let card: Element<'a, Route> = mouse_area(
             Panel::new(centred)
-                .height(Length::Fixed(TILE_HEIGHT))
+                .padding(padding)
+                .height(Length::Fixed(height))
                 .view(p),
         )
         .on_press(self.route)
@@ -193,4 +243,16 @@ mod tests {
     use super::*;
 
     const _: () = assert!(TILE_HEIGHT >= GAUGE_SIZE + 2.0 * 14.0);
+
+    #[test]
+    fn every_visual_builds_in_both_layouts() {
+        let p = Palette::default();
+        let clock = MotionClock::new(std::time::Instant::now(), false);
+        for visual in [Visual::gauge(), Visual::bar(), Visual::spark()] {
+            let tile = Tile::new("CPU", Route::Resources, visual);
+            for zen in [false, true] {
+                let _: Element<'_, Route> = tile.view(p, &clock, zen);
+            }
+        }
+    }
 }

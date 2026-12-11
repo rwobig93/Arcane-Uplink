@@ -5,6 +5,8 @@ use uplink_proto::installs::InstallEventKind;
 
 pub const RECENT_ALERTS_LIMIT: usize = 5;
 pub const RECENT_INSTALLS_LIMIT: u32 = 5;
+/// Items each recent-activity list shows in the compact layout.
+pub const ZEN_RECENT_LIMIT: usize = 1;
 /// How far back the recent installs list looks.
 pub const RECENT_INSTALLS_LOOKBACK_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
