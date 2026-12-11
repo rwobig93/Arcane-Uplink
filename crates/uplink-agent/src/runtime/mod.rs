@@ -192,6 +192,10 @@ impl Runtime {
                     as Arc<dyn GeoIpControl>,
             )
             .build()?;
+        // Wired before the server listens so an early `ReportConnectionLoss`
+        // finds it.
+        let service_events = AgentServiceEvents::new(self.settings.clone(), events.clone());
+        host.state().set_lifecycle(Arc::new(service_events.clone()));
         let pillars = host.pillar_names();
         let agent = host.start(transport, endpoint).await?;
         tracing::info!(?pillars, "agent pillars registered");
@@ -208,13 +212,9 @@ impl Runtime {
             self.shutdown.clone(),
             Some(events.drop_counter()),
         ));
-        let service_events = AgentServiceEvents::new(self.settings.clone(), events.clone());
         service_events
             .record_start(mode, uplink_core::time::now_unix_ms())
             .await;
-        agent
-            .state()
-            .set_lifecycle(Arc::new(service_events.clone()));
         tasks.spawn(
             AgentVersionEvents::new(self.settings.clone(), events.clone())
                 .run(updates.clone(), self.shutdown.clone()),

@@ -32,6 +32,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-agent/src/runtime/network_caps.rs` - decorator stamping GeoIP state onto network pillar capabilities.
 - `crates/uplink-agent/src/runtime/geoip_provisioner.rs` - DB-IP City/ASN download, staleness schedule, manual refresh, live `GeoIpStatus` watch.
 - `crates/uplink-agent/src/alerts/notify/queue.rs` - bounded ordered notification worker off the fan-in consumer.
+- `crates/uplink-agent/src/connection_loss.rs` - `ConnectionLossGate`: clamps, rate limit, multi-app dedup and restart suppression for app-reported outages (`ReportConnectionLoss`); the event itself is built in `events/adapters_service.rs`.
 - `crates/uplink-agent/src/shutdown.rs` - agent-requested stops (`StopReason`, `ShutdownSignal`, restart exit code 75).
 - `crates/uplink-agent/src/runtime/reports.rs` - renders incident reports (HTML + PDF) from the store record; excludes service check URLs by design.
 - `crates/uplink-agent/tests/fatal_startup_error_logging.rs` - proves fatal startup errors reach `uplink-agent-fatal.log` (tracing guard is already dropped by then, so stderr alone vanishes when launched hidden).

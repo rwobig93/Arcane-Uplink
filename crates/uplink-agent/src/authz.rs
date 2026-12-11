@@ -177,6 +177,9 @@ impl ConsentPolicy {
         // databases installed in the last few minutes, which bounds repeats.
         ("agent", "SetGeoipDownload", ConsentClass::LocalSetting),
         ("agent", "RefreshGeoip", ConsentClass::LocalSetting),
+        // Writes one bounded Service Change event: fixed templates, times
+        // clamped, rate limited and deduplicated in `connection_loss`. The
+        // tier check already keeps Read-tier callers out.
         ("agent", "ReportConnectionLoss", ConsentClass::LocalSetting),
         // alerts: channel destinations and secrets drive outbound delivery on
         // the signed-in user's behalf - any interactive user since item

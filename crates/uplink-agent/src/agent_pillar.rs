@@ -1,6 +1,6 @@
 //! Built-in `agent` pillar: status + collector health (Read), log level,
-//! local REST API configuration, storage, GeoIP downloads and restart
-//! (Configure) and periodic status pushes.
+//! local REST API configuration, storage, GeoIP downloads, restart and app
+//! connection loss reports (Configure) and periodic status pushes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -16,6 +16,7 @@ use uplink_proto::agent::{
 use uplink_proto::error::{ErrorCode, RemoteError};
 
 use crate::authz::{AuthzDecision, ConsentGate};
+use crate::connection_loss::{Admission, ConnectionLossGate, ConnectionOutage};
 use crate::dispatch::{PillarService, RequestContext};
 use crate::local_api::control::{LocalApiControl, UnavailableLocalApi};
 use crate::shutdown::{ShutdownControl, StopReason};
@@ -116,11 +117,15 @@ impl GeoIpControl for UnavailableGeoIp {
 pub trait ServiceLifecycle: Send + Sync + 'static {
     /// The agent entered (`true`) or left (`false`) the paused state.
     fn paused_changed(&self, paused: bool);
+
+    /// An app's lost connection that [`ConnectionLossGate`] accepted.
+    fn connection_lost(&self, outage: ConnectionOutage);
 }
 
 /// Shared agent state observable over IPC.
 pub struct AgentState {
     started: Instant,
+    started_at_ms: i64,
     registry: Arc<CollectorRegistry>,
     privilege_mode: PrivilegeMode,
     paused: AtomicBool,
@@ -131,6 +136,7 @@ impl AgentState {
     pub fn new(registry: Arc<CollectorRegistry>, privilege_mode: PrivilegeMode) -> Self {
         Self {
             started: Instant::now(),
+            started_at_ms: uplink_core::time::now_unix_ms(),
             registry,
             privilege_mode,
             paused: AtomicBool::new(false),
@@ -180,6 +186,7 @@ pub struct AgentPillarService {
     storage: Arc<dyn StorageControl>,
     geoip: Arc<dyn GeoIpControl>,
     shutdown: Option<Arc<dyn ShutdownControl>>,
+    connection_loss: ConnectionLossGate,
 }
 
 impl AgentPillarService {
@@ -194,6 +201,7 @@ impl AgentPillarService {
             storage: Arc::new(UnavailableStorage),
             geoip: Arc::new(UnavailableGeoIp),
             shutdown: None,
+            connection_loss: ConnectionLossGate::new(),
         }
     }
 
@@ -291,10 +299,37 @@ impl AgentPillarService {
                 tracing::info!(peer = %ctx.peer, "geoip refresh requested over ipc");
                 Ok(Response::Geoip(view))
             }
-            ConfigureCommand::ReportConnectionLoss(_) => Err(RemoteError::new(
-                ErrorCode::Unimplemented,
-                "connection loss reports are not handled by this agent",
-            )),
+            ConfigureCommand::ReportConnectionLoss(report) => {
+                let Some(lifecycle) = self.state.lifecycle.get() else {
+                    return Err(RemoteError::new(
+                        ErrorCode::Unimplemented,
+                        "this agent host records no service events",
+                    ));
+                };
+                let admission = self.connection_loss.admit(
+                    report,
+                    uplink_core::time::now_unix_ms(),
+                    Instant::now(),
+                    self.state.started_at_ms,
+                )?;
+                // The peer goes to the log only; the event never names the
+                // reporting user.
+                match admission {
+                    Admission::Accept(outage) => {
+                        tracing::info!(
+                            peer = %ctx.peer,
+                            reason = ?outage.reason,
+                            duration_ms = outage.duration_ms(),
+                            "connection loss reported over ipc"
+                        );
+                        lifecycle.connection_lost(outage);
+                    }
+                    dropped => {
+                        tracing::debug!(peer = %ctx.peer, ?dropped, "connection loss report not recorded");
+                    }
+                }
+                Ok(Response::Ack)
+            }
         }
     }
 }
@@ -503,6 +538,151 @@ mod tests {
             let err = pillar().handle(command, &ctx).await.unwrap_err();
             assert_eq!(err.code, ErrorCode::Unimplemented);
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingLifecycle {
+        outages: std::sync::Mutex<Vec<ConnectionOutage>>,
+    }
+
+    impl RecordingLifecycle {
+        fn outages(&self) -> Vec<ConnectionOutage> {
+            self.outages.lock().unwrap().clone()
+        }
+    }
+
+    impl ServiceLifecycle for RecordingLifecycle {
+        fn paused_changed(&self, _paused: bool) {}
+
+        fn connection_lost(&self, outage: ConnectionOutage) {
+            self.outages.lock().unwrap().push(outage);
+        }
+    }
+
+    /// A pillar whose agent started at `started_at_ms`, recording accepted
+    /// outages.
+    fn reporting_pillar(started_at_ms: i64) -> (AgentPillarService, Arc<RecordingLifecycle>) {
+        let mut state =
+            AgentState::new(Arc::new(CollectorRegistry::new()), PrivilegeMode::Degraded);
+        state.started_at_ms = started_at_ms;
+        let lifecycle = Arc::new(RecordingLifecycle::default());
+        state.set_lifecycle(lifecycle.clone());
+        let pillar = AgentPillarService::new(Arc::new(state), Arc::new(NoLogControl));
+        (pillar, lifecycle)
+    }
+
+    fn report_command(lost_at_ms: i64, restored_at_ms: i64) -> Command {
+        Command::Configure(ConfigureCommand::ReportConnectionLoss(
+            uplink_proto::agent::ConnectionLossReport {
+                lost_at_ms,
+                restored_at_ms,
+                reason: uplink_proto::agent::ConnectionLossReason::Closed,
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_read_tier_caller_cannot_report_a_connection_loss() {
+        use uplink_proto::envelope::{Request, Response as Envelope};
+
+        let (pillar, lifecycle) = reporting_pillar(0);
+        let mut dispatcher =
+            crate::dispatch::Dispatcher::new(Arc::new(crate::authz::WindowsAuthorizer));
+        dispatcher.register(pillar).unwrap();
+        let now = uplink_core::time::now_unix_ms();
+        let request = Request::from_command(&report_command(now - 60_000, now)).unwrap();
+
+        // A non-interactive token (service, network or batch logon) holds
+        // only the Read tier.
+        let mut read_ctx = unelevated_ctx();
+        if let PeerCredentials::Windows(peer) = &mut read_ctx.peer {
+            peer.is_interactive = false;
+        }
+        let response = dispatcher.handle_request(&request, &read_ctx).await;
+        assert!(
+            matches!(&response, Envelope::Error(err) if err.code == ErrorCode::PermissionDenied),
+            "got {response:?}"
+        );
+
+        // Nor can the command be smuggled under a Read label.
+        let relabelled = Request {
+            tier: uplink_core::tier::PermissionTier::Read,
+            ..request.clone()
+        };
+        let response = dispatcher.handle_request(&relabelled, &read_ctx).await;
+        assert!(
+            matches!(&response, Envelope::Error(err) if err.code == ErrorCode::TierMismatch),
+            "got {response:?}"
+        );
+        assert!(lifecycle.outages().is_empty());
+
+        let response = dispatcher.handle_request(&request, &unelevated_ctx()).await;
+        assert!(matches!(response, Envelope::Ok { .. }), "got {response:?}");
+        assert_eq!(lifecycle.outages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_outage_reported_by_two_apps_is_recorded_once() {
+        let (pillar, lifecycle) = reporting_pillar(0);
+        let now = uplink_core::time::now_unix_ms();
+        for lost_at in [now - 60_000, now - 58_000] {
+            let response = pillar
+                .handle(report_command(lost_at, now), &unelevated_ctx())
+                .await
+                .expect("an interactive user may report a connection loss");
+            assert_eq!(response, Response::Ack);
+        }
+        let outages = lifecycle.outages();
+        assert_eq!(outages.len(), 1);
+        assert_eq!(outages[0].lost_at_ms, now - 60_000);
+        assert_eq!(outages[0].restored_at_ms, now);
+    }
+
+    #[tokio::test]
+    async fn an_outage_from_before_the_agent_started_is_not_recorded() {
+        let now = uplink_core::time::now_unix_ms();
+        let (pillar, lifecycle) = reporting_pillar(now - 10_000);
+        let response = pillar
+            .handle(report_command(now - 60_000, now), &unelevated_ctx())
+            .await
+            .unwrap();
+        assert_eq!(response, Response::Ack);
+        assert!(lifecycle.outages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_or_too_frequent_report_is_refused() {
+        let (pillar, lifecycle) = reporting_pillar(0);
+        let now = uplink_core::time::now_unix_ms();
+        let err = pillar
+            .handle(report_command(now, now - 1), &unelevated_ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+
+        pillar
+            .handle(
+                report_command(now - 600_000, now - 590_000),
+                &unelevated_ctx(),
+            )
+            .await
+            .unwrap();
+        let err = pillar
+            .handle(report_command(now - 60_000, now), &unelevated_ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceExhausted);
+        assert_eq!(lifecycle.outages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn connection_loss_without_service_events_is_unimplemented() {
+        let now = uplink_core::time::now_unix_ms();
+        let err = pillar()
+            .handle(report_command(now - 60_000, now), &unelevated_ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unimplemented);
     }
 
     #[tokio::test]

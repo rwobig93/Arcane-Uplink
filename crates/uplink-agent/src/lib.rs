@@ -23,6 +23,7 @@ pub mod agent_pillar;
 pub mod alerts;
 pub mod authz;
 pub mod cli;
+pub mod connection_loss;
 pub mod dispatch;
 pub mod elevation;
 pub mod events;

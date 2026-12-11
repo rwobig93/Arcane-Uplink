@@ -1,19 +1,23 @@
 //! Agent lifecycle events: started (and whether the last run ended without a
 //! clean stop), stopping, restarting, paused, resumed and a changed privilege
-//! mode. A running marker and the last privilege mode live in the settings
+//! mode, plus app-reported connection outages the agent accepted. A running
+//! marker and the last privilege mode live in the settings
 //! store so the next start can tell what the previous run did.
 
 use std::sync::Arc;
 
 use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_core::collector::PrivilegeMode;
+use uplink_proto::agent::ConnectionLossReason;
 use uplink_proto::events::{field, EventKind, PILLAR};
 
 use super::{EventDraft, EventSink};
 use crate::agent_pillar::ServiceLifecycle;
+use crate::connection_loss::ConnectionOutage;
 use crate::shutdown::StopReason;
 
 const RUNNING_SINCE: &str = "service_running_since";
+const STATUS_CONNECTION_LOST: &str = "connection_lost";
 const LAST_PRIVILEGE_MODE: &str = "service_last_privilege_mode";
 
 /// Reason code of a start that follows a run whose marker was never cleared.
@@ -134,6 +138,33 @@ impl AgentServiceEvents {
         self.sink.emit(draft);
     }
 
+    /// Reports an outage an app saw and the gate accepted. Stamped at the
+    /// restore, when the outage became known; title and summary are fixed
+    /// templates over bounded values. The key groups reports of one outage by
+    /// the minute it began.
+    pub fn record_connection_loss(&self, outage: ConnectionOutage) {
+        let duration_ms = outage.duration_ms();
+        let draft = EventDraft::new(
+            EventKind::AgentServiceChanged,
+            outage.restored_at_ms,
+            "Arcane Uplink connection lost",
+            format!(
+                "The app could not reach the Arcane Uplink service for {} ({})",
+                duration_text(duration_ms),
+                reason_text(outage.reason)
+            ),
+        )
+        .with_dedup_key(format!(
+            "agent-conn:{}",
+            outage.lost_at_ms.div_euclid(60_000)
+        ))
+        .with_field(field::SERVICE_STATUS, STATUS_CONNECTION_LOST)
+        .with_field(field::REASON, reason_id(outage.reason))
+        .with_field(field::SINCE_MS, outage.lost_at_ms.to_string())
+        .with_field(field::DURATION_MS, duration_ms.to_string());
+        self.sink.emit(draft);
+    }
+
     /// The key carries the instant so repeats of one status stay distinct
     /// inside the hub's dedup window.
     fn draft(
@@ -152,12 +183,50 @@ impl ServiceLifecycle for AgentServiceEvents {
     fn paused_changed(&self, paused: bool) {
         self.record_pause(paused, uplink_core::time::now_unix_ms());
     }
+
+    fn connection_lost(&self, outage: ConnectionOutage) {
+        self.record_connection_loss(outage);
+    }
 }
 
 fn mode_id(mode: PrivilegeMode) -> &'static str {
     match mode {
         PrivilegeMode::Privileged => "privileged",
         PrivilegeMode::Degraded => "degraded",
+    }
+}
+
+fn reason_id(reason: ConnectionLossReason) -> &'static str {
+    match reason {
+        ConnectionLossReason::Closed => "closed",
+        ConnectionLossReason::HandshakeFailed => "handshake_failed",
+        ConnectionLossReason::Timeout => "timeout",
+        ConnectionLossReason::AccessDenied => "access_denied",
+        ConnectionLossReason::Other => "other",
+    }
+}
+
+fn reason_text(reason: ConnectionLossReason) -> &'static str {
+    match reason {
+        ConnectionLossReason::Closed => "connection closed",
+        ConnectionLossReason::HandshakeFailed => "handshake failed",
+        ConnectionLossReason::Timeout => "timed out",
+        ConnectionLossReason::AccessDenied => "access denied",
+        ConnectionLossReason::Other => "other error",
+    }
+}
+
+/// Whole units, at most two: `45 s`, `12 min`, `3 h 5 min`, `2 d 4 h`.
+fn duration_text(duration_ms: i64) -> String {
+    let secs = duration_ms.max(0) / 1000;
+    let (days, hours, mins) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
+    match (days, hours, mins) {
+        (0, 0, 0) => format!("{secs} s"),
+        (0, 0, _) => format!("{mins} min"),
+        (0, _, 0) => format!("{hours} h"),
+        (0, _, _) => format!("{hours} h {mins} min"),
+        (_, 0, _) => format!("{days} d"),
+        _ => format!("{days} d {hours} h"),
     }
 }
 
@@ -227,6 +296,49 @@ mod tests {
         assert_eq!(status(&rx.try_recv().expect("paused")), "paused");
         assert_eq!(status(&rx.try_recv().expect("resumed")), "resumed");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_connection_loss_carries_only_bounded_fields() {
+        let (events, mut rx) = watcher();
+        let lost = 1_800_000_000_000;
+        events.record_connection_loss(ConnectionOutage {
+            lost_at_ms: lost,
+            restored_at_ms: lost + 3 * 3_600_000 + 5 * 60_000,
+            reason: ConnectionLossReason::HandshakeFailed,
+        });
+        let draft = rx.try_recv().expect("connection lost");
+        assert_eq!(status(&draft), "connection_lost");
+        assert!(field::SERVICE_STATUSES.contains(&"connection_lost"));
+        assert_eq!(draft.ts_unix_ms, lost + 3 * 3_600_000 + 5 * 60_000);
+        assert_eq!(value(&draft, field::REASON), Some("handshake_failed"));
+        assert_eq!(value(&draft, field::SINCE_MS), Some("1800000000000"));
+        assert_eq!(value(&draft, field::DURATION_MS), Some("11100000"));
+        assert_eq!(draft.fields.len(), 4);
+        assert_eq!(
+            draft.dedup_key.as_deref(),
+            Some(format!("agent-conn:{}", lost / 60_000).as_str())
+        );
+        assert_eq!(draft.title, "Arcane Uplink connection lost");
+        assert_eq!(
+            draft.summary,
+            "The app could not reach the Arcane Uplink service for 3 h 5 min (handshake failed)"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn outage_durations_read_in_whole_units() {
+        assert_eq!(duration_text(-5), "0 s");
+        assert_eq!(duration_text(45_999), "45 s");
+        assert_eq!(duration_text(12 * 60_000), "12 min");
+        assert_eq!(duration_text(2 * 3_600_000), "2 h");
+        assert_eq!(duration_text(2 * 3_600_000 + 60_000), "2 h 1 min");
+        assert_eq!(duration_text(30 * 86_400_000), "30 d");
+        assert_eq!(
+            duration_text(86_400_000 + 4 * 3_600_000 + 59_000),
+            "1 d 4 h"
+        );
     }
 
     #[tokio::test]
