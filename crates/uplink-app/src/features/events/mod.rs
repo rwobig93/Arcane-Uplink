@@ -23,7 +23,6 @@ pub use self::lib::{route_for, EventFilter, EventLog, KindGroup};
 use self::timeline::TimelineState;
 use crate::copy::event_kind_label;
 use crate::features::Route;
-use crate::format::time::LocalOffset;
 use crate::format::ExportFormat;
 use crate::kit::collapsible::UiStateToggle;
 use crate::kit::export::{save_export, ExportOutcome};
@@ -282,10 +281,7 @@ impl State {
                 None => Task::none(),
             },
             Message::CopyAll => match self.open_record() {
-                Some(record) => {
-                    let local = LocalOffset::offset_at(record.ts_unix_ms);
-                    iced::clipboard::write(fields::copy_all(record, local))
-                }
+                Some(record) => iced::clipboard::write(fields::copy_all(record)),
                 None => Task::none(),
             },
             Message::ExclusionChecked { id, result } => {

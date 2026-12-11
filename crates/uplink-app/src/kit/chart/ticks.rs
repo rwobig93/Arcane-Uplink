@@ -1,3 +1,4 @@
+use crate::format::time::format_clock;
 use time::{OffsetDateTime, UtcOffset};
 use uplink_proto::query::{TimeRange, UnixMs};
 
@@ -194,16 +195,16 @@ impl TimeAxis {
         } else if step >= DAY || (midnight && step >= HOUR) {
             date(t)
         } else if step < MINUTE {
-            format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second())
+            format_clock(t, true)
         } else {
-            format!("{:02}:{:02}", t.hour(), t.minute())
+            format_clock(t, false)
         }
     }
 
     /// Full timestamp for tooltips; the date is included once the window spans a day.
     pub fn point_label(&self, at: UnixMs, window: TimeRange) -> String {
         let t = self.local(at);
-        let clock = format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second());
+        let clock = format_clock(t, true);
         if window.duration_ms() >= DAY {
             format!("{} {clock}", date(t))
         } else {
@@ -240,6 +241,16 @@ mod tests {
             assert!(range.contains(tick.at));
             assert_eq!(tick.at.rem_euclid(step.min(DAY)), 0);
         }
+    }
+
+    #[test]
+    fn labels_follow_the_clock_style() {
+        use crate::format::time::ClockStyle;
+        ClockStyle::apply(ClockStyle::H12);
+        let axis = TimeAxis::default();
+        let range = window(5 * MINUTE);
+        assert_eq!(axis.ticks(range, 6)[0].label, "2:03 PM");
+        assert_eq!(axis.point_label(NOW, range), "2:07:23 PM");
     }
 
     #[test]

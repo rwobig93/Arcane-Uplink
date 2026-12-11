@@ -4,7 +4,7 @@ use time::UtcOffset;
 use uplink_proto::events::{field, EventRecord};
 
 use crate::copy::{event_kind_label, CriticalityLabels};
-use crate::format::time::format_absolute_at;
+use crate::format::time::{format_absolute_at, format_absolute_local};
 use crate::format::units::format_size;
 
 /// One label and value line of the detail table.
@@ -141,9 +141,9 @@ pub fn rows(record: &EventRecord) -> Vec<FieldRow> {
 }
 
 /// Local time with the UTC time beside it, for the copied text.
-fn both_times(ts_unix_ms: i64, local: UtcOffset) -> String {
+fn both_times(ts_unix_ms: i64) -> String {
     let ms = u64::try_from(ts_unix_ms).unwrap_or(0);
-    let local_text = format_absolute_at(ms, local);
+    let local_text = format_absolute_local(ms);
     let utc_text = format_absolute_at(ms, UtcOffset::UTC);
     if local_text == utc_text {
         local_text
@@ -153,7 +153,7 @@ fn both_times(ts_unix_ms: i64, local: UtcOffset) -> String {
 }
 
 /// A plain-text block with everything the detail view shows, for support tickets.
-pub fn copy_all(record: &EventRecord, local: UtcOffset) -> String {
+pub fn copy_all(record: &EventRecord) -> String {
     let mut lines = vec![
         record.title.clone(),
         format!("Type: {}", event_kind_label(&record.kind)),
@@ -161,7 +161,7 @@ pub fn copy_all(record: &EventRecord, local: UtcOffset) -> String {
             "Criticality: {}",
             CriticalityLabels::name(record.criticality)
         ),
-        format!("Time: {}", both_times(record.ts_unix_ms, local)),
+        format!("Time: {}", both_times(record.ts_unix_ms)),
         format!("Summary: {}", record.summary),
     ];
     if let Some(details) = record.details.as_deref().filter(|d| !d.trim().is_empty()) {
@@ -259,13 +259,12 @@ mod tests {
         let mut event = record(&[(field::PUBLISHER, "Acme")]);
         event.details = Some("  More text  ".into());
         event.path = Some(r"C:\Tools\Tool".into());
-        let local = UtcOffset::from_hms(2, 0, 0).unwrap();
         assert_eq!(
-            copy_all(&event, local),
+            copy_all(&event),
             "Installed: Tool\n\
              Type: Program installed\n\
              Criticality: Notify\n\
-             Time: 1970-01-01 02:00:00 UTC+02:00 (1970-01-01 00:00:00 UTC)\n\
+             Time: 1970-01-01 00:00:00 UTC\n\
              Summary: Tool 1.0 was installed\n\
              Details: More text\n\
              Publisher: Acme\n\
@@ -275,7 +274,15 @@ mod tests {
 
     #[test]
     fn copy_all_omits_the_utc_copy_when_local_is_utc() {
-        let text = copy_all(&record(&[]), UtcOffset::UTC);
+        let text = copy_all(&record(&[]));
         assert!(text.contains("Time: 1970-01-01 00:00:00 UTC\n"));
+    }
+
+    #[test]
+    fn copy_all_follows_the_clock_style() {
+        use crate::format::time::ClockStyle;
+        ClockStyle::apply(ClockStyle::H12);
+        let text = copy_all(&record(&[]));
+        assert!(text.contains("Time: 1970-01-01 12:00:00 AM UTC\n"));
     }
 }

@@ -9,6 +9,7 @@ use iced::{Alignment, Element, Length};
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::format::format_size;
+use crate::format::time::format_clock;
 use crate::kit::badge::Tone;
 use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
@@ -310,7 +311,7 @@ fn local_time(ms: i64, offset: UtcOffset) -> OffsetDateTime {
 
 fn moment_label(ms: i64, now_ms: i64, offset: UtcOffset) -> String {
     let (at, now) = (local_time(ms, offset), local_time(now_ms, offset));
-    let clock = format!("{:02}:{:02}", at.hour(), at.minute());
+    let clock = format_clock(at, false);
     if at.date() == now.date() {
         format!("Today {clock}")
     } else {
@@ -340,7 +341,7 @@ fn tick_label(ms: i64, step_ms: i64, offset: UtcOffset) -> String {
     if step_ms >= DAY_MS {
         format!("{:02}-{:02}", u8::from(t.month()), t.day())
     } else {
-        format!("{:02}:{:02}", t.hour(), t.minute())
+        format_clock(t, false)
     }
 }
 
@@ -745,6 +746,12 @@ mod tests {
             "{label}"
         );
         assert_eq!(label.len(), "2027-01-15 20:30".len());
+    }
+    #[test]
+    fn moment_label_follows_the_clock_style() {
+        use crate::format::time::ClockStyle;
+        ClockStyle::apply(ClockStyle::H12);
+        assert_eq!(moment_label(NOW, NOW, UtcOffset::UTC), "Today 2:30 PM");
     }
 
     #[test]

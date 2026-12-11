@@ -15,7 +15,7 @@ use super::client::{Failure, NetworkClient};
 use super::grid::Grid;
 use super::map::{entry_columns, flow_rows, EntryInputs, MapEntryRow};
 use super::Message;
-use crate::format::time::LocalOffset;
+use crate::format::time::{format_clock, LocalOffset};
 use crate::format::UNKNOWN;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::panel::Panel;
@@ -392,7 +392,7 @@ impl HistoryEntries {
     }
 }
 
-/// `HH:MM`, or `YYYY-MM-DD HH:MM` when `dated`, in the machine's local offset.
+/// The clock time, preceded by `YYYY-MM-DD` when `dated`, in the machine's local offset.
 fn clock_label(ts: UnixMs, dated: bool) -> String {
     let offset = LocalOffset::offset_at(ts);
     match OffsetDateTime::from_unix_timestamp(ts.div_euclid(1000)) {
@@ -400,15 +400,14 @@ fn clock_label(ts: UnixMs, dated: bool) -> String {
             let t = t.to_offset(offset);
             if dated {
                 format!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}",
+                    "{:04}-{:02}-{:02} {}",
                     t.year(),
                     u8::from(t.month()),
                     t.day(),
-                    t.hour(),
-                    t.minute()
+                    format_clock(t, false)
                 )
             } else {
-                format!("{:02}:{:02}", t.hour(), t.minute())
+                format_clock(t, false)
             }
         }
         Err(_) => UNKNOWN.to_owned(),
@@ -422,6 +421,14 @@ mod tests {
     use super::*;
     use crate::config::NetworkRateUnit;
     use crate::features::network::lib::degraded_labels::NetworkDataAvailability;
+
+    #[test]
+    fn clock_label_follows_the_clock_style() {
+        use crate::format::time::ClockStyle;
+        ClockStyle::apply(ClockStyle::H12);
+        assert_eq!(clock_label(14 * 3_600_000, false), "2:00 PM");
+        assert_eq!(clock_label(14 * 3_600_000, true), "1970-01-01 2:00 PM");
+    }
 
     fn inputs() -> EntryInputs {
         EntryInputs {

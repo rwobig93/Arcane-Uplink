@@ -4,6 +4,7 @@
 //! used for the chart axis, the buckets and the day grouping. Offsets are fixed: a daylight-saving
 //! change inside the shown range is not modelled.
 
+use crate::format::time::format_clock;
 use time::{Date, Month, OffsetDateTime, UtcOffset};
 
 pub const SECOND_MS: i64 = 1_000;
@@ -56,28 +57,28 @@ pub fn day_label(ts: i64, offset: UtcOffset) -> String {
     format!("{} {}, {}", date.month(), date.day(), date.year())
 }
 
-/// `YYYY-MM-DD HH:MM:SS`, used in exports.
+/// `YYYY-MM-DD HH:MM:SS`, used in exports, so always 24-hour.
 pub fn format_date_time(ts: i64, offset: UtcOffset) -> String {
-    format!("{} {}", date_key(ts, offset), format_time(ts, offset))
+    let t = date_time(ts, offset);
+    format!(
+        "{} {:02}:{:02}:{:02}",
+        date_key(ts, offset),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
 }
 
-/// `HH:MM:SS`.
+/// `14:05:00` or `2:05:00 PM`, following the clock style.
 pub fn format_time(ts: i64, offset: UtcOffset) -> String {
-    let t = date_time(ts, offset).time();
-    format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second())
+    format_clock(date_time(ts, offset), true)
 }
 
-/// `Sep 15, 14:05`, used for brush selection bounds.
+/// `Sep 15, 14:05` or `Sep 15, 2:05 PM`, used for brush selection bounds.
 pub fn format_short(ts: i64, offset: UtcOffset) -> String {
     let dt = date_time(ts, offset);
     let month = dt.month().to_string();
-    format!(
-        "{} {}, {:02}:{:02}",
-        &month[..3],
-        dt.day(),
-        dt.hour(),
-        dt.minute()
-    )
+    format!("{} {}, {}", &month[..3], dt.day(), format_clock(dt, false))
 }
 
 /// Parses `YYYY-MM-DD` into the local midnight that starts that day.
@@ -131,6 +132,18 @@ mod tests {
         assert_eq!(day_label(ts, UtcOffset::UTC), "September 15, 2026");
         assert_eq!(format_time(ts, UtcOffset::UTC), "14:05:00");
         assert_eq!(format_short(ts, UtcOffset::UTC), "Sep 15, 14:05");
+        assert_eq!(format_date_time(ts, UtcOffset::UTC), "2026-09-15 14:05:00");
+    }
+
+    #[test]
+    fn formats_labels_in_twelve_hour_style() {
+        use crate::format::time::ClockStyle;
+        ClockStyle::apply(ClockStyle::H12);
+        let ts =
+            parse_day_start("2026-09-15", UtcOffset::UTC).unwrap() + 14 * HOUR_MS + 5 * MINUTE_MS;
+        assert_eq!(format_time(ts, UtcOffset::UTC), "2:05:00 PM");
+        assert_eq!(format_short(ts, UtcOffset::UTC), "Sep 15, 2:05 PM");
+        assert_eq!(format_date_time(ts, UtcOffset::UTC), "2026-09-15 14:05:00");
     }
 
     #[test]

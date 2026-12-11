@@ -154,9 +154,20 @@ fn card<'a>(
         .interaction(mouse::Interaction::Pointer)
         .on_press(press_message(&target.id))
         .on_double_click(double_click_message(&target.id));
-    Tooltip::new(area, status_detail(status, LocalOffset::current()))
-        .position(Position::Bottom)
-        .view(p)
+    Tooltip::new(
+        area,
+        status_detail(
+            status,
+            LocalOffset::offset_at(
+                status
+                    .last_run
+                    .as_ref()
+                    .map_or(0, |run| run.finished_unix_ms),
+            ),
+        ),
+    )
+    .position(Position::Bottom)
+    .view(p)
 }
 
 /// A single press selects the target.
