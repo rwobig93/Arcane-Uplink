@@ -183,11 +183,8 @@ impl State {
                 }
             }
             Message::Types(types::Message::Section(toggle)) => {
-                if let Some(group) = types::TypeGroup::ALL
-                    .into_iter()
-                    .find(|group| group.ui_key() == toggle.key)
-                {
-                    UiStateToggle::apply(ctx, &toggle, group.default_open());
+                if types::TypeGroup::is_option_key(&toggle.key) {
+                    UiStateToggle::apply(ctx, &toggle, false);
                 } else if let Some(group) = types::TypeGroup::ALL
                     .into_iter()
                     .find(|group| group.section_key() == toggle.key)
@@ -1213,10 +1210,22 @@ mod tests {
         };
         let _ = state.update(Message::Types(types::Message::Section(toggle)), &mut ctx);
         assert!(!section_open(&ctx, group));
-        assert_eq!(
-            ctx.ui.ui_state_bool(group.ui_key(), group.default_open()),
-            group.default_open()
-        );
+        let option_key = types::TypeGroup::option_key(&EventKind::NetworkFirstSeen);
+        assert!(ctx.ui.ui_state::<bool>(&option_key).is_none());
+    }
+
+    #[test]
+    fn expanding_one_kind_leaves_its_sibling_closed() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let first = types::TypeGroup::option_key(&EventKind::NetworkFirstSeen);
+        let sibling = types::TypeGroup::option_key(&EventKind::NetworkThroughput);
+        let toggle = UiStateToggle {
+            key: first.clone(),
+            open: true,
+        };
+        let _ = state.update(Message::Types(types::Message::Section(toggle)), &mut ctx);
+        assert!(ctx.ui.ui_state_bool(&first, false));
+        assert!(!ctx.ui.ui_state_bool(&sibling, false));
     }
 
     #[test]

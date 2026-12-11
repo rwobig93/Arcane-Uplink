@@ -25,6 +25,8 @@ pub fn direction_label(direction: ThroughputDirection) -> &'static str {
     }
 }
 
+const OPTION_KEY_PREFIX: &str = "events.types.option.";
+
 /// Section of the settings list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TypeGroup {
@@ -46,16 +48,14 @@ impl TypeGroup {
         TypeGroup::Reachability,
     ];
 
-    /// Persisted `ui_state` key of the group's collapsible section.
-    pub fn ui_key(self) -> &'static str {
-        match self {
-            TypeGroup::Network => "events.types.network",
-            TypeGroup::Installs => "events.types.installs",
-            TypeGroup::Updates => "events.types.updates",
-            TypeGroup::Devices => "events.types.devices",
-            TypeGroup::SystemFiles => "events.types.system_files",
-            TypeGroup::Reachability => "events.types.reachability",
-        }
+    /// Persisted `ui_state` key of one kind's option body, so rows expand independently.
+    pub fn option_key(kind: &EventKind) -> String {
+        format!("{OPTION_KEY_PREFIX}{}", kind.id())
+    }
+
+    /// Whether a `ui_state` key addresses a kind's option body.
+    pub fn is_option_key(key: &str) -> bool {
+        key.starts_with(OPTION_KEY_PREFIX)
     }
 
     /// Persisted `ui_state` key of the group's whole section, separate from the option bodies.
@@ -724,10 +724,6 @@ mod tests {
     fn there_are_six_groups_and_none_is_alerts() {
         assert_eq!(TypeGroup::ALL.len(), 6);
         assert!(TypeGroup::ALL.iter().all(|g| g.label() != "Alerts"));
-        let keys: std::collections::HashSet<_> =
-            TypeGroup::ALL.iter().map(|g| g.ui_key()).collect();
-        assert_eq!(keys.len(), 6);
-        assert!(keys.contains("events.types.system_files"));
     }
 
     #[test]
@@ -736,10 +732,17 @@ mod tests {
             TypeGroup::ALL.iter().map(|g| g.section_key()).collect();
         assert_eq!(section.len(), 6);
         for group in TypeGroup::ALL {
-            assert_ne!(group.section_key(), group.ui_key());
-            assert!(section.iter().all(|key| *key != group.ui_key()));
+            assert!(!TypeGroup::is_option_key(group.section_key()));
             assert!(group.section_default_open());
         }
+    }
+
+    #[test]
+    fn option_keys_are_per_kind() {
+        let first = TypeGroup::option_key(&EventKind::NetworkFirstSeen);
+        let throughput = TypeGroup::option_key(&EventKind::NetworkThroughput);
+        assert_ne!(first, throughput);
+        assert!(TypeGroup::is_option_key(&first));
     }
 
     #[test]

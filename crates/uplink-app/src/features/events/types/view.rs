@@ -98,9 +98,9 @@ fn group_sections<'a>(
                 let header = kind_row(row, editable, p);
                 content = content.push(match options_body(state, &row.kind, editable, p) {
                     Some(body) => {
-                        let open = config.ui_state_bool(group.ui_key(), group.default_open());
-                        Collapsible::new(group.ui_key(), open, header, body)
-                            .view(p, Message::Section)
+                        let key = TypeGroup::option_key(&row.kind);
+                        let open = config.ui_state_bool(&key, group.default_open());
+                        Collapsible::new(key, open, header, body).view(p, Message::Section)
                     }
                     None => header,
                 });
@@ -115,11 +115,8 @@ fn group_sections<'a>(
             let open = !query.is_empty()
                 || config.ui_state_bool(group.section_key(), group.section_default_open());
             Some(
-                Panel::new(
-                    Collapsible::new(group.section_key(), open, header, content)
-                        .view(p, Message::Section),
-                )
-                .view(p),
+                Collapsible::new(group.section_key(), open, header, content)
+                    .view(p, Message::Section),
             )
         })
         .collect()
