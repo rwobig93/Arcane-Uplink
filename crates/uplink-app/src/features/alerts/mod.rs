@@ -33,7 +33,6 @@ use self::options::{Lookups, PickOption};
 use self::quiet_hours::{QuietHoursEdit, QuietHoursForm};
 use self::rule_editor::{RuleEdit, RuleEditor};
 use self::selection::{Banner, Selection};
-use crate::config::keys::ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY;
 use crate::kit::modal;
 use crate::kit::pager::PagerState;
 use crate::kit::snooze_dialog::{SnoozeDraft, SnoozeMessage, SnoozeOption};
@@ -50,7 +49,6 @@ const HISTORY_TAB: usize = 1;
 const RULES_TAB: usize = 2;
 const CHANNELS_TAB: usize = 3;
 const QUIET_HOURS_TAB: usize = 4;
-const UNACKNOWLEDGED_ONLY_DEFAULT: bool = true;
 /// Longest snooze the dialog accepts.
 const SNOOZE_MAX_DAYS: u32 = 14;
 
@@ -146,8 +144,6 @@ pub struct State {
     snooze_presets: Vec<SnoozeOption>,
     /// One query shared by the Active and History lists.
     filter: String,
-    /// Hides acknowledged alerts on the Active list; persisted.
-    unacknowledged_only: bool,
     rule_editor: Option<RuleEditor>,
     channel_form: Option<ChannelForm>,
     lifecycle_sub: Option<u64>,
@@ -163,7 +159,6 @@ pub enum Message {
     Enter,
     Tab(usize),
     Filter(String),
-    UnacknowledgedOnly(bool),
     /// Zero-based page of a list.
     Page(AlertList, usize),
 
@@ -261,10 +256,6 @@ impl State {
             keep_selection: false,
             snooze_presets: snooze_options(),
             filter: String::new(),
-            unacknowledged_only: ctx.ui.ui_state_bool(
-                ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY,
-                UNACKNOWLEDGED_ONLY_DEFAULT,
-            ),
             rule_editor: None,
             channel_form: None,
             lifecycle_sub: None,
@@ -294,12 +285,12 @@ impl State {
         }
     }
 
-    /// What the agent is asked for to fill `list`: Active is the firing alerts, History all.
+    /// What the agent is asked for to fill `list`: Active is the firing, unacknowledged alerts (snoozed included), History all.
     fn list_filter(&self, list: AlertList) -> AlertFilter {
         let text = self.filter.trim();
         AlertFilter {
             state: (list == AlertList::Active).then_some(AlertState::Firing),
-            unacknowledged_only: list == AlertList::Active && self.unacknowledged_only,
+            unacknowledged_only: list == AlertList::Active,
             text: (!text.is_empty()).then(|| text.to_owned()),
         }
     }
@@ -331,31 +322,7 @@ impl State {
         )
     }
 
-    /// The alerts an acknowledge covers; acknowledged alerts on the page are left out.
-    fn acknowledge_target(&self) -> Option<BulkTarget> {
-        if let Some(filter) = self.selection.all_matching() {
-            return Some(BulkTarget::Matching(AlertFilter {
-                unacknowledged_only: true,
-                ..filter.clone()
-            }));
-        }
-        let ids: Vec<i64> = self
-            .selection
-            .ids()
-            .iter()
-            .copied()
-            .filter(|id| {
-                !self
-                    .active
-                    .records
-                    .iter()
-                    .any(|r| r.id == *id && r.acknowledged_at_unix_ms.is_some())
-            })
-            .collect();
-        (!ids.is_empty()).then_some(BulkTarget::Ids(ids))
-    }
-
-    /// The selection as a bulk target, without the acknowledge exclusions.
+    /// The selection as a bulk target.
     fn selection_target(&self) -> Option<BulkTarget> {
         if let Some(filter) = self.selection.all_matching() {
             return Some(BulkTarget::Matching(filter.clone()));
@@ -521,15 +488,22 @@ impl State {
 
     /// Stores a page; returns whether the pager had to step back to an earlier page.
     fn accept_page(&mut self, list: AlertList, page: AlertPage) -> bool {
+        // Without a text filter the Active total is the unacknowledged firing count; with one
+        // the agent's unfiltered count would include acknowledged alerts, so the tab keeps its label.
+        let unfiltered_by_text = list == AlertList::Active && self.filter.trim().is_empty();
+        let unfiltered = if unfiltered_by_text {
+            page.total
+        } else {
+            page.unfiltered_total
+        };
         let target = self.list_mut(list);
         let before = target.pager.page();
         target.pager.set_total(page.total as usize);
-        target.unfiltered = page.unfiltered_total as usize;
+        target.unfiltered = unfiltered as usize;
         target.records = page.records;
         let clamped = target.pager.page() != before;
-        if list == AlertList::Active {
-            self.tab_items[ACTIVE_TAB] =
-                TabItem::new(format!("Active ({})", page.unfiltered_total));
+        if unfiltered_by_text {
+            self.tab_items[ACTIVE_TAB] = TabItem::new(format!("Active ({})", page.total));
         }
         if clamped {
             self.selection.clear_matching();
@@ -592,7 +566,7 @@ impl State {
         if self.busy() {
             return Task::none();
         }
-        let Some(target) = self.acknowledge_target() else {
+        let Some(target) = self.selection_target() else {
             return Task::none();
         };
         let wide = matches!(target, BulkTarget::Matching(_))
@@ -637,15 +611,6 @@ impl State {
             }
             Message::Filter(query) => {
                 self.filter = query;
-                self.restart_lists()
-            }
-            Message::UnacknowledgedOnly(on) => {
-                self.unacknowledged_only = on;
-                ctx.set_ui_state(
-                    ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY,
-                    on,
-                    UNACKNOWLEDGED_ONLY_DEFAULT,
-                );
                 self.restart_lists()
             }
             Message::Page(list, page) => self.go_to_page(list, page),
@@ -1648,11 +1613,6 @@ mod tests {
         assert!(state.selection.is_empty());
 
         go_to_page_two(&mut state, &mut ctx);
-        let _ = state.update(Message::UnacknowledgedOnly(false), &mut ctx);
-        assert_eq!(state.active.pager.page(), 0);
-        assert!(state.selection.is_empty());
-
-        go_to_page_two(&mut state, &mut ctx);
         let _ = state.update(Message::Tab(HISTORY_TAB), &mut ctx);
         let _ = state.update(Message::Tab(ACTIVE_TAB), &mut ctx);
         assert_eq!(state.active.pager.page(), 0);
@@ -1713,71 +1673,31 @@ mod tests {
         assert_eq!(selected_ids(&state), vec![1, 2, 3]);
     }
 
-    fn acknowledged(id: i64) -> AlertRecord {
-        let mut record = record(id, "acked");
-        record.acknowledged_at_unix_ms = Some(5);
-        record
-    }
-
     #[test]
-    fn unacknowledged_only_is_on_by_default_and_the_tab_counts_every_firing_alert() {
+    fn the_active_tab_counts_only_unacknowledged_firing_alerts() {
         let (_runtime, mut ctx, mut state) = state();
-        assert!(state.unacknowledged_only);
         let _ = load_pages(
             &mut state,
             &mut ctx,
             paged(vec![record(1, "a")], 1, 2),
             paged(vec![], 0, 0),
         );
-        assert_eq!(state.tab_items[ACTIVE_TAB], TabItem::new("Active (2)"));
-        assert_eq!(state.active.unfiltered, 2);
+        assert_eq!(state.tab_items[ACTIVE_TAB], TabItem::new("Active (1)"));
+        assert_eq!(state.active.unfiltered, 1);
         assert_eq!(state.active.pager.total(), 1);
     }
 
     #[test]
-    fn turning_it_off_persists_and_asks_for_acknowledged_rows_and_on_removes_the_key() {
+    fn all_matching_acknowledge_targets_the_active_filter() {
         let (_runtime, mut ctx, mut state) = state();
-        let _ = state.update(Message::UnacknowledgedOnly(false), &mut ctx);
-        assert!(!ctx
-            .ui
-            .ui_state_bool(ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY, true));
-        assert!(!state.list_filter(AlertList::Active).unacknowledged_only);
-        assert!(!State::new(&ctx).unacknowledged_only);
-        let _ = state.update(Message::UnacknowledgedOnly(true), &mut ctx);
-        assert!(!ctx
-            .ui
-            .ui_state
-            .contains_key(ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY));
-        assert!(state.list_filter(AlertList::Active).unacknowledged_only);
-    }
-
-    #[test]
-    fn the_acknowledge_set_skips_acknowledged_alerts_and_all_matching_asks_for_unacknowledged() {
-        let (_runtime, mut ctx, mut state) = state();
-        load_active(&mut state, &mut ctx, vec![record(1, "a"), acknowledged(2)]);
-        let _ = state.update(Message::SelectAll(true), &mut ctx);
-        assert_eq!(
-            state.acknowledge_target(),
-            Some(BulkTarget::Ids(vec![1])),
-            "an acknowledged alert on the page is left out"
-        );
-        let _ = state.update(Message::ToggleSelected(1, false), &mut ctx);
-        assert_eq!(state.acknowledge_target(), None);
-
-        load_first_page(&mut state, &mut ctx, 25, 60);
-        let _ = state.update(Message::UnacknowledgedOnly(false), &mut ctx);
         load_first_page(&mut state, &mut ctx, 25, 60);
         let _ = state.update(Message::SelectAll(true), &mut ctx);
         let _ = state.update(Message::SelectAllMatching, &mut ctx);
-        let Some(BulkTarget::Matching(filter)) = state.acknowledge_target() else {
+        let Some(BulkTarget::Matching(filter)) = state.selection_target() else {
             panic!("expected a filter-based target");
         };
         assert!(filter.unacknowledged_only);
         assert_eq!(filter.state, Some(AlertState::Firing));
-        assert!(matches!(
-            state.selection_target(),
-            Some(BulkTarget::Matching(f)) if !f.unacknowledged_only
-        ));
     }
 
     #[test]

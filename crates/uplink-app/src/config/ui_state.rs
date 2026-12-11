@@ -13,10 +13,10 @@ pub mod keys {
     pub const RESOURCES_HISTORY_SECTION_PREFIX: &str = "resources.history.section.";
     /// Last normal size and position of the main window, and whether it was maximised.
     pub const MAIN_WINDOW: &str = "window.main";
-    /// Whether the Active alerts list hides acknowledged alerts; on unless stored as `false`.
-    pub const ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY: &str = "alerts.active.unacknowledged_only";
     /// Whether the Events log shows only unread events; off unless stored as `true`.
     pub const EVENTS_LOG_UNREAD_ONLY: &str = "events.log.unread_only";
+    /// Whether the Overview uses its compact Zen layout; off unless stored as `true`.
+    pub const OVERVIEW_ZEN: &str = "overview.zen";
 }
 
 impl UiConfig {

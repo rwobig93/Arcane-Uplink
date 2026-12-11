@@ -1,10 +1,9 @@
 //! Rendering for the alerts screen.
 
-use iced::widget::{column, container, responsive, row, scrollable, space, text, toggler};
+use iced::widget::{column, container, responsive, row, scrollable, space, text};
 use iced::{Alignment, Element, Length, Padding};
 use uplink_proto::alerts::{AlertRecord, ChannelView, Rule};
 
-use super::client::BulkTarget;
 use super::detail;
 use super::format::{
     acknowledger, format_date_time, severity_label, severity_tone, AlertStatus, UNKNOWN_VALUE,
@@ -254,13 +253,8 @@ fn alerts_list<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, M
         }
         .view(p)
     } else if list_state.pager.total() == 0 {
-        let hint = if mode.has_selection() && state.unacknowledged_only {
-            "Turn off Unacknowledged only or change the filter."
-        } else {
-            "Try different words, or clear the filter."
-        };
         EmptyState::new("No alerts match")
-            .description(hint)
+            .description("Try different words, or clear the filter.")
             .action_button(
                 "Clear filter",
                 ButtonKind::Ghost,
@@ -344,14 +338,6 @@ fn filter_bar<'a>(
         .spacing(12)
         .align_y(Alignment::Center);
     if mode.has_selection() {
-        bar = bar.push(
-            toggler(state.unacknowledged_only)
-                .label("Unacknowledged only")
-                .size(18)
-                .text_size(13)
-                .on_toggle(Message::UnacknowledgedOnly)
-                .style(p.toggler()),
-        );
         bar = bar.push(space().width(Length::Fill));
         bar = bar.push(bulk_buttons(state, p, ctx));
     }
@@ -360,11 +346,7 @@ fn filter_bar<'a>(
 
 fn bulk_buttons<'a>(state: &State, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
     let selected = state.selection_count();
-    let ack_count = match state.acknowledge_target() {
-        Some(BulkTarget::Ids(ids)) => ids.len(),
-        Some(BulkTarget::Matching(_)) => selected,
-        None => 0,
-    };
+    let ack_count = selected;
     let cancel = state.selection_is_snoozed(now_unix_ms());
     let idle = !state.busy();
     let snooze_label = if cancel { "Cancel snooze" } else { "Snooze" };
