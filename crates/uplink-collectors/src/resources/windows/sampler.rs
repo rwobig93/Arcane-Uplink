@@ -18,13 +18,13 @@ use sysinfo::{
 use uplink_core::collector::PrivilegeMode;
 use uplink_core::time::now_unix_ms;
 use uplink_proto::resources::{
-    CpuStats, DiskStats, InterfaceStats, MemoryStats, ProcessSort, ProcessStats,
+    CpuStats, CpuTempCause, DiskStats, InterfaceStats, MemoryStats, ProcessSort, ProcessStats,
     ResourceCapabilities, ResourceSettings, ResourceSnapshot, SystemStats, TemperatureKind,
     TemperatureReading,
 };
 
 use super::battery_temp::BatteryTemperatureSource;
-use super::cpu_die_temp::{CpuDieTemperature, PAWNIO_MISSING_SUFFIX};
+use super::cpu_die_temp::{CpuDieTemperature, OpenError};
 use super::drive_temp::DriveTemperatureSource;
 use super::gpu::{GpuSource, PdhGpuSource};
 use super::net_link::IpHelperLinkSource;
@@ -57,6 +57,8 @@ pub struct WindowsResourceSampler {
     /// CPU package sensor through PawnIO; only the privileged agent on
     /// physical hardware builds it.
     cpu_die: Option<CpuDieTemperature>,
+    /// Why `cpu_die` was not built, when the user could change that.
+    die_skipped: Option<CpuTempCause>,
     /// Link speed + primary interface, re-read on a slow cadence.
     links: LinkRefresher,
     /// `%SystemDrive%` as a [`logical_disk_instance`] key, resolved once.
@@ -107,9 +109,20 @@ impl WindowsResourceSampler {
             });
         // PawnIO's device admits only SYSTEM and Administrators, and a VM
         // never exposes the thermal MSRs, so nothing else ever probes it.
-        let cpu_die = (ctx.privilege_mode == PrivilegeMode::Privileged
-            && virtual_machine.is_none())
-        .then(|| CpuDieTemperature::new(virtual_machine));
+        let privileged = ctx.privilege_mode == PrivilegeMode::Privileged;
+        let cpu_die = (privileged && virtual_machine.is_none())
+            .then(|| CpuDieTemperature::new(virtual_machine));
+        let die_skipped =
+            (!privileged && virtual_machine.is_none()).then_some(CpuTempCause::AgentNotPrivileged);
+        match (&die_skipped, virtual_machine) {
+            (Some(_), _) => {
+                tracing::info!("CPU package sensor skipped: the agent is not running privileged")
+            }
+            (None, Some(vm)) => {
+                tracing::info!(%vm, "CPU package sensor skipped: this PC is a virtual machine")
+            }
+            (None, None) => {}
+        }
         Ok(Self {
             system: System::new_with_specifics(refresh),
             disks: Disks::new(),
@@ -123,6 +136,7 @@ impl WindowsResourceSampler {
             drive_temps,
             battery_temps,
             cpu_die,
+            die_skipped,
             links: LinkRefresher::new(Box::new(IpHelperLinkSource::new())),
             system_drive: system_drive(),
             physical_cores: System::physical_core_count().and_then(|n| u32::try_from(n).ok()),
@@ -205,24 +219,19 @@ impl WindowsResourceSampler {
 
 /// Availability follows what this tick actually read from any source; the
 /// "no CPU temperature" reason stays until a CPU or board reading exists, so
-/// drive or battery readings alone never silence it. `pawnio_missing` marks
-/// the reason so the app can offer to install PawnIO.
+/// drive or battery readings alone never silence it. A `cause` replaces the
+/// generic reason with a tagged one the app turns into a specific line and action.
 fn apply_temperature_readings(
     capabilities: &mut ResourceCapabilities,
     readings: &[TemperatureReading],
-    pawnio_missing: bool,
+    cause: Option<&CpuTempCause>,
 ) {
     capabilities.temperatures_available |= !readings.is_empty();
     let has_cpu_or_board = readings
         .iter()
         .any(|r| matches!(r.kind, TemperatureKind::Cpu | TemperatureKind::Board));
-    capabilities.cpu_temps_requires = unavailable_reason(has_cpu_or_board).map(|reason| {
-        if pawnio_missing {
-            format!("{reason}{PAWNIO_MISSING_SUFFIX}")
-        } else {
-            reason
-        }
-    });
+    capabilities.cpu_temps_requires = unavailable_reason(has_cpu_or_board)
+        .map(|reason| cause.map_or(reason, CpuTempCause::reason));
 }
 
 impl ResourceSampler for WindowsResourceSampler {
@@ -377,11 +386,13 @@ impl ResourceSampler for WindowsResourceSampler {
             temperatures.extend(batteries.sample());
         }
         let mut capabilities = self.capabilities();
-        let pawnio_missing = self
+        let cause = self
             .cpu_die
             .as_ref()
-            .is_some_and(CpuDieTemperature::awaiting_install);
-        apply_temperature_readings(&mut capabilities, &temperatures, pawnio_missing);
+            .and_then(CpuDieTemperature::cause)
+            .and_then(OpenError::cause)
+            .or_else(|| self.die_skipped.clone());
+        apply_temperature_readings(&mut capabilities, &temperatures, cause.as_ref());
 
         let processes = if gather_processes {
             let top_n = settings.top_n_processes.max(1) as usize;
@@ -544,6 +555,7 @@ mod tests {
             temps: None,
             drive_temps: None,
             battery_temps: None,
+            die_skipped: None,
             cpu_die: None,
             links: LinkRefresher::new(Box::new(FakeLinkSource(LinkTable::default()))),
             system_drive: system_drive(),
@@ -1131,7 +1143,7 @@ mod tests {
     #[test]
     fn storage_readings_alone_keep_the_cpu_reason_but_mark_temperatures_available() {
         let mut caps = sampler().capabilities();
-        apply_temperature_readings(&mut caps, &[reading(TemperatureKind::Storage)], false);
+        apply_temperature_readings(&mut caps, &[reading(TemperatureKind::Storage)], None);
 
         assert!(caps.temperatures_available);
         assert!(caps.cpu_temps_requires.is_some());
@@ -1140,26 +1152,59 @@ mod tests {
     #[test]
     fn a_board_reading_clears_the_cpu_reason() {
         let mut caps = sampler().capabilities();
-        apply_temperature_readings(&mut caps, &[reading(TemperatureKind::Board)], true);
+        apply_temperature_readings(
+            &mut caps,
+            &[reading(TemperatureKind::Board)],
+            Some(&CpuTempCause::PawnioMissing),
+        );
 
         assert!(caps.temperatures_available);
         assert_eq!(caps.cpu_temps_requires, None);
     }
 
     #[test]
-    fn missing_pawnio_is_appended_to_the_reason_only_when_flagged() {
-        let mut caps = sampler().capabilities();
-        apply_temperature_readings(&mut caps, &[], true);
-        let reason = caps.cpu_temps_requires.clone().unwrap();
-        assert_eq!(
-            reason,
-            format!(
-                "{}{PAWNIO_MISSING_SUFFIX}",
-                unavailable_reason(false).unwrap()
-            )
-        );
+    fn each_cause_becomes_a_tagged_reason_the_app_can_parse_back() {
+        let causes = [
+            CpuTempCause::PawnioMissing,
+            CpuTempCause::AgentNotPrivileged,
+            CpuTempCause::ModuleMissing,
+            CpuTempCause::ModuleMismatch,
+            CpuTempCause::UnsupportedCpu,
+            CpuTempCause::KernelSigningUntrusted,
+            CpuTempCause::DriverNotRunning {
+                exit_code: Some(1077),
+            },
+            CpuTempCause::DeviceError {
+                step: "open".into(),
+            },
+        ];
+        for cause in causes {
+            let mut caps = sampler().capabilities();
+            apply_temperature_readings(&mut caps, &[], Some(&cause));
+            let reason = caps.cpu_temps_requires.expect("a reason");
+            assert_eq!(
+                CpuTempCause::parse(&reason).map(|(parsed, _)| parsed),
+                Some(cause)
+            );
+        }
+    }
 
-        apply_temperature_readings(&mut caps, &[], false);
+    #[test]
+    fn the_driver_not_running_reason_carries_the_service_exit_code() {
+        let mut caps = sampler().capabilities();
+        let cause = OpenError::DriverNotRunning {
+            exit_code: Some(1077),
+        }
+        .cause();
+        apply_temperature_readings(&mut caps, &[], cause.as_ref());
+        let reason = caps.cpu_temps_requires.expect("a reason");
+        assert!(reason.starts_with("[driver_not_running=1077]"), "{reason}");
+    }
+
+    #[test]
+    fn no_cause_keeps_the_generic_reason() {
+        let mut caps = sampler().capabilities();
+        apply_temperature_readings(&mut caps, &[], None);
         assert_eq!(caps.cpu_temps_requires, unavailable_reason(false));
     }
 
@@ -1168,5 +1213,10 @@ mod tests {
         let ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
         let sampler = WindowsResourceSampler::new(&ctx).expect("sampler");
         assert!(sampler.cpu_die.is_none());
+        // A virtual machine has its own reason instead of a privilege cause.
+        assert!(matches!(
+            sampler.die_skipped,
+            None | Some(CpuTempCause::AgentNotPrivileged)
+        ));
     }
 }

@@ -22,18 +22,24 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use uplink_proto::resources::{TemperatureKind, TemperatureReading};
-use windows::core::w;
+use uplink_proto::resources::{CpuTempCause, TemperatureKind, TemperatureReading};
+use windows::core::{w, HSTRING};
 use windows::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemCodeIntegrityInformation,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
+};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_HANDLE,
+    SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS,
+    SERVICE_STOPPED,
 };
 use windows::Win32::System::Threading::{
     OpenMutexW, ReleaseMutex, WaitForSingleObject, MUTEX_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
@@ -48,11 +54,8 @@ use crate::resources::common::virt::VirtualMachine;
 
 pub const LABEL: &str = "CPU package";
 
-/// Appended to the "no CPU temperature" reason when PawnIO is the only thing
-/// missing; the app recognises the reason by it and offers to install PawnIO.
-pub const PAWNIO_MISSING_SUFFIX: &str =
-    "; the CPU package sensor needs PawnIO, which is not installed";
-
+/// Driver service name PawnIO's INF registers; also the SCM name of the driver.
+const SERVICE_NAME: &str = "PawnIO";
 /// Driver service PawnIO's INF registers (`AddService = PawnIO`).
 const SERVICE_KEY: &str = r"SYSTEM\CurrentControlSet\Services\PawnIO";
 /// Directory next to the agent executable that holds the module blobs.
@@ -80,11 +83,14 @@ const PCI_BUS_WAIT_MS: u32 = 50;
 const MIN_PLAUSIBLE_C: f64 = 1.0;
 const MAX_PLAUSIBLE_C: f64 = 150.0;
 
-/// While PawnIO is missing, its service key is checked this often so a fresh
-/// install is picked up without restarting the agent.
+/// While PawnIO is missing or its driver stopped, it is checked this often so a fresh install
+/// or a driver the user just started is picked up without restarting the agent.
 const MISSING_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// A device or module failure is retried this often.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// A blob, signing-mode or similar cause is re-checked this slowly: the user fixes it with a
+/// reinstall or a restart, never within seconds.
+const SLOW_REPROBE_INTERVAL: Duration = Duration::from_secs(300);
 /// Consecutive failed reads after which the device is reopened.
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 
@@ -244,7 +250,9 @@ pub fn amd_tdie_offset(family: u32, brand: &str) -> f64 {
 }
 
 /// Whether the kernel only loads properly signed drivers: code integrity on,
-/// test signing off and no kernel debugger allowing unsigned code.
+/// test signing off and no kernel debugger allowing unsigned code. Hypervisor-enforced
+/// code integrity (Memory integrity) sets its own `HVCI_*` bits on top of
+/// `CODEINTEGRITY_OPTION_ENABLED`, so it needs no separate check and never counts against it.
 pub fn kernel_signing_enforced(options: u32) -> bool {
     options & CODEINTEGRITY_OPTION_ENABLED != 0
         && options & (CODEINTEGRITY_OPTION_TESTSIGN | CODEINTEGRITY_OPTION_DEBUGMODE_ENABLED) == 0
@@ -289,16 +297,51 @@ pub enum OpenError {
     /// Test signing or a kernel debugger is on, so an unofficial PawnIO edition could be loaded.
     UntrustedKernelSigning,
     NotInstalled,
-    Device(String),
+    /// Installed, but the driver service is stopped so the device does not exist.
+    DriverNotRunning {
+        exit_code: Option<u32>,
+    },
+    Device {
+        step: &'static str,
+        detail: String,
+    },
 }
 
 impl OpenError {
-    /// When to try again; `None` for causes a retry cannot fix.
+    /// When to try again; `None` for causes no retry can fix.
     fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::NotInstalled => Some(MISSING_PROBE_INTERVAL),
-            Self::Device(_) => Some(RETRY_INTERVAL),
-            _ => None,
+            Self::NotInstalled | Self::DriverNotRunning { .. } => Some(MISSING_PROBE_INTERVAL),
+            Self::Device { .. } => Some(RETRY_INTERVAL),
+            Self::ModuleUnavailable(_) | Self::ModuleMismatch | Self::UntrustedKernelSigning => {
+                Some(SLOW_REPROBE_INTERVAL)
+            }
+            Self::VirtualMachine | Self::UnsupportedCpu => None,
+        }
+    }
+
+    /// The cause the app is told about; `None` on a virtual machine, which has its own reason.
+    pub fn cause(&self) -> Option<CpuTempCause> {
+        Some(match self {
+            Self::VirtualMachine => return None,
+            Self::UnsupportedCpu => CpuTempCause::UnsupportedCpu,
+            Self::ModuleUnavailable(_) => CpuTempCause::ModuleMissing,
+            Self::ModuleMismatch => CpuTempCause::ModuleMismatch,
+            Self::UntrustedKernelSigning => CpuTempCause::KernelSigningUntrusted,
+            Self::NotInstalled => CpuTempCause::PawnioMissing,
+            Self::DriverNotRunning { exit_code } => CpuTempCause::DriverNotRunning {
+                exit_code: *exit_code,
+            },
+            Self::Device { step, .. } => CpuTempCause::DeviceError {
+                step: (*step).to_string(),
+            },
+        })
+    }
+
+    fn device(step: &'static str, detail: impl fmt::Display) -> Self {
+        Self::Device {
+            step,
+            detail: detail.to_string(),
         }
     }
 }
@@ -314,7 +357,11 @@ impl fmt::Display for OpenError {
                 f.write_str("kernel test signing or debugging is enabled")
             }
             Self::NotInstalled => f.write_str("PawnIO is not installed"),
-            Self::Device(detail) => write!(f, "PawnIO device: {detail}"),
+            Self::DriverNotRunning { exit_code } => match exit_code {
+                Some(code) => write!(f, "PawnIO driver is not running (exit code {code})"),
+                None => f.write_str("PawnIO driver is not running"),
+            },
+            Self::Device { step, detail } => write!(f, "PawnIO device {step}: {detail}"),
         }
     }
 }
@@ -364,6 +411,64 @@ impl PawnIoProbe {
     }
 }
 
+/// What the service control manager reports for the PawnIO driver service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverService {
+    pub stopped: bool,
+    pub exit_code: u32,
+}
+
+impl DriverService {
+    /// The service's current state, `None` when it cannot be queried.
+    fn query() -> Option<Self> {
+        struct Handle(SC_HANDLE);
+        impl Drop for Handle {
+            fn drop(&mut self) {
+                // SAFETY: a handle returned by the SCM and closed once.
+                let _ = unsafe { CloseServiceHandle(self.0) };
+            }
+        }
+        // SAFETY: plain Win32 calls; every handle is closed by `Handle`.
+        let scm = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }
+            .map(Handle)
+            .ok()?;
+        // SAFETY: `scm` is an open SCM handle.
+        let service =
+            unsafe { OpenServiceW(scm.0, &HSTRING::from(SERVICE_NAME), SERVICE_QUERY_STATUS) }
+                .map(Handle)
+                .ok()?;
+        let mut status = SERVICE_STATUS_PROCESS::default();
+        // SAFETY: the byte view covers exactly `status`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut status as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+            )
+        };
+        let mut needed = 0u32;
+        // SAFETY: `service` is open with query access and `bytes` is a writable buffer.
+        unsafe {
+            QueryServiceStatusEx(service.0, SC_STATUS_PROCESS_INFO, Some(bytes), &mut needed)
+        }
+        .ok()?;
+        Some(Self {
+            stopped: status.dwCurrentState == SERVICE_STOPPED,
+            exit_code: status.dwWin32ExitCode,
+        })
+    }
+}
+
+/// Why the device could not be opened. A missing device node with a stopped driver service means
+/// the driver was never loaded, which the user can fix; anything else is a plain device error.
+fn open_failure(device_missing: bool, service: Option<DriverService>, detail: &str) -> OpenError {
+    match service {
+        Some(service) if device_missing && service.stopped => OpenError::DriverNotRunning {
+            exit_code: Some(service.exit_code),
+        },
+        _ => OpenError::device("open", detail),
+    }
+}
+
 /// A handle to `\Device\PawnIO`; one module is loaded per handle.
 struct PawnIoDevice(HANDLE);
 
@@ -391,7 +496,13 @@ impl PawnIoDevice {
                 None,
             )
         }
-        .map_err(|err| OpenError::Device(format!("open: {err}")))?;
+        .map_err(|err| {
+            let missing = [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]
+                .iter()
+                .any(|code| err.code() == code.to_hresult());
+            let service = missing.then(DriverService::query).flatten();
+            open_failure(missing, service, &err.to_string())
+        })?;
         Ok(Self(handle))
     }
 
@@ -421,7 +532,7 @@ impl PawnIoDevice {
 
     fn load(&self, blob: &[u8]) -> Result<(), OpenError> {
         self.ioctl(IOCTL_PIO_LOAD_BINARY, blob, &mut [])
-            .map_err(|err| OpenError::Device(format!("module load: {err}")))
+            .map_err(|err| OpenError::device("module load", err))
     }
 
     /// Calls a one-argument, one-result module function.
@@ -544,7 +655,7 @@ impl CpuDieTemperatureSource {
             (CpuModule::IntelMsr, _) => {
                 let tjmax_msr = device
                     .read_msr(MSR_IA32_TEMPERATURE_TARGET)
-                    .ok_or_else(|| OpenError::Device("TjMax read failed".into()))?;
+                    .ok_or_else(|| OpenError::device("tjmax read", "no value returned"))?;
                 if (tjmax_msr >> 16) & 0xFF == 0 {
                     return Err(OpenError::UnsupportedCpu);
                 }
@@ -556,7 +667,7 @@ impl CpuDieTemperatureSource {
             },
             (CpuModule::AmdFamily17, _) => return Err(OpenError::UnsupportedCpu),
         };
-        tracing::debug!(
+        tracing::info!(
             module = module.file_name(),
             driver_version = ?device.version(),
             "PawnIO CPU package sensor opened"
@@ -615,15 +726,19 @@ enum ProbeState {
         cause: OpenError,
         retry_at: Instant,
     },
-    Off,
+    /// Nothing a retry can fix; the cause stays for the app to explain.
+    Off(OpenError),
 }
 
 /// Keeps the CPU package sensor open for the sampler: re-probes while PawnIO
-/// is missing or its device failed, and stops for good on anything a retry
-/// cannot fix. Logs only at debug level.
+/// is missing, stopped or its device failed (slowly for causes only a reinstall
+/// or restart fixes), and stops for good on anything else. Logs each distinct
+/// cause once at info level.
 pub struct CpuDieTemperature<H: ThermometerHost = PawnIoHost> {
     host: H,
     state: ProbeState,
+    /// The cause last logged, so a retry that fails the same way stays quiet.
+    reported: Option<OpenError>,
 }
 
 impl CpuDieTemperature<PawnIoHost> {
@@ -636,7 +751,9 @@ impl<H: ThermometerHost> CpuDieTemperature<H> {
     pub fn with_host(host: H, now: Instant) -> Self {
         let mut probe = Self {
             host,
-            state: ProbeState::Off,
+            // Replaced by the first probe below.
+            state: ProbeState::Off(OpenError::NotInstalled),
+            reported: None,
         };
         probe.try_open(now);
         probe
@@ -644,36 +761,48 @@ impl<H: ThermometerHost> CpuDieTemperature<H> {
 
     fn try_open(&mut self, now: Instant) {
         self.state = match self.host.open() {
-            Ok(thermometer) => ProbeState::Reading {
-                thermometer,
-                failures: 0,
-                last: None,
-            },
-            Err(cause) => match cause.retry_after() {
-                Some(delay) => {
-                    tracing::debug!(%cause, "CPU package sensor unavailable; will retry");
-                    ProbeState::Waiting {
+            Ok(thermometer) => {
+                self.reported = None;
+                ProbeState::Reading {
+                    thermometer,
+                    failures: 0,
+                    last: None,
+                }
+            }
+            Err(cause) => {
+                self.report(&cause);
+                match cause.retry_after() {
+                    Some(delay) => ProbeState::Waiting {
                         cause,
                         retry_at: now + delay,
-                    }
+                    },
+                    None => ProbeState::Off(cause),
                 }
-                None => {
-                    tracing::debug!(%cause, "CPU package sensor off");
-                    ProbeState::Off
-                }
-            },
+            }
         };
     }
 
-    /// True while PawnIO is the only thing keeping the sensor off.
-    pub fn awaiting_install(&self) -> bool {
-        matches!(
-            self.state,
-            ProbeState::Waiting {
-                cause: OpenError::NotInstalled,
-                ..
-            }
-        )
+    fn report(&mut self, cause: &OpenError) {
+        if self.reported.as_ref() == Some(cause) {
+            return;
+        }
+        match cause.retry_after() {
+            Some(delay) => tracing::info!(
+                %cause,
+                retry_secs = delay.as_secs(),
+                "CPU package sensor unavailable; will retry"
+            ),
+            None => tracing::info!(%cause, "CPU package sensor off"),
+        }
+        self.reported = Some(cause.clone());
+    }
+
+    /// Why the sensor is not reading, `None` while it reads.
+    pub fn cause(&self) -> Option<&OpenError> {
+        match &self.state {
+            ProbeState::Waiting { cause, .. } | ProbeState::Off(cause) => Some(cause),
+            ProbeState::Reading { .. } => None,
+        }
     }
 
     /// This tick's reading. A failed read repeats the last value until
@@ -705,9 +834,10 @@ impl<H: ThermometerHost> CpuDieTemperature<H> {
             None => {
                 *failures += 1;
                 if *failures >= MAX_CONSECUTIVE_FAILURES {
-                    tracing::debug!("CPU package sensor reads keep failing; reopening later");
+                    let cause = OpenError::device("reads", "reads keep failing");
+                    self.report(&cause);
                     self.state = ProbeState::Waiting {
-                        cause: OpenError::Device("reads failed".into()),
+                        cause,
                         retry_at: now + RETRY_INTERVAL,
                     };
                     return None;
@@ -962,42 +1092,141 @@ mod tests {
             vec![Err(OpenError::NotInstalled), Ok(vec![Some(48.0)])],
         );
         let mut probe = CpuDieTemperature::with_host(fake, start);
-        assert!(probe.awaiting_install());
+        assert_eq!(probe.cause(), Some(&OpenError::NotInstalled));
         assert_eq!(probe.sample(start + MISSING_PROBE_INTERVAL), None);
         assert_eq!(probe.host.open_calls, 1, "absent PawnIO is only probed");
 
         installed.store(true, Ordering::SeqCst);
         let later = start + MISSING_PROBE_INTERVAL * 2;
         assert_eq!(celsius(probe.sample(later)), Some(48.0));
-        assert!(!probe.awaiting_install());
+        assert_eq!(probe.cause(), None);
+    }
+
+    fn busy() -> OpenError {
+        OpenError::device("open", "busy")
     }
 
     #[test]
     fn causes_a_retry_cannot_fix_switch_the_source_off_for_good() {
         let start = Instant::now();
-        for cause in [
-            OpenError::VirtualMachine,
-            OpenError::UnsupportedCpu,
-            OpenError::ModuleMismatch,
-            OpenError::UntrustedKernelSigning,
-        ] {
+        for cause in [OpenError::VirtualMachine, OpenError::UnsupportedCpu] {
             let (fake, _) = host(true, vec![Err(cause.clone())]);
             let mut probe = CpuDieTemperature::with_host(fake, start);
-            assert!(!probe.awaiting_install(), "{cause}");
-            assert_eq!(probe.sample(start + RETRY_INTERVAL * 10), None);
+            assert_eq!(probe.cause(), Some(&cause));
+            assert_eq!(probe.sample(start + SLOW_REPROBE_INTERVAL * 10), None);
             assert_eq!(probe.host.open_calls, 1, "{cause}");
         }
     }
 
     #[test]
-    fn a_device_failure_is_retried_on_the_slow_cadence() {
+    fn module_and_signing_causes_are_re_probed_every_five_minutes() {
         let start = Instant::now();
+        for cause in [
+            OpenError::ModuleUnavailable("pawnio\\IntelMSR.bin: not found".into()),
+            OpenError::ModuleMismatch,
+            OpenError::UntrustedKernelSigning,
+        ] {
+            let (fake, _) = host(true, vec![Err(cause.clone()), Ok(vec![Some(50.0)])]);
+            let mut probe = CpuDieTemperature::with_host(fake, start);
+            assert_eq!(probe.sample(start + SLOW_REPROBE_INTERVAL / 2), None);
+            assert_eq!(probe.host.open_calls, 1, "{cause}");
+            assert_eq!(
+                celsius(probe.sample(start + SLOW_REPROBE_INTERVAL)),
+                Some(50.0),
+                "{cause}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_driver_is_re_probed_every_five_seconds() {
+        let start = Instant::now();
+        let stopped = OpenError::DriverNotRunning {
+            exit_code: Some(1077),
+        };
         let (fake, _) = host(
             true,
-            vec![Err(OpenError::Device("busy".into())), Ok(vec![Some(55.0)])],
+            vec![
+                Err(stopped.clone()),
+                Err(stopped.clone()),
+                Ok(vec![Some(47.0)]),
+            ],
         );
         let mut probe = CpuDieTemperature::with_host(fake, start);
-        assert!(!probe.awaiting_install());
+        assert_eq!(probe.sample(start + Duration::from_secs(4)), None);
+        assert_eq!(probe.host.open_calls, 1);
+        assert_eq!(probe.sample(start + MISSING_PROBE_INTERVAL), None);
+        assert_eq!(probe.host.open_calls, 2);
+        assert_eq!(probe.cause(), Some(&stopped));
+        assert_eq!(
+            celsius(probe.sample(start + MISSING_PROBE_INTERVAL * 2)),
+            Some(47.0)
+        );
+    }
+
+    #[test]
+    fn open_causes_map_to_the_causes_the_app_is_told() {
+        let stopped = OpenError::DriverNotRunning {
+            exit_code: Some(1077),
+        };
+        assert_eq!(
+            stopped.cause(),
+            Some(CpuTempCause::DriverNotRunning {
+                exit_code: Some(1077)
+            })
+        );
+        assert_eq!(
+            OpenError::device("module load", "x").cause(),
+            Some(CpuTempCause::DeviceError {
+                step: "module load".into()
+            })
+        );
+        assert_eq!(
+            OpenError::NotInstalled.cause(),
+            Some(CpuTempCause::PawnioMissing)
+        );
+        assert_eq!(OpenError::VirtualMachine.cause(), None);
+    }
+
+    #[test]
+    fn a_missing_device_with_a_stopped_service_means_the_driver_is_not_running() {
+        let stopped = Some(DriverService {
+            stopped: true,
+            exit_code: 1077,
+        });
+        let running = Some(DriverService {
+            stopped: false,
+            exit_code: 0,
+        });
+        assert_eq!(
+            open_failure(true, stopped, "not found"),
+            OpenError::DriverNotRunning {
+                exit_code: Some(1077)
+            }
+        );
+        for (missing, service) in [(true, running), (true, None), (false, stopped)] {
+            assert!(matches!(
+                open_failure(missing, service, "x"),
+                OpenError::Device { step: "open", .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn hvci_flags_never_count_against_signing_enforcement() {
+        // ENABLED | UMCI_ENABLED (0x4) | HVCI_KMCI_ENABLED (0x400) | HVCI_KMCI_STRICTMODE
+        // (0x1000) | HVCI_IUM_ENABLED (0x2000): Memory integrity with Secure Boot on.
+        assert!(kernel_signing_enforced(0x1 | 0x4 | 0x400 | 0x1000 | 0x2000));
+        // TEST_BUILD (0x20) and FLIGHTING_ENABLED (0x200) alone are not test signing.
+        assert!(kernel_signing_enforced(0x1 | 0x20 | 0x200));
+    }
+
+    #[test]
+    fn a_device_failure_is_retried_on_the_slow_cadence() {
+        let start = Instant::now();
+        let (fake, _) = host(true, vec![Err(busy()), Ok(vec![Some(55.0)])]);
+        let mut probe = CpuDieTemperature::with_host(fake, start);
+        assert_eq!(probe.cause(), Some(&busy()));
         assert_eq!(probe.sample(start + Duration::from_secs(1)), None);
         assert_eq!(probe.host.open_calls, 1);
         assert_eq!(celsius(probe.sample(start + RETRY_INTERVAL)), Some(55.0));

@@ -10,12 +10,14 @@ pub mod metrics;
 mod pressure;
 mod temperatures;
 
+use std::time::Instant;
+
 use iced::widget::{column, Row};
 use iced::{Element, Task};
 use uplink_proto::query::TimeRange;
 use uplink_proto::resources::{
-    Command, Event, ReadCommand, ResourceCapabilities, ResourceSnapshot, Response, SeriesHistory,
-    SeriesKey, PILLAR,
+    Command, CpuTempCause, Event, ReadCommand, ResourceCapabilities, ResourceSnapshot, Response,
+    SeriesHistory, SeriesKey, PILLAR,
 };
 
 use self::client::{Failure, ResourcesClient, StreamMessage};
@@ -55,8 +57,15 @@ pub enum Message {
     ToggleCores(UiStateToggle),
     CheckAgain,
     EnableCpuTemperature(temperatures::EnableMessage),
+    StartPawnIo(temperatures::StartMessage),
+    HowTo(temperatures::HowToMessage),
     Rechecked(Result<Box<ResourceSnapshot>, Failure>),
     Pressure(pressure::Message),
+}
+
+/// The cause the agent gives for a missing CPU package sensor, if it gives one.
+fn cpu_temp_cause(capabilities: &ResourceCapabilities) -> Option<CpuTempCause> {
+    CpuTempCause::parse(capabilities.cpu_temps_requires.as_deref()?).map(|(cause, _)| cause)
 }
 
 /// One-off snapshot read; its capabilities say whether the agent can read temperatures now.
@@ -78,6 +87,8 @@ pub struct State {
     heat: HeatGridState,
     pressure: pressure::State,
     enable_cpu_temperature: temperatures::EnableCpuTemperature,
+    start_pawnio: temperatures::StartPawnIo,
+    how_to_enable: temperatures::HowToEnable,
 }
 
 impl State {
@@ -92,6 +103,8 @@ impl State {
             heat: HeatGridState::new(),
             pressure: pressure::State::new(),
             enable_cpu_temperature: Default::default(),
+            start_pawnio: Default::default(),
+            how_to_enable: Default::default(),
         }
     }
 
@@ -165,6 +178,11 @@ impl State {
                 .enable_cpu_temperature
                 .update(m)
                 .map(Message::EnableCpuTemperature),
+            Message::StartPawnIo(m) => self
+                .start_pawnio
+                .update(m, Instant::now())
+                .map(Message::StartPawnIo),
+            Message::HowTo(m) => self.how_to_enable.update(m, ctx).map(Message::HowTo),
             // A failed re-read keeps what the live feed last showed.
             Message::Rechecked(result) => match result {
                 Ok(snapshot) => self.ingest(snapshot, ctx),
@@ -216,6 +234,10 @@ impl State {
         self.pressure.observe(snapshot.pressure.as_ref(), &clock);
         self.received_ms = Some(now_ms());
         self.feed = Feed::Live;
+        self.start_pawnio.on_report(
+            cpu_temp_cause(&snapshot.capabilities).as_ref(),
+            Instant::now(),
+        );
         self.snapshot = Some(snapshot);
         self.seed_requests()
     }
@@ -313,14 +335,28 @@ impl State {
 
     pub fn temperatures<'a>(&'a self, p: Palette) -> Element<'a, Message> {
         match self.snapshot() {
-            Some(snapshot) => temperatures::view_with_enable(
-                &snapshot.temperatures,
-                &snapshot.gpus,
-                &snapshot.capabilities,
-                Message::CheckAgain,
-                Some((&self.enable_cpu_temperature, Message::EnableCpuTemperature)),
-                p,
-            ),
+            Some(snapshot) => {
+                let panels = temperatures::view_with_enable(
+                    &snapshot.temperatures,
+                    &snapshot.gpus,
+                    &snapshot.capabilities,
+                    Message::CheckAgain,
+                    Some(temperatures::CpuControls {
+                        enable: &self.enable_cpu_temperature,
+                        on_enable: Message::EnableCpuTemperature,
+                        start: &self.start_pawnio,
+                        on_start: Message::StartPawnIo,
+                        open_how_to: Message::HowTo(temperatures::HowToMessage::Open),
+                    }),
+                    p,
+                );
+                self.how_to_enable.view(
+                    panels,
+                    cpu_temp_cause(&snapshot.capabilities).as_ref(),
+                    Message::HowTo,
+                    p,
+                )
+            }
             None => self.feed_empty_state("Loading sensor data...", "Sensor data unavailable", p),
         }
     }

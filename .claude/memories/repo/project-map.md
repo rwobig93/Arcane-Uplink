@@ -51,6 +51,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-collectors/src/resources/common/net_link.rs` - `LinkRefresher` (30s link table cache), `DefaultRoute::primary`, stamping of `InterfaceStats` link speed / primary / effective speed after `link_speed_overrides` (20-1).
 - `crates/uplink-collectors/src/resources/{windows,linux}/net_link.rs` - per-OS link table: IP Helper `GetIfTable2`/`GetIpForwardTable2` (Windows), `/sys/class/net/*/speed` + `/proc/net/*route` (Linux, fixtures in `tests/fixtures/resources/proc_net_*`).
 - `crates/uplink-collectors/src/resources/windows/thermal_zone.rs` - ACPI thermal-zone CPU temperature via PDH counter (Windows CPU temp source).
+- `crates/uplink-collectors/src/resources/windows/cpu_die_temp.rs` - CPU package temperature through PawnIO: probe order, retry cadence per cause, SCM driver-state query; causes travel to the app as tagged `cpu_temps_requires` text (`CpuTempCause` in `uplink-proto/src/resources.rs`); app side `uplink-app/src/features/resources/live/temperatures.rs` (Enable / Start / Repair buttons, "How to enable" dialog).
 - `crates/uplink-collectors/src/resources/windows/{drive_temp,battery_temp}.rs` - SSD/NVMe drive temperatures (storage IOCTL) and laptop battery temperature (battery IOCTL); `resources/common/virt.rs` VM detection for the no-sensor explanation.
 - `crates/uplink-collectors/tests/fixtures/installs/` - install tracker fixtures (Windows reliability event XML, Linux package DB samples, `linux/journal/` journalctl JSON and `--list-boots` samples).
 - `crates/uplink-collectors/src/installs/linux/mod.rs` - Linux installs engine; per-source reconcile loop with hourly or on-signal inventory refresh for journal sources
@@ -104,6 +105,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/src/kit/modal.rs` - `ModalSize` presets, `body()` scroll helper with gutter, `anchored`/`top_bar`/`footer`, `window_size` body height cap.
 - `crates/uplink-app/src/kit/collapsible.rs` - `Collapsible::new(key, open, header, body)` with header slot, chevron, persisted open state via `UiStateToggle`.
 - `crates/uplink-app/src/kit/coordinate_field.rs` - single paste-friendly lat/lon input with help dialog; parses via `features/network/lib/geolocation.rs` `parse_pair`.
+- `crates/uplink-app/src/kit/hover_label.rs` - `HoverLabel` overlay-only hover bubble (no `invalidate_layout`); used by the collapsed sidebar entries, other tooltips use `kit/tooltip.rs`.
 - `crates/uplink-app/src/kit/timeline.rs` - generic time bucketing and day grouping.
 - `crates/uplink-app/src/kit/panel.rs` - `Panel` (card chrome) and `Section` (title bar + body + header slot).
 - `crates/uplink-app/src/kit/checkbox.rs` - themed focusable checkbox.

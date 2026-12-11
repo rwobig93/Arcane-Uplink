@@ -255,6 +255,114 @@ pub struct ResourceCapabilities {
     pub cpu_temps_action_url: Option<String>,
 }
 
+/// Why the CPU package sensor is off on a Windows PC that could have one. The agent writes the
+/// cause as a `[tag]` prefix of `ResourceCapabilities::cpu_temps_requires`; the app parses it
+/// back to pick its wording and actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CpuTempCause {
+    PawnioMissing,
+    AgentNotPrivileged,
+    ModuleMissing,
+    ModuleMismatch,
+    UnsupportedCpu,
+    KernelSigningUntrusted,
+    /// PawnIO is installed but its driver service is stopped; `exit_code` is the service's
+    /// Win32 exit code (1077 means it never started).
+    DriverNotRunning {
+        exit_code: Option<u32>,
+    },
+    /// PawnIO is running but a step failed: `open`, `module load`, `tjmax read` or `reads`.
+    DeviceError {
+        step: String,
+    },
+}
+
+impl CpuTempCause {
+    /// The text inside the brackets, e.g. `driver_not_running=1077`.
+    pub fn tag(&self) -> String {
+        match self {
+            Self::PawnioMissing => "pawnio_missing".into(),
+            Self::AgentNotPrivileged => "agent_not_privileged".into(),
+            Self::ModuleMissing => "module_missing".into(),
+            Self::ModuleMismatch => "module_mismatch".into(),
+            Self::UnsupportedCpu => "unsupported_cpu".into(),
+            Self::KernelSigningUntrusted => "kernel_signing_untrusted".into(),
+            Self::DriverNotRunning { exit_code: None } => "driver_not_running".into(),
+            Self::DriverNotRunning {
+                exit_code: Some(code),
+            } => format!("driver_not_running={code}"),
+            Self::DeviceError { step } => format!("device_error={step}"),
+        }
+    }
+
+    /// One sentence telling the user what is wrong and, where only a restart helps, that.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::PawnioMissing => {
+                "The CPU package sensor needs PawnIO, which is not installed.".into()
+            }
+            Self::AgentNotPrivileged => "The CPU package sensor needs the Arcane Uplink \
+                service, which runs with full access. This app is not connected to it, so install \
+                and start the service."
+                .into(),
+            Self::ModuleMissing => "The PawnIO sensor module is missing from this Arcane Uplink \
+                installation. Reinstall Arcane Uplink."
+                .into(),
+            Self::ModuleMismatch => "The PawnIO sensor module in this installation does not \
+                match its expected checksum, so it is not used. Reinstall Arcane Uplink."
+                .into(),
+            Self::UnsupportedCpu => "This CPU has no supported package temperature sensor.".into(),
+            Self::KernelSigningUntrusted => "PawnIO is installed but not used: Windows is in \
+                test-signing or kernel-debugging mode. Turn that off and restart Windows."
+                .into(),
+            Self::DriverNotRunning { exit_code } => {
+                let state = match exit_code {
+                    Some(1077) => " (it has never started since it was installed)".to_string(),
+                    Some(code) => format!(" (Windows service exit code {code})"),
+                    None => String::new(),
+                };
+                format!("PawnIO is installed, but its driver is not running{state}.")
+            }
+            Self::DeviceError { step } => format!(
+                "PawnIO is installed and running, but it failed at: {step}. Restart Windows if \
+                 this persists."
+            ),
+        }
+    }
+
+    /// The `cpu_temps_requires` text for this cause.
+    pub fn reason(&self) -> String {
+        format!("[{}] {}", self.tag(), self.describe())
+    }
+
+    /// The cause a `cpu_temps_requires` text starts with, and the rest of the text; `None` for
+    /// text without a known tag.
+    pub fn parse(reason: &str) -> Option<(Self, &str)> {
+        let reason = reason.trim();
+        let (tag, rest) = reason.strip_prefix('[')?.split_once(']')?;
+        let (name, value) = match tag.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (tag, None),
+        };
+        let cause = match (name, value) {
+            ("pawnio_missing", None) => Self::PawnioMissing,
+            ("agent_not_privileged", None) => Self::AgentNotPrivileged,
+            ("module_missing", None) => Self::ModuleMissing,
+            ("module_mismatch", None) => Self::ModuleMismatch,
+            ("unsupported_cpu", None) => Self::UnsupportedCpu,
+            ("kernel_signing_untrusted", None) => Self::KernelSigningUntrusted,
+            ("driver_not_running", value) => Self::DriverNotRunning {
+                exit_code: value.and_then(|code| code.parse().ok()),
+            },
+            ("device_error", Some(step)) => Self::DeviceError {
+                step: step.to_string(),
+            },
+            _ => return None,
+        };
+        Some((cause, rest.trim()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceSnapshot {
     pub ts_unix_ms: UnixMs,
@@ -1042,5 +1150,54 @@ mod tests {
             SeriesKey::new(ResourceMetric::GpuUtilPct, None).series_name(),
             "resources.gpu.util_pct"
         );
+    }
+
+    #[test]
+    fn cpu_temp_causes_round_trip_through_their_reason_text() {
+        let causes = [
+            CpuTempCause::PawnioMissing,
+            CpuTempCause::AgentNotPrivileged,
+            CpuTempCause::ModuleMissing,
+            CpuTempCause::ModuleMismatch,
+            CpuTempCause::UnsupportedCpu,
+            CpuTempCause::KernelSigningUntrusted,
+            CpuTempCause::DriverNotRunning { exit_code: None },
+            CpuTempCause::DriverNotRunning {
+                exit_code: Some(1077),
+            },
+            CpuTempCause::DeviceError {
+                step: "module load".into(),
+            },
+        ];
+        for cause in causes {
+            let reason = cause.reason();
+            let (parsed, rest) = CpuTempCause::parse(&reason).expect("tagged reason");
+            assert_eq!(parsed, cause);
+            assert_eq!(rest, cause.describe());
+        }
+    }
+
+    #[test]
+    fn cpu_temp_cause_parsing_ignores_surrounding_whitespace_and_unknown_tags() {
+        let padded = format!("  {}  \n", CpuTempCause::PawnioMissing.reason());
+        assert_eq!(
+            CpuTempCause::parse(&padded).map(|(cause, _)| cause),
+            Some(CpuTempCause::PawnioMissing)
+        );
+        assert_eq!(CpuTempCause::parse("[future_cause] text"), None);
+        assert_eq!(CpuTempCause::parse("No usable thermal zone"), None);
+        assert_eq!(CpuTempCause::parse("[device_error] no step"), None);
+    }
+
+    #[test]
+    fn the_driver_not_running_text_carries_the_exit_code() {
+        let never = CpuTempCause::DriverNotRunning {
+            exit_code: Some(1077),
+        };
+        assert!(never.describe().contains("never started"));
+        let other = CpuTempCause::DriverNotRunning {
+            exit_code: Some(1066),
+        };
+        assert!(other.describe().contains("1066"));
     }
 }
