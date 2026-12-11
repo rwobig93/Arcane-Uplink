@@ -64,6 +64,9 @@ pub enum Message {
     /// Show `Route` in the main window. Does not reveal a hidden window; chain
     /// [`Message::ShowMain`] for that.
     Navigate(Route),
+    /// Like [`Message::Navigate`], but Events and Alerts open on their first tab instead of the
+    /// one last used. For entry points outside the sidebar.
+    NavigateFresh(Route),
     ShowMain,
     HideMain,
     Feature(Box<FeatureMessage>),
@@ -566,6 +569,11 @@ impl App {
             Message::Navigate(route) => {
                 self.navigate(route);
                 Task::none()
+            }
+            Message::NavigateFresh(route) => {
+                self.navigate(route);
+                primary_tab_message(route)
+                    .map_or_else(Task::none, |m| Task::done(Message::Feature(Box::new(m))))
             }
             Message::ShowMain => self.show_main(),
             Message::HideMain => self.hide_main(),
@@ -1208,6 +1216,20 @@ fn pillar_message(owner: &str, event: PillarEvent) -> Option<Message> {
     }
 }
 
+/// The message that selects the first tab of a route's feature, for the routes that have tabs
+/// worth resetting.
+fn primary_tab_message(route: Route) -> Option<FeatureMessage> {
+    match route {
+        Route::Events => Some(FeatureMessage::Events(
+            crate::features::events::Message::ShowPrimary,
+        )),
+        Route::Alerts => Some(FeatureMessage::Alerts(
+            crate::features::alerts::Message::ShowPrimary,
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::features::FeatureId;
@@ -1308,6 +1330,38 @@ mod tests {
             seen.push(feature);
         }
         assert_eq!(seen.len(), ROUTES.len());
+    }
+
+    #[test]
+    fn fresh_navigation_resets_only_events_and_alerts() {
+        assert!(matches!(
+            primary_tab_message(Route::Events),
+            Some(FeatureMessage::Events(
+                crate::features::events::Message::ShowPrimary
+            ))
+        ));
+        assert!(matches!(
+            primary_tab_message(Route::Alerts),
+            Some(FeatureMessage::Alerts(
+                crate::features::alerts::Message::ShowPrimary
+            ))
+        ));
+        for route in ROUTES {
+            if !matches!(route, Route::Events | Route::Alerts) {
+                assert!(primary_tab_message(route).is_none(), "{route:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn navigate_fresh_selects_the_route_and_plain_navigate_asks_for_no_reset() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = app(&runtime);
+        let _ = app.update(Message::NavigateFresh(Route::Alerts));
+        assert_eq!(app.ctx.route, Route::Alerts);
+        let plain = app.update(Message::Navigate(Route::Events));
+        assert_eq!(app.ctx.route, Route::Events);
+        assert_eq!(plain.units(), 0);
     }
 
     #[test]

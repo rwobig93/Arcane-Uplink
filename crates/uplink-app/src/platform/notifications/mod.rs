@@ -160,9 +160,8 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
             Task::none()
         }
         Message::Activated(target) => {
-            let route = activation_route(target, ctx.ui.click_target, ctx.route);
-            Task::done(crate::shell::Message::ShowMain)
-                .chain(Task::done(crate::shell::Message::Navigate(route)))
+            let navigate = activation_navigation(target, ctx.ui.click_target, ctx.route);
+            Task::done(crate::shell::Message::ShowMain).chain(Task::done(navigate))
         }
         Message::Tick(now) => {
             subscribe(ctx);
@@ -182,8 +181,15 @@ fn on_pillar_data(data: &Value, ctx: &mut AppCtx) -> Task<crate::shell::Message>
 }
 
 /// An explicit target wins; otherwise the configured click target decides.
-fn activation_route(target: Option<Route>, click_target: ClickTarget, current: Route) -> Route {
-    target.unwrap_or_else(|| routing::click_route(click_target, current))
+fn activation_navigation(
+    target: Option<Route>,
+    click_target: ClickTarget,
+    current: Route,
+) -> crate::shell::Message {
+    target.map_or_else(
+        || routing::click_navigation(click_target, current),
+        crate::shell::Message::NavigateFresh,
+    )
 }
 
 #[cfg(test)]
@@ -217,21 +223,23 @@ mod tests {
 
     #[test]
     fn activation_without_a_target_follows_the_click_target() {
-        assert_eq!(
-            activation_route(None, ClickTarget::Events, Route::About),
-            Route::Events
-        );
-        assert_eq!(
-            activation_route(None, ClickTarget::LastView, Route::Network),
-            Route::Network
-        );
+        use crate::shell::Message as Shell;
+        assert!(matches!(
+            activation_navigation(None, ClickTarget::Events, Route::About),
+            Shell::NavigateFresh(Route::Events)
+        ));
+        assert!(matches!(
+            activation_navigation(None, ClickTarget::LastView, Route::Network),
+            Shell::Navigate(Route::Network)
+        ));
     }
 
     #[test]
     fn activation_with_a_target_ignores_the_click_target() {
-        assert_eq!(
-            activation_route(Some(Route::Alerts), ClickTarget::Events, Route::About),
-            Route::Alerts
-        );
+        use crate::shell::Message as Shell;
+        assert!(matches!(
+            activation_navigation(Some(Route::Alerts), ClickTarget::Events, Route::About),
+            Shell::NavigateFresh(Route::Alerts)
+        ));
     }
 }

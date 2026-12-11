@@ -77,6 +77,16 @@ pub fn click_route(target: ClickTarget, current: Route) -> Route {
     }
 }
 
+/// The navigation a tray or notification click sends. A configured view opens on its first tab;
+/// `LastView` leaves the screen exactly as it was.
+pub fn click_navigation(target: ClickTarget, current: Route) -> super::Message {
+    let route = click_route(target, current);
+    match target {
+        ClickTarget::LastView => super::Message::Navigate(route),
+        _ => super::Message::NavigateFresh(route),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

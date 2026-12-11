@@ -79,6 +79,8 @@ pub enum Message {
     /// A message of the shell's shared events subscriptions.
     Feed(FeedEvent),
     Tab(usize),
+    /// A notification or tray click arrived: show the first tab.
+    ShowPrimary,
     Types(types::Message),
     ToggleGroup(KindGroup),
     MinCriticality(Option<Criticality>),
@@ -180,6 +182,10 @@ impl State {
                 } else {
                     Task::none()
                 }
+            }
+            Message::ShowPrimary => {
+                self.tabs.select(LOG_TAB, &ctx.clock);
+                Task::none()
             }
             Message::Types(types::Message::Section(toggle)) => {
                 if types::TypeGroup::is_option_key(&toggle.key) {
@@ -1232,6 +1238,14 @@ mod tests {
         assert_eq!(state.tabs.selected(), TIMELINE_TAB);
         let _ = state.update(Message::Tab(TYPES_TAB), &mut ctx);
         assert_eq!(state.tabs.selected(), TYPES_TAB);
+    }
+
+    #[test]
+    fn show_primary_returns_to_the_log_tab() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let _ = state.update(Message::Tab(TIMELINE_TAB), &mut ctx);
+        let _ = state.update(Message::ShowPrimary, &mut ctx);
+        assert_eq!(state.tabs.selected(), LOG_TAB);
     }
 
     #[test]

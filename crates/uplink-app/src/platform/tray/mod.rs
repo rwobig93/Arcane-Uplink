@@ -26,7 +26,7 @@ use crate::features::events::unread::UnreadWatch;
 use crate::features::Route;
 use crate::shell::ctx::AppCtx;
 use crate::shell::popup::{Anchor, PopupKind, PopupRequest};
-use crate::shell::routing::click_route;
+use crate::shell::routing::click_navigation;
 
 /// How often the icon and menu are reconciled with the application state.
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
@@ -156,7 +156,7 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
 fn click_messages(target: ClickTarget, current: Route) -> [crate::shell::Message; 2] {
     [
         crate::shell::Message::ShowMain,
-        crate::shell::Message::Navigate(click_route(target, current)),
+        click_navigation(target, current),
     ]
 }
 
@@ -166,7 +166,7 @@ fn on_menu(id: &str, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
         ids::HIDE => Task::done(crate::shell::Message::HideMain),
         ids::EVENTS => Task::batch([
             Task::done(crate::shell::Message::ShowMain),
-            Task::done(crate::shell::Message::Navigate(Route::Events)),
+            Task::done(crate::shell::Message::NavigateFresh(Route::Events)),
         ]),
         ids::WIDGETS_TOGGLE => {
             ctx.tray.widgets_hidden = !ctx.tray.widgets_hidden;
@@ -271,7 +271,11 @@ mod tests {
         for (target, current, expected) in cases {
             let [show, navigate] = click_messages(target, current);
             assert!(matches!(show, Shell::ShowMain));
-            assert!(matches!(navigate, Shell::Navigate(r) if r == expected));
+            if target == ClickTarget::LastView {
+                assert!(matches!(navigate, Shell::Navigate(r) if r == expected));
+            } else {
+                assert!(matches!(navigate, Shell::NavigateFresh(r) if r == expected));
+            }
         }
     }
 

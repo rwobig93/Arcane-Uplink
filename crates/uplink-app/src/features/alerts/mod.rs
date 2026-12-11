@@ -158,6 +158,8 @@ pub enum Message {
     /// Enter pressed while an editor is open.
     Enter,
     Tab(usize),
+    /// A notification or tray click arrived: show the Active tab.
+    ShowPrimary,
     Filter(String),
     /// Zero-based page of a list.
     Page(AlertList, usize),
@@ -609,6 +611,7 @@ impl State {
                 }
                 Task::none()
             }
+            Message::ShowPrimary => self.update(Message::Tab(ACTIVE_TAB), ctx),
             Message::Filter(query) => {
                 self.filter = query;
                 self.restart_lists()
@@ -1256,6 +1259,16 @@ mod tests {
         assert_eq!(state.alert_list(), Some(AlertList::History));
         let _ = state.update(Message::Tab(CHANNELS_TAB), &mut ctx);
         assert_eq!(state.alert_list(), None);
+    }
+
+    #[test]
+    fn show_primary_returns_to_the_active_tab() {
+        let (_runtime, mut ctx, mut state) = state();
+        load_both(&mut state, &mut ctx);
+        let _ = state.update(Message::Tab(HISTORY_TAB), &mut ctx);
+        let _ = state.update(Message::ShowPrimary, &mut ctx);
+        assert_eq!(state.tabs.selected(), ACTIVE_TAB);
+        assert_eq!(state.alert_list(), Some(AlertList::Active));
     }
 
     #[test]
