@@ -69,6 +69,16 @@ pub fn format_date_time(ts: i64, offset: UtcOffset) -> String {
     )
 }
 
+/// `2026-09-15 14:05:00` or `2026-09-15 2:05:00 PM`, following the clock style; on-screen
+/// counterpart of the always 24-hour [`format_date_time`].
+pub fn format_date_clock(ts: i64, offset: UtcOffset) -> String {
+    format!(
+        "{} {}",
+        date_key(ts, offset),
+        format_clock(date_time(ts, offset), true)
+    )
+}
+
 /// `14:05:00` or `2:05:00 PM`, following the clock style.
 pub fn format_time(ts: i64, offset: UtcOffset) -> String {
     format_clock(date_time(ts, offset), true)
@@ -133,6 +143,7 @@ mod tests {
         assert_eq!(format_time(ts, UtcOffset::UTC), "14:05:00");
         assert_eq!(format_short(ts, UtcOffset::UTC), "Sep 15, 14:05");
         assert_eq!(format_date_time(ts, UtcOffset::UTC), "2026-09-15 14:05:00");
+        assert_eq!(format_date_clock(ts, UtcOffset::UTC), "2026-09-15 14:05:00");
     }
 
     #[test]
@@ -142,6 +153,10 @@ mod tests {
         let ts =
             parse_day_start("2026-09-15", UtcOffset::UTC).unwrap() + 14 * HOUR_MS + 5 * MINUTE_MS;
         assert_eq!(format_time(ts, UtcOffset::UTC), "2:05:00 PM");
+        assert_eq!(
+            format_date_clock(ts, UtcOffset::UTC),
+            "2026-09-15 2:05:00 PM"
+        );
         assert_eq!(format_short(ts, UtcOffset::UTC), "Sep 15, 2:05 PM");
         assert_eq!(format_date_time(ts, UtcOffset::UTC), "2026-09-15 14:05:00");
     }

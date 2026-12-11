@@ -1,6 +1,7 @@
 //! Relative and absolute timestamp text shared by `LastUpdated` and tables, plus the local
 //! UTC-offset source every time display uses.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,28 @@ pub use crate::kit::last_updated::{format_absolute, format_relative_age, now_ms}
 
 /// How long a read offset is trusted before it is read again, so DST changes are picked up.
 const REFRESH_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// Moves on whenever the zone or clock style is applied, so caches of formatted times can tell
+/// they are stale.
+static SETTINGS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Changes every time the zone or clock style is applied.
+pub fn time_settings_generation() -> u64 {
+    SETTINGS_GENERATION.load(Ordering::Relaxed)
+}
+
+static SETTINGS_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the zone or clock style changed since the last call. Meant for the one place that
+/// re-renders cached text.
+pub fn take_settings_change() -> bool {
+    let current = time_settings_generation();
+    SETTINGS_SEEN.swap(current, Ordering::Relaxed) != current
+}
+
+fn bump_settings_generation() {
+    SETTINGS_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
 
 static CACHE: Mutex<Option<(UtcOffset, Instant)>> = Mutex::new(None);
 static ZONE: Mutex<Option<(jiff::tz::TimeZone, Instant)>> = Mutex::new(None);
@@ -84,11 +107,13 @@ impl ClockStyle {
         *CLOCK_STYLE
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = style;
+        bump_settings_generation();
     }
 
     #[cfg(test)]
     pub fn apply(style: Self) {
         CLOCK_STYLE.with(|cell| cell.set(style));
+        bump_settings_generation();
     }
 
     /// The style chosen in settings.
@@ -145,6 +170,7 @@ impl TimeZoneSetting {
         *ZONE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        bump_settings_generation();
         Ok(())
     }
 
@@ -472,6 +498,16 @@ mod tests {
             assert_eq!(format_clock(t, false), short12);
             assert_eq!(format_clock(t, true), long12);
         }
+    }
+
+    #[test]
+    fn applying_the_zone_or_clock_style_moves_the_generation() {
+        let before = time_settings_generation();
+        ClockStyle::apply(ClockStyle::H12);
+        let after_clock = time_settings_generation();
+        assert!(after_clock > before);
+        TimeZoneSetting::apply(None).unwrap();
+        assert!(time_settings_generation() > after_clock);
     }
 
     #[test]

@@ -883,6 +883,9 @@ impl App {
         if let Some(reason) = self.rounded.on_config(&ui) {
             self.ctx.chrome.request_restart(reason);
         }
+        if crate::format::time::take_settings_change() {
+            self.features.on_time_settings_changed(&self.ctx);
+        }
         chrome::on_config_changed(&mut self.ctx, self.main, &ui)
     }
 

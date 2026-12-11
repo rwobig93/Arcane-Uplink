@@ -9,7 +9,7 @@ use uplink_proto::installs::{
     InstallsCapabilities, PackageSourceKind, ReliabilityEvent, ReliabilityKind, SourceAvailability,
 };
 
-use super::lib::calendar::{display_offset, format_date_time};
+use super::lib::calendar::{display_offset, format_date_clock};
 use super::lib::reliability_export::reliability_export_table;
 use super::lib::reliability_labels::{reliability_kind_label, RELIABILITY_KINDS};
 use super::Message;
@@ -35,7 +35,7 @@ impl ReliabilityRow {
     fn new(event: &ReliabilityEvent) -> Self {
         Self {
             time_ms: event.ts_unix_ms,
-            time: format_date_time(event.ts_unix_ms, display_offset()),
+            time: format_date_clock(event.ts_unix_ms, display_offset()),
             kind: reliability_kind_label(event.kind),
             app: event.app_name.clone(),
             source: event.provider.clone(),
@@ -255,6 +255,14 @@ impl ReliabilityState {
         self.table.apply(&self.rows, &self.columns);
     }
 
+    /// Formats the time cells again after the zone or clock style changed; the order and the
+    /// selection stay as they are.
+    pub fn refresh_time_settings(&mut self) {
+        for (row, &i) in self.rows.iter_mut().zip(&self.shown) {
+            row.time = format_date_clock(self.events[i].ts_unix_ms, display_offset());
+        }
+    }
+
     pub fn update_table(&mut self, message: TableMessage) -> Outcome {
         self.table.update(message, &self.rows, &self.columns)
     }
@@ -322,6 +330,19 @@ mod tests {
             record(ReliabilityKind::Hang, "Beta", 3_000),
         ]);
         state
+    }
+
+    #[test]
+    fn time_cells_follow_the_clock_style_after_a_refresh() {
+        use crate::format::time::ClockStyle;
+        ClockStyle::apply(ClockStyle::H24);
+        let mut state = loaded();
+        let before = state.rows()[0].time.clone();
+        ClockStyle::apply(ClockStyle::H12);
+        assert_eq!(state.rows()[0].time, before);
+        state.refresh_time_settings();
+        assert_ne!(state.rows()[0].time, before);
+        assert!(state.rows()[0].time.ends_with("M"));
     }
 
     #[test]

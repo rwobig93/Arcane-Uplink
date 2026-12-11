@@ -220,6 +220,12 @@ impl Features {
         self.events.on_frame(ctx);
     }
 
+    /// Re-renders the times the features hold as text after the zone or clock style changed.
+    pub fn on_time_settings_changed(&mut self, ctx: &AppCtx) {
+        self.events.on_time_settings_changed(ctx);
+        self.installs.on_time_settings_changed(ctx);
+    }
+
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         Subscription::batch([
             self.overview

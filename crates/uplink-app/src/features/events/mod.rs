@@ -519,6 +519,11 @@ impl State {
         }
     }
 
+    /// Formats the loaded times again after the zone or clock style changed.
+    pub fn on_time_settings_changed(&mut self, ctx: &AppCtx) {
+        self.timeline.refresh_time_settings(&ctx.clock);
+    }
+
     fn now() -> i64 {
         i64::try_from(now_ms()).unwrap_or(i64::MAX - DAY_MS)
     }

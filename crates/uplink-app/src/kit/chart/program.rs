@@ -14,6 +14,7 @@ use super::style::ChartColors;
 use super::ticks::NiceScale;
 use super::TooltipOrder;
 use super::{ChartKind, ChartState};
+use crate::format::time::{time_settings_generation, ClockStyle};
 use crate::motion::{Animate, MotionClock};
 use crate::theme::color::with_alpha;
 
@@ -30,6 +31,8 @@ pub(crate) struct GridKey {
     hi: f32,
     colors: ChartColors,
     axes: bool,
+    /// Axis labels are formatted text, so a zone or clock change must rebuild the grid.
+    time_settings: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,6 +44,15 @@ pub(crate) struct SeriesKey {
     hi: f32,
     colors: ChartColors,
     axes: bool,
+}
+
+/// Most time ticks that fit `width` without their labels touching; `12:30 PM` is wider than `12:30`.
+fn max_time_ticks(width: f32, style: ClockStyle) -> usize {
+    let per_tick = match style {
+        ClockStyle::H24 => 90.0,
+        ClockStyle::H12 => 120.0,
+    };
+    ((width / per_tick) as usize).max(2)
 }
 
 /// Plot rectangle inside the canvas, leaving gutters for axis labels.
@@ -230,7 +242,7 @@ impl<'a, M: 'a> Chart<'a, M> {
         }
 
         let dec = Decimator::new(window, plot.0.width);
-        let max_x = ((plot.0.width / 90.0) as usize).max(2);
+        let max_x = max_time_ticks(plot.0.width, ClockStyle::current());
         for tick in self.state.time_axis().ticks(window, max_x) {
             let x = (plot.0.x + dec.x_px(tick.at)).round() + 0.5;
             frame.stroke(
@@ -612,6 +624,7 @@ impl<M> canvas::Program<M> for Chart<'_, M> {
             hi,
             colors: self.colors,
             axes: self.axes,
+            time_settings: time_settings_generation(),
         };
         let series_key = SeriesKey {
             revision: self.state.revision,
@@ -666,6 +679,27 @@ impl<'a, M: 'a> From<Chart<'a, M>> for Element<'a, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn twelve_hour_labels_get_fewer_ticks() {
+        assert_eq!(max_time_ticks(720.0, ClockStyle::H24), 8);
+        assert_eq!(max_time_ticks(720.0, ClockStyle::H12), 6);
+        assert_eq!(max_time_ticks(50.0, ClockStyle::H12), 2);
+    }
+
+    #[test]
+    fn a_new_time_setting_generation_invalidates_the_grid() {
+        let key = |time_settings| GridKey {
+            window: TimeRange::new(0, 10),
+            lo: 0.0,
+            hi: 1.0,
+            colors: ChartColors::from_palette(&crate::theme::Palette::default()),
+            axes: true,
+            time_settings,
+        };
+        assert_eq!(key(1), key(1));
+        assert_ne!(key(1), key(2));
+    }
 
     #[test]
     fn tooltip_value_desc_puts_missing_last() {

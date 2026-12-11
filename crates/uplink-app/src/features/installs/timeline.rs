@@ -268,6 +268,11 @@ impl TimelineState {
         self.rebuild_list();
     }
 
+    /// Rebuilds the buckets and rows after the zone or clock style changed.
+    pub fn refresh_time_settings(&mut self, clock: &MotionClock, palette: &Palette) {
+        self.rebuild(clock, palette);
+    }
+
     /// Export of every loaded event: the brush never narrows it.
     pub fn export_table(&self) -> ExportTable {
         timeline_export_table(&self.events)
@@ -444,6 +449,30 @@ mod tests {
 
         state.clear_selection();
         assert_eq!(state.list_total(), 2);
+    }
+
+    #[test]
+    fn list_times_follow_the_clock_style_after_a_refresh() {
+        use crate::format::time::ClockStyle;
+        ClockStyle::apply(ClockStyle::H24);
+        let (mut state, clock, palette) = setup();
+        state.set_events(
+            vec![event(InstallEventKind::Installed, NOW - 2 * HOUR_MS)],
+            &clock,
+            &palette,
+        );
+        let time_of = |state: &TimelineState| {
+            state.list().iter().find_map(|item| match item {
+                ListItem::Event(line) => Some(line.time.clone()),
+                _ => None,
+            })
+        };
+        let before = time_of(&state).unwrap();
+        ClockStyle::apply(ClockStyle::H12);
+        state.refresh_time_settings(&clock, &palette);
+        let after = time_of(&state).unwrap();
+        assert_ne!(before, after);
+        assert!(after.ends_with("M"));
     }
 
     #[test]

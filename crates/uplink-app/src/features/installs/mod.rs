@@ -438,6 +438,13 @@ impl State {
                 .any_active([self.timeline.chart() as &dyn Animate])
     }
 
+    /// Formats the loaded times again after the zone or clock style changed.
+    pub fn on_time_settings_changed(&mut self, ctx: &AppCtx) {
+        self.timeline
+            .refresh_time_settings(&ctx.clock, &ctx.palette());
+        self.reliability.refresh_time_settings();
+    }
+
     fn on_connected(&mut self, ctx: &mut AppCtx) -> Task<Message> {
         let _guard = ctx.runtime.enter();
         if let Some(id) = self.subscription.take() {
