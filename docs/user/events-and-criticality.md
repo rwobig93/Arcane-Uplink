@@ -31,18 +31,27 @@ New service on the network starts with the same on or off choice and criticality
 |---|---|
 | Network | New app on the network, New service on the network, High network throughput |
 | Installs | Program installed, Program updated, Program removed, Install failed |
-| Updates | Arcane Uplink update available, Arcane Uplink updated |
+| Arcane Uplink | Arcane Uplink update available, Arcane Uplink updated, Arcane Uplink Service Change |
 | Devices and hardware | Device connected, Device disconnected, Hardware changed (per hardware type: GPU, disk, network adapter, monitor, memory) |
 | System files | System file changed |
 | Reachability | Target unreachable |
 
-Most types are on and set to Notify by default. Device connected, Device disconnected and Hardware changed default to Log (saved, never unread). The new defaults apply to fresh installs; settings you already saved keep their values until you use Reset to default for a type. Target unreachable at Notify can show an event notification next to the notification from your alert rules.
+Arcane Uplink Service Change records what happens to the Arcane Uplink service itself:
+
+- The service started, including when it starts again after an unexpected stop
+- The service is stopping or restarting
+- The service was paused or resumed
+- The privilege mode changed
+- The app reported a connection outage of 10 seconds or more after it reconnected
+- A part of the service became degraded, for example when its queues fill up, and later recovered. The service waits for the problem to last about 30 seconds before it reports it and about a minute of normal readings before it reports recovery. A part that keeps flapping is reported at most once every 30 minutes, and the recovered event says how many times it degraded and for how long
+
+Most types are on and set to Notify by default. Device connected, Device disconnected, Hardware changed and Arcane Uplink Service Change default to Log (saved, never unread). The new defaults apply to fresh installs; settings you already saved keep their values until you use Reset to default for a type. Target unreachable at Notify can show an event notification next to the notification from your alert rules.
 
 ## Read the log
 
 Open **Events** and stay on the **Log** tab.
 
-- Filter by criticality with **Show**, search with "Search events", switch on "Unread only", and choose "Clear filters" to reset
+- Filter by criticality with **Show**, search with "Search events", switch on "Unread only" (the app remembers it), and choose "Clear filters" to reset
 - Select an event to open its details
 - Right click an event to mark it read or unread. Log events are never unread
 - **Mark all as read** marks everything up to the newest event you have seen. Events that arrive later stay unread
@@ -53,7 +62,7 @@ Read and unread state is kept per user. Another account on the same machine has 
 
 ## See events over time
 
-Open the **Timeline** tab for a chart of the events in a time range, one colour per kind of event: Network, Installs, Updates, System files, Devices and hardware, and Reachability. The range picker offers 5m, 1h, 24h, 7d (the default) and 30d.
+Open the **Timeline** tab for a chart of the events in a time range, one colour per kind of event: Network, Installs, Arcane Uplink, System files, Devices and hardware, and Reachability. The range picker offers 5m, 1h, 24h, 7d (the default) and 30d.
 
 - Drag across the chart to select part of the range. The list below narrows to that selection. **Clear selection** removes it
 - Select a legend entry to hide or show one kind of event in the chart and the list
@@ -87,7 +96,7 @@ Open the **Event types** tab to change each type. See [Event types settings](#ev
 
 For each type you can switch it on or off and choose Log, Event, Notify or Alert. "Default: ..." shows the shipped value and **Reset to default** restores it. **Reset all to defaults** restores every type.
 
-Each group is a section you can collapse or expand with its + or - button. **Expand all** and **Collapse all** next to the search do every section at once, and the choice is remembered. While you search, the sections with matches stay open.
+Each group is a section you can collapse or expand with its + or - button, and each setting inside a group expands on its own. **Expand all** and **Collapse all** next to the search do every section at once, and the choice is remembered. While you search, the sections with matches stay open.
 
 Extra options:
 

@@ -47,7 +47,7 @@ The Network map widget shows the same world map as the Map tab on the **Network*
 
 ## Manage your widgets
 
-The "Your widgets" list shows each widget as Open or Closed and the mode it runs as. For each widget you can:
+The "Your widgets" list shows each widget as Open or Closed and the mode it runs as. Each row starts collapsed, showing only its header. **Open** or **Close** and **Remove** are on the header, so you can use them without expanding the row. Expand a row for the rest. For each widget you can:
 
 - Open or close it, or remove it
 - Change its window behavior

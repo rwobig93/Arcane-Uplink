@@ -8,6 +8,8 @@ The sidebar on the left switches between pages. Pages that need the Arcane Uplin
 
 A summary of the machine: tiles for CPU, Memory, Disk activity, Disk space, Network and Reachability, plus the Recent alerts and Recent software changes lists. Selecting a tile opens the page behind it. "View all alerts" and "View all software" open the full lists. Choose which disk the tiles measure in [Settings](settings.md#display).
 
+The **Zen** switch at the right of the title row shows each tile on one line, without gauges or sparklines, and lists only the newest alert and the newest software change. The app remembers your choice.
+
 ![The Overview page](images/overview.png)
 
 ## Resources
@@ -17,7 +19,7 @@ Tabs:
 | Tab | What it shows |
 |---|---|
 | Overview | Live CPU, memory, disk, GPU and network readings |
-| History | Charts of past readings, for the metrics the service has recorded |
+| History | Charts of past readings, for the metrics the service has recorded. Charts and sections with no data in the selected range are hidden. In the CPU cores chart the lines connect, and the tooltip lists the busiest cores first |
 | Processes | Running processes with a name filter, "Show as tree" or "Show as list", and sorting by CPU, Memory, Disk activity or GPU |
 | Temperatures | Temperatures grouped into CPU / motherboard, GPU, Drives and Battery panels; Drives and Battery appear only when your PC reports them |
 | Waiting | Linux only: how much time work spends waiting for CPU, memory or disk, shown when the service reports it |
@@ -25,6 +27,8 @@ Tabs:
 ![Resources, Overview tab](images/resources-live.png)
 
 On Windows, CPU temperature comes from the thermal zones your PC firmware reports. This is a coarse board reading rather than the processor die temperature, and it needs no driver. Many desktops report no zone or a fixed value, and the Temperatures tab then shows that no temperature is available. GPU temperature comes from the graphics driver for any vendor that reports it (the same reading Task Manager shows); a GPU whose driver reports none shows as unknown. Drive temperatures come from the storage driver that ships with Windows and are shown for SSD and NVMe drives only; hard disks are never polled so they can still spin down, and virtual disks or some USB enclosures that do not report a temperature are left out. Each drive is read about every 30 seconds.
+
+When the CPU panel has no temperature on Windows, the tab gives the specific reason and, where Arcane Uplink can fix it, a button. See [CPU temperature driver (Windows)](privacy-and-permissions.md#cpu-temperature-driver-windows).
 
 ## Software
 
@@ -106,7 +110,7 @@ Tabs:
 |---|---|
 | Status | The current state of every target |
 | Targets | Add, edit, delete and check targets |
-| Path & hops | The route to a target, hop by hop, with a path graph |
+| Path & hops | The route to a target, hop by hop, with a path graph. **Route history** lists recorded route changes; its entries start collapsed |
 | History | Latency, loss and per-hop history |
 | Incidents | Times a target was down, slow or lossy, with an incident report you can save |
 

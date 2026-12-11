@@ -91,7 +91,16 @@ On Ubuntu 22.04 the polkit version ignores the rule that lets the service start 
 
 ## CPU temperature is missing or constant on Windows
 
-Arcane Uplink reads CPU temperature from the thermal zones your PC firmware reports. Many desktop boards report no zone or a fixed value, so the Resources > Temperatures tab shows no temperature. Nothing needs installing, and the firmware or board vendor decides whether a zone is exposed ([Screens](screens.md#resources)).
+Arcane Uplink reads CPU temperature from the thermal zones your PC firmware reports. Many desktop boards report no zone or a fixed value, so the Resources > Temperatures tab shows no temperature. The firmware or board vendor decides whether a zone is exposed ([Screens](screens.md#resources)).
+
+The CPU panel states the specific reason and offers a fix where there is one:
+
+- PawnIO is not installed: select **Enable CPU temperature**
+- PawnIO is installed but its driver is not running: select **Start PawnIO**. If it still does not run, select **Repair PawnIO**
+- **How to enable** shows the manual commands (`winget install namazso.PawnIO`, `sc.exe start PawnIO`) and the pawnio.eu address
+- For any other reason, such as test-signing mode or a CPU with no supported sensor, the panel only explains what to change
+
+Each action asks for administrator approval. See [CPU temperature driver (Windows)](privacy-and-permissions.md#cpu-temperature-driver-windows).
 
 On a virtual machine (QEMU, KVM, VMware, VirtualBox, Hyper-V, Xen, Parallels or a cloud instance) no CPU temperature exists, because the host does not pass its sensors through. The tab then says the PC is a virtual machine, names the hypervisor and offers no "Check again" button. Drive and battery temperatures can still appear if the virtual hardware reports them.
 

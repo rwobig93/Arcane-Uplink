@@ -59,7 +59,17 @@ The service runs with elevated rights so it can see network activity per app, wa
 Windows has no built-in way for programs to read the CPU's own temperature sensor. Arcane Uplink can read it through PawnIO, a free, signed driver by a third party (namazso, [pawnio.eu](https://pawnio.eu)). PawnIO is never installed unless you ask for it:
 
 - **During install.** Tick **Show CPU temperature (installs the PawnIO driver)** on the "Optional components" page. It is off by default. A passive or silent install adds PawnIO only when started with `/CPUTEMP=1`. Updates never add it
-- **Later, in the app.** When the CPU panel on **Resources > Temperatures** is empty on a PC that is not a virtual machine, select **Enable CPU temperature** and approve the Windows prompt. The panel usually shows "CPU package" within a few seconds; the app does not restart. If you decline the prompt, nothing is installed and the panel says so
+- **Later, in the app.** When the CPU panel on **Resources > Temperatures** is empty on a PC that is not a virtual machine, the panel says why and offers the fix that matches. Each fix asks for administrator approval through a Windows prompt, and the app does not restart. If you decline the prompt, nothing changes and the panel says so
+
+What the panel can offer:
+
+| Reason shown | Action |
+|---|---|
+| PawnIO is not installed | **Enable CPU temperature** installs PawnIO with the installer bundled with Arcane Uplink. The panel usually shows "CPU package" within a few seconds. If Windows needs a restart, the panel says so. When the bundled installer is missing, **How to enable** shows the manual steps instead |
+| PawnIO is installed, but its driver is not running | **Start PawnIO** starts the driver. If it still does not run after that, **Repair PawnIO** appears and reruns the bundled installer |
+| The Arcane Uplink service is not connected, a sensor module is missing or does not match, the CPU has no supported sensor, Windows is in test-signing or kernel-debugging mode, or PawnIO failed while reading | The panel only explains. Reinstall Arcane Uplink, start the service, turn off test signing and restart Windows, or restart Windows, as the reason says |
+
+**How to enable** opens a dialog with commands you can copy: `winget install namazso.PawnIO`, `sc.exe start PawnIO` (run in a PowerShell window opened as administrator) and the [pawnio.eu](https://pawnio.eu) address.
 
 What it does and does not do:
 

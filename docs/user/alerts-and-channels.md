@@ -16,26 +16,24 @@ A rule needs at least one channel, so add a channel first.
 
 ## Active and History tabs
 
-The **Active** tab (with the number of active alerts) lists alerts that are firing now. The **History** tab holds alerts that have cleared in the last 90 days. Both show the same columns and share one filter.
+The **Active** tab (with the number of active alerts) lists alerts that are firing now and that nobody has acknowledged, snoozed ones included. The **History** tab holds alerts that have been acknowledged or have cleared in the last 90 days. Both show the same columns and share one filter.
 
 Each alert shows its Severity (Info, Warning or Critical), a summary, its Status, when it Started, who acknowledged it and when it is snoozed until. Status is one of:
 
 - **Active**: firing and not yet acknowledged or snoozed
-- **Acknowledged**: firing and someone has acknowledged it, even if it is also snoozed
+- **Acknowledged**: firing and someone has acknowledged it, even if it is also snoozed. It moves from Active to History
 - **Snoozed**: firing, not acknowledged and silenced for now
 - **Cleared**: the alert is over, whatever else was set on it
 
-The Active tab lets you act on alerts that are firing now. The History tab is read-only: you can look at cleared alerts and open their details, but not acknowledge or snooze them.
+The Active tab lets you act on alerts that are firing now. The History tab is read-only: you can look at acknowledged and cleared alerts and open their details, but not acknowledge or snooze them.
 
 ### Filter alerts
 
 Type in the **Filter alerts** box above either list to narrow it. It matches the summary, rule, severity, status, who acknowledged the alert and the values in its details. Choose **Clear filter** to show everything again.
 
-The Active tab also has an **Unacknowledged only** switch. It hides alerts that someone has already acknowledged. It is on by default and the app remembers your choice. If the list looks empty, check this switch first.
-
 ### Pages
 
-Both lists show 25 alerts per page. The footer reads "Showing x-y of N" and has page controls. Changing the filter or the **Unacknowledged only** switch returns you to page 1.
+Both lists show 25 alerts per page. The footer reads "Showing x-y of N" and has page controls. Changing the filter returns you to page 1.
 
 ### Acknowledge and snooze
 
@@ -43,11 +41,11 @@ Active alerts have a checkbox on each row and a select-all checkbox in the heade
 
 - The header checkbox selects the alerts on the current page
 - When more alerts match than fit on the page, a banner says "All 25 alerts on this page are selected." Choose **Select all N matching alerts** in the banner to select every match, on every page. Choose **Clear selection** to undo it
-- Changing the filter or the **Unacknowledged only** switch clears the selection
+- Changing the filter clears the selection
 
 Actions apply to the selection:
 
-- **Acknowledge (n)** marks the selected alerts as seen. It keeps them but records you as the person who looked. If you selected all matching alerts and there are more than 100, it asks "Acknowledge all N matching alerts?" Choose **Confirm** to go ahead or **Cancel** to stop
+- **Acknowledge (n)** marks the selected alerts as seen. It records you as the person who looked and moves them to History. If you selected all matching alerts and there are more than 100, it asks "Acknowledge all N matching alerts?" Choose **Confirm** to go ahead or **Cancel** to stop
 - **Snooze (n)** opens a dialog where you pick how long to silence the selected alerts: 15 minutes, 1 hour, 4 hours, 24 hours or **Custom**. Custom takes any whole number of minutes, hours or days, up to 14 days
 - **Cancel snooze (n)** replaces Snooze when every selected alert is snoozed, and ends the snooze early
 

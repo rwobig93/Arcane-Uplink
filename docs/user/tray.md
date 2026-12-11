@@ -15,7 +15,7 @@ Right-click the tray icon. The menu has:
 - Make widgets interactive, which appears only while a widget has click-through on
 - Quit
 
-Left-click the icon to bring the main window to the front and open the page you chose in **Settings > OS** under "When I click the tray icon or a notification, open". The same choice decides which page opens when you click a desktop notification. The options are Events, Overview, Alerts and "Last page I viewed".
+Left-click the icon to bring the main window to the front and open the page you chose in **Settings > OS** under "When I click the tray icon or a notification, open". The same choice decides which page opens when you click a desktop notification. The options are Events, Overview, Alerts and "Last page I viewed". Events opens on the Log tab and Alerts opens on the Active tab, even if you were on another tab before. "Last page I viewed" returns to whatever was open.
 
 Quit closes the app and its widgets. It does not stop the Arcane Uplink service, which keeps collecting data.
 
