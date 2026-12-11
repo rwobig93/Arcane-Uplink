@@ -327,13 +327,18 @@ impl State {
             let missing_sensors = !force && !groups.iter().any(|g| g.section.key == sensors_key);
             let mut sections = groups
                 .iter()
+                .filter(|group| !self.group_is_empty(group, force))
                 .map(|group| {
                     let mut content = column![].spacing(12);
                     if force || self.layout.is_open(&group.section) {
                         if !group.section.series.is_empty() {
                             content = content.push(self.grid(&group.section, ctx));
                         }
-                        if let Some(nested) = &group.nested {
+                        if let Some(nested) = group
+                            .nested
+                            .as_ref()
+                            .filter(|n| !self.section_is_empty(n, force))
+                        {
                             content = content.push(self.section(nested, force, ctx));
                         }
                     }
@@ -462,6 +467,36 @@ impl State {
         Task::batch(tasks)
     }
 
+    /// Whether a chart has loaded for the current range and holds no points.
+    fn chart_is_empty(&self, index: usize) -> bool {
+        self.charts
+            .get(index)
+            .is_some_and(|c| is_empty_chart(&c.status(), c.has_points()))
+    }
+
+    /// Whether an opened section has charts and every one of them loaded empty.
+    fn section_is_empty(&self, section: &Section, force: bool) -> bool {
+        (force || self.layout.is_open(section))
+            && all_empty(section.series.iter().map(|&i| self.chart_is_empty(i)))
+    }
+
+    /// Whether a group's charts, nested ones included, have all loaded empty.
+    fn group_is_empty(&self, group: &GroupSections, force: bool) -> bool {
+        let top = &group.section;
+        let top_open = force || self.layout.is_open(top);
+        let nested_open = group
+            .nested
+            .as_ref()
+            .is_some_and(|n| force || self.layout.is_open(n));
+        let charts = top
+            .series
+            .iter()
+            .chain(group.nested.iter().flat_map(|n| &n.series));
+        top_open
+            && (group.nested.is_none() || nested_open)
+            && all_empty(charts.map(|&i| self.chart_is_empty(i)))
+    }
+
     fn disclosure<'a>(
         &self,
         section: &Section,
@@ -494,7 +529,13 @@ impl State {
     }
 
     fn grid<'a>(&'a self, section: &Section, ctx: &ViewCtx) -> Element<'a, Message> {
-        let rows = section.series.chunks(CHARTS_PER_ROW).map(|indices| {
+        let shown: Vec<usize> = section
+            .series
+            .iter()
+            .copied()
+            .filter(|&i| !self.chart_is_empty(i))
+            .collect();
+        let rows = shown.chunks(CHARTS_PER_ROW).map(|indices| {
             let mut line = row![].spacing(12);
             for &index in indices {
                 line = line.push(self.panel(index, ctx));
@@ -562,6 +603,23 @@ impl State {
     }
 }
 
+/// A chart is hidden once its replies are in and none carries a point; until then it stays.
+fn is_empty_chart(status: &Status, has_points: bool) -> bool {
+    matches!(status, Status::Ready) && !has_points
+}
+
+/// True for a non-empty run of flags that are all set.
+fn all_empty(flags: impl Iterator<Item = bool>) -> bool {
+    let mut any = false;
+    for flag in flags {
+        if !flag {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 async fn fetch_series(client: ResourcesClient) -> Result<Vec<SeriesDescriptor>, Failure> {
     match client.call(Command::Read(ReadCommand::ListSeries)).await? {
         Response::Series(series) => Ok(series),
@@ -586,6 +644,22 @@ mod tests {
         let applied = tags.iter().filter(|g| debounce.is_current(**g)).count();
         assert_eq!(applied, 1);
         assert!(debounce.is_current(*tags.last().unwrap()));
+    }
+
+    #[test]
+    fn loading_charts_stay_and_ready_empty_ones_hide() {
+        assert!(!is_empty_chart(&Status::Loading, false));
+        assert!(!is_empty_chart(&Status::Failed, false));
+        assert!(!is_empty_chart(&Status::Ready, true));
+        assert!(is_empty_chart(&Status::Ready, false));
+    }
+
+    #[test]
+    fn a_section_hides_only_when_every_chart_is_empty() {
+        assert!(!all_empty(std::iter::empty()));
+        assert!(!all_empty([true, false].into_iter()));
+        assert!(!all_empty([false, false].into_iter()));
+        assert!(all_empty([true, true].into_iter()));
     }
 
     #[test]
