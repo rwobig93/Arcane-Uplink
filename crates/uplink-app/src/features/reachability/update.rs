@@ -101,6 +101,10 @@ impl State {
                 self.path_history.go_to_page(page);
                 Task::none()
             }
+            Message::TogglePathChange(ts_unix_ms) => {
+                self.path_history.toggle(ts_unix_ms);
+                Task::none()
+            }
             Message::HopTable(message) => {
                 self.hop_table
                     .update(message, &self.hop_rows, &self.hop_columns);

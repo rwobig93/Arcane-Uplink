@@ -1,6 +1,7 @@
 //! Route change history of one target: the recorded `PathChanged` events, newest first, and
 //! the hop-by-hop pairing of the previous and new path the dialog lists.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 use uplink_proto::reachability::{HopLabel, ReachabilityEventRecord};
@@ -96,6 +97,8 @@ pub struct PathHistory {
     target_id: Option<String>,
     changes: Loadable<Vec<PathChange>>,
     pager: PagerState,
+    /// Timestamps of the expanded entries; every entry starts collapsed.
+    expanded: HashSet<i64>,
 }
 
 impl Default for PathHistory {
@@ -105,6 +108,7 @@ impl Default for PathHistory {
             target_id: None,
             changes: Loadable::Idle,
             pager: PagerState::new(PAGE_SIZE),
+            expanded: HashSet::new(),
         }
     }
 }
@@ -129,6 +133,17 @@ impl PathHistory {
         self.changes = Loadable::Loading;
         self.pager.reset();
         self.pager.set_total(0);
+        self.expanded.clear();
+    }
+
+    pub fn is_expanded(&self, ts_unix_ms: i64) -> bool {
+        self.expanded.contains(&ts_unix_ms)
+    }
+
+    pub fn toggle(&mut self, ts_unix_ms: i64) {
+        if !self.expanded.remove(&ts_unix_ms) {
+            self.expanded.insert(ts_unix_ms);
+        }
     }
 
     pub fn close(&mut self) {
@@ -149,6 +164,7 @@ impl PathHistory {
         let total = self.changes.ready().map_or(0, Vec::len);
         self.pager.reset();
         self.pager.set_total(total);
+        self.expanded.clear();
     }
 
     pub fn go_to_page(&mut self, page: usize) {
@@ -304,6 +320,46 @@ mod tests {
         assert!(history.changes().is_loading());
         history.set_result("t1", Ok(vec![changed("t1", 1, &[1], &[2])]));
         assert_eq!(history.page().len(), 1);
+    }
+
+    #[test]
+    fn entries_start_collapsed_and_toggle() {
+        let mut history = PathHistory::default();
+        history.open("t1".into());
+        assert!(!history.is_expanded(5));
+        history.toggle(5);
+        assert!(history.is_expanded(5));
+        history.toggle(5);
+        assert!(!history.is_expanded(5));
+    }
+
+    #[test]
+    fn expansion_resets_on_open_close_and_new_result() {
+        let mut history = PathHistory::default();
+        history.open("t1".into());
+        history.toggle(5);
+        history.set_result("t1", Ok(vec![changed("t1", 5, &[1], &[2])]));
+        assert!(!history.is_expanded(5));
+        history.toggle(5);
+        history.open("t1".into());
+        assert!(!history.is_expanded(5));
+        history.toggle(5);
+        history.close();
+        assert!(!history.is_expanded(5));
+    }
+
+    #[test]
+    fn expansion_survives_paging() {
+        let mut history = PathHistory::default();
+        history.open("t1".into());
+        let records: Vec<_> = (0..PAGE_SIZE as i64 + 3)
+            .map(|i| changed("t1", i, &[1], &[2]))
+            .collect();
+        history.set_result("t1", Ok(records));
+        history.toggle(1);
+        history.go_to_page(1);
+        history.go_to_page(0);
+        assert!(history.is_expanded(1));
     }
 
     #[test]

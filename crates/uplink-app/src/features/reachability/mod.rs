@@ -214,6 +214,8 @@ pub enum Message {
     ClosePathHistory,
     PathHistoryLoaded(String, Result<Vec<ReachabilityEventRecord>, Failure>),
     PathHistoryPage(usize),
+    /// Expands or collapses the route change stamped `ts_unix_ms`.
+    TogglePathChange(i64),
     HopTable(TableMessage),
 
     HistoryRange(TimeRangePreset),

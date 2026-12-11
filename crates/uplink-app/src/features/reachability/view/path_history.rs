@@ -9,12 +9,12 @@ use super::super::model::incident_events::PathChange;
 use super::super::model::path_history::{HopEntry, HopPair};
 use super::super::{Loadable, Message, State};
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::collapsible::Collapsible;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::muted_text;
 use crate::kit::last_updated::format_absolute;
 use crate::kit::modal::{self, Modal, ModalSize};
 use crate::kit::pager;
-use crate::kit::panel::Section;
 use crate::kit::tooltip::Tooltip;
 use crate::theme::Palette;
 
@@ -43,7 +43,13 @@ pub fn dialog<'a>(
         }
         Loadable::Ready(_) => modal::body(
             p,
-            column(history.page().iter().map(|change| entry(change, p))).spacing(12),
+            column(
+                history
+                    .page()
+                    .iter()
+                    .map(|change| entry(change, history.is_expanded(change.ts_unix_ms), p)),
+            )
+            .spacing(12),
         ),
     };
     let footer = pager::view(history.pager(), p)
@@ -62,7 +68,7 @@ pub fn dialog<'a>(
         .view(p)
 }
 
-fn entry<'a>(change: &PathChange, p: Palette) -> Element<'a, Message> {
+fn entry<'a>(change: &PathChange, open: bool, p: Palette) -> Element<'a, Message> {
     let summary = change.summary();
     let mut note = format!(
         "{} hops to {} hops",
@@ -87,9 +93,18 @@ fn entry<'a>(change: &PathChange, p: Palette) -> Element<'a, Message> {
     ]
     .spacing(12);
     let hops = column(change.pairs().into_iter().map(|pair| hop_row(pair, p))).spacing(8);
-    Section::new(at, column![heading, hops].spacing(8).padding(12))
-        .header(muted_text(p, note))
-        .view(p)
+    let header = row![text(at).size(14).color(p.text), muted_text(p, note)]
+        .spacing(12)
+        .align_y(Alignment::Center);
+    let ts = change.ts_unix_ms;
+    // The open state is transient and per dialog, so the emitted toggle only carries the click.
+    Collapsible::new(
+        ts.to_string(),
+        open,
+        header,
+        column![heading, hops].spacing(8).padding(8),
+    )
+    .view(p, move |_| Message::TogglePathChange(ts))
 }
 
 fn hop_row<'a>(pair: HopPair, p: Palette) -> Element<'a, Message> {
