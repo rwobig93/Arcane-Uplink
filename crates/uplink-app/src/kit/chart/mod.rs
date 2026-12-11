@@ -85,6 +85,16 @@ impl fmt::Debug for ValueFormat {
     }
 }
 
+/// Row order of the hover tooltip.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TooltipOrder {
+    /// Series order.
+    #[default]
+    Series,
+    /// Highest hovered value first, series without a value last.
+    ValueDesc,
+}
+
 /// Owned, eased state of one chart.
 #[derive(Debug)]
 pub struct ChartState {
@@ -102,6 +112,7 @@ pub struct ChartState {
     revision: u64,
     time_axis: Option<TimeAxis>,
     value_format: ValueFormat,
+    tooltip_order: TooltipOrder,
     grid_cache: KeyedCache<GridKey>,
     series_cache: KeyedCache<SeriesKey>,
 }
@@ -124,6 +135,7 @@ impl ChartState {
             revision: 0,
             time_axis: None,
             value_format: ValueFormat::default(),
+            tooltip_order: TooltipOrder::default(),
             grid_cache: KeyedCache::default(),
             series_cache: KeyedCache::default(),
         }
@@ -151,6 +163,11 @@ impl ChartState {
 
     pub fn with_value_format(mut self, format: ValueFormat) -> Self {
         self.value_format = format;
+        self
+    }
+
+    pub fn with_tooltip_order(mut self, order: TooltipOrder) -> Self {
+        self.tooltip_order = order;
         self
     }
 

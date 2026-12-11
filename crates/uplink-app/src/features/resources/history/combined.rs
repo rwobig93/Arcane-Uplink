@@ -11,7 +11,9 @@ use crate::config::NetworkRateUnit;
 use crate::features::resources::live::client::Failure;
 use crate::features::resources::live::labels::{metric_label, series_label};
 use crate::format::units::{format_resource_history_value, metric_panel_title, scale_metric_unit};
-use crate::kit::chart::{ChartData, ChartKind, ChartState, Series, ValueFormat, YAxis};
+use crate::kit::chart::{
+    ChartData, ChartKind, ChartState, Series, TooltipOrder, ValueFormat, YAxis,
+};
 use crate::motion::{Animate, MotionClock};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +105,11 @@ impl ChartGroup {
                 requested: None,
             })
             .collect();
+        let tooltip_order = if spec.combined {
+            TooltipOrder::ValueDesc
+        } else {
+            TooltipOrder::Series
+        };
         let mut group = Self {
             id: spec.id(),
             display_unit: unit.clone(),
@@ -112,6 +119,7 @@ impl ChartGroup {
             members,
             chart: ChartState::new(ChartKind::Line)
                 .with_y_axis(y_axis)
+                .with_tooltip_order(tooltip_order)
                 .with_value_format(ValueFormat::new(|v| {
                     format_resource_history_value(f64::from(v))
                 })),
@@ -555,14 +563,23 @@ mod tests {
         ]);
         let a = fill_interior_gaps(&xs, &values[0]);
         let b = fill_interior_gaps(&xs, &values[1]);
-        assert_eq!(a, [Some(0.0), Some(10.0), Some(20.0), Some(30.0), Some(40.0)]);
+        assert_eq!(
+            a,
+            [Some(0.0), Some(10.0), Some(20.0), Some(30.0), Some(40.0)]
+        );
         assert_eq!(b, [None, Some(5.0), Some(15.0), Some(25.0), None]);
     }
 
     #[test]
     fn wide_outage_stays_a_gap() {
         let (xs, values) = union_axis(&[
-            vec![(0, 1.0), (1000, 2.0), (2000, 3.0), (10_000, 4.0), (11_000, 5.0)],
+            vec![
+                (0, 1.0),
+                (1000, 2.0),
+                (2000, 3.0),
+                (10_000, 4.0),
+                (11_000, 5.0),
+            ],
             vec![(5000, 9.0)],
         ]);
         let a = fill_interior_gaps(&xs, &values[0]);

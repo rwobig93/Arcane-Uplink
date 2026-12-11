@@ -12,6 +12,7 @@ use super::decimate::{Decimator, Sample};
 use super::hover::{in_window, nearest_index, tooltip_origin};
 use super::style::ChartColors;
 use super::ticks::NiceScale;
+use super::TooltipOrder;
 use super::{ChartKind, ChartState};
 use crate::motion::{Animate, MotionClock};
 use crate::theme::color::with_alpha;
@@ -389,6 +390,7 @@ impl<'a, M: 'a> Chart<'a, M> {
             self.colors.tooltip_text,
         )];
         let mut stack = 0.0_f32;
+        let mut rows: Vec<(Option<f32>, String, Color)> = Vec::new();
         for series in self.visible_indices() {
             let shown = self.state.eased[series].current_at(index, &self.clock);
             let target = data.series[series].values[index];
@@ -405,8 +407,14 @@ impl<'a, M: 'a> Chart<'a, M> {
             }
             let value =
                 target.map_or_else(|| "-".to_owned(), |v| self.state.value_format.format(v));
-            lines.push((format!("{}  {value}", data.series[series].label), color));
+            rows.push((
+                target,
+                format!("{}  {value}", data.series[series].label),
+                color,
+            ));
         }
+        sort_tooltip_rows(&mut rows, self.state.tooltip_order);
+        lines.extend(rows.into_iter().map(|(_, text, color)| (text, color)));
 
         let line_height = LABEL_SIZE + 5.0;
         let widest = lines
@@ -457,6 +465,18 @@ impl<'a, M: 'a> Chart<'a, M> {
         let start = anchor - ((anchor - window.start_unix_ms) as f64 * ratio).round() as i64;
         let range = TimeRange::new(start, start + next.round() as i64);
         (range != window && range.is_valid()).then_some(range)
+    }
+}
+
+/// Orders tooltip rows by hovered value; the sort is stable so ties keep series order.
+fn sort_tooltip_rows<T>(rows: &mut [(Option<f32>, T, Color)], order: TooltipOrder) {
+    if order == TooltipOrder::ValueDesc {
+        rows.sort_by(|a, b| match (a.0, b.0) {
+            (Some(x), Some(y)) => y.total_cmp(&x),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
     }
 }
 
@@ -646,6 +666,28 @@ impl<'a, M: 'a> From<Chart<'a, M>> for Element<'a, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tooltip_value_desc_puts_missing_last() {
+        let c = Color::BLACK;
+        let mut rows = vec![
+            (Some(1.0), "a", c),
+            (None, "b", c),
+            (Some(9.0), "c", c),
+            (Some(1.0), "d", c),
+        ];
+        sort_tooltip_rows(&mut rows, TooltipOrder::ValueDesc);
+        let names: Vec<_> = rows.iter().map(|r| r.1).collect();
+        assert_eq!(names, ["c", "a", "d", "b"]);
+    }
+
+    #[test]
+    fn tooltip_series_order_is_untouched() {
+        let c = Color::BLACK;
+        let mut rows = vec![(Some(1.0), "a", c), (Some(9.0), "b", c)];
+        sort_tooltip_rows(&mut rows, TooltipOrder::Series);
+        assert_eq!(rows[0].1, "a");
+    }
 
     #[test]
     fn clip_interpolates_edge_neighbours() {
