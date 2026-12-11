@@ -6,7 +6,7 @@ use iced::{Alignment, Element, Length};
 
 use super::history::{MapHistory, Phase, SnapshotWindow};
 use super::{Message, Scrub};
-use crate::format::time::{format_absolute_at, LocalOffset};
+use crate::format::time::{format_absolute_local, LocalOffset};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
 use crate::kit::spinner::{Spinner, SpinnerSize};
@@ -125,7 +125,7 @@ pub fn empty<'a>(history: &'a MapHistory, p: Palette) -> Option<Element<'a, Mess
     if let Some(oldest) = before_history {
         state = state.description(format!(
             "History starts at {}",
-            format_absolute_at(oldest, LocalOffset::current())
+            format_absolute_local(oldest)
         ));
     }
     Some(

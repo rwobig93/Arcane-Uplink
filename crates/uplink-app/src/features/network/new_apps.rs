@@ -6,7 +6,7 @@ use uplink_proto::events::{field, EventRecord, SourceRef};
 use uplink_proto::network::ActivityEvent;
 use uplink_proto::query::{TimeRange, MAX_EVENTS_LIMIT};
 
-use crate::format::time::{format_time_of_day_at, LocalOffset};
+use crate::format::time::{format_time_of_day_local, LocalOffset};
 use crate::kit::chart::{ChartData, ChartKind, ChartState, Series, Tone as ChartTone};
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::timeline::{bucket_items, bucket_size_for, BucketSize};
@@ -305,9 +305,9 @@ impl NewAppFeed {
     }
 }
 
-/// `HH:MM:SS UTC+hh:mm` in the machine's local offset.
+/// `HH:MM:SS CST` in the displayed zone.
 pub fn format_time_of_day(ts_unix_ms: i64) -> String {
-    format_time_of_day_at(ts_unix_ms, LocalOffset::offset_at(ts_unix_ms))
+    format_time_of_day_local(ts_unix_ms)
 }
 
 #[cfg(test)]

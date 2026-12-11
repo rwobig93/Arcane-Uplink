@@ -217,8 +217,53 @@ pub fn offset_label(offset: UtcOffset) -> String {
     format!("UTC{sign}{:02}:{:02}", hours.abs(), minutes.abs())
 }
 
+/// The abbreviation `zone` uses at `unix_ms` (`CST`, `CDT`), or the offset label when the zone
+/// has none or only a numeric one such as `-03`.
+fn zone_label_in(zone: &jiff::tz::TimeZone, unix_ms: i64) -> String {
+    let Ok(ts) = jiff::Timestamp::from_millisecond(unix_ms) else {
+        return offset_label(UtcOffset::UTC);
+    };
+    let info = zone.to_offset_info(ts);
+    let abbreviation = info.abbreviation();
+    if abbreviation.is_empty() || abbreviation.starts_with(['+', '-']) {
+        let offset =
+            UtcOffset::from_whole_seconds(info.offset().seconds()).unwrap_or(UtcOffset::UTC);
+        return offset_label(offset);
+    }
+    abbreviation.to_owned()
+}
+
+/// The time zone abbreviation shown after local timestamps, as of `unix_ms`.
+pub fn zone_label_at(unix_ms: i64) -> String {
+    zone_label_in(&LocalOffset::zone(), unix_ms)
+}
+
+/// `YYYY-MM-DD HH:MM:SS CST` in the displayed zone, with the offset and abbreviation as of `ms`.
+pub fn format_absolute_local(ms: u64) -> String {
+    let unix_ms = i64::try_from(ms).unwrap_or(i64::MAX);
+    format_absolute_with(ms, LocalOffset::offset_at(unix_ms), || {
+        zone_label_at(unix_ms)
+    })
+}
+
+/// `HH:MM:SS CST` in the displayed zone, with the offset and abbreviation as of `ts_unix_ms`.
+pub fn format_time_of_day_local(ts_unix_ms: i64) -> String {
+    format_time_of_day_with(ts_unix_ms, LocalOffset::offset_at(ts_unix_ms), || {
+        zone_label_at(ts_unix_ms)
+    })
+}
+
 /// `YYYY-MM-DD HH:MM:SS UTC+hh:mm` in `offset`.
 pub fn format_absolute_at(ms: u64, offset: UtcOffset) -> String {
+    format_absolute_with(ms, offset, || offset_label(offset))
+}
+
+/// `HH:MM:SS UTC+hh:mm` in `offset`.
+pub fn format_time_of_day_at(ts_unix_ms: i64, offset: UtcOffset) -> String {
+    format_time_of_day_with(ts_unix_ms, offset, || offset_label(offset))
+}
+
+fn format_absolute_with(ms: u64, offset: UtcOffset, suffix: impl FnOnce() -> String) -> String {
     let secs = i64::try_from(ms / 1000).unwrap_or(i64::MAX);
     match OffsetDateTime::from_unix_timestamp(secs) {
         Ok(t) => {
@@ -231,15 +276,18 @@ pub fn format_absolute_at(ms: u64, offset: UtcOffset) -> String {
                 t.hour(),
                 t.minute(),
                 t.second(),
-                offset_label(offset)
+                suffix()
             )
         }
         Err(_) => UNKNOWN_LABEL.to_owned(),
     }
 }
 
-/// `HH:MM:SS UTC+hh:mm` in `offset`.
-pub fn format_time_of_day_at(ts_unix_ms: i64, offset: UtcOffset) -> String {
+fn format_time_of_day_with(
+    ts_unix_ms: i64,
+    offset: UtcOffset,
+    suffix: impl FnOnce() -> String,
+) -> String {
     match OffsetDateTime::from_unix_timestamp(ts_unix_ms.div_euclid(1000)) {
         Ok(t) => {
             let t = t.to_offset(offset);
@@ -248,7 +296,7 @@ pub fn format_time_of_day_at(ts_unix_ms: i64, offset: UtcOffset) -> String {
                 t.hour(),
                 t.minute(),
                 t.second(),
-                offset_label(offset)
+                suffix()
             )
         }
         Err(_) => crate::format::UNKNOWN.to_owned(),
@@ -339,6 +387,57 @@ mod tests {
         assert_eq!(format_time_of_day_at(-1000, UtcOffset::UTC), "23:59:59 UTC");
     }
 
+    fn at_ms(s: &str) -> i64 {
+        s.parse::<jiff::Timestamp>().unwrap().as_millisecond()
+    }
+
+    #[test]
+    fn zone_label_is_the_abbreviation_at_that_instant() {
+        let Ok(chicago) = jiff::tz::TimeZone::get("America/Chicago") else {
+            return;
+        };
+        let Ok(new_york) = jiff::tz::TimeZone::get("America/New_York") else {
+            return;
+        };
+        let winter = at_ms("2026-12-11T15:00:00Z");
+        assert_eq!(zone_label_in(&chicago, winter), "CST");
+        assert_eq!(zone_label_in(&chicago, at_ms("2026-07-11T15:00:00Z")), "CDT");
+        assert_eq!(zone_label_in(&new_york, winter), "EST");
+    }
+
+    #[test]
+    fn numeric_abbreviations_fall_back_to_the_offset() {
+        let Ok(sao_paulo) = jiff::tz::TimeZone::get("America/Sao_Paulo") else {
+            return;
+        };
+        assert_eq!(
+            zone_label_in(&sao_paulo, at_ms("2026-12-11T15:00:00Z")),
+            "UTC-03:00"
+        );
+    }
+
+    #[test]
+    fn local_formatters_end_with_the_zone_abbreviation() {
+        if TimeZoneSetting::apply(Some("America/Chicago")).is_err() {
+            return;
+        }
+        let winter = at_ms("2026-12-11T15:03:18Z");
+        let summer = at_ms("2026-07-11T15:03:18Z");
+        assert_eq!(
+            format_absolute_local(winter as u64),
+            "2026-12-11 09:03:18 CST"
+        );
+        assert_eq!(
+            format_absolute_local(summer as u64),
+            "2026-07-11 10:03:18 CDT"
+        );
+        assert_eq!(format_time_of_day_local(winter), "09:03:18 CST");
+        assert_eq!(
+            format_absolute_at(winter as u64, UtcOffset::UTC),
+            "2026-12-11 15:03:18 UTC"
+        );
+    }
+
     fn berlin_applied() -> bool {
         TimeZoneSetting::apply(Some("Europe/Berlin")).is_ok()
     }
@@ -359,14 +458,8 @@ mod tests {
             LocalOffset::offset_at(summer),
             UtcOffset::from_hms(2, 0, 0).unwrap()
         );
-        assert_eq!(
-            format_absolute(winter as u64),
-            "2026-03-28 13:00:00 UTC+01:00"
-        );
-        assert_eq!(
-            format_absolute(summer as u64),
-            "2026-03-30 14:00:00 UTC+02:00"
-        );
+        assert_eq!(format_absolute(winter as u64), "2026-03-28 13:00:00 CET");
+        assert_eq!(format_absolute(summer as u64), "2026-03-30 14:00:00 CEST");
         assert_eq!(LocalOffset::label(), "Europe/Berlin");
     }
 
