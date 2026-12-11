@@ -649,6 +649,7 @@ impl State {
 pub fn reset_ui_config(ctx: &mut AppCtx) {
     ctx.update_config(|c| *c = UiConfig::default());
     let _ = crate::format::time::TimeZoneSetting::apply(None);
+    crate::format::time::ClockStyle::apply(crate::format::time::ClockStyle::default());
 }
 
 fn unix_seconds() -> u64 {

@@ -8,7 +8,7 @@ use iced::Element;
 
 use super::form::{choices, hint, panel, setting_row};
 use crate::config::{EffectsTier, ReducedMotion};
-use crate::format::time::TimeZoneSetting;
+use crate::format::time::{ClockStyle, TimeZoneSetting};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 
 /// One entry of the time zone list; `id` is `None` for the system zone.
@@ -47,6 +47,7 @@ pub enum Message {
     ReducedMotion(ReducedMotion),
     EffectsTier(EffectsTier),
     TimeZone(Option<String>),
+    ClockStyle(ClockStyle),
 }
 
 pub fn update(message: Message, ctx: &mut AppCtx) {
@@ -57,6 +58,10 @@ pub fn update(message: Message, ctx: &mut AppCtx) {
             Ok(()) => ctx.update_config(|c| c.time_zone = id),
             Err(error) => tracing::warn!("{error}"),
         },
+        Message::ClockStyle(style) => {
+            ClockStyle::apply(style);
+            ctx.update_config(|c| c.time_format = style);
+        }
     }
 }
 
@@ -102,6 +107,12 @@ pub fn view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
         .spacing(16),
         p,
     );
+    let clock = choices(
+        &[(ClockStyle::H24, "24-hour"), (ClockStyle::H12, "12-hour")],
+        ctx.config.time_format,
+        Message::ClockStyle,
+        p,
+    );
     let zones = zone_choices();
     let selected = zones.iter().find(|c| c.id == ctx.config.time_zone).cloned();
     let picker = pick_list(zones, selected, |c: ZoneChoice| Message::TimeZone(c.id))
@@ -113,8 +124,9 @@ pub fn view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
         "Time zone",
         column![
             picker,
+            setting_row("Clock", "Show times as 14:05 or 2:05 PM.", clock, p),
             hint(
-                "Every time in the app is shown in this zone. Exports stay in UTC. Quiet hours keep using this computer's own time zone.",
+                "Every time in the app is shown in this zone and clock. Exports stay in UTC. Quiet hours keep using this computer's own time zone.",
                 p,
             ),
         ]
@@ -156,6 +168,14 @@ mod tests {
             &mut ctx,
         );
         assert_eq!(ctx.ui.time_zone, None);
+    }
+
+    #[test]
+    fn clock_style_writes_its_field_and_applies_it() {
+        let (_rt, mut ctx) = ctx();
+        update(Message::ClockStyle(ClockStyle::H12), &mut ctx);
+        assert_eq!(ctx.ui.time_format, ClockStyle::H12);
+        assert_eq!(ClockStyle::current(), ClockStyle::H12);
     }
 
     #[test]

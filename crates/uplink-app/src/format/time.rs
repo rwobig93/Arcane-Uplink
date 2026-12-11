@@ -4,6 +4,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::kit::last_updated::UNKNOWN_LABEL;
@@ -55,6 +56,71 @@ fn set_override(value: ZoneOverride) {
 #[cfg(test)]
 fn set_override(value: ZoneOverride) {
     OVERRIDE.with(|zone| *zone.borrow_mut() = value);
+}
+
+/// Whether clock times read `14:05` or `2:05 PM`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockStyle {
+    #[default]
+    H24,
+    H12,
+}
+
+/// The style chosen in settings. Tests keep it per thread so parallel tests never see each
+/// other's style.
+#[cfg(not(test))]
+static CLOCK_STYLE: std::sync::RwLock<ClockStyle> = std::sync::RwLock::new(ClockStyle::H24);
+
+#[cfg(test)]
+thread_local! {
+    static CLOCK_STYLE: std::cell::Cell<ClockStyle> = const { std::cell::Cell::new(ClockStyle::H24) };
+}
+
+impl ClockStyle {
+    /// Makes every clock time follow `style`.
+    #[cfg(not(test))]
+    pub fn apply(style: Self) {
+        *CLOCK_STYLE
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = style;
+    }
+
+    #[cfg(test)]
+    pub fn apply(style: Self) {
+        CLOCK_STYLE.with(|cell| cell.set(style));
+    }
+
+    /// The style chosen in settings.
+    #[cfg(not(test))]
+    pub fn current() -> Self {
+        *CLOCK_STYLE
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub fn current() -> Self {
+        CLOCK_STYLE.with(std::cell::Cell::get)
+    }
+}
+
+/// `14:05` / `2:05 PM`, or `14:05:09` / `2:05:09 PM` with seconds, in the chosen [`ClockStyle`].
+pub fn format_clock(t: OffsetDateTime, with_seconds: bool) -> String {
+    let (hour, minute, second) = (t.hour(), t.minute(), t.second());
+    match ClockStyle::current() {
+        ClockStyle::H24 if with_seconds => format!("{hour:02}:{minute:02}:{second:02}"),
+        ClockStyle::H24 => format!("{hour:02}:{minute:02}"),
+        ClockStyle::H12 => {
+            let meridiem = if hour < 12 { "AM" } else { "PM" };
+            let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+            if with_seconds {
+                format!("{hour12}:{minute:02}:{second:02} {meridiem}")
+            } else {
+                format!("{hour12}:{minute:02} {meridiem}")
+            }
+        }
+    }
 }
 
 /// The time zone chosen in settings, which every time display follows.
@@ -269,13 +335,11 @@ fn format_absolute_with(ms: u64, offset: UtcOffset, suffix: impl FnOnce() -> Str
         Ok(t) => {
             let t = t.to_offset(offset);
             format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {}",
+                "{:04}-{:02}-{:02} {} {}",
                 t.year(),
                 u8::from(t.month()),
                 t.day(),
-                t.hour(),
-                t.minute(),
-                t.second(),
+                format_clock(t, true),
                 suffix()
             )
         }
@@ -291,13 +355,7 @@ fn format_time_of_day_with(
     match OffsetDateTime::from_unix_timestamp(ts_unix_ms.div_euclid(1000)) {
         Ok(t) => {
             let t = t.to_offset(offset);
-            format!(
-                "{:02}:{:02}:{:02} {}",
-                t.hour(),
-                t.minute(),
-                t.second(),
-                suffix()
-            )
+            format!("{} {}", format_clock(t, true), suffix())
         }
         Err(_) => crate::format::UNKNOWN.to_owned(),
     }
@@ -387,6 +445,49 @@ mod tests {
         assert_eq!(format_time_of_day_at(-1000, UtcOffset::UTC), "23:59:59 UTC");
     }
 
+    fn clock_at(h: u8, m: u8, s: u8) -> OffsetDateTime {
+        OffsetDateTime::UNIX_EPOCH.replace_time(time::Time::from_hms(h, m, s).unwrap())
+    }
+
+    #[test]
+    fn clock_style_defaults_to_24_hour() {
+        assert_eq!(ClockStyle::default(), ClockStyle::H24);
+        assert_eq!(ClockStyle::current(), ClockStyle::H24);
+    }
+
+    #[test]
+    fn clock_formats_noon_midnight_and_afternoon_in_both_styles() {
+        let cases = [
+            ((0, 5, 9), "00:05", "00:05:09", "12:05 AM", "12:05:09 AM"),
+            ((12, 0, 0), "12:00", "12:00:00", "12:00 PM", "12:00:00 PM"),
+            ((13, 5, 9), "13:05", "13:05:09", "1:05 PM", "1:05:09 PM"),
+            ((23, 59, 59), "23:59", "23:59:59", "11:59 PM", "11:59:59 PM"),
+        ];
+        for ((h, m, s), short24, long24, short12, long12) in cases {
+            let t = clock_at(h, m, s);
+            ClockStyle::apply(ClockStyle::H24);
+            assert_eq!(format_clock(t, false), short24);
+            assert_eq!(format_clock(t, true), long24);
+            ClockStyle::apply(ClockStyle::H12);
+            assert_eq!(format_clock(t, false), short12);
+            assert_eq!(format_clock(t, true), long12);
+        }
+    }
+
+    #[test]
+    fn absolute_and_time_of_day_follow_the_clock_style() {
+        ClockStyle::apply(ClockStyle::H12);
+        let ms = 13 * 3_600_000 + 5 * 60_000 + 9_000;
+        assert_eq!(
+            format_absolute_at(ms, UtcOffset::UTC),
+            "1970-01-01 1:05:09 PM UTC"
+        );
+        assert_eq!(
+            format_time_of_day_at(ms as i64, UtcOffset::UTC),
+            "1:05:09 PM UTC"
+        );
+    }
+
     fn at_ms(s: &str) -> i64 {
         s.parse::<jiff::Timestamp>().unwrap().as_millisecond()
     }
@@ -401,7 +502,10 @@ mod tests {
         };
         let winter = at_ms("2026-12-11T15:00:00Z");
         assert_eq!(zone_label_in(&chicago, winter), "CST");
-        assert_eq!(zone_label_in(&chicago, at_ms("2026-07-11T15:00:00Z")), "CDT");
+        assert_eq!(
+            zone_label_in(&chicago, at_ms("2026-07-11T15:00:00Z")),
+            "CDT"
+        );
         assert_eq!(zone_label_in(&new_york, winter), "EST");
     }
 

@@ -237,6 +237,7 @@ pub fn run() -> iced::Result {
     {
         tracing::warn!("{error}; using the system time zone");
     }
+    crate::format::time::ClockStyle::apply(config.get().time_format);
     display_server::apply_before_boot(&config.get());
     renderer::apply_before_boot(&config.get());
 

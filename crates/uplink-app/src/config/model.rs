@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::format::time::ClockStyle;
+
 pub const CONFIG_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -172,6 +174,8 @@ pub struct UiConfig {
     pub run_elevated: bool,
     /// IANA zone id (`Europe/Berlin`) every timestamp is shown in; `None` follows the system zone.
     pub time_zone: Option<String>,
+    /// 24-hour or 12-hour clock for every displayed time.
+    pub time_format: ClockStyle,
     /// Round the corners of the main window where the platform allows it.
     pub rounded_corners: bool,
     /// Corner radius in logical pixels; read it through [`UiConfig::effective_corner_radius`].
@@ -205,6 +209,7 @@ impl Default for UiConfig {
             smooth_chart_scroll: true,
             run_elevated: false,
             time_zone: None,
+            time_format: ClockStyle::default(),
             rounded_corners: false,
             corner_radius: UiConfig::DEFAULT_CORNER_RADIUS,
             ui_state: BTreeMap::new(),

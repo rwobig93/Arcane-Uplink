@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
+pub use crate::format::time::ClockStyle;
 pub use model::{
     BackgroundSpeed, ClickTarget, ControlFill, EffectsTier, HomeLocation, NetworkRateUnit,
     ReducedMotion, Renderer, TitleBar, TrayBadgeColours, UiConfig, CONFIG_VERSION,
@@ -227,6 +228,21 @@ mod tests {
     }
 
     #[test]
+    fn time_format_defaults_to_24_hour_for_an_older_file_and_round_trips() {
+        let dir = scratch("time-format");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"version":1,"theme_id":"x"}"#).unwrap();
+        let store = ConfigStore::new(path);
+        assert_eq!(store.load().time_format, ClockStyle::H24);
+        let twelve = UiConfig {
+            time_format: ClockStyle::H12,
+            ..UiConfig::default()
+        };
+        store.save(&twelve).unwrap();
+        assert_eq!(store.load().time_format, ClockStyle::H12);
+    }
+
+    #[test]
     fn run_elevated_defaults_off_for_an_older_file_and_round_trips_on() {
         let dir = scratch("run-elevated");
         let path = dir.join(FILE_NAME);
@@ -340,7 +356,7 @@ mod tests {
 
     #[test]
     fn a_default_on_flag_is_stored_only_when_off() {
-        let key = keys::ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY;
+        let key = "a.default_on";
         let mut config = UiConfig::default();
         assert!(config.ui_state_bool(key, true));
         config.set_ui_state_bool(key, false, true);
