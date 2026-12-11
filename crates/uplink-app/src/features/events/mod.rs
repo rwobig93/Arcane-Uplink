@@ -37,6 +37,7 @@ use crate::platform::reveal::{Reveal, RevealError};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::events_feed::FeedEvent;
 
+const UNREAD_ONLY_DEFAULT: bool = false;
 const LOG_TAB: usize = 0;
 const TIMELINE_TAB: usize = 1;
 const TYPES_TAB: usize = 2;
@@ -143,7 +144,13 @@ impl State {
             ],
             types: types::TypesState::new(),
             log: EventLog::default(),
-            filter: EventFilter::default(),
+            filter: EventFilter {
+                unread_only: ctx.ui.ui_state_bool(
+                    crate::config::keys::EVENTS_LOG_UNREAD_ONLY,
+                    UNREAD_ONLY_DEFAULT,
+                ),
+                ..EventFilter::default()
+            },
             visible: VisibleRows::default(),
             availability: Availability::Loading,
             has_more: false,
@@ -211,6 +218,11 @@ impl State {
             }
             Message::UnreadOnly(on) => {
                 self.filter.unread_only = on;
+                ctx.set_ui_state(
+                    crate::config::keys::EVENTS_LOG_UNREAD_ONLY,
+                    on,
+                    UNREAD_ONLY_DEFAULT,
+                );
                 self.reload()
             }
             Message::Search(text) => {
@@ -219,6 +231,11 @@ impl State {
             }
             Message::ClearFilters => {
                 self.filter = EventFilter::default();
+                ctx.set_ui_state(
+                    crate::config::keys::EVENTS_LOG_UNREAD_ONLY,
+                    self.filter.unread_only,
+                    UNREAD_ONLY_DEFAULT,
+                );
                 self.reload()
             }
             Message::Loaded {
@@ -818,6 +835,21 @@ mod tests {
         assert!(state.visible.rows(&state.log).any(|r| r.id == 1));
         let _ = state.update(Message::CloseDetail, &mut ctx);
         assert!(state.visible.rows(&state.log).all(|r| r.id != 1));
+    }
+
+    #[test]
+    fn the_unread_only_toggle_persists_and_clear_filters_resets_it() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        assert!(!state.filter.unread_only);
+        let _ = state.update(Message::UnreadOnly(true), &mut ctx);
+        assert!(State::new(&ctx).filter.unread_only);
+        let _ = state.update(Message::ClearFilters, &mut ctx);
+        assert!(!state.filter.unread_only);
+        assert!(!State::new(&ctx).filter.unread_only);
+        assert!(!ctx
+            .ui
+            .ui_state
+            .contains_key(crate::config::keys::EVENTS_LOG_UNREAD_ONLY));
     }
 
     #[test]

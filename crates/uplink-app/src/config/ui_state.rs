@@ -15,6 +15,8 @@ pub mod keys {
     pub const MAIN_WINDOW: &str = "window.main";
     /// Whether the Active alerts list hides acknowledged alerts; on unless stored as `false`.
     pub const ALERTS_ACTIVE_UNACKNOWLEDGED_ONLY: &str = "alerts.active.unacknowledged_only";
+    /// Whether the Events log shows only unread events; off unless stored as `true`.
+    pub const EVENTS_LOG_UNREAD_ONLY: &str = "events.log.unread_only";
 }
 
 impl UiConfig {
