@@ -215,6 +215,8 @@ agent). Which pass is possible depends on the agent already running, because
 stopping a service needs elevation: the other pass is reported as skipped with
 the reason, and the delta is printed only when both ran.
 
+With `-HoverSidebar` it seeds `sidebar_collapsed` in `ui.json` and runs the reachable agent state twice: cursor parked outside the window, then the cursor sweeping down the ten collapsed nav icons (`-DwellMs`, default 600 ms per icon), and prints the sweep minus outside delta. `-Page` picks the route (default `overview`); `-TitleBarHeight` and `-ToggleRowHeight` position the icons. The Win32 input helpers and sweep geometry live in `lib/UiInput.psm1`, shared with `Measure-InputLatency.ps1`.
+
 `Measure-UiPerf.ps1` samples CPU (percent of one core) and working set for the
 main window visible on the Resources route and hidden to the tray (the real
 close-to-tray path), `-Seconds` (default 60) each, and compares them with the

@@ -1,4 +1,5 @@
 using module '.\PerfCommon.psm1'
+using module '.\lib\UiInput.psm1'
 
 <#
 .SYNOPSIS
@@ -152,84 +153,6 @@ param(
 )
 
 #region Classes
-if (-not ("ArcaneUplinkLatency.Native" -as [type])) {
-	Add-Type -ReferencedAssemblies "System.Drawing" -TypeDefinition @'
-using System;
-using System.Drawing;
-using System.Drawing.Imaging;
-using System.Runtime.InteropServices;
-
-namespace ArcaneUplinkLatency {
-	public struct Rect { public int Left, Top, Right, Bottom; }
-
-	public static class Native {
-		[StructLayout(LayoutKind.Sequential)]
-		private struct MouseInput { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo; }
-		[StructLayout(LayoutKind.Sequential)]
-		private struct Input { public uint type; public MouseInput mi; }
-
-		[DllImport("user32.dll")] private static extern uint SendInput(uint count, Input[] inputs, int size);
-		[DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
-		[DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
-		[DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out Rect rect);
-		[DllImport("user32.dll")] private static extern bool SetProcessDPIAware();
-
-		public static void Init() { SetProcessDPIAware(); }
-
-		public static bool Focus(IntPtr hWnd) { return SetForegroundWindow(hWnd); }
-
-		public static Rect WindowRect(IntPtr hWnd) {
-			Rect r;
-			GetWindowRect(hWnd, out r);
-			return r;
-		}
-
-		public static void Click(int x, int y) {
-			SetCursorPos(x, y);
-			Press();
-		}
-
-		public static void MoveCursor(int x, int y) { SetCursorPos(x, y); }
-
-		public static void Press() {
-			var down = new Input { type = 0, mi = new MouseInput { dwFlags = 0x0002 } };
-			var up = new Input { type = 0, mi = new MouseInput { dwFlags = 0x0004 } };
-			SendInput(2, new[] { down, up }, Marshal.SizeOf(typeof(Input)));
-		}
-
-		// BGRA bytes of a screen region.
-		public static byte[] Capture(int x, int y, int width, int height) {
-			using (var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb)) {
-				using (var g = Graphics.FromImage(bitmap)) {
-					g.CopyFromScreen(x, y, 0, 0, new Size(width, height));
-				}
-				var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-				try {
-					var bytes = new byte[data.Stride * height];
-					Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
-					return bytes;
-				}
-				finally { bitmap.UnlockBits(data); }
-			}
-		}
-
-		// Mean absolute difference per colour channel; the alpha byte of each
-		// BGRA pixel is skipped. Arrays of different length differ completely.
-		public static double MeanAbsDiff(byte[] a, byte[] b) {
-			if (a.Length != b.Length || a.Length == 0) return 255.0;
-			long sum = 0;
-			long count = 0;
-			for (int i = 0; i < a.Length; i++) {
-				if ((i & 3) == 3) continue;
-				sum += Math.Abs(a[i] - b[i]);
-				count++;
-			}
-			return count == 0 ? 0.0 : (double)sum / count;
-		}
-	}
-}
-'@
-}
 
 # Percentile and summary math over latency samples in milliseconds.
 class LatencyStats {
@@ -410,7 +333,7 @@ class ClickProbe {
 
 	# One probe: returns @{ latencyMs; timedOut }.
 	[hashtable] Probe([bool]$titleBarFirst) {
-		$native = [type]"ArcaneUplinkLatency.Native"
+		$native = [type]"ArcaneUplinkInput.Native"
 		$native::Focus($this.Handle) | Out-Null
 		Start-Sleep -Milliseconds 150
 		$rect = $native::WindowRect($this.Handle)
@@ -515,7 +438,7 @@ $freshDir = $null
 try {
 	$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 	[Logger]::Logger.Log("Arcane Uplink - input latency harness", "Cyan")
-	[ArcaneUplinkLatency.Native]::Init()
+	[ArcaneUplinkInput.Native]::Init()
 
 	$blocked = [UiLauncher]::Preflight()
 	if ($blocked) { [ScriptControl]::StopOnFailure($blocked) }

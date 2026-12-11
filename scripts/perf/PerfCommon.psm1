@@ -332,6 +332,20 @@ class UiRunConfig {
 		return ($settings | ConvertTo-Json -Depth 8)
 	}
 
+	# Sets sidebar_collapsed on a ui.json text, keeping every other setting.
+	static [string] WithSidebarCollapsed([string]$existingJson, [bool]$collapsed) {
+		$settings = if ($existingJson) { $existingJson | ConvertFrom-Json } else { [pscustomobject]@{ version = 1 } }
+		if ($settings.PSObject.Properties["sidebar_collapsed"]) { $settings.sidebar_collapsed = $collapsed }
+		else { $settings | Add-Member -NotePropertyName "sidebar_collapsed" -NotePropertyValue $collapsed }
+		return ($settings | ConvertTo-Json -Depth 8)
+	}
+
+	# Applies on top of Apply, so the theme and motion seeds are kept.
+	[void] ApplySidebarCollapsed([bool]$collapsed) {
+		$existing = if (Test-Path $this.Ui.Path) { Get-Content -Path $this.Ui.Path -Raw } else { $null }
+		$this.Ui.WriteText([UiRunConfig]::WithSidebarCollapsed($existing, $collapsed))
+	}
+
 	static [string] TrayJson([bool]$closeToTray) {
 		return ([ordered]@{
 				version            = 1
@@ -583,16 +597,22 @@ class FramePacingSummary {
 	static [psobject] WaitFor([string]$path, [double]$minMeasuredSeconds, [int]$timeoutSeconds) {
 		$deadline = (Get-Date).AddSeconds($timeoutSeconds)
 		while ((Get-Date) -lt $deadline) {
-			if (Test-Path $path) {
-				try {
-					$summary = [FramePacingSummary]::Parse((Get-Content -Path $path -Raw))
-					if ($summary.measuredSeconds -ge $minMeasuredSeconds) { return $summary }
-				}
-				catch {
-					# A write in progress or an older file: poll again.
-				}
-			}
+			$summary = [FramePacingSummary]::TryRead($path, $minMeasuredSeconds)
+			if ($summary) { return $summary }
 			Start-Sleep -Seconds 1
+		}
+		return $null
+	}
+
+	# One non-blocking read: $null while the file is absent, mid-write or short.
+	static [psobject] TryRead([string]$path, [double]$minMeasuredSeconds) {
+		if (-not (Test-Path $path)) { return $null }
+		try {
+			$summary = [FramePacingSummary]::Parse((Get-Content -Path $path -Raw))
+			if ($summary.measuredSeconds -ge $minMeasuredSeconds) { return $summary }
+		}
+		catch {
+			# A write in progress or an older file: the caller polls again.
 		}
 		return $null
 	}

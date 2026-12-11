@@ -1,4 +1,5 @@
 using module '.\PerfCommon.psm1'
+using module '.\lib\UiInput.psm1'
 
 <#
 .SYNOPSIS
@@ -29,6 +30,11 @@ using module '.\PerfCommon.psm1'
 	before and after is printed and stored in the result JSON. The script
 	refuses to start while another `uplink-ui` is running.
 
+	With -HoverSidebar the collapsed sidebar is measured instead (sidebar_collapsed
+	is seeded in ui.json): per agent state, one run with the cursor parked outside
+	the window and one with it sweeping down the collapsed nav icons, one dwell
+	per icon, so the hover cost shows as the difference between the two.
+
 	Needs a built UI: `cargo build --release -p uplink-app`.
 
 .PARAMETER Seconds
@@ -41,6 +47,22 @@ using module '.\PerfCommon.psm1'
 .PARAMETER Tier
 	UPLINK_EFFECTS_TIER for the run (auto, off, low, high). Default high, so the
 	scene runs whatever the adapter heuristics would pick.
+
+.PARAMETER HoverSidebar
+	Measure the collapsed-sidebar hover sweep against a cursor-outside baseline.
+
+.PARAMETER Page
+	Route to measure on (overview, resources, installs, network, reachability,
+	alerts, events, widgets, settings, about). Default overview.
+
+.PARAMETER DwellMs
+	Milliseconds the sweep rests on each icon with -HoverSidebar. Default 600.
+
+.PARAMETER TitleBarHeight
+	Logical height of the custom title bar above the sidebar. Default 40.
+
+.PARAMETER ToggleRowHeight
+	Logical height of the sidebar toggle row above the entries. Default 20.
 
 .PARAMETER UiExe
 	Path to uplink-ui. Defaults to target/release/uplink-ui.exe, then debug.
@@ -70,6 +92,25 @@ param(
 	[string]$Tier = "high",
 
 	[Parameter(Mandatory = $false)]
+	[switch]$HoverSidebar,
+
+	[Parameter(Mandatory = $false)]
+	[ValidateSet("overview", "resources", "installs", "network", "reachability", "alerts", "events", "widgets", "settings", "about")]
+	[string]$Page = "overview",
+
+	[Parameter(Mandatory = $false)]
+	[ValidateRange(100, 5000)]
+	[int]$DwellMs = 600,
+
+	[Parameter(Mandatory = $false)]
+	[ValidateRange(0, 500)]
+	[int]$TitleBarHeight = 40,
+
+	[Parameter(Mandatory = $false)]
+	[ValidateRange(0, 200)]
+	[int]$ToggleRowHeight = 20,
+
+	[Parameter(Mandatory = $false)]
 	[string]$UiExe,
 
 	[Parameter(Mandatory = $false)]
@@ -79,11 +120,33 @@ param(
 $script:ProbeWarmupSeconds = 10
 $script:ProbeWriteIntervalSeconds = 10
 
-function Invoke-FramePass([string]$Name, [string]$Exe, [string]$ProbePath, [int]$MeasureSeconds, [string]$ThemeId, [string]$EffectsTier) {
-	[Logger]::Logger.Log("pass '$Name': launching the UI on the overview route", "Cyan")
+# Polls the probe file while driving the cursor: parked outside the window, or
+# sweeping the collapsed sidebar icons.
+function Wait-WithCursor($Process, [string]$ProbePath, [int]$MeasureSeconds, [int]$TimeoutSeconds, [string]$Cursor) {
+	$main = [UiWindows]::FindMain($Process.Id)
+	if (-not $main) { [ScriptControl]::StopOnFailure("the main window was not found for the cursor") }
+	$hover = [SidebarHover]::new($main.Handle, $DwellMs, $TitleBarHeight, $ToggleRowHeight)
+	$hover.Prepare()
+	$clock = [System.Diagnostics.Stopwatch]::StartNew()
+	$lastRead = -1000
+	while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+		if ($Cursor -eq "sweep") { $hover.Tick($clock.ElapsedMilliseconds) | Out-Null }
+		else { $hover.MoveToPark() }
+		if ($clock.ElapsedMilliseconds - $lastRead -ge 1000) {
+			$lastRead = $clock.ElapsedMilliseconds
+			$summary = [FramePacingSummary]::TryRead($ProbePath, $MeasureSeconds)
+			if ($summary) { return $summary }
+		}
+		Start-Sleep -Milliseconds 100
+	}
+	return $null
+}
+
+function Invoke-FramePass([string]$Name, [string]$Exe, [string]$ProbePath, [int]$MeasureSeconds, [string]$ThemeId, [string]$EffectsTier, [string]$Route, [string]$Cursor) {
+	[Logger]::Logger.Log("pass '$Name': launching the UI on the $Route route", "Cyan")
 	if (Test-Path $ProbePath) { Remove-Item -Path $ProbePath -Force }
 	$environment = @{ UPLINK_FRAME_PROBE = $ProbePath; UPLINK_EFFECTS_TIER = $EffectsTier }
-	$process = [UiLauncher]::Launch($Exe, @("--route", "overview"), $environment)
+	$process = [UiLauncher]::Launch($Exe, @("--route", $Route), $environment)
 	try {
 		Start-Sleep -Seconds 3
 		if ($process.HasExited) {
@@ -95,7 +158,12 @@ function Invoke-FramePass([string]$Name, [string]$Exe, [string]$ProbePath, [int]
 		$renderer = [UiLauncher]::RendererLine()
 		$timeout = $script:ProbeWarmupSeconds + $MeasureSeconds + (2 * $script:ProbeWriteIntervalSeconds) + 10
 		[Logger]::Logger.Log("sampling $MeasureSeconds s after a $($script:ProbeWarmupSeconds) s warmup ($renderer)", "DarkGray")
-		$summary = [FramePacingSummary]::WaitFor($ProbePath, $MeasureSeconds, $timeout)
+		$summary = if ($Cursor) {
+			Wait-WithCursor $process $ProbePath $MeasureSeconds $timeout $Cursor
+		}
+		else {
+			[FramePacingSummary]::WaitFor($ProbePath, $MeasureSeconds, $timeout)
+		}
 		if (-not $summary) {
 			[ScriptControl]::StopOnFailure("the frame probe wrote no summary covering $MeasureSeconds s within ${timeout}s - the scene produced no redraws, or the build predates the probe")
 		}
@@ -148,20 +216,36 @@ try {
 	$config = [UiRunConfig]::new()
 	$config.BackupAll()
 	$config.Apply($Theme, "full", $false)
+	if ($HoverSidebar) { $config.ApplySidebarCollapsed($true) }
 
 	$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 	$results = @{}
-	foreach ($name in $passes) {
-		$probePath = Join-Path $OutputDir "frame-probe-$name-$stamp.json"
-		$results[$name] = Invoke-FramePass $name $exe $probePath $Seconds $Theme $Tier
+	$delta = $null
+	if ($HoverSidebar) {
+		$name = $passes[0]
+		foreach ($cursor in @("outside", "sweep")) {
+			$key = "$name-$cursor"
+			$probePath = Join-Path $OutputDir "frame-probe-$key-$stamp.json"
+			$results[$key] = Invoke-FramePass $key $exe $probePath $Seconds $Theme $Tier $Page $cursor
+		}
+	}
+	else {
+		foreach ($name in $passes) {
+			$probePath = Join-Path $OutputDir "frame-probe-$name-$stamp.json"
+			$results[$name] = Invoke-FramePass $name $exe $probePath $Seconds $Theme $Tier $Page ""
+		}
 	}
 
 	Write-Host ""
-	foreach ($name in @("detached", "attached")) {
+	foreach ($name in @("detached", "attached", "detached-outside", "detached-sweep", "attached-outside", "attached-sweep")) {
 		if ($results.ContainsKey($name)) { Write-PassSummary $results[$name] }
 	}
-	$delta = $null
-	if ($results.ContainsKey("detached") -and $results.ContainsKey("attached")) {
+	if ($HoverSidebar) {
+		$agentName = $passes[0]
+		$delta = [FramePacingSummary]::Delta($results["$agentName-outside"].summary, $results["$agentName-sweep"].summary)
+		[Logger]::Logger.Log(("delta (sweep - outside): p50={0}ms p95={1}ms p99={2}ms max={3}ms missed={4} points" -f $delta.p50Ms, $delta.p95Ms, $delta.p99Ms, $delta.maxMs, $delta.missedPercent), "White")
+	}
+	elseif ($results.ContainsKey("detached") -and $results.ContainsKey("attached")) {
 		$delta = [FramePacingSummary]::Delta($results["detached"].summary, $results["attached"].summary)
 		[Logger]::Logger.Log(("delta (attached - detached): p50={0}ms p95={1}ms p99={2}ms max={3}ms missed={4} points" -f $delta.p50Ms, $delta.p95Ms, $delta.p99Ms, $delta.maxMs, $delta.missedPercent), "White")
 	}
@@ -170,6 +254,8 @@ try {
 		harness      = "Measure-FramePacing"
 		machine      = [MachineState]::Capture()
 		theme        = $Theme
+		page         = $Page
+		hoverSidebar = [bool]$HoverSidebar
 		effectsTier  = $Tier
 		uiExe        = $exe
 		agent        = $agent

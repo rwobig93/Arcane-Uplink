@@ -52,12 +52,12 @@ Describe "visible-change threshold" {
 	It "computes the per-channel mean difference and skips the alpha byte" {
 		$a = [byte[]]@(0, 0, 0, 255, 10, 10, 10, 255)
 		$b = [byte[]]@(10, 10, 10, 0, 10, 10, 10, 0)
-		[ArcaneUplinkLatency.Native]::MeanAbsDiff($a, $b) | Should Be 5
-		[ArcaneUplinkLatency.Native]::MeanAbsDiff($a, $a) | Should Be 0
+		[ArcaneUplinkInput.Native]::MeanAbsDiff($a, $b) | Should Be 5
+		[ArcaneUplinkInput.Native]::MeanAbsDiff($a, $a) | Should Be 0
 	}
 
 	It "treats a size change as a complete difference" {
-		[ArcaneUplinkLatency.Native]::MeanAbsDiff([byte[]]@(1, 2, 3, 4), [byte[]]@(1, 2)) | Should Be 255
+		[ArcaneUplinkInput.Native]::MeanAbsDiff([byte[]]@(1, 2, 3, 4), [byte[]]@(1, 2)) | Should Be 255
 	}
 }
 
