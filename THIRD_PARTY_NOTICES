@@ -801,10 +801,10 @@ Used by:
   rustix 1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) - https://github.com/bytecodealliance/rustix
   rustversion 1.0.23 (MIT OR Apache-2.0) - https://github.com/dtolnay/rustversion
   semver 1.0.28 (MIT OR Apache-2.0) - https://github.com/dtolnay/semver
-  serde 1.0.229 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
+  serde 1.0.230 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
   serde_bytes 0.11.19 (MIT OR Apache-2.0) - https://github.com/serde-rs/bytes
-  serde_core 1.0.229 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
-  serde_derive 1.0.229 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
+  serde_core 1.0.230 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
+  serde_derive 1.0.230 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
   serde_json 1.0.157 (MIT OR Apache-2.0) - https://github.com/serde-rs/json
   serde_repr 0.1.21 (MIT OR Apache-2.0) - https://github.com/dtolnay/serde-repr
   simd_cesu8 1.2.0 (Apache-2.0 OR MIT) - https://github.com/seancroach/simd_cesu8
@@ -1192,7 +1192,7 @@ Used by:
   miniz_oxide 0.9.1 (MIT OR Zlib OR Apache-2.0) - https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
   naga 27.0.3 (MIT OR Apache-2.0) - https://github.com/gfx-rs/wgpu
   num-conv 0.2.2 (MIT OR Apache-2.0) - https://github.com/jhpratt/num-conv
-  owned_ttf_parser 0.25.1 (Apache-2.0) - https://github.com/alexheretic/owned-ttf-parser
+  owned_ttf_parser 0.25.3 (Apache-2.0) - https://github.com/alexheretic/owned-ttf-parser
   pin-project 1.2.0 (Apache-2.0 OR MIT) - https://github.com/taiki-e/pin-project
   pin-project-internal 1.2.0 (Apache-2.0 OR MIT) - https://github.com/taiki-e/pin-project
   pin-project-lite 0.2.19 (Apache-2.0 OR MIT) - https://github.com/taiki-e/pin-project-lite
@@ -1416,10 +1416,10 @@ Used by:
   rustversion 1.0.23 (MIT OR Apache-2.0) - https://github.com/dtolnay/rustversion
   ryu 1.0.23 (Apache-2.0 OR BSL-1.0) - https://github.com/dtolnay/ryu
   semver 1.0.28 (MIT OR Apache-2.0) - https://github.com/dtolnay/semver
-  serde 1.0.229 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
+  serde 1.0.230 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
   serde_bytes 0.11.19 (MIT OR Apache-2.0) - https://github.com/serde-rs/bytes
-  serde_core 1.0.229 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
-  serde_derive 1.0.229 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
+  serde_core 1.0.230 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
+  serde_derive 1.0.230 (MIT OR Apache-2.0) - https://github.com/serde-rs/serde
   serde_json 1.0.157 (MIT OR Apache-2.0) - https://github.com/serde-rs/json
   serde_repr 0.1.21 (MIT OR Apache-2.0) - https://github.com/dtolnay/serde-repr
   syn 2.0.119 (MIT OR Apache-2.0) - https://github.com/dtolnay/syn
@@ -1616,7 +1616,7 @@ Used by:
   cmov 0.5.4 (Apache-2.0 OR MIT) - https://github.com/RustCrypto/utils
   codespan-reporting 0.12.0 (Apache-2.0) - https://github.com/brendanzab/codespan
   ctutils 0.4.8 (Apache-2.0 OR MIT) - https://github.com/RustCrypto/utils
-  email-encoding 0.4.3 (MIT OR Apache-2.0) - https://github.com/lettre/email-encoding
+  email-encoding 0.4.4 (MIT OR Apache-2.0) - https://github.com/lettre/email-encoding
   imgref 1.12.3 (CC0-1.0 OR Apache-2.0) - https://github.com/kornelski/imgref
   kurbo 0.10.4 (MIT OR Apache-2.0) - https://github.com/linebender/kurbo
   kurbo 0.11.3 (Apache-2.0 OR MIT) - https://github.com/linebender/kurbo
@@ -16185,7 +16185,7 @@ IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
 Used by:
-  lettre 0.11.24 (MIT) - https://github.com/lettre/lettre
+  lettre 0.11.26 (MIT) - https://github.com/lettre/lettre
 
 Copyright (c) 2014-2024 Alexis Mousset <contact@amousset.me>
 Copyright (c) 2019-2025 Paolo Barbolini <paolo@paolo565.org>
@@ -20968,7 +20968,7 @@ SOFTWARE.
 
 --------------------------------------------------------------------------------
 Used by:
-  email-encoding 0.4.3 (MIT OR Apache-2.0) - https://github.com/lettre/email-encoding
+  email-encoding 0.4.4 (MIT OR Apache-2.0) - https://github.com/lettre/email-encoding
 
 MIT License
 
