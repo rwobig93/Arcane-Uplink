@@ -132,10 +132,11 @@ fn writer_sustains_2000_series_per_second_under_two_percent_cpu_budget() {
                     value,
                 })
                 .collect();
-            metrics
+            let write = metrics
                 .insert_samples(samples)
                 .await
                 .expect("the second's batch commits");
+            assert!(write.is_complete(), "every bench series exists");
         }
 
         let elapsed = started.elapsed();

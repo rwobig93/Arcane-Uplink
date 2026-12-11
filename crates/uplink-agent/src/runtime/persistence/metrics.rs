@@ -62,6 +62,31 @@ impl StoreMetricSink {
         self.series_ids.lock().extend(created);
         Ok(())
     }
+
+    /// Store rows for `samples`, which must all have cached series ids.
+    fn rows(&self, samples: &[MetricSample]) -> Result<Vec<Sample>, PersistError> {
+        let ids = self.series_ids.lock();
+        samples
+            .iter()
+            .map(|sample| {
+                let name = sample.key.series_name();
+                let series_id = *ids
+                    .get(&name)
+                    .ok_or_else(|| PersistError(format!("series '{name}' has no id")))?;
+                Ok(Sample {
+                    series_id,
+                    ts: StoreBridge::timestamp(sample.ts_unix_ms)?,
+                    value: sample.value,
+                })
+            })
+            .collect()
+    }
+
+    /// Drops cached ids the store no longer has. Matching on the id leaves
+    /// an entry a concurrent tick already re-registered alone.
+    fn forget(&self, missing: &[i64]) {
+        self.series_ids.lock().retain(|_, id| !missing.contains(id));
+    }
 }
 
 /// Inverse of `SeriesKey::series_name`.
@@ -95,29 +120,32 @@ impl MetricSink for StoreMetricSink {
     /// samples keep their input order, so a later sample for the same series
     /// and timestamp wins. Every sample is resolved before anything is
     /// written, so a bad sample fails the tick without a partial write.
+    ///
+    /// Retention prunes series left without data, so a cached id can go
+    /// stale. The store reports stale ids and writes nothing rather than
+    /// failing, so the tick forgets them, registers the series again and
+    /// retries as one write. Invalidating on the write keeps every check on
+    /// the single writer, ordered against the prune, instead of the
+    /// retention scheduler having to reach into this cache. A re-registered
+    /// series is inside retention's grace window, so one retry suffices.
     async fn record(&self, samples: Vec<MetricSample>) -> Result<(), PersistError> {
-        self.ensure_series(&samples).await?;
-        let rows = {
-            let ids = self.series_ids.lock();
-            samples
-                .into_iter()
-                .map(|sample| {
-                    let name = sample.key.series_name();
-                    let series_id = *ids
-                        .get(&name)
-                        .ok_or_else(|| PersistError(format!("series '{name}' has no id")))?;
-                    Ok(Sample {
-                        series_id,
-                        ts: StoreBridge::timestamp(sample.ts_unix_ms)?,
-                        value: sample.value,
-                    })
-                })
-                .collect::<Result<Vec<_>, PersistError>>()?
-        };
-        self.repo
-            .insert_samples(rows)
-            .await
-            .map_err(StoreBridge::error)
+        let mut missing = Vec::new();
+        for _ in 0..2 {
+            self.ensure_series(&samples).await?;
+            let write = self
+                .repo
+                .insert_samples(self.rows(&samples)?)
+                .await
+                .map_err(StoreBridge::error)?;
+            if write.is_complete() {
+                return Ok(());
+            }
+            self.forget(&write.missing_series);
+            missing = write.missing_series;
+        }
+        Err(PersistError(format!(
+            "series ids {missing:?} were pruned again right after re-registering"
+        )))
     }
 
     async fn list_series(&self) -> Result<Vec<SeriesDescriptor>, PersistError> {
@@ -281,6 +309,51 @@ mod tests {
             .collect();
         listed.sort_by_key(|k| k.instance.clone());
         assert_eq!(listed, vec![gpu, zone]);
+    }
+
+    #[tokio::test]
+    async fn a_cached_series_pruned_by_retention_is_re_created_on_the_next_write() {
+        let temp = TempStore::open().await;
+        let sink = StoreMetricSink::new(temp.store.metrics());
+        sink.record(vec![
+            sample(&cpu(), 10.0, 1_000),
+            sample(&disk(), 1.0, 1_000),
+        ])
+        .await
+        .unwrap();
+        let cached = sink.series_ids.lock()[&disk().series_name()];
+
+        temp.store
+            .writer()
+            .submit(move |tx| {
+                tx.execute("DELETE FROM samples_raw WHERE series_id = ?1", [cached])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut job = uplink_store::retention::RetentionJob::new(temp.store.config());
+        job.orphan_series_grace = time::Duration::ZERO;
+        let pruned = job
+            .prune_orphan_series(
+                temp.store.writer(),
+                uplink_core::time::now() + time::Duration::seconds(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1);
+        assert_eq!(sink.list_series().await.unwrap().len(), 1);
+
+        sink.record(vec![
+            sample(&cpu(), 20.0, 2_000),
+            sample(&disk(), 2.0, 2_000),
+        ])
+        .await
+        .expect("a stale cached id is re-created, not a failed tick");
+
+        assert_ne!(sink.series_ids.lock()[&disk().series_name()], cached);
+        assert_eq!(temp.sample_values(&disk().series_name()), [2.0]);
+        assert_eq!(temp.sample_values(&cpu().series_name()), [10.0, 20.0]);
+        assert_eq!(sink.list_series().await.unwrap().len(), 2);
     }
 
     #[test]

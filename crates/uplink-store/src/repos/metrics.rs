@@ -2,6 +2,8 @@
 //! the resources pillar's (and any other pillar's) time-series storage and
 //! downsampled query API.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{params, OptionalExtension};
 use uplink_core::time::Timestamp;
 
@@ -32,6 +34,22 @@ pub struct Sample {
     pub value: f64,
 }
 
+/// Result of [`MetricsRepo::insert_samples`].
+#[must_use = "samples naming missing series were not written"]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SampleWrite {
+    /// Series ids (ascending) the write named that no longer exist; when
+    /// non-empty, no sample was written.
+    pub missing_series: Vec<i64>,
+}
+
+impl SampleWrite {
+    /// Every sample was written.
+    pub fn is_complete(&self) -> bool {
+        self.missing_series.is_empty()
+    }
+}
+
 #[derive(Clone)]
 pub struct MetricsRepo {
     pub(crate) writer: StoreWriter,
@@ -56,35 +74,23 @@ impl MetricsRepo {
         let series_kind = series_kind.into();
         let created_at_ms = to_unix_ms(created_at);
 
-        // Two-step (submit write, then read back id) rather than
-        // `RETURNING id` inside the batched write, since the writer's ack
-        // is `Result<(), StoreError>` and repositories elsewhere in this
-        // crate follow the same submit-then-query pattern for anything
-        // that needs the generated id back.
+        // Insert and read back in one write so retention's orphan prune,
+        // which also runs on the writer, cannot delete the row in between.
         self.writer
-            .submit({
-                let pillar = pillar.clone();
-                let app_identity_id = app_identity_id.clone();
-                let series_name = series_name.clone();
-                move |tx| {
-                    tx.execute(
-                        "INSERT INTO series_metadata (pillar, app_identity_id, series_name, series_kind, unit, created_at_unix_ms)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT DO NOTHING",
-                        params![pillar, app_identity_id, series_name, series_kind, unit, created_at_ms],
-                    )?;
-                    Ok(())
-                }
+            .submit_returning(move |tx| {
+                tx.execute(
+                    "INSERT INTO series_metadata (pillar, app_identity_id, series_name, series_kind, unit, created_at_unix_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT DO NOTHING",
+                    params![pillar, app_identity_id, series_name, series_kind, unit, created_at_ms],
+                )?;
+                tx.query_row(
+                    "SELECT id FROM series_metadata WHERE pillar = ?1 AND app_identity_id IS ?2 AND series_name = ?3",
+                    params![pillar, app_identity_id, series_name],
+                    |row| row.get(0),
+                )
             })
-            .await?;
-
-        let conn = self.pool.get()?;
-        let id = conn.query_row(
-            "SELECT id FROM series_metadata WHERE pillar = ?1 AND app_identity_id IS ?2 AND series_name = ?3",
-            params![pillar, app_identity_id, series_name],
-            |row| row.get(0),
-        )?;
-        Ok(id)
+            .await
     }
 
     pub async fn insert_sample(
@@ -110,12 +116,31 @@ impl MetricsRepo {
     /// sample commits or none do, and the call resolves once they have.
     /// Samples are applied in `samples` order, so for a repeated
     /// `(series_id, ts)` the later sample's value is the one stored.
-    pub async fn insert_samples(&self, samples: Vec<Sample>) -> Result<(), StoreError> {
+    ///
+    /// Retention prunes series with no samples left, so a caller's cached
+    /// series id can go stale. If any sample names a series that no longer
+    /// exists, nothing is written and the missing ids are returned for the
+    /// caller to re-register and retry. Checking inside the write keeps a
+    /// stale id from failing the foreign key and, with it, every other write
+    /// batched into the same transaction.
+    pub async fn insert_samples(&self, samples: Vec<Sample>) -> Result<SampleWrite, StoreError> {
         if samples.is_empty() {
-            return Ok(());
+            return Ok(SampleWrite::default());
         }
+        let series: BTreeSet<i64> = samples.iter().map(|sample| sample.series_id).collect();
         self.writer
-            .submit_rows(samples.len(), move |tx| {
+            .submit_rows_returning(samples.len(), move |tx| {
+                let mut exists =
+                    tx.prepare_cached("SELECT 1 FROM series_metadata WHERE id = ?1")?;
+                let mut missing_series = Vec::new();
+                for &id in &series {
+                    if !exists.exists(params![id])? {
+                        missing_series.push(id);
+                    }
+                }
+                if !missing_series.is_empty() {
+                    return Ok(SampleWrite { missing_series });
+                }
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO samples_raw (series_id, ts_unix_ms, value) VALUES (?1, ?2, ?3)
                      ON CONFLICT(series_id, ts_unix_ms) DO UPDATE SET value = excluded.value",
@@ -127,7 +152,7 @@ impl MetricsRepo {
                         sample.value
                     ])?;
                 }
-                Ok(())
+                Ok(SampleWrite::default())
             })
             .await
     }
@@ -363,7 +388,11 @@ mod tests {
                 value: i as f64 + 0.123_456_789,
             })
             .collect();
-        repo.insert_samples(samples.clone()).await.expect("insert");
+        assert!(repo
+            .insert_samples(samples.clone())
+            .await
+            .expect("insert")
+            .is_complete());
 
         let range = TimeRange::new(base, base + time::Duration::minutes(1));
         let points = repo.query_series(id, range, 100).expect("query");
@@ -411,7 +440,11 @@ mod tests {
             ts: base,
             value: -1.0,
         });
-        repo.insert_samples(samples).await.expect("insert");
+        assert!(repo
+            .insert_samples(samples)
+            .await
+            .expect("insert")
+            .is_complete());
 
         let conn = store.reader_for_test();
         let count: i64 = conn

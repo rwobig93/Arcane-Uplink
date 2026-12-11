@@ -38,7 +38,15 @@ pub struct RetentionStats {
     pub size_cap_rollup_1m_trimmed: i64,
     pub size_cap_network_flows_trimmed: i64,
     pub size_cap_rollup_1h_trimmed: i64,
+    /// `series_metadata` rows deleted because no sample or rollup row
+    /// referenced them any more.
+    pub orphan_series_pruned: i64,
 }
+
+/// How long a newly registered series is exempt from the orphan prune.
+/// Registration and the first sample write are separate writer submissions,
+/// and a first write that fails leaves the series briefly without samples.
+pub const ORPHAN_SERIES_GRACE: time::Duration = time::Duration::hours(1);
 
 /// Configurable retention windows and size cap, mirroring
 /// [`crate::config::StoreConfig`]'s defaults so the two stay in sync unless
@@ -49,6 +57,9 @@ pub struct RetentionJob {
     pub rollup_1m_retention: time::Duration,
     pub rollup_1h_retention: time::Duration,
     pub max_db_size_bytes: u64,
+    /// Series registered within this long before `now` survive the orphan
+    /// prune even with no samples; see [`ORPHAN_SERIES_GRACE`].
+    pub orphan_series_grace: time::Duration,
 }
 
 impl RetentionJob {
@@ -58,11 +69,13 @@ impl RetentionJob {
             rollup_1m_retention: std_to_time_duration(config.rollup_1m_retention),
             rollup_1h_retention: std_to_time_duration(config.rollup_1h_retention),
             max_db_size_bytes: config.max_db_size_bytes,
+            orphan_series_grace: ORPHAN_SERIES_GRACE,
         }
     }
 
     /// Runs time-based retention for all three windows, then enforces the
-    /// size cap if the database is still too large afterwards. `now` is
+    /// size cap if the database is still too large afterwards, and finally
+    /// prunes series that no longer have any data. `now` is
     /// taken as a parameter (rather than read internally) so tests can
     /// drive retention with synthetic timestamps.
     pub async fn run_once(
@@ -105,7 +118,37 @@ impl RetentionJob {
         checkpoint(writer).await?;
 
         self.enforce_size_cap(writer, db_path, &mut stats).await?;
+        stats.orphan_series_pruned = self.prune_orphan_series(writer, now).await?;
         Ok(stats)
+    }
+
+    /// Deletes `series_metadata` rows that no `samples_raw`, `rollup_1m` or
+    /// `rollup_1h` row references, other than those registered within
+    /// [`Self::orphan_series_grace`] of `now`. Returns the number deleted.
+    ///
+    /// Runs on the single writer, so it is ordered against sample writes:
+    /// `MetricsRepo::insert_samples` checks its series still exist in the
+    /// same transaction and reports any that were pruned instead of failing,
+    /// leaving re-registration to the caller.
+    pub async fn prune_orphan_series(
+        &self,
+        writer: &StoreWriter,
+        now: Timestamp,
+    ) -> Result<i64, StoreError> {
+        let registered_before_ms = to_unix_ms(now - self.orphan_series_grace);
+        writer
+            .submit_returning(move |tx| {
+                let n = tx.execute(
+                    "DELETE FROM series_metadata
+                     WHERE created_at_unix_ms < ?1
+                       AND NOT EXISTS (SELECT 1 FROM samples_raw WHERE series_id = series_metadata.id)
+                       AND NOT EXISTS (SELECT 1 FROM rollup_1m WHERE series_id = series_metadata.id)
+                       AND NOT EXISTS (SELECT 1 FROM rollup_1h WHERE series_id = series_metadata.id)",
+                    params![registered_before_ms],
+                )?;
+                Ok(n as i64)
+            })
+            .await
     }
 
     /// If `db_path`'s on-disk size is still over [`Self::max_db_size_bytes`]
@@ -388,6 +431,158 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM samples_raw", [], |r| r.get(0))
             .expect("count raw");
         assert_eq!(raw_count, 1, "only the newer raw sample should survive");
+    }
+
+    #[tokio::test]
+    async fn prunes_series_left_without_data_and_keeps_rollup_only_and_new_series() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        let store = open_test_store_at(&db_path).await;
+        let metrics = store.metrics();
+
+        let now = uplink_core::time::now();
+        let registered = now - time::Duration::days(2);
+        let series = |name: &'static str, created_at: Timestamp| {
+            let metrics = metrics.clone();
+            async move {
+                metrics
+                    .upsert_series("resources", None, name, "gauge", None, created_at)
+                    .await
+                    .expect("upsert series")
+            }
+        };
+        let aged_out = series("disk.read[Data]", registered).await;
+        let minute_only = series("disk.read[D:]", registered).await;
+        let hour_only = series("disk.read[E:]", registered).await;
+        let live = series("cpu.total", registered).await;
+        let just_registered = series("gpu.util", now - time::Duration::minutes(1)).await;
+
+        metrics
+            .insert_sample(aged_out, now - time::Duration::hours(25), 1.0)
+            .await
+            .expect("old raw");
+        metrics
+            .insert_sample(live, now - time::Duration::hours(1), 1.0)
+            .await
+            .expect("new raw");
+        insert_rollup_row(
+            &store,
+            "rollup_1m",
+            minute_only,
+            now - time::Duration::days(1),
+        )
+        .await;
+        insert_rollup_row(
+            &store,
+            "rollup_1h",
+            hour_only,
+            now - time::Duration::days(2),
+        )
+        .await;
+
+        let stats = RetentionJob::new(&StoreConfig::at_path(&db_path))
+            .run_once(store.writer(), &db_path, now)
+            .await
+            .expect("run retention");
+
+        assert_eq!(stats.raw_deleted, 1);
+        assert_eq!(stats.orphan_series_pruned, 1);
+        let mut kept: Vec<i64> = metrics
+            .list_series("resources")
+            .expect("list")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(kept, vec![minute_only, hour_only, live, just_registered]);
+    }
+
+    /// A caller holding a pruned series id gets it reported back instead of
+    /// a foreign key failure, which would also fail every write batched with
+    /// it, and re-registering gives a fresh id that accepts the samples.
+    #[tokio::test]
+    async fn a_pruned_series_id_is_reported_and_re_registered_on_the_next_write() {
+        use crate::repos::metrics::Sample;
+
+        let store = crate::test_support::open_test_store().await;
+        let metrics = store.metrics();
+        let now = uplink_core::time::now();
+        let register = |name: &'static str| {
+            let metrics = metrics.clone();
+            async move {
+                metrics
+                    .upsert_series("resources", None, name, "gauge", None, now)
+                    .await
+                    .expect("upsert series")
+            }
+        };
+        let stale = register("disk.read[Data]").await;
+        let other = register("cpu.total").await;
+        let sample = |series_id: i64, offset_ms: i64, value: f64| Sample {
+            series_id,
+            ts: now + time::Duration::milliseconds(offset_ms),
+            value,
+        };
+        assert!(metrics
+            .insert_samples(vec![sample(other, 0, 1.0)])
+            .await
+            .expect("seed other")
+            .is_complete());
+
+        let mut job = RetentionJob::new(store.config());
+        job.orphan_series_grace = time::Duration::ZERO;
+        let pruned = job
+            .prune_orphan_series(store.writer(), now + time::Duration::seconds(1))
+            .await
+            .expect("prune");
+        assert_eq!(pruned, 1, "only the series without samples goes");
+        assert_eq!(
+            metrics
+                .find_series("resources", None, "disk.read[Data]")
+                .expect("find"),
+            None
+        );
+
+        let (with_stale, unrelated) = tokio::join!(
+            metrics.insert_samples(vec![sample(other, 500, 2.0), sample(stale, 500, 3.0)]),
+            metrics.insert_samples(vec![sample(other, 250, 4.0)]),
+        );
+        assert_eq!(with_stale.expect("stale write").missing_series, vec![stale]);
+        assert!(
+            unrelated
+                .expect("a write batched with it commits")
+                .is_complete(),
+            "the unrelated write is unaffected"
+        );
+        let other_values: Vec<f64> = metrics
+            .query_series(
+                other,
+                crate::query::TimeRange::new(now, now + time::Duration::seconds(1)),
+                10,
+            )
+            .expect("query")
+            .into_iter()
+            .map(|p| p.value)
+            .collect();
+        assert_eq!(
+            other_values,
+            vec![1.0, 4.0],
+            "nothing from the write naming a pruned series landed"
+        );
+
+        let fresh = register("disk.read[Data]").await;
+        assert_ne!(fresh, stale, "a pruned id is never reused");
+        assert!(metrics
+            .insert_samples(vec![sample(fresh, 500, 3.0)])
+            .await
+            .expect("retry")
+            .is_complete());
+        assert_eq!(
+            metrics
+                .find_series("resources", None, "disk.read[Data]")
+                .expect("find"),
+            Some(fresh)
+        );
     }
 
     async fn insert_rollup_row(
