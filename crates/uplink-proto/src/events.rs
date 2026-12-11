@@ -199,6 +199,9 @@ pub enum EventKind {
     DeviceRemoved,
     HardwareChanged(HardwareClass),
     ReachabilityIncident,
+    /// The Arcane Uplink service itself changed: lifecycle, a lost app
+    /// connection or a degraded part. See [`field::SERVICE_STATUS`].
+    AgentServiceChanged,
     /// A kind from a newer agent or source, carried by its raw id.
     Other(String),
 }
@@ -260,6 +263,7 @@ impl EventKind {
         ];
         kinds.extend(HardwareClass::ALL.map(EventKind::HardwareChanged));
         kinds.push(EventKind::ReachabilityIncident);
+        kinds.push(EventKind::AgentServiceChanged);
         kinds
     }
 
@@ -282,6 +286,7 @@ impl EventKind {
                 return Cow::Owned(format!("{HARDWARE_CHANGED_PREFIX}{}", class.id()))
             }
             EventKind::ReachabilityIncident => "reachability_incident",
+            EventKind::AgentServiceChanged => "agent_service_changed",
             EventKind::Other(id) => return Cow::Owned(id.clone()),
         })
     }
@@ -303,6 +308,7 @@ impl EventKind {
             "device_added" => EventKind::DeviceAdded,
             "device_removed" => EventKind::DeviceRemoved,
             "reachability_incident" => EventKind::ReachabilityIncident,
+            "agent_service_changed" => EventKind::AgentServiceChanged,
             other => other
                 .strip_prefix(HARDWARE_CHANGED_PREFIX)
                 .and_then(HardwareClass::from_id)
@@ -330,6 +336,7 @@ impl EventKind {
             | EventKind::DeviceRemoved
             | EventKind::HardwareChanged(_)
             | EventKind::ReachabilityIncident
+            | EventKind::AgentServiceChanged
             | EventKind::Other(_) => false,
         }
     }
@@ -496,6 +503,30 @@ pub mod field {
     pub const VERSION: &str = "version";
     pub const CURRENT_VERSION: &str = "current_version";
     pub const NOTES: &str = "notes";
+    /// What changed for an `agent_service_changed` event; one of
+    /// [`SERVICE_STATUSES`].
+    pub const SERVICE_STATUS: &str = "service_status";
+    /// Bounded reason code of a service change (for example a
+    /// `ConnectionLossReason` id), never free text.
+    pub const REASON: &str = "reason";
+    /// Part of the service a change concerns (for example a queue name).
+    pub const COMPONENT: &str = "component";
+    /// Unix milliseconds the condition began.
+    pub const SINCE_MS: &str = "since_ms";
+    /// Milliseconds the condition lasted.
+    pub const DURATION_MS: &str = "duration_ms";
+    /// The bounded values of [`SERVICE_STATUS`].
+    pub const SERVICE_STATUSES: [&str; 9] = [
+        "started",
+        "stopping",
+        "restarting",
+        "paused",
+        "resumed",
+        "privilege_changed",
+        "connection_lost",
+        "degraded",
+        "recovered",
+    ];
     /// Display name of the app a network event is about.
     pub const APP_NAME: &str = "app_name";
     /// Prefix of alert context entries (`detail.<key>`).
@@ -544,9 +575,10 @@ impl KindSetting {
     /// including kinds this build does not know, is `Notify`.
     pub fn default_for(kind: &EventKind) -> Self {
         let criticality = match kind {
-            EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_) => {
-                Criticality::Log
-            }
+            EventKind::DeviceAdded
+            | EventKind::DeviceRemoved
+            | EventKind::HardwareChanged(_)
+            | EventKind::AgentServiceChanged => Criticality::Log,
             EventKind::NetworkFirstSeen
             | EventKind::NetworkServiceFirstSeen
             | EventKind::NetworkThroughput
@@ -1502,6 +1534,7 @@ mod tests {
                 "hardware_changed.ram",
             ),
             (EventKind::ReachabilityIncident, "reachability_incident"),
+            (EventKind::AgentServiceChanged, "agent_service_changed"),
             (EventKind::Other("custom".into()), "custom"),
         ];
         assert_eq!(expected.len(), every_kind().len());
@@ -1520,6 +1553,15 @@ mod tests {
     }
 
     #[test]
+    fn missing_service_kind_defaults_to_log() {
+        let kind = EventKind::from_id("agent_service_changed");
+        assert_eq!(
+            KindSetting::default_for(&kind),
+            KindSetting::new(true, Criticality::Log)
+        );
+    }
+
+    #[test]
     fn default_table_matches_the_documented_kinds() {
         let settings = EventSettings::default();
         assert_eq!(settings.schema_version, EVENT_SETTINGS_SCHEMA);
@@ -1529,7 +1571,10 @@ mod tests {
         for kind in EventKind::known() {
             let expected = if matches!(
                 kind,
-                EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_)
+                EventKind::DeviceAdded
+                    | EventKind::DeviceRemoved
+                    | EventKind::HardwareChanged(_)
+                    | EventKind::AgentServiceChanged
             ) {
                 Criticality::Log
             } else {

@@ -97,7 +97,7 @@ impl TypeGroup {
         match self {
             TypeGroup::Network => "Network",
             TypeGroup::Installs => "Installs",
-            TypeGroup::Updates => "Updates",
+            TypeGroup::Updates => "Arcane Uplink",
             TypeGroup::Devices => "Devices and hardware",
             TypeGroup::SystemFiles => "System files",
             TypeGroup::Reachability => "Reachability",
@@ -113,7 +113,9 @@ impl TypeGroup {
             | EventKind::InstallUpdated
             | EventKind::InstallRemoved
             | EventKind::InstallFailed => TypeGroup::Installs,
-            EventKind::AgentUpdateAvailable | EventKind::AgentVersionChanged => TypeGroup::Updates,
+            EventKind::AgentUpdateAvailable
+            | EventKind::AgentVersionChanged
+            | EventKind::AgentServiceChanged => TypeGroup::Updates,
             EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_) => {
                 TypeGroup::Devices
             }
@@ -151,6 +153,9 @@ pub fn kind_description(kind: &EventKind) -> &'static str {
         EventKind::DeviceRemoved => "A device is disconnected",
         EventKind::HardwareChanged(_) => "The hardware of this type changes",
         EventKind::ReachabilityIncident => "A monitored target becomes unreachable",
+        EventKind::AgentServiceChanged => {
+            "The Arcane Uplink service starts, stops, loses its connection or degrades"
+        }
         EventKind::Other(_) => "Reported by a newer version of the Arcane Uplink service",
     }
 }

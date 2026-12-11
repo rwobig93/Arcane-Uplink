@@ -120,6 +120,7 @@ pub fn event_kind_label(kind: &EventKind) -> String {
             format!("Hardware changed: {}", hardware_class_label(*class))
         }
         EventKind::ReachabilityIncident => "Target unreachable".into(),
+        EventKind::AgentServiceChanged => "Arcane Uplink Service Change".into(),
         EventKind::Other(id) => id.clone(),
     }
 }
@@ -192,6 +193,7 @@ mod tests {
             EventKind::DeviceRemoved,
             EventKind::HardwareChanged(HardwareClass::Gpu),
             EventKind::ReachabilityIncident,
+            EventKind::AgentServiceChanged,
         ]
     }
 

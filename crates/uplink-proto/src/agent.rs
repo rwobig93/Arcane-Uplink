@@ -69,6 +69,29 @@ pub enum ConfigureCommand {
     /// outcome arrives through the `network` pillar's capabilities
     /// (`NetworkCapabilities::geoip`).
     RefreshGeoip,
+    /// The app reports a connection to the agent that it lost and regained,
+    /// so the agent can record an outage it could not observe itself.
+    /// Replies [`Response::Ack`].
+    ReportConnectionLoss(ConnectionLossReport),
+}
+
+/// An app's account of one lost connection to the agent. Carries no free text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionLossReport {
+    /// Unix milliseconds the connection was lost.
+    pub lost_at_ms: i64,
+    /// Unix milliseconds it was restored.
+    pub restored_at_ms: i64,
+    pub reason: ConnectionLossReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionLossReason {
+    Closed,
+    HandshakeFailed,
+    Timeout,
+    AccessDenied,
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -627,6 +650,31 @@ mod tests {
         ] {
             let request = Request::from_command(&Command::Configure(command)).unwrap();
             assert_eq!(request.tier, PermissionTier::Configure);
+        }
+    }
+
+    #[test]
+    fn connection_loss_report_round_trips() {
+        for reason in [
+            ConnectionLossReason::Closed,
+            ConnectionLossReason::HandshakeFailed,
+            ConnectionLossReason::Timeout,
+            ConnectionLossReason::AccessDenied,
+            ConnectionLossReason::Other,
+        ] {
+            let command = Command::Configure(ConfigureCommand::ReportConnectionLoss(
+                ConnectionLossReport {
+                    lost_at_ms: 1_700_000_000_000,
+                    restored_at_ms: 1_700_000_005_000,
+                    reason,
+                },
+            ));
+            let encoded = FrameCodec::encode(&command).expect("encodes");
+            assert_eq!(FrameCodec::decode::<Command>(&encoded).unwrap(), command);
+            assert_eq!(
+                Request::from_command(&command).unwrap().tier,
+                PermissionTier::Configure
+            );
         }
     }
 

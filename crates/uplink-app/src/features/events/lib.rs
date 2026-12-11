@@ -38,7 +38,7 @@ impl KindGroup {
         match self {
             KindGroup::Network => "Network",
             KindGroup::Installs => "Installs",
-            KindGroup::Updates => "Updates",
+            KindGroup::Updates => "Arcane Uplink",
             KindGroup::SystemFiles => "System files",
             KindGroup::Devices => "Devices and hardware",
             KindGroup::Reachability => "Reachability",
@@ -55,7 +55,9 @@ impl KindGroup {
             | EventKind::InstallUpdated
             | EventKind::InstallRemoved
             | EventKind::InstallFailed => KindGroup::Installs,
-            EventKind::AgentUpdateAvailable | EventKind::AgentVersionChanged => KindGroup::Updates,
+            EventKind::AgentUpdateAvailable
+            | EventKind::AgentVersionChanged
+            | EventKind::AgentServiceChanged => KindGroup::Updates,
             EventKind::SystemFileChanged => KindGroup::SystemFiles,
             EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_) => {
                 KindGroup::Devices
@@ -84,6 +86,7 @@ pub fn kind_icon(kind: &EventKind) -> Icon {
         | EventKind::InstallRemoved
         | EventKind::InstallFailed => Icon::Package,
         EventKind::AgentUpdateAvailable | EventKind::AgentVersionChanged => Icon::CloudDownload,
+        EventKind::AgentServiceChanged => Icon::Info,
         EventKind::SystemFileChanged => Icon::FileText,
         EventKind::DeviceAdded | EventKind::DeviceRemoved => Icon::Usb,
         EventKind::HardwareChanged(HardwareClass::Gpu) => Icon::MonitorCog,
@@ -456,7 +459,7 @@ mod tests {
             [
                 "Network",
                 "Installs",
-                "Updates",
+                "Arcane Uplink",
                 "System files",
                 "Devices and hardware",
                 "Reachability",

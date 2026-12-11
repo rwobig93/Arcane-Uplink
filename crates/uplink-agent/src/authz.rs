@@ -177,6 +177,7 @@ impl ConsentPolicy {
         // databases installed in the last few minutes, which bounds repeats.
         ("agent", "SetGeoipDownload", ConsentClass::LocalSetting),
         ("agent", "RefreshGeoip", ConsentClass::LocalSetting),
+        ("agent", "ReportConnectionLoss", ConsentClass::LocalSetting),
         // alerts: channel destinations and secrets drive outbound delivery on
         // the signed-in user's behalf - any interactive user since item
         // 20-13, bounded by the `net_guard` SSRF policy.
@@ -401,6 +402,7 @@ impl ConsentClassified for uplink_proto::agent::ConfigureCommand {
             C::Restart => "Restart",
             C::SetGeoipDownload { .. } => "SetGeoipDownload",
             C::RefreshGeoip => "RefreshGeoip",
+            C::ReportConnectionLoss(_) => "ReportConnectionLoss",
         }
     }
 }
@@ -856,6 +858,14 @@ mod tests {
             ),
             (
                 ag::ConfigureCommand::RefreshGeoip,
+                ConsentClass::LocalSetting,
+            ),
+            (
+                ag::ConfigureCommand::ReportConnectionLoss(ag::ConnectionLossReport {
+                    lost_at_ms: 1,
+                    restored_at_ms: 2,
+                    reason: ag::ConnectionLossReason::Closed,
+                }),
                 ConsentClass::LocalSetting,
             ),
         ];

@@ -272,6 +272,10 @@ impl AgentPillarService {
                 tracing::info!(peer = %ctx.peer, "geoip refresh requested over ipc");
                 Ok(Response::Geoip(view))
             }
+            ConfigureCommand::ReportConnectionLoss(_) => Err(RemoteError::new(
+                ErrorCode::Unimplemented,
+                "connection loss reports are not handled by this agent",
+            )),
         }
     }
 }
