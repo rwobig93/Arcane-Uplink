@@ -225,6 +225,12 @@ impl AlertsHub {
         self.pillar.flush_notifications().await;
     }
 
+    /// Notification deliveries refused within the health window ending at
+    /// `now`.
+    pub fn recent_skipped_notifications(&self, now: std::time::Instant) -> u64 {
+        self.pillar.recent_skipped_notifications(now)
+    }
+
     /// Evaluates one pillar input and publishes the resulting lifecycle events.
     pub async fn handle_input(&self, input: &AlertInput) {
         let target_name = match input {

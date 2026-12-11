@@ -4,11 +4,12 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use uplink_collectors::error::PersistError;
+use uplink_collectors::health_window::HEALTH_WINDOW;
 use uplink_collectors::reachability::common::scheduler::SchedulerConfig;
 use uplink_collectors::reachability::common::{
     incident_summary_named, HopEnrichment, HopSeries, PingOptions, PingSeries, ProbeError,
@@ -114,11 +115,20 @@ struct MemoryStore {
     runs: Mutex<Vec<ProbeRun>>,
     events: Mutex<Vec<ReachabilityEvent>>,
     event_target_names: Mutex<Vec<String>>,
+    /// Further `record_run` calls that fail before writes succeed again.
+    failing_runs: Mutex<u32>,
 }
 
 #[async_trait]
 impl ProbePersistence for MemoryStore {
     async fn record_run(&self, run: &ProbeRun) -> Result<(), PersistError> {
+        {
+            let mut failing = self.failing_runs.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                return Err(PersistError("disk full".into()));
+            }
+        }
         self.runs.lock().unwrap().push(run.clone());
         Ok(())
     }
@@ -680,6 +690,74 @@ async fn collector_schedules_runs_until_stopped() {
         collector.health(),
         CollectorHealth::Unavailable { .. }
     ));
+}
+
+#[tokio::test]
+async fn health_recovers_once_a_transient_persist_failure_leaves_the_window() {
+    let prober = ScriptedProber::new(ProbeModes::FULL, Vec::new(), reachable());
+    let h = harness(prober, AlertSink::disconnected());
+    h.engine
+        .upsert_target(Target::new("t", DEST.to_string()))
+        .await
+        .unwrap();
+    let collector = ReachabilityCollector::new(h.engine.clone(), PrivilegeMode::Privileged);
+    collector.start().await.unwrap();
+    assert_eq!(collector.health(), CollectorHealth::Healthy);
+
+    *h.store.failing_runs.lock().unwrap() = 1;
+    h.engine.run_target("t", false).await.unwrap();
+    h.engine.run_target("t", false).await.unwrap();
+    assert_eq!(h.engine.persist_failures(), 1);
+
+    let now = Instant::now();
+    for _poller in 0..2 {
+        let CollectorHealth::Degraded { reason } = collector.health_at(now) else {
+            panic!("a failure in the window degrades health for every poller");
+        };
+        assert!(
+            reason.contains("1 probe runs or events failed to persist"),
+            "{reason}"
+        );
+    }
+    assert_eq!(
+        collector.health_at(now + HEALTH_WINDOW),
+        CollectorHealth::Healthy
+    );
+    assert_eq!(h.engine.persist_failures(), 1, "the lifetime total is kept");
+    collector.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn every_health_poller_sees_dropped_alert_inputs_until_the_window_passes() {
+    let prober = ScriptedProber::new(ProbeModes::FULL, Vec::new(), reachable());
+    let (tx, _rx) = mpsc::channel(1);
+    let alerts = AlertSink::new(tx).for_source();
+    assert!(alerts.emit(AlertInput::Metric {
+        series: "filler".into(),
+        value: 0.0,
+        ts_unix_ms: 0,
+    }));
+    let h = harness(prober, alerts.clone());
+    let collector = ReachabilityCollector::new(h.engine.clone(), PrivilegeMode::Privileged);
+    collector.start().await.unwrap();
+    assert!(!alerts.emit(AlertInput::Metric {
+        series: "dropped".into(),
+        value: 0.0,
+        ts_unix_ms: 0,
+    }));
+
+    let now = Instant::now();
+    for _poller in 0..2 {
+        let CollectorHealth::Degraded { reason } = collector.health_at(now) else {
+            panic!("a drop in the window degrades health for every poller");
+        };
+        assert!(reason.contains("1 reachability events dropped"), "{reason}");
+    }
+    assert_eq!(
+        collector.health_at(now + HEALTH_WINDOW),
+        CollectorHealth::Healthy
+    );
+    collector.stop().await.unwrap();
 }
 
 #[tokio::test]

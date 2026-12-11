@@ -3,43 +3,11 @@
 //! trailing [`HEALTH_WINDOW`], so a past stall does not keep the collector
 //! degraded.
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+pub use crate::health_window::{WindowedCounter, HEALTH_WINDOW};
+
 use super::persist_queue::PersistReport;
-
-/// Length of the window over which loss and persistence counters count
-/// towards health.
-pub const HEALTH_WINDOW: Duration = Duration::from_secs(10 * 60);
-
-/// Change of a monotonically growing total over a trailing window.
-#[derive(Debug)]
-pub struct WindowedCounter {
-    samples: VecDeque<(Instant, u64)>,
-}
-
-impl WindowedCounter {
-    pub fn new(now: Instant, baseline: u64) -> Self {
-        Self {
-            samples: VecDeque::from([(now, baseline)]),
-        }
-    }
-
-    /// Records `total` and returns how much it grew within `window`. A total
-    /// below the previous one (a counter reset) restarts the baseline.
-    pub fn observe(&mut self, now: Instant, total: u64, window: Duration) -> u64 {
-        if self.samples.back().is_some_and(|&(_, last)| total < last) {
-            self.samples.clear();
-        }
-        self.samples.push_back((now, total));
-        // Keep the newest sample at or before the window start as the baseline.
-        while self.samples.len() > 1 && now.duration_since(self.samples[1].0) >= window {
-            self.samples.pop_front();
-        }
-        let baseline = self.samples.front().map_or(total, |&(_, value)| value);
-        total.saturating_sub(baseline)
-    }
-}
 
 /// Lifetime store-write totals read at one point in time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -220,17 +188,6 @@ mod tests {
                 persist_errors: 1,
                 ..PersistHealthCounts::default()
             }
-        );
-    }
-
-    #[test]
-    fn counter_reset_restarts_the_baseline() {
-        let start = Instant::now();
-        let mut counter = WindowedCounter::new(start, 0);
-        counter.observe(start + Duration::from_secs(1), 50, HEALTH_WINDOW);
-        assert_eq!(
-            counter.observe(start + Duration::from_secs(2), 0, HEALTH_WINDOW),
-            0
         );
     }
 }

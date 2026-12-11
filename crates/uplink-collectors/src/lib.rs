@@ -9,6 +9,7 @@
 //! File ownership and shared-file rules: `docs/architecture/contracts.md`.
 
 pub mod error;
+pub mod health_window;
 pub mod service;
 
 pub mod host_changes;

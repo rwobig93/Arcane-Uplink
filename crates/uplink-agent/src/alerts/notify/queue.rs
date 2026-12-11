@@ -4,9 +4,11 @@
 //! delivery is queued; only the delivery and its audit row are deferred.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
+use uplink_collectors::health_window::WindowedTally;
 use uplink_core::action::Action;
 
 use super::ActionDispatcher;
@@ -41,6 +43,8 @@ pub struct NotificationQueue<A> {
     dispatcher: Arc<ActionDispatcher<A>>,
     capacity: usize,
     tx: OnceLock<mpsc::Sender<Job>>,
+    /// Deliveries refused because the queue was full or the worker stopped.
+    skipped: WindowedTally,
 }
 
 impl<A: ActionsAudit + 'static> NotificationQueue<A> {
@@ -53,6 +57,7 @@ impl<A: ActionsAudit + 'static> NotificationQueue<A> {
             dispatcher: Arc::new(dispatcher),
             capacity: capacity.max(1),
             tx: OnceLock::new(),
+            skipped: WindowedTally::new(),
         }
     }
 
@@ -80,6 +85,7 @@ impl<A: ActionsAudit + 'static> NotificationQueue<A> {
             Err(TrySendError::Full(_)) => QUEUE_FULL,
             Err(TrySendError::Closed(_)) => WORKER_STOPPED,
         };
+        self.skipped.record();
         tracing::warn!(
             rule_id = rule_id.unwrap_or_default(),
             alert_id = event.alert_id,
@@ -100,6 +106,12 @@ impl<A: ActionsAudit + 'static> NotificationQueue<A> {
         if tx.send(Job::Flush(done)).await.is_ok() {
             let _ = finished.await;
         }
+    }
+
+    /// Deliveries refused within the health window ending at `now`. Reading
+    /// never resets the count.
+    pub fn recent_skipped(&self, now: Instant) -> u64 {
+        self.skipped.recent(now)
     }
 
     fn sender(&self) -> &mpsc::Sender<Job> {
@@ -137,6 +149,7 @@ mod tests {
 
     use async_trait::async_trait;
     use parking_lot::Mutex;
+    use uplink_collectors::health_window::HEALTH_WINDOW;
     use uplink_core::action::ActionOutcome;
 
     use super::*;
@@ -220,6 +233,11 @@ mod tests {
             &entry.outcome,
             ActionOutcome::Failed { reason } if reason == QUEUE_FULL
         )));
+        let skipped = audited.len() as u64;
+        let now = Instant::now();
+        assert_eq!(queue.recent_skipped(now), skipped);
+        assert_eq!(queue.recent_skipped(now), skipped, "reading never resets");
+        assert_eq!(queue.recent_skipped(now + HEALTH_WINDOW), 0);
     }
 
     #[tokio::test]

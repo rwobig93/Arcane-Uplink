@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use uplink_collectors::health_window::HEALTH_WINDOW_MINUTES;
 use uplink_collectors::service::AlertSink;
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
 use uplink_proto::alerts::AlertInput;
@@ -176,18 +177,25 @@ impl Collector for AlertFanIn {
     }
 
     fn health(&self) -> CollectorHealth {
+        self.health_at(Instant::now())
+    }
+}
+
+impl AlertFanIn {
+    /// [`Collector::health`] as of `now`. Dropped inputs and skipped
+    /// notifications count while they sit in the health window; reading them
+    /// never resets them, so every poller sees the same health.
+    fn health_at(&self, now: Instant) -> CollectorHealth {
         if self.running.lock().is_none() {
             return CollectorHealth::Unavailable {
                 reason: "not started".into(),
             };
         }
         let mut faults = self.hub.channel_faults();
-        match self.sink.take_interval_dropped_total() {
-            0 => {}
-            dropped => faults.push(format!(
-                "{dropped} alert inputs dropped because the queue was full since the last check"
-            )),
-        }
+        faults.extend(queue_faults(
+            self.sink.recent_dropped_total(now),
+            self.hub.recent_skipped_notifications(now),
+        ));
         match faults.is_empty() {
             true => CollectorHealth::Healthy,
             false => CollectorHealth::Degraded {
@@ -195,6 +203,23 @@ impl Collector for AlertFanIn {
             },
         }
     }
+}
+
+/// Health lines for alert inputs and notifications lost within the health
+/// window.
+fn queue_faults(dropped_inputs: u64, skipped_notifications: u64) -> Vec<String> {
+    let mut faults = Vec::new();
+    if dropped_inputs > 0 {
+        faults.push(format!(
+            "{dropped_inputs} alert inputs dropped because the queue was full in the last {HEALTH_WINDOW_MINUTES} min"
+        ));
+    }
+    if skipped_notifications > 0 {
+        faults.push(format!(
+            "{skipped_notifications} alert notifications skipped because the notification queue was full or stopped in the last {HEALTH_WINDOW_MINUTES} min"
+        ));
+    }
+    faults
 }
 
 #[cfg(test)]
@@ -249,5 +274,57 @@ mod tests {
         drop(sink);
         assert!(lanes.recv().await.is_some());
         assert!(lanes.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn every_poller_sees_dropped_inputs_until_the_window_passes() {
+        use uplink_collectors::health_window::HEALTH_WINDOW;
+        use uplink_collectors::service::MemorySettingsStore;
+
+        use crate::alerts::local_clock::LocalClock;
+        use crate::alerts::persistence::StoreAlertsPersistence;
+        use crate::alerts::secrets::FileSecretStore;
+        use crate::alerts::service::AlertsHubDeps;
+        use crate::runtime::test_support::TempStore;
+
+        let temp = TempStore::open().await;
+        let hub = AlertsHub::load(AlertsHubDeps {
+            persistence: StoreAlertsPersistence::new(temp.store.alerts()),
+            settings: Arc::new(MemorySettingsStore::default()),
+            secrets: Arc::new(FileSecretStore::new(temp.path("secrets.json"))),
+            clock: Arc::new(LocalClock::utc()),
+        })
+        .await
+        .unwrap();
+        let (fan_in, sink) = AlertFanIn::new(hub, PrivilegeMode::Degraded, 1);
+        // Fill the metric lane before the drain starts so exactly one drops.
+        assert!(sink.emit(metric(1.0)));
+        assert!(!sink.emit(metric(2.0)));
+        fan_in.start().await.unwrap();
+
+        let now = Instant::now();
+        for _poller in 0..2 {
+            let CollectorHealth::Degraded { reason } = fan_in.health_at(now) else {
+                panic!("a drop in the window degrades health for every poller");
+            };
+            assert!(reason.contains("1 alert inputs dropped"), "{reason}");
+        }
+        assert_eq!(
+            fan_in.health_at(now + HEALTH_WINDOW),
+            CollectorHealth::Healthy
+        );
+        fan_in.stop().await.unwrap();
+    }
+
+    #[test]
+    fn queue_faults_name_each_lost_kind() {
+        assert!(queue_faults(0, 0).is_empty());
+        assert_eq!(
+            queue_faults(2, 3),
+            vec![
+                "2 alert inputs dropped because the queue was full in the last 10 min",
+                "3 alert notifications skipped because the notification queue was full or stopped in the last 10 min",
+            ]
+        );
     }
 }

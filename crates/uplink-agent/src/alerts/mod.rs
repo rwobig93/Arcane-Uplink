@@ -124,6 +124,12 @@ impl<P: AlertsPersistence + ActionsAudit + 'static> AlertsPillar<P> {
         self.notifications.flush().await;
     }
 
+    /// Notification deliveries refused within the health window ending at
+    /// `now`.
+    pub fn recent_skipped_notifications(&self, now: std::time::Instant) -> u64 {
+        self.notifications.recent_skipped(now)
+    }
+
     /// Replaces the active rule set (`ConfigureCommand::UpsertRule` /
     /// `DeleteRule` - IPC wiring is the integration step's job).
     pub fn set_rules(&self, rules: Vec<Rule>) {

@@ -40,6 +40,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-agent/tests/runtime_wiring.rs` - end-to-end runtime integration test (pillars registered, persistence, alert fan-in, shutdown).
 - `crates/uplink-collectors/` - per-pillar collectors in `<pillar>/{common,windows,linux}`; `src/service.rs` is the pillar service seam (PillarBackend, PillarParts, PillarBuildContext).
 - `crates/uplink-collectors/src/<pillar>/common/` - OS-agnostic contracts and logic per pillar shared by both OSes.
+- `crates/uplink-collectors/src/health_window.rs` - `WindowedCounter` / `WindowedTally`: non-consuming 10-minute windowed health counters shared by collectors and agent.
 - `crates/uplink-collectors/src/network/common/persist_{queue,health,backlog}.rs` - non-blocking network flow write queue (single FIFO writer), windowed persist health notes, held-row cap shared by the Windows and Linux pumps.
 - `crates/uplink-collectors/src/reachability/checks/` - HTTP/TLS/DNS/TCP check execution (HTTP+TLS behind the default-off `https-checks` feature).
 - `crates/uplink-collectors/src/reachability/checks/url_contract.rs` - `WriteOnlyUrl`: check URLs redacted at Read tier, `url_set` keeps the stored value on edit.

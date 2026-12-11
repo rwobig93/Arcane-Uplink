@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,7 @@ use super::common::{
     ProbePersistence, Prober, TraceOptions,
 };
 use super::consent::ConsentGate;
+use crate::health_window::{WindowedTally, HEALTH_WINDOW_MINUTES};
 use crate::service::{
     settings_key, AlertSink, BackendContext, BuildError, Enricher, PillarBackend,
     PillarBuildContext, PillarParts, SettingsStore,
@@ -154,7 +155,7 @@ pub struct ReachabilityEngine {
     events: broadcast::Sender<ReachabilityEvent>,
     wake: Notify,
     scheduler_running: AtomicBool,
-    persist_failures: AtomicU64,
+    persist_failures: WindowedTally,
 }
 
 fn unknown_target(target_id: &str) -> RemoteError {
@@ -184,7 +185,7 @@ impl ReachabilityEngine {
             events: broadcast::channel(capacity).0,
             wake: Notify::new(),
             scheduler_running: AtomicBool::new(false),
-            persist_failures: AtomicU64::new(0),
+            persist_failures: WindowedTally::new(),
         })
     }
 
@@ -202,7 +203,13 @@ impl ReachabilityEngine {
 
     /// Runs and events that failed to persist since start.
     pub fn persist_failures(&self) -> u64 {
-        self.persist_failures.load(Ordering::Relaxed)
+        self.persist_failures.total()
+    }
+
+    /// Runs and events that failed to persist within the health window
+    /// ending at `now`.
+    pub fn recent_persist_failures(&self, now: Instant) -> u64 {
+        self.persist_failures.recent(now)
     }
 
     /// Loads persisted targets into the schedule.
@@ -505,7 +512,7 @@ impl ReachabilityEngine {
     /// resulting events.
     pub async fn record(&self, target: &Target, run: ProbeRun) -> Vec<ReachabilityEvent> {
         if self.store.record_run(&run).await.is_err() {
-            self.persist_failures.fetch_add(1, Ordering::Relaxed);
+            self.persist_failures.record();
         }
         let events = {
             let mut state = self.lock();
@@ -524,7 +531,7 @@ impl ReachabilityEngine {
                 target.name.as_str()
             };
             if self.store.record_event(event, name).await.is_err() {
-                self.persist_failures.fetch_add(1, Ordering::Relaxed);
+                self.persist_failures.record();
             }
             self.alerts.emit(AlertInput::Reachability(event.clone()));
             let _ = self.events.send(event.clone());
@@ -734,6 +741,37 @@ impl ReachabilityCollector {
     fn task(&self) -> MutexGuard<'_, Option<SchedulerTask>> {
         self.task.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// [`Collector::health`] as of `now`. Persist failures and alert queue
+    /// drops only count while they sit in the health window, and reading
+    /// them never resets them.
+    pub fn health_at(&self, now: Instant) -> CollectorHealth {
+        if self.task().is_none() {
+            return CollectorHealth::Unavailable {
+                reason: "not started".into(),
+            };
+        }
+        if let Some(reason) = self.engine.prober.degraded_reason() {
+            return CollectorHealth::Degraded { reason };
+        }
+        let persist_failures = self.engine.recent_persist_failures(now);
+        if persist_failures > 0 {
+            return CollectorHealth::Degraded {
+                reason: format!(
+                    "{persist_failures} probe runs or events failed to persist in the last {HEALTH_WINDOW_MINUTES} min"
+                ),
+            };
+        }
+        let dropped = self.engine.alerts.recent_dropped(now);
+        if dropped > 0 {
+            return CollectorHealth::Degraded {
+                reason: format!(
+                    "{dropped} reachability events dropped by a full alert queue in the last {HEALTH_WINDOW_MINUTES} min"
+                ),
+            };
+        }
+        CollectorHealth::Healthy
+    }
 }
 
 #[async_trait]
@@ -777,28 +815,6 @@ impl Collector for ReachabilityCollector {
     }
 
     fn health(&self) -> CollectorHealth {
-        if self.task().is_none() {
-            return CollectorHealth::Unavailable {
-                reason: "not started".into(),
-            };
-        }
-        if let Some(reason) = self.engine.prober.degraded_reason() {
-            return CollectorHealth::Degraded { reason };
-        }
-        let persist_failures = self.engine.persist_failures();
-        if persist_failures > 0 {
-            return CollectorHealth::Degraded {
-                reason: format!("{persist_failures} probe runs or events failed to persist"),
-            };
-        }
-        let dropped = self.engine.alerts.take_interval_dropped();
-        if dropped > 0 {
-            return CollectorHealth::Degraded {
-                reason: format!(
-                    "{dropped} reachability events dropped by a full alert queue since the last check"
-                ),
-            };
-        }
-        CollectorHealth::Healthy
+        self.health_at(Instant::now())
     }
 }
