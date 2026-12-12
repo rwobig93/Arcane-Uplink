@@ -120,9 +120,26 @@ impl<'a, Message: 'a> HoverLabel<'a, Message> {
         .max_width(MAX_WIDTH)
         .padding([4, 8])
         .style(p.tooltip());
+        Self::with_bubble(content.into(), bubble.into())
+    }
+
+    /// For callers without a palette: the label takes the theme's text colour and `style` frames it.
+    pub fn styled(
+        content: impl Into<Element<'a, Message>>,
+        label: impl Into<String>,
+        style: impl Fn(&Theme) -> container::Style + 'a,
+    ) -> Self {
+        let bubble = container(text(label.into()).size(12).wrapping(Wrapping::Word))
+            .max_width(MAX_WIDTH)
+            .padding([4, 8])
+            .style(style);
+        Self::with_bubble(content.into(), bubble.into())
+    }
+
+    fn with_bubble(content: Element<'a, Message>, bubble: Element<'a, Message>) -> Self {
         Self {
-            content: content.into(),
-            bubble: bubble.into(),
+            content,
+            bubble,
             delay: DEFAULT_DELAY,
             position: Position::default(),
         }
@@ -437,6 +454,13 @@ mod tests {
             Point::new(720.0, 580.0)
         );
         assert_eq!(place(Position::Right, edge, size, window).x, 720.0);
+    }
+
+    #[test]
+    fn a_styled_label_keeps_the_default_position_and_delay() {
+        let label = HoverLabel::<()>::styled(text("x"), "label", container::rounded_box);
+        assert_eq!(label.position, Position::Right);
+        assert_eq!(label.delay, DEFAULT_DELAY);
     }
 
     #[test]

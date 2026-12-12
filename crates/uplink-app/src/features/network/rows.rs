@@ -20,6 +20,7 @@ use super::lib::live_activity::{app_idle_secs, flow_idle_secs, flow_row_id, form
 use super::Message;
 use crate::config::NetworkRateUnit;
 use crate::format::{format_size, UNKNOWN};
+use crate::kit::hover_label::{HoverLabel, Position};
 use crate::kit::table::Column;
 
 const CELL_TEXT: f32 = 13.0;
@@ -87,16 +88,9 @@ pub(super) fn enrichment_cell<'a, M: 'a>(value: &'a str, no_database: bool) -> E
     if !no_database {
         return cell(value);
     }
-    iced::widget::tooltip(
-        cell(value),
-        container(text(NO_DATABASE_TOOLTIP).size(12))
-            .max_width(300)
-            .padding([4, 8])
-            .style(container::rounded_box),
-        iced::widget::tooltip::Position::Bottom,
-    )
-    .snap_within_viewport(true)
-    .into()
+    HoverLabel::styled(cell(value), NO_DATABASE_TOOLTIP, container::rounded_box)
+        .position(Position::Bottom)
+        .into()
 }
 
 pub(super) fn compare_text(a: &str, b: &str) -> Ordering {
