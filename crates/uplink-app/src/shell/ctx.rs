@@ -173,7 +173,13 @@ impl AppCtx {
         let _guard = runtime.enter();
         let bridge = super::bridge::HostBridge::new();
         let host = Arc::new(HostHandle::start(bridge.events));
-        let dir = std::env::temp_dir().join(format!("uplink-app-detached-{}", std::process::id()));
+        // Per context: a shared directory lets one test's persisted settings preset another's.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "uplink-app-detached-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let config = ConfigHandle::with_store(
             ConfigStore::new(dir.join(crate::config::FILE_NAME)),
             std::time::Duration::from_millis(50),

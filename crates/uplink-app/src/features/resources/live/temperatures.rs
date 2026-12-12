@@ -1126,6 +1126,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn start_runs_sc_exe_by_absolute_path_hidden() {
         let launch = StartPawnIo::launch();
         assert!(launch.program().is_absolute());
