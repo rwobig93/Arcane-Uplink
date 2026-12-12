@@ -197,9 +197,8 @@ impl IpcClient {
     /// Sent once per outage; any rejection (older agent, consent denied, rate
     /// limit) is final.
     async fn report_connection_loss(connection: Connection, report: agent::ConnectionLossReport) {
-        let command = agent::Command::Configure(agent::ConfigureCommand::ReportConnectionLoss(
-            report,
-        ));
+        let command =
+            agent::Command::Configure(agent::ConfigureCommand::ReportConnectionLoss(report));
         if let Err(err) = connection.request(&command).await {
             tracing::debug!(error = %err, "agent did not accept the connection loss report");
         }

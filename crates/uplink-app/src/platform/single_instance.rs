@@ -680,9 +680,10 @@ pub fn update(message: Message, _ctx: &mut AppCtx) -> Task<crate::shell::Message
         Message::Request(Request::Show(route)) => {
             let show = Task::done(crate::shell::Message::ShowMain);
             match route {
-                Some(route) => {
-                    Task::batch([show, Task::done(crate::shell::Message::NavigateFresh(route))])
-                }
+                Some(route) => Task::batch([
+                    show,
+                    Task::done(crate::shell::Message::NavigateFresh(route)),
+                ]),
                 None => show,
             }
         }
