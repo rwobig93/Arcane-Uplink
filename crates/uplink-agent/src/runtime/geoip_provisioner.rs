@@ -15,13 +15,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 use uplink_collectors::service::{settings_key, SettingsStore};
+use uplink_core::collector::CollectorHealth;
 use uplink_enrich::updater::{
     dbip_release_months, needs_refresh, DbIpEdition, Download, DownloadRequest, HttpsDownload,
     UpdaterError,
@@ -33,6 +35,7 @@ use uplink_proto::network::GeoIpStatus;
 
 use super::enrich::{EnrichmentAdapter, GeoIpState};
 use crate::agent_pillar::GeoIpControl;
+use crate::events::service_health::HealthSource;
 use crate::http_clients::{HttpClients, LazyClient, TLS_FIX};
 
 /// Age after which a database is downloaded again. DB-IP publishes monthly.
@@ -46,6 +49,15 @@ pub const MANUAL_REFRESH_MIN_AGE: Duration = Duration::from_secs(10 * 60);
 /// How often the database ages are checked. Only a stale database causes a
 /// download, so this also paces retries after a failure.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Component name of the database updates in health events.
+pub const HEALTH_COMPONENT: &str = "agent.geoip";
+
+/// Consecutive failed scheduled checks after which updates count as failing.
+const FAILING_ATTEMPTS: u32 = 2;
+
+/// Failing for this long counts as failing whatever the attempt count.
+const FAILING_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -86,6 +98,35 @@ impl Download for AgentDownload {
     }
 }
 
+/// The current run of failed update checks; a successful check ends it.
+#[derive(Debug, Default)]
+struct FailureRun {
+    since: Option<Instant>,
+    scheduled_attempts: u32,
+}
+
+impl FailureRun {
+    /// A manual refresh that fails starts the run but does not count as an
+    /// attempt: only the schedule decides whether updates keep failing.
+    fn failed(&mut self, now: Instant, scheduled: bool) {
+        self.since.get_or_insert(now);
+        if scheduled {
+            self.scheduled_attempts += 1;
+        }
+    }
+
+    fn cleared(&mut self) {
+        *self = Self::default();
+    }
+
+    fn persistent(&self, now: Instant) -> bool {
+        self.scheduled_attempts >= FAILING_ATTEMPTS
+            || self
+                .since
+                .is_some_and(|since| now.saturating_duration_since(since) >= FAILING_AFTER)
+    }
+}
+
 pub struct GeoIpProvisioner {
     dir: PathBuf,
     updater: Updater,
@@ -97,6 +138,7 @@ pub struct GeoIpProvisioner {
     wake: Notify,
     /// Serializes checks so a manual refresh never races a scheduled one.
     running: tokio::sync::Mutex<()>,
+    failures: Mutex<FailureRun>,
 }
 
 impl GeoIpProvisioner {
@@ -118,6 +160,7 @@ impl GeoIpProvisioner {
             forced: AtomicBool::new(false),
             wake: Notify::new(),
             running: tokio::sync::Mutex::new(()),
+            failures: Mutex::new(FailureRun::default()),
         })
     }
 
@@ -220,6 +263,7 @@ impl GeoIpProvisioner {
             .filter(|edition| unreadable || needs_refresh(&self.path(*edition), max_age))
             .collect();
         if due.is_empty() {
+            self.failures.lock().cleared();
             let status = GeoIpStatus::from(self.adapter.status());
             self.publish(status.clone());
             return status;
@@ -247,8 +291,14 @@ impl GeoIpProvisioner {
             self.adapter.status()
         };
         let status = match failure {
-            Some(reason) => GeoIpStatus::UpdateFailed(reason),
-            None => state.into(),
+            Some(reason) => {
+                self.failures.lock().failed(Instant::now(), !force);
+                GeoIpStatus::UpdateFailed(reason)
+            }
+            None => {
+                self.failures.lock().cleared();
+                state.into()
+            }
         };
         self.publish(status.clone());
         status
@@ -292,6 +342,24 @@ impl GeoIpProvisioner {
             download_enabled: self.enabled(),
             status,
         }
+    }
+
+    fn health_at(&self, now: Instant) -> CollectorHealth {
+        if self.failures.lock().persistent(now) {
+            CollectorHealth::Degraded {
+                reason: "update failed".to_owned(),
+            }
+        } else {
+            CollectorHealth::Healthy
+        }
+    }
+}
+
+/// Degraded once updates keep failing; a single failed check is retried on
+/// the next tick and is not reported.
+impl HealthSource for GeoIpProvisioner {
+    fn readings(&self) -> Vec<(String, CollectorHealth)> {
+        vec![(HEALTH_COMPONENT.to_owned(), self.health_at(Instant::now()))]
     }
 }
 
@@ -671,6 +739,60 @@ mod tests {
         let status = s.provisioner.refresh().await;
         assert_eq!(s.fake.urls().len(), 1, "a repeat refresh downloads nothing");
         assert!(both_present(&status), "{status:?}");
+    }
+
+    #[tokio::test]
+    async fn health_degrades_after_two_failed_scheduled_checks_and_clears_on_success() {
+        let s = setup(
+            Serve::Status(500),
+            true,
+            &[(CITY_DB, STALE), (ASN_DB, STALE)],
+        );
+        let now = Instant::now();
+        assert_eq!(s.provisioner.health_at(now), CollectorHealth::Healthy);
+
+        s.provisioner.check_if_enabled().await;
+        assert_eq!(s.provisioner.health_at(now), CollectorHealth::Healthy);
+
+        s.provisioner.check_if_enabled().await;
+        assert!(matches!(
+            s.provisioner.health_at(now),
+            CollectorHealth::Degraded { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_successful_check_ends_the_failure_run() {
+        let s = setup(Serve::Databases, true, &[]);
+        {
+            let mut failures = s.provisioner.failures.lock();
+            failures.failed(Instant::now(), true);
+            failures.failed(Instant::now(), true);
+        }
+        s.provisioner.check_if_enabled().await;
+        assert_eq!(
+            s.provisioner.health_at(Instant::now()),
+            CollectorHealth::Healthy
+        );
+    }
+
+    #[test]
+    fn manual_failures_do_not_count_but_a_day_of_failing_does() {
+        let start = Instant::now();
+        let mut run = FailureRun::default();
+        run.failed(start, false);
+        run.failed(start, false);
+        assert!(!run.persistent(start));
+        assert!(!run.persistent(start + FAILING_AFTER - Duration::from_secs(1)));
+        assert!(run.persistent(start + FAILING_AFTER));
+    }
+
+    #[tokio::test]
+    async fn readings_name_one_component() {
+        let s = setup(Serve::Databases, true, &[]);
+        let readings = s.provisioner.readings();
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0].0, HEALTH_COMPONENT);
     }
 
     fn control(s: &Setup) -> (Arc<GeoIpControlService>, Arc<dyn SettingsStore>) {

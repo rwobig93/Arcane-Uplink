@@ -5,6 +5,7 @@
 //! - [`adapters`], [`adapters_updates`], [`adapters_service`] - map existing
 //!   pillar signals, alert firings, agent version changes and agent lifecycle
 //!   transitions to drafts.
+//! - [`health_sources`] - the events pipeline's own health, for the monitor.
 //! - [`hub`] - [`EventsHub`]: applies the per-kind settings, dedups,
 //!   persists, publishes and routes each draft; owns the settings and the
 //!   system-file watch channel.
@@ -20,6 +21,7 @@
 pub mod adapters;
 pub mod adapters_service;
 pub mod adapters_updates;
+pub mod health_sources;
 pub mod hub;
 pub mod names;
 pub mod routing;

@@ -27,7 +27,6 @@
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -147,21 +146,6 @@ pub enum BuildError {
     Failed(String),
 }
 
-/// One source's drop count: lifetime, over the health window, and since the
-/// owner's previous interval read.
-#[derive(Debug, Default)]
-struct DropCounter {
-    windowed: WindowedTally,
-    interval: AtomicU64,
-}
-
-impl DropCounter {
-    fn record(&self) {
-        self.windowed.record();
-        self.interval.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 /// The queues an [`AlertSink`] feeds. Metric samples and events may share one
 /// queue or use separate lanes.
 #[derive(Debug, Clone)]
@@ -188,7 +172,7 @@ pub struct AlertSink {
     tx: Option<AlertLanes>,
     /// Metric series an enabled rule uses; `None` means every series is wanted.
     watched: Option<watch::Receiver<Arc<HashSet<String>>>>,
-    source: Arc<DropCounter>,
+    source: Arc<WindowedTally>,
     total: Arc<WindowedTally>,
 }
 
@@ -269,7 +253,7 @@ impl AlertSink {
 
     /// Inputs this source dropped because the engine queue was full, ever.
     pub fn dropped(&self) -> u64 {
-        self.source.windowed.total()
+        self.source.total()
     }
 
     /// Inputs dropped across every source, ever.
@@ -281,20 +265,13 @@ impl AlertSink {
     /// ([`crate::health_window::HEALTH_WINDOW`]). Never resets, so every
     /// health poller sees the same count.
     pub fn recent_dropped(&self, now: Instant) -> u64 {
-        self.source.windowed.recent(now)
+        self.source.recent(now)
     }
 
     /// Drops across every source within the health window ending at `now`.
     /// Never resets, so every health poller sees the same count.
     pub fn recent_dropped_total(&self, now: Instant) -> u64 {
         self.total.recent(now)
-    }
-
-    /// This source's drops since the previous call; resets the interval, so
-    /// only the source's own loop may call it. Health reads use
-    /// [`AlertSink::recent_dropped`].
-    pub fn take_interval_dropped(&self) -> u64 {
-        self.source.interval.swap(0, Ordering::Relaxed)
     }
 }
 
@@ -519,13 +496,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interval_counter_resets_after_being_taken() {
+    async fn a_source_drop_counts_in_total_and_in_the_window() {
         let (tx, _rx) = mpsc::channel(1);
         let sink = AlertSink::new(tx).for_source();
         assert!(sink.emit(metric()));
         assert!(!sink.emit(metric()));
-        assert_eq!(sink.take_interval_dropped(), 1);
-        assert_eq!(sink.take_interval_dropped(), 0);
         assert_eq!(sink.dropped(), 1);
         assert_eq!(sink.recent_dropped(std::time::Instant::now()), 1);
     }

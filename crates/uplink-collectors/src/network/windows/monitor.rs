@@ -37,6 +37,7 @@ use super::hosts::HostResolver;
 use super::live::{ActivityDetector, LiveViewBuilder};
 use super::select::{LossTotals, RecentLosses, SourceKind, SourceSelector};
 use super::table::TableFlowSource;
+use crate::health_window::HEALTH_WINDOW_MINUTES;
 use crate::network::throughput_watch::WatchThresholdFeed;
 use crate::service::{
     settings_key, AlertSink, BackendContext, Enricher, PillarBackend, PillarBuildContext,
@@ -890,10 +891,10 @@ impl Pump {
         let now = Instant::now();
         notes.extend(self.recent_losses.observe(now, totals).notes());
         notes.extend(self.persist_health.notes(now, &self.persist_report));
-        let dropped = self.inner.alerts.take_interval_dropped();
+        let dropped = self.inner.alerts.recent_dropped(now);
         if dropped > 0 {
             notes.push(format!(
-                "alert inputs dropped since the last check: {dropped}"
+                "alert inputs dropped in the last {HEALTH_WINDOW_MINUTES} minutes: {dropped}"
             ));
         }
         let note = (!notes.is_empty()).then(|| notes.join("; "));

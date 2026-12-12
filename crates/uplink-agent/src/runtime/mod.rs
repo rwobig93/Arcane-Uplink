@@ -42,7 +42,8 @@ use crate::alerts::secrets::SecretStore;
 use crate::alerts::service::{AlertsHub, AlertsHubDeps, AlertsService};
 use crate::events::adapters_service::AgentServiceEvents;
 use crate::events::adapters_updates::AgentVersionEvents;
-use crate::events::service_health::ServiceHealthMonitor;
+use crate::events::health_sources::EventsHealth;
+use crate::events::service_health::{HealthSource, ServiceHealthMonitor};
 use crate::events::sink::DEFAULT_EVENT_QUEUE;
 use crate::events::{EventSink, EventsHub, EventsHubDeps, EventsService};
 use crate::host::{AgentHostBuilder, RunningAgent};
@@ -220,6 +221,11 @@ impl Runtime {
         let health_monitor = self.shutdown.child_token();
         tasks.spawn(
             ServiceHealthMonitor::new(agent.state().clone(), service_events.clone())
+                .with_source(Arc::clone(&geoip) as Arc<dyn HealthSource>)
+                .with_source(Arc::new(EventsHealth::new(
+                    events_hub.clone(),
+                    events.drop_counter(),
+                )))
                 .run(health_monitor.clone()),
         );
         tasks.spawn(
