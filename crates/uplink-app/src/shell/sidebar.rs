@@ -10,6 +10,7 @@ use super::Message as ShellMessage;
 use crate::features::Route;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::focus_button::focus_button;
+use crate::kit::hover_label::HoverLabel;
 use crate::kit::icon::Icon;
 use crate::kit::tooltip::{Position as TooltipPosition, Tooltip};
 use crate::motion::{Animate, Animated, Easing, MotionClock, MotionDuration};
@@ -117,6 +118,7 @@ impl SidebarState {
                 .on_press(ShellMessage::Navigate(*route));
             let entry: Element<'a, ShellMessage> = entry.into();
             match routing::tooltip(*route, ctx.sidebar.events_unread, compact) {
+                Some(tip) if compact => HoverLabel::new(entry, tip, p).into(),
                 Some(tip) => Tooltip::new(entry, tip)
                     .position(TooltipPosition::Right)
                     .view(p),
