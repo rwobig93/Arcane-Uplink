@@ -1,10 +1,10 @@
-//! Hover label drawn as an overlay to the right of its content, without touching layout.
+//! Hover label drawn as an overlay beside its content, without touching layout.
 //!
 //! iced's `tooltip` invalidates the window layout when the bubble opens and closes, which makes
-//! the whole UI relayout and redraw. In a long list of icon-only entries every hover then costs a
-//! full frame, and its far-off redraw request replaces the pending frame time of a running scene.
-//! This widget keeps its hover state in the widget tree and only requests short redraws;
-//! the bubble is laid out inside the overlay pass, so the rest of the window stays untouched.
+//! the whole UI relayout and redraw, and its far-off redraw request replaces the pending frame time
+//! of a running scene. This widget keeps its hover state in the widget tree and only requests short
+//! redraws; the bubble is laid out inside the overlay pass, so the rest of the window stays untouched.
+//! It is the engine behind `kit::tooltip::Tooltip`.
 
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,16 @@ use crate::theme::Palette;
 /// of a running scene until the delay ended; a near one only brings a redraw forward. The later
 /// wakes are made from redraw events, where iced merges them with the scene's own request.
 const WAKE_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Which side of the hovered widget the bubble sits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Position {
+    Top,
+    Bottom,
+    Left,
+    #[default]
+    Right,
+}
 
 type Renderer = iced::Renderer;
 type Theme = iced::Theme;
@@ -92,6 +102,7 @@ pub struct HoverLabel<'a, Message> {
     content: Element<'a, Message>,
     bubble: Element<'a, Message>,
     delay: Duration,
+    position: Position,
 }
 
 impl<'a, Message: 'a> HoverLabel<'a, Message> {
@@ -113,7 +124,13 @@ impl<'a, Message: 'a> HoverLabel<'a, Message> {
             content: content.into(),
             bubble: bubble.into(),
             delay: DEFAULT_DELAY,
+            position: Position::default(),
         }
+    }
+
+    pub fn position(mut self, position: Position) -> Self {
+        self.position = position;
+        self
     }
 
     pub fn delay(mut self, delay: Duration) -> Self {
@@ -266,6 +283,7 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverLabel<'_, Message> {
                 bubble: &mut self.bubble,
                 tree: &mut rest[0],
                 anchor: bounds,
+                position: self.position,
             }))
         });
         match (content, bubble) {
@@ -282,6 +300,7 @@ struct Bubble<'a, 'b, Message> {
     bubble: &'b mut Element<'a, Message>,
     tree: &'b mut Tree,
     anchor: Rectangle,
+    position: Position,
 }
 
 impl<Message> overlay::Overlay<Message, Theme, Renderer> for Bubble<'_, '_, Message> {
@@ -292,7 +311,7 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for Bubble<'_, '_, Mess
             &layout::Limits::new(Size::ZERO, bounds),
         );
         let size = node.size();
-        let origin = place_right(self.anchor, size, bounds);
+        let origin = place(self.position, self.anchor, size, bounds);
         node.move_to(origin)
     }
 
@@ -316,10 +335,17 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for Bubble<'_, '_, Mess
     }
 }
 
-/// Top-left of a bubble of `size` placed right of `anchor`, vertically centred and kept inside `bounds`.
-fn place_right(anchor: Rectangle, size: Size, bounds: Size) -> Point {
-    let x = anchor.x + anchor.width + GAP;
-    let y = anchor.y + (anchor.height - size.height) / 2.0;
+/// Top-left of a bubble of `size` placed on the `position` side of `anchor`, centred on the other
+/// axis and kept inside `bounds`.
+fn place(position: Position, anchor: Rectangle, size: Size, bounds: Size) -> Point {
+    let centre_x = anchor.x + (anchor.width - size.width) / 2.0;
+    let centre_y = anchor.y + (anchor.height - size.height) / 2.0;
+    let (x, y) = match position {
+        Position::Right => (anchor.x + anchor.width + GAP, centre_y),
+        Position::Left => (anchor.x - size.width - GAP, centre_y),
+        Position::Top => (centre_x, anchor.y - size.height - GAP),
+        Position::Bottom => (centre_x, anchor.y + anchor.height + GAP),
+    };
     Point::new(
         x.min(bounds.width - size.width).max(0.0),
         y.min(bounds.height - size.height).max(0.0),
@@ -387,12 +413,47 @@ mod tests {
     }
 
     #[test]
-    fn the_bubble_sits_right_of_the_anchor_and_stays_on_screen() {
-        let anchor = Rectangle::new(Point::new(10.0, 100.0), Size::new(44.0, 40.0));
+    fn the_bubble_sits_on_the_chosen_side_and_stays_on_screen() {
+        let anchor = Rectangle::new(Point::new(100.0, 100.0), Size::new(44.0, 40.0));
         let size = Size::new(80.0, 20.0);
         let window = Size::new(800.0, 600.0);
-        assert_eq!(place_right(anchor, size, window), Point::new(66.0, 110.0));
+        let at = |p| place(p, anchor, size, window);
+        assert_eq!(at(Position::Right), Point::new(156.0, 110.0));
+        assert_eq!(at(Position::Left), Point::new(8.0, 110.0));
+        assert_eq!(at(Position::Top), Point::new(82.0, 68.0));
+        assert_eq!(at(Position::Bottom), Point::new(82.0, 152.0));
+
         let low = Rectangle::new(Point::new(10.0, 590.0), Size::new(44.0, 40.0));
-        assert_eq!(place_right(low, size, window).y, 580.0);
+        assert_eq!(place(Position::Right, low, size, window).y, 580.0);
+        let corner = Rectangle::new(Point::new(2.0, 2.0), Size::new(20.0, 20.0));
+        assert_eq!(
+            place(Position::Left, corner, size, window),
+            Point::new(0.0, 2.0)
+        );
+        assert_eq!(place(Position::Top, corner, size, window).y, 0.0);
+        let edge = Rectangle::new(Point::new(780.0, 580.0), Size::new(20.0, 20.0));
+        assert_eq!(
+            place(Position::Bottom, edge, size, window),
+            Point::new(720.0, 580.0)
+        );
+        assert_eq!(place(Position::Right, edge, size, window).x, 720.0);
+    }
+
+    #[test]
+    fn a_zero_delay_opens_on_the_first_wake() {
+        let t0 = Instant::now();
+        let (phase, wake) = step(Phase::Idle, true, t0, Duration::ZERO, false);
+        assert_eq!(wake, Wake::At(t0));
+        assert_eq!(
+            step(phase, true, t0, Duration::ZERO, true),
+            (Phase::Open, Wake::Now)
+        );
+    }
+
+    #[test]
+    fn the_first_wake_from_input_never_exceeds_the_wake_interval() {
+        let t0 = Instant::now();
+        let (_, wake) = step(Phase::Idle, true, t0, Duration::from_secs(5), false);
+        assert_eq!(wake, Wake::At(t0 + WAKE_INTERVAL));
     }
 }

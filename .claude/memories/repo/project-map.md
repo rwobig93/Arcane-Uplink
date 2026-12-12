@@ -107,7 +107,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/src/kit/modal.rs` - `ModalSize` presets, `body()` scroll helper with gutter, `anchored`/`top_bar`/`footer`, `window_size` body height cap.
 - `crates/uplink-app/src/kit/collapsible.rs` - `Collapsible::new(key, open, header, body)` with header slot, chevron, persisted open state via `UiStateToggle`.
 - `crates/uplink-app/src/kit/coordinate_field.rs` - single paste-friendly lat/lon input with help dialog; parses via `features/network/lib/geolocation.rs` `parse_pair`.
-- `crates/uplink-app/src/kit/hover_label.rs` - `HoverLabel` overlay-only hover bubble (no `invalidate_layout`); used by the collapsed sidebar entries, other tooltips use `kit/tooltip.rs`.
+- `crates/uplink-app/src/kit/hover_label.rs` - `HoverLabel`: overlay-only hover bubble (no `invalidate_layout`, early wake so a running effects scene keeps its frame time) with `Position`; engine behind `kit/tooltip.rs` `Tooltip`, which every tooltip user goes through.
 - `crates/uplink-app/src/kit/timeline.rs` - generic time bucketing and day grouping.
 - `crates/uplink-app/src/kit/panel.rs` - `Panel` (card chrome) and `Section` (title bar + body + header slot).
 - `crates/uplink-app/src/kit/checkbox.rs` - themed focusable checkbox.

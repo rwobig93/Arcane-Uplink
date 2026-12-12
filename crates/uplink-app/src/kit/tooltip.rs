@@ -2,13 +2,12 @@
 
 use std::time::Duration;
 
-use iced::widget::text::Wrapping;
-use iced::widget::{container, text, tooltip};
 use iced::Element;
 
+use super::hover_label::HoverLabel;
 use crate::theme::Palette;
 
-pub use iced::widget::tooltip::Position;
+pub use super::hover_label::Position;
 
 /// Pause before the bubble appears, so passing the cursor over a control stays quiet.
 pub const DEFAULT_DELAY: Duration = Duration::from_millis(450);
@@ -47,25 +46,17 @@ impl<'a, M: 'a> Tooltip<'a, M> {
     }
 
     pub fn view(self, p: Palette) -> Element<'a, M> {
-        let bubble = container(
-            text(self.label)
-                .size(12)
-                .color(p.text)
-                .wrapping(Wrapping::Word),
-        )
-        .max_width(MAX_WIDTH)
-        .padding([4, 8])
-        .style(p.tooltip());
-        tooltip(self.content, bubble, self.position)
-            .gap(GAP)
+        HoverLabel::new(self.content, self.label, p)
+            .position(self.position)
             .delay(self.delay)
-            .snap_within_viewport(true)
             .into()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use iced::widget::text;
+
     use super::*;
 
     #[test]

@@ -35,7 +35,7 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 - `toggle_decorations` works on Windows without recreating the window, so the app tracks title-bar mode itself; OS-initiated maximise (Win+Up) is not reflected in the custom title bar icon.
 - Chart time labels are UTC until a local offset source exists (`ChartState::with_time_axis(TimeAxis::new(offset))`).
 - `DesktopLayer::attach/detach(RawWindowHandle)` must run on the window's own thread; on Wayland the on-desktop widget mode is unavailable.
-- One pending redraw time per window: `RedrawRequest::At` replaces the slot (`iced_winit-0.14.1/src/window.rs:205`), so `iced::widget::tooltip` arming `request_redraw_at(now + delay)` from a mouse event pushes back an animation's sooner frame request (the effects scene stalled for the 450 ms tooltip delay). Wake early from mouse events and schedule later wakes from redraw events; `kit/hover_label.rs` does this. Other `kit::tooltip` users still have the issue in principle.
+- One pending redraw time per window: `RedrawRequest::At` replaces the slot (`iced_winit-0.14.1/src/window.rs:205`), so `iced::widget::tooltip` arming `request_redraw_at(now + delay)` from a mouse event pushes back an animation's sooner frame request (the effects scene stalled for the 450 ms tooltip delay). Wake early from mouse events and schedule later wakes from redraw events; `kit/hover_label.rs` does this and `kit::tooltip::Tooltip` is built on it. Avoid `iced::widget::tooltip` (still used by `features/network/rows.rs` `enrichment_cell`, which has no palette).
 
 ## wgpu / cargo
 - If `wgpu-hal` fails to compile with E0308/E0277, pin `gpu-allocator`: `cargo update -p gpu-allocator --precise 0.27.0`. Never run a bare `cargo update`.
