@@ -75,6 +75,78 @@ impl DnfSource {
         self
     }
 
+    /// The status `detect` reports, and whether a degraded one is by design:
+    /// a build without the history reader or a history schema this reader
+    /// does not know is permanent, an unreadable database is a fault.
+    fn probe(&self) -> (SourceStatus, bool) {
+        let kind = self.kind();
+        let cli_present = command_exists("dnf5") || command_exists("dnf");
+        let db_present = self.active_db_path().is_some();
+        if !cli_present && !db_present {
+            let status = SourceStatus {
+                source: kind,
+                availability: SourceAvailability::Unavailable {
+                    reason:
+                        "neither dnf5 nor dnf found, and no transaction history database is present"
+                            .into(),
+                },
+                live_changes: false,
+            };
+            return (status, false);
+        }
+        if !cfg!(feature = "rusqlite") {
+            let status = SourceStatus {
+                source: kind,
+                availability: SourceAvailability::Degraded {
+                    reason: "built without the `rusqlite` feature: rpm -qa inventory is \
+                             available, but dnf transaction history (install/update/remove \
+                             events) is not; rebuild with `--features rusqlite` (Linux only)"
+                        .into(),
+                },
+                live_changes: false,
+            };
+            return (status, true);
+        }
+        #[cfg(feature = "rusqlite")]
+        if let Some(path) = self.active_db_path() {
+            let degraded = |reason: String| SourceStatus {
+                source: kind.clone(),
+                availability: SourceAvailability::Degraded { reason },
+                live_changes: self.watching,
+            };
+            let conn = match sqlite_backend::open_ro(path) {
+                Ok(conn) => conn,
+                Err(err) => {
+                    return (
+                        degraded(format!("dnf transaction history unreadable: {err}")),
+                        false,
+                    )
+                }
+            };
+            if sqlite_backend::detect_schema(&conn).is_err() {
+                // The schema check maps every query failure to "unsupported",
+                // so tell a database that cannot be read apart from one this
+                // reader does not understand.
+                return match sqlite_backend::readable(&conn) {
+                    Ok(()) => (
+                        degraded("unsupported dnf transaction history schema version".into()),
+                        true,
+                    ),
+                    Err(err) => (
+                        degraded(format!("dnf transaction history unreadable: {err}")),
+                        false,
+                    ),
+                };
+            }
+        }
+        let status = SourceStatus {
+            source: kind,
+            availability: SourceAvailability::Available,
+            live_changes: self.watching,
+        };
+        (status, false)
+    }
+
     fn active_db_path(&self) -> Option<&std::path::Path> {
         if self.dnf5_db_path.exists() {
             Some(&self.dnf5_db_path)
@@ -99,52 +171,11 @@ impl PackageSource for DnfSource {
     }
 
     fn detect(&self) -> SourceStatus {
-        let kind = self.kind();
-        let cli_present = command_exists("dnf5") || command_exists("dnf");
-        let db_present = self.active_db_path().is_some();
-        if !cli_present && !db_present {
-            return SourceStatus {
-                source: kind,
-                availability: SourceAvailability::Unavailable {
-                    reason:
-                        "neither dnf5 nor dnf found, and no transaction history database is present"
-                            .into(),
-                },
-                live_changes: false,
-            };
-        }
-        if !cfg!(feature = "rusqlite") {
-            return SourceStatus {
-                source: kind,
-                availability: SourceAvailability::Degraded {
-                    reason: "built without the `rusqlite` feature: rpm -qa inventory is \
-                             available, but dnf transaction history (install/update/remove \
-                             events) is not; rebuild with `--features rusqlite` (Linux only)"
-                        .into(),
-                },
-                live_changes: false,
-            };
-        }
-        #[cfg(feature = "rusqlite")]
-        if let Some(path) = self.active_db_path() {
-            let schema_ok = sqlite_backend::open_ro(path)
-                .and_then(|conn| sqlite_backend::detect_schema(&conn))
-                .is_ok();
-            if !schema_ok {
-                return SourceStatus {
-                    source: kind,
-                    availability: SourceAvailability::Degraded {
-                        reason: "unsupported dnf transaction history schema version".into(),
-                    },
-                    live_changes: self.watching,
-                };
-            }
-        }
-        SourceStatus {
-            source: kind,
-            availability: SourceAvailability::Available,
-            live_changes: self.watching,
-        }
+        self.probe().0
+    }
+
+    fn degraded_by_design(&self) -> bool {
+        self.probe().1
     }
 
     fn strategy(&self) -> ChangeStrategy {
@@ -251,6 +282,15 @@ mod sqlite_backend {
     pub fn open_ro(path: &Path) -> Result<Connection, SourceError> {
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|err| SourceError::Io(format!("opening {}: {err}", path.display())))
+    }
+
+    /// Whether `conn` is a SQLite database that can be read at all.
+    pub fn readable(conn: &Connection) -> Result<(), SourceError> {
+        conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map(drop)
+        .map_err(|err| SourceError::Io(err.to_string()))
     }
 
     /// Only major version `1` is understood; anything else degrades rather
@@ -445,6 +485,7 @@ mod tests {
             status.availability,
             uplink_proto::installs::SourceAvailability::Degraded { .. }
         ));
+        assert!(source.degraded_by_design(), "a build choice, not a fault");
     }
 
     #[cfg(feature = "rusqlite")]
@@ -494,6 +535,41 @@ mod tests {
                 sqlite_backend::detect_schema(&conn),
                 Err(SourceError::Unsupported)
             );
+        }
+
+        #[test]
+        fn an_unknown_schema_is_degraded_by_design() {
+            let source = DnfSource::with_paths(
+                fixture_dir().join("transaction_history_unsupported.sqlite"),
+                fixture_dir().join("does-not-exist.sqlite"),
+            );
+            assert!(matches!(
+                source.detect().availability,
+                SourceAvailability::Degraded { reason } if reason.contains("schema version")
+            ));
+            assert!(source.degraded_by_design());
+        }
+
+        #[test]
+        fn an_unreadable_history_database_is_a_fault() {
+            let source = DnfSource::with_paths(
+                fixture_dir().join("does-not-exist.sqlite"),
+                fixture_dir().join("../dpkg/dpkg.log"),
+            );
+            assert!(matches!(
+                source.detect().availability,
+                SourceAvailability::Degraded { reason } if reason.contains("unreadable")
+            ));
+            assert!(!source.degraded_by_design());
+        }
+
+        #[test]
+        fn a_supported_history_database_is_available() {
+            let source = DnfSource::with_paths(
+                fixture_dir().join("transaction_history.sqlite"),
+                fixture_dir().join("history.sqlite"),
+            );
+            assert_eq!(source.detect().availability, SourceAvailability::Available);
         }
 
         #[tokio::test]

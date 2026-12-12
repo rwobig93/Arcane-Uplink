@@ -435,23 +435,28 @@ impl Collector for LinuxInstallsCollector {
                 reason: "not started".into(),
             };
         }
-        let degraded: Vec<String> = self
-            .shared
-            .sources
-            .iter()
-            .filter_map(|s| match s.detect().availability {
-                SourceAvailability::Degraded { reason } => {
-                    Some(format!("{:?}: {reason}", s.kind()))
+        let mut faults = Vec::new();
+        let mut limits = Vec::new();
+        for source in &self.shared.sources {
+            if let SourceAvailability::Degraded { reason } = source.detect().availability {
+                let note = format!("{:?}: {reason}", source.kind());
+                if source.degraded_by_design() {
+                    limits.push(note);
+                } else {
+                    faults.push(note);
                 }
-                _ => None,
-            })
-            .collect();
-        if degraded.is_empty() {
-            CollectorHealth::Healthy
-        } else {
-            CollectorHealth::Degraded {
-                reason: degraded.join("; "),
             }
+        }
+        if !faults.is_empty() {
+            // Limitations stay in the text so it still lists every shortfall.
+            faults.extend(limits);
+            CollectorHealth::Degraded {
+                reason: faults.join("; "),
+            }
+        } else if !limits.is_empty() {
+            CollectorHealth::unsupported(limits.join("; "))
+        } else {
+            CollectorHealth::Healthy
         }
     }
 }
@@ -922,5 +927,97 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response, Response::Settings(custom));
+    }
+
+    /// A source stuck in one degraded state, by design or not.
+    struct DegradedSource {
+        kind: PackageSourceKind,
+        reason: &'static str,
+        by_design: bool,
+    }
+
+    #[async_trait]
+    impl PackageSource for DegradedSource {
+        fn kind(&self) -> PackageSourceKind {
+            self.kind.clone()
+        }
+        fn detect(&self) -> SourceStatus {
+            SourceStatus {
+                source: self.kind(),
+                availability: SourceAvailability::Degraded {
+                    reason: self.reason.into(),
+                },
+                live_changes: false,
+            }
+        }
+        fn degraded_by_design(&self) -> bool {
+            self.by_design
+        }
+        fn strategy(&self) -> ChangeStrategy {
+            ChangeStrategy::Snapshot
+        }
+        async fn inventory(&self) -> Result<Vec<PackageRecord>, SourceError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn started_collector(sources: Vec<Arc<dyn PackageSource>>) -> LinuxInstallsCollector {
+        let (stop_tx, stop_rx) = watch_channel::channel(false);
+        LinuxInstallsCollector {
+            shared: Arc::new(Shared {
+                sources,
+                packagekit: Arc::new(PackageKitSource::new()),
+                store: Arc::new(MemoryStore::default()),
+                diff: InventoryDiff::new(),
+                events_tx: broadcast::channel(4).0,
+                alerts: AlertSink::disconnected(),
+                snapshot_seen: Mutex::new(Vec::new()),
+                global_rescan: Arc::new(Notify::new()),
+                reliability: unreadable_journal(),
+            }),
+            privilege_mode: PrivilegeMode::Privileged,
+            stop_tx,
+            stop_rx,
+            started: RwLock::new(true),
+        }
+    }
+
+    fn degraded_source(
+        kind: PackageSourceKind,
+        reason: &'static str,
+        by_design: bool,
+    ) -> Arc<dyn PackageSource> {
+        Arc::new(DegradedSource {
+            kind,
+            reason,
+            by_design,
+        })
+    }
+
+    #[test]
+    fn a_source_degraded_by_design_reports_unsupported() {
+        let collector = started_collector(vec![
+            FakeSource::new(PackageSourceKind::Dpkg, ChangeStrategy::Journal)
+                as Arc<dyn PackageSource>,
+            degraded_source(PackageSourceKind::Dnf, "no dnf history in this build", true),
+        ]);
+        assert_eq!(
+            collector.health(),
+            CollectorHealth::unsupported("Dnf: no dnf history in this build")
+        );
+    }
+
+    #[test]
+    fn a_faulty_source_still_reports_degraded_with_every_reason() {
+        let collector = started_collector(vec![
+            degraded_source(PackageSourceKind::Dnf, "no dnf history in this build", true),
+            degraded_source(PackageSourceKind::Pacman, "log unreadable", false),
+        ]);
+        assert_eq!(
+            collector.health(),
+            CollectorHealth::Degraded {
+                reason: "Pacman: log unreadable; Dnf: no dnf history in this build".into()
+            }
+        );
     }
 }

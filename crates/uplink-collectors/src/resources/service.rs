@@ -234,6 +234,9 @@ impl ResourceRuntime {
             CollectorHealth::Unavailable { reason } => {
                 tracing::error!(collector = self.name, %reason, "resources collector unavailable")
             }
+            CollectorHealth::Unsupported { reason } => {
+                tracing::info!(collector = self.name, %reason, "resources collector not supported here")
+            }
         }
         self.alerts.emit(AlertInput::CollectorHealth {
             collector: self.name.to_string(),

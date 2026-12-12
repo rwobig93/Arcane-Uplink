@@ -1,6 +1,5 @@
 //! Text of the dynamic tray menu entries.
 
-use uplink_core::collector::CollectorHealth;
 use uplink_proto::agent::AgentStatus;
 use uplink_proto::client::ConnectionStatus;
 
@@ -23,8 +22,8 @@ impl ConnState {
     }
 }
 
-/// Collector totals from an agent status. `Starting` is a collector warming up, not a failure,
-/// so it does not count as degraded.
+/// Collector totals from an agent status. Only faults count as degraded: `Starting` is a
+/// collector warming up and `Unsupported` is a limitation of this computer.
 pub fn collector_counts(agent: Option<&AgentStatus>) -> (usize, usize) {
     let Some(agent) = agent else {
         return (0, 0);
@@ -32,12 +31,7 @@ pub fn collector_counts(agent: Option<&AgentStatus>) -> (usize, usize) {
     let degraded = agent
         .collectors
         .iter()
-        .filter(|c| {
-            !matches!(
-                c.health,
-                CollectorHealth::Healthy | CollectorHealth::Starting
-            )
-        })
+        .filter(|c| c.health.is_fault())
         .count();
     (agent.collectors.len(), degraded)
 }
@@ -123,5 +117,32 @@ mod tests {
             format_quick_stats(ConnState::Connected, 3, 2),
             "Service: connected\n2 of 3 monitors have a problem"
         );
+    }
+
+    #[test]
+    fn only_faulty_collectors_count_as_problems() {
+        use uplink_core::collector::{CollectorHealth, PrivilegeMode};
+        use uplink_proto::agent::CollectorStatus;
+
+        let collector = |health| CollectorStatus {
+            name: "c".into(),
+            health,
+        };
+        let status = AgentStatus {
+            agent_version: "1.0.0".into(),
+            protocol_version: 2,
+            uptime_secs: 1,
+            privilege_mode: PrivilegeMode::Privileged,
+            paused: false,
+            collectors: vec![
+                collector(CollectorHealth::Healthy),
+                collector(CollectorHealth::Starting),
+                collector(CollectorHealth::unsupported("no eBPF")),
+                collector(CollectorHealth::Degraded {
+                    reason: "store refused the batch".into(),
+                }),
+            ],
+        };
+        assert_eq!(collector_counts(Some(&status)), (4, 1));
     }
 }

@@ -491,24 +491,41 @@ impl Collector for WindowsInstallsCollector {
                 reason: "not started".into(),
             };
         }
-        let statuses: Vec<SourceStatus> = self.0.sources.iter().map(|s| s.detect()).collect();
-        if statuses
-            .iter()
-            .any(|s| matches!(s.availability, SourceAvailability::Unavailable { .. }))
-        {
-            CollectorHealth::Degraded {
-                reason: "one or more install sources unavailable".into(),
-            }
-        } else if statuses
-            .iter()
-            .all(|s| matches!(s.availability, SourceAvailability::Available))
-        {
-            CollectorHealth::Healthy
-        } else {
-            CollectorHealth::Degraded {
-                reason: "running in degraded (unprivileged) mode".into(),
+        sources_health(&self.0.sources)
+    }
+}
+
+/// Collector health from one probe of every source. A source degraded by
+/// design ([`PackageSource::degraded_by_design`]) is unsupported, not a fault.
+fn sources_health(sources: &[Arc<dyn PackageSource>]) -> CollectorHealth {
+    let mut unavailable = false;
+    let mut faulty = false;
+    let mut limits = Vec::new();
+    for source in sources {
+        match source.detect().availability {
+            SourceAvailability::Available => {}
+            SourceAvailability::Unavailable { .. } => unavailable = true,
+            SourceAvailability::Degraded { reason } => {
+                if source.degraded_by_design() {
+                    limits.push(format!("{:?}: {reason}", source.kind()));
+                } else {
+                    faulty = true;
+                }
             }
         }
+    }
+    if unavailable {
+        CollectorHealth::Degraded {
+            reason: "one or more install sources unavailable".into(),
+        }
+    } else if faulty {
+        CollectorHealth::Degraded {
+            reason: "running in degraded (unprivileged) mode".into(),
+        }
+    } else if !limits.is_empty() {
+        CollectorHealth::unsupported(limits.join("; "))
+    } else {
+        CollectorHealth::Healthy
     }
 }
 
@@ -545,5 +562,97 @@ mod tests {
         publish_events(&events_tx, &sink, &[installed()], false);
         assert!(subscriber.try_recv().is_ok());
         assert!(matches!(alerts.try_recv().unwrap(), AlertInput::Install(_)));
+    }
+
+    struct FixedSource {
+        kind: PackageSourceKind,
+        availability: SourceAvailability,
+        by_design: bool,
+    }
+
+    #[async_trait]
+    impl PackageSource for FixedSource {
+        fn kind(&self) -> PackageSourceKind {
+            self.kind.clone()
+        }
+        fn detect(&self) -> SourceStatus {
+            SourceStatus {
+                source: self.kind(),
+                availability: self.availability.clone(),
+                live_changes: false,
+            }
+        }
+        fn degraded_by_design(&self) -> bool {
+            self.by_design
+        }
+        fn strategy(&self) -> crate::installs::common::ChangeStrategy {
+            crate::installs::common::ChangeStrategy::Snapshot
+        }
+        async fn inventory(&self) -> Result<Vec<PackageRecord>, SourceError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn source(
+        kind: PackageSourceKind,
+        availability: SourceAvailability,
+        by_design: bool,
+    ) -> Arc<dyn PackageSource> {
+        Arc::new(FixedSource {
+            kind,
+            availability,
+            by_design,
+        })
+    }
+
+    fn degraded(reason: &str) -> SourceAvailability {
+        SourceAvailability::Degraded {
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn an_msix_stack_missing_by_design_reports_unsupported() {
+        let health = sources_health(&[
+            source(
+                PackageSourceKind::WindowsRegistry,
+                SourceAvailability::Available,
+                false,
+            ),
+            source(
+                PackageSourceKind::Msix,
+                degraded("not in this edition"),
+                true,
+            ),
+        ]);
+        assert_eq!(
+            health,
+            CollectorHealth::unsupported("Msix: not in this edition")
+        );
+    }
+
+    #[test]
+    fn a_source_that_fails_to_read_still_reports_degraded() {
+        let health = sources_health(&[
+            source(
+                PackageSourceKind::WindowsRegistry,
+                degraded("access denied"),
+                false,
+            ),
+            source(
+                PackageSourceKind::Msix,
+                degraded("not in this edition"),
+                true,
+            ),
+        ]);
+        assert!(matches!(health, CollectorHealth::Degraded { .. }));
+        assert_eq!(
+            sources_health(&[source(
+                PackageSourceKind::WindowsRegistry,
+                SourceAvailability::Available,
+                false,
+            )]),
+            CollectorHealth::Healthy
+        );
     }
 }

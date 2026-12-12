@@ -306,9 +306,8 @@ impl Collector for HostChangesCollector {
         self.shutdown.reset();
         let mut handles = Vec::new();
         if self.sources.is_empty() && self.files.is_none() {
-            *self.health.lock() = CollectorHealth::Degraded {
-                reason: "no host change sources on this platform".into(),
-            };
+            *self.health.lock() =
+                CollectorHealth::unsupported("no host change sources on this platform");
         } else {
             *self.health.lock() = CollectorHealth::Starting;
         }
@@ -711,7 +710,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_collector_without_sources_reports_degraded() {
+    async fn a_baseline_that_cannot_be_saved_still_reports_degraded() {
+        let (_tx, system_files) = watch::channel(SystemFileWatch::default());
+        let store = Arc::new(MemoryBaseline::default());
+        store.failing.store(true, Ordering::Relaxed);
+        let collector = HostChangesCollector::new(
+            vec![FakeSource::new(vec![usb("u1")])],
+            None,
+            store,
+            system_files,
+            ChangeEmitter::new(AlertSink::disconnected()),
+            Arc::new(InventoryCache::default()),
+            PrivilegeMode::Privileged,
+            ScanConfig::default(),
+        );
+        collector.start().await.expect("start");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !matches!(collector.health(), CollectorHealth::Degraded { .. }) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "still {:?}",
+                collector.health()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        collector.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn a_collector_without_sources_reports_unsupported() {
         let (_tx, system_files) = watch::channel(SystemFileWatch::default());
         let collector = HostChangesCollector::new(
             Vec::new(),
@@ -724,10 +751,10 @@ mod tests {
             ScanConfig::default(),
         );
         collector.start().await.expect("start");
-        assert!(matches!(
+        assert_eq!(
             collector.health(),
-            CollectorHealth::Degraded { .. }
-        ));
+            CollectorHealth::unsupported("no host change sources on this platform")
+        );
         collector.stop().await.expect("stop");
     }
 }

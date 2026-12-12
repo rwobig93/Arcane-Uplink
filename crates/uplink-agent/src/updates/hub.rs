@@ -440,7 +440,10 @@ mod tests {
         let error = status.error.expect("a check error");
         assert!(error.contains("system certificate store"), "{error}");
         assert!(error.contains("ca-certificates"), "{error}");
-        assert!(matches!(health.health(), CollectorHealth::Degraded { .. }));
+        assert!(matches!(
+            health.health(),
+            CollectorHealth::Unsupported { .. }
+        ));
     }
 
     #[tokio::test]

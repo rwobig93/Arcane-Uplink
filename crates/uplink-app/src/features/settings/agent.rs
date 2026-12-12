@@ -302,6 +302,7 @@ pub fn health_tone(health: &CollectorHealth) -> Tone {
         CollectorHealth::Starting => Tone::Info,
         CollectorHealth::Degraded { .. } => Tone::Warning,
         CollectorHealth::Unavailable { .. } => Tone::Danger,
+        CollectorHealth::Unsupported { .. } => Tone::Neutral,
     }
 }
 
@@ -311,6 +312,7 @@ pub fn health_label(health: &CollectorHealth) -> String {
         CollectorHealth::Starting => "Starting".into(),
         CollectorHealth::Degraded { reason } => format!("Limited: {reason}"),
         CollectorHealth::Unavailable { reason } => format!("Not available: {reason}"),
+        CollectorHealth::Unsupported { reason } => format!("Not supported here: {reason}"),
     }
 }
 
@@ -971,6 +973,12 @@ mod tests {
         assert_eq!(health_tone(&gone), Tone::Danger);
         assert_eq!(health_label(&gone), "Not available: no driver");
         assert_eq!(health_label(&CollectorHealth::Starting), "Starting");
+        let unsupported = CollectorHealth::unsupported("no eBPF on this kernel");
+        assert_eq!(health_tone(&unsupported), Tone::Neutral);
+        assert_eq!(
+            health_label(&unsupported),
+            "Not supported here: no eBPF on this kernel"
+        );
     }
 
     #[test]

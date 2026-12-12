@@ -73,7 +73,7 @@ Changing these settings needs administrator rights (see [Privacy and permissions
 
 ## Service
 
-- **Service** panel: the connection state ("Connected" with the service version, access level and uptime), and **Logging detail**: Errors only, Warnings, Normal, Detailed or Very detailed. Use Detailed only when support asks, because it writes more to the log
+- **Service** panel: the connection state ("Connected" with the service version, access level and uptime), the state of each part of the service (Working, Starting, Limited, Not available, or Not supported here when this computer cannot provide it by design, such as no eBPF support in the Linux kernel), and **Logging detail**: Errors only, Warnings, Normal, Detailed or Very detailed. Use Detailed only when support asks, because it writes more to the log
 - **Restart service**: restarts the service when monitoring looks stuck. Choose it, then confirm. Monitoring pauses for a few seconds and your history is kept. The button shows "Restarting..." and a message appears when the service is back. If it is not back within 30 seconds, the panel shows the steps to start it by hand. The button is unavailable while the app is not connected, and a service that is too old to restart itself shows those steps instead
 - **Local API**: a read-only web address that scripts and dashboards on this computer can use to read your monitoring data. It is off by default and only reachable from this computer
 

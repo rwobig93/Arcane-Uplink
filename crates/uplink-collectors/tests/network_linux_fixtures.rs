@@ -362,7 +362,7 @@ fn probe_parsers() {
 #[test]
 fn health_follows_capabilities() {
     assert!(
-        matches!(health_from(&NetworkCapabilities::unavailable("no BTF")), CollectorHealth::Unavailable { reason } if reason == "no BTF")
+        matches!(health_from(&NetworkCapabilities::unavailable("no BTF"), false), CollectorHealth::Unavailable { reason } if reason == "no BTF")
     );
     let full = NetworkCapabilities {
         mode: CollectionMode::Full,
@@ -374,22 +374,26 @@ fn health_follows_capabilities() {
         degraded_reason: None,
         geoip: Default::default(),
     };
-    assert_eq!(health_from(&full), CollectorHealth::Healthy);
-    let kprobe = NetworkCapabilities {
-        degraded_reason: Some("tcp_sendmsg via kprobe fallback".into()),
+    assert_eq!(health_from(&full, false), CollectorHealth::Healthy);
+    let missing_hook = NetworkCapabilities {
+        degraded_reason: Some("skb_consume_udp not attached (ENOENT)".into()),
         ..full.clone()
     };
-    assert!(matches!(
-        health_from(&kprobe),
-        CollectorHealth::Degraded { .. }
-    ));
+    assert_eq!(
+        health_from(&missing_hook, false),
+        CollectorHealth::unsupported("skb_consume_udp not attached (ENOENT)")
+    );
     let own = NetworkCapabilities {
         mode: CollectionMode::OwnUserSockets,
         degraded_reason: None,
         ..full
     };
     assert!(matches!(
-        health_from(&own),
+        health_from(&own, false),
+        CollectorHealth::Unsupported { .. }
+    ));
+    assert!(matches!(
+        health_from(&own, true),
         CollectorHealth::Degraded { .. }
     ));
 
@@ -409,9 +413,13 @@ fn health_follows_capabilities() {
     ];
     assert_eq!(
         attach_summary(&reports).unwrap(),
-        "udp_sendmsg via kprobe fallback; skb_consume_udp not attached (ENOENT)"
+        "skb_consume_udp not attached (ENOENT)"
     );
-    assert_eq!(attach_summary(&reports[..1]), None);
+    assert_eq!(
+        attach_summary(&reports[..2]),
+        None,
+        "a kprobe fallback is a working mode"
+    );
 }
 
 // ---- /proc/net and sock_diag --------------------------------------------------

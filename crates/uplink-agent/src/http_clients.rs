@@ -143,7 +143,9 @@ impl LazyClient {
     }
 }
 
-/// Reports the HTTPS clients as degraded while they cannot be built.
+/// Reports HTTPS as unsupported while no client can be built. The only
+/// thing that stops a build is a missing system certificate store, a
+/// property of the host rather than a fault, and the fix stays in the reason.
 struct HttpHealth {
     clients: HttpClients,
     privilege_mode: PrivilegeMode,
@@ -170,9 +172,9 @@ impl Collector for HttpHealth {
     fn health(&self) -> CollectorHealth {
         match self.clients.failure() {
             None => CollectorHealth::Healthy,
-            Some(_) => CollectorHealth::Degraded {
-                reason: format!("Update checks need the system certificate store. {TLS_FIX}"),
-            },
+            Some(_) => CollectorHealth::unsupported(format!(
+                "Update checks need the system certificate store. {TLS_FIX}"
+            )),
         }
     }
 }
@@ -186,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_build_reports_unavailable_and_degrades_health() {
+    fn a_failed_build_reports_tls_unavailable_and_unsupported_health() {
         let clients = failing();
         let health = clients.health_collector(PrivilegeMode::Degraded);
         assert_eq!(health.health(), CollectorHealth::Healthy);
@@ -195,8 +197,8 @@ mod tests {
         assert_eq!(lazy.get().err(), Some(TlsUnavailable));
         assert_eq!(lazy.get().err(), Some(TlsUnavailable));
 
-        let CollectorHealth::Degraded { reason } = health.health() else {
-            panic!("expected degraded");
+        let CollectorHealth::Unsupported { reason } = health.health() else {
+            panic!("expected unsupported");
         };
         assert!(reason.contains("ca-certificates"), "{reason}");
     }

@@ -8,7 +8,7 @@ The tray icon (system tray on Windows, status area on Linux) lets Arcane Uplink 
 
 Right-click the tray icon. The menu has:
 
-- A status header: whether the service is connected and how many monitors are running or have a problem
+- A status header: whether the service is connected and how many monitors are running or have a problem. A monitor this computer does not support by design is not counted as a problem
 - Open the main window, or hide it
 - Events, with the unread count when there is one
 - Hide or show all [widgets](widgets.md). It is greyed out until you have added a widget

@@ -9,6 +9,7 @@
 //!
 //! - degraded after [`BAD_SAMPLES`] consecutive bad samples, recovered after
 //!   [`GOOD_SAMPLES`] consecutive good ones;
+//! - `Unsupported` (permanent by design on this host) counts as good;
 //! - `Starting` and a stopped collector are ignored for [`GRACE_MS`] after
 //!   start and after resume; nothing is sampled while paused or once shutdown
 //!   begins;
@@ -67,6 +68,8 @@ pub enum Sample {
     Stopped,
     Degraded,
     Unavailable,
+    /// Not supported on this host by design; never a fault.
+    Unsupported,
 }
 
 impl Sample {
@@ -74,6 +77,7 @@ impl Sample {
         match health {
             CollectorHealth::Healthy => Self::Healthy,
             CollectorHealth::Starting => Self::Starting,
+            CollectorHealth::Unsupported { .. } => Self::Unsupported,
             CollectorHealth::Degraded { .. } => Self::Degraded,
             CollectorHealth::Unavailable { reason }
                 if NOT_RUNNING_REASONS.contains(&reason.as_str()) =>
@@ -372,7 +376,7 @@ impl HealthTracker {
         }
         let in_grace = now < self.grace_until_ms;
         let reading = match sample {
-            Sample::Healthy => Some(None),
+            Sample::Healthy | Sample::Unsupported => Some(None),
             Sample::Degraded => Some(Some(Severity::Degraded)),
             Sample::Unavailable => Some(Some(Severity::Unavailable)),
             Sample::Starting | Sample::Stopped if in_grace => None,
@@ -784,6 +788,33 @@ mod tests {
         assert_eq!(Sample::of(&unavailable("no source")), Sample::Unavailable);
         assert_eq!(Sample::of(&CollectorHealth::Starting), Sample::Starting);
         assert_eq!(Sample::of(&CollectorHealth::Healthy), Sample::Healthy);
+        assert_eq!(
+            Sample::of(&CollectorHealth::unsupported("no eBPF")),
+            Sample::Unsupported
+        );
+    }
+
+    #[test]
+    fn an_unsupported_component_never_emits_but_a_fault_after_it_still_does() {
+        let mut d = Driver::starting();
+        assert!(d
+            .feed_until(Sample::Unsupported, T0 + STARTUP_DELAY_MS)
+            .is_empty());
+        assert!(
+            d.feed(Sample::Unsupported, 100).is_empty(),
+            "unsupported by design is never degraded"
+        );
+        let bad_since = d.now;
+        assert_eq!(
+            d.feed(Sample::Degraded, 3),
+            [degraded(Severity::Degraded, bad_since, false)]
+        );
+        let good_since = d.now;
+        assert_eq!(
+            d.feed(Sample::Unsupported, 6),
+            [recovered(Severity::Degraded, bad_since, good_since, 1)],
+            "unsupported counts as good"
+        );
     }
 
     #[derive(Default)]
@@ -858,6 +889,28 @@ mod tests {
         source.set(CollectorHealth::Healthy);
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(statuses(&mut rx), ["recovered"]);
+
+        shutdown.cancel();
+        task.await.expect("monitor ends on shutdown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_monitor_ignores_an_unsupported_component_past_the_startup_delay() {
+        let source = Arc::new(FakeSource::default());
+        source.set(CollectorHealth::unsupported(
+            "no host change sources on this platform",
+        ));
+        let (monitor, _state, mut rx) = monitor(source.clone());
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(monitor.run(shutdown.clone()));
+
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(statuses(&mut rx).is_empty());
+        source.set(CollectorHealth::Degraded {
+            reason: "baseline not saved".into(),
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(statuses(&mut rx), ["degraded"]);
 
         shutdown.cancel();
         task.await.expect("monitor ends on shutdown");

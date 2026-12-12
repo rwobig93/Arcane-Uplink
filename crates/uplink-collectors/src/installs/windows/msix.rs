@@ -125,6 +125,18 @@ pub fn parse_package(info: &MsixPackageInfo) -> Option<PackageRecord> {
     Some(record)
 }
 
+const NOT_IN_THIS_EDITION: &str =
+    "the MSIX package manager is not registered on this Windows edition";
+
+/// Whether `PackageManager` cannot be activated because this Windows edition
+/// does not register it, which no retry or privilege fixes.
+fn package_manager_missing() -> bool {
+    matches!(
+        PackageManager::new(),
+        Err(err) if err.code() == windows::Win32::Foundation::REGDB_E_CLASSNOTREG
+    )
+}
+
 /// Enumerates every package installed for the current user via
 /// `PackageManager::FindPackagesForUser` (empty user SID = current user;
 /// works fully unprivileged).
@@ -204,6 +216,9 @@ impl PackageSource for MsixSource {
     fn detect(&self) -> SourceStatus {
         let availability = match enumerate_current_user() {
             Ok(_) => SourceAvailability::Available,
+            Err(_) if package_manager_missing() => SourceAvailability::Degraded {
+                reason: NOT_IN_THIS_EDITION.into(),
+            },
             Err(err) => SourceAvailability::Degraded {
                 reason: err.to_string(),
             },
@@ -215,6 +230,10 @@ impl PackageSource for MsixSource {
             // best-effort latency improvement on top of it.
             live_changes: self._watcher.is_some(),
         }
+    }
+
+    fn degraded_by_design(&self) -> bool {
+        package_manager_missing()
     }
 
     fn strategy(&self) -> ChangeStrategy {

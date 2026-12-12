@@ -100,18 +100,27 @@ pub struct HookReport {
     pub result: Result<AttachMode, String>,
 }
 
-/// Summary of attach outcomes for health: `None` when every hook used its
-/// preferred mode.
+/// Summary of attach outcomes for health: the optional hooks this kernel
+/// could not attach, `None` when every hook is attached. A kprobe fallback
+/// is a working mode with the same coverage, so it is not listed.
 pub fn attach_summary(reports: &[HookReport]) -> Option<String> {
     let notes: Vec<String> = reports
         .iter()
         .filter_map(|r| match &r.result {
-            Ok(AttachMode::KProbe) => Some(format!("{} via kprobe fallback", r.kernel_fn)),
             Ok(_) => None,
             Err(err) => Some(format!("{} not attached ({err})", r.kernel_fn)),
         })
         .collect();
     (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+/// The hooks running through their kprobe fallback, for the log.
+fn kprobe_hooks(reports: &[HookReport]) -> Vec<&'static str> {
+    reports
+        .iter()
+        .filter(|r| r.result == Ok(AttachMode::KProbe))
+        .map(|r| r.kernel_fn)
+        .collect()
 }
 
 #[derive(Default)]
@@ -408,6 +417,10 @@ impl FlowSource for EbpfFlowSource {
             .name(SOURCE_NAME.into())
             .spawn(move || match load(&object, max_flows, force_kprobe) {
                 Ok(loaded) => {
+                    let kprobes = kprobe_hooks(&loaded.reports);
+                    if !kprobes.is_empty() {
+                        tracing::info!(hooks = ?kprobes, "eBPF hooks attached via kprobe fallback");
+                    }
                     if let Ok(mut reports) = state.reports.lock() {
                         *reports = loaded.reports.clone();
                     }

@@ -24,10 +24,11 @@ pub enum PrivilegeMode {
 /// rules engine to decide whether a data gap is expected.
 ///
 /// Additive, serde-compatible with the pre-change three-variant shape: adding a
-/// new unit variant to an externally-tagged enum does not change how the
-/// existing variants serialise, so older `Healthy`/`Degraded`/`Unavailable`
-/// payloads still deserialise unchanged (see `legacy_payloads_still_deserialise`
-/// below).
+/// new variant to an externally-tagged enum does not change how the existing
+/// variants serialise, so older `Healthy`/`Degraded`/`Unavailable` payloads
+/// still deserialise unchanged (see `legacy_payloads_still_deserialise`
+/// below). A peer built before `Starting` or `Unsupported` existed cannot
+/// decode them; app and agent ship together.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CollectorHealth {
     Healthy,
@@ -37,7 +38,8 @@ pub enum CollectorHealth {
     /// from `Unavailable` because the collector *is* running and will
     /// produce data.
     Starting,
-    /// Running, but with reduced fidelity or a known limitation.
+    /// Running, but with reduced fidelity because something is wrong. A
+    /// shortfall that is permanent by design is `Unsupported` instead.
     Degraded {
         reason: String,
     },
@@ -45,6 +47,34 @@ pub enum CollectorHealth {
     Unavailable {
         reason: String,
     },
+    /// Running as far as this host allows: part or all of what the collector
+    /// covers is not supported here by design (operating system edition,
+    /// kernel, agent build, or a host without a system certificate store).
+    /// It lasts until the host changes, so it is not a fault: it never counts
+    /// as a problem and the service health monitor ignores it. `reason` says
+    /// what is missing and why. Faults that happen to last stay `Degraded` or
+    /// `Unavailable`.
+    Unsupported {
+        reason: String,
+    },
+}
+
+impl CollectorHealth {
+    /// [`CollectorHealth::Unsupported`] with `reason`.
+    pub fn unsupported(reason: impl Into<String>) -> Self {
+        Self::Unsupported {
+            reason: reason.into(),
+        }
+    }
+
+    /// Whether this state is a fault worth reporting: `Degraded` or
+    /// `Unavailable`. `Starting` is warm-up and `Unsupported` is by design.
+    pub fn is_fault(&self) -> bool {
+        match self {
+            Self::Healthy | Self::Starting | Self::Unsupported { .. } => false,
+            Self::Degraded { .. } | Self::Unavailable { .. } => true,
+        }
+    }
 }
 
 /// Error returned by [`Collector::start`] / [`Collector::stop`].
@@ -260,6 +290,32 @@ mod tests {
             serde_json::from_str::<CollectorHealth>(&starting).unwrap(),
             CollectorHealth::Starting
         );
+
+        let unsupported = CollectorHealth::unsupported("no eBPF on this kernel");
+        let encoded = serde_json::to_string(&unsupported).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"Unsupported":{"reason":"no eBPF on this kernel"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<CollectorHealth>(&encoded).unwrap(),
+            unsupported
+        );
+    }
+
+    #[test]
+    fn only_degraded_and_unavailable_are_faults() {
+        assert!(!CollectorHealth::Healthy.is_fault());
+        assert!(!CollectorHealth::Starting.is_fault());
+        assert!(!CollectorHealth::unsupported("by design").is_fault());
+        assert!(CollectorHealth::Degraded {
+            reason: "store refused the batch".into()
+        }
+        .is_fault());
+        assert!(CollectorHealth::Unavailable {
+            reason: "no source".into()
+        }
+        .is_fault());
     }
 
     /// Repo-wide belt-and-braces guard alongside the compile-time one: every

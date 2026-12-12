@@ -39,6 +39,15 @@ pub trait PackageSource: Send + Sync {
     /// `SourceAvailability::Unavailable` are not registered.
     fn detect(&self) -> SourceStatus;
 
+    /// Whether a `SourceAvailability::Degraded` status from [`Self::detect`]
+    /// is a permanent limitation of this host or build (an unsupported
+    /// format, a feature compiled out, a component this OS edition lacks)
+    /// rather than a fault. Only called after `detect` reported `Degraded`.
+    /// Collectors report such a source as `CollectorHealth::Unsupported`.
+    fn degraded_by_design(&self) -> bool {
+        false
+    }
+
     fn strategy(&self) -> ChangeStrategy;
 
     /// Full current inventory for this source.
@@ -101,5 +110,6 @@ mod tests {
             Err(SourceError::Unsupported)
         );
         assert!(source.change_signal().is_none());
+        assert!(!source.degraded_by_design());
     }
 }

@@ -38,17 +38,26 @@ use crate::service::{settings_key, BackendContext, PillarBackend, PillarBuildCon
 
 pub const COLLECTOR_NAME: &str = "network.linux";
 
-/// Collector health derived from capabilities.
-pub fn health_from(capabilities: &NetworkCapabilities) -> CollectorHealth {
+/// Collector health derived from capabilities. `faulted` marks a shortfall
+/// with a real fault behind it (a flow source that failed to start,
+/// persistence errors); any other shortfall is a limitation of this host -
+/// eBPF blocked by the kernel, privileges or build, or an optional hook this
+/// kernel lacks - and is reported as unsupported.
+pub fn health_from(capabilities: &NetworkCapabilities, faulted: bool) -> CollectorHealth {
     let reason = capabilities.degraded_reason.clone();
     match capabilities.mode {
         CollectionMode::Unavailable => CollectorHealth::Unavailable {
             reason: reason.unwrap_or_else(|| "no network source available".into()),
         },
         CollectionMode::Full if reason.is_none() => CollectorHealth::Healthy,
-        _ => CollectorHealth::Degraded {
-            reason: reason.unwrap_or_else(|| "reduced network visibility".into()),
-        },
+        _ => {
+            let reason = reason.unwrap_or_else(|| "reduced network visibility".into());
+            if faulted {
+                CollectorHealth::Degraded { reason }
+            } else {
+                CollectorHealth::unsupported(reason)
+            }
+        }
     }
 }
 
@@ -81,6 +90,8 @@ pub struct Shared {
     /// placeholder before that and must not reach subscribers.
     primed: AtomicBool,
     capabilities: Mutex<NetworkCapabilities>,
+    /// Health of the last published capabilities.
+    health: Mutex<CollectorHealth>,
     settings: watch::Sender<NetworkSettings>,
     events: broadcast::Sender<Event>,
     running: tokio::sync::Mutex<Option<Running>>,
@@ -102,6 +113,7 @@ impl Shared {
                 capabilities: capabilities.clone(),
             }),
             primed: AtomicBool::new(false),
+            health: Mutex::new(health_from(&capabilities, false)),
             capabilities: Mutex::new(capabilities),
             settings: watch::Sender::new(NetworkSettings::default()),
             events: broadcast::channel(1_024).0,
@@ -116,21 +128,41 @@ impl Shared {
             .unwrap_or_else(|_| NetworkCapabilities::unavailable("state lock poisoned"))
     }
 
-    fn publish_capabilities(&self, capabilities: NetworkCapabilities) {
-        let changed = match self.capabilities.lock() {
+    fn health(&self) -> CollectorHealth {
+        self.health
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|_| CollectorHealth::Unavailable {
+                reason: "state lock poisoned".into(),
+            })
+    }
+
+    /// Publishes `capabilities`; `faulted` is as for [`health_from`].
+    fn publish_capabilities(&self, capabilities: NetworkCapabilities, faulted: bool) {
+        let caps_changed = match self.capabilities.lock() {
             Ok(mut current) if *current != capabilities => {
                 *current = capabilities.clone();
                 true
             }
             _ => false,
         };
-        if changed {
+        let health = health_from(&capabilities, faulted);
+        let health_changed = match self.health.lock() {
+            Ok(mut current) if *current != health => {
+                *current = health.clone();
+                true
+            }
+            _ => false,
+        };
+        if caps_changed {
             let _ = self
                 .events
                 .send(Event::CapabilitiesChanged(capabilities.clone()));
+        }
+        if caps_changed || health_changed {
             self.ctx.alerts.emit(AlertInput::CollectorHealth {
                 collector: COLLECTOR_NAME.into(),
-                health: health_from(&capabilities),
+                health,
                 ts_unix_ms: now_unix_ms(),
             });
         }
@@ -187,6 +219,8 @@ impl Shared {
         (None, failures)
     }
 
+    /// The capabilities to publish, and whether any reason in them is a fault
+    /// rather than a limitation of this host (see [`health_from`]).
     fn compose_capabilities(
         &self,
         plan: &SourcePlan,
@@ -195,9 +229,9 @@ impl Shared {
         dns_ok: bool,
         dropped: u64,
         persist_notes: &[String],
-    ) -> NetworkCapabilities {
+    ) -> (NetworkCapabilities, bool) {
         let Some(flow) = flow else {
-            return NetworkCapabilities::unavailable(
+            let caps = NetworkCapabilities::unavailable(
                 join_reasons(
                     plan.ebpf_blockers
                         .iter()
@@ -206,12 +240,15 @@ impl Shared {
                 )
                 .unwrap_or_else(|| "no network source available".into()),
             );
+            return (caps, true);
         };
         let mut caps = flow.capabilities();
         let mut reasons = Vec::new();
+        let mut faulted = !persist_notes.is_empty();
         if caps.mode != CollectionMode::Full {
             reasons.extend(plan.ebpf_blockers.iter().cloned());
             reasons.extend(failures.iter().cloned());
+            faulted |= !failures.is_empty();
         }
         reasons.extend(plan.warnings.iter().cloned());
         reasons.extend(caps.degraded_reason.take());
@@ -219,7 +256,7 @@ impl Shared {
         caps.degraded_reason = join_reasons(reasons);
         caps.dns_names_available = dns_ok;
         caps.events_lost = caps.events_lost.saturating_add(dropped);
-        caps
+        (caps, faulted)
     }
 }
 
@@ -410,9 +447,9 @@ impl Collector for LinuxNetworkCollector {
         let (dns_tx, dns_rx) = mpsc::channel(4_096);
         let dns_ok = dns.start(dns_tx).await.is_ok();
 
-        let capabilities =
+        let (capabilities, faulted) =
             shared.compose_capabilities(&plan, flow.as_ref(), &failures, dns_ok, 0, &[]);
-        shared.publish_capabilities(capabilities.clone());
+        shared.publish_capabilities(capabilities.clone(), faulted);
         let engine = NetworkEngine::new(settings, known, capabilities);
 
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -449,12 +486,12 @@ impl Collector for LinuxNetworkCollector {
         let _ = running.stop.send(true);
         let _ = running.task.await;
         self.0
-            .publish_capabilities(NetworkCapabilities::unavailable("collector stopped"));
+            .publish_capabilities(NetworkCapabilities::unavailable("collector stopped"), false);
         Ok(())
     }
 
     fn health(&self) -> CollectorHealth {
-        health_from(&self.0.capabilities())
+        self.0.health()
     }
 }
 
@@ -635,9 +672,9 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
             _ = live.tick() => {
                 let started = Instant::now();
                 let persist_notes = persister.notes(started);
-                let tick = {
+                let (tick, faulted) = {
                     let Ok(mut e) = engine.lock() else { break };
-                    let caps = shared.compose_capabilities(
+                    let (caps, faulted) = shared.compose_capabilities(
                         &inputs.plan,
                         inputs.flow.as_ref(),
                         &inputs.failures,
@@ -648,9 +685,9 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
                     e.set_capabilities(caps);
                     e.set_watch_thresholds(shared.ctx.throughput_watch.thresholds());
                     e.sync_enrichment_generation(shared.ctx.enricher.generation());
-                    e.tick_live(now_unix_ms(), window_ms)
+                    (e.tick_live(now_unix_ms(), window_ms), faulted)
                 };
-                shared.publish_capabilities(tick.view.capabilities.clone());
+                shared.publish_capabilities(tick.view.capabilities.clone(), faulted);
                 if let Ok(mut latest) = shared.latest.lock() { *latest = tick.view; }
                 shared.primed.store(true, Ordering::Release);
                 for activity in tick.activities {
@@ -725,7 +762,84 @@ mod tests {
             warnings: Vec::new(),
         };
         let source: Arc<dyn FlowSource> = Arc::new(FullSource);
-        health_from(&shared.compose_capabilities(&plan, Some(&source), &[], true, 0, persist_notes))
+        let (caps, faulted) =
+            shared.compose_capabilities(&plan, Some(&source), &[], true, 0, persist_notes);
+        health_from(&caps, faulted)
+    }
+
+    /// The socket-table fallback: own sockets, no eBPF.
+    struct SocketSource;
+
+    #[async_trait]
+    impl FlowSource for SocketSource {
+        fn name(&self) -> &str {
+            "network.test.sockets"
+        }
+
+        fn capabilities(&self) -> NetworkCapabilities {
+            NetworkCapabilities {
+                mode: CollectionMode::OwnUserSockets,
+                byte_counts_available: true,
+                all_processes_visible: true,
+                dns_names_available: false,
+                service_attribution_available: true,
+                degraded_reason: None,
+                ..NetworkCapabilities::unavailable("")
+            }
+        }
+
+        async fn start(&self, _: mpsc::Sender<FlowEvent>) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<(), SourceError> {
+            Ok(())
+        }
+    }
+
+    fn fallback_health(shared: &Shared, failures: &[String]) -> CollectorHealth {
+        let plan = SourcePlan {
+            flow: vec![FlowBackend::SockDiag],
+            dns: Vec::new(),
+            ebpf_blockers: vec!["no kernel BTF at /sys/kernel/btf/vmlinux".into()],
+            warnings: Vec::new(),
+        };
+        let source: Arc<dyn FlowSource> = Arc::new(SocketSource);
+        let (caps, faulted) =
+            shared.compose_capabilities(&plan, Some(&source), failures, true, 0, &[]);
+        health_from(&caps, faulted)
+    }
+
+    #[test]
+    fn a_kernel_without_ebpf_is_unsupported_but_a_failed_source_is_degraded() {
+        let shared = Shared::new(
+            PillarBuildContext::in_memory(PrivilegeMode::Privileged),
+            Arc::new(TestStore::default()) as Arc<dyn FlowPersistence>,
+        );
+        assert_eq!(
+            fallback_health(&shared, &[]),
+            CollectorHealth::unsupported("no kernel BTF at /sys/kernel/btf/vmlinux")
+        );
+        assert!(matches!(
+            fallback_health(&shared, &["SockDiag: netlink refused".into()]),
+            CollectorHealth::Degraded { reason } if reason.contains("netlink refused")
+        ));
+    }
+
+    #[test]
+    fn published_health_follows_the_fault_flag() {
+        let shared = Shared::new(
+            PillarBuildContext::in_memory(PrivilegeMode::Privileged),
+            Arc::new(TestStore::default()) as Arc<dyn FlowPersistence>,
+        );
+        let reduced = SocketSource.capabilities();
+        shared.publish_capabilities(reduced.clone(), false);
+        assert!(matches!(
+            shared.health(),
+            CollectorHealth::Unsupported { .. }
+        ));
+        shared.publish_capabilities(reduced, true);
+        assert!(matches!(shared.health(), CollectorHealth::Degraded { .. }));
     }
 
     fn identity(id: &str) -> AppIdentity {
