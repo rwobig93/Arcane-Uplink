@@ -12,6 +12,10 @@
 //! - `Starting` and a stopped collector are ignored for [`GRACE_MS`] after
 //!   start and after resume; nothing is sampled while paused or once shutdown
 //!   begins;
+//! - no degraded event before [`STARTUP_DELAY_MS`] after start and after
+//!   resume, since collectors report warm-up as degraded; a component that is
+//!   good again by then emits nothing, one that is still bad emits once,
+//!   dated from its first bad sample;
 //! - a reason change while degraded emits nothing; degraded becoming
 //!   unavailable for [`BAD_SAMPLES`] samples emits once;
 //! - at most one degraded event per [`DAMPING_MS`]: a degradation inside that
@@ -33,6 +37,9 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(10);
 pub const BAD_SAMPLES: u32 = 3;
 pub const GOOD_SAMPLES: u32 = 6;
 pub const GRACE_MS: i64 = 60_000;
+/// Warm-up of the slowest sources: the first host change scan, the first
+/// GeoIP check and the network source start can all take minutes.
+pub const STARTUP_DELAY_MS: i64 = 5 * 60_000;
 pub const DAMPING_MS: i64 = 30 * 60_000;
 
 /// Collectors report their own lifecycle through these `Unavailable`
@@ -122,6 +129,9 @@ struct Episode {
     severity: Severity,
     /// A degraded event was emitted for this episode.
     reported: bool,
+    /// Only the startup delay held the event back, so a recovery inside the
+    /// delay leaves no trace.
+    startup_held: bool,
     good: u32,
     good_since_ms: i64,
 }
@@ -182,6 +192,7 @@ impl ComponentState {
         component: &str,
         bad: Option<Severity>,
         now: i64,
+        hold_until_ms: i64,
     ) -> Option<HealthTransition> {
         self.unavailable = match bad {
             Some(Severity::Unavailable) => self.unavailable + 1,
@@ -192,7 +203,7 @@ impl ComponentState {
                 self.bad = 0;
                 None
             }
-            (None, Some(_)) => self.bad_sample(component, now),
+            (None, Some(_)) => self.bad_sample(component, now, hold_until_ms),
             (Some(mut episode), Some(_)) => {
                 episode.good = 0;
                 let escalates =
@@ -223,7 +234,12 @@ impl ComponentState {
         }
     }
 
-    fn bad_sample(&mut self, component: &str, now: i64) -> Option<HealthTransition> {
+    fn bad_sample(
+        &mut self,
+        component: &str,
+        now: i64,
+        hold_until_ms: i64,
+    ) -> Option<HealthTransition> {
         if self.bad == 0 {
             self.bad_since_ms = now;
         }
@@ -237,11 +253,14 @@ impl ComponentState {
         } else {
             Severity::Degraded
         };
-        let reported = now >= self.quiet_until_ms;
+        let damped = now < self.quiet_until_ms;
+        let starting = now < hold_until_ms;
+        let reported = !damped && !starting;
         self.episode = Some(Episode {
             since_ms: self.bad_since_ms,
             severity,
             reported,
+            startup_held: !damped && starting,
             good: 0,
             good_since_ms: 0,
         });
@@ -259,18 +278,27 @@ impl ComponentState {
 
     fn recovered(&mut self, component: &str, episode: Episode) -> Option<HealthTransition> {
         if !episode.reported {
+            if episode.startup_held {
+                return None;
+            }
             self.flaps = Some(Flaps::add(self.flaps, &episode));
             return None;
         }
         Some(Flaps::add(self.flaps.take(), &episode).into_transition(component))
     }
 
-    /// Reports what damping held back once the quiet window is over.
-    fn expire(&mut self, component: &str, now: i64) -> Option<HealthTransition> {
+    /// Reports what damping or the startup delay held back once both are over.
+    fn expire(
+        &mut self,
+        component: &str,
+        now: i64,
+        hold_until_ms: i64,
+    ) -> Option<HealthTransition> {
         if now < self.quiet_until_ms {
             return None;
         }
         match self.episode {
+            Some(episode) if !episode.reported && now < hold_until_ms => None,
             Some(mut episode) if !episode.reported => {
                 episode.reported = true;
                 self.episode = Some(episode);
@@ -304,6 +332,7 @@ impl ComponentState {
 pub struct HealthTracker {
     components: HashMap<String, ComponentState>,
     grace_until_ms: i64,
+    hold_until_ms: i64,
     paused: bool,
 }
 
@@ -313,15 +342,18 @@ impl HealthTracker {
         Self {
             components: HashMap::new(),
             grace_until_ms: now + GRACE_MS,
+            hold_until_ms: now + STARTUP_DELAY_MS,
             paused: false,
         }
     }
 
     /// While paused every sample is ignored; leaving the pause restarts the
-    /// grace period and every streak, since collectors were restarted.
+    /// grace period, the startup delay and every streak, since collectors were
+    /// restarted.
     pub fn set_paused(&mut self, paused: bool, now: i64) {
         if self.paused && !paused {
             self.grace_until_ms = now + GRACE_MS;
+            self.hold_until_ms = now + STARTUP_DELAY_MS;
             self.components
                 .values_mut()
                 .for_each(ComponentState::restart);
@@ -347,10 +379,11 @@ impl HealthTracker {
             // Still not running long after a start: no data is produced.
             Sample::Starting | Sample::Stopped => Some(Some(Severity::Unavailable)),
         };
+        let hold = self.hold_until_ms;
         let state = self.components.entry(component.to_owned()).or_default();
         reading
-            .and_then(|bad| state.step(component, bad, now))
-            .or_else(|| state.expire(component, now))
+            .and_then(|bad| state.step(component, bad, now, hold))
+            .or_else(|| state.expire(component, now, hold))
     }
 }
 
@@ -436,10 +469,10 @@ mod tests {
     }
 
     impl Driver {
-        /// Past the startup grace, so lifecycle samples count.
+        /// Past the startup grace and delay, so every sample counts.
         fn settled() -> Self {
             Self {
-                tracker: HealthTracker::new(T0 - GRACE_MS),
+                tracker: HealthTracker::new(T0 - STARTUP_DELAY_MS),
                 now: T0,
             }
         }
@@ -463,6 +496,11 @@ mod tests {
 
         fn at(&self, sample_index: i64) -> i64 {
             T0 + sample_index * STEP
+        }
+
+        /// Feeds `sample` until `until`, which no sample may reach.
+        fn feed_until(&mut self, sample: Sample, until: i64) -> Vec<HealthTransition> {
+            self.feed(sample, ((until - self.now) / STEP) as u32)
         }
     }
 
@@ -522,19 +560,66 @@ mod tests {
         assert!(d.feed(Sample::Starting, 3).is_empty());
         assert!(d.feed(Sample::Stopped, 3).is_empty());
         assert_eq!(d.now, T0 + GRACE_MS);
+        assert!(d.feed(Sample::Starting, 3).is_empty());
+        assert!(d
+            .feed_until(Sample::Starting, T0 + STARTUP_DELAY_MS)
+            .is_empty());
         assert_eq!(
-            d.feed(Sample::Starting, 3),
+            d.feed(Sample::Starting, 1),
             [degraded(Severity::Unavailable, d.at(6), false)],
-            "still starting after the grace counts as unavailable"
+            "still starting after the grace counts as unavailable, reported once the delay ends"
         );
     }
 
     #[test]
-    fn a_real_fault_during_the_grace_still_counts() {
+    fn a_degradation_that_clears_within_the_startup_delay_emits_nothing() {
         let mut d = Driver::starting();
+        assert!(d.feed(Sample::Degraded, 5).is_empty());
+        assert!(d.feed(Sample::Healthy, 6).is_empty());
+        assert!(d
+            .feed_until(Sample::Healthy, T0 + STARTUP_DELAY_MS)
+            .is_empty());
+        assert!(
+            d.feed(Sample::Healthy, 100).is_empty(),
+            "no recovered event either"
+        );
         assert_eq!(
-            d.feed(Sample::Degraded, 3),
+            d.feed(Sample::Degraded, 3).len(),
+            1,
+            "after the delay a new degradation reports at once"
+        );
+    }
+
+    #[test]
+    fn a_fault_still_present_when_the_startup_delay_ends_is_reported_once_from_its_first_sample() {
+        let mut d = Driver::starting();
+        assert!(d.feed(Sample::Degraded, 3).is_empty());
+        assert!(d
+            .feed_until(Sample::Degraded, T0 + STARTUP_DELAY_MS)
+            .is_empty());
+        assert_eq!(
+            d.feed(Sample::Degraded, 1),
             [degraded(Severity::Degraded, T0, false)]
+        );
+        assert!(d.feed(Sample::Degraded, 10).is_empty());
+        let good_since = d.now;
+        assert_eq!(
+            d.feed(Sample::Healthy, 6),
+            [recovered(Severity::Degraded, T0, good_since, 1)]
+        );
+    }
+
+    #[test]
+    fn a_fault_that_starts_just_before_the_delay_ends_reports_when_it_has_lasted() {
+        let mut d = Driver::starting();
+        assert!(d
+            .feed_until(Sample::Healthy, T0 + STARTUP_DELAY_MS - 2 * STEP)
+            .is_empty());
+        let first_bad = d.now;
+        assert!(d.feed(Sample::Degraded, 2).is_empty());
+        assert_eq!(
+            d.feed(Sample::Degraded, 1),
+            [degraded(Severity::Degraded, first_bad, false)]
         );
     }
 
@@ -545,6 +630,7 @@ mod tests {
         d.tracker.set_paused(true, d.now);
         assert!(d.feed(Sample::Stopped, 20).is_empty());
         assert!(d.feed(Sample::Unavailable, 20).is_empty());
+        let resumed_at = d.now;
         d.tracker.set_paused(false, d.now);
         assert!(
             d.feed(Sample::Degraded, 1).is_empty(),
@@ -552,10 +638,28 @@ mod tests {
         );
         assert!(d.feed(Sample::Starting, 5).is_empty());
         assert!(d.feed(Sample::Healthy, 1).is_empty());
-        assert_eq!(
-            d.feed(Sample::Starting, 3),
-            [degraded(Severity::Unavailable, d.at(49), false)]
+        let first_bad = d.now;
+        assert!(
+            d.feed(Sample::Starting, 3).is_empty(),
+            "the startup delay restarts on resume"
         );
+        assert!(d
+            .feed_until(Sample::Starting, resumed_at + STARTUP_DELAY_MS)
+            .is_empty());
+        assert_eq!(
+            d.feed(Sample::Starting, 1),
+            [degraded(Severity::Unavailable, first_bad, false)]
+        );
+    }
+
+    #[test]
+    fn a_fault_that_clears_within_the_delay_after_a_resume_emits_nothing() {
+        let mut d = Driver::settled();
+        d.tracker.set_paused(true, d.now);
+        d.feed(Sample::Healthy, 5);
+        d.tracker.set_paused(false, d.now);
+        assert!(d.feed(Sample::Degraded, 4).is_empty());
+        assert!(d.feed(Sample::Healthy, 60).is_empty());
     }
 
     #[test]
@@ -744,7 +848,12 @@ mod tests {
         source.set(CollectorHealth::Degraded {
             reason: "store refused the batch".into(),
         });
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        assert!(
+            statuses(&mut rx).is_empty(),
+            "held back by the startup delay"
+        );
+        tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(statuses(&mut rx), ["degraded"]);
         source.set(CollectorHealth::Healthy);
         tokio::time::sleep(Duration::from_secs(60)).await;
