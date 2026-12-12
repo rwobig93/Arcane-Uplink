@@ -29,6 +29,20 @@ Describe "HoverSweep.Points" {
 	}
 }
 
+Describe "HoverSweep.PointsFor" {
+	It "centres the expanded sidebar column on its own width" {
+		$points = [HoverSweep]::PointsFor(100, 50, 1.0, 40, 20, [HoverSweep]::ExpandedWidth, [HoverSweep]::ExpandedEntries)
+		foreach ($point in $points) { $point[0] | Should Be 210 }
+	}
+
+	It "visits only the tooltip entry and its neighbour, at their own rows" {
+		$points = [HoverSweep]::PointsFor(0, 0, 1.0, 40, 20, [HoverSweep]::ExpandedWidth, [HoverSweep]::ExpandedEntries)
+		$points.Count | Should Be 2
+		$points[0][1] | Should Be (100 + 4 * 44)
+		$points[1][1] | Should Be (100 + 5 * 44)
+	}
+}
+
 Describe "HoverSweep.IndexAt" {
 	It "rests on one entry per dwell, top to bottom" {
 		[HoverSweep]::IndexAt(0, 600, 10) | Should Be 0

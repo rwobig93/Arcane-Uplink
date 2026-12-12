@@ -51,6 +51,10 @@ using module '.\lib\UiInput.psm1'
 .PARAMETER HoverSidebar
 	Measure the collapsed-sidebar hover sweep against a cursor-outside baseline.
 
+.PARAMETER ExpandedSidebar
+	With -HoverSidebar, keep the sidebar expanded and sweep the entry that carries
+	a tooltip (Reachability) and its neighbour, so tooltips re-arm every dwell.
+
 .PARAMETER Page
 	Route to measure on (overview, resources, installs, network, reachability,
 	alerts, events, widgets, settings, about). Default overview.
@@ -95,6 +99,9 @@ param(
 	[switch]$HoverSidebar,
 
 	[Parameter(Mandatory = $false)]
+	[switch]$ExpandedSidebar,
+
+	[Parameter(Mandatory = $false)]
 	[ValidateSet("overview", "resources", "installs", "network", "reachability", "alerts", "events", "widgets", "settings", "about")]
 	[string]$Page = "overview",
 
@@ -126,6 +133,7 @@ function Wait-WithCursor($Process, [string]$ProbePath, [int]$MeasureSeconds, [in
 	$main = [UiWindows]::FindMain($Process.Id)
 	if (-not $main) { [ScriptControl]::StopOnFailure("the main window was not found for the cursor") }
 	$hover = [SidebarHover]::new($main.Handle, $DwellMs, $TitleBarHeight, $ToggleRowHeight)
+	$hover.Expanded = [bool]$ExpandedSidebar
 	$hover.Prepare()
 	$clock = [System.Diagnostics.Stopwatch]::StartNew()
 	$lastRead = -1000
@@ -216,7 +224,7 @@ try {
 	$config = [UiRunConfig]::new()
 	$config.BackupAll()
 	$config.Apply($Theme, "full", $false)
-	if ($HoverSidebar) { $config.ApplySidebarCollapsed($true) }
+	if ($HoverSidebar) { $config.ApplySidebarCollapsed(-not $ExpandedSidebar) }
 
 	$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 	$results = @{}
@@ -256,6 +264,7 @@ try {
 		theme        = $Theme
 		page         = $Page
 		hoverSidebar = [bool]$HoverSidebar
+		expandedSidebar = [bool]$ExpandedSidebar
 		effectsTier  = $Tier
 		uiExe        = $exe
 		agent        = $agent

@@ -111,15 +111,24 @@ class HoverSweep {
 	# 10 px padding, a toggle row, a 10 px gap, then 40 px entries 4 px apart.
 	static [int]$EntryCount = 10
 	static [double]$CollapsedWidth = 64
+	static [double]$ExpandedWidth = 220
+	# Expanded sidebar entries that carry a tooltip (Reachability) and the entry
+	# after it, so the cursor leaves and re-arms the tooltip on every sweep.
+	static [int[]]$ExpandedEntries = @(4, 5)
 	static [double]$ItemHeight = 40
 	static [double]$ItemGap = 4
 
 	# Screen centres of the collapsed entries, in device pixels. The
 	# title bar is not part of the sidebar, so it is added to the first entry's top.
 	static [object[]] Points([int]$left, [int]$top, [double]$scale, [double]$titleBarHeight, [double]$toggleRowHeight) {
+		return [HoverSweep]::PointsFor($left, $top, $scale, $titleBarHeight, $toggleRowHeight, [HoverSweep]::CollapsedWidth, (0..([HoverSweep]::EntryCount - 1)))
+	}
+
+	# Screen centres of the chosen sidebar entries for a sidebar `width` logical pixels wide.
+	static [object[]] PointsFor([int]$left, [int]$top, [double]$scale, [double]$titleBarHeight, [double]$toggleRowHeight, [double]$width, [int[]]$entries) {
 		$points = New-Object System.Collections.Generic.List[object]
-		$x = [int][math]::Round($left + ([HoverSweep]::CollapsedWidth / 2) * $scale)
-		for ($i = 0; $i -lt [HoverSweep]::EntryCount; $i++) {
+		$x = [int][math]::Round($left + ($width / 2) * $scale)
+		foreach ($i in $entries) {
 			$offset = $titleBarHeight + 10 + $toggleRowHeight + 10 + ($i * ([HoverSweep]::ItemHeight + [HoverSweep]::ItemGap)) + ([HoverSweep]::ItemHeight / 2)
 			$points.Add(@($x, [int][math]::Round($top + $offset * $scale)))
 		}
@@ -145,7 +154,7 @@ class HoverSweep {
 	}
 }
 
-# Moves the real cursor over the collapsed sidebar of one window, or parks it
+# Moves the real cursor over the sidebar (collapsed, or the tooltip entries of the expanded one) of one window, or parks it
 # outside the window, so hover work shows up in a frame probe.
 class SidebarHover {
 	[IntPtr]$Handle
@@ -156,6 +165,7 @@ class SidebarHover {
 	[int[]]$Park
 	[int]$Index = -1
 	[int]$Jitter = 0
+	[bool]$Expanded = $false
 
 	SidebarHover([IntPtr]$handle, [double]$dwellMs, [double]$titleBarHeight, [double]$toggleRowHeight) {
 		$this.Handle = $handle
@@ -172,7 +182,12 @@ class SidebarHover {
 		Start-Sleep -Milliseconds 300
 		$rect = $native::WindowRect($this.Handle)
 		$scale = $native::Scale($this.Handle)
-		$this.Points = [HoverSweep]::Points($rect.Left, $rect.Top, $scale, $this.TitleBarHeight, $this.ToggleRowHeight)
+		$this.Points = if ($this.Expanded) {
+			[HoverSweep]::PointsFor($rect.Left, $rect.Top, $scale, $this.TitleBarHeight, $this.ToggleRowHeight, [HoverSweep]::ExpandedWidth, [HoverSweep]::ExpandedEntries)
+		}
+		else {
+			[HoverSweep]::Points($rect.Left, $rect.Top, $scale, $this.TitleBarHeight, $this.ToggleRowHeight)
+		}
 		$this.Park = [HoverSweep]::ParkPoint($rect.Left, $rect.Top, $rect.Right, $rect.Bottom, $native::ScreenWidth(), $native::ScreenHeight())
 		$this.MoveToPark()
 	}
