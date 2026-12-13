@@ -680,7 +680,7 @@ fn a_graph_menu_request_selects_the_hop_and_queues_an_entity_menu() {
     let request = ctx.take_entity_menu_request().expect("menu requested");
     assert!(matches!(
         request.entity,
-        crate::shell::entity_menu::EntityRef::Hop { ttl: 2, .. }
+        Some(crate::shell::entity_menu::EntityRef::Hop { ttl: 2, .. })
     ));
 }
 
@@ -695,7 +695,7 @@ fn a_table_context_request_queues_the_menu_of_that_row() {
     let request = ctx.take_entity_menu_request().expect("menu requested");
     assert!(matches!(
         request.entity,
-        crate::shell::entity_menu::EntityRef::Hop { ttl: 1, .. }
+        Some(crate::shell::entity_menu::EntityRef::Hop { ttl: 1, .. })
     ));
     assert_eq!(state.selected_hop_ttl(), Some(1));
 }
@@ -805,7 +805,7 @@ fn an_incident_menu_request_carries_the_summary_and_target_name() {
     let _ = state.update(Message::IncidentMenu(key.clone(), trigger), &mut ctx);
     let request = ctx.take_entity_menu_request().expect("menu requested");
     match request.entity {
-        crate::shell::entity_menu::EntityRef::Incident { link, summary, .. } => {
+        Some(crate::shell::entity_menu::EntityRef::Incident { link, summary, .. }) => {
             assert_eq!(link, key);
             assert!(!summary.is_empty());
         }
