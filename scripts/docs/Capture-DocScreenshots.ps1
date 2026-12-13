@@ -9,9 +9,12 @@
 	window to a fixed size and saves each requested window to a PNG with
 	PrintWindow (or a screen crop for popups that live outside the window).
 
-	Each plan entry is { name, route, theme, target, clicks, settleMs, uiState }
-	where
-	  route    - passed to `uplink-ui --route <name>` (omit to stay put)
+	Each plan entry is { name, route, theme, target, clicks, settleMs, uiState,
+	uiConfig, mask } where
+	  route    - passed to `uplink-ui --route <name>` (omit to stay put); a
+	             `route/tab` deep link (for example settings/appearance,
+	             events/types) also selects a tab, so tab bars are never clicked
+	             by pixel
 	  theme    - theme id (default from -Theme); entries are grouped by theme
 	  target   - main (default), widget, popup (a separate uplink-ui popup
 	             window such as a menu), screen (crop of the main window plus
@@ -32,9 +35,26 @@
              example { "resources.live.cores_open": true } to show the per-core
              load section expanded); entries with different values get separate
              launches
+	  uiConfig - object merged into the top level of ui.json before launch (for
+	             example { "time_zone": "Europe/Berlin", "time_format": "h24" });
+	             entries with different values get separate launches
+	  mask     - array of [x, y, w, h] rects in client pixels of the captured
+	             window, painted solid after the capture as a last-resort
+	             redaction for values the demo data cannot control; empty by
+	             default (region captures use screen-rect pixels relative to the
+	             region)
 	  envKey/endpoint - when set, ARCANE_UPLINK_ENDPOINT is set to endpoint
 	             for that group (a debug build then finds no agent)
 	An entry with "skip": true is ignored.
+
+	With -Demo the script builds and starts a demo agent (uplink-agent built
+	with the demo-data feature into target/demo-agent/build, run as
+	`console --demo --data-dir target/demo-agent/data --endpoint <pipe>`), exports
+	ARCANE_UPLINK_ENDPOINT for every group that sets no endpoint of its own,
+	pins the display time zone to UTC unless an entry sets one, and stops the
+	agent on exit. The scratch data directory is recreated for every run. The
+	installed agent service is never touched. Run the plan with -Demo for every
+	published screenshot so no capture machine data appears in the images.
 
 	ui.json, widgets.json and tray.json in the app config directory are backed
 	up before the first edit and restored byte-identically afterwards, even on
@@ -67,6 +87,13 @@
 
 .PARAMETER WidgetsJson
 	widgets.json content file to seed before launching.
+
+.PARAMETER Demo
+	Serve every group without its own endpoint from a demo agent with fixed,
+	fictional data.
+
+.PARAMETER AgentExe
+	Prebuilt demo agent executable to use with -Demo instead of building one.
 
 .PARAMETER ListWindows
 	Launch once, print every uplink-ui window and exit.
@@ -111,7 +138,14 @@ param(
 	[string]$WidgetsJson,
 
 	[Parameter(Mandatory = $false)]
-	[switch]$ListWindows
+	[switch]$ListWindows,
+
+	[Parameter(Mandatory = $false)]
+	[switch]$Demo,
+
+	[Parameter(Mandatory = $false)]
+	[ValidateNotNullOrEmpty()]
+	[string]$AgentExe
 )
 
 #region Classes
@@ -312,6 +346,27 @@ public static class DocWin {
 		}
 	}
 
+	// Offset of the client origin inside a capture of the window grown by margin.
+	public static int[] ClientOffset(IntPtr h, int margin) {
+		RECT r; GetWindowRect(h, out r);
+		var p = new POINT { X = 0, Y = 0 }; ClientToScreen(h, ref p);
+		return new int[] { p.X - (r.L - margin), p.Y - (r.T - margin) };
+	}
+
+	// Paints solid rects (flat x, y, w, h quadruples) over a saved PNG.
+	public static void Mask(string path, int[] rects, int dx, int dy) {
+		Bitmap bmp;
+		using (var src = new Bitmap(path)) { bmp = new Bitmap(src); }
+		using (bmp)
+		using (var g = Graphics.FromImage(bmp))
+		using (var brush = new SolidBrush(Color.FromArgb(255, 40, 40, 40))) {
+			for (int i = 0; i + 3 < rects.Length; i += 4) {
+				g.FillRectangle(brush, rects[i] + dx, rects[i + 1] + dy, rects[i + 2], rects[i + 3]);
+			}
+			bmp.Save(path, ImageFormat.Png);
+		}
+	}
+
 	public static void SaveScreenCrop(IntPtr h, int margin, string path) {
 		RECT r; GetWindowRect(h, out r);
 		SaveScreenRegion(r.L - margin, r.T - margin, r.R - r.L + 2 * margin, r.B - r.T + 2 * margin, path);
@@ -423,12 +478,118 @@ class UiSession {
 	}
 }
 
+class DemoAgent {
+	[string]$RepoRoot
+	[string]$Exe
+	[string]$DataDir
+	[string]$Endpoint = "\\.\pipe\arcane-uplink-docs-demo"
+	[System.Diagnostics.Process]$Proc
+
+	DemoAgent([string]$repoRoot, [string]$exe) {
+		$this.RepoRoot = $repoRoot
+		$this.Exe = $exe
+		$this.DataDir = Join-Path $repoRoot "target\demo-agent\data"
+	}
+
+	# Builds the demo agent into its own target dir so target/debug stays unlocked.
+	[void] Build() {
+		if ($this.Exe) { return }
+		$targetDir = Join-Path $this.RepoRoot "target\demo-agent\build"
+		& cargo build -p uplink-agent --features demo-data --target-dir $targetDir --manifest-path (Join-Path $this.RepoRoot "Cargo.toml")
+		if ($LASTEXITCODE -ne 0) { throw "demo agent build failed" }
+		$this.Exe = Join-Path $targetDir "debug\uplink-agent.exe"
+	}
+
+	[void] Start() {
+		$this.Build()
+		if (-not (Test-Path $this.Exe)) { throw "demo agent not found: $($this.Exe)" }
+		if (Test-Path $this.DataDir) { Remove-Item $this.DataDir -Recurse -Force }
+		New-Item -ItemType Directory -Force -Path $this.DataDir | Out-Null
+		$this.Proc = Start-Process -FilePath $this.Exe -PassThru -WindowStyle Hidden -ArgumentList @(
+			"console", "--demo", "--data-dir", $this.DataDir, "--endpoint", $this.Endpoint
+		)
+		$leaf = $this.Endpoint.Substring($this.Endpoint.LastIndexOf("\") + 1)
+		$deadline = (Get-Date).AddSeconds(60)
+		while ((Get-Date) -lt $deadline) {
+			if ($this.Proc.HasExited) { throw "demo agent exited with code $($this.Proc.ExitCode)" }
+			if ([System.IO.Directory]::GetFiles("\\.\pipe\") -contains "\\.\pipe\$leaf") {
+				[Logger]::Log("demo agent listening on $($this.Endpoint)", "Cyan")
+				return
+			}
+			Start-Sleep -Milliseconds 500
+		}
+		throw "demo agent endpoint did not appear"
+	}
+
+	[void] Stop() {
+		if ($null -ne $this.Proc -and -not $this.Proc.HasExited) {
+			Stop-Process -Id $this.Proc.Id -Force
+			$this.Proc.WaitForExit(5000) | Out-Null
+		}
+	}
+}
+
 class ShotPlan {
+	static [string[]] $Routes = @("overview", "resources", "software", "network", "reachability", "alerts", "events", "widgets", "settings", "about")
+
 	static [string] GroupKey([object]$entry, [string]$defaultTheme) {
 		$themeId = if ($entry.theme) { $entry.theme } else { $defaultTheme }
 		$homeLocation = $entry.homeLocation | ConvertTo-Json -Compress
 		$uiState = $entry.uiState | ConvertTo-Json -Compress
-		return "$themeId|$($entry.endpoint)|$homeLocation|$uiState"
+		$uiConfig = $entry.uiConfig | ConvertTo-Json -Compress
+		return "$themeId|$($entry.endpoint)|$homeLocation|$uiState|$uiConfig"
+	}
+
+	# Flattens the entry's mask rects into x, y, w, h quadruples; throws on a malformed rect.
+	static [int[]] MaskRects([object]$entry) {
+		$flat = [System.Collections.Generic.List[int]]::new()
+		if (-not $entry.mask) { return $flat.ToArray() }
+		foreach ($rect in @($entry.mask)) {
+			$values = @($rect)
+			if ($values.Count -ne 4 -or $values[2] -le 0 -or $values[3] -le 0) {
+				throw "$($entry.name): mask rect must be [x, y, w, h] with positive w and h"
+			}
+			foreach ($value in $values) { $flat.Add([int]$value) }
+		}
+		return $flat.ToArray()
+	}
+
+	# Returns the problems found in a parsed plan; an empty list means the plan is clean.
+	static [string[]] Lint([object[]]$entries) {
+		$problems = [System.Collections.Generic.List[string]]::new()
+		$names = @{}
+		foreach ($entry in $entries) {
+			$name = [string]$entry.name
+			if (-not $name) { $problems.Add("entry without a name"); continue }
+			if ($names.ContainsKey($name)) { $problems.Add("$name`: duplicate name") }
+			$names[$name] = $true
+			$hasTab = $false
+			if ($entry.route) {
+				$parts = ([string]$entry.route).Split("/")
+				if ([ShotPlan]::Routes -notcontains $parts[0]) { $problems.Add("$name`: unknown route '$($parts[0])'") }
+				if ($parts.Count -gt 2 -or ($parts.Count -eq 2 -and $parts[1] -notmatch "^[a-z0-9]+(-[a-z0-9]+)*$")) {
+					$problems.Add("$name`: malformed route '$($entry.route)'")
+				}
+				$hasTab = $parts.Count -eq 2
+			}
+			if (-not $hasTab) {
+				foreach ($click in @($entry.clicks)) {
+					if ($click -and $click.target -ne "widget" -and $null -ne $click.y -and $click.y -ge 100 -and $click.y -le 140) {
+						$problems.Add("$name`: click at y=$($click.y) falls in the tab bar; use a route/tab deep link")
+					}
+				}
+			}
+			try { [ShotPlan]::MaskRects($entry) | Out-Null } catch { $problems.Add($PSItem.ToString()) }
+		}
+		return $problems.ToArray()
+	}
+
+	# Merges the entry's uiConfig keys into the top level of a parsed ui.json.
+	static [void] ApplyUiConfig([object]$ui, [object]$uiConfig) {
+		if (-not $uiConfig) { return }
+		foreach ($prop in $uiConfig.PSObject.Properties) {
+			$ui | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $prop.Value -Force
+		}
 	}
 
 	# Merges the entry's uiState keys into the ui_state map of a parsed ui.json.
@@ -477,11 +638,30 @@ class ShotRunner {
 				"region" { ([type]"DocWin")::SaveScreenRegion([int]$shot.rect[0], [int]$shot.rect[1], [int]$shot.rect[2], [int]$shot.rect[3], $path) }
 				default { ([type]"DocWin")::SavePrintWindow($this.Session.Main(), $path) }
 			}
+			$this.Mask($shot, $mode, $path)
 			[Logger]::Log("captured $($shot.name)", "Green")
 			$this.RunInputs($shot.after)
 		} catch {
 			[Logger]::Log("FAILURE: $($shot.name): $($PSItem.ToString())", "Red")
 		}
+	}
+
+	[void] Mask($shot, [string]$mode, [string]$path) {
+		$rects = [ShotPlan]::MaskRects($shot)
+		if ($rects.Count -eq 0) { return }
+		$win = [type]"DocWin"
+		$offset = @(0, 0)
+		switch ($mode) {
+			"widget" { $offset = $win::ClientOffset($this.Session.Widget(), 0) }
+			"popup" { $offset = $win::ClientOffset($win::Popup([uint32]$this.Session.Proc.Id), 0) }
+			"screen" {
+				$margin = if ($shot.margin) { [int]$shot.margin } else { 0 }
+				$offset = $win::ClientOffset($this.Session.Main(), $margin)
+			}
+			"region" { $offset = @(0, 0) }
+			default { $offset = $win::ClientOffset($this.Session.Main(), 0) }
+		}
+		$win::Mask($path, $rects, $offset[0], $offset[1])
 	}
 
 	[void] RunInputs($inputs) {
@@ -513,6 +693,8 @@ class ShotRunner {
 #region Script Execution
 $backup = $null
 $session = $null
+$demoAgent = $null
+$inheritedEndpoint = $null
 try {
 	$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 	if (-not $Plan) { $Plan = Join-Path $PSScriptRoot "doc-screenshots.json" }
@@ -536,6 +718,14 @@ try {
 	# A side-by-side agent endpoint exported by the caller applies to every group
 	# that sets none of its own.
 	$inheritedEndpoint = [Environment]::GetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", "Process")
+	$problems = [ShotPlan]::Lint($entries)
+	if ($problems.Count -gt 0) { throw "plan problems: $($problems -join '; ')" }
+	if ($Demo) {
+		$demoAgent = [DemoAgent]::new($repoRoot, $AgentExe)
+		$demoAgent.Start()
+		[Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", $demoAgent.Endpoint, "Process")
+		$inheritedEndpoint = $demoAgent.Endpoint
+	}
 	$groups = $entries | Group-Object -Property @{ Expression = { [ShotPlan]::GroupKey($_, $Theme) } }
 	foreach ($group in $groups) {
 		$first = $group.Group[0]
@@ -545,6 +735,8 @@ try {
 		$ui.title_bar = "themed"
 		if ($first.homeLocation) { $ui.home_location = $first.homeLocation }
 			[ShotPlan]::ApplyUiState($ui, $first.uiState)
+			if ($Demo) { $ui | Add-Member -NotePropertyName "time_zone" -NotePropertyValue "UTC" -Force }
+			[ShotPlan]::ApplyUiConfig($ui, $first.uiConfig)
 		[System.IO.File]::WriteAllText((Join-Path $configDir "ui.json"), ($ui | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
 		if ($WidgetsJson) { Copy-Item $WidgetsJson (Join-Path $configDir "widgets.json") -Force }
 		if ($first.endpoint) { [Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", [string]$first.endpoint, "Process") }
@@ -570,6 +762,10 @@ try {
 	$global:LASTEXITCODE = 1
 } finally {
 	if ($null -ne $session) { $session.Stop() }
+	if ($null -ne $demoAgent) {
+		$demoAgent.Stop()
+		[Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", $null, "Process")
+	}
 	Start-Sleep -Milliseconds 500
 	if ($null -ne $backup) {
 		$backup.Restore()

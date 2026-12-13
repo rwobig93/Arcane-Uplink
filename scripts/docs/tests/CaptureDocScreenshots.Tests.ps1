@@ -36,6 +36,91 @@ Describe "ShotPlan.GroupKey" {
 	}
 }
 
+Describe "ShotPlan.GroupKey extras" {
+	It "ignores mask" {
+		$plain = New-Entry '{ "name": "a" }'
+		$masked = New-Entry '{ "name": "b", "mask": [[1, 2, 3, 4]] }'
+		[ShotPlan]::GroupKey($plain, "glass") | Should Be ([ShotPlan]::GroupKey($masked, "glass"))
+	}
+
+	It "separates entries with different uiConfig" {
+		$plain = New-Entry '{ "name": "a" }'
+		$zoned = New-Entry '{ "name": "b", "uiConfig": { "time_zone": "Europe/Berlin" } }'
+		[ShotPlan]::GroupKey($plain, "glass") | Should Not Be ([ShotPlan]::GroupKey($zoned, "glass"))
+	}
+
+	It "ignores a route/tab deep link" {
+		$a = New-Entry '{ "name": "a", "route": "settings/os" }'
+		$b = New-Entry '{ "name": "b", "route": "settings/data" }'
+		[ShotPlan]::GroupKey($a, "glass") | Should Be ([ShotPlan]::GroupKey($b, "glass"))
+	}
+}
+
+Describe "ShotPlan.MaskRects" {
+	It "is empty without a mask" {
+		@([ShotPlan]::MaskRects((New-Entry '{ "name": "a" }'))).Count | Should Be 0
+	}
+
+	It "flattens rects into quadruples" {
+		$entry = New-Entry '{ "name": "a", "mask": [[1, 2, 3, 4], [10, 20, 30, 40]] }'
+		([ShotPlan]::MaskRects($entry) -join ",") | Should Be "1,2,3,4,10,20,30,40"
+	}
+
+	It "rejects a rect with a wrong length or size" {
+		{ [ShotPlan]::MaskRects((New-Entry '{ "name": "a", "mask": [[1, 2, 3]] }')) } | Should Throw
+		{ [ShotPlan]::MaskRects((New-Entry '{ "name": "a", "mask": [[1, 2, 0, 4]] }')) } | Should Throw
+	}
+}
+
+Describe "ShotPlan.ApplyUiConfig" {
+	It "sets top-level ui.json fields" {
+		$ui = New-Entry '{ "theme_id": "glass", "time_zone": null }'
+		[ShotPlan]::ApplyUiConfig($ui, (New-Entry '{ "time_zone": "Europe/Berlin", "time_format": "h12" }'))
+		$ui.time_zone | Should Be "Europe/Berlin"
+		$ui.time_format | Should Be "h12"
+		$ui.theme_id | Should Be "glass"
+	}
+}
+
+Describe "ShotPlan.Lint" {
+	It "passes a route/tab entry through unchanged" {
+		$entry = New-Entry '{ "name": "a", "route": "settings/appearance" }'
+		@([ShotPlan]::Lint(@($entry))).Count | Should Be 0
+		$entry.route | Should Be "settings/appearance"
+	}
+
+	It "flags duplicate names, unknown routes and malformed tabs" {
+		$entries = @(
+			(New-Entry '{ "name": "a", "route": "overview" }'),
+			(New-Entry '{ "name": "a", "route": "nowhere" }'),
+			(New-Entry '{ "name": "b", "route": "settings/Bad Tab" }')
+		)
+		@([ShotPlan]::Lint($entries)).Count | Should Be 3
+	}
+
+	It "flags a tab bar click without a tab deep link" {
+		$entry = New-Entry '{ "name": "a", "route": "settings", "clicks": [ { "x": 316, "y": 121 } ] }'
+		@([ShotPlan]::Lint(@($entry))).Count | Should Be 1
+	}
+
+	It "allows clicks outside the tab bar band and widget clicks" {
+		$entry = New-Entry '{ "name": "a", "route": "overview", "clicks": [ { "x": 1, "y": 20 }, { "x": 1, "y": 300 }, { "target": "widget", "x": 1, "y": 121 } ] }'
+		@([ShotPlan]::Lint(@($entry))).Count | Should Be 0
+	}
+
+	It "flags a malformed mask" {
+		$entry = New-Entry '{ "name": "a", "mask": [[1, 2]] }'
+		@([ShotPlan]::Lint(@($entry))).Count | Should Be 1
+	}
+
+	It "accepts the shipped plan" {
+		$plan = Join-Path (Split-Path -Parent $PSScriptRoot) "doc-screenshots.json"
+		$entries = @((Get-Content $plan -Raw | ConvertFrom-Json) | ForEach-Object { $_ })
+		$problems = @([ShotPlan]::Lint($entries))
+		($problems -join "; ") | Should BeNullOrEmpty
+	}
+}
+
 Describe "ShotPlan.ApplyUiState" {
 	It "adds the seed to an existing ui_state object" {
 		$ui = New-Entry '{ "theme_id": "glass", "ui_state": { "other": 1 } }'
