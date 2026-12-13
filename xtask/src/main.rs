@@ -229,8 +229,28 @@ impl Xtask {
             // not just `license()`'s license-only check - see `deny.toml`.
             self.cargo(&["deny", "check"])?;
             notices::NoticeGenerator::new(&self.repo_root).run(true)?;
+            self.doc_links()?;
         }
         Ok(())
+    }
+
+    /// Checks relative links, heading anchors and images in tracked Markdown
+    /// with `scripts/docs/Test-DocLinks.ps1`, or its bash twin where no
+    /// PowerShell is installed.
+    fn doc_links(&self) -> Result<()> {
+        if let Some(powershell) = self.find_powershell() {
+            let script = self
+                .repo_root
+                .join("scripts/docs/Test-DocLinks.ps1")
+                .to_string_lossy()
+                .to_string();
+            return self.run(
+                &powershell,
+                &["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &script],
+                &self.repo_root,
+            );
+        }
+        self.run("bash", &["scripts/docs/test-doc-links.sh"], &self.repo_root)
     }
 
     /// Runs the desktop app from source. It connects to whichever agent is

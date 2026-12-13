@@ -10,7 +10,7 @@ Right-click a row, or select it and press Shift+F10 or the Menu key, to open a m
 
 ## Overview
 
-A summary of the machine: tiles for CPU, Memory, Disk activity, Disk space, Network and Reachability, plus the Recent alerts and Recent software changes lists. Selecting a tile opens the page behind it. "View all alerts" and "View all software" open the full lists. Choose which disk the tiles measure in [Settings](settings.md#display).
+A summary of the machine: tiles for CPU, Memory, Disk activity, Disk space, Network and Reachability, plus the Recent alerts and Recent software changes lists. Selecting a tile opens the page behind it. "View all alerts" and "View all software" open the full lists. Choose which disk the tiles measure in [Settings](settings.md#appearance).
 
 The **Zen** switch at the right of the title row shows each tile on one line, without gauges or sparklines, and lists only the newest alert and the newest software change. The app remembers your choice.
 
@@ -72,7 +72,7 @@ Tabs:
 | Map | Remote servers on a world map, with lines from your home location |
 | New apps | Apps that connected to the network for the first time |
 
-Per-app speeds need the Arcane Uplink service. Connections that cannot be matched to a program are grouped under one app called "Unknown process" (see [Troubleshooting](troubleshooting.md#an-app-shows-as-unknown-process)). The Map needs a home location, which you can set from the Map tab or in [Settings](settings.md#location).
+Per-app speeds need the Arcane Uplink service. Connections that cannot be matched to a program are grouped under one app called "Unknown process" (see [Troubleshooting](troubleshooting.md#an-app-shows-as-unknown-process)). The Map needs a home location, which you can set from the Map tab or in [Settings](settings.md#network).
 
 ![Network, Live tab](images/network-live.png)
 
