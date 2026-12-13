@@ -8,6 +8,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // 0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32 for load-time imports
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        // The debug build overflows the default 1 MiB main-thread stack while building the shell
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
     }
     let mut res = winresource::WindowsResource::new();
     res.set_icon("resources/icon.ico")
