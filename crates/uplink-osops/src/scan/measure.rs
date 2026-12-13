@@ -90,6 +90,9 @@ pub fn measure_with<E: DirEnumerator>(
 ) -> Result<MeasuredTree, ScanError> {
     let options = ScanOptions {
         threads: caps.threads,
+        // Keep every file by name so the largest `top_files` are exact even
+        // in folders whose files are all below the default notable size.
+        notable_file_min: 0,
         ..ScanOptions::for_roots(vec![ScanRoot::new(path, "")])
     };
     let outcome = scan_detached(enumerator, options, cancel.clone(), no_progress())?;
@@ -246,8 +249,30 @@ mod tests {
             .collect();
         assert_eq!(names, ["a", "b"]);
         assert!(measured.root.children[0].children.is_empty());
-        assert_eq!(measured.top_files.len(), 1);
+        assert_eq!(measured.top_files.len(), 2);
         assert!(measured.top_files[0].display_path.ends_with("big.iso"));
+    }
+
+    #[test]
+    fn top_files_include_files_below_the_default_notable_size() {
+        let mut fake = FakeEnumerator::new();
+        let r = PathBuf::from("r");
+        fake.entry(&r, "big", RawEntry::file(64 * 1024, 64 * 1024))
+            .entry(&r, "tiny", RawEntry::file(4096, 5));
+        let measured = measure_with(
+            Arc::new(fake),
+            Path::new("r"),
+            1,
+            5,
+            MeasureCaps {
+                threads: Some(2),
+                ..MeasureCaps::default()
+            },
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(measured.top_files.len(), 2);
+        assert!(measured.top_files[0].display_path.ends_with("big"));
     }
 
     #[test]
