@@ -5,7 +5,7 @@
 //! the booted deployment's package list changes across upgrades/layers.
 //! Optional: `detect()` reports `Unavailable` (not `Degraded`) when the
 //! `rpm-ostree` binary is absent, so a missing enhanced source never lowers
-//! overall installs pillar health - see the "Caveats" section of the plan.
+//! overall installs pillar health.
 
 use std::sync::Arc;
 

@@ -1,4 +1,4 @@
--- Migration 0005: phase 3 backend gaps (item 2-13).
+-- Migration 0005: backend gaps for the network, installs and reachability pillars.
 --
 -- Convention (as 0003): unknown values are NULL, never 0.
 

@@ -544,7 +544,7 @@ mod tests {
         assert_eq!(ticks.get("sdc"), None);
     }
 
-    /// The delta arithmetic this item exists for: `io_ticks` milliseconds
+    /// The delta arithmetic under test: `io_ticks` milliseconds
     /// over the tick interval become a 0-100 busy percent, per device.
     #[test]
     fn io_ticks_deltas_become_a_per_device_busy_percent() {

@@ -1,4 +1,4 @@
-//! Item 4-11: the alert channel fields that grant access - ntfy topic, the
+//! The alert channel fields that grant access - ntfy topic, the
 //! path and credentials of an ntfy or Gotify server URL, the SMTP username -
 //! never leave the wired agent at `Read` tier: not over IPC, and not over the
 //! local REST API, which does not serve the `alerts` pillar at all.

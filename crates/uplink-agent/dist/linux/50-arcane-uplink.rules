@@ -8,7 +8,7 @@ polkit.addRule(function (action, subject) {
   }
 });
 
-// Item 12-4: the agent may *start* the root update helper and nothing else -
+// The agent may *start* the root update helper and nothing else -
 // no other unit, no stop/restart/kill/set-property, no other user. systemd
 // passes the resolved unit name and the verb as action details (systemd 226+).
 // The helper re-verifies everything it installs, so starting it is all the

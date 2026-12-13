@@ -84,8 +84,7 @@ struct ThresholdState {
     firing: bool,
 }
 
-/// A single [`ExclusionPattern`] with its regex already compiled (item
-/// 20-16) - built once per rule set change, never per event.
+/// A single [`ExclusionPattern`] with its regex already compiled - built once per rule set change, never per event.
 struct CompiledExclusion {
     field: ExclusionField,
     regex: Regex,

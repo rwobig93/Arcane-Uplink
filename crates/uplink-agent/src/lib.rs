@@ -17,8 +17,7 @@
 //! - [`local_api`] - optional loopback-only, token-authenticated, read-only
 //!   REST API, off by default (see
 //!   `docs/security/local-api-threat-model.md`).
-//! - [`updates`] - release checks, update settings and verified install
-//!   (items 12-1/12-2).
+//! - [`updates`] - release checks, update settings and verified install.
 //! - [`elevated`] - `elevated-action`, the short-lived helper the Windows app
 //!   starts through a UAC prompt to submit one approved action.
 //! - Hosts: console mode ([`run::console`]), Windows service

@@ -132,9 +132,9 @@ pub enum NextOutcome {
     NothingToRelease,
 }
 
-/// Pure Conventional Commits classification and semver bump rules (item
-/// 11-1's plan: "Keep classification/bump logic pure ... git/file IO at the
-/// edges"). No field - every method takes exactly the data it needs, so
+/// Pure Conventional Commits classification and semver bump rules: the
+/// classification/bump logic stays pure and git/file IO sits at the edges.
+/// No field - every method takes exactly the data it needs, so
 /// tests never have to construct a planner instance.
 pub struct VersionPlanner;
 

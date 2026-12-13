@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(primary_interface(&interfaces, &[(99, 1)], &[]), None);
     }
 
-    /// The live check this item asks for, on the running machine: the IP
+    /// A live check on the running machine: the IP
     /// Helper reads succeed and, when the machine has a default route, the
     /// primary interface is one the table knows. `#[ignore]`d because it
     /// depends on the host's network state; run with

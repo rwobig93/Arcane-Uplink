@@ -1,5 +1,5 @@
 //! [`ReleaseChecker`]: fetches the fixed `latest.json` manifest
-//! (`temp/todo/11-9-contracts.md`) and compares it with the running agent.
+//! (`packaging/updater/`) and compares it with the running agent.
 //!
 //! Every failure - unreachable, timeout, non-2xx (404 before the first
 //! release), oversize, malformed, an asset URL off the release path - is a

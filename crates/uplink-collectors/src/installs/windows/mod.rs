@@ -4,7 +4,7 @@
 //! (`attribution`), and the [`PillarBackend`]/[`Collector`] wiring
 //! (`backend`) that ties them together via `common::InventoryDiff`.
 //!
-//! `reliability` documents the one plan item intentionally left unimplemented
+//! `reliability` documents the one source intentionally left unimplemented
 //! (`Win32_ReliabilityRecords` enrichment) - see its module doc.
 
 use std::sync::Arc;

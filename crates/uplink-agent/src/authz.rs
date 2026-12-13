@@ -216,8 +216,7 @@ impl ConsentPolicy {
         // tier check already keeps Read-tier callers out.
         ("agent", "ReportConnectionLoss", ConsentClass::LocalSetting),
         // alerts: channel destinations and secrets drive outbound delivery on
-        // the signed-in user's behalf - any interactive user since item
-        // 20-13, bounded by the `net_guard` SSRF policy.
+        // the signed-in user's behalf - any interactive user, bounded by the `net_guard` SSRF policy.
         ("alerts", "UpsertRule", ConsentClass::LocalSetting),
         ("alerts", "DeleteRule", ConsentClass::LocalSetting),
         // UpsertChannel is refined per channel kind - see `channel_class`.
@@ -1246,7 +1245,7 @@ mod tests {
         }
     }
 
-    /// Item 20-13 ("narrow" scope): every egress-capable command is admitted
+    /// ("narrow" scope) every egress-capable command is admitted
     /// for an interactive, unelevated Windows user - the agent acts on their
     /// behalf - while a non-interactive token is still refused.
     #[test]
@@ -1321,7 +1320,7 @@ mod tests {
             "ordinary settings changes stay unprompted"
         );
 
-        // Item 5-4: enabling the local REST API opens a listening socket in
+        // Enabling the local REST API opens a listening socket in
         // the LocalSystem agent, and rotating its token mints the only
         // credential guarding that socket, so both keep elevation on Windows
         // (`Privileged`) - while changing the log level stays

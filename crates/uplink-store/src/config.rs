@@ -1,7 +1,7 @@
 //! Database location resolution and tunables. Callers pick a [`StoreMode`]
 //! (agent vs degraded) and get back a [`StoreConfig`] pointing at the
 //! correct on-disk location for that mode - the crate never hardcodes one
-//! root, per the item brief.
+//! root.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -25,7 +25,7 @@ pub enum StoreMode {
 /// Resolved configuration for [`crate::Store::open`]: where the database
 /// file lives, retention windows, the size cap, and reader pool sizing.
 ///
-/// Defaults match the retention windows documented in the item brief: 24h
+/// Defaults are the retention windows: 24h
 /// raw samples, 30d 1-minute rollups, 1y 1-hour rollups.
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
@@ -39,7 +39,7 @@ pub struct StoreConfig {
     /// Number of pooled read-only reader connections.
     pub reader_pool_size: u32,
     /// Writer batching policy (max rows per transaction / max latency
-    /// before a partial batch is flushed). Default matches the item brief:
+    /// before a partial batch is flushed). Default:
     /// 500 rows or 1 second, whichever comes first.
     pub writer_batch: crate::writer::BatchConfig,
 }

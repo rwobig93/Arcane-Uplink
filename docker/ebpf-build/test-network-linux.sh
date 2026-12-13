@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux network collector (item 2-5) build/test entry, run INSIDE the
+# Linux network collector build/test entry, run INSIDE the
 # arcane-uplink-net-linux image with the repository mounted at /work.
 # Host side: docker/ebpf-build/run.sh <mode> picks the container flags.
 #

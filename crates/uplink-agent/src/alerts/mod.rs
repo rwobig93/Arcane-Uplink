@@ -2,11 +2,10 @@
 //! (dedup/cooldown/quiet hours), notifiers and the action dispatcher/audit
 //! log.
 //!
-//! Location decision: a module inside `uplink-agent`, not a new
+//! This is a module inside `uplink-agent`, not a separate
 //! `crates/uplink-alerts` crate, because the root workspace lists members
-//! explicitly (no `crates/*` glob) and the root `Cargo.toml` must not be
-//! edited by parallel items - confirmed by `docs/architecture/contracts.md`
-//! ("engine lives in `crates/uplink-agent/src/alerts/`"). Notifier HTTP/SMTP
+//! explicitly (no `crates/*` glob) and the root `Cargo.toml` is shared
+//! (see `docs/architecture/contracts.md`). Notifier HTTP/SMTP
 //! code is further split into [`notify`]'s submodules.
 //!
 //! ## Module map
@@ -40,7 +39,7 @@
 //! Outbound destinations are validated by `uplink_core::net_guard`, the guard
 //! shared with the collectors' service checks (review finding F2).
 //!
-//! ## Contracts this item builds against (already defined, do not redefine)
+//! ## Contracts
 //!
 //! - Input: `uplink_proto::alerts::AlertInput`, received from the
 //!   `mpsc::Receiver` paired with every pillar's

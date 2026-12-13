@@ -1,4 +1,4 @@
-//! `updates` pillar through the real dispatcher (items 12-1/12-2/12-7): tier
+//! `updates` pillar through the real dispatcher: tier
 //! mapping (Read status, Configure check/settings/install), the Windows
 //! consent gate, the install pinning (latest known, strictly newer, verified),
 //! notify-only refusal and status events.
@@ -218,7 +218,7 @@ async fn status_is_read_tier_and_unknown_before_any_check() {
     assert_eq!(settings, UpdateSettings::default());
 }
 
-/// Item 12-7: the unelevated desktop user (Windows `Configure`) may request
+/// The unelevated desktop user (Windows `Configure`) may request
 /// the install, and it reaches the hub, which claims it.
 #[tokio::test]
 async fn a_configure_caller_can_install_the_latest_newer_release() {
@@ -312,7 +312,7 @@ async fn only_the_latest_strictly_newer_version_is_installed() {
     assert_eq!(h.hub.status().install, InstallState::Idle);
 }
 
-/// The 12-1 `Act` label is not a way around any of this: `updates` has no
+/// The legacy `Act` label is not a way around any of this: `updates` has no
 /// `Act` namespace, so an `Act`-labelled install is refused before decoding.
 #[tokio::test]
 async fn an_act_labelled_install_is_refused_for_every_caller() {

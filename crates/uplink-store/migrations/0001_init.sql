@@ -130,7 +130,7 @@ CREATE TABLE hops (
 CREATE INDEX idx_hops_probe_result ON hops(probe_result_id, hop_index);
 
 -- Alert lifecycle (firing/resolution). Rule evaluation itself is out of
--- scope for this crate (see item 1-3) - this table only stores the rows.
+-- scope for this crate - this table only stores the rows.
 CREATE TABLE alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     rule_id TEXT NOT NULL,

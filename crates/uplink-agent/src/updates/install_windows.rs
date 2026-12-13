@@ -57,7 +57,7 @@ use super::{SystemWallClock, WallClock};
 use crate::secure_dir;
 use crate::service_windows::SERVICE_NAME;
 
-/// Manifest `platforms` key (contract 11-9).
+/// Manifest `platforms` key.
 pub const MANIFEST_KEY: &str = "windows-x86_64-nsis";
 /// Silent in-place update of the NSIS installer.
 pub const INSTALLER_ARGS: [&str; 2] = ["/S", "/UPDATE"];
@@ -948,7 +948,7 @@ mod tests {
                 eprintln!(
                     "NOTE the_staging_dir_is_system_and_administrators_only: unelevated run - \
                      checked level 1 DACL and the lock-out; the full chain is checked when \
-                     elevated (12-8 VM checklist)"
+                     elevated (VM checklist)"
                 );
                 vec![base.join("ArcaneUplink")]
             }

@@ -1,4 +1,4 @@
-//! Item 5-4 step 3: the local REST API wired into the real runtime.
+//! The local REST API wired into the real runtime.
 //!
 //! Covers the wiring the unit tests cannot: that enabling the API is gated by
 //! the `ConsentGate` at the `agent` pillar boundary, and that once enabled it

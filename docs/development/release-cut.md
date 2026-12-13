@@ -8,7 +8,7 @@ Releases are tag-only: CI stamps the version into the job workspace and creates 
 
 All of these must hold before the cutting merge:
 
-- Phases 21-29 are merged and the final verification is green
+- All release work is merged and the final verification is green
 - User docs are final ([user docs](../user/README.md)) and the `main` pipeline passes
 - The signing variables exist (see [Signing variables](#signing-variables))
 - The live checks are done or consciously accepted (see [Live checks](#live-checks-before-the-cut))

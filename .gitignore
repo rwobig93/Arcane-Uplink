@@ -25,7 +25,7 @@ deny.log
 # this pattern (different path) and are checked in.
 assets/geoip/*.mmdb
 
-# Updater signing private key (item 11-6) - the minisign private key must
+# Updater signing private key - the minisign private key must
 # never be committed; only `packaging/updater/updater.pub` (the public key)
 # is tracked. See packaging/updater/README.md.
 *.key

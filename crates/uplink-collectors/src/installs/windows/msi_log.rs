@@ -51,7 +51,7 @@ impl MsiEvent {
     /// numeric result as their last placeholder; `0`/`1` mean success (a
     /// second attempt after a reboot prompt), anything else is a Windows
     /// Installer error code (1603 = fatal error during installation, the
-    /// example the plan calls out).
+    /// example).
     pub fn failure_code(&self) -> Option<&str> {
         if self.event_id != EVENT_INSTALL_STATUS && self.event_id != EVENT_REMOVE_STATUS {
             return None;

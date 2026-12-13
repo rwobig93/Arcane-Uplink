@@ -101,7 +101,7 @@ fn no_pillar_exposes_an_act_namespace() {
         alerts,
         updates
     );
-    // The 12-1 wire shape of the update install is gone, not re-tiered.
+    // The earlier wire shape of the update install is gone, not re-tiered.
     assert!(serde_json::from_value::<updates::Command>(
         json!({ "Act": { "Install": { "version": "1.0.0" } } })
     )

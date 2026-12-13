@@ -45,8 +45,8 @@ CREATE INDEX idx_actions_log_rule_fired ON actions_log(rule_id, fired_at_unix_ms
 -- &str, ...)`) - speak in terms of a `ProbeRun` keyed by a stable
 -- `target_id` (the configured `Target::id`, not a raw host string), with
 -- distinct `started_unix_ms`/`finished_unix_ms`. `persist.rs`'s own doc
--- comment already forward-references "2-6's additive `probe_runs`/`hops`
--- migration". This migration renames to match that contract:
+-- comment already forward-references the additive `probe_runs`/`hops`
+-- migration. This migration renames to match that contract:
 --   probe_results          -> probe_runs
 --   probe_results.target   -> probe_runs.target_id
 --   probe_results.ts_unix_ms -> probe_runs.started_unix_ms (+ new

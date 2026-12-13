@@ -101,7 +101,7 @@ Reachability added `reachability/common/scheduler.rs` to the frozen `common` dir
 - `crates/uplink-proto/src/lib.rs` - add one `pub mod <name>;` line only. `cargo fmt` sorts these lines, so do not hand-order them.
 - `crates/uplink-proto/src/{installs,network}.rs` (the Installs page is shown as "Software"; its `installs` route alias, pillar id and proto module stay) - shared by two OS implementations. Prefer `PackageRecord::extra` (installs) and optional fields that already exist. When a new field is unavoidable, append it at the end of its struct with `#[serde(default)]`, or append a new enum variant at the end. Never reorder, rename or remove anything.
 - `ReliabilityEvent::details` (`BTreeMap<String, String>`, `#[serde(default)]`) and the `ReliabilityKind` variants `SystemCrash`, `UnexpectedShutdown`, `ServiceFailure`, `UpdateFailure`, `OutOfMemory`, `HardwareError`, `DiskError` are appended in `installs.rs`. Troubleshooting facts go in `details`; no store migration is needed because they live in `reliability_events.details_json`.
-- Other proto pillar files - the owning area may append in the same way. Existing names are a contract for UI items.
+- Other proto pillar files - the owning area may append in the same way. Existing names are a contract for the UI.
 - `crates/uplink-proto/src/resources.rs` hardware facts - `CpuStats::physical_cores` and `MemoryStats::speed_mts` are appended `#[serde(default)] Option<u32>` fields (`None` = unknown, never `Some(0)`), so payloads from an older agent decode.
 - `crates/uplink-proto/src/resources.rs` `TemperatureReading::kind` is an appended `#[serde(default)] TemperatureKind` (`Cpu`, `Board`, `Gpu`, `Storage`, `Battery`, `Other`; `Other` is the default). Every variant exists from the start because an older app cannot decode a variant it does not know. Readings from an older agent decode as `Other`.
 - `crates/uplink-collectors/src/reachability/common/mod.rs` - reachability appends `pub mod analysis;` and a re-export line only.
@@ -131,9 +131,9 @@ The desktop UI is `crates/uplink-app` (iced) over `crates/uplink-host` (framewor
 - One directory per feature under `crates/uplink-app/src/features/<name>/`. A feature owns its directory and nothing else; the exposed contract is `State`, `Message`, `State::new(&AppCtx)`, `update(&mut self, Message, &mut AppCtx) -> Task<Message>`, `view(&self, &ViewCtx) -> Element<Message>` and `subscription(&self, &AppCtx) -> Subscription<Message>`.
 - `features/mod.rs` (`Route`, `FeatureMessage`, module declarations) is append-only; the feature set is fixed, so adding a feature is a deliberate, reviewed change.
 - Each `kit/*.rs`, `platform/*`, `effects/scenes/*` stub belongs to the feature that fills it; `kit/mod.rs` and `platform/mod.rs` already declare every module and are not edited.
-- `shell/app.rs` is owned by the shell item; lifecycle and chrome behaviour plug in through `shell/startup.rs` and `shell/chrome.rs`.
+- `shell/app.rs` is owned by the shell; lifecycle and chrome behaviour plug in through `shell/startup.rs` and `shell/chrome.rs`.
 - `Cargo.toml` of both crates: dependency tables are created up front; later additions append one line at the end of the relevant table. Never edit the root `[workspace.dependencies]`.
-- `uplink-host` modules (`ipc`, `hostlog`, `tray_settings`, `update_exit`, `startup`, `widgets`, `geolocation`, `paths`) are owned by the host extraction items; `events.rs` is shared and append-only (new `HostEvent` variants go last).
+- `uplink-host` modules (`ipc`, `hostlog`, `tray_settings`, `update_exit`, `startup`, `widgets`, `geolocation`, `paths`) are owned by the host extraction; `events.rs` is shared and append-only (new `HostEvent` variants go last).
 
 ## Sign-off: `host_changes` pillar
 

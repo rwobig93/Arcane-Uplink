@@ -12,8 +12,8 @@ use crate::error::StoreError;
 /// All schema migrations, embedded at compile time from `migrations/*.sql`
 /// and tracked via SQLite's `user_version` (see the doc comment on
 /// [`crate::Store`] for why `rusqlite_migration` was chosen over
-/// `refinery`). Append new `M::up(include_str!(...))` entries here as later
-/// items evolve the schema - never edit `0001_init.sql` once released.
+/// `refinery`). Append new `M::up(include_str!(...))` entries here as the
+/// schema evolves - never edit `0001_init.sql` once released.
 fn migrations() -> &'static Migrations<'static> {
     static MIGRATIONS: OnceLock<Migrations<'static>> = OnceLock::new();
     MIGRATIONS.get_or_init(|| {
@@ -26,7 +26,7 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!(
                 "../migrations/0004_series_metadata_null_identity.sql"
             )),
-            M::up(include_str!("../migrations/0005_phase3_backend_gaps.sql")),
+            M::up(include_str!("../migrations/0005_pillar_backend_gaps.sql")),
             M::up(include_str!("../migrations/0006_geo_asn_last_rtt.sql")),
             M::up(include_str!(
                 "../migrations/0007_installs_last_updated_index.sql"
@@ -175,6 +175,20 @@ mod tests {
         migrations().to_latest(&mut conn).expect("migrate");
         conn.query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version")
+    }
+
+    #[test]
+    fn migration_list_keeps_its_length_and_user_version() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let files = std::fs::read_dir(dir)
+            .expect("read migrations dir")
+            .filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "sql"))
+            })
+            .count();
+        assert_eq!(files, 15);
+        assert_eq!(latest_user_version(), 15);
     }
 
     #[test]
@@ -610,7 +624,7 @@ mod tests {
                 M::up(include_str!(
                     "../migrations/0004_series_metadata_null_identity.sql"
                 )),
-                M::up(include_str!("../migrations/0005_phase3_backend_gaps.sql")),
+                M::up(include_str!("../migrations/0005_pillar_backend_gaps.sql")),
             ])
             .to_latest(&mut conn)
             .expect("apply 0001..0005 only");
@@ -717,7 +731,7 @@ mod tests {
                 M::up(include_str!(
                     "../migrations/0004_series_metadata_null_identity.sql"
                 )),
-                M::up(include_str!("../migrations/0005_phase3_backend_gaps.sql")),
+                M::up(include_str!("../migrations/0005_pillar_backend_gaps.sql")),
                 M::up(include_str!("../migrations/0006_geo_asn_last_rtt.sql")),
                 M::up(include_str!(
                     "../migrations/0007_installs_last_updated_index.sql"
@@ -810,7 +824,7 @@ mod tests {
                 M::up(include_str!(
                     "../migrations/0004_series_metadata_null_identity.sql"
                 )),
-                M::up(include_str!("../migrations/0005_phase3_backend_gaps.sql")),
+                M::up(include_str!("../migrations/0005_pillar_backend_gaps.sql")),
                 M::up(include_str!("../migrations/0006_geo_asn_last_rtt.sql")),
                 M::up(include_str!(
                     "../migrations/0007_installs_last_updated_index.sql"
@@ -891,7 +905,7 @@ mod tests {
                 M::up(include_str!(
                     "../migrations/0004_series_metadata_null_identity.sql"
                 )),
-                M::up(include_str!("../migrations/0005_phase3_backend_gaps.sql")),
+                M::up(include_str!("../migrations/0005_pillar_backend_gaps.sql")),
                 M::up(include_str!("../migrations/0006_geo_asn_last_rtt.sql")),
                 M::up(include_str!(
                     "../migrations/0007_installs_last_updated_index.sql"

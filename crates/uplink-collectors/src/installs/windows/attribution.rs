@@ -1,5 +1,5 @@
 //! winget/Chocolatey/Scoop source attribution: a label only, never a primary
-//! inventory source (per the plan's explicit caveat - winget's internal
+//! inventory source (winget's internal
 //! database format is unstable, so it is never parsed; this only shells out
 //! to `winget list`, or lists Chocolatey/Scoop's own package directories).
 //!

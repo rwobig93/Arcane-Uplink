@@ -172,7 +172,7 @@ mod tests {
                     "../../migrations/0004_series_metadata_null_identity.sql"
                 )),
                 M::up(include_str!(
-                    "../../migrations/0005_phase3_backend_gaps.sql"
+                    "../../migrations/0005_pillar_backend_gaps.sql"
                 )),
                 M::up(include_str!("../../migrations/0006_geo_asn_last_rtt.sql")),
                 M::up(include_str!(

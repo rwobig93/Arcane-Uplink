@@ -1,8 +1,7 @@
 //! [`RegistryWatcher`]: one live `RegNotifyChangeKeyValue` subscription on a
 //! single Uninstall root.
 //!
-//! `RegNotifyChangeKeyValue` is one-shot per call - the caveat called out in
-//! the plan for this item - so the background thread re-arms it immediately
+//! `RegNotifyChangeKeyValue` is one-shot per call, so the background thread re-arms it immediately
 //! after every notification, before waking the caller, and keeps re-arming
 //! until the watcher is dropped.
 

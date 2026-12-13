@@ -847,7 +847,7 @@ mod tests {
     }
 
     /// A scripted CPU-frequency source - same purpose as [`FakeGpuSource`]:
-    /// drives `sample()`'s fallback-to-sysinfo path (Decision 5) without a
+    /// drives `sample()`'s fallback-to-sysinfo path without a
     /// live PDH session or a real registry read.
     struct FakeCpuFrequencySource {
         result: Result<Option<u64>, SourceError>,
@@ -909,7 +909,7 @@ mod tests {
     }
 
     /// The system drive, as sysinfo reports it on the running machine -
-    /// the real identity this item's correlation has to land on.
+    /// the real identity the correlation has to land on.
     fn system_drive_mount_point() -> String {
         let mut disks = Disks::new();
         disks.refresh_specifics(true, DiskRefreshKind::everything());
@@ -921,7 +921,7 @@ mod tests {
             .expect("a C: volume on the running machine")
     }
 
-    /// The correlation this item deliberately reintroduces, exercised
+    /// The disk correlation, exercised
     /// against the running machine's real disk list: a `LogicalDisk`
     /// instance lands on the volume it names, and only that one. sysinfo's
     /// Windows `Disk::name()` is the volume LABEL, so keying on it would put
@@ -1048,7 +1048,7 @@ mod tests {
         assert_eq!(snapshot.cpu.frequency_mhz, Some(5_368));
     }
 
-    /// Decision 5: a failed PDH/registry read must yield the existing
+    /// A failed PDH/registry read must yield the existing
     /// sysinfo value, never `0`/`None` - proven by comparing against a
     /// sampler with no CPU-frequency source at all, which takes the same
     /// fallback path.

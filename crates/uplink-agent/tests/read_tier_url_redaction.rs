@@ -1,4 +1,4 @@
-//! Item 4-6: a service check's HTTP URL is write-only over every `Read`-tier
+//! A service check's HTTP URL is write-only over every `Read`-tier
 //! surface - the reachability backend, the IPC transport and the local REST
 //! API - while the agent keeps and uses the full URL, and an edit that does
 //! not touch the URL preserves it exactly.

@@ -455,13 +455,13 @@ impl Xtask {
     /// this only has to get the agent running elevated - it does not, and
     /// must not, decide whether privileged mode is granted.
     ///
-    /// Two cases, decided with the user (see 18-2's brief):
+    /// Two cases, decided up front:
     /// 1. This xtask shell is already elevated: nothing to prompt for, so
     ///    run inline exactly like the unprivileged path above - inherited
     ///    stdio, same blocking semantics - so output keeps streaming here.
     /// 2. Not elevated: raise the UAC prompt via PowerShell's
     ///    `Start-Process -Verb RunAs` (no `windows`-crate dependency added to
-    ///    xtask just for this - see 18-2's brief) and run the agent elevated
+    ///    xtask just for this) and run the agent elevated
     ///    in its own console. That console's stdio is not this process's, so
     ///    the agent is pointed at an explicit log directory via `--log-dir`
     ///    (unless the caller already passed one), and that directory is
@@ -810,7 +810,7 @@ impl Xtask {
         Self::smoke_installs_second_cycle(&connection).await
     }
 
-    /// Item 2-8's deferred manual check: after the startup reconcile
+    /// Manual check: after the startup reconcile
     /// (`InstallsSettings::reconcile_on_start`, on by default), a second
     /// reconcile cycle against an unchanged inventory should report zero new
     /// `Installed` events (see `runtime/persistence/installs.rs`'s
@@ -887,7 +887,7 @@ impl Xtask {
         "bash".to_string()
     }
 
-    /// Item 2-5's Linux network collector tests, in the
+    /// The Linux network collector tests, in the
     /// `arcane-uplink-net-linux` container built by `docker/ebpf-build/`.
     /// `args` forwards to `docker/ebpf-build/run.sh` (default mode:
     /// `fixtures`; also `live-ebpf`, `live-degraded`, `embed-check`, ...).
@@ -899,7 +899,7 @@ impl Xtask {
         self.run_bash_script(&self.repo_root.join("docker/ebpf-build/run.sh"), args)
     }
 
-    /// Item 2-3's Linux install-tracker backends, live-tested against real
+    /// The Linux install-tracker backends, live-tested against real
     /// package managers in one container per distro. `args` forwards to
     /// `scripts/test-installs-linux.sh` (default: the full distro matrix;
     /// pass e.g. `debian` to run one).
@@ -907,7 +907,7 @@ impl Xtask {
         self.run_bash_script(&self.repo_root.join("scripts/test-installs-linux.sh"), args)
     }
 
-    /// Item 2-6's drop-localisation engine, exercised against real network
+    /// The drop-localisation engine, exercised against real network
     /// namespaces (`tc netem`, `iptables`) in the privileged
     /// `docker/reachability-lab/` container. `args` forwards to
     /// `scripts/test-reachability-netns.sh` (default: every scenario).
@@ -924,7 +924,7 @@ impl Xtask {
     /// root workspace) in the same `arcane-uplink-net-linux` container as
     /// `test-network-linux`, via `docker/ebpf-build/run.sh build-ebpf`. The
     /// object lands in the `arcane-uplink-net-linux-target` volume at
-    /// `/target/ebpf/bpfel-unknown-none/release/uplink-ebpf`, where the 2-5
+    /// `/target/ebpf/bpfel-unknown-none/release/uplink-ebpf`, where the
     /// loader (`UPLINK_EBPF_OBJECT`) expects it.
     fn build_ebpf(&self) -> Result<()> {
         self.run_bash_script(
@@ -1400,7 +1400,7 @@ mod elevated_agent_quoting_tests {
 
     #[test]
     fn round_trip_survives_a_repo_path_with_spaces_and_a_quote() {
-        // The exact failure mode 18-2's brief calls out: a repo path
+        // The failure mode to guard: a repo path
         // containing both a space and an embedded double quote, going
         // through argv quoting and then PowerShell single-quote embedding.
         let path = r#"D:\dev work\"weird" repo\uplink-agent.exe"#;

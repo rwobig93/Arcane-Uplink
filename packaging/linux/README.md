@@ -232,7 +232,7 @@ target to install natively - for those two the matrix instead validates the
 standalone tarball's `install.sh`/`uninstall.sh` path, which is
 distro-agnostic (plain `systemd-sysusers`/`useradd` fallback, no package
 manager involved). `systemd-analyze security arcane-uplink-agent.service`
-is recorded during the Ubuntu 24.04 run per the plan's success criterion.
+is recorded during the Ubuntu 24.04 run so the hardening score is tracked.
 
 ### Cross-version upgrade with the real agent
 

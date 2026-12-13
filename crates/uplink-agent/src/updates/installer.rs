@@ -1,6 +1,6 @@
-//! [`PlatformInstaller`]: the per-platform install seam (12-3 Windows NSIS,
-//! 12-4 Linux deb/rpm via the root helper). [`NotifyOnlyInstaller`] is the
-//! default until those land, and stays the answer for AppImage / tarball.
+//! [`PlatformInstaller`]: the per-platform install seam (Windows NSIS,
+//! Linux deb/rpm via the root helper). [`NotifyOnlyInstaller`] stays the
+//! answer for AppImage / tarball.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,7 +60,7 @@ impl PlatformInstaller for NotifyOnlyInstaller {
     }
 }
 
-/// The installer for this build; 12-3/12-4 replace the body per `cfg`.
+/// The installer for this build; the body differs per `cfg`.
 pub fn platform_installer() -> Arc<dyn PlatformInstaller> {
     #[cfg(windows)]
     {

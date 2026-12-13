@@ -24,15 +24,15 @@ files. To keep that working:
   file.
 - **`crates/uplink-app/src/features/mod.rs` is append-only.** It holds the
   `Route` and `FeatureMessage` enums and the module declarations; the feature
-  set is fixed, so feature items normally do not edit it. Each feature owns
+  set is fixed, so feature changes normally do not edit it. Each feature owns
   only its own `crates/uplink-app/src/features/<feature>/` directory.
 - **`crates/uplink-collectors/src/<pillar>/<os>/`** is owned exclusively by
-  the item implementing that pillar/OS combination - no file overlap with
+  the change implementing that pillar/OS combination - no file overlap with
   other pillars or OSes.
 - **`crates/uplink-app/src/kit/` and `crates/uplink-app/src/theme/`** (the
   component kit and design tokens) are shared: add a new component in its own
   file and append its `mod` line; do not change an existing component's
-  public API from a feature item. `platform/mod.rs` and `kit/mod.rs` already
+  public API from a feature change. `platform/mod.rs` and `kit/mod.rs` already
   declare every module. `crates/uplink-host/src/events.rs` is append-only
   (new `HostEvent` variants go last). See `docs/architecture/contracts.md`,
   "iced app file ownership".
@@ -141,7 +141,7 @@ check in a fixed order and ends with one PASS / FAIL / SKIPPED table.
   privileged containers (not rootless).
 - Exit code: 0 all passed, 1 a step failed, 2 `--full` skipped a step. Pass
   `--allow-skip` to accept skips (for example on a machine without docker).
-- Run `--full` once at the end of a phase, not after every item.
+- Run `--full` once before you hand work over, not after every small change.
 
 ## CI
 

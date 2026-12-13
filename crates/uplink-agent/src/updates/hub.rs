@@ -29,7 +29,7 @@ use crate::local_clock::LocalClock;
 pub const TICK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Periodic hook run on every [`UpdatesHub::run`] tick after the check
-/// schedule (12-6's auto-update scheduler implements this).
+/// schedule (the auto-update scheduler implements this).
 #[async_trait]
 pub trait UpdateTick: Send + Sync + 'static {
     async fn tick(&self, hub: &Arc<UpdatesHub>, now: UnixMs);
@@ -76,7 +76,7 @@ impl UpdatesDeps {
 pub struct UpdatesHub {
     settings_repo: UpdateSettingsRepo,
     /// The same store `settings_repo` wraps; a seam for state beyond
-    /// `updates.settings` (12-6's auto-update attempt marker).
+    /// `updates.settings` (the auto-update attempt marker).
     settings_store: Arc<dyn SettingsStore>,
     settings: RwLock<UpdateSettings>,
     checker: ReleaseChecker,
@@ -145,7 +145,7 @@ impl UpdatesHub {
     }
 
     /// The agent settings store, for state seams beyond `updates.settings`
-    /// (12-6's auto-update attempt marker survives a restart through it).
+    /// (the auto-update attempt marker survives a restart through it).
     pub fn settings_store(&self) -> Arc<dyn SettingsStore> {
         self.settings_store.clone()
     }
@@ -298,7 +298,7 @@ impl UpdatesHub {
                 .download(&package, &version, &dir)
                 .await
                 .map_err(|e| e.to_string())?;
-            // Before `Installing`: UIs exit on it (12-3 relaunch marker).
+            // Before `Installing`: UIs exit on it (relaunch marker).
             self.installer
                 .prepare(&verified)
                 .await
@@ -600,7 +600,7 @@ mod tests {
         assert_eq!(hub.status().install, InstallState::Idle);
     }
 
-    /// Records the package it was handed; stands in for 12-3/12-4.
+    /// Records the package it was handed; stands in for a real platform installer.
     struct RecordingInstaller {
         dir: PathBuf,
         installed: Mutex<Vec<VerifiedPackage>>,

@@ -1,4 +1,4 @@
-# Build + test image for the Linux network collector (item 2-5):
+# Build + test image for the Linux network collector:
 # - stable Rust pinned to the workspace toolchain (rust-toolchain.toml) for
 #   `uplink-collectors`;
 # - pinned dated nightly + rust-src for `crates/uplink-ebpf` (`-Z build-std=core` on

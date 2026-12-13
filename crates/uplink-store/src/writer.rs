@@ -22,8 +22,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::error::StoreError;
 
-/// Batching policy for a [`StoreWriter`]. [`Default`] matches the item
-/// brief exactly (500 rows / 1s); [`crate::config::StoreConfig`] exposes
+/// Batching policy for a [`StoreWriter`]. [`Default`] is
+/// 500 rows / 1s; [`crate::config::StoreConfig`] exposes
 /// both knobs for callers that need a different throughput/latency
 /// trade-off (e.g. tests wanting fast flushes for sparse, one-off writes).
 #[derive(Debug, Clone, Copy)]

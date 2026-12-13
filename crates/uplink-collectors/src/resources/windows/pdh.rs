@@ -5,8 +5,7 @@
 //! [`super::sampler`]. The pure string-parsing helpers below - counter
 //! instance-name extraction and `pid_<PID>` parsing - have no dependency on a
 //! live PDH session, so they run as ordinary unit tests against recorded
-//! instance-name fixtures (see `tests/fixtures/resources/pdh_instances.txt`),
-//! per the plan's success criteria.
+//! instance-name fixtures (see `tests/fixtures/resources/pdh_instances.txt`).
 //!
 //! WMI is 5-50x slower than PDH in a poll loop and is never used here, even
 //! for GPU metrics (`\GPU Engine(*)`, `\GPU Process Memory(*)`).
@@ -350,8 +349,7 @@ pub fn parse_gpu_luid(instance: &str) -> Option<AdapterLuid> {
 /// One-time nominal/base CPU clock in MHz, from [`CPU_BASE_CLOCK_KEY`]. This
 /// is the same value Windows itself derives its own base-clock figure from.
 /// `None` when unavailable (locked-down registry access, exotic CPU vendor) -
-/// callers fall back to sysinfo's static reading (Decision 5 of the plan
-/// item that introduced this source).
+/// callers fall back to sysinfo's static reading.
 pub fn read_base_clock_mhz() -> Option<u64> {
     let key = windows_registry::LOCAL_MACHINE
         .open(CPU_BASE_CLOCK_KEY)
@@ -624,7 +622,7 @@ mod tests {
         assert_eq!(pids, vec![4820, 4820, 9100, 9100]);
     }
 
-    /// Decision 1: busy is `100 - idle`, and the derived figure stays inside
+    /// Busy is `100 - idle`, and the derived figure stays inside
     /// the 0-100 scale a percentage promises even when the timer overshoots
     /// its nominal range at an interval boundary.
     #[test]
@@ -723,7 +721,7 @@ mod tests {
         assert_ne!(idle, turbo, "frequency must not be constant across ticks");
     }
 
-    /// Decision 2: `% Processor Performance` legitimately exceeds 100% under
+    /// `% Processor Performance` legitimately exceeds 100% under
     /// Turbo Boost, so the derived MHz must be allowed to exceed the nominal
     /// clock - clamping would silently reintroduce the flat-line-at-base
     /// symptom this item exists to fix.

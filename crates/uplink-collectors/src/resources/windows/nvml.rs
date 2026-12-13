@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(last_good.update(Some(42.0)), Some(42.0));
     }
 
-    /// The regression this item fixes: a single NVML miss used to report an
+    /// Regression guard: a single NVML miss used to report an
     /// immediate gap. Up to two consecutive misses must instead hold the
     /// last real reading, then the third yields `None` - unknown, never a
     /// stale number reported forever.

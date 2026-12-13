@@ -1,7 +1,7 @@
--- Migration 0006: persist endpoint geo, ASN and hop last RTT (item 2-15).
+-- Migration 0006: persist endpoint geo, ASN and hop last RTT.
 --
--- 2-14 added RemoteEndpoint.geo/asn, HopEnrichment.lat/lon/city and
--- HopStat.last_rtt_ms to the proto and fills them live, but the store had
+-- RemoteEndpoint.geo/asn, HopEnrichment.lat/lon/city and HopStat.last_rtt_ms
+-- are carried by the proto and filled live, but the store had
 -- no columns for them, so persisted flow rollups and probe run hops read
 -- back None even when the live topic carried real values.
 --

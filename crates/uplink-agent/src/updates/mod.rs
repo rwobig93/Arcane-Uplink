@@ -1,15 +1,15 @@
-//! Agent-side updater (items 12-1/12-2; decision 4 option B: the agent
-//! checks, verifies and installs, so auto-update can run unattended).
+//! Agent-side updater: the agent checks, verifies and installs, so
+//! auto-update can run unattended.
 //!
 //! - [`checker`] - fixed-URL `latest.json` fetch + semver compare; any failure is unknown.
 //! - [`verify`] - sha256 + minisign (embedded `packaging/updater/updater.pub`), shared by all installers.
 //! - [`download`] - capped streaming download into a staging dir; yields a [`download::VerifiedPackage`] only after verification.
 //! - [`settings`] - `updates.settings` (`check_enabled`, `auto_update`, "Auto Update Allowed Hours").
 //! - [`hub`] - [`UpdatesHub`]: status watch, check schedule, install state machine; [`service`] serves it as the `updates` pillar.
-//! - [`scheduler::AutoUpdateScheduler`] - 12-6's [`UpdateTick`], registered in [`tick_hooks`]; runs every [`hub::TICK_INTERVAL`] with [`WallClock`] time, reading [`UpdatesHub::settings`], [`UpdatesHub::latest_release`], [`UpdatesHub::local_clock`] and calling [`UpdatesHub::install`] at most once per newer version.
+//! - [`scheduler::AutoUpdateScheduler`] - [`UpdateTick`], registered in [`tick_hooks`]; runs every [`hub::TICK_INTERVAL`] with [`WallClock`] time, reading [`UpdatesHub::settings`], [`UpdatesHub::latest_release`], [`UpdatesHub::local_clock`] and calling [`UpdatesHub::install`] at most once per newer version.
 //!
-//! Seams for later items (12-3/12-4 add `pub mod` lines here only):
-//! - [`installer::PlatformInstaller`] - 12-3/12-4 implement it and return it from [`installer::platform_installer`]; the default [`installer::NotifyOnlyInstaller`] makes `Install` fail with `Unimplemented`.
+//! Seams:
+//! - [`installer::PlatformInstaller`] - platform modules implement it and return it from [`installer::platform_installer`]; the default [`installer::NotifyOnlyInstaller`] makes `Install` fail with `Unimplemented`.
 //! - [`WallClock`] - injectable epoch clock; tests drive the schedule with a fake one.
 
 pub mod checker;

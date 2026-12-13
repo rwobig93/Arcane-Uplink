@@ -2,7 +2,7 @@
 //! (`/proc/<pid>/fdinfo/<fd>`), keyed by `drm-engine-*` lines (i915/xe/
 //! amdgpu all use this convention). Only ever read for processes actually
 //! requested (top-N/on-demand) - never the whole process list at sample
-//! cadence, per the plan's per-process-read budget.
+//! cadence, to bound the per-process read cost.
 
 use std::collections::HashMap;
 use std::path::Path;

@@ -8,7 +8,7 @@
 //! **This surface is monitoring-only and must stay that way.** It never gains
 //! a start/stop/block/kill endpoint: actuation belongs to a future Act-tier
 //! IPC surface with its own authorisation, not to a token-authenticated HTTP
-//! port (decision 2026-09-13). [`LocalApi::route`] refuses every method other
+//! port. [`LocalApi::route`] refuses every method other
 //! than `GET`/`HEAD`, so adding a mutating route would mean deliberately
 //! defeating that check and its test.
 //!

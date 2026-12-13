@@ -67,8 +67,7 @@ impl ApiToken {
 /// Windows uses `BCryptGenRandom` with the system-preferred RNG. It is
 /// declared here rather than taken from the `windows` crate because that
 /// dependency's feature list (`crates/uplink-agent/Cargo.toml`) does not
-/// include `Win32_Security_Cryptography`, and this item does not own that
-/// manifest - see the item notes. `bcrypt.lib` ships with the Windows SDK, so
+/// include `Win32_Security_Cryptography`. `bcrypt.lib` ships with the Windows SDK, so
 /// the link name resolves without any new dependency.
 #[cfg(windows)]
 fn os_random(buffer: &mut [u8]) -> Result<(), TokenError> {

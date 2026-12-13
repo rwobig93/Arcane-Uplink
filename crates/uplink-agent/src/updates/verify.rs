@@ -2,7 +2,7 @@
 //! shared by every platform installer (and by the Linux root helper, which
 //! re-verifies independently).
 //!
-//! Signature format (`temp/todo/11-9-contracts.md`): the manifest `signature`
+//! Signature format: the manifest `signature`
 //! and `packaging/updater/updater.pub` are each single-line base64 around
 //! minisign text; signatures are prehashed Ed25519 (`RU`) from
 //! `cargo xtask sign-artifacts` (minisign), whose trusted comment carries `file:<asset name>`.

@@ -674,7 +674,7 @@ async fn a_failing_sampler_is_degraded_in_collector_health_and_persists_nothing(
 
 /// Samples that are read but never stored leave every history view empty -
 /// to a user, indistinguishable from a collector that never ran. This is the
-/// silent path the 4-4 run was thought to have hit: before the fix a failed
+/// silent path: before the fix a failed
 /// write produced one warning per tick and the collector still reported
 /// `Healthy`, so nothing surfaced it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

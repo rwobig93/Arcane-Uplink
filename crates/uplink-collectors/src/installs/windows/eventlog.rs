@@ -1,5 +1,5 @@
 //! Shared `EvtQuery`/`EvtSubscribe` plumbing for the two event-log sources
-//! this item reads: `MsiInstaller` (Application log, see [`super::msi_log`])
+//! read here: `MsiInstaller` (Application log, see [`super::msi_log`])
 //! and `Microsoft-Windows-AppXDeployment-Server/Operational` (see
 //! [`super::msix`]).
 //!

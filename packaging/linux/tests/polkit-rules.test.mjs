@@ -1,5 +1,5 @@
 // Behaviour test for crates/uplink-agent/dist/linux/50-arcane-uplink.rules
-// (items 4-2, 12-4). Evaluates the rules file with a stand-in `polkit`
+// Evaluates the rules file with a stand-in `polkit`
 // object - the same addRule/lookup surface polkitd gives it - and asserts
 // what the `arcane-uplink` account may and may not do. Also checks the
 // defaults in dev.arcaneuplink.policy, which are all polkit 0.105 honours,

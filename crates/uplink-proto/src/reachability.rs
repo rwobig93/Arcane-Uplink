@@ -303,7 +303,7 @@ pub struct Target {
 }
 
 impl Target {
-    /// Target with the plan defaults (ICMP, 60s ping, 5m trace, 10 probes).
+    /// Target with the default settings (ICMP, 60s ping, 5m trace, 10 probes).
     pub fn new(id: impl Into<String>, host: impl Into<String>) -> Self {
         let host = host.into();
         Self {

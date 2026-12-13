@@ -153,7 +153,7 @@ impl ResourceSampler for RecordingSampler {
 
 /// A sink that persists successfully and, at the moment of each successful
 /// write, records the health the collector is reporting *to the outside
-/// world*. That is the only way to observe the window this item is about:
+/// world*. That is the only way to observe the window under test:
 /// the runtime sets health from a tick's outcome only *after* `record`
 /// returns, so a state that is wrong during the write is invisible to any
 /// test that merely polls health afterwards.

@@ -1,4 +1,4 @@
--- Migration 0003: storage every pillar repository needs (item 2-12).
+-- Migration 0003: storage every pillar repository needs.
 --
 -- Convention: unknown or degraded values are NULL, never 0. Columns hold
 -- anything a UI filters or charts on, plus every floating-point value

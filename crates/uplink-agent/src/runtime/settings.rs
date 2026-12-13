@@ -111,7 +111,7 @@ mod tests {
         assert!(dir.join("alerts.rules.msgpack").exists(), "files are kept");
     }
 
-    /// Item 20-1: `link_speed_overrides` survives the real store, including
+    /// `link_speed_overrides` survives the real store, including
     /// an override for an interface that is not currently present.
     #[tokio::test]
     async fn resource_link_speed_overrides_round_trip_through_the_store() {

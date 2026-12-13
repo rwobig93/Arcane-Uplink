@@ -1,5 +1,4 @@
--- Migration 0007: index installs_events by package for last-updated lookups
--- (item 6-11).
+-- Migration 0007: index installs_events by package for last-updated lookups.
 --
 -- The inventory's default sort is "last updated, newest first" (falling
 -- back to the install date when a package has no update event). Computing

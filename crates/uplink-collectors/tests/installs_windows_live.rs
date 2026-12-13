@@ -13,7 +13,7 @@
 //!
 //! Neither test requires an elevated (administrator) process. `winget
 //! install --scope user` installs into the current user's profile, which
-//! this machine's `winget` (checked while implementing this item: `winget
+//! this machine's `winget` (checked at the time of writing: `winget
 //! --version` -> `v1.29.290`) supports without elevation.
 
 #![cfg(windows)]
@@ -131,8 +131,8 @@ async fn start_collector() -> (
 }
 
 /// Enumerates the real inventory on this machine and reports a count per
-/// source - the "enumerate real inventory (report count by source)" step
-/// from the plan's live-verification requirement. Safe (read-only); kept
+/// source - the "enumerate real inventory (report count by source)" check.
+/// Safe (read-only); kept
 /// `#[ignore]` only because it depends on the host machine's real state
 /// (registry contents, whether winget/Chocolatey/Scoop are installed) and
 /// therefore isn't reproducible/portable enough for CI.
@@ -225,7 +225,7 @@ async fn live_reliability_reads_application_and_system_logs() {
 /// If `winget` isn't available, or `--scope user` isn't supported for the
 /// chosen package on the machine running this, the test fails with a clear
 /// message rather than silently skipping - that failure itself is the
-/// "UNVERIFIED, here's why" signal the plan asks for.
+/// "UNVERIFIED, here's why" signal.
 #[tokio::test]
 #[ignore = "installs and uninstalls a real package; run manually with --ignored"]
 async fn live_winget_user_scope_install_and_uninstall_round_trip() {

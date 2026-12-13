@@ -9,8 +9,8 @@ This directory is the chosen runtime location for the bundled DB-IP Lite
 **Neither file is committed to this repository.** They are ~20-70 MB each,
 updated monthly, and licensed CC BY 4.0 (attribution required - see
 `DBIP_ATTRIBUTION_TEXT`/`DBIP_ATTRIBUTION_HTML` in
-`crates/uplink-enrich/src/geoip.rs`, which item 1-5 surfaces on the About
-page). They are fetched on demand (never at agent startup) by `crates/uplink-enrich/src/updater.rs` (`Updater::update_dbip`, driven
+`crates/uplink-enrich/src/geoip.rs`, which the About
+page surfaces). They are fetched on demand (never at agent startup) by `crates/uplink-enrich/src/updater.rs` (`Updater::update_dbip`, driven
 by `scripts/update-geoip-db.ps1`/`.sh`), and refreshed monthly by the same
 path. `.gitignore` excludes `*.mmdb` under this directory so a local/CI run
 of the updater never accidentally gets committed.

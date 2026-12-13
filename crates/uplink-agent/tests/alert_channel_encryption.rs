@@ -1,4 +1,4 @@
-//! Item 4-15: channel fields that grant access are encrypted at rest. A
+//! Channel fields that grant access are encrypted at rest. A
 //! plaintext channel list written by an older build is re-encrypted when the
 //! wired agent loads it, the raw SQLite settings row then holds none of the
 //! values, and the next start opens them again unchanged.

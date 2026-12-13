@@ -20,9 +20,9 @@ use crate::alerts::lifecycle::AlertEvent;
 use crate::alerts::notify::{Notifier, NotifierError};
 use crate::alerts::wording::Wording;
 
-/// Abstraction over `lettre`'s async transport so tests can substitute an
 /// in-process recorder for a real SMTP connection - see this module's tests
-/// ("mock SMTP server" per the item brief, satisfied by substituting the
+/// (a mock SMTP server, satisfied by substituting the
+/// (a mock SMTP server, satisfied by substituting the
 /// transport this notifier talks to rather than standing up a TCP server).
 #[async_trait]
 pub(crate) trait MailTransport: Send + Sync {

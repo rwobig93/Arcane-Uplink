@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reachability drop-localisation lab (item 2-6). Runs inside the privileged
+# Reachability drop-localisation lab. Runs inside the privileged
 # docker/reachability-lab container with the repo mounted at /work.
 #
 # Topology (one network namespace each):

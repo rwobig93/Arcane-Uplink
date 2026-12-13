@@ -5,7 +5,7 @@
 //! key, which AppImageLauncher/appimaged always write). inotify-watches all
 //! of them so a drop/delete triggers an immediate re-scan.
 //!
-//! Per the plan's caveats: these events are *never* merged into a managed
+//! These events are *never* merged into a managed
 //! package identity ([`InventoryDiff::merge`] already refuses to merge a
 //! `managed = false` record into a `managed = true` one with the same key),
 //! and callers must always label them "unmanaged" in UI-facing data.

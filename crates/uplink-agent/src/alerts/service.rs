@@ -287,9 +287,9 @@ impl AlertsHub {
         Ok(())
     }
 
-    /// Item 20-16: at most this many exclusion patterns per rule.
+    /// At most this many exclusion patterns per rule.
     const MAX_EXCLUSIONS: usize = 32;
-    /// Item 20-16: at most this many characters per exclusion pattern.
+    /// At most this many characters per exclusion pattern.
     const MAX_EXCLUSION_PATTERN_LEN: usize = 512;
 
     /// Rejects an `UpsertRule` whose `NetworkActivity`/`InstallChange`
@@ -1152,7 +1152,7 @@ mod tests {
         }
     }
 
-    /// Item 20-16: an invalid pattern, one over the length cap, too many
+    /// An invalid pattern, one over the length cap, too many
     /// patterns, or a field this `RuleKind` cannot use are all refused on
     /// `UpsertRule` rather than silently dropped or truncated, and nothing
     /// is persisted when they are; a valid rule upserts and round-trips.
@@ -2063,7 +2063,7 @@ mod tests {
         .expect("the test notification reaches the mock at the real path");
     }
 
-    /// Item 4-11: an ntfy channel's topic and server URL path never leave at
+    /// An ntfy channel's topic and server URL path never leave at
     /// `Read` tier, re-saving the read form keeps them exactly, replacing
     /// works, and the notifier keeps sending to the real topic.
     #[tokio::test]
@@ -2145,7 +2145,7 @@ mod tests {
         assert_eq!(read_channels(&hub).await.len(), 1);
     }
 
-    /// Item 4-11: the Gotify server URL path and the SMTP username are
+    /// The Gotify server URL path and the SMTP username are
     /// withheld the same way; the username can be kept, replaced or cleared.
     #[tokio::test]
     async fn gotify_server_path_and_smtp_username_are_withheld_and_kept() {
@@ -2230,7 +2230,7 @@ mod tests {
         }
     }
 
-    /// Item 4-15: with the data key gone, an encrypted channel is unusable
+    /// With the data key gone, an encrypted channel is unusable
     /// with a clear reason and degraded health, is still listed in its
     /// withheld form, and no new key is generated over its ciphertext.
     #[tokio::test]
@@ -2421,7 +2421,7 @@ mod tests {
             .expect("an ordinary settings change needs no elevation");
     }
 
-    /// Item 20-13: an interactive, unelevated caller can add a webhook
+    /// An interactive, unelevated caller can add a webhook
     /// channel, set its secret and test-send it with no elevation. The SSRF
     /// policy still applies to that caller - an internal destination is
     /// refused as `BadRequest` and nothing is stored - and a non-interactive
@@ -2498,7 +2498,7 @@ mod tests {
         );
     }
 
-    /// Item 20-12: `TestChannel` carries only an id, so it is refined by the
+    /// `TestChannel` carries only an id, so it is refined by the
     /// *stored* channel's kind (mirroring `UpsertChannel`) rather than by the
     /// flat table default. A desktop toast is a `LocalSetting` - even a
     /// non-interactive token may test-send it - while a webhook is `Egress`

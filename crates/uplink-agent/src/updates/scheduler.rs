@@ -1,4 +1,4 @@
-//! [`AutoUpdateScheduler`]: 12-6's [`UpdateTick`] hook.
+//! [`AutoUpdateScheduler`]: the [`UpdateTick`] hook for unattended updates.
 //!
 //! Attempts at most one install per newer version, and only while
 //! `auto_update` is on and the local clock
@@ -165,7 +165,7 @@ mod tests {
     /// attempt counter; `install` is never reached because the manifest
     /// entry [`unverifiable_manifest`] builds fails `UpdateVerifier::precheck`
     /// (a malformed signature) before any network access, and no signed
-    /// fixture exists for a version other than 9.9.9 (12-1's signing keys
+    /// fixture exists for a version other than 9.9.9 (the original signing keys
     /// were deleted after signing).
     struct CountingInstaller {
         dir: tempfile::TempDir,

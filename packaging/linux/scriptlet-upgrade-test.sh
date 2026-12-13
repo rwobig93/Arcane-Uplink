@@ -21,7 +21,7 @@
 # runs genuine `dpkg -i` / `rpm -U` upgrades against them inside a
 # privileged systemd container. Real dpkg and real rpm therefore decide the
 # scriptlet ORDER and the `$1`/`$2` arguments - the exact thing the first
-# attempt at 13-3 got wrong:
+# attempt got wrong:
 #   * deb: old prerm(upgrade) -> unpack -> new postinst(configure <oldver>)
 #   * rpm: new %pre -> unpack -> new %post -> old %preun -> old %postun
 # Versions only ever go up (1.0.0 -> 2.0.0 -> 3.0.0) so every transition is
@@ -241,7 +241,7 @@ run_upgrade_contract() {
     fi
     assert_socket "$name" active "fresh install"
 
-    echo "--- 2. upgrade while RUNNING must stay running (13-3 regression) ---"
+    echo "--- 2. upgrade while RUNNING must stay running (regression) ---"
     docker exec "$name" systemctl start "$UNIT"
     assert_state "$name" active "precondition: running before upgrade"
     # An administrator who disabled the unit (while leaving it running) must

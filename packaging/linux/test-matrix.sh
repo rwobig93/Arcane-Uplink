@@ -21,10 +21,10 @@
 #   cross-version-upgrade.sh build.
 #   No distro arguments runs the full matrix. Distro names: debian12 debian13
 #   ubuntu22 ubuntu24 fedora arch opensuse. `systemd-analyze security` is
-#   additionally recorded for ubuntu24 (the plan's representative distro for
-#   that success criterion).
+#   additionally recorded for ubuntu24 (the representative distro for
+#   that criterion).
 #
-# Uses Docker volume/container names prefixed "arcane-uplink-4-2-test-" so
+# Uses Docker volume/container names prefixed "arcane-uplink-matrix-test-" so
 # concurrent work on other items never collides.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -68,7 +68,7 @@ assert_unit() { docker_systemd_assert_state "$1" "$UNIT" "$2" "$3"; }
 
 test_deb_distro() {
     local label="$1" image="$2"
-    local name="arcane-uplink-4-2-test-${label}"
+    local name="arcane-uplink-matrix-test-${label}"
     require_artifact "$BUNDLE_DIR/deb/*.deb" ".deb package"
     docker rm -f "$name" >/dev/null 2>&1 || true
     echo "=== $label ($image): fresh install ==="
@@ -115,7 +115,7 @@ test_deb_distro() {
 
 test_rpm_distro() {
     local label="$1" image="$2"
-    local name="arcane-uplink-4-2-test-${label}"
+    local name="arcane-uplink-matrix-test-${label}"
     require_artifact "$BUNDLE_DIR/rpm/*.rpm" ".rpm package"
     docker rm -f "$name" >/dev/null 2>&1 || true
     echo "=== $label ($image): fresh install ==="
@@ -161,7 +161,7 @@ test_rpm_distro() {
 
 test_tarball_distro() {
     local label="$1" image="$2" bootstrap="$3"
-    local name="arcane-uplink-4-2-test-${label}"
+    local name="arcane-uplink-matrix-test-${label}"
     require_artifact "$TARBALL_DIR/*.tar.gz" "standalone agent tarball"
     docker rm -f "$name" >/dev/null 2>&1 || true
     echo "=== $label ($image): tarball install ==="

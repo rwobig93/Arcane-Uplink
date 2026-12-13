@@ -270,7 +270,7 @@ async fn wait_for(
     }
 }
 
-/// Item 4-8's guarantee, over the real batched sink: a batch the store
+/// The guarantee over the real batched sink: a batch the store
 /// rejects degrades the collector with the store's reason, and the next
 /// batch that commits makes it healthy again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

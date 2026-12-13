@@ -74,7 +74,7 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 
 ## NSIS (`packaging/windows/installer.nsi`)
 
-- `${GetOptions} $CMDLINE "/P"` is a prefix match (FileFunc `GetOptionsBody`): any new switch starting with an existing one (`/P`, `/R`, `/NS`, `/UPDATE`, `/S`) is misread. That is why the PawnIO switch is `/CPUTEMP=1`, not `/PAWNIO=1`.
+- `${GetOptions} $CMDLINE "/P"` is a prefix match (FileFunc `GetOptionsBody`): any new switch starting with an existing one (`/P`, `/R`, `/NS`, `/UPDATE`, `/S`) is misread. That is why the PawnIO switch is `/CPUTEMP=1`, not `/CPUTEMP=1`.
 - `$%VAR%` expands an environment variable at compile time, and `!if ! /FileExists "..."` + `!error` makes makensis fail when a staged payload is missing (checked with makensis from `%LOCALAPPDATA%\.cargo-packager\NSIS`).
 
 ## Event Viewer deep link (`uplink-host/src/shell_actions/event_viewer.rs`)
