@@ -150,7 +150,8 @@ fn resources_command(command: &resources::Command) -> Result<(), &'static str> {
         resources::Command::Read(
             resources::ReadCommand::Snapshot
             | resources::ReadCommand::Processes { .. }
-            | resources::ReadCommand::Settings,
+            | resources::ReadCommand::Settings
+            | resources::ReadCommand::ProbeCpuSensor,
         ) => Ok(()),
         _ => Err(NO_HISTORY),
     }
@@ -375,6 +376,25 @@ mod tests {
         match route.subscribe(events::PILLAR, json!("Stream")).await {
             Ok(RouteSubscription::Degraded { reason }) => assert_eq!(reason, AGENT_ONLY),
             _ => panic!("event streams must be degraded in the fallback"),
+        }
+    }
+
+    /// Entity actions only exist in the agent, so the app hides them rather
+    /// than ever running them in-process.
+    #[tokio::test]
+    async fn entity_actions_need_the_agent() {
+        let route = FallbackRoute::default();
+        for command in [
+            json!({ "Read": "Capabilities" }),
+            json!({ "Act": { "command": "ListDeletedOpenFiles" } }),
+        ] {
+            match route
+                .request(uplink_proto::actions::PILLAR, command)
+                .await
+            {
+                Ok(RouteOutcome::Degraded { reason }) => assert_eq!(reason, AGENT_ONLY),
+                _ => panic!("entity actions must be degraded in the fallback"),
+            }
         }
     }
 

@@ -12,8 +12,10 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use uplink_core::tier::PermissionTier;
 use uplink_proto::client::Connection;
-use uplink_proto::pillar::{PillarCommand, PillarTopic};
-use uplink_proto::{agent, alerts, events, installs, network, reachability, resources, updates};
+use uplink_proto::pillar::{NoTopic, PillarCommand, PillarTopic};
+use uplink_proto::{
+    actions, agent, alerts, events, installs, network, reachability, resources, updates,
+};
 
 use super::PillarError;
 
@@ -115,6 +117,7 @@ impl Default for PillarCatalog {
         }
         Self {
             entries: Arc::new(HashMap::from([
+                entry::<actions::Command, NoTopic>(),
                 entry::<agent::Command, agent::Topic>(),
                 entry::<alerts::Command, alerts::Topic>(),
                 entry::<events::Command, events::Topic>(),
