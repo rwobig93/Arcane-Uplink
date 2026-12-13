@@ -1,16 +1,19 @@
 //! [`ProbePersistence`] over `ProbesRepo`: full `ProbeRun`s with hop stats.
 
+use std::net::IpAddr;
+
 use async_trait::async_trait;
 use uplink_collectors::error::PersistError;
 use uplink_collectors::reachability::common::{incident_summary_named, ProbePersistence};
-use uplink_proto::query::{EventQuery, HistoryQuery, SeriesPoint};
+use uplink_proto::query::{EventQuery, HistoryQuery, SeriesPoint, UnixMs};
 use uplink_proto::reachability::{
-    HopEnrichment, HopStat, PingSummary, ProbeFailure, ProbeFailureKind, ProbeMode, ProbeRun,
-    ReachabilityEvent, ReachabilityEventRecord,
+    CauseBasis, HopBlameRecord, HopEnrichment, HopStat, IncidentAnalysis, PingSummary,
+    ProbeFailure, ProbeFailureKind, ProbeMode, ProbeRun, ReachabilityEvent, ReachabilityEventKind,
+    ReachabilityEventRecord,
 };
 use uplink_store::repos::probes::{
-    HopEnrichmentRow, HopRow, PingSummaryRow, ProbeFailureRow, ProbeRunRow, ProbesRepo,
-    ReachabilityEventRow,
+    BlameFilter, BlameRow, HopEnrichmentRow, HopRow, PingSummaryRow, ProbeAnalysisRow,
+    ProbeFailureRow, ProbeRunRow, ProbesRepo, ReachabilityEventRow,
 };
 
 use super::labels::{ProtocolColumns, StoreLabel};
@@ -166,6 +169,36 @@ impl ProbeRows {
         })
     }
 
+    fn analysis_row(
+        event: &ReachabilityEvent,
+        analysis: &IncidentAnalysis,
+    ) -> Result<ProbeAnalysisRow, PersistError> {
+        Ok(ProbeAnalysisRow {
+            target_id: event.target_id().to_string(),
+            kind: event.kind().store_label().to_string(),
+            ts_unix_ms: event.ts_unix_ms(),
+            cause_ttl: analysis.cause.ttl,
+            cause_address: analysis.cause.address,
+            cause_asn: analysis.cause.enrichment.as_ref().and_then(|e| e.asn),
+            basis: analysis.basis.store_label().to_string(),
+            analysis_json: serde_json::to_string(analysis)
+                .map_err(|err| PersistError(format!("encoding incident analysis: {err}")))?,
+        })
+    }
+
+    fn blame_record(row: BlameRow) -> Result<HopBlameRecord, PersistError> {
+        Ok(HopBlameRecord {
+            kind: ReachabilityEventKind::from_store_label(&row.kind)?,
+            basis: CauseBasis::from_store_label(&row.basis)?,
+            target_name: row.target_id.clone(),
+            target_id: row.target_id,
+            ts_unix_ms: row.ts_unix_ms,
+            ttl: row.cause_ttl,
+            address: row.cause_address,
+            summary: row.summary.unwrap_or_default(),
+        })
+    }
+
     fn hop(row: HopRow) -> HopStat {
         HopStat {
             ttl: row.ttl,
@@ -251,6 +284,60 @@ impl ProbePersistence for StoreProbePersistence {
             .map_err(StoreBridge::error)?
             .into_iter()
             .map(ProbeRows::event_record)
+            .collect()
+    }
+
+    async fn record_analysis(
+        &self,
+        event: &ReachabilityEvent,
+        analysis: &IncidentAnalysis,
+    ) -> Result<(), PersistError> {
+        self.repo
+            .record_analysis(ProbeRows::analysis_row(event, analysis)?)
+            .await
+            .map_err(StoreBridge::error)
+    }
+
+    async fn query_analysis(
+        &self,
+        target_id: &str,
+        kind: ReachabilityEventKind,
+        ts_unix_ms: UnixMs,
+    ) -> Result<Option<IncidentAnalysis>, PersistError> {
+        self.repo
+            .query_analysis(target_id, kind.store_label(), ts_unix_ms)
+            .map_err(StoreBridge::error)?
+            .map(|row| {
+                serde_json::from_str(&row.analysis_json)
+                    .map_err(|err| PersistError(format!("decoding incident analysis: {err}")))
+            })
+            .transpose()
+    }
+
+    async fn query_blame_history(
+        &self,
+        address: Option<IpAddr>,
+        target_id: Option<&str>,
+        ttl: Option<u8>,
+        query: EventQuery,
+    ) -> Result<Vec<HopBlameRecord>, PersistError> {
+        let filter = match (address, target_id, ttl) {
+            (Some(address), ..) => BlameFilter::Address(address),
+            (None, Some(target_id), Some(ttl)) => BlameFilter::TargetHop {
+                target_id: target_id.to_string(),
+                ttl,
+            },
+            _ => {
+                return Err(PersistError(
+                    "a blame history needs an address, or a target and a hop".into(),
+                ))
+            }
+        };
+        self.repo
+            .query_blame_history(&filter, StoreBridge::rows(query))
+            .map_err(StoreBridge::error)?
+            .into_iter()
+            .map(ProbeRows::blame_record)
             .collect()
     }
 }

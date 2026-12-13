@@ -15,11 +15,16 @@ fi
 prefix="${PREFIX:-/usr/local}"
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl stop arcane-uplink-act.socket >/dev/null 2>&1 || true
+    systemctl stop 'arcane-uplink-act@*.service' >/dev/null 2>&1 || true
+    systemctl disable arcane-uplink-act.socket >/dev/null 2>&1 || true
     systemctl stop arcane-uplink-agent.service >/dev/null 2>&1 || true
     systemctl disable arcane-uplink-agent.service >/dev/null 2>&1 || true
 fi
 
 rm -f /etc/systemd/system/arcane-uplink-agent.service
+rm -f /etc/systemd/system/arcane-uplink-act.socket
+rm -f "/etc/systemd/system/arcane-uplink-act@.service"
 rm -f /usr/lib/sysusers.d/arcane-uplink.conf
 rm -f /usr/lib/tmpfiles.d/arcane-uplink.conf
 rm -f /usr/share/polkit-1/actions/dev.arcaneuplink.policy

@@ -169,6 +169,13 @@ mod tests {
         assert!(!RESOURCES.contains(&"alerts"));
     }
 
+    /// Entity actions are privileged and their jobs are caller-owned, so the
+    /// local HTTP surface has no route to them.
+    #[test]
+    fn entity_actions_are_not_exposed() {
+        assert!(!RESOURCES.contains(&uplink_proto::actions::PILLAR));
+    }
+
     fn unimplemented<C: PillarCommand, T: PillarTopic>() -> SharedBackend<C, T> {
         Arc::new(UnimplementedBackend::<C, T>::default())
     }

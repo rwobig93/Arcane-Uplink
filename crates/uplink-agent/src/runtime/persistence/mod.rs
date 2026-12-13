@@ -4,6 +4,7 @@
 pub mod device_baseline;
 pub mod flows;
 pub mod installs;
+pub mod installs_repair;
 pub(crate) mod labels;
 pub mod metrics;
 pub mod probes;
@@ -19,6 +20,7 @@ use uplink_store::{Point, RowQuery, StoreError, TimeRange};
 pub use device_baseline::StoreBaselineStore;
 pub use flows::StoreFlowPersistence;
 pub use installs::StoreInstallsPersistence;
+pub use installs_repair::InstallsRepair;
 pub use metrics::StoreMetricSink;
 pub use probes::StoreProbePersistence;
 

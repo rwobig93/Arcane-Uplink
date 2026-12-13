@@ -141,6 +141,7 @@ test('every action the agent asks for is declared in the policy', () => {
     'POLKIT_ACTION_ACT',
     'POLKIT_ACTION_CONFIGURE',
     'POLKIT_ACTION_CONFIGURE_EGRESS',
+    'POLKIT_ACTION_INSPECT',
   ]);
   for (const [name, id] of Object.entries(ids)) {
     assert.ok(actions.has(id), `${name} (${id}) is not in dev.arcaneuplink.policy`);
@@ -157,13 +158,22 @@ test('everyday changes need only an active session', () => {
   });
 });
 
-test('privileged changes and Act keep auth_admin', () => {
+test('privileged changes keep auth_admin', () => {
+  const ids = agentActionIds();
+  assert.deepEqual(loadPolicyDefaults().get(ids.POLKIT_ACTION_CONFIGURE), {
+    allow_any: 'no',
+    allow_inactive: 'no',
+    allow_active: 'auth_admin',
+  });
+});
+
+test('entity actions and inspections keep an administrator approval briefly', () => {
   const actions = loadPolicyDefaults();
   const ids = agentActionIds();
-  for (const name of ['POLKIT_ACTION_CONFIGURE', 'POLKIT_ACTION_ACT']) {
+  for (const name of ['POLKIT_ACTION_ACT', 'POLKIT_ACTION_INSPECT']) {
     assert.deepEqual(
       actions.get(ids[name]),
-      { allow_any: 'no', allow_inactive: 'no', allow_active: 'auth_admin' },
+      { allow_any: 'no', allow_inactive: 'no', allow_active: 'auth_admin_keep' },
       name,
     );
   }

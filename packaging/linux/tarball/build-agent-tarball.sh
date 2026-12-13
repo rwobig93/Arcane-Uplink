@@ -36,6 +36,10 @@ mkdir -p "$stage_dir/sysusers.d" "$stage_dir/tmpfiles.d"
 install -m755 "$binary" "$stage_dir/uplink-agent"
 install -m644 crates/uplink-agent/dist/linux/arcane-uplink-agent.service \
     "$stage_dir/arcane-uplink-agent.service"
+install -m644 crates/uplink-agent/dist/linux/arcane-uplink-act.socket \
+    "$stage_dir/arcane-uplink-act.socket"
+install -m644 "crates/uplink-agent/dist/linux/arcane-uplink-act@.service" \
+    "$stage_dir/arcane-uplink-act@.service"
 install -m644 crates/uplink-agent/dist/linux/dev.arcaneuplink.policy \
     "$stage_dir/dev.arcaneuplink.policy"
 install -m644 crates/uplink-agent/dist/linux/50-arcane-uplink.rules \

@@ -1,0 +1,33 @@
+# Socket of the Arcane Uplink root action helper. Installed to
+# /usr/lib/systemd/system/arcane-uplink-act.socket by the deb/rpm (see the
+# packager metadata in crates/uplink-app/Cargo.toml) and enabled by their
+# maintainer scripts; the agent tarball's install.sh installs it under
+# /etc/systemd/system.
+#
+# Only the agent's service account can connect: the socket is 0600 and owned
+# by `arcane-uplink`, and sits directly in root-owned /run so nothing else can
+# replace it. Every accepted connection starts one arcane-uplink-act@.service
+# instance (Accept=yes), which serves exactly one request and exits. The
+# helper checks SO_PEERCRED again, re-applies the safety policy and asks
+# polkit itself before acting - see crates/uplink-agent/src/act_helper/.
+#
+# To turn privileged entity actions off on this machine:
+#     systemctl mask --now arcane-uplink-act.socket
+# (a mask survives package upgrades; the maintainer scripts leave it alone).
+[Unit]
+Description=Arcane Uplink action helper socket (agent only)
+Documentation=https://gitlab.wobig.tech/applications/arcane-uplink
+
+[Socket]
+ListenStream=/run/arcane-uplink-act.sock
+SocketUser=arcane-uplink
+SocketGroup=arcane-uplink
+SocketMode=0600
+Accept=yes
+# The agent runs at most a few actions at once; more connections wait in the
+# backlog instead of starting more root processes.
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

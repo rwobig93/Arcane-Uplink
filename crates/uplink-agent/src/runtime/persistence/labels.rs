@@ -10,7 +10,7 @@ use uplink_collectors::error::PersistError;
 use uplink_proto::installs::{PackageSourceKind, ReliabilityKind};
 use uplink_proto::network::{HostSource, Transport};
 use uplink_proto::reachability::{
-    ProbeFailureKind, ProbeMode, ProbeProtocol, ReachabilityEventKind,
+    CauseBasis, ProbeFailureKind, ProbeMode, ProbeProtocol, ReachabilityEventKind,
 };
 use uplink_proto::resources::ResourceMetric;
 
@@ -162,6 +162,25 @@ impl StoreLabel for ReachabilityEventKind {
     }
 }
 
+impl StoreLabel for CauseBasis {
+    const KIND: &'static str = "incident cause basis";
+    const ALL: &'static [Self] = &[
+        CauseBasis::NoHopAnswered,
+        CauseBasis::LastAnsweringHop,
+        CauseBasis::LossOnset,
+        CauseBasis::DestinationOnlyLoss,
+    ];
+
+    fn store_label(&self) -> &str {
+        match self {
+            CauseBasis::NoHopAnswered => "no_hop_answered",
+            CauseBasis::LastAnsweringHop => "last_answering_hop",
+            CauseBasis::LossOnset => "loss_onset",
+            CauseBasis::DestinationOnlyLoss => "destination_only_loss",
+        }
+    }
+}
+
 impl StoreLabel for ReliabilityKind {
     const KIND: &'static str = "reliability kind";
     const ALL: &'static [Self] = &[
@@ -221,6 +240,8 @@ impl StoreLabel for ResourceMetric {
         // `super::metrics::SeriesName::parse` at history-query time.
         ResourceMetric::DiskBusyPct,
         ResourceMetric::NetworkUtilPct,
+        ResourceMetric::PressureMemoryFullAvg10,
+        ResourceMetric::PressureIoFullAvg10,
     ];
 
     fn store_label(&self) -> &str {
@@ -306,6 +327,8 @@ mod tests {
             | ResourceMetric::PressureCpuSomeAvg10
             | ResourceMetric::PressureMemorySomeAvg10
             | ResourceMetric::PressureIoSomeAvg10
+            | ResourceMetric::PressureMemoryFullAvg10
+            | ResourceMetric::PressureIoFullAvg10
             | ResourceMetric::TemperatureCelsius => {
                 assert!(
                     ResourceMetric::ALL.contains(&metric),
@@ -352,6 +375,7 @@ mod tests {
         assert_round_trips(ProbeFailureKind::ALL);
         assert_round_trips(ResourceMetric::ALL);
         assert_round_trips(ReachabilityEventKind::ALL);
+        assert_round_trips(CauseBasis::ALL);
         assert_round_trips(ReliabilityKind::ALL);
     }
 

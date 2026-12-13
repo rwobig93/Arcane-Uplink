@@ -21,6 +21,10 @@ prefix="${PREFIX:-/usr/local}"
 install -Dm755 "$script_dir/uplink-agent" "$prefix/bin/uplink-agent"
 install -Dm644 "$script_dir/arcane-uplink-agent.service" \
     /etc/systemd/system/arcane-uplink-agent.service
+install -Dm644 "$script_dir/arcane-uplink-act.socket" \
+    /etc/systemd/system/arcane-uplink-act.socket
+install -Dm644 "$script_dir/arcane-uplink-act@.service" \
+    "/etc/systemd/system/arcane-uplink-act@.service"
 install -Dm644 "$script_dir/sysusers.d/arcane-uplink.conf" \
     /usr/lib/sysusers.d/arcane-uplink.conf
 install -Dm644 "$script_dir/tmpfiles.d/arcane-uplink.conf" \
@@ -39,6 +43,8 @@ install -Dm644 "$script_dir/uplink-ebpf.bpf.o" \
 if [ "$prefix" != "/usr" ]; then
     sed -i "s#^ExecStart=.*#ExecStart=$prefix/bin/uplink-agent service#" \
         /etc/systemd/system/arcane-uplink-agent.service
+    sed -i "s#^ExecStart=.*#ExecStart=$prefix/bin/uplink-agent act-helper#" \
+        "/etc/systemd/system/arcane-uplink-act@.service"
 fi
 
 if command -v systemd-sysusers >/dev/null 2>&1; then
@@ -60,6 +66,9 @@ fi
 
 systemctl daemon-reload
 systemctl enable arcane-uplink-agent.service
+# The root action helper's socket (privileged entity actions); only the
+# agent account can connect to it.
+systemctl enable --now arcane-uplink-act.socket
 
 echo ""
 echo "Arcane Uplink agent installed and enabled (not started)."

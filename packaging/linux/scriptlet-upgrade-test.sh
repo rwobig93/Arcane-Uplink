@@ -8,6 +8,11 @@
 #   upgrade while the unit is stopped  -> unit is still stopped afterwards
 #   remove                             -> unit stopped
 #
+# and, for the root action helper's socket (arcane-uplink-act.socket):
+#
+#   fresh install and every upgrade    -> socket enabled and listening
+#   remove                             -> socket stopped and not enabled
+#
 # Unlike test-matrix.sh this needs NO package build output. It assembles
 # throwaway v1/v2/v3 packages *around the real maintainer scripts*
 # (packaging/linux/agent/debian/{postinst,prerm,postrm},
@@ -44,6 +49,7 @@ cd "$SCRIPT_DIR/../.."
 
 ARCANE_REPO_ROOT="$(arcane_repo_root)"
 UNIT="arcane-uplink-agent.service"
+ACT_SOCKET="arcane-uplink-act.socket"
 DEB_IMAGE="${ARCANE_DEB_IMAGE:-debian:13}"
 RPM_IMAGE="${ARCANE_RPM_IMAGE:-fedora:latest}"
 # Neither the debian:* nor the fedora:* base image ships systemd, so there
@@ -59,6 +65,18 @@ ok() { echo "  ok   - $*"; }
 fail() { echo "  FAIL - $*" >&2; return 1; }
 
 assert_state() { docker_systemd_assert_state "$1" "$UNIT" "$2" "$3"; }
+# assert_socket <container> <active|inactive> <what>: active also means
+# enabled, inactive also means not enabled.
+assert_socket() {
+    local name="$1" expected="$2" what="$3"
+    docker_systemd_assert_state "$name" "$ACT_SOCKET" "$expected" "$what"
+    if docker exec "$name" systemctl is-enabled "$ACT_SOCKET" >/dev/null 2>&1; then
+        [[ "$expected" == active ]] || fail "$what: $ACT_SOCKET is still enabled"
+    else
+        [[ "$expected" == inactive ]] || fail "$what: $ACT_SOCKET is not enabled"
+    fi
+    ok "$what: $ACT_SOCKET enablement matches"
+}
 cexec() { docker exec "$1" bash -euo pipefail -c "$2"; }
 
 # --- static check: the scripts are wired into the slots we reason about ---
@@ -111,6 +129,12 @@ stub_unit() {
         /workspace/crates/uplink-agent/dist/linux/arcane-uplink-agent.service > "$1"
     chmod 644 "$1"
 }
+# The action helper socket and template as shipped; the stub binary behind
+# ExecStart is never started because nothing connects.
+act_units() {
+    install -m644 /workspace/crates/uplink-agent/dist/linux/arcane-uplink-act.socket "$1/arcane-uplink-act.socket"
+    install -m644 "/workspace/crates/uplink-agent/dist/linux/arcane-uplink-act@.service" "$1/arcane-uplink-act@.service"
+}
 # Announces its version on stdout so journalctl shows which build the
 # currently-running service came from.
 stub_agent() {
@@ -133,6 +157,7 @@ build_deb() {
     install -m644 "$S/sysusers.d/arcane-uplink.conf" "$root/usr/lib/sysusers.d/arcane-uplink.conf"
     install -m644 "$S/tmpfiles.d/arcane-uplink.conf" "$root/usr/lib/tmpfiles.d/arcane-uplink.conf"
     stub_unit  "$root/usr/lib/systemd/system/arcane-uplink-agent.service"
+    act_units  "$root/usr/lib/systemd/system"
     stub_agent "$root/usr/bin/uplink-agent" "$v"
     cat > "$root/DEBIAN/control" <<CTL
 Package: arcane-uplink
@@ -157,6 +182,7 @@ build_rpm() {
     install -m644 "$S/sysusers.d/arcane-uplink.conf" "$root/usr/lib/sysusers.d/arcane-uplink.conf"
     install -m644 "$S/tmpfiles.d/arcane-uplink.conf" "$root/usr/lib/tmpfiles.d/arcane-uplink.conf"
     stub_unit  "$root/usr/lib/systemd/system/arcane-uplink-agent.service"
+    act_units  "$root/usr/lib/systemd/system"
     stub_agent "$root/usr/bin/uplink-agent" "$v"
 
     # cargo-generate-rpm writes these bodies straight into the rpm header,
@@ -178,6 +204,8 @@ build_rpm() {
         echo "%files"
         echo "/usr/bin/uplink-agent"
         echo "/usr/lib/systemd/system/arcane-uplink-agent.service"
+        echo "/usr/lib/systemd/system/arcane-uplink-act.socket"
+        echo "/usr/lib/systemd/system/arcane-uplink-act@.service"
         echo "/usr/lib/sysusers.d/arcane-uplink.conf"
         echo "/usr/lib/tmpfiles.d/arcane-uplink.conf"
         echo "%post"
@@ -211,6 +239,7 @@ run_upgrade_contract() {
     else
         fail "fresh install did not enable the unit"
     fi
+    assert_socket "$name" active "fresh install"
 
     echo "--- 2. upgrade while RUNNING must stay running (13-3 regression) ---"
     docker exec "$name" systemctl start "$UNIT"
@@ -234,6 +263,7 @@ run_upgrade_contract() {
         fail "upgrade re-enabled a unit the administrator disabled"
     fi
     ok "upgrade keeps a disabled unit disabled"
+    assert_socket "$name" active "upgrade while running"
     # Independent confirmation of which build is live: the stub logs its own
     # version at startup.
     docker exec "$name" bash -lc "journalctl -u $UNIT --no-pager | grep -o 'stub uplink-agent [0-9.]* starting' | tail -1" \
@@ -244,6 +274,7 @@ run_upgrade_contract() {
     assert_state "$name" inactive "precondition: admin stopped the service"
     cexec "$name" "$upgrade_v3"
     assert_state "$name" inactive "upgrade must not start a deliberately stopped service"
+    assert_socket "$name" active "upgrade while stopped"
 
     echo "--- 4. remove must stop the service ---"
     docker exec "$name" systemctl start "$UNIT"
@@ -253,6 +284,7 @@ run_upgrade_contract() {
         fail "still active after remove"
     fi
     ok "remove stops the service"
+    assert_socket "$name" inactive "remove"
 }
 
 test_deb() {

@@ -14,6 +14,13 @@ Commands:
   uninstall    Windows: stop and remove the agent service (elevated)
   update-helper  Linux: install the staged, verified update (root; run only by
                arcane-uplink-update.service)
+  elevated-action  Windows: submit one approved entity action (started by the
+               app through a UAC prompt; --request <PATH> --digest <SHA256>)
+  elevated-scan  Windows: read one NTFS drive's file table for a fast scan
+               (started by the app through a UAC prompt; --request <PATH>
+               --digest <SHA256>)
+  act-helper   Linux: perform one entity action for the agent (root; run only
+               by arcane-uplink-act.socket, connection on stdin)
   help         Show this help
 
 Options (console/service):
@@ -60,6 +67,13 @@ pub enum CliCommand {
     Uninstall,
     /// Linux root helper (`arcane-uplink-update.service`).
     UpdateHelper,
+    /// Windows per-action UAC helper; the arguments are validated by
+    /// `elevated::request::HelperArgs` inside the elevated process.
+    ElevatedAction(Vec<String>),
+    /// Windows elevated MFT scan helper; validated like `ElevatedAction`.
+    ElevatedScan(Vec<String>),
+    /// Linux root action helper (`arcane-uplink-act@.service`).
+    ActHelper,
     Help,
 }
 
@@ -128,6 +142,12 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Stri
         },
         Some("update-helper") => match args.next() {
             None => Ok(CliCommand::UpdateHelper),
+            Some(other) => Err(format!("unknown option '{other}'")),
+        },
+        Some("elevated-action") => Ok(CliCommand::ElevatedAction(args.collect())),
+        Some("elevated-scan") => Ok(CliCommand::ElevatedScan(args.collect())),
+        Some("act-helper") => match args.next() {
+            None => Ok(CliCommand::ActHelper),
             Some(other) => Err(format!("unknown option '{other}'")),
         },
         Some("help") | Some("-h") => Ok(CliCommand::Help),
@@ -260,6 +280,40 @@ mod tests {
             "abc"
         ]))
         .is_err());
+    }
+
+    #[test]
+    fn act_helper_takes_no_arguments() {
+        assert_eq!(
+            parse(args(&["act-helper"])).unwrap(),
+            CliCommand::ActHelper
+        );
+        assert!(parse(args(&["act-helper", "--request", "x"])).is_err());
+    }
+
+    #[test]
+    fn elevated_action_passes_its_arguments_through_unchecked() {
+        assert_eq!(
+            parse(args(&["elevated-action", "--request", "r", "--x"])).unwrap(),
+            CliCommand::ElevatedAction(vec!["--request".into(), "r".into(), "--x".into()])
+        );
+    }
+
+    #[test]
+    fn elevated_scan_passes_its_arguments_through_unchecked() {
+        assert_eq!(
+            parse(args(&["elevated-scan", "--digest", "d", "--y"])).unwrap(),
+            CliCommand::ElevatedScan(vec!["--digest".into(), "d".into(), "--y".into()])
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn elevated_action_is_unsupported_off_windows() {
+        assert_eq!(
+            crate::elevated::run_action(&[]),
+            uplink_proto::elevated::HelperExit::Unsupported.code()
+        );
     }
 
     #[test]

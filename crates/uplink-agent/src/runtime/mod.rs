@@ -34,6 +34,8 @@ use uplink_collectors::service::{settings_key, Enricher, PillarBuildContext, Set
 use uplink_proto::transport::{Endpoint, Transport};
 use uplink_store::Store;
 
+use crate::actions::audit::StoreActionAudit;
+use crate::actions::{ActionPolicy, ActionsHandle, ActionsService};
 use crate::agent_pillar::{AgentState, GeoIpControl, StorageControl};
 use crate::alerts::fan_in::AlertFanIn;
 use crate::alerts::local_clock::LocalClock;
@@ -55,8 +57,8 @@ use enrich::EnrichmentAdapter;
 use geoip_provisioner::{GeoIpControlService, GeoIpProvisioner};
 use maintenance::StoreMaintenance;
 use persistence::{
-    StoreBaselineStore, StoreFlowPersistence, StoreInstallsPersistence, StoreMetricSink,
-    StoreProbePersistence,
+    InstallsRepair, StoreBaselineStore, StoreFlowPersistence, StoreInstallsPersistence,
+    StoreMetricSink, StoreProbePersistence,
 };
 use pillars::{PillarRegistrar, PillarStores};
 use settings::StoreSettingsStore;
@@ -125,6 +127,10 @@ impl Runtime {
         ))
         .await
         .context("loading event settings")?;
+        // Before any pillar starts, so no new install event can interleave.
+        InstallsRepair::new(self.store.clone(), self.settings.clone())
+            .run(&events_hub.settings())
+            .await;
         let (fan_in, alerts) = AlertFanIn::new(hub.clone(), mode, self.config.alert_queue_capacity);
         let fan_in = fan_in.with_events(events.clone());
         let https = HttpClients::system();
@@ -146,6 +152,17 @@ impl Runtime {
             .pillar(AlertsService::new(hub))
             .pillar(EventsService::new(events_hub.clone()))
             .pillar(UpdatesService::new(updates.clone()));
+        let actions_service = ActionsService::new(
+            crate::actions::executor::platform_executor(),
+            ActionPolicy::new(
+                uplink_osops::env::HostPathEnv::system(),
+                uplink_core::entity_policy::OsFlavor::current(),
+            ),
+            Arc::new(StoreActionAudit::new(self.store.alerts())),
+        )
+        .with_events(events.clone());
+        let actions = actions_service.shutdown_handle();
+        let builder = builder.pillar(actions_service);
         let ctx = PillarBuildContext {
             privilege_mode: mode,
             alerts,
@@ -154,7 +171,10 @@ impl Runtime {
             throughput_watch: events_hub.throughput_watch().handle(),
         };
         let stores = PillarStores {
-            metrics: Arc::new(StoreMetricSink::new(self.store.metrics())),
+            metrics: Arc::new(
+                StoreMetricSink::new(self.store.metrics())
+                    .with_process_usage(self.store.process_usage()),
+            ),
             installs: Arc::new(StoreInstallsPersistence::new(self.store.installs())),
             flows: Arc::new(StoreFlowPersistence::new(
                 self.store.app_identities(),
@@ -256,6 +276,7 @@ impl Runtime {
             service_events,
             events_hub,
             geoip,
+            actions,
         })
     }
 
@@ -271,6 +292,9 @@ impl Runtime {
     }
 }
 
+/// How long shutdown waits for running entity actions to stop.
+const ENTITY_ACTION_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct RunningRuntime {
     agent: RunningAgent,
     tasks: JoinSet<()>,
@@ -282,6 +306,7 @@ pub struct RunningRuntime {
     service_events: AgentServiceEvents,
     events_hub: Arc<EventsHub>,
     geoip: Arc<GeoIpProvisioner>,
+    actions: ActionsHandle,
 }
 
 impl RunningRuntime {
@@ -344,6 +369,9 @@ impl RunningRuntime {
         // task once the service is dropped, so this is defence in depth
         // rather than the only thing closing the socket.
         self.local_api.shutdown().await;
+        // Running entity actions stop between items and are audited as
+        // cancelled while the store is still open.
+        self.actions.shutdown(ENTITY_ACTION_STOP_LIMIT).await;
         let stopped = self.agent.shutdown().await;
         self.shutdown.cancel();
         while let Some(joined) = self.tasks.join_next().await {

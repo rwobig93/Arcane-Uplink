@@ -24,6 +24,11 @@ UNIT_NAME="arcane-uplink-agent.service"
 # deliberately stopped".
 if [ "$1" = "0" ]; then
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        # The root action helper's socket and any instance still running
+        # (mirrors arcane_uplink_stop_act_socket in agent/scripts/common.sh).
+        systemctl stop arcane-uplink-act.socket >/dev/null 2>&1 || true
+        systemctl stop 'arcane-uplink-act@*.service' >/dev/null 2>&1 || true
+        systemctl disable arcane-uplink-act.socket >/dev/null 2>&1 || true
         systemctl stop "$UNIT_NAME" >/dev/null 2>&1 || true
         systemctl disable "$UNIT_NAME" >/dev/null 2>&1 || true
     fi

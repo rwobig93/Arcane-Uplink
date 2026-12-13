@@ -32,7 +32,11 @@ use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::pillar::{PillarCommand, PillarTopic, NO_TOPIC_PILLAR};
 use uplink_proto::transport::PeerCredentials;
 
-use crate::authz::{Authorizer, AuthzDecision, ConsentPolicy};
+use crate::authz::{ActClassifier, Authorizer, AuthzDecision, ConsentPolicy};
+
+/// The pillars that may carry an `Act`-tier command. An `Act` request for any
+/// other pillar is refused before lookup.
+pub const ACT_PILLARS: &[&str] = &[uplink_proto::actions::PILLAR];
 
 /// Per-connection context handed to services.
 #[derive(Debug, Clone)]
@@ -233,23 +237,27 @@ impl Dispatcher {
 
     /// The authorisation middleware. Order matters:
     ///
-    /// 1. `Act` namespace: authorise the caller for `Act`, then refuse as
+    /// 1. `Act` declared for a pillar not in [`ACT_PILLARS`], or for any
+    ///    subscription: authorise the caller for `Act`, then refuse as
     ///    `Unimplemented` (or `PermissionDenied` if not authorised) - before
     ///    any pillar lookup or body decoding, so no default-allow path exists.
     /// 2. Unknown pillar -> `UnknownPillar`.
     /// 3. Derive the tier from the decoded body; it must equal the declared
     ///    tier (`TierMismatch`), so a client cannot smuggle a `Configure`
     ///    command under a `Read` label.
-    /// 4. Derived `Act` (only possible once `Act` commands exist) -> step 1.
+    /// 4. Derived `Act`: outside [`ACT_PILLARS`] -> step 1; inside, the
+    ///    authorizer checks `Act` for the command's
+    ///    [`ActClass`](uplink_proto::actions::ActClass)
+    ///    ([`Authorizer::authorize_act`]), which picks the polkit action on
+    ///    Linux.
     /// 5. Authorizer check for the derived tier -> `PermissionDenied`. A
     ///    `Configure` command also passes its [`ConsentClass`](crate::authz::ConsentClass)
     ///    ([`ConsentPolicy::request_class`]), which picks the polkit action on
     ///    Linux; topics and `Read` commands are checked by tier alone.
     ///
-    /// No pillar has an `Act` namespace. Item 12-1 briefly added an opt-in
-    /// for `updates` Install; 12-7 moved Install to `Configure` (the agent
-    /// pins what it installs) and removed the opt-in, so this path stays
-    /// fail-closed for every pillar with no per-pillar exception to audit.
+    /// Only the `actions` pillar has an `Act` namespace; it is the single
+    /// entry in [`ACT_PILLARS`], so every other pillar stays fail-closed with
+    /// no per-pillar exception to audit.
     async fn authorize(
         &self,
         declared: PermissionTier,
@@ -258,7 +266,8 @@ impl Dispatcher {
         kind: BodyKind,
         ctx: &RequestContext,
     ) -> Result<Arc<dyn ErasedPillar>, RemoteError> {
-        if declared == PermissionTier::Act {
+        let act_pillar = ACT_PILLARS.contains(&pillar_name);
+        if declared == PermissionTier::Act && (!act_pillar || matches!(kind, BodyKind::Topic)) {
             return Err(self.refuse_act(pillar_name, ctx).await);
         }
         let pillar = self.pillars.get(pillar_name).cloned().ok_or_else(|| {
@@ -279,7 +288,17 @@ impl Dispatcher {
             ));
         }
         if derived == PermissionTier::Act {
-            return Err(self.refuse_act(pillar_name, ctx).await);
+            if !act_pillar || !matches!(kind, BodyKind::Command) {
+                return Err(self.refuse_act(pillar_name, ctx).await);
+            }
+            let class = ActClassifier::request_class(pillar_name, body);
+            return match self.authorizer.authorize_act(&ctx.peer, class).await {
+                AuthzDecision::Allow => Ok(pillar),
+                AuthzDecision::Deny { reason } => {
+                    tracing::warn!(peer = %ctx.peer, pillar = pillar_name, ?class, %reason, "Act-tier request denied");
+                    Err(RemoteError::new(ErrorCode::PermissionDenied, reason))
+                }
+            };
         }
         let (decision, class) = match kind {
             BodyKind::Command if derived == PermissionTier::Configure => {

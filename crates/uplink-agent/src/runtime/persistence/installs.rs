@@ -29,7 +29,7 @@ impl StoreInstallsPersistence {
 }
 
 /// Proto <-> store row mapping.
-struct InstallRows;
+pub(crate) struct InstallRows;
 
 impl InstallRows {
     fn package(record: PackageRecord) -> PackageRow {
@@ -146,7 +146,7 @@ impl InstallRows {
         }
     }
 
-    fn from_event(row: InstallEventRow) -> Result<InstallEvent, PersistError> {
+    pub(crate) fn from_event(row: InstallEventRow) -> Result<InstallEvent, PersistError> {
         Ok(InstallEvent {
             detected_by: PackageSourceKind::from_store_label(&row.detected_by)?,
             package: Self::record(row.package)?,

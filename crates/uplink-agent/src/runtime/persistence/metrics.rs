@@ -6,10 +6,20 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use uplink_collectors::error::PersistError;
-use uplink_collectors::resources::common::{MetricSample, MetricSink};
+use uplink_collectors::resources::common::process_usage::UsageApp;
+use uplink_collectors::resources::common::{
+    MetricSample, MetricSink, UsageMetric as CollectedMetric, UsageTickRows,
+};
 use uplink_proto::query::{HistoryQuery, SeriesPoint};
-use uplink_proto::resources::{ResourceMetric, SeriesDescriptor, SeriesKey, PILLAR};
+use uplink_proto::resources::{
+    ProcessHistory, ProcessHistoryApp, ProcessHistoryQuery, ProcessIoScope, ResourceMetric,
+    SeriesDescriptor, SeriesKey, UsageMetric, PILLAR,
+};
 use uplink_store::repos::metrics::{MetricsRepo, Sample};
+use uplink_store::repos::process_usage::{
+    ProcessApp, ProcessUsageRepo, UsageMetric as StoredMetric, UsageSample, UsageSeries,
+    UsageSubject,
+};
 
 use super::labels::StoreLabel;
 use super::{ConcurrentWrites, StoreBridge};
@@ -18,6 +28,8 @@ const SERIES_KIND: &str = "gauge";
 
 pub struct StoreMetricSink {
     repo: MetricsRepo,
+    /// Per-app usage storage; without it the sink reports it unsupported.
+    process_usage: Option<ProcessUsageRepo>,
     /// `series_name -> series_metadata.id`, filled on first write.
     series_ids: Mutex<HashMap<String, i64>>,
 }
@@ -26,8 +38,21 @@ impl StoreMetricSink {
     pub fn new(repo: MetricsRepo) -> Self {
         Self {
             repo,
+            process_usage: None,
             series_ids: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Enables per-app usage recording and queries over `repo`.
+    pub fn with_process_usage(mut self, repo: ProcessUsageRepo) -> Self {
+        self.process_usage = Some(repo);
+        self
+    }
+
+    fn usage_repo(&self) -> Result<&ProcessUsageRepo, PersistError> {
+        self.process_usage
+            .as_ref()
+            .ok_or_else(|| PersistError("per-app usage storage is not enabled".into()))
     }
 
     /// Creates `series_metadata` rows for series not seen by this process yet.
@@ -86,6 +111,78 @@ impl StoreMetricSink {
     /// an entry a concurrent tick already re-registered alone.
     fn forget(&self, missing: &[i64]) {
         self.series_ids.lock().retain(|_, id| !missing.contains(id));
+    }
+}
+
+/// Conversions between collected per-app usage, store rows and the wire type.
+struct UsageBridge;
+
+impl UsageBridge {
+    fn samples(rows: UsageTickRows) -> Vec<UsageSample> {
+        rows.rows
+            .into_iter()
+            .map(|row| UsageSample {
+                metric: match row.metric {
+                    CollectedMetric::Cpu => StoredMetric::Cpu,
+                    CollectedMetric::Memory => StoredMetric::Memory,
+                    CollectedMetric::Io => StoredMetric::Io,
+                },
+                subject: match row.app {
+                    UsageApp::Other => UsageSubject::Other,
+                    UsageApp::Total => UsageSubject::Total,
+                    UsageApp::App(key) => UsageSubject::App(ProcessApp {
+                        key: key.id.clone(),
+                        label: key.label.clone(),
+                        kind: key.kind.as_str().to_owned(),
+                        exe_path: key.exe_path.clone(),
+                        service: key.service.clone(),
+                    }),
+                },
+                value: row.value,
+            })
+            .collect()
+    }
+
+    fn stored_metric(metric: UsageMetric) -> StoredMetric {
+        match metric {
+            UsageMetric::Cpu => StoredMetric::Cpu,
+            UsageMetric::Memory => StoredMetric::Memory,
+            UsageMetric::Io => StoredMetric::Io,
+        }
+    }
+
+    fn history(metric: UsageMetric, series: UsageSeries) -> ProcessHistory {
+        let apps = series
+            .apps
+            .into_iter()
+            .map(|app| {
+                let present: Vec<f64> = app.values.iter().flatten().copied().collect();
+                ProcessHistoryApp {
+                    key: app.app.key,
+                    label: app.app.label,
+                    kind: app.app.kind,
+                    exe_path: app.app.exe_path,
+                    service: app.app.service,
+                    average: if present.is_empty() {
+                        0.0
+                    } else {
+                        present.iter().sum::<f64>() / present.len() as f64
+                    },
+                    peak: present.iter().copied().fold(0.0, f64::max),
+                    values: app.values,
+                }
+            })
+            .collect();
+        ProcessHistory {
+            metric,
+            bucket_ms: series.step_ms,
+            buckets: series.bucket_starts,
+            apps,
+            other: series.other,
+            total: series.total,
+            io_scope: ProcessIoScope::default(),
+            recording: false,
+        }
     }
 }
 
@@ -183,6 +280,30 @@ impl MetricSink for StoreMetricSink {
             )
             .map_err(StoreBridge::error)?;
         Ok(StoreBridge::points(points))
+    }
+
+    async fn record_process_usage(&self, rows: UsageTickRows) -> Result<(), PersistError> {
+        let ts = StoreBridge::timestamp(rows.ts_unix_ms)?;
+        self.usage_repo()?
+            .record_tick(ts, UsageBridge::samples(rows))
+            .await
+            .map_err(StoreBridge::error)
+    }
+
+    async fn process_history(
+        &self,
+        query: ProcessHistoryQuery,
+    ) -> Result<ProcessHistory, PersistError> {
+        let series = self
+            .usage_repo()?
+            .query(
+                UsageBridge::stored_metric(query.metric),
+                StoreBridge::range(query.range),
+                query.max_buckets as usize,
+                query.top as usize,
+            )
+            .map_err(StoreBridge::error)?;
+        Ok(UsageBridge::history(query.metric, series))
     }
 }
 
@@ -354,6 +475,64 @@ mod tests {
         assert_eq!(temp.sample_values(&disk().series_name()), [2.0]);
         assert_eq!(temp.sample_values(&cpu().series_name()), [10.0, 20.0]);
         assert_eq!(sink.list_series().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn app_usage_round_trips_through_the_sink_and_needs_its_repo() {
+        use std::sync::Arc;
+        use uplink_collectors::resources::common::process_usage::{UsageApp, UsageRow};
+        use uplink_collectors::resources::common::{AppKey, AppKind};
+
+        let temp = TempStore::open().await;
+        let app = Arc::new(AppKey::derive(
+            "work",
+            AppKind::App,
+            Some("/opt/work".into()),
+            None,
+            None,
+        ));
+        let tick = |ts, value| UsageTickRows {
+            ts_unix_ms: ts,
+            rows: vec![
+                UsageRow {
+                    metric: CollectedMetric::Cpu,
+                    app: UsageApp::App(app.clone()),
+                    value,
+                },
+                UsageRow {
+                    metric: CollectedMetric::Cpu,
+                    app: UsageApp::Other,
+                    value: 1.0,
+                },
+                UsageRow {
+                    metric: CollectedMetric::Cpu,
+                    app: UsageApp::Total,
+                    value: value + 1.0,
+                },
+            ],
+        };
+        let query = ProcessHistoryQuery {
+            metric: UsageMetric::Cpu,
+            range: uplink_proto::query::TimeRange::new(0, 60_000),
+            max_buckets: 10,
+            top: 5,
+        };
+
+        let bare = StoreMetricSink::new(temp.store.metrics());
+        assert!(bare.record_process_usage(tick(10_000, 4.0)).await.is_err());
+        assert!(bare.process_history(query).await.is_err());
+
+        let sink = StoreMetricSink::new(temp.store.metrics())
+            .with_process_usage(temp.store.process_usage());
+        sink.record_process_usage(tick(10_000, 4.0)).await.unwrap();
+        sink.record_process_usage(tick(20_000, 2.0)).await.unwrap();
+        let history = sink.process_history(query).await.unwrap();
+        assert_eq!(history.apps.len(), 1);
+        let work = &history.apps[0];
+        assert_eq!((work.label.as_str(), work.kind.as_str()), ("work", "app"));
+        assert_eq!(work.peak, 4.0);
+        assert_eq!(work.average, 3.0);
+        assert_eq!(history.buckets.len(), history.total.len());
     }
 
     #[test]

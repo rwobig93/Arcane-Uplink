@@ -1,0 +1,74 @@
+# Root action helper for Arcane Uplink, one instance per connection of
+# arcane-uplink-act.socket (Accept=yes). Installed to
+# /usr/lib/systemd/system/arcane-uplink-act@.service by the deb/rpm next to
+# the socket. Never enabled or started directly.
+#
+# The unprivileged agent cannot end other users' processes, delete files it
+# does not own or control services; this helper does that for one request
+# and exits. It trusts nothing the agent says:
+# - SO_PEERCRED on the connection must be the `arcane-uplink` account, or it
+#   exits without reading;
+# - one request line of at most 64 KiB, unknown fields refused;
+# - the entity safety policy on the request and on every resolved target
+#   (the canonical unit name, the path opened without following links, the
+#   live process);
+# - the app process the request is for must still exist with the same start
+#   time and uid, and polkit must authorise it for dev.arcaneuplink.act or
+#   dev.arcaneuplink.inspect - checked by this helper as root, so a
+#   compromised agent account still needs a human to authenticate.
+# One journal line per request: journalctl -u 'arcane-uplink-act@*'
+# See crates/uplink-agent/src/act_helper/ and B18 in
+# docs/security/privilege-boundary-review.md.
+[Unit]
+Description=Arcane Uplink action helper (root, one request)
+Documentation=https://gitlab.wobig.tech/applications/arcane-uplink
+# Failed instances would otherwise stay loaded until the next daemon-reload.
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/uplink-agent act-helper
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# Runs as root (no User=), limited to what the operations need:
+# CAP_KILL ends other users' processes, CAP_DAC_OVERRIDE and CAP_FOWNER delete
+# in folders the user owns and in sticky folders such as /tmp,
+# CAP_DAC_READ_SEARCH measures folders nobody else can read, CAP_SYS_PTRACE
+# reads /proc/<pid>/fd and maps of every process to find lock holders.
+CapabilityBoundingSet=CAP_KILL CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_PTRACE
+NoNewPrivileges=yes
+UMask=0077
+
+# Hardening. Deliberately absent:
+# - ProtectHome= and PrivateTmp=: deleting and measuring user files in /home,
+#   /root and the real /tmp is the point.
+# - ProtectProc=/ProcSubset=: lock holders need every process's /proc entry.
+# ProtectSystem=full keeps /usr, /boot, /efi and /etc read-only behind the
+# safety policy's own deny list.
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# @system-service includes pidfd_open and pidfd_send_signal (through @process,
+# checked with `systemd-analyze syscall-filter` on systemd 249 and 257), which
+# process termination relies on.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# The system bus (polkit, systemd) is a path-based AF_UNIX socket, which
+# stays reachable inside the private network namespace.
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=yes
+
+# A request ends long before this; a hung one cannot linger as root.
+RuntimeMaxSec=1h
+Nice=10
+IOSchedulingClass=idle

@@ -18,7 +18,9 @@ use uplink_collectors::reachability::common::{
 use uplink_collectors::reachability::service::{
     EngineConfig, EngineDeps, ReachabilityBackend, ReachabilityCollector, ReachabilityEngine,
 };
-use uplink_collectors::resources::common::{MetricSample, MetricSink, ResourceSampler};
+use uplink_collectors::resources::common::{
+    AppKey, AppKind, MetricSample, MetricSink, ProcessUsageRow, ProcessUsageTick, ResourceSampler,
+};
 use uplink_collectors::resources::service::build_parts;
 use uplink_collectors::service::{BuildError, PillarBuildContext, PillarParts};
 use uplink_core::action::{Action, ActionOutcome};
@@ -712,6 +714,149 @@ async fn a_sampler_whose_samples_never_persist_is_degraded_not_healthy() {
     agent.stop().await;
 }
 
+/// Reports one busy process whose counters advance by five CPU seconds each
+/// reading, so the second 10 s reading yields a rate.
+struct BusyAppSampler {
+    readings: i64,
+}
+
+impl ResourceSampler for BusyAppSampler {
+    fn capabilities(&self) -> ResourceCapabilities {
+        HotCpuSampler.capabilities()
+    }
+
+    fn sample(
+        &mut self,
+        settings: &ResourceSettings,
+        gather_processes: bool,
+    ) -> Result<ResourceSnapshot, SourceError> {
+        HotCpuSampler.sample(settings, gather_processes)
+    }
+
+    fn processes(
+        &mut self,
+        _sort: ProcessSort,
+        _limit: u32,
+    ) -> Result<Vec<ProcessStats>, SourceError> {
+        Ok(vec![])
+    }
+
+    fn process_usage(&mut self) -> Result<Option<ProcessUsageTick>, SourceError> {
+        self.readings += 1;
+        let now = (uplink_core::time::now().unix_timestamp_nanos() / 1_000_000) as i64;
+        let app = Arc::new(AppKey::derive(
+            "busy",
+            AppKind::App,
+            Some("/opt/busy/busy".into()),
+            None,
+            None,
+        ));
+        Ok(Some(ProcessUsageTick {
+            ts_unix_ms: now,
+            logical_cpus: 1,
+            rows: vec![ProcessUsageRow {
+                pid: 7,
+                start_time_ticks: 1,
+                app,
+                cpu_time_ns: self.readings as u64 * 5_000_000_000,
+                memory_bytes: 4096,
+                io_read_bytes: None,
+                io_write_bytes: None,
+            }],
+            memory_used_bytes: 8192,
+            io_scope: resources::ProcessIoScope::Unavailable,
+        }))
+    }
+}
+
+/// Per-app rows written by the runtime are answered over IPC from the 10 s
+/// table and, once the minute is rolled up, from the minute table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorded_app_usage_is_queryable_over_ipc_and_survives_a_minute_rollup() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = TestAgent::start_in(
+        "runtime-process-usage",
+        dir,
+        PillarFactories {
+            resources: Box::new(|ctx: &PillarBuildContext, metrics| {
+                build_parts(
+                    ctx,
+                    metrics,
+                    Box::new(BusyAppSampler { readings: 0 }),
+                    "resources.fake",
+                )
+            }),
+            ..factories()
+        },
+    )
+    .await;
+
+    let now_ms = (uplink_core::time::now().unix_timestamp_nanos() / 1_000_000) as i64;
+    let query = |range: TimeRange| {
+        resources::Command::Read(resources::ReadCommand::ProcessHistory(
+            resources::ProcessHistoryQuery {
+                metric: resources::UsageMetric::Cpu,
+                range,
+                max_buckets: 100,
+                top: 10,
+            },
+        ))
+    };
+    let hour = TimeRange::new(now_ms - 1_800_000, now_ms + 1_800_000);
+    let history = tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let resources::Response::ProcessHistory(history) =
+                agent.conn.request(&query(hour)).await.unwrap()
+            else {
+                panic!("expected process history");
+            };
+            if !history.apps.is_empty() {
+                break history;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the runtime records app usage within two readings");
+    assert!(history.recording);
+    assert_eq!(history.apps[0].label, "busy");
+    assert!(history.apps[0].peak > 0.0);
+
+    let usage = agent.running.store().process_usage();
+    for offset in [0, 60] {
+        usage
+            .compute_minute_bucket(uplink_core::time::now() - time::Duration::seconds(offset))
+            .await
+            .unwrap();
+    }
+    let days = TimeRange::new(now_ms - 3 * 86_400_000, now_ms + 3_600_000);
+    let resources::Response::ProcessHistory(rolled) =
+        agent.conn.request(&query(days)).await.unwrap()
+    else {
+        panic!("expected process history");
+    };
+    assert_eq!(
+        rolled.bucket_ms % 60_000,
+        0,
+        "answered from the minute table"
+    );
+    assert_eq!(rolled.apps[0].label, "busy");
+
+    let too_many = resources::Command::Read(resources::ReadCommand::ProcessHistory(
+        resources::ProcessHistoryQuery {
+            metric: resources::UsageMetric::Cpu,
+            range: hour,
+            max_buckets: 1_001,
+            top: 10,
+        },
+    ));
+    assert_eq!(
+        remote_code(agent.conn.request(&too_many).await),
+        Some(ErrorCode::BadRequest)
+    );
+    agent.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reachability_event_history_survives_a_runtime_restart() {
     let agent = TestAgent::start_in(
@@ -778,6 +923,7 @@ async fn a_recorded_incident_is_served_as_a_rendered_report() {
                 kind: reachability::ReachabilityEventKind::EndpointDown,
                 ts_unix_ms: down.event.ts_unix_ms(),
                 format: reachability::ReportFormat::Pdf,
+                theme: None,
             },
         ))
         .await

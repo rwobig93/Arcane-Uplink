@@ -37,13 +37,34 @@
     </defaults>
   </action>
 
+  <!-- Entity actions that change the machine: ending processes,
+       stopping, starting or restarting services, permanent deletes and
+       force deletes. The agent applies its own safety policy on top.
+       The owner annotation lets the agent's service account ask polkit
+       about the app's process, which runs as another user; without it only
+       root may (polkit(8)). The root action helper asks again itself. -->
   <action id="dev.arcaneuplink.act">
-    <description>Perform Arcane Uplink enforcement actions</description>
-    <message>Authentication is required to let Arcane Uplink act on applications or network traffic</message>
+    <description>End processes, control services or delete files with Arcane Uplink</description>
+    <message>Authentication is required to let Arcane Uplink end processes, control services or delete files</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
-      <allow_active>auth_admin</allow_active>
+      <allow_active>auth_admin_keep</allow_active>
     </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:arcane-uplink</annotate>
+  </action>
+
+  <!-- Entity lookups that need root to see everything: which processes
+       hold a file open, the size of folders the user cannot read and files
+       deleted while still open. Nothing is changed. -->
+  <action id="dev.arcaneuplink.inspect">
+    <description>Inspect files and folders with Arcane Uplink</description>
+    <message>Authentication is required to let Arcane Uplink look into files and folders you can't read</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:arcane-uplink</annotate>
   </action>
 </policyconfig>

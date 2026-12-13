@@ -138,7 +138,7 @@ impl SettingsChange {
             let (from, to) = (current.exclusions_for(kind), requested.exclusions_for(kind));
             let missing_from = |list: &ExclusionList, other: &ExclusionList| {
                 list.iter()
-                    .filter(|entry| !other.contains(&entry.app_identity_id))
+                    .filter(|entry| !other.contains(&entry.key))
                     .count()
             };
             let (added, removed) = (missing_from(to, from), missing_from(from, to));
@@ -1317,8 +1317,8 @@ mod tests {
         assert_eq!(change.throughput[0].0, ThroughputDirection::Inbound);
     }
 
-    fn exclusion(id: &str) -> uplink_proto::events::AppExclusion {
-        uplink_proto::events::AppExclusion::new(
+    fn exclusion(id: &str) -> uplink_proto::events::EntityExclusion {
+        uplink_proto::events::EntityExclusion::new(
             id,
             format!("Secret-App-{id}"),
             Some(format!(r"C:\Secret-Folder\{id}.exe")),
@@ -1422,7 +1422,7 @@ mod tests {
         }
         let unknown = EventSettings::default().with_exclusion(
             &EventKind::NetworkThroughput,
-            uplink_proto::events::AppExclusion::new(
+            uplink_proto::events::EntityExclusion::new(
                 uplink_core::identity::UNKNOWN_PROCESS_ID,
                 "Unknown process",
                 None,

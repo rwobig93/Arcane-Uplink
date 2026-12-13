@@ -12,6 +12,7 @@
 set -e
 
 UNIT_NAME="arcane-uplink-agent.service"
+ACT_SOCKET="arcane-uplink-act.socket"
 SYSUSERS_CONF="/usr/lib/sysusers.d/arcane-uplink.conf"
 TMPFILES_CONF="/usr/lib/tmpfiles.d/arcane-uplink.conf"
 
@@ -45,6 +46,17 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl enable "$UNIT_NAME" || true
         systemctl start "$UNIT_NAME" || echo "Arcane Uplink: the service did not start; see 'systemctl status $UNIT_NAME'" >&2
     fi
+    # The root action helper's socket: install and upgrade alike, unless the
+    # administrator masked it. Mirrors arcane_uplink_enable_act_socket in
+    # agent/scripts/common.sh. Safe here although the old %preun runs next:
+    # it stops the socket only when $1 = 0.
+    case "$(systemctl is-enabled "$ACT_SOCKET" 2>/dev/null || true)" in
+        masked*) ;;
+        *)
+            systemctl enable "$ACT_SOCKET" >/dev/null 2>&1 || true
+            systemctl start "$ACT_SOCKET" || echo "Arcane Uplink: the action helper socket did not start; see 'systemctl status $ACT_SOCKET'" >&2
+            ;;
+    esac
 fi
 
 # NOTE: the upgrade restart is deliberately NOT here. On an rpm upgrade the

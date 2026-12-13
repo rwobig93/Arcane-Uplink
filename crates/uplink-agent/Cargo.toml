@@ -20,6 +20,7 @@ uplink-proto = { path = "../uplink-proto" }
 uplink-store = { path = "../uplink-store" }
 uplink-collectors = { path = "../uplink-collectors" }
 uplink-enrich = { path = "../uplink-enrich" }
+uplink-osops = { path = "../uplink-osops" }
 tokio = { workspace = true, features = ["signal"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -59,6 +60,10 @@ windows = { version = "0.62", features = [
   "Win32_System_Environment",
   "Win32_System_RemoteDesktop",
   "Win32_System_Threading",
+  # Entity actions: stop, start and restart services.
+  "Win32_System_Services",
+  # Elevated scan helper: the app's single-use output pipe.
+  "Win32_System_Pipes",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

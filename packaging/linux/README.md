@@ -182,6 +182,13 @@ One contract, implemented per format with that format's own idiom:
 | upgrade, admin had stopped it | still stopped | `try-restart` is a no-op on an inactive unit | same |
 | remove | stopped and disabled | `prerm remove` | `%preun` when `$1 = 0` |
 
+The root action helper's socket (`arcane-uplink-act.socket`, see "Root
+action helper" below) follows a simpler rule: `postinst configure` and
+`%post` enable and start it on every install and upgrade unless it is
+masked, and `prerm remove` / `%preun` with `$1 = 0` stop it, stop helper
+instances still running and disable it. `start` is a no-op on an active
+socket, so an upgrade never drops a connection.
+
 Two ordering facts drive the placement, and both were verified by running
 real dpkg/rpm (see `scriptlet-upgrade-test.sh`):
 
@@ -289,9 +296,32 @@ only *start*:
   `ProtectSystem=`: a package transaction runs arbitrary maintainer
   scripts).
 
+## Root action helper
+
+Privileged entity actions (ending processes, controlling system services,
+deleting, lock holders, measuring unreadable folders, deleted-but-open
+files) run in a root helper the agent reaches through a socket:
+
+- `arcane-uplink-act.socket` listens on `/run/arcane-uplink-act.sock`, mode
+  0600, owned by `arcane-uplink`, so only the agent's service account can
+  connect. Enabled by the deb/rpm and the agent tarball's `install.sh`.
+- Each connection starts one `arcane-uplink-act@.service` instance
+  (`Accept=yes`, at most 4 at a time) running `uplink-agent act-helper` as
+  root with five capabilities, `ProtectSystem=full`, no network and a 1 h
+  limit. It serves one request and exits.
+- The helper checks the peer is the agent account, re-applies the safety
+  policy and asks polkit (`dev.arcaneuplink.act` / `dev.arcaneuplink.inspect`)
+  for the app process itself before acting. Details: B18 in
+  `docs/security/privilege-boundary-review.md`.
+- Logs, one line per request: `journalctl -u 'arcane-uplink-act@*'`.
+- To turn the actions off: `sudo systemctl mask --now arcane-uplink-act.socket`
+  (survives upgrades). The AppImage ships no units, so the app reports the
+  actions as unavailable there.
+
 `verify-units.sh` checks the shipped files: the polkit rules behaviour test
-(`tests/polkit-rules.test.mjs`, node) and `systemd-analyze verify` of both
-units in a throwaway Debian container, then `scriptlet-upgrade-test.sh`.
+(`tests/polkit-rules.test.mjs`, node) and `systemd-analyze verify` of the
+agent, update and action helper units in a throwaway Debian container, then
+`scriptlet-upgrade-test.sh`.
 `test-matrix.sh` does not run a real cross-version upgrade of the shipped
 package - that needs two releases signed with the production key (item
 12-8); its "upgrade" is a same-version reinstall over itself, which

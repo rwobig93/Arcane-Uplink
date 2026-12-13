@@ -5,6 +5,10 @@
 //!   `Collector`/`CollectorRegistry`), pillar services and authorisation.
 //! - [`dispatch`] - [`dispatch::PillarService`] trait and the per-command
 //!   authorisation middleware.
+//! - [`actions`] - the `actions` pillar: privileged entity actions (the
+//!   only `Act`-tier surface), their jobs, policy and audit.
+//! - [`act_helper`] - `act-helper`, the Linux root helper the agent reaches
+//!   through `arcane-uplink-act.socket` to perform those actions.
 //! - [`authz`] - peer identity -> permission tier (Windows token groups,
 //!   Linux socket group + polkit).
 //! - [`session`] / [`server`] - handshake and envelope loop per connection.
@@ -15,16 +19,21 @@
 //!   `docs/security/local-api-threat-model.md`).
 //! - [`updates`] - release checks, update settings and verified install
 //!   (items 12-1/12-2).
+//! - [`elevated`] - `elevated-action`, the short-lived helper the Windows app
+//!   starts through a UAC prompt to submit one approved action.
 //! - Hosts: console mode ([`run::console`]), Windows service
 //!   (`service_windows`), systemd daemon (`systemd`). Each also stops when
 //!   the agent requests it through [`shutdown::ShutdownSignal`].
 
+pub mod act_helper;
+pub mod actions;
 pub mod agent_pillar;
 pub mod alerts;
 pub mod authz;
 pub mod cli;
 pub mod connection_loss;
 pub mod dispatch;
+pub mod elevated;
 pub mod elevation;
 pub mod events;
 pub mod host;

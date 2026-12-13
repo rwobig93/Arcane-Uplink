@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
-use uplink_proto::events::{limits, EventField, EventKind, SourceRef};
+use uplink_proto::events::{limits, Criticality, EventField, EventKind, SourceRef};
 use uplink_proto::query::UnixMs;
 
 /// Default queue depth between sources and the hub.
@@ -31,6 +31,9 @@ pub struct EventDraft {
     /// The event is about a system process, which the hub may drop by
     /// setting. Not stored.
     pub system_process: bool,
+    /// The highest criticality this draft may be recorded at, below the
+    /// kind setting. Not stored.
+    pub criticality_cap: Option<Criticality>,
 }
 
 impl EventDraft {
@@ -51,6 +54,7 @@ impl EventDraft {
             fields: Vec::new(),
             path: None,
             system_process: false,
+            criticality_cap: None,
         }
     }
 
@@ -123,12 +127,11 @@ impl EventDraft {
         self
     }
 
-    /// The app identity id the event is about, when it is about one app.
-    pub fn app_subject(&self) -> Option<&str> {
-        match &self.source_ref {
-            Some(SourceRef::NetworkApp { app_identity_id }) => Some(app_identity_id),
-            _ => None,
-        }
+    /// Records the draft at most at `cap`, whatever its kind setting says;
+    /// a disabled kind still records nothing.
+    pub fn with_criticality_cap(mut self, cap: Criticality) -> Self {
+        self.criticality_cap = Some(cap);
+        self
     }
 }
 
@@ -272,21 +275,6 @@ mod tests {
         assert_eq!(draft.details.as_deref(), Some("vid 046d"));
         assert_eq!(draft.dedup_key.as_deref(), Some("device:usb:1"));
         assert!(draft.source_ref.is_some());
-        assert_eq!(draft.app_subject(), None);
-    }
-
-    #[test]
-    fn the_app_subject_is_the_network_app_identity() {
-        let draft = EventDraft::new(EventKind::NetworkThroughput, 1, "t", "s").with_source_ref(
-            SourceRef::NetworkApp {
-                app_identity_id: "app-1".into(),
-            },
-        );
-        assert_eq!(draft.app_subject(), Some("app-1"));
-        assert_eq!(
-            EventDraft::new(EventKind::NetworkThroughput, 1, "t", "s").app_subject(),
-            None
-        );
     }
 
     #[test]

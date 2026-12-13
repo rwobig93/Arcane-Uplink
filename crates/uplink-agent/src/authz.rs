@@ -8,7 +8,9 @@
 //!   lookup); `Configure` and `Act` additionally require a polkit action
 //!   chosen by [`polkit_action_for_class`]: [`POLKIT_ACTION_CONFIGURE_EGRESS`]
 //!   for `LocalSetting` and `Egress` commands, [`POLKIT_ACTION_CONFIGURE`]
-//!   for `Privileged` and unclassified ones, [`POLKIT_ACTION_ACT`] for `Act`.
+//!   for `Privileged` and unclassified ones; `Act` (the `actions` pillar)
+//!   uses [`POLKIT_ACTION_INSPECT`] for `Inspect` commands and
+//!   [`POLKIT_ACTION_ACT`] for `Change` commands ([`polkit_action_for_act`]).
 //!
 //! Every decision function here is pure apart from the injected
 //! [`GroupMembership`]/[`PolkitAuthority`] traits, so it is unit tested on all
@@ -29,7 +31,14 @@ pub const POLKIT_ACTION_CONFIGURE: &str = "dev.arcaneuplink.configure";
 /// caller in an active local session. Socket admission has already limited
 /// callers to root, the agent user and the socket group.
 pub const POLKIT_ACTION_CONFIGURE_EGRESS: &str = "dev.arcaneuplink.configure-egress";
+/// `auth_admin_keep` by default: `Change`-class entity actions (end a
+/// process, control a service, delete).
 pub const POLKIT_ACTION_ACT: &str = "dev.arcaneuplink.act";
+/// `auth_admin_keep` by default: `Inspect`-class entity actions (lock
+/// holders, folder sizes, deleted-but-open files).
+pub const POLKIT_ACTION_INSPECT: &str = "dev.arcaneuplink.inspect";
+
+pub use uplink_proto::actions::ActClass;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthzDecision {
@@ -70,6 +79,31 @@ pub trait Authorizer: Send + Sync + 'static {
         _class: ConsentClass,
     ) -> AuthzDecision {
         self.authorize(peer, required).await
+    }
+
+    /// [`Authorizer::authorize`] for an `Act` command of `class`. The default
+    /// requires `Act` whatever the class (on Windows: SYSTEM or an elevated
+    /// administrator); Linux picks the polkit action by class.
+    async fn authorize_act(&self, peer: &PeerCredentials, _class: ActClass) -> AuthzDecision {
+        self.authorize(peer, PermissionTier::Act).await
+    }
+}
+
+/// Derives the [`ActClass`] of an encoded `Act` request for the dispatcher.
+pub struct ActClassifier;
+
+impl ActClassifier {
+    /// Fails closed to [`ActClass::Change`] for anything that is not a
+    /// decodable `actions` `Act` command.
+    pub fn request_class(pillar: &str, body: &[u8]) -> ActClass {
+        use uplink_proto::actions;
+        if pillar != actions::PILLAR {
+            return ActClass::Change;
+        }
+        FrameCodec::decode::<actions::Command>(body)
+            .ok()
+            .and_then(|command| command.act_class())
+            .unwrap_or(ActClass::Change)
     }
 }
 
@@ -236,6 +270,11 @@ impl ConsentPolicy {
         // The caller chooses only *when* an already-authentic upgrade
         // happens, so the one-click side-panel update works unelevated.
         ("updates", "Install", ConsentClass::LocalSetting),
+        // actions: cancelling stops a job early and starts nothing. CancelJob
+        // only reaches the caller's own jobs; CancelWatchedJob only the one
+        // job bound to a token the caller holds.
+        ("actions", "CancelJob", ConsentClass::LocalSetting),
+        ("actions", "CancelWatchedJob", ConsentClass::LocalSetting),
     ];
 
     /// Fails closed: an unlisted command gets the strictest class.
@@ -267,7 +306,7 @@ impl ConsentPolicy {
     /// `LocalSetting` here: the pillar refuses one that changes what only
     /// the `Privileged` `SetWatchPaths` may change.
     pub fn request_class(pillar: &str, body: &[u8]) -> ConsentClass {
-        use uplink_proto::{agent, alerts, events, reachability, updates};
+        use uplink_proto::{actions, agent, alerts, events, reachability, updates};
 
         fn decoded<C: DeserializeOwned>(
             body: &[u8],
@@ -299,6 +338,10 @@ impl ConsentPolicy {
             updates::PILLAR => decoded(body, |command: updates::Command| match command {
                 updates::Command::Configure(c) => Some(c.consent_class()),
                 updates::Command::Read(_) => None,
+            }),
+            actions::PILLAR => decoded(body, |command: actions::Command| match command {
+                actions::Command::Configure(c) => Some(c.consent_class()),
+                actions::Command::Read(_) | actions::Command::Act(_) => None,
             }),
             _ => ConsentClass::Privileged,
         }
@@ -492,6 +535,18 @@ impl ConsentClassified for uplink_proto::updates::ConfigureCommand {
     }
 }
 
+impl ConsentClassified for uplink_proto::actions::ConfigureCommand {
+    const PILLAR: &'static str = uplink_proto::actions::PILLAR;
+
+    fn command_name(&self) -> &'static str {
+        use uplink_proto::actions::ConfigureCommand as C;
+        match self {
+            C::CancelJob { .. } => "CancelJob",
+            C::CancelWatchedJob { .. } => "CancelWatchedJob",
+        }
+    }
+}
+
 /// Re-checks a tier at the point of a privileged call (defence in depth
 /// behind the dispatcher), from the peer's own credentials rather than the
 /// injected [`Authorizer`].
@@ -619,6 +674,15 @@ pub fn polkit_action_for_class(tier: PermissionTier, class: ConsentClass) -> Opt
     }
 }
 
+/// polkit action guarding an `Act` command of `class`. Exhaustive, so a new
+/// class needs an explicit decision here.
+pub fn polkit_action_for_act(class: ActClass) -> &'static str {
+    match class {
+        ActClass::Inspect => POLKIT_ACTION_INSPECT,
+        ActClass::Change => POLKIT_ACTION_ACT,
+    }
+}
+
 /// polkit `CheckAuthorization` for a `unix-process` subject.
 #[async_trait]
 pub trait PolkitAuthority: Send + Sync + 'static {
@@ -722,6 +786,10 @@ impl Authorizer for LinuxAuthorizer {
     ) -> AuthzDecision {
         self.check(peer, polkit_action_for_class(required, class))
             .await
+    }
+
+    async fn authorize_act(&self, peer: &PeerCredentials, class: ActClass) -> AuthzDecision {
+        self.check(peer, Some(polkit_action_for_act(class))).await
     }
 }
 
@@ -1114,6 +1182,30 @@ mod tests {
             assert_eq!(command.consent_class(), *expected, "reachability '{name}'");
             classified += 1;
         }
+        use uplink_proto::actions as act;
+        let actions: Vec<(act::ConfigureCommand, ConsentClass)> = vec![
+            (
+                act::ConfigureCommand::CancelJob {
+                    id: act::JobId::generate(),
+                },
+                ConsentClass::LocalSetting,
+            ),
+            (
+                act::ConfigureCommand::CancelWatchedJob {
+                    token: act::WatchToken::generate(),
+                },
+                ConsentClass::LocalSetting,
+            ),
+        ];
+        for (command, expected) in &actions {
+            let name = command.command_name();
+            assert!(
+                ConsentPolicy::is_classified(act::PILLAR, name),
+                "actions command '{name}' has no ConsentPolicy::TABLE row"
+            );
+            assert_eq!(command.consent_class(), *expected, "actions '{name}'");
+            classified += 1;
+        }
         assert_eq!(
             classified,
             ConsentPolicy::TABLE.len(),
@@ -1490,7 +1582,7 @@ mod tests {
             ("throughput app excluded", &|s| {
                 *s = s.with_exclusion(
                     &EventKind::NetworkThroughput,
-                    uplink_proto::events::AppExclusion::new("app-1", "App", None),
+                    uplink_proto::events::EntityExclusion::new("app-1", "App", None),
                 );
             }),
             ("first-seen system apps recorded", &|s| {
@@ -1502,7 +1594,7 @@ mod tests {
         }
         let excluded = current.with_exclusion(
             &EventKind::NetworkThroughput,
-            uplink_proto::events::AppExclusion::new("app-1", "App", None),
+            uplink_proto::events::EntityExclusion::new("app-1", "App", None),
         );
         assert_eq!(
             ConsentPolicy::event_settings_class(&excluded, &current),
@@ -1843,6 +1935,88 @@ mod tests {
             "a command of unknown class gets the strictest action"
         );
         assert_ne!(POLKIT_ACTION_CONFIGURE_EGRESS, POLKIT_ACTION_CONFIGURE);
+    }
+
+    #[test]
+    fn act_classes_map_to_separate_polkit_actions() {
+        assert_eq!(polkit_action_for_act(ActClass::Inspect), POLKIT_ACTION_INSPECT);
+        assert_eq!(polkit_action_for_act(ActClass::Change), POLKIT_ACTION_ACT);
+        assert_ne!(POLKIT_ACTION_INSPECT, POLKIT_ACTION_ACT);
+    }
+
+    #[tokio::test]
+    async fn linux_act_uses_the_class_action_and_windows_needs_elevation() {
+        let polkit = Arc::new(MockPolkit {
+            allowed: vec![POLKIT_ACTION_INSPECT],
+            ..Default::default()
+        });
+        let authz = linux(Arc::clone(&polkit));
+        let member = unix_peer(1000, 1000);
+        assert!(authz
+            .authorize_act(&member, ActClass::Inspect)
+            .await
+            .is_allowed());
+        assert!(!authz
+            .authorize_act(&member, ActClass::Change)
+            .await
+            .is_allowed());
+        assert_eq!(
+            *polkit.calls.lock().unwrap(),
+            vec![
+                POLKIT_ACTION_INSPECT.to_string(),
+                POLKIT_ACTION_ACT.to_string()
+            ]
+        );
+
+        for class in [ActClass::Inspect, ActClass::Change] {
+            assert!(!WindowsAuthorizer
+                .authorize_act(&windows_peer(false, false, true), class)
+                .await
+                .is_allowed());
+            assert!(WindowsAuthorizer
+                .authorize_act(&windows_peer(false, true, true), class)
+                .await
+                .is_allowed());
+            assert!(WindowsAuthorizer
+                .authorize_act(&windows_peer(true, false, false), class)
+                .await
+                .is_allowed());
+        }
+    }
+
+    #[test]
+    fn act_class_of_a_request_fails_closed_to_change() {
+        use uplink_proto::actions as act;
+        let encode = |command: &act::Command| FrameCodec::encode(command).unwrap();
+        let measure = act::Command::Act(act::ActRequest::direct(act::ActCommand::MeasureTree(
+            act::MeasureTree {
+                path: "/home".into(),
+                depth: 1,
+                top_files: 0,
+            },
+        )));
+        let delete = act::Command::Act(act::ActRequest::direct(act::ActCommand::DeletePaths(
+            act::DeletePaths {
+                paths: vec!["/tmp/a".into()],
+                acknowledge_warning: false,
+            },
+        )));
+        assert_eq!(
+            ActClassifier::request_class(act::PILLAR, &encode(&measure)),
+            ActClass::Inspect
+        );
+        assert_eq!(
+            ActClassifier::request_class(act::PILLAR, &encode(&delete)),
+            ActClass::Change
+        );
+        assert_eq!(
+            ActClassifier::request_class(act::PILLAR, &[0xC1]),
+            ActClass::Change
+        );
+        assert_eq!(
+            ActClassifier::request_class("agent", &encode(&measure)),
+            ActClass::Change
+        );
     }
 
     /// A socket-group member in an active session holds the

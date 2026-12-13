@@ -29,8 +29,8 @@ use uplink_collectors::error::PersistError;
 use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::events::{
-    Criticality, EventField, EventKind, EventListQuery, EventRecord, EventSettings, SourceRef,
-    SystemFileWatch, PILLAR,
+    Criticality, EventField, EventKind, EventListQuery, EventRecord, EventSettings, ExclusionKey,
+    SourceRef, SystemFileWatch, PILLAR,
 };
 use uplink_store::repos::events::{EventCriticality, EventFilter, EventRow, EventsRepo, NewEvent};
 use uplink_store::{StoreError, TimeRange};
@@ -437,6 +437,14 @@ impl EventsHub {
     fn store_error(err: StoreError) -> RemoteError {
         RemoteError::new(ErrorCode::Internal, err.to_string())
     }
+
+    /// The row `draft` is stored as under `settings`, or `None` when the
+    /// settings drop it. Skips name resolution and dedup, so it suits
+    /// rewriting recorded install rows, not recording new events.
+    pub(crate) fn stored_row(settings: &EventSettings, draft: &EventDraft) -> Option<NewEvent> {
+        let criticality = DraftFilter::new(settings).admits(draft)?;
+        Some(EventCodec::new_event(draft, criticality))
+    }
 }
 
 /// The settings rules that decide whether a draft is recorded, ahead of
@@ -461,13 +469,15 @@ impl<'a> DraftFilter<'a> {
         if draft.system_process && self.settings.network_first_seen.ignores_system(&draft.kind) {
             return None;
         }
-        if draft
-            .app_subject()
-            .is_some_and(|app| self.settings.is_excluded(&draft.kind, app))
+        if ExclusionKey::of(&draft.kind, draft.source_ref.as_ref(), &draft.fields)
+            .is_some_and(|entity| self.settings.is_excluded(&draft.kind, &entity.key))
         {
             return None;
         }
-        Some(setting.criticality)
+        Some(match draft.criticality_cap {
+            Some(cap) => setting.criticality.min(cap),
+            None => setting.criticality,
+        })
     }
 }
 
@@ -732,7 +742,7 @@ mod tests {
     fn excluding(app: &str) -> EventSettings {
         EventSettings::default().with_exclusion(
             &EventKind::NetworkThroughput,
-            uplink_proto::events::AppExclusion::new(app, "Excluded app", None),
+            uplink_proto::events::EntityExclusion::new(app, "Excluded app", None),
         )
     }
 
@@ -783,6 +793,131 @@ mod tests {
             .is_some());
     }
 
+    fn entity_draft(kind: EventKind, source_ref: SourceRef, fields: &[(&str, &str)]) -> EventDraft {
+        draft(kind)
+            .with_source_ref(source_ref)
+            .with_fields(fields.iter().copied())
+    }
+
+    #[tokio::test]
+    async fn every_subject_kind_drops_only_its_excluded_entity() {
+        use uplink_proto::events::{field, HardwareClass};
+        let app = |id: &str| SourceRef::NetworkApp {
+            app_identity_id: id.into(),
+        };
+        let package = |key: &str| SourceRef::InstallPackage { key: key.into() };
+        let device = |id: &str| SourceRef::Device {
+            device_id: id.into(),
+        };
+        let target = |id: &str| SourceRef::ReachabilityTarget {
+            target_id: id.into(),
+        };
+        let component = |name: &'static str| {
+            [
+                (field::SERVICE_STATUS, "degraded"),
+                (field::COMPONENT, name),
+            ]
+        };
+        let cases: Vec<(EventKind, EventDraft, EventDraft)> = vec![
+            (
+                EventKind::NetworkFirstSeen,
+                entity_draft(EventKind::NetworkFirstSeen, app("a"), &[]),
+                entity_draft(EventKind::NetworkFirstSeen, app("b"), &[]),
+            ),
+            (
+                EventKind::NetworkServiceFirstSeen,
+                entity_draft(EventKind::NetworkServiceFirstSeen, app("a"), &[]),
+                entity_draft(EventKind::NetworkServiceFirstSeen, app("b"), &[]),
+            ),
+            (
+                EventKind::NetworkThroughput,
+                entity_draft(EventKind::NetworkThroughput, app("a"), &[]),
+                entity_draft(EventKind::NetworkThroughput, app("b"), &[]),
+            ),
+            (
+                EventKind::InstallAdded,
+                entity_draft(EventKind::InstallAdded, package("a"), &[]),
+                entity_draft(EventKind::InstallAdded, package("b"), &[]),
+            ),
+            (
+                EventKind::DeviceAdded,
+                entity_draft(EventKind::DeviceAdded, device("a"), &[]),
+                entity_draft(EventKind::DeviceAdded, device("b"), &[]),
+            ),
+            (
+                EventKind::HardwareChanged(HardwareClass::Gpu),
+                entity_draft(
+                    EventKind::HardwareChanged(HardwareClass::Gpu),
+                    device("a"),
+                    &[],
+                ),
+                entity_draft(
+                    EventKind::HardwareChanged(HardwareClass::Gpu),
+                    device("b"),
+                    &[],
+                ),
+            ),
+            (
+                EventKind::ReachabilityIncident,
+                entity_draft(EventKind::ReachabilityIncident, target("a"), &[]),
+                entity_draft(EventKind::ReachabilityIncident, target("b"), &[]),
+            ),
+            (
+                EventKind::AgentServiceChanged,
+                draft(EventKind::AgentServiceChanged).with_fields(component("a")),
+                draft(EventKind::AgentServiceChanged).with_fields(component("b")),
+            ),
+        ];
+
+        for (kind, excluded, other) in cases {
+            let fixture = Fixture::open().await;
+            let mut settings = EventSettings::default();
+            settings
+                .kinds
+                .insert(kind.clone(), KindSetting::new(true, Criticality::Alert));
+            let entity = ExclusionKey::of(&kind, excluded.source_ref.as_ref(), &excluded.fields)
+                .expect("entity");
+            let settings = settings.with_exclusion(&kind, entity.into_exclusion());
+            fixture.hub.set_settings(settings).await.expect("settings");
+            let generation = fixture.hub.subscribe_generation();
+
+            assert_eq!(fixture.hub.record(excluded.clone()).await, None, "{kind}");
+            assert!(fixture.alerts.raised().is_empty(), "{kind}");
+            assert!(!generation.has_changed().expect("open"), "{kind}");
+            assert!(fixture.hub.record(other).await.is_some(), "{kind}");
+
+            let same_entity_other_kind = EventDraft {
+                kind: EventKind::AgentUpdateAvailable,
+                ..excluded.clone()
+            };
+            assert!(
+                fixture.hub.record(same_entity_other_kind).await.is_some(),
+                "{kind}"
+            );
+
+            fixture
+                .hub
+                .set_settings(EventSettings::default())
+                .await
+                .expect("settings");
+            assert!(fixture.hub.record(excluded).await.is_some(), "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn service_lifecycle_changes_are_never_filtered() {
+        use uplink_proto::events::field;
+        let fixture = Fixture::open().await;
+        let settings = EventSettings::default().with_exclusion(
+            &EventKind::AgentServiceChanged,
+            uplink_proto::events::EntityExclusion::new("queue", "queue", None),
+        );
+        fixture.hub.set_settings(settings).await.expect("settings");
+        let lifecycle =
+            draft(EventKind::AgentServiceChanged).with_field(field::SERVICE_STATUS, "started");
+        assert!(fixture.hub.record(lifecycle).await.is_some());
+    }
+
     #[tokio::test]
     async fn exclusions_and_the_system_filter_apply_independently() {
         let fixture = Fixture::open().await;
@@ -830,9 +965,11 @@ mod tests {
         let mut settings = EventSettings::default();
         settings.exclusions.insert(
             EventKind::SystemFileChanged,
-            [uplink_proto::events::AppExclusion::new("app-1", "x", None)]
-                .into_iter()
-                .collect(),
+            [uplink_proto::events::EntityExclusion::new(
+                "app-1", "x", None,
+            )]
+            .into_iter()
+            .collect(),
         );
         let err = fixture
             .hub
@@ -870,6 +1007,40 @@ mod tests {
         );
         let listed = fixture.hub.list(&alice, &everything()).await.expect("list");
         assert!(listed[0].read);
+    }
+
+    #[tokio::test]
+    async fn entity_action_events_are_capped_and_stored_once_per_job() {
+        let fixture = Fixture::open().await;
+        let job = |key: &str| draft(EventKind::EntityAction).with_dedup_key(key);
+        let first = fixture
+            .hub
+            .record(job("entity:job-1"))
+            .await
+            .expect("stored");
+        assert_eq!(first.criticality, Criticality::Event, "the default");
+        assert_eq!(fixture.hub.record(job("entity:job-1")).await, None);
+        let inspect = fixture
+            .hub
+            .record(job("entity:job-2").with_criticality_cap(Criticality::Log))
+            .await
+            .expect("stored");
+        assert_eq!(inspect.criticality, Criticality::Log);
+
+        let mut settings = EventSettings::default();
+        settings.kinds.insert(
+            EventKind::EntityAction,
+            KindSetting::new(false, Criticality::Alert),
+        );
+        fixture.hub.set_settings(settings).await.expect("settings");
+        assert_eq!(
+            fixture
+                .hub
+                .record(job("entity:job-3").with_criticality_cap(Criticality::Log))
+                .await,
+            None,
+            "the kind setting still applies"
+        );
     }
 
     #[tokio::test]

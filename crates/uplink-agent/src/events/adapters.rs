@@ -72,6 +72,7 @@ fn from_install(event: &InstallEvent) -> Option<EventDraft> {
             key: package.key.0.clone(),
         })
         .with_dedup_key(dedup)
+        .with_field(field::PACKAGE_NAME, package.name.clone())
         .with_field(field::PACKAGE_SOURCE, package.source.label())
         .with_field(field::DETECTED_BY, event.detected_by.label())
         .with_field(field::SCOPE, scope_label(&package.scope));
@@ -283,6 +284,7 @@ fn from_network(event: &ActivityEvent) -> Option<EventDraft> {
     .with_system_process(app.system_process);
     draft = draft
         .with_field(field::APP_ID, app.app_identity_id.clone())
+        .with_field(field::APP_NAME, app.display_name.clone())
         .with_field(field::TRANSPORT, transport.label())
         .with_field(field::REMOTE_IP, remote.ip.to_string())
         .with_field(field::REMOTE_PORT, remote.port.to_string())
@@ -451,7 +453,8 @@ fn device_draft(
     })
     .with_dedup_key(format!("device:{}:{}", kind.id(), device.id))
     .with_field(field::DEVICE_CLASS, device.class.id())
-    .with_field(field::DEVICE_ID, device.id.clone());
+    .with_field(field::DEVICE_ID, device.id.clone())
+    .with_field(field::DEVICE_NAME, device.name.clone());
     if let Some(details) = &device.details {
         draft = draft.with_details(details.clone());
     }

@@ -1,7 +1,10 @@
-//! Boundary test (privilege boundary review): the `Act` tier has no
-//! callable surface anywhere in the protocol, and an `Act`-labelled envelope is
-//! refused by the authorisation middleware *before* any pillar lookup or body
-//! decode - for every pillar name and every caller tier.
+//! Boundary test (privilege boundary review): the `Act` tier has exactly one
+//! callable surface, the `actions` pillar. An `Act`-labelled envelope for any
+//! other pillar is refused by the authorisation middleware *before* any
+//! pillar lookup or body decode - for every pillar name and every caller
+//! tier - and an `actions` `Act` request reaches the service only when the
+//! caller is authorised for `Act` (Windows: SYSTEM or an elevated
+//! administrator; Linux: the polkit action of its class).
 //!
 //! `updates` is covered like every other pillar: its Install command is
 //! `Configure`-tier (see `updates_pillar.rs`), not an `Act`
@@ -213,5 +216,209 @@ async fn act_tier_requests_are_refused_for_every_pillar_and_caller() {
                 );
             }
         }
+    }
+}
+
+mod actions_pillar {
+    use std::sync::Mutex;
+
+    use super::*;
+    use uplink_agent::actions::audit::{ActionAudit, AuditRecord};
+    use uplink_agent::actions::{ActionPolicy, ActionsService, NullExecutor};
+    use uplink_agent::authz::{
+        GroupMembership, LinuxAuthorizer, PolkitAuthority, WindowsAuthorizer,
+        POLKIT_ACTION_ACT, POLKIT_ACTION_INSPECT,
+    };
+    use uplink_agent::dispatch::ACT_PILLARS;
+    use uplink_core::entity_policy::{OsFlavor, PathEnv};
+    use uplink_proto::actions::{self, ActCommand, ActRequest, WatchToken};
+    use uplink_proto::transport::UnixPeer;
+
+    struct NoAudit;
+
+    #[async_trait]
+    impl ActionAudit for NoAudit {
+        async fn record(&self, _record: AuditRecord) {}
+    }
+
+    fn dispatcher(authorizer: Arc<dyn Authorizer>) -> Dispatcher {
+        let mut dispatcher = Dispatcher::new(authorizer);
+        dispatcher
+            .register(ActionsService::new(
+                Arc::new(NullExecutor),
+                ActionPolicy::new(PathEnv::windows(r"C:\Windows"), OsFlavor::Windows),
+                Arc::new(NoAudit),
+            ))
+            .unwrap();
+        dispatcher
+    }
+
+    fn windows(elevated: bool) -> RequestContext {
+        RequestContext {
+            peer: PeerCredentials::Windows(WindowsPeer {
+                pid: 1,
+                user_sid: "S-1-5-21-1-2-3-1001".into(),
+                is_local_system: false,
+                is_elevated_admin: elevated,
+                is_interactive: true,
+            }),
+            protocol_version: 1,
+        }
+    }
+
+    fn delete() -> ActCommand {
+        ActCommand::DeletePaths(actions::DeletePaths {
+            paths: vec![r"D:\scratch\a.txt".into()],
+            acknowledge_warning: false,
+        })
+    }
+
+    fn measure() -> ActCommand {
+        ActCommand::MeasureTree(actions::MeasureTree {
+            path: "/home".into(),
+            depth: 1,
+            top_files: 0,
+        })
+    }
+
+    fn act(command: ActCommand, watch: Option<WatchToken>) -> Request {
+        Request::from_command(&actions::Command::Act(ActRequest {
+            command,
+            watch,
+            origin: actions::ActOrigin::Direct,
+        }))
+        .unwrap()
+    }
+
+    fn outcome(response: Response) -> Result<(), ErrorCode> {
+        match response {
+            Response::Ok { .. } => Ok(()),
+            Response::Error(err) => Err(err.code),
+            other => panic!("unexpected response {other:?}"),
+        }
+    }
+
+    #[test]
+    fn actions_is_the_only_act_pillar() {
+        assert_eq!(ACT_PILLARS, &[actions::PILLAR]);
+        assert!(!PILLAR_NAMES.contains(&actions::PILLAR));
+        assert_eq!(
+            actions::Command::Act(ActRequest::direct(delete())).tier(),
+            PermissionTier::Act
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unelevated_windows_caller_is_denied_with_or_without_a_watch_token() {
+        let d = dispatcher(Arc::new(WindowsAuthorizer));
+        for watch in [None, Some(WatchToken::generate())] {
+            assert_eq!(
+                outcome(d.handle_request(&act(delete(), watch), &windows(false)).await),
+                Err(ErrorCode::PermissionDenied)
+            );
+        }
+        assert_eq!(
+            outcome(d.handle_request(&act(delete(), None), &windows(true)).await),
+            Ok(()),
+            "an elevated administrator reaches the service"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_unelevated_app_can_follow_and_cancel_a_watched_job() {
+        let d = dispatcher(Arc::new(WindowsAuthorizer));
+        let token = WatchToken::generate();
+        for command in [
+            actions::Command::Read(actions::ReadCommand::WatchedJob {
+                token: token.clone(),
+            }),
+            actions::Command::Configure(actions::ConfigureCommand::CancelWatchedJob {
+                token: token.clone(),
+            }),
+            actions::Command::Read(actions::ReadCommand::Capabilities),
+        ] {
+            let request = Request::from_command(&command).unwrap();
+            assert_eq!(
+                outcome(d.handle_request(&request, &windows(false)).await),
+                Ok(()),
+                "{command:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_label_on_an_act_body_is_a_tier_mismatch() {
+        let d = dispatcher(Arc::new(FixedTier(PermissionTier::Act)));
+        let mut smuggled = act(delete(), None);
+        smuggled.tier = PermissionTier::Read;
+        assert_eq!(
+            outcome(d.handle_request(&smuggled, &ctx()).await),
+            Err(ErrorCode::TierMismatch)
+        );
+        let subscribe = Subscribe {
+            tier: PermissionTier::Act,
+            pillar: actions::PILLAR.into(),
+            topic: Vec::new(),
+        };
+        assert_eq!(
+            d.open_subscription(&subscribe, &ctx())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Unimplemented,
+            "Act subscriptions never open, even for the actions pillar"
+        );
+    }
+
+    struct Member;
+
+    impl GroupMembership for Member {
+        fn is_member(&self, _uid: u32, _primary_gid: u32, _group_gid: u32) -> bool {
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct Polkit(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl PolkitAuthority for Polkit {
+        async fn check_authorization(
+            &self,
+            action_id: &str,
+            _subject: &UnixPeer,
+        ) -> Result<bool, String> {
+            self.0.lock().unwrap().push(action_id.to_string());
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn linux_asks_polkit_for_the_action_of_the_class() {
+        let polkit = Arc::new(Polkit::default());
+        let d = dispatcher(Arc::new(LinuxAuthorizer::new(
+            990,
+            Some(990),
+            Arc::new(Member),
+            Arc::clone(&polkit) as Arc<dyn PolkitAuthority>,
+        )));
+        let ctx = RequestContext {
+            peer: PeerCredentials::Unix(UnixPeer {
+                pid: Some(10),
+                uid: 1000,
+                gid: 1000,
+                process_start_time: Some(20),
+            }),
+            protocol_version: 1,
+        };
+        d.handle_request(&act(measure(), None), &ctx).await;
+        d.handle_request(&act(delete(), None), &ctx).await;
+        assert_eq!(
+            *polkit.0.lock().unwrap(),
+            vec![
+                POLKIT_ACTION_INSPECT.to_string(),
+                POLKIT_ACTION_ACT.to_string()
+            ]
+        );
     }
 }

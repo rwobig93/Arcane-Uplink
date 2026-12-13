@@ -31,6 +31,9 @@ fn main() -> ExitCode {
         CliCommand::Install { start } => run::install(start).map(|()| 0),
         CliCommand::Uninstall => run::uninstall().map(|()| 0),
         CliCommand::UpdateHelper => update_helper().map(|()| 0),
+        CliCommand::ElevatedAction(args) => Ok(uplink_agent::elevated::run_action(&args)),
+        CliCommand::ElevatedScan(args) => Ok(uplink_agent::elevated::run_scan(&args)),
+        CliCommand::ActHelper => Ok(uplink_agent::act_helper::run_main()),
         CliCommand::Help => {
             println!("{USAGE}");
             Ok(0)
@@ -75,6 +78,9 @@ fn fatal_log_dir(command: &CliCommand) -> Option<PathBuf> {
         CliCommand::Install { .. }
         | CliCommand::Uninstall
         | CliCommand::UpdateHelper
+        | CliCommand::ElevatedAction(_)
+        | CliCommand::ElevatedScan(_)
+        | CliCommand::ActHelper
         | CliCommand::Help => None,
     }
 }

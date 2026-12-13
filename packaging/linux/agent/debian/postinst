@@ -25,6 +25,8 @@ case "$1" in
             # it was running, and does nothing if it was stopped.
             arcane_uplink_try_restart_service
         fi
+        # Install and upgrade alike (see common.sh).
+        arcane_uplink_enable_act_socket
         arcane_uplink_print_group_hint
         ;;
     abort-upgrade | abort-remove | abort-deconfigure)

@@ -113,6 +113,36 @@ arcane_uplink_stop_service() {
     fi
 }
 
+ACT_SOCKET="arcane-uplink-act.socket"
+
+# Enables and starts the root action helper's socket. Runs on every
+# `postinst configure`, install and upgrade alike: the socket is part of the
+# agent rather than a service the administrator schedules, and an upgrade
+# from a release without it must turn it on. An administrator opts out with
+# `systemctl mask`, which this leaves alone (enable and start both fail on a
+# masked unit, so it is skipped quietly). `start` is a no-op on an active
+# socket, so an upgrade never drops a connection in flight.
+arcane_uplink_enable_act_socket() {
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        case "$(systemctl is-enabled "$ACT_SOCKET" 2>/dev/null || true)" in
+            masked*) return 0 ;;
+        esac
+        systemctl enable "$ACT_SOCKET" >/dev/null 2>&1 || true
+        systemctl start "$ACT_SOCKET" || echo "Arcane Uplink: the action helper socket did not start; see 'systemctl status $ACT_SOCKET'" >&2
+    fi
+}
+
+# Stops and disables the action helper socket and ends helper instances still
+# running. Permanent removal only (prerm remove), like
+# arcane_uplink_stop_service.
+arcane_uplink_stop_act_socket() {
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemctl stop "$ACT_SOCKET" >/dev/null 2>&1 || true
+        systemctl stop 'arcane-uplink-act@*.service' >/dev/null 2>&1 || true
+        systemctl disable "$ACT_SOCKET" >/dev/null 2>&1 || true
+    fi
+}
+
 # Adds the human who ran the installer to the `arcane-uplink` group so the UI
 # can reach the agent socket (0660, group arcane-uplink). The user comes from
 # SUDO_USER, or from PKEXEC_UID mapped to a name. Root is never added, and
