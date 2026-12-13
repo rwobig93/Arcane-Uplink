@@ -26,6 +26,7 @@ Budgets under test:
 | `Measure-FramePacing.ps1` | Main window redraw pacing (p50/p95/p99/max, missed frames) on an effects theme, without and with an agent | No - it launches the UI itself |
 | `Measure-InputLatency.ps1` | Sidebar click to page-visible latency (p50/p95/max), optionally across a first-run warm-up window | No - it launches the UI itself |
 | `Measure-UiPerf.ps1` | UI process CPU and working set, main window visible and hidden to the tray | No - it launches the UI itself |
+| `Measure-DiskScan.ps1` / `measure-disk-scan.sh` | Disk scanner throughput, retained and peak memory, cancel latency; `-Source Mft` also MFT read time, reader memory and parity with the walker | `-Source Mft` needs an elevated console |
 | `../bench-resources.ps1` / `.sh` | Resources sampler CPU only | No |
 
 `PerfCommon.psm1` holds `Logger`/`ScriptControl`/`MachineState`/`UiProcessSampler` and the UI run helpers (`UiRunConfig`, `UiLauncher`, `UiWindows`, `UiBudget`, `FramePacingSummary`),
@@ -223,6 +224,37 @@ close-to-tray path), `-Seconds` (default 60) each, and compares them with the
 budget rows: visible <=15% and <=400MB, hidden <=1%. `widgets.json` is emptied
 for the run, so the hidden figure is the N=0 baseline of
 `Measure-WidgetPerf.ps1`.
+
+## Measure the disk scanner
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-DiskScan.ps1
+powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-DiskScan.ps1 -Source Mft -Volume C
+```
+
+```bash
+scripts/perf/measure-disk-scan.sh            # warm
+sudo scripts/perf/measure-disk-scan.sh --cold
+```
+
+Both build `crates/uplink-osops/examples/diskscan_bench.rs` in release, generate
+a synthetic tree (`--entries`, default 1,000,000) under
+`target/perf/diskscan-tree/` once and reuse it, run three warm scans plus a cancel
+run, and fail naming each metric that misses its budget: at least 100,000
+entries/s, at most 80 MB retained and 150 MB peak per million entries, cancel
+within 250 ms. They refuse to run while `cargo` or `rustc` is running. Windows
+walker runs are warm only (a cold cache needs a reboot); the Linux script drops
+the page cache before each run when run as root with `--cold`.
+
+`-Source Mft` refuses to start unless the console is elevated, runs the MFT source
+three times on the volume (at most 3 s per million entries warm, reader peak at
+most 64 MB) and walks the same volume once for the parity count (expected 0
+unexplained folder differences). The example can also be run directly:
+`diskscan_bench --root <path> [--threads N] [--cancel-after-ms N] [--json <out>]`.
+
+Frame pacing during a scan uses the existing tool: start
+`Measure-FramePacing.ps1 -Page storage`, then start a scan from the Storage tab
+by hand within the warmup window, and compare with a run without a scan.
 
 ## Output
 
