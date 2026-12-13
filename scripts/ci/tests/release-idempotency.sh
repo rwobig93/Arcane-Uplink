@@ -92,7 +92,7 @@ check "create: missing release is created" 0 "$rc"
 # step can be stubbed.
 repo="$work/repo"
 mkdir -p "$repo/scripts/ci" "$work/dist" "$work/remote" "$work/out"
-cp "$here/scripts/ci/release-publish.sh" "$here/scripts/ci/lib.sh" "$repo/scripts/ci/"
+cp "$here/scripts/ci/release-publish.sh" "$here/scripts/ci/lib.sh" "$here/scripts/ci/check-release-binaries.sh" "$here/scripts/ci/release-markers.txt" "$repo/scripts/ci/"
 printf '#!/bin/sh\nprintf notes >"$1"\n' >"$repo/scripts/ci/release-notes.sh"
 # The sources helper clones from GitHub; the stub writes fixed archives.
 cat >"$repo/scripts/ci/release-pawnio-sources.sh" <<'EOF'

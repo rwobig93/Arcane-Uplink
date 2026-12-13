@@ -1,0 +1,8 @@
+# Strings that must never appear in a shipped binary or archive
+# (scripts/ci/check-release-binaries.sh, Build-Windows.ps1). One literal per
+# line; blank lines and # comments are ignored. These env vars exist only for
+# tests and live-system harnesses.
+UPLINK_LIVE_INSTALL_TEST
+UPLINK_NET_LINUX_LIVE
+UPLINK_NET_LOAD_SECS
+UPLINK_TRAY_BADGE_DIR

@@ -57,10 +57,25 @@ cargo xtask dev
 
 ## Data and log locations
 
-- The agent's data lives under `%ProgramData%\ArcaneUplink` (Windows) or `/var/lib/arcane-uplink` (Linux) when it runs as a privileged service, and under a per-user data directory in console mode. Override either with `--data-dir` or the `ARCANE_UPLINK_DATA_DIR` environment variable.
+- The agent's data lives under `%ProgramData%\ArcaneUplink` (Windows) or `/var/lib/arcane-uplink` (Linux) when it runs as a privileged service, and under a per-user data directory in console mode. Override either with `--data-dir`; a console agent without `--privileged` also accepts the `ARCANE_UPLINK_DATA_DIR` environment variable.
 - Country and ASN need the DB-IP Lite databases in `<data root>/geoip/` (`dbip-city-lite.mmdb`, `dbip-asn-lite.mmdb`). The agent never downloads them and logs a `geoip databases not installed` warning at startup when they are missing. Install them with `scripts/update-geoip-db.ps1` (Windows) or `scripts/update-geoip-db.sh`, passing `--data-dir <dir>` for a non-default data root.
 - The app's own files live in the per-user config directory `dev.arcaneuplink.app` (`ui.json`, `tray.json`, `widgets.json`, `themes/`).
 - The app's lifecycle log is `uplink-ui.log` in the per-user logs directory (`%LOCALAPPDATA%\ArcaneUplink\logs` on Windows, `$XDG_STATE_HOME/arcane-uplink/logs` on Linux).
+
+## Diagnostic environment variables
+
+| Variable | Read by | Purpose |
+| --- | --- | --- |
+| `ARCANE_UPLINK_ENDPOINT` | UI | Connect to an agent on another pipe or socket; release builds still refuse a user-owned pipe server |
+| `ARCANE_UPLINK_DATA_DIR` | non-privileged agent | Data directory override; a privileged agent ignores it and only honours `--data-dir` |
+| `UPLINK_FRAME_PROBE=<path>` | UI | Writes frame timings for `scripts/perf` (shipped on purpose) |
+| `UPLINK_PRESENT_MODE` | UI | `mailbox`, `fifo_relaxed` or `auto` swap-chain present mode |
+| `UPLINK_EFFECTS_SCENE`, `UPLINK_EFFECTS_TIER` | UI | Force a visual effects scene or quality tier |
+| `UPLINK_AUMID` | UI (Windows) | Notification app id for dev shortcuts |
+| `UPLINK_EBPF_FORCE_KPROBE` | agent (Linux) | Skip the fentry eBPF programs and use kprobes |
+| `UPLINK_EBPF_OBJECT` | build and debug agent (Linux) | eBPF object path; release builds embed it at compile time |
+
+Test-only variables (`UPLINK_LIVE_INSTALL_TEST`, `UPLINK_NET_LINUX_LIVE`, `UPLINK_NET_LOAD_SECS`, `UPLINK_TRAY_BADGE_DIR`) live in test code and must not appear in release binaries; the [release guard](building.md#release-guards-and-reproducibility) enforces this.
 
 ## Next steps
 

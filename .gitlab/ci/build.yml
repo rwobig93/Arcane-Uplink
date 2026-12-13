@@ -45,6 +45,7 @@
 
 build:windows:
   extends: [.windows, .build, .build:rules]
+  # Healthy runs take 20-24 min (about 13 of them silent fat LTO); 45m is about 2x.
   timeout: 45m
   needs:
     - job: release:version
@@ -54,6 +55,7 @@ build:windows:
 
 build:linux:
   extends: [.linux, .build, .build:rules]
+  # Healthy runs take 18-24 min; 60m leaves room for a cold image or cache.
   timeout: 60m
   needs:
     - job: release:version
@@ -62,7 +64,8 @@ build:linux:
     # linuxdeploy (AppImage) is itself an AppImage; no FUSE in the container.
     APPIMAGE_EXTRACT_AND_RUN: "1"
   # Stripped release binaries ship; their split debug files (debug-symbols/)
-  # exceed the artifact size limit, so they stay on the build host only.
+  # exceed the artifact size limit (100 MB per job, dist is about 74 MB; ceilings in
+  # scripts/ci/artifact-size-ceilings.txt), so they stay on the build host only.
   artifacts:
     paths:
       - dist/

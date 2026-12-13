@@ -10,6 +10,8 @@
 # already exists (a retry), uploads are skipped if the registry packages match
 # dist byte for byte, and the job fails otherwise.
 #
+# The release guard (check-release-binaries.sh) scans dist before any upload.
+#
 # Usage: scripts/ci/release-publish.sh <dist-dir> <out-dir>
 set -euo pipefail
 
@@ -40,6 +42,8 @@ for file in "${files[@]}"; do
 	[[ "$file" =~ ^[A-Za-z0-9._-]+$ ]] || ci_die "asset name '$file' has characters unsafe for package/link URLs"
 	ci_require_file "$dist/$file"
 done
+
+bash scripts/ci/check-release-binaries.sh "$dist" || ci_die "release guard failed - not publishing"
 
 set +e
 git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null

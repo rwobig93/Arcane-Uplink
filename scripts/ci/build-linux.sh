@@ -28,6 +28,11 @@ if [[ -n "${RELEASE_VERSION:-}" ]]; then
 	cargo xtask version write "$version" || ci_die "cargo xtask version write $version failed"
 fi
 
+# Same inputs give the same binaries: build paths are remapped and embedded
+# timestamps follow the commit (see docs/development/building.md).
+SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+export SOURCE_DATE_EPOCH
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$repo_root=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 bundle="target/release/bundle"
 rm -rf "$bundle" "$dist" "$repo_root/debug-symbols"
 mkdir -p "$dist"
@@ -35,6 +40,8 @@ mkdir -p "$dist"
 # Builds uplink-ui + uplink-agent (https-checks) and packages them per the
 # crates/uplink-app/Cargo.toml packager/generate-rpm metadata.
 bash packaging/linux/build-packages.sh "$bundle" || ci_die "packaging/linux/build-packages.sh failed"
+
+bash scripts/ci/check-release-binaries.sh target/release/uplink-ui target/release/uplink-agent || ci_die "release guard failed"
 
 ci_collect_one "$dist/arcane-uplink_${version}_linux_amd64.deb" "$bundle/deb/*.deb" "$version"
 ci_collect_one "$dist/arcane-uplink_${version}_linux_x86_64.rpm" "$bundle/rpm/*.rpm" "$version"
@@ -58,3 +65,4 @@ for file in "${installers[@]}" "arcane-uplink-agent-${version}-linux-x86_64.tar.
 done
 ci_log "dist contents:"
 ls -l "$dist" >&2
+bash scripts/ci/check-artifact-sizes.sh "$dist" || ci_die "artifact size check failed"

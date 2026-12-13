@@ -173,7 +173,12 @@ class WindowsBuild {
 			}
 		}
 		New-Item -ItemType Directory -Path $this.Dist -Force | Out-Null
+		# Same inputs give the same binaries: build paths are remapped and embedded
+		# timestamps follow the commit (see docs/development/building.md).
+		$env:SOURCE_DATE_EPOCH = Get-CiNativeOutput git log -1 --format=%ct
+		$env:RUSTFLAGS = "$env:RUSTFLAGS --remap-path-prefix=$($this.RepoRoot)=/src".Trim()
 		Invoke-CiNative cargo build --release --locked -p uplink-app -p uplink-agent --features uplink-agent/https-checks
+		$this.AssertNoDevMarkers()
 		$this.PawnIo.Stage()
 		$this.Nsis.Ensure()
 		$this.EnsurePackager()
@@ -206,6 +211,53 @@ class WindowsBuild {
 		Write-CiLog "collected $($found[0].Name) -> $target"
 	}
 
+	# Scans the unpackaged release binaries (the NSIS payload is compressed) for
+	# the strings in release-markers.txt.
+	[void] AssertNoDevMarkers() {
+		$markers = @(Get-Content (Join-Path $this.RepoRoot "scripts\ci\release-markers.txt") | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("#") })
+		$offenders = @()
+		foreach ($name in "uplink-ui.exe", "uplink-agent.exe") {
+			$path = Join-Path $this.RepoRoot "target\release\$name"
+			$text = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($path))
+			foreach ($marker in $markers) {
+				if ($text.Contains($marker)) {
+					$offenders += "$name contains $marker"
+				}
+			}
+		}
+		if ($offenders.Count -gt 0) {
+			throw "release guard failed: $($offenders -join '; ')"
+		}
+	}
+
+	# Applies artifact-size-ceilings.txt (first matching glob wins, @total caps
+	# the directory) to the dist directory.
+	[void] AssertSizes() {
+		$rules = @(Get-Content (Join-Path $this.RepoRoot "scripts\ci\artifact-size-ceilings.txt") | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("#") } | ForEach-Object {
+			$parts = $_ -split "\s+"
+			[pscustomobject]@{ Glob = $parts[0]; Limit = [int64]$parts[1] }
+		})
+		$problems = @()
+		$total = 0
+		foreach ($file in Get-ChildItem -Path $this.Dist -File) {
+			$total += $file.Length
+			$rule = $rules | Where-Object { $_.Glob -ne "@total" -and $file.Name -like $_.Glob } | Select-Object -First 1
+			if (-not $rule) {
+				$problems += "$($file.Name) has no size ceiling"
+			}
+			elseif ($file.Length -gt $rule.Limit) {
+				$problems += "$($file.Name) is $($file.Length) bytes, over its ceiling of $($rule.Limit)"
+			}
+		}
+		$cap = $rules | Where-Object { $_.Glob -eq "@total" } | Select-Object -First 1
+		if ($cap -and $total -gt $cap.Limit) {
+			$problems += "dist totals $total bytes, over the ceiling of $($cap.Limit)"
+		}
+		if ($problems.Count -gt 0) {
+			throw "artifact size check failed: $($problems -join '; ')"
+		}
+	}
+
 	[void] Verify() {
 		foreach ($file in @($this.InstallerName(), "$($this.InstallerName()).sha256")) {
 			$path = Join-Path $this.Dist $file
@@ -214,6 +266,7 @@ class WindowsBuild {
 			}
 		}
 		Get-ChildItem -Path $this.Dist -File | ForEach-Object { Write-CiLog "dist: $($_.Name) ($($_.Length) bytes)" -Level Debug }
+		$this.AssertSizes()
 		Write-CiLog "Windows artifacts ready in $($this.Dist)" -Level Success
 	}
 }

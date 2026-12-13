@@ -23,6 +23,18 @@ Packages the release installers:
 
 Release builds always enable the agent's `https-checks` feature (HTTP and TLS service checks). See [Building with/without `https-checks`](../../CONTRIBUTING.md#building-withwithout-https-checks) for what it needs.
 
+## Release guards and reproducibility
+
+The CI build scripts (`scripts/ci/build-linux.sh`, `scripts/ci/Build-Windows.ps1`) run three checks:
+
+- Release guard: the built `uplink-ui` and `uplink-agent` must not contain any string from `scripts/ci/release-markers.txt` (test-only environment variables). `scripts/ci/check-release-binaries.sh <path>...` runs the same check by hand, and `release:publish` scans `dist/` again before uploading.
+- Size ceilings: every file in `dist/` must stay under its ceiling in `scripts/ci/artifact-size-ceilings.txt`, and `dist/` under `@total`. The GitLab per-job artifact limit on the CI instance is 100 MB, and the Linux set is about 74 MB. `scripts/ci/check-artifact-sizes.sh <dist-dir>` runs it by hand.
+- Locked dependencies: every release build uses `--locked`.
+
+Builds set `SOURCE_DATE_EPOCH` to the commit time and remap the checkout path (`--remap-path-prefix`), so two builds of one commit on the same toolchain image should produce identical Linux binaries. To compare, build twice with `cargo xtask docker-cargo-ui build --release --locked` (same `RUSTFLAGS` and `SOURCE_DATE_EPOCH` both times) and compare `sha256sum` of `uplink-ui` and `uplink-agent`.
+
+Not reproducible across runs: the NSIS installer and the AppImage embed build timestamps, and binaries are not comparable across operating systems or toolchain versions.
+
 ## Linux system packages
 
 The iced desktop app needs development packages for windowing, GPU and D-Bus:
