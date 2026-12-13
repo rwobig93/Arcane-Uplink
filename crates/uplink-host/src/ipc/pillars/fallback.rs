@@ -388,10 +388,7 @@ mod tests {
             json!({ "Read": "Capabilities" }),
             json!({ "Act": { "command": "ListDeletedOpenFiles" } }),
         ] {
-            match route
-                .request(uplink_proto::actions::PILLAR, command)
-                .await
-            {
+            match route.request(uplink_proto::actions::PILLAR, command).await {
                 Ok(RouteOutcome::Degraded { reason }) => assert_eq!(reason, AGENT_ONLY),
                 _ => panic!("entity actions must be degraded in the fallback"),
             }

@@ -161,7 +161,12 @@ impl History {
     /// picker can show its name.
     pub fn select_app(&mut self, id: String, name: String) {
         let choice = AppChoice { id, name };
-        if !self.picker.options().iter().any(|option| option.id == choice.id) {
+        if !self
+            .picker
+            .options()
+            .iter()
+            .any(|option| option.id == choice.id)
+        {
             let mut options = self.picker.options().to_vec();
             options.push(choice.clone());
             self.picker.set_options(options);

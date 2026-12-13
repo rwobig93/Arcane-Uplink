@@ -325,8 +325,8 @@ mod tests {
 
     #[test]
     fn a_one_ttl_shift_and_a_silent_versus_answered_hop_are_not_route_changes() {
-        let shifted = PathChange::from_event(&changed("t1", 1, &[1, 2, 3], &[1, 3, 2]).event)
-            .unwrap();
+        let shifted =
+            PathChange::from_event(&changed("t1", 1, &[1, 2, 3], &[1, 3, 2]).event).unwrap();
         assert!(shifted.pairs().iter().all(|p| !p.differs));
         assert_eq!(shifted.summary().first_differing_ttl, None);
         let silent = PathChange {

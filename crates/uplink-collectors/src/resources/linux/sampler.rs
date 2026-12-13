@@ -33,11 +33,9 @@ use super::process_table::{LiveProcessContext, ProcessUsageSource};
 use super::psi::PsiReader;
 use super::smart::query_smart_health;
 use crate::error::SourceError;
-use crate::resources::common::virt::VirtualMachine;
 use crate::network::linux::procfs::ProcFs;
-use crate::resources::common::{
-    CounterRates, LinkRefresher, ProcessUsageTick, ResourceSampler,
-};
+use crate::resources::common::virt::VirtualMachine;
+use crate::resources::common::{CounterRates, LinkRefresher, ProcessUsageTick, ResourceSampler};
 use crate::service::{BuildError, PillarBuildContext};
 
 type CounterKey = (String, &'static str);

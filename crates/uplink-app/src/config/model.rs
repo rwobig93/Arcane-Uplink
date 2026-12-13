@@ -347,7 +347,8 @@ mod lookup_tests {
 
     #[test]
     fn an_invalid_custom_template_survives_load() {
-        let json = r#"{"lookup_providers":{"ip":{"kind":"custom","template":"http://nope/{query}"}}}"#;
+        let json =
+            r#"{"lookup_providers":{"ip":{"kind":"custom","template":"http://nope/{query}"}}}"#;
         let config: UiConfig = serde_json::from_str(json).unwrap();
         assert_eq!(
             config.lookup_providers.ip,
@@ -355,10 +356,6 @@ mod lookup_tests {
                 template: "http://nope/{query}".into()
             }
         );
-        assert!(config
-            .lookup_providers
-            .ip
-            .template(LookupKind::Ip)
-            .is_err());
+        assert!(config.lookup_providers.ip.template(LookupKind::Ip).is_err());
     }
 }

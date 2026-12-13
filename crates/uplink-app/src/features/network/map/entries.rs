@@ -590,7 +590,14 @@ mod tests {
         assert_eq!(row.host_target.as_ref().unwrap().port, Some(443));
 
         let many: Vec<FlowStat> = (0..MAP_ENDPOINT_CAP + 5)
-            .map(|n| app_flow(located(&format!("20.0.{}.{}", n / 250, n % 250 + 1), 443), "a", 1, 1))
+            .map(|n| {
+                app_flow(
+                    located(&format!("20.0.{}.{}", n / 250, n % 250 + 1), 443),
+                    "a",
+                    1,
+                    1,
+                )
+            })
             .collect();
         let set = EntrySet::build(&many, &MapModel::build(&many, None), &inputs());
         for row in set.rows.iter().filter(|r| r.clustered) {

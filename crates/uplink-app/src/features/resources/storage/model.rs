@@ -166,7 +166,9 @@ impl VolumeView {
     }
 
     pub fn used(&self) -> u64 {
-        self.volume.total_bytes.saturating_sub(self.volume.free_bytes)
+        self.volume
+            .total_bytes
+            .saturating_sub(self.volume.free_bytes)
     }
 
     pub fn used_fraction(&self) -> f32 {
@@ -411,7 +413,12 @@ pub struct StorageModel {
 }
 
 impl StorageModel {
-    pub fn new(env: ScanEnv, size_mode: SizeMode, fast_scan: bool, selected: Option<String>) -> Self {
+    pub fn new(
+        env: ScanEnv,
+        size_mode: SizeMode,
+        fast_scan: bool,
+        selected: Option<String>,
+    ) -> Self {
         Self {
             volumes: Vec::new(),
             hidden_volumes: 0,
@@ -460,7 +467,11 @@ impl StorageModel {
     }
 
     /// Replaces the tree after an in-place change and drops the roll-ups that no longer match it.
-    pub fn tree_edited(&mut self, id: &str, edit: impl FnOnce(&mut ScanTree)) -> Option<Arc<ScanTree>> {
+    pub fn tree_edited(
+        &mut self,
+        id: &str,
+        edit: impl FnOnce(&mut ScanTree),
+    ) -> Option<Arc<ScanTree>> {
         let ready = self.ready_mut(id)?;
         edit(Arc::make_mut(&mut ready.tree));
         ready.attribution = None;
@@ -684,11 +695,7 @@ impl StorageModel {
     ) {
         if let Some(view) = self.get_mut(id) {
             if matches!(view.slot, ScanSlot::Loading) {
-                view.slot = ScanSlot::Ready(Box::new(ReadyScan::new(
-                    tree,
-                    report,
-                    scanned_at_ms,
-                )));
+                view.slot = ScanSlot::Ready(Box::new(ReadyScan::new(tree, report, scanned_at_ms)));
             }
         }
     }
@@ -703,7 +710,12 @@ impl StorageModel {
     }
 
     /// Attaches the join when it still belongs to the volume's tree.
-    pub fn attributed(&mut self, id: &str, tree: &Arc<ScanTree>, attribution: Arc<Attribution>) -> bool {
+    pub fn attributed(
+        &mut self,
+        id: &str,
+        tree: &Arc<ScanTree>,
+        attribution: Arc<Attribution>,
+    ) -> bool {
         if let Some(view) = self.get_mut(id) {
             if let ScanSlot::Ready(ready) = &mut view.slot {
                 if Arc::ptr_eq(&ready.tree, tree) {

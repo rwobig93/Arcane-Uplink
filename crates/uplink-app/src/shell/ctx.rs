@@ -19,8 +19,8 @@ use uplink_proto::client::ConnectionStatus;
 
 use super::chrome::ChromeState;
 use super::degraded::DegradedMode;
-use super::events_feed::EventsFeed;
 use super::destination::Destination;
+use super::events_feed::EventsFeed;
 use super::scope::RouteScope;
 use super::startup::StartupState;
 use super::theming::ThemeSource;

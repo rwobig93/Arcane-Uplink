@@ -1938,7 +1938,10 @@ mod tests {
 
     #[test]
     fn act_classes_map_to_separate_polkit_actions() {
-        assert_eq!(polkit_action_for_act(ActClass::Inspect), POLKIT_ACTION_INSPECT);
+        assert_eq!(
+            polkit_action_for_act(ActClass::Inspect),
+            POLKIT_ACTION_INSPECT
+        );
         assert_eq!(polkit_action_for_act(ActClass::Change), POLKIT_ACTION_ACT);
         assert_ne!(POLKIT_ACTION_INSPECT, POLKIT_ACTION_ACT);
     }

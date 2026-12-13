@@ -22,8 +22,8 @@ pub mod executor;
 pub mod jobs;
 pub mod linux;
 pub mod osops_errors;
-mod profile;
 pub mod policy;
+mod profile;
 pub mod service;
 #[cfg(test)]
 mod tests;

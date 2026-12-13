@@ -6,8 +6,8 @@ use iced::{Alignment, Element, Length};
 use super::client::EVENT_LIMIT;
 use super::detail;
 use super::lib::calendar::{display_offset, format_short};
-use super::lib::scope::ScopeRange;
 use super::lib::reliability_labels::reliability_kind_label;
+use super::lib::scope::ScopeRange;
 use super::lib::source_labels::source_label;
 use super::timeline::{EventLine, ListItem, ReliabilityLine, LIST_LIMIT};
 use super::{Availability, ExportTarget, Load, Message, State, INVENTORY_TAB, RELIABILITY_TAB};
@@ -20,7 +20,6 @@ use crate::kit::export::ExportButtons;
 use crate::kit::form::{chip, small_button};
 use crate::kit::list::ListRow;
 use crate::kit::modal::{Modal, ModalSize};
-use crate::kit::uninstall_dialog::{UninstallDialog, UninstallMessage};
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::scroll::ScrollPage;
@@ -28,6 +27,7 @@ use crate::kit::search_field::SearchField;
 use crate::kit::skeleton::Skeleton;
 use crate::kit::table::table;
 use crate::kit::tabs::Tabs;
+use crate::kit::uninstall_dialog::{UninstallDialog, UninstallMessage};
 use crate::motion::MotionClock;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
@@ -540,7 +540,9 @@ fn event_row<'a>(line: &'a EventLine, p: Palette) -> Element<'a, Message> {
     let row = ListRow::new(cells)
         .on_press(Message::OpenEvent(index))
         .view(p);
-    ContextRow::wrap(row, false, move |trigger| Message::EventMenu(index, trigger))
+    ContextRow::wrap(row, false, move |trigger| {
+        Message::EventMenu(index, trigger)
+    })
 }
 
 fn reliability_row<'a>(line: &'a ReliabilityLine, p: Palette) -> Element<'a, Message> {

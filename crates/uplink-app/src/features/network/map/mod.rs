@@ -165,9 +165,7 @@ impl State {
                 self.history.refresh_bounds(now_unix_ms());
                 Task::none()
             }
-            Message::MarkerMenu { id, .. } => {
-                self.update(Message::SelectMarker(id), client, ctx)
-            }
+            Message::MarkerMenu { id, .. } => self.update(Message::SelectMarker(id), client, ctx),
             viewport => {
                 self.apply(viewport);
                 Task::none()

@@ -36,7 +36,10 @@ fn path_failure(error: PathError) -> ActionFailure {
     if let PathError::Os { code } = &error {
         tracing::warn!(code, "opening a path failed");
     }
-    ActionFailure::new(crate::actions::osops_errors::action_code(error.code()), error.message())
+    ActionFailure::new(
+        crate::actions::osops_errors::action_code(error.code()),
+        error.message(),
+    )
 }
 
 fn parse(path: &str) -> Result<LocalPath, ActionFailure> {

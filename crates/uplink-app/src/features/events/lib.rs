@@ -124,12 +124,8 @@ pub enum GoToTarget {
 }
 
 /// Titles that put the entity name after a fixed prefix.
-const INSTALL_TITLE_PREFIXES: [&str; 4] = [
-    "Installed: ",
-    "Updated: ",
-    "Removed: ",
-    "Install failed: ",
-];
+const INSTALL_TITLE_PREFIXES: [&str; 4] =
+    ["Installed: ", "Updated: ", "Removed: ", "Install failed: "];
 const NETWORK_TITLE_PREFIXES: [&str; 2] = ["New network app: ", "New network service: "];
 
 /// Where each hardware class leads; `None` has no screen. A tab the build does not offer (for
@@ -804,7 +800,11 @@ mod tests {
         assert_eq!(target(&named), Some(expected));
         assert_eq!(target(&named).unwrap().label(), "Go to Software timeline");
         // Events stored before the name field only have the title.
-        let old = go_record(EventKind::InstallFailed, package.clone(), "Install failed: Bar 2");
+        let old = go_record(
+            EventKind::InstallFailed,
+            package.clone(),
+            "Install failed: Bar 2",
+        );
         assert!(matches!(
             target(&old),
             Some(GoToTarget::Software { name, .. }) if name == "Bar 2"
@@ -883,9 +883,15 @@ mod tests {
             _ => None,
         };
         let updates = page(EventKind::AgentUpdateAvailable).unwrap();
-        assert_eq!((updates.route, updates.tab), (Route::Settings, Some("updates")));
+        assert_eq!(
+            (updates.route, updates.tab),
+            (Route::Settings, Some("updates"))
+        );
         let service = page(EventKind::AgentServiceChanged).unwrap();
-        assert_eq!((service.route, service.tab), (Route::Settings, Some("service")));
+        assert_eq!(
+            (service.route, service.tab),
+            (Route::Settings, Some("service"))
+        );
         assert_eq!(
             page(EventKind::AgentVersionChanged),
             Some(Destination::route(Route::About))

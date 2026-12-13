@@ -339,16 +339,10 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
         (editable && !row_data.is_default()).then(|| Message::ResetKind(kind.clone())),
     );
 
-    row![
-        switch,
-        labels,
-        levels,
-        notes,
-        reset,
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center)
-    .into()
+    row![switch, labels, levels, notes, reset,]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 fn throughput_threshold(state: &TypesState, editable: bool, p: Palette) -> Element<'_, Message> {
@@ -404,7 +398,9 @@ fn exclusions_block<'a>(
     Some(
         column![
             text(copy.title()).size(13).color(p.text),
-            text(copy.description(kind)).size(12).color(p.text_secondary),
+            text(copy.description(kind))
+                .size(12)
+                .color(p.text_secondary),
             list,
             text("Add from an event's details")
                 .size(12)

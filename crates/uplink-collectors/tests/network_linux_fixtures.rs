@@ -6,7 +6,6 @@
 //! `capture_live_fixtures` (ignored) regenerates the captured /proc/net and
 //! sock_diag fixtures on a live kernel (`docker/ebpf-build/run.sh capture-fixtures`).
 #![allow(clippy::unwrap_used)]
-
 #![cfg(target_os = "linux")]
 
 use std::fs;

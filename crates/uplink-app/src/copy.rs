@@ -151,9 +151,7 @@ pub fn analysis_caveat_text(caveat: &uplink_proto::reachability::AnalysisCaveat)
         AnalysisCaveat::NoTraceData => {
             "No route data was available when this incident fired.".to_owned()
         }
-        AnalysisCaveat::SingleRunEvidence => {
-            "Only one failed check backs this verdict.".to_owned()
-        }
+        AnalysisCaveat::SingleRunEvidence => "Only one failed check backs this verdict.".to_owned(),
         AnalysisCaveat::EnrichmentUnavailable => {
             "Host name and network details could not be looked up for the hops.".to_owned()
         }
@@ -314,8 +312,7 @@ pub fn shell_action_failed(error: &uplink_host::shell_actions::ShellActionError)
             "The file or folder no longer exists. Refresh the list and try again.".into()
         }
         ShellActionError::Launch(_) => {
-            "Could not open it. Check that a default app is set for this type and try again."
-                .into()
+            "Could not open it. Check that a default app is set for this type and try again.".into()
         }
         ShellActionError::Unsupported(reason) => (*reason).to_owned(),
         ShellActionError::InvalidUrl => {
@@ -358,7 +355,10 @@ mod tests {
             assert_eq!(copy.empty(), format!("No {plural} are excluded"));
             let description = copy.description(&EventKind::InstallAdded);
             assert!(description.contains("Program installed"), "{description}");
-            assert!(description.starts_with(&plural[..1].to_uppercase()), "{description}");
+            assert!(
+                description.starts_with(&plural[..1].to_uppercase()),
+                "{description}"
+            );
         }
     }
 

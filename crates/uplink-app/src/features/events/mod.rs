@@ -297,7 +297,10 @@ impl State {
             Message::LinkOpened(result) => {
                 if let Err(error) = result {
                     tracing::warn!(%error, "could not open the link");
-                    ctx.toast(ToastOptions::error(crate::copy::shell_action_failed(&error)).title("Could not open the link"));
+                    ctx.toast(
+                        ToastOptions::error(crate::copy::shell_action_failed(&error))
+                            .title("Could not open the link"),
+                    );
                 }
                 Task::none()
             }
@@ -316,7 +319,7 @@ impl State {
                     }
                     Ok(Outcome::Done) => {}
                     Err(error) => {
-                    tracing::warn!(%error, "could not open the event directory");
+                        tracing::warn!(%error, "could not open the event directory");
                         ctx.toast(
                             ToastOptions::error(crate::copy::shell_action_failed(&error))
                                 .title("Could not open the folder"),
@@ -1081,7 +1084,10 @@ mod tests {
         let target = GoToTarget::for_record(state.log.get(1).unwrap()).expect("install target");
         let _ = state.update(Message::GoTo(target), &mut ctx);
         assert!(state.detail.is_none());
-        assert_eq!(ctx.take_route_request(), Some(crate::features::Route::Installs));
+        assert_eq!(
+            ctx.take_route_request(),
+            Some(crate::features::Route::Installs)
+        );
         assert_eq!(
             ctx.take_scope_request(),
             Some(crate::shell::scope::RouteScope::InstallsPackage {
@@ -1450,12 +1456,7 @@ mod tests {
         assert_eq!(exclusion_of(&state), ExclusionState::Excluded);
         let _ = state.update(check(1, Err(Failure::NotConnected)), &mut ctx);
         assert_eq!(exclusion_of(&state), ExclusionState::Unavailable);
-        assert!(state
-            .detail
-            .as_ref()
-            .unwrap()
-            .unavailable_reason
-            .is_some());
+        assert!(state.detail.as_ref().unwrap().unavailable_reason.is_some());
     }
 
     #[test]

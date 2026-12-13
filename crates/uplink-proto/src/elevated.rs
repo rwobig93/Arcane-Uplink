@@ -311,11 +311,7 @@ mod tests {
             };
             assert!(!body.is_well_formed(), "{volume}");
         }
-        assert!(!VolumeScanBody {
-            app_pid: 0,
-            ..good
-        }
-        .is_well_formed());
+        assert!(!VolumeScanBody { app_pid: 0, ..good }.is_well_formed());
     }
 
     #[test]

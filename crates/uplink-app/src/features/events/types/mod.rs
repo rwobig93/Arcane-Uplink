@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use iced::{Element, Task};
 use uplink_proto::events::{
-    EntityExclusion, Criticality, EventKind, EventSettings, ThroughputDirection, WatchList,
+    Criticality, EntityExclusion, EventKind, EventSettings, ThroughputDirection, WatchList,
 };
 
 use self::model::SavePlan;
@@ -600,7 +600,10 @@ mod tests {
         assert_eq!(state.revision, 0);
     }
 
-    fn external_stored(kind: &EventKind, stored: &EventSettings) -> (EventSettings, EntityExclusion) {
+    fn external_stored(
+        kind: &EventKind,
+        stored: &EventSettings,
+    ) -> (EventSettings, EntityExclusion) {
         let entry = EntityExclusion::new("app-3", "three.exe", None);
         (stored.with_exclusion(kind, entry.clone()), entry)
     }

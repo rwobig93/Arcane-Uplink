@@ -264,20 +264,12 @@ pub struct EntityExclusion {
     #[serde(rename = "app_identity_id")]
     pub key: String,
     pub label: String,
-    #[serde(
-        default,
-        rename = "exe_path",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, rename = "exe_path", skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
 impl EntityExclusion {
-    pub fn new(
-        key: impl Into<String>,
-        label: impl Into<String>,
-        detail: Option<String>,
-    ) -> Self {
+    pub fn new(key: impl Into<String>, label: impl Into<String>, detail: Option<String>) -> Self {
         Self {
             key: key.into(),
             label: label.into(),

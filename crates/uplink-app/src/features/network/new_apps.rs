@@ -428,8 +428,13 @@ mod tests {
         ));
         assert_eq!(app.app_target.exe_path.as_deref(), Some("/usr/bin/curl"));
         let host = app.host_target.unwrap();
-        assert_eq!((host.ip.to_string(), host.port), ("1.1.1.1".into(), Some(443)));
-        assert!(NewApp::from_record(&record(1, 5, &[])).host_target.is_none());
+        assert_eq!(
+            (host.ip.to_string(), host.port),
+            ("1.1.1.1".into(), Some(443))
+        );
+        assert!(NewApp::from_record(&record(1, 5, &[]))
+            .host_target
+            .is_none());
     }
 
     #[test]

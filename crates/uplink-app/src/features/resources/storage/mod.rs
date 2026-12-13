@@ -8,13 +8,13 @@
 pub mod attribution;
 pub mod cache;
 pub mod cleanup_hint;
+pub mod deleted_open;
 pub mod explorer;
 pub mod fast_scan;
 pub mod menu;
 pub mod model;
-pub mod runner;
 mod row_menu;
-pub mod deleted_open;
+pub mod runner;
 mod volumes;
 
 use std::collections::{HashMap, VecDeque};
@@ -32,11 +32,11 @@ use uplink_osops::volumes::{VolumeList, DEFAULT_PROBE_TIMEOUT};
 use uplink_proto::installs::PackageRecord;
 
 use self::attribution::{Attribution, Attributor};
+use self::cache::{CacheLoad, CacheSave, StorageCache, CORRUPT_TOAST};
 use self::cleanup_hint::CleanupHint;
 use self::explorer::rescan::RescanEvent;
 use self::explorer::{Explorer, RowKey, View};
 use self::menu::StorageAction;
-use self::cache::{CacheLoad, CacheSave, StorageCache, CORRUPT_TOAST};
 use self::model::{
     banners, BannerTone, Remedy, ScanDecision, ScanEnv, ScanPlan, ScanSlot, StorageModel,
     VolumeView,
@@ -51,13 +51,13 @@ use crate::kit::bar::BarState;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, chip, small_button};
 use crate::kit::last_updated::now_ms;
-use crate::kit::panel::Panel;
 use crate::kit::modal::{Modal, ModalSize};
+use crate::kit::panel::Panel;
 use crate::kit::table::TableKey;
 use crate::kit::toast::ToastOptions;
 use crate::kit::uninstall_dialog::{UninstallAction, UninstallDialog, UninstallMessage};
-use crate::platform::uninstall::UninstallError;
 use crate::motion::{Animate, MotionClock};
+use crate::platform::uninstall::UninstallError;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::{ButtonKind, Palette};
 
@@ -137,7 +137,10 @@ pub enum Message {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     /// Stop `running` to scan `wanted` instead.
-    StopRunning { running: String, wanted: String },
+    StopRunning {
+        running: String,
+        wanted: String,
+    },
     ConfirmNetwork(String),
     /// Measure an unreadable folder with administrator rights.
     ConfirmMeasure(DirId),
@@ -349,7 +352,9 @@ impl State {
                 match message {
                     cleanup_hint::Message::Close => self.cleanup = None,
                     other => {
-                        if let Some(copied) = self.cleanup.as_mut().and_then(|hint| hint.update(other)) {
+                        if let Some(copied) =
+                            self.cleanup.as_mut().and_then(|hint| hint.update(other))
+                        {
                             ctx.toast(copied.toast());
                             return copied.write();
                         }
@@ -474,7 +479,10 @@ impl State {
         }
         self.visible = visible;
         if visible {
-            Task::batch([self.refresh(), self.flow.actions().refresh().map(Message::Facts)])
+            Task::batch([
+                self.refresh(),
+                self.flow.actions().refresh().map(Message::Facts),
+            ])
         } else {
             self.pending = None;
             Task::none()
@@ -502,7 +510,8 @@ impl State {
     /// Only the usage bars ease.
     pub fn is_animating(&self, clock: &MotionClock) -> bool {
         self.visible
-            && (self.bars.values().any(|bar| bar.is_animating(clock)) || self.flow.wants_frames(clock))
+            && (self.bars.values().any(|bar| bar.is_animating(clock))
+                || self.flow.wants_frames(clock))
     }
 
     fn refresh(&mut self) -> Task<Message> {
@@ -613,7 +622,11 @@ impl State {
     }
 
     fn set_fast_scan(&mut self, on: bool, ctx: &mut AppCtx) {
-        ctx.set_ui_state(keys::STORAGE_FAST_SCAN, on, self.model.env.fast_scan_default());
+        ctx.set_ui_state(
+            keys::STORAGE_FAST_SCAN,
+            on,
+            self.model.env.fast_scan_default(),
+        );
         self.model.fast_scan = on;
     }
 
@@ -911,7 +924,12 @@ impl State {
             .color(p.text),
             space().width(Length::Fill),
             modes,
-            action_button(p, "Rescan", ButtonKind::Ghost, Some(Message::Scan(id.clone()))),
+            action_button(
+                p,
+                "Rescan",
+                ButtonKind::Ghost,
+                Some(Message::Scan(id.clone()))
+            ),
         ]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -974,7 +992,9 @@ fn key_message(event: Event, status: EventStatus, _window: iced::window::Id) -> 
         Key::Named(Named::Escape) => Some(Message::Dismiss),
         Key::Named(Named::ArrowLeft) => Some(Message::Explorer(explorer::Message::Fold(false))),
         Key::Named(Named::ArrowRight) => Some(Message::Explorer(explorer::Message::Fold(true))),
-        other => TableKey::from_key(&other).map(|key| Message::Explorer(explorer::Message::Key(key))),
+        other => {
+            TableKey::from_key(&other).map(|key| Message::Explorer(explorer::Message::Key(key)))
+        }
     }
 }
 

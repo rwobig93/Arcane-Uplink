@@ -21,8 +21,8 @@ use uplink_proto::resources::{Command, ReadCommand, ResourceSnapshot, PILLAR as 
 
 use super::seed::{fetch_seed, SeedSeries};
 use super::source::PillarSource;
-use crate::ipc::pillars::PillarReply;
 use crate::hostlog::host_log;
+use crate::ipc::pillars::PillarReply;
 use crate::ipc::RouteMode;
 
 /// Widget update rate - the per-widget budget is defined at 1s.

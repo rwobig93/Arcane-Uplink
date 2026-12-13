@@ -103,7 +103,9 @@ fn row_view<'a>(
         text(view.title()).size(15).color(title_color),
         badges,
         space().width(Length::Fill),
-        text(view.scan_label(now_ms)).size(12).color(p.text_secondary),
+        text(view.scan_label(now_ms))
+            .size(12)
+            .color(p.text_secondary),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -112,11 +114,7 @@ fn row_view<'a>(
     if let Some(bar) = bar {
         info = info.push(bar.view(clock, &p).thickness(8.0));
     }
-    info = info.push(
-        text(space_line(view))
-            .size(12)
-            .color(p.text_secondary),
-    );
+    info = info.push(text(space_line(view)).size(12).color(p.text_secondary));
     if view.volume.mount_paths.len() > 1 {
         info = info.push(text(view.mount_summary()).size(12).color(p.text_muted));
     }

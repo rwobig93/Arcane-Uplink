@@ -462,7 +462,9 @@ impl ExclusionKey {
 
 /// The last component of a Windows or Unix path.
 fn file_name(path: &str) -> Option<&str> {
-    path.rsplit(['\\', '/']).next().filter(|name| !name.is_empty())
+    path.rsplit(['\\', '/'])
+        .next()
+        .filter(|name| !name.is_empty())
 }
 
 impl fmt::Display for EventKind {
@@ -783,7 +785,6 @@ impl KindSetting {
 
 mod settings;
 pub use settings::*;
-
 
 impl PillarCommand for Command {
     const PILLAR: &'static str = PILLAR;

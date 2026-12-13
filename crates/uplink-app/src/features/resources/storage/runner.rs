@@ -270,7 +270,10 @@ mod tests {
             vec!["/data/inner".to_string(), "/database".to_string()]
         );
         assert_eq!(
-            nested_mounts("C:\\", &[&volume_at(std::path::Path::new("C:\\Mounts\\x"), "m")]),
+            nested_mounts(
+                "C:\\",
+                &[&volume_at(std::path::Path::new("C:\\Mounts\\x"), "m")]
+            ),
             vec!["C:\\Mounts\\x".to_string()]
         );
     }

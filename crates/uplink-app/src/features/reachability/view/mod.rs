@@ -1,7 +1,7 @@
 //! Rendering for the reachability screen.
 
-mod history;
 mod evidence;
+mod history;
 mod hop_detail;
 mod incident_detail;
 mod incidents;

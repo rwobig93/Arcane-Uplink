@@ -346,7 +346,6 @@ mod tests {
         assert!(close(moved.x, anchor.x, 1e-6) && close(moved.y, anchor.y, 1e-6));
     }
 
-
     #[test]
     fn centering_puts_the_location_in_the_middle_at_the_requested_zoom() {
         let geo = GeoPoint::new(18.0, 59.3);

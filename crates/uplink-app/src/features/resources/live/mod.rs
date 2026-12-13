@@ -16,8 +16,8 @@ use iced::widget::{column, Row};
 use iced::{Element, Task};
 use uplink_proto::query::TimeRange;
 use uplink_proto::resources::{
-    Command, CpuSensorStatus, Event, ReadCommand, ResourceCapabilities, ResourceSnapshot,
-    Response, SeriesHistory, SeriesKey, PILLAR,
+    Command, CpuSensorStatus, Event, ReadCommand, ResourceCapabilities, ResourceSnapshot, Response,
+    SeriesHistory, SeriesKey, PILLAR,
 };
 
 use self::client::{Failure, ResourcesClient, StreamMessage};
@@ -270,7 +270,10 @@ impl State {
             .snapshot()
             .is_some_and(|snapshot| snapshot.capabilities.cpu_sensor.is_some());
         if !has_status {
-            return Task::perform(read_snapshot(self.client.clone()), Message::SnapshotRechecked);
+            return Task::perform(
+                read_snapshot(self.client.clone()),
+                Message::SnapshotRechecked,
+            );
         }
         self.check = cpu_sensor_repair::CheckPhase::Checking;
         Task::perform(self.client.clone().probe_cpu_sensor(), |result| {
@@ -289,7 +292,9 @@ impl State {
 
     /// The remedy the Temperatures tab offers right now.
     fn offered_remedy(&self) -> Option<uplink_proto::resources::CpuSensorRemedy> {
-        let status = self.snapshot().and_then(|s| s.capabilities.cpu_sensor.as_ref())?;
+        let status = self
+            .snapshot()
+            .and_then(|s| s.capabilities.cpu_sensor.as_ref())?;
         self.repair.remedy_for(status)
     }
 
@@ -563,10 +568,7 @@ mod tests {
         let (_rt, mut ctx) = ctx();
         let mut state = State::new(&ctx);
         let _ = state.ingest(Box::new(snapshot()), &ctx);
-        let _ = state.update(
-            Message::Rechecked(Err(Failure::NotConnected)),
-            &mut ctx,
-        );
+        let _ = state.update(Message::Rechecked(Err(Failure::NotConnected)), &mut ctx);
         assert_eq!(
             state.check,
             cpu_sensor_repair::CheckPhase::Failed(Failure::NotConnected.message())

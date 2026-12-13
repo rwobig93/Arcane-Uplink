@@ -227,8 +227,8 @@ mod actions_pillar {
     use uplink_agent::actions::audit::{ActionAudit, AuditRecord};
     use uplink_agent::actions::{ActionPolicy, ActionsService, NullExecutor};
     use uplink_agent::authz::{
-        GroupMembership, LinuxAuthorizer, PolkitAuthority, WindowsAuthorizer,
-        POLKIT_ACTION_ACT, POLKIT_ACTION_INSPECT,
+        GroupMembership, LinuxAuthorizer, PolkitAuthority, WindowsAuthorizer, POLKIT_ACTION_ACT,
+        POLKIT_ACTION_INSPECT,
     };
     use uplink_agent::dispatch::ACT_PILLARS;
     use uplink_core::entity_policy::{OsFlavor, PathEnv};
@@ -314,7 +314,10 @@ mod actions_pillar {
         let d = dispatcher(Arc::new(WindowsAuthorizer));
         for watch in [None, Some(WatchToken::generate())] {
             assert_eq!(
-                outcome(d.handle_request(&act(delete(), watch), &windows(false)).await),
+                outcome(
+                    d.handle_request(&act(delete(), watch), &windows(false))
+                        .await
+                ),
                 Err(ErrorCode::PermissionDenied)
             );
         }

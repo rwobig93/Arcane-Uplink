@@ -3,13 +3,13 @@
 use uplink_proto::installs::{InstallEvent, InstallEventKind, ReliabilityEvent};
 use uplink_proto::query::TimeRange;
 
+use super::client::EVENT_LIMIT;
 use super::lib::buckets::{
     bucket_install_events, bucket_size_for, count_reliability, snap_selection, BucketSize,
     InstallBucket,
 };
 use super::lib::calendar::{display_offset, format_time};
 use super::lib::precision::precision_display;
-use super::client::EVENT_LIMIT;
 use super::lib::reliability_labels::reliability_kind_label;
 use super::lib::scope::TimelineScope;
 use super::lib::source_labels::source_label;

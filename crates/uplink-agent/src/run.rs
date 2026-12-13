@@ -105,9 +105,9 @@ pub fn console(options: RunOptions) -> anyhow::Result<StopReason> {
         #[cfg(feature = "demo-data")]
         if options.demo {
             let sink = running.event_sink();
-            for draft in crate::runtime::demo::DemoSeed::event_drafts(
-                uplink_core::time::now_unix_ms(),
-            ) {
+            for draft in
+                crate::runtime::demo::DemoSeed::event_drafts(uplink_core::time::now_unix_ms())
+            {
                 sink.emit(draft);
             }
         }

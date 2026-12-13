@@ -62,7 +62,11 @@ impl ProcessMenu {
 
         let detail = path.map_or_else(|| format!("Process {}", stats.pid), str::to_owned);
         let mut menu = ContextMenu::new().header(format!("{}\n{detail}", stats.name));
-        menu.push(MenuEntry::Item(copy("Copy name", stats.name.clone(), "name")));
+        menu.push(MenuEntry::Item(copy(
+            "Copy name",
+            stats.name.clone(),
+            "name",
+        )));
         menu.push(MenuEntry::Item(copy(
             "Copy PID",
             stats.pid.to_string(),
@@ -248,7 +252,8 @@ mod tests {
 
     #[test]
     fn a_change_that_needs_approval_stays_enabled_and_says_so() {
-        let ask = |_: &EntityTarget, _: &EntityVerb| plan(Route::ElevatedHelper, Approval::UacConsent);
+        let ask =
+            |_: &EntityTarget, _: &EntityVerb| plan(Route::ElevatedHelper, Approval::UacConsent);
         let menu = ProcessMenu::build(&process(4), KillMode::Force, ask);
         let end = item(&menu, "End process").unwrap();
         assert!(end.enabled);

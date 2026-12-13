@@ -555,7 +555,9 @@ pub struct HopEvidence {
 pub enum AnalysisCaveat {
     /// Silent or lossy hops ahead of the cause that were ignored as ICMP
     /// rate limiting.
-    RateLimitedHopsSkipped { ttls: Vec<u8> },
+    RateLimitedHopsSkipped {
+        ttls: Vec<u8>,
+    },
     CauseDidNotReply,
     LossOnlyAtDestination,
     NoTraceData,

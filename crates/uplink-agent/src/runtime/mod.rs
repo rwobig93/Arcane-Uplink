@@ -115,9 +115,13 @@ impl Runtime {
         let mode = self.config.privilege_mode;
         #[cfg(feature = "demo-data")]
         if self.config.demo {
-            demo::DemoSeed::apply(&self.store, &*self.settings, uplink_core::time::now_unix_ms())
-                .await
-                .context("seeding demo data")?;
+            demo::DemoSeed::apply(
+                &self.store,
+                &*self.settings,
+                uplink_core::time::now_unix_ms(),
+            )
+            .await
+            .context("seeding demo data")?;
         }
         let hub = AlertsHub::load(AlertsHubDeps {
             persistence: StoreAlertsPersistence::new(self.store.alerts()),

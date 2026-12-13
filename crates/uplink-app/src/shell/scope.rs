@@ -1,8 +1,8 @@
 //! In-app navigation payloads: what a screen should be narrowed to when another screen sends
 //! the user there.
 
-use crate::features::reachability::IncidentLink;
 use crate::features::network::HistoryScope;
+use crate::features::reachability::IncidentLink;
 use crate::features::{installs, network, reachability, FeatureMessage};
 
 /// What the target screen of a navigation should be scoped to.

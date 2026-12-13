@@ -92,8 +92,8 @@ impl ServiceLocations {
 fn windows_runtime(name: &str) -> Option<ServiceRuntime> {
     use windows::core::HSTRING;
     use windows::Win32::System::Services::{
-        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
-        SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS,
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS,
     };
 
     // SAFETY: every handle opened here is closed before returning, and the
@@ -138,7 +138,13 @@ fn linux_runtime(name: &str) -> Option<ServiceRuntime> {
         format!("{name}.service")
     };
     let mut child = Command::new("systemctl")
-        .args(["show", "--no-pager", "--property", "ActiveState,MainPID", &unit])
+        .args([
+            "show",
+            "--no-pager",
+            "--property",
+            "ActiveState,MainPID",
+            &unit,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -70,7 +70,7 @@ impl LaunchArgs {
     }
 
     /// Arguments for an elevated relaunch that takes over from the process `replace_pid`.
-    pub fn handover(route: Option<Destination>,replace_pid: u32) -> Self {
+    pub fn handover(route: Option<Destination>, replace_pid: u32) -> Self {
         Self {
             route,
             replace_pid: Some(replace_pid),

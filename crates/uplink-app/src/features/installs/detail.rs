@@ -61,9 +61,7 @@ impl Detail {
         match self {
             Self::Install(event) => Some(event.ts_unix_ms),
             Self::Reliability(event) => Some(event.ts_unix_ms),
-            Self::Package(record) => record
-                .last_updated_unix_ms
-                .or(record.installed_at_unix_ms),
+            Self::Package(record) => record.last_updated_unix_ms.or(record.installed_at_unix_ms),
         }
     }
 
@@ -109,7 +107,10 @@ impl Detail {
         let timed = !matches!(self, Self::Package(_));
         if let Some(ts) = self.ts_unix_ms().filter(|_| timed) {
             let ms = u64::try_from(ts).unwrap_or(0);
-            lines.push(format!("Time: {} UTC", format_absolute_at(ms, UtcOffset::UTC)));
+            lines.push(format!(
+                "Time: {} UTC",
+                format_absolute_at(ms, UtcOffset::UTC)
+            ));
         }
         if let Self::Reliability(event) = self {
             lines.insert(1, format!("Kind: {}", reliability_kind_label(event.kind)));
@@ -284,7 +285,11 @@ pub fn reliability_sections(event: &ReliabilityEvent) -> ReliabilitySections {
         ),
         pair(
             "Executable",
-            event.exe_path.as_deref().map(display_path).unwrap_or_default(),
+            event
+                .exe_path
+                .as_deref()
+                .map(display_path)
+                .unwrap_or_default(),
         ),
         pair(
             "Next steps",
@@ -316,8 +321,7 @@ pub fn view<'a>(
     let mut body = column![header(detail, p)].spacing(12);
     match detail {
         Detail::Install(_) | Detail::Package(_) => {
-            body =
-                body.push(Section::new("Details", field_rows(detail.fields(), p)).view(p));
+            body = body.push(Section::new("Details", field_rows(detail.fields(), p)).view(p));
         }
         Detail::Reliability(event) => {
             let sections = reliability_sections(event);
@@ -326,10 +330,7 @@ pub fn view<'a>(
                     Section::new("What happened", text(sections.hint).size(13).color(p.text))
                         .view(p),
                 )
-                .push(
-                    Section::new("Summary", field_rows(sections.summary.clone(), p))
-                        .view(p),
-                );
+                .push(Section::new("Summary", field_rows(sections.summary.clone(), p)).view(p));
             if let Some(cause) = &sections.likely_cause {
                 body = body.push(CauseSection::new(cause, urls).view(p));
             }
@@ -342,8 +343,7 @@ pub fn view<'a>(
                     .view(p),
                 )
                 .push(
-                    Section::new("Where to look next", lookup(&sections, detail, paths, p))
-                        .view(p),
+                    Section::new("Where to look next", lookup(&sections, detail, paths, p)).view(p),
                 );
         }
     }
@@ -692,7 +692,10 @@ mod tests {
         let text = detail.copy_text();
         assert!(text.contains(r"Report path: C:\WINDOWS\Minidump\a.dmp"));
         assert!(!text.contains(r"\\?\"));
-        assert_eq!(crash.details["Report path"], r"\\?\C:\WINDOWS\Minidump\a.dmp");
+        assert_eq!(
+            crash.details["Report path"],
+            r"\\?\C:\WINDOWS\Minidump\a.dmp"
+        );
     }
 
     #[test]

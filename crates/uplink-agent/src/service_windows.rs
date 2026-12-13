@@ -279,97 +279,98 @@ fn serve(
         level: options.log_level.unwrap_or(LogLevel::Info),
     })?;
 
-    runtime()?.block_on(async {
-        let start_progress = StartProgress::begin(*handle);
-        let endpoint = endpoint(&options);
-        let transport = PlatformTransport::new(TransportOptions::default());
-        let agent_runtime = Runtime::open(
-            RuntimeConfig::resolve_with_override(
-                PrivilegeMode::Privileged,
-                options.data_dir.clone(),
-            )?,
-            default_secret_store()?,
-        )
-        .await?;
-        let stop = ShutdownSignal::new();
-        let builder = AgentHost::builder()
-            .authorizer(platform_authorizer(None))
-            .log_control(Arc::clone(&log_control))
-            .shutdown(Arc::new(stop.clone()));
-        let running = agent_runtime
-            .start(builder, PillarFactories::platform(), &transport, &endpoint)
+    runtime()?
+        .block_on(async {
+            let start_progress = StartProgress::begin(*handle);
+            let endpoint = endpoint(&options);
+            let transport = PlatformTransport::new(TransportOptions::default());
+            let agent_runtime = Runtime::open(
+                RuntimeConfig::resolve_with_override(
+                    PrivilegeMode::Privileged,
+                    options.data_dir.clone(),
+                )?,
+                default_secret_store()?,
+            )
             .await?;
-        start_progress.finish().await;
-        let running_accept = ServiceControlAccept::STOP
-            | ServiceControlAccept::SHUTDOWN
-            | ServiceControlAccept::PAUSE_CONTINUE;
-        set_status(
-            handle,
-            ServiceState::Running,
-            running_accept,
-            ServiceExitCode::Win32(0),
-            Duration::ZERO,
-        )?;
-        tracing::info!(%endpoint, "agent service running");
-        // After an update install: relaunch the UI where it was running.
-        // Off the async path; never fails the service.
-        tokio::task::spawn_blocking(
-            crate::updates::install_windows::WindowsInstaller::on_service_start,
-        );
+            let stop = ShutdownSignal::new();
+            let builder = AgentHost::builder()
+                .authorizer(platform_authorizer(None))
+                .log_control(Arc::clone(&log_control))
+                .shutdown(Arc::new(stop.clone()));
+            let running = agent_runtime
+                .start(builder, PillarFactories::platform(), &transport, &endpoint)
+                .await?;
+            start_progress.finish().await;
+            let running_accept = ServiceControlAccept::STOP
+                | ServiceControlAccept::SHUTDOWN
+                | ServiceControlAccept::PAUSE_CONTINUE;
+            set_status(
+                handle,
+                ServiceState::Running,
+                running_accept,
+                ServiceExitCode::Win32(0),
+                Duration::ZERO,
+            )?;
+            tracing::info!(%endpoint, "agent service running");
+            // After an update install: relaunch the UI where it was running.
+            // Off the async path; never fails the service.
+            tokio::task::spawn_blocking(
+                crate::updates::install_windows::WindowsInstaller::on_service_start,
+            );
 
-        let reason = loop {
-            let control = tokio::select! {
-                control = control_rx.recv() => control,
-                reason = stop.wait() => {
-                    tracing::info!(?reason, "agent stop requested");
-                    break reason;
+            let reason = loop {
+                let control = tokio::select! {
+                    control = control_rx.recv() => control,
+                    reason = stop.wait() => {
+                        tracing::info!(?reason, "agent stop requested");
+                        break reason;
+                    }
+                };
+                match control {
+                    Some(Control::Pause) => {
+                        running.pause().await;
+                        set_status(
+                            handle,
+                            ServiceState::Paused,
+                            running_accept,
+                            ServiceExitCode::Win32(0),
+                            Duration::ZERO,
+                        )?;
+                        tracing::info!("agent service paused");
+                    }
+                    Some(Control::Continue) => {
+                        running.resume().await;
+                        set_status(
+                            handle,
+                            ServiceState::Running,
+                            running_accept,
+                            ServiceExitCode::Win32(0),
+                            Duration::ZERO,
+                        )?;
+                        tracing::info!("agent service resumed");
+                    }
+                    Some(Control::Stop) | None => break StopReason::Terminated,
                 }
             };
-            match control {
-                Some(Control::Pause) => {
-                    running.pause().await;
-                    set_status(
-                        handle,
-                        ServiceState::Paused,
-                        running_accept,
-                        ServiceExitCode::Win32(0),
-                        Duration::ZERO,
-                    )?;
-                    tracing::info!("agent service paused");
-                }
-                Some(Control::Continue) => {
-                    running.resume().await;
-                    set_status(
-                        handle,
-                        ServiceState::Running,
-                        running_accept,
-                        ServiceExitCode::Win32(0),
-                        Duration::ZERO,
-                    )?;
-                    tracing::info!("agent service resumed");
-                }
-                Some(Control::Stop) | None => break StopReason::Terminated,
-            }
-        };
 
-        set_status(
-            handle,
-            ServiceState::StopPending,
-            ServiceControlAccept::empty(),
-            ServiceExitCode::Win32(0),
-            Duration::from_secs(10),
-        )?;
-        running.shutdown_for(reason).await?;
-        let restart_helper_started = reason == StopReason::Restart
-            && start_restart_helper(&DetachedSpawner, &restart_helper_plan(&log_dir));
-        Ok(ServeOutcome {
-            reason,
-            restart_helper_started,
+            set_status(
+                handle,
+                ServiceState::StopPending,
+                ServiceControlAccept::empty(),
+                ServiceExitCode::Win32(0),
+                Duration::from_secs(10),
+            )?;
+            running.shutdown_for(reason).await?;
+            let restart_helper_started = reason == StopReason::Restart
+                && start_restart_helper(&DetachedSpawner, &restart_helper_plan(&log_dir));
+            Ok(ServeOutcome {
+                reason,
+                restart_helper_started,
+            })
         })
-    })
-    // Logged here while the file logger is still alive; `service_main` runs
-    // after it is gone.
-    .inspect_err(|err| tracing::error!(error = %format!("{err:#}"), "agent service failed"))
+        // Logged here while the file logger is still alive; `service_main` runs
+        // after it is gone.
+        .inspect_err(|err| tracing::error!(error = %format!("{err:#}"), "agent service failed"))
 }
 
 /// Whether the current process token has the Administrators group enabled.

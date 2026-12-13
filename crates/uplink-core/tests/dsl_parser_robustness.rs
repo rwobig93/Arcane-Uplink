@@ -65,7 +65,11 @@ fn random_token_streams_never_panic() {
         let source: String = (0..count)
             .map(|_| PIECES[rng.next() % PIECES.len()])
             .collect::<Vec<_>>()
-            .join(if rng.next().is_multiple_of(2) { " " } else { "" });
+            .join(if rng.next().is_multiple_of(2) {
+                " "
+            } else {
+                ""
+            });
         let _ = Condition::parse(&source);
     }
 }

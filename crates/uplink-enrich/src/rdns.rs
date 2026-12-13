@@ -201,8 +201,8 @@ impl ReverseDnsResolver {
     /// Builds a resolver around any [`PtrLookupBackend`] (a real one, or a
     /// mock/test double).
     pub fn new(backend: Arc<dyn PtrLookupBackend>, config: ReverseDnsConfig) -> Self {
-        let capacity =
-            std::num::NonZeroUsize::new(config.cache_capacity).unwrap_or(std::num::NonZeroUsize::MIN);
+        let capacity = std::num::NonZeroUsize::new(config.cache_capacity)
+            .unwrap_or(std::num::NonZeroUsize::MIN);
         Self {
             backend,
             cache: Mutex::new(LruCache::new(capacity)),

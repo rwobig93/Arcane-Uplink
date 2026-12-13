@@ -6,7 +6,6 @@
 //! - `live-degraded`: `UPLINK_NET_LINUX_LIVE=degraded`, unprivileged
 //!   container, test binary run as uid 1000 with no capabilities.
 #![allow(clippy::unwrap_used)]
-
 #![cfg(target_os = "linux")]
 
 use std::collections::HashMap;

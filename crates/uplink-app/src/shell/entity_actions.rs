@@ -217,7 +217,9 @@ impl EntityShell {
             Ok(Outcome::OpenedParentOnly) => Some(ToastOptions::info(
                 "The file manager could not select the file, so its folder was opened.",
             )),
-            Err(error) => Some(ToastOptions::error(crate::copy::shell_action_failed(error)).title("Action failed")),
+            Err(error) => Some(
+                ToastOptions::error(crate::copy::shell_action_failed(error)).title("Action failed"),
+            ),
         }
     }
 
@@ -267,7 +269,10 @@ mod tests {
     fn a_failing_action_becomes_an_error_toast() {
         let toast = EntityShell::toast_for(&Err(ShellActionError::Missing)).unwrap();
         assert_eq!(toast.kind, ToastKind::Error);
-        assert_eq!(toast.message, crate::copy::shell_action_failed(&ShellActionError::Missing));
+        assert_eq!(
+            toast.message,
+            crate::copy::shell_action_failed(&ShellActionError::Missing)
+        );
         assert!(EntityShell::toast_for(&Ok(Outcome::Done)).is_none());
         let degraded = EntityShell::toast_for(&Ok(Outcome::OpenedParentOnly)).unwrap();
         assert_eq!(degraded.kind, ToastKind::Info);

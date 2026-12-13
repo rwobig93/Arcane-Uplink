@@ -31,8 +31,8 @@ use uplink_proto::network::{
 };
 use uplink_proto::query::{TimeRange, UnixMs};
 
-pub use self::client::LIVE_INTERVAL_MS;
 use self::actions::NetworkAction;
+pub use self::client::LIVE_INTERVAL_MS;
 use self::client::{stream_source, Failure, FirstSeenHistory, NetworkClient, StreamMessage};
 use self::geoip::{database_missing, GeoIp};
 use self::grid::Grid;
@@ -42,8 +42,8 @@ use self::history_entries::{HistoryEntries, Slot};
 use self::home::HomeLocationPrompt;
 use self::lib::degraded_labels::NetworkDataAvailability;
 use self::new_apps::{NewAppFeed, HISTORY_LIMIT};
-use self::rows::{EndpointRow, HostRow, LiveRow};
 use self::row_menu::{PendingMenu, RowSource};
+use self::rows::{EndpointRow, HostRow, LiveRow};
 #[cfg(test)]
 pub(crate) use self::shared_feed::tests::live_view as live_view_fixture;
 pub use self::shared_feed::{LiveSnapshot, SharedLiveFeed};

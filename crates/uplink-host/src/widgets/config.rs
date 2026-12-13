@@ -237,10 +237,7 @@ impl ConfigStore {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return WidgetsFile::default(),
             Err(err) => {
-                host_log!(
-                    "widget: cannot read {}: {err}",
-                    self.path.display()
-                );
+                host_log!("widget: cannot read {}: {err}", self.path.display());
                 return WidgetsFile::default();
             }
         };

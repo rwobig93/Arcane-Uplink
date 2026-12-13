@@ -8,12 +8,12 @@
 //! the runs of the selected target.
 
 pub mod client;
+mod dialogs;
+mod hop_actions;
 pub mod hop_format;
 pub mod hop_table;
 pub mod model;
 pub mod path_graph;
-mod dialogs;
-mod hop_actions;
 mod subscriptions;
 pub mod target_editor;
 #[cfg(test)]
@@ -29,16 +29,15 @@ use iced::Element;
 use uplink_proto::query::SeriesPoint;
 use uplink_proto::reachability::{
     HopBlameRecord, HopStat, IncidentAnalysis, ProbeModes, ProbeRun, ReachabilityCapabilities,
-    ReachabilityEventRecord, ReportFormat,
-    TargetStatus,
+    ReachabilityEventRecord, ReportFormat, TargetStatus,
 };
 
 use self::client::{Failure, ReachabilityClient};
 use self::hop_table::HopRow;
 use self::model::export::{time_series_table, NamedSeries};
 use self::model::hop_detail::{HopDetail, HopKey};
-pub use self::model::incident_detail::IncidentLink;
 use self::model::incident_detail::IncidentDetail;
+pub use self::model::incident_detail::IncidentLink;
 pub use self::model::incident_events::EventKey;
 use self::model::incident_events::IncidentFeed;
 use self::model::incident_list::{IncidentFilter, IncidentScope};
@@ -46,8 +45,8 @@ use self::model::path_history::PathHistory;
 use self::path_graph::PathGraph;
 use self::target_editor::{TargetEdit, TargetEditor};
 use crate::format::{ExportFormat, ExportTable};
-use crate::kit::context_area::ContextTrigger;
 use crate::kit::chart::{ChartKind, ChartState, ValueFormat, YAxis};
+use crate::kit::context_area::ContextTrigger;
 use crate::kit::export::ExportOutcome;
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::search_field::matches;
@@ -263,7 +262,9 @@ pub enum Message {
     /// Selects a target and shows its path and hops.
     ShowTargetPath(String),
     RevealReport(std::path::PathBuf),
-    Revealed(Result<uplink_host::shell_actions::Outcome, uplink_host::shell_actions::ShellActionError>),
+    Revealed(
+        Result<uplink_host::shell_actions::Outcome, uplink_host::shell_actions::ShellActionError>,
+    ),
     SaveReport(EventKey, ReportFormat),
     ReportSaved(EventKey, Result<ExportOutcome, Failure>),
     /// Opens the incident dialog on the Incidents tab; the entry point other screens use.

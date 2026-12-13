@@ -1,7 +1,7 @@
 //! Pure model of the event type settings: grouped rows and the editable draft.
 
 use uplink_proto::events::{
-    EntityExclusion, Criticality, DirectionWatch, EventKind, EventSettings, EventSettingsError,
+    Criticality, DirectionWatch, EntityExclusion, EventKind, EventSettings, EventSettingsError,
     ExclusionList, KindSetting, NetworkFirstSeenOptions, PathProblem, PathStyle,
     ThroughputDirection, ThroughputWatch, WatchGuard, WatchList, MAX_EXCLUSIONS,
     MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
@@ -1062,8 +1062,14 @@ mod tests {
             uplink_proto::events::EntityExclusion::new("k", "Zebra Tool", None),
         );
         let rows = effective_rows(&settings);
-        let added = rows.iter().find(|r| r.kind == EventKind::InstallAdded).unwrap();
-        let updated = rows.iter().find(|r| r.kind == EventKind::InstallUpdated).unwrap();
+        let added = rows
+            .iter()
+            .find(|r| r.kind == EventKind::InstallAdded)
+            .unwrap();
+        let updated = rows
+            .iter()
+            .find(|r| r.kind == EventKind::InstallUpdated)
+            .unwrap();
         assert_eq!(added.excluded, ["Zebra Tool"]);
         assert!(added.matches("zebra"));
         assert!(!updated.matches("zebra"));

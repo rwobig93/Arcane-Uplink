@@ -13,10 +13,10 @@ use uplink_proto::actions::ProcessStart;
 use super::app::Message;
 use crate::features::reachability::{self, EventKey};
 use crate::features::FeatureMessage;
-use uplink_proto::reachability::ReportFormat;
 use crate::kit::context_area::ContextTrigger;
 use crate::kit::context_menu::{ContextMenu, MenuEntry, MenuItem};
 use crate::kit::icon::Icon;
+use uplink_proto::reachability::ReportFormat;
 
 /// The thing a menu was opened on.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,7 +79,9 @@ impl EntityRef {
             Self::Ip(ip) => ip.to_string(),
             Self::Host(host) => host.clone(),
             Self::Hop { ttl, .. } => format!("Hop {ttl}"),
-            Self::Incident { link, .. } => crate::copy::reachability_event_label(link.kind).to_owned(),
+            Self::Incident { link, .. } => {
+                crate::copy::reachability_event_label(link.kind).to_owned()
+            }
         }
     }
 
@@ -531,18 +533,16 @@ impl EntityMenuBuilder {
             return Vec::new();
         }
         let action = match entity {
-            EntityRef::Process { .. } => Some((
-                "End process",
-                PrivilegedAction::KillProcess(entity.clone()),
-            )),
+            EntityRef::Process { .. } => {
+                Some(("End process", PrivilegedAction::KillProcess(entity.clone())))
+            }
             EntityRef::Service { .. } => Some((
                 "Stop service",
                 PrivilegedAction::StopService(entity.clone()),
             )),
-            EntityRef::File(_) => Some((
-                "Delete file",
-                PrivilegedAction::DeletePath(entity.clone()),
-            )),
+            EntityRef::File(_) => {
+                Some(("Delete file", PrivilegedAction::DeletePath(entity.clone())))
+            }
             _ => None,
         };
         action

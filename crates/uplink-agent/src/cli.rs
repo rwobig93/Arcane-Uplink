@@ -329,10 +329,7 @@ mod tests {
 
     #[test]
     fn act_helper_takes_no_arguments() {
-        assert_eq!(
-            parse(args(&["act-helper"])).unwrap(),
-            CliCommand::ActHelper
-        );
+        assert_eq!(parse(args(&["act-helper"])).unwrap(), CliCommand::ActHelper);
         assert!(parse(args(&["act-helper", "--request", "x"])).is_err());
     }
 

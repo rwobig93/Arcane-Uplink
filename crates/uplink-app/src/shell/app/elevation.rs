@@ -81,8 +81,9 @@ impl App {
             Err(ElevationError::Failed(reason)) => {
                 self.relaunching = Relaunching::Idle;
                 HostLog::record(format_args!("elevation: relaunch failed: {reason}"));
-                self.ctx
-                    .toast(ToastOptions::error(ELEVATION_FAILED).title("Could not run as administrator"));
+                self.ctx.toast(
+                    ToastOptions::error(ELEVATION_FAILED).title("Could not run as administrator"),
+                );
                 self.release_held_start()
             }
         }
@@ -97,7 +98,9 @@ impl App {
         }
         self.ctx.config.flush();
         self.widgets.flush();
-        let args = LaunchArgs::handover(Some(Destination::route(self.ctx.route)), std::process::id()).to_args();
+        let args =
+            LaunchArgs::handover(Some(Destination::route(self.ctx.route)), std::process::id())
+                .to_args();
         match (self.restart)(&args) {
             Ok(mut child) => {
                 HostLog::record(format_args!(

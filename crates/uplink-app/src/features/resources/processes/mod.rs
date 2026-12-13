@@ -235,7 +235,11 @@ impl State {
         .view(p);
         let sorts = row(SORTS.iter().map(|&(sort, label)| {
             let io = sort == ProcessSort::DiskIo;
-            let label = if io { self.basis.io_sort_label() } else { label };
+            let label = if io {
+                self.basis.io_sort_label()
+            } else {
+                label
+            };
             let chip = chip(p, label, self.listing.sort == sort, Message::Sort(sort));
             match self.basis.io_help().filter(|_| io) {
                 Some(help) => Tooltip::new(chip, help).view(p),
@@ -386,7 +390,12 @@ impl State {
     }
 
     /// Shows the menu of the row the table just selected.
-    fn open_menu(&self, row: usize, trigger: crate::kit::context_area::ContextTrigger, ctx: &mut AppCtx) {
+    fn open_menu(
+        &self,
+        row: usize,
+        trigger: crate::kit::context_area::ContextTrigger,
+        ctx: &mut AppCtx,
+    ) {
         let Some(row) = self.rows.get(row) else {
             return;
         };

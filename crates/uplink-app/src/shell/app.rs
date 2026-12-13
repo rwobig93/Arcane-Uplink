@@ -19,13 +19,13 @@ use super::bridge::{HostBridge, ReceiverSlot};
 use super::chrome;
 use super::ctx::{AppCtx, ViewCtx};
 use super::degraded::{self, GuidanceBlocks, GuidanceMessage, Platform};
+use super::destination::Destination;
 use super::features::Features;
 use super::pillar::PillarEvent;
 use super::popup::{PopupEnv, PopupHost, PopupMessage};
 use super::rounded_surface::{self, RoundedSurface, Transition};
-use super::sidebar::{self, SidebarState};
-use super::destination::Destination;
 use super::scope::scope_message;
+use super::sidebar::{self, SidebarState};
 use super::startup::{self, CloseDecision, LaunchArgs};
 use super::theming::ThemeSource;
 use crate::config::{
@@ -130,7 +130,9 @@ pub enum Message {
     /// An entity menu item was chosen.
     EntityAction(super::entity_menu::EntityAction),
     /// An OS action started from an entity menu finished.
-    EntityActionDone(Result<uplink_host::shell_actions::Outcome, uplink_host::shell_actions::ShellActionError>),
+    EntityActionDone(
+        Result<uplink_host::shell_actions::Outcome, uplink_host::shell_actions::ShellActionError>,
+    ),
     /// A step of the privileged action dialog.
     EntityFlow(crate::entity::FlowMessage),
     /// Escape while the privileged action dialog is open.
@@ -412,8 +414,9 @@ impl App {
         let restored = widgets
             .sync(&mut ctx, &mut windows)
             .map(Message::WidgetWindow);
-        let entity_flow =
-            crate::entity::EntityActionFlow::new(crate::entity::EntityActions::new(ctx.host.clone()));
+        let entity_flow = crate::entity::EntityActionFlow::new(crate::entity::EntityActions::new(
+            ctx.host.clone(),
+        ));
         let mut app = Self {
             ctx,
             features,
@@ -698,13 +701,17 @@ impl App {
                 .update(message, self.main)
                 .map(Message::Effects),
             Message::Glass(event) => self.glass.update(self.main, event).map(Message::Glass),
-            Message::EntityMenu(request) => super::entity_actions::EntityShell::request_menu(*request),
+            Message::EntityMenu(request) => {
+                super::entity_actions::EntityShell::request_menu(*request)
+            }
             Message::EntityMenuReady(ready) => {
                 super::entity_actions::EntityShell::open_menu(&self.ctx, *ready)
             }
-            Message::EntityAction(action) => {
-                super::entity_actions::EntityShell::run(&mut self.ctx, &mut self.entity_flow, action)
-            }
+            Message::EntityAction(action) => super::entity_actions::EntityShell::run(
+                &mut self.ctx,
+                &mut self.entity_flow,
+                action,
+            ),
             Message::EntityFlow(message) => self.update_entity_flow(message),
             Message::EntityFlowEscape => match self.entity_flow.escape() {
                 Some(message) => self.update_entity_flow(message),

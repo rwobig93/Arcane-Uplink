@@ -685,13 +685,16 @@ mod tests {
         assert_eq!(entries.shown, 1);
     }
 
-
     #[test]
     fn a_row_context_request_names_the_filtered_row_with_its_targets() {
         let mut entries = entries();
         load_range(
             &mut entries,
-            vec![flow("alpha", "1.1.1.1"), flow("beta", "2.2.2.2"), flow("gamma", "3.3.3.3")],
+            vec![
+                flow("alpha", "1.1.1.1"),
+                flow("beta", "2.2.2.2"),
+                flow("gamma", "3.3.3.3"),
+            ],
         );
         entries.set_filter("gamma".into());
         let _ = entries.update(TableMessage::Sort("app"));

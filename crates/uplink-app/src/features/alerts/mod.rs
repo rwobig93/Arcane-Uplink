@@ -1,20 +1,20 @@
 //! Alerts screen: active and historical alerts with acknowledge and snooze, the rule editor,
 //! write-only notification channels with test-send, and quiet hours.
 
+mod actions;
 pub mod channel_form;
 pub mod channel_kinds;
 pub mod client;
-mod actions;
 mod detail;
 pub mod field_help;
 pub mod format;
+mod list_state;
 pub mod options;
 pub mod quiet_hours;
 pub mod rule_editor;
 pub mod rule_kinds;
 pub mod rule_preview;
 pub mod rule_validation;
-mod list_state;
 mod selection;
 mod view;
 

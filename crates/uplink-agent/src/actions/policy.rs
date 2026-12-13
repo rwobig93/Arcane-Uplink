@@ -6,11 +6,11 @@
 //! same rules to what an executor resolved (the final path after reparse
 //! resolution, the live process), which is the check that counts.
 
+use super::executor::Account;
 use uplink_core::entity_policy::{
     NormalPath, OsFlavor, PathEnv, PathPolicy, ProcessFacts, ProcessPolicy, ServiceOp,
     ServicePolicy, Verdict,
 };
-use super::executor::Account;
 use uplink_proto::actions::{ActCommand, ActionErrorCode, ActionFailure};
 
 /// Applies the entity policy to requests and resolved targets.

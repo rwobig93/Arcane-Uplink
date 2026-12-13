@@ -118,7 +118,11 @@ impl State {
         )
     }
 
-    pub(super) fn on_channel_saved(&mut self, result: Result<(), Failure>, ctx: &mut AppCtx) -> Task<Message> {
+    pub(super) fn on_channel_saved(
+        &mut self,
+        result: Result<(), Failure>,
+        ctx: &mut AppCtx,
+    ) -> Task<Message> {
         let Some(form) = &mut self.channel_form else {
             return Task::none();
         };

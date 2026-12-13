@@ -903,7 +903,10 @@ mod tests {
             panic!("a right press publishes the marker menu");
         };
         assert_eq!(id.as_deref(), Some("1.1.1.1:443"));
-        assert_eq!(position, Point::new(bounds.x + marker.x, bounds.y + marker.y));
+        assert_eq!(
+            position,
+            Point::new(bounds.x + marker.x, bounds.y + marker.y)
+        );
         assert_eq!(geo, Some(model.markers[0].position));
 
         let empty = press(Point::new(2.0, 2.0)).and_then(|action| action.into_inner().0);

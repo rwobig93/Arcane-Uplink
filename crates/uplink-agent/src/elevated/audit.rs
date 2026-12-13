@@ -200,7 +200,10 @@ mod tests {
         }
         .line("t", 7);
         assert!(line.starts_with(&entry().line("t", 7)));
-        assert!(line.ends_with(r#"records="10" corrupt="1" torn="2""#), "{line}");
+        assert!(
+            line.ends_with(r#"records="10" corrupt="1" torn="2""#),
+            "{line}"
+        );
     }
 
     #[test]

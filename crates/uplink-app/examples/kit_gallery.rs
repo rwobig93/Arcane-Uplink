@@ -6,8 +6,12 @@ use std::time::{Duration, Instant};
 use iced::widget::{column, container, row, scrollable, space, text, toggler};
 use iced::{keyboard, theme, Alignment, Element, Font, Length, Subscription, Task, Theme};
 
+use uplink_app::entity::plan::Approval;
 use uplink_app::features::network::lib::geolocation::parse_pair;
 use uplink_app::format::time::LocalOffset;
+use uplink_app::kit::action_dialog::{
+    awaiting_approval_body, AckState, ConfirmDialog, HolderPicker, ProgressPanel,
+};
 use uplink_app::kit::badge::{Badge, Tone};
 use uplink_app::kit::chart::Tone as GaugeTone;
 use uplink_app::kit::checkbox;
@@ -25,10 +29,6 @@ use uplink_app::kit::focus_button::focus_button;
 use uplink_app::kit::form;
 use uplink_app::kit::gauge::GaugeState;
 use uplink_app::kit::gauge_card::GaugeCard;
-use uplink_app::entity::plan::Approval;
-use uplink_app::kit::action_dialog::{
-    awaiting_approval_body, AckState, ConfirmDialog, HolderPicker, ProgressPanel,
-};
 use uplink_app::kit::icon::Icon;
 use uplink_app::kit::last_updated::{self, LastUpdated};
 use uplink_app::kit::list::{List, ListRow};
@@ -954,7 +954,9 @@ fn sample_progress() -> ProgressPanel {
         items_done: 120,
         items_total: None,
         bytes_done: 48_000_000,
-        current: Some(r"C:\Users\me\AppData\Local\Temp\cache\a-very-long-folder-name\file.tmp".into()),
+        current: Some(
+            r"C:\Users\me\AppData\Local\Temp\cache\a-very-long-folder-name\file.tmp".into(),
+        ),
     };
     panel
 }
@@ -967,7 +969,9 @@ fn action_dialog_view<'a>(
     state: u8,
     progress: &'a ProgressPanel,
 ) -> Element<'a, Message> {
-    use uplink_proto::actions::{HolderKind, HolderPolicy, LockHolder, ProcessStart, ProcessTarget};
+    use uplink_proto::actions::{
+        HolderKind, HolderPolicy, LockHolder, ProcessStart, ProcessTarget,
+    };
 
     let close = Message::ActionDialog(None);
     let holder = |name: &str, policy| LockHolder {
@@ -986,7 +990,9 @@ fn action_dialog_view<'a>(
     let (title, body, footer): (&str, Element<'a, Message>, Element<'a, Message>) = match state {
         0 => {
             let mut dialog = ConfirmDialog::new("Delete report.xlsx?", "Delete permanently");
-            dialog.lines.push(r"C:\Temp\report.xlsx will be deleted".into());
+            dialog
+                .lines
+                .push(r"C:\Temp\report.xlsx will be deleted".into());
             dialog.irreversible =
                 Some("Deleted items don't go to the Recycle Bin and can't be recovered".into());
             dialog.warning = Some("This folder holds files of a program you have open".into());
@@ -1000,8 +1006,18 @@ fn action_dialog_view<'a>(
             let mut picker = HolderPicker::new(
                 vec![
                     holder("excel.exe", HolderPolicy::Allowed),
-                    holder("explorer.exe", HolderPolicy::Warn { reason: "Ending it closes your taskbar".into() }),
-                    holder("csrss.exe", HolderPolicy::Denied { reason: "Windows needs this program".into() }),
+                    holder(
+                        "explorer.exe",
+                        HolderPolicy::Warn {
+                            reason: "Ending it closes your taskbar".into(),
+                        },
+                    ),
+                    holder(
+                        "csrss.exe",
+                        HolderPolicy::Denied {
+                            reason: "Windows needs this program".into(),
+                        },
+                    ),
                 ],
                 vec!["Folders a program is only browsing are not detected on Windows.".into()],
             );

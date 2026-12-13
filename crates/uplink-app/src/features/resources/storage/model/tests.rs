@@ -82,7 +82,10 @@ fn a_walker_scan_saves_only_when_not_elevated() {
     m.cache_empty("a");
     let now = Instant::now();
     m.begin("a", &ScanPlan::Walker, now);
-    assert!(matches!(m.get("a").unwrap().slot, ScanSlot::Scanning { .. }));
+    assert!(matches!(
+        m.get("a").unwrap().slot,
+        ScanSlot::Scanning { .. }
+    ));
     assert!(m.finished("a", tree(false), ScanReport::default(), 1));
     assert!(m.get("a").unwrap().ready().is_some());
 
@@ -99,7 +102,10 @@ fn a_fast_scan_waits_for_approval_then_never_saves() {
     let mut m = model(true, AdminAccess::Administrator, vec![ntfs("a")]);
     let now = Instant::now();
     m.begin("a", &fast_plan(ScanApproval::UacConsent), now);
-    assert!(matches!(m.get("a").unwrap().slot, ScanSlot::AwaitingApproval));
+    assert!(matches!(
+        m.get("a").unwrap().slot,
+        ScanSlot::AwaitingApproval
+    ));
     m.progress("a", ScanProgress::default(), now);
     assert!(matches!(
         m.get("a").unwrap().slot,
@@ -121,7 +127,10 @@ fn an_in_process_fast_scan_scans_at_once() {
     let mut m = model(true, AdminAccess::Elevated, vec![ntfs("a")]);
     let plan = ScanPlan::Fast(m.get("a").unwrap().eligibility.clone());
     m.begin("a", &plan, Instant::now());
-    assert!(matches!(m.get("a").unwrap().slot, ScanSlot::Scanning { .. }));
+    assert!(matches!(
+        m.get("a").unwrap().slot,
+        ScanSlot::Scanning { .. }
+    ));
 }
 
 #[test]
@@ -182,14 +191,16 @@ fn cancelling_a_first_scan_leaves_it_cancelled_and_a_rescan_restores_the_result(
 
 #[test]
 fn a_second_scan_asks_to_stop_the_running_one() {
-    let mut m = model(
-        false,
-        AdminAccess::Unsupported,
-        vec![ntfs("a"), ntfs("b")],
-    );
+    let mut m = model(false, AdminAccess::Unsupported, vec![ntfs("a"), ntfs("b")]);
     m.begin("a", &ScanPlan::Walker, Instant::now());
-    assert_eq!(m.request_scan("b"), ScanDecision::AskStopRunning("a".into()));
-    assert_eq!(m.request_scan("a"), ScanDecision::AskStopRunning("a".into()));
+    assert_eq!(
+        m.request_scan("b"),
+        ScanDecision::AskStopRunning("a".into())
+    );
+    assert_eq!(
+        m.request_scan("a"),
+        ScanDecision::AskStopRunning("a".into())
+    );
 }
 
 #[test]
@@ -201,7 +212,10 @@ fn network_drives_need_a_confirmation_first() {
     );
     assert_eq!(m.request_scan("net:x"), ScanDecision::ConfirmNetwork);
     m.confirm_network("net:x");
-    assert_eq!(m.request_scan("net:x"), ScanDecision::Start(ScanPlan::Walker));
+    assert_eq!(
+        m.request_scan("net:x"),
+        ScanDecision::Start(ScanPlan::Walker)
+    );
 }
 
 #[test]
@@ -263,7 +277,9 @@ fn the_partial_banner_names_the_unaccounted_space_and_the_remedy() {
     m.finished("a", tree(true), ScanReport::default(), 1);
     let view = m.get("a").unwrap();
     let found = banners(view, view.ready().unwrap(), &m.env);
-    assert!(found[0].text.starts_with("Some folders could not be read ("));
+    assert!(found[0]
+        .text
+        .starts_with("Some folders could not be read ("));
     assert!(found[0].text.contains("not accounted for"));
     assert_eq!(found[0].remedy, Some(Remedy::FastScan));
 }
@@ -278,7 +294,10 @@ fn the_remedy_follows_access_eligibility_and_os() {
     };
     let not = FastScanEligibility::NotEligible { reason: None };
     let windows = env(true, AdminAccess::Administrator);
-    assert_eq!(Remedy::for_scan(&windows, &eligible, &report), Some(Remedy::FastScan));
+    assert_eq!(
+        Remedy::for_scan(&windows, &eligible, &report),
+        Some(Remedy::FastScan)
+    );
     assert_eq!(
         Remedy::for_scan(&windows, &not, &report),
         Some(Remedy::MeasureFolders)

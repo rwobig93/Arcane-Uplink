@@ -18,9 +18,9 @@ use sysinfo::{
 use uplink_core::collector::PrivilegeMode;
 use uplink_core::time::now_unix_ms;
 use uplink_proto::resources::{
-    CpuSensorStatus, CpuStats, CpuTempCause, DiskStats, InterfaceStats, MemoryStats, ProcessIoScope, ProcessSort,
-    ProcessStats, ResourceCapabilities, ResourceSettings, ResourceSnapshot, SystemStats, TemperatureKind,
-    TemperatureReading,
+    CpuSensorStatus, CpuStats, CpuTempCause, DiskStats, InterfaceStats, MemoryStats,
+    ProcessIoScope, ProcessSort, ProcessStats, ResourceCapabilities, ResourceSettings,
+    ResourceSnapshot, SystemStats, TemperatureKind, TemperatureReading,
 };
 
 use super::battery_temp::BatteryTemperatureSource;
@@ -28,19 +28,17 @@ use super::cpu_die_temp::{unbuilt_status, CpuDieTemperature, OpenError};
 use super::drive_temp::DriveTemperatureSource;
 use super::gpu::{GpuSource, PdhGpuSource};
 use super::net_link::IpHelperLinkSource;
-use super::process_table::{LiveProcessContext, ProcessUsageSource};
 use super::pdh::{
     logical_disk_instance, CpuFrequencySource, DiskBusySource, PdhCpuFrequencySource,
     PdhDiskBusySource,
 };
 use super::pressure::{WindowsPressure, UNAVAILABLE_REASON as PRESSURE_UNAVAILABLE_REASON};
+use super::process_table::{LiveProcessContext, ProcessUsageSource};
 use super::smbios::SmbiosTable;
 use super::thermal_zone::{unavailable_reason, ThermalZoneSource};
 use crate::error::SourceError;
 use crate::resources::common::virt::VirtualMachine;
-use crate::resources::common::{
-    CounterRates, LinkRefresher, ProcessUsageTick, ResourceSampler,
-};
+use crate::resources::common::{CounterRates, LinkRefresher, ProcessUsageTick, ResourceSampler};
 use crate::service::{BuildError, PillarBuildContext};
 
 /// Disk/network cumulative-counter keys: `(instance name, "r"|"w"/"rx"|"tx")`.

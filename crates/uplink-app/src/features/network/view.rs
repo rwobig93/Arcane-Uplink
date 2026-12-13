@@ -28,8 +28,8 @@ use crate::kit::panel::{Panel, Section};
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::search_field::{matches, SearchField};
 use crate::kit::tabs::Tabs;
-use crate::kit::tooltip::Tooltip;
 use crate::kit::timeline::group_by_day;
+use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
 
@@ -263,11 +263,18 @@ fn history_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     .spacing(8)
     .align_y(Alignment::Center);
     let picker = if state.history.selected_app().is_some() {
-        picker.push(Tooltip::new(
-            small_button(p, "Reset", ButtonKind::Ghost, Some(Message::HistoryResetScope)),
-            "Show traffic of all apps",
+        picker.push(
+            Tooltip::new(
+                small_button(
+                    p,
+                    "Reset",
+                    ButtonKind::Ghost,
+                    Some(Message::HistoryResetScope),
+                ),
+                "Show traffic of all apps",
+            )
+            .view(p),
         )
-        .view(p))
     } else {
         picker
     };
@@ -463,11 +470,7 @@ fn new_apps_list<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
         }
     }
     if total > NEW_APPS_LIST_LIMIT {
-        list = list.push(
-            text(capped_list_note(total))
-                .size(12)
-                .color(p.text_muted),
-        );
+        list = list.push(text(capped_list_note(total)).size(12).color(p.text_muted));
     }
     list.into()
 }
@@ -528,6 +531,8 @@ mod tests {
     fn the_capped_list_note_is_one_clean_sentence() {
         let note = capped_list_note(900);
         assert!(!note.contains("  "));
-        assert!(note.starts_with(&format!("Showing the newest {NEW_APPS_LIST_LIMIT} of 900 apps.")));
+        assert!(note.starts_with(&format!(
+            "Showing the newest {NEW_APPS_LIST_LIMIT} of 900 apps."
+        )));
     }
 }

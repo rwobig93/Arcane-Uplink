@@ -4,8 +4,8 @@ pub(crate) mod client;
 mod detail;
 mod detail_cause;
 mod inventory;
-mod menu_state;
 pub mod lib;
+mod menu_state;
 mod reliability;
 mod timeline;
 mod view;
@@ -36,13 +36,13 @@ use crate::kit::export::{save_export, ExportOutcome};
 use crate::kit::modal;
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::table::{Outcome, TableKey, TableMessage};
-use crate::kit::uninstall_dialog::{UninstallAction, UninstallDialog, UninstallMessage};
-use crate::platform::uninstall::{SystemEnv, UninstallEntry, UninstallError};
-use crate::shell::entity_menu::{EntityMenuRequest, LookupLabels};
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
+use crate::kit::uninstall_dialog::{UninstallAction, UninstallDialog, UninstallMessage};
 use crate::motion::Animate;
+use crate::platform::uninstall::{SystemEnv, UninstallEntry, UninstallError};
 use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::entity_menu::{EntityMenuRequest, LookupLabels};
 use crate::shell::pillar::PillarEvent;
 use uplink_core::time::now_unix_ms;
 
@@ -340,7 +340,10 @@ impl State {
                 let menu = context
                     .and_then(|(row, trigger)| {
                         let record = self.inventory.record_at_row(row)?;
-                        Some(Self::begin_menu(MenuTarget::Package(record.clone()), trigger))
+                        Some(Self::begin_menu(
+                            MenuTarget::Package(record.clone()),
+                            trigger,
+                        ))
                     })
                     .unwrap_or_else(Task::none);
                 let open = self.open_package(outcome);
@@ -518,7 +521,8 @@ impl State {
                 if let Err(error) = result {
                     tracing::warn!(%error, "could not open Event Viewer");
                     ctx.toast(
-                        ToastOptions::error(crate::copy::shell_action_failed(&error)).title("Could not open Event Viewer"),
+                        ToastOptions::error(crate::copy::shell_action_failed(&error))
+                            .title("Could not open Event Viewer"),
                     );
                 }
                 Task::none()
@@ -545,7 +549,8 @@ impl State {
                 if let Err(error) = result {
                     tracing::warn!(%error, "could not open the browser");
                     ctx.toast(
-                        ToastOptions::error(crate::copy::shell_action_failed(&error)).title("Could not open the browser"),
+                        ToastOptions::error(crate::copy::shell_action_failed(&error))
+                            .title("Could not open the browser"),
                     );
                 }
                 Task::none()
@@ -554,14 +559,10 @@ impl State {
                 Some(event) => Self::begin_menu(MenuTarget::Install(event.clone()), trigger),
                 None => Task::none(),
             },
-            Message::ReliabilityMenu(index, trigger) => {
-                match self.timeline.reliability_at(index) {
-                    Some(event) => {
-                        Self::begin_menu(MenuTarget::Reliability(event.clone()), trigger)
-                    }
-                    None => Task::none(),
-                }
-            }
+            Message::ReliabilityMenu(index, trigger) => match self.timeline.reliability_at(index) {
+                Some(event) => Self::begin_menu(MenuTarget::Reliability(event.clone()), trigger),
+                None => Task::none(),
+            },
             Message::FieldMenu {
                 label,
                 value,
@@ -808,12 +809,13 @@ impl State {
     fn open_detail(&mut self, detail: Detail) -> Task<Message> {
         self.detail_paths.clear();
         let checks = detail.file_paths().into_iter().map(|path| {
-            Task::perform(ShellActions::is_available_async(path.clone()), move |available| {
-                Message::PathChecked {
+            Task::perform(
+                ShellActions::is_available_async(path.clone()),
+                move |available| Message::PathChecked {
                     path: path.clone(),
                     available,
-                }
-            })
+                },
+            )
         });
         self.detail = Some(detail);
         Task::batch(checks)
@@ -990,7 +992,9 @@ mod tests {
     }
 
     fn with_packages(state: &mut State) {
-        state.inventory.set_records(vec![package("Alpha"), package("Beta")]);
+        state
+            .inventory
+            .set_records(vec![package("Alpha"), package("Beta")]);
     }
 
     #[test]
@@ -1203,7 +1207,9 @@ mod tests {
         assert_eq!(into_recipes(state.subscription(&ctx)).len(), idle + 1);
     }
 
-    fn shown_menu(ctx: &mut AppCtx) -> crate::kit::context_menu::ContextMenu<crate::shell::app::Message> {
+    fn shown_menu(
+        ctx: &mut AppCtx,
+    ) -> crate::kit::context_menu::ContextMenu<crate::shell::app::Message> {
         ctx.take_entity_menu_request()
             .and_then(|request| request.prebuilt)
             .expect("the page asked the shell for a menu")
@@ -1240,7 +1246,10 @@ mod tests {
     fn a_menu_on_an_out_of_range_row_does_nothing() {
         let (_rt, mut ctx, mut state) = state_with_records();
         with_packages(&mut state);
-        let none = state.update(Message::EventMenu(9, ContextTrigger::Pointer(iced::Point::ORIGIN)), &mut ctx);
+        let none = state.update(
+            Message::EventMenu(9, ContextTrigger::Pointer(iced::Point::ORIGIN)),
+            &mut ctx,
+        );
         assert_eq!(none.units(), 0);
         let none = state.update(
             Message::ReliabilityMenu(9, ContextTrigger::Pointer(iced::Point::ORIGIN)),
