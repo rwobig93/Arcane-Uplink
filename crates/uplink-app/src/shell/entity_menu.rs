@@ -184,13 +184,17 @@ pub enum EntityAction {
 pub enum PrivilegedAction {
     KillProcess(EntityRef),
     StopService(EntityRef),
+    RestartService(EntityRef),
     DeletePath(EntityRef),
 }
 
 impl PrivilegedAction {
     pub fn entity(&self) -> &EntityRef {
         match self {
-            Self::KillProcess(entity) | Self::StopService(entity) | Self::DeletePath(entity) => entity,
+            Self::KillProcess(entity)
+            | Self::StopService(entity)
+            | Self::RestartService(entity)
+            | Self::DeletePath(entity) => entity,
         }
     }
 }
@@ -198,7 +202,8 @@ impl PrivilegedAction {
 /// A request from a page to open the menu of `entity`.
 #[derive(Debug, Clone)]
 pub struct EntityMenuRequest {
-    pub entity: EntityRef,
+    /// `None` when the page supplies `prebuilt`.
+    pub entity: Option<EntityRef>,
     pub trigger: ContextTrigger,
     /// Control that takes keyboard focus back when the menu is dismissed.
     pub restore_focus: Option<Id>,
@@ -209,7 +214,7 @@ pub struct EntityMenuRequest {
 impl EntityMenuRequest {
     pub fn new(entity: EntityRef, trigger: ContextTrigger) -> Self {
         Self {
-            entity,
+            entity: Some(entity),
             trigger,
             restore_focus: None,
             prebuilt: None,
@@ -217,11 +222,12 @@ impl EntityMenuRequest {
     }
 
     /// Shows `menu` as built by the page, for rows that are not a file, process or address.
-    /// `entity` is a placeholder that nothing reads, because the menu is not derived from it.
     pub fn custom(menu: ContextMenu<Message>, trigger: ContextTrigger) -> Self {
         Self {
             prebuilt: Some(menu),
-            ..Self::new(EntityRef::Host(String::new()), trigger)
+            entity: None,
+            trigger,
+            restore_focus: None,
         }
     }
 

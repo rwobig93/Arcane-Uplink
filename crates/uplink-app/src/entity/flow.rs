@@ -693,7 +693,7 @@ impl EntityActionFlow {
     }
 
     /// The dialog for the current stage, to layer above the page and below the toasts.
-    pub fn view<'a>(&'a self, ctx: &ViewCtx<'a>) -> Option<Element<'a, FlowMessage>> {
+    pub fn view<'a>(&'a self, ctx: &ViewCtx<'_>) -> Option<Element<'a, FlowMessage>> {
         let session = self.session.as_ref()?;
         let p = ctx.palette;
         let (title, body, footer, dismissible, size): (

@@ -46,7 +46,7 @@ impl EntityShell {
                 }))
             }
         };
-        match request.entity.path() {
+        match request.entity.as_ref().and_then(EntityRef::path) {
             Some(path) => {
                 let path = path.to_string_lossy().into_owned();
                 let next = ready(request);
@@ -72,7 +72,10 @@ impl EntityShell {
         };
         let menu = match request.prebuilt {
             Some(menu) => menu,
-            None => EntityMenuBuilder::for_entity(&request.entity, &context).build(),
+            None => match &request.entity {
+                Some(entity) => EntityMenuBuilder::for_entity(entity, &context).build(),
+                None => return Task::none(),
+            },
         };
         let from_keyboard = matches!(request.trigger, ContextTrigger::Key(_));
         let popup = PopupRequest::new(
@@ -185,6 +188,7 @@ impl EntityShell {
             }
             PrivilegedAction::KillProcess(_) => EntityVerb::EndProcess(KillMode::Graceful),
             PrivilegedAction::StopService(_) => EntityVerb::StopService,
+            PrivilegedAction::RestartService(_) => EntityVerb::RestartService,
             PrivilegedAction::DeletePath(_) => EntityVerb::DeletePermanently,
         };
         match flow.open(ctx, target, verb) {
