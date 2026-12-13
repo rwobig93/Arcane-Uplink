@@ -40,6 +40,15 @@ On Linux the helper is started through polkit, which grants the `arcane-uplink` 
 
 If an install fails, the tab shows "Failed" with the reason and offers **Retry install**.
 
+## Updating from 0.x to 1.0
+
+Updating from any 0.x release (0.1.0 to 0.5.0) to 1.0 keeps your settings, history, alert rules, Reachability targets, widgets and tray choices. Use **Install update** in the app, or install the new package or installer over the old one. The service restarts during the update and the app reopens.
+
+- The only data that does not carry over is the "alert fired" events recorded by 0.1.0, which are dropped when the history is upgraded
+- A newer app setting or widget file is read by an older version without being changed, but values the older version does not know are dropped the next time it saves
+- Going back to a 0.x version after the update is not supported. The service stops with the message "the database was written by a newer version of Arcane Uplink"; see [Troubleshooting](troubleshooting.md#the-service-does-not-start-after-installing-an-older-version)
+- If an in-app update fails, the tab shows "Failed" with the reason. Choose **Retry install**, or download the installer or package from the release page and install it yourself
+
 ## Next steps
 
 - [Settings](settings.md)
