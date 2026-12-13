@@ -23,6 +23,10 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 IMAGE="arcane-uplink-app-linux:latest"
 DISPLAY_NUM=99
 SOCKET=/run/arcane-uplink/agent.sock
+# Packaged service account name, which clients trust as a server identity; the
+# uid is outside the system range so its connections count as a user's own.
+AGENT_USER=arcane-uplink
+AGENT_UID=1500
 WAIT_SECONDS=${LINUX_RUNTIME_WAIT:-45}
 
 log() { printf '== %s\n' "$*" >&2; }
@@ -77,6 +81,8 @@ inside_stage() {
 	apt-get install -y -qq --no-install-recommends \
 		xvfb xauth dbus python3-dbus python3-gi iproute2 jq sqlite3 x11-utils \
 		fonts-dejavu-core kmod >/dev/null
+	getent passwd "$AGENT_USER" >/dev/null ||
+		useradd --uid "$AGENT_UID" --user-group --no-create-home --shell /usr/sbin/nologin "$AGENT_USER"
 
 	if [[ "${LINUX_RUNTIME_SKIP_BUILD:-0}" != 1 ]]; then
 		log "building the release agent and app"
@@ -132,6 +138,8 @@ cleanup() {
 		        skipped: (map(select(.status == "SKIPPED")) | length),
 		        checks: .}' "$RESULTS" >/out/summary.json
 		cp -r "$WORK/logs" /out/ 2>/dev/null || true
+		cp "$(ui_log)" /out/logs/host-ui.log 2>/dev/null || true
+		sqlite3 "file:$WORK/data/store.db?mode=ro" "select kind, title from events" >/out/logs/events.txt 2>&1 || true
 		cp "$WORK/desktop.json" /out/desktop.json 2>/dev/null || true
 	fi
 }
@@ -148,6 +156,12 @@ start_stack() {
 	RESULTS="$WORK/results.jsonl"
 	mkdir -p "$WORK"/{data,agent-logs,logs,home,run,bin} /run/arcane-uplink
 	chmod 700 "$WORK/run"
+	# The agent runs as the service account clients trust, and the connector as
+	# the same user: an unprivileged agent only maps its own user's sockets, and
+	# first connections from system processes (uid below 1000, root included)
+	# are dropped by default.
+	chmod 711 "$WORK"
+	chown "$AGENT_USER:$AGENT_USER" "$WORK/data" "$WORK/agent-logs" /run/arcane-uplink
 	rm -rf /out/logs /out/summary.json
 	: >"$RESULTS"
 	trap cleanup EXIT
@@ -164,7 +178,8 @@ start_stack() {
 	start_background fake-desktop python3 "$SCRIPT_DIR/fake_desktop.py" serve --out "$WORK/desktop.json"
 	wait_for grep -q ready "$WORK/logs/fake-desktop.log" || die "fake desktop did not start"
 
-	start_background agent /target/release/uplink-agent console \
+	start_background agent setpriv --reuid="$AGENT_UID" --regid="$AGENT_UID" --clear-groups \
+		/target/release/uplink-agent console \
 		--endpoint "$SOCKET" --data-dir "$WORK/data" --log-dir "$WORK/agent-logs"
 	wait_for test -S "$SOCKET" || die "agent socket did not appear"
 
@@ -231,7 +246,7 @@ force_event() {
 	ip link set dummy0 up
 	cp "$(command -v python3)" "$WORK/bin/$name"
 	start_background listener python3 -m http.server 8099 --bind "$target"
-	start_background connector "$WORK/bin/$name" -c '
+	start_background connector setpriv --reuid="$AGENT_UID" --regid="$AGENT_UID" --clear-groups "$WORK/bin/$name" -c '
 import socket, time
 while True:
     try:
