@@ -19,7 +19,7 @@ correct key without parsing the raw bytes
 Generate once, on a trusted machine, outside the repo (never inside a repo
 checkout, so it can never be accidentally committed):
 
-```
+```bash
 npx @tauri-apps/cli signer generate -w "$HOME/.arcane-uplink/updater.key"
 ```
 
@@ -189,7 +189,7 @@ Every installer and the agent tarball
 root) has a `.sha256` and a `.sig`. The `.sig` and `updater.pub` are
 base64-wrapped minisign files, so decode them first:
 
-```
+```bash
 sha256sum -c <file>.sha256
 base64 -d updater.pub > updater.minisign.pub
 base64 -d <file>.sig > <file>.minisig
@@ -226,7 +226,7 @@ The trusted comment printed on success names the file it was made for
    releases in merge order, run once with a personal or project access token
    with `api` scope:
 
-   ```
+   ```bash
    curl --request PUT --header "PRIVATE-TOKEN: <token>" \
      --data "process_mode=oldest_first" \
      "https://gitlab.wobig.tech/api/v4/projects/104/resource_groups/release"

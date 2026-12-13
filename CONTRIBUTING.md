@@ -41,7 +41,7 @@ files. To keep that working:
 
 Every commit subject on an MR, and the MR title, must follow [Conventional Commits 1.0](https://www.conventionalcommits.org/en/v1.0.0/):
 
-```
+```text
 <type>[(<scope>)][!]: <description>
 ```
 
@@ -152,7 +152,9 @@ GitLab CI lives in `.gitlab-ci.yml` and `.gitlab/ci/*.yml`. Check the structure 
 | `general` | Docker, not privileged | Every Linux job in the pinned `ui-build` image (`UI_BUILD_TAG` at `UI_BUILD_DIGEST`); no pipeline builds it |
 | `windows` | Shell, Windows PowerShell 5.1 | Every Windows job |
 
-A merge request pipeline is lean and fully automatic: every job is required (no manual jobs, no `allow_failure`), so a green pipeline means the MR is ready for production. As a `needs:` DAG it runs `commits:conventional`, `lint:linux`, `lint:windows`, `test:linux`, `test:windows`, `version:check`, and the unsigned production builds `build:linux` and `build:windows` (artifacts kept 7 days). Merges are fast-forward, so `main` repeats none of it: it runs the `release` child pipeline (clean-checkout rebuild, sign, manifest, publish, create).
+A merge request pipeline is lean and fully automatic: every job is required (no manual jobs, no `allow_failure`), so a green pipeline means the MR is ready for production. As a `needs:` DAG it runs `commits:conventional`, `lint:linux`, `lint:windows`, `test:linux`, `test:windows`, `version:check`, `scan:secrets`, and the unsigned production builds `build:linux` and `build:windows` (artifacts kept 7 days). Merges are fast-forward, so `main` repeats none of it: it runs the `release` child pipeline (clean-checkout rebuild, sign, manifest, publish, create).
+
+`scan:secrets` runs gitleaks over the commits the MR adds. A false positive is triaged into `scripts/ci/gitleaks-baseline.json` with `sh scripts/ci/scan-secrets.sh --baseline` (needs docker); a true leak means rotating the secret. The release pipeline adds `release:sbom` (CycloneDX archives, no secrets) and `release:sign`, which reads the protected `UPDATER_SIGNING_KEY` and `UPDATER_SIGNING_KEY_PASSWORD` variables. See [release cut](docs/development/release-cut.md) for the setup and the first-release checks.
 
 The privileged Docker lab suites (network, eBPF, reachability, distro installs) are not CI jobs because no privileged runner exists. Run them locally with Docker (Docker Desktop with Git Bash on Windows, or Linux), all at once through `cargo xtask verify --full` or individually:
 

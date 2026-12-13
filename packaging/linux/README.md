@@ -115,7 +115,7 @@ not GPG-signed; apt does not check signatures on a local `.deb`.
 Download the rpm and `RPM-GPG-KEY-arcane-uplink.asc` from the release page,
 then:
 
-```
+```bash
 gpg --show-keys RPM-GPG-KEY-arcane-uplink.asc
 sudo rpm --import RPM-GPG-KEY-arcane-uplink.asc
 rpm -K arcane-uplink_<version>_linux_x86_64.rpm
