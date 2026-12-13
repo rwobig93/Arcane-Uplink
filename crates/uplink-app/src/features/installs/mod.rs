@@ -1,9 +1,10 @@
 //! Software screen: the package inventory, the install timeline and the reliability history.
 
-mod client;
+pub(crate) mod client;
 mod detail;
 mod detail_cause;
 mod inventory;
+mod menu_state;
 pub mod lib;
 mod reliability;
 mod timeline;
@@ -23,16 +24,21 @@ use uplink_proto::query::TimeRange;
 use self::client::{Failure, InstallsClient, StreamMessage};
 use self::detail::Detail;
 use self::inventory::InventoryState;
+use self::lib::menus::{MenuFacts, PageAction};
 use self::lib::scope::{ScopeRange, TimelineScope};
+use self::menu_state::{MenuReady, MenuTarget};
 use self::reliability::{unavailable_description, ReliabilityState};
 use self::timeline::TimelineState;
 use crate::format::ExportFormat;
 use crate::kit::command_block::Copied;
+use crate::kit::context_area::ContextTrigger;
 use crate::kit::export::{save_export, ExportOutcome};
 use crate::kit::modal;
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::table::{Outcome, TableKey, TableMessage};
-use crate::shell::entity_menu::EntityMenuRequest;
+use crate::kit::uninstall_dialog::{UninstallAction, UninstallDialog, UninstallMessage};
+use crate::platform::uninstall::{SystemEnv, UninstallEntry, UninstallError};
+use crate::shell::entity_menu::{EntityMenuRequest, LookupLabels};
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
 use crate::motion::Animate;
@@ -109,6 +115,8 @@ pub struct State {
     /// Whether each file the open record points at (executable, dump, report, core file)
     /// exists, keyed by display path. Absent until checked.
     detail_paths: std::collections::HashMap<String, bool>,
+    /// The uninstall dialog chosen from a package menu.
+    uninstall: Option<UninstallDialog>,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +185,25 @@ pub enum Message {
     EventViewerOpened(Result<(), ShellActionError>),
     SearchWeb,
     SearchOpened(Result<(), ShellActionError>),
+    /// A right click or the menu key on a timeline install row.
+    EventMenu(usize, ContextTrigger),
+    /// A right click on a timeline reliability row.
+    ReliabilityMenu(usize, ContextTrigger),
+    /// A right click on a label and value row of the detail dialog.
+    FieldMenu {
+        label: String,
+        value: String,
+        trigger: ContextTrigger,
+    },
+    /// The availability checks of a menu finished.
+    MenuReady(Box<MenuReady>),
+    /// An item of a menu was chosen that this screen handles.
+    Menu {
+        target: Box<MenuTarget>,
+        action: PageAction,
+    },
+    Uninstall(UninstallMessage),
+    UninstallLaunched(Result<(), UninstallError>),
 }
 
 impl State {
@@ -203,6 +230,7 @@ impl State {
             subscription: None,
             detail: None,
             detail_paths: std::collections::HashMap::new(),
+            uninstall: None,
         }
     }
 
@@ -273,9 +301,22 @@ impl State {
                 Task::none()
             }
             Message::ReliabilityTable(message) => {
+                let context = match &message {
+                    TableMessage::Context { row, trigger } => Some((*row, *trigger)),
+                    _ => None,
+                };
                 let outcome = self.reliability.update_table(message);
+                let menu = context
+                    .and_then(|(row, trigger)| {
+                        let event = self.reliability.event_at_row(row)?;
+                        Some(Self::begin_menu(
+                            MenuTarget::Reliability(event.clone()),
+                            trigger,
+                        ))
+                    })
+                    .unwrap_or_else(Task::none);
                 let open = self.open_activated(outcome);
-                Task::batch([open, self.reliability.scroll_task()])
+                Task::batch([open, menu, self.reliability.scroll_task()])
             }
             Message::ReliabilitySearch(search) => {
                 self.reliability.set_search(search);
@@ -296,13 +337,14 @@ impl State {
                     _ => None,
                 };
                 let outcome = self.inventory.update_table(message);
-                if let Some((row, trigger)) = context {
-                    if let Some(entity) = self.inventory.entity_at_row(row) {
-                        ctx.request_entity_menu(EntityMenuRequest::new(entity, trigger));
-                    }
-                }
+                let menu = context
+                    .and_then(|(row, trigger)| {
+                        let record = self.inventory.record_at_row(row)?;
+                        Some(Self::begin_menu(MenuTarget::Package(record.clone()), trigger))
+                    })
+                    .unwrap_or_else(Task::none);
                 let open = self.open_package(outcome);
-                Task::batch([open, self.inventory.scroll_task()])
+                Task::batch([open, menu, self.inventory.scroll_task()])
             }
             Message::TableKey(key) => match self.tabs.selected() {
                 INVENTORY_TAB => {
@@ -409,6 +451,10 @@ impl State {
                     Task::none()
                 }
             }
+            Message::Escape if self.uninstall.is_some() => {
+                self.uninstall = None;
+                Task::none()
+            }
             Message::CloseDetail | Message::Escape => {
                 self.detail = None;
                 self.detail_paths.clear();
@@ -504,6 +550,121 @@ impl State {
                 }
                 Task::none()
             }
+            Message::EventMenu(index, trigger) => match self.timeline.event_at(index) {
+                Some(event) => Self::begin_menu(MenuTarget::Install(event.clone()), trigger),
+                None => Task::none(),
+            },
+            Message::ReliabilityMenu(index, trigger) => {
+                match self.timeline.reliability_at(index) {
+                    Some(event) => {
+                        Self::begin_menu(MenuTarget::Reliability(event.clone()), trigger)
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::FieldMenu {
+                label,
+                value,
+                trigger,
+            } => Self::begin_menu(MenuTarget::Field { label, value }, trigger),
+            Message::MenuReady(ready) => {
+                self.show_menu(*ready, ctx);
+                Task::none()
+            }
+            Message::Menu { target, action } => self.run_menu_action(*target, action, ctx),
+            Message::Uninstall(message) => self.update_uninstall(message, ctx),
+            Message::UninstallLaunched(result) => {
+                match result {
+                    Ok(()) => self.uninstall = None,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not start the uninstaller");
+                        ctx.toast(
+                            ToastOptions::error(error.to_string())
+                                .title("Could not start the uninstaller"),
+                        );
+                        if let Some(dialog) = self.uninstall.as_mut() {
+                            dialog.failed(error.to_string());
+                        }
+                    }
+                }
+                Task::none()
+            }
+        }
+    }
+
+    /// Starts the availability checks of a menu; the shell shows it once they finish.
+    fn begin_menu(target: MenuTarget, trigger: ContextTrigger) -> Task<Message> {
+        let paths = target.paths(&SystemEnv);
+        Task::perform(MenuReady::check(target, trigger, paths), |ready| {
+            Message::MenuReady(Box::new(ready))
+        })
+    }
+
+    fn show_menu(&self, ready: MenuReady, ctx: &mut AppCtx) {
+        let env = SystemEnv;
+        let facts = MenuFacts {
+            env: &env,
+            paths: ready.paths,
+            app_package: ready
+                .target
+                .app_identity()
+                .and_then(|id| self.inventory.package_for_app(id))
+                .map(str::to_owned),
+            search_provider: LookupLabels::from_builder(&ctx.url_builder()).search,
+            privileged: true,
+        };
+        let menu = ready.target.menu(&facts);
+        ctx.request_entity_menu(EntityMenuRequest::custom(menu, ready.trigger));
+    }
+
+    fn run_menu_action(
+        &mut self,
+        target: MenuTarget,
+        action: PageAction,
+        ctx: &mut AppCtx,
+    ) -> Task<Message> {
+        match action {
+            PageAction::Details => match target.detail() {
+                Some(detail) => self.open_detail(detail),
+                None => Task::none(),
+            },
+            PageAction::ShowInTimeline { key, at_unix_ms } => {
+                self.update(Message::ShowScope { key, at_unix_ms }, ctx)
+            }
+            PageAction::Uninstall => {
+                if let MenuTarget::Package(record) = target {
+                    self.uninstall = Some(UninstallDialog::new(
+                        record.name.clone(),
+                        UninstallEntry::for_record(&record),
+                    ));
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn update_uninstall(&mut self, message: UninstallMessage, ctx: &mut AppCtx) -> Task<Message> {
+        let Some(dialog) = self.uninstall.as_mut() else {
+            return Task::none();
+        };
+        match dialog.update(message) {
+            UninstallAction::None => Task::none(),
+            UninstallAction::Close => {
+                self.uninstall = None;
+                Task::none()
+            }
+            UninstallAction::Copied(copied) => {
+                ctx.toast(copied.toast());
+                copied.write()
+            }
+            UninstallAction::Launch(entry) => Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || entry.launch())
+                        .await
+                        .unwrap_or_else(|error| Err(UninstallError::Launch(error.to_string())))
+                },
+                Message::UninstallLaunched,
+            ),
         }
     }
 
@@ -516,12 +677,13 @@ impl State {
         let keys = if self.availability == Availability::Ready
             && matches!(self.tabs.selected(), INVENTORY_TAB | RELIABILITY_TAB)
             && self.detail.is_none()
+            && self.uninstall.is_none()
         {
             iced::event::listen_with(key_pressed)
         } else {
             Subscription::none()
         };
-        let escape = if self.detail.is_some() {
+        let escape = if self.detail.is_some() || self.uninstall.is_some() {
             iced::event::listen_with(escape_pressed)
         } else {
             Subscription::none()
@@ -1039,5 +1201,150 @@ mod tests {
         let idle = into_recipes(state.subscription(&ctx)).len();
         let _ = state.update(Message::OpenEvent(0), &mut ctx);
         assert_eq!(into_recipes(state.subscription(&ctx)).len(), idle + 1);
+    }
+
+    fn shown_menu(ctx: &mut AppCtx) -> crate::kit::context_menu::ContextMenu<crate::shell::app::Message> {
+        ctx.take_entity_menu_request()
+            .and_then(|request| request.prebuilt)
+            .expect("the page asked the shell for a menu")
+    }
+
+    fn menu_ready(target: MenuTarget) -> Message {
+        Message::MenuReady(Box::new(MenuReady {
+            target,
+            trigger: ContextTrigger::Pointer(iced::Point::ORIGIN),
+            paths: std::collections::HashMap::new(),
+        }))
+    }
+
+    fn index_of(
+        menu: &crate::kit::context_menu::ContextMenu<crate::shell::app::Message>,
+        label: &str,
+    ) -> usize {
+        use crate::kit::context_menu::MenuEntry;
+        menu.entries()
+            .iter()
+            .position(|e| matches!(e, MenuEntry::Item(item) if item.label == label))
+            .unwrap_or_else(|| panic!("no item {label}"))
+    }
+
+    #[test]
+    fn a_ready_menu_is_handed_to_the_shell() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let _ = state.update(menu_ready(MenuTarget::Package(package("Alpha"))), &mut ctx);
+        assert!(!shown_menu(&mut ctx).is_empty());
+        assert!(ctx.take_entity_menu_request().is_none());
+    }
+
+    #[test]
+    fn a_menu_on_an_out_of_range_row_does_nothing() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        with_packages(&mut state);
+        let none = state.update(Message::EventMenu(9, ContextTrigger::Pointer(iced::Point::ORIGIN)), &mut ctx);
+        assert_eq!(none.units(), 0);
+        let none = state.update(
+            Message::ReliabilityMenu(9, ContextTrigger::Pointer(iced::Point::ORIGIN)),
+            &mut ctx,
+        );
+        assert_eq!(none.units(), 0);
+        let none = state.update(
+            Message::Table(TableMessage::Context {
+                row: 9,
+                trigger: ContextTrigger::Pointer(iced::Point::ORIGIN),
+            }),
+            &mut ctx,
+        );
+        // Only the scroll task of the table remains.
+        let _ = none;
+        assert!(ctx.take_entity_menu_request().is_none());
+    }
+
+    #[test]
+    fn choosing_show_details_dispatches_the_page_message_once() {
+        use crate::features::FeatureMessage;
+        use crate::shell::app::Message as ShellMessage;
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let _ = state.update(menu_ready(MenuTarget::Package(package("Alpha"))), &mut ctx);
+        let menu = shown_menu(&mut ctx);
+        let chosen = menu
+            .action(index_of(&menu, "Show details"))
+            .cloned()
+            .expect("enabled");
+        let ShellMessage::Feature(feature) = chosen else {
+            panic!("a page action must come back to the page");
+        };
+        let FeatureMessage::Installs(message) = *feature else {
+            panic!("wrong page");
+        };
+        let _ = state.update(message, &mut ctx);
+        assert!(matches!(&state.detail, Some(Detail::Package(r)) if r.name == "Alpha"));
+    }
+
+    #[test]
+    fn shell_items_run_in_the_shell_not_on_the_page() {
+        use crate::shell::app::Message as ShellMessage;
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let _ = state.update(menu_ready(MenuTarget::Package(package("Alpha"))), &mut ctx);
+        let menu = shown_menu(&mut ctx);
+        let chosen = menu
+            .action(index_of(&menu, "Copy name"))
+            .cloned()
+            .expect("enabled");
+        assert!(matches!(chosen, ShellMessage::EntityAction(_)));
+    }
+
+    #[test]
+    fn uninstall_opens_a_dialog_that_escape_closes_before_the_detail() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let _ = state.update(Message::OpenEvent(0), &mut ctx);
+        let _ = state.update(
+            Message::Menu {
+                target: Box::new(MenuTarget::Package(package("vim"))),
+                action: PageAction::Uninstall,
+            },
+            &mut ctx,
+        );
+        assert!(state.uninstall.is_some());
+        let _ = state.update(Message::Escape, &mut ctx);
+        assert!(state.uninstall.is_none());
+        assert!(state.detail.is_some());
+    }
+
+    #[test]
+    fn a_failed_uninstaller_keeps_the_dialog_and_toasts() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let _ = state.update(
+            Message::Menu {
+                target: Box::new(MenuTarget::Package(package("vim"))),
+                action: PageAction::Uninstall,
+            },
+            &mut ctx,
+        );
+        let _ = state.update(
+            Message::UninstallLaunched(Err(UninstallError::Launch("denied".into()))),
+            &mut ctx,
+        );
+        assert!(state.uninstall.is_some());
+        assert_eq!(ctx.toasts.options().count(), 1);
+        let _ = state.update(Message::UninstallLaunched(Ok(())), &mut ctx);
+        assert!(state.uninstall.is_none());
+    }
+
+    #[test]
+    fn showing_a_package_in_the_timeline_goes_through_the_scope() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        ready(&mut state, false);
+        let _ = state.update(
+            Message::Menu {
+                target: Box::new(MenuTarget::Package(package("Widget"))),
+                action: PageAction::ShowInTimeline {
+                    key: "Widget".into(),
+                    at_unix_ms: None,
+                },
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.tabs.selected(), TIMELINE_TAB);
+        assert!(state.timeline.scope().is_some());
     }
 }

@@ -14,10 +14,13 @@ use super::{Availability, ExportTarget, Load, Message, State, INVENTORY_TAB, REL
 use crate::copy;
 use crate::features::resources::live::metrics::group_thousands;
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::context_row::ContextRow;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
 use crate::kit::form::{chip, small_button};
 use crate::kit::list::ListRow;
+use crate::kit::modal::{Modal, ModalSize};
+use crate::kit::uninstall_dialog::{UninstallDialog, UninstallMessage};
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::scroll::ScrollPage;
@@ -65,13 +68,34 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
-    match &state.detail {
+    let page = match &state.detail {
         Some(open) => {
             let urls = UrlBuilder::new(&ctx.config.lookup_providers);
             detail::view(page, open, &state.detail_paths, &urls, p)
         }
         None => page,
+    };
+    match &state.uninstall {
+        Some(dialog) => uninstall_modal(page, dialog, p),
+        None => page,
     }
+}
+
+/// The uninstall dialog over the page.
+fn uninstall_modal<'a>(
+    base: Element<'a, Message>,
+    dialog: &'a UninstallDialog,
+    p: Palette,
+) -> Element<'a, Message> {
+    Modal::new(
+        base,
+        dialog.body(p).map(Message::Uninstall),
+        Message::Uninstall(UninstallMessage::Close),
+    )
+    .title(dialog.title())
+    .footer(dialog.footer(p).map(Message::Uninstall))
+    .size(ModalSize::Standard)
+    .view(p)
 }
 
 fn skeleton_page<'a>(p: Palette, clock: &MotionClock) -> Element<'a, Message> {
@@ -512,9 +536,11 @@ fn event_row<'a>(line: &'a EventLine, p: Palette) -> Element<'a, Message> {
     let cells = cells
         .push(Badge::new(line.precision).tone(line.precision_tone).view(p))
         .push(text(line.via.as_str()).size(12).color(p.text_muted));
-    ListRow::new(cells)
-        .on_press(Message::OpenEvent(line.index))
-        .view(p)
+    let index = line.index;
+    let row = ListRow::new(cells)
+        .on_press(Message::OpenEvent(index))
+        .view(p);
+    ContextRow::wrap(row, false, move |trigger| Message::EventMenu(index, trigger))
 }
 
 fn reliability_row<'a>(line: &'a ReliabilityLine, p: Palette) -> Element<'a, Message> {
@@ -528,9 +554,13 @@ fn reliability_row<'a>(line: &'a ReliabilityLine, p: Palette) -> Element<'a, Mes
     if let Some(message) = &line.message {
         cells = cells.push(text(message.as_str()).size(12).color(p.text_muted));
     }
-    ListRow::new(cells)
-        .on_press(Message::OpenReliability(line.index))
-        .view(p)
+    let index = line.index;
+    let row = ListRow::new(cells)
+        .on_press(Message::OpenReliability(index))
+        .view(p);
+    ContextRow::wrap(row, false, move |trigger| {
+        Message::ReliabilityMenu(index, trigger)
+    })
 }
 
 #[cfg(test)]

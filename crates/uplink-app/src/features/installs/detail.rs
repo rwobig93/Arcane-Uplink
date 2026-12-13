@@ -30,7 +30,8 @@ use super::lib::timeline::{event_kind_label, version_diff_for};
 use super::Message;
 use crate::format::time::{format_absolute, format_absolute_at};
 use crate::kit::badge::{Badge, Tone};
-use crate::kit::field_list::{FieldList, COLUMN_GAP, LABEL_WIDTH};
+use crate::kit::context_row::ContextRow;
+use crate::kit::field_list::{field_row, FieldList, COLUMN_GAP, LABEL_WIDTH};
 use crate::kit::focus_button::focus_button;
 use crate::kit::modal::{self, Modal, ModalSize};
 use crate::kit::panel::Section;
@@ -316,7 +317,7 @@ pub fn view<'a>(
     match detail {
         Detail::Install(_) | Detail::Package(_) => {
             body =
-                body.push(Section::new("Details", FieldList::new(detail.fields()).view(p)).view(p));
+                body.push(Section::new("Details", field_rows(detail.fields(), p)).view(p));
         }
         Detail::Reliability(event) => {
             let sections = reliability_sections(event);
@@ -326,7 +327,7 @@ pub fn view<'a>(
                         .view(p),
                 )
                 .push(
-                    Section::new("Summary", FieldList::new(sections.summary.clone()).view(p))
+                    Section::new("Summary", field_rows(sections.summary.clone(), p))
                         .view(p),
                 );
             if let Some(cause) = &sections.likely_cause {
@@ -336,7 +337,7 @@ pub fn view<'a>(
                 .push(
                     Section::new(
                         "Technical details",
-                        FieldList::new(sections.technical.clone()).view(p),
+                        field_rows(sections.technical.clone(), p),
                     )
                     .view(p),
                 )
@@ -352,6 +353,24 @@ pub fn view<'a>(
         .size(ModalSize::Standard)
         .footer(footer(p))
         .view(p)
+}
+
+/// Label and value rows; a right click on a row offers to copy it.
+fn field_rows<'a>(rows: Vec<(String, String)>, p: Palette) -> Element<'a, Message> {
+    let mut list = column![].spacing(6);
+    for (label, value) in rows {
+        let (menu_label, menu_value) = (label.clone(), value.clone());
+        list = list.push(ContextRow::wrap(
+            field_row(label, value, p),
+            false,
+            move |trigger| Message::FieldMenu {
+                label: menu_label.clone(),
+                value: menu_value.clone(),
+                trigger,
+            },
+        ));
+    }
+    list.into()
 }
 
 fn command_line<'a>(command: &str, copy: Message, p: Palette) -> Element<'a, Message> {

@@ -18,7 +18,6 @@ use super::lib::source_labels::{source_key, source_label};
 use super::Message;
 use crate::format::{ExportTable, UNKNOWN};
 use crate::kit::table::{Column, Outcome, SortDirection, TableKey, TableMessage, TableState};
-use crate::shell::entity_menu::EntityRef;
 use crate::theme::color::with_alpha;
 use crate::theme::style::alpha;
 
@@ -333,13 +332,12 @@ impl InventoryState {
         self.shown.get(row).and_then(|&i| self.records.get(i))
     }
 
-    /// The menu subject for the row at table index `row`.
-    pub fn entity_at_row(&self, row: usize) -> Option<EntityRef> {
-        let record = self.records.get(*self.shown.get(row)?)?;
-        Some(EntityRef::Package {
-            key: record.key.0.clone(),
-            name: record.name.clone(),
-        })
+    /// Key of the package whose application identity is `app_identity_id`.
+    pub fn package_for_app(&self, app_identity_id: &str) -> Option<&str> {
+        self.records
+            .iter()
+            .find(|r| r.app_identity_id.as_deref() == Some(app_identity_id))
+            .map(|r| r.key.0.as_str())
     }
 
     pub fn update_table(&mut self, message: TableMessage) -> Outcome {

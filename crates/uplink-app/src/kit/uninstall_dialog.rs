@@ -30,6 +30,7 @@ pub enum UninstallAction {
     Close,
 }
 
+#[derive(Debug)]
 pub struct UninstallDialog {
     app: String,
     entry: UninstallEntry,

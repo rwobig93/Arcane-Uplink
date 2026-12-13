@@ -6,6 +6,7 @@ pub mod distinct_sources;
 pub mod inventory_export;
 pub mod inventory_filter;
 pub mod likely_cause;
+pub mod menus;
 pub mod package_fields;
 pub mod precision;
 pub mod reliability_actions;

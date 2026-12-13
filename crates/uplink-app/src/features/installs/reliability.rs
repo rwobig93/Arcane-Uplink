@@ -150,6 +150,7 @@ impl ReliabilityState {
     pub fn new() -> Self {
         let mut table = TableState::default();
         table.set_sort(Some(("time", SortDirection::Descending)));
+        table.set_row_context(true);
         Self {
             preset: DEFAULT_PRESET,
             events: Vec::new(),
