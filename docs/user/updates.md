@@ -46,6 +46,7 @@ Updating from any 0.x release (0.1.0 to 0.5.0) to 1.0 keeps your settings, histo
 
 - The only data that does not carry over is the "alert fired" events recorded by 0.1.0, which are dropped when the history is upgraded
 - A newer app setting or widget file is read by an older version without being changed, but values the older version does not know are dropped the next time it saves
+- An app left open through the update, or a 0.2.0 to 0.5.0 app talking to the 1.0 service, keeps working. A 0.1.0 app does not connect to the 1.0 service; the app names which half to update, see [Troubleshooting](troubleshooting.md#the-app-says-the-service-is-a-different-version)
 - Going back to a 0.x version after the update is not supported. The service stops with the message "the database was written by a newer version of Arcane Uplink"; see [Troubleshooting](troubleshooting.md#the-service-does-not-start-after-installing-an-older-version)
 - If an in-app update fails, the tab shows "Failed" with the reason. Choose **Retry install**, or download the installer or package from the release page and install it yourself
 
