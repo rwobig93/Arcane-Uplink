@@ -43,14 +43,21 @@ mod os {
 
     use crate::platform::elevation::{sid_string, Elevation};
 
-    /// The user owns the item. A file owned by someone else, or by the Administrators group, is
-    /// treated as needing approval even where an access list would let the user delete it; a
-    /// wrong "no" only costs a prompt, a wrong "yes" is corrected by the denied-access retry.
+    /// The user owns the item: the file owner is the user or the token's default owner, which
+    /// is the Administrators group for an elevated administrator. A file owned by someone
+    /// else is treated as needing approval even where an access list would let the user
+    /// delete it; a wrong "no" only costs a prompt, a wrong "yes" is corrected by the
+    /// denied-access retry.
     pub fn can_delete(path: &str) -> bool {
         let Ok(user) = Elevation::current_user_sid() else {
             return false;
         };
-        owner_sid(path).is_some_and(|owner| owner == user)
+        let default_owner = Elevation::current_default_owner_sid().ok();
+        owner_sid(path).is_some_and(|owner| is_own(&owner, &user, default_owner.as_deref()))
+    }
+
+    pub(super) fn is_own(owner: &str, user: &str, default_owner: Option<&str>) -> bool {
+        owner == user || default_owner == Some(owner)
     }
 
     fn owner_sid(path: &str) -> Option<String> {
@@ -493,6 +500,21 @@ mod tests {
         let after = stat.rsplit_once(')').unwrap().1;
         let ticks: u64 = after.split_whitespace().nth(19).unwrap().parse().unwrap();
         ProcessStart::NativeTicks(ticks)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ownership_matches_the_user_or_the_token_default_owner_only() {
+        use super::os::is_own;
+
+        let user = "S-1-5-21-1-2-3-1001";
+        let admins = "S-1-5-32-544";
+        assert!(is_own(user, user, Some(user)));
+        assert!(is_own(user, user, None));
+        assert!(is_own(admins, user, Some(admins)));
+        assert!(!is_own(admins, user, Some(user)));
+        assert!(!is_own(admins, user, None));
+        assert!(!is_own("S-1-5-18", user, Some(admins)));
     }
 
     #[test]

@@ -244,9 +244,9 @@ mod token {
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{
         CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, TokenElevation,
-        TokenElevationType, TokenElevationTypeLimited, TokenUser, WinBuiltinAdministratorsSid,
+        TokenElevationType, TokenElevationTypeLimited, TokenOwner, TokenUser, WinBuiltinAdministratorsSid,
         PSID, SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE,
-        TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+        TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -293,10 +293,33 @@ mod token {
 
         /// The SID of the token's user in string form.
         pub fn user_sid(&self) -> io::Result<String> {
+            self.sid_of(TokenUser, |buffer| {
+                // SAFETY: the buffer holds a TOKEN_USER whose SID points into the same buffer.
+                unsafe { buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned() }
+                    .User
+                    .Sid
+            })
+        }
+
+        /// The SID the token gives to objects it creates (for an elevated administrator this
+        /// is the Administrators group, not the user), in string form.
+        pub fn default_owner_sid(&self) -> io::Result<String> {
+            self.sid_of(TokenOwner, |buffer| {
+                // SAFETY: the buffer holds a TOKEN_OWNER whose SID points into the same buffer.
+                unsafe { buffer.as_ptr().cast::<TOKEN_OWNER>().read_unaligned() }.Owner
+            })
+        }
+
+        /// Reads a variable-size token information class and converts the SID `pick` finds in it.
+        fn sid_of(
+            &self,
+            class: TOKEN_INFORMATION_CLASS,
+            pick: impl Fn(&[u8]) -> PSID,
+        ) -> io::Result<String> {
             let mut len = 0u32;
             // SAFETY: a null buffer asks for the required size.
             unsafe {
-                let _ = GetTokenInformation(self.0, TokenUser, None, 0, &mut len);
+                let _ = GetTokenInformation(self.0, class, None, 0, &mut len);
             }
             if len == 0 {
                 return Err(io::Error::last_os_error());
@@ -306,18 +329,14 @@ mod token {
             unsafe {
                 GetTokenInformation(
                     self.0,
-                    TokenUser,
+                    class,
                     Some(buffer.as_mut_ptr().cast()),
                     len,
                     &mut len,
                 )
             }
             .map_err(io::Error::other)?;
-            // SAFETY: the buffer now holds a TOKEN_USER whose SID points into the same buffer.
-            let sid: PSID = unsafe { buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned() }
-                .User
-                .Sid;
-            sid_string(sid)
+            sid_string(pick(&buffer))
         }
     }
 
@@ -403,6 +422,11 @@ impl Elevation {
     /// The SID of the user this process runs as, from its token rather than the environment.
     pub fn current_user_sid() -> std::io::Result<String> {
         ProcessToken::open()?.user_sid()
+    }
+
+    /// The SID that owns the objects this process creates, from its token.
+    pub fn current_default_owner_sid() -> std::io::Result<String> {
+        ProcessToken::open()?.default_owner_sid()
     }
 
     /// Starts this executable elevated through UAC with `args`; does not exit. Blocks until the
