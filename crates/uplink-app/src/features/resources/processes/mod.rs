@@ -3,6 +3,7 @@
 //! The list is fetched on demand (the live snapshot feed leaves processes out) and refreshed on
 //! a timer that only runs while the tab is on screen.
 
+mod actions;
 mod columns;
 mod listing;
 mod sort;
@@ -13,30 +14,41 @@ use std::time::Duration;
 
 use iced::event::{self, Event, Status as EventStatus};
 use iced::keyboard;
-use iced::widget::{column, container, row, space, text};
+use iced::widget::{column, container, row, space, stack, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use uplink_proto::resources::{
-    Command, ProcessSort, ProcessStats, ReadCommand, Response, MAX_PROCESS_LIMIT, PILLAR,
+    Command, ProcessIoScope, ProcessSort, ProcessStats, ReadCommand, Response, MAX_PROCESS_LIMIT,
+    PILLAR,
 };
 
-use self::columns::{flat_columns, tree_columns, tree_info, ProcessRow};
+use self::actions::{ProcessMenu, ProcessMenuAction};
+use self::columns::{flat_columns, tree_columns, tree_info, ColumnBasis, ProcessRow};
 use self::listing::Listing;
 use super::live::client::{Failure, ResourcesClient};
+use crate::entity::{
+    EntityActionFlow, EntityActions, EntityFacts, EntityTarget, EntityVerb, FlowMessage,
+};
+use crate::features::FeatureMessage;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{chip, small_button};
 use crate::kit::search_field::SearchField;
 use crate::kit::table::{table, Column, Outcome, TableKey, TableMessage, TableState, TreeInfo};
+use crate::kit::toast::ToastOptions;
+use crate::kit::tooltip::Tooltip;
 use crate::motion::MotionClock;
+use crate::shell::app::Message as ShellMessage;
 use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::entity_menu::EntityMenuRequest;
 use crate::theme::ButtonKind;
 
 /// Far slower than the 1 s live feed: a full process enumeration is the costliest sample.
 const REFRESH: Duration = Duration::from_secs(5);
 
+/// The sort chips; the I/O chip's label depends on the operating system and is set in `view`.
 const SORTS: [(ProcessSort, &str); 4] = [
     (ProcessSort::Cpu, "CPU"),
     (ProcessSort::Memory, "Memory"),
-    (ProcessSort::DiskIo, "Disk activity"),
+    (ProcessSort::DiskIo, ""),
     (ProcessSort::Gpu, "GPU"),
 ];
 
@@ -53,13 +65,28 @@ pub enum Message {
     Refresh,
     Loaded {
         generation: u64,
-        result: Result<Vec<ProcessStats>, Failure>,
+        result: Result<Loaded, Failure>,
     },
     Search(String),
     Sort(ProcessSort),
     ToggleTree,
     Table(TableMessage),
     Key(TableKey),
+    /// A change chosen in the row menu, to confirm and run.
+    Run {
+        target: EntityTarget,
+        verb: EntityVerb,
+    },
+    Flow(FlowMessage),
+    FlowEscape,
+    Facts(Box<EntityFacts>),
+}
+
+/// One answer of the agent: the process list and, when asked, what the I/O counters cover.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    processes: Vec<ProcessStats>,
+    io: Option<ProcessIoScope>,
 }
 
 pub struct State {
@@ -71,8 +98,12 @@ pub struct State {
     /// Why the latest refresh failed while older rows are still shown.
     stale_reason: Option<String>,
     table: TableState,
+    basis: ColumnBasis,
+    /// Whether the I/O scope is read again with the next listing.
+    read_scope: bool,
     flat_columns: Vec<Column<ProcessRow, Message>>,
     tree_columns: Vec<Column<ProcessRow, Message>>,
+    flow: EntityActionFlow,
     generation: u64,
     in_flight: bool,
 }
@@ -89,6 +120,9 @@ impl fmt::Debug for State {
 
 impl State {
     pub fn new(ctx: &AppCtx) -> Self {
+        let basis = ColumnBasis::default();
+        let mut table = TableState::default();
+        table.set_row_context(true);
         Self {
             client: ResourcesClient::new(ctx.host.clone()),
             visible: false,
@@ -96,15 +130,18 @@ impl State {
             rows: Vec::new(),
             status: Status::Loading,
             stale_reason: None,
-            table: TableState::default(),
-            flat_columns: flat_columns(),
-            tree_columns: tree_columns(),
+            table,
+            basis,
+            read_scope: true,
+            flat_columns: flat_columns(basis),
+            tree_columns: tree_columns(basis),
+            flow: EntityActionFlow::new(EntityActions::new(ctx.host.clone())),
             generation: 0,
             in_flight: false,
         }
     }
 
-    pub fn update(&mut self, message: Message, _ctx: &mut AppCtx) -> Task<Message> {
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
         let task = match message {
             Message::Refresh => {
                 if self.visible && !self.in_flight {
@@ -143,13 +180,43 @@ impl State {
                 } else {
                     &self.flat_columns
                 };
+                let context = match &message {
+                    TableMessage::Context { row, trigger } => Some((*row, *trigger)),
+                    _ => None,
+                };
                 let outcome = self.table.update(message, &self.rows, columns);
                 self.on_outcome(outcome);
+                if let Some((row, trigger)) = context {
+                    self.open_menu(row, trigger, ctx);
+                }
                 Task::none()
             }
             Message::Key(key) => {
                 let outcome = self.table.navigate(key);
                 self.on_outcome(outcome);
+                Task::none()
+            }
+            Message::Run { target, verb } => match self.flow.open(ctx, target, verb) {
+                Ok(task) => task.map(Message::Flow),
+                Err(busy) => {
+                    ctx.toast(ToastOptions::info(busy.to_string()));
+                    Task::none()
+                }
+            },
+            Message::Flow(message) => {
+                let (task, outcome) = self.flow.update(message, ctx);
+                let refresh = match outcome {
+                    Some(outcome) if outcome.result.is_ok() => self.refresh_now(),
+                    _ => Task::none(),
+                };
+                Task::batch([task.map(Message::Flow), refresh])
+            }
+            Message::FlowEscape => match self.flow.escape() {
+                Some(message) => self.update(Message::Flow(message), ctx),
+                None => Task::none(),
+            },
+            Message::Facts(facts) => {
+                self.flow.actions_mut().apply(*facts);
                 Task::none()
             }
         };
@@ -166,9 +233,15 @@ impl State {
         )
         .width(280)
         .view(p);
-        let sorts = row(SORTS
-            .iter()
-            .map(|&(sort, label)| chip(p, label, self.listing.sort == sort, Message::Sort(sort))))
+        let sorts = row(SORTS.iter().map(|&(sort, label)| {
+            let io = sort == ProcessSort::DiskIo;
+            let label = if io { self.basis.io_sort_label() } else { label };
+            let chip = chip(p, label, self.listing.sort == sort, Message::Sort(sort));
+            match self.basis.io_help().filter(|_| io) {
+                Some(help) => Tooltip::new(chip, help).view(p),
+                None => chip,
+            }
+        }))
         .spacing(4);
         let tree_toggle = small_button(
             p,
@@ -227,11 +300,14 @@ impl State {
             }
         };
 
-        column![controls, body]
+        let page = column![controls, body]
             .spacing(12)
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+        match self.flow.view(ctx) {
+            Some(dialog) => stack![page, dialog.map(Message::Flow)].into(),
+            None => page.into(),
+        }
     }
 
     /// Tells the tab whether it is on screen; showing it requests a fresh listing.
@@ -245,7 +321,11 @@ impl State {
             self.rebuild();
         }
         if visible {
-            self.request()
+            self.read_scope = true;
+            Task::batch([
+                self.request(),
+                self.flow.actions().refresh().map(Message::Facts),
+            ])
         } else {
             Task::none()
         }
@@ -255,15 +335,17 @@ impl State {
         if !self.visible {
             return Subscription::none();
         }
-        Subscription::batch([
-            iced::time::every(REFRESH).map(|_| Message::Refresh),
-            event::listen_with(key_message),
-        ])
+        let keys = if self.flow.is_open() {
+            event::listen_with(flow_escape)
+        } else {
+            event::listen_with(key_message)
+        };
+        Subscription::batch([iced::time::every(REFRESH).map(|_| Message::Refresh), keys])
     }
 
-    /// The table has no animations.
-    pub fn is_animating(&self, _clock: &MotionClock) -> bool {
-        false
+    /// Only the action dialog animates (its spinner and progress bar).
+    pub fn is_animating(&self, clock: &MotionClock) -> bool {
+        self.flow.wants_frames(clock)
     }
 
     fn columns(&self) -> &[Column<ProcessRow, Message>] {
@@ -287,20 +369,53 @@ impl State {
         self.generation += 1;
         self.in_flight = true;
         let generation = self.generation;
+        let read_scope = std::mem::take(&mut self.read_scope);
         Task::perform(
-            fetch(self.client.clone(), self.listing.sort),
+            fetch(self.client.clone(), self.listing.sort, read_scope),
             move |result| Message::Loaded { generation, result },
         )
     }
 
-    fn on_loaded(&mut self, generation: u64, result: Result<Vec<ProcessStats>, Failure>) {
+    /// A new listing now, replacing a request that is still out.
+    fn refresh_now(&mut self) -> Task<Message> {
+        if self.visible {
+            self.request()
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Shows the menu of the row the table just selected.
+    fn open_menu(&self, row: usize, trigger: crate::kit::context_area::ContextTrigger, ctx: &mut AppCtx) {
+        let Some(row) = self.rows.get(row) else {
+            return;
+        };
+        let actions = self.flow.actions();
+        let menu = ProcessMenu::build(
+            &row.stats,
+            ProcessMenu::kill_mode(actions.is_windows()),
+            |target, verb| actions.plan(target, verb),
+        )
+        .map(|action| match action {
+            ProcessMenuAction::Shell(action) => ShellMessage::EntityAction(action),
+            ProcessMenuAction::Run { target, verb } => ShellMessage::Feature(Box::new(
+                FeatureMessage::Resources(super::Message::Processes(Message::Run { target, verb })),
+            )),
+        });
+        ctx.request_entity_menu(EntityMenuRequest::custom(menu, trigger));
+    }
+
+    fn on_loaded(&mut self, generation: u64, result: Result<Loaded, Failure>) {
         if generation != self.generation {
             return;
         }
         self.in_flight = false;
         match result {
-            Ok(processes) => {
-                self.listing.all = processes;
+            Ok(loaded) => {
+                if let Some(io) = loaded.io {
+                    self.basis.io = io;
+                }
+                self.listing.all = loaded.processes;
                 self.status = Status::Ready;
                 self.stale_reason = None;
                 self.rebuild();
@@ -335,6 +450,13 @@ impl State {
             .and_then(|i| self.rows.get(i))
             .map(|r| r.stats.pid);
         self.rows = self.listing.rows();
+        let basis = ColumnBasis::for_rows(self.basis.io, &self.listing.all);
+        if basis != self.basis {
+            self.basis = basis;
+            self.flat_columns = flat_columns(basis);
+            self.tree_columns = tree_columns(basis);
+            self.table.set_sort(None);
+        }
         let columns = if self.listing.tree_mode() {
             &self.tree_columns
         } else {
@@ -357,13 +479,39 @@ fn key_message(event: Event, status: EventStatus, _window: iced::window::Id) -> 
     }
 }
 
-async fn fetch(client: ResourcesClient, sort: ProcessSort) -> Result<Vec<ProcessStats>, Failure> {
+fn flow_escape(event: Event, _status: EventStatus, _window: iced::window::Id) -> Option<Message> {
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
+            if crate::kit::modal::is_escape(&key) =>
+        {
+            Some(Message::FlowEscape)
+        }
+        _ => None,
+    }
+}
+
+/// The listing, plus what the I/O counters cover when `read_scope` asks; a failed capability
+/// read leaves the previous scope in place.
+async fn fetch(
+    client: ResourcesClient,
+    sort: ProcessSort,
+    read_scope: bool,
+) -> Result<Loaded, Failure> {
     let command = Command::Read(ReadCommand::Processes {
         sort,
         limit: MAX_PROCESS_LIMIT,
     });
-    match client.call(command).await? {
-        Response::Processes(processes) => Ok(processes),
-        other => Err(Failure::unexpected(PILLAR, &other)),
-    }
+    let processes = match client.call(command).await? {
+        Response::Processes(processes) => processes,
+        other => return Err(Failure::unexpected(PILLAR, &other)),
+    };
+    let io = if read_scope {
+        match client.call(Command::Read(ReadCommand::Snapshot)).await {
+            Ok(Response::Snapshot(snapshot)) => Some(snapshot.capabilities.process_io),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(Loaded { processes, io })
 }

@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use iced::widget::text;
 use iced::Element;
-use uplink_proto::resources::ProcessStats;
+use uplink_proto::resources::{ProcessIoScope, ProcessStats};
 
 use super::Message;
 use crate::format::units::format_size;
@@ -62,7 +62,13 @@ fn pid_cell(row: &ProcessRow) -> Element<'_, Message> {
     cell(row.stats.pid.to_string())
 }
 
-fn cpu_cell(row: &ProcessRow) -> Element<'_, Message> {
+/// Share of the whole machine, the figure the History per-app charts use.
+fn cpu_total_cell(row: &ProcessRow) -> Element<'_, Message> {
+    cell(percent(row.stats.cpu_total_pct))
+}
+
+/// Per-core percent, shown only when the agent does not report the machine share.
+fn cpu_core_cell(row: &ProcessRow) -> Element<'_, Message> {
     cell(percent(Some(row.stats.cpu_pct)))
 }
 
@@ -82,6 +88,10 @@ fn gpu_cell(row: &ProcessRow) -> Element<'_, Message> {
     cell(percent(row.stats.gpu_pct))
 }
 
+fn service_cell(row: &ProcessRow) -> Element<'_, Message> {
+    cell(row.stats.service.clone().unwrap_or_default())
+}
+
 fn by_name(a: &ProcessRow, b: &ProcessRow) -> Ordering {
     a.stats
         .name
@@ -93,7 +103,11 @@ fn by_pid(a: &ProcessRow, b: &ProcessRow) -> Ordering {
     a.stats.pid.cmp(&b.stats.pid)
 }
 
-fn by_cpu(a: &ProcessRow, b: &ProcessRow) -> Ordering {
+fn by_cpu_total(a: &ProcessRow, b: &ProcessRow) -> Ordering {
+    by_optional(a.stats.cpu_total_pct, b.stats.cpu_total_pct)
+}
+
+fn by_cpu_core(a: &ProcessRow, b: &ProcessRow) -> Ordering {
     a.stats.cpu_pct.total_cmp(&b.stats.cpu_pct)
 }
 
@@ -123,20 +137,105 @@ fn by_gpu(a: &ProcessRow, b: &ProcessRow) -> Ordering {
     by_optional(a.stats.gpu_pct, b.stats.gpu_pct)
 }
 
-type Columns = Vec<Column<ProcessRow, Message>>;
+fn by_service(a: &ProcessRow, b: &ProcessRow) -> Ordering {
+    let key = |row: &ProcessRow| row.stats.service.as_deref().unwrap_or("").to_lowercase();
+    key(a).cmp(&key(b))
+}
 
-fn base(sortable: bool) -> Columns {
+type Columns = Vec<Column<ProcessRow, Message>>;
+type CellFn = for<'a> fn(&'a ProcessRow) -> Element<'a, Message>;
+type CompareFn = fn(&ProcessRow, &ProcessRow) -> Ordering;
+
+/// What the numeric columns mean for the agent that answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnBasis {
+    pub io: ProcessIoScope,
+    /// Every row carries the share of the whole machine; otherwise CPU shows the per-core figure.
+    pub cpu_total: bool,
+}
+
+impl Default for ColumnBasis {
+    fn default() -> Self {
+        Self {
+            io: ProcessIoScope::default(),
+            cpu_total: true,
+        }
+    }
+}
+
+impl ColumnBasis {
+    /// The basis the rows support: the machine share only when no row lacks it.
+    pub fn for_rows<'a>(
+        io: ProcessIoScope,
+        rows: impl IntoIterator<Item = &'a ProcessStats>,
+    ) -> Self {
+        Self {
+            io,
+            cpu_total: rows.into_iter().all(|row| row.cpu_total_pct.is_some()),
+        }
+    }
+
+    fn cpu_title(self) -> &'static str {
+        if self.cpu_total {
+            "CPU"
+        } else {
+            "CPU (per core)"
+        }
+    }
+
+    /// Windows counts file, network and device bytes together, so it is not called "Disk".
+    fn io_read_title(self) -> &'static str {
+        match self.io {
+            ProcessIoScope::AllIo => "I/O read",
+            _ => "Disk read",
+        }
+    }
+
+    fn io_write_title(self) -> &'static str {
+        match self.io {
+            ProcessIoScope::AllIo => "I/O write",
+            _ => "Disk write",
+        }
+    }
+
+    /// Label of the sort chip for the I/O columns.
+    pub fn io_sort_label(self) -> &'static str {
+        match self.io {
+            ProcessIoScope::AllIo => "I/O",
+            _ => "Disk activity",
+        }
+    }
+
+    /// What the I/O columns cover, for a tooltip; `None` when there is nothing to add.
+    pub fn io_help(self) -> Option<&'static str> {
+        match self.io {
+            ProcessIoScope::AllIo => Some("Includes disk, network and device transfers"),
+            ProcessIoScope::OwnProcessesOnly => Some("Not readable for processes of other users"),
+            ProcessIoScope::Unavailable => Some("This computer does not report per-process I/O"),
+            ProcessIoScope::Disk => None,
+        }
+    }
+}
+
+fn base(basis: ColumnBasis, sortable: bool) -> Columns {
+    let (cpu_cell, by_cpu): (CellFn, CompareFn) = if basis.cpu_total {
+        (cpu_total_cell, by_cpu_total)
+    } else {
+        (cpu_core_cell, by_cpu_core)
+    };
+    let cpu_width = if basis.cpu_total { 80.0 } else { 120.0 };
     let mut columns = vec![
         Column::new("name", "Name", name_cell).fill(3),
         Column::new("pid", "PID", pid_cell).fixed(80.0),
-        Column::new("cpu", "CPU", cpu_cell).fixed(80.0),
+        Column::new("cpu", basis.cpu_title(), cpu_cell).fixed(cpu_width),
         Column::new("memory", "Memory", memory_cell).fixed(110.0),
-        Column::new("disk_read", "Disk read", disk_read_cell).fixed(120.0),
-        Column::new("disk_write", "Disk write", disk_write_cell).fixed(120.0),
+        Column::new("disk_read", basis.io_read_title(), disk_read_cell).fixed(120.0),
+        Column::new("disk_write", basis.io_write_title(), disk_write_cell).fixed(120.0),
         Column::new("gpu", "GPU", gpu_cell).fixed(80.0),
+        Column::new("service", "Service", service_cell).fill(2),
     ];
     if sortable {
-        let compare: [fn(&ProcessRow, &ProcessRow) -> Ordering; 7] = [
+        let compare: [CompareFn; 8] = [
             by_name,
             by_pid,
             by_cpu,
@@ -144,6 +243,7 @@ fn base(sortable: bool) -> Columns {
             by_disk_read,
             by_disk_write,
             by_gpu,
+            by_service,
         ];
         columns = columns
             .into_iter()
@@ -155,13 +255,13 @@ fn base(sortable: bool) -> Columns {
 }
 
 /// Flat view: every column sorts from its header.
-pub fn flat_columns() -> Columns {
-    base(true)
+pub fn flat_columns(basis: ColumnBasis) -> Columns {
+    base(basis, true)
 }
 
 /// Tree view: siblings are ordered before flattening, so headers do not sort.
-pub fn tree_columns() -> Columns {
-    base(false)
+pub fn tree_columns(basis: ColumnBasis) -> Columns {
+    base(basis, false)
 }
 
 #[cfg(test)]
@@ -182,6 +282,11 @@ mod tests {
     }
 
     #[test]
+    fn machine_share_renders_with_one_decimal() {
+        assert_eq!(percent(Some(12.5)), "12.5%");
+    }
+
+    #[test]
     fn unknown_readings_sort_before_known_ones() {
         let known = ProcessRow::flat(ProcessStats {
             gpu_pct: Some(0.0),
@@ -193,7 +298,70 @@ mod tests {
 
     #[test]
     fn only_the_flat_set_sorts() {
-        assert!(flat_columns().iter().all(|c| c.sort.is_some()));
-        assert!(tree_columns().iter().all(|c| c.sort.is_none()));
+        let basis = ColumnBasis::default();
+        assert!(flat_columns(basis).iter().all(|c| c.sort.is_some()));
+        assert!(tree_columns(basis).iter().all(|c| c.sort.is_none()));
+    }
+
+    fn titles(basis: ColumnBasis) -> Vec<&'static str> {
+        flat_columns(basis).iter().map(|c| c.title).collect()
+    }
+
+    #[test]
+    fn io_headers_follow_the_scope() {
+        let windows = ColumnBasis {
+            io: ProcessIoScope::AllIo,
+            cpu_total: true,
+        };
+        assert!(titles(windows).contains(&"I/O read"));
+        assert!(titles(windows).contains(&"I/O write"));
+        assert_eq!(windows.io_sort_label(), "I/O");
+        assert_eq!(
+            windows.io_help(),
+            Some("Includes disk, network and device transfers")
+        );
+        for io in [ProcessIoScope::Disk, ProcessIoScope::OwnProcessesOnly] {
+            let basis = ColumnBasis {
+                io,
+                cpu_total: true,
+            };
+            assert!(titles(basis).contains(&"Disk read"));
+            assert!(titles(basis).contains(&"Disk write"));
+            assert_eq!(basis.io_sort_label(), "Disk activity");
+        }
+        let own = ColumnBasis {
+            io: ProcessIoScope::OwnProcessesOnly,
+            cpu_total: true,
+        };
+        assert_eq!(
+            own.io_help(),
+            Some("Not readable for processes of other users")
+        );
+    }
+
+    #[test]
+    fn rows_without_a_machine_share_get_the_per_core_header() {
+        let with = ProcessStats {
+            cpu_total_pct: Some(1.0),
+            ..process(1)
+        };
+        let both = [with.clone(), process(2)];
+        assert!(ColumnBasis::for_rows(ProcessIoScope::Disk, [&with]).cpu_total);
+        let basis = ColumnBasis::for_rows(ProcessIoScope::Disk, &both);
+        assert!(!basis.cpu_total);
+        assert!(titles(basis).contains(&"CPU (per core)"));
+        assert!(titles(ColumnBasis::default()).contains(&"CPU"));
+    }
+
+    #[test]
+    fn unknown_machine_share_sorts_first() {
+        let known = ProcessRow::flat(ProcessStats {
+            cpu_total_pct: Some(3.0),
+            ..process(1)
+        });
+        assert_eq!(
+            by_cpu_total(&ProcessRow::flat(process(2)), &known),
+            Ordering::Less
+        );
     }
 }
