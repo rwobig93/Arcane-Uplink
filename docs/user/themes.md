@@ -46,6 +46,10 @@ Animations and the animated background effects are set on **Settings > Appearanc
 
 Buttons, inputs and chips are drawn slightly see-through over the surface behind them, on every theme. "Control fill" under **Settings > Appearance** sets how much: Glassy, Default or Solid (see [Settings](settings.md#appearance)). Text stays readable at every level.
 
+## Reports
+
+Reachability incident reports follow the theme that is selected when you save them: the HTML report uses its colors, and the PDF stays light for printing and takes only the accent colors, darkened where needed to stay readable on white. See [Reachability](screens.md#reachability).
+
 ## Next steps
 
 - [Settings](settings.md)

@@ -55,6 +55,15 @@ agent-load windows (the latter is the harness's own load generator).
 | Widget private bytes, per widget (item 6-17/7-7/8-3) | <=80 MB/widget (item 8-3 changed the metric to direct per-renderer private bytes, see below) | **34.8-38.4 MB** pooled median across the three kinds (item 8-3, 2026-09-20) | 33.2-48.1 MB across kinds/N | fallback feed, unelevated | **PASS** all three kinds - supersedes the 2026-09-19 tree-difference reading (115.6 MB at N=1, FAIL), which used a since-superseded division method and hit a since-fixed harness/UI defect that aborted two of three kinds at N=1; see "Widget budget" below |
 | Widget CPU, per widget at 1s update (item 6-17/7-7/8-3) | <=1% of one core/widget | **0.18-0.335%** pooled median across the three kinds (item 8-3, 2026-09-20) | 0.04-1.41% across kinds/N | fallback feed, unelevated | **PASS** all three kinds - supersedes the 2026-09-19 tree-difference reading (2.69% at N=1, FAIL); see "Widget budget" below |
 | Widget CPU, per widget, iced app on the agent feed (2026-12-02) | <=1% of one core/widget | **0.47-0.94%** (`full`, N = 1 and 3, every window mode) | marginal 0.31-0.94% | release, tiny-skia, installed agent service, main window hidden | **PASS** in window, always-on-top and on-desktop - supersedes the 2.2-2.9% FAIL; see "Re-measured after the widget CPU fixes" |
+| Disk scan throughput (walker, warm) | >=100,000 entries/s | NOT MEASURED | - | - | needs `scripts/perf/Measure-DiskScan.ps1` on an idle machine (concurrent builds were running; a debug smoke run on 30,000 entries read 112,615-163,786 entries/s) |
+| Disk scan retained memory per 1M entries | <=80 MB | NOT MEASURED (unit test: a synthetic 1,000,000-entry model stays under 80 MB) | - | - | needs `Measure-DiskScan.ps1` |
+| Disk scan peak RSS per 1M entries | <=150 MB | NOT MEASURED | - | - | needs `Measure-DiskScan.ps1` |
+| Disk scan cancel latency | <=250 ms | NOT MEASURED (unit test: under 250 ms with listings blocked; debug smoke run 2.1 ms) | - | - | needs `Measure-DiskScan.ps1` |
+| Disk scan, Windows cold cache | - | NOT MEASURED | - | - | the walker reads through the file system cache; a cold cache needs a reboot |
+| Disk scan, Linux warm and cold | as above | NOT MEASURED | - | - | needs `scripts/perf/measure-disk-scan.sh` on a Linux host (cold as root with `--cold`) |
+| MFT scan time (cold, warm) | <=5 s cold, <=3 s warm per 1M records | NOT MEASURED | - | - | needs an elevated console: `Measure-DiskScan.ps1 -Source Mft -Volume C` |
+| MFT reader peak memory | <=64 MB | NOT MEASURED (unit test: the builder stays under 150 MB peak for 1,000,000 records) | - | - | needs an elevated console |
+| MFT vs walker parity | 0 unexplained folder differences | NOT MEASURED | - | - | needs an elevated console |
 
 ### Note on the agent idle CPU budget
 

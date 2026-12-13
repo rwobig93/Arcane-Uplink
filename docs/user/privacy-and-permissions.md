@@ -9,6 +9,7 @@ Arcane Uplink is a monitor, so it reads a lot about your computer. All of it is 
 The Arcane Uplink service collects, and the app displays:
 
 - Resource readings: CPU, memory, disk, GPU, network totals and temperatures, and the list of running processes
+- Per-app resource history: which apps (and Windows services) used the most CPU, memory and disk, taken every 10 seconds and kept as 10 second, minute and hour summaries for the periods set in Data storage. The history holds the 10 busiest apps per reading, with their names and program paths. You can turn it off in **Settings > Data storage**
 - Network activity: which apps use the network, how much, and which remote servers they talk to. Connections that cannot be matched to a program are grouped as "Unknown process"
 - Installed programs and packages, and when they were installed, updated, removed or failed
 - Devices and hardware that were connected, disconnected or changed, and changes to watched system files
@@ -24,6 +25,7 @@ The Arcane Uplink service collects, and the app displays:
 | Service log | Windows: `%ProgramData%\ArcaneUplink\logs`. Linux: `/var/log/arcane-uplink` and `journalctl -u arcane-uplink-agent` | Administrators |
 | Your preferences, themes and widget layout | A per-user folder (see [Troubleshooting](troubleshooting.md#where-files-are)) | Your account |
 | App log | A per-user folder (see [Troubleshooting](troubleshooting.md#where-files-are)) | Your account |
+| Saved Storage scans (folder and file names and sizes of the last scan of each drive) | Windows: `%LOCALAPPDATA%\dev.arcaneuplink.app\storage`. Linux: `~/.cache/dev.arcaneuplink.app/storage` (or `$XDG_CACHE_HOME`). Scans run as administrator are never saved | Your account |
 
 How long history is kept is set in **Settings > Data storage** ([Settings](settings.md#data-storage)).
 
@@ -39,6 +41,10 @@ Arcane Uplink contacts the network only for these reasons:
 - IP location databases: the service downloads the free DB-IP Lite City and ASN databases from `download.db-ip.com` over HTTPS when they are missing and about once a month after that. The request carries no data about your computer or the addresses it sees. A download that is not a valid database is discarded and the previous copy is kept
 
 Your home location is used only to draw lines on the Network map. Arcane Uplink does not send it anywhere. "Use my current location" asks your operating system, which may use Wi-Fi to find you. The location of remote servers is looked up in the DB-IP Lite data on your computer, never online ([attribution on the About page](screens.md#about)).
+
+Look up, search and release page buttons, for example in Event details, open the chosen website in your browser only when you click them. The address or text goes to that site, and you can pick the sites in Settings.
+
+The "Search the web" button in a Reliability record opens your browser with a search built from the application name, the error code and the module name, for example `"Widget" "0xC0000005" "ntdll.dll"`. The button's tooltip shows the exact text. Paths, user names, process ids and fault offsets are never part of it, and nothing is sent until you click.
 
 The app can export tables as CSV or JSON files and save incident reports. These go only where you save them.
 
@@ -61,15 +67,23 @@ Windows has no built-in way for programs to read the CPU's own temperature senso
 - **During install.** Tick **Show CPU temperature (installs the PawnIO driver)** on the "Optional components" page. It is off by default. A passive or silent install adds PawnIO only when started with `/CPUTEMP=1`. Updates never add it
 - **Later, in the app.** When the CPU panel on **Resources > Temperatures** is empty on a PC that is not a virtual machine, the panel says why and offers the fix that matches. Each fix asks for administrator approval through a Windows prompt, and the app does not restart. If you decline the prompt, nothing changes and the panel says so
 
-What the panel can offer:
+What the panel can offer, one button per diagnosed reason:
 
 | Reason shown | Action |
 |---|---|
 | PawnIO is not installed | **Enable CPU temperature** installs PawnIO with the installer bundled with Arcane Uplink. The panel usually shows "CPU package" within a few seconds. If Windows needs a restart, the panel says so. When the bundled installer is missing, **How to enable** shows the manual steps instead |
-| PawnIO is installed, but its driver is not running | **Start PawnIO** starts the driver. If it still does not run after that, **Repair PawnIO** appears and reruns the bundled installer |
-| The Arcane Uplink service is not connected, a sensor module is missing or does not match, the CPU has no supported sensor, Windows is in test-signing or kernel-debugging mode, or PawnIO failed while reading | The panel only explains. Reinstall Arcane Uplink, start the service, turn off test signing and restart Windows, or restart Windows, as the reason says |
+| PawnIO's driver is installed but its device is missing (another tool removed the device and left the driver) | **Repair PawnIO** reruns the bundled installer, which recreates the device |
+| PawnIO's device is disabled | **Turn on PawnIO** runs Windows' own `pnputil /enable-device` for the PawnIO device |
+| PawnIO's device has a problem, or failed while opening or reading | **Restart PawnIO** runs Windows' own `pnputil /restart-device` for the PawnIO device |
+| An older PawnIO driver is installed but not running | **Start PawnIO** starts the driver. If it still does not run after that, **Repair PawnIO** appears |
+| The installed PawnIO driver is too old | **Repair PawnIO** |
+| Windows needs a restart to finish a PawnIO change | No button. Restart Windows yourself |
+| Windows blocked the PawnIO driver, or the Arcane Uplink service could not open it | No button. The panel explains; Arcane Uplink does not ask you to turn off Windows security features |
+| The Arcane Uplink service is not connected, a sensor module is missing or does not match, the CPU has no supported sensor, or Windows is in test-signing or kernel-debugging mode | The panel only explains. Reinstall Arcane Uplink, start the service, or turn off test signing and restart Windows, as the reason says |
 
-**How to enable** opens a dialog with commands you can copy: `winget install namazso.PawnIO`, `sc.exe start PawnIO` (run in a PowerShell window opened as administrator) and the [pawnio.eu](https://pawnio.eu) address.
+After a fix runs, the panel asks the service to look again after 1, 2, 4 and 8 seconds, then says "CPU temperature is back" or "Still not working" with the reason. **Turn on PawnIO** and **Restart PawnIO** run `pnputil.exe` from the Windows `System32` folder with administrator approval and only for the PawnIO device. The service itself never starts, stops, enables or restarts a driver or device on its own; only your click does. **Check again** makes the service look at PawnIO right away, and the **Details** block lists what it found.
+
+**How to enable** opens a dialog with commands you can copy for the fix that applies: `winget install namazso.PawnIO`, `pnputil /enable-device`, `pnputil /restart-device` or `sc.exe start PawnIO` (run in a PowerShell window opened as administrator), and a button that opens [pawnio.eu](https://pawnio.eu).
 
 What it does and does not do:
 

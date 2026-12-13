@@ -4,7 +4,7 @@ Audience: agents implementing phase 1-2 items in parallel. The contracts below a
 
 ## Layers
 
-- `crates/uplink-proto/src/<pillar>.rs` - wire types. `Command { Read(..), Configure(..) }` implementing `PillarCommand`, plus `Topic`/`Event` implementing `PillarTopic`. There is no `Act` namespace.
+- `crates/uplink-proto/src/<pillar>.rs` - wire types. `Command { Read(..), Configure(..) }` implementing `PillarCommand`, plus `Topic`/`Event` implementing `PillarTopic`. Only the `actions` pillar has an `Act` namespace (see "Entity actions").
 - `crates/uplink-proto/src/query.rs` - shared `UnixMs`, `TimeRange`, `HistoryQuery` (range + max points), `EventQuery` (range + limit), `SeriesPoint`.
 - `crates/uplink-collectors/src/<pillar>/common/` - OS-agnostic traits, shared logic and re-exports of the proto wire types.
 - `crates/uplink-collectors/src/<pillar>/{windows,linux}/` - OS implementations.
@@ -59,6 +59,36 @@ Frozen after this step (no item edits them): `<pillar>/common/**` (except 2-6 ad
 - Consumers: `resources/windows/thermal_zone.rs` (SMBIOS system identity) and `resources/linux/sampler.rs` (`/sys/class/dmi/id`). Both put the reason in `ResourceCapabilities::cpu_temps_requires`, and the Temperatures tab recognises it by the prefix.
 - Matching is pure and OS-agnostic. Change it only through a contracts update.
 
+### Addition: `resources/common/process_usage.rs`
+
+`resources/common/process_usage.rs` was added to the frozen resources `common` directory, following the `net_link.rs` precedent, and is frozen like the rest of it:
+
+- Public surface: `AppKey` / `AppKind`, `ProcessUsageRow` / `ProcessUsageTick`, `ProcessUsageAggregator` (`observe`), `UsageTickRows` / `UsageRow` / `UsageApp` / `UsageMetric`, and the constants `PROCESS_USAGE_TICK`, `TOP_APPS`, `MAX_TRACKED_PROCESSES`, `MAX_APPS`, `OTHER_APP_ID`, `TOTAL_APP_ID`.
+- Trait amendment: `ResourceSampler::process_usage(&mut self) -> Result<Option<ProcessUsageTick>, SourceError>` is a defaulted method returning `Ok(None)`. The Windows and Linux samplers override it with cumulative per-process counters; `ResourceCapabilities::process_io` (`ProcessIoScope`) says what the I/O counters cover.
+- Consumers: the resources service tick that feeds the per-app usage store, and the OS samplers. `AppKey::id` comes from `AppIdentity::derive_id`, so app ids match the network pillar.
+- The aggregator is pure and OS-agnostic. Change it only through a contracts update.
+
+### Amendment: per-app usage recording and query
+
+- `MetricSink` (frozen `resources/common/persist.rs`) gains two defaulted methods that return an unsupported `PersistError`: `record_process_usage(UsageTickRows)` and `process_history(ProcessHistoryQuery) -> ProcessHistory`. The agent's `StoreMetricSink` implements them over `ProcessUsageRepo` (`with_process_usage`); the pillar factory signature is unchanged. The runtime fills `ProcessHistory::io_scope` and `recording`.
+- Wire, appended to `uplink-proto/src/resources.rs`: `ReadCommand::ProcessHistory(ProcessHistoryQuery)`, `Response::ProcessHistory(ProcessHistory)`, `UsageMetric`, `ProcessHistoryApp` (`kind` is a tag string so a future kind still decodes) and `ResourceSettings::process_history_enabled` (default `true`; settings stored before it decode as on). No `PROTOCOL_VERSION` bump.
+- `ProcessHistory` is `Read` tier. Limits are refused with `BadRequest`, never clamped: `max_buckets` 1-1000, `top` 1-20, and a non-empty range no longer than the largest hourly retention (1825 days).
+- The resources service records a tick every `PROCESS_USAGE_TICK` independent of subscribers while `process_history_enabled` is on. A sampler returning `None` ends the cadence without affecting health; a failed read or write degrades collector health ("per-app usage not persisted: ...") until a later tick succeeds.
+
+### Amendment: CPU sensor status (26-1)
+
+- Wire, all appended with `#[serde(default)]`: `ResourceCapabilities::cpu_sensor: Option<CpuSensorStatus>`, `ReadCommand::ProbeCpuSensor`, `Response::CpuSensor(CpuSensorStatus)`. `CpuSensorStatus` carries `state` (`CpuSensorState`: `Reading`, `Waiting`, `Off`), `cause` and `remedy` as tag strings, a one-sentence `detail`, `CpuSensorFacts`, `checked_unix_ms` and `next_check_unix_ms`. No `PROTOCOL_VERSION` bump.
+- `cause` holds `CpuTempCause::tag()` and `remedy` holds `CpuSensorRemedy::tag()` as text, the same choice as `cpu_temps_requires`: an unknown enum variant fails the whole message, an unknown tag only drops to showing `detail`. `CpuTempCause` gains `DeviceMissing`, `DeviceDisabled`, `DeviceProblem`, `DriverBlocked`, `RestartPending`, `AccessDenied`, `DriverOutdated`; `DeviceError` gains `code` (tag `device_error=<step>:<code>`, the legacy `device_error=<step>` still parses). `cpu_temps_requires` keeps carrying `cause.reason()`.
+- `ProbeCpuSensor` is `Read` tier: it re-reads OS state and reopens a device handle the agent already uses, and changes no configuration or system state.
+- Trait amendment: `ResourceSampler::probe_cpu_sensor(&mut self) -> Option<CpuSensorStatus>` is a defaulted method returning `None`; the Windows sampler overrides it. The service runs it on `spawn_blocking`, coalesces probes within 2 s of the previous forced probe into that probe's status, clears the cached snapshot after a real probe, and answers `Unimplemented` ("The CPU package sensor check exists on Windows only") when the sampler returns `None`.
+
+### Amendment: pressure contract (26-5)
+
+- Wire, appended: `PressureStats::detail: Option<PressureDetail>` (`source: PressureSource`, per-resource `PressureResource { some, full: Option<PressureWindows { avg10, avg60, avg300 }>, some_total_us, full_total_us }`, `windows: Option<WindowsPressureFacts>`), `ResourceCapabilities::pressure_requires`, `ResourceMetric::PressureMemoryFullAvg10` and `PressureIoFullAvg10`. `PressureStats` is no longer `Copy`. The three `*_some_avg10` fields keep their meaning on every OS and stay the stored series.
+- `metric_samples` (frozen file) additionally emits `pressure.memory_full_avg10` and `pressure.io_full_avg10` when `detail` carries a memory or I/O `full` reading.
+- Linux reads system PSI, else the agent's own cgroup v2 PSI, else reports `pressure_requires`. System-wide CPU `full` is dropped (undefined, reported as zero by the kernel since 5.13).
+- `resources/linux/cgroup.rs` was removed; per-unit pressure is not read.
+
 ## Shared pillars with two OS items (installs, network)
 
 - `installs/service.rs` and `network/service.rs` are cfg-dispatch files written by the contracts step. They call `platform::build(ctx, store)`, where `platform` is `windows` or `linux`.
@@ -90,7 +120,7 @@ Frozen after this step (no item edits them): `<pillar>/common/**` (except 2-6 ad
 
 Items 12-1 to 12-6 added `crates/uplink-proto/src/updates.rs` and `schedule.rs`. Item 12-7 froze their shape:
 
-- `Command { Read(ReadCommand), Configure(ConfigureCommand) }` like every other pillar, still with no `Act` namespace. `ReadCommand { Status, Settings }`, `ConfigureCommand { CheckNow, SetSettings(UpdateSettings), Install { version } }`, `Topic::Status` -> `Event::Status(UpdateStatus)`.
+- `Command { Read(ReadCommand), Configure(ConfigureCommand) }` like every other pillar, with no `Act` namespace. `ReadCommand { Status, Settings }`, `ConfigureCommand { CheckNow, SetSettings(UpdateSettings), Install { version } }`, `Topic::Status` -> `Event::Status(UpdateStatus)`.
 - `Install` is `Configure`-tier by decision (see `docs/security/privilege-boundary-review.md`, "In-app updates"). Its only input is a version. Never add a URL, path or package field to it.
 - `updates.rs` and `schedule.rs` are now append-only like the other proto pillar files.
 ## iced app file ownership
@@ -222,3 +252,31 @@ This changed the frozen `uplink_proto::events::Criticality` contract, so `PROTOC
 - Consumers: the service health monitor counts `Unsupported` as a good sample, so it never emits an Arcane Uplink Service Change degraded event; the Settings > Service glyph shows it neutral as "Not supported here: <reason>"; the tray problem count uses `is_fault()`. `AlertInput::CollectorHealth` carries it unchanged and no alert rule kind matches collector health.
 - `installs/common/source.rs`: `PackageSource::degraded_by_design(&self) -> bool` is appended with a default of `false`. It is asked only after `detect()` reported `SourceAvailability::Degraded`; the OS collectors report a source that answers `true` as `Unsupported` unless another source has a fault. `SourceAvailability` and the Software page are unchanged.
 - Producers: `host_changes` with no sources on the platform; `updates.https` when no HTTPS client can be built; `installs.linux` when dnf history is compiled out (`rusqlite` feature off) or its schema version is unknown (an unreadable database stays `Degraded`); `installs.windows` when `PackageManager` is not registered (`REGDB_E_CLASSNOTREG`); `network.linux` when eBPF is blocked by the kernel, privileges or build, or an optional hook is missing (a flow source that failed to start or persistence errors stay `Degraded`). An eBPF hook on its kprobe fallback is a working mode and no longer appears in `NetworkCapabilities::degraded_reason`.
+
+## Incident analysis
+
+- `reachability` pillar: new types `IncidentAnalysis`, `HopEvidence`, `CauseBasis`, `HopRole`, `AnalysisCaveat` and `HopBlameRecord`. Caveats are enum values so the wording lives in the app and reports, not on the wire.
+- Appended variants: `ReadCommand::IncidentAnalysis { target_id, kind, ts_unix_ms }` and `ReadCommand::HopBlameHistory { target_id, address, ttl, query }` after `IncidentReport`, `Response::IncidentAnalysis(Option<IncidentAnalysis>)` and `Response::HopBlameHistory(Vec<HopBlameRecord>)` likewise. No `PROTOCOL_VERSION` bump. Both are plain `Read`: the analysis carries addresses and ASNs that `Events` and `RollingHops` already show a `Read` caller and nothing from a service check.
+- `IncidentAnalysis` is `None` for an incident recorded before analysis existed or of a kind that names no hop; callers show "no evidence recorded" and never rebuild it from runs, which are pruned earlier than events.
+- `HopBlameHistory` names a hop by `address`, or by `target_id` plus `ttl` for a hop that never answered. A request naming neither is `BadRequest`; `query.limit` is clamped to `MAX_EVENTS_LIMIT`. `target_name` is the configured name, or the id once the target is removed.
+- The engine snapshots the analysis when the incident fires (`HopPathAnalyzer::ingest_analysed`) and stores it in `reachability_incident_analysis` (migration `0014`), keyed by the same `(target_id, kind, ts_unix_ms)` triple as the event, with no foreign key. Retention mirrors `reachability_events`: rows older than `event_log_days` go, except the analysis of an `endpoint_down` that is still unresolved. A failed analysis write counts as a persist failure like a failed event write.
+
+## Entity actions (`actions` pillar)
+
+- `crates/uplink-proto/src/actions.rs`, `PILLAR = "actions"`, topic type `NoTopic`. The only pillar with an `Act` namespace: `Command { Read(ReadCommand), Configure(ConfigureCommand), Act(ActRequest) }`. `ReadCommand { Capabilities, Job { id }, WatchedJob { token } }`, `ConfigureCommand { CancelJob { id }, CancelWatchedJob { token } }`, `Response { Capabilities, Job(JobView), WatchedJob(Option<JobView>), Ack }`. Append-only like every pillar file; optional fields carry `#[serde(default)]`. No `PROTOCOL_VERSION` bump: an older agent answers `UnknownPillar`, which the app maps to "Update the Arcane Uplink service to use this".
+- `ActRequest { command: ActCommand, watch: Option<WatchToken>, origin: ActOrigin }`. `ActCommand` is `KillProcess`, `ControlService`, `DeletePaths` (always permanent), `FindLockHolders`, `ForceDelete`, `MeasureTree` and `ListDeletedOpenFiles` (Linux). `ActCommand::class()` is `Inspect` for `FindLockHolders`, `MeasureTree` and `ListDeletedOpenFiles`, `Change` for the rest. Process targets carry `ProcessStart::{EpochSeconds, NativeTicks}` so the start-time unit is never guessed.
+- Limits (`actions::MAX_*`, checked by `ActCommand::check_limits` in the app, the UAC helper and the agent): 256 paths, 64 processes and 64 services per force delete, 4096-byte paths, 512-byte names, measure depth 1-3 and at most 200 top files, 5000 measured nodes, 100 failures per report.
+- Dispatcher: `dispatch::ACT_PILLARS` is `["actions"]`. An `Act` request for any other pillar, and every `Act` subscription, is refused before lookup as before. For `actions` the body is decoded, the tier derived and compared (`TierMismatch`), then `Authorizer::authorize_act(peer, class)`: Windows requires SYSTEM or an elevated administrator for both classes; Linux asks polkit for `dev.arcaneuplink.inspect` (`Inspect`) or `dev.arcaneuplink.act` (`Change`), both `auth_admin_keep`. `CancelJob` and `CancelWatchedJob` are `ConsentClass::LocalSetting`.
+- Jobs (`uplink-agent/src/actions/`): every `Act` becomes a job owned by the caller's account (SID or uid). At most 4 running jobs per machine and 1 running `Change` job per account (`Busy`). The first reply waits up to 2 s, so quick actions return finished. `Read(Job)` and `CancelJob` for an unknown, expired or foreign id answer the same `BadRequest` "That action has finished or is not yours." Finished jobs are kept 10 minutes. Agent shutdown cancels running jobs and audits them as cancelled.
+- Refusals after a successful decode (`Unsupported`, `TooMany`, `Protected`, `NeedsAcknowledgement`, `Busy`) are answered as a finished `Failed` job, so the reason is read like a result. The policy (`uplink_core::entity_policy`) runs on every deleted path and every stopped service in the request; inspected paths only need a valid absolute shape. Executors re-check what they resolve through the `TargetGuard` in `ExecRequest` (final paths, live process facts).
+- Watch tokens: 32 lowercase hex from the OS CSPRNG, accepted only inside an `Act` request. The agent stores `sha256(token)`; a token binds at most one job, a second `Act` with a used token is `BadRequest` and runs nothing. `Read(WatchedJob)` answers `None` for an unknown token; `CancelWatchedJob` always answers `Ack`. `ActOrigin::UacHelper { requested_by }` is recorded, never trusted.
+- Executor seam: `actions::EntityExecutor { capabilities(), run(ExecRequest, ProgressSink, CancelToken) }`. Until an OS executor is wired every build uses `NullExecutor` (`Unsupported`).
+- Audit: `actions_log` rows with `rule_id` NULL and `action_kind` `entity.kill_process`, `entity.service_stop|start|restart`, `entity.delete`, `entity.force_delete`, `entity.lock_holders`, `entity.measure` or `entity.deleted_open_files`. `Change` jobs write a `started` row before they run; every job writes a `finished` row. The `outcome` column holds succeeded or failed only, so a `started` row is stored as succeeded and a cancelled job as failed with `Cancelled.`; `context_json` carries `job_id`, `phase`, `outcome`, `class`, `caller { sid|uid, pid, account, elevated, image, image_is_agent }`, `origin`, `requested_by`, `targets` (at most 50, each at most 4 KiB), `acknowledged_warning` and `counts`. The alerts `ActionsLog` read returns `notify` rows only.
+- The local REST API does not expose the pillar; the app's degraded fallback answers it with the agent-only message.
+- Windows per-action UAC helper: `crates/uplink-proto/src/elevated.rs` holds the request envelope (`ElevatedEnvelope { version: 1, kind: action | volume_scan, created_at_ms, requested_by { sid, pid }, body }`, unknown top-level fields refused), the request file name shape, the 64 KiB, 120 s and 5 s limits and `HelperExit` (0 and 10-16; 17-19 reserved for the scan). The app writes it (`uplink-app/src/platform/elevated_request.rs`), `uplink-agent elevated-action` validates and submits it with `ActOrigin::UacHelper`.
+
+## Entity action events
+
+- `EventKind::EntityAction` (id `entity_action`, label "Arcane Uplink action", grouped with the Arcane Uplink kinds, default `Event`: unread, no notification). Appended without an `EVENT_SETTINGS_SCHEMA` or `PROTOCOL_VERSION` bump, like `agent_service_changed`.
+- One event per finished job, dedup key `entity:<job id>`. Fields (`events::field`): `action` (one of `field::ACTIONS`), `outcome` (`succeeded`, `failed`, `cancelled`), `account` (resolved by the agent, the raw SID or uid when the lookup fails), `target` (process or service name, or the file or folder name only - never a full path), `items`, `bytes`, `reason` (failure message, at most 300 bytes), `approval` (`uac_prompt` only when the helper declared itself and the agent verified the peer image is its own executable, `elevated_app` for other elevated Windows callers, `polkit` on Linux, `system` for LocalSystem or root) and `requested_by` (only when the declared requesting SID differs from the caller). `path` is never set.
+- `Inspect` jobs are recorded at most at `Log` through `EventDraft::with_criticality_cap`; the kind setting still applies (a disabled kind records nothing).

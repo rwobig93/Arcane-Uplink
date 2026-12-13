@@ -93,14 +93,24 @@ On Ubuntu 22.04 the polkit version ignores the rule that lets the service start 
 
 Arcane Uplink reads CPU temperature from the thermal zones your PC firmware reports. Many desktop boards report no zone or a fixed value, so the Resources > Temperatures tab shows no temperature. The firmware or board vendor decides whether a zone is exposed ([Screens](screens.md#resources)).
 
-The CPU panel states the specific reason and offers a fix where there is one:
+The CPU panel states the specific reason and offers the one fix that matches it. **Check again** makes Arcane Uplink look at PawnIO right away and shows "Checking...", then "Checked at" the local time and the result. The **Details** block under the explanation lists what was found (driver version, driver service state, device id and problem code, last Windows error, Memory integrity) with a Copy button for support requests.
 
-- PawnIO is not installed: select **Enable CPU temperature**
-- PawnIO is installed but its driver is not running: select **Start PawnIO**. If it still does not run, select **Repair PawnIO**
-- **How to enable** shows the manual commands (`winget install namazso.PawnIO`, `sc.exe start PawnIO`) and the pawnio.eu address
-- For any other reason, such as test-signing mode or a CPU with no supported sensor, the panel only explains what to change
+| What the panel says | Button or guidance |
+|---|---|
+| PawnIO is not installed | **Enable CPU temperature** |
+| PawnIO's driver is installed but its device is missing, so Windows never loads it | **Repair PawnIO** |
+| PawnIO's device is disabled | **Turn on PawnIO** |
+| PawnIO's device has a problem or failed while opening or reading | **Restart PawnIO** |
+| An older PawnIO driver is installed but not running | **Start PawnIO**, then **Repair PawnIO** if it still does not run |
+| The installed PawnIO driver is too old | **Repair PawnIO** |
+| Windows needs a restart to finish a PawnIO change | Restart Windows yourself; Arcane Uplink never restarts it |
+| Windows blocked the PawnIO driver | None. Arcane Uplink does not ask you to turn off Windows security features, so the CPU temperature stays unavailable on this PC |
+| The Arcane Uplink service could not open PawnIO | None. Make sure the Arcane Uplink service is installed and running |
+| Test-signing mode, a missing or mismatched sensor module, or a CPU with no supported sensor | None. The panel explains what to change |
 
-Each action asks for administrator approval. See [CPU temperature driver (Windows)](privacy-and-permissions.md#cpu-temperature-driver-windows).
+**How to enable** shows the same fix as copyable commands (`winget install namazso.PawnIO`, `pnputil /enable-device`, `pnputil /restart-device`, `sc.exe start PawnIO`) and opens the pawnio.eu page. If a fix does not work, the panel tells you and offers the next step: **Restart PawnIO** or **Start PawnIO** escalates to **Repair PawnIO**, and a repair that does not help asks you to restart Windows.
+
+Each fix asks for administrator approval and nothing runs without your click. See [CPU temperature driver (Windows)](privacy-and-permissions.md#cpu-temperature-driver-windows).
 
 On a virtual machine (QEMU, KVM, VMware, VirtualBox, Hyper-V, Xen, Parallels or a cloud instance) no CPU temperature exists, because the host does not pass its sensors through. The tab then says the PC is a virtual machine, names the hypervisor and offers no "Check again" button. Drive and battery temperatures can still appear if the virtual hardware reports them.
 
@@ -114,6 +124,14 @@ Get-NetFirewallRule -Group 'Arcane Uplink'
 
 If it is empty, run the installer again. ICMP traces do not need the rules.
 
+## The likely cause points at a hop that replies fine
+
+Routers often answer trace probes slowly or not at all while forwarding your traffic normally (ICMP rate limiting). Arcane Uplink only names a hop when the loss or delay it shows carries on to the destination, and Hop details lists the measured reasons. If a hop shows loss but later hops and the destination do not, it is not blamed. The likely cause is a best guess from the data, so check the evidence in Hop details before contacting a provider.
+
+## The report shows no evidence
+
+Incidents recorded before the evidence was kept have none, and their details and reports say "No evidence was recorded for this incident". New incidents record it. For a route change the report compares the two routes it was given, and hop timings are left as "-" when no trace near the change had them.
+
 ## An app shows as Unknown process
 
 The service groups every process it cannot identify under one app called "Unknown process", instead of one entry per process. A process can be unidentified when its program file cannot be read or when it has not been identified yet. If many apps show this way, make sure the service is running: it identifies processes with elevated rights, and the app on its own cannot.
@@ -121,6 +139,10 @@ The service groups every process it cannot identify under one app called "Unknow
 ## Network hides connections from other accounts
 
 On Linux, full network monitoring needs the optional kernel component (eBPF) that ships with the service. When it cannot load on your system, the service falls back to reading socket tables, which only covers the service's own connections. The Network page then shows the notice "Connections from other accounts are hidden because full network monitoring is unavailable". Other apps are missing from the tables until the kernel component loads. Check that your kernel allows eBPF and restart the service, then see the service log for the reason.
+
+## The Waiting tab says pressure is unavailable (Linux)
+
+The Waiting tab reads Linux pressure stall information (PSI). Your kernel needs to be version 4.20 or later with PSI turned on. If the tab says this kernel does not report pressure stall information, add `psi=1` to the kernel boot options, reboot, and check that `/proc/pressure/cpu` exists. Inside a container the service falls back to the pressure of its own cgroup when the system-wide files are hidden, which needs cgroup v2.
 
 ## Reliability shows nothing on Linux
 
@@ -164,11 +186,16 @@ Shutdowns before this change cannot be checked. Things to know about these recor
 - In **Settings > Appearance**, set "Background effects" to Low or Off and "Animations" to Off
 - In **Settings > Appearance**, set "Graphics mode" to Software or GPU and restart. Software works on any computer but is slower. The About page shows which mode is in use
 
-## The window has black corners on Linux
+## Show in folder only opens the folder
 
-Rounded window corners are see-through, and only a running desktop compositor can show that. The app turns the window square within a second of compositing being turned off. If black corners stay:
+On Linux, selecting a file needs a file manager that offers the `org.freedesktop.FileManager1` service on the session bus (Files, Dolphin, Nautilus and Thunar do). Without one, **Show in folder** opens the file's folder and says so. On Windows the file is selected in Explorer.
 
-- Turn compositing back on in your desktop settings, or restart the app
+## The window has black or grey corners
+
+Rounded window corners are see-through, and the window must have been opened that way: turning **Rounded window corners** on asks for a restart, and the corners stay square until then. On Windows they also need the GPU graphics mode. On Linux, only a running desktop compositor can show see-through corners, and the app turns the window square within a second of compositing being turned off. If black or grey corners stay:
+
+- Restart the app after turning the setting on
+- On Linux, turn compositing back on in your desktop settings, or restart the app
 - To keep the window square, turn off **Rounded window corners** in **Settings > Appearance**
 
 ## Reset your preferences

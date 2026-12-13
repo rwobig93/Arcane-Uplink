@@ -4,6 +4,10 @@ Audience: people using Arcane Uplink day to day.
 
 The sidebar on the left switches between pages. Pages that need the Arcane Uplink service show a message such as "Software needs the Arcane Uplink service" while it is not running (see [First run](first-run.md)). Tabs inside a page can be selected with the mouse, or with Tab and Enter, and the Left, Right, Home and End keys move between tabs.
 
+## Right-click menus
+
+Right-click a row, or select it and press Shift+F10 or the Menu key, to open a menu of actions for it. Use Up and Down to move, Enter to choose, and Esc or a click elsewhere to close it. Items that cannot be used right now are greyed out with a short reason underneath, for example "No path is known" or "The path no longer exists". Web lookups name the site they use and send the address or text there only when you choose them; change the sites in [Settings](settings.md#network). Screen readers cannot read these menus.
+
 ## Overview
 
 A summary of the machine: tiles for CPU, Memory, Disk activity, Disk space, Network and Reachability, plus the Recent alerts and Recent software changes lists. Selecting a tile opens the page behind it. "View all alerts" and "View all software" open the full lists. Choose which disk the tiles measure in [Settings](settings.md#display).
@@ -19,16 +23,16 @@ Tabs:
 | Tab | What it shows |
 |---|---|
 | Overview | Live CPU, memory, disk, GPU and network readings |
-| History | Charts of past readings, for the metrics the service has recorded. Charts and sections with no data in the selected range are hidden. In the CPU cores chart the lines connect, and the tooltip lists the busiest cores first |
+| History | Charts of past readings, for the metrics the service has recorded. Charts and sections with no data in the selected range are hidden. In the CPU cores chart the lines connect, and the tooltip lists the busiest cores first. Beside the CPU cores, Memory used and first disk chart sits a per-app chart (CPU by app, Memory by app, and Disk activity by app on Linux or I/O by app on Windows) showing the 10 busiest apps as stacked bars, with "Other" for everything else. Windows services that share one program, such as svchost, appear as separate entries. On Windows, I/O counts disk, network and device traffic; on Linux it counts disk activity only, and without the service running as root only the service user's own processes report it. Each legend entry shows the app's average and peak in the range, and hovering the program name shows its path. Hovering either chart of a pair shows both at the same time. The per-app charts need "Record which apps use CPU, memory and disk" in Settings > Data storage |
 | Processes | Running processes with a name filter, "Show as tree" or "Show as list", and sorting by CPU, Memory, Disk activity or GPU |
 | Temperatures | Temperatures grouped into CPU / motherboard, GPU, Drives and Battery panels; Drives and Battery appear only when your PC reports them |
-| Waiting | Linux only: how much time work spends waiting for CPU, memory or disk, shown when the service reports it |
+| Waiting | How much time work spends waiting for the CPU, memory or disk, on Windows and Linux. Each card shows the current value, the 10 second, 1 minute and 5 minute averages and, on Linux, how often all work stalled. On Windows the values are estimates built from Windows performance counters (processor queue, pages read back from disk, disk busy time), and the card lists those counters. When the PC cannot report this, the tab says why |
 
 ![Resources, Overview tab](images/resources-live.png)
 
 On Windows, CPU temperature comes from the thermal zones your PC firmware reports. This is a coarse board reading rather than the processor die temperature, and it needs no driver. Many desktops report no zone or a fixed value, and the Temperatures tab then shows that no temperature is available. GPU temperature comes from the graphics driver for any vendor that reports it (the same reading Task Manager shows); a GPU whose driver reports none shows as unknown. Drive temperatures come from the storage driver that ships with Windows and are shown for SSD and NVMe drives only; hard disks are never polled so they can still spin down, and virtual disks or some USB enclosures that do not report a temperature are left out. Each drive is read about every 30 seconds.
 
-When the CPU panel has no temperature on Windows, the tab gives the specific reason and, where Arcane Uplink can fix it, a button. See [CPU temperature driver (Windows)](privacy-and-permissions.md#cpu-temperature-driver-windows).
+When the CPU panel has no temperature on Windows, the tab gives the specific reason and, where Arcane Uplink can fix it, one button. **Check again** asks the service to look at the sensor right away and shows the time and result of the check, and a **Details** block lists what was found with a Copy button. See [CPU temperature driver (Windows)](privacy-and-permissions.md#cpu-temperature-driver-windows).
 
 ## Software
 
@@ -42,7 +46,15 @@ Tabs:
 
 Each tab can export what you see as CSV or JSON.
 
+Double-click an Inventory row, or select it and press Enter, for everything known about the package: sources, scope, install location, install and update dates, size, uninstall command and registry key.
+
+Opening a package from another page, such as an install event in Events, shows its timeline with only that package. A chip above the chart names it; select the chip to show every package again.
+
 The Reliability tab can be filtered by kind (only kinds that occurred in the range are offered) and searched by application, source, message or any detail. Double-click a row, or select it and press Enter, to open every detail the service captured for troubleshooting, such as exception codes, the faulting module, bugcheck codes, exit status or core file paths. The exports flatten the details into one column.
+
+A record's dialog starts with what happened and a summary. When the app has a rule for the failure, a Likely cause section follows: a confidence badge (high only when a specific rule matched specific facts, medium for an inference such as the faulting module, low for general advice), a headline, an explanation and numbered steps to try. It is a suggestion, not a diagnosis. The Search the web button opens your browser on the search provider chosen in Settings with a query built from the application name, error code and module name; hover it to see the exact text.
+
+Under Where to look next, Windows event log records have an Open in Event Viewer button that opens Event Viewer on that event (Windows asks for administrator approval first), and records with a memory dump, report file, core file or executable have a button that shows the file in your file manager; the button is disabled when the file no longer exists. Paths are shown without the `\\?\` prefix Windows sometimes adds. Linux records show a `journalctl` command to copy, plus a `coredumpctl info` command for crashed processes, because there is no journal viewer to open across distributions.
 
 Where the records come from depends on the system. On Windows they come from the Application and System event logs, including hardware errors (WHEA), disk and file system errors, service failures, unexpected shutdowns and bugchecks. On Linux they come from the systemd journal, so the service needs access to it (see [Troubleshooting](troubleshooting.md)). When no source can be read, the tab says why. When a source can be read but nothing happened in the range, it says no problems were recorded.
 
@@ -115,6 +127,39 @@ Tabs:
 | Incidents | Times a target was down, slow or lossy, with an incident report you can save |
 
 A target has a name, a host, a protocol (ICMP, TCP or UDP) and how often to check. It can also run a service check: Website responds (HTTP or HTTPS), Certificate expiry, Name lookup (DNS) or Port is open. TCP and UDP route traces need the Windows Firewall rules the installer adds (see [Privacy and permissions](privacy-and-permissions.md#windows-firewall-rules)). Some protocols are available only with elevated access, and the editor says when a target falls back to ICMP.
+
+### Likely cause
+
+While a target is down or losing pings, the Path & hops tab names the hop most likely to be the cause: a "Likely cause" badge, a red halo on that hop in the path graph and "(blamed)" in the hop table. The hop is chosen by comparing each hop with the ones around it: the first hop where loss or slowness starts and carries on to the destination. A hop that stops replying while later hops answer fine is not blamed, because routers often ignore or rate-limit trace probes (see [Troubleshooting](troubleshooting.md#the-likely-cause-points-at-a-hop-that-replies-fine)). The badge, halo and label disappear when the target recovers.
+
+### Hop details
+
+Click a hop in the path graph, or select it in the hop table and press Enter, to open Hop details. It shows the hop's live loss, round-trip time and jitter, whether it is the likely cause and the measured reasons why or why not, the evidence recorded for the incident, and a paged history of past incidents that blamed this hop. Choose Open incident on a history entry to see that incident. Selecting a hop in the table rings it in the graph, and the other way round. The table is the keyboard route to every hop.
+
+Right-click a hop for Hop details, View history, Copy address, Copy host name and options to look the address up or search the web for it. Dragging the graph pans it, scrolling zooms, and right-clicking empty space resets the view.
+
+### Incidents
+
+The Incidents tab lists times a target was down, slow or lossy:
+
+- Each outage shows "Open" while it lasts and "Resolved after" the outage length once the target recovered
+- Pick a target, or All targets, and choose the scope: Incidents, With recoveries or All events. Chips below narrow the list by kind. A note appears when the list is cut at the newest events, so narrow the range or pick a target to see older ones
+- Click a row, or move to it with the keyboard and press Enter, to open its details
+- Right-click a row for Open details, Go to target path, Copy summary, Save HTML report and Save PDF report
+- Export writes the list as CSV or JSON, including the likely cause hop, its operator, the outcome and the duration
+
+Incident details show what happened (for example the consecutive failures, or loss against its threshold), how long an outage lasted, the likely cause with the evidence behind it, and for a route change both routes. Incidents recorded before the evidence was kept show "No evidence was recorded for this incident". If the incident is older than the service keeps, the window says so. The same window opens from Events through Go to.
+
+### Incident reports
+
+Save a report from the Incidents tab or the incident details as HTML or PDF. When it is saved, the notification offers Show in folder, and a failed save has a Retry button. A report contains:
+
+- The facts: target, time, kind and, for an outage, its duration
+- The likely cause with the reasons behind it
+- A path diagram with a legend, and the hop table
+- For a route change, both routes one above the other, and a hop-by-hop table marking which hops changed in words as well as colour. A hop that only moved one position, or did not answer on one side, is not counted as a change, in the report or in Route history
+
+The HTML report uses the colours of your selected theme and switches to print colours when printed. The PDF is always light so it prints well, and keeps only your theme's accent colours.
 
 ![Reachability, Status tab](images/reachability-status.png)
 
