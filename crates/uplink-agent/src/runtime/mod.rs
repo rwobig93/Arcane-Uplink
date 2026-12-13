@@ -4,6 +4,8 @@
 
 pub mod backend_service;
 pub mod config;
+#[cfg(feature = "demo-data")]
+pub mod demo;
 pub mod enrich;
 pub mod geoip_provisioner;
 pub mod local_api;
@@ -111,6 +113,12 @@ impl Runtime {
         endpoint: &Endpoint,
     ) -> anyhow::Result<RunningRuntime> {
         let mode = self.config.privilege_mode;
+        #[cfg(feature = "demo-data")]
+        if self.config.demo {
+            demo::DemoSeed::apply(&self.store, &*self.settings, uplink_core::time::now_unix_ms())
+                .await
+                .context("seeding demo data")?;
+        }
         let hub = AlertsHub::load(AlertsHubDeps {
             persistence: StoreAlertsPersistence::new(self.store.alerts()),
             settings: self.settings.clone(),
@@ -182,13 +190,12 @@ impl Runtime {
             )),
             probes: Arc::new(StoreProbePersistence::new(self.store.probes())),
         };
-        let (builder, backends) = PillarRegistrar::new(builder, ctx)
-            .with_geoip(geoip.status())
-            .with_host_changes(
-                Arc::new(StoreBaselineStore::new(self.store.device_baseline())),
-                events_hub.system_files(),
-            )
-            .register(factories, stores);
+        let registrar = self.with_host_pillars(
+            PillarRegistrar::new(builder, ctx),
+            geoip.status(),
+            events_hub.system_files(),
+        );
+        let (builder, backends) = registrar.register(factories, stores);
         // The local REST API reads through the very backends the dispatcher
         // serves - one read path, not two. It stays disabled unless the
         // persisted settings enable it *and* a strong token exists; a refusal
@@ -278,6 +285,26 @@ impl Runtime {
             geoip,
             actions,
         })
+    }
+
+    /// Registers GeoIP state and the host-changes pillar, which read the host;
+    /// the demo data set replaces both.
+    fn with_host_pillars(
+        &self,
+        registrar: PillarRegistrar,
+        geoip: tokio::sync::watch::Receiver<uplink_proto::network::GeoIpStatus>,
+        system_files: tokio::sync::watch::Receiver<uplink_proto::events::SystemFileWatch>,
+    ) -> PillarRegistrar {
+        let baseline = Arc::new(StoreBaselineStore::new(self.store.device_baseline()));
+        #[cfg(feature = "demo-data")]
+        if self.config.demo {
+            return registrar
+                .with_geoip(demo::DemoMode::geoip_status())
+                .with_host_changes_factory(demo::DemoMode::host_changes_factory(), baseline);
+        }
+        registrar
+            .with_geoip(geoip)
+            .with_host_changes(baseline, system_files)
     }
 
     async fn maintenance_settings(&self) -> MaintenanceSettings {

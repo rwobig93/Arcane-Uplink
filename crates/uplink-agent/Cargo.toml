@@ -90,3 +90,9 @@ flate2 = "1.1"
 # `cargo xtask build --release`) rather than flipping the default, so local
 # dev and CI's plain `cargo build`/`cargo test` are unaffected.
 https-checks = ["uplink-collectors/https-checks"]
+
+# Serves fixed, fictional host data (`console --demo`) so documentation
+# screenshots are deterministic and leak nothing about the capture machine.
+# Never enabled by release builds; `scripts/ci/release-markers.txt` makes the
+# release guard fail on a binary that contains it.
+demo-data = []

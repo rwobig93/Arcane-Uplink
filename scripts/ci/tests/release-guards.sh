@@ -39,6 +39,10 @@ check "guard fails a seeded binary" 1 "$(run bash "$guard" "$seeded")"
 check "guard fails a seeded tarball" 1 "$(run bash "$guard" "$work/seeded.tar.gz")"
 check "guard fails a directory holding a seeded file" 1 "$(run bash "$guard" "$work")"
 
+demo="$work/demo.bin"
+{ head -c 1024 /dev/urandom; printf 'arcane-uplink-demo-data.marker'; head -c 1024 /dev/urandom; } >"$demo"
+check "guard fails a binary with the demo data marker" 1 "$(run bash "$guard" "$demo")"
+
 sizes="$here/scripts/ci/check-artifact-sizes.sh"
 mkdir "$work/dist"
 head -c 1000 /dev/zero >"$work/dist/a.deb"

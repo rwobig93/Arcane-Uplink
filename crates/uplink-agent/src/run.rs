@@ -89,24 +89,64 @@ pub fn console(options: RunOptions) -> anyhow::Result<StopReason> {
             unix_socket_group: options.socket_group.clone(),
             ..TransportOptions::default()
         });
-        let agent_runtime = Runtime::open(
+        let (config, factories) = pillar_setup(
+            &options,
             RuntimeConfig::resolve_with_override(privilege_mode, options.data_dir.clone())?,
-            default_secret_store()?,
-        )
-        .await?;
+        )?;
+        let agent_runtime = Runtime::open(config, default_secret_store()?).await?;
         let stop = ShutdownSignal::new();
         let builder = AgentHost::builder()
             .authorizer(platform_authorizer(options.socket_group.as_deref()))
             .log_control(Arc::clone(&log_control))
             .shutdown(Arc::new(stop.clone()));
         let running = agent_runtime
-            .start(builder, PillarFactories::platform(), &transport, &endpoint)
+            .start(builder, factories, &transport, &endpoint)
             .await?;
+        #[cfg(feature = "demo-data")]
+        if options.demo {
+            let sink = running.event_sink();
+            for draft in crate::runtime::demo::DemoSeed::event_drafts(
+                uplink_core::time::now_unix_ms(),
+            ) {
+                sink.emit(draft);
+            }
+        }
         tracing::info!(%endpoint, "agent running in console mode; press Ctrl+C to stop");
         let reason = wait_for_stop(&stop).await?;
         running.shutdown_for(reason).await?;
         Ok(reason)
     })
+}
+
+/// The runtime config and pillars for `options`: the host's collectors, or
+/// with `--demo` the fictional data set in a data directory it has claimed.
+#[cfg(feature = "demo-data")]
+fn pillar_setup(
+    options: &RunOptions,
+    config: RuntimeConfig,
+) -> anyhow::Result<(RuntimeConfig, PillarFactories)> {
+    use crate::runtime::demo::{DemoClock, DemoMode};
+    if !options.demo {
+        return Ok((config, PillarFactories::platform()));
+    }
+    let dir = options
+        .data_dir
+        .as_deref()
+        .context("--demo requires --data-dir")?;
+    DemoMode::claim_data_dir(dir)?;
+    Ok((config.with_demo(), DemoMode::factories(DemoClock::system())))
+}
+
+#[cfg(not(feature = "demo-data"))]
+fn pillar_setup(
+    options: &RunOptions,
+    config: RuntimeConfig,
+) -> anyhow::Result<(RuntimeConfig, PillarFactories)> {
+    anyhow::ensure!(
+        !options.demo,
+        "this build has no demo data; rebuild with the demo-data feature"
+    );
+    Ok((config, PillarFactories::platform()))
 }
 
 /// Waits for an OS termination signal or an agent-requested stop.

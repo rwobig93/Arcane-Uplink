@@ -153,6 +153,20 @@ impl PillarRegistrar {
         self.add(factory, store).0
     }
 
+    /// [`Self::with_host_changes`] with a caller-built pillar.
+    #[cfg(feature = "demo-data")]
+    pub fn with_host_changes_factory(
+        self,
+        factory: PillarFactory<
+            dyn BaselineStore,
+            uplink_proto::host_changes::Command,
+            uplink_proto::host_changes::Topic,
+        >,
+        store: Arc<dyn BaselineStore>,
+    ) -> Self {
+        self.add(factory, store).0
+    }
+
     /// A failed build keeps the pillar registered, answering with the error.
     fn add<P: ?Sized, C: PillarCommand, T: PillarTopic>(
         self,

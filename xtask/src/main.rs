@@ -329,6 +329,9 @@ impl Xtask {
     /// changes how the process gets *launched* - see
     /// [`Self::agent_privileged`].
     fn agent(&self, extra_args: &[String]) -> Result<i32> {
+        if extra_args.iter().any(|arg| arg == "--demo") {
+            return self.agent_demo(extra_args);
+        }
         let built_exe = self.build_agent_debug()?;
 
         let run_dir = self.repo_root.join("target").join("dev-agent");
@@ -384,6 +387,66 @@ impl Xtask {
             .status()
             .with_context(|| format!("failed to spawn '{}'", run_exe.display()))?;
         Ok(status.code().unwrap_or(1))
+    }
+
+    /// `agent --demo`: runs the agent with fictional host data
+    /// (`demo-data` feature) against `target/demo-agent/data`, on the default
+    /// endpoint. The demo build has its own target directory, so the feature
+    /// never leaks into `target/debug`, and the exe it runs is not the one
+    /// `cargo build -p uplink-agent` replaces. The agent refuses a data
+    /// directory that did not come from `--demo`.
+    fn agent_demo(&self, extra_args: &[String]) -> Result<i32> {
+        let build_dir = self
+            .repo_root
+            .join("target")
+            .join("demo-agent")
+            .join("build");
+        self.cargo(&Self::demo_build_args(&build_dir.to_string_lossy()))?;
+        let exe_name = if cfg!(target_os = "windows") {
+            "uplink-agent.exe"
+        } else {
+            "uplink-agent"
+        };
+        let exe = build_dir.join("debug").join(exe_name);
+        if !exe.is_file() {
+            bail!("demo agent binary not found at '{}'", exe.display());
+        }
+        let data_dir = self
+            .repo_root
+            .join("target")
+            .join("demo-agent")
+            .join("data");
+        let mut args: Vec<String> = vec!["console".to_owned()];
+        args.extend(extra_args.iter().cloned());
+        if !extra_args.iter().any(|arg| arg == "--data-dir") {
+            args.push("--data-dir".to_owned());
+            args.push(data_dir.to_string_lossy().into_owned());
+        }
+        eprintln!(
+            "+ (cwd={}) {} {}",
+            self.repo_root.display(),
+            exe.display(),
+            args.join(" ")
+        );
+        let status = Command::new(&exe)
+            .args(&args)
+            .current_dir(&self.repo_root)
+            .status()
+            .with_context(|| format!("failed to spawn '{}'", exe.display()))?;
+        Ok(status.code().unwrap_or(1))
+    }
+
+    /// The `cargo build` arguments of the demo agent.
+    fn demo_build_args(target_dir: &str) -> Vec<&str> {
+        vec![
+            "build",
+            "-p",
+            "uplink-agent",
+            "--features",
+            "demo-data",
+            "--target-dir",
+            target_dir,
+        ]
     }
 
     /// `agent --privileged`: the agent side refuses
@@ -1354,5 +1417,43 @@ mod elevated_agent_quoting_tests {
         // No stray single quote was introduced, and the PowerShell literal's
         // outer delimiters are exactly one pair.
         assert_eq!(embedded.matches('\'').count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod demo_agent_tests {
+    use super::*;
+
+    #[test]
+    fn the_demo_build_enables_the_demo_feature_in_its_own_target_dir() {
+        let args = Xtask::demo_build_args("target/demo-agent/build");
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--features", "demo-data"]));
+        assert!(args.contains(&"--target-dir"));
+    }
+
+    /// Release packaging builds the agent inside these scripts; none may
+    /// enable the demo feature.
+    #[test]
+    fn release_builds_never_enable_the_demo_feature() {
+        let root = Xtask::new().unwrap().repo_root;
+        for script in [
+            "scripts/ci/Build-Windows.ps1",
+            "packaging/linux/build-packages.sh",
+        ] {
+            let text = std::fs::read_to_string(root.join(script)).unwrap();
+            assert!(!text.contains("demo-data"), "{script} enables demo-data");
+        }
+        let manifest =
+            std::fs::read_to_string(root.join("crates/uplink-agent/Cargo.toml")).unwrap();
+        assert!(
+            manifest.contains("demo-data = []"),
+            "demo-data must stay an opt-in feature with no dependencies"
+        );
+        assert!(
+            !manifest.contains("default = ["),
+            "uplink-agent must not define default features that could enable demo-data"
+        );
     }
 }

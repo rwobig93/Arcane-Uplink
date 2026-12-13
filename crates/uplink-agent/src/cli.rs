@@ -29,7 +29,8 @@ Options (console/service):
   --log-level <LEVEL>     error | warn | info | debug | trace (default: info)
   --socket-group <GROUP>  Unix socket group (service default: arcane-uplink)
   --data-dir <DIR>        Data directory override (default: per-OS location;
-                          also settable via ARCANE_UPLINK_DATA_DIR, CLI wins)
+                          also settable via ARCANE_UPLINK_DATA_DIR for
+                         non-privileged agents, CLI wins)
 
 Options (console only):
   --privileged            Run with PrivilegeMode::Privileged (ETW network
@@ -40,6 +41,11 @@ Options (console only):
                           with an error rather than silently degrading if the
                           process is not elevated. Shares the machine-wide
                           data root and pipe name with an installed service.
+  --demo                  Serve fixed, fictional host data instead of
+                          collecting from this machine (documentation
+                          screenshots). Needs a build with the demo-data
+                          feature and --data-dir; incompatible with
+                          --privileged.
 
 Options (install):
   --start                 Start the service after installing";
@@ -55,6 +61,9 @@ pub struct RunOptions {
     /// console default of `Degraded`. See `elevation::require_privileged_elevation`
     /// for the guard that refuses this without a genuinely elevated process.
     pub privileged: bool,
+    /// `console`-only; serves the fictional demo data set. Requires
+    /// `data_dir`, so a real store is never written to.
+    pub demo: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +119,22 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Stri
                     "--socket-group" => options.socket_group = Some(value()?),
                     "--data-dir" => options.data_dir = Some(PathBuf::from(value()?)),
                     "--privileged" => options.privileged = true,
+                    "--demo" => options.demo = true,
                     other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            if options.demo {
+                if command.as_deref() == Some("service") {
+                    return Err("--demo is only supported for 'console'".to_string());
+                }
+                if options.privileged {
+                    return Err("--demo cannot be combined with --privileged".to_string());
+                }
+                if options.data_dir.is_none() {
+                    return Err(
+                        "--demo requires --data-dir, so a real store is never written to"
+                            .to_string(),
+                    );
                 }
             }
             Ok(if command.as_deref() == Some("service") {
@@ -192,6 +216,7 @@ mod tests {
                 socket_group: Some("g".into()),
                 data_dir: None,
                 privileged: false,
+                demo: false,
             })
         );
         assert!(matches!(
@@ -267,6 +292,26 @@ mod tests {
                 ..RunOptions::default()
             })
         );
+    }
+
+    #[test]
+    fn parses_demo_with_a_data_dir() {
+        assert_eq!(
+            parse(args(&["console", "--demo", "--data-dir", "/tmp/demo"])).unwrap(),
+            CliCommand::Console(RunOptions {
+                demo: true,
+                data_dir: Some("/tmp/demo".into()),
+                ..RunOptions::default()
+            })
+        );
+    }
+
+    #[test]
+    fn demo_refuses_a_real_store_privilege_and_the_service() {
+        assert!(parse(args(&["console", "--demo"])).is_err());
+        assert!(parse(args(&["--demo", "--privileged", "--data-dir", "/tmp/d"])).is_err());
+        assert!(parse(args(&["service", "--demo", "--data-dir", "/tmp/d"])).is_err());
+        assert!(parse(args(&["install", "--demo"])).is_err());
     }
 
     #[test]

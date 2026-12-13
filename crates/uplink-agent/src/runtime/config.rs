@@ -67,6 +67,10 @@ pub struct RuntimeConfig {
     /// Downloads missing or stale GeoIP databases at startup and on a
     /// schedule. Off, the databases are still downloaded on request.
     pub geoip_download: bool,
+    /// Serves the fictional demo data set instead of collecting from the
+    /// host; see [`super::demo`].
+    #[cfg(feature = "demo-data")]
+    pub demo: bool,
 }
 
 impl RuntimeConfig {
@@ -128,6 +132,8 @@ impl RuntimeConfig {
             clock_refresh_interval: Duration::from_secs(300),
             update_checks: true,
             geoip_download: true,
+            #[cfg(feature = "demo-data")]
+            demo: false,
         }
     }
 
@@ -137,6 +143,13 @@ impl RuntimeConfig {
         self.update_checks = false;
         self.geoip_download = false;
         self
+    }
+
+    /// Demo data set, which never makes unattended network requests.
+    #[cfg(feature = "demo-data")]
+    pub fn with_demo(mut self) -> Self {
+        self.demo = true;
+        self.without_update_checks()
     }
 }
 
