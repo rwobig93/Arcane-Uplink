@@ -1,0 +1,1 @@
+7f00-7f10 r-xp 00000000 08:01 1234                       /data/a/lib with space.so (deleted)

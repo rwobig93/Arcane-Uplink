@@ -1,0 +1,13 @@
+22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+23 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw
+24 22 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw
+25 22 0:5 / /dev rw,nosuid,relatime shared:2 - devtmpfs udev rw,size=8000000k,mode=755
+26 22 0:25 / /run rw,nosuid,nodev,noexec,relatime shared:5 - tmpfs tmpfs rw,size=1600000k,mode=755
+27 24 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:9 - cgroup2 cgroup2 rw
+30 22 259:1 / /boot/efi rw,relatime shared:29 - vfat /dev/nvme0n1p1 rw,fmask=0077,dmask=0077
+40 22 7:0 / /snap/core22/1234 ro,nodev,relatime shared:30 - squashfs /dev/loop0 ro
+41 22 7:1 / /snap/firefox/5000 ro,nodev,relatime shared:31 - squashfs /dev/loop1 ro
+50 22 259:2 /home /srv/home-bind rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+60 26 0:50 / /run/docker/rootfs rw,relatime - overlay overlay rw,lowerdir=/var/lib/docker/overlay2/l/A,upperdir=/var/lib/docker/overlay2/B/diff
+61 22 0:51 / /mnt/nas rw,relatime shared:40 - nfs4 nas.local:/export rw,vers=4.2,hard
+62 22 8:17 / /media/user/My\040Disk rw,nosuid,nodev,relatime shared:41 - exfat /dev/sdb1 rw,uid=1000

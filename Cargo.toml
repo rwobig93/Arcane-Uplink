@@ -9,6 +9,7 @@ members = [
   "crates/uplink-agent",
   "crates/uplink-host",
   "crates/uplink-app",
+  "crates/uplink-osops",
   "xtask",
 ]
 # `crates/uplink-ebpf` is intentionally NOT a workspace member: it only builds on

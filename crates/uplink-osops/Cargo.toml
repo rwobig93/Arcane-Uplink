@@ -1,0 +1,31 @@
+[package]
+name = "uplink-osops"
+description = "OS operations shared by the app, the agent and the Linux root helper: verified process termination, reparse-safe delete, lock holders and volumes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+uplink-core = { path = "../uplink-core" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
+  "Win32_Foundation",
+  "Win32_NetworkManagement_WNet",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Registry",
+  "Win32_System_RestartManager",
+  "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs", "param", "process", "std"] }

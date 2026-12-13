@@ -1,0 +1,6 @@
+65 1 0:35 /@ / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw,seclabel,compress=zstd:1,ssd,space_cache=v2,subvolid=257,subvol=/@
+66 65 0:20 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw
+90 65 0:35 /@home /home rw,relatime shared:47 - btrfs /dev/nvme0n1p3 rw,seclabel,compress=zstd:1,ssd,space_cache=v2,subvolid=256,subvol=/@home
+92 65 259:2 / /boot rw,relatime shared:49 - ext4 /dev/nvme0n1p2 rw,seclabel
+95 65 0:35 /@home /mnt/home-bind rw,relatime shared:47 - btrfs /dev/nvme0n1p3 rw,seclabel,subvolid=256,subvol=/@home
+98 65 0:60 / /var/lib/containers/storage/overlay/abc/merged rw,relatime - overlay overlay rw,lowerdir=/x

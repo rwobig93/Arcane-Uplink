@@ -1,0 +1,4 @@
+0 /dev/pts/0
+3 /data/a/report.txt
+4 /data/ab/other.txt
+5 /tmp/scratch (deleted)
