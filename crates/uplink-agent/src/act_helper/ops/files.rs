@@ -178,7 +178,7 @@ impl ForceDeleteRun<'_> {
             for process in &processes {
                 match process.terminate(TerminateMode::Force, DEFAULT_EXIT_TIMEOUT) {
                     Ok(_) | Err(ProcessError::NotFound) => {}
-                    Err(error) => return Err(convert::process_failure(&error)),
+                    Err(error) => return Err(crate::actions::osops_errors::process_failure(&error)),
                 }
             }
             Ok(())

@@ -197,6 +197,7 @@ impl ActionsService {
             None => None,
         };
         let identity = CallerIdentity::of(&ctx.peer);
+        let owner_account = identity.account.clone();
         let owner = identity.owner_key();
         let names = Arc::clone(&self.inner.names);
         let images = Arc::clone(&self.inner.images);
@@ -233,7 +234,8 @@ impl ActionsService {
         {
             return refuse(ActionFailure::new(ActionErrorCode::Unsupported, reason));
         }
-        if let Err(failure) = self.inner.policy.check_request(&command) {
+        let policy = self.inner.policy.for_account(&owner_account);
+        if let Err(failure) = policy.check_request(&command) {
             return refuse(failure);
         }
         let started = match self.inner.registry.start(
@@ -301,7 +303,10 @@ impl Inner {
         let request = ExecRequest {
             command: command.clone(),
             caller: caller.identity.clone(),
-            guard: TargetGuard::new(self.policy.clone(), command.acknowledged_warning()),
+            guard: TargetGuard::new(
+                self.policy.for_account(&caller.identity.account),
+                command.acknowledged_warning(),
+            ),
         };
         let executor = Arc::clone(&self.executor);
         let job_cancel = cancel.clone();

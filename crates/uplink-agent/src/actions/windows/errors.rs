@@ -3,8 +3,6 @@
 
 use uplink_osops::delete::RestartError;
 use uplink_osops::path::PathError;
-use uplink_osops::process::ProcessError;
-use uplink_osops::ErrorCode;
 use uplink_proto::actions::{ActionErrorCode, ActionFailure};
 
 pub(crate) const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -172,26 +170,7 @@ impl Win32 {
     }
 }
 
-/// `uplink_osops` codes are the action codes they mirror.
-pub(crate) fn action_code(code: ErrorCode) -> ActionErrorCode {
-    match code {
-        ErrorCode::NotFound => ActionErrorCode::NotFound,
-        ErrorCode::TargetChanged => ActionErrorCode::TargetChanged,
-        ErrorCode::AccessDenied => ActionErrorCode::AccessDenied,
-        ErrorCode::InUse => ActionErrorCode::InUse,
-        ErrorCode::Timeout => ActionErrorCode::Timeout,
-        ErrorCode::TooMany => ActionErrorCode::TooMany,
-        ErrorCode::Unsupported => ActionErrorCode::Unsupported,
-        ErrorCode::Internal => ActionErrorCode::Internal,
-    }
-}
-
-pub(crate) fn process_failure(error: &ProcessError) -> ActionFailure {
-    if let ProcessError::Internal(detail) = error {
-        tracing::warn!(%detail, "ending a process failed");
-    }
-    ActionFailure::new(action_code(error.code()), error.message())
-}
+pub(crate) use crate::actions::osops_errors::{action_code, process_failure};
 
 /// SYSTEM has no network credentials, so a drive the service cannot see is
 /// most often a user's mapped network drive.

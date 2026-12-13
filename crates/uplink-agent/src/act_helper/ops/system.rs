@@ -36,7 +36,7 @@ fn path_failure(error: PathError) -> ActionFailure {
     if let PathError::Os { code } = &error {
         tracing::warn!(code, "opening a path failed");
     }
-    ActionFailure::new(convert::code(error.code()), error.message())
+    ActionFailure::new(crate::actions::osops_errors::action_code(error.code()), error.message())
 }
 
 fn parse(path: &str) -> Result<LocalPath, ActionFailure> {
@@ -66,7 +66,7 @@ impl Primitives for SystemPrimitives {
     fn open_process(&self, target: &ProcessTarget) -> Result<Box<dyn LiveProcess>, ActionFailure> {
         ProcessHandle::open(target.pid, convert::start_time(target.start))
             .map(|handle| Box::new(handle) as Box<dyn LiveProcess>)
-            .map_err(|error| convert::process_failure(&error))
+            .map_err(|error| crate::actions::osops_errors::process_failure(&error))
     }
 
     fn service_of(&self, pid: u32) -> Option<String> {

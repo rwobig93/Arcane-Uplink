@@ -15,6 +15,7 @@ use uplink_proto::elevated::{HelperExit, ACTION_SUBCOMMAND};
 use super::audit::{AuditEntry, AuditSink};
 use super::request::{load_action, HelperArgs, RequestError, RequestReader};
 use crate::actions::ActionPolicy;
+use uplink_osops::env::HostPathEnv;
 
 /// Longest time the agent gets to accept the request; the process watchdog
 /// ([`WATCHDOG`]) ends the helper shortly after.
@@ -157,6 +158,7 @@ impl ActionHelper<'_> {
             return Err(Refusal::NotAllowed.into());
         }
         self.policy
+            .with_current_profile(HostPathEnv::profile_of_sid(&sid))
             .check_request(&command)
             .map_err(Refusal::Policy)?;
         Ok(ActRequest {

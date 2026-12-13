@@ -143,7 +143,8 @@ impl HelperSession {
         let HelperRequest {
             subject, command, ..
         } = request;
-        self.policy.check_request(&command)?;
+        let policy = self.policy.for_account(&Account::Uid(subject.uid));
+        policy.check_request(&command)?;
         self.authority.verify(&subject)?;
         self.authority.authorise(&subject, command.class()).await?;
         // polkit may have waited for the user; the subject must still be the
@@ -160,7 +161,7 @@ impl HelperSession {
             elevated: subject.uid == 0,
             system: subject.uid == 0,
         };
-        let guard = TargetGuard::new(self.policy.clone(), command.acknowledged_warning());
+        let guard = TargetGuard::new(policy, command.acknowledged_warning());
         let (progress_tx, mut progress_rx) = watch::channel(None);
         let sink = ProgressSink::new(move |progress| {
             let _ = progress_tx.send(Some(progress));

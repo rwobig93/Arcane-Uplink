@@ -1,28 +1,15 @@
 //! `uplink_osops` results as `actions` contract types.
 
+use crate::actions::osops_errors::action_code;
 use uplink_core::entity_policy::{ProcessFacts, Verdict};
 use uplink_osops::holders::{DeletedOpen, Holder, HolderKind as OsHolderKind, HolderReport};
-use uplink_osops::process::ProcessError;
 use uplink_osops::scan;
-use uplink_osops::{ErrorCode, StartTime};
+use uplink_osops::StartTime;
 use uplink_proto::actions::{
-    ActionErrorCode, ActionFailure, DeleteReport, DeletedOpenFile, HolderKind, HolderPolicy,
-    LockHolder, LockHolderReport, MeasuredFile, MeasuredNode, MeasuredTree, PathFailure,
-    ProcessStart, ProcessTarget, MAX_FAILURES,
+    DeleteReport, DeletedOpenFile, HolderKind, HolderPolicy, LockHolder, LockHolderReport,
+    MeasuredFile, MeasuredNode, MeasuredTree, PathFailure, ProcessStart, ProcessTarget,
+    MAX_FAILURES,
 };
-
-pub fn code(code: ErrorCode) -> ActionErrorCode {
-    match code {
-        ErrorCode::NotFound => ActionErrorCode::NotFound,
-        ErrorCode::TargetChanged => ActionErrorCode::TargetChanged,
-        ErrorCode::AccessDenied => ActionErrorCode::AccessDenied,
-        ErrorCode::InUse => ActionErrorCode::InUse,
-        ErrorCode::Timeout => ActionErrorCode::Timeout,
-        ErrorCode::TooMany => ActionErrorCode::TooMany,
-        ErrorCode::Unsupported => ActionErrorCode::Unsupported,
-        ErrorCode::Internal => ActionErrorCode::Internal,
-    }
-}
 
 pub fn start_time(start: ProcessStart) -> StartTime {
     match start {
@@ -36,13 +23,6 @@ pub fn process_start(start: StartTime) -> ProcessStart {
         StartTime::EpochSeconds(seconds) => ProcessStart::EpochSeconds(seconds),
         StartTime::NativeTicks(ticks) => ProcessStart::NativeTicks(ticks),
     }
-}
-
-pub fn process_failure(error: &ProcessError) -> ActionFailure {
-    if let ProcessError::Internal(detail) = error {
-        tracing::warn!(%detail, "process operation failed");
-    }
-    ActionFailure::new(code(error.code()), error.message())
 }
 
 pub fn holder_policy(verdict: Verdict) -> HolderPolicy {
@@ -125,7 +105,7 @@ impl DeleteTally {
         for failure in &deleted.failures.items {
             self.fail(PathFailure {
                 path: failure.path.clone(),
-                code: code(failure.code),
+                code: action_code(failure.code),
                 message: failure.message.clone(),
             });
         }
@@ -197,6 +177,7 @@ pub fn deleted_open(files: Vec<DeletedOpen>) -> Vec<DeletedOpenFile> {
 mod tests {
     use super::*;
     use uplink_osops::holders::OpenFd;
+    use uplink_proto::actions::ActionErrorCode;
 
     #[test]
     fn start_times_keep_their_unit() {

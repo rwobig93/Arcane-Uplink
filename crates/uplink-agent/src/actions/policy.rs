@@ -10,6 +10,7 @@ use uplink_core::entity_policy::{
     NormalPath, OsFlavor, PathEnv, PathPolicy, ProcessFacts, ProcessPolicy, ServiceOp,
     ServicePolicy, Verdict,
 };
+use super::executor::Account;
 use uplink_proto::actions::{ActCommand, ActionErrorCode, ActionFailure};
 
 /// Applies the entity policy to requests and resolved targets.
@@ -26,6 +27,19 @@ impl ActionPolicy {
 
     pub fn os(&self) -> OsFlavor {
         self.os
+    }
+
+    /// The policy as seen by `account`: its own profile folder is the current
+    /// one, so deleting files inside it needs no acknowledgement.
+    pub fn for_account(&self, account: &Account) -> Self {
+        self.with_current_profile(account.profile_dir())
+    }
+
+    pub fn with_current_profile(&self, profile: Option<String>) -> Self {
+        Self {
+            env: self.env.clone().with_current_profile(profile),
+            os: self.os,
+        }
     }
 
     /// Limits, path shape and the delete and service rules for everything the
@@ -214,6 +228,24 @@ mod tests {
             ActionErrorCode::NeedsAcknowledgement
         );
         assert!(policy.check_request(&delete(path, true)).is_ok());
+    }
+
+    #[test]
+    fn the_requesting_users_own_profile_needs_no_acknowledgement() {
+        let env = PathEnv::windows(r"C:\Windows")
+            .with_profiles(vec![r"C:\Users\alice".into(), r"C:\Users\bob".into()]);
+        let policy = ActionPolicy::new(env, OsFlavor::Windows)
+            .with_current_profile(Some(r"C:\Users\alice".into()));
+        assert!(policy
+            .check_request(&delete(r"C:\Users\alice\Downloads\a.iso", false))
+            .is_ok());
+        assert_eq!(
+            policy
+                .check_request(&delete(r"C:\Users\bob\Downloads\a.iso", false))
+                .unwrap_err()
+                .code,
+            ActionErrorCode::NeedsAcknowledgement
+        );
     }
 
     #[test]

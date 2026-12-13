@@ -23,6 +23,20 @@ impl HostPathEnv {
         }
     }
 
+    /// The profile folder of the account with `sid`, from the registry
+    /// ProfileList; `None` when the SID is malformed or has no profile.
+    pub fn profile_of_sid(sid: &str) -> Option<String> {
+        #[cfg(windows)]
+        {
+            windows_env::profile_of_sid(sid)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = sid;
+            None
+        }
+    }
+
     /// [`Self::system`] plus the signed-in user's profile from the
     /// environment, for the app acting as that user.
     pub fn for_current_user() -> PathEnv {
@@ -99,6 +113,23 @@ mod windows_env {
             agent_dirs.push(format!(r"{program_files}\Arcane Uplink"));
         }
         env.with_agent_dirs(agent_dirs)
+    }
+
+    pub(super) fn profile_of_sid(sid: &str) -> Option<String> {
+        let well_formed = sid.strip_prefix("S-1-").is_some_and(|rest| {
+            rest.split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !well_formed {
+            return None;
+        }
+        let path = read_string(&format!(r"{PROFILE_LIST}\{sid}"), "ProfileImagePath")?;
+        let root = read_string(CURRENT_VERSION_NT, "SystemRoot")?;
+        let drive = root.get(..2).unwrap_or("C:");
+        Some(
+            path.replace("%SystemDrive%", drive)
+                .replace("%SystemRoot%", &root),
+        )
     }
 
     fn read_string(key: &str, value: &str) -> Option<String> {
@@ -196,5 +227,18 @@ mod tests {
         assert!(env.users_root.is_some());
         assert!(!env.profiles.is_empty());
         assert!(env.current_profile.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_profile_is_found_by_sid_and_bad_sids_are_refused() {
+        let profile = HostPathEnv::profile_of_sid("S-1-5-18").unwrap();
+        assert!(
+            profile.to_ascii_lowercase().ends_with("systemprofile"),
+            "{profile}"
+        );
+        assert!(!profile.contains('%'));
+        assert_eq!(HostPathEnv::profile_of_sid(r"S-1-5-18\..\x"), None);
+        assert_eq!(HostPathEnv::profile_of_sid("S-1-5-21-1-2-3-999999"), None);
     }
 }

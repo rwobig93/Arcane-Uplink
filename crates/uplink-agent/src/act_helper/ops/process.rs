@@ -6,7 +6,7 @@ use std::sync::Arc;
 use uplink_osops::process::{ProcessError, TerminateMode, Termination, DEFAULT_EXIT_TIMEOUT};
 use uplink_proto::actions::{ActionErrorCode, ActionFailure, JobResult, KillMode, KillProcess};
 
-use super::{blocking, convert, OpsContext, Primitives};
+use super::{blocking, OpsContext, Primitives};
 use crate::actions::TargetGuard;
 
 pub const STILL_RUNNING: &str = "The process is still running. End it forcefully?";
@@ -48,10 +48,10 @@ pub async fn kill(
                 primitives.service_of(facts.pid),
             )),
             Err(error @ ProcessError::Timeout) => Err(with_service(
-                convert::process_failure(&error),
+                crate::actions::osops_errors::process_failure(&error),
                 primitives.service_of(facts.pid),
             )),
-            Err(error) => Err(convert::process_failure(&error)),
+            Err(error) => Err(crate::actions::osops_errors::process_failure(&error)),
         }
     })
     .await
