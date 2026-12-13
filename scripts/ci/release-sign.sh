@@ -3,8 +3,7 @@
 # UPDATER_SIGNING_KEY_PASSWORD (a base64-wrapped, password-encrypted minisign
 # key; environment scope release-signing, see packaging/updater/README.md).
 # The legacy names TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-# are accepted until the old variables are deleted; xtask still reads them, so
-# the values are exported under those names for it.
+# are still read (by xtask) until the old variables are deleted.
 #
 # No Node and no Tauri CLI: signing and verification run through `cargo xtask`,
 # or in CI through `$XTASK_BIN`, the xtask binary build:xtask compiled from a
@@ -13,7 +12,8 @@
 #      running it,
 #   2. checks the unsigned build output (every contract file, .sha256 matches,
 #      no .sig yet),
-#   3. signs every installer and the agent tarball (`xtask sign-artifacts`),
+#   3. signs every installer, the agent tarball and the SBOM archives
+#      (`xtask sign-artifacts`),
 #   4. verifies every .sig against the public key (default
 #      packaging/updater/updater.pub, override with UPDATER_PUBLIC_KEY for
 #      dry runs with a throwaway key) - a wrong key in the CI variables fails
@@ -37,17 +37,15 @@ if ci_release_skipped; then
 fi
 
 ci_require_env RELEASE_VERSION "from the release:version dotenv"
-# Legacy fallback: remove with the old variables after one green release.
+# Legacy fallback: drop the TAURI_* alternatives with the old variables after
+# one green release (xtask sign_artifacts.rs reads the same fallback).
 if [[ -z "${UPDATER_SIGNING_KEY:-}" && -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
 	ci_log "UPDATER_SIGNING_KEY is not set - using the legacy TAURI_SIGNING_PRIVATE_KEY"
-	UPDATER_SIGNING_KEY="$TAURI_SIGNING_PRIVATE_KEY"
 fi
-if [[ -z "${UPDATER_SIGNING_KEY_PASSWORD:-}" && -n "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]]; then
-	UPDATER_SIGNING_KEY_PASSWORD="$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
-fi
-ci_require_env UPDATER_SIGNING_KEY "Protected + masked variable with environment scope release-signing - see packaging/updater/README.md"
-ci_require_env UPDATER_SIGNING_KEY_PASSWORD "Protected + masked variable with environment scope release-signing - see packaging/updater/README.md"
-export TAURI_SIGNING_PRIVATE_KEY="$UPDATER_SIGNING_KEY" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$UPDATER_SIGNING_KEY_PASSWORD"
+[[ -n "${UPDATER_SIGNING_KEY:-}${TAURI_SIGNING_PRIVATE_KEY:-}" ]] ||
+	ci_die "UPDATER_SIGNING_KEY is not set - protected + masked variable with environment scope release-signing, see packaging/updater/README.md"
+[[ -n "${UPDATER_SIGNING_KEY_PASSWORD:-}${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]] ||
+	ci_die "UPDATER_SIGNING_KEY_PASSWORD is not set - protected + masked variable with environment scope release-signing, see packaging/updater/README.md"
 version="$RELEASE_VERSION"
 ci_is_semver "$version" || ci_die "RELEASE_VERSION '$version' is not X.Y.Z"
 for tool in sha256sum; do
@@ -84,7 +82,7 @@ done
 
 # --- 3. sign ---------------------------------------------------------------------
 # In-process minisign signer (xtask); the key is read from the environment and
-# never printed. xtask reads the key under the legacy TAURI_SIGNING_* names.
+# never printed.
 ci_log "signing ${#signed[@]} artifact(s)"
 ci_xtask sign-artifacts "$dist" </dev/null >&2 || ci_die "xtask sign-artifacts failed"
 for file in "${signed[@]}"; do

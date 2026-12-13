@@ -27,7 +27,7 @@ The repository no longer contains any Node tooling or Tauri code. The Tauri
 CLI is only a one-off key generator here: the key format it writes (a
 base64-wrapped, password-encrypted minisign key) is what `cargo xtask
 sign-artifacts` reads, and the old `TAURI_SIGNING_*` variable names are
-historical
+legacy fallbacks
 
 This prompts for a password interactively. For a non-interactive generate
 (e.g. scripting a rotation), pass `--ci -p <password>` instead
@@ -64,9 +64,8 @@ GitLab -> Settings -> CI/CD -> Variables. Add both, each **Protected** and
 
 The variables were named `TAURI_SIGNING_PRIVATE_KEY` and
 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` before; `release-sign.sh` still falls
-back to them. Create the two new variables (Protected, masked and hidden,
-scope `release-signing`), run one release, then delete the old two. `xtask`
-still reads the old names, so the script re-exports the values under them
+back to them (so does `xtask`). Create the two new variables (Protected, masked and hidden,
+scope `release-signing`), run one release, then delete the old two
 
 Protected restricts the variables to protected branches/tags (`main` must be
 protected); masked+hidden keeps the value out of job logs and out of the
@@ -141,8 +140,8 @@ than the registry-built CI image is not pinned by digest.
 `release:version` fails if the key is visible to it (scope still `*`)
 
 `cargo xtask sign-artifacts <dir>` is the same command CI runs and also works
-for local signing (set `TAURI_SIGNING_PRIVATE_KEY` and optionally
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`): it refuses to run if the key is unset
+for local signing (set `UPDATER_SIGNING_KEY` and optionally
+`UPDATER_SIGNING_KEY_PASSWORD`; the legacy `TAURI_*` names are still read): it refuses to run if the key is unset
 or empty, if no release artifact is found, or if a signing call leaves no
 `.sig`. `cargo xtask verify-signature <file> [--public-key <path>]` checks a
 result. Set `UPDATER_PUBLIC_KEY` to a throwaway public key for dry runs of

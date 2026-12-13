@@ -11,7 +11,7 @@
 # dist byte for byte, and the job fails otherwise.
 #
 # The release guard (check-release-binaries.sh) scans dist before any upload,
-# and each SBOM archive must match its .sha256.
+# and each SBOM archive must match its .sha256 (its .sig is required with the rest).
 #
 # Usage: scripts/ci/release-publish.sh <dist-dir> <out-dir>
 set -euo pipefail
@@ -46,7 +46,7 @@ done
 
 bash scripts/ci/check-release-binaries.sh "$dist" || ci_die "release guard failed - not publishing"
 
-# The SBOM archives are not signed; their checksum is the only integrity gate.
+# The SBOM archives are checksummed before release:sign adds their .sig.
 while IFS= read -r sbom; do
 	(cd "$dist" && sha256sum --check --strict --quiet "$sbom.sha256") || ci_die "$dist/$sbom does not match $sbom.sha256 - not publishing"
 done < <(ci_release_sboms "$version")

@@ -1140,7 +1140,7 @@ fn print_usage() {
          build-ebpf            build crates/uplink-ebpf in Docker (nightly + bpf-linker)\n  \
          version <current|next|write <X.Y.Z>|check|notes [--version V] [--summary <url>]|lint <range>>   compute/stamp the semver from Conventional Commits; notes renders one release's notes with git-cliff\n  \
          changelog [--version V] [--output <file>]   render CHANGELOG.md (not committed) with git-cliff from cliff.toml\n  \
-         sign-artifacts <dir>   sign every installer (*-setup.exe/*.deb/*.rpm/*.AppImage) in <dir> with minisign; needs TAURI_SIGNING_PRIVATE_KEY (and optional TAURI_SIGNING_PRIVATE_KEY_PASSWORD, historical names) set\n  \
+         sign-artifacts <dir>   sign every installer (*-setup.exe/*.deb/*.rpm/*.AppImage), the agent tarball and *.sbom.tar.gz in <dir> with minisign; needs UPDATER_SIGNING_KEY (and optional UPDATER_SIGNING_KEY_PASSWORD; legacy TAURI_SIGNING_PRIVATE_KEY[_PASSWORD] still read) set\n  \
          verify-signature <file> [--sig <path>] [--public-key <path>]   verify <file> against its .sig and the updater public key\n  \
          verify [--quick | --full] [--only a,b] [--skip a,b] [--allow-skip]   run every repository check in order with one PASS/FAIL/SKIPPED summary (exit 1 on failure, 2 when --full skipped a step)\n  \
          updater-manifest --version <X.Y.Z> --dir <dir> --base-url <url> --out <file> [--notes <text>]   write latest.json from <dir>'s signed installers"

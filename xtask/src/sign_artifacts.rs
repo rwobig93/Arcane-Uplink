@@ -15,11 +15,21 @@ use std::path::{Path, PathBuf};
 use crate::minisign_sign::MinisignSigner;
 
 /// Env vars holding the base64-wrapped minisign secret key and its password.
-/// The `TAURI_` prefix is historical (the names the CI variables already
-/// use); no Tauri tooling is involved any more. Only the key is a refusal
-/// condition here; the password may legitimately be empty.
-const SIGNING_KEY_ENV: &str = "TAURI_SIGNING_PRIVATE_KEY";
-const SIGNING_PASSWORD_ENV: &str = "TAURI_SIGNING_PRIVATE_KEY_PASSWORD";
+/// The `TAURI_` names are the legacy spelling, read only when the
+/// `UPDATER_` variable is unset or empty; no Tauri tooling is involved. Only
+/// the key is a refusal condition here; the password may legitimately be empty.
+const SIGNING_KEY_ENV: &str = "UPDATER_SIGNING_KEY";
+const SIGNING_PASSWORD_ENV: &str = "UPDATER_SIGNING_KEY_PASSWORD";
+const LEGACY_SIGNING_KEY_ENV: &str = "TAURI_SIGNING_PRIVATE_KEY";
+const LEGACY_SIGNING_PASSWORD_ENV: &str = "TAURI_SIGNING_PRIVATE_KEY_PASSWORD";
+
+/// Reads `primary`, falling back to `legacy` when it is unset or empty.
+fn env_with_fallback(primary: &str, legacy: &str) -> Option<String> {
+    [primary, legacy]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.is_empty())
+}
 
 /// Finds release artifacts to sign - pure filename matching, no I/O beyond
 /// the one directory listing.
@@ -47,7 +57,15 @@ impl ArtifactDiscovery {
 
     /// Whether `sign-artifacts` signs a file with this bare name.
     pub fn is_signed_name(name: &str) -> bool {
-        Self::is_installer_name(name) || Self::is_agent_tarball_name(name)
+        Self::is_installer_name(name)
+            || Self::is_agent_tarball_name(name)
+            || Self::is_sbom_name(name)
+    }
+
+    /// A per-OS CycloneDX SBOM archive (`*.sbom.tar.gz`). Signed so the SBOM
+    /// is verifiable like the binaries; it is not an updater asset.
+    pub fn is_sbom_name(name: &str) -> bool {
+        name.ends_with(".sbom.tar.gz")
     }
 
     /// Every artifact to sign directly inside `dir` (non-recursive, per the
@@ -76,7 +94,7 @@ impl ArtifactDiscovery {
     }
 }
 
-/// Fails if `key` (the raw `TAURI_SIGNING_PRIVATE_KEY` value, if any) is
+/// Fails if `key` (the raw `UPDATER_SIGNING_KEY` value, if any) is
 /// unset or empty/whitespace-only. Takes the value directly rather than
 /// reading the env itself, so tests never touch real process-global env
 /// state; the one real read happens once, at the edge, in [`run`]. Never
@@ -148,19 +166,20 @@ pub fn run(_repo_root: &Path, args: &[String]) -> Result<i32> {
     let dir = args.first().context(USAGE)?;
     let dir = PathBuf::from(dir);
 
-    let key = std::env::var(SIGNING_KEY_ENV).ok();
+    let key = env_with_fallback(SIGNING_KEY_ENV, LEGACY_SIGNING_KEY_ENV);
     ensure_signing_key_present(key.as_deref())?;
 
     let artifacts = ArtifactDiscovery::find_artifacts(&dir)?;
     if artifacts.is_empty() {
         bail!(
             "sign-artifacts: no release artifacts (*-setup.exe, *.deb, *.rpm, *.AppImage, \
-             arcane-uplink-agent-*-linux-x86_64.tar.gz) found in '{}'",
+             arcane-uplink-agent-*-linux-x86_64.tar.gz, *.sbom.tar.gz) found in '{}'",
             dir.display()
         );
     }
 
-    let password = std::env::var(SIGNING_PASSWORD_ENV).unwrap_or_default();
+    let password =
+        env_with_fallback(SIGNING_PASSWORD_ENV, LEGACY_SIGNING_PASSWORD_ENV).unwrap_or_default();
     let signer = MinisignFileSigner {
         signer: MinisignSigner::from_wrapped(key.as_deref().unwrap_or_default(), &password)?,
     };
@@ -222,11 +241,13 @@ mod tests {
     }
 
     #[test]
-    fn signed_names_add_only_the_agent_tarball() {
+    fn signed_names_add_the_agent_tarball_and_sboms() {
         for name in [
             "arcane-uplink_1.2.3_windows_x86_64-setup.exe",
             "arcane-uplink_1.2.3_linux_x86_64.rpm",
             "arcane-uplink-agent-1.2.3-linux-x86_64.tar.gz",
+            "arcane-uplink_1.2.3_windows_x86_64.sbom.tar.gz",
+            "arcane-uplink_1.2.3_linux_x86_64.sbom.tar.gz",
         ] {
             assert!(
                 ArtifactDiscovery::is_signed_name(name),
@@ -238,6 +259,8 @@ mod tests {
             "arcane-uplink-agent-1.2.3-linux-x86_64.tar.gz.sig",
             "arcane-uplink-agent-1.2.3-linux-aarch64.tar.gz",
             "other-1.2.3-linux-x86_64.tar.gz",
+            "arcane-uplink_1.2.3_linux_x86_64.sbom.tar.gz.sha256",
+            "arcane-uplink_1.2.3_linux_x86_64.sbom.tar.gz.sig",
             "latest.json",
         ] {
             assert!(

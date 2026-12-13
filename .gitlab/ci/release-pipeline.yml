@@ -34,7 +34,8 @@
 # after `rpm --import RPM-GPG-KEY-arcane-uplink.asc`), then, like every
 # artifact, a detached minisign .sig the in-app updater verifies.
 # SBOMs: release:sbom (no key, no signing) writes one CycloneDX archive per OS
-# next to the installers; release:publish verifies their .sha256 and uploads them.
+# next to the installers; release:sign signs them with the installers and
+# release:publish verifies their .sha256 and uploads them.
 # `python scripts/ci/check-gitlab-ci.py` enforces these properties.
 
 stages:
@@ -134,6 +135,7 @@ release:sign:
     - job: build:windows
     - job: build:linux
     - job: build:xtask
+    - job: release:sbom
   variables:
     GIT_STRATEGY: clone
     GIT_DEPTH: "1"

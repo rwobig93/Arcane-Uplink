@@ -66,10 +66,21 @@ ci_release_tarball() {
 	printf '%s\n' "arcane-uplink-agent-${1}-linux-x86_64.tar.gz"
 }
 
-# Every file release:sign signs for version $1: installers and the tarball.
+# Per-OS SBOM archives for version $1 (CycloneDX JSON, one per shipped binary),
+# made by release-sbom.sh in a secret-free job. release:sign signs them like the installers.
+ci_release_sboms() {
+	local v="$1"
+	printf '%s\n' \
+		"arcane-uplink_${v}_windows_x86_64.sbom.tar.gz" \
+		"arcane-uplink_${v}_linux_x86_64.sbom.tar.gz"
+}
+
+# Every file release:sign signs for version $1: installers, the tarball and the
+# SBOM archives. The SBOMs are not updater assets (not in latest.json).
 ci_release_signed() {
 	ci_release_installers "$1"
 	ci_release_tarball "$1"
+	ci_release_sboms "$1"
 }
 
 # The armored public rpm GPG release key release-sign-rpm.sh publishes.
@@ -82,26 +93,13 @@ ci_rpm_fingerprint_file() {
 	printf '%s\n' "rpm-gpg-fingerprint.txt"
 }
 
-# Per-OS SBOM archives for version $1 (CycloneDX JSON, one per shipped binary),
-# made by release-sbom.sh in a secret-free job. They carry a .sha256 only.
-ci_release_sboms() {
-	local v="$1"
-	printf '%s\n' \
-		"arcane-uplink_${v}_windows_x86_64.sbom.tar.gz" \
-		"arcane-uplink_${v}_linux_x86_64.sbom.tar.gz"
-}
-
 # Every file a release publishes for version $1: each signed file (+ .sha256,
-# .sig), the SBOM archives (+ .sha256), the rpm GPG public key and fingerprint,
-# and latest.json.
+# .sig), the rpm GPG public key and fingerprint, and latest.json.
 ci_release_files() {
 	local v="$1" file
 	while IFS= read -r file; do
 		printf '%s\n' "$file" "$file.sha256" "$file.sig"
 	done < <(ci_release_signed "$v")
-	while IFS= read -r file; do
-		printf '%s\n' "$file" "$file.sha256"
-	done < <(ci_release_sboms "$v")
 	ci_rpm_public_key_file
 	ci_rpm_fingerprint_file
 	printf '%s\n' "latest.json"

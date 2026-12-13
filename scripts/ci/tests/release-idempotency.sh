@@ -108,7 +108,8 @@ version=1.2.3
 while IFS= read -r file; do
 	printf 'content of %s\n' "$file" >"$work/dist/$file"
 done < <(ci_release_files "$version")
-# release-publish.sh verifies the SBOM checksums, so they must be real.
+# release-publish.sh verifies the SBOM checksums, so they must be real (the .sig
+# files come from ci_release_files above).
 for sbom in $(ci_release_sboms "$version"); do
 	(cd "$work/dist" && sha256sum "$sbom" >"$sbom.sha256")
 done
@@ -136,6 +137,7 @@ done
 for sbom in $(ci_release_sboms "$version"); do
 	grep -q "\"name\":\"$sbom\".*\"link_type\":\"other\"" "$work/out/assets-links.json" ||
 		{ echo "FAIL publish: $sbom not linked as other"; failures=$((failures + 1)); }
+	grep -qx "$sbom.sig" "$FAKE_CURL_LOG" || { echo "FAIL publish: $sbom.sig not uploaded"; failures=$((failures + 1)); }
 done
 
 cp "$work/dist/"* "$work/remote/"
