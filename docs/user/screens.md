@@ -26,6 +26,7 @@ Tabs:
 | History | Charts of past readings, for the metrics the service has recorded. Charts and sections with no data in the selected range are hidden. In the CPU cores chart the lines connect, and the tooltip lists the busiest cores first. Beside the CPU cores, Memory used and first disk chart sits a per-app chart (CPU by app, Memory by app, and Disk activity by app on Linux or I/O by app on Windows) showing the 10 busiest apps as stacked bars, with "Other" for everything else. Windows services that share one program, such as svchost, appear as separate entries. On Windows, I/O counts disk, network and device traffic; on Linux it counts disk activity only, and without the service running as root only the service user's own processes report it. Each legend entry shows the app's average and peak in the range, and hovering the program name shows its path. Hovering either chart of a pair shows both at the same time. The per-app charts need "Record which apps use CPU, memory and disk" in Settings > Data storage |
 | Processes | Running processes with a name filter, "Show as tree" or "Show as list", and sorting by CPU, Memory, Disk activity (I/O on Windows) or GPU. CPU is the share of the whole PC. A Service column names the Windows service a process hosts. I/O on Windows includes disk, network and device transfers. Right-click a row, or press Shift+F10 or the Menu key, to copy the name, PID or path, open the file location, end the process, or stop or restart its service |
 | Temperatures | Temperatures grouped into CPU / motherboard, GPU, Drives and Battery panels; Drives and Battery appear only when your PC reports them |
+| Storage | What uses the space on each drive, with actions to clean it up. See [Storage](#storage) |
 | Waiting | How much time work spends waiting for the CPU, memory or disk, on Windows and Linux. Each card shows the current value, the 10 second, 1 minute and 5 minute averages and, on Linux, how often all work stalled. On Windows the values are estimates built from Windows performance counters (processor queue, pages read back from disk, disk busy time), and the card lists those counters. Select the info button on a card to read what its value measures. Below each card a chart shows the stored history for the range you pick. When the PC cannot report this, the tab says why |
 
 ![Resources, Overview tab](images/resources-live.png)
@@ -33,6 +34,62 @@ Tabs:
 On Windows, CPU temperature comes from the thermal zones your PC firmware reports. This is a coarse board reading rather than the processor die temperature, and it needs no driver. Many desktops report no zone or a fixed value, and the Temperatures tab then shows that no temperature is available. GPU temperature comes from the graphics driver for any vendor that reports it (the same reading Task Manager shows); a GPU whose driver reports none shows as unknown. Drive temperatures come from the storage driver that ships with Windows and are shown for SSD and NVMe drives only; hard disks are never polled so they can still spin down, and virtual disks or some USB enclosures that do not report a temperature are left out. Each drive is read about every 30 seconds.
 
 When the CPU panel has no temperature on Windows, the tab gives the specific reason and, where Arcane Uplink can fix it, one button. **Check again** asks the service to look at the sensor right away and shows the time and result of the check, and a **Details** block lists what was found with a Copy button. See [CPU temperature driver (Windows)](privacy-and-permissions.md#cpu-temperature-driver-windows).
+
+### Storage
+
+The Storage tab shows each drive with its used and free space. Select a drive's **Scan** button to see what uses its space. Nothing is deleted until you choose a delete action and confirm it.
+
+What a scan counts:
+
+- Size on disk, which is what the space really costs, not the file size. A file with several hard links is counted once
+- Links (shortcuts that point elsewhere) and other drives mounted inside the folder are not followed
+- OneDrive files that are online-only take no space and are not downloaded
+- Network drives are slow and use the network, so the tab says so before scanning them
+- Folders the scan could not read are listed under "Folders the scan could not read", and the space they use is "Not accounted for"
+
+The last scan of each drive is saved so the tab opens quickly; **Scan again** and **Rescan** refresh it. Scans run as an administrator are never saved ("Results from administrator scans are not saved"). See [Where it is stored](privacy-and-permissions.md#where-it-is-stored).
+
+#### Fast scan (Windows)
+
+On internal NTFS drives, **Fast scan with administrator approval** reads the drive's file table directly and finishes much sooner than a normal scan. Windows asks for approval each time (a standard user needs an administrator to type a password), and the results are never saved because they include other users' file names. The result has two extra folders: "NTFS metadata" (the drive's own bookkeeping) and "Unplaced files" (files whose folder could not be worked out).
+
+When fast scan cannot be used, the tab says "Fast scan was not used: <reason>" and scans normally. Reasons include a drive that is not NTFS ("Fast scan needs an NTFS drive"), an external or removable drive ("Fast scan is only used for internal drives"), approval that was cancelled or refused, and a drive that could not be read directly.
+
+#### Views
+
+| View | What it shows |
+|---|---|
+| Folders | The folder tree with Size on disk and the share of the parent. Filter with "Filter folders by name or location" |
+| Largest files | Files of 1 MiB or larger, biggest first, with "Filter files by name or location". The list shows the first 5,000 matches |
+| Types | Space by file type. Choose "Show largest files of this type" on a row to list its files |
+| Apps | Space attributed to installed apps |
+| Services | Space attributed to services |
+| Categories | Space grouped into System, Cache, Personal, Containers and similar groups |
+
+"Not accounted for" is space the drive uses that the scan did not find: folders it could not read, the system's own files and other users' data. To see more of it, use the Windows fast scan, or choose **Measure with administrator rights** on a folder (Windows and Linux).
+
+#### Right-click menu
+
+Right-click a row, or use Shift+F10 or the Menu key. Items depend on the row:
+
+- **Folders and files** - Show in folder, Copy path, Find what is using it, Delete permanently..., Force delete..., How to clean this up (for locations with a cleanup hint), Rescan this folder and Measure with administrator rights
+- **Apps** - Open install folder, Show program file, Copy install path, Open uninstall entry, and End, which names the app and its number of processes
+- **Services** - Open data folder, Show program file, Copy service name, Stop service, Restart service, Start service and End service process
+- **Types** - Show largest files of this type
+
+Items that cannot be used are greyed out with the reason, for example "Windows needs this folder". "Programs may stop working" appears as a warning on items that are allowed. Items that need an administrator show "Needs administrator approval"; see [Actions that change the machine](privacy-and-permissions.md#actions-that-change-the-machine).
+
+#### Deleting
+
+Every delete is permanent. Nothing goes to the Recycle Bin or Trash. The dialog always shows "Deleted items don't go to the Recycle Bin and can't be recovered" (Trash on Linux) and asks you to tick "I understand this can't be undone" before **Delete permanently** can be used.
+
+**Force delete...** is for items another program holds open. It lists the programs that have the items open and what each does with them (for example "Has a file open"), and you choose which to end first. "Nothing has these files open" appears when none do. Ending a program needs its own tick ("I understand the risk of ending this program"). On Windows you can also tick "Remove what stays in use at the next restart", which removes the item the next time Windows starts. Its space is not freed until then. A program that only browses a folder is not detected as a holder on Windows.
+
+Some locations are never deleted from Arcane Uplink, such as the Windows component store (WinSxS), the Installer folder, the pagefile, `/usr` and Docker's data. They show a reason instead of an enabled delete item, and **How to clean this up** explains the safe way.
+
+#### Deleted files still in use (Linux)
+
+When a drive is full but folders look small, open the "Deleted files still in use" panel and choose **Check for deleted files still in use**. It lists files that were deleted while a program still has them open. They keep using space until the program closes them or restarts. "Only your own programs were checked" appears until you choose **Include other users' programs**, which asks the service to check every account's programs.
 
 ## Software
 
@@ -151,7 +208,7 @@ The last group changes the machine and appears only while the Arcane Uplink serv
 - **End process** - ends the running process after you confirm. Greyed out with "Not running" when the process has ended and "System process" for system processes
 - **Stop service** - Windows only, for an app that runs as exactly one Windows service. Stops it after you confirm
 
-Both show "Needs administrator approval"; see [What needs administrator rights](privacy-and-permissions.md#what-needs-administrator-rights). Lookup and search items send the address or name to the named site only when you choose them.
+Both show "Needs administrator approval"; see [Actions that change the machine](privacy-and-permissions.md#actions-that-change-the-machine). Lookup and search items send the address or name to the named site only when you choose them.
 
 ### Map history
 

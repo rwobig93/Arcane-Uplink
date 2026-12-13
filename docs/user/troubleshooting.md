@@ -206,6 +206,20 @@ Shutdowns before this change cannot be checked. Things to know about these recor
 - A computer that loses power while suspended or hibernated is reported as unexpected only if the last boot never started a clean shutdown
 - Only boots from the last 30 days are checked
 
+## The drive is full but the folders are small
+
+- Linux: a deleted file that a program still has open keeps its space. On the Storage tab, open "Deleted files still in use" and choose **Check for deleted files still in use**, then restart the program that holds it
+- Windows: restore points, hibernation and other system files take space no folder scan lists. Run a **Fast scan with administrator approval**, or choose **Measure with administrator rights** on a folder, to see more of the "Not accounted for" space ([Storage](screens.md#storage))
+
+## A Storage action needs administrator rights or fails
+
+- "Administrator approval was cancelled. Nothing was changed." - you closed or cancelled the Windows prompt. Choose the action again and approve it
+- "Approval took too long. Try again." - the prompt was left open. Choose the action again
+- "Windows is set to refuse administrator requests from this account. Ask an administrator." - a Windows policy blocks the prompt for this account. An administrator has to change it or do the action
+- "Reinstall Arcane Uplink to use this." or "Update the Arcane Uplink service to use this." - the helper is missing or the service is older than the app. On Linux the AppImage has no privileged actions; install the deb or rpm
+- "Another program is using this item. Close it and try again." - use **Force delete...** and end the programs it lists
+- "Fast scan was not used: ..." - the scan ran normally instead; the message names the reason ([Storage](screens.md#fast-scan-windows))
+
 ## The app is slow or the window is blank
 
 - In **Settings > Appearance**, set "Background effects" to Low or Off and "Animations" to Off

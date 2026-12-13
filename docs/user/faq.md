@@ -14,6 +14,14 @@ The installers are not signed with a code-signing certificate. Select More info,
 
 To install, yes. To use the app, mostly no. A few service settings need the app started as administrator on Windows. On Linux, members of the `arcane-uplink` group change targets, alert rules, channels and everyday settings without a prompt, while a few protected settings, such as storage, the local API and event settings, ask an administrator to authorize them. See [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights).
 
+## Does Storage upload or index my files?
+
+No. A scan runs on your computer as you and the results stay there, saved per user ([Privacy and permissions](privacy-and-permissions.md#where-it-is-stored)). Scans run as an administrator are not saved.
+
+## Why is my drive's used space larger than the scan?
+
+The scan counts what it could read. Folders it could not read, the system's own files and other users' data show as "Not accounted for". See [Storage](screens.md#storage) for how to measure more of it.
+
 ## What is the "service"?
 
 The Arcane Uplink service is a background program that does the collecting and keeps history and alert rules, so monitoring continues when the app is closed. The app is the window you look at. The service is shown as "Arcane Uplink Agent" in Windows Services and as `arcane-uplink-agent` on Linux.

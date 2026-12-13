@@ -119,6 +119,22 @@ To avoid this step, an administrator can turn on **Settings > OS > Always run as
 - Protected settings ask an administrator to authorize the change through polkit: how long history is kept and how often readings are taken, the local API, the Network settings, and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality
 - Installing an update through the app starts a root helper, allowed by a polkit rule that covers only that one unit
 
+### Actions that change the machine
+
+Ending a process, stopping, starting or restarting a service, deleting files and folders, force delete, finding what uses a file, measuring a folder and the Windows fast scan on the Storage tab run through the Arcane Uplink service. Each action is confirmed first, and the service records it as an "Arcane Uplink action" event ([Events and criticality levels](events-and-criticality.md)), including who approved it.
+
+Your own files and processes need no administrator rights. Actions on items you do not own, or that the system protects, need approval, and the menu item says "Needs administrator approval".
+
+- **Windows.** Each confirmed action, and each fast scan, shows one UAC prompt. The prompt is for `uplink-agent.exe` from an unknown publisher, because Arcane Uplink is not code-signed. An administrator approves it. A standard user needs an administrator to type their password, and the action then runs as that administrator. A short-lived helper program carries out the action and exits. If the app already runs as administrator, there is no prompt. If you cancel the prompt, nothing is changed. Windows can also be set to refuse administrator requests from an account ("Windows is set to refuse administrator requests from this account")
+- **Linux.** The system asks for an administrator password through polkit. It is remembered for about five minutes, so several actions in a row ask once. The deb and rpm install what this needs. The AppImage has no privileged actions
+
+What the actions never do:
+
+- Every delete is permanent and needs the "I understand this can't be undone" tick. Nothing goes to the Recycle Bin or Trash
+- Force delete on Windows finds the programs holding an item open with Restart Manager and lets you end them first. When something stays in use, you can choose "Remove what stays in use at the next restart", and Windows removes it the next time it starts
+- System-critical locations and processes are protected and cannot be deleted or ended from Arcane Uplink
+- The fast scan reads file names from the drive's file table. Its results include other users' file names, so they are shown once and never saved. Scans run as an administrator are not saved either
+
 ### Windows Firewall rules
 
 The Windows installer adds two inbound allow rules in the firewall group "Arcane Uplink", limited to the installed service program: one for ICMPv4 and one for ICMPv6 replies (echo reply, destination unreachable, time exceeded). TCP and UDP route traces need these replies to show the hops between you and a target. ICMP ping and ICMP traces do not. Uninstalling removes the rules.
