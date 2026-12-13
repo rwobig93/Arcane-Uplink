@@ -7,6 +7,7 @@
 //! blocking thread. Nothing here keeps global state except the volume
 //! probe registry, which remembers probes stuck on dead mounts.
 
+pub mod attribution;
 pub mod delete;
 pub mod env;
 pub mod error;
@@ -14,6 +15,7 @@ pub mod holders;
 pub mod path;
 pub mod proc_stat;
 pub mod process;
+pub mod scan;
 pub mod start_time;
 pub mod volumes;
 

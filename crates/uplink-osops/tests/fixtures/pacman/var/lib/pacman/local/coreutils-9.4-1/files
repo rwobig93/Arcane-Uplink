@@ -1,0 +1,7 @@
+%FILES%
+usr/
+usr/bin/
+usr/bin/ls
+usr/bin/cat
+
+%BACKUP%
