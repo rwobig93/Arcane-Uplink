@@ -61,7 +61,9 @@ commit_preprocessors = []
 # footer): protect_breaking_commits keeps those despite the skip rules and files them under
 # a group named after their type.
 protect_breaking_commits = true
+# Scopes that only touch the build, CI, docs tooling or maintainer scripts are not user-facing.
 commit_parsers = [
+    { message = "^[a-z]+\\((ci|xtask|docs|scripts)\\)", skip = true },
     { message = "^feat", group = "<!-- 0 -->Features" },
     { message = "^fix", group = "<!-- 1 -->Bug Fixes" },
     { message = "^perf", group = "<!-- 2 -->Performance" },
