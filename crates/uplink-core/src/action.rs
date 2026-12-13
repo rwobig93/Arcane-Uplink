@@ -1,11 +1,16 @@
-//! Action-ready extension point. Arcane Uplink is monitoring-and-alerting
-//! only for now: [`Action`] intentionally has a single implemented variant.
+//! Actions the alert dispatcher carries out: [`Action`] intentionally has a
+//! single implemented variant.
+//!
+//! Privileged entity actions (ending a process, controlling a service,
+//! deleting files) are not `Action` variants. They are started by a caller,
+//! owned by that caller and long-running, and must never be reachable from
+//! an alert rule, so they live in the `actions` IPC pillar
+//! (`uplink_proto::actions`) instead.
 //!
 //! Future variants (design notes only - do NOT add as enum variants until the
 //! corresponding feature is scheduled):
 //! - `BlockApp { identity: crate::identity::AppIdentity }` - deny an app's
 //!   network access via firewall rule.
-//! - `KillProcess { key: crate::identity::ProcessKey }` - terminate a process.
 //! - `Throttle { identity: crate::identity::AppIdentity, limit_bps: u64 }` -
 //!   rate-limit an app's network traffic.
 //! - `RunScript { path: std::path::PathBuf, args: Vec<String> }` - run a

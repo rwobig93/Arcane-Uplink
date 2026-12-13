@@ -10,11 +10,19 @@
 pub mod action;
 pub mod checks;
 pub mod collector;
+pub mod display_path;
 pub mod dll_search;
+pub mod entity_policy;
 pub mod export;
 pub mod identity;
+pub mod lookup_providers;
 pub mod minisign;
 pub mod net_guard;
 pub mod reports;
 pub mod tier;
 pub mod time;
+
+pub use display_path::DisplayPath;
+pub use lookup_providers::{
+    LookupKind, LookupProviders, ProviderChoice, SafeUrl, TemplateError, UrlEncoder, UrlTemplate,
+};

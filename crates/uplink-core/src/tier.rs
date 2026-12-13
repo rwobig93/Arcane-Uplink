@@ -8,10 +8,11 @@
 ///   channels, retention policy, and request an install of the latest signed
 ///   release (`updates` `Install` - the agent pins what it installs,
 ///   so the caller only chooses *when*).
-/// - [`PermissionTier::Act`]: reserved for future enforcement actions (see
-///   [`crate::action::Action`]); requires elevated authorisation (polkit
-///   action / Windows admin SID check) even once implemented. No command
-///   derives it today, and the agent refuses every `Act` request.
+/// - [`PermissionTier::Act`]: privileged entity actions (end a process,
+///   control a service, delete, inspect what the caller cannot read), only
+///   in the `actions` pillar. Requires SYSTEM or an elevated administrator on
+///   Windows and a polkit action on Linux; the agent refuses `Act` for every
+///   other pillar.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
