@@ -161,16 +161,16 @@ impl FieldAction {
                 links
                     .ip_lookup(ip)
                     .map(|link| link.url)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| crate::copy::shell_action_failed(&e))
             }
             Self::LookupHost(host) => links
                 .whois(host)
                 .map(|link| link.url)
-                .map_err(|e| e.to_string()),
+                .map_err(|e| crate::copy::shell_action_failed(&e)),
             Self::Search(text) => links
                 .web_search(text)
                 .map(|link| link.url)
-                .map_err(|e| e.to_string()),
+                .map_err(|e| crate::copy::shell_action_failed(&e)),
         }
     }
 

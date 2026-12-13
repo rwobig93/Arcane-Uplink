@@ -297,7 +297,7 @@ impl State {
             Message::LinkOpened(result) => {
                 if let Err(error) = result {
                     tracing::warn!(%error, "could not open the link");
-                    ctx.toast(ToastOptions::error(error.to_string()).title("Could not open the link"));
+                    ctx.toast(ToastOptions::error(crate::copy::shell_action_failed(&error)).title("Could not open the link"));
                 }
                 Task::none()
             }
@@ -318,7 +318,7 @@ impl State {
                     Err(error) => {
                     tracing::warn!(%error, "could not open the event directory");
                         ctx.toast(
-                            ToastOptions::error(error.to_string())
+                            ToastOptions::error(crate::copy::shell_action_failed(&error))
                                 .title("Could not open the folder"),
                         );
                     }

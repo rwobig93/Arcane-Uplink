@@ -42,7 +42,7 @@ impl State {
                 if let Err(error) = opened {
                     tracing::warn!(%error, %url, "could not open the link");
                     ctx.toast(
-                        ToastOptions::error(error.to_string()).title("Could not open the link"),
+                        ToastOptions::error(crate::copy::shell_action_failed(&error)).title("Could not open the link"),
                     );
                 }
                 Task::none()

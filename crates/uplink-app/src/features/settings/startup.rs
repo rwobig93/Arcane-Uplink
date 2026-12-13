@@ -22,6 +22,8 @@ use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::ButtonKind;
 
 const AUTOSTART_FAILED: &str = "Could not change launch at sign-in";
+const AUTOSTART_UPDATE_FAILED: &str =
+    "The sign-in entry could not be updated. Check that your account may change startup apps, then try again.";
 const SIGN_IN_ELEVATED: &str = "Starting as administrator at sign-in";
 const TURN_OFF_NEEDS_ADMIN: &str = "Arcane Uplink starts as administrator at sign-in, so turning \
                                     this off needs administrator rights.";
@@ -289,7 +291,8 @@ impl State {
     fn sync_and_report(&mut self, wanted: Option<bool>, ctx: &mut AppCtx) {
         let sync = self.sync_login(wanted, ctx.ui.run_elevated);
         if let Some(error) = sync.error {
-            ctx.toast(ToastOptions::error(error).title(AUTOSTART_FAILED));
+            tracing::warn!(%error, "could not update the launch at sign-in entries");
+            ctx.toast(ToastOptions::error(AUTOSTART_UPDATE_FAILED).title(AUTOSTART_FAILED));
             return;
         }
         let options = match sync.pending {
@@ -946,7 +949,7 @@ mod tests {
         let toasts: Vec<_> = ctx.toasts.options().collect();
         assert_eq!(toasts.len(), 1);
         assert_eq!(toasts[0].title.as_deref(), Some(AUTOSTART_FAILED));
-        assert_eq!(toasts[0].message, "denied");
+        assert_eq!(toasts[0].message, AUTOSTART_UPDATE_FAILED);
         assert!(toasts[0].action.is_none());
     }
 

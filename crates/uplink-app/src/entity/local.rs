@@ -251,9 +251,8 @@ impl LocalExecutor {
                 current: None,
             });
         }
-        if report.items == 0 && !report.failures.is_empty() {
-            let mut error =
-                ActionError::new(report.failures[0].code, report.failures[0].message.clone());
+        if let (0, Some(first)) = (report.items, report.failures.first()) {
+            let mut error = ActionError::new(first.code, first.message.clone());
             error.retry_privileged = denied == report.failures.len();
             error.failures = report.failures;
             return Err(error);

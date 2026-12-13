@@ -500,7 +500,7 @@ impl State {
                     Err(error) => {
                         tracing::warn!(%error, "could not show the file");
                         ctx.toast(
-                            ToastOptions::error(error.to_string())
+                            ToastOptions::error(crate::copy::shell_action_failed(&error))
                                 .title("Could not open the folder"),
                         );
                     }
@@ -518,7 +518,7 @@ impl State {
                 if let Err(error) = result {
                     tracing::warn!(%error, "could not open Event Viewer");
                     ctx.toast(
-                        ToastOptions::error(error.to_string()).title("Could not open Event Viewer"),
+                        ToastOptions::error(crate::copy::shell_action_failed(&error)).title("Could not open Event Viewer"),
                     );
                 }
                 Task::none()
@@ -534,7 +534,7 @@ impl State {
                     ),
                     Err(error) => {
                         ctx.toast(
-                            ToastOptions::error(error.to_string())
+                            ToastOptions::error(crate::copy::shell_action_failed(&error))
                                 .title("Could not open the browser"),
                         );
                         Task::none()
@@ -545,7 +545,7 @@ impl State {
                 if let Err(error) = result {
                     tracing::warn!(%error, "could not open the browser");
                     ctx.toast(
-                        ToastOptions::error(error.to_string()).title("Could not open the browser"),
+                        ToastOptions::error(crate::copy::shell_action_failed(&error)).title("Could not open the browser"),
                     );
                 }
                 Task::none()

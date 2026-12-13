@@ -1,7 +1,7 @@
 //! Funnels notification activations (raised on OS callback threads) into one process-wide
 //! channel that an iced `Subscription` drains.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use iced::futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use iced::futures::{Stream, StreamExt};
@@ -49,7 +49,7 @@ impl Bridge {
         let rx = channel()
             .rx
             .lock()
-            .expect("notification bridge receiver lock")
+            .unwrap_or_else(PoisonError::into_inner)
             .take();
         iced::futures::stream::iter(rx).flatten()
     }

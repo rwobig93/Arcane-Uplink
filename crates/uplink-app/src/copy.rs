@@ -302,6 +302,29 @@ pub fn restart_progress(stage: &str, elapsed_secs: u64) -> String {
 pub const RESTART_UNSUPPORTED: &str =
     "This version of the service cannot restart itself. Restart it from the system instead:";
 
+/// User-facing text for a failed open, reveal or lookup action. The technical detail belongs in
+/// the log, not the toast.
+pub fn shell_action_failed(error: &uplink_host::shell_actions::ShellActionError) -> String {
+    use uplink_host::shell_actions::ShellActionError;
+    match error {
+        ShellActionError::NotLocal => {
+            "This location is not on this computer. Open it from the machine that owns it.".into()
+        }
+        ShellActionError::Missing => {
+            "The file or folder no longer exists. Refresh the list and try again.".into()
+        }
+        ShellActionError::Launch(_) => {
+            "Could not open it. Check that a default app is set for this type and try again."
+                .into()
+        }
+        ShellActionError::Unsupported(reason) => (*reason).to_owned(),
+        ShellActionError::InvalidUrl => {
+            "The lookup address is not valid. Fix it in Settings and try again.".into()
+        }
+        ShellActionError::EmptyQuery => "There is nothing to look up. Select a value first.".into(),
+    }
+}
+
 // endregion
 
 #[cfg(test)]

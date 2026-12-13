@@ -293,7 +293,8 @@ impl HowToEnable {
                 let opened = SafeUrl::parse(PAWNIO_URL, false)
                     .map_err(|error| error.to_string())
                     .and_then(|url| {
-                        ShellActions::open_url(&url).map_err(|error| error.to_string())
+                        ShellActions::open_url(&url)
+                            .map_err(|error| crate::copy::shell_action_failed(&error))
                     });
                 if let Err(error) = opened {
                     tracing::warn!(%error, "could not open the PawnIO link");

@@ -444,7 +444,10 @@ impl NetworkActions {
     /// that change the screen instead.
     pub fn launch(action: &NetworkAction) -> Option<Task<Message>> {
         let done = |result: Result<(), uplink_host::shell_actions::ShellActionError>| {
-            Message::ActionDone(result.map_err(|error| error.to_string()))
+            Message::ActionDone(result.map_err(|error| {
+                tracing::warn!(%error, "could not open the service manager");
+                crate::copy::shell_action_failed(&error)
+            }))
         };
         match action {
             NetworkAction::OpenServicesConsole => Some(Task::perform(

@@ -178,7 +178,7 @@ impl State {
                     .and_then(|url| ShellActions::open_url(&url));
                 if let Err(error) = opened {
                     tracing::warn!(%error, "could not open the release page");
-                    ctx.toast(ToastOptions::error(error.to_string()).title("Could not open the page"));
+                    ctx.toast(ToastOptions::error(crate::copy::shell_action_failed(&error)).title("Could not open the page"));
                 }
                 Task::none()
             }

@@ -118,10 +118,8 @@ impl ThemeDraft {
         if !slot.is_object() {
             *slot = Value::Object(Map::new());
         }
-        match slot {
-            Value::Object(map) => map,
-            _ => unreachable!("section was just made an object"),
-        }
+        slot.as_object_mut()
+            .expect("section was just made an object")
     }
 
     pub fn resolve(&self, parents: &ParentIndex) -> Result<ThemeSpec, ThemeError> {

@@ -149,7 +149,11 @@ impl WindowPlacement {
                 };
             }
         }
-        let primary = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]);
+        let primary = displays
+            .iter()
+            .find(|d| d.primary)
+            .or(displays.first())
+            .unwrap_or(largest);
         Placement {
             size: fit(wanted, scale, Some(primary), min),
             anchor: Anchor::Centered,

@@ -88,7 +88,8 @@ pub fn format_time(ts: i64, offset: UtcOffset) -> String {
 pub fn format_short(ts: i64, offset: UtcOffset) -> String {
     let dt = date_time(ts, offset);
     let month = dt.month().to_string();
-    format!("{} {}, {}", &month[..3], dt.day(), format_clock(dt, false))
+    let abbreviated = month.get(..3).unwrap_or(&month);
+    format!("{abbreviated} {}, {}", dt.day(), format_clock(dt, false))
 }
 
 /// Parses `YYYY-MM-DD` into the local midnight that starts that day.

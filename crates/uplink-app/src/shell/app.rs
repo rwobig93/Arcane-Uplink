@@ -49,6 +49,10 @@ use crate::widgets;
 const MAIN_SIZE: Size = Size::new(1280.0, 800.0);
 const MAIN_MIN_SIZE: Size = Size::new(960.0, 640.0);
 const APP_TITLE: &str = "Arcane Uplink";
+const RESTART_FAILED: &str =
+    "Could not start a new copy of the app. Close it and open it again from the Start menu or launcher.";
+const ELEVATION_FAILED: &str =
+    "Windows did not start the app as administrator. Try again, or open it with Run as administrator.";
 /// Quiet time after the last move or resize before the window geometry is saved.
 const GEOMETRY_SETTLE: Duration = Duration::from_millis(500);
 
@@ -247,11 +251,14 @@ struct HeldStart {
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Starts the host, builds the shell and runs the iced daemon until exit.
-pub fn run() -> iced::Result {
+pub fn run(startup_warning: Option<String>) -> iced::Result {
     relaunch::Relaunch::capture_environment();
     crate::format::time::LocalOffset::init();
     HostLog::install("iced shell");
     init_tracing();
+    if let Some(warning) = startup_warning {
+        tracing::warn!("DLL search-order hardening failed: {warning}");
+    }
     crate::platform::frame_probe::start();
 
     let config = ConfigHandle::load();
@@ -835,7 +842,7 @@ impl App {
                 self.relaunching = Relaunching::Idle;
                 HostLog::record(format_args!("elevation: relaunch failed: {reason}"));
                 self.ctx
-                    .toast(ToastOptions::error(reason).title("Could not run as administrator"));
+                    .toast(ToastOptions::error(ELEVATION_FAILED).title("Could not run as administrator"));
                 self.release_held_start()
             }
         }
@@ -866,7 +873,7 @@ impl App {
                     "restart: could not start a new instance: {error}"
                 ));
                 self.ctx
-                    .toast(ToastOptions::error(error.to_string()).title("Could not restart"));
+                    .toast(ToastOptions::error(RESTART_FAILED).title("Could not restart"));
                 Task::none()
             }
         }
@@ -1881,7 +1888,7 @@ mod tests {
             assert_eq!(app.relaunching, Relaunching::Idle);
             let errors = toasts_of(&app, ToastKind::Error);
             assert_eq!(errors.len(), 1);
-            assert_eq!(errors[0].message, "no shell");
+            assert_eq!(errors[0].message, ELEVATION_FAILED);
         }
 
         #[test]
@@ -2090,7 +2097,7 @@ mod tests {
             assert_eq!(app.relaunching, Relaunching::Idle);
             let errors = errors(&app);
             assert_eq!(errors.len(), 1);
-            assert_eq!(errors[0].message, "executable missing");
+            assert_eq!(errors[0].message, RESTART_FAILED);
             assert_eq!(errors[0].title.as_deref(), Some("Could not restart"));
         }
 
