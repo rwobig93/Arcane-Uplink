@@ -45,7 +45,10 @@
 	             region)
 	  envKey/endpoint - when set, ARCANE_UPLINK_ENDPOINT is set to endpoint
 	             for that group (a debug build then finds no agent)
-	An entry with "skip": true is ignored.
+	An entry with "skip": true is ignored; one that cannot be scripted carries a
+	"manual" reason. "pending": true marks a shot the docs do not reference yet,
+	and "note" holds hints for re-deriving its inputs (both are read only by the
+	plan coverage test).
 
 	With -Demo the script builds and starts a demo agent (uplink-agent built
 	with the demo-data feature into target/demo-agent/build, run as
@@ -580,6 +583,26 @@ class ShotPlan {
 				}
 			}
 			try { [ShotPlan]::MaskRects($entry) | Out-Null } catch { $problems.Add($PSItem.ToString()) }
+		}
+		return $problems.ToArray()
+	}
+
+	# Compares plan entries (skipped and manual ones included) with the image names the docs
+	# reference. An entry marked "pending" is a shot not yet referenced and must stay unreferenced
+	# until the flag is removed; every other entry must be referenced.
+	static [string[]] Coverage([object[]]$entries, [string[]]$referenced) {
+		$problems = [System.Collections.Generic.List[string]]::new()
+		$known = @{}
+		foreach ($entry in $entries) {
+			$name = [string]$entry.name
+			$known[$name] = $true
+			$isReferenced = $referenced -contains $name
+			if ($entry.pending -and $isReferenced) { $problems.Add("$name`: referenced by the docs, remove the pending flag") }
+			if (-not $entry.pending -and -not $isReferenced) { $problems.Add("$name`: no doc references images/$name.png") }
+			if ($entry.skip -and -not $entry.manual) { $problems.Add("$name`: skipped entry needs a manual reason") }
+		}
+		foreach ($ref in $referenced) {
+			if (-not $known.ContainsKey($ref)) { $problems.Add("$ref`: referenced by the docs but not in the plan") }
 		}
 		return $problems.ToArray()
 	}

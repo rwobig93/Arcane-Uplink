@@ -121,6 +121,27 @@ Describe "ShotPlan.Lint" {
 	}
 }
 
+Describe "ShotPlan.Coverage" {
+	It "passes when entries and references match" {
+		$entries = @((New-Entry '{ "name": "a" }'), (New-Entry '{ "name": "b", "pending": true }'))
+		@([ShotPlan]::Coverage($entries, @("a"))).Count | Should Be 0
+	}
+
+	It "flags an unreferenced entry, a missing entry, a stale pending flag and a bare skip" {
+		$entries = @((New-Entry '{ "name": "a" }'), (New-Entry '{ "name": "b", "pending": true }'), (New-Entry '{ "name": "c", "skip": true }'))
+		@([ShotPlan]::Coverage($entries, @("b", "z"))).Count | Should Be 5
+	}
+
+	It "matches the shipped plan against the images the docs reference" {
+		$docs = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+		$files = @((Join-Path $docs "README.md")) + @(Get-ChildItem (Join-Path $docs "docs\user") -Filter *.md | ForEach-Object { $_.FullName })
+		$refs = @($files | ForEach-Object { Select-String -Path $_ -Pattern "images/([A-Za-z0-9_-]+)\.png" -AllMatches } | ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+		$plan = Join-Path (Split-Path -Parent $PSScriptRoot) "doc-screenshots.json"
+		$entries = @((Get-Content $plan -Raw | ConvertFrom-Json) | ForEach-Object { $_ })
+		(([ShotPlan]::Coverage($entries, $refs)) -join "; ") | Should BeNullOrEmpty
+	}
+}
+
 Describe "ShotPlan.ApplyUiState" {
 	It "adds the seed to an existing ui_state object" {
 		$ui = New-Entry '{ "theme_id": "glass", "ui_state": { "other": 1 } }'

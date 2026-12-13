@@ -2,7 +2,7 @@
 
 Audience: people using Arcane Uplink day to day.
 
-The sidebar on the left switches between pages. Pages that need the Arcane Uplink service show a message such as "Software needs the Arcane Uplink service" while it is not running (see [First run](first-run.md)). Tabs inside a page can be selected with the mouse, or with Tab and Enter, and the Left, Right, Home and End keys move between tabs.
+The sidebar on the left switches between pages. Pages that need the Arcane Uplink service show a message such as "Software needs the Arcane Uplink service" while it is not running (see [First run](first-run.md)). Tabs inside a page can be selected with the mouse, or with Tab and Enter, and the Left, Right, Home and End keys move between tabs. The screenshots in this guide were taken on Windows with sample data; the Linux app looks the same apart from platform-specific wording.
 
 ## Right-click menus
 
