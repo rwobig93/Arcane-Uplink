@@ -288,7 +288,6 @@ impl WidgetManager {
             Err(err) => {
                 let path = self.store.path().display();
                 host_log!("widget: saving {path} failed: {err}");
-                eprintln!("uplink-host widgets: saving {path} failed: {err}");
                 Err(format!("could not save the widget settings ({err})"))
             }
         }
@@ -345,10 +344,6 @@ impl WidgetManager {
                 }
                 Err(err) => {
                     host_log!("widget: restoring widget '{}' failed: {err}", widget.id);
-                    eprintln!(
-                        "uplink-host widgets: restoring widget '{}' failed: {err}",
-                        widget.id
-                    );
                 }
             }
         }

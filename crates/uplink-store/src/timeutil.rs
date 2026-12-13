@@ -13,14 +13,15 @@ pub fn to_unix_ms(ts: Timestamp) -> i64 {
     (nanos / 1_000_000).clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
-/// Converts milliseconds since the Unix epoch back to a [`Timestamp`].
+/// Converts milliseconds since the Unix epoch back to a [`Timestamp`],
+/// clamping out-of-range values (stored or client supplied) to the
+/// earliest/latest representable instant.
 pub fn from_unix_ms(ms: i64) -> Timestamp {
-    Timestamp::from_unix_timestamp_nanos(ms as i128 * 1_000_000)
-        .expect("unix ms within Timestamp's representable range")
+    from_unix_ms_saturating(ms)
 }
 
-/// Like [`from_unix_ms`], but clamps out-of-range values (e.g. client
-/// supplied query bounds) to the earliest/latest representable instant.
+/// Same clamping as [`from_unix_ms`]; kept as the explicit name for query
+/// bounds.
 pub fn from_unix_ms_saturating(ms: i64) -> Timestamp {
     Timestamp::from_unix_timestamp_nanos(ms as i128 * 1_000_000).unwrap_or_else(|_| {
         if ms < 0 {

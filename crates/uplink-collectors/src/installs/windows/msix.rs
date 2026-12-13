@@ -12,9 +12,10 @@
 //! during implementation, so the periodic `PackageManager` diff never depends
 //! on it.
 
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use tokio::sync::Notify;
 use uplink_proto::installs::{
     InstallEvent, InstallScope, PackageKey, PackageRecord, PackageSourceKind, SourceAvailability,
@@ -259,23 +260,20 @@ impl PackageSource for MsixSource {
 struct AppxLogWatcher {
     _subscription: EventSubscription,
     _thread: std::thread::JoinHandle<()>,
-    events: Arc<StdMutex<Vec<MsixEvent>>>,
+    events: Arc<Mutex<Vec<MsixEvent>>>,
 }
 
 impl AppxLogWatcher {
     fn start(signal: Arc<Notify>) -> Result<Self, SourceError> {
         let (subscription, receiver) = EventSubscription::start(CHANNEL, None)?;
-        let events: Arc<StdMutex<Vec<MsixEvent>>> = Arc::new(StdMutex::new(Vec::new()));
+        let events: Arc<Mutex<Vec<MsixEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let thread_events = events.clone();
         let thread = std::thread::Builder::new()
             .name("installs-msix-appx-log".into())
             .spawn(move || {
                 while let Ok(event) = receiver.recv() {
                     if let Some(parsed) = parse_install_event(&event) {
-                        thread_events
-                            .lock()
-                            .expect("appx event buffer poisoned")
-                            .push(parsed);
+                        thread_events.lock().push(parsed);
                         signal.notify_one();
                     }
                 }
@@ -289,7 +287,7 @@ impl AppxLogWatcher {
     }
 
     fn drain(&self) -> Vec<MsixEvent> {
-        std::mem::take(&mut *self.events.lock().expect("appx event buffer poisoned"))
+        std::mem::take(&mut *self.events.lock())
     }
 }
 

@@ -384,7 +384,8 @@ impl Condition {
                     Comparator::Le => a <= b,
                     Comparator::Gt => a > b,
                     Comparator::Ge => a >= b,
-                    _ => unreachable!("equality handled above"),
+                    // Equality comparators return above.
+                    Comparator::Eq | Comparator::Ne => false,
                 }
             }
         };
@@ -676,6 +677,16 @@ impl<'a> Parser<'a> {
         token
     }
 
+    fn advance_if(&mut self, kind: &TokenKind) -> Option<&'a Token> {
+        let token = self.tokens.get(self.position)?;
+        if token.kind == *kind {
+            self.position += 1;
+            Some(token)
+        } else {
+            None
+        }
+    }
+
     fn error(&self, token: Option<&Token>, message: impl Into<String>) -> ParseError {
         match token {
             Some(token) => ParseError {
@@ -692,9 +703,9 @@ impl<'a> Parser<'a> {
     }
 
     fn expect(&mut self, kind: &TokenKind, message: &str) -> Result<&'a Token, ParseError> {
-        match self.peek() {
-            Some(token) if token.kind == *kind => Ok(self.advance().expect("peeked")),
-            other => Err(self.error(other, message)),
+        match self.advance_if(kind) {
+            Some(token) => Ok(token),
+            None => Err(self.error(self.peek(), message)),
         }
     }
 
@@ -757,9 +768,8 @@ impl<'a> Parser<'a> {
 
     fn parse_placeholder(&mut self) -> Result<Placeholder, ParseError> {
         let open = self.expect(&TokenKind::LBracket, "expected '['")?;
-        let name = match self.peek() {
-            Some(token) if token.kind == TokenKind::Word => self.advance().expect("peeked"),
-            other => return Err(self.error(other, "expected a placeholder name")),
+        let Some(name) = self.advance_if(&TokenKind::Word) else {
+            return Err(self.error(self.peek(), "expected a placeholder name"));
         };
         let kind = PlaceholderKind::parse(&name.text).ok_or_else(|| {
             self.error(Some(name), format!("unknown placeholder '[{}]'", name.text))
@@ -774,22 +784,16 @@ impl<'a> Parser<'a> {
             match token.kind {
                 TokenKind::Dot => {
                     self.advance();
-                    let field = match self.peek() {
-                        Some(next) if next.kind == TokenKind::Word => {
-                            self.advance().expect("peeked")
-                        }
-                        other => return Err(self.error(other, "expected a field name after '.'")),
+                    let Some(field) = self.advance_if(&TokenKind::Word) else {
+                        return Err(self.error(self.peek(), "expected a field name after '.'"));
                     };
                     previous_end = field.end;
                     path.push(PathSegment::Field(field.text.clone()));
                 }
                 TokenKind::LBracket => {
                     self.advance();
-                    let index_token = match self.peek() {
-                        Some(next) if next.kind == TokenKind::Word => {
-                            self.advance().expect("peeked")
-                        }
-                        other => return Err(self.error(other, "expected an array index")),
+                    let Some(index_token) = self.advance_if(&TokenKind::Word) else {
+                        return Err(self.error(self.peek(), "expected an array index"));
                     };
                     let index: usize = index_token.text.parse().map_err(|_| {
                         self.error(Some(index_token), "array index must be a whole number")
@@ -811,7 +815,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function(&mut self) -> Result<Operand, ParseError> {
-        let name = self.advance().expect("peeked a function name");
+        let Some(name) = self.advance() else {
+            return Err(self.error(None, "expected a function name"));
+        };
         self.expect(&TokenKind::LParen, "expected '('")?;
         let operand = match name.text.as_str() {
             "len" => Operand::Len(Box::new(self.parse_operand()?)),

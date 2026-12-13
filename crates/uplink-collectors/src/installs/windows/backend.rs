@@ -14,9 +14,10 @@
 //! between an updater deleting an uninstall entry and writing the new one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
 use uplink_core::time::now_unix_ms;
@@ -89,9 +90,9 @@ pub fn build(
         msi,
         privileged,
         events_tx,
-        settings: StdRwLock::new(InstallsSettings::default()),
+        settings: RwLock::new(InstallsSettings::default()),
         stop_tx,
-        task: StdMutex::new(None),
+        task: Mutex::new(None),
         started: AtomicBool::new(false),
         baselined: AtomicBool::new(false),
         removals: removal_hold(),
@@ -118,9 +119,9 @@ struct Inner {
     msi: Option<MsiLogWatcher>,
     privileged: bool,
     events_tx: broadcast::Sender<Event>,
-    settings: StdRwLock<InstallsSettings>,
+    settings: RwLock<InstallsSettings>,
     stop_tx: watch::Sender<bool>,
-    task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     started: AtomicBool,
     /// Set after the first cycle; that cycle diffs against an empty store and
     /// would report every installed program as new.
@@ -389,7 +390,7 @@ fn attribution_status(kind: PackageSourceKind, present: bool) -> SourceStatus {
 /// re-scan (also when attribution labels are refreshed).
 async fn run_loop(inner: Arc<Inner>, mut stop_rx: watch::Receiver<bool>) {
     let settings = inner.settings_snapshot().await;
-    *inner.settings.write().expect("settings lock poisoned") = settings.clone();
+    *inner.settings.write() = settings.clone();
 
     if settings.reconcile_on_start {
         let _ = inner
@@ -508,7 +509,7 @@ impl PillarBackend for Inner {
                     .settings
                     .save_typed(&settings_key(PILLAR, "settings"), &settings)
                     .await?;
-                *self.settings.write().expect("settings lock poisoned") = settings;
+                *self.settings.write() = settings;
                 Ok(Response::Ack)
             }
             Command::Configure(ConfigureCommand::Rescan) => {
@@ -565,7 +566,7 @@ impl Collector for WindowsInstallsCollector {
         let stop_rx = self.0.stop_tx.subscribe();
         let inner = self.0.clone();
         let handle = tokio::spawn(run_loop(inner, stop_rx));
-        *self.0.task.lock().expect("task lock poisoned") = Some(handle);
+        *self.0.task.lock() = Some(handle);
         Ok(())
     }
 
@@ -574,7 +575,7 @@ impl Collector for WindowsInstallsCollector {
             return Ok(());
         }
         let _ = self.0.stop_tx.send(true);
-        let handle = self.0.task.lock().expect("task lock poisoned").take();
+        let handle = self.0.task.lock().take();
         if let Some(handle) = handle {
             let _ = handle.await;
         }

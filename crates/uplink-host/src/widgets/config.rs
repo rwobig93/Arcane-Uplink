@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::hostlog::host_log;
+
 pub const CONFIG_FILE_NAME: &str = "widgets.json";
 pub const CONFIG_VERSION: u32 = 2;
 
@@ -235,8 +237,8 @@ impl ConfigStore {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return WidgetsFile::default(),
             Err(err) => {
-                eprintln!(
-                    "uplink-host widgets: cannot read {}: {err}",
+                host_log!(
+                    "widget: cannot read {}: {err}",
                     self.path.display()
                 );
                 return WidgetsFile::default();
@@ -252,8 +254,8 @@ impl ConfigStore {
             }
             Err(err) => {
                 let aside = self.path.with_extension("json.bad");
-                eprintln!(
-                    "uplink-host widgets: {} is not valid ({err}); moved to {} and reset",
+                host_log!(
+                    "widget: {} is not valid ({err}); moved to {} and reset",
                     self.path.display(),
                     aside.display()
                 );

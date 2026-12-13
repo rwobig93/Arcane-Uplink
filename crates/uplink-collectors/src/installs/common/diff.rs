@@ -62,7 +62,7 @@ impl InventoryDiff {
         for record in records {
             groups.entry(record.key.clone()).or_default().push(record);
         }
-        groups.into_values().map(merge_group).collect()
+        groups.into_values().filter_map(merge_group).collect()
     }
 
     /// Events turning `previous` into `current`, sorted by key:
@@ -106,16 +106,21 @@ impl InventoryDiff {
             };
             match order {
                 Ordering::Less => {
-                    let (_, old) = previous.next().expect("peeked");
+                    let Some((_, old)) = previous.next() else {
+                        break;
+                    };
                     events.push(event(old, InstallEventKind::Uninstalled));
                 }
                 Ordering::Greater => {
-                    let (_, new) = current.next().expect("peeked");
+                    let Some((_, new)) = current.next() else {
+                        break;
+                    };
                     events.push(event(new, InstallEventKind::Installed));
                 }
                 Ordering::Equal => {
-                    let (_, old) = previous.next().expect("peeked");
-                    let (_, new) = current.next().expect("peeked");
+                    let (Some((_, old)), Some((_, new))) = (previous.next(), current.next()) else {
+                        break;
+                    };
                     if old.version != new.version {
                         events.push(event(
                             new,
@@ -238,7 +243,7 @@ impl InventoryDiff {
 
 /// Folds one key's records into its primary record (see
 /// [`InventoryDiff::merge`]).
-fn merge_group(mut group: Vec<PackageRecord>) -> PackageRecord {
+fn merge_group(mut group: Vec<PackageRecord>) -> Option<PackageRecord> {
     if group.iter().any(|record| record.managed) {
         group.retain(|record| record.managed);
     }
@@ -257,7 +262,7 @@ fn merge_group(mut group: Vec<PackageRecord>) -> PackageRecord {
     group.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| preference(a, b)));
 
     let mut records = group.into_iter();
-    let mut primary = records.next().expect("a merge group is never empty");
+    let mut primary = records.next()?;
     let primary_arch = primary.extra.get("arch").cloned();
     let mut other_arch: Vec<String> = Vec::new();
     for record in records {
@@ -280,7 +285,7 @@ fn merge_group(mut group: Vec<PackageRecord>) -> PackageRecord {
     primary.attributions.retain(|kind| *kind != source);
     primary.attributions.sort();
     primary.attributions.dedup();
-    primary
+    Some(primary)
 }
 
 /// `Less` when `a` should be primary over `b` (same key, same source).

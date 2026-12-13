@@ -80,7 +80,7 @@ impl AutoUpdateScheduler {
         }
         match &*cache {
             Cache::Loaded(version) => version.clone(),
-            Cache::Unloaded => unreachable!("just loaded above"),
+            Cache::Unloaded => None,
         }
     }
 

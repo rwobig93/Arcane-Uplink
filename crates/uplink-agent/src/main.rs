@@ -9,6 +9,9 @@ use uplink_agent::logging;
 use uplink_agent::run;
 use uplink_agent::shutdown::StopReason;
 
+/// Size at which the fatal startup log is restarted.
+const MAX_FATAL_LOG_BYTES: u64 = 256 * 1024;
+
 fn main() -> ExitCode {
     if let Err(error) = uplink_core::dll_search::harden() {
         eprintln!("uplink-agent: DLL search-order hardening failed: {error}");
@@ -103,10 +106,16 @@ fn write_fatal_log(dir: &Path, message: &str) -> std::io::Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
+    let path = dir.join("uplink-agent-fatal.log");
+    // A service that fails on every restart would otherwise grow this file
+    // without bound; start over once it passes the cap.
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_FATAL_LOG_BYTES) {
+        let _ = std::fs::remove_file(&path);
+    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("uplink-agent-fatal.log"))?;
+        .open(path)?;
     writeln!(
         file,
         "[{}] uplink-agent failed to start: {message}",

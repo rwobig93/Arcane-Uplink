@@ -222,7 +222,8 @@ impl RemovalHold {
                 .unwrap_or_default();
             *state = Some(PendingRemovals::deserialize(&text, self.hold));
         }
-        state.as_mut().expect("loaded above")
+        // `state` was filled above, so the default is never built.
+        state.get_or_insert_with(|| PendingRemovals::deserialize("", self.hold))
     }
 }
 

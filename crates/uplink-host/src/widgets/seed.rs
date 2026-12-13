@@ -22,6 +22,7 @@ use uplink_proto::resources::{
 };
 
 use super::source::PillarSource;
+use crate::hostlog::host_log;
 use crate::ipc::pillars::PillarReply;
 
 /// Window the seed covers, matching the tile sparkline window.
@@ -165,8 +166,8 @@ pub async fn fetch_seed(
             Err(reason) => {
                 // Loud, and once: these failures are systemic (no agent, no
                 // store), so the remaining round trips would all fail too.
-                eprintln!(
-                    "uplink-host widgets: sparkline history unavailable ({reason}); \
+                host_log!(
+                    "widget: sparkline history unavailable ({reason}); \
                      tiles start from live data"
                 );
                 return Vec::new();

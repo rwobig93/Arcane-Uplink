@@ -83,8 +83,10 @@ impl EndpointEnrichmentRow {
                     lat: row.lat,
                     lon: row.lon,
                 };
-                let json = serde_json::to_string(&details).expect("EnrichmentDetails serialises");
-                (row.country_code.as_deref(), row.asn, Some(json))
+                // Plain strings and numbers always serialise; `.ok()` only drops the blob
+                // if that ever stopped being true.
+                let json = serde_json::to_string(&details).ok();
+                (row.country_code.as_deref(), row.asn, json)
             }
         }
     }

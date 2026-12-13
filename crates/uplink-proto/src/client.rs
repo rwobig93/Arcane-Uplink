@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,21 @@ enum Pending {
     },
 }
 
+/// A mutex around plain maps that stays usable if a holder panicked: the maps
+/// are only mutated by single insert/remove calls, so they are never left
+/// half-updated.
+struct Registry<T>(Mutex<T>);
+
+impl<T> Registry<T> {
+    fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, T> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 struct Shared {
     version: u16,
     agent_version: String,
@@ -110,19 +125,16 @@ struct Shared {
     subscription_buffer: usize,
     next_id: AtomicU64,
     outgoing: mpsc::Sender<Envelope>,
-    pending: Mutex<HashMap<u64, Pending>>,
-    subscriptions: Mutex<HashMap<SubscriptionId, mpsc::Sender<Vec<u8>>>>,
+    pending: Registry<HashMap<u64, Pending>>,
+    subscriptions: Registry<HashMap<SubscriptionId, mpsc::Sender<Vec<u8>>>>,
     closed_tx: watch::Sender<bool>,
 }
 
 impl Shared {
     fn mark_closed(&self) {
         self.closed_tx.send_replace(true);
-        self.pending.lock().expect("pending lock").clear();
-        self.subscriptions
-            .lock()
-            .expect("subscriptions lock")
-            .clear();
+        self.pending.lock().clear();
+        self.subscriptions.lock().clear();
     }
 
     fn is_closed(&self) -> bool {
@@ -172,8 +184,8 @@ impl Connection {
             subscription_buffer: config.subscription_buffer.max(1),
             next_id: AtomicU64::new(1),
             outgoing,
-            pending: Mutex::new(HashMap::new()),
-            subscriptions: Mutex::new(HashMap::new()),
+            pending: Registry::new(HashMap::new()),
+            subscriptions: Registry::new(HashMap::new()),
             closed_tx,
         });
         let codec = FrameCodec::new(config.max_frame_len);
@@ -215,11 +227,7 @@ impl Connection {
                 }
                 match envelope.message {
                     Message::Response(response) => {
-                        let pending = reader_shared
-                            .pending
-                            .lock()
-                            .expect("pending lock")
-                            .remove(&envelope.id);
+                        let pending = reader_shared.pending.lock().remove(&envelope.id);
                         match pending {
                             Some(Pending::Request(reply)) => {
                                 let _ = reply.send(response);
@@ -231,7 +239,6 @@ impl Connection {
                                     reader_shared
                                         .subscriptions
                                         .lock()
-                                        .expect("subscriptions lock")
                                         .insert(*subscription, events);
                                 }
                                 let _ = reply.send(response);
@@ -245,7 +252,6 @@ impl Connection {
                         let sender = reader_shared
                             .subscriptions
                             .lock()
-                            .expect("subscriptions lock")
                             .get(&push.subscription)
                             .cloned();
                         if let Some(sender) = sender {
@@ -253,7 +259,6 @@ impl Connection {
                                 reader_shared
                                     .subscriptions
                                     .lock()
-                                    .expect("subscriptions lock")
                                     .remove(&push.subscription);
                             }
                         }
@@ -366,39 +371,23 @@ impl Connection {
             },
             None => Pending::Request(reply_tx),
         };
-        self.shared
-            .pending
-            .lock()
-            .expect("pending lock")
-            .insert(id, pending);
+        self.shared.pending.lock().insert(id, pending);
         // Checked after inserting: `mark_closed` sets the flag before clearing
         // the map, so either we see the flag or our entry gets cleared.
         if self.shared.is_closed() {
-            self.shared
-                .pending
-                .lock()
-                .expect("pending lock")
-                .remove(&id);
+            self.shared.pending.lock().remove(&id);
             return Err(ClientError::Disconnected);
         }
         let envelope = Envelope::with_version(self.shared.version, id, message);
         if self.shared.outgoing.send(envelope).await.is_err() {
-            self.shared
-                .pending
-                .lock()
-                .expect("pending lock")
-                .remove(&id);
+            self.shared.pending.lock().remove(&id);
             return Err(ClientError::Disconnected);
         }
         match tokio::time::timeout(self.shared.request_timeout, reply_rx).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(_)) => Err(ClientError::Disconnected),
             Err(_) => {
-                self.shared
-                    .pending
-                    .lock()
-                    .expect("pending lock")
-                    .remove(&id);
+                self.shared.pending.lock().remove(&id);
                 Err(ClientError::Timeout)
             }
         }
@@ -428,12 +417,7 @@ impl<E: serde::de::DeserializeOwned> Subscription<E> {
     /// Explicitly closes the stream and waits for the agent to confirm.
     pub async fn unsubscribe(mut self) -> Result<(), ClientError> {
         self.active = false;
-        self.connection
-            .shared
-            .subscriptions
-            .lock()
-            .expect("subscriptions lock")
-            .remove(&self.id);
+        self.connection.shared.subscriptions.lock().remove(&self.id);
         let message = Message::Unsubscribe(Unsubscribe {
             subscription: self.id,
         });
@@ -453,11 +437,7 @@ impl<E> Drop for Subscription<E> {
             return;
         }
         let shared = &self.connection.shared;
-        shared
-            .subscriptions
-            .lock()
-            .expect("subscriptions lock")
-            .remove(&self.id);
+        shared.subscriptions.lock().remove(&self.id);
         if !shared.is_closed() {
             let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
             let _ = shared.outgoing.try_send(Envelope::with_version(

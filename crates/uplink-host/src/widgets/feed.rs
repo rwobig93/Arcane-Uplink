@@ -22,6 +22,7 @@ use uplink_proto::resources::{Command, ReadCommand, ResourceSnapshot, PILLAR as 
 use super::seed::{fetch_seed, SeedSeries};
 use super::source::PillarSource;
 use crate::ipc::pillars::PillarReply;
+use crate::hostlog::host_log;
 use crate::ipc::RouteMode;
 
 /// Widget update rate - the per-widget budget is defined at 1s.
@@ -203,8 +204,8 @@ impl WidgetFeedHub {
             let parsed = match serde_json::from_value::<ResourceSnapshot>(snapshot) {
                 Ok(parsed) => parsed,
                 Err(error) => {
-                    eprintln!(
-                        "uplink-host widgets: snapshot did not parse ({error}); \
+                    host_log!(
+                        "widget: snapshot did not parse ({error}); \
                          sparklines start from live data"
                     );
                     return;

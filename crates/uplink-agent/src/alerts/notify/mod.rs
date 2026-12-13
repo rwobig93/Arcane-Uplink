@@ -389,6 +389,9 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
+mod log_secrets;
+
+#[cfg(test)]
 mod tests {
     use super::test_support::sample_event;
     use super::*;

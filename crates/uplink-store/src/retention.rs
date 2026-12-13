@@ -254,7 +254,11 @@ impl RetentionJob {
                     "process_usage_10s" => stats.size_cap_process_usage_10s_trimmed += n,
                     "process_usage_1m" => stats.size_cap_process_usage_1m_trimmed += n,
                     "process_usage_1h" => stats.size_cap_process_usage_1h_trimmed += n,
-                    _ => unreachable!("SIZE_CAP_TRIM_ORDER only names the tables above"),
+                    other => {
+                        return Err(StoreError::WriteFailed(format!(
+                            "size cap trimmed an unknown table '{other}'"
+                        )))
+                    }
                 }
                 if n == 0 {
                     // This table is exhausted; move on to the next one in

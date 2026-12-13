@@ -81,16 +81,19 @@ impl Held {
         let mut counted: HashSet<(&str, u64)> = HashSet::new();
         for file in files {
             let group = match owner(&file.path, volumes) {
-                Some(id) => match held.volumes.iter().position(|group| group.volume == id) {
-                    Some(index) => &mut held.volumes[index],
-                    None => {
-                        held.volumes.push(VolumeHeld {
-                            volume: id.to_owned(),
-                            ..VolumeHeld::default()
-                        });
-                        held.volumes.last_mut().expect("just pushed")
-                    }
-                },
+                Some(id) => {
+                    let index = match held.volumes.iter().position(|group| group.volume == id) {
+                        Some(index) => index,
+                        None => {
+                            held.volumes.push(VolumeHeld {
+                                volume: id.to_owned(),
+                                ..VolumeHeld::default()
+                            });
+                            held.volumes.len() - 1
+                        }
+                    };
+                    &mut held.volumes[index]
+                }
                 None => &mut held.unplaced,
             };
             if counted.insert((file.path.as_str(), file.bytes)) {

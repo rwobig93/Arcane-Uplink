@@ -139,10 +139,12 @@ impl Scanner {
         if snapshot.classes.is_empty() {
             return Ok(());
         }
-        if self.baseline.is_none() {
-            self.baseline = Some(Baseline::from_entries(self.store.load().await?));
-        }
-        let baseline = self.baseline.as_mut().expect("baseline loaded above");
+        let baseline = match self.baseline.as_mut() {
+            Some(baseline) => baseline,
+            None => self
+                .baseline
+                .insert(Baseline::from_entries(self.store.load().await?)),
+        };
         let result = InventoryDiff::diff(baseline, &snapshot, now_ms);
         self.store
             .commit(&result.upserts, now_ms, &result.absent)

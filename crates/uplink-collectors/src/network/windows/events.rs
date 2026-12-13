@@ -182,18 +182,17 @@ fn decode_size(props: &impl EventProperties) -> Result<u64, DecodeError> {
 /// canonicalised to IPv4 so both paths produce the same key.
 fn decode_addr(props: &impl EventProperties, name: &'static str) -> Result<IpAddr, DecodeError> {
     let raw = required(props, name)?;
-    let ip = match raw.len() {
-        4 => IpAddr::V4(Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3])),
-        16 => {
-            let bytes: [u8; 16] = raw.as_slice().try_into().expect("length checked");
-            IpAddr::V6(Ipv6Addr::from(bytes))
-        }
-        len => {
-            return Err(DecodeError::BadLength {
-                property: name,
-                len,
-            })
-        }
+    let ip = match raw.as_slice() {
+        &[a, b, c, d] => IpAddr::V4(Ipv4Addr::new(a, b, c, d)),
+        bytes => match <[u8; 16]>::try_from(bytes) {
+            Ok(bytes) => IpAddr::V6(Ipv6Addr::from(bytes)),
+            Err(_) => {
+                return Err(DecodeError::BadLength {
+                    property: name,
+                    len: bytes.len(),
+                })
+            }
+        },
     };
     Ok(ip.to_canonical())
 }

@@ -12,7 +12,7 @@
 //! not a schema guarantee - correlation always falls back to no-op (leaving
 //! the registry-diff event alone) rather than guessing wrong.
 
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 use uplink_proto::installs::{InstallEventKind, PackageSourceKind, TimestampPrecision};
 use uplink_proto::query::UnixMs;
@@ -158,9 +158,8 @@ impl MsiLogWatcher {
     /// Non-blocking drain of every event received since the last call
     /// (including the startup backlog, the first time it's called).
     pub fn drain(&self) -> Vec<MsiEvent> {
-        let mut events =
-            std::mem::take(&mut *self.backlog.lock().expect("msi log backlog poisoned"));
-        let receiver = self.receiver.lock().expect("msi log receiver poisoned");
+        let mut events = std::mem::take(&mut *self.backlog.lock());
+        let receiver = self.receiver.lock();
         events.extend(
             std::iter::from_fn(|| receiver.try_recv().ok())
                 .filter_map(|event| parse_msi_event(&event)),

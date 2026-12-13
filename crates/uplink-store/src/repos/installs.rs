@@ -115,18 +115,20 @@ impl InstallChange {
         }
     }
 
-    fn from_columns(label: &str, from_version: Option<String>, reason: Option<String>) -> Self {
-        match label {
+    fn from_columns(
+        label: &str,
+        from_version: Option<String>,
+        reason: Option<String>,
+    ) -> Option<Self> {
+        Some(match label {
             "installed" => InstallChange::Installed,
             "updated" => InstallChange::Updated { from_version },
             "uninstalled" => InstallChange::Uninstalled,
             "failed" => InstallChange::Failed {
                 reason: reason.unwrap_or_default(),
             },
-            other => {
-                unreachable!("schema CHECK constraint guarantees only known values, got {other}")
-            }
-        }
+            _ => return None,
+        })
     }
 }
 
@@ -147,15 +149,13 @@ impl TimePrecision {
         }
     }
 
-    fn parse(label: &str) -> Self {
-        match label {
+    fn parse(label: &str) -> Option<Self> {
+        Some(match label {
             "exact" => TimePrecision::Exact,
             "detected" => TimePrecision::Detected,
             "approximate_at_startup" => TimePrecision::ApproximateAtStartup,
-            other => {
-                unreachable!("schema CHECK constraint guarantees only known values, got {other}")
-            }
-        }
+            _ => return None,
+        })
     }
 }
 
@@ -284,6 +284,16 @@ impl PackageRow {
     }
 }
 
+/// A stored label the schema CHECK constraint should have rejected (for
+/// example after a bad restore), surfaced as a row error instead of a panic.
+fn unknown_label(column: usize, what: &str, value: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        column,
+        rusqlite::types::Type::Text,
+        format!("unknown install event {what} '{value}'").into(),
+    )
+}
+
 impl InstallEventRow {
     /// Reads `package_key, name, version, source, app_identity_id,
     /// package_json, ts_unix_ms, change_kind, precision, detected_by,
@@ -298,8 +308,10 @@ impl InstallEventRow {
                 &change_kind,
                 row.get(first + 10)?,
                 row.get(first + 11)?,
-            ),
-            precision: TimePrecision::parse(&precision),
+            )
+            .ok_or_else(|| unknown_label(first + 7, "change kind", &change_kind))?,
+            precision: TimePrecision::parse(&precision)
+                .ok_or_else(|| unknown_label(first + 8, "precision", &precision))?,
             detected_by: row.get(first + 9)?,
         })
     }
