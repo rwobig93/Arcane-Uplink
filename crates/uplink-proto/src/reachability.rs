@@ -65,6 +65,30 @@ pub enum ReadCommand {
         kind: ReachabilityEventKind,
         ts_unix_ms: UnixMs,
         format: ReportFormat,
+        /// Colours to render with; `None` (or an older app) gets the default
+        /// theme. A malformed theme is refused, not ignored. Boxed to keep
+        /// the other commands small; the wire form is the same.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theme: Option<Box<ReportTheme>>,
+    },
+    /// Why one incident blames its hop, as recorded when it fired.
+    ///
+    /// Read tier: the analysis holds the addresses and ASNs that `Events` and
+    /// `RollingHops` already show a `Read` caller, and nothing from a service
+    /// check, so it exposes nothing new.
+    IncidentAnalysis {
+        target_id: String,
+        kind: ReachabilityEventKind,
+        ts_unix_ms: UnixMs,
+    },
+    /// Past incidents that blamed one hop, newest first. The hop is named by
+    /// `address`, or by `target_id` plus `ttl` for a hop that never answered;
+    /// a request naming neither is refused rather than scanned unbounded.
+    HopBlameHistory {
+        target_id: Option<String>,
+        address: Option<IpAddr>,
+        ttl: Option<u8>,
+        query: EventQuery,
     },
 }
 
@@ -94,6 +118,10 @@ pub enum Response {
     Events(Vec<ReachabilityEventRecord>),
     /// A rendered incident report.
     IncidentReport(IncidentReportDoc),
+    /// The recorded analysis of one incident; `None` when it was recorded
+    /// before analysis existed or is not a kind that blames a hop.
+    IncidentAnalysis(Option<IncidentAnalysis>),
+    HopBlameHistory(Vec<HopBlameRecord>),
 }
 
 /// A persisted [`ReachabilityEvent`] with its incident summary text.
@@ -484,6 +512,88 @@ pub struct HopRef {
     pub enrichment: Option<HopEnrichment>,
 }
 
+/// The rule that picked the hop an incident blames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CauseBasis {
+    /// No hop answered at all in the failing runs.
+    NoHopAnswered,
+    /// The hop after the last one that still answered.
+    LastAnsweringHop,
+    /// Packet loss that persists from this hop to the destination.
+    LossOnset,
+    /// Only the destination itself lost packets.
+    DestinationOnlyLoss,
+}
+
+/// Where a hop sits relative to the blamed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HopRole {
+    Upstream,
+    Cause,
+    Downstream,
+    Destination,
+}
+
+/// One hop's numbers at the moment an incident fired.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HopEvidence {
+    pub ttl: u8,
+    pub address: Option<IpAddr>,
+    pub role: HopRole,
+    pub answered: bool,
+    pub sent: u32,
+    pub received: u32,
+    pub loss_pct: f64,
+    pub rtt_avg_ms: Option<f64>,
+    /// The hop's average over the last healthy window, for comparison.
+    pub rtt_healthy_ms: Option<f64>,
+}
+
+/// A reason the blamed hop may be wrong or incomplete. Wording lives in the
+/// app and reports, not on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnalysisCaveat {
+    /// Silent or lossy hops ahead of the cause that were ignored as ICMP
+    /// rate limiting.
+    RateLimitedHopsSkipped { ttls: Vec<u8> },
+    CauseDidNotReply,
+    LossOnlyAtDestination,
+    NoTraceData,
+    SingleRunEvidence,
+    EnrichmentUnavailable,
+}
+
+/// Why an incident blames its hop, snapshotted when the incident fired
+/// because the runs behind it are pruned long before the incident is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IncidentAnalysis {
+    pub basis: CauseBasis,
+    pub cause: HopRef,
+    /// Failed runs behind the verdict.
+    pub failed_runs: u32,
+    pub streak_started_unix_ms: Option<UnixMs>,
+    pub destination_loss_pct: Option<f64>,
+    /// Share of the destination's loss that persists from the cause onward.
+    pub persistence_ratio: Option<f64>,
+    /// The cause, up to two hops either side and the destination, by TTL.
+    pub hops: Vec<HopEvidence>,
+    pub caveats: Vec<AnalysisCaveat>,
+}
+
+/// One past incident that blamed a hop, as listed in that hop's blame history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HopBlameRecord {
+    pub target_id: String,
+    /// The target's configured name, or its id once the target is removed.
+    pub target_name: String,
+    pub kind: ReachabilityEventKind,
+    pub ts_unix_ms: UnixMs,
+    pub ttl: u8,
+    pub address: Option<IpAddr>,
+    pub basis: CauseBasis,
+    pub summary: String,
+}
+
 /// Raw alert-worthy events emitted by the path engine; alert rules live in
 /// the alerts engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -617,6 +727,40 @@ impl ReportFormat {
             ReportFormat::Pdf => "pdf",
         }
     }
+}
+
+/// The colours a caller wants a report rendered in, taken from its active
+/// theme. Presentation only: the agent parses every colour as exactly
+/// `#rrggbb` and refuses the request otherwise, re-emitting colours from the
+/// parsed value so nothing here can reach the document as markup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportTheme {
+    /// Display label only, at most 64 characters.
+    pub name: String,
+    pub mode: ReportThemeMode,
+    pub colors: ReportPalette,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReportThemeMode {
+    Dark,
+    Light,
+}
+
+/// One opaque `#rrggbb` colour per role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportPalette {
+    pub base: String,
+    pub panel: String,
+    pub border: String,
+    pub text: String,
+    pub text_muted: String,
+    pub accent: String,
+    pub accent2: String,
+    pub success: String,
+    pub warning: String,
+    pub danger: String,
+    pub info: String,
 }
 
 /// A rendered incident report document.
@@ -756,6 +900,14 @@ mod tests {
                 kind: ReachabilityEventKind::EndpointDown,
                 ts_unix_ms: 1_700_000_000_000,
                 format: ReportFormat::Pdf,
+                theme: None,
+            }),
+            Command::Read(ReadCommand::IncidentReport {
+                target_id: "t1".into(),
+                kind: ReachabilityEventKind::EndpointDown,
+                ts_unix_ms: 1_700_000_000_000,
+                format: ReportFormat::Html,
+                theme: Some(Box::new(report_theme())),
             }),
             Command::Configure(ConfigureCommand::UpsertTarget(Target::new("t1", "1.1.1.1"))),
             Command::Configure(ConfigureCommand::UpsertTarget(
@@ -873,6 +1025,88 @@ mod tests {
         assert!(baseline_labels.is_empty() && observed_labels.is_empty());
         let json = serde_json::to_string(&event).unwrap();
         assert!(!json.contains("labels"), "empty labels are not written");
+    }
+
+    fn sample_analysis() -> IncidentAnalysis {
+        IncidentAnalysis {
+            basis: CauseBasis::LastAnsweringHop,
+            cause: HopRef {
+                ttl: 4,
+                address: Some("10.0.0.4".parse().unwrap()),
+                enrichment: None,
+            },
+            failed_runs: 3,
+            streak_started_unix_ms: Some(1_000),
+            destination_loss_pct: Some(100.0),
+            persistence_ratio: None,
+            hops: vec![HopEvidence {
+                ttl: 3,
+                address: Some("10.0.0.3".parse().unwrap()),
+                role: HopRole::Upstream,
+                answered: true,
+                sent: 6,
+                received: 6,
+                loss_pct: 0.0,
+                rtt_avg_ms: Some(4.5),
+                rtt_healthy_ms: Some(4.0),
+            }],
+            caveats: vec![
+                AnalysisCaveat::RateLimitedHopsSkipped { ttls: vec![2] },
+                AnalysisCaveat::CauseDidNotReply,
+            ],
+        }
+    }
+
+    #[test]
+    fn incident_analysis_round_trips_through_json_and_the_wire_codec() {
+        let analysis = sample_analysis();
+        let json = serde_json::to_string(&analysis).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IncidentAnalysis>(&json).unwrap(),
+            analysis
+        );
+        let bytes = rmp_serde::to_vec_named(&analysis).unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<IncidentAnalysis>(&bytes).unwrap(),
+            analysis
+        );
+    }
+
+    #[test]
+    fn analysis_and_blame_history_messages_round_trip_appended_after_the_older_variants() {
+        let range = TimeRange::new(0, 1);
+        for command in [
+            ReadCommand::IncidentAnalysis {
+                target_id: "t1".into(),
+                kind: ReachabilityEventKind::EndpointDown,
+                ts_unix_ms: 5,
+            },
+            ReadCommand::HopBlameHistory {
+                target_id: None,
+                address: Some("10.0.0.4".parse().unwrap()),
+                ttl: None,
+                query: EventQuery::new(range, 10),
+            },
+        ] {
+            assert_round_trip(&Command::Read(command));
+        }
+        let record = HopBlameRecord {
+            target_id: "t1".into(),
+            target_name: "Gateway".into(),
+            kind: ReachabilityEventKind::HopFailure,
+            ts_unix_ms: 5,
+            ttl: 4,
+            address: None,
+            basis: CauseBasis::NoHopAnswered,
+            summary: "t1 failed".into(),
+        };
+        for response in [
+            Response::IncidentAnalysis(None),
+            Response::IncidentAnalysis(Some(sample_analysis())),
+            Response::HopBlameHistory(vec![record]),
+        ] {
+            assert_round_trip(&response);
+        }
     }
 
     fn incident_text(event: &ReachabilityEvent) -> String {
@@ -1127,6 +1361,67 @@ mod tests {
         assert_eq!(ReportFormat::Pdf.media_type(), "application/pdf");
         assert_eq!(ReportFormat::Html.extension(), "html");
         assert_eq!(ReportFormat::Pdf.extension(), "pdf");
+    }
+
+    fn report_theme() -> ReportTheme {
+        let color = |hex: &str| hex.to_string();
+        ReportTheme {
+            name: "Glass".into(),
+            mode: ReportThemeMode::Dark,
+            colors: ReportPalette {
+                base: color("#030406"),
+                panel: color("#0f141d"),
+                border: color("#1b566a"),
+                text: color("#f4f8ff"),
+                text_muted: color("#7d899c"),
+                accent: color("#3fd0ff"),
+                accent2: color("#ff4fd8"),
+                success: color("#4dff9a"),
+                warning: color("#ffd24d"),
+                danger: color("#ff5c8a"),
+                info: color("#5ce1ff"),
+            },
+        }
+    }
+
+    /// The report request before it carried a theme, as an older app sends it.
+    #[derive(Serialize)]
+    enum LegacyReportCommand {
+        IncidentReport {
+            target_id: String,
+            kind: ReachabilityEventKind,
+            ts_unix_ms: UnixMs,
+            format: ReportFormat,
+        },
+    }
+
+    /// The theme is an appended `#[serde(default)]` field: an older app's
+    /// request decodes with no theme, and a request without one encodes
+    /// exactly as before, so an older agent reads it unchanged.
+    #[test]
+    fn a_report_request_without_a_theme_is_wire_compatible_both_ways() {
+        let legacy = LegacyReportCommand::IncidentReport {
+            target_id: "t1".into(),
+            kind: ReachabilityEventKind::EndpointDown,
+            ts_unix_ms: 1_700_000_000_000,
+            format: ReportFormat::Pdf,
+        };
+        let current = ReadCommand::IncidentReport {
+            target_id: "t1".into(),
+            kind: ReachabilityEventKind::EndpointDown,
+            ts_unix_ms: 1_700_000_000_000,
+            format: ReportFormat::Pdf,
+            theme: None,
+        };
+        let encoded = crate::codec::FrameCodec::encode(&legacy).expect("legacy encodes");
+        assert_eq!(
+            crate::codec::FrameCodec::decode::<ReadCommand>(&encoded).expect("legacy decodes"),
+            current
+        );
+        assert_eq!(
+            crate::codec::FrameCodec::encode(&current).expect("encodes"),
+            encoded
+        );
     }
 
     #[test]

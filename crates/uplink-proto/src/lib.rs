@@ -29,8 +29,10 @@ pub mod pillar;
 pub mod transport;
 
 // Pillar modules (append-only, one line per pillar).
+pub mod actions;
 pub mod agent;
 pub mod alerts;
+pub mod elevated;
 pub mod events;
 pub mod host_changes;
 pub mod installs;

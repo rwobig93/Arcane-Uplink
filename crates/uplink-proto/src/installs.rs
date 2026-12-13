@@ -186,6 +186,10 @@ pub struct PackageRecord {
     pub app_identity_id: Option<String>,
     /// OS/source-specific fields (e.g. `uninstall_string`, `arch`,
     /// `repository`), so OS items never need to change this struct.
+    /// `identity` holds the version-independent product identity
+    /// (`msix:`, `msiu:`, `reg:`, `np2:` or `lx:` prefixed) that pairs a
+    /// removal and an install under different keys into one update;
+    /// `other_arch` lists the architectures merged into a multiarch record.
     pub extra: BTreeMap<String, String>,
     /// Installed size, when the source reports one.
     #[serde(default)]

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use uplink_core::tier::PermissionTier;
 
 use crate::pillar::{PillarCommand, PillarTopic};
-use crate::query::{HistoryQuery, SeriesPoint, UnixMs};
+use crate::query::{HistoryQuery, SeriesPoint, TimeRange, UnixMs};
 
 pub const PILLAR: &str = "resources";
 
@@ -21,6 +21,17 @@ pub const MIN_SAMPLE_INTERVAL_MS: u32 = 250;
 
 /// Upper bound on processes returned by [`ReadCommand::Processes`].
 pub const MAX_PROCESS_LIMIT: u32 = 1_000;
+
+/// Largest `max_buckets` of a [`ProcessHistoryQuery`].
+pub const MAX_PROCESS_HISTORY_BUCKETS: u32 = 1_000;
+
+/// Largest `top` of a [`ProcessHistoryQuery`].
+pub const MAX_PROCESS_HISTORY_TOP: u32 = 20;
+
+/// Longest range of a [`ProcessHistoryQuery`]: the largest hourly retention
+/// the storage settings accept.
+pub const MAX_PROCESS_HISTORY_RANGE_MS: i64 =
+    *crate::agent::HOURLY_HISTORY_DAYS.end() as i64 * 86_400_000;
 
 /// Link speed assumed for an interface that neither reports one nor has a
 /// [`ResourceSettings::link_speed_overrides`] entry: 1 Gbps, in bits/s.
@@ -61,6 +72,11 @@ pub enum ReadCommand {
         limit: u32,
     },
     Settings,
+    /// Re-probe the CPU package sensor now and answer with its status
+    /// ([`Response::CpuSensor`]). Appended; Windows only.
+    ProbeCpuSensor,
+    /// Per-app usage history ([`Response::ProcessHistory`]). Appended.
+    ProcessHistory(ProcessHistoryQuery),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,6 +92,9 @@ pub enum Response {
     Processes(Vec<ProcessStats>),
     Settings(ResourceSettings),
     Ack,
+    CpuSensor(CpuSensorStatus),
+    /// Appended.
+    ProcessHistory(ProcessHistory),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,6 +155,11 @@ pub enum ResourceMetric {
     /// series with no instance (see [`InterfaceStats::link_util_pct`]).
     /// Appended last for the same reason as `DiskBusyPct`.
     NetworkUtilPct,
+    /// Memory pressure `full avg10` percent: the share of time every non-idle task waited on
+    /// memory. Appended last for the same reason as `DiskBusyPct`.
+    PressureMemoryFullAvg10,
+    /// I/O pressure `full avg10` percent. Appended last for the same reason as `DiskBusyPct`.
+    PressureIoFullAvg10,
 }
 
 impl ResourceMetric {
@@ -160,6 +184,8 @@ impl ResourceMetric {
             ResourceMetric::TemperatureCelsius => "sensor.temperature_c",
             ResourceMetric::DiskBusyPct => "disk.busy_pct",
             ResourceMetric::NetworkUtilPct => "network.util_pct",
+            ResourceMetric::PressureMemoryFullAvg10 => "pressure.memory_full_avg10",
+            ResourceMetric::PressureIoFullAvg10 => "pressure.io_full_avg10",
         }
     }
 
@@ -171,6 +197,8 @@ impl ResourceMetric {
             | ResourceMetric::PressureCpuSomeAvg10
             | ResourceMetric::PressureMemorySomeAvg10
             | ResourceMetric::PressureIoSomeAvg10
+            | ResourceMetric::PressureMemoryFullAvg10
+            | ResourceMetric::PressureIoFullAvg10
             | ResourceMetric::DiskBusyPct
             | ResourceMetric::NetworkUtilPct => "percent",
             ResourceMetric::CpuFrequencyMhz => "MHz",
@@ -253,6 +281,101 @@ pub struct ResourceCapabilities {
     /// Kept for wire compatibility; the sampler always sets it to `None` and
     /// nothing reads it.
     pub cpu_temps_action_url: Option<String>,
+    /// What per-process I/O counters cover on this host.
+    pub process_io: ProcessIoScope,
+    /// Structured status of the CPU package sensor; `None` where the sampler has no such
+    /// sensor concept. `cpu_temps_requires` keeps carrying the same cause as text.
+    pub cpu_sensor: Option<CpuSensorStatus>,
+    /// Why `pressure_available` is `false`; `None` when pressure is available.
+    pub pressure_requires: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UsageMetric {
+    /// Percent of the whole machine.
+    Cpu,
+    /// Bytes resident.
+    Memory,
+    /// Bytes per second read plus written.
+    Io,
+}
+
+/// Request for the top apps of one metric over a range. Limits are refused,
+/// never clamped, so a caller is told when it asked for too much.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessHistoryQuery {
+    pub metric: UsageMetric,
+    pub range: TimeRange,
+    pub max_buckets: u32,
+    pub top: u32,
+}
+
+impl ProcessHistoryQuery {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=MAX_PROCESS_HISTORY_BUCKETS).contains(&self.max_buckets) {
+            return Err(format!(
+                "max_buckets must be 1-{MAX_PROCESS_HISTORY_BUCKETS}, got {}",
+                self.max_buckets
+            ));
+        }
+        if !(1..=MAX_PROCESS_HISTORY_TOP).contains(&self.top) {
+            return Err(format!(
+                "top must be 1-{MAX_PROCESS_HISTORY_TOP}, got {}",
+                self.top
+            ));
+        }
+        if !self.range.is_valid() {
+            return Err("range must end after it starts".to_owned());
+        }
+        if self.range.duration_ms() > MAX_PROCESS_HISTORY_RANGE_MS {
+            return Err("range is longer than the longest history kept".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// One app's series in a [`ProcessHistory`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessHistoryApp {
+    pub key: String,
+    pub label: String,
+    /// `app`, `service` or `system`; a tag so a future kind still decodes.
+    pub kind: String,
+    pub exe_path: Option<String>,
+    pub service: Option<String>,
+    /// Mean over the buckets that have data.
+    pub average: f64,
+    pub peak: f64,
+    pub values: Vec<Option<f64>>,
+}
+
+/// Bucketed top apps; every value vector has one entry per `buckets` item
+/// and `None` marks a bucket with no data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessHistory {
+    pub metric: UsageMetric,
+    pub bucket_ms: i64,
+    pub buckets: Vec<UnixMs>,
+    pub apps: Vec<ProcessHistoryApp>,
+    pub other: Vec<Option<f64>>,
+    pub total: Vec<Option<f64>>,
+    pub io_scope: ProcessIoScope,
+    /// Whether per-app recording is on, so an empty chart can say why.
+    pub recording: bool,
+}
+
+/// Coverage of the per-process I/O counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ProcessIoScope {
+    /// No per-process I/O counters.
+    #[default]
+    Unavailable,
+    /// Storage bytes only (Linux taskstats).
+    Disk,
+    /// File, network and device bytes (Windows process I/O counters).
+    AllIo,
+    /// Linux fallback that can read only the agent user's processes.
+    OwnProcessesOnly,
 }
 
 /// Why the CPU package sensor is off on a Windows PC that could have one. The agent writes the
@@ -274,6 +397,30 @@ pub enum CpuTempCause {
     /// PawnIO is running but a step failed: `open`, `module load`, `tjmax read` or `reads`.
     DeviceError {
         step: String,
+        /// The Win32 error or NTSTATUS the step failed with, when known.
+        code: Option<u32>,
+    },
+    /// PawnIO's driver package is installed but its device node is missing, so Windows never
+    /// loads it.
+    DeviceMissing,
+    /// PawnIO's device node exists but is disabled.
+    DeviceDisabled,
+    /// PawnIO's device node has a Configuration Manager problem `code`.
+    DeviceProblem {
+        code: u32,
+    },
+    /// Windows refused to load PawnIO's driver (Configuration Manager problem `code`), for
+    /// example because of a blocklist or a signing policy.
+    DriverBlocked {
+        code: u32,
+    },
+    /// A restart of Windows is needed before the driver can load.
+    RestartPending,
+    /// The agent is denied access to PawnIO's device.
+    AccessDenied,
+    /// The installed PawnIO driver is older than this build supports.
+    DriverOutdated {
+        version: String,
     },
 }
 
@@ -291,7 +438,18 @@ impl CpuTempCause {
             Self::DriverNotRunning {
                 exit_code: Some(code),
             } => format!("driver_not_running={code}"),
-            Self::DeviceError { step } => format!("device_error={step}"),
+            Self::DeviceError { step, code: None } => format!("device_error={step}"),
+            Self::DeviceError {
+                step,
+                code: Some(code),
+            } => format!("device_error={step}:{code}"),
+            Self::DeviceMissing => "device_missing".into(),
+            Self::DeviceDisabled => "device_disabled".into(),
+            Self::DeviceProblem { code } => format!("device_problem={code}"),
+            Self::DriverBlocked { code } => format!("driver_blocked={code}"),
+            Self::RestartPending => "restart_pending".into(),
+            Self::AccessDenied => "access_denied".into(),
+            Self::DriverOutdated { version } => format!("driver_outdated={version}"),
         }
     }
 
@@ -323,9 +481,28 @@ impl CpuTempCause {
                 };
                 format!("PawnIO is installed, but its driver is not running{state}.")
             }
-            Self::DeviceError { step } => format!(
-                "PawnIO is installed and running, but it failed at: {step}. Restart Windows if \
-                 this persists."
+            Self::DeviceError { step, code } => {
+                let code = code.map_or_else(String::new, |code| format!(" (Windows error {code})"));
+                format!("PawnIO is installed and running, but it failed at: {step}{code}.")
+            }
+            Self::DeviceMissing => "PawnIO's driver is installed, but its device is missing, so \
+                Windows never loads it."
+                .into(),
+            Self::DeviceDisabled => "PawnIO's device is installed but disabled in Windows.".into(),
+            Self::DeviceProblem { code } => format!(
+                "Windows reports a problem with PawnIO's device (Configuration Manager code \
+                 {code})."
+            ),
+            Self::DriverBlocked { code } => format!(
+                "Windows refused to load PawnIO's driver (Configuration Manager code {code})."
+            ),
+            Self::RestartPending => "PawnIO was installed or changed and Windows needs a \
+                restart before it can load it. Restart Windows."
+                .into(),
+            Self::AccessDenied => "Windows denied this app access to PawnIO's device.".into(),
+            Self::DriverOutdated { version } => format!(
+                "The installed PawnIO driver (version {version}) is older than this version of \
+                 Arcane Uplink supports. Update PawnIO."
             ),
         }
     }
@@ -354,12 +531,145 @@ impl CpuTempCause {
             ("driver_not_running", value) => Self::DriverNotRunning {
                 exit_code: value.and_then(|code| code.parse().ok()),
             },
-            ("device_error", Some(step)) => Self::DeviceError {
-                step: step.to_string(),
+            ("device_error", Some(value)) => {
+                // A step is plain words and never contains `:`, so a trailing `:<number>` is the
+                // code and anything else is part of a legacy bare step.
+                let (step, code) = match value.rsplit_once(':') {
+                    Some((step, code)) => match code.parse() {
+                        Ok(code) => (step, Some(code)),
+                        Err(_) => (value, None),
+                    },
+                    None => (value, None),
+                };
+                Self::DeviceError {
+                    step: step.to_string(),
+                    code,
+                }
+            }
+            ("device_missing", None) => Self::DeviceMissing,
+            ("device_disabled", None) => Self::DeviceDisabled,
+            ("device_problem", Some(code)) => Self::DeviceProblem {
+                code: code.parse().ok()?,
+            },
+            ("driver_blocked", Some(code)) => Self::DriverBlocked {
+                code: code.parse().ok()?,
+            },
+            ("restart_pending", None) => Self::RestartPending,
+            ("access_denied", None) => Self::AccessDenied,
+            ("driver_outdated", Some(version)) => Self::DriverOutdated {
+                version: version.to_string(),
             },
             _ => return None,
         };
         Some((cause, rest.trim()))
+    }
+}
+
+/// What the CPU package sensor is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CpuSensorState {
+    /// Temperatures are being read.
+    Reading,
+    /// Not reading yet, but a later probe may succeed (a restart is pending, the driver is
+    /// still starting).
+    Waiting,
+    /// Not reading and nothing the agent can do about it on its own.
+    #[default]
+    Off,
+}
+
+/// Facts the agent observed while probing the sensor, for the app's detail view.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CpuSensorFacts {
+    pub driver_version: Option<String>,
+    pub service_state: Option<String>,
+    pub service_exit_code: Option<u32>,
+    pub service_specific_exit_code: Option<u32>,
+    pub device_instance_id: Option<String>,
+    pub device_present: Option<bool>,
+    pub device_problem_code: Option<u32>,
+    pub last_error_code: Option<u32>,
+    pub last_error_step: Option<String>,
+    pub memory_integrity: Option<bool>,
+}
+
+/// Structured status of the CPU package sensor. `cause` and `remedy` travel as the tag strings
+/// of [`CpuTempCause`] and [`CpuSensorRemedy`], not as enums: an app that meets a tag it does
+/// not know still decodes the snapshot and falls back to showing `detail`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CpuSensorStatus {
+    pub state: CpuSensorState,
+    /// [`CpuTempCause::tag`]; `None` while reading.
+    pub cause: Option<String>,
+    /// [`CpuSensorRemedy::tag`]; `None` when nothing the user can do helps.
+    pub remedy: Option<String>,
+    /// One sentence for the user.
+    pub detail: String,
+    pub facts: CpuSensorFacts,
+    pub checked_unix_ms: UnixMs,
+    /// When the agent probes again by itself; `None` when it does not.
+    pub next_check_unix_ms: Option<UnixMs>,
+}
+
+impl CpuSensorStatus {
+    /// The parsed `cause`; `None` when absent or not known to this build.
+    pub fn cause(&self) -> Option<CpuTempCause> {
+        let tag = self.cause.as_deref()?;
+        CpuTempCause::parse(&format!("[{tag}]")).map(|(cause, _)| cause)
+    }
+
+    /// The parsed `remedy`; `None` when absent or not known to this build.
+    pub fn remedy(&self) -> Option<CpuSensorRemedy> {
+        CpuSensorRemedy::parse(self.remedy.as_deref()?)
+    }
+}
+
+/// What the user can do about a [`CpuSensorStatus`]. Travels as [`Self::tag`] text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CpuSensorRemedy {
+    InstallPawnIo,
+    RepairPawnIo,
+    EnableDevice { instance_id: String },
+    RestartDevice { instance_id: String },
+    StartDriver,
+    RestartWindows,
+    ReinstallArcaneUplink,
+}
+
+impl CpuSensorRemedy {
+    pub fn tag(&self) -> String {
+        match self {
+            Self::InstallPawnIo => "install".into(),
+            Self::RepairPawnIo => "repair".into(),
+            Self::EnableDevice { instance_id } => format!("enable_device={instance_id}"),
+            Self::RestartDevice { instance_id } => format!("restart_device={instance_id}"),
+            Self::StartDriver => "start_driver".into(),
+            Self::RestartWindows => "restart_windows".into(),
+            Self::ReinstallArcaneUplink => "reinstall_app".into(),
+        }
+    }
+
+    pub fn parse(tag: &str) -> Option<Self> {
+        let (name, value) = match tag.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (tag, None),
+        };
+        Some(match (name, value) {
+            ("install", None) => Self::InstallPawnIo,
+            ("repair", None) => Self::RepairPawnIo,
+            ("enable_device", Some(id)) if !id.is_empty() => Self::EnableDevice {
+                instance_id: id.to_string(),
+            },
+            ("restart_device", Some(id)) if !id.is_empty() => Self::RestartDevice {
+                instance_id: id.to_string(),
+            },
+            ("start_driver", None) => Self::StartDriver,
+            ("restart_windows", None) => Self::RestartWindows,
+            ("reinstall_app", None) => Self::ReinstallArcaneUplink,
+            _ => return None,
+        })
     }
 }
 
@@ -565,6 +875,13 @@ pub struct ProcessStats {
     /// `None` when the parent is unknown or has exited.
     #[serde(default)]
     pub ppid: Option<u32>,
+    /// Share of the whole machine in percent (0-100), the figure Task Manager
+    /// shows; `cpu_pct` is per logical CPU and reaches 100 x logical CPUs.
+    #[serde(default)]
+    pub cpu_total_pct: Option<f64>,
+    /// Windows service or systemd unit the process belongs to.
+    #[serde(default)]
+    pub service: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -580,12 +897,73 @@ pub struct LoadAverage {
     pub fifteen: f64,
 }
 
-/// Linux PSI `some avg10` values (percent).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Resource pressure as `some avg10` percent values (the stored history series on every OS),
+/// plus the full reading in `detail`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PressureStats {
     pub cpu_some_avg10: f64,
     pub memory_some_avg10: f64,
     pub io_some_avg10: f64,
+    #[serde(default)]
+    pub detail: Option<PressureDetail>,
+}
+
+/// Where a [`PressureDetail`] was measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PressureSource {
+    /// Linux system-wide PSI (`/proc/pressure/*`).
+    LinuxSystem,
+    /// Linux cgroup v2 PSI of the agent's own cgroup, where system-wide PSI is not exposed.
+    LinuxCgroup,
+    /// Windows counters combined into a PSI-like estimate.
+    WindowsEstimate,
+}
+
+/// Full pressure reading for CPU, memory and I/O.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PressureDetail {
+    pub source: PressureSource,
+    pub cpu: PressureResource,
+    pub memory: PressureResource,
+    pub io: PressureResource,
+    /// The raw Windows counters behind the estimate; `None` elsewhere.
+    #[serde(default)]
+    pub windows: Option<WindowsPressureFacts>,
+}
+
+/// Pressure of one resource: share of time tasks were stalled (`some`: at least one task,
+/// `full`: all non-idle tasks) as percent averages, and the stall time in microseconds.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PressureResource {
+    pub some: Option<PressureWindows>,
+    /// `None` where the kernel does not define it (system-wide CPU) or the source has none.
+    pub full: Option<PressureWindows>,
+    pub some_total_us: Option<u64>,
+    pub full_total_us: Option<u64>,
+}
+
+/// Percent of time stalled, averaged over the last 10, 60 and 300 seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PressureWindows {
+    pub avg10: f64,
+    pub avg60: f64,
+    pub avg300: f64,
+}
+
+/// Counters a Windows pressure estimate is built from.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowsPressureFacts {
+    pub processor_queue_length: Option<f64>,
+    pub logical_cpus: u32,
+    pub page_reads_per_sec: Option<f64>,
+    pub disk_read_latency_ms: Option<f64>,
+    pub commit_used_bytes: Option<u64>,
+    pub commit_limit_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
+    pub busiest_disk: Option<String>,
+    pub busiest_disk_busy_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -627,6 +1005,9 @@ pub struct ResourceSettings {
     /// Appended; the struct-level `#[serde(default)]` decodes settings saved
     /// before it existed as "no overrides".
     pub link_speed_overrides: BTreeMap<String, u64>,
+    /// Records which apps use CPU, memory and disk every 10 s for the History
+    /// charts. Appended; settings saved before it existed decode as on.
+    pub process_history_enabled: bool,
 }
 
 impl Default for ResourceSettings {
@@ -638,6 +1019,7 @@ impl Default for ResourceSettings {
             gpu_enabled: true,
             smart_enabled: false,
             link_speed_overrides: BTreeMap::new(),
+            process_history_enabled: true,
         }
     }
 }
@@ -750,6 +1132,8 @@ mod tests {
                 disk_write_bps: None,
                 gpu_pct: None,
                 ppid: Some(1),
+                cpu_total_pct: None,
+                service: None,
             }],
             system: SystemStats {
                 uptime_secs: 60,
@@ -838,6 +1222,7 @@ mod tests {
                 limit: 25,
             }),
             Command::Read(ReadCommand::Settings),
+            Command::Read(ReadCommand::ProbeCpuSensor),
             Command::Configure(ConfigureCommand::SetSettings(ResourceSettings::default())),
             Command::Configure(ConfigureCommand::SetSettings(settings_with_overrides())),
         ] {
@@ -859,6 +1244,7 @@ mod tests {
             Response::Processes(snapshot().top_processes),
             Response::Settings(ResourceSettings::default()),
             Response::Ack,
+            Response::CpuSensor(sensor_status()),
         ] {
             assert_round_trip(&response);
         }
@@ -1167,6 +1553,20 @@ mod tests {
             },
             CpuTempCause::DeviceError {
                 step: "module load".into(),
+                code: None,
+            },
+            CpuTempCause::DeviceError {
+                step: "open".into(),
+                code: Some(2),
+            },
+            CpuTempCause::DeviceMissing,
+            CpuTempCause::DeviceDisabled,
+            CpuTempCause::DeviceProblem { code: 22 },
+            CpuTempCause::DriverBlocked { code: 52 },
+            CpuTempCause::RestartPending,
+            CpuTempCause::AccessDenied,
+            CpuTempCause::DriverOutdated {
+                version: "2.0.1".into(),
             },
         ];
         for cause in causes {
@@ -1199,5 +1599,327 @@ mod tests {
             exit_code: Some(1066),
         };
         assert!(other.describe().contains("1066"));
+    }
+
+    #[test]
+    fn device_error_tags_keep_the_legacy_shape_and_carry_a_code() {
+        let legacy = CpuTempCause::parse("[device_error=open] text").expect("legacy tag");
+        assert_eq!(
+            legacy.0,
+            CpuTempCause::DeviceError {
+                step: "open".into(),
+                code: None
+            }
+        );
+        let coded = CpuTempCause::parse("[device_error=open:2] text").expect("coded tag");
+        assert_eq!(
+            coded.0,
+            CpuTempCause::DeviceError {
+                step: "open".into(),
+                code: Some(2)
+            }
+        );
+        let spaced = CpuTempCause::parse("[device_error=module load:5] text").expect("tag");
+        assert_eq!(
+            spaced.0,
+            CpuTempCause::DeviceError {
+                step: "module load".into(),
+                code: Some(5)
+            }
+        );
+        assert_eq!(CpuTempCause::parse("[device_problem=x] text"), None);
+    }
+
+    #[test]
+    fn only_a_pending_restart_tells_the_user_to_restart_windows() {
+        let causes = [
+            CpuTempCause::PawnioMissing,
+            CpuTempCause::AgentNotPrivileged,
+            CpuTempCause::ModuleMissing,
+            CpuTempCause::ModuleMismatch,
+            CpuTempCause::UnsupportedCpu,
+            CpuTempCause::DriverNotRunning { exit_code: None },
+            CpuTempCause::DeviceError {
+                step: "open".into(),
+                code: Some(5),
+            },
+            CpuTempCause::DeviceMissing,
+            CpuTempCause::DeviceDisabled,
+            CpuTempCause::DeviceProblem { code: 22 },
+            CpuTempCause::DriverBlocked { code: 52 },
+            CpuTempCause::AccessDenied,
+            CpuTempCause::DriverOutdated {
+                version: "1.0.0".into(),
+            },
+        ];
+        for cause in causes {
+            assert!(!cause.describe().contains("Restart Windows"), "{cause:?}");
+        }
+        assert!(CpuTempCause::RestartPending
+            .describe()
+            .contains("Restart Windows"));
+        assert!(CpuTempCause::DeviceError {
+            step: "open".into(),
+            code: Some(5)
+        }
+        .describe()
+        .contains("open"));
+    }
+
+    #[test]
+    fn sensor_remedy_tags_round_trip_including_instance_ids() {
+        let remedies = [
+            CpuSensorRemedy::InstallPawnIo,
+            CpuSensorRemedy::RepairPawnIo,
+            CpuSensorRemedy::EnableDevice {
+                instance_id: r"ROOT\SYSTEM\0002".into(),
+            },
+            CpuSensorRemedy::RestartDevice {
+                instance_id: r"ROOT\SYSTEM\0002".into(),
+            },
+            CpuSensorRemedy::StartDriver,
+            CpuSensorRemedy::RestartWindows,
+            CpuSensorRemedy::ReinstallArcaneUplink,
+        ];
+        for remedy in remedies {
+            assert_eq!(CpuSensorRemedy::parse(&remedy.tag()), Some(remedy));
+        }
+        assert_eq!(CpuSensorRemedy::parse("future_remedy"), None);
+        assert_eq!(CpuSensorRemedy::parse("enable_device="), None);
+    }
+
+    fn sensor_status() -> CpuSensorStatus {
+        CpuSensorStatus {
+            state: CpuSensorState::Waiting,
+            cause: Some(CpuTempCause::DeviceMissing.tag()),
+            remedy: Some(
+                CpuSensorRemedy::RestartDevice {
+                    instance_id: r"ROOT\SYSTEM\0002".into(),
+                }
+                .tag(),
+            ),
+            detail: CpuTempCause::DeviceMissing.describe(),
+            facts: CpuSensorFacts {
+                driver_version: Some("2.0.1".into()),
+                service_exit_code: Some(1077),
+                device_present: Some(false),
+                memory_integrity: Some(true),
+                ..CpuSensorFacts::default()
+            },
+            checked_unix_ms: 1_700_000_000_000,
+            next_check_unix_ms: Some(1_700_000_030_000),
+        }
+    }
+
+    #[test]
+    fn sensor_status_round_trips_and_exposes_typed_accessors() {
+        let status = sensor_status();
+        assert_round_trip(&status);
+        assert_eq!(status.cause(), Some(CpuTempCause::DeviceMissing));
+        assert_eq!(
+            status.remedy(),
+            Some(CpuSensorRemedy::RestartDevice {
+                instance_id: r"ROOT\SYSTEM\0002".into()
+            })
+        );
+        let unknown = CpuSensorStatus {
+            cause: Some("future_cause".into()),
+            remedy: Some("future_remedy".into()),
+            ..status
+        };
+        assert_eq!(unknown.cause(), None);
+        assert_eq!(unknown.remedy(), None);
+        assert!(!unknown.detail.is_empty());
+    }
+
+    #[test]
+    fn capabilities_without_newer_fields_decode_with_none() {
+        #[derive(Serialize)]
+        struct OldCapabilities {
+            disk_io_available: bool,
+            cpu_temps_requires: Option<String>,
+        }
+        let bytes = rmp_serde::to_vec_named(&OldCapabilities {
+            disk_io_available: true,
+            cpu_temps_requires: None,
+        })
+        .unwrap();
+        let caps: ResourceCapabilities = rmp_serde::from_slice(&bytes).unwrap();
+        assert!(caps.disk_io_available);
+        assert_eq!(caps.cpu_sensor, None);
+        assert_eq!(caps.pressure_requires, None);
+    }
+
+    #[test]
+    fn pressure_without_detail_decodes_and_full_detail_round_trips() {
+        #[derive(Serialize)]
+        struct OldPressure {
+            cpu_some_avg10: f64,
+            memory_some_avg10: f64,
+            io_some_avg10: f64,
+        }
+        let bytes = rmp_serde::to_vec_named(&OldPressure {
+            cpu_some_avg10: 1.0,
+            memory_some_avg10: 2.0,
+            io_some_avg10: 3.0,
+        })
+        .unwrap();
+        let old: PressureStats = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(old.detail, None);
+        assert_eq!(old.io_some_avg10, 3.0);
+
+        let windows = PressureWindows {
+            avg10: 1.0,
+            avg60: 2.0,
+            avg300: 3.0,
+        };
+        let resource = PressureResource {
+            some: Some(windows),
+            full: Some(windows),
+            some_total_us: Some(10),
+            full_total_us: Some(5),
+        };
+        assert_round_trip(&PressureStats {
+            cpu_some_avg10: 1.0,
+            memory_some_avg10: 2.0,
+            io_some_avg10: 3.0,
+            detail: Some(PressureDetail {
+                source: PressureSource::WindowsEstimate,
+                cpu: resource.clone(),
+                memory: resource.clone(),
+                io: PressureResource::default(),
+                windows: Some(WindowsPressureFacts {
+                    processor_queue_length: Some(1.5),
+                    logical_cpus: 8,
+                    page_reads_per_sec: Some(4.0),
+                    disk_read_latency_ms: Some(2.0),
+                    commit_used_bytes: Some(1),
+                    commit_limit_bytes: Some(2),
+                    available_bytes: Some(3),
+                    busiest_disk: Some("C:".into()),
+                    busiest_disk_busy_pct: Some(40.0),
+                }),
+            }),
+        });
+        assert_eq!(
+            ResourceMetric::PressureMemoryFullAvg10.name(),
+            "pressure.memory_full_avg10"
+        );
+        assert_eq!(ResourceMetric::PressureIoFullAvg10.unit(), "percent");
+    }
+
+    #[test]
+    fn probing_the_cpu_sensor_is_a_read_command() {
+        let request = Request::from_command(&Command::Read(ReadCommand::ProbeCpuSensor)).unwrap();
+        assert_eq!(request.tier, PermissionTier::Read);
+        assert_eq!(
+            Command::Read(ReadCommand::ProbeCpuSensor).tier(),
+            PermissionTier::Read
+        );
+    }
+
+    #[test]
+    fn process_fields_added_later_decode_from_older_payloads() {
+        let process = serde_json::json!({
+            "pid": 4,
+            "start_time_ticks": 1,
+            "name": "app",
+            "exe_path": null,
+            "app_identity_id": null,
+            "cpu_pct": 1.0,
+            "memory_bytes": 1,
+            "disk_read_bps": null,
+            "disk_write_bps": null,
+            "gpu_pct": null,
+        });
+        let stats: ProcessStats = serde_json::from_value(process).unwrap();
+        assert_eq!(stats.cpu_total_pct, None);
+        assert_eq!(stats.service, None);
+
+        let capabilities: ResourceCapabilities =
+            serde_json::from_value(serde_json::json!({ "gpu_available": true })).unwrap();
+        assert_eq!(capabilities.process_io, ProcessIoScope::Unavailable);
+    }
+
+    #[test]
+    fn settings_saved_before_process_history_decode_as_recording() {
+        let settings: ResourceSettings =
+            serde_json::from_value(serde_json::json!({ "sample_interval_ms": 2_000 })).unwrap();
+        assert!(settings.process_history_enabled);
+        assert_eq!(settings.sample_interval_ms, 2_000);
+    }
+
+    #[test]
+    fn process_history_commands_are_read_tier_and_round_trip() {
+        let query = ProcessHistoryQuery {
+            metric: UsageMetric::Io,
+            range: TimeRange::new(0, 60_000),
+            max_buckets: 100,
+            top: 10,
+        };
+        let command = Command::Read(ReadCommand::ProcessHistory(query));
+        assert_eq!(command.tier(), PermissionTier::Read);
+        let request = Request::from_command(&command).unwrap();
+        assert_eq!(request.tier, PermissionTier::Read);
+
+        let history = ProcessHistory {
+            metric: UsageMetric::Cpu,
+            bucket_ms: 10_000,
+            buckets: vec![0, 10_000],
+            apps: vec![ProcessHistoryApp {
+                key: "k".into(),
+                label: "App".into(),
+                kind: "future-kind".into(),
+                exe_path: None,
+                service: Some("svc".into()),
+                average: 1.0,
+                peak: 2.0,
+                values: vec![Some(1.0), None],
+            }],
+            other: vec![Some(0.5), None],
+            total: vec![Some(1.5), None],
+            io_scope: ProcessIoScope::AllIo,
+            recording: true,
+        };
+        let bytes = rmp_serde::to_vec_named(&Response::ProcessHistory(history.clone())).unwrap();
+        let back: Response = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(back, Response::ProcessHistory(history));
+    }
+
+    #[test]
+    fn process_history_limits_are_refused_not_clamped() {
+        let ok = ProcessHistoryQuery {
+            metric: UsageMetric::Cpu,
+            range: TimeRange::new(0, 60_000),
+            max_buckets: 1_000,
+            top: 20,
+        };
+        assert!(ok.validate().is_ok());
+        for bad in [
+            ProcessHistoryQuery {
+                max_buckets: 0,
+                ..ok
+            },
+            ProcessHistoryQuery {
+                max_buckets: 1_001,
+                ..ok
+            },
+            ProcessHistoryQuery { top: 0, ..ok },
+            ProcessHistoryQuery { top: 21, ..ok },
+            ProcessHistoryQuery {
+                range: TimeRange::new(10, 10),
+                ..ok
+            },
+            ProcessHistoryQuery {
+                range: TimeRange::new(10, 5),
+                ..ok
+            },
+            ProcessHistoryQuery {
+                range: TimeRange::new(0, MAX_PROCESS_HISTORY_RANGE_MS + 1),
+                ..ok
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
     }
 }

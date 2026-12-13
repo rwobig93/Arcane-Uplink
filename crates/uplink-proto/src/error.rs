@@ -12,9 +12,8 @@ pub enum ErrorCode {
     /// requires.
     PermissionDenied,
     /// The command is recognised but not implemented, or this build cannot
-    /// perform it (for example a notify-only update install). Every
-    /// `Act`-tier request ends here once authorised: no pillar has an `Act`
-    /// namespace.
+    /// perform it (for example a notify-only update install). An authorised
+    /// `Act`-tier request for any pillar other than `actions` ends here.
     Unimplemented,
     /// The envelope's declared tier differs from the tier the command body
     /// actually belongs to.

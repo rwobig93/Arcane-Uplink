@@ -202,6 +202,9 @@ pub enum EventKind {
     /// The Arcane Uplink service itself changed: lifecycle, a lost app
     /// connection or a degraded part. See [`field::SERVICE_STATUS`].
     AgentServiceChanged,
+    /// A privileged entity action Arcane Uplink performed for someone (end
+    /// a process, control a service, delete). See [`field::ACTION`].
+    EntityAction,
     /// A kind from a newer agent or source, carried by its raw id.
     Other(String),
 }
@@ -264,6 +267,7 @@ impl EventKind {
         kinds.extend(HardwareClass::ALL.map(EventKind::HardwareChanged));
         kinds.push(EventKind::ReachabilityIncident);
         kinds.push(EventKind::AgentServiceChanged);
+        kinds.push(EventKind::EntityAction);
         kinds
     }
 
@@ -287,6 +291,7 @@ impl EventKind {
             }
             EventKind::ReachabilityIncident => "reachability_incident",
             EventKind::AgentServiceChanged => "agent_service_changed",
+            EventKind::EntityAction => "entity_action",
             EventKind::Other(id) => return Cow::Owned(id.clone()),
         })
     }
@@ -309,6 +314,7 @@ impl EventKind {
             "device_removed" => EventKind::DeviceRemoved,
             "reachability_incident" => EventKind::ReachabilityIncident,
             "agent_service_changed" => EventKind::AgentServiceChanged,
+            "entity_action" => EventKind::EntityAction,
             other => other
                 .strip_prefix(HARDWARE_CHANGED_PREFIX)
                 .and_then(HardwareClass::from_id)
@@ -317,29 +323,146 @@ impl EventKind {
         }
     }
 
-    /// Whether [`EventSettings::exclusions`] may hold app exclusions for this
-    /// kind. Only kinds whose subject is one app opt in; System file changed
-    /// never does, since silencing it needs elevation.
-    pub fn supports_exclusions(&self) -> bool {
+    /// The kind of entity events of this kind are about and may be excluded
+    /// by, or `None` when the kind has no excludable entity. System file
+    /// changed never has one, since silencing it needs elevation.
+    pub fn exclusion_subject(&self) -> Option<ExclusionSubject> {
         match self {
-            EventKind::NetworkThroughput => true,
-            EventKind::NetworkFirstSeen
-            | EventKind::NetworkServiceFirstSeen
-            | EventKind::InstallAdded
+            EventKind::NetworkFirstSeen | EventKind::NetworkThroughput => {
+                Some(ExclusionSubject::App)
+            }
+            EventKind::NetworkServiceFirstSeen => Some(ExclusionSubject::Service),
+            EventKind::InstallAdded
             | EventKind::InstallUpdated
             | EventKind::InstallRemoved
-            | EventKind::InstallFailed
-            | EventKind::AgentUpdateAvailable
+            | EventKind::InstallFailed => Some(ExclusionSubject::Package),
+            EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_) => {
+                Some(ExclusionSubject::Device)
+            }
+            EventKind::ReachabilityIncident => Some(ExclusionSubject::Target),
+            EventKind::AgentServiceChanged => Some(ExclusionSubject::Component),
+            EventKind::AgentUpdateAvailable
             | EventKind::AgentVersionChanged
             | EventKind::SystemFileChanged
-            | EventKind::DeviceAdded
-            | EventKind::DeviceRemoved
-            | EventKind::HardwareChanged(_)
-            | EventKind::ReachabilityIncident
-            | EventKind::AgentServiceChanged
-            | EventKind::Other(_) => false,
+            | EventKind::EntityAction
+            | EventKind::Other(_) => None,
         }
     }
+
+    /// Whether [`EventSettings::exclusions`] may hold entries for this kind.
+    pub fn supports_exclusions(&self) -> bool {
+        self.exclusion_subject().is_some()
+    }
+}
+
+/// What an exclusion of an event kind names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExclusionSubject {
+    App,
+    Service,
+    Package,
+    Device,
+    Target,
+    Component,
+}
+
+impl ExclusionSubject {
+    /// Lowercase noun for user-facing text ("Exclude app Foo").
+    pub fn noun(self) -> &'static str {
+        match self {
+            ExclusionSubject::App => "app",
+            ExclusionSubject::Service => "service",
+            ExclusionSubject::Package => "package",
+            ExclusionSubject::Device => "device",
+            ExclusionSubject::Target => "target",
+            ExclusionSubject::Component => "component",
+        }
+    }
+}
+
+/// The entity an event is about, as derived by [`ExclusionKey::of`]. The
+/// agent derives it from a draft and the app from the stored record, so both
+/// sides match on the same `key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExclusionKey {
+    /// Opaque stable identifier, the match key of [`EntityExclusion`].
+    pub key: String,
+    /// Name to show; falls back to the key.
+    pub label: String,
+    /// Extra display fact such as a program path.
+    pub detail: Option<String>,
+}
+
+impl ExclusionKey {
+    /// The entity an event of `kind` is about. `None` when the kind has no
+    /// excludable entity or the event carries no entity (for example a
+    /// service lifecycle change, which is not about one component).
+    pub fn of(
+        kind: &EventKind,
+        source_ref: Option<&SourceRef>,
+        fields: &[EventField],
+    ) -> Option<Self> {
+        let value = |name: &str| {
+            fields
+                .iter()
+                .find(|entry| entry.key == name)
+                .map(|entry| entry.value.trim())
+                .filter(|value| !value.is_empty())
+        };
+        let named = |key: &str, name: Option<&str>, detail: Option<&str>| Self {
+            key: key.to_owned(),
+            label: name.unwrap_or(key).to_owned(),
+            detail: detail.map(str::to_owned),
+        };
+        match kind.exclusion_subject()? {
+            ExclusionSubject::App | ExclusionSubject::Service => {
+                let id = match source_ref {
+                    Some(SourceRef::NetworkApp { app_identity_id }) => app_identity_id.as_str(),
+                    _ => value(field::APP_ID)?,
+                };
+                let exe_path = value(field::EXE_PATH);
+                let name = value(field::APP_NAME).or_else(|| exe_path.and_then(file_name));
+                Some(named(id, name, exe_path))
+            }
+            ExclusionSubject::Package => {
+                let key = match source_ref {
+                    Some(SourceRef::InstallPackage { key }) => key.as_str(),
+                    _ => return None,
+                };
+                Some(named(key, value(field::PACKAGE_NAME), None))
+            }
+            ExclusionSubject::Device => {
+                let id = match source_ref {
+                    Some(SourceRef::Device { device_id }) => device_id.as_str(),
+                    _ => value(field::DEVICE_ID)?,
+                };
+                Some(named(id, value(field::DEVICE_NAME), None))
+            }
+            ExclusionSubject::Target => {
+                let id = match source_ref {
+                    Some(SourceRef::ReachabilityTarget { target_id }) => target_id.as_str(),
+                    _ => value(field::TARGET)?,
+                };
+                Some(named(id, value(field::TARGET), None))
+            }
+            ExclusionSubject::Component => {
+                let health = matches!(value(field::SERVICE_STATUS), Some("degraded" | "recovered"));
+                let component = value(field::COMPONENT)?;
+                health.then(|| named(component, None, None))
+            }
+        }
+        .filter(|found| !found.key.is_empty())
+    }
+
+    /// The settings entry that excludes this entity.
+    pub fn into_exclusion(self) -> EntityExclusion {
+        EntityExclusion::new(self.key, self.label, self.detail)
+    }
+}
+
+/// The last component of a Windows or Unix path.
+fn file_name(path: &str) -> Option<&str> {
+    path.rsplit(['\\', '/']).next().filter(|name| !name.is_empty())
 }
 
 impl fmt::Display for EventKind {
@@ -507,7 +630,8 @@ pub mod field {
     /// [`SERVICE_STATUSES`].
     pub const SERVICE_STATUS: &str = "service_status";
     /// Bounded reason code of a service change (for example a
-    /// `ConnectionLossReason` id), never free text.
+    /// `ConnectionLossReason` id), never free text. On an `entity_action`
+    /// event, the failure message, bounded by the field limits.
     pub const REASON: &str = "reason";
     /// Part of the service a change concerns (for example a queue name).
     pub const COMPONENT: &str = "component";
@@ -529,8 +653,46 @@ pub mod field {
     ];
     /// Display name of the app a network event is about.
     pub const APP_NAME: &str = "app_name";
+    /// Display name of the package an install event is about.
+    pub const PACKAGE_NAME: &str = "package_name";
+    /// Display name of the device a device or hardware event is about.
+    pub const DEVICE_NAME: &str = "device_name";
     /// Prefix of alert context entries (`detail.<key>`).
     pub const DETAIL_PREFIX: &str = "detail.";
+    /// What an `entity_action` event did; one of [`ACTIONS`].
+    pub const ACTION: &str = "action";
+    /// The bounded values of [`ACTION`].
+    pub const ACTIONS: [&str; 9] = [
+        "end_process",
+        "stop_service",
+        "start_service",
+        "restart_service",
+        "delete",
+        "force_delete",
+        "find_lock_holders",
+        "measure",
+        "deleted_open_files",
+    ];
+    /// How an `entity_action` ended; one of [`OUTCOMES`].
+    pub const OUTCOME: &str = "outcome";
+    /// The bounded values of [`OUTCOME`].
+    pub const OUTCOMES: [&str; 3] = ["succeeded", "failed", "cancelled"];
+    /// The account an entity action ran for, resolved by the agent (the raw
+    /// SID or uid when the lookup fails).
+    pub const ACCOUNT: &str = "account";
+    /// Items an entity action handled.
+    pub const ITEMS: &str = "items";
+    /// Bytes an entity action handled.
+    pub const BYTES: &str = "bytes";
+    /// How an entity action was approved; one of [`APPROVALS`].
+    pub const APPROVAL: &str = "approval";
+    /// The bounded values of [`APPROVAL`]: a UAC prompt answered for the
+    /// installed helper, an app that was already elevated, polkit, or a
+    /// LocalSystem or root caller.
+    pub const APPROVALS: [&str; 4] = ["uac_prompt", "elevated_app", "polkit", "system"];
+    /// The account the app declared it acted for, when it differs from
+    /// [`ACCOUNT`]. Stated by the app and not verified.
+    pub const REQUESTED_BY: &str = "requested_by";
 }
 
 /// The feature entity an event points at, so the UI can open it.
@@ -579,6 +741,7 @@ impl KindSetting {
             | EventKind::DeviceRemoved
             | EventKind::HardwareChanged(_)
             | EventKind::AgentServiceChanged => Criticality::Log,
+            EventKind::EntityAction => Criticality::Event,
             EventKind::NetworkFirstSeen
             | EventKind::NetworkServiceFirstSeen
             | EventKind::NetworkThroughput
@@ -647,7 +810,7 @@ pub struct EventSettings {
     pub system_files: SystemFileWatch,
     pub network_throughput: ThroughputWatch,
     pub network_first_seen: NetworkFirstSeenOptions,
-    /// Apps whose events of a kind are dropped instead of recorded, only for
+    /// Entities whose events of a kind are dropped instead of recorded, only for
     /// kinds where [`EventKind::supports_exclusions`] holds. Kinds without
     /// exclusions have no entry; edit through [`Self::with_exclusion`] and
     /// [`Self::without_exclusion`], which keep it that way.
@@ -746,22 +909,22 @@ impl EventSettings {
             .unwrap_or_else(|| KindSetting::default_for(kind))
     }
 
-    /// The apps excluded from `kind`; empty when it has none.
+    /// The entities excluded from `kind`; empty when it has none.
     pub fn exclusions_for(&self, kind: &EventKind) -> &ExclusionList {
         static EMPTY: ExclusionList = ExclusionList(Vec::new());
         self.exclusions.get(kind).unwrap_or(&EMPTY)
     }
 
-    /// Whether events of `kind` about the app `app_identity_id` are dropped.
-    pub fn is_excluded(&self, kind: &EventKind, app_identity_id: &str) -> bool {
+    /// Whether events of `kind` about the entity `key` are dropped.
+    pub fn is_excluded(&self, kind: &EventKind, key: &str) -> bool {
         self.exclusions
             .get(kind)
-            .is_some_and(|list| list.contains(app_identity_id))
+            .is_some_and(|list| list.contains(key))
     }
 
     /// These settings with `entry` excluded from `kind`. Unchanged when the
-    /// app is already excluded or `kind` does not support exclusions.
-    pub fn with_exclusion(&self, kind: &EventKind, entry: AppExclusion) -> EventSettings {
+    /// entity is already excluded or `kind` does not support exclusions.
+    pub fn with_exclusion(&self, kind: &EventKind, entry: EntityExclusion) -> EventSettings {
         let mut settings = self.clone();
         if kind.supports_exclusions() {
             settings
@@ -773,12 +936,12 @@ impl EventSettings {
         settings
     }
 
-    /// These settings without the exclusion of `app_identity_id` from
-    /// `kind`; a list left empty is removed.
-    pub fn without_exclusion(&self, kind: &EventKind, app_identity_id: &str) -> EventSettings {
+    /// These settings without the exclusion of `key` from `kind`; a list left
+    /// empty is removed.
+    pub fn without_exclusion(&self, kind: &EventKind, key: &str) -> EventSettings {
         let mut settings = self.clone();
         if let Some(list) = settings.exclusions.get_mut(kind) {
-            list.remove(app_identity_id);
+            list.remove(key);
             if list.is_empty() {
                 settings.exclusions.remove(kind);
             }
@@ -836,7 +999,7 @@ impl EventSettings {
             for (index, entry) in list.iter().enumerate() {
                 let duplicate = list.0[..index]
                     .iter()
-                    .any(|earlier| earlier.app_identity_id == entry.app_identity_id);
+                    .any(|earlier| earlier.key == entry.key);
                 let problem = if duplicate {
                     Some(ExclusionProblem::Duplicate)
                 } else {
@@ -855,44 +1018,51 @@ impl EventSettings {
     }
 }
 
-/// Upper bound on apps in one kind's [`ExclusionList`].
+/// Upper bound on entities in one kind's [`ExclusionList`].
 pub const MAX_EXCLUSIONS: usize = 256;
 
-/// Longest [`AppExclusion::app_identity_id`] in bytes.
-pub const MAX_EXCLUSION_ID_BYTES: usize = 64;
+/// Longest [`EntityExclusion::key`] in bytes.
+pub const MAX_EXCLUSION_ID_BYTES: usize = 512;
 
-/// Longest [`AppExclusion::label`] in bytes.
+/// Longest [`EntityExclusion::label`] in bytes.
 pub const MAX_EXCLUSION_LABEL_BYTES: usize = 256;
 
-/// One excluded app. Matching is by `app_identity_id` alone; `label` and
-/// `exe_path` are what the user saw when adding it, kept for display.
+/// One excluded entity. Matching is by `key` alone; `label` and `detail` are
+/// what the user saw when adding it, kept for display. The serialized names
+/// are those of the app-only exclusion this generalises.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppExclusion {
-    /// [`crate::network::AppRef::app_identity_id`] of the app. The shared
+pub struct EntityExclusion {
+    /// The [`ExclusionKey::key`] of the entity (for an app, its
+    /// [`crate::network::AppRef::app_identity_id`]). The shared
     /// unknown-process identity cannot be excluded.
-    pub app_identity_id: String,
+    #[serde(rename = "app_identity_id")]
+    pub key: String,
     pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exe_path: Option<String>,
+    #[serde(
+        default,
+        rename = "exe_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub detail: Option<String>,
 }
 
-impl AppExclusion {
+impl EntityExclusion {
     pub fn new(
-        app_identity_id: impl Into<String>,
+        key: impl Into<String>,
         label: impl Into<String>,
-        exe_path: Option<String>,
+        detail: Option<String>,
     ) -> Self {
         Self {
-            app_identity_id: app_identity_id.into(),
+            key: key.into(),
             label: label.into(),
-            exe_path,
+            detail,
         }
     }
 
     /// Why this entry may not be stored, if it may not. Duplicates are
     /// checked by the list.
     pub fn problem(&self) -> Option<ExclusionProblem> {
-        let id = self.app_identity_id.as_str();
+        let id = self.key.as_str();
         if id.is_empty() {
             Some(ExclusionProblem::EmptyId)
         } else if id.len() > MAX_EXCLUSION_ID_BYTES {
@@ -904,7 +1074,7 @@ impl AppExclusion {
         } else if self.label.len() > MAX_EXCLUSION_LABEL_BYTES {
             Some(ExclusionProblem::LabelTooLong)
         } else if self
-            .exe_path
+            .detail
             .as_ref()
             .is_some_and(|path| path.len() > limits::MAX_PATH_BYTES)
         {
@@ -915,39 +1085,35 @@ impl AppExclusion {
     }
 }
 
-/// The apps excluded from one event kind, in the order they were added, at
-/// most one entry per app identity.
+/// The entities excluded from one event kind, in the order they were added,
+/// at most one entry per key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ExclusionList(Vec<AppExclusion>);
+pub struct ExclusionList(Vec<EntityExclusion>);
 
 impl ExclusionList {
-    pub fn contains(&self, app_identity_id: &str) -> bool {
-        self.0
-            .iter()
-            .any(|entry| entry.app_identity_id == app_identity_id)
+    pub fn contains(&self, key: &str) -> bool {
+        self.0.iter().any(|entry| entry.key == key)
     }
 
-    /// Appends `entry` unless its app is already listed; returns whether the
-    /// list changed.
-    pub fn add(&mut self, entry: AppExclusion) -> bool {
-        if self.contains(&entry.app_identity_id) {
+    /// Appends `entry` unless its entity is already listed; returns whether
+    /// the list changed.
+    pub fn add(&mut self, entry: EntityExclusion) -> bool {
+        if self.contains(&entry.key) {
             return false;
         }
         self.0.push(entry);
         true
     }
 
-    /// Removes the entry of `app_identity_id`; returns whether the list
-    /// changed.
-    pub fn remove(&mut self, app_identity_id: &str) -> bool {
+    /// Removes the entry of `key`; returns whether the list changed.
+    pub fn remove(&mut self, key: &str) -> bool {
         let before = self.0.len();
-        self.0
-            .retain(|entry| entry.app_identity_id != app_identity_id);
+        self.0.retain(|entry| entry.key != key);
         self.0.len() != before
     }
 
-    pub fn get(&self, index: usize) -> Option<&AppExclusion> {
+    pub fn get(&self, index: usize) -> Option<&EntityExclusion> {
         self.0.get(index)
     }
 
@@ -959,29 +1125,29 @@ impl ExclusionList {
         self.0.is_empty()
     }
 
-    pub fn iter(&self) -> std::slice::Iter<'_, AppExclusion> {
+    pub fn iter(&self) -> std::slice::Iter<'_, EntityExclusion> {
         self.0.iter()
     }
 }
 
-impl FromIterator<AppExclusion> for ExclusionList {
+impl FromIterator<EntityExclusion> for ExclusionList {
     /// Keeps every entry, duplicates included, so validation sees exactly
     /// what was sent.
-    fn from_iter<I: IntoIterator<Item = AppExclusion>>(entries: I) -> Self {
+    fn from_iter<I: IntoIterator<Item = EntityExclusion>>(entries: I) -> Self {
         Self(entries.into_iter().collect())
     }
 }
 
 impl<'a> IntoIterator for &'a ExclusionList {
-    type Item = &'a AppExclusion;
-    type IntoIter = std::slice::Iter<'a, AppExclusion>;
+    type Item = &'a EntityExclusion;
+    type IntoIter = std::slice::Iter<'a, EntityExclusion>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter()
     }
 }
 
-/// Why an [`AppExclusion`] was refused.
+/// Why an [`EntityExclusion`] was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExclusionProblem {
     EmptyId,
@@ -997,20 +1163,17 @@ pub enum ExclusionProblem {
 impl fmt::Display for ExclusionProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ExclusionProblem::EmptyId => f.write_str("has no app id"),
+            ExclusionProblem::EmptyId => f.write_str("has no key"),
             ExclusionProblem::IdTooLong => {
-                write!(
-                    f,
-                    "has an app id longer than {MAX_EXCLUSION_ID_BYTES} bytes"
-                )
+                write!(f, "has a key longer than {MAX_EXCLUSION_ID_BYTES} bytes")
             }
             ExclusionProblem::IdContainsControl => {
-                f.write_str("has an app id with an invalid character")
+                f.write_str("has a key with an invalid character")
             }
             ExclusionProblem::UnknownProcess => {
                 f.write_str("is the shared unknown process, which cannot be excluded")
             }
-            ExclusionProblem::Duplicate => f.write_str("lists an app that is already excluded"),
+            ExclusionProblem::Duplicate => f.write_str("lists an entity that is already excluded"),
             ExclusionProblem::LabelTooLong => {
                 write!(
                     f,
@@ -1535,6 +1698,7 @@ mod tests {
             ),
             (EventKind::ReachabilityIncident, "reachability_incident"),
             (EventKind::AgentServiceChanged, "agent_service_changed"),
+            (EventKind::EntityAction, "entity_action"),
             (EventKind::Other("custom".into()), "custom"),
         ];
         assert_eq!(expected.len(), every_kind().len());
@@ -1561,6 +1725,24 @@ mod tests {
         );
     }
 
+    /// Settings saved before the kind existed carry no entry for it; the
+    /// kind then follows its default, unread but without a notification.
+    #[test]
+    fn settings_without_the_entity_action_kind_default_to_event() {
+        let mut older = EventSettings::default();
+        older.kinds.remove(&EventKind::EntityAction);
+        let bytes = rmp_serde::to_vec_named(&older).unwrap();
+        let decoded: EventSettings = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(
+            decoded.effective(&EventKind::EntityAction),
+            KindSetting::new(true, Criticality::Event)
+        );
+        assert_eq!(
+            EventKind::from_id("entity_action"),
+            EventKind::EntityAction
+        );
+    }
+
     #[test]
     fn default_table_matches_the_documented_kinds() {
         let settings = EventSettings::default();
@@ -1577,6 +1759,8 @@ mod tests {
                     | EventKind::AgentServiceChanged
             ) {
                 Criticality::Log
+            } else if kind == EventKind::EntityAction {
+                Criticality::Event
             } else {
                 Criticality::Notify
             };
@@ -2196,16 +2380,16 @@ mod tests {
         ));
     }
 
-    fn excluded(id: &str) -> AppExclusion {
-        AppExclusion::new(id, format!("{id}.exe"), Some(format!(r"C:\Apps\{id}.exe")))
+    fn excluded(id: &str) -> EntityExclusion {
+        EntityExclusion::new(id, format!("{id}.exe"), Some(format!(r"C:\Apps\{id}.exe")))
     }
 
     #[test]
     fn an_exclusion_list_dedupes_by_app_and_removes_by_app() {
         let mut list = ExclusionList::default();
         assert!(list.add(excluded("app-1")));
-        assert!(list.add(AppExclusion::new("app-2", "Two", None)));
-        assert!(!list.add(AppExclusion::new("app-1", "Renamed", None)));
+        assert!(list.add(EntityExclusion::new("app-2", "Two", None)));
+        assert!(!list.add(EntityExclusion::new("app-1", "Renamed", None)));
         assert_eq!(list.len(), 2);
         assert_eq!(list.get(0).map(|e| e.label.as_str()), Some("app-1.exe"));
         assert!(list.contains("app-2") && !list.contains("app-3"));
@@ -2213,7 +2397,7 @@ mod tests {
         assert!(!list.remove("app-1"));
         assert_eq!(
             list.iter()
-                .map(|e| e.app_identity_id.as_str())
+                .map(|e| e.key.as_str())
                 .collect::<Vec<_>>(),
             ["app-2"]
         );
@@ -2244,12 +2428,146 @@ mod tests {
     }
 
     #[test]
-    fn only_the_throughput_kind_supports_exclusions() {
-        let supported: Vec<_> = every_kind()
-            .into_iter()
-            .filter(EventKind::supports_exclusions)
-            .collect();
-        assert_eq!(supported, [EventKind::NetworkThroughput]);
+    fn every_kind_maps_to_its_exclusion_subject() {
+        use ExclusionSubject::*;
+        for kind in every_kind() {
+            let expected = match &kind {
+                EventKind::NetworkFirstSeen | EventKind::NetworkThroughput => Some(App),
+                EventKind::NetworkServiceFirstSeen => Some(Service),
+                EventKind::InstallAdded
+                | EventKind::InstallUpdated
+                | EventKind::InstallRemoved
+                | EventKind::InstallFailed => Some(Package),
+                EventKind::DeviceAdded
+                | EventKind::DeviceRemoved
+                | EventKind::HardwareChanged(_) => Some(Device),
+                EventKind::ReachabilityIncident => Some(Target),
+                EventKind::AgentServiceChanged => Some(Component),
+                _ => None,
+            };
+            assert_eq!(kind.exclusion_subject(), expected, "{kind}");
+            assert_eq!(kind.supports_exclusions(), expected.is_some(), "{kind}");
+        }
+        assert_eq!(EventKind::SystemFileChanged.exclusion_subject(), None);
+        assert_eq!(ExclusionSubject::Package.noun(), "package");
+    }
+
+    fn keyed(
+        kind: EventKind,
+        source_ref: Option<SourceRef>,
+        fields: &[(&str, &str)],
+    ) -> Option<ExclusionKey> {
+        let fields: Vec<_> = fields.iter().map(|(k, v)| EventField::new(*k, *v)).collect();
+        let from_draft = ExclusionKey::of(&kind, source_ref.as_ref(), &fields);
+        let mut stored = record(1, kind);
+        stored.source_ref = source_ref;
+        stored.fields = fields;
+        assert_eq!(
+            ExclusionKey::of(&stored.kind, stored.source_ref.as_ref(), &stored.fields),
+            from_draft
+        );
+        from_draft
+    }
+
+    #[test]
+    fn exclusion_keys_come_from_each_kinds_entity() {
+        let app = SourceRef::NetworkApp {
+            app_identity_id: "app-1".into(),
+        };
+        let key = keyed(
+            EventKind::NetworkThroughput,
+            Some(app.clone()),
+            &[(field::EXE_PATH, "/usr/bin/curl")],
+        )
+        .unwrap();
+        assert_eq!(
+            (key.key.as_str(), key.label.as_str(), key.detail.as_deref()),
+            ("app-1", "curl", Some("/usr/bin/curl"))
+        );
+        let key = keyed(
+            EventKind::NetworkFirstSeen,
+            Some(app.clone()),
+            &[(field::APP_NAME, "Curl")],
+        )
+        .unwrap();
+        assert_eq!((key.key.as_str(), key.label.as_str()), ("app-1", "Curl"));
+        assert!(keyed(EventKind::NetworkServiceFirstSeen, Some(app), &[]).is_some());
+
+        let package = SourceRef::InstallPackage { key: "pkg".into() };
+        let key = keyed(
+            EventKind::InstallAdded,
+            Some(package),
+            &[(field::PACKAGE_NAME, "Pkg")],
+        )
+        .unwrap();
+        assert_eq!((key.key.as_str(), key.label.as_str()), ("pkg", "Pkg"));
+
+        let device = SourceRef::Device {
+            device_id: "dev".into(),
+        };
+        let key = keyed(
+            EventKind::HardwareChanged(HardwareClass::Gpu),
+            Some(device),
+            &[(field::DEVICE_NAME, "Card")],
+        )
+        .unwrap();
+        assert_eq!((key.key.as_str(), key.label.as_str()), ("dev", "Card"));
+
+        let target = SourceRef::ReachabilityTarget {
+            target_id: "t1".into(),
+        };
+        let key = keyed(
+            EventKind::ReachabilityIncident,
+            Some(target),
+            &[(field::TARGET, "example.com")],
+        )
+        .unwrap();
+        assert_eq!((key.key.as_str(), key.label.as_str()), ("t1", "example.com"));
+    }
+
+    #[test]
+    fn service_changes_key_only_on_health_events_with_a_component() {
+        let health = [(field::SERVICE_STATUS, "degraded"), (field::COMPONENT, "queue")];
+        let key = keyed(EventKind::AgentServiceChanged, None, &health).unwrap();
+        assert_eq!(key.key, "queue");
+        let recovered = [(field::SERVICE_STATUS, "recovered"), (field::COMPONENT, "queue")];
+        assert!(keyed(EventKind::AgentServiceChanged, None, &recovered).is_some());
+        let lifecycle = [(field::SERVICE_STATUS, "started")];
+        assert_eq!(keyed(EventKind::AgentServiceChanged, None, &lifecycle), None);
+        let wrong = [(field::SERVICE_STATUS, "started"), (field::COMPONENT, "queue")];
+        assert_eq!(keyed(EventKind::AgentServiceChanged, None, &wrong), None);
+    }
+
+    #[test]
+    fn kinds_without_an_entity_have_no_key() {
+        let app = SourceRef::NetworkApp {
+            app_identity_id: "app-1".into(),
+        };
+        assert_eq!(keyed(EventKind::SystemFileChanged, Some(app.clone()), &[]), None);
+        assert_eq!(keyed(EventKind::AgentVersionChanged, Some(app), &[]), None);
+        assert_eq!(keyed(EventKind::NetworkThroughput, None, &[]), None);
+    }
+
+    #[test]
+    fn old_exclusion_json_decodes_and_round_trips_with_the_same_names() {
+        let old = r#"{"app_identity_id":"x","label":"y","exe_path":"p"}"#;
+        let entry: EntityExclusion = serde_json::from_str(old).unwrap();
+        assert_eq!(entry, EntityExclusion::new("x", "y", Some("p".into())));
+        assert_eq!(serde_json::to_string(&entry).unwrap(), old);
+    }
+
+    #[test]
+    fn long_package_keys_validate_and_control_characters_do_not() {
+        let kind = EventKind::InstallAdded;
+        let with = |key: String| {
+            let mut settings = EventSettings::default();
+            settings
+                .exclusions
+                .insert(kind.clone(), [EntityExclusion::new(key, "p", None)].into_iter().collect());
+            settings.validate_for(PathStyle::Unix)
+        };
+        assert_eq!(with("k".repeat(300)), Ok(()));
+        assert!(with("k\u{7}".into()).is_err());
     }
 
     #[test]
@@ -2258,7 +2576,7 @@ mod tests {
             .with_exclusion(&EventKind::NetworkThroughput, excluded("app-1"))
             .with_exclusion(
                 &EventKind::NetworkThroughput,
-                AppExclusion::new("app-2", "Two", None),
+                EntityExclusion::new("app-2", "Two", None),
             );
         assert_round_trip(&settings);
         let json = serde_json::to_string(&settings).expect("json encode");
@@ -2289,7 +2607,7 @@ mod tests {
     #[test]
     fn validate_refuses_bad_exclusions() {
         let kind = EventKind::NetworkThroughput;
-        let with = |kind: EventKind, entries: Vec<AppExclusion>| {
+        let with = |kind: EventKind, entries: Vec<EntityExclusion>| {
             let mut settings = EventSettings::default();
             settings
                 .exclusions
@@ -2301,7 +2619,7 @@ mod tests {
 
         for unsupported in [
             EventKind::SystemFileChanged,
-            EventKind::NetworkFirstSeen,
+            EventKind::AgentVersionChanged,
             EventKind::Other("future".into()),
         ] {
             assert_eq!(
@@ -2323,25 +2641,25 @@ mod tests {
         );
 
         let cases = [
-            (AppExclusion::new("", "x", None), ExclusionProblem::EmptyId),
+            (EntityExclusion::new("", "x", None), ExclusionProblem::EmptyId),
             (
-                AppExclusion::new("a".repeat(MAX_EXCLUSION_ID_BYTES + 1), "x", None),
+                EntityExclusion::new("a".repeat(MAX_EXCLUSION_ID_BYTES + 1), "x", None),
                 ExclusionProblem::IdTooLong,
             ),
             (
-                AppExclusion::new("app-\n1", "x", None),
+                EntityExclusion::new("app-\n1", "x", None),
                 ExclusionProblem::IdContainsControl,
             ),
             (
-                AppExclusion::new(uplink_core::identity::UNKNOWN_PROCESS_ID, "Unknown", None),
+                EntityExclusion::new(uplink_core::identity::UNKNOWN_PROCESS_ID, "Unknown", None),
                 ExclusionProblem::UnknownProcess,
             ),
             (
-                AppExclusion::new("app-9", "n".repeat(MAX_EXCLUSION_LABEL_BYTES + 1), None),
+                EntityExclusion::new("app-9", "n".repeat(MAX_EXCLUSION_LABEL_BYTES + 1), None),
                 ExclusionProblem::LabelTooLong,
             ),
             (
-                AppExclusion::new("app-9", "x", Some("p".repeat(limits::MAX_PATH_BYTES + 1))),
+                EntityExclusion::new("app-9", "x", Some("p".repeat(limits::MAX_PATH_BYTES + 1))),
                 ExclusionProblem::PathTooLong,
             ),
             (excluded("app-0"), ExclusionProblem::Duplicate),
@@ -2357,7 +2675,7 @@ mod tests {
                 "{entry:?}"
             );
         }
-        let at_limits = AppExclusion::new(
+        let at_limits = EntityExclusion::new(
             "a".repeat(MAX_EXCLUSION_ID_BYTES),
             "n".repeat(MAX_EXCLUSION_LABEL_BYTES),
             Some("p".repeat(limits::MAX_PATH_BYTES)),
