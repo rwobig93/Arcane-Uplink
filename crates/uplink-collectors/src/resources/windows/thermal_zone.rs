@@ -9,9 +9,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 
 use uplink_proto::resources::{TemperatureKind, TemperatureReading};
-use windows::Win32::System::Performance::PDH_HCOUNTER;
 
-use super::pdh::{sync_wildcard_counters, PdhQuery};
+use super::pdh::{read_wildcard, PdhQuery, WildcardCounter};
 use super::smbios::SmbiosTable;
 use crate::error::SourceError;
 use crate::resources::common::virt::VirtualMachine;
@@ -171,8 +170,11 @@ pub fn unavailable_reason_on(available: bool, vm: Option<VirtualMachine>) -> Opt
 
 pub struct ThermalZoneSource {
     query: PdhQuery,
-    counters: HashMap<String, PDH_HCOUNTER>,
-    high_precision_counters: HashMap<String, PDH_HCOUNTER>,
+    /// `None` when the machine has no thermal zone counters (logged once when the source
+    /// opens); the source then reports no zones.
+    counters: Option<WildcardCounter>,
+    /// Optional finer-resolution counter; absent on some Windows builds.
+    high_precision_counters: Option<WildcardCounter>,
     zones: HashMap<String, ZoneTracker>,
     available: bool,
 }
@@ -182,10 +184,13 @@ unsafe impl Send for ThermalZoneSource {}
 
 impl ThermalZoneSource {
     pub fn open() -> Result<Self, SourceError> {
+        let mut query = PdhQuery::open()?;
+        let counters = query.add_wildcard(THERMAL_ZONE_PATH).ok();
+        let high_precision_counters = query.add_wildcard(THERMAL_ZONE_HIGH_PRECISION_PATH).ok();
         Ok(Self {
-            query: PdhQuery::open()?,
-            counters: HashMap::new(),
-            high_precision_counters: HashMap::new(),
+            query,
+            counters,
+            high_precision_counters,
             zones: HashMap::new(),
             available: false,
         })
@@ -208,37 +213,25 @@ impl ThermalZoneSource {
     }
 
     fn read(&mut self) -> Result<Vec<TemperatureReading>, SourceError> {
-        sync_wildcard_counters(&mut self.query, &mut self.counters, THERMAL_ZONE_PATH)?;
+        self.query.collect()?;
+        let kelvin: HashMap<String, f64> = read_wildcard(&mut self.counters)?.into_iter().collect();
         // The high-precision counter is optional; without it every zone falls
         // back to whole Kelvin.
-        if sync_wildcard_counters(
-            &mut self.query,
-            &mut self.high_precision_counters,
-            THERMAL_ZONE_HIGH_PRECISION_PATH,
-        )
-        .is_err()
-        {
-            self.high_precision_counters.clear();
-        }
+        let high_precision: HashMap<String, f64> = read_wildcard(&mut self.high_precision_counters)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         self.zones
-            .retain(|instance, _| self.counters.contains_key(instance));
-        self.query.collect()?;
+            .retain(|instance, _| kelvin.contains_key(instance));
 
-        let zone_count = self.counters.len();
-        let mut instances: Vec<&String> = self.counters.keys().collect();
+        let zone_count = kelvin.len();
+        let mut instances: Vec<&String> = kelvin.keys().collect();
         instances.sort();
         let mut readings = Vec::new();
         for instance in instances {
-            let high_precision = match self.high_precision_counters.get(instance) {
-                Some(&counter) => PdhQuery::formatted_value(counter)?,
-                None => None,
-            };
-            let celsius = match high_precision {
-                Some(raw) => high_precision_to_celsius(raw),
-                None => match PdhQuery::formatted_value(self.counters[instance])? {
-                    Some(kelvin) => kelvin_to_celsius(kelvin),
-                    None => continue,
-                },
+            let celsius = match high_precision.get(instance) {
+                Some(&raw) => high_precision_to_celsius(raw),
+                None => kelvin_to_celsius(kelvin[instance]),
             };
             let zone = self.zones.entry(instance.clone()).or_default();
             let reportable = zone.observe(celsius);

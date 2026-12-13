@@ -38,5 +38,6 @@ pub use uplink_proto::reachability::{
 pub mod analysis;
 pub mod scheduler;
 pub use analysis::{
-    describe_hop, incident_summary, incident_summary_named, AnalyzerConfig, HopPathAnalyzer,
+    describe_hop, incident_summary, incident_summary_named, AnalysedEvent, AnalyzerConfig,
+    HopPathAnalyzer,
 };

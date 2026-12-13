@@ -6,8 +6,12 @@
 //! current inventory, label the registry snapshot with
 //! winget/Chocolatey/Scoop attribution, diff the combined snapshot against
 //! the persisted one with `common::InventoryDiff` (single dedup/merge point,
-//! never forked), correlate MSI log events onto the result, persist, then
-//! broadcast to subscribers.
+//! never forked), correlate MSI log events onto the result, hold registry
+//! removals in `common::RemovalHold` until a reinstall claims them or the
+//! hold expires, persist, then broadcast to subscribers.
+//!
+//! Change signals are debounced with `common::Settle` so a scan never lands
+//! between an updater deleting an uninstall entry and writing the new one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -19,12 +23,17 @@ use uplink_core::time::now_unix_ms;
 use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::RemoteError;
 use uplink_proto::installs::{
-    Command, ConfigureCommand, Event, InstallsCapabilities, InstallsSettings, PackageSourceKind,
-    ReadCommand, Response, SourceAvailability, SourceStatus, TimestampPrecision, Topic, PILLAR,
+    Command, ConfigureCommand, Event, InstallEvent, InstallsCapabilities, InstallsSettings,
+    PackageRecord, PackageSourceKind, ReadCommand, Response, SourceAvailability, SourceStatus,
+    TimestampPrecision, Topic, PILLAR,
 };
+use uplink_proto::query::UnixMs;
 
 use crate::error::SourceError;
-use crate::installs::common::{InstallsPersistence, InventoryDiff, PackageSource};
+use crate::installs::common::pending::REMOVAL_HOLD;
+use crate::installs::common::{
+    InstallsPersistence, InventoryDiff, PackageSource, RemovalHold, Settle,
+};
 use crate::service::{
     settings_key, AlertSink, BackendContext, BuildError, PillarBackend, PillarBuildContext,
     PillarParts,
@@ -42,6 +51,18 @@ const MSI_CORRELATION_WINDOW_MS: i64 = 30_000;
 /// Safety-net re-scan interval on top of the registry/MSIX change watchers -
 /// also when winget/Chocolatey/Scoop attribution is refreshed.
 const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+/// Persistence cursor holding the removals that wait for a reinstall.
+const PENDING_REMOVALS_CURSOR: &str = "pending-removals";
+
+/// Held removals: visible registry entries only, since updaters delete and
+/// re-create those (MSIX keeps its key across updates).
+fn removal_hold() -> RemovalHold {
+    RemovalHold::new(
+        PackageSourceKind::Other(PENDING_REMOVALS_CURSOR.into()),
+        REMOVAL_HOLD,
+        |event| event.package.source == PackageSourceKind::WindowsRegistry && !event.package.hidden,
+    )
+}
 
 pub fn build(
     ctx: &PillarBuildContext,
@@ -73,6 +94,7 @@ pub fn build(
         task: StdMutex::new(None),
         started: AtomicBool::new(false),
         baselined: AtomicBool::new(false),
+        removals: removal_hold(),
     });
 
     let backend: Arc<dyn PillarBackend<Command = Command, Topic = Topic>> = inner.clone();
@@ -103,6 +125,7 @@ struct Inner {
     /// Set after the first cycle; that cycle diffs against an empty store and
     /// would report every installed program as new.
     baselined: AtomicBool,
+    removals: RemovalHold,
 }
 
 /// Sends changes to live subscribers and, unless they are a first-run
@@ -121,13 +144,52 @@ fn publish_events(
     }
 }
 
+/// Runs one cycle's diff events through the removal hold, records what is
+/// left and saves every source's inventory as read (an app whose removal is
+/// held is still absent from it). Returns the events to publish.
+async fn commit_cycle(
+    store: &dyn InstallsPersistence,
+    removals: &RemovalHold,
+    events: Vec<InstallEvent>,
+    inventories: Vec<(PackageSourceKind, Vec<PackageRecord>)>,
+    now_ms: UnixMs,
+) -> Vec<InstallEvent> {
+    let events = removals.apply(store, events, now_ms).await;
+    if !events.is_empty() {
+        let _ = store.record_events(events.clone()).await;
+    }
+    for (kind, records) in inventories {
+        let _ = store.save_inventory(&kind, records).await;
+    }
+    events
+}
+
 impl Inner {
     /// One diff cycle: see module doc.
     async fn run_cycle(
         &self,
         precision: TimestampPrecision,
         detected_by: PackageSourceKind,
-    ) -> Result<Vec<uplink_proto::installs::InstallEvent>, SourceError> {
+    ) -> Result<Vec<InstallEvent>, SourceError> {
+        self.run_cycle_at(precision, detected_by, now_unix_ms())
+            .await
+    }
+
+    /// Records and publishes held removals that are due at `now_ms`.
+    async fn release_held_removals(&self, now_ms: UnixMs) {
+        let events = self.removals.release_due(self.store.as_ref(), now_ms).await;
+        if !events.is_empty() {
+            let _ = self.store.record_events(events.clone()).await;
+            publish_events(&self.events_tx, &self.ctx.alerts, &events, false);
+        }
+    }
+
+    async fn run_cycle_at(
+        &self,
+        precision: TimestampPrecision,
+        detected_by: PackageSourceKind,
+        now_ms: UnixMs,
+    ) -> Result<Vec<InstallEvent>, SourceError> {
         let mut previous_all = Vec::new();
         let first_cycle = !self.baselined.swap(true, Ordering::AcqRel);
         let mut per_source_current = Vec::new();
@@ -171,7 +233,7 @@ impl Inner {
         let mut events = InventoryDiff::new().diff(
             &previous_all,
             &current_flat,
-            now_unix_ms(),
+            now_ms,
             precision,
             &detected_by,
         );
@@ -187,12 +249,14 @@ impl Inner {
             events = msix::correlate(events, &msix_events, MSI_CORRELATION_WINDOW_MS);
         }
 
-        if !events.is_empty() {
-            let _ = self.store.record_events(events.clone()).await;
-        }
-        for (kind, records) in per_source_current {
-            let _ = self.store.save_inventory(&kind, records).await;
-        }
+        let events = commit_cycle(
+            self.store.as_ref(),
+            &self.removals,
+            events,
+            per_source_current,
+            now_ms,
+        )
+        .await;
         let baseline = first_cycle && previous_all.is_empty();
         publish_events(&self.events_tx, &self.ctx.alerts, &events, baseline);
         self.sync_reliability().await;
@@ -336,32 +400,64 @@ async fn run_loop(inner: Arc<Inner>, mut stop_rx: watch::Receiver<bool>) {
             .await;
     }
 
+    // Loads removals held before a restart and releases the ones now due.
+    inner.release_held_removals(now_unix_ms()).await;
+
     let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let settle = Settle::default();
+    let (registry, msix) = (&inner.registry_signal, &inner.msix_signal);
 
     loop {
+        let release_at = inner.removals.next_due().await.map(|due_ms| {
+            let wait_ms = u64::try_from(due_ms.saturating_sub(now_unix_ms())).unwrap_or(0);
+            tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms)
+        });
         tokio::select! {
-            _ = wait_for(&inner.registry_signal) => {
-                let _ = inner
-                    .run_cycle(TimestampPrecision::Detected, PackageSourceKind::WindowsRegistry)
-                    .await;
+            detected_by = next_change(registry, msix) => {
+                tokio::select! {
+                    _ = settle.wait(move || async move { next_change(registry, msix).await; }) => {}
+                    _ = stop_requested(&mut stop_rx) => break,
+                }
+                let _ = inner.run_cycle(TimestampPrecision::Detected, detected_by).await;
             }
-            _ = wait_for(&inner.msix_signal) => {
-                let _ = inner
-                    .run_cycle(TimestampPrecision::Detected, PackageSourceKind::Msix)
-                    .await;
+            _ = sleep_until(release_at) => {
+                inner.release_held_removals(now_unix_ms()).await;
             }
             _ = ticker.tick() => {
                 let _ = inner
                     .run_cycle(TimestampPrecision::Detected, PackageSourceKind::WindowsRegistry)
                     .await;
             }
-            result = stop_rx.changed() => {
-                if result.is_err() || *stop_rx.borrow() {
-                    break;
-                }
-            }
+            _ = stop_requested(&mut stop_rx) => break,
         }
+    }
+}
+
+/// The source whose change signal fires next.
+async fn next_change(
+    registry: &Option<Arc<Notify>>,
+    msix: &Option<Arc<Notify>>,
+) -> PackageSourceKind {
+    tokio::select! {
+        _ = wait_for(registry) => PackageSourceKind::WindowsRegistry,
+        _ = wait_for(msix) => PackageSourceKind::Msix,
+    }
+}
+
+/// Completes once a stop is requested (or the stop channel closes).
+async fn stop_requested(stop_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if stop_rx.changed().await.is_err() || *stop_rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -608,6 +704,134 @@ mod tests {
     fn degraded(reason: &str) -> SourceAvailability {
         SourceAvailability::Degraded {
             reason: reason.into(),
+        }
+    }
+
+    mod held_removals {
+        use super::*;
+        use crate::installs::common::memory::MemoryPersistence;
+        use crate::installs::common::PackageIdentity;
+
+        const T0: UnixMs = 1_700_000_000_000;
+
+        /// An Inno Setup style entry: stable key name, versioned DisplayName,
+        /// so each version has its own `PackageKey`.
+        fn app(version: &str) -> PackageRecord {
+            let name = format!("Example {version}");
+            let mut record = PackageRecord::new(
+                PackageKey::name_publisher(&name, Some("Acme")),
+                name,
+                PackageSourceKind::WindowsRegistry,
+            );
+            record.version = Some(version.into());
+            record.publisher = Some("Acme".into());
+            record.extra.insert("registry_root".into(), "hklm".into());
+            record
+                .extra
+                .insert("registry_key".into(), "Example_is1".into());
+            PackageIdentity::attach(&mut record);
+            record
+        }
+
+        /// The diff and commit half of `run_cycle` against one registry
+        /// snapshot.
+        async fn cycle(
+            store: &MemoryPersistence,
+            removals: &RemovalHold,
+            current: Vec<PackageRecord>,
+            now_ms: UnixMs,
+        ) -> Vec<InstallEvent> {
+            let kind = PackageSourceKind::WindowsRegistry;
+            let previous = store.load_inventory(&kind).await.unwrap();
+            let events = InventoryDiff::new().diff(
+                &previous,
+                &current,
+                now_ms,
+                TimestampPrecision::Detected,
+                &kind,
+            );
+            commit_cycle(store, removals, events, vec![(kind, current)], now_ms).await
+        }
+
+        #[tokio::test]
+        async fn an_updater_gap_becomes_one_update() {
+            let store = MemoryPersistence::default();
+            let removals = removal_hold();
+            cycle(&store, &removals, vec![app("1.0")], T0).await;
+            store.events.lock().await.clear();
+
+            let gap = cycle(&store, &removals, Vec::new(), T0 + 5_000).await;
+            assert!(gap.is_empty());
+            assert!(store.events.lock().await.is_empty());
+            assert!(store
+                .load_inventory(&PackageSourceKind::WindowsRegistry)
+                .await
+                .unwrap()
+                .is_empty());
+
+            let back = cycle(&store, &removals, vec![app("2.0")], T0 + 40_000).await;
+            assert_eq!(back.len(), 1);
+            assert_eq!(
+                back[0].kind,
+                InstallEventKind::Updated {
+                    from_version: Some("1.0".into())
+                }
+            );
+            assert_eq!(*store.events.lock().await, back);
+            assert!(removals.next_due().await.is_none());
+        }
+
+        #[tokio::test]
+        async fn an_unclaimed_removal_is_released_with_its_first_timestamp() {
+            let store = MemoryPersistence::default();
+            let removals = removal_hold();
+            cycle(&store, &removals, vec![app("1.0")], T0).await;
+            store.events.lock().await.clear();
+
+            assert!(cycle(&store, &removals, Vec::new(), T0 + 5_000)
+                .await
+                .is_empty());
+            assert!(cycle(&store, &removals, Vec::new(), T0 + 60_000)
+                .await
+                .is_empty());
+            let released = cycle(&store, &removals, Vec::new(), T0 + 95_000).await;
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0].kind, InstallEventKind::Uninstalled);
+            assert_eq!(released[0].ts_unix_ms, T0 + 5_000);
+            assert_eq!(*store.events.lock().await, released);
+        }
+
+        #[tokio::test]
+        async fn a_restart_inside_the_hold_still_pairs() {
+            let store = MemoryPersistence::default();
+            cycle(&store, &removal_hold(), vec![app("1.0")], T0).await;
+            cycle(&store, &removal_hold(), Vec::new(), T0 + 5_000).await;
+            store.events.lock().await.clear();
+
+            let back = cycle(&store, &removal_hold(), vec![app("2.0")], T0 + 30_000).await;
+            assert_eq!(back.len(), 1);
+            assert!(matches!(back[0].kind, InstallEventKind::Updated { .. }));
+        }
+
+        #[tokio::test]
+        async fn hidden_and_msix_removals_are_not_held() {
+            let store = MemoryPersistence::default();
+            let removals = removal_hold();
+            let msix = PackageRecord::new(
+                PackageKey::source_name(&PackageSourceKind::Msix, "App_x"),
+                "App",
+                PackageSourceKind::Msix,
+            );
+            let removed = InventoryDiff::new().diff(
+                &[msix],
+                &[],
+                T0,
+                TimestampPrecision::Detected,
+                &PackageSourceKind::Msix,
+            );
+            let out = commit_cycle(&store, &removals, removed, Vec::new(), T0).await;
+            assert_eq!(out.len(), 1);
+            assert!(removals.next_due().await.is_none());
         }
     }
 

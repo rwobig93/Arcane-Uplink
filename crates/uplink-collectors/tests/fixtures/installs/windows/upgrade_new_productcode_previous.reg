@@ -1,0 +1,21 @@
+Windows Registry Editor Version 5.00
+
+; An MSI major upgrade: the product line keeps its UpgradeCode but gets a new
+; ProductCode (the key) and a new year in DisplayName. "UpgradeCode" is not
+; an Uninstall value; it stands for what MsiUpgradeIndex finds for the
+; ProductCode on a live system. "Contoso Sidecar" is a second product line
+; that is not touched.
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{11111111-AAAA-4BBB-8CCC-000000002023}]
+"DisplayName"="Contoso Agent 2023"
+"DisplayVersion"="23.4.0"
+"Publisher"="Contoso"
+"WindowsInstaller"=dword:00000001
+"UpgradeCode"="{9A8B7C6D-5E4F-4A3B-8C2D-1E0F00000001}"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{22222222-AAAA-4BBB-8CCC-000000000001}]
+"DisplayName"="Contoso Sidecar"
+"DisplayVersion"="1.0.0"
+"Publisher"="Contoso"
+"WindowsInstaller"=dword:00000001
+"UpgradeCode"="{9A8B7C6D-5E4F-4A3B-8C2D-1E0F00000002}"

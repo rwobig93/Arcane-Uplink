@@ -35,7 +35,7 @@ use uplink_proto::reachability::{
 };
 
 use super::checks::{CheckPlan, WriteOnlyUrl};
-use super::common::analysis::{destination_reached, incident_summary_named};
+use super::common::analysis::{destination_reached, incident_summary_named, AnalysedEvent};
 use super::common::limits::{self, ProbeLimits};
 use super::common::scheduler::{Jitter, ProbeScheduler, SchedulerConfig};
 use super::common::stats::{hop_stat, summarise};
@@ -519,24 +519,31 @@ impl ReachabilityEngine {
             if !state.targets.contains_key(&target.id) {
                 return Vec::new();
             }
-            let events = state.analyzer.ingest(target, &run);
+            let analysed = state.analyzer.ingest_analysed(target, &run);
             state.last_runs.insert(target.id.clone(), run.clone());
-            events
+            analysed
         };
         let _ = self.runs.send(run);
-        for event in &events {
+        let mut emitted = Vec::with_capacity(events.len());
+        for AnalysedEvent { event, analysis } in events {
             let name = if target.name.trim().is_empty() {
                 target.id.as_str()
             } else {
                 target.name.as_str()
             };
-            if self.store.record_event(event, name).await.is_err() {
+            if self.store.record_event(&event, name).await.is_err() {
                 self.persist_failures.record();
+            }
+            if let Some(analysis) = &analysis {
+                if self.store.record_analysis(&event, analysis).await.is_err() {
+                    self.persist_failures.record();
+                }
             }
             self.alerts.emit(AlertInput::Reachability(event.clone()));
             let _ = self.events.send(event.clone());
+            emitted.push(event);
         }
-        events
+        emitted
     }
 
     /// Scheduler loop; returns when `shutdown` turns `true` or its sender drops.
@@ -654,6 +661,39 @@ impl PillarBackend for ReachabilityBackend {
                     .query_events(target_id.as_deref(), query)
                     .await?,
             )),
+            Command::Read(ReadCommand::IncidentAnalysis {
+                target_id,
+                kind,
+                ts_unix_ms,
+            }) => Ok(Response::IncidentAnalysis(
+                engine
+                    .store
+                    .query_analysis(&target_id, kind, ts_unix_ms)
+                    .await?,
+            )),
+            Command::Read(ReadCommand::HopBlameHistory {
+                target_id,
+                address,
+                ttl,
+                query,
+            }) => {
+                // A hop is named by its address, or by target and TTL when it never answered;
+                // anything looser would scan every incident.
+                if address.is_none() && (target_id.is_none() || ttl.is_none()) {
+                    return Err(RemoteError::new(
+                        ErrorCode::BadRequest,
+                        "a blame history needs an address, or a target and a hop number",
+                    ));
+                }
+                let mut records = engine
+                    .store
+                    .query_blame_history(address, target_id.as_deref(), ttl, query)
+                    .await?;
+                for record in &mut records {
+                    record.target_name = engine.target_name(&record.target_id);
+                }
+                Ok(Response::HopBlameHistory(records))
+            }
             Command::Read(ReadCommand::IncidentReport { .. }) => Err(RemoteError::new(
                 ErrorCode::Unimplemented,
                 "incident reports are rendered by the agent runtime, not the engine",

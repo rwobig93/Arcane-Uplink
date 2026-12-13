@@ -1,0 +1,26 @@
+Windows Registry Editor Version 5.00
+
+; After the update round: 7-Zip 24.08 under the same key, both
+; redistributables at 14.40 under new GUID keys, "Old Tool" removed and an
+; unrelated "New Tool" installed in the same cycle.
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\7-Zip]
+"DisplayName"="7-Zip 24.08 (x64)"
+"DisplayVersion"="24.08"
+"Publisher"="Igor Pavlov"
+"InstallLocation"="C:\\Program Files\\7-Zip\\"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{0A1B2C3D-3333-4A4A-8B8B-000000000064}]
+"DisplayName"="Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.40.33810"
+"DisplayVersion"="14.40.33810.0"
+"Publisher"="Microsoft Corporation"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{0A1B2C3D-4444-4A4A-8B8B-000000000086}]
+"DisplayName"="Microsoft Visual C++ 2015-2022 Redistributable (x86) - 14.40.33810"
+"DisplayVersion"="14.40.33810.0"
+"Publisher"="Microsoft Corporation"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NewTool_is1]
+"DisplayName"="New Tool"
+"DisplayVersion"="2.0"
+"Publisher"="Contoso"

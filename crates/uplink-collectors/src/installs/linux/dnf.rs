@@ -35,6 +35,7 @@ use super::exec::{command_exists, CommandRunner, SystemCommandRunner};
 use super::watch::FileWatcher;
 use crate::error::SourceError;
 use crate::installs::common::source::{ChangeStrategy, JournalBatch, PackageSource};
+use crate::installs::common::PackageIdentity;
 
 const DNF5_DB_PATH: &str = "/usr/lib/sysimage/libdnf5/transaction_history.sqlite";
 const LEGACY_DB_PATH: &str = "/var/lib/dnf/history.sqlite";
@@ -212,8 +213,10 @@ impl PackageSource for DnfSource {
                 let conn = sqlite_backend::open_ro(&path)?;
                 let schema = sqlite_backend::detect_schema(&conn)?;
                 let (events, max_id) = sqlite_backend::read_since(&conn, schema, since)?;
+                // installonly packages (kernels) log the new version as an
+                // install and the evicted old one as a removal.
                 Ok(JournalBatch {
-                    events,
+                    events: super::pair_transactions(events),
                     cursor: Some(max_id.to_string()),
                 })
             })
@@ -249,6 +252,7 @@ fn parse_inventory(output: &str) -> Vec<PackageRecord> {
             });
             record.extra.insert("arch".into(), arch.to_string());
             record.size_bytes = cols.next().and_then(|size| size.trim().parse().ok());
+            PackageIdentity::attach(&mut record);
             Some(record)
         })
         .collect()
@@ -422,6 +426,7 @@ mod sqlite_backend {
             );
             record.version = Some(full_version);
             record.extra.insert("arch".into(), arch);
+            crate::installs::common::PackageIdentity::attach(&mut record);
             events.push(InstallEvent {
                 package: record,
                 kind,
@@ -452,6 +457,31 @@ mod tests {
         assert_eq!(records[1].version.as_deref(), Some("1:8.4.0-2.fc39"));
         assert_eq!(records[0].size_bytes, Some(4_035_617));
         assert_eq!(records[1].size_bytes, None);
+    }
+
+    #[test]
+    fn installonly_kernels_report_the_newest_and_rescans_stay_silent() {
+        use crate::installs::common::InventoryDiff;
+        use uplink_proto::installs::TimestampPrecision;
+
+        let listing =
+            std::fs::read_to_string(fixture_dir().join("rpm_qa_installonly.tsv")).unwrap();
+        let forward = parse_inventory(&listing);
+        let mut rotated = forward.clone();
+        rotated.rotate_left(2);
+        let merged = InventoryDiff::merge(forward.clone());
+        let kernel = merged.iter().find(|r| r.name == "kernel-core").unwrap();
+        assert_eq!(kernel.version.as_deref(), Some("6.11.4-301.fc41"));
+        assert_eq!(merged, InventoryDiff::merge(rotated.clone()));
+        assert!(InventoryDiff::new()
+            .diff(
+                &forward,
+                &rotated,
+                1,
+                TimestampPrecision::Detected,
+                &PackageSourceKind::Dnf,
+            )
+            .is_empty());
     }
 
     #[tokio::test]

@@ -1,0 +1,27 @@
+Windows Registry Editor Version 5.00
+
+; Before an update round: 7-Zip keeps its "7-Zip" key but embeds the version
+; in DisplayName; the Visual C++ redistributables are EXE bundles whose
+; GUID key and DisplayName both change with every version; "Old Tool" is
+; about to be uninstalled for good.
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\7-Zip]
+"DisplayName"="7-Zip 23.01 (x64)"
+"DisplayVersion"="23.01"
+"Publisher"="Igor Pavlov"
+"InstallLocation"="C:\\Program Files\\7-Zip\\"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{0A1B2C3D-1111-4A4A-8B8B-000000000064}]
+"DisplayName"="Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.38.33135"
+"DisplayVersion"="14.38.33135.0"
+"Publisher"="Microsoft Corporation"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{0A1B2C3D-2222-4A4A-8B8B-000000000086}]
+"DisplayName"="Microsoft Visual C++ 2015-2022 Redistributable (x86) - 14.38.33135"
+"DisplayVersion"="14.38.33135.0"
+"Publisher"="Microsoft Corporation"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OldTool_is1]
+"DisplayName"="Old Tool"
+"DisplayVersion"="1.0"
+"Publisher"="Fabrikam"

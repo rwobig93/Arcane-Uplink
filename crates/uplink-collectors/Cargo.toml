@@ -17,6 +17,7 @@ uplink-core = { path = "../uplink-core" }
 uplink-proto = { path = "../uplink-proto" }
 tokio = { workspace = true }
 serde = { workspace = true }
+serde_json.workspace = true
 thiserror = { workspace = true }
 async-trait = "0.1"
 sysinfo = "0.39"
@@ -37,7 +38,6 @@ libc = "0.2"
 notify = { version = "8.2.0", default-features = false }
 nvml-wrapper = "0.12"
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"], optional = true }
-serde_json.workspace = true
 socket2 = "0.6"
 surge-ping = "0.9"
 time = { workspace = true, features = ["macros", "parsing"] }

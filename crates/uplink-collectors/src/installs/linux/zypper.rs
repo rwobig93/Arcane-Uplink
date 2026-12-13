@@ -20,6 +20,7 @@ use super::exec::{command_exists, CommandRunner, SystemCommandRunner};
 use super::watch::FileWatcher;
 use crate::error::SourceError;
 use crate::installs::common::source::{ChangeStrategy, JournalBatch, PackageSource};
+use crate::installs::common::PackageIdentity;
 
 const DEFAULT_HISTORY_PATH: &str = "/var/log/zypp/history";
 const RPM_QUERY_FORMAT: &str = "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\t%{SIZE}\n";
@@ -123,6 +124,7 @@ pub fn parse_rpm_inventory(output: &str) -> Vec<PackageRecord> {
             record.version = Some(version.to_string());
             record.extra.insert("arch".into(), arch.to_string());
             record.size_bytes = cols.next().and_then(|size| size.trim().parse().ok());
+            PackageIdentity::attach(&mut record);
             Some(record)
         })
         .collect()
@@ -160,6 +162,7 @@ fn parse_line(line: &str) -> Option<InstallEvent> {
     if let Some(arch) = arch.filter(|a| !a.is_empty()) {
         record.extra.insert("arch".into(), arch.to_string());
     }
+    PackageIdentity::attach(&mut record);
     Some(InstallEvent {
         package: record,
         kind: event_kind,
@@ -180,7 +183,9 @@ fn read_journal_blocking(path: &Path, cursor: Option<&str>) -> Result<JournalBat
     file.seek(SeekFrom::Start(start))?;
     let mut contents = String::new();
     file.read_to_string(&mut contents)?;
-    let events = contents.lines().filter_map(parse_line).collect();
+    // installonly packages (kernels) log the new version as an install and
+    // the evicted old one as a removal.
+    let events = super::pair_transactions(contents.lines().filter_map(parse_line).collect());
     Ok(JournalBatch {
         events,
         cursor: Some(len.to_string()),

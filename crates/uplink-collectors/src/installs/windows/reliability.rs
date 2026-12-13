@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, HashMap};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use uplink_core::identity::AppIdentity;
+use uplink_core::DisplayPath;
 use uplink_proto::installs::{
     PackageSourceKind, ReliabilityEvent, ReliabilityKind, SourceAvailability, SourceStatus,
 };
@@ -188,7 +189,11 @@ impl Channel {
             .tracked
             .iter()
             .find(|(name, id)| *id == event_id && name.eq_ignore_ascii_case(&provider))?;
-        let fields = Fields::for_event(tracked_provider, event_id, xml)?;
+        let mut fields = Fields::for_event(tracked_provider, event_id, xml)?;
+        fields
+            .details
+            .insert("Event ID".into(), event_id.to_string());
+        fields.details.insert("Log".into(), self.name.into());
         Some(Record {
             event: ReliabilityEvent {
                 kind: fields.kind,
@@ -522,7 +527,7 @@ impl Fields {
                 .lines()
                 .map(str::trim)
                 .find(|line| !line.is_empty())
-                .map(String::from)
+                .map(|line| DisplayPath::normalise(line).into_owned())
         });
         Some(
             Self::new(kind, app_name)
@@ -579,7 +584,10 @@ impl Fields {
         Self::new(ReliabilityKind::SystemCrash, SYSTEM_APP)
             .message("The computer restarted after a stop error")
             .detail("Bugcheck code", named("param1"))
-            .detail("Dump path", named("param2"))
+            .detail(
+                "Dump path",
+                named("param2").map(|path| DisplayPath::normalise(&path).into_owned()),
+            )
             .detail("Report id", named("param3"))
     }
 
@@ -781,6 +789,8 @@ mod tests {
             ("Exception code", "0xc0000602"),
             ("Fault offset", "00007ffb1720948a"),
             ("Faulting module version", "0.0.0.0"),
+            ("Event ID", "1000"),
+            ("Log", "Application"),
             ("Process id", "0x95c"),
             ("Report id", "2150533f-0000-0000-0000-000000000000"),
         ]
@@ -858,7 +868,9 @@ mod tests {
             event.message.as_deref(),
             Some("The system restarted without shutting down cleanly")
         );
-        assert!(event.details.is_empty());
+        assert_eq!(detail(&event, "Event ID"), Some("41"));
+        assert_eq!(detail(&event, "Log"), Some("System"));
+        assert_eq!(event.details.len(), 2);
 
         let bugcheck = KERNEL_POWER
             .replace(
@@ -965,7 +977,7 @@ mod tests {
         );
         assert_eq!(
             detail(&event, "Report path"),
-            Some(r"\\?\C:\Windows\SystemTemp\msedge_installer.log")
+            Some(r"C:\Windows\SystemTemp\msedge_installer.log")
         );
         assert_eq!(
             detail(&event, "Report id"),

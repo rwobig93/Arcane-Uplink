@@ -23,11 +23,13 @@ use uplink_core::time::now_unix_ms;
 use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::resources::{
-    Command, ConfigureCommand, Event, ReadCommand, ResourceSettings, ResourceSnapshot, Response,
-    SeriesHistory, Topic, MAX_PROCESS_LIMIT, MIN_SAMPLE_INTERVAL_MS, PILLAR,
+    Command, ConfigureCommand, CpuSensorStatus, Event, ProcessIoScope, ReadCommand,
+    ResourceSettings, ResourceSnapshot, Response, SeriesHistory, Topic, MAX_PROCESS_LIMIT,
+    MIN_SAMPLE_INTERVAL_MS, PILLAR,
 };
 
-use super::common::{metric_samples, MetricSink, ResourceSampler};
+use super::common::process_usage::PROCESS_USAGE_TICK;
+use super::common::{metric_samples, MetricSink, ProcessUsageAggregator, ResourceSampler};
 use crate::service::{
     settings_key, AlertSink, BackendContext, BuildError, PillarBackend, PillarBuildContext,
     PillarParts, SettingsStore,
@@ -63,9 +65,16 @@ struct ResourceRuntime {
     latest: watch::Sender<Option<Arc<ResourceSnapshot>>>,
     /// When `latest` was sampled and whether it carries `top_processes`.
     latest_meta: Mutex<Option<LatestMeta>>,
+    /// What the collector reports: [`Self::sampler_health`] unless per-app
+    /// usage recording is failing while sampling is fine.
     health: RwLock<CollectorHealth>,
+    /// Health as the sampling loop last judged it.
+    sampler_health: RwLock<CollectorHealth>,
+    /// Why per-app usage is not being recorded, while it is not.
+    usage_failure: RwLock<Option<String>>,
     running: AtomicBool,
     task: Mutex<Option<JoinHandle<()>>>,
+    usage_task: Mutex<Option<JoinHandle<()>>>,
     /// Count of active [`Topic::Snapshot`] subscriptions with
     /// `include_processes: true`. The background sampling loop gathers
     /// `top_processes` only while this is non-zero, so a subscriber that
@@ -73,7 +82,13 @@ struct ResourceRuntime {
     /// it discards - unless another subscriber still wants it, since the
     /// loop and its cached [`Self::latest`] snapshot are shared.
     process_subscribers: AtomicUsize,
+    /// The last forced CPU sensor probe, so a caller that loops on
+    /// [`ReadCommand::ProbeCpuSensor`] cannot make the agent hammer the driver.
+    cpu_probe: Mutex<Option<(Instant, CpuSensorStatus)>>,
 }
+
+/// A probe requested within this window of the previous forced probe gets that probe's status.
+const CPU_PROBE_COALESCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 struct LatestMeta {
@@ -120,9 +135,15 @@ impl ResourceRuntime {
             health: RwLock::new(CollectorHealth::Unavailable {
                 reason: "not started".into(),
             }),
+            sampler_health: RwLock::new(CollectorHealth::Unavailable {
+                reason: "not started".into(),
+            }),
+            usage_failure: RwLock::new(None),
             running: AtomicBool::new(false),
             task: Mutex::new(None),
+            usage_task: Mutex::new(None),
             process_subscribers: AtomicUsize::new(0),
+            cpu_probe: Mutex::new(None),
         })
     }
 
@@ -216,6 +237,27 @@ impl ResourceRuntime {
     /// transition reports the reason once when it breaks, and again when it
     /// recovers.
     fn set_health(&self, health: CollectorHealth) {
+        *self.sampler_health.write() = health;
+        self.publish_health();
+    }
+
+    /// Sets or clears the reason per-app usage is not being recorded and
+    /// republishes health.
+    fn set_usage_failure(&self, failure: Option<String>) {
+        *self.usage_failure.write() = failure;
+        self.publish_health();
+    }
+
+    /// A healthy sampler with failing per-app recording is degraded; every
+    /// other sampler state is reported as it is.
+    fn publish_health(&self) {
+        let health = match (
+            self.sampler_health.read().clone(),
+            self.usage_failure.read().clone(),
+        ) {
+            (CollectorHealth::Healthy, Some(reason)) => CollectorHealth::Degraded { reason },
+            (health, _) => health,
+        };
         let changed = *self.health.read() != health;
         *self.health.write() = health.clone();
         if !changed {
@@ -245,6 +287,104 @@ impl ResourceRuntime {
         });
     }
 
+    /// Reads, folds and stores one per-app usage tick when recording is on.
+    /// A write or read failure degrades health with its reason until a later
+    /// tick succeeds.
+    async fn record_usage_once(
+        self: &Arc<Self>,
+        aggregator: &mut ProcessUsageAggregator,
+    ) -> UsageStep {
+        if !self.load_settings().await.process_history_enabled {
+            // Counters from before the pause would turn the first tick back
+            // into one long, misleading interval.
+            *aggregator = ProcessUsageAggregator::new();
+            self.set_usage_failure(None);
+            return UsageStep::Disabled;
+        }
+        let this = self.clone();
+        let read = tokio::task::spawn_blocking(move || this.sampler.lock().process_usage()).await;
+        let tick = match read {
+            Ok(Ok(Some(tick))) => tick,
+            Ok(Ok(None)) => return UsageStep::Unsupported,
+            Ok(Err(err)) => {
+                self.set_usage_failure(Some(format!("per-app usage not read: {err}")));
+                return UsageStep::Failed;
+            }
+            Err(join_err) => {
+                self.set_usage_failure(Some(format!("per-app usage not read: {join_err}")));
+                return UsageStep::Failed;
+            }
+        };
+        let Some(rows) = aggregator.observe(tick) else {
+            return UsageStep::Warming;
+        };
+        match self.metrics.record_process_usage(rows).await {
+            Ok(()) => {
+                self.set_usage_failure(None);
+                UsageStep::Recorded
+            }
+            Err(err) => {
+                self.set_usage_failure(Some(format!("per-app usage not persisted: {err}")));
+                UsageStep::Failed
+            }
+        }
+    }
+
+    /// Records per-app usage every [`PROCESS_USAGE_TICK`] until the platform
+    /// turns out to have no source.
+    async fn run_usage_loop(self: Arc<Self>) {
+        let mut aggregator = ProcessUsageAggregator::new();
+        let mut ticker = tokio::time::interval(PROCESS_USAGE_TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            if self.record_usage_once(&mut aggregator).await == UsageStep::Unsupported {
+                return;
+            }
+        }
+    }
+
+    /// How the per-app usage source covers I/O, for labelling charts.
+    async fn process_io_scope(self: &Arc<Self>) -> ProcessIoScope {
+        if let Some(snapshot) = self.latest.borrow().as_ref() {
+            return snapshot.capabilities.process_io;
+        }
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.sampler.lock().capabilities().process_io)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Forces a CPU sensor probe on the sampler's owning thread and returns its status, or the
+    /// previous forced probe's status when it is younger than `coalesce`. The cached snapshot is
+    /// dropped after a real probe so the next `Snapshot` read samples fresh capabilities.
+    async fn probe_cpu_sensor(
+        self: &Arc<Self>,
+        coalesce: Duration,
+    ) -> Result<CpuSensorStatus, RemoteError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // Held across the probe so concurrent callers queue and then coalesce.
+            let mut last = this.cpu_probe.lock();
+            if let Some((at, status)) = last.as_ref() {
+                if at.elapsed() < coalesce {
+                    return Ok(status.clone());
+                }
+            }
+            let status = this.sampler.lock().probe_cpu_sensor().ok_or_else(|| {
+                RemoteError::new(
+                    ErrorCode::Unimplemented,
+                    "The CPU package sensor check exists on Windows only",
+                )
+            })?;
+            *last = Some((Instant::now(), status.clone()));
+            *this.latest_meta.lock() = None;
+            Ok(status)
+        })
+        .await
+        .map_err(|err| RemoteError::new(ErrorCode::Internal, err.to_string()))?
+    }
+
     /// Spawns the sampling loop if it isn't already running. Idempotent, and
     /// called from both [`Collector::start`] (privileged agent lifecycle)
     /// and every [`RuntimeBackend`] command/subscription (degraded in-process
@@ -269,6 +409,7 @@ impl ResourceRuntime {
         // recognise by matching a reason string. The first
         // completed tick replaces this with that tick's own outcome.
         self.set_health(CollectorHealth::Starting);
+        let usage_runtime = runtime.clone();
         *task = Some(tokio::spawn(async move {
             loop {
                 let settings = runtime.load_settings().await;
@@ -278,7 +419,21 @@ impl ResourceRuntime {
                 tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
             }
         }));
+        *self.usage_task.lock() = Some(tokio::spawn(usage_runtime.run_usage_loop()));
     }
+}
+
+/// Outcome of one per-app usage tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageStep {
+    /// Recording is switched off.
+    Disabled,
+    /// The platform has no per-app usage source.
+    Unsupported,
+    /// A first reading, which has nothing to compare against yet.
+    Warming,
+    Recorded,
+    Failed,
 }
 
 #[async_trait]
@@ -305,6 +460,9 @@ impl Collector for ResourceRuntime {
     async fn stop(&self) -> Result<(), CollectorError> {
         self.running.store(false, Ordering::SeqCst);
         if let Some(handle) = self.task.lock().take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.usage_task.lock().take() {
             handle.abort();
         }
         // The mirror image of the startup lie, and the one that never
@@ -379,9 +537,21 @@ impl PillarBackend for RuntimeBackend {
                 .map_err(|err| RemoteError::new(ErrorCode::Internal, err.to_string()))??;
                 Ok(Response::Processes(processes))
             }
+            Command::Read(ReadCommand::ProcessHistory(query)) => {
+                query
+                    .validate()
+                    .map_err(|reason| RemoteError::new(ErrorCode::BadRequest, reason))?;
+                let mut history = runtime.metrics.process_history(query).await?;
+                history.io_scope = runtime.process_io_scope().await;
+                history.recording = runtime.load_settings().await.process_history_enabled;
+                Ok(Response::ProcessHistory(history))
+            }
             Command::Read(ReadCommand::Settings) => {
                 Ok(Response::Settings(runtime.load_settings().await))
             }
+            Command::Read(ReadCommand::ProbeCpuSensor) => Ok(Response::CpuSensor(
+                runtime.probe_cpu_sensor(CPU_PROBE_COALESCE).await?,
+            )),
             Command::Configure(ConfigureCommand::SetSettings(mut settings)) => {
                 settings.sample_interval_ms =
                     settings.sample_interval_ms.max(MIN_SAMPLE_INTERVAL_MS);
@@ -486,16 +656,54 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
 
-    use uplink_proto::query::{HistoryQuery, SeriesPoint};
+    use uplink_proto::query::{HistoryQuery, SeriesPoint, TimeRange};
     use uplink_proto::resources::{
-        CpuStats, MemoryStats, ProcessSort, ProcessStats, ResourceCapabilities, SeriesDescriptor,
-        SeriesKey, SystemStats,
+        CpuStats, MemoryStats, ProcessHistory, ProcessHistoryQuery, ProcessSort, ProcessStats,
+        ResourceCapabilities, SeriesDescriptor, SeriesKey, SystemStats, UsageMetric,
     };
 
     use crate::error::{PersistError, SourceError};
-    use crate::resources::common::MetricSample;
+    use crate::resources::common::{
+        AppKey, AppKind, MetricSample, ProcessUsageRow, ProcessUsageTick, UsageTickRows,
+    };
 
     struct CountingSampler(Arc<AtomicU32>);
+
+    /// Answers the CPU sensor probe with a status numbered by how many probes ran.
+    struct ProbingSampler {
+        probes: Arc<AtomicU32>,
+        supported: bool,
+    }
+
+    impl ResourceSampler for ProbingSampler {
+        fn capabilities(&self) -> ResourceCapabilities {
+            ResourceCapabilities::default()
+        }
+
+        fn sample(
+            &mut self,
+            settings: &ResourceSettings,
+            gather_processes: bool,
+        ) -> Result<ResourceSnapshot, SourceError> {
+            CountingSampler(Arc::new(AtomicU32::new(0))).sample(settings, gather_processes)
+        }
+
+        fn processes(
+            &mut self,
+            _sort: ProcessSort,
+            _limit: u32,
+        ) -> Result<Vec<ProcessStats>, SourceError> {
+            Ok(vec![])
+        }
+
+        fn probe_cpu_sensor(&mut self) -> Option<CpuSensorStatus> {
+            let n = self.probes.fetch_add(1, Ordering::SeqCst) + 1;
+            self.supported.then(|| CpuSensorStatus {
+                detail: format!("probe {n}"),
+                ..CpuSensorStatus::default()
+            })
+        }
+    }
 
     impl ResourceSampler for CountingSampler {
         fn capabilities(&self) -> ResourceCapabilities {
@@ -617,6 +825,73 @@ mod tests {
         );
     }
 
+    fn probing_runtime(probes: &Arc<AtomicU32>, supported: bool) -> Arc<ResourceRuntime> {
+        let ctx = PillarBuildContext::in_memory(PrivilegeMode::Privileged);
+        ResourceRuntime::new(
+            &ctx,
+            Arc::new(NullSink),
+            Box::new(ProbingSampler {
+                probes: probes.clone(),
+                supported,
+            }),
+            "resources.test",
+        )
+    }
+
+    #[tokio::test]
+    async fn cpu_sensor_probes_inside_the_window_share_one_probe() {
+        let probes = Arc::new(AtomicU32::new(0));
+        let runtime = probing_runtime(&probes, true);
+        let window = Duration::from_millis(300);
+
+        let first = runtime.probe_cpu_sensor(window).await.expect("probe");
+        let second = runtime.probe_cpu_sensor(window).await.expect("probe");
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(first, second);
+
+        tokio::time::sleep(window + Duration::from_millis(50)).await;
+        let third = runtime.probe_cpu_sensor(window).await.expect("probe");
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(third.detail, "probe 2");
+    }
+
+    #[tokio::test]
+    async fn a_forced_probe_drops_the_cached_snapshot_meta() {
+        let probes = Arc::new(AtomicU32::new(0));
+        let runtime = probing_runtime(&probes, true);
+        let settings = runtime.load_settings().await;
+        runtime.sample_once(settings, true).await.expect("sampled");
+        assert!(runtime.latest_meta.lock().is_some());
+
+        runtime
+            .probe_cpu_sensor(Duration::ZERO)
+            .await
+            .expect("probe");
+        assert!(runtime.latest_meta.lock().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sampler_without_a_cpu_sensor_answers_unsupported() {
+        let probes = Arc::new(AtomicU32::new(0));
+        let backend = RuntimeBackend(probing_runtime(&probes, false));
+        let err = backend
+            .handle(
+                Command::Read(ReadCommand::ProbeCpuSensor),
+                &BackendContext::in_process(),
+            )
+            .await
+            .expect_err("unsupported");
+        assert_eq!(err.code, ErrorCode::Unimplemented);
+        assert!(err.message.contains("Windows only"));
+    }
+
+    #[tokio::test]
+    async fn the_default_sampler_has_no_cpu_sensor() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let mut sampler = CountingSampler(calls);
+        assert_eq!(sampler.probe_cpu_sensor(), None);
+    }
+
     #[test]
     fn a_cached_snapshot_serves_reads_only_when_fresh_and_complete() {
         let interval = Duration::from_secs(60);
@@ -631,5 +906,262 @@ mod tests {
         }
         .serves_read(interval));
         assert!(!fresh.serves_read(Duration::ZERO));
+    }
+
+    /// Reports one process whose counters advance on every reading.
+    struct UsageSampler {
+        readings: i64,
+        supported: bool,
+    }
+
+    impl ResourceSampler for UsageSampler {
+        fn capabilities(&self) -> ResourceCapabilities {
+            ResourceCapabilities {
+                process_io: ProcessIoScope::Disk,
+                ..ResourceCapabilities::default()
+            }
+        }
+
+        fn sample(
+            &mut self,
+            settings: &ResourceSettings,
+            gather_processes: bool,
+        ) -> Result<ResourceSnapshot, SourceError> {
+            CountingSampler(Arc::new(AtomicU32::new(0))).sample(settings, gather_processes)
+        }
+
+        fn processes(
+            &mut self,
+            _sort: ProcessSort,
+            _limit: u32,
+        ) -> Result<Vec<ProcessStats>, SourceError> {
+            Ok(vec![])
+        }
+
+        fn process_usage(&mut self) -> Result<Option<ProcessUsageTick>, SourceError> {
+            if !self.supported {
+                return Ok(None);
+            }
+            self.readings += 1;
+            let app = Arc::new(AppKey::derive(
+                "work",
+                AppKind::App,
+                Some("C:\\bin\\work.exe".into()),
+                None,
+                None,
+            ));
+            Ok(Some(ProcessUsageTick {
+                ts_unix_ms: self.readings * 10_000,
+                logical_cpus: 4,
+                rows: vec![ProcessUsageRow {
+                    pid: 1,
+                    start_time_ticks: 1,
+                    app,
+                    cpu_time_ns: self.readings as u64 * 5_000_000_000,
+                    memory_bytes: 100,
+                    io_read_bytes: Some(0),
+                    io_write_bytes: Some(0),
+                }],
+                memory_used_bytes: 1_000,
+                io_scope: ProcessIoScope::Disk,
+            }))
+        }
+    }
+
+    #[derive(Default)]
+    struct UsageSink {
+        recorded: Mutex<Vec<UsageTickRows>>,
+        failing: AtomicBool,
+    }
+
+    #[async_trait]
+    impl MetricSink for UsageSink {
+        async fn record(&self, _samples: Vec<MetricSample>) -> Result<(), PersistError> {
+            Ok(())
+        }
+
+        async fn list_series(&self) -> Result<Vec<SeriesDescriptor>, PersistError> {
+            Ok(vec![])
+        }
+
+        async fn history(
+            &self,
+            _key: &SeriesKey,
+            _query: HistoryQuery,
+        ) -> Result<Vec<SeriesPoint>, PersistError> {
+            Ok(vec![])
+        }
+
+        async fn record_process_usage(&self, rows: UsageTickRows) -> Result<(), PersistError> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(PersistError("disk full".into()));
+            }
+            self.recorded.lock().push(rows);
+            Ok(())
+        }
+
+        async fn process_history(
+            &self,
+            query: ProcessHistoryQuery,
+        ) -> Result<ProcessHistory, PersistError> {
+            Ok(ProcessHistory {
+                metric: query.metric,
+                bucket_ms: 10_000,
+                buckets: vec![query.range.start_unix_ms],
+                apps: vec![],
+                other: vec![None],
+                total: vec![None],
+                io_scope: ProcessIoScope::Unavailable,
+                recording: false,
+            })
+        }
+    }
+
+    fn usage_runtime(supported: bool) -> (Arc<ResourceRuntime>, Arc<UsageSink>) {
+        let ctx = PillarBuildContext::in_memory(PrivilegeMode::Privileged);
+        let sink = Arc::new(UsageSink::default());
+        let runtime = ResourceRuntime::new(
+            &ctx,
+            sink.clone(),
+            Box::new(UsageSampler {
+                readings: 0,
+                supported,
+            }),
+            "resources.test",
+        );
+        (runtime, sink)
+    }
+
+    async fn set_recording(runtime: &Arc<ResourceRuntime>, on: bool) {
+        let settings = ResourceSettings {
+            process_history_enabled: on,
+            ..ResourceSettings::default()
+        };
+        runtime
+            .settings
+            .save_typed(&runtime.settings_key(), &settings)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn usage_ticks_record_rows_after_the_first_reading() {
+        let (runtime, sink) = usage_runtime(true);
+        let mut aggregator = ProcessUsageAggregator::new();
+
+        assert_eq!(
+            runtime.record_usage_once(&mut aggregator).await,
+            UsageStep::Warming
+        );
+        assert_eq!(
+            runtime.record_usage_once(&mut aggregator).await,
+            UsageStep::Recorded
+        );
+        let recorded = sink.recorded.lock();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].ts_unix_ms, 20_000);
+        assert!(!recorded[0].rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_recording_off_records_nothing() {
+        let (runtime, sink) = usage_runtime(true);
+        set_recording(&runtime, false).await;
+        let mut aggregator = ProcessUsageAggregator::new();
+
+        for _ in 0..3 {
+            assert_eq!(
+                runtime.record_usage_once(&mut aggregator).await,
+                UsageStep::Disabled
+            );
+        }
+        assert!(sink.recorded.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failing_usage_write_degrades_health_until_a_write_succeeds() {
+        let (runtime, sink) = usage_runtime(true);
+        let settings = runtime.load_settings().await;
+        runtime.sample_once(settings, false).await.expect("sampled");
+        assert_eq!(runtime.health(), CollectorHealth::Healthy);
+        let mut aggregator = ProcessUsageAggregator::new();
+        runtime.record_usage_once(&mut aggregator).await;
+
+        sink.failing.store(true, Ordering::SeqCst);
+        assert_eq!(
+            runtime.record_usage_once(&mut aggregator).await,
+            UsageStep::Failed
+        );
+        let CollectorHealth::Degraded { reason } = runtime.health() else {
+            panic!("expected degraded, got {:?}", runtime.health());
+        };
+        assert!(
+            reason.starts_with("per-app usage not persisted:"),
+            "{reason}"
+        );
+        assert!(reason.contains("disk full"), "{reason}");
+
+        // A later sampler tick must not paper over the failure.
+        let settings = runtime.load_settings().await;
+        runtime.sample_once(settings, false).await.expect("sampled");
+        assert!(matches!(runtime.health(), CollectorHealth::Degraded { .. }));
+
+        sink.failing.store(false, Ordering::SeqCst);
+        assert_eq!(
+            runtime.record_usage_once(&mut aggregator).await,
+            UsageStep::Recorded
+        );
+        assert_eq!(runtime.health(), CollectorHealth::Healthy);
+    }
+
+    #[tokio::test]
+    async fn a_sampler_without_usage_stops_the_cadence_and_keeps_health() {
+        let (runtime, _sink) = usage_runtime(false);
+        let settings = runtime.load_settings().await;
+        runtime.sample_once(settings, false).await.expect("sampled");
+        let mut aggregator = ProcessUsageAggregator::new();
+
+        assert_eq!(
+            runtime.record_usage_once(&mut aggregator).await,
+            UsageStep::Unsupported
+        );
+        assert_eq!(runtime.health(), CollectorHealth::Healthy);
+        tokio::time::timeout(Duration::from_secs(5), runtime.clone().run_usage_loop())
+            .await
+            .expect("the loop ends by itself");
+    }
+
+    #[tokio::test]
+    async fn process_history_refuses_out_of_range_queries_and_labels_the_answer() {
+        let (runtime, _sink) = usage_runtime(true);
+        let backend = RuntimeBackend(runtime);
+        let ctx = BackendContext::in_process();
+        let query = |max_buckets, top, range| {
+            Command::Read(ReadCommand::ProcessHistory(ProcessHistoryQuery {
+                metric: UsageMetric::Cpu,
+                range,
+                max_buckets,
+                top,
+            }))
+        };
+        let valid = TimeRange::new(0, 60_000);
+        for bad in [
+            query(0, 10, valid),
+            query(1_001, 10, valid),
+            query(100, 0, valid),
+            query(100, 21, valid),
+            query(100, 10, TimeRange::new(60_000, 0)),
+        ] {
+            let err = backend.handle(bad, &ctx).await.expect_err("refused");
+            assert_eq!(err.code, ErrorCode::BadRequest);
+        }
+
+        let response = backend.handle(query(100, 10, valid), &ctx).await.unwrap();
+        let Response::ProcessHistory(history) = response else {
+            panic!("wrong response");
+        };
+        assert!(history.recording, "recording defaults to on");
+        assert_eq!(history.io_scope, ProcessIoScope::Disk);
+        assert_eq!(history.buckets, vec![0]);
     }
 }

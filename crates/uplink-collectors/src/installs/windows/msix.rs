@@ -24,7 +24,7 @@ use uplink_proto::query::UnixMs;
 use windows::Management::Deployment::PackageManager;
 
 use crate::error::SourceError;
-use crate::installs::common::{ChangeStrategy, PackageSource};
+use crate::installs::common::{ChangeStrategy, PackageIdentity, PackageSource};
 
 use super::eventlog::{self, EventSubscription, RenderedEvent};
 
@@ -122,6 +122,7 @@ pub fn parse_package(info: &MsixPackageInfo) -> Option<PackageRecord> {
     record
         .extra
         .insert("msix_family_name".into(), info.family_name.clone());
+    PackageIdentity::attach(&mut record);
     Some(record)
 }
 
@@ -338,6 +339,40 @@ mod tests {
         let a = parse_package(&info("My App")).unwrap();
         let b = parse_package(&info("My App")).unwrap();
         assert_eq!(a.key, b.key);
+    }
+
+    #[test]
+    fn a_new_version_folder_is_only_an_update() {
+        use crate::installs::common::InventoryDiff;
+        use uplink_proto::installs::InstallEventKind;
+
+        let mut old = info("My App");
+        old.version = Some("1.0.0.0".into());
+        old.install_location =
+            Some(r"C:\Program Files\WindowsApps\My App_1.0.0.0_x64__abcd".into());
+        let mut new = info("My App");
+        new.version = Some("1.1.0.0".into());
+        new.full_name = "My App_1.1.0.0_x64__abcd".into();
+        new.install_location =
+            Some(r"C:\Program Files\WindowsApps\My App_1.1.0.0_x64__abcd".into());
+        let old = parse_package(&old).unwrap();
+        let new = parse_package(&new).unwrap();
+        assert_eq!(old.extra["identity"], "msix:my app_abcd");
+
+        let events = InventoryDiff::new().diff(
+            &[old],
+            &[new],
+            1,
+            TimestampPrecision::Detected,
+            &PackageSourceKind::Msix,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].kind,
+            InstallEventKind::Updated {
+                from_version: Some("1.0.0.0".into())
+            }
+        );
     }
 
     fn install_event(xml: &str) -> RenderedEvent {

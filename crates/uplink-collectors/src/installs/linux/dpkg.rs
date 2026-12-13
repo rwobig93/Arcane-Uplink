@@ -24,6 +24,7 @@ use super::exec::{command_exists, CommandRunner, SystemCommandRunner};
 use super::watch::FileWatcher;
 use crate::error::SourceError;
 use crate::installs::common::source::{ChangeStrategy, JournalBatch, PackageSource};
+use crate::installs::common::PackageIdentity;
 
 const DEFAULT_LOG_PATH: &str = "/var/log/dpkg.log";
 const DEFAULT_HISTORY_PATH: &str = "/var/log/apt/history.log";
@@ -145,6 +146,7 @@ fn parse_inventory(output: &str) -> Vec<PackageRecord> {
                 .next()
                 .and_then(|kib| kib.trim().parse::<u64>().ok())
                 .map(|kib| kib * 1024);
+            PackageIdentity::attach(&mut record);
             Some(record)
         })
         .collect()
@@ -260,6 +262,7 @@ fn to_event(change: RawChange) -> InstallEvent {
     if change.purge {
         record.extra.insert("dpkg_purge".into(), "true".into());
     }
+    PackageIdentity::attach(&mut record);
     InstallEvent {
         package: record,
         kind: change.kind,
@@ -346,6 +349,9 @@ fn read_journal_blocking(
     if let Ok(history) = std::fs::read_to_string(history_path) {
         enrich_with_history(&mut events, &history);
     }
+    // A kernel ABI bump or a t64 library transition is logged as a remove of
+    // one package name and an install of another.
+    let events = super::pair_transactions(events);
     Ok(JournalBatch {
         events,
         cursor: Some(new_offset.to_string()),
@@ -493,6 +499,64 @@ mod tests {
         assert_eq!(records[0].extra["arch"], "amd64");
         assert_eq!(records[0].size_bytes, Some(3_804 * 1024));
         assert_eq!(records[1].size_bytes, None);
+    }
+
+    #[test]
+    fn kernel_and_t64_transitions_read_as_updates() {
+        let log = fixture_dir().join("kernel_t64_upgrade.log");
+        let batch = read_journal_blocking(&log, &fixture_dir().join("missing.log"), None).unwrap();
+        let summary: Vec<(&str, InstallEventKind)> = batch
+            .events
+            .iter()
+            .map(|e| (e.package.name.as_str(), e.kind.clone()))
+            .collect();
+        let updated = |from: &str| InstallEventKind::Updated {
+            from_version: Some(from.into()),
+        };
+        assert_eq!(
+            summary,
+            vec![
+                ("linux-image-6.8.0-50-generic", updated("6.8.0-45.45")),
+                ("linux-modules-6.8.0-50-generic", updated("6.8.0-45.45")),
+                ("libssl3t64", updated("3.0.13-0ubuntu3.1")),
+                ("jq", InstallEventKind::Installed),
+                ("nano", InstallEventKind::Uninstalled),
+            ]
+        );
+        assert_eq!(
+            batch.events[0].package.extra["identity"],
+            "lx:dpkg:linux-image-*-generic:amd64"
+        );
+    }
+
+    #[test]
+    fn a_multiarch_listing_merges_the_same_in_any_order_and_rescans_silently() {
+        use crate::installs::common::InventoryDiff;
+
+        let listing = fs::read_to_string(fixture_dir().join("inventory_multiarch.tsv")).unwrap();
+        let forward = parse_inventory(&listing);
+        let mut reversed = forward.clone();
+        reversed.reverse();
+        assert_eq!(
+            InventoryDiff::merge(forward.clone()),
+            InventoryDiff::merge(reversed.clone())
+        );
+        let merged = InventoryDiff::merge(forward.clone());
+        let libc = merged.iter().find(|r| r.name == "libc6").unwrap();
+        assert_eq!(libc.extra["arch"], "amd64");
+        assert_eq!(libc.extra["other_arch"], "i386");
+
+        let diff = |previous: &[PackageRecord], current: &[PackageRecord]| {
+            InventoryDiff::new().diff(
+                previous,
+                current,
+                1,
+                TimestampPrecision::Detected,
+                &PackageSourceKind::Dpkg,
+            )
+        };
+        assert!(diff(&forward, &reversed).is_empty());
+        assert!(diff(&forward, &parse_inventory(&listing)).is_empty());
     }
 
     #[test]

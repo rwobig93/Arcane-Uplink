@@ -24,13 +24,14 @@
 //!
 //! [`incident_summary`] renders events as "the problem starts at hop N (ASN, org)".
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
 
 use uplink_proto::query::UnixMs;
 use uplink_proto::reachability::{
-    HopEnrichment, HopLabel, HopRef, HopStat, PingSummary, ProbeFailureKind, ProbeRun,
-    ReachabilityEvent, Target, TargetState,
+    AnalysisCaveat, CauseBasis, HopEnrichment, HopEvidence, HopLabel, HopRef, HopRole, HopStat,
+    IncidentAnalysis, PingSummary, ProbeFailureKind, ProbeRun, ReachabilityEvent, Target,
+    TargetState,
 };
 
 use super::path::PathAnalyzer;
@@ -90,19 +91,39 @@ pub fn destination_reached(
         })
 }
 
-/// Localises an outage from the traces of consecutive failed runs (oldest
-/// first). `None` when no trace ran; TTL 1 when nothing answered at all.
-pub fn localise_outage<'a>(
-    traces: impl IntoIterator<Item = &'a [HopStat]>,
-) -> Option<DropLocation> {
+/// An outage location plus the silent hops it passed over.
+struct OutageFinding {
+    location: DropLocation,
+    /// Silent hops below the drop that never answered in any traced run: rate limiting
+    /// or deprioritised ICMP, since later hops did answer.
+    skipped_silent: Vec<u8>,
+}
+
+/// A loss onset plus how it was reached.
+struct LossFinding {
+    ttl: u8,
+    /// No intermediate hop carried the loss, so the destination itself is blamed.
+    destination_only: bool,
+    /// Share of the destination's loss still seen from the onset hop onward.
+    persistence: Option<f64>,
+}
+
+fn locate_outage<'a>(traces: impl IntoIterator<Item = &'a [HopStat]>) -> Option<OutageFinding> {
     let mut traced = false;
     let mut last: Option<&HopStat> = None;
+    let mut answered: BTreeSet<u8> = BTreeSet::new();
+    let mut seen: BTreeSet<u8> = BTreeSet::new();
     for hops in traces {
         if hops.is_empty() {
             continue;
         }
         traced = true;
-        for hop in hops.iter().filter(|hop| responded(hop)) {
+        for hop in hops {
+            seen.insert(hop.ttl);
+            if !responded(hop) {
+                continue;
+            }
+            answered.insert(hop.ttl);
             if last.is_none_or(|best| hop.ttl >= best.ttl) {
                 last = Some(hop);
             }
@@ -112,15 +133,72 @@ pub fn localise_outage<'a>(
         return None;
     }
     Some(match last {
-        None => DropLocation {
-            ttl: 1,
-            last_responsive: None,
+        None => OutageFinding {
+            location: DropLocation {
+                ttl: 1,
+                last_responsive: None,
+            },
+            skipped_silent: Vec::new(),
         },
-        Some(hop) => DropLocation {
-            ttl: hop.ttl.saturating_add(1),
-            last_responsive: Some(hop_ref(hop)),
+        Some(hop) => OutageFinding {
+            location: DropLocation {
+                ttl: hop.ttl.saturating_add(1),
+                last_responsive: Some(hop_ref(hop)),
+            },
+            skipped_silent: seen
+                .into_iter()
+                .filter(|ttl| *ttl < hop.ttl && !answered.contains(ttl))
+                .collect(),
         },
     })
+}
+
+fn locate_loss_onset(
+    hops: &[HopStat],
+    destination_loss_pct: f64,
+    destination: Option<IpAddr>,
+    persistence_ratio: f64,
+) -> Option<LossFinding> {
+    if destination_loss_pct <= 0.0 {
+        return None;
+    }
+    let dest_ttl = destination_ttl(hops, destination);
+    let floor = destination_loss_pct * persistence_ratio;
+    let mut suffix_min = destination_loss_pct;
+    let mut onset = None;
+    let mut persistence = None;
+    for hop in hops
+        .iter()
+        .rev()
+        .filter(|hop| responded(hop) && dest_ttl.is_none_or(|dest| hop.ttl < dest))
+    {
+        suffix_min = suffix_min.min(hop.loss_pct);
+        if suffix_min < floor {
+            break;
+        }
+        onset = Some(hop.ttl);
+        persistence = Some((suffix_min / destination_loss_pct).min(1.0));
+    }
+    match onset {
+        Some(ttl) => Some(LossFinding {
+            ttl,
+            destination_only: false,
+            persistence,
+        }),
+        None => dest_ttl.map(|ttl| LossFinding {
+            ttl,
+            destination_only: true,
+            persistence: None,
+        }),
+    }
+}
+
+/// Localises an outage from the traces of consecutive failed runs (oldest
+/// first). `None` when no trace ran; TTL 1 when nothing answered at all.
+pub fn localise_outage<'a>(
+    traces: impl IntoIterator<Item = &'a [HopStat]>,
+) -> Option<DropLocation> {
+    locate_outage(traces).map(|finding| finding.location)
 }
 
 /// TTL where packet loss that persists to the destination begins. Hops whose
@@ -132,25 +210,8 @@ pub fn localise_loss_onset(
     destination: Option<IpAddr>,
     persistence_ratio: f64,
 ) -> Option<u8> {
-    if destination_loss_pct <= 0.0 {
-        return None;
-    }
-    let dest_ttl = destination_ttl(hops, destination);
-    let floor = destination_loss_pct * persistence_ratio;
-    let mut suffix_min = destination_loss_pct;
-    let mut onset = None;
-    for hop in hops
-        .iter()
-        .rev()
-        .filter(|hop| responded(hop) && dest_ttl.is_none_or(|dest| hop.ttl < dest))
-    {
-        suffix_min = suffix_min.min(hop.loss_pct);
-        if suffix_min < floor {
-            break;
-        }
-        onset = Some(hop.ttl);
-    }
-    onset.or(dest_ttl)
+    locate_loss_onset(hops, destination_loss_pct, destination, persistence_ratio)
+        .map(|finding| finding.ttl)
 }
 
 /// Every intermediate hop silent while the destination answers.
@@ -166,6 +227,112 @@ pub fn hops_silent_destination_reachable(run: &ProbeRun, min_silent_hops: usize)
         .filter(|hop| hop.address.is_none() || hop.address != run.resolved_address)
         .collect();
     intermediate.len() >= min_silent_hops.max(1) && intermediate.iter().all(|hop| !responded(hop))
+}
+
+/// An event with the analysis that explains the hop it blames, when it blames one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnalysedEvent {
+    pub event: ReachabilityEvent,
+    pub analysis: Option<IncidentAnalysis>,
+}
+
+impl From<ReachabilityEvent> for AnalysedEvent {
+    fn from(event: ReachabilityEvent) -> Self {
+        Self {
+            event,
+            analysis: None,
+        }
+    }
+}
+
+/// Events collected while one run is analysed.
+#[derive(Debug, Default)]
+struct Emitted(Vec<AnalysedEvent>);
+
+impl Emitted {
+    fn push(&mut self, event: ReachabilityEvent) {
+        self.0.push(event.into());
+    }
+
+    fn push_explained(&mut self, event: ReachabilityEvent, analysis: Option<IncidentAnalysis>) {
+        self.0.push(AnalysedEvent { event, analysis });
+    }
+}
+
+/// Hops either side of the cause that the evidence keeps.
+const EVIDENCE_REACH: u8 = 2;
+
+/// Everything an explanation draws on besides the verdict itself.
+struct EvidenceSource<'a> {
+    baseline: &'a Baseline,
+    healthy_rtts: &'a BTreeMap<u8, f64>,
+    destination_ttl: Option<u8>,
+}
+
+impl EvidenceSource<'_> {
+    /// Rows for the cause, its neighbours and the destination, by TTL. A hop the trace never
+    /// reached has no row: there is nothing observed to show.
+    fn rows(&self, cause: &HopRef, sample: impl Fn(u8) -> Option<HopStat>) -> Vec<HopEvidence> {
+        let mut ttls: BTreeSet<u8> = (cause.ttl.saturating_sub(EVIDENCE_REACH).max(1)
+            ..=cause.ttl.saturating_add(EVIDENCE_REACH))
+            .filter(|ttl| self.destination_ttl.is_none_or(|dest| *ttl <= dest))
+            .collect();
+        ttls.extend(self.destination_ttl);
+        ttls.into_iter()
+            .filter_map(|ttl| {
+                let stat = sample(ttl)?;
+                let address = stat.address.or_else(|| {
+                    if ttl == cause.ttl {
+                        cause.address
+                    } else {
+                        self.baseline.primary(ttl)
+                    }
+                });
+                let role = if ttl == cause.ttl {
+                    HopRole::Cause
+                } else if Some(ttl) == self.destination_ttl {
+                    HopRole::Destination
+                } else if ttl < cause.ttl {
+                    HopRole::Upstream
+                } else {
+                    HopRole::Downstream
+                };
+                Some(HopEvidence {
+                    ttl,
+                    address,
+                    role,
+                    answered: responded(&stat),
+                    sent: stat.sent,
+                    received: stat.received,
+                    loss_pct: stat.loss_pct,
+                    rtt_avg_ms: stat.rtt_avg_ms,
+                    rtt_healthy_ms: self.healthy_rtts.get(&ttl).copied(),
+                })
+            })
+            .collect()
+    }
+
+    /// Caveats that follow from the evidence rows and the cause alone.
+    fn common_caveats(
+        cause: &HopRef,
+        hops: &[HopEvidence],
+        single_run: bool,
+    ) -> Vec<AnalysisCaveat> {
+        let mut caveats = Vec::new();
+        if !hops.iter().any(|row| row.ttl == cause.ttl && row.answered) {
+            caveats.push(AnalysisCaveat::CauseDidNotReply);
+        }
+        if hops.is_empty() {
+            caveats.push(AnalysisCaveat::NoTraceData);
+        }
+        if single_run {
+            caveats.push(AnalysisCaveat::SingleRunEvidence);
+        }
+        if cause.address.is_some() && cause.enrichment.is_none() {
+            caveats.push(AnalysisCaveat::EnrichmentUnavailable);
+        }
+        caveats
+    }
 }
 
 /// "hop 5 (AS7922, Comcast)", falling back to rDNS, then the address.
@@ -492,6 +659,8 @@ struct TargetAnalysis {
     degraded: bool,
     silent_hops_reported: bool,
     rolling: BTreeMap<u8, HopWindow>,
+    /// Per-TTL average RTT as of the last run that was neither failing nor degraded.
+    healthy_rtts: BTreeMap<u8, f64>,
     baseline: Baseline,
     candidate: Baseline,
 }
@@ -502,8 +671,8 @@ impl TargetAnalysis {
         config: &AnalyzerConfig,
         target: &Target,
         run: &ProbeRun,
-    ) -> Vec<ReachabilityEvent> {
-        let mut events = Vec::new();
+    ) -> Vec<AnalysedEvent> {
+        let mut events = Emitted::default();
         let local_problem = run.failure.as_ref().is_some_and(|failure| {
             matches!(
                 failure.kind,
@@ -512,7 +681,7 @@ impl TargetAnalysis {
         });
         if local_problem {
             // A local capability problem says nothing about the path.
-            return events;
+            return events.0;
         }
         self.runs = self.runs.saturating_add(1);
         self.failure_threshold = target.thresholds.consecutive_failures.max(1);
@@ -528,7 +697,7 @@ impl TargetAnalysis {
         } else {
             self.on_failure(config, target, run, &mut events);
         }
-        events
+        events.0
     }
 
     fn on_failure(
@@ -536,7 +705,7 @@ impl TargetAnalysis {
         config: &AnalyzerConfig,
         target: &Target,
         run: &ProbeRun,
-        events: &mut Vec<ReachabilityEvent>,
+        events: &mut Emitted,
     ) {
         if self.consecutive_failures == 0 {
             self.down_since = Some(run.started_unix_ms);
@@ -555,26 +724,38 @@ impl TargetAnalysis {
         if self.consecutive_failures < self.failure_threshold {
             return;
         }
-        let blamed = localise_outage(self.streak_traces.iter().map(Vec::as_slice))
-            .map(|location| self.blame(&location));
+        let finding = locate_outage(self.streak_traces.iter().map(Vec::as_slice));
+        let blamed = finding
+            .as_ref()
+            .map(|finding| self.blame(&finding.location));
+        let analysis = finding
+            .as_ref()
+            .zip(blamed.as_ref())
+            .map(|(finding, cause)| self.explain_outage(finding, cause, run));
         if !self.down_reported {
             self.down_reported = true;
-            events.push(ReachabilityEvent::EndpointDown {
-                target_id: target.id.clone(),
-                consecutive_failures: self.consecutive_failures,
-                blamed_hop: blamed.clone(),
-                ts_unix_ms: run.finished_unix_ms,
-            });
+            events.push_explained(
+                ReachabilityEvent::EndpointDown {
+                    target_id: target.id.clone(),
+                    consecutive_failures: self.consecutive_failures,
+                    blamed_hop: blamed.clone(),
+                    ts_unix_ms: run.finished_unix_ms,
+                },
+                analysis.clone(),
+            );
         }
         if let Some(hop) = blamed {
             if !self.is_destination_hop(&hop) && self.reported_hop_failure != Some(hop.ttl) {
                 self.reported_hop_failure = Some(hop.ttl);
-                events.push(ReachabilityEvent::HopFailure {
-                    target_id: target.id.clone(),
-                    hop,
-                    consecutive_failures: self.consecutive_failures,
-                    ts_unix_ms: run.finished_unix_ms,
-                });
+                events.push_explained(
+                    ReachabilityEvent::HopFailure {
+                        target_id: target.id.clone(),
+                        hop,
+                        consecutive_failures: self.consecutive_failures,
+                        ts_unix_ms: run.finished_unix_ms,
+                    },
+                    analysis,
+                );
             }
         }
     }
@@ -584,7 +765,7 @@ impl TargetAnalysis {
         config: &AnalyzerConfig,
         target: &Target,
         run: &ProbeRun,
-        events: &mut Vec<ReachabilityEvent>,
+        events: &mut Emitted,
     ) {
         if self.down_reported {
             let down_for_ms = self
@@ -618,24 +799,42 @@ impl TargetAnalysis {
             let loss = run.ping.loss_pct;
             if loss > 0.0 && loss >= threshold {
                 degraded = true;
-                let from_hop = localise_loss_onset(
+                let finding = locate_loss_onset(
                     &run.hops,
                     loss,
                     run.resolved_address,
                     config.loss_persistence_ratio,
-                )
-                .and_then(|ttl| run.hops.iter().find(|hop| hop.ttl == ttl))
-                .map(hop_ref);
-                events.push(ReachabilityEvent::PacketLoss {
-                    target_id: target.id.clone(),
-                    loss_pct: loss,
-                    threshold_pct: threshold,
-                    from_hop,
-                    ts_unix_ms: run.finished_unix_ms,
+                );
+                let onset = finding.as_ref().and_then(|finding| {
+                    run.hops
+                        .iter()
+                        .find(|hop| hop.ttl == finding.ttl)
+                        .map(hop_ref)
                 });
+                let analysis = finding
+                    .as_ref()
+                    .zip(onset.as_ref())
+                    .map(|(finding, cause)| self.explain_loss(finding, cause, run, loss));
+                events.push_explained(
+                    ReachabilityEvent::PacketLoss {
+                        target_id: target.id.clone(),
+                        loss_pct: loss,
+                        threshold_pct: threshold,
+                        from_hop: onset,
+                        ts_unix_ms: run.finished_unix_ms,
+                    },
+                    analysis,
+                );
             }
         }
         self.degraded = degraded;
+        if !degraded && !run.hops.is_empty() {
+            self.healthy_rtts = self
+                .rolling
+                .iter()
+                .filter_map(|(ttl, window)| Some((*ttl, window.aggregate(*ttl).rtt_avg_ms?)))
+                .collect();
+        }
 
         if run.hops.is_empty() {
             return;
@@ -659,7 +858,7 @@ impl TargetAnalysis {
         config: &AnalyzerConfig,
         target: &Target,
         run: &ProbeRun,
-        events: &mut Vec<ReachabilityEvent>,
+        events: &mut Emitted,
     ) {
         let destination = run.resolved_address;
         let baseline_runs = config.baseline_runs.max(1);
@@ -737,6 +936,110 @@ impl TargetAnalysis {
         }
     }
 
+    fn evidence_source(&self, destination_ttl: Option<u8>) -> EvidenceSource<'_> {
+        EvidenceSource {
+            baseline: &self.baseline,
+            healthy_rtts: &self.healthy_rtts,
+            destination_ttl,
+        }
+    }
+
+    /// Why `cause` is blamed for the outage, from the streak traces that localised it.
+    fn explain_outage(
+        &self,
+        finding: &OutageFinding,
+        cause: &HopRef,
+        run: &ProbeRun,
+    ) -> IncidentAnalysis {
+        let source = self.evidence_source(self.baseline.destination_ttl);
+        let hops = source.rows(cause, |ttl| {
+            let mut window = HopWindow::default();
+            for stat in self
+                .streak_traces
+                .iter()
+                .flat_map(|trace| trace.iter())
+                .filter(|stat| stat.ttl == ttl)
+            {
+                window.push(stat, usize::MAX);
+            }
+            (!window.samples.is_empty()).then(|| window.aggregate(ttl))
+        });
+        let mut caveats = Vec::new();
+        if !finding.skipped_silent.is_empty() {
+            caveats.push(AnalysisCaveat::RateLimitedHopsSkipped {
+                ttls: finding.skipped_silent.clone(),
+            });
+        }
+        let traced_runs = self.streak_traces.len();
+        caveats.extend(EvidenceSource::common_caveats(
+            cause,
+            &hops,
+            traced_runs == 1,
+        ));
+        IncidentAnalysis {
+            basis: if finding.location.last_responsive.is_some() {
+                CauseBasis::LastAnsweringHop
+            } else {
+                CauseBasis::NoHopAnswered
+            },
+            cause: cause.clone(),
+            failed_runs: self.consecutive_failures,
+            streak_started_unix_ms: self.down_since,
+            destination_loss_pct: (run.ping.sent > 0).then_some(run.ping.loss_pct),
+            persistence_ratio: None,
+            hops,
+            caveats,
+        }
+    }
+
+    /// Why `cause` is blamed for the loss `run` saw.
+    fn explain_loss(
+        &self,
+        finding: &LossFinding,
+        cause: &HopRef,
+        run: &ProbeRun,
+        destination_loss_pct: f64,
+    ) -> IncidentAnalysis {
+        let dest_ttl = destination_ttl(&run.hops, run.resolved_address);
+        let source = self.evidence_source(dest_ttl);
+        let hops = source.rows(cause, |ttl| {
+            run.hops.iter().find(|stat| stat.ttl == ttl).cloned()
+        });
+        let skipped: Vec<u8> = run
+            .hops
+            .iter()
+            .filter(|stat| {
+                responded(stat)
+                    && stat.loss_pct > 0.0
+                    && stat.ttl < cause.ttl
+                    && dest_ttl.is_none_or(|dest| stat.ttl < dest)
+            })
+            .map(|stat| stat.ttl)
+            .collect();
+        let mut caveats = Vec::new();
+        if !skipped.is_empty() {
+            caveats.push(AnalysisCaveat::RateLimitedHopsSkipped { ttls: skipped });
+        }
+        if finding.destination_only {
+            caveats.push(AnalysisCaveat::LossOnlyAtDestination);
+        }
+        caveats.extend(EvidenceSource::common_caveats(cause, &hops, true));
+        IncidentAnalysis {
+            basis: if finding.destination_only {
+                CauseBasis::DestinationOnlyLoss
+            } else {
+                CauseBasis::LossOnset
+            },
+            cause: cause.clone(),
+            failed_runs: 1,
+            streak_started_unix_ms: None,
+            destination_loss_pct: Some(destination_loss_pct),
+            persistence_ratio: finding.persistence,
+            hops,
+            caveats,
+        }
+    }
+
     fn is_destination_hop(&self, hop: &HopRef) -> bool {
         (hop.address.is_some() && hop.address == self.destination)
             || self.baseline.destination_ttl == Some(hop.ttl)
@@ -794,13 +1097,23 @@ impl HopPathAnalyzer {
     }
 }
 
-impl PathAnalyzer for HopPathAnalyzer {
-    fn ingest(&mut self, target: &Target, run: &ProbeRun) -> Vec<ReachabilityEvent> {
+impl HopPathAnalyzer {
+    /// Like [`PathAnalyzer::ingest`], keeping the explanation of each blamed hop.
+    pub fn ingest_analysed(&mut self, target: &Target, run: &ProbeRun) -> Vec<AnalysedEvent> {
         let config = self.config;
         self.targets
             .entry(target.id.clone())
             .or_default()
             .ingest(&config, target, run)
+    }
+}
+
+impl PathAnalyzer for HopPathAnalyzer {
+    fn ingest(&mut self, target: &Target, run: &ProbeRun) -> Vec<ReachabilityEvent> {
+        self.ingest_analysed(target, run)
+            .into_iter()
+            .map(|analysed| analysed.event)
+            .collect()
     }
 
     fn state(&self, target_id: &str) -> TargetState {
@@ -824,7 +1137,7 @@ impl PathAnalyzer for HopPathAnalyzer {
 mod tests {
     use std::net::Ipv4Addr;
 
-    use uplink_proto::reachability::{ProbeMode, ProbeProtocol};
+    use uplink_proto::reachability::{ProbeMode, ProbeProtocol, ReachabilityEventKind};
 
     use super::*;
 
@@ -1106,6 +1419,213 @@ mod tests {
         assert_eq!(after_labels.len(), after.len());
         assert!(before_labels.iter().all(Option::is_none));
         assert!(after_labels.iter().all(Option::is_none));
+    }
+
+    /// Hop 1..=4 plus the destination (ip 9) at TTL 5.
+    fn healthy_route() -> Vec<HopStat> {
+        let mut hops: Vec<HopStat> = (1..=4).map(|ttl| hop(ttl, Some(ip(ttl)), 3)).collect();
+        hops.push(hop(5, Some(ip(9)), 3));
+        hops
+    }
+
+    fn analyzer_with_baseline(target: &Target) -> HopPathAnalyzer {
+        let mut analyzer = HopPathAnalyzer::default();
+        for _ in 0..3 {
+            let _ = analyzer.ingest_analysed(target, &run(healthy_route(), 10));
+        }
+        analyzer
+    }
+
+    fn explained(events: &[AnalysedEvent], kind: ReachabilityEventKind) -> &IncidentAnalysis {
+        events
+            .iter()
+            .find(|analysed| analysed.event.kind() == kind)
+            .and_then(|analysed| analysed.analysis.as_ref())
+            .expect("event carries an analysis")
+    }
+
+    fn failing_trace() -> Vec<HopStat> {
+        vec![
+            hop(1, Some(ip(1)), 3),
+            hop(2, None, 0),
+            hop(3, Some(ip(3)), 3),
+            hop(4, None, 0),
+            hop(5, None, 0),
+        ]
+    }
+
+    fn fail_three_times(analyzer: &mut HopPathAnalyzer, target: &Target) -> Vec<AnalysedEvent> {
+        let mut last = Vec::new();
+        for _ in 0..3 {
+            last = analyzer.ingest_analysed(target, &run(failing_trace(), 0));
+        }
+        last
+    }
+
+    #[test]
+    fn an_outage_explains_the_hop_after_the_last_answering_one() {
+        let target = Target::new("t", "10.0.9.1");
+        let mut analyzer = analyzer_with_baseline(&target);
+        let events = fail_three_times(&mut analyzer, &target);
+        let analysis = explained(&events, ReachabilityEventKind::EndpointDown);
+        assert_eq!(analysis.basis, CauseBasis::LastAnsweringHop);
+        assert_eq!(analysis.cause.ttl, 4);
+        assert_eq!(analysis.cause.address, Some(ip(4)));
+        assert_eq!(analysis.failed_runs, 3);
+        assert_eq!(analysis.streak_started_unix_ms, Some(0));
+        let roles: Vec<(u8, HopRole)> = analysis.hops.iter().map(|h| (h.ttl, h.role)).collect();
+        assert_eq!(
+            roles,
+            [
+                (2, HopRole::Upstream),
+                (3, HopRole::Upstream),
+                (4, HopRole::Cause),
+                (5, HopRole::Destination)
+            ]
+        );
+        let cause = &analysis.hops[2];
+        assert!(!cause.answered);
+        assert_eq!((cause.sent, cause.received), (9, 0));
+        assert_eq!(cause.rtt_healthy_ms, Some(4.0));
+        let upstream = &analysis.hops[1];
+        assert!(upstream.answered);
+        assert_eq!(upstream.rtt_avg_ms, Some(3.0));
+        assert_eq!(
+            explained(&events, ReachabilityEventKind::HopFailure),
+            analysis,
+            "both events carry the same explanation"
+        );
+    }
+
+    #[test]
+    fn an_outage_notes_skipped_silent_hops_and_a_silent_cause() {
+        let target = Target::new("t", "10.0.9.1");
+        let mut analyzer = analyzer_with_baseline(&target);
+        let events = fail_three_times(&mut analyzer, &target);
+        let analysis = explained(&events, ReachabilityEventKind::EndpointDown);
+        assert!(analysis
+            .caveats
+            .contains(&AnalysisCaveat::RateLimitedHopsSkipped { ttls: vec![2] }));
+        assert!(analysis.caveats.contains(&AnalysisCaveat::CauseDidNotReply));
+        assert!(!analysis
+            .caveats
+            .contains(&AnalysisCaveat::SingleRunEvidence));
+        assert!(analysis
+            .caveats
+            .contains(&AnalysisCaveat::EnrichmentUnavailable));
+    }
+
+    #[test]
+    fn an_outage_where_nothing_answers_blames_the_first_hop() {
+        let target = Target::new("t", "10.0.9.1");
+        let mut analyzer = analyzer_with_baseline(&target);
+        let silent: Vec<HopStat> = (1..=5).map(|ttl| hop(ttl, None, 0)).collect();
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            events = analyzer.ingest_analysed(&target, &run(silent.clone(), 0));
+        }
+        let analysis = explained(&events, ReachabilityEventKind::EndpointDown);
+        assert_eq!(analysis.basis, CauseBasis::NoHopAnswered);
+        assert_eq!(analysis.cause.ttl, 1);
+    }
+
+    #[test]
+    fn an_outage_without_trace_data_names_no_hop_and_carries_no_analysis() {
+        let target = Target::new("t", "10.0.9.1");
+        let mut analyzer = analyzer_with_baseline(&target);
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            events = analyzer.ingest_analysed(&target, &run(Vec::new(), 0));
+        }
+        assert_eq!(events.len(), 1);
+        assert!(events[0].analysis.is_none());
+    }
+
+    #[test]
+    fn a_single_traced_failure_is_flagged_as_single_run_evidence() {
+        let mut target = Target::new("t", "10.0.9.1");
+        target.thresholds.consecutive_failures = 1;
+        let mut analyzer = analyzer_with_baseline(&target);
+        let events = analyzer.ingest_analysed(&target, &run(failing_trace(), 0));
+        let analysis = explained(&events, ReachabilityEventKind::EndpointDown);
+        assert!(analysis
+            .caveats
+            .contains(&AnalysisCaveat::SingleRunEvidence));
+        assert_eq!(analysis.failed_runs, 1);
+    }
+
+    fn lossy_run(losses: &[(u8, f64)], destination_loss: f64) -> ProbeRun {
+        let mut hops = healthy_route();
+        for (ttl, loss) in losses {
+            hops[usize::from(*ttl) - 1].loss_pct = *loss;
+        }
+        let mut probe = run(hops, 7);
+        probe.ping.loss_pct = destination_loss;
+        probe
+    }
+
+    fn lossy_target() -> Target {
+        let mut target = Target::new("t", "10.0.9.1");
+        target.thresholds.loss_pct = Some(20.0);
+        target
+    }
+
+    #[test]
+    fn loss_explains_the_onset_hop_and_the_rate_limited_hop_it_skipped() {
+        let target = lossy_target();
+        let mut analyzer = analyzer_with_baseline(&target);
+        let probe = lossy_run(&[(2, 66.0), (4, 30.0), (5, 30.0)], 30.0);
+        let events = analyzer.ingest_analysed(&target, &probe);
+        let analysis = explained(&events, ReachabilityEventKind::PacketLoss);
+        assert_eq!(analysis.basis, CauseBasis::LossOnset);
+        assert_eq!(analysis.cause.ttl, 4);
+        assert_eq!(analysis.destination_loss_pct, Some(30.0));
+        assert_eq!(analysis.persistence_ratio, Some(1.0));
+        assert_eq!(analysis.failed_runs, 1);
+        assert!(analysis
+            .caveats
+            .contains(&AnalysisCaveat::RateLimitedHopsSkipped { ttls: vec![2] }));
+        assert!(analysis
+            .caveats
+            .contains(&AnalysisCaveat::SingleRunEvidence));
+        assert!(!analysis.caveats.contains(&AnalysisCaveat::CauseDidNotReply));
+        let cause = analysis
+            .hops
+            .iter()
+            .find(|h| h.role == HopRole::Cause)
+            .unwrap();
+        assert_eq!(cause.loss_pct, 30.0);
+        assert_eq!(cause.rtt_healthy_ms, Some(4.0));
+    }
+
+    #[test]
+    fn loss_only_at_the_destination_blames_the_destination() {
+        let target = lossy_target();
+        let mut analyzer = analyzer_with_baseline(&target);
+        let probe = lossy_run(&[(5, 30.0)], 30.0);
+        let events = analyzer.ingest_analysed(&target, &probe);
+        let analysis = explained(&events, ReachabilityEventKind::PacketLoss);
+        assert_eq!(analysis.basis, CauseBasis::DestinationOnlyLoss);
+        assert_eq!(analysis.cause.ttl, 5);
+        assert_eq!(analysis.persistence_ratio, None);
+        assert!(analysis
+            .caveats
+            .contains(&AnalysisCaveat::LossOnlyAtDestination));
+    }
+
+    #[test]
+    fn explanations_are_deterministic_and_leave_events_unchanged() {
+        let target = Target::new("t", "10.0.9.1");
+        let first = fail_three_times(&mut analyzer_with_baseline(&target), &target);
+        let second = fail_three_times(&mut analyzer_with_baseline(&target), &target);
+        assert_eq!(first, second);
+        let mut plain = analyzer_with_baseline(&target);
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            events = plain.ingest(&target, &run(failing_trace(), 0));
+        }
+        let analysed: Vec<_> = first.into_iter().map(|a| a.event).collect();
+        assert_eq!(events, analysed);
     }
 
     #[test]

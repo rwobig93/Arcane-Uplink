@@ -76,6 +76,17 @@ const INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// the boot history is checked at start and then rarely.
 const BOOT_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// How far apart a journal's removal and install of one package family may
+/// be and still count as one package-manager transaction.
+const TRANSACTION_WINDOW_MS: i64 = 120_000;
+
+/// Collapses a journal batch's removal plus install of one package family
+/// (kernel ABI bumps, t64 library renames, installonly kernel rotation) into
+/// one update; see [`InventoryDiff::pair_updates`].
+fn pair_transactions(events: Vec<InstallEvent>) -> Vec<InstallEvent> {
+    InventoryDiff::pair_updates(events, Some(TRANSACTION_WINDOW_MS))
+}
+
 pub fn build(
     ctx: &PillarBuildContext,
     store: Arc<dyn InstallsPersistence>,
@@ -741,6 +752,86 @@ mod tests {
         // An explicit rescan refreshes it.
         reconcile(&source, &shared, &mut last_refresh, true).await;
         assert!(store.load_inventory(&dpkg).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn journal_sources_never_diff_their_inventory_into_events() {
+        let concrete = FakeSource::new(PackageSourceKind::Dpkg, ChangeStrategy::Journal);
+        let record = |name: &str, version: &str| {
+            let mut record = PackageRecord::new(
+                PackageKey::source_name(&PackageSourceKind::Dpkg, name),
+                name,
+                PackageSourceKind::Dpkg,
+            );
+            record.version = Some(version.into());
+            record
+        };
+        concrete
+            .inventory
+            .lock()
+            .await
+            .push(record("curl", "8.5.0-1"));
+        let source: Arc<dyn PackageSource> = concrete.clone();
+        let store = Arc::new(MemoryStore::default());
+        let (shared, mut alerts) = shared_with_alerts(&source, store.clone());
+        let mut last_refresh = None;
+
+        reconcile(&source, &shared, &mut last_refresh, true).await;
+        // The journal already reported these changes; the forced inventory
+        // refresh must only store the new snapshot.
+        *concrete.inventory.lock().await = vec![record("curl", "8.5.0-2"), record("jq", "1.7")];
+        reconcile(&source, &shared, &mut last_refresh, true).await;
+
+        assert!(store.events.lock().await.is_empty());
+        assert!(alerts.try_recv().is_err());
+        assert_eq!(
+            store
+                .load_inventory(&PackageSourceKind::Dpkg)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn journal_transactions_pair_within_the_window_only() {
+        let event = |name: &str, version: &str, kind: InstallEventKind, ts: i64| {
+            let mut package = PackageRecord::new(
+                PackageKey::source_name(&PackageSourceKind::Dpkg, name),
+                name,
+                PackageSourceKind::Dpkg,
+            );
+            package.version = Some(version.into());
+            package.extra.insert("arch".into(), "amd64".into());
+            InstallEvent {
+                package,
+                kind,
+                ts_unix_ms: ts,
+                precision: TimestampPrecision::Exact,
+                detected_by: PackageSourceKind::Dpkg,
+            }
+        };
+        let install = event(
+            "linux-image-6.8.0-50-generic",
+            "6.8.0-50.51",
+            InstallEventKind::Installed,
+            0,
+        );
+        let near = event(
+            "linux-image-6.8.0-45-generic",
+            "6.8.0-45.45",
+            InstallEventKind::Uninstalled,
+            TRANSACTION_WINDOW_MS,
+        );
+        let far = event(
+            "linux-image-6.8.0-45-generic",
+            "6.8.0-45.45",
+            InstallEventKind::Uninstalled,
+            TRANSACTION_WINDOW_MS + 1,
+        );
+        assert_eq!(pair_transactions(vec![install.clone(), near]).len(), 1);
+        assert_eq!(pair_transactions(vec![install, far]).len(), 2);
     }
 
     fn shared_with_alerts(

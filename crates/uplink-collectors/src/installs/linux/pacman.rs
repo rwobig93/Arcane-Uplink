@@ -21,6 +21,7 @@ use super::exec::{command_exists, CommandRunner, SystemCommandRunner};
 use super::watch::FileWatcher;
 use crate::error::SourceError;
 use crate::installs::common::source::{ChangeStrategy, JournalBatch, PackageSource};
+use crate::installs::common::PackageIdentity;
 
 const DEFAULT_LOG_PATH: &str = "/var/log/pacman.log";
 const DEFAULT_LOCAL_DB_DIR: &str = "/var/lib/pacman/local";
@@ -131,6 +132,7 @@ fn parse_inventory(output: &str) -> Vec<PackageRecord> {
             let kind = PackageSourceKind::Pacman;
             let mut record = PackageRecord::new(PackageKey::source_name(&kind, name), name, kind);
             record.version = Some(version.to_string());
+            PackageIdentity::attach(&mut record);
             Some(record)
         })
         .collect()
@@ -235,7 +237,14 @@ fn read_journal_blocking(
     file.seek(SeekFrom::Start(start))?;
     let mut contents = String::new();
     file.read_to_string(&mut contents)?;
-    let events = contents.lines().filter_map(parse_line).collect();
+    let events = contents
+        .lines()
+        .filter_map(parse_line)
+        .map(|mut event| {
+            PackageIdentity::attach(&mut event.package);
+            event
+        })
+        .collect();
     Ok(JournalBatch {
         events,
         cursor: Some(len.to_string()),

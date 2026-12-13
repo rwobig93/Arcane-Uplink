@@ -113,6 +113,8 @@ impl ResourceSampler for RecordingSampler {
                 disk_write_bps: None,
                 gpu_pct: None,
                 ppid: None,
+                cpu_total_pct: None,
+                service: None,
             }]
         } else {
             Vec::new()

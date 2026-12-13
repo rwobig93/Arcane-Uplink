@@ -1,0 +1,6 @@
+libc6	2.39-0ubuntu8.3	amd64	install ok installed	13040
+libc6	2.39-0ubuntu8.3	i386	install ok installed	12540
+curl	8.5.0-2ubuntu10.4	amd64	install ok installed	508
+libgcc-s1	14-20240412-0ubuntu1	i386	install ok installed	140
+libgcc-s1	14-20240412-0ubuntu1	amd64	install ok installed	140
+tzdata	2024a-3ubuntu1.1	all	install ok installed	1501

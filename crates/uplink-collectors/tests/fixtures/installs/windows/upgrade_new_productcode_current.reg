@@ -1,0 +1,17 @@
+Windows Registry Editor Version 5.00
+
+; After the major upgrade: new ProductCode and DisplayName, same UpgradeCode.
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{11111111-AAAA-4BBB-8CCC-000000002024}]
+"DisplayName"="Contoso Agent 2024"
+"DisplayVersion"="24.1.0"
+"Publisher"="Contoso"
+"WindowsInstaller"=dword:00000001
+"UpgradeCode"="{9A8B7C6D-5E4F-4A3B-8C2D-1E0F00000001}"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{22222222-AAAA-4BBB-8CCC-000000000001}]
+"DisplayName"="Contoso Sidecar"
+"DisplayVersion"="1.0.0"
+"Publisher"="Contoso"
+"WindowsInstaller"=dword:00000001
+"UpgradeCode"="{9A8B7C6D-5E4F-4A3B-8C2D-1E0F00000002}"

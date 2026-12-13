@@ -2,10 +2,11 @@
 
 use uplink_proto::query::UnixMs;
 use uplink_proto::resources::{
-    ProcessSort, ProcessStats, ResourceCapabilities, ResourceMetric, ResourceSettings,
-    ResourceSnapshot, SeriesKey,
+    CpuSensorStatus, ProcessSort, ProcessStats, ResourceCapabilities, ResourceMetric,
+    ResourceSettings, ResourceSnapshot, SeriesKey,
 };
 
+use super::process_usage::ProcessUsageTick;
 use crate::error::SourceError;
 
 /// Per-OS resource snapshot producer (sysinfo + PDH/NVML on Windows,
@@ -35,6 +36,18 @@ pub trait ResourceSampler: Send {
         sort: ProcessSort,
         limit: u32,
     ) -> Result<Vec<ProcessStats>, SourceError>;
+
+    /// Cumulative counters of every process for per-app usage history;
+    /// `Ok(None)` where the platform has no source.
+    fn process_usage(&mut self) -> Result<Option<ProcessUsageTick>, SourceError> {
+        Ok(None)
+    }
+
+    /// Re-probes the CPU package sensor now and returns its status; `None` where the platform
+    /// has no such sensor check.
+    fn probe_cpu_sensor(&mut self) -> Option<CpuSensorStatus> {
+        None
+    }
 }
 
 /// One value for one store series.
@@ -144,7 +157,7 @@ pub fn metric_samples(snapshot: &ResourceSnapshot) -> Vec<MetricSample> {
     if let Some(load) = snapshot.system.load_average {
         push(ResourceMetric::LoadAverage1m, None, load.one);
     }
-    if let Some(pressure) = snapshot.pressure {
+    if let Some(pressure) = &snapshot.pressure {
         push(
             ResourceMetric::PressureCpuSomeAvg10,
             None,
@@ -160,6 +173,14 @@ pub fn metric_samples(snapshot: &ResourceSnapshot) -> Vec<MetricSample> {
             None,
             pressure.io_some_avg10,
         );
+        if let Some(detail) = &pressure.detail {
+            if let Some(full) = detail.memory.full {
+                push(ResourceMetric::PressureMemoryFullAvg10, None, full.avg10);
+            }
+            if let Some(full) = detail.io.full {
+                push(ResourceMetric::PressureIoFullAvg10, None, full.avg10);
+            }
+        }
     }
     for reading in &snapshot.temperatures {
         push(
@@ -176,7 +197,8 @@ mod tests {
     use super::*;
     use uplink_proto::resources::{
         CpuStats, DiskStats, EffectiveLinkSpeed, GpuStats, InterfaceStats, MemoryStats,
-        PressureStats, SystemStats, TemperatureReading,
+        PressureDetail, PressureResource, PressureSource, PressureStats, PressureWindows,
+        SystemStats, TemperatureReading,
     };
 
     fn snapshot() -> ResourceSnapshot {
@@ -222,6 +244,7 @@ mod tests {
                 cpu_some_avg10: 1.0,
                 memory_some_avg10: 2.0,
                 io_some_avg10: 3.0,
+                detail: None,
             }),
             temperatures: vec![],
             capabilities: ResourceCapabilities::default(),
@@ -254,6 +277,39 @@ mod tests {
                 "resources.pressure.memory_some_avg10",
                 "resources.pressure.io_some_avg10",
             ]
+        );
+    }
+
+    #[test]
+    fn full_pressure_series_are_emitted_only_when_present() {
+        let full = PressureWindows {
+            avg10: 7.0,
+            avg60: 0.0,
+            avg300: 0.0,
+        };
+        let mut snapshot = snapshot();
+        let full_series = |snapshot: &ResourceSnapshot| -> Vec<(String, f64)> {
+            metric_samples(snapshot)
+                .into_iter()
+                .filter(|s| s.key.series_name().contains("_full_"))
+                .map(|s| (s.key.series_name(), s.value))
+                .collect()
+        };
+        assert!(full_series(&snapshot).is_empty());
+
+        snapshot.pressure.as_mut().unwrap().detail = Some(PressureDetail {
+            source: PressureSource::LinuxSystem,
+            cpu: PressureResource::default(),
+            memory: PressureResource {
+                full: Some(full),
+                ..PressureResource::default()
+            },
+            io: PressureResource::default(),
+            windows: None,
+        });
+        assert_eq!(
+            full_series(&snapshot),
+            vec![("resources.pressure.memory_full_avg10".to_owned(), 7.0)]
         );
     }
 

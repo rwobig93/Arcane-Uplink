@@ -18,25 +18,29 @@ use sysinfo::{
 use uplink_core::collector::PrivilegeMode;
 use uplink_core::time::now_unix_ms;
 use uplink_proto::resources::{
-    CpuStats, CpuTempCause, DiskStats, InterfaceStats, MemoryStats, ProcessSort, ProcessStats,
-    ResourceCapabilities, ResourceSettings, ResourceSnapshot, SystemStats, TemperatureKind,
+    CpuSensorStatus, CpuStats, CpuTempCause, DiskStats, InterfaceStats, MemoryStats, ProcessIoScope, ProcessSort,
+    ProcessStats, ResourceCapabilities, ResourceSettings, ResourceSnapshot, SystemStats, TemperatureKind,
     TemperatureReading,
 };
 
 use super::battery_temp::BatteryTemperatureSource;
-use super::cpu_die_temp::{CpuDieTemperature, OpenError};
+use super::cpu_die_temp::{unbuilt_status, CpuDieTemperature, OpenError};
 use super::drive_temp::DriveTemperatureSource;
 use super::gpu::{GpuSource, PdhGpuSource};
 use super::net_link::IpHelperLinkSource;
+use super::process_table::{LiveProcessContext, ProcessUsageSource};
 use super::pdh::{
     logical_disk_instance, CpuFrequencySource, DiskBusySource, PdhCpuFrequencySource,
     PdhDiskBusySource,
 };
+use super::pressure::{WindowsPressure, UNAVAILABLE_REASON as PRESSURE_UNAVAILABLE_REASON};
 use super::smbios::SmbiosTable;
 use super::thermal_zone::{unavailable_reason, ThermalZoneSource};
 use crate::error::SourceError;
 use crate::resources::common::virt::VirtualMachine;
-use crate::resources::common::{CounterRates, LinkRefresher, ResourceSampler};
+use crate::resources::common::{
+    CounterRates, LinkRefresher, ProcessUsageTick, ResourceSampler,
+};
 use crate::service::{BuildError, PillarBuildContext};
 
 /// Disk/network cumulative-counter keys: `(instance name, "r"|"w"/"rx"|"tx")`.
@@ -51,6 +55,8 @@ pub struct WindowsResourceSampler {
     gpu: Option<Box<dyn GpuSource>>,
     cpu_freq: Option<Box<dyn CpuFrequencySource>>,
     disk_busy: Option<Box<dyn DiskBusySource>>,
+    /// Waiting estimates; `None` when the queue-length counter cannot be opened.
+    pressure: Option<WindowsPressure>,
     temps: Option<ThermalZoneSource>,
     drive_temps: Option<DriveTemperatureSource>,
     battery_temps: Option<BatteryTemperatureSource>,
@@ -66,6 +72,8 @@ pub struct WindowsResourceSampler {
     /// Static hardware facts, resolved once at construction.
     physical_cores: Option<u32>,
     memory_speed_mts: Option<u32>,
+    /// Per-process usage ticks and the live table's service/I/O context.
+    process_usage: ProcessUsageSource,
 }
 
 impl WindowsResourceSampler {
@@ -77,6 +85,7 @@ impl WindowsResourceSampler {
         // policy-restricted) just means `gpu_available: false`, never a
         // hard build failure.
         let gpu = PdhGpuSource::open()
+            .map_err(|err| tracing::warn!(error = %err, "GPU counters unavailable"))
             .ok()
             .map(|source| Box::new(source) as Box<dyn GpuSource>);
         // Same reasoning as GPU: a locked-down registry or an unreadable PDH
@@ -84,14 +93,19 @@ impl WindowsResourceSampler {
         // hard build failure - `sample()` falls back to sysinfo's
         // `Cpu::frequency()` for every tick when this is `None`.
         let cpu_freq = PdhCpuFrequencySource::open()
+            .map_err(|err| tracing::warn!(error = %err, "CPU frequency counter unavailable"))
             .ok()
             .map(|source| Box::new(source) as Box<dyn CpuFrequencySource>);
         // Same reasoning again: the `\LogicalDisk(*)\% Idle Time` counter set
         // can be absent or disabled, which costs disk busy-percent for the
         // life of the process and nothing else.
         let disk_busy = PdhDiskBusySource::open()
+            .map_err(|err| tracing::warn!(error = %err, "disk busy counter unavailable"))
             .ok()
             .map(|source| Box::new(source) as Box<dyn DiskBusySource>);
+        let pressure = WindowsPressure::open()
+            .map_err(|err| tracing::warn!(error = %err, "pressure counters unavailable"))
+            .ok();
         // Same reasoning: a missing thermal-zone counter set only costs the
         // CPU temperature series.
         let temps = ThermalZoneSource::open().ok();
@@ -132,6 +146,7 @@ impl WindowsResourceSampler {
             gpu,
             cpu_freq,
             disk_busy,
+            pressure,
             temps,
             drive_temps,
             battery_temps,
@@ -141,6 +156,7 @@ impl WindowsResourceSampler {
             system_drive: system_drive(),
             physical_cores: System::physical_core_count().and_then(|n| u32::try_from(n).ok()),
             memory_speed_mts: smbios.and_then(|table| table.memory_speed_mts()),
+            process_usage: ProcessUsageSource::new(),
         })
     }
 
@@ -187,6 +203,15 @@ impl WindowsResourceSampler {
         }
     }
 
+    /// The CPU package sensor's status; a sensor that was never built (not privileged, virtual
+    /// machine) reports why.
+    fn cpu_sensor_status(&self) -> Option<CpuSensorStatus> {
+        Some(match &self.cpu_die {
+            Some(die) => die.status(Instant::now()),
+            None => unbuilt_status(self.die_skipped.as_ref()),
+        })
+    }
+
     fn capabilities(&self) -> ResourceCapabilities {
         let temps_available = self
             .temps
@@ -207,12 +232,18 @@ impl WindowsResourceSampler {
             disk_io_available: true,
             gpu_available: gpu_adapters,
             per_process_gpu_available: gpu_adapters,
-            pressure_available: false,
+            pressure_available: self.pressure.is_some(),
             load_average_available: false,
             temperatures_available: temps_available,
             smart_available: false,
             cpu_temps_requires: unavailable_reason(temps_available),
             cpu_temps_action_url: None,
+            process_io: ProcessIoScope::AllIo,
+            cpu_sensor: None,
+            pressure_requires: self
+                .pressure
+                .is_none()
+                .then(|| PRESSURE_UNAVAILABLE_REASON.to_owned()),
         }
     }
 }
@@ -283,6 +314,11 @@ impl ResourceSampler for WindowsResourceSampler {
 
         // One PDH read for the whole tick, keyed by drive letter; correlated
         // onto each sysinfo volume below.
+        let logical_cpus = u32::try_from(self.system.cpus().len()).unwrap_or(u32::MAX);
+        let pressure = self
+            .pressure
+            .as_mut()
+            .and_then(|pressure| pressure.sample(ts, logical_cpus));
         let disk_busy = self.disk_busy_pct();
         let mut disks = Vec::new();
         for disk in self.disks.list() {
@@ -393,14 +429,16 @@ impl ResourceSampler for WindowsResourceSampler {
             .and_then(OpenError::cause)
             .or_else(|| self.die_skipped.clone());
         apply_temperature_readings(&mut capabilities, &temperatures, cause.as_ref());
+        capabilities.cpu_sensor = self.cpu_sensor_status();
 
         let processes = if gather_processes {
             let top_n = settings.top_n_processes.max(1) as usize;
+            let live = self.process_usage.live_context(self.system.cpus().len());
             let mut processes: Vec<ProcessStats> = self
                 .system
                 .processes()
                 .values()
-                .map(|p| to_process_stats(p, &per_process_gpu))
+                .map(|p| to_process_stats(p, &per_process_gpu, &live))
                 .collect();
             sort_processes(&mut processes, ProcessSort::Cpu);
             processes.truncate(top_n);
@@ -421,10 +459,17 @@ impl ResourceSampler for WindowsResourceSampler {
                 uptime_secs: System::uptime(),
                 load_average: None,
             },
-            pressure: None,
+            pressure,
             temperatures,
             capabilities,
         })
+    }
+
+    fn probe_cpu_sensor(&mut self) -> Option<CpuSensorStatus> {
+        if let Some(die) = self.cpu_die.as_mut() {
+            die.force_probe(Instant::now());
+        }
+        self.cpu_sensor_status()
     }
 
     fn processes(
@@ -438,25 +483,35 @@ impl ResourceSampler for WindowsResourceSampler {
             ProcessRefreshKind::everything(),
         );
         let empty = HashMap::new();
+        let live = self.process_usage.live_context(self.system.cpus().len());
         let mut processes: Vec<ProcessStats> = self
             .system
             .processes()
             .values()
-            .map(|p| to_process_stats(p, &empty))
+            .map(|p| to_process_stats(p, &empty, &live))
             .collect();
         sort_processes(&mut processes, sort);
         processes.truncate(limit as usize);
         Ok(processes)
+    }
+
+    fn process_usage(&mut self) -> Result<Option<ProcessUsageTick>, SourceError> {
+        self.system.refresh_memory();
+        let logical_cpus = u32::try_from(self.system.cpus().len()).unwrap_or(u32::MAX);
+        self.process_usage
+            .tick(logical_cpus, self.system.used_memory())
+            .map(Some)
     }
 }
 
 fn to_process_stats(
     process: &sysinfo::Process,
     gpu: &HashMap<u32, super::gpu::ProcessGpuUsage>,
+    live: &LiveProcessContext,
 ) -> ProcessStats {
     let pid = process.pid().as_u32();
     let gpu_usage = gpu.get(&pid).copied().unwrap_or_default();
-    ProcessStats {
+    let mut stats = ProcessStats {
         pid,
         start_time_ticks: process.start_time(),
         name: process.name().to_string_lossy().to_string(),
@@ -468,7 +523,11 @@ fn to_process_stats(
         disk_write_bps: None,
         gpu_pct: gpu_usage.gpu_pct,
         ppid: process.parent().map(|parent| parent.as_u32()),
-    }
+        cpu_total_pct: None,
+        service: None,
+    };
+    live.apply(process, &mut stats);
+    stats
 }
 
 fn sort_processes(processes: &mut [ProcessStats], sort: ProcessSort) {
@@ -552,6 +611,7 @@ mod tests {
             gpu,
             cpu_freq,
             disk_busy,
+            pressure: None,
             temps: None,
             drive_temps: None,
             battery_temps: None,
@@ -561,6 +621,7 @@ mod tests {
             system_drive: system_drive(),
             physical_cores: None,
             memory_speed_mts: None,
+            process_usage: ProcessUsageSource::new(),
         }
     }
 
@@ -1176,6 +1237,7 @@ mod tests {
             },
             CpuTempCause::DeviceError {
                 step: "open".into(),
+                code: None,
             },
         ];
         for cause in causes {
@@ -1192,10 +1254,9 @@ mod tests {
     #[test]
     fn the_driver_not_running_reason_carries_the_service_exit_code() {
         let mut caps = sampler().capabilities();
-        let cause = OpenError::DriverNotRunning {
+        let cause = Some(CpuTempCause::DriverNotRunning {
             exit_code: Some(1077),
-        }
-        .cause();
+        });
         apply_temperature_readings(&mut caps, &[], cause.as_ref());
         let reason = caps.cpu_temps_requires.expect("a reason");
         assert!(reason.starts_with("[driver_not_running=1077]"), "{reason}");
@@ -1206,6 +1267,21 @@ mod tests {
         let mut caps = sampler().capabilities();
         apply_temperature_readings(&mut caps, &[], None);
         assert_eq!(caps.cpu_temps_requires, unavailable_reason(false));
+    }
+
+    #[test]
+    fn live_rows_carry_machine_share_cpu_and_io_rates_after_the_second_refresh() {
+        let mut sampler = sampler();
+        let first = sampler.processes(ProcessSort::Cpu, u32::MAX).unwrap();
+        assert!(first.iter().all(|p| p.disk_read_bps.is_none()));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let second = sampler.processes(ProcessSort::Cpu, u32::MAX).unwrap();
+        assert!(!second.is_empty());
+        for process in &second {
+            let share = process.cpu_total_pct.expect("machine share");
+            assert!((0.0..=100.0).contains(&share), "{share}");
+        }
+        assert!(second.iter().any(|p| p.disk_write_bps.is_some()));
     }
 
     #[test]

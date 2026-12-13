@@ -87,27 +87,34 @@ pub fn parse_msi_event(event: &RenderedEvent) -> Option<MsiEvent> {
 /// within `window_ms` of the diff event's timestamp: the exact log time and
 /// `PackageSourceKind::Msi` replace the detected/approximate timestamp, and a
 /// status event reporting a nonzero code turns the event into
-/// [`InstallEventKind::Failed`]. Events with no match are returned unchanged.
-/// Pure and side-effect free so it is unit-testable without a live log.
+/// [`InstallEventKind::Failed`]. A log entry whose product name equals the
+/// package name wins over a closer one that only contains it (or is
+/// contained in it), so a sibling product's entry cannot claim the event.
+/// Events with no match are returned unchanged. Pure and side-effect free so
+/// it is unit-testable without a live log.
 pub fn correlate(
     mut diff_events: Vec<uplink_proto::installs::InstallEvent>,
     msi_events: &[MsiEvent],
     window_ms: i64,
 ) -> Vec<uplink_proto::installs::InstallEvent> {
     for diff_event in &mut diff_events {
-        let name = diff_event.package.name.to_ascii_lowercase();
+        let name = diff_event.package.name.trim().to_ascii_lowercase();
         let best = msi_events
             .iter()
             .filter(|msi| (msi.ts_unix_ms - diff_event.ts_unix_ms).abs() <= window_ms)
-            .filter(|msi| {
-                msi.product_hint()
-                    .map(|hint| {
-                        let hint = hint.to_ascii_lowercase();
-                        hint.contains(&name) || name.contains(&hint)
-                    })
-                    .unwrap_or(false)
+            .filter_map(|msi| {
+                let hint = msi.product_hint()?.trim().to_ascii_lowercase();
+                let rank = if hint == name {
+                    0
+                } else if hint.contains(&name) || name.contains(&hint) {
+                    1
+                } else {
+                    return None;
+                };
+                Some((rank, msi))
             })
-            .min_by_key(|msi| (msi.ts_unix_ms - diff_event.ts_unix_ms).abs());
+            .min_by_key(|(rank, msi)| (*rank, (msi.ts_unix_ms - diff_event.ts_unix_ms).abs()))
+            .map(|(_, msi)| msi);
 
         let Some(msi) = best else { continue };
         diff_event.ts_unix_ms = msi.ts_unix_ms;
@@ -250,6 +257,26 @@ mod tests {
                 reason: "MSI installer error 1603".into()
             }
         );
+    }
+
+    #[test]
+    fn correlate_prefers_an_exact_product_name_over_a_closer_substring_match() {
+        let diff = vec![diff_event("My App", 1_000)];
+        let msi = vec![
+            MsiEvent {
+                event_id: EVENT_INSTALL_STATUS,
+                ts_unix_ms: 1_010,
+                data: vec!["My App Helper".into(), "1603".into()],
+            },
+            MsiEvent {
+                event_id: EVENT_INSTALL_SUCCESS,
+                ts_unix_ms: 1_900,
+                data: vec!["my app".into()],
+            },
+        ];
+        let result = correlate(diff, &msi, 5_000);
+        assert_eq!(result[0].ts_unix_ms, 1_900);
+        assert_eq!(result[0].kind, InstallEventKind::Installed);
     }
 
     #[test]

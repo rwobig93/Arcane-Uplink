@@ -39,14 +39,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use uplink_proto::resources::GpuStats;
-use windows::Win32::System::Performance::PDH_HCOUNTER;
 
 use super::d3dkmt::AdapterPerf;
 use super::dxgi::{AdapterLuid, DxgiAdapter};
 use super::nvml::{NvmlDevice, NvmlSource};
 use super::pdh::{
-    parse_gpu_engine_type, parse_gpu_instance_pid, parse_gpu_luid, sync_wildcard_counters,
-    PdhQuery, GPU_ADAPTER_MEMORY_PATH, GPU_ENGINE_UTIL_PATH, GPU_PROCESS_MEMORY_PATH,
+    parse_gpu_engine_type, parse_gpu_instance_pid, parse_gpu_luid, read_wildcard, PdhQuery,
+    WildcardCounter, GPU_ADAPTER_MEMORY_PATH, GPU_ENGINE_UTIL_PATH, GPU_PROCESS_MEMORY_PATH,
 };
 use crate::error::SourceError;
 
@@ -285,9 +284,11 @@ pub trait GpuSource: Send {
 
 pub struct PdhGpuSource {
     query: PdhQuery,
-    engine_counters: HashMap<String, PDH_HCOUNTER>,
-    memory_counters: HashMap<String, PDH_HCOUNTER>,
-    adapter_memory_counters: HashMap<String, PDH_HCOUNTER>,
+    /// A counter set the machine does not provide (logged once when the source opens) stays
+    /// `None` and reads as no instances.
+    engine_counters: Option<WildcardCounter>,
+    memory_counters: Option<WildcardCounter>,
+    adapter_memory_counters: Option<WildcardCounter>,
     adapters: AdapterTable,
     nvml: Option<NvmlSource>,
     adapter_perf: AdapterPerf,
@@ -309,58 +310,44 @@ impl PdhGpuSource {
             Ok(found) => adapters.absorb_dxgi(&found),
             Err(err) => tracing::debug!(error = %err, "DXGI adapter enumeration unavailable"),
         }
+        let mut query = PdhQuery::open()?;
+        // `add_counter` has already logged why a set could not be opened.
+        let engine_counters = query.add_wildcard(GPU_ENGINE_UTIL_PATH).ok();
+        let memory_counters = query.add_wildcard(GPU_PROCESS_MEMORY_PATH).ok();
+        let adapter_memory_counters = query.add_wildcard(GPU_ADAPTER_MEMORY_PATH).ok();
         Ok(Self {
-            query: PdhQuery::open()?,
-            engine_counters: HashMap::new(),
-            memory_counters: HashMap::new(),
-            adapter_memory_counters: HashMap::new(),
+            query,
+            engine_counters,
+            memory_counters,
+            adapter_memory_counters,
             adapters,
             nvml: NvmlSource::probe(),
             adapter_perf: AdapterPerf::new(),
         })
     }
 
-    /// Re-expands the wildcard paths, adding counters for newly seen
-    /// instances and dropping ones that vanished (process exited), then
-    /// collects one round of data. Utilization is a difference counter, so
-    /// the first sample after a given instance appears reports `None` -
+    /// Collects one round of data. Utilization is a difference counter, so
+    /// the first sample after a given instance appears reports no value -
     /// callers just see a slightly delayed value for brand-new processes,
     /// never a hard error.
     fn refresh_counter_sets(&mut self) -> Result<(), SourceError> {
-        sync_wildcard_counters(
-            &mut self.query,
-            &mut self.engine_counters,
-            GPU_ENGINE_UTIL_PATH,
-        )?;
-        sync_wildcard_counters(
-            &mut self.query,
-            &mut self.memory_counters,
-            GPU_PROCESS_MEMORY_PATH,
-        )?;
-        sync_wildcard_counters(
-            &mut self.query,
-            &mut self.adapter_memory_counters,
-            GPU_ADAPTER_MEMORY_PATH,
-        )?;
         self.query.collect()
     }
 
     fn read_tick(&mut self) -> Result<GpuTick, SourceError> {
         let mut tick = GpuTick::default();
         let mut util_by_pid: HashMap<u32, f64> = HashMap::new();
-        let mut engine_readings: Vec<(AdapterLuid, &str, f64)> = Vec::new();
+        let mut engine_readings: Vec<(AdapterLuid, String, f64)> = Vec::new();
 
-        for (instance, counter) in &self.engine_counters {
-            let Some(value) = PdhQuery::formatted_value(*counter)? else {
-                continue;
-            };
+        for (instance, value) in read_wildcard(&mut self.engine_counters)? {
+            let instance = instance.as_str();
             // GPU Engine 3D/Compute/Copy/VideoDecode instances each report
             // 0-100 for their own eng_N queue; folded into `tick.util_pct`
             // below by `aggregate_engine_util` (sum same-type instances, then
             // max across types).
             if let Some(engine_type) = parse_gpu_engine_type(instance) {
                 if let Some(luid) = parse_gpu_luid(instance) {
-                    engine_readings.push((luid, engine_type, value));
+                    engine_readings.push((luid, engine_type.to_string(), value));
                 }
             }
             if let Some(pid) = parse_gpu_instance_pid(instance) {
@@ -368,23 +355,27 @@ impl PdhGpuSource {
                 *entry = (*entry + value).min(100.0);
             }
         }
-        tick.util_pct = aggregate_engine_util(engine_readings);
+        tick.util_pct = aggregate_engine_util(
+            engine_readings
+                .iter()
+                .map(|(luid, engine_type, value)| (*luid, engine_type.as_str(), *value)),
+        );
 
         let mut memory_by_pid: HashMap<u32, u64> = HashMap::new();
-        for (instance, counter) in &self.memory_counters {
-            let Some(bytes) = PdhQuery::formatted_value(*counter)?.and_then(counter_bytes) else {
+        for (instance, value) in read_wildcard(&mut self.memory_counters)? {
+            let Some(bytes) = counter_bytes(value) else {
                 continue;
             };
-            if let Some(pid) = parse_gpu_instance_pid(instance) {
+            if let Some(pid) = parse_gpu_instance_pid(&instance) {
                 *memory_by_pid.entry(pid).or_default() += bytes;
             }
         }
 
-        for (instance, counter) in &self.adapter_memory_counters {
-            let Some(bytes) = PdhQuery::formatted_value(*counter)?.and_then(counter_bytes) else {
+        for (instance, value) in read_wildcard(&mut self.adapter_memory_counters)? {
+            let Some(bytes) = counter_bytes(value) else {
                 continue;
             };
-            if let Some(luid) = parse_gpu_luid(instance) {
+            if let Some(luid) = parse_gpu_luid(&instance) {
                 // Summed across `phys_N` nodes of one LUID only - linked
                 // adapters (LDA/SLI) expose one instance per physical node
                 // and those pools are disjoint. This is not the per-process

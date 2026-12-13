@@ -19,9 +19,8 @@ use uplink_core::collector::PrivilegeMode;
 use uplink_core::time::now_unix_ms;
 use uplink_proto::query::UnixMs;
 use uplink_proto::resources::{
-    CpuStats, DiskStats, InterfaceStats, LoadAverage, MemoryStats, PressureStats, ProcessSort,
-    ProcessStats, ResourceCapabilities, ResourceSettings, ResourceSnapshot, SmartHealth,
-    SystemStats,
+    CpuStats, DiskStats, InterfaceStats, LoadAverage, MemoryStats, ProcessSort, ProcessStats,
+    ResourceCapabilities, ResourceSettings, ResourceSnapshot, SmartHealth, SystemStats,
 };
 
 use super::amdgpu::read_amdgpu_cards;
@@ -30,11 +29,15 @@ use super::fdinfo::{read_process_fdinfo, total_engine_ns};
 use super::hwmon::read_hwmon_dir;
 use super::net_link::SysfsLinkSource;
 use super::nvml::NvmlSource;
-use super::psi::read_pressure_file;
+use super::process_table::{LiveProcessContext, ProcessUsageSource};
+use super::psi::PsiReader;
 use super::smart::query_smart_health;
 use crate::error::SourceError;
 use crate::resources::common::virt::VirtualMachine;
-use crate::resources::common::{CounterRates, LinkRefresher, ResourceSampler};
+use crate::network::linux::procfs::ProcFs;
+use crate::resources::common::{
+    CounterRates, LinkRefresher, ProcessUsageTick, ResourceSampler,
+};
 use crate::service::{BuildError, PillarBuildContext};
 
 type CounterKey = (String, &'static str);
@@ -51,6 +54,9 @@ pub struct LinuxResourceSampler {
     smart_enabled_capable: bool,
     proc_root: PathBuf,
     sys_root: PathBuf,
+    psi: PsiReader,
+    /// Per-process usage ticks and the live table's I/O and service context.
+    process_usage: ProcessUsageSource,
     /// Static hardware facts, resolved once at construction.
     physical_cores: Option<u32>,
     memory_speed_mts: Option<u32>,
@@ -76,6 +82,8 @@ impl LinuxResourceSampler {
             smart_enabled_capable: ctx.privilege_mode == PrivilegeMode::Privileged,
             proc_root: PathBuf::from("/proc"),
             sys_root: PathBuf::from("/sys"),
+            psi: PsiReader::new(PathBuf::from("/proc"), PathBuf::from("/sys/fs/cgroup")),
+            process_usage: ProcessUsageSource::new(ProcFs::default()),
             physical_cores: System::physical_core_count().and_then(|n| u32::try_from(n).ok()),
             memory_speed_mts: read_memory_speed_mts(Path::new("/run")),
             virtual_machine: read_virtual_machine(Path::new("/sys")),
@@ -86,13 +94,25 @@ impl LinuxResourceSampler {
         })
     }
 
+    /// Reads I/O counters for the processes sysinfo just refreshed.
+    fn live_context(&mut self) -> LiveProcessContext {
+        self.process_usage.live_context(
+            self.system
+                .processes()
+                .iter()
+                .map(|(pid, process)| (pid.as_u32(), process)),
+            self.system.cpus().len(),
+        )
+    }
+
     fn capabilities(&self) -> ResourceCapabilities {
         ResourceCapabilities {
             cpu_frequency_available: true,
             disk_io_available: true,
             gpu_available: self.nvml.is_some() || has_amdgpu(&self.sys_root),
             per_process_gpu_available: true,
-            pressure_available: Path::new("/proc/pressure/cpu").exists(),
+            pressure_available: self.psi.is_available(),
+            pressure_requires: self.psi.unavailable_reason().map(str::to_owned),
             load_average_available: true,
             temperatures_available: true,
             smart_available: self.smart_enabled_capable,
@@ -100,18 +120,9 @@ impl LinuxResourceSampler {
             // set where no sensor can exist (a virtual machine).
             cpu_temps_requires: self.virtual_machine.map(VirtualMachine::no_sensor_reason),
             cpu_temps_action_url: None,
+            process_io: self.process_usage.io_scope(),
+            cpu_sensor: None,
         }
-    }
-
-    fn read_pressure(&self) -> Option<PressureStats> {
-        let cpu = read_pressure_file(&self.proc_root.join("pressure/cpu"))?;
-        let memory = read_pressure_file(&self.proc_root.join("pressure/memory"))?;
-        let io = read_pressure_file(&self.proc_root.join("pressure/io"))?;
-        Some(PressureStats {
-            cpu_some_avg10: cpu.some.map(|l| l.avg10).unwrap_or(0.0),
-            memory_some_avg10: memory.some.map(|l| l.avg10).unwrap_or(0.0),
-            io_some_avg10: io.some.map(|l| l.avg10).unwrap_or(0.0),
-        })
     }
 
     /// GPU engine busy-percent for `pid` over the elapsed time since its
@@ -263,14 +274,16 @@ impl ResourceSampler for LinuxResourceSampler {
 
         let processes = if gather_processes {
             let top_n = settings.top_n_processes.max(1) as usize;
+            let live = self.live_context();
             let mut processes: Vec<ProcessStats> = self
                 .system
                 .processes()
                 .values()
-                .map(to_process_stats)
+                .map(|p| live_process_stats(p, &live))
                 .collect();
             sort_processes(&mut processes, ProcessSort::Cpu);
             processes.truncate(top_n);
+            live.fill_services(&mut processes);
             // Per-process reads (fdinfo) only for the processes we're actually
             // returning, not the full table.
             for process in &mut processes {
@@ -293,7 +306,7 @@ impl ResourceSampler for LinuxResourceSampler {
                 uptime_secs: System::uptime(),
                 load_average: Some(load_average()),
             },
-            pressure: self.read_pressure(),
+            pressure: self.psi.read(),
             temperatures: read_hwmon_dir(&self.sys_root.join("class/hwmon")),
             capabilities: self.capabilities(),
         })
@@ -309,20 +322,36 @@ impl ResourceSampler for LinuxResourceSampler {
             true,
             ProcessRefreshKind::everything(),
         );
+        let live = self.live_context();
         let mut processes: Vec<ProcessStats> = self
             .system
             .processes()
             .values()
-            .map(to_process_stats)
+            .map(|p| live_process_stats(p, &live))
             .collect();
         sort_processes(&mut processes, sort);
         processes.truncate(limit as usize);
+        live.fill_services(&mut processes);
         let ts = now_unix_ms();
         for process in &mut processes {
             process.gpu_pct = self.process_gpu_pct(process.pid, ts);
         }
         Ok(processes)
     }
+
+    fn process_usage(&mut self) -> Result<Option<ProcessUsageTick>, SourceError> {
+        self.system.refresh_memory();
+        let logical_cpus = u32::try_from(self.system.cpus().len()).unwrap_or(u32::MAX);
+        self.process_usage
+            .tick(logical_cpus, self.system.used_memory())
+            .map(Some)
+    }
+}
+
+fn live_process_stats(process: &sysinfo::Process, live: &LiveProcessContext) -> ProcessStats {
+    let mut stats = to_process_stats(process);
+    live.apply(&mut stats);
+    stats
 }
 
 /// Per-disk I/O busy-percent derived from `/proc/diskstats`, which sysinfo
@@ -444,6 +473,8 @@ fn to_process_stats(process: &sysinfo::Process) -> ProcessStats {
         disk_write_bps: None,
         gpu_pct: None,
         ppid: process.parent().map(|parent| parent.as_u32()),
+        cpu_total_pct: None,
+        service: None,
     }
 }
 

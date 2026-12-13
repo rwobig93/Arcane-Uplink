@@ -28,7 +28,9 @@ use uplink_collectors::reachability::common::{
     incident_summary, HopEnrichment, HopPathAnalyzer, HopRef, HopSeries, HopStat, PathAnalyzer,
     PingSeries, ProbeMode, ProbeProtocol, ProbeRun, ReachabilityEvent, Target, TargetState,
 };
-use uplink_proto::reachability::ReachabilityEventKind;
+use uplink_proto::reachability::{
+    AnalysisCaveat, CauseBasis, IncidentAnalysis, ReachabilityEventKind,
+};
 
 const FIXTURES: &[&str] = &[
     "rate_limited_intermediate_hops",
@@ -308,13 +310,32 @@ fn event_hop(event: &ReachabilityEvent) -> Option<&HopRef> {
     }
 }
 
-fn run_fixture(name: &str) {
+/// Runs a fixture and returns the explanation of every incident that named a hop.
+fn run_fixture(name: &str) -> Vec<IncidentAnalysis> {
     let fixture = parse(name);
     let mut analyzer = HopPathAnalyzer::default();
+    let mut explained = Vec::new();
     for (index, run) in fixture.runs.iter().enumerate() {
         let ctx = format!("{}.trace:{}", fixture.name, run.line);
         let probe = build_run(&fixture, index, run);
-        let events = analyzer.ingest(&fixture.target, &probe);
+        let analysed = analyzer.ingest_analysed(&fixture.target, &probe);
+        let events: Vec<ReachabilityEvent> = analysed.iter().map(|a| a.event.clone()).collect();
+        for incident in &analysed {
+            let named = event_hop(&incident.event);
+            match (named, &incident.analysis) {
+                (Some(hop), Some(analysis)) => {
+                    assert_eq!(
+                        &analysis.cause, hop,
+                        "{ctx}: the explanation names the blamed hop"
+                    );
+                    explained.push(analysis.clone());
+                }
+                (None, None) => {}
+                (named, analysis) => {
+                    panic!("{ctx}: blame {named:?} and analysis {analysis:?} disagree")
+                }
+            }
+        }
 
         let mut expected: Vec<String> = run
             .expects
@@ -380,6 +401,7 @@ fn run_fixture(name: &str) {
             }
         }
     }
+    explained
 }
 
 #[test]
@@ -426,4 +448,32 @@ fn every_fixture_file_has_a_test() {
     let mut known: Vec<String> = FIXTURES.iter().map(|name| name.to_string()).collect();
     known.sort();
     assert_eq!(files, known);
+}
+
+fn bases(name: &str) -> Vec<CauseBasis> {
+    run_fixture(name).iter().map(|a| a.basis).collect()
+}
+
+#[test]
+fn fixtures_explain_the_hop_each_incident_blames() {
+    assert_eq!(
+        bases("destination_only_failure"),
+        [CauseBasis::LastAnsweringHop]
+    );
+    assert_eq!(
+        bases("total_outage_hop1"),
+        [CauseBasis::NoHopAnswered, CauseBasis::NoHopAnswered],
+        "the outage and its failing hop are both explained"
+    );
+    assert!(bases("firewall_silent_hops").is_empty());
+}
+
+#[test]
+fn a_rate_limited_transit_hop_is_reported_as_skipped() {
+    let analyses = run_fixture("rate_limited_intermediate_hops");
+    assert!(!analyses.is_empty());
+    assert!(analyses.iter().any(|analysis| analysis
+        .caveats
+        .iter()
+        .any(|caveat| matches!(caveat, AnalysisCaveat::RateLimitedHopsSkipped { .. }))));
 }

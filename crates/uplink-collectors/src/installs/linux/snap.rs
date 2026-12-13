@@ -22,6 +22,7 @@ use uplink_proto::query::UnixMs;
 
 use crate::error::SourceError;
 use crate::installs::common::source::{ChangeStrategy, JournalBatch, PackageSource};
+use crate::installs::common::PackageIdentity;
 
 const DEFAULT_SOCKET_PATH: &str = "/run/snapd.socket";
 
@@ -191,6 +192,7 @@ fn parse_snap_list(value: &Value) -> Vec<PackageRecord> {
                 record.extra.insert("channel".into(), channel.to_string());
             }
             record.size_bytes = snap.get("installed-size").and_then(Value::as_u64);
+            PackageIdentity::attach(&mut record);
             Some(record)
         })
         .collect()
@@ -244,11 +246,12 @@ fn parse_changes(value: &Value, since: u64) -> (Vec<InstallEvent>, u64) {
             .collect();
         for name in names {
             let source_kind = PackageSourceKind::Snap;
-            let record = PackageRecord::new(
+            let mut record = PackageRecord::new(
                 PackageKey::source_name(&source_kind, &name),
                 &name,
                 source_kind.clone(),
             );
+            PackageIdentity::attach(&mut record);
             events.push(InstallEvent {
                 package: record,
                 kind: event_kind.clone(),

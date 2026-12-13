@@ -1,6 +1,6 @@
 //! Thin PDH (Performance Data Helper) query wrapper.
 //!
-//! Real PDH sessions (`PdhOpenQueryW`/`PdhAddCounterW`/`PdhCollectQueryData`)
+//! Real PDH sessions (`PdhOpenQueryW`/`PdhAddEnglishCounterW`/`PdhCollectQueryData`)
 //! are only reachable through [`PdhQuery`], used by the sampling loop in
 //! [`super::sampler`]. The pure string-parsing helpers below - counter
 //! instance-name extraction and `pid_<PID>` parsing - have no dependency on a
@@ -11,23 +11,24 @@
 //! WMI is 5-50x slower than PDH in a poll loop and is never used here, even
 //! for GPU metrics (`\GPU Engine(*)`, `\GPU Process Memory(*)`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Performance::{
-    PdhAddCounterW, PdhCloseQuery, PdhCollectQueryData, PdhExpandWildCardPathW,
-    PdhGetFormattedCounterValue, PdhOpenQueryW, PdhRemoveCounter, PDH_CALC_NEGATIVE_DENOMINATOR,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_CALC_NEGATIVE_DENOMINATOR,
     PDH_CALC_NEGATIVE_TIMEBASE, PDH_CALC_NEGATIVE_VALUE, PDH_CSTATUS_INVALID_DATA,
-    PDH_CSTATUS_NO_COUNTER, PDH_CSTATUS_NO_INSTANCE, PDH_CSTATUS_NO_OBJECT, PDH_FMT_COUNTERVALUE,
-    PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_INVALID_DATA, PDH_MORE_DATA, PDH_NO_DATA,
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_NO_COUNTER, PDH_CSTATUS_NO_INSTANCE, PDH_CSTATUS_NO_OBJECT,
+    PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
+    PDH_HCOUNTER, PDH_HQUERY, PDH_INVALID_DATA, PDH_MORE_DATA, PDH_NO_DATA,
 };
 
 use super::dxgi::AdapterLuid;
 use crate::error::SourceError;
 
 /// GPU Engine utilization, one instance per (pid, luid, phys adapter, engine
-/// type) - expanded via [`PdhQuery::expand_wildcard_path`].
+/// type) - read through a [`WildcardCounter`].
 pub const GPU_ENGINE_UTIL_PATH: &str = r"\GPU Engine(*)\Utilization Percentage";
 /// Per-process dedicated GPU memory usage. One instance per (pid, luid,
 /// phys adapter). This is the counter the process table wants; it is NOT a
@@ -50,10 +51,9 @@ pub const GPU_ADAPTER_MEMORY_PATH: &str = r"\GPU Adapter Memory(*)\Dedicated Usa
 // which keeps disk-letter/adapter identity consistent across OSes and
 // avoids correlating sysinfo's disk/adapter names against PDH's
 // `PhysicalDisk`/`Network Interface` instance names (e.g. `0 C:` vs `C:`),
-// which have no documented 1:1 mapping. These paths, `sync_wildcard_counters`
-// and `PdhQuery` are kept ready (and covered by the instance-parsing tests
-// below) for a follow-up that wires a PDH-backed disk/network source the
-// same way `gpu.rs` does for `\GPU Engine(*)`/`\GPU Process Memory(*)`,
+// which have no documented 1:1 mapping. These paths and `WildcardCounter`
+// are kept ready for a follow-up that wires a PDH-backed disk/network source
+// the same way `gpu.rs` does for `\GPU Engine(*)`/`\GPU Process Memory(*)`,
 // which sysinfo cannot see at all.
 #[allow(dead_code)]
 pub const PHYSICAL_DISK_READ_PATH: &str = r"\PhysicalDisk(*)\Disk Read Bytes/sec";
@@ -66,7 +66,7 @@ pub const NETWORK_TX_PATH: &str = r"\Network Interface(*)\Bytes Sent/sec";
 
 /// Per-logical-disk idle time, one instance per drive letter (`C:`), per
 /// mount-less volume (`HarddiskVolume3`), plus a `_Total` aggregate -
-/// expanded via [`PdhQuery::expand_wildcard_path`].
+/// read through a [`WildcardCounter`].
 ///
 /// Busy percent is derived as `100 - idle` (see [`compute_disk_busy_pct`])
 /// rather than read straight from `% Disk Time`. `% Disk Time` is
@@ -149,20 +149,35 @@ impl PdhQuery {
         Ok(Self { handle })
     }
 
-    /// Adds a counter (which may itself be a wildcard path); prefer
-    /// [`Self::expand_wildcard_path`] first for per-instance counters so
-    /// each concrete instance can be attributed individually.
+    /// Adds one counter by its English path, which PDH resolves on every Windows display
+    /// language (`PdhAddCounterW` would need the localised path). A failure is logged once
+    /// here, with the path and PDH status, because the caller degrades to "no reading" and
+    /// nothing else would say why.
     pub fn add_counter(&mut self, path: &str) -> Result<PDH_HCOUNTER, SourceError> {
         let wide = HSTRING::from(path);
         let mut counter = PDH_HCOUNTER::default();
-        check(unsafe { PdhAddCounterW(self.handle, &wide, 0, &mut counter) })?;
+        let status = unsafe { PdhAddEnglishCounterW(self.handle, &wide, 0, &mut counter) };
+        if status != ERROR_SUCCESS.0 {
+            tracing::warn!(
+                path,
+                status = format!("0x{status:08X}"),
+                "PDH counter could not be opened; its readings stay unavailable"
+            );
+            return Err(SourceError::Unavailable(format!(
+                "PDH counter {path} could not be opened: 0x{status:08X}"
+            )));
+        }
         Ok(counter)
     }
 
-    /// Drops a counter previously returned by [`Self::add_counter`] (e.g. a
-    /// GPU process instance that no longer exists).
-    pub fn remove_counter(counter: PDH_HCOUNTER) -> Result<(), SourceError> {
-        check(unsafe { PdhRemoveCounter(counter) })
+    /// Adds a wildcard path such as [`GPU_ENGINE_UTIL_PATH`] as one multi-instance counter.
+    /// PDH re-expands it on every collect, so instances that appear or vanish need no
+    /// bookkeeping here.
+    pub fn add_wildcard(&mut self, path: &str) -> Result<WildcardCounter, SourceError> {
+        Ok(WildcardCounter {
+            handle: self.add_counter(path)?,
+            buffer: Vec::new(),
+        })
     }
 
     /// A query with no counters yet (GPU counter sets absent or disabled)
@@ -194,61 +209,6 @@ impl PdhQuery {
         }
         Ok(Some(unsafe { value.Anonymous.doubleValue }))
     }
-
-    /// Expands a wildcard counter path (e.g. [`GPU_ENGINE_UTIL_PATH`]) into
-    /// its concrete, currently-live instance paths.
-    ///
-    /// The length-probe call's status is checked, not discarded: per
-    /// Microsoft's documented contract, a zero-length input call returns
-    /// `PDH_MORE_DATA` (never `ERROR_SUCCESS`) when the object exists and has
-    /// instances to expand - that is the routine, expected status here, not
-    /// a failure. Any OTHER non-success status used to be silently read as
-    /// "zero instances" (`Ok(Vec::new())`), which made
-    /// [`sync_wildcard_counters`] treat every tracked counter for the path as
-    /// having vanished and remove it - turning one transient probe failure
-    /// into a dropped VRAM/disk-busy reading. Propagating the error instead
-    /// leaves [`sync_wildcard_counters`] short-circuiting before it touches
-    /// the counters map, so existing counters (and their difference-counter
-    /// state) survive the tick.
-    pub fn expand_wildcard_path(path: &str) -> Result<Vec<String>, SourceError> {
-        let wide = HSTRING::from(path);
-        let mut len: u32 = 0;
-        // First call (no buffer) reports the required length via `len`.
-        let probe_status =
-            unsafe { PdhExpandWildCardPathW(PCWSTR::null(), &wide, None, &mut len, 0) };
-        if probe_status != PDH_MORE_DATA && probe_status != ERROR_SUCCESS.0 {
-            tracing::debug!(
-                path,
-                status = format!("0x{probe_status:08X}"),
-                "PdhExpandWildCardPathW length probe failed; keeping existing counters this tick"
-            );
-            return Err(SourceError::Unavailable(format!(
-                "PdhExpandWildCardPathW length probe failed for {path}: 0x{probe_status:08X}"
-            )));
-        }
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        let mut buf = vec![0u16; len as usize];
-        let status = unsafe {
-            PdhExpandWildCardPathW(
-                PCWSTR::null(),
-                &wide,
-                Some(PWSTR(buf.as_mut_ptr())),
-                &mut len,
-                0,
-            )
-        };
-        if let Err(err) = check(status) {
-            tracing::debug!(
-                path,
-                status = format!("0x{status:08X}"),
-                "PdhExpandWildCardPathW expansion failed"
-            );
-            return Err(err);
-        }
-        Ok(split_multi_sz(&buf))
-    }
 }
 
 impl Drop for PdhQuery {
@@ -257,18 +217,100 @@ impl Drop for PdhQuery {
     }
 }
 
-/// Splits a Windows double-null-terminated `MULTI_SZ` buffer (as returned by
-/// `PdhExpandWildCardPathW`) into individual strings.
-fn split_multi_sz(buf: &[u16]) -> Vec<String> {
-    buf.split(|&c| c == 0)
-        .filter(|s| !s.is_empty())
-        .map(String::from_utf16_lossy)
+/// A multi-instance counter (`(*)` in its path) read as `(instance name, value)` pairs.
+///
+/// One counter handle covers every instance PDH currently knows, so there is no per-instance
+/// counter to add or drop. Instance names (`C:`, `_Total`, `luid_0x..._phys_0`) are not
+/// localised.
+pub struct WildcardCounter {
+    handle: PDH_HCOUNTER,
+    /// Receives the item array and the names it points at; 8-byte aligned for the items. Kept
+    /// between reads so the steady state does not allocate.
+    buffer: Vec<u64>,
+}
+
+// The handle is an opaque pointer owned by the query that created it, which only the sampler's
+// blocking thread touches (see `PdhQuery`).
+unsafe impl Send for WildcardCounter {}
+
+impl WildcardCounter {
+    /// Instances with a valid value from the last [`PdhQuery::collect`]. Instances with no
+    /// value yet (a difference counter's first collect, an instance that appeared mid-window)
+    /// are skipped, and so is a counter with nothing to report - never an error.
+    pub fn read(&mut self) -> Result<Vec<(String, f64)>, SourceError> {
+        // The instance set can grow between the size probe and the read, so retry a few times.
+        for _ in 0..4 {
+            let mut bytes = (self.buffer.len() * size_of::<u64>()) as u32;
+            let mut count = 0u32;
+            let items = (!self.buffer.is_empty()).then(|| {
+                self.buffer
+                    .as_mut_ptr()
+                    .cast::<PDH_FMT_COUNTERVALUE_ITEM_W>()
+            });
+            let status = unsafe {
+                PdhGetFormattedCounterArrayW(
+                    self.handle,
+                    PDH_FMT_DOUBLE,
+                    &mut bytes,
+                    &mut count,
+                    items,
+                )
+            };
+            if status == PDH_MORE_DATA {
+                self.buffer
+                    .resize((bytes as usize).div_ceil(size_of::<u64>()), 0);
+                continue;
+            }
+            if is_no_data_yet(status) {
+                return Ok(Vec::new());
+            }
+            check(status)?;
+            let Some(items) = items.filter(|_| count > 0) else {
+                return Ok(Vec::new());
+            };
+            // SAFETY: PDH filled `count` items at the start of `buffer`, and each item's name
+            // points at a terminated string inside that same buffer.
+            let items = unsafe { std::slice::from_raw_parts(items, count as usize) };
+            return Ok(unsafe { decode_counter_items(items) });
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// Reads `counter`, or nothing when it could not be added.
+pub fn read_wildcard(
+    counter: &mut Option<WildcardCounter>,
+) -> Result<Vec<(String, f64)>, SourceError> {
+    counter
+        .as_mut()
+        .map_or(Ok(Vec::new()), WildcardCounter::read)
+}
+
+/// The `(instance name, value)` pairs of the items whose status says the value is valid.
+///
+/// # Safety
+/// Every item's `szName` must point at a null-terminated UTF-16 string that stays valid for
+/// the call.
+unsafe fn decode_counter_items(items: &[PDH_FMT_COUNTERVALUE_ITEM_W]) -> Vec<(String, f64)> {
+    items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.FmtValue.CStatus,
+                PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
+            )
+        })
+        .filter_map(|item| {
+            let name = unsafe { item.szName.to_string() }.ok()?;
+            Some((name, unsafe { item.FmtValue.Anonymous.doubleValue }))
+        })
         .collect()
 }
 
 /// Extracts the instance name from a full PDH counter path, e.g.
 /// `\GPU Engine(pid_1234_luid_0x0_0x1_phys_0_eng_0_engtype_3D)\Utilization Percentage`
 /// -> `pid_1234_luid_0x0_0x1_phys_0_eng_0_engtype_3D`.
+#[cfg(test)]
 pub fn parse_instance_name(counter_path: &str) -> Option<&str> {
     let start = counter_path.find('(')? + 1;
     let end = counter_path.rfind(')')?;
@@ -286,41 +328,6 @@ pub fn parse_gpu_instance_pid(instance: &str) -> Option<u32> {
 /// Extracts the GPU engine type suffix, e.g. `..._engtype_3D` -> `"3D"`.
 pub fn parse_gpu_engine_type(instance: &str) -> Option<&str> {
     instance.rsplit_once("_engtype_").map(|(_, kind)| kind)
-}
-
-/// Expands `path`'s wildcard instances against `query`, adding PDH counters
-/// for newly seen instances and removing ones that no longer exist (disk
-/// unplugged, interface disabled, GPU process exited). Shared by the GPU,
-/// disk and network interface PDH sources - each churns its instance set at
-/// its own rate, but the sync algorithm is identical.
-pub fn sync_wildcard_counters(
-    query: &mut PdhQuery,
-    counters: &mut HashMap<String, PDH_HCOUNTER>,
-    path: &str,
-) -> Result<(), SourceError> {
-    let live_paths = PdhQuery::expand_wildcard_path(path)?;
-    let mut live_instances = HashSet::with_capacity(live_paths.len());
-    for full_path in &live_paths {
-        let Some(instance) = parse_instance_name(full_path) else {
-            continue;
-        };
-        live_instances.insert(instance.to_string());
-        if !counters.contains_key(instance) {
-            let counter = query.add_counter(full_path)?;
-            counters.insert(instance.to_string(), counter);
-        }
-    }
-    let stale: Vec<String> = counters
-        .keys()
-        .filter(|instance| !live_instances.contains(*instance))
-        .cloned()
-        .collect();
-    for instance in stale {
-        if let Some(counter) = counters.remove(&instance) {
-            let _ = PdhQuery::remove_counter(counter);
-        }
-    }
-    Ok(())
 }
 
 /// Extracts the adapter LUID from a GPU counter instance name, e.g.
@@ -420,11 +427,11 @@ pub trait DiskBusySource: Send {
     fn sample(&mut self) -> Result<HashMap<String, f64>, SourceError>;
 }
 
-/// PDH-backed disk busy percent from [`LOGICAL_DISK_IDLE_PATH`]. Own query
-/// and wildcard instance set, mirroring [`super::gpu::PdhGpuSource`]'s shape.
+/// PDH-backed disk busy percent from [`LOGICAL_DISK_IDLE_PATH`]. Own query,
+/// mirroring [`super::gpu::PdhGpuSource`]'s shape.
 pub struct PdhDiskBusySource {
     query: PdhQuery,
-    counters: HashMap<String, PDH_HCOUNTER>,
+    idle: WildcardCounter,
 }
 
 // Counter handles and query are opaque pointers owned exclusively by this
@@ -434,26 +441,20 @@ unsafe impl Send for PdhDiskBusySource {}
 
 impl PdhDiskBusySource {
     pub fn open() -> Result<Self, SourceError> {
-        Ok(Self {
-            query: PdhQuery::open()?,
-            counters: HashMap::new(),
-        })
+        let mut query = PdhQuery::open()?;
+        let idle = query.add_wildcard(LOGICAL_DISK_IDLE_PATH)?;
+        Ok(Self { query, idle })
     }
 }
 
 impl DiskBusySource for PdhDiskBusySource {
     fn sample(&mut self) -> Result<HashMap<String, f64>, SourceError> {
-        // Volumes come and go (removable media, mounted VHDs), so the
-        // instance set is resynced every tick like the GPU counter sets.
-        sync_wildcard_counters(&mut self.query, &mut self.counters, LOGICAL_DISK_IDLE_PATH)?;
         self.query.collect()?;
-        let mut busy = HashMap::with_capacity(self.counters.len());
-        for (instance, counter) in &self.counters {
+        let idle = self.idle.read()?;
+        let mut busy = HashMap::with_capacity(idle.len());
+        for (instance, idle_pct) in idle {
             // Drops `_Total` and mount-less `HarddiskVolumeN` instances.
-            let Some(key) = logical_disk_instance(instance) else {
-                continue;
-            };
-            let Some(idle_pct) = PdhQuery::formatted_value(*counter)? else {
+            let Some(key) = logical_disk_instance(&instance) else {
                 continue;
             };
             if let Some(pct) = compute_disk_busy_pct(idle_pct) {
@@ -480,8 +481,7 @@ pub trait CpuFrequencySource: Send {
 
 /// PDH-backed CPU frequency: [`CPU_PROCESSOR_PERFORMANCE_PATH`] x the nominal
 /// clock read once from the registry. Own query lifecycle, mirroring
-/// [`super::gpu::PdhGpuSource`]'s shape - a single, non-wildcard counter, so
-/// no [`sync_wildcard_counters`] is needed.
+/// [`super::gpu::PdhGpuSource`]'s shape - a single, non-wildcard counter.
 pub struct PdhCpuFrequencySource {
     query: PdhQuery,
     counter: PDH_HCOUNTER,
@@ -743,56 +743,95 @@ mod tests {
         assert_eq!(compute_frequency_mhz(3_600, 0.0), Some(0));
     }
 
-    /// The regression this item fixes: `expand_wildcard_path` used to
-    /// discard the length-probe call's status entirely, so a transient
-    /// failure (anything other than the documented `PDH_MORE_DATA`) read as
-    /// `len == 0` and returned `Ok(Vec::new())` - "zero instances", which
-    /// `sync_wildcard_counters` then read as every tracked instance having
-    /// vanished. A real, cheap, hardware-independent PDH session (opening a
-    /// query and probing a counter object PDH has never heard of needs no
-    /// GPU/disk/vendor - it is available on any Windows OS) proves the probe
-    /// now surfaces as `Err`, not an empty `Ok`.
+    /// Builds the item array PDH hands back: items first, names after, every `szName` pointing
+    /// into `names`.
+    fn items_for(
+        entries: &[(&str, u32, f64)],
+        names: &mut Vec<u16>,
+    ) -> Vec<PDH_FMT_COUNTERVALUE_ITEM_W> {
+        use windows::core::PWSTR;
+        use windows::Win32::System::Performance::PDH_FMT_COUNTERVALUE_0;
+        let mut offsets = Vec::new();
+        for (name, _, _) in entries {
+            offsets.push(names.len());
+            names.extend(name.encode_utf16());
+            names.push(0);
+        }
+        entries
+            .iter()
+            .zip(offsets)
+            .map(|((_, status, value), offset)| PDH_FMT_COUNTERVALUE_ITEM_W {
+                szName: PWSTR(unsafe { names.as_mut_ptr().add(offset) }),
+                FmtValue: PDH_FMT_COUNTERVALUE {
+                    CStatus: *status,
+                    Anonymous: PDH_FMT_COUNTERVALUE_0 {
+                        doubleValue: *value,
+                    },
+                },
+            })
+            .collect()
+    }
+
     #[test]
-    fn expand_wildcard_path_errors_on_unknown_object_rather_than_reporting_zero_instances() {
-        let result = PdhQuery::expand_wildcard_path(
-            r"\Uplink Nonexistent Counter Object 20260928(*)\Nonexistent Counter",
+    fn counter_items_decode_to_names_and_values_skipping_invalid_statuses() {
+        let mut names = Vec::new();
+        let items = items_for(
+            &[
+                ("C:", PDH_CSTATUS_VALID_DATA, 91.5),
+                ("D:", PDH_CSTATUS_INVALID_DATA, 0.0),
+                ("_Total", PDH_CSTATUS_NEW_DATA, 95.0),
+                ("E:", PDH_CALC_NEGATIVE_VALUE, 1.0),
+            ],
+            &mut names,
         );
-        assert!(
-            result.is_err(),
-            "{result:?} should be an error, not an empty instance list"
+        let decoded = unsafe { decode_counter_items(&items) };
+        assert_eq!(
+            decoded,
+            vec![("C:".to_string(), 91.5), ("_Total".to_string(), 95.0)]
         );
     }
 
-    /// `sync_wildcard_counters` must keep counters it already tracks when the
-    /// wildcard expansion for this tick fails, rather than removing every one
-    /// of them as "no longer live" - the actual defect behind the VRAM/disk-
-    /// busy sample gaps this item fixes.
+    /// Every path constant opens through the English-name API, which is what keeps them working
+    /// on a non-English Windows.
     #[test]
-    fn sync_wildcard_counters_keeps_existing_counters_when_expansion_fails() {
-        let mut query = PdhQuery::open().expect("PDH query opens with no counters");
-        // A real counter, added independently of the wildcard sync under
-        // test, stands in for state the fix must not disturb. Only its key
-        // surviving in `counters` is asserted - the handle itself is never
-        // dereferenced here.
-        let existing_counter = query
-            .add_counter(CPU_PROCESSOR_PERFORMANCE_PATH)
-            .expect("real, always-present counter adds cleanly");
-        let mut counters = HashMap::new();
-        counters.insert("existing".to_string(), existing_counter);
+    fn every_path_constant_opens_through_the_english_counter_api() {
+        let mut query = PdhQuery::open().expect("PDH query opens");
+        for path in [
+            GPU_ENGINE_UTIL_PATH,
+            GPU_PROCESS_MEMORY_PATH,
+            GPU_ADAPTER_MEMORY_PATH,
+            LOGICAL_DISK_IDLE_PATH,
+            CPU_PROCESSOR_PERFORMANCE_PATH,
+            super::super::thermal_zone::THERMAL_ZONE_PATH,
+            super::super::thermal_zone::THERMAL_ZONE_HIGH_PRECISION_PATH,
+        ] {
+            query
+                .add_counter(path)
+                .unwrap_or_else(|err| panic!("{path}: {err}"));
+        }
+    }
 
-        let result = sync_wildcard_counters(
-            &mut query,
-            &mut counters,
-            r"\Uplink Nonexistent Counter Object 20260928(*)\Nonexistent Counter",
-        );
+    #[test]
+    fn a_counter_path_naming_an_unknown_object_is_refused() {
+        let mut query = PdhQuery::open().expect("PDH query opens");
+        let result = query.add_counter(r"\Uplink Nonexistent Counter Object 20260928(*)\Nope");
+        assert!(result.is_err(), "{result:?}");
+    }
 
+    /// `_Total` is the one `LogicalDisk` instance every Windows has, whatever its language.
+    #[test]
+    fn the_logical_disk_wildcard_reports_the_total_instance() {
+        let mut query = PdhQuery::open().expect("PDH query opens");
+        let mut idle = query
+            .add_wildcard(LOGICAL_DISK_IDLE_PATH)
+            .expect("wildcard counter");
+        query.collect().expect("first collect");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        query.collect().expect("second collect");
+        let instances = idle.read().expect("read");
         assert!(
-            result.is_err(),
-            "expansion against an unknown counter object must fail"
-        );
-        assert!(
-            counters.contains_key("existing"),
-            "a failed expansion must not drop counters tracked before the call"
+            instances.iter().any(|(name, _)| name == "_Total"),
+            "{instances:?}"
         );
     }
 }

@@ -19,6 +19,7 @@ use uplink_proto::installs::{
 use super::exec::{command_exists, CommandRunner, SystemCommandRunner};
 use crate::error::SourceError;
 use crate::installs::common::source::{ChangeStrategy, PackageSource};
+use crate::installs::common::PackageIdentity;
 
 const COLUMNS: &str = "application,version,branch,origin,size";
 
@@ -125,6 +126,7 @@ fn parse_list(output: &str, scope: InstallScope) -> Vec<PackageRecord> {
             if let Some(origin) = origin {
                 record.extra.insert("origin".into(), origin.to_string());
             }
+            PackageIdentity::attach(&mut record);
             Some(record)
         })
         .collect()
@@ -186,6 +188,35 @@ mod tests {
                 user: "current".into()
             }
         );
+    }
+
+    #[test]
+    fn runtime_branches_merge_to_the_newest_branch_in_any_order() {
+        use crate::installs::common::InventoryDiff;
+
+        let listed = parse_list(&fixture("runtime_branches.tsv"), InstallScope::System);
+        let mut reversed = listed.clone();
+        reversed.reverse();
+        let merged = InventoryDiff::merge(listed.clone());
+        assert_eq!(merged, InventoryDiff::merge(reversed.clone()));
+        let platform = merged
+            .iter()
+            .find(|r| r.name == "org.freedesktop.Platform")
+            .unwrap();
+        assert_eq!(platform.extra["branch"], "24.08");
+        assert_eq!(
+            platform.extra["identity"],
+            "lx:flatpak:org.freedesktop.Platform:all"
+        );
+        assert!(InventoryDiff::new()
+            .diff(
+                &listed,
+                &reversed,
+                1,
+                uplink_proto::installs::TimestampPrecision::Detected,
+                &PackageSourceKind::Flatpak,
+            )
+            .is_empty());
     }
 
     #[test]

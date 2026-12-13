@@ -7,7 +7,8 @@
 //! ([`RegistryEnumerator`]) so the diff/hide logic is unit-testable from
 //! fixtures without a real registry (see `tests/fixtures/installs/windows`).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tokio::sync::Notify;
@@ -16,7 +17,8 @@ use uplink_proto::installs::{
 };
 
 use crate::error::SourceError;
-use crate::installs::common::{ChangeStrategy, PackageSource};
+use crate::installs::common::identity::MSI_UPGRADE_CODE_KEY;
+use crate::installs::common::{ChangeStrategy, PackageIdentity, PackageSource};
 
 use super::watcher::RegistryWatcher;
 
@@ -66,6 +68,9 @@ pub struct RawUninstallEntry {
     pub parent_key_name: Option<String>,
     /// `EstimatedSize` DWORD, in KiB.
     pub estimated_size: Option<u32>,
+    /// MSI `UpgradeCode` of this ProductCode, from [`MsiUpgradeIndex`]
+    /// (not an Uninstall value).
+    pub upgrade_code: Option<String>,
 }
 
 /// Interprets one raw Uninstall subkey as a [`PackageRecord`]. Returns `None`
@@ -123,19 +128,27 @@ pub fn parse_entry(root: &RegistryRoot, raw: &RawUninstallEntry) -> Option<Packa
             .extra
             .insert("windows_installer".into(), windows_installer.to_string());
     }
+    if let Some(upgrade_code) = &raw.upgrade_code {
+        record
+            .extra
+            .insert(MSI_UPGRADE_CODE_KEY.into(), upgrade_code.clone());
+    }
+    PackageIdentity::attach(&mut record);
     Some(record)
 }
 
 /// Parses `.reg`-export-format text (`REGEDIT4`/`Windows Registry Editor
 /// Version 5.00`, `[key]` sections, `"name"="string"` /
 /// `"name"=dword:hhhhhhhh` values) into one [`RawUninstallEntry`] per
-/// section. Test-only: it builds realistic, human-readable fixtures under
-/// `tests/fixtures/installs/windows/` for [`parse_entry`] without a live
-/// registry; production reads go through [`RegistrySource`] instead.
+/// section, with the root its path names (`HKEY_CURRENT_USER`, a
+/// `WOW6432Node` path, else HKLM). Test-only: it builds realistic,
+/// human-readable fixtures under `tests/fixtures/installs/windows/` for
+/// [`parse_entry`] without a live registry; production reads go through
+/// [`RegistrySource`] instead.
 #[cfg(test)]
-fn parse_reg_export(text: &str) -> Vec<RawUninstallEntry> {
+fn parse_reg_export(text: &str) -> Vec<(RegistryRoot, RawUninstallEntry)> {
     let mut entries = Vec::new();
-    let mut current: Option<RawUninstallEntry> = None;
+    let mut current: Option<(RegistryRoot, RawUninstallEntry)> = None;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with(';') {
@@ -146,13 +159,23 @@ fn parse_reg_export(text: &str) -> Vec<RawUninstallEntry> {
                 entries.push(entry);
             }
             let key_name = path.rsplit('\\').next().unwrap_or(path).to_string();
-            current = Some(RawUninstallEntry {
-                key_name,
-                ..Default::default()
-            });
+            let root = if path.starts_with("HKEY_CURRENT_USER") {
+                RegistryRoot::CurrentUser
+            } else if path.to_ascii_lowercase().contains(r"\wow6432node\") {
+                RegistryRoot::LocalMachineWow6432
+            } else {
+                RegistryRoot::LocalMachine
+            };
+            current = Some((
+                root,
+                RawUninstallEntry {
+                    key_name,
+                    ..Default::default()
+                },
+            ));
             continue;
         }
-        let Some(entry) = current.as_mut() else {
+        let Some((_, entry)) = current.as_mut() else {
             continue; // header line before the first `[key]` section
         };
         let Some((name, value)) = line.split_once('=') else {
@@ -178,6 +201,9 @@ fn parse_reg_export(text: &str) -> Vec<RawUninstallEntry> {
             "WindowsInstaller" => entry.windows_installer = dword_value,
             "SystemComponent" => entry.system_component = dword_value,
             "EstimatedSize" => entry.estimated_size = dword_value,
+            // Not an Uninstall value: fixtures state the code the live read
+            // would find in `MsiUpgradeIndex`.
+            "UpgradeCode" => entry.upgrade_code = string_value,
             _ => {}
         }
     }
@@ -190,18 +216,141 @@ fn parse_reg_export(text: &str) -> Vec<RawUninstallEntry> {
 /// Whether `key_name` looks like an MSI `ProductCode` GUID
 /// (`{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`).
 fn is_product_code(key_name: &str) -> bool {
-    let inner = key_name.trim();
-    let inner = match inner.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-        Some(inner) => inner,
-        None => return false,
-    };
-    let groups: Vec<&str> = inner.split('-').collect();
-    let expected_lengths = [8, 4, 4, 4, 12];
-    groups.len() == expected_lengths.len()
-        && groups
-            .iter()
-            .zip(expected_lengths)
-            .all(|(group, len)| group.len() == len && group.chars().all(|c| c.is_ascii_hexdigit()))
+    crate::installs::common::identity::is_braced_guid(key_name)
+}
+
+/// Windows Installer's own registration index: under
+/// `...\Installer\UpgradeCodes\<packed UpgradeCode>` each value name is the
+/// packed ProductCode of one installed product of that line. Checked
+/// read-only against `MsiEnumRelatedProducts` (the `WindowsInstaller.Installer`
+/// `RelatedProducts` COM call) on Windows 11: both list the same ProductCodes.
+///
+/// - per-machine: `HKLM\SOFTWARE\Classes\Installer\UpgradeCodes`
+/// - per-user: `HKCU\Software\Microsoft\Installer\UpgradeCodes`, and
+///   `HKU\<SID>\Software\Microsoft\Installer\UpgradeCodes` for other users
+///
+/// A key that cannot be read leaves the index without its products; the
+/// identity then falls back to the name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MsiUpgradeIndex {
+    /// Packed ProductCode (uppercase) -> braced UpgradeCode (uppercase).
+    by_product: HashMap<String, String>,
+}
+
+const MACHINE_UPGRADE_CODES: &str = r"SOFTWARE\Classes\Installer\UpgradeCodes";
+const USER_UPGRADE_CODES: &str = r"Software\Microsoft\Installer\UpgradeCodes";
+
+impl MsiUpgradeIndex {
+    /// Reads every index location this process can see.
+    pub fn read(other_user_sids: &[String]) -> Self {
+        let mut index = Self::default();
+        index.read_key(windows_registry::LOCAL_MACHINE, MACHINE_UPGRADE_CODES);
+        index.read_key(windows_registry::CURRENT_USER, USER_UPGRADE_CODES);
+        for sid in other_user_sids {
+            index.read_key(
+                windows_registry::USERS,
+                &format!(r"{sid}\{USER_UPGRADE_CODES}"),
+            );
+        }
+        index
+    }
+
+    fn read_key(&mut self, hive: &windows_registry::Key, path: &str) {
+        let Ok(root) = hive.open(path) else {
+            return;
+        };
+        let Ok(codes) = root.keys() else {
+            return;
+        };
+        for packed_upgrade in codes {
+            let Ok(key) = root.open(&packed_upgrade) else {
+                continue;
+            };
+            let Ok(products) = key.values() else {
+                continue;
+            };
+            let names: Vec<String> = products.map(|(name, _)| name).collect();
+            self.insert(&packed_upgrade, names.iter().map(String::as_str));
+        }
+    }
+
+    /// Records the packed ProductCodes registered under one packed
+    /// UpgradeCode. Malformed names are skipped.
+    pub fn insert<'a>(
+        &mut self,
+        packed_upgrade: &str,
+        packed_products: impl IntoIterator<Item = &'a str>,
+    ) {
+        let Some(upgrade_code) = unpack_guid(packed_upgrade) else {
+            return;
+        };
+        for product in packed_products {
+            if unpack_guid(product).is_some() {
+                self.by_product
+                    .insert(product.trim().to_ascii_uppercase(), upgrade_code.clone());
+            }
+        }
+    }
+
+    /// The braced UpgradeCode of a braced ProductCode.
+    pub fn upgrade_code(&self, product_code: &str) -> Option<String> {
+        self.by_product.get(&pack_guid(product_code)?).cloned()
+    }
+
+    /// Sets `raw.upgrade_code` for MSI entries keyed by their ProductCode.
+    fn fill(&self, raw: &mut RawUninstallEntry) {
+        if raw.windows_installer == Some(1) && is_product_code(&raw.key_name) {
+            raw.upgrade_code = self.upgrade_code(&raw.key_name);
+        }
+    }
+}
+
+/// Windows Installer's packed GUID form: the first three groups reversed
+/// character by character, then each byte of the last two groups with its
+/// two hex digits swapped. `{572C25BD-AB18-B702-9ED7-6F0CC6821847}` packs
+/// to `DB52C27581BA207BE97DF6C06C288174`. Uppercase, no braces.
+pub fn pack_guid(guid: &str) -> Option<String> {
+    if !is_product_code(guid) {
+        return None;
+    }
+    let hex: Vec<char> = guid
+        .trim()
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    Some(swap_packed(&hex))
+}
+
+/// Inverse of [`pack_guid`]: braced, uppercase GUID.
+pub fn unpack_guid(packed: &str) -> Option<String> {
+    let packed = packed.trim();
+    if packed.len() != 32 || !packed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex: Vec<char> = packed.chars().map(|c| c.to_ascii_uppercase()).collect();
+    let plain = swap_packed(&hex);
+    Some(format!(
+        "{{{}-{}-{}-{}-{}}}",
+        &plain[0..8],
+        &plain[8..12],
+        &plain[12..16],
+        &plain[16..20],
+        &plain[20..32]
+    ))
+}
+
+/// The packing permutation; it is its own inverse.
+fn swap_packed(hex: &[char]) -> String {
+    let mut out = String::with_capacity(32);
+    out.extend(hex[0..8].iter().rev());
+    out.extend(hex[8..12].iter().rev());
+    out.extend(hex[12..16].iter().rev());
+    for pair in hex[16..32].chunks(2) {
+        out.push(pair[1]);
+        out.push(pair[0]);
+    }
+    out
 }
 
 /// Parses a registry `InstallDate` value (`YYYYMMDD`) as midnight UTC of
@@ -229,6 +378,9 @@ pub struct RegistrySource {
     privileged: bool,
     signal: Arc<Notify>,
     watchers: std::sync::Mutex<Vec<RegistryWatcher>>,
+    /// Why the last inventory failed, until one succeeds; reported by
+    /// [`PackageSource::detect`].
+    last_failure: Mutex<Option<String>>,
 }
 
 impl RegistrySource {
@@ -244,6 +396,7 @@ impl RegistrySource {
             privileged,
             signal: Arc::new(Notify::new()),
             watchers: std::sync::Mutex::new(Vec::new()),
+            last_failure: Mutex::new(None),
         }
     }
 
@@ -288,6 +441,7 @@ impl RegistrySource {
                 system_component: sub.get_u32("SystemComponent").ok(),
                 parent_key_name: sub.get_string("ParentKeyName").ok(),
                 estimated_size: sub.get_u32("EstimatedSize").ok(),
+                upgrade_code: None,
             });
         }
         Ok(entries)
@@ -328,8 +482,16 @@ impl PackageSource for RegistrySource {
 
     fn detect(&self) -> SourceStatus {
         let mut live_changes = true;
+        let last_failure = self
+            .last_failure
+            .lock()
+            .expect("failure lock poisoned")
+            .clone();
         let availability = match Self::read_root(&RegistryRoot::LocalMachine) {
-            Ok(_) => SourceAvailability::Available,
+            Ok(_) => match last_failure {
+                None => SourceAvailability::Available,
+                Some(reason) => SourceAvailability::Degraded { reason },
+            },
             Err(err) => {
                 live_changes = false;
                 SourceAvailability::Degraded {
@@ -359,34 +521,62 @@ impl PackageSource for RegistrySource {
             watchers.clear();
         }
         let signal = self.signal.clone();
+        let other_user_sids: Vec<String> = other_users
+            .iter()
+            .filter_map(|root| match root {
+                RegistryRoot::OtherUser(sid) => Some(sid.clone()),
+                _ => None,
+            })
+            .collect();
         let roots = {
             let mut roots = self.roots.clone();
             roots.extend(other_users);
             roots
         };
 
-        tokio::task::spawn_blocking(move || {
+        let (records, watchers, failures) = tokio::task::spawn_blocking(move || {
+            let upgrade_codes = MsiUpgradeIndex::read(&other_user_sids);
             let mut records = Vec::new();
             let mut new_watchers = Vec::new();
+            let mut failures = Vec::new();
             for root in &roots {
                 match RegistrySource::read_root(root) {
-                    Ok(entries) => {
+                    Ok(mut entries) => {
+                        for raw in &mut entries {
+                            upgrade_codes.fill(raw);
+                        }
                         records.extend(entries.iter().filter_map(|raw| parse_entry(root, raw)));
                         if let Ok(watcher) = RegistryWatcher::arm(root, signal.clone()) {
                             new_watchers.push(watcher);
                         }
                     }
-                    Err(_) => continue, // one unreadable root shouldn't fail the whole inventory
+                    Err(err) => failures.push(format!("{}: {err}", root.label())),
                 }
             }
-            (records, new_watchers)
+            (records, new_watchers, failures)
         })
         .await
-        .map(|(records, watchers)| {
-            *self.watchers.lock().expect("watcher lock poisoned") = watchers;
-            records
-        })
-        .map_err(|err| SourceError::Io(err.to_string()))
+        .map_err(|err| SourceError::Io(err.to_string()))?;
+        *self.watchers.lock().expect("watcher lock poisoned") = watchers;
+
+        // A root that could not be listed would read as every app in it
+        // being uninstalled; failing the whole read keeps the previous
+        // snapshot for this cycle instead.
+        let failure = (!failures.is_empty())
+            .then(|| format!("could not read uninstall entries ({})", failures.join("; ")));
+        let repeated = std::mem::replace(
+            &mut *self.last_failure.lock().expect("failure lock poisoned"),
+            failure.clone(),
+        ) == failure;
+        match failure {
+            Some(reason) => {
+                if !repeated {
+                    tracing::warn!(%reason, "registry inventory incomplete; keeping the previous snapshot");
+                }
+                Err(SourceError::Io(reason))
+            }
+            None => Ok(records),
+        }
     }
 
     fn change_signal(&self) -> Option<Arc<Notify>> {
@@ -454,6 +644,64 @@ mod tests {
                 .unwrap()
                 .hidden
         );
+    }
+
+    #[test]
+    fn packed_guids_match_the_windows_installer_index() {
+        // Read on a Windows 11 host: this ProductCode is listed under this
+        // packed UpgradeCode, and `RelatedProducts` agrees.
+        assert_eq!(
+            pack_guid("{572C25BD-AB18-B702-9ED7-6F0CC6821847}").as_deref(),
+            Some("DB52C27581BA207BE97DF6C06C288174")
+        );
+        assert_eq!(
+            unpack_guid("06BF2D18AB612F12050AD12B9F141C69").as_deref(),
+            Some("{81D2FB60-16BA-21F2-50A0-1DB2F941C196}")
+        );
+        assert_eq!(
+            unpack_guid(&pack_guid("{6c6e6f7a-0000-4c4c-9e9e-1234567890ab}").unwrap()).as_deref(),
+            Some("{6C6E6F7A-0000-4C4C-9E9E-1234567890AB}")
+        );
+        assert!(pack_guid("MyApp_is1").is_none());
+        assert!(unpack_guid("XYZ").is_none());
+    }
+
+    #[test]
+    fn upgrade_index_fills_msi_entries_only() {
+        let mut index = MsiUpgradeIndex::default();
+        index.insert(
+            "06BF2D18AB612F12050AD12B9F141C69",
+            ["DB52C27581BA207BE97DF6C06C288174", "not-packed"],
+        );
+        assert_eq!(
+            index
+                .upgrade_code("{572c25bd-ab18-b702-9ed7-6f0cc6821847}")
+                .as_deref(),
+            Some("{81D2FB60-16BA-21F2-50A0-1DB2F941C196}")
+        );
+
+        let mut msi = raw(
+            "{572C25BD-AB18-B702-9ED7-6F0CC6821847}",
+            "WinRT Intellisense",
+            "10.1",
+        );
+        msi.windows_installer = Some(1);
+        index.fill(&mut msi);
+        let record = parse_entry(&RegistryRoot::LocalMachine, &msi).unwrap();
+        assert_eq!(
+            record.extra["identity"],
+            "msiu:81d2fb60-16ba-21f2-50a0-1db2f941c196"
+        );
+
+        let mut exe = raw("{572C25BD-AB18-B702-9ED7-6F0CC6821847}", "Exe", "1");
+        index.fill(&mut exe);
+        assert!(exe.upgrade_code.is_none());
+    }
+
+    #[test]
+    fn the_live_upgrade_index_reads_without_failing() {
+        // Contents vary per host; reading must never panic or error.
+        let _ = MsiUpgradeIndex::read(&[]);
     }
 
     #[test]
@@ -527,18 +775,116 @@ mod tests {
         fn snapshot(reg_text: &str) -> Vec<PackageRecord> {
             parse_reg_export(reg_text)
                 .iter()
-                .filter_map(|raw| parse_entry(&RegistryRoot::LocalMachine, raw))
+                .filter_map(|(root, raw)| parse_entry(root, raw))
                 .collect()
         }
 
         fn diff(previous: &str, current: &str) -> Vec<uplink_proto::installs::InstallEvent> {
+            diff_records(&snapshot(previous), &snapshot(current))
+        }
+
+        fn diff_records(
+            previous: &[PackageRecord],
+            current: &[PackageRecord],
+        ) -> Vec<uplink_proto::installs::InstallEvent> {
             InventoryDiff::new().diff(
-                &snapshot(previous),
-                &snapshot(current),
+                previous,
+                current,
                 1_700_000_000_000,
                 TimestampPrecision::Detected,
                 &PackageSourceKind::WindowsRegistry,
             )
+        }
+
+        fn by_name(
+            events: &[uplink_proto::installs::InstallEvent],
+        ) -> Vec<(String, InstallEventKind)> {
+            let mut summary: Vec<_> = events
+                .iter()
+                .map(|e| (e.package.name.clone(), e.kind.clone()))
+                .collect();
+            summary.sort_by(|a, b| a.0.cmp(&b.0));
+            summary
+        }
+
+        fn updated(from: &str) -> InstallEventKind {
+            InstallEventKind::Updated {
+                from_version: Some(from.into()),
+            }
+        }
+
+        #[test]
+        fn versioned_names_and_new_bundle_keys_pair_into_updates() {
+            let previous = include_str!(
+                "../../../tests/fixtures/installs/windows/upgrade_versioned_name_previous.reg"
+            );
+            let current = include_str!(
+                "../../../tests/fixtures/installs/windows/upgrade_versioned_name_current.reg"
+            );
+            assert_eq!(
+                by_name(&diff(previous, current)),
+                vec![
+                    ("7-Zip 24.08 (x64)".to_string(), updated("23.01")),
+                    (
+                        "Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.40.33810"
+                            .to_string(),
+                        updated("14.38.33135.0")
+                    ),
+                    (
+                        "Microsoft Visual C++ 2015-2022 Redistributable (x86) - 14.40.33810"
+                            .to_string(),
+                        updated("14.38.33135.0")
+                    ),
+                    ("New Tool".to_string(), InstallEventKind::Installed),
+                    ("Old Tool".to_string(), InstallEventKind::Uninstalled),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_new_product_code_with_the_same_upgrade_code_is_one_update() {
+            let previous = include_str!(
+                "../../../tests/fixtures/installs/windows/upgrade_new_productcode_previous.reg"
+            );
+            let current = include_str!(
+                "../../../tests/fixtures/installs/windows/upgrade_new_productcode_current.reg"
+            );
+            let events = diff(previous, current);
+            assert_eq!(
+                by_name(&events),
+                vec![("Contoso Agent 2024".to_string(), updated("23.4.0"))]
+            );
+            assert_eq!(
+                events[0].package.key,
+                PackageKey::product_code("{11111111-AAAA-4BBB-8CCC-000000002024}")
+            );
+        }
+
+        #[test]
+        fn a_multi_root_product_reports_one_version_in_any_listing_order() {
+            let text = include_str!(
+                "../../../tests/fixtures/installs/windows/multi_root_version_flip.reg"
+            );
+            let listed = snapshot(text);
+            let mut reversed = listed.clone();
+            reversed.reverse();
+            assert!(diff_records(&listed, &reversed).is_empty());
+            assert!(diff_records(&reversed, &listed).is_empty());
+            let merged = InventoryDiff::merge(reversed);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].version.as_deref(), Some("1.10"));
+        }
+
+        #[test]
+        fn inventories_stored_before_identities_existed_cause_no_events() {
+            let previous = include_str!(
+                "../../../tests/fixtures/installs/windows/upgrade_versioned_name_current.reg"
+            );
+            let mut stored = snapshot(previous);
+            for record in &mut stored {
+                record.extra.remove("identity");
+            }
+            assert!(diff_records(&stored, &snapshot(previous)).is_empty());
         }
 
         #[test]

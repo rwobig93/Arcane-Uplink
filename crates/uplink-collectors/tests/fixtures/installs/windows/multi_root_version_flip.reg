@@ -1,0 +1,15 @@
+Windows Registry Editor Version 5.00
+
+; One product registered per-machine and per-user with different versions.
+; Both entries share the name and publisher key, so which one is listed
+; first must not decide the reported version.
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Tool]
+"DisplayName"="Tool"
+"DisplayVersion"="1.9"
+"Publisher"="Acme"
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\Tool]
+"DisplayName"="Tool"
+"DisplayVersion"="1.10"
+"Publisher"="Acme"

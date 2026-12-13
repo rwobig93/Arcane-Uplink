@@ -28,8 +28,8 @@ use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::ErrorCode;
 use uplink_proto::query::{EventQuery, HistoryQuery, SeriesPoint, TimeRange};
 use uplink_proto::reachability::{
-    Command, ConfigureCommand, Event, ReachabilityEventKind, ReachabilityEventRecord, ReadCommand,
-    Response, Topic,
+    Command, ConfigureCommand, Event, HopBlameRecord, IncidentAnalysis, ReachabilityEventKind,
+    ReachabilityEventRecord, ReadCommand, Response, Topic,
 };
 use uplink_proto::transport::{PeerCredentials, WindowsPeer};
 
@@ -115,6 +115,7 @@ struct MemoryStore {
     runs: Mutex<Vec<ProbeRun>>,
     events: Mutex<Vec<ReachabilityEvent>>,
     event_target_names: Mutex<Vec<String>>,
+    analyses: Mutex<Vec<(ReachabilityEvent, IncidentAnalysis)>>,
     /// Further `record_run` calls that fail before writes succeed again.
     failing_runs: Mutex<u32>,
 }
@@ -196,6 +197,66 @@ impl ProbePersistence for MemoryStore {
             .filter(|event| target_id.is_none_or(|id| event.target_id() == id))
             .map(|event| ReachabilityEventRecord {
                 event: event.clone(),
+                summary: incident_summary_named(event, event.target_id()),
+            })
+            .collect())
+    }
+
+    async fn record_analysis(
+        &self,
+        event: &ReachabilityEvent,
+        analysis: &IncidentAnalysis,
+    ) -> Result<(), PersistError> {
+        self.analyses
+            .lock()
+            .unwrap()
+            .push((event.clone(), analysis.clone()));
+        Ok(())
+    }
+
+    async fn query_analysis(
+        &self,
+        target_id: &str,
+        kind: ReachabilityEventKind,
+        ts_unix_ms: i64,
+    ) -> Result<Option<IncidentAnalysis>, PersistError> {
+        Ok(self
+            .analyses
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(event, _)| {
+                event.target_id() == target_id
+                    && event.kind() == kind
+                    && event.ts_unix_ms() == ts_unix_ms
+            })
+            .map(|(_, analysis)| analysis.clone()))
+    }
+
+    async fn query_blame_history(
+        &self,
+        address: Option<IpAddr>,
+        target_id: Option<&str>,
+        ttl: Option<u8>,
+        _query: EventQuery,
+    ) -> Result<Vec<HopBlameRecord>, PersistError> {
+        Ok(self
+            .analyses
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(event, analysis)| match address {
+                Some(address) => analysis.cause.address == Some(address),
+                None => Some(event.target_id()) == target_id && Some(analysis.cause.ttl) == ttl,
+            })
+            .map(|(event, analysis)| HopBlameRecord {
+                target_id: event.target_id().to_string(),
+                target_name: event.target_id().to_string(),
+                kind: event.kind(),
+                ts_unix_ms: event.ts_unix_ms(),
+                ttl: analysis.cause.ttl,
+                address: analysis.cause.address,
+                basis: analysis.basis,
                 summary: incident_summary_named(event, event.target_id()),
             })
             .collect())
@@ -410,6 +471,105 @@ async fn engine_localises_an_outage_and_recovers() {
             assert!(records.iter().all(|record| !record.summary.is_empty()));
         }
         other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_outage_stores_its_analysis_and_serves_it_with_the_hop_blame_history() {
+    let down = Step {
+        ping: vec![None; 3],
+        hops: vec![hop(1, Some(HOP1)), hop(2, None), hop(3, None)],
+    };
+    let prober = ScriptedProber::new(ProbeModes::ICMP_ONLY, vec![down.clone(), down], reachable());
+    let (tx, _rx) = mpsc::channel(16);
+    let h = harness(prober, AlertSink::new(tx));
+    let mut target = Target::new("t", DEST.to_string());
+    target.name = "Office".into();
+    target.thresholds.consecutive_failures = 2;
+    h.engine.upsert_target(target).await.unwrap();
+    h.engine.run_target("t", false).await.unwrap();
+    let (_, events) = h.engine.run_target("t", false).await.unwrap();
+    let down_ts = events[0].ts_unix_ms();
+
+    let backend = ReachabilityBackend::new(h.engine.clone());
+    let ctx = BackendContext::in_process();
+    let query = EventQuery::new(TimeRange::new(0, i64::MAX), 10);
+    let analysis = match backend
+        .handle(
+            Command::Read(ReadCommand::IncidentAnalysis {
+                target_id: "t".into(),
+                kind: ReachabilityEventKind::EndpointDown,
+                ts_unix_ms: down_ts,
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap()
+    {
+        Response::IncidentAnalysis(Some(analysis)) => analysis,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(analysis.cause.ttl, 2);
+    assert_eq!(analysis.failed_runs, 2);
+
+    match backend
+        .handle(
+            Command::Read(ReadCommand::IncidentAnalysis {
+                target_id: "t".into(),
+                kind: ReachabilityEventKind::EndpointDown,
+                ts_unix_ms: down_ts + 1,
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap()
+    {
+        Response::IncidentAnalysis(None) => {}
+        other => panic!("an incident without analysis must answer None, got {other:?}"),
+    }
+
+    match backend
+        .handle(
+            Command::Read(ReadCommand::HopBlameHistory {
+                target_id: Some("t".into()),
+                address: None,
+                ttl: Some(2),
+                query,
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap()
+    {
+        Response::HopBlameHistory(records) => {
+            assert_eq!(records.len(), 2, "end point down and hop failure");
+            assert!(records.iter().all(|r| r.target_name == "Office"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_blame_history_that_names_no_hop_is_refused() {
+    let prober = ScriptedProber::new(ProbeModes::ICMP_ONLY, vec![], reachable());
+    let (tx, _rx) = mpsc::channel(16);
+    let h = harness(prober, AlertSink::new(tx));
+    let backend = ReachabilityBackend::new(h.engine.clone());
+    let query = EventQuery::new(TimeRange::new(0, i64::MAX), 10);
+    for (target_id, ttl) in [(None, None), (Some("t".to_string()), None), (None, Some(2))] {
+        let error = backend
+            .handle(
+                Command::Read(ReadCommand::HopBlameHistory {
+                    target_id,
+                    address: None,
+                    ttl,
+                    query,
+                }),
+                &BackendContext::in_process(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::BadRequest);
     }
 }
 
