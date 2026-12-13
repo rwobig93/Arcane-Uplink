@@ -1,6 +1,7 @@
 //! The main window is created hidden and only the startup plan reveals it. The two halves work
 //! as a pair: a window that starts visible flashes before an update relaunch can keep it
 //! hidden, and a boot path that never reveals leaves it invisible forever.
+#![allow(clippy::unwrap_used)]
 
 use iced::window;
 use uplink_app::features::Route;

@@ -5,6 +5,7 @@
 //! serves Read-tier data from the *registered pillar backend* over a loopback
 //! socket while keeping every threat-model rule
 //! (`docs/security/local-api-threat-model.md`).
+#![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -1,4 +1,5 @@
 //! The walker on a real folder tree under `<repo>/temp/osops-tests/`.
+#![allow(clippy::unwrap_used)]
 
 mod common;
 

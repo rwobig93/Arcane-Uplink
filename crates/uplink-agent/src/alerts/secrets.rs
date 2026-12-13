@@ -25,9 +25,8 @@
 //! the service account (the same trust boundary the SQLite database and the
 //! agent's own config already sit behind) - but it is a strictly better
 //! fallback than either refusing to store secrets at all or silently
-//! failing every `secret-service` call. This is called out explicitly per
-//! the item brief ("fall back to agent-protected config file with
-//! restrictive ACL/0600 and document").
+//! failing every `secret-service` call. The fallback is deliberate: an
+//! agent-protected config file with restrictive ACL/`0600`, documented here.
 //!
 //! Non-secret channel configuration (URLs where not secret, recipient
 //! addresses, quiet-hours schedule) is never stored here - see

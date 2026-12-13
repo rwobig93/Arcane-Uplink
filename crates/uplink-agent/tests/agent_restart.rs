@@ -2,6 +2,7 @@
 //! UI-side `ReconnectingClient` (the exact client the `uplink-ui` app uses)
 //! reports degraded mode while the agent is absent and reconnects with
 //! backoff after the agent is killed and restarted.
+#![allow(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

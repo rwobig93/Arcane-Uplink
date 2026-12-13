@@ -21,7 +21,10 @@ const UNIT: &str = "org.freedesktop.systemd1.Unit";
 const SERVICE: &str = "org.freedesktop.systemd1.Service";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 /// Signals queued while a job runs; `JobRemoved` of other jobs included.
-const SIGNAL_QUEUE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+const SIGNAL_QUEUE: NonZeroUsize = match NonZeroUsize::new(256) {
+    Some(size) => size,
+    None => panic!("the signal queue size is non-zero"),
+};
 
 fn bus_error(err: zbus::Error) -> SystemdError {
     match err {

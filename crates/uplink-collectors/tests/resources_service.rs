@@ -8,6 +8,7 @@
 //! interval - while the loop was running and its samples were reaching the
 //! sink - and kept claiming `Healthy` forever after `stop()` aborted it.
 //! Health must describe what the collector is doing, in both directions.
+#![allow(clippy::unwrap_used)]
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

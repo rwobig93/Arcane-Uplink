@@ -44,25 +44,6 @@ pub const GPU_PROCESS_MEMORY_PATH: &str = r"\GPU Process Memory(*)\Dedicated Usa
 /// per-process sum read 4954 MB against this counter's 3489 MB.
 pub const GPU_ADAPTER_MEMORY_PATH: &str = r"\GPU Adapter Memory(*)\Dedicated Usage";
 
-// `sampler::WindowsResourceSampler` sources disk/network rates from sysinfo
-// (`Disk::usage()`/`NetworkData` cumulative counters through
-// `common::CounterRates`, the same mechanism the Linux sampler uses),
-// which keeps disk-letter/adapter identity consistent across OSes and
-// avoids correlating sysinfo's disk/adapter names against PDH's
-// `PhysicalDisk`/`Network Interface` instance names (e.g. `0 C:` vs `C:`),
-// which have no documented 1:1 mapping. These paths and `WildcardCounter`
-// are kept ready for a follow-up that wires a PDH-backed disk/network source
-// the same way `gpu.rs` does for `\GPU Engine(*)`/`\GPU Process Memory(*)`,
-// which sysinfo cannot see at all.
-#[allow(dead_code)]
-pub const PHYSICAL_DISK_READ_PATH: &str = r"\PhysicalDisk(*)\Disk Read Bytes/sec";
-#[allow(dead_code)]
-pub const PHYSICAL_DISK_WRITE_PATH: &str = r"\PhysicalDisk(*)\Disk Write Bytes/sec";
-#[allow(dead_code)]
-pub const NETWORK_RX_PATH: &str = r"\Network Interface(*)\Bytes Received/sec";
-#[allow(dead_code)]
-pub const NETWORK_TX_PATH: &str = r"\Network Interface(*)\Bytes Sent/sec";
-
 /// Per-logical-disk idle time, one instance per drive letter (`C:`), per
 /// mount-less volume (`HarddiskVolume3`), plus a `_Total` aggregate -
 /// read through a [`WildcardCounter`].

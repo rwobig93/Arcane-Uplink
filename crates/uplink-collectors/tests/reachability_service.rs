@@ -1,5 +1,6 @@
 //! Engine, backend and collector tests for the reachability pillar with a
 //! scripted prober.
+#![allow(clippy::unwrap_used)]
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};

@@ -14,6 +14,9 @@ path = "src/lib.rs"
 name = "uplink-agent"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 uplink-core = { path = "../uplink-core" }
 uplink-proto = { path = "../uplink-proto" }
@@ -41,7 +44,7 @@ tokio-util = "0.7"
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 base64 = "0.22.1"
 zeroize = "1"
-# Updater (items 12-1/12-2): release version compare, minisign (`cargo xtask sign-artifacts`)
+# Updater: release version compare, minisign (`cargo xtask sign-artifacts`)
 # signature and sha256 verification of downloaded installers.
 semver = "1.0.28"
 minisign-verify = "0.2.5"
@@ -85,7 +88,7 @@ flate2 = "1.1"
 # Forwards to uplink-collectors' HTTP(S)/TLS service checks, off
 # by default so a plain `cargo build -p uplink-agent` still works without a
 # C toolchain (rustls' `aws-lc-sys` backend needs cmake) - see
-# `crates/uplink-collectors/Cargo.toml`. User decision 2026-09-15: release
+# `crates/uplink-collectors/Cargo.toml`. Release
 # builds enable this explicitly (`.github/workflows/release-*.yml`,
 # `cargo xtask build --release`) rather than flipping the default, so local
 # dev and CI's plain `cargo build`/`cargo test` are unaffected.

@@ -1,6 +1,7 @@
 //! Which app and service versions connect: the current protocol version and the
 //! one before it do, anything older or newer is refused with a version
 //! mismatch that names the half to update.
+#![allow(clippy::unwrap_used)]
 
 use uplink_proto::handshake::{
     client_handshake, evaluate_client_hello, read_client_hello, write_server_hello, ClientHello,

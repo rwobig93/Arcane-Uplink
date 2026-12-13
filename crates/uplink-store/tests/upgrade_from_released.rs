@@ -3,6 +3,7 @@
 //!
 //! The fixtures under `tests/fixtures/released/` were created by the released
 //! agents themselves (see the README there), never by this build's migrations.
+#![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

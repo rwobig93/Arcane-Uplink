@@ -1,5 +1,6 @@
 //! The demo data mode end to end: every pillar answers over the real
 //! in-process IPC transport, and two runs at the same instant are identical.
+#![allow(clippy::unwrap_used)]
 #![cfg(feature = "demo-data")]
 
 use std::sync::Arc;

@@ -12,6 +12,8 @@ cargo xtask test
 - `lint` runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo deny check` and `cargo xtask notices --check` (fails when `THIRD_PARTY_NOTICES` is stale).
 - `test` runs `cargo test --workspace --no-fail-fast`, so every crate's failures are reported in one run, plus the `scripts/perf` Pester specs (skipped without PowerShell). Add `--all-features` to also exercise `https-checks`, which needs a C toolchain - see [Building with/without `https-checks`](../../CONTRIBUTING.md#building-withwithout-https-checks).
 - To run one crate or test, call cargo directly: `cargo test -p uplink-agent <filter>`.
+- Unused dependencies: run `cargo install cargo-machete` once, then `cargo machete --with-metadata` (about 10 seconds, also in `crates/uplink-ebpf`); it is not part of `lint` because it needs a separate tool install. A dependency referenced only by `build.rs` or a `#[serde(with = "...")]` path is listed under `[package.metadata.cargo-machete] ignored` in its crate manifest
+- Lint policy: the workspace `[workspace.lints.clippy]` table warns on `unwrap()` and denies `dbg!`, `todo!` and `unimplemented!`; tests may unwrap (`.clippy.toml`, plus `#![allow(clippy::unwrap_used)]` in integration test and example roots). Production code uses `expect("reason")` only for real invariants
 
 ### rustc crashes during tests
 

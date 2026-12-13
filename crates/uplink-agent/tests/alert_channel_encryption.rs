@@ -5,6 +5,7 @@
 //!
 //! Tampering, wrong and missing keys are covered next to the cipher, in
 //! `alerts::channel_cipher::tests` and `alerts::service::tests`.
+#![allow(clippy::unwrap_used)]
 
 use std::path::Path;
 use std::sync::Arc;

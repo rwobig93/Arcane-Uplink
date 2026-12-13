@@ -16,8 +16,8 @@
 //! Per-`Transaction` object `Package`/`Finished` signals require watching a
 //! dynamic object path handed out per in-flight transaction; this
 //! implementation only subscribes to the daemon-level
-//! `TransactionListChanged` signal (sufficient to trigger a rescan per the
-//! plan's "trigger only" intent) and does not add a per-transaction
+//! `TransactionListChanged` signal (sufficient to trigger a rescan, which is all
+//! this backend needs) and does not add a per-transaction
 //! subscription. A live D-Bus system bus with `packagekitd` running is not
 //! available in the container test matrix (`scripts/test-installs-linux.sh`
 //! containers are minimal, unprivileged, and do not run a system D-Bus

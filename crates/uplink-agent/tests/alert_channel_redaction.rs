@@ -5,6 +5,7 @@
 //!
 //! Keep-on-resave, replace and delivery with the real values are covered next
 //! to the hub, in `alerts::service::tests`, where a notifier can reach a mock.
+#![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -174,7 +174,6 @@ impl SmbiosTable {
         configured.or(rated)
     }
 
-    #[allow(dead_code)]
     pub fn system_identity(&self) -> Option<SystemIdentity> {
         let system = self
             .structures()

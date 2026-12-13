@@ -222,7 +222,7 @@ impl DiskHandle {
         let mut buf = [0u8; size_of::<STORAGE_DEVICE_NUMBER>()];
         let len = self.ioctl(IOCTL_STORAGE_GET_DEVICE_NUMBER, None, &mut buf)?;
         // `DeviceNumber` follows `DeviceType`; both are u32.
-        (len >= 8).then(|| u32::from_le_bytes(buf[4..8].try_into().unwrap()))
+        (len >= 8).then(|| u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]))
     }
 
     fn temperature(&self) -> Option<f64> {

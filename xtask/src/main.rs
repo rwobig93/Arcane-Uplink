@@ -1081,7 +1081,7 @@ impl Xtask {
             &sha256_path,
             format!(
                 "{hash_line}  {}\n",
-                file.file_name().unwrap().to_string_lossy()
+                file.file_name().unwrap_or_default().to_string_lossy()
             ),
         )?;
         eprintln!("wrote {}", sha256_path.display());
@@ -1091,7 +1091,7 @@ impl Xtask {
     #[cfg(not(target_os = "windows"))]
     fn write_sha256(&self, file: &Path) -> Result<()> {
         let output = Command::new("sha256sum")
-            .arg(file.file_name().unwrap())
+            .arg(file.file_name().context("file must have a name")?)
             .current_dir(file.parent().context("file must have a parent directory")?)
             .output()
             .context("failed to spawn `sha256sum`")?;

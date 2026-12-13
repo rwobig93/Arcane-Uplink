@@ -11,6 +11,7 @@
 //! `--source mft` needs an elevated console. `--cold` only records that the
 //! caller dropped the page cache first (Linux); Windows walker runs are
 //! warm only.
+#![allow(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

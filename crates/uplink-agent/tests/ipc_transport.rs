@@ -1,5 +1,6 @@
 //! End-to-end protocol tests over the real OS transport (named pipe on
 //! Windows, Unix socket on Linux) against an in-process agent host.
+#![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 use std::time::Duration;

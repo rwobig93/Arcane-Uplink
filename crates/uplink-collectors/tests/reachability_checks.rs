@@ -1,6 +1,7 @@
 //! End-to-end tests for condition-based service checks: a failing
 //! check must drive the *existing* reachability event and alert path, with no
 //! new event types and no change to the alert engine.
+#![allow(clippy::unwrap_used)]
 
 use std::sync::{Arc, Mutex};
 

@@ -176,8 +176,11 @@ mod tests {
     /// Throwaway key pair generated per test: wrapped secret key and wrapped
     /// public key file. No real key material is involved.
     fn throwaway_keys() -> (String, String) {
-        let pair = minisign::KeyPair::generate_encrypted_keypair(Some(PASSWORD.to_string()))
-            .expect("generate key pair");
+        let pair = minisign::KeyPair::generate_encrypted_keypair(
+            minisign::KeyAlgorithm::Ed25519,
+            Some(PASSWORD.to_string()),
+        )
+        .expect("generate key pair");
         let secret = pair.sk.to_box(None).expect("secret box").to_string();
         let public = pair.pk.to_box().expect("public box").into_string();
         (encode_wrapped(&secret), encode_wrapped(&public))

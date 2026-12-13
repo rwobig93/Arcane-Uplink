@@ -12,6 +12,7 @@
 //!
 //! Complements `ipc_transport.rs`, which proves the same over a live transport
 //! for the `agent` pillar only.
+#![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 

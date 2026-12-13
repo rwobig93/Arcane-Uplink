@@ -7,6 +7,7 @@
 //! LocalSystem/Administrator path) and `CAP_NET_RAW` on Linux. On Windows the
 //! privileged ICMP path is `IcmpSendEcho2`, not trippy - trippy's raw-socket
 //! ICMP receive is dropped by the default firewall.
+#![allow(clippy::unwrap_used)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

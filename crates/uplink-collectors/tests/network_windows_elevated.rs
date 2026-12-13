@@ -13,6 +13,7 @@
 //! load, collector CPU (< 2%), and DNS-Client answers. Loopback traffic is
 //! used so no external network is needed except for the DNS test; whether
 //! Kernel-Network reports loopback TCP is itself part of what these verify.
+#![allow(clippy::unwrap_used)]
 #![cfg(windows)]
 
 use std::io::{Read, Write};

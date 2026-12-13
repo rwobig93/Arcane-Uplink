@@ -1,4 +1,5 @@
 //! Deletion against real scratch trees under `temp/osops-tests/`.
+#![allow(clippy::unwrap_used)]
 
 mod common;
 

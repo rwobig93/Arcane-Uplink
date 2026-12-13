@@ -8,6 +8,7 @@
 //!   degraded monitor run attributing a real `curl.exe` connection.
 //!
 //! Privileged ETW tests live in `network_windows_elevated.rs` (`#[ignore]`).
+#![allow(clippy::unwrap_used)]
 #![cfg(windows)]
 
 use std::collections::{HashMap, HashSet};

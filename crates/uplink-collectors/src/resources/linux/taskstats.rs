@@ -113,14 +113,22 @@ enum Reply<'a> {
     Data(&'a [u8]),
 }
 
+/// `N` bytes at `at`. Callers check the length first; a short slice reads as zeros.
+fn bytes_at<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    bytes
+        .get(at..at + N)
+        .and_then(|slice| slice.try_into().ok())
+        .unwrap_or([0; N])
+}
+
 /// The reply to request `seq` inside `datagram`.
 fn find_reply(datagram: &[u8], seq: u32) -> Result<Option<Reply<'_>>, SourceError> {
     let mut offset = 0;
     while offset + NLMSG_HDRLEN <= datagram.len() {
         let header = &datagram[offset..offset + NLMSG_HDRLEN];
-        let len = u32::from_ne_bytes(header[0..4].try_into().unwrap()) as usize;
-        let msg_type = u16::from_ne_bytes(header[4..6].try_into().unwrap());
-        let msg_seq = u32::from_ne_bytes(header[8..12].try_into().unwrap());
+        let len = u32::from_ne_bytes(bytes_at(header, 0)) as usize;
+        let msg_type = u16::from_ne_bytes(bytes_at(header, 4));
+        let msg_seq = u32::from_ne_bytes(bytes_at(header, 8));
         if len < NLMSG_HDRLEN || offset + len > datagram.len() {
             return Err(malformed("message length is out of range"));
         }
@@ -131,9 +139,7 @@ fn find_reply(datagram: &[u8], seq: u32) -> Result<Option<Reply<'_>>, SourceErro
                     let errno = body
                         .get(0..4)
                         .ok_or_else(|| malformed("short error message"))?;
-                    return Ok(Some(Reply::Error(i32::from_ne_bytes(
-                        errno.try_into().unwrap(),
-                    ))));
+                    return Ok(Some(Reply::Error(i32::from_ne_bytes(bytes_at(errno, 0)))));
                 }
                 NLMSG_DONE => {}
                 _ => {
@@ -153,10 +159,8 @@ fn find_reply(datagram: &[u8], seq: u32) -> Result<Option<Reply<'_>>, SourceErro
 fn find_attribute(attrs: &[u8], wanted: u16) -> Result<Option<&[u8]>, SourceError> {
     let mut offset = 0;
     while offset + NLA_HDRLEN <= attrs.len() {
-        let len = usize::from(u16::from_ne_bytes(
-            attrs[offset..offset + 2].try_into().unwrap(),
-        ));
-        let attr_type = u16::from_ne_bytes(attrs[offset + 2..offset + 4].try_into().unwrap());
+        let len = usize::from(u16::from_ne_bytes(bytes_at(attrs, offset)));
+        let attr_type = u16::from_ne_bytes(bytes_at(attrs, offset + 2));
         if len < NLA_HDRLEN || offset + len > attrs.len() {
             return Err(malformed("attribute length is out of range"));
         }
@@ -173,7 +177,7 @@ pub fn parse_family_id(attrs: &[u8]) -> Result<u16, SourceError> {
     let id = find_attribute(attrs, CTRL_ATTR_FAMILY_ID)?
         .and_then(|payload| payload.get(0..2))
         .ok_or_else(|| malformed("no family id"))?;
-    Ok(u16::from_ne_bytes(id.try_into().unwrap()))
+    Ok(u16::from_ne_bytes(bytes_at(id, 0)))
 }
 
 /// The I/O counters from a `TASKSTATS_CMD_GET` reply payload: the
@@ -190,11 +194,11 @@ pub fn parse_stats(attrs: &[u8]) -> Result<IoCounters, SourceError> {
     if stats.len() < STATS_MIN_LEN {
         return Err(malformed("stats structure is too short for I/O counters"));
     }
-    let version = u16::from_ne_bytes(stats[STATS_VERSION..STATS_VERSION + 2].try_into().unwrap());
+    let version = u16::from_ne_bytes(bytes_at(stats, STATS_VERSION));
     if version < STATS_IO_VERSION {
         return Err(malformed("stats structure predates I/O accounting"));
     }
-    let counter = |at: usize| u64::from_ne_bytes(stats[at..at + 8].try_into().unwrap());
+    let counter = |at: usize| u64::from_ne_bytes(bytes_at(stats, at));
     Ok(IoCounters {
         read_bytes: counter(STATS_READ_BYTES),
         write_bytes: counter(STATS_WRITE_BYTES),

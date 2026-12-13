@@ -11,7 +11,6 @@ use crate::alerts::persistence::{
 };
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)] // Exercised selectively across `crate::alerts`'s test modules.
 pub(crate) struct RecordedAlert {
     pub rule_id: String,
     pub severity: Severity,

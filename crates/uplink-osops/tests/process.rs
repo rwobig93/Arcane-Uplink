@@ -1,4 +1,5 @@
 //! Verified termination of child processes this test starts.
+#![allow(clippy::unwrap_used)]
 
 mod common;
 

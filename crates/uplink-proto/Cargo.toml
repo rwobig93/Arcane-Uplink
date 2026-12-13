@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 uplink-core = { path = "../uplink-core" }
 serde = { workspace = true }
@@ -34,3 +37,6 @@ nix = { version = "0.31", features = ["socket", "user", "fs"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 serde_json = { workspace = true }
+
+[package.metadata.cargo-machete]
+ignored = ["serde_bytes"] # referenced only through #[serde(with = "serde_bytes")]

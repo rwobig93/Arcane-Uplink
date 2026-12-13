@@ -1,5 +1,6 @@
 //! Shared runtime wiring against a temp SQLite store and fake collectors,
 //! driven over the real in-process IPC transport.
+#![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

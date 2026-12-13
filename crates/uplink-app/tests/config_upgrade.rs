@@ -1,5 +1,6 @@
 //! `ui.json` files written by released builds load into the current model without losing a
 //! setting, and a file from a newer build is read but never rewritten by loading it.
+#![allow(clippy::unwrap_used)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

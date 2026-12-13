@@ -2,6 +2,7 @@
 //! mapping (Read status, Configure check/settings/install), the Windows
 //! consent gate, the install pinning (latest known, strictly newer, verified),
 //! notify-only refusal and status events.
+#![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

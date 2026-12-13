@@ -5,6 +5,7 @@
 //! change. `fixtures/frames/v3/` holds the same frames as this tree encodes
 //! them; a change to any of them is a wire change to review. Regenerate them
 //! with `UPDATE_GOLDEN_FRAMES=1 cargo test -p uplink-proto --test golden_frames`.
+#![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
 

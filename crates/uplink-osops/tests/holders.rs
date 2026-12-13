@@ -1,5 +1,6 @@
 //! Holder matching over a recorded `/proc` tree, plus live lookups against
 //! files this test holds open in a child process.
+#![allow(clippy::unwrap_used)]
 
 mod common;
 

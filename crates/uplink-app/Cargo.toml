@@ -14,6 +14,9 @@ name = "uplink_app"
 name = "uplink-ui"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 iced = { version = "0.14", features = ["advanced", "canvas", "tokio", "image", "svg", "lazy"] }
 uplink-host = { path = "../uplink-host" }
@@ -25,7 +28,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 regex = { workspace = true }
-anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 time = { workspace = true, features = ["local-offset"] }
@@ -35,8 +37,6 @@ raw-window-handle = "0.6"
 notify = "8.2"
 rfd = "0.18.0"
 geojson = "1.0.0"
-geo-types = "0.7.21"
-petgraph = "0.8.3"
 interprocess = { version = "2.4.11", features = ["tokio"] }
 auto-launch = "0.6.0"
 tray-icon = { version = "0.28", default-features = false }
@@ -73,6 +73,9 @@ tauri-winrt-notification = "0.8.1"
 notify-rust = "4.19.0"
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 rustix = { version = "1", features = ["fs", "process"] }
+
+[package.metadata.cargo-machete]
+ignored = ["winresource"] # used by build.rs, which the scan does not read
 
 # cargo-packager 0.11.8 (serde camelCase keys, unknown keys are rejected). Paths
 # are relative to this file. Binaries are read from the cargo profile dir, so

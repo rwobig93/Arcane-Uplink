@@ -1,6 +1,7 @@
 //! Robustness and memory tests for the NTFS MFT parser and builder: a
 //! seeded mutation harness over synthetic records, a structured attribute
 //! header generator, a memory budget check and the captured fixtures.
+#![allow(clippy::unwrap_used)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::Path;

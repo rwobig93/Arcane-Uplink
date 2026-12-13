@@ -12,6 +12,9 @@ publish.workspace = true
 # crate free of C build scripts (bundled SQLite) so
 # `cargo check --target x86_64-unknown-linux-gnu -p uplink-collectors` works
 # from Windows.
+[lints]
+workspace = true
+
 [dependencies]
 uplink-core = { path = "../uplink-core" }
 uplink-proto = { path = "../uplink-proto" }

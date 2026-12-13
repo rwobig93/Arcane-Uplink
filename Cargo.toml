@@ -45,6 +45,14 @@ uuid = { version = "1.11", features = ["v4", "serde"] }
 parking_lot = "0.12"
 regex = "1.13"
 
+# `expect` stays allowed for invariants that carry a reason string; tests are
+# exempt through `.clippy.toml`.
+[workspace.lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
 # Shared release profile for every workspace binary, including the `uplink-ui` app.
 [profile.release]
 codegen-units = 1

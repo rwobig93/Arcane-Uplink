@@ -2,6 +2,7 @@
 //! surface - the reachability backend, the IPC transport and the local REST
 //! API - while the agent keeps and uses the full URL, and an edit that does
 //! not touch the URL preserves it exactly.
+#![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 use std::time::Duration;
