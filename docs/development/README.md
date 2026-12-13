@@ -7,6 +7,7 @@ Audience: developers who build, test, change or release Arcane Uplink.
 | [Quick start](quick-start.md) | New contributors: clone, build, run the agent and the app, data and log locations, diagnostic environment variables |
 | [Building](building.md) | Developers and release engineers: development and release builds, release guards, Linux build packages, refreshing the CI image |
 | [Testing](testing.md) | Contributors before a commit: lint, tests, the rustc crash workaround, `verify` modes, Pester, documentation checks and screenshot capture |
+| [Release cut runbook](release-cut.md) | Maintainers publishing a release: the `Release-As` merge, pipeline watch list, post-release checks, signing variables, live checks |
 | [UI text style](ui-text-style.md) | Anyone writing text the user reads |
 | [Architecture overview](../architecture/overview.md) | Developers new to the code: processes, crates, data flow, privilege model, where to add things |
 | [Contracts](../architecture/contracts.md) | Contributors changing shared types or file ownership: the frozen contracts and append-only rules |
