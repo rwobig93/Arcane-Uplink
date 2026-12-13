@@ -19,7 +19,25 @@
 #             - an admin-disabled unit stays disabled and stopped across the
 #               upgrade
 #   all     build, then test (default)
+#   release upgrades REAL published packages to a candidate. FROM_RELEASE holds
+#           one or more tags (default "v0.1.0 v0.5.0"). Each tag's deb/rpm is
+#           downloaded from the project's generic package registry into
+#           temp/cross-upgrade/published/<version>, its sha256 and minisign
+#           signature are verified (`cargo xtask verify-signature`), then in
+#           the privileged systemd containers: the published package installs
+#           and the unit reaches `active`; the candidate (the flat CI `dist/`
+#           directory, ARCANE_CANDIDATE_DIR) installs over it; and the script
+#           asserts the unit is active on the new binary with a new MainPID,
+#           enabled state, the marker file and store.db rows survived (every
+#           table keeps at least its row count), the polkit action and rule
+#           files verify against the candidate, and no file the old package
+#           owned is left on disk without belonging to the candidate. An
+#           admin-disabled unit must stay disabled and stopped. The upgrade
+#           the in-app updater performs (privileged update helper) is not
+#           exercised here; see packaging/windows/README.md "Upgrade from
+#           published releases" for the manual in-app leg.
 #
+
 # The agent has no --version flag, so "runs the new binary" is proven by
 # comparing the sha256 of /proc/<MainPID>/exe with the installed file and
 # with the sha256 of A's binary (which must differ), plus the package
@@ -27,7 +45,13 @@
 #
 # Prerequisites: docker (privileged), tar. Test mode needs the package sets
 # under the repo (they are mounted at /workspace).
-# Usage: packaging/linux/cross-version-upgrade.sh [build|test|all] [deb|rpm|both]
+# Usage: packaging/linux/cross-version-upgrade.sh [build|test|all|release] [deb|rpm|both]
+#   FROM_RELEASE                   space or comma separated tags (release mode)
+#   ARCANE_CANDIDATE_DIR           repo-relative flat dir with the candidate
+#                                  arcane-uplink_<ver>_linux_{amd64.deb,x86_64.rpm}
+#                                  (release mode, default dist)
+#   ARCANE_RELEASE_BASE            package registry base URL (release mode)
+#   ARCANE_SKIP_SIGNATURE=1        skip the minisign check (sha256 still runs)
 #   ARCANE_PKGS_A / ARCANE_PKGS_B  repo-relative dirs holding deb/ and rpm/
 #                                  (default temp/cross-upgrade/pkgs/{A,B})
 #   ARCANE_SOURCE                  head (default) or worktree, build mode only
@@ -211,11 +235,229 @@ test_kind() {
     echo "=== $kind: PASS ($(( SECONDS - started ))s) ==="
 }
 
+# ---------------------------------------------------------------- release --
+RELEASE_BASE="${ARCANE_RELEASE_BASE:-https://gitlab.wobig.tech/api/v4/projects/104/packages/generic/arcane-uplink}"
+CANDIDATE_DIR="${ARCANE_CANDIDATE_DIR:-dist}"
+PUBLISHED_DIR="$WORK_DIR/published"
+DATA_DIR=/var/lib/arcane-uplink
+POLKIT_FILES=(/usr/share/polkit-1/actions/dev.arcaneuplink.policy /usr/share/polkit-1/rules.d/50-arcane-uplink.rules)
+
+# Published asset name for <kind> and version (the release contract names).
+asset_name() {
+    if [[ "$1" == deb ]]; then echo "arcane-uplink_$2_linux_amd64.deb"; else echo "arcane-uplink_$2_linux_x86_64.rpm"; fi
+}
+
+# fetch_published <kind> <version>: download, then verify sha256 and signature.
+fetch_published() {
+    local kind="$1" ver="$2" dir name
+    dir="$PUBLISHED_DIR/$ver/$kind"
+    name="$(asset_name "$kind" "$ver")"
+    mkdir -p "$dir"
+    local asset
+    for asset in "$name" "$name.sha256" "$name.sig"; do
+        [[ -s "$dir/$asset" ]] || curl -fsSL --retry 3 -o "$dir/$asset" "$RELEASE_BASE/$ver/$asset" \
+            || die "could not download $RELEASE_BASE/$ver/$asset"
+    done
+    local want got
+    want="$(awk '{print tolower($1)}' "$dir/$name.sha256" | head -n1)"
+    got="$(sha256sum "$dir/$name" | cut -d' ' -f1)"
+    [[ "$want" == "$got" ]] || die "sha256 mismatch for $name (published $want, downloaded $got)"
+    ok "$name sha256 matches the published checksum"
+    if [[ "${ARCANE_SKIP_SIGNATURE:-0}" == 1 ]]; then
+        echo "  skip - minisign check for $name (ARCANE_SKIP_SIGNATURE=1)"
+    else
+        cargo run -q --locked -p xtask -- verify-signature "$dir/$name" >/dev/null \
+            || die "minisign verification failed for $name"
+        ok "$name verifies against packaging/updater/updater.pub"
+    fi
+}
+
+# Version of the candidate package for <kind>, from its own metadata.
+candidate_version() {
+    local kind="$1" file
+    file="$(compgen -G "$CANDIDATE_DIR/arcane-uplink_*_linux_*.$kind" | head -n1)" \
+        || die "no candidate .$kind in $CANDIDATE_DIR"
+    [[ -n "$file" ]] || die "no candidate .$kind in $CANDIDATE_DIR"
+    basename "$file" | sed -E 's/^arcane-uplink_(.+)_linux_.*/\1/'
+}
+
+# Installs the tools the data assertions need inside a container.
+install_data_tools() {
+    if [[ "$1" == deb ]]; then
+        cexec "$2" "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends sqlite3 >/dev/null"
+    else
+        cexec "$2" "dnf install -y -q sqlite >/dev/null"
+    fi
+    docker exec -i "$2" tee /usr/local/bin/store-counts >/dev/null <<'EOF'
+#!/bin/sh
+# Prints "<table>=<rows>" for every table of the agent's store.
+db="$(find /var/lib/arcane-uplink -name store.db | head -n1)"
+[ -n "$db" ] || { echo "no store.db under /var/lib/arcane-uplink" >&2; exit 1; }
+sqlite3 -readonly "$db" "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name" |
+while read -r t; do
+    echo "$t=$(sqlite3 -readonly "$db" "SELECT COUNT(*) FROM \"$t\"")"
+done
+EOF
+    docker exec "$2" chmod 755 /usr/local/bin/store-counts
+}
+
+# Package-owned non-directory paths, one per line, sorted. Reads either an
+# installed package or a package file so old and new sets are comparable.
+owned_files() {
+    local kind="$1" name="$2" target="$3"
+    if [[ "$kind" == deb ]]; then
+        if [[ "$target" == installed ]]; then
+            cexec "$name" "dpkg -L arcane-uplink | sort -u"
+        else
+            cexec "$name" "dpkg-deb --fsys-tarfile $target | tar -t | sed -e 's#^\\.##' -e 's#/\$##' | sort -u"
+        fi
+    else
+        if [[ "$target" == installed ]]; then
+            cexec "$name" "rpm -ql arcane-uplink | sort -u"
+        else
+            cexec "$name" "rpm -qlp --nosignature $target | sort -u"
+        fi
+    fi
+}
+
+# counts_not_below <before> <after>: every table before is present after with
+# at least as many rows.
+counts_not_below() {
+    local before="$1" after="$2" line table n m status=0
+    while IFS='=' read -r table n; do
+        [[ -n "$table" ]] || continue
+        m="$(grep -m1 "^$table=" <<<"$after" | cut -d= -f2 || true)"
+        if [[ -z "$m" || "$m" -lt "$n" ]]; then
+            echo "  FAIL - table $table: $n rows before, ${m:-missing} after" >&2
+            status=1
+        fi
+    done <<<"$before"
+    return $status
+}
+
+# release_leg <kind> <from-version> <candidate-version>
+release_leg() {
+    local kind="$1" from="$2" to="$3" image bootstrap name
+    if [[ "$kind" == deb ]]; then image="$DEB_IMAGE" bootstrap="$DEB_BOOTSTRAP"; else image="$RPM_IMAGE" bootstrap="$RPM_BOOTSTRAP"; fi
+    name="arcane-uplink-29-5-$kind"
+    local old_dir="$PUBLISHED_DIR/$from/$kind" old_pkg cand_pkg started=$SECONDS
+    old_pkg="/workspace/$old_dir/$(asset_name "$kind" "$from")"
+    cand_pkg="/workspace/$CANDIDATE_DIR/$(asset_name "$kind" "$to")"
+    [[ -f "$CANDIDATE_DIR/$(asset_name "$kind" "$to")" ]] || die "candidate $(asset_name "$kind" "$to") missing in $CANDIDATE_DIR"
+
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    echo "=== $kind ($image): published $from -> candidate $to ==="
+    docker_systemd_start "$name" "$image" "$bootstrap"
+    install_data_tools "$kind" "$name"
+
+    if [[ "$kind" == deb ]]; then
+        cexec "$name" "DEBIAN_FRONTEND=noninteractive apt-get install -y $old_pkg >/dev/null"
+    else
+        cexec "$name" "dnf install -y -q --nogpgcheck $old_pkg >/dev/null"
+    fi
+    check "published $from is installed" test "$(pkg_version "$kind" "$name")" = "${from}"
+    wait_active "$name"
+    check "published install enabled the unit" test "$(docker exec "$name" systemctl is-enabled "$UNIT")" = enabled
+    local pid_old sha_old counts_old files_old
+    pid_old="$(main_pid "$name")"
+    sha_old="$(installed_sha "$name")"
+    # Let the agent write its first samples, then snapshot the rows.
+    sleep 15
+    counts_old="$(docker exec "$name" store-counts)"
+    [[ -n "$counts_old" ]] || die "store.db has no tables after 15s of the published agent"
+    cexec "$name" "echo preserved > $DATA_MARKER"
+    files_old="$(owned_files "$kind" "$name" installed)"
+
+    if [[ "$kind" == deb ]]; then
+        cexec "$name" "DEBIAN_FRONTEND=noninteractive apt-get install -y $cand_pkg >/dev/null"
+    else
+        cexec "$name" "dnf install -y -q --nogpgcheck $cand_pkg >/dev/null"
+    fi
+    check "candidate $to is installed" test "$(pkg_version "$kind" "$name")" = "$to"
+    wait_active "$name"
+    local pid_new sha_new
+    pid_new="$(main_pid "$name")"
+    sha_new="$(installed_sha "$name")"
+    check "the unit restarted (MainPID $pid_old -> $pid_new)" test "$pid_old" != "$pid_new"
+    check "the installed binary changed" test "$sha_old" != "$sha_new"
+    check "the running process is the candidate binary" test "$(running_sha "$name" "$pid_new")" = "$sha_new"
+    check "unit stays enabled" test "$(docker exec "$name" systemctl is-enabled "$UNIT")" = enabled
+    check "data directory marker preserved" test "$(docker exec "$name" cat "$DATA_MARKER")" = preserved
+    check "action helper socket enabled and active (absent from older releases)" \
+        test "$(docker exec "$name" systemctl is-enabled arcane-uplink-act.socket 2>/dev/null || true)/$(docker exec "$name" systemctl is-active arcane-uplink-act.socket 2>/dev/null || true)" = enabled/active
+    check "store.db rows preserved (no table lost rows)" counts_not_below "$counts_old" "$(docker exec "$name" store-counts)"
+
+    local f
+    for f in "${POLKIT_FILES[@]}"; do
+        check "polkit file present: $f" docker exec "$name" test -f "$f"
+    done
+    if [[ "$kind" == deb ]]; then
+        check "package files verify against the candidate (dpkg --verify)" \
+            test -z "$(docker exec "$name" dpkg --verify arcane-uplink 2>&1 | grep -v ' c ' || true)"
+    else
+        check "package files verify against the candidate (rpm -V)" \
+            test -z "$(docker exec "$name" rpm -V arcane-uplink 2>&1 | grep -v ' c ' || true)"
+    fi
+
+    # Files the old package owned that the candidate no longer ships must be
+    # gone (modified conffiles are the only legitimate leftovers).
+    local files_new leftovers=""
+    files_new="$(owned_files "$kind" "$name" installed)"
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        grep -qxF "$f" <<<"$files_new" && continue
+        if docker exec "$name" test -f "$f" && ! docker exec "$name" test -L "$f" -o -d "$f"; then
+            [[ "$f" == /etc/* ]] || leftovers+="$f "
+        fi
+    done <<<"$files_old"
+    check "no file of $from is left behind${leftovers:+ ($leftovers)}" test -z "$leftovers"
+    docker rm -f "$name" >/dev/null
+
+    echo "=== $kind: admin-disabled unit stays disabled across published $from -> $to ==="
+    docker_systemd_start "$name" "$image" "$bootstrap"
+    if [[ "$kind" == deb ]]; then
+        cexec "$name" "DEBIAN_FRONTEND=noninteractive apt-get install -y $old_pkg >/dev/null"
+    else
+        cexec "$name" "dnf install -y -q --nogpgcheck $old_pkg >/dev/null"
+    fi
+    docker exec "$name" systemctl disable --now "$UNIT" >/dev/null 2>&1
+    if [[ "$kind" == deb ]]; then
+        cexec "$name" "DEBIAN_FRONTEND=noninteractive apt-get install -y $cand_pkg >/dev/null"
+    else
+        cexec "$name" "dnf install -y -q --nogpgcheck $cand_pkg >/dev/null"
+    fi
+    check "candidate $to is installed" test "$(pkg_version "$kind" "$name")" = "$to"
+    check "unit still disabled" test "$(docker exec "$name" systemctl is-enabled "$UNIT" 2>/dev/null || true)" = disabled
+    docker_systemd_assert_state "$name" "$UNIT" inactive "disabled unit is not started by the upgrade"
+    docker rm -f "$name" >/dev/null
+    echo "=== $kind $from -> $to: PASS ($(( SECONDS - started ))s) ==="
+}
+
+run_release() {
+    local tags="${FROM_RELEASE:-v0.1.0 v0.5.0}" tag kind ver to
+    tags="${tags//,/ }"
+    command -v curl >/dev/null || die "curl not found"
+    for kind in "${kind_list[@]}"; do
+        to="$(candidate_version "$kind")"
+        for tag in $tags; do
+            ver="${tag#v}"
+            [[ "$ver" != "$to" ]] || die "candidate version $to equals published $tag"
+            fetch_published "$kind" "$ver"
+            release_leg "$kind" "$ver" "$to"
+        done
+    done
+    echo "Published-release upgrade passed for: ${kind_list[*]} from ${tags}"
+}
+
 mode="${1:-all}"
 kinds="${2:-both}"
-case "$mode" in build | test | all) ;; *) die "usage: $0 [build|test|all] [deb|rpm|both]" ;; esac
+case "$mode" in build | test | all | release) ;; *) die "usage: $0 [build|test|all|release] [deb|rpm|both]" ;; esac
 case "$kinds" in deb | rpm) kind_list=("$kinds") ;; both) kind_list=(deb rpm) ;; *) die "unknown format '$kinds'" ;; esac
 
+if [[ "$mode" == release ]]; then
+    run_release
+    exit 0
+fi
 if [[ "$mode" == build || "$mode" == all ]]; then
     started=$SECONDS
     build_packages

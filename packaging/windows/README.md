@@ -262,10 +262,67 @@ a signature. `packaging/windows/dev-keys/` holds a throwaway keypair for local
 updater testing only - CI never reads it and it is never a real release key
 (see its `.gitignore` comment).
 
+## Upgrade from published releases
+
+`tests/Test-UpgradeFromRelease.ps1` installs a published setup.exe silently, writes a data marker, installs the
+candidate over it and asserts the result. It installs and uninstalls the product for real, so it needs an elevated
+prompt on a clean, disposable Windows VM (Windows PowerShell 5.1):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\tests\Test-UpgradeFromRelease.ps1 `
+    -OldInstaller C:\vm\arcane-uplink_0.5.0_windows_x86_64-setup.exe `
+    -CandidateInstaller C:\vm\arcane-uplink_1.0.0_windows_x86_64-setup.exe -AsUpdate
+```
+
+Run it once per published tag (v0.1.0, v0.5.0), with and without `-AsUpdate` (`/S /UPDATE`, as the in-app updater
+runs it). Assertions: one Add/Remove entry at the candidate version, service running with delayed auto start and
+the new binary path, marker and `store.db` intact (row counts with `-Sqlite3Path`), no write access for
+Users/Authenticated Users/Everyone on the install directory and `resources\scripts`, exactly the two route-trace
+firewall rules and no legacy ones, the PawnIO payload present, `uplink-ui.exe` started through `explorer.exe`
+unelevated, then a silent uninstall removing service, rules, binaries and the Add/Remove entry while keeping
+ProgramData. Fetch the published installers with `glab release download` or from
+`https://gitlab.wobig.tech/api/v4/projects/104/packages/generic/arcane-uplink/<version>/`, and verify them with
+`cargo xtask verify-signature` first.
+
+### Manual in-app update leg (run once from 0.5.0)
+
+1. On the clean VM install the published 0.5.0 setup.exe interactively and sign in; open the UI and change a
+   setting (the marker setting), let it collect a few minutes of history.
+2. Serve a `latest.json` that points 0.5.0 at the candidate (signed with the key behind `packaging/updater/updater.pub`
+   in CI, or sign with `packaging/windows/dev-keys/` and a build whose embedded public key matches; see
+   `packaging/updater/README.md`) and trigger the update from Settings, Updates.
+3. Observe: the still-running 0.5.0 UI during the update (it must either keep connecting inside the N-1 protocol
+   window or show the version guidance, never hang), the agent restart, and the UI relaunching into the user
+   session unelevated (Task Manager, Details, "Elevated: No").
+4. Confirm the changed setting and history are still there, then record the outcome below.
+
+### Static review of the upgrade path (v0.1.0, v0.5.0 -> candidate)
+
+- The Windows resource and binary lists are identical between v0.1.0, v0.5.0 and the candidate, so an overwrite
+  install leaves no stale files; the only additions are the `pawnio\` payload, copied on every install.
+- Silent installs (`/S`, the in-app updater) skip the reinstall page, so the old uninstaller never runs. An
+  interactive upgrade that picks "uninstall before installing" runs the old uninstaller, whose prompt about removing
+  ProgramData defaults to No; answer No, or the history is deleted.
+- Firewall rules are re-created from scratch on every install and the rule names of earlier installers
+  (`$LegacyFirewallRuleNames`) are removed, so an upgrade yields exactly two rules.
+- `postinstall.ps1` re-applies the protected install-directory DACL and `icacls /reset` on the children on every
+  install (exit 2 aborts the install), so an install directory that inherited Users write access from a v0.1.0 era
+  location such as `C:\Tools` is tightened.
+- The old install's `preinstall-stop-service.ps1` (present since v0.1.0) is what stops the service during an upgrade;
+  it always exits 0, so a locked binary surfaces as a file-copy error rather than a silent abort.
+
+### Results
+
+| Date | From | To | Host | Result |
+| --- | --- | --- | --- | --- |
+| pending | v0.1.0 | 1.0.0 candidate | clean Windows VM | not run yet |
+| pending | v0.5.0 | 1.0.0 candidate | clean Windows VM | not run yet |
+| pending | v0.5.0 (in-app update) | 1.0.0 candidate | clean Windows VM | not run yet |
+
 ## Known follow-ups
 
-- The clean-VM install/upgrade/uninstall test requires an actual Windows VM
-  with an elevated service install and has not been run yet.
+- The clean-VM install, upgrade and uninstall runs (`tests/Test-UpgradeFromRelease.ps1`, see "Upgrade from
+  published releases") have not been run yet; the Results table there stays "not run yet" until they are.
 - Defender clean-scan record for the release candidate installer (fill in
   one row per release; a custom scan of the setup exe, e.g. `MpCmdRun.exe
   -Scan -ScanType 3 -File <setup.exe>`, and `Get-MpComputerStatus` for the

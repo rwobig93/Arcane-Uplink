@@ -253,6 +253,24 @@ binary (new MainPID, `/proc/<pid>/exe` is B's agent; the agent has no
 `--version`), the data directory survives, and an admin-disabled unit stays
 disabled. A built set can also be fed to `test-matrix.sh --bundle-dir <dir>`.
 
+#### Upgrade from published releases
+
+`cross-version-upgrade.sh release` upgrades the REAL published v0.1.0 and v0.5.0 packages to the candidate
+(`FROM_RELEASE="v0.1.0 v0.5.0"` by default; `ARCANE_CANDIDATE_DIR` is the flat CI `dist/` directory):
+
+```bash
+packaging/linux/cross-version-upgrade.sh release          # deb and rpm, every FROM_RELEASE tag
+FROM_RELEASE=v0.5.0 ARCANE_CANDIDATE_DIR=dist packaging/linux/cross-version-upgrade.sh release deb
+```
+
+Each package is downloaded from the project's package registry, checked against its `.sha256` and verified with
+`cargo xtask verify-signature` before it is installed. The leg asserts: the published unit reaches `active`; after
+the candidate installs, the unit is `active` on the candidate binary with a new MainPID, still enabled, the data
+marker and every `store.db` table survive (no table loses rows), the action helper socket (absent from the
+published releases) is enabled and active, the polkit action and rule files are present and the package files
+verify (`dpkg --verify` / `rpm -V`), and no file of the old package is left on disk. An admin-disabled unit stays
+disabled and stopped. The in-app updater's Linux path (privileged update helper) is not part of this leg.
+
 ## In-app updates
 
 deb/rpm installs update through a root oneshot the unprivileged agent can
