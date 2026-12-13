@@ -218,7 +218,11 @@ class WindowsBuild {
 		$offenders = @()
 		foreach ($name in "uplink-ui.exe", "uplink-agent.exe") {
 			$path = Join-Path $this.RepoRoot "target\release\$name"
-			$text = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($path))
+			if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+				throw "release guard cannot scan ${name}: $path was not built"
+			}
+			# Code page 28591 is Latin-1; [Text.Encoding]::Latin1 does not exist in Windows PowerShell 5.1.
+			$text = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($path))
 			foreach ($marker in $markers) {
 				if ($text.Contains($marker)) {
 					$offenders += "$name contains $marker"

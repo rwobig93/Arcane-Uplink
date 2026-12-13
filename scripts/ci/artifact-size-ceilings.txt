@@ -9,6 +9,6 @@
 *.rpm 30000000
 *.AppImage 45000000
 *.tar.gz 30000000
-*-setup.exe 26000000
+*-setup.exe 27200000
 *.sha256 1024
 @total 88000000
