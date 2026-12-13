@@ -244,9 +244,9 @@ mod token {
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{
         CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, TokenElevation,
-        TokenElevationType, TokenElevationTypeLimited, TokenOwner, TokenUser, WinBuiltinAdministratorsSid,
-        PSID, SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE,
-        TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+        TokenElevationType, TokenElevationTypeLimited, TokenOwner, TokenUser,
+        WinBuiltinAdministratorsSid, PSID, SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION,
+        TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
