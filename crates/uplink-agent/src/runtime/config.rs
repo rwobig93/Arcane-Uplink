@@ -76,11 +76,12 @@ impl RuntimeConfig {
         Self::resolve_with_override(privilege_mode, None)
     }
 
-    /// Same as [`Self::resolve`], but `cli_data_dir` (if any) or the
-    /// `ARCANE_UPLINK_DATA_DIR` env var - CLI wins - overrides the data
-    /// directory. This is the one place the precedence is resolved; callers
-    /// (console, Windows service, systemd) pass their parsed
-    /// `--data-dir` straight through.
+    /// Same as [`Self::resolve`], but `cli_data_dir` (if any) or, for degraded
+    /// agents only, the `ARCANE_UPLINK_DATA_DIR` env var - CLI wins - overrides
+    /// the data directory. A privileged agent ignores the env var so a
+    /// tampered service environment cannot redirect its store. This is the one
+    /// place the precedence is resolved; callers (console, Windows service,
+    /// systemd) pass their parsed `--data-dir` straight through.
     ///
     /// In privileged mode, a custom directory is secured the same way the
     /// packaged default is (see [`RuntimeConfigError::UnsecurableOnLinux`]
@@ -89,8 +90,10 @@ impl RuntimeConfig {
         privilege_mode: PrivilegeMode,
         cli_data_dir: Option<PathBuf>,
     ) -> Result<Self, RuntimeConfigError> {
-        let override_dir =
-            cli_data_dir.or_else(|| std::env::var_os(DATA_DIR_ENV).map(PathBuf::from));
+        let env_dir = (privilege_mode == PrivilegeMode::Degraded)
+            .then(|| std::env::var_os(DATA_DIR_ENV).map(PathBuf::from))
+            .flatten();
+        let override_dir = cli_data_dir.or(env_dir);
         let store = match override_dir {
             Some(dir) => {
                 if privilege_mode == PrivilegeMode::Privileged {
@@ -486,6 +489,20 @@ mod tests {
             config.store.db_path,
             PathBuf::from("cli-dir").join("store.db")
         );
+        assert_ne!(
+            config.store.db_path,
+            PathBuf::from("env-dir").join("store.db")
+        );
+    }
+
+    #[test]
+    fn privileged_mode_ignores_the_data_dir_env_var() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _clear = ClearDataDirEnvOnDrop;
+        std::env::set_var(DATA_DIR_ENV, "env-dir");
+
+        let config = RuntimeConfig::resolve_with_override(PrivilegeMode::Privileged, None).unwrap();
+
         assert_ne!(
             config.store.db_path,
             PathBuf::from("env-dir").join("store.db")
