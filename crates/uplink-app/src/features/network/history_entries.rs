@@ -20,7 +20,7 @@ use crate::format::UNKNOWN;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::panel::Panel;
 use crate::kit::search_field::{matches, SearchField};
-use crate::kit::table::{SortDirection, TableMessage};
+use crate::kit::table::{SortDirection, TableKey, TableMessage};
 use crate::theme::Palette;
 
 const TABLE_HEIGHT: f32 = 330.0;
@@ -107,7 +107,8 @@ impl Default for HistoryEntries {
             Message::HistoryTable,
             TABLE_HEIGHT,
             "No entries in this range",
-        );
+        )
+        .with_row_context();
         grid.sort_by(DEFAULT_SORT, SortDirection::Descending);
         Self {
             grid,
@@ -152,6 +153,15 @@ impl HistoryEntries {
 
     pub fn update(&mut self, message: TableMessage) -> Task<Message> {
         self.grid.update(message)
+    }
+
+    pub fn navigate(&mut self, key: TableKey) -> Task<Message> {
+        self.grid.navigate(key)
+    }
+
+    /// The row a table message names, in the order the rows were last set.
+    pub fn row_at(&self, row: usize) -> Option<&MapEntryRow> {
+        self.grid.row(row)
     }
 
     /// Re-renders the rows when what they depend on besides the flows changed.
@@ -439,6 +449,7 @@ mod tests {
     use super::*;
     use crate::config::NetworkRateUnit;
     use crate::features::network::lib::degraded_labels::NetworkDataAvailability;
+    use crate::kit::context_area::ContextTrigger;
 
     #[test]
     fn clock_label_follows_the_clock_style() {
@@ -674,6 +685,24 @@ mod tests {
         assert_eq!(entries.shown, 1);
     }
 
+
+    #[test]
+    fn a_row_context_request_names_the_filtered_row_with_its_targets() {
+        let mut entries = entries();
+        load_range(
+            &mut entries,
+            vec![flow("alpha", "1.1.1.1"), flow("beta", "2.2.2.2"), flow("gamma", "3.3.3.3")],
+        );
+        entries.set_filter("gamma".into());
+        let _ = entries.update(TableMessage::Sort("app"));
+        let trigger = ContextTrigger::Pointer(iced::Point::ORIGIN);
+        let _ = entries.update(TableMessage::Context { row: 0, trigger });
+        let row = entries.row_at(0).unwrap();
+        assert_eq!(row.app, "gamma");
+        assert_eq!(row.app_target.as_ref().unwrap().display_name, "gamma");
+        assert_eq!(row.host_target.as_ref().unwrap().ip.to_string(), "3.3.3.3");
+        assert!(entries.row_at(1).is_none());
+    }
     #[test]
     fn a_capped_table_reports_how_many_are_shown() {
         let mut entries = entries();

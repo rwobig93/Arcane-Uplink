@@ -1,6 +1,7 @@
 //! Network screen: live per-app bandwidth, per-host aggregation, per-app history, the endpoint
 //! map and the "new app first seen" feed.
 
+mod actions;
 mod client;
 mod geoip;
 mod grid;
@@ -11,6 +12,7 @@ pub mod lib;
 pub mod map;
 mod new_apps;
 mod retained;
+mod row_menu;
 mod rows;
 mod shared_feed;
 mod view;
@@ -21,6 +23,7 @@ use iced::event::Status;
 use iced::futures::stream::{self, Stream};
 use iced::futures::StreamExt;
 use iced::{Element, Event, Subscription, Task};
+use uplink_host::shell_actions::ServiceGui;
 use uplink_proto::agent::GeoIpView;
 use uplink_proto::network::{
     AppRef, Event as NetworkEvent, FlowTable, GeoIpStatus, NetworkCapabilities, Topic,
@@ -29,6 +32,7 @@ use uplink_proto::network::{
 use uplink_proto::query::{TimeRange, UnixMs};
 
 pub use self::client::LIVE_INTERVAL_MS;
+use self::actions::NetworkAction;
 use self::client::{stream_source, Failure, FirstSeenHistory, NetworkClient, StreamMessage};
 use self::geoip::{database_missing, GeoIp};
 use self::grid::Grid;
@@ -39,6 +43,7 @@ use self::home::HomeLocationPrompt;
 use self::lib::degraded_labels::NetworkDataAvailability;
 use self::new_apps::{NewAppFeed, HISTORY_LIMIT};
 use self::rows::{EndpointRow, HostRow, LiveRow};
+use self::row_menu::{PendingMenu, RowSource};
 #[cfg(test)]
 pub(crate) use self::shared_feed::tests::live_view as live_view_fixture;
 pub use self::shared_feed::{LiveSnapshot, SharedLiveFeed};
@@ -46,6 +51,7 @@ pub use self::view::AppChoice;
 use crate::config::{HomeLocation, NetworkRateUnit};
 use crate::features::Route;
 use crate::kit::combobox::ComboboxMessage;
+use crate::kit::context_area::ContextTrigger;
 use crate::kit::last_updated::{now_ms, ticks};
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::search_field::matches;
@@ -94,6 +100,9 @@ pub struct State {
     filter: String,
     /// The filter hides every live app, so the table shows "No matches" instead of its empty text.
     live_filtered_out: bool,
+    /// Installed Linux service managers, found once.
+    service_guis: Vec<ServiceGui>,
+    guis_probed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +169,17 @@ pub enum Message {
     GeoipDownload(bool),
     GeoipRefresh,
     GeoipSettled(Result<GeoIpView, Failure>),
+    /// A menu item that stays on this screen was chosen.
+    Action(NetworkAction),
+    ActionDone(Result<(), String>),
+    /// A row menu is ready to open.
+    MenuReady(Box<PendingMenu>),
+    ServiceGuisFound(Vec<ServiceGui>),
+    /// A New apps row asked for its menu.
+    NewAppMenu {
+        key: String,
+        trigger: ContextTrigger,
+    },
 }
 
 impl State {
@@ -184,28 +204,32 @@ impl State {
                 Message::Live,
                 TABLE_HEIGHT,
                 "No apps are using the network right now",
-            ),
+            )
+            .with_row_context(),
             live_detail: Grid::new(
                 EndpointRow::columns(),
                 EndpointRow::key,
                 Message::LiveDetail,
                 DETAIL_HEIGHT,
                 "No connections yet",
-            ),
+            )
+            .with_row_context(),
             hosts: Grid::new(
                 HostRow::columns(),
                 HostRow::key,
                 Message::Hosts,
                 TABLE_HEIGHT,
                 "No remote servers yet",
-            ),
+            )
+            .with_row_context(),
             host_detail: Grid::new(
                 EndpointRow::columns(),
                 EndpointRow::key,
                 Message::HostDetail,
                 DETAIL_HEIGHT,
                 "No connections yet",
-            ),
+            )
+            .with_row_context(),
             history: History::default(),
             history_entries: HistoryEntries::default(),
             new_apps: NewAppFeed::new(now_unix_ms()),
@@ -214,6 +238,8 @@ impl State {
             map: map::State::new(),
             filter: String::new(),
             live_filtered_out: false,
+            service_guis: Vec::new(),
+            guis_probed: false,
         }
     }
 
@@ -249,17 +275,25 @@ impl State {
                 Task::none()
             }
             Message::Live(message) => {
+                let menu = self.row_menu(RowSource::Live, &message);
                 let task = self.live.update(message);
                 self.rebuild_details(ctx);
-                task
+                Task::batch([task, menu])
             }
             Message::Hosts(message) => {
+                let menu = self.row_menu(RowSource::Hosts, &message);
                 let task = self.hosts.update(message);
                 self.rebuild_details(ctx);
-                task
+                Task::batch([task, menu])
             }
-            Message::LiveDetail(message) => self.live_detail.update(message),
-            Message::HostDetail(message) => self.host_detail.update(message),
+            Message::LiveDetail(message) => {
+                let menu = self.row_menu(RowSource::LiveDetail, &message);
+                Task::batch([self.live_detail.update(message), menu])
+            }
+            Message::HostDetail(message) => {
+                let menu = self.row_menu(RowSource::HostDetail, &message);
+                Task::batch([self.host_detail.update(message), menu])
+            }
             Message::CloseLiveDetail => {
                 self.live.clear_selection();
                 self.rebuild_details(ctx);
@@ -307,7 +341,10 @@ impl State {
                     Task::none()
                 }
             }
-            Message::HistoryTable(message) => self.history_entries.update(message),
+            Message::HistoryTable(message) => {
+                let menu = self.row_menu(RowSource::History, &message);
+                Task::batch([self.history_entries.update(message), menu])
+            }
             Message::HistoryFilter(query) => {
                 self.history_entries.set_filter(query);
                 Task::none()
@@ -364,12 +401,21 @@ impl State {
                 Task::none()
             }
             Message::Map(message) => {
+                let menu = match &message {
+                    map::Message::Table(table) => self.row_menu(RowSource::Map, table),
+                    map::Message::MarkerMenu {
+                        id: Some(id),
+                        position,
+                        geo,
+                    } => self.marker_menu(id, *position, *geo, ctx),
+                    _ => Task::none(),
+                };
                 let task = self
                     .map
                     .update(message, &self.client, ctx)
                     .map(Message::Map);
                 self.sync_map(ctx, false);
-                task
+                Task::batch([task, menu])
             }
             Message::NewAppsLoaded(result) => {
                 match result {
@@ -422,6 +468,26 @@ impl State {
                 }
                 self.rebuild(ctx);
                 Task::none()
+            }
+            Message::Action(action) => self.run_action(action, ctx),
+            Message::ActionDone(result) => {
+                Self::action_done(result, ctx);
+                Task::none()
+            }
+            Message::MenuReady(pending) => {
+                self.open_menu(*pending, ctx);
+                Task::none()
+            }
+            Message::ServiceGuisFound(found) => {
+                self.service_guis = found;
+                Task::none()
+            }
+            Message::NewAppMenu { key, trigger } => {
+                let Some(entry) = self.new_apps.entry(&key) else {
+                    return Task::none();
+                };
+                let (app, host) = (entry.app_target.clone(), entry.host_target.clone());
+                self.request_menu(actions::Surface::NewApps, Some(app), host, trigger)
             }
         }
     }
@@ -477,7 +543,12 @@ impl State {
         if topics.activity {
             self.rebuild(ctx);
         }
-        self.ensure_subscribed(topics, ctx)
+        let guis = if topics.activity {
+            self.probe_service_guis()
+        } else {
+            Task::none()
+        };
+        Task::batch([self.ensure_subscribed(topics, ctx), guis])
     }
 
     /// Refreshes the map timeline's bounds and bar series while the Map tab is selected.
@@ -591,6 +662,7 @@ impl State {
         let task = match self.tabs.selected() {
             LIVE_TAB => self.live.navigate(key),
             HOSTS_TAB => self.hosts.navigate(key),
+            HISTORY_TAB => return self.history_entries.navigate(key),
             MAP_TAB => return self.map.navigate(key).map(Message::Map),
             _ => return Task::none(),
         };

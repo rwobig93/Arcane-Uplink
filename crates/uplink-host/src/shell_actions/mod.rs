@@ -4,10 +4,12 @@
 
 mod event_viewer;
 mod reveal;
+mod service_gui;
 mod url;
 
 pub use event_viewer::EventViewerTarget;
 pub use reveal::Reveal;
+pub use service_gui::{open_services_console, ServiceGui, ServiceGuis};
 pub use url::{LookupLink, UrlBuilder};
 
 use std::path::PathBuf;

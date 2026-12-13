@@ -41,6 +41,18 @@ impl<R, M: Clone + Send + 'static> Grid<R, M> {
         }
     }
 
+    /// Makes rows publish `TableMessage::Context` on a right press or the menu key.
+    pub fn with_row_context(mut self) -> Self {
+        self.state.set_row_context(true);
+        self
+    }
+
+    /// The row a table message refers to; message indices are positions in the rows last set,
+    /// not in the sorted order.
+    pub fn row(&self, index: usize) -> Option<&R> {
+        self.rows.get(index)
+    }
+
     /// Replaces the rows, keeping the selected row selected when it is still present.
     pub fn set_rows(&mut self, rows: Vec<R>) {
         self.rows = rows;

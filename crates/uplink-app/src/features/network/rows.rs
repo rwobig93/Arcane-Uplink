@@ -340,6 +340,9 @@ pub struct EndpointRow {
     pub sent: String,
     pub received: String,
     pub connections: u64,
+    /// What a context menu acts on; `None` for the cluster rows of the map table.
+    pub app_target: Option<Arc<AppTarget>>,
+    pub host_target: Option<Arc<HostTarget>>,
 }
 
 impl EndpointRow {
@@ -389,6 +392,8 @@ impl EndpointRow {
                     sent: availability.format_value(flow.bytes_sent, |v| format_size(Some(v))),
                     received: availability.format_value(flow.bytes_recv, |v| format_size(Some(v))),
                     connections: flow.connection_count,
+                    app_target: Some(Arc::new(AppTarget::from_app_ref(&flow.app))),
+                    host_target: Some(Arc::new(HostTarget::from_remote(&flow.remote))),
                 }
             })
             .collect()

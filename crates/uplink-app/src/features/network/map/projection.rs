@@ -152,6 +152,15 @@ impl Viewport {
         )
     }
 
+    /// A view centred on `geo` at `zoom`.
+    pub fn centered_on(geo: GeoPoint, zoom: f64) -> Self {
+        Self {
+            center: geo,
+            zoom: zoom.clamp(MIN_ZOOM, MAX_ZOOM),
+        }
+        .clamped()
+    }
+
     /// The map moved by `delta` pixels, as when dragged.
     pub fn panned(self, delta: Vector, size: Size) -> Self {
         let scale = self.scale(size);
@@ -337,6 +346,17 @@ mod tests {
         assert!(close(moved.x, anchor.x, 1e-6) && close(moved.y, anchor.y, 1e-6));
     }
 
+
+    #[test]
+    fn centering_puts_the_location_in_the_middle_at_the_requested_zoom() {
+        let geo = GeoPoint::new(18.0, 59.3);
+        let view = Viewport::centered_on(geo, 6.0);
+        let middle = view.project(geo, SIZE);
+        assert!(close(middle.x, f64::from(SIZE.width) / 2.0, 1e-6));
+        assert!(close(middle.y, f64::from(SIZE.height) / 2.0, 1e-6));
+        assert_eq!(view.zoom(), 6.0);
+        assert_eq!(Viewport::centered_on(geo, 1_000.0).zoom(), MAX_ZOOM);
+    }
     #[test]
     fn zoom_is_clamped_and_a_clamped_zoom_does_not_drift() {
         let home = Viewport::home();

@@ -4,20 +4,22 @@ use std::fmt;
 use std::time::Duration;
 
 use iced::widget::{column, container, row, scrollable, space, text, toggler};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Rectangle};
 use uplink_proto::network::{AppRef, FlowStat};
 
 use super::geoip::{database_missing, Hint};
 use super::history::Status;
 use super::home::HomeLocationPrompt;
 use super::lib::live_activity::stale_label;
-use super::new_apps::{format_time_of_day, LIST_LIMIT as NEW_APPS_LIST_LIMIT};
+use super::new_apps::{format_time_of_day, NewApp, LIST_LIMIT as NEW_APPS_LIST_LIMIT};
 use super::{
     Message, State, HISTORY_TAB, HOSTS_TAB, LIVE_INTERVAL_MS, LIVE_TAB, MAP_TAB, NEW_APPS_TAB,
 };
 use crate::format::time::LocalOffset;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::combobox::Combobox;
+use crate::kit::context_area::ContextTrigger;
+use crate::kit::context_row::ContextRow;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
 use crate::kit::form::small_button;
@@ -457,33 +459,75 @@ fn new_apps_list<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     for day in days {
         list = list.push(text(day.label).size(14).color(p.text));
         for entry in day.items {
-            list = list.push(
-                row![
-                    Badge::new(format_time_of_day(entry.ts_unix_ms))
-                        .tone(Tone::Info)
-                        .view(p),
-                    text(entry.app.as_str()).size(13).color(p.text),
-                    text(if entry.transport.is_empty() {
-                        format!("connected to {}", entry.remote)
-                    } else {
-                        format!("connected to {} ({})", entry.remote, entry.transport)
-                    })
-                    .size(13)
-                    .color(p.text_secondary),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
+            list = list.push(new_app_row(entry, p));
         }
     }
     if total > NEW_APPS_LIST_LIMIT {
         list = list.push(
-            text(format!(
-                "Showing the newest {NEW_APPS_LIST_LIMIT} of {total} apps. Select part of the chart,                  filter or choose a shorter time range to see fewer."
-            ))
-            .size(12)
-            .color(p.text_muted),
+            text(capped_list_note(total))
+                .size(12)
+                .color(p.text_muted),
         );
     }
     list.into()
+}
+
+/// What the capped New apps list says about the rows it leaves out.
+fn capped_list_note(total: usize) -> String {
+    format!(
+        "Showing the newest {NEW_APPS_LIST_LIMIT} of {total} apps. Select part of the chart, filter or choose a shorter time range to see fewer."
+    )
+}
+
+/// One New apps entry: its time, app and first connection, with a button that opens the row
+/// menu for keyboard users. A right press anywhere on the row opens it too.
+fn new_app_row<'a>(entry: &'a NewApp, p: Palette) -> Element<'a, Message> {
+    let key = entry.key.clone();
+    let open = {
+        let key = key.clone();
+        move |bounds: Rectangle| Message::NewAppMenu {
+            key: key.clone(),
+            trigger: ContextTrigger::Key(bounds),
+        }
+    };
+    let actions = focus_button(p, text("...").size(13))
+        .padding([0, 8])
+        .style(p.button(ButtonKind::Ghost))
+        // Shown only to enable the button; the bounds-carrying handlers below replace it.
+        .on_press(open(Rectangle::default()))
+        .on_press_at(open.clone())
+        .on_context(open);
+    let content = row![
+        Badge::new(format_time_of_day(entry.ts_unix_ms))
+            .tone(Tone::Info)
+            .view(p),
+        text(entry.app.as_str()).size(13).color(p.text),
+        text(if entry.transport.is_empty() {
+            format!("connected to {}", entry.remote)
+        } else {
+            format!("connected to {} ({})", entry.remote, entry.transport)
+        })
+        .size(13)
+        .color(p.text_secondary),
+        space::horizontal(),
+        Tooltip::new(actions, "Row actions").view(p),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    ContextRow::wrap(content, false, move |trigger| Message::NewAppMenu {
+        key: key.clone(),
+        trigger,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_capped_list_note_is_one_clean_sentence() {
+        let note = capped_list_note(900);
+        assert!(!note.contains("  "));
+        assert!(note.starts_with(&format!("Showing the newest {NEW_APPS_LIST_LIMIT} of 900 apps.")));
+    }
 }

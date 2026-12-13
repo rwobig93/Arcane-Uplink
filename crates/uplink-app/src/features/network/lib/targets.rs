@@ -3,6 +3,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use uplink_proto::actions::ProcessStart;
 use uplink_proto::events::{field, EventRecord, SourceRef};
 use uplink_proto::network::{AppRef, LiveView, RemoteEndpoint};
 
@@ -19,6 +20,8 @@ pub struct AppTarget {
     pub systemd_unit: Option<String>,
     /// Only known for apps seen live; storage never keeps it.
     pub pid: Option<u32>,
+    /// When the process behind `pid` started, in the unit the network pillar reports.
+    pub process_start: Option<ProcessStart>,
     pub system_process: bool,
 }
 
@@ -31,6 +34,7 @@ impl AppTarget {
             services: app.services.clone(),
             systemd_unit: app.systemd_unit.clone().filter(|u| !u.is_empty()),
             pid: app.pid,
+            process_start: None,
             system_process: app.system_process,
         }
     }
@@ -66,6 +70,7 @@ impl AppTarget {
                 .unwrap_or_default(),
             systemd_unit: value(field::SYSTEMD_UNIT).map(str::to_owned),
             pid: value(field::PID).and_then(|pid| pid.parse().ok()),
+            process_start: None,
             system_process: false,
         }
     }
@@ -97,6 +102,15 @@ impl AppTarget {
             .and_then(|a| a.app.pid);
         Self {
             pid,
+            process_start: None,
+            ..self.clone()
+        }
+    }
+
+    /// The same target with the start time of its process, which makes it endable.
+    pub fn with_process_start(&self, start: Option<ProcessStart>) -> Self {
+        Self {
+            process_start: start,
             ..self.clone()
         }
     }

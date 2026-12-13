@@ -572,6 +572,16 @@ impl canvas::Program<Message> for MapCanvas<'_> {
                 pointer.hover = None;
                 Some(Action::request_redraw().and_capture())
             }
+            mouse::Event::ButtonPressed(Button::Right) => {
+                let position = cursor.position_over(bounds)?;
+                let local = Point::new(position.x - bounds.x, position.y - bounds.y);
+                let id = self.hit(local, size);
+                let geo = id
+                    .as_deref()
+                    .and_then(|id| self.model.marker(id))
+                    .map(|marker| marker.position);
+                Some(Action::publish(Message::MarkerMenu { id, position, geo }).and_capture())
+            }
             mouse::Event::ButtonReleased(Button::Left) => {
                 pointer.drag_from.take()?;
                 let pressed = pointer.pressed_at.take();
@@ -860,6 +870,44 @@ mod tests {
             canvas::Program::<()>::mouse_interaction(&canvas, &pointer, bounds, inside),
             mouse::Interaction::default()
         );
+    }
+
+    #[test]
+    fn a_right_press_names_the_marker_under_it_or_none() {
+        let flows = [super::super::located_flow("1.1.1.1", 59.0, 18.0)];
+        let caches = MapCaches::default();
+        let model = MapModel::build(&flows, None);
+        let colors = MapColors::from_palette(&Palette::default());
+        let canvas = MapCanvas::embedded(&caches, &model, colors, false, None).0;
+        let size = Size::new(900.0, MAP_HEIGHT);
+        let bounds = Rectangle::new(Point::new(40.0, 30.0), size);
+        let marker = Viewport::home()
+            .project(model.markers[0].position, size)
+            .to_point();
+        let press = |local: Point| {
+            let window = Point::new(bounds.x + local.x, bounds.y + local.y);
+            let mut pointer = Pointer::default();
+            canvas::Program::update(
+                &canvas,
+                &mut pointer,
+                &Event::Mouse(mouse::Event::ButtonPressed(Button::Right)),
+                bounds,
+                Cursor::Available(window),
+            )
+        };
+        let Some(action) = press(marker) else {
+            panic!("a right press over the marker is taken");
+        };
+        let (message, _, _) = action.into_inner();
+        let Some(Message::MarkerMenu { id, position, geo }) = message else {
+            panic!("a right press publishes the marker menu");
+        };
+        assert_eq!(id.as_deref(), Some("1.1.1.1:443"));
+        assert_eq!(position, Point::new(bounds.x + marker.x, bounds.y + marker.y));
+        assert_eq!(geo, Some(model.markers[0].position));
+
+        let empty = press(Point::new(2.0, 2.0)).and_then(|action| action.into_inner().0);
+        assert!(matches!(empty, Some(Message::MarkerMenu { id: None, .. })));
     }
 
     #[test]

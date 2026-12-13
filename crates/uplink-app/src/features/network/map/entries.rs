@@ -220,6 +220,8 @@ fn cluster_row(
             sent: String::new(),
             received: String::new(),
             connections: marker.connections,
+            app_target: None,
+            host_target: None,
         },
         app,
         marker_id: marker.id.clone(),
@@ -378,7 +380,8 @@ impl Default for MapEntries {
             Message::Table,
             TABLE_HEIGHT,
             "No servers with a known location",
-        );
+        )
+        .with_row_context();
         grid.sort_by(DEFAULT_SORT, SortDirection::Descending);
         Self {
             grid,
@@ -438,6 +441,11 @@ impl MapEntries {
         self.grid.update(message)
     }
 
+    /// The row a table message names, in the order the rows were last set.
+    pub fn row(&self, index: usize) -> Option<&MapEntryRow> {
+        self.grid.row(index)
+    }
+
     pub fn navigate(&mut self, key: TableKey) -> iced::Task<Message> {
         self.grid.navigate(key)
     }
@@ -445,6 +453,11 @@ impl MapEntries {
     /// Marker of the row the user picked.
     pub fn selected_marker(&self) -> Option<&str> {
         self.grid.selected_row().map(|row| row.marker_id.as_str())
+    }
+
+    /// The first row of the marker with `id`.
+    pub fn marker_row(&self, id: &str) -> Option<&MapEntryRow> {
+        self.set.rows.iter().find(|row| row.marker_id == id)
     }
 
     /// Selects the first row of `marker` and scrolls to it.

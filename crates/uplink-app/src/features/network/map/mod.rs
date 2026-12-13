@@ -28,6 +28,7 @@ use self::entries::MapEntries;
 pub(super) use self::entries::{columns as entry_columns, flow_rows, EntryInputs, MapEntryRow};
 use self::history::{MapHistory, SeriesRequest, SnapshotRequest, SnapshotWindow};
 use self::model::MapModel;
+pub(super) use self::projection::GeoPoint;
 use self::projection::{ScreenPoint, Viewport};
 use self::view::{MapCaches, MapCanvas, MapColors};
 use super::client::{Failure, NetworkClient};
@@ -41,6 +42,8 @@ use crate::shell::ctx::{AppCtx, ViewCtx};
 const WHEEL_ZOOM: f64 = 1.2;
 /// Zoom per button press.
 const BUTTON_ZOOM: f64 = 1.6;
+/// Zoom level "Zoom to region" lands on.
+const REGION_ZOOM: f64 = 6.0;
 /// Pause after the last step before the snapshot for that time is requested.
 const SETTLE_DELAY: Duration = Duration::from_millis(250);
 
@@ -87,6 +90,14 @@ pub enum Message {
     ZoomIn,
     ZoomOut,
     ResetView,
+    /// Centres the map on a region and zooms in on it.
+    ZoomToRegion(GeoPoint),
+    /// A right press on the map; `id` is the marker under it. `geo` is where that marker sits.
+    MarkerMenu {
+        id: Option<String>,
+        position: Point,
+        geo: Option<GeoPoint>,
+    },
     Scrub(Scrub),
     /// A delayed commit after stepping; ignored when the cursor moved again since.
     Settled(u64),
@@ -154,6 +165,9 @@ impl State {
                 self.history.refresh_bounds(now_unix_ms());
                 Task::none()
             }
+            Message::MarkerMenu { id, .. } => {
+                self.update(Message::SelectMarker(id), client, ctx)
+            }
             viewport => {
                 self.apply(viewport);
                 Task::none()
@@ -184,6 +198,16 @@ impl State {
         {
             self.clear_selection();
         }
+    }
+
+    /// The first table row of the marker with `id`.
+    pub(super) fn marker_row(&self, id: &str) -> Option<&MapEntryRow> {
+        self.entries.marker_row(id)
+    }
+
+    /// The table row at `index`, in the order the table shows them.
+    pub(super) fn entry_row(&self, index: usize) -> Option<&MapEntryRow> {
+        self.entries.row(index)
     }
 
     pub fn navigate(&mut self, key: TableKey) -> Task<Message> {
@@ -293,12 +317,14 @@ impl State {
             Message::ZoomIn => self.viewport.zoomed(BUTTON_ZOOM),
             Message::ZoomOut => self.viewport.zoomed(1.0 / BUTTON_ZOOM),
             Message::ResetView => Viewport::home(),
+            Message::ZoomToRegion(geo) => Viewport::centered_on(geo, REGION_ZOOM),
             Message::Scrub(_)
             | Message::Settled(_)
             | Message::SnapshotLoaded { .. }
             | Message::SeriesLoaded { .. }
             | Message::Table(_)
             | Message::SelectMarker(_)
+            | Message::MarkerMenu { .. }
             | Message::Filter(_) => return,
         };
     }

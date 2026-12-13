@@ -137,6 +137,11 @@ impl NewAppFeed {
         self.entries.iter()
     }
 
+    /// The entry of the app with `key`, while it is in the feed.
+    pub fn entry(&self, key: &str) -> Option<&NewApp> {
+        self.entries.iter().find(|entry| entry.key == key)
+    }
+
     /// Entries inside the brushed selection, or all of them without one.
     pub fn selected_entries(&self) -> impl Iterator<Item = &NewApp> {
         let selection = self.selection;
@@ -464,6 +469,20 @@ mod tests {
 
     fn counts(feed: &NewAppFeed) -> Vec<u32> {
         feed.buckets.iter().map(|b| b.1).collect()
+    }
+
+    #[test]
+    fn an_entry_is_found_by_key_until_it_leaves_the_range() {
+        let (mut feed, clock) = setup();
+        feed.on_activity(&event("a", NOW - 2 * HOUR), &clock);
+        let opened = feed.entry("a").unwrap().app_target.clone();
+        feed.on_activity(&event("b", NOW - 1), &clock);
+        assert_eq!(feed.entry("a").unwrap().app_target, opened);
+        assert_eq!(opened.display_name, "App a");
+        assert!(feed.entry("missing").is_none());
+        feed.select_preset(TimeRangePreset::OneHour);
+        feed.begin_load(NOW);
+        assert!(feed.entry("a").is_none());
     }
 
     #[test]
