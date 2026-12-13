@@ -71,6 +71,9 @@ Open **Events** and stay on the **Log** tab.
   - **Go to ...** and **Exclude ...**, the same actions as in the details (see [Event details](#event-details))
   - **Copy summary** and **Copy all**
   - **Show in file manager**, for events that involve a file or folder
+
+  ![The right-click menu on an event](images/events-row-menu.png)
+
 - **Mark all as read** marks everything up to the newest event you have seen. Events that arrive later stay unread
 - **Load more** pages further back in time
 - The unread count appears as a badge on the page and on the [tray icon](tray.md)

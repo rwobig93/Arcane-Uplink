@@ -31,6 +31,12 @@ Tabs:
 
 ![Resources, Overview tab](images/resources-live.png)
 
+![Resources, Processes tab with the row menu open](images/resources-processes.png)
+
+![Resources, History tab with the per-app charts](images/resources-history-apps.png)
+
+![Resources, Waiting tab with a card for each kind of wait](images/resources-waiting.png)
+
 On Windows, CPU temperature comes from the thermal zones your PC firmware reports. This is a coarse board reading rather than the processor die temperature, and it needs no driver. Many desktops report no zone or a fixed value, and the Temperatures tab then shows that no temperature is available. GPU temperature comes from the graphics driver for any vendor that reports it (the same reading Task Manager shows); a GPU whose driver reports none shows as unknown. Drive temperatures come from the storage driver that ships with Windows and are shown for SSD and NVMe drives only; hard disks are never polled so they can still spin down, and virtual disks or some USB enclosures that do not report a temperature are left out. Each drive is read about every 30 seconds.
 
 When the CPU panel has no temperature on Windows, the tab gives the specific reason and, where Arcane Uplink can fix it, one button. **Check again** asks the service to look at the sensor right away and shows the time and result of the check, and a **Details** block lists what was found with a Copy button. See [CPU temperature driver (Windows)](privacy-and-permissions.md#cpu-temperature-driver-windows).
@@ -105,11 +111,17 @@ Each tab can export what you see as CSV or JSON.
 
 Double-click an Inventory row, or select it and press Enter, for everything known about the package: sources, scope, install location, install and update dates, size, uninstall command and registry key.
 
+![A package's details dialog](images/software-package-detail.png)
+
 Opening a package from another page, such as an install event in Events, shows its timeline with only that package. A chip above the chart names it; select the chip to show every package again.
+
+![Software, Timeline tab showing one package](images/software-timeline.png)
 
 An update appears as one Updated entry with the old and the new version, not as a Removed entry followed by an Installed one. On Linux, the kernel packages of one family collapse into a single Updated entry. On Windows a removal can show up to about 90 seconds after the program is gone, because the service waits to see whether an installer is replacing it.
 
 The Reliability tab can be filtered by kind (only kinds that occurred in the range are offered) and searched by application, source, message or any detail. Double-click a row, or select it and press Enter, to open every detail the service captured for troubleshooting, such as exception codes, the faulting module, bugcheck codes, exit status or core file paths. The exports flatten the details into one column.
+
+![Software, Reliability tab with a record's details](images/software-reliability.png)
 
 A record's dialog starts with what happened and a summary. When the app has a rule for the failure, a Likely cause section follows: a confidence badge (high only when a specific rule matched specific facts, medium for an inference such as the faulting module, low for general advice), a headline, an explanation and numbered steps to try. It is a suggestion, not a diagnosis. The Search the web button opens your browser on the search provider chosen in Settings with a query built from the application name, error code and module name; hover it to see the exact text.
 
@@ -125,6 +137,8 @@ Select a row and press Shift+F10 or the Menu key, or right-click it, on the Inve
 - **A field in a details dialog** - Copy value, or Copy label and value.
 
 Items that do not apply right now are greyed out with the reason, for example when the install folder is not known or no longer exists. A failure to open a folder, Event Viewer or the browser shows a message.
+
+![The right-click menu on an Inventory row](images/software-context-menu.png)
 
 Where the records come from depends on the system. On Windows they come from the Application and System event logs, including hardware errors (WHEA), disk and file system errors, service failures, unexpected shutdowns and bugchecks. On Linux they come from the systemd journal, so the service needs access to it (see [Troubleshooting](troubleshooting.md)). When no source can be read, the tab says why. When a source can be read but nothing happened in the range, it says no problems were recorded.
 
@@ -160,6 +174,8 @@ Below the History chart, "Entries" lists the servers the chart's traffic went to
 
 Choose an app in the **App** box above the chart to show only its traffic. Events opens the same view through Go to Network history, with the app or service already chosen. Press **Reset** next to the box to go back to all apps: it clears the chosen app and the filter box, and keeps the time range. When the chosen app has no traffic in the range, the page says "No traffic recorded for <app> in this range". If the app list cannot be loaded, the page says "App list unavailable" and the chart still works for all apps.
 
+![Network, History tab showing one app](images/network-history-scoped.png)
+
 ### Servers on the map
 
 Below the map, "Servers on the map" lists what the map shows, for live traffic or for the time you picked on the timeline.
@@ -178,6 +194,8 @@ The New apps tab lists the apps and services that connected to the network for t
 - When the list cannot be loaded, the tab shows "Could not load new apps" with the reason and a **Retry** button
 - When the Network first seen event types are off, the tab says "First-seen events are turned off". Turn them on in **Events > Types**
 - Right-click a row, select it and press Shift+F10 or the Menu key, or use the **...** button at the end of the row (tooltip "Row actions") to open the menu described in [Row actions](#row-actions)
+
+![Network, New apps tab with the row menu open](images/network-new-apps-menu.png)
 
 ### Row actions
 
@@ -210,6 +228,8 @@ The last group changes the machine and appears only while the Arcane Uplink serv
 
 Both show "Needs administrator approval"; see [Actions that change the machine](privacy-and-permissions.md#actions-that-change-the-machine). Lookup and search items send the address or name to the named site only when you choose them.
 
+![Network, Remote servers tab with the row menu open](images/network-hosts-menu.png)
+
 ### Map history
 
 A timeline bar above the map lets you see which servers your computer was talking to in the past.
@@ -222,6 +242,8 @@ A timeline bar above the map lets you see which servers your computer was talkin
 - Places are shown as they were looked up when recorded, so they need the GeoIP database like the live map does
 
 How far back you can go depends on the "Network connection history kept for" setting in [Settings > Data storage](settings.md#data-storage).
+
+![Network, Map tab panned toward the edge of the world map](images/network-map-edge.png)
 
 ## Reachability
 
@@ -243,11 +265,21 @@ A target has a name, a host, a protocol (ICMP, TCP or UDP) and how often to chec
 
 While a target is down or losing pings, the Path & hops tab names the hop most likely to be the cause: a "Likely cause" badge, a red halo on that hop in the path graph and "(blamed)" in the hop table. The hop is chosen by comparing each hop with the ones around it: the first hop where loss or slowness starts and carries on to the destination. A hop that stops replying while later hops answer fine is not blamed, because routers often ignore or rate-limit trace probes (see [Troubleshooting](troubleshooting.md#the-likely-cause-points-at-a-hop-that-replies-fine)). The badge, halo and label disappear when the target recovers.
 
+![Reachability, Path & hops tab with a blamed hop](images/reachability-path.png)
+
 ### Hop details
 
 Click a hop in the path graph, or select it in the hop table and press Enter, to open Hop details. It shows the hop's live loss, round-trip time and jitter, whether it is the likely cause and the measured reasons why or why not, the evidence recorded for the incident, and a paged history of past incidents that blamed this hop. Choose Open incident on a history entry to see that incident. Selecting a hop in the table rings it in the graph, and the other way round. The table is the keyboard route to every hop.
 
+![Hop details for the blamed hop](images/reachability-hop-detail.png)
+
 Right-click a hop for Hop details, View history, Copy address, Copy host name and options to look the address up or search the web for it. Dragging the graph pans it, scrolling zooms, and right-clicking empty space resets the view.
+
+### History
+
+The History tab charts round-trip latency and packet loss for the chosen target over 5 minutes to 30 days. Choose a hop under **Per-hop history** to chart that hop alone.
+
+![Reachability, History tab](images/reachability-route-history.png)
 
 ### Incidents
 
@@ -259,7 +291,11 @@ The Incidents tab lists times a target was down, slow or lossy:
 - Right-click a row for Open details, Go to target path, Copy summary, Save HTML report and Save PDF report
 - Export writes the list as CSV or JSON, including the likely cause hop, its operator, the outcome and the duration
 
+![Reachability, Incidents tab](images/reachability-incidents.png)
+
 Incident details show what happened (for example the consecutive failures, or loss against its threshold), how long an outage lasted, the likely cause with the evidence behind it, and for a route change both routes. Incidents recorded before the evidence was kept show "No evidence was recorded for this incident". If the incident is older than the service keeps, the window says so. The same window opens from Events through Go to.
+
+![An incident's details](images/reachability-incident-detail.png)
 
 ### Incident reports
 
@@ -278,17 +314,25 @@ The HTML report uses the colours of your selected theme and switches to print co
 
 Active and past alerts, the rules that raise them, the channels that deliver them and quiet hours. See [Alerts and channels](alerts-and-channels.md).
 
+![Alerts, Active tab](images/alerts-active.png)
+
 ## Events
 
 The activity log of what changed on the machine, a timeline chart of events over time and the settings for each event type. See [Events and criticality levels](events-and-criticality.md).
+
+![Events, Log tab](images/events-log.png)
 
 ## Widgets
 
 Manage the small windows you can place on your desktop. See [Widgets](widgets.md).
 
+![The Widgets page](images/widgets-page.png)
+
 ## Settings
 
 Seven tabs: Appearance, Data storage, Network, Notifications, Service, OS and Updates. Data storage sets how long readings, events, route changes, probe details and network connection history are kept. See [Settings](settings.md).
+
+![Settings, Appearance tab](images/settings-appearance.png)
 
 ## About
 
