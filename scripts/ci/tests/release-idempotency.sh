@@ -108,6 +108,10 @@ version=1.2.3
 while IFS= read -r file; do
 	printf 'content of %s\n' "$file" >"$work/dist/$file"
 done < <(ci_release_files "$version")
+# release-publish.sh verifies the SBOM checksums, so they must be real.
+for sbom in $(ci_release_sboms "$version"); do
+	(cd "$work/dist" && sha256sum "$sbom" >"$sbom.sha256")
+done
 
 run_publish() {
 	: >"$FAKE_CURL_LOG"
@@ -129,6 +133,11 @@ for archive in $(ci_release_sources); do
 		{ echo "FAIL publish: $archive not linked as other"; failures=$((failures + 1)); }
 done
 
+for sbom in $(ci_release_sboms "$version"); do
+	grep -q "\"name\":\"$sbom\".*\"link_type\":\"other\"" "$work/out/assets-links.json" ||
+		{ echo "FAIL publish: $sbom not linked as other"; failures=$((failures + 1)); }
+done
+
 cp "$work/dist/"* "$work/remote/"
 run_publish FAKE_GIT_LSREMOTE=0
 check "publish: existing tag with matching checksums skips" 0 "$rc"
@@ -144,6 +153,11 @@ check "publish: existing tag with missing package fails" 1 "$rc"
 
 run_publish FAKE_GIT_LSREMOTE=128
 check "publish: ls-remote failure fails" 1 "$rc"
+
+sbom_first="$(ci_release_sboms "$version" | head -n 1)"
+printf 'tampered\n' >"$work/dist/$sbom_first"
+run_publish FAKE_GIT_LSREMOTE=2
+check "publish: SBOM not matching its checksum fails" 1 "$rc"
 
 [[ "$failures" -eq 0 ]] || { printf '%s test(s) failed\n' "$failures" >&2; exit 1; }
 printf 'all tests passed\n'

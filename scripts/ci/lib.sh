@@ -82,13 +82,26 @@ ci_rpm_fingerprint_file() {
 	printf '%s\n' "rpm-gpg-fingerprint.txt"
 }
 
+# Per-OS SBOM archives for version $1 (CycloneDX JSON, one per shipped binary),
+# made by release-sbom.sh in a secret-free job. They carry a .sha256 only.
+ci_release_sboms() {
+	local v="$1"
+	printf '%s\n' \
+		"arcane-uplink_${v}_windows_x86_64.sbom.tar.gz" \
+		"arcane-uplink_${v}_linux_x86_64.sbom.tar.gz"
+}
+
 # Every file a release publishes for version $1: each signed file (+ .sha256,
-# .sig), the rpm GPG public key and fingerprint, and latest.json.
+# .sig), the SBOM archives (+ .sha256), the rpm GPG public key and fingerprint,
+# and latest.json.
 ci_release_files() {
 	local v="$1" file
 	while IFS= read -r file; do
 		printf '%s\n' "$file" "$file.sha256" "$file.sig"
 	done < <(ci_release_signed "$v")
+	while IFS= read -r file; do
+		printf '%s\n' "$file" "$file.sha256"
+	done < <(ci_release_sboms "$v")
 	ci_rpm_public_key_file
 	ci_rpm_fingerprint_file
 	printf '%s\n' "latest.json"
@@ -126,11 +139,12 @@ ci_xtask() {
 
 # Tripwire for every job except release:sign: the updater signing key and the
 # rpm GPG key must be scoped to the release-signing environment, so they are
-# never visible here. Fails without printing the value. The TAURI_* names are
-# historical; they hold the minisign key used by xtask.
+# never visible here. Fails without printing the value. The UPDATER_SIGNING_*
+# variables hold the minisign key used by xtask; the TAURI_* names are the
+# legacy spelling release-sign.sh still accepts.
 ci_assert_no_signing_key() {
 	local name
-	for name in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD RPM_GPG_PRIVATE_KEY RPM_GPG_PASSPHRASE; do
+	for name in UPDATER_SIGNING_KEY UPDATER_SIGNING_KEY_PASSWORD TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD RPM_GPG_PRIVATE_KEY RPM_GPG_PASSPHRASE; do
 		[[ -z "${!name:-}" ]] ||
 			ci_die "$name is visible to this job - set its GitLab environment scope to release-signing (packaging/updater/README.md \"One-time GitLab setup\"); only release:sign may receive it"
 	done

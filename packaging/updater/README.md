@@ -26,7 +26,7 @@ npx @tauri-apps/cli signer generate -w "$HOME/.arcane-uplink/updater.key"
 The repository no longer contains any Node tooling or Tauri code. The Tauri
 CLI is only a one-off key generator here: the key format it writes (a
 base64-wrapped, password-encrypted minisign key) is what `cargo xtask
-sign-artifacts` reads, and the `TAURI_SIGNING_*` variable names below are
+sign-artifacts` reads, and the old `TAURI_SIGNING_*` variable names are
 historical
 
 This prompts for a password interactively. For a non-interactive generate
@@ -59,8 +59,14 @@ GitLab -> Settings -> CI/CD -> Variables. Add both, each **Protected** and
 
 | Variable | Value |
 |---|---|
-| `TAURI_SIGNING_PRIVATE_KEY` | contents of `updater.key` |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | the password chosen above |
+| `UPDATER_SIGNING_KEY` | contents of `updater.key` |
+| `UPDATER_SIGNING_KEY_PASSWORD` | the password chosen above |
+
+The variables were named `TAURI_SIGNING_PRIVATE_KEY` and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` before; `release-sign.sh` still falls
+back to them. Create the two new variables (Protected, masked and hidden,
+scope `release-signing`), run one release, then delete the old two. `xtask`
+still reads the old names, so the script re-exports the values under them
 
 Protected restricts the variables to protected branches/tags (`main` must be
 protected); masked+hidden keeps the value out of job logs and out of the
@@ -127,7 +133,7 @@ dedicated job, so the key never reaches a job that builds or runs repo code:
    for that range
 
 `python scripts/ci/check-gitlab-ci.py` fails if any other job references
-`TAURI_SIGNING_PRIVATE_KEY` or declares the `release-signing` environment, if
+`UPDATER_SIGNING_KEY` (or the legacy `TAURI_SIGNING_PRIVATE_KEY`) or declares the `release-signing` environment, if
 `release:sign` stops depending on `build:xtask`'s verified binary, if
 `build:xtask` gains a cache, a non-upstream or unpinned image or drops
 `--locked`, if any release job uses a cache, or if an image or service other
@@ -196,8 +202,8 @@ The trusted comment printed on success names the file it was made for
 
 ## One-time GitLab setup
 
-1. **Scope the signing variables (done)** - Both `TAURI_SIGNING_PRIVATE_KEY`
-   and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` have **Environment scope**
+1. **Scope the signing variables (done)** - Both `UPDATER_SIGNING_KEY`
+   and `UPDATER_SIGNING_KEY_PASSWORD` (and the legacy pair until deleted) have **Environment scope**
    `release-signing`, so the key reaches only the `release:sign` job. This
    prevents every `main` job (lint, tests, builds, glab) from receiving the
    key. After a future key rotation, repeat: Settings -> CI/CD -> Variables,
@@ -210,14 +216,14 @@ The trusted comment printed on success names the file it was made for
    `applications/arcane-uplink/ui-build`, minimum access level for push
    **Maintainer**. Only a Maintainer can then push the image, which is
    done by hand (`docs/development/building.md`)
-3. **Order queued releases (optional, not yet needed)** - The trigger job's
+3. **Order queued releases (optional)** - The trigger job's
    `resource_group: release` starts in `unordered` mode, so merges landing
    close together might release newest first. However, `release:version`
    already skips a pipeline whose commit is already in a `v*` tag or whose
    next version is not above the highest `v*` tag, so the worst case is a
-   SKIPPED release, never a wrong `latest.json`. Not needed for the first
-   release, and not needed while merges to `main` are spaced apart. When
-   desired, after the first release pipeline has created the group, to run
+   SKIPPED release, never a wrong `latest.json`. Not needed while
+   merges to `main` are spaced apart. When
+   desired, after a release pipeline has created the group, to run
    releases in merge order, run once with a personal or project access token
    with `api` scope:
 
@@ -282,3 +288,23 @@ Losing the private key with no working dual-trust window (e.g. it was never
 backed up) means step 2 is not possible - every already-installed client is
 stuck on manual reinstall to pick up a new key. This is the scenario the
 "Backup" section above exists to prevent
+
+## CI platform settings audit
+
+Settings the YAML cannot enforce. Check each with the command; `<id>` is the
+GitLab project id. Status is what was last confirmed by a human.
+
+| Setting | Verify | Expected | Status |
+|---|---|---|---|
+| `main` protected, push/merge Maintainers, no force push | `glab api projects/<id>/protected_branches` | `main`, `allow_force_push: false` | confirm |
+| `v*` tags protected | `glab api projects/<id>/protected_tags` | pattern `v*`, create Maintainers | confirm |
+| Merge method fast-forward | `glab api projects/<id>` (`merge_method`) | `ff` | confirm |
+| `UPDATER_SIGNING_KEY`, `_PASSWORD`, `RPM_GPG_*` flags | `glab api projects/<id>/variables` | `protected: true`, `masked`/`hidden: true`, `environment_scope: release-signing` | confirm |
+| Legacy `TAURI_SIGNING_PRIVATE_KEY*` removed after one green release | same | absent | pending |
+| Nightly advisory schedule (`advisories:schedule`) | `glab api projects/<id>/pipeline_schedules` | active cron on `main`, owner a Maintainer | confirm |
+| Runner tags | `glab api projects/<id>/runners` | `general` (Docker, not privileged), `windows` | confirm |
+| Registry protection for `ui-build` | `glab api projects/<id>/registry/protection/repository/rules` | push level Maintainer | confirm |
+| Job token allowlist | `glab api projects/<id>/job_token_scope` | only needed projects | confirm |
+
+Protected environments are Premium-only on this instance; the signing variables
+rely on Protected + the `release-signing` scope instead.

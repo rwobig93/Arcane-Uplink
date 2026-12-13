@@ -10,7 +10,8 @@
 # already exists (a retry), uploads are skipped if the registry packages match
 # dist byte for byte, and the job fails otherwise.
 #
-# The release guard (check-release-binaries.sh) scans dist before any upload.
+# The release guard (check-release-binaries.sh) scans dist before any upload,
+# and each SBOM archive must match its .sha256.
 #
 # Usage: scripts/ci/release-publish.sh <dist-dir> <out-dir>
 set -euo pipefail
@@ -44,6 +45,11 @@ for file in "${files[@]}"; do
 done
 
 bash scripts/ci/check-release-binaries.sh "$dist" || ci_die "release guard failed - not publishing"
+
+# The SBOM archives are not signed; their checksum is the only integrity gate.
+while IFS= read -r sbom; do
+	(cd "$dist" && sha256sum --check --strict --quiet "$sbom.sha256") || ci_die "$dist/$sbom does not match $sbom.sha256 - not publishing"
+done < <(ci_release_sboms "$version")
 
 set +e
 git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null
@@ -89,7 +95,7 @@ for file in "${files[@]}"; do
 			"$package_url/$file" >/dev/null || ci_die "upload of $file to $package_url failed"
 	fi
 	case "$file" in
-		*-source.tar.gz | *.sha256 | *.sig | *.asc | *.txt | latest.json) link_type="other" ;;
+		*-source.tar.gz | *.sbom.tar.gz | *.sha256 | *.sig | *.asc | *.txt | latest.json) link_type="other" ;;
 		*) link_type="package" ;;
 	esac
 	printf '%s{"name":"%s","url":"%s/%s","direct_asset_path":"/%s","link_type":"%s"}' \

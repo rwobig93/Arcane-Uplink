@@ -20,7 +20,8 @@
 # Clean builds: every job here sets `cache: []` (through .release:job or
 # .build), so no cache an MR pipeline could have written reaches a release.
 #
-# Signing key isolation: TAURI_SIGNING_PRIVATE_KEY/_PASSWORD and
+# Signing key isolation: UPDATER_SIGNING_KEY/_PASSWORD (legacy names
+# TAURI_SIGNING_PRIVATE_KEY/_PASSWORD still accepted) and
 # RPM_GPG_PRIVATE_KEY/RPM_GPG_PASSPHRASE are Protected and scoped to the
 # `release-signing` environment, which only release:sign declares (action:
 # prepare - no deployment is recorded). Builds stay unsigned. release:sign
@@ -32,6 +33,8 @@
 # GPG signature from the release key (release-sign-rpm.sh, so dnf verifies it
 # after `rpm --import RPM-GPG-KEY-arcane-uplink.asc`), then, like every
 # artifact, a detached minisign .sig the in-app updater verifies.
+# SBOMs: release:sbom (no key, no signing) writes one CycloneDX archive per OS
+# next to the installers; release:publish verifies their .sha256 and uploads them.
 # `python scripts/ci/check-gitlab-ci.py` enforces these properties.
 
 stages:
@@ -148,6 +151,21 @@ release:sign:
       - dist/
     expire_in: 14 days
 
+# Secret-free: CycloneDX SBOMs for both OS targets from Cargo.lock (see
+# release-sbom.sh). Only the lockfile and a checksum-pinned cargo-cyclonedx
+# archive are used; it needs no build output.
+release:sbom:
+  extends: [.linux, .release:job]
+  stage: build
+  needs:
+    - job: release:version
+  script:
+    - bash scripts/ci/release-sbom.sh dist
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 14 days
+
 release:manifest:
   extends: [.linux, .release:job]
   stage: release
@@ -170,6 +188,7 @@ release:publish:
   needs:
     - job: release:version
     - job: release:sign
+    - job: release:sbom
     - job: release:manifest
   variables:
     # Full history and tags: the git-cliff notes cover <previous v* tag>..HEAD.

@@ -37,6 +37,24 @@ version:check:
   script:
     - bash scripts/ci/version-check.sh
 
+# Blocking secret scan of the commits the MR adds (gitleaks, offline default
+# ruleset; triage in scripts/ci/gitleaks-baseline.json). Runs in the pinned
+# gitleaks image instead of the CI image; the script is POSIX sh.
+scan:secrets:
+  extends: [.check]
+  tags:
+    - general
+  image:
+    name: $GITLEAKS_IMAGE
+    entrypoint: [""]
+  timeout: 10m
+  needs: []
+  variables:
+    # The scan reads <merge base>..HEAD.
+    GIT_DEPTH: "0"
+  script:
+    - sh scripts/ci/scan-secrets.sh
+
 # Scheduled pipelines only: new advisories appear without any commit, so the
 # default branch is re-checked nightly. The schedule is a project setting.
 advisories:schedule:

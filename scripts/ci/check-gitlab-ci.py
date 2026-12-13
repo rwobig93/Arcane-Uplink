@@ -18,7 +18,7 @@ report, uses no cache and a fresh clone. The plan selects only `.gitlab/ci/relea
 re-decide in `release:version` (no `--plan`), or `.gitlab/ci/release-skip.yml`, a single no-clone `release:skipped`
 job.
 
-Signing key isolation: `release:sign` must be the only job that references `TAURI_SIGNING_PRIVATE_KEY*` or
+Signing key isolation: `release:sign` must be the only job that references `UPDATER_SIGNING_KEY*` (or the legacy `TAURI_SIGNING_PRIVATE_KEY*`) or
 declares the `release-signing` environment; it must use `environment: {name: release-signing, action: prepare}`,
 the `general` runner, a digest-pinned image and no cache/before_script/services, live in a child pipeline, and
 run only the `build:xtask` binary (`XTASK_BIN`, sha256-checked by release-sign.sh). The same holds for the rpm GPG
@@ -35,6 +35,9 @@ nightly toolchain to `crates/uplink-ebpf/rust-toolchain.toml` and its downloads 
 
 Build gating: build:linux and build:windows run in MR pipelines only when `rules:changes:paths` (compared with
 `refs/heads/main`) matches a build-relevant path (`BUILD_PATH_PREFIXES`); lint, test, version and commits never use `changes`.
+
+Secret scan: `scan:secrets` runs gitleaks (digest-pinned `GITLEAKS_IMAGE`) on every merge request push through
+`scripts/ci/scan-secrets.sh`, a blocking job like the others.
 
 Schedule: the nightly advisory pipeline runs only `advisories:schedule` (SCHEDULE_JOB), whose script is exactly
 `cargo deny check advisories` in the CI image; the workflow accepts the `schedule` source and no other job's rules
@@ -85,6 +88,7 @@ REQUIRED_MR_JOBS: set[str] = {
 	"test:linux",
 	"test:windows",
 	"version:check",
+	"scan:secrets",
 	"build:linux",
 	"build:windows",
 }
@@ -94,7 +98,7 @@ BUILD_JOBS: set[str] = {"build:linux", "build:windows"}
 BUILD_PATH_PREFIXES: tuple[str, ...] = ("crates/", "xtask/", "packaging/", "scripts/ci/", "docker/", "assets/", ".gitlab/", ".gitlab-ci.yml", ".cargo/", "Cargo.", "rust-toolchain.toml", "LICENSE", "THIRD_PARTY_NOTICES")
 BUILD_COMPARE_TO = "refs/heads/main"
 # Validation jobs that must run on every MR push, whatever it changes.
-UNFILTERED_MR_JOBS: set[str] = {"commits:conventional", "lint:linux", "lint:windows", "test:linux", "test:windows", "version:check"}
+UNFILTERED_MR_JOBS: set[str] = {"commits:conventional", "lint:linux", "lint:windows", "test:linux", "test:windows", "version:check", "scan:secrets"}
 # The only job a scheduled pipeline runs, and the only command it may run.
 SCHEDULE_JOB = "advisories:schedule"
 SCHEDULE_COMMAND = "cargo deny check advisories"
@@ -153,7 +157,7 @@ FULL_HISTORY_SCRIPTS: dict[str, str] = {
 	"version-check.sh": "the notes a merge would publish (git-cliff)",
 }
 FULL_HISTORY_HELPER = "ci_require_release_history"
-SIGNING_KEY_PATTERN = re.compile(r"TAURI_SIGNING_PRIVATE_KEY")
+SIGNING_KEY_PATTERN = re.compile(r"TAURI_SIGNING_PRIVATE_KEY|UPDATER_SIGNING_KEY")
 # scripts/ci files allowed to name the signing key, and why.
 SIGNING_KEY_SCRIPTS: dict[str, str] = {
 	"scripts/ci/release-sign.sh": "signs (run only by release:sign)",
@@ -699,7 +703,7 @@ class CiConfigChecker:
 					signing_jobs.append((pipeline, job))
 					continue
 				if SIGNING_KEY_PATTERN.search(yaml.safe_dump(job, default_flow_style=False)):
-					self.error(f"{where}: references TAURI_SIGNING_PRIVATE_KEY - only {SIGNING_JOB} may")
+					self.error(f"{where}: references the updater signing key variables - only {SIGNING_JOB} may")
 				if self.environment_name(job) == SIGNING_ENVIRONMENT:
 					self.error(f"{where}: declares environment '{SIGNING_ENVIRONMENT}' - only {SIGNING_JOB} may (it exposes the signing key)")
 				if any("release-sign.sh" in line for line in self.script_lines(job)):
@@ -745,7 +749,7 @@ class CiConfigChecker:
 				continue
 			text = script.read_text(encoding="utf-8", errors="replace")
 			if relative not in SIGNING_KEY_SCRIPTS and SIGNING_KEY_PATTERN.search(text):
-				self.error(f"{relative}: names TAURI_SIGNING_PRIVATE_KEY - only {sorted(SIGNING_KEY_SCRIPTS)} may")
+				self.error(f"{relative}: names the updater signing key variables - only {sorted(SIGNING_KEY_SCRIPTS)} may")
 			if relative not in RPM_KEY_SCRIPTS and RPM_KEY_PATTERN.search(text):
 				self.error(f"{relative}: names RPM_GPG_* variables - only {sorted(RPM_KEY_SCRIPTS)} may")
 

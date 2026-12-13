@@ -1,0 +1,8 @@
+# gitleaks configuration for scripts/ci/scan-secrets.sh: the built-in ruleset
+# plus any allowlists added below. Add a path or regex here only for a pattern that is
+# a deliberate fixture (with a description saying why); one-off findings from
+# existing history belong in scripts/ci/gitleaks-baseline.json instead.
+title = "arcane-uplink"
+
+[extend]
+useDefault = true
