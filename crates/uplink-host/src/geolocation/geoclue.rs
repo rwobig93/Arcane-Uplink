@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 use zbus::{Connection, DBusError};
 
 use super::geoclue_status as status;
@@ -71,7 +71,6 @@ impl GeoClueLocator {
         let client_path = manager.get_client().await.map_err(map_zbus)?;
         let client = ClientProxy::builder(&connection)
             .path(client_path)
-            .map_err(map_zbus)?
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -121,7 +120,6 @@ async fn read_location(
 ) -> Result<Position, LocationError> {
     let location = LocationProxy::builder(connection)
         .path(path)
-        .map_err(map_zbus)?
         .cache_properties(CacheProperties::No)
         .build()
         .await

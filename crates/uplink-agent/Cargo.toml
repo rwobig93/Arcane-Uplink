@@ -68,7 +68,7 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sd-notify = "0.5"
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio"] }
 # `fs`: openat/unlinkat for the update helper's no-follow file handling.
 nix = { version = "0.31", features = ["user", "fs"] }
 

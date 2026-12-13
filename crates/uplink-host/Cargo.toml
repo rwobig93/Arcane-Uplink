@@ -36,5 +36,5 @@ windows = { version = "0.62", features = [
 windows-registry = "0.100.0"
 
 [target."cfg(target_os = \"linux\")".dependencies]
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
 x11rb = { version = "0.13", default-features = false, features = ["randr"] }

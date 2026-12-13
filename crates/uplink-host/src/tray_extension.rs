@@ -123,7 +123,7 @@ mod dbus {
     use std::collections::HashMap;
     use std::time::Duration;
 
-    use zbus::zvariant::OwnedValue;
+    use zbus::OwnedVariant;
     use zbus::{Connection, DBusError, Proxy};
 
     use super::{
@@ -185,7 +185,7 @@ mod dbus {
 
     /// The extension's `state`, or `None` when GNOME Shell has no such extension.
     async fn extension_state(connection: &Connection) -> zbus::Result<Option<f64>> {
-        let info: HashMap<String, OwnedValue> = extensions(connection)
+        let info: HashMap<String, OwnedVariant> = extensions(connection)
             .await?
             .call("GetExtensionInfo", &(EXTENSION_UUID,))
             .await?;

@@ -3,14 +3,14 @@
 
 use std::collections::HashMap;
 use std::future::poll_fn;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::OnceCell;
 use uplink_proto::actions::ServiceVerb;
 use zbus::export::futures_core::Stream;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
-use zbus::{MatchRule, MessageStream};
+use zbus::{MatchRule, MessageStream, OwnedObjectPath, OwnedVariant};
 
 use super::units::{SystemdApi, SystemdError, UnitInfo};
 
@@ -21,7 +21,7 @@ const UNIT: &str = "org.freedesktop.systemd1.Unit";
 const SERVICE: &str = "org.freedesktop.systemd1.Service";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 /// Signals queued while a job runs; `JobRemoved` of other jobs included.
-const SIGNAL_QUEUE: usize = 256;
+const SIGNAL_QUEUE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 fn bus_error(err: zbus::Error) -> SystemdError {
     match err {
@@ -50,7 +50,7 @@ impl ZbusSystemd {
         &self,
         path: &str,
         interface: &str,
-    ) -> Result<HashMap<String, OwnedValue>, SystemdError> {
+    ) -> Result<HashMap<String, OwnedVariant>, SystemdError> {
         self.connection()
             .await?
             .call_method(
@@ -66,14 +66,14 @@ impl ZbusSystemd {
     }
 }
 
-fn text(properties: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+fn text(properties: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     properties
         .get(key)
         .and_then(|value| value.try_clone().ok())
         .and_then(|value| String::try_from(value).ok())
 }
 
-fn names(properties: &HashMap<String, OwnedValue>, key: &str) -> Vec<String> {
+fn names(properties: &HashMap<String, OwnedVariant>, key: &str) -> Vec<String> {
     properties
         .get(key)
         .and_then(|value| value.try_clone().ok())
@@ -140,11 +140,11 @@ impl SystemdApi for ZbusSystemd {
         let rule = MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .sender(BUS_NAME)
-            .and_then(|rule| rule.path(MANAGER_PATH))
-            .and_then(|rule| rule.interface(MANAGER))
-            .and_then(|rule| rule.member("JobRemoved"))
-            .map_err(bus_error)?
-            .build();
+            .path(MANAGER_PATH)
+            .interface(MANAGER)
+            .member("JobRemoved")
+            .build()
+            .map_err(bus_error)?;
         let stream = MessageStream::for_match_rule(rule, connection, Some(SIGNAL_QUEUE))
             .await
             .map_err(bus_error)?;

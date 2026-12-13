@@ -49,7 +49,7 @@ use nix::sys::stat::Mode;
 use nix::unistd::{geteuid, unlinkat, Uid, UnlinkatFlags, User};
 use serde::{Deserialize, Serialize};
 use uplink_proto::transport::policy::AGENT_SERVICE_ACCOUNT;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 use super::checker::{asset_file_name, ReleaseChecker};
 use super::download::{VerifiedPackage, MAX_PACKAGE_BYTES};
@@ -367,7 +367,7 @@ async fn get_property(
     path: &str,
     interface: &str,
     name: &str,
-) -> zbus::Result<OwnedValue> {
+) -> zbus::Result<OwnedVariant> {
     connection
         .call_method(
             Some(SYSTEMD_BUS_NAME),
@@ -378,7 +378,7 @@ async fn get_property(
         )
         .await?
         .body()
-        .deserialize::<OwnedValue>()
+        .deserialize::<OwnedVariant>()
 }
 
 #[async_trait]

@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use nix::unistd::{getgrouplist, Gid, Uid, User};
 use tokio::sync::OnceCell;
 use uplink_proto::transport::UnixPeer;
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 use crate::authz::{GroupMembership, PolkitAuthority};
 
@@ -53,10 +53,10 @@ impl PolkitAuthority for ZbusPolkitAuthority {
 
         // Subject `(sa{sv})` of kind unix-process. start-time pins the check
         // to the exact process that connected, defeating PID re-use.
-        let mut subject_details: HashMap<&str, Value<'_>> = HashMap::new();
-        subject_details.insert("pid", Value::from(pid));
-        subject_details.insert("start-time", Value::from(start_time));
-        subject_details.insert("uid", Value::from(uid));
+        let mut subject_details: HashMap<&str, Variant<'_>> = HashMap::new();
+        subject_details.insert("pid", Variant::from(pid));
+        subject_details.insert("start-time", Variant::from(start_time));
+        subject_details.insert("uid", Variant::from(uid));
         let details: HashMap<&str, &str> = HashMap::new();
         let body = (
             ("unix-process", subject_details),
