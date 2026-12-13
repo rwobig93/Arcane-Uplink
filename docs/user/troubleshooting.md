@@ -48,6 +48,21 @@ The banner's **How to fix this** button shows these steps in the app.
 
 ![The How to fix this dialog](images/degraded-fix-dialog.png)
 
+## The app says the service is a different version
+
+Cause: the app and the Arcane Uplink service come from releases too far apart to talk to each other. An app and a service one release apart still connect; newer features may then be missing until both match. The banner names the half to update: "The Arcane Uplink service needs an update" or "This app needs an update".
+
+Fix:
+
+- "This app needs an update": close Arcane Uplink completely (also from the tray) and open it again. An app left running during an upgrade is the usual cause. If the message stays, install the latest version
+- "The Arcane Uplink service needs an update": install the latest version ([Windows](install-windows.md), [Linux](install-linux.md)), which updates the service too
+
+## The service does not start after installing an older version
+
+Cause: the service's data was already upgraded by a newer version, and an older version cannot read it. Going back to an older version is not supported. The service log says "the database was written by a newer version of Arcane Uplink", and the service stops instead of restarting over and over.
+
+Fix: install the newer version again. To start over with no history instead, stop the service, move the service data folder (see [Where files are](#where-files-are)) somewhere else, and start the service.
+
 ## A setting will not save and mentions administrator
 
 Cause: some changes need elevation (see [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights)).
@@ -136,6 +151,12 @@ Incidents recorded before the evidence was kept have none, and their details and
 
 The service groups every process it cannot identify under one app called "Unknown process", instead of one entry per process. A process can be unidentified when its program file cannot be read or when it has not been identified yet. If many apps show this way, make sure the service is running: it identifies processes with elevated rights, and the app on its own cannot.
 
+## New apps or the app list could not be loaded
+
+Cause: the service did not answer the request, for example while it is starting, stopped or busy. The New apps tab then shows "Could not load new apps" (or "New apps could not be loaded" when the list is empty) with the reason, and the History tab shows "App list unavailable" above its chart.
+
+Fix: make sure the service is running (see [The app says it is not connected or shows limited mode](#the-app-says-it-is-not-connected-or-shows-limited-mode)), then press **Retry** on the New apps tab, or pick another range on History. The History chart keeps working for all apps while the app list is unavailable.
+
 ## Network hides connections from other accounts
 
 On Linux, full network monitoring needs the optional kernel component (eBPF) that ships with the service. When it cannot load on your system, the service falls back to reading socket tables, which only covers the service's own connections. The Network page then shows the notice "Connections from other accounts are hidden because full network monitoring is unavailable". Other apps are missing from the tables until the kernel component loads. Check that your kernel allows eBPF and restart the service, then see the service log for the reason.
@@ -143,6 +164,10 @@ On Linux, full network monitoring needs the optional kernel component (eBPF) tha
 ## The Waiting tab says pressure is unavailable (Linux)
 
 The Waiting tab reads Linux pressure stall information (PSI). Your kernel needs to be version 4.20 or later with PSI turned on. If the tab says this kernel does not report pressure stall information, add `psi=1` to the kernel boot options, reboot, and check that `/proc/pressure/cpu` exists. Inside a container the service falls back to the pressure of its own cgroup when the system-wide files are hidden, which needs cgroup v2.
+
+## Older Removed and Installed entries became one Updated entry
+
+After upgrading, the first time the service starts it merges older pairs of Removed and Installed entries that were really one update into a single Updated entry in Software and Events. This happens once. A copy of the database is kept as `store.db.pre-install-repair` beside the database until the next start. Pairs that cannot be told apart safely, such as two versions installed side by side, stay as recorded.
 
 ## Reliability shows nothing on Linux
 

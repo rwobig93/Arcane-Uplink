@@ -24,7 +24,7 @@ Tabs:
 |---|---|
 | Overview | Live CPU, memory, disk, GPU and network readings |
 | History | Charts of past readings, for the metrics the service has recorded. Charts and sections with no data in the selected range are hidden. In the CPU cores chart the lines connect, and the tooltip lists the busiest cores first. Beside the CPU cores, Memory used and first disk chart sits a per-app chart (CPU by app, Memory by app, and Disk activity by app on Linux or I/O by app on Windows) showing the 10 busiest apps as stacked bars, with "Other" for everything else. Windows services that share one program, such as svchost, appear as separate entries. On Windows, I/O counts disk, network and device traffic; on Linux it counts disk activity only, and without the service running as root only the service user's own processes report it. Each legend entry shows the app's average and peak in the range, and hovering the program name shows its path. Hovering either chart of a pair shows both at the same time. The per-app charts need "Record which apps use CPU, memory and disk" in Settings > Data storage |
-| Processes | Running processes with a name filter, "Show as tree" or "Show as list", and sorting by CPU, Memory, Disk activity or GPU |
+| Processes | Running processes with a name filter, "Show as tree" or "Show as list", and sorting by CPU, Memory, Disk activity (I/O on Windows) or GPU. CPU is the share of the whole PC. A Service column names the Windows service a process hosts. I/O on Windows includes disk, network and device transfers. Right-click a row, or press Shift+F10 or the Menu key, to copy the name, PID or path, open the file location, end the process, or stop or restart its service |
 | Temperatures | Temperatures grouped into CPU / motherboard, GPU, Drives and Battery panels; Drives and Battery appear only when your PC reports them |
 | Waiting | How much time work spends waiting for the CPU, memory or disk, on Windows and Linux. Each card shows the current value, the 10 second, 1 minute and 5 minute averages and, on Linux, how often all work stalled. On Windows the values are estimates built from Windows performance counters (processor queue, pages read back from disk, disk busy time), and the card lists those counters. When the PC cannot report this, the tab says why |
 
@@ -50,11 +50,24 @@ Double-click an Inventory row, or select it and press Enter, for everything know
 
 Opening a package from another page, such as an install event in Events, shows its timeline with only that package. A chip above the chart names it; select the chip to show every package again.
 
+An update appears as one Updated entry with the old and the new version, not as a Removed entry followed by an Installed one. On Linux, the kernel packages of one family collapse into a single Updated entry. On Windows a removal can show up to about 90 seconds after the program is gone, because the service waits to see whether an installer is replacing it.
+
 The Reliability tab can be filtered by kind (only kinds that occurred in the range are offered) and searched by application, source, message or any detail. Double-click a row, or select it and press Enter, to open every detail the service captured for troubleshooting, such as exception codes, the faulting module, bugcheck codes, exit status or core file paths. The exports flatten the details into one column.
 
 A record's dialog starts with what happened and a summary. When the app has a rule for the failure, a Likely cause section follows: a confidence badge (high only when a specific rule matched specific facts, medium for an inference such as the faulting module, low for general advice), a headline, an explanation and numbered steps to try. It is a suggestion, not a diagnosis. The Search the web button opens your browser on the search provider chosen in Settings with a query built from the application name, error code and module name; hover it to see the exact text.
 
 Under Where to look next, Windows event log records have an Open in Event Viewer button that opens Event Viewer on that event (Windows asks for administrator approval first), and records with a memory dump, report file, core file or executable have a button that shows the file in your file manager; the button is disabled when the file no longer exists. Paths are shown without the `\\?\` prefix Windows sometimes adds. Linux records show a `journalctl` command to copy, plus a `coredumpctl info` command for crashed processes, because there is no journal viewer to open across distributions.
+
+### Right-click menus on Software
+
+Select a row and press Shift+F10 or the Menu key, or right-click it, on the Inventory and Reliability tables, and right-click a row of the Timeline list:
+
+- **Inventory row, and an install row of the Timeline** - Show details, Show in timeline, Open install folder, Search the web, and Copy for the name, version, install path, package key and all details. The Inventory menu also has Uninstall...
+- **Uninstall...** - on Windows it opens the app's own uninstaller after you confirm, or Windows Settings when the app has none. On Linux it shows the removal command for the package format, such as `sudo apt remove <name>`, to copy and run in a terminal. Nothing is removed by Arcane Uplink itself.
+- **Reliability row, and a crash or hang row of the Timeline** - Show details, Show app timeline (when the application is in the inventory), Open in Event Viewer (Windows event log records), Show the dump, report, core or program file in your file manager, Search the web for the likely cause, Copy details and Copy journal command (Linux journal records). A failed service also offers Restart service, which needs administrator approval.
+- **A field in a details dialog** - Copy value, or Copy label and value.
+
+Items that do not apply right now are greyed out with the reason, for example when the install folder is not known or no longer exists. A failure to open a folder, Event Viewer or the browser shows a message.
 
 Where the records come from depends on the system. On Windows they come from the Application and System event logs, including hardware errors (WHEA), disk and file system errors, service failures, unexpected shutdowns and bugchecks. On Linux they come from the systemd journal, so the service needs access to it (see [Troubleshooting](troubleshooting.md)). When no source can be read, the tab says why. When a source can be read but nothing happened in the range, it says no problems were recorded.
 
@@ -88,6 +101,8 @@ Below the History chart, "Entries" lists the servers the chart's traffic went to
 - Very busy ranges list the largest servers only, and the heading says "Showing x of N entries"
 - Use the filter box to narrow the rows by app, host, IP or country
 
+Choose an app in the **App** box above the chart to show only its traffic. Events opens the same view through Go to Network history, with the app or service already chosen. Press **Reset** next to the box to go back to all apps: it clears the chosen app and the filter box, and keeps the time range. When the chosen app has no traffic in the range, the page says "No traffic recorded for <app> in this range". If the app list cannot be loaded, the page says "App list unavailable" and the chart still works for all apps.
+
 ### Servers on the map
 
 Below the map, "Servers on the map" lists what the map shows, for live traffic or for the time you picked on the timeline.
@@ -98,6 +113,45 @@ Below the map, "Servers on the map" lists what the map shows, for live traffic o
 - Type in the filter to narrow the rows by app, host, IP address or country
 - Select a row to ring its dot on the map, or click a dot to select its row. Clicking an empty part of the map clears the selection
 - The selection clears when you move to another time or when its server is no longer shown
+
+### New apps
+
+The New apps tab lists the apps and services that connected to the network for the first time in the chosen range, grouped by day, with a chart of how many appeared over time. Drag across the chart to list only that part, and use **Clear selection** to go back. Use the filter box to narrow the list by app or server. Very long lists show the newest entries, and a note says how many are left out.
+
+- When the list cannot be loaded, the tab shows "Could not load new apps" with the reason and a **Retry** button
+- When the Network first seen event types are off, the tab says "First-seen events are turned off". Turn them on in **Events > Types**
+- Right-click a row, select it and press Shift+F10 or the Menu key, or use the **...** button at the end of the row (tooltip "Row actions") to open the menu described in [Row actions](#row-actions)
+
+### Row actions
+
+Right-click a row, or select it and press Shift+F10 or the Menu key, to open a menu for the app and server in that row. The menu is available on the History entries, New apps, Live, Remote servers and Map tables, and on a map dot. Use Up and Down to move, Enter to choose, and Esc to close. Items that cannot be used are greyed out with a short reason underneath.
+
+Items for the app come first:
+
+| Item | What it does |
+|---|---|
+| Show in folder | Shows the app's program in your file manager. Greyed out with "Binary path unknown" or "File no longer exists" |
+| Open Services console | Windows only, for apps that run as a Windows service. Opens the Services console; the hint names the service to find |
+| Copy service status command | Linux only, for apps that run as a systemd service. Copies `systemctl status <unit>`. When a graphical service manager is installed, an "Open in ..." item opens it |
+| Copy path | Copies the program path |
+| Copy process name | Copies the app's name |
+
+Items for the remote server follow:
+
+| Item | What it does |
+|---|---|
+| Look up IP address on (site) | Opens the site chosen in [Settings](settings.md#network). Greyed out with "Private address" for local addresses |
+| Search the web for host on (site) | Searches for the host name on the search site chosen in Settings, when the server has a host name |
+| Copy IP, Copy host, Copy port, Copy IP:port | Copies that part of the server address |
+
+Then come the items that change what the page shows. In History, **Show only this app** narrows the page to the app; on the other tabs **Show history of this app** opens the History tab on it (greyed out with "This record has no app identity" for records without an app). **Show only this host** narrows the table to that server, on History, New apps and Map. A map dot that stands for a region has its own menu with **Zoom to region** and **Copy region name**.
+
+The last group changes the machine and appears only while the Arcane Uplink service is connected:
+
+- **End process** - ends the running process after you confirm. Greyed out with "Not running" when the process has ended and "System process" for system processes
+- **Stop service** - Windows only, for an app that runs as exactly one Windows service. Stops it after you confirm
+
+Both show "Needs administrator approval"; see [What needs administrator rights](privacy-and-permissions.md#what-needs-administrator-rights). Lookup and search items send the address or name to the named site only when you choose them.
 
 ### Map history
 
