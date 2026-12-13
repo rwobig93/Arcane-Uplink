@@ -39,7 +39,7 @@ geo-types = "0.7.21"
 petgraph = "0.8.3"
 interprocess = { version = "2.4.11", features = ["tokio"] }
 auto-launch = "0.6.0"
-tray-icon = { version = "0.27", default-features = false }
+tray-icon = { version = "0.28", default-features = false }
 png = "0.18"
 sha2 = "0.11"
 
@@ -71,7 +71,7 @@ tauri-winrt-notification = "0.8.1"
 
 [target."cfg(target_os = \"linux\")".dependencies]
 notify-rust = "4.19.0"
-tray-icon = { version = "0.27", default-features = false, features = ["ksni"] }
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 rustix = { version = "1", features = ["fs", "process"] }
 
 # cargo-packager 0.11.8 (serde camelCase keys, unknown keys are rejected). Paths
