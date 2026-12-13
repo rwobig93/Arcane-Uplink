@@ -56,7 +56,7 @@ fn main() -> ExitCode {
                 let _ = write_fatal_log(dir, &message);
             }
             eprintln!("uplink-agent: {message}");
-            ExitCode::FAILURE
+            ExitCode::from(uplink_agent::shutdown::failure_exit_code(&err))
         }
     }
 }
